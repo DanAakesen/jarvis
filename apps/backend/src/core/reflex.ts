@@ -50,9 +50,11 @@ import {
   type WindowsAppDecisionTurnOutcome,
   type WindowsAppVoiceMode,
 } from './windows-app-decision-adapter.js';
-import type {
-  ReflexDecisionRequestShape,
-  WindowsAppDecisionChannel,
+import {
+  WINDOWS_DECISION_MAX_REQUEST_BYTES,
+  WINDOWS_OWNER_TEXT_MAX_CHARS,
+  type ReflexDecisionRequestShape,
+  type WindowsAppDecisionChannel,
 } from './windows-app-decision.js';
 
 const defaultRequestTimeoutMs = 1_200;
@@ -732,6 +734,11 @@ export function createJevReflexClassifier(
 ): ReflexClassifier {
   const requestTimeoutMs = options.requestTimeoutMs ?? defaultRequestTimeoutMs;
   const maxRequestBytes = options.maxRequestBytes ?? maxDecisionRequestBytes;
+  const v2MaxRequestBytes = options.maxRequestBytes !== undefined
+    ? (!Number.isFinite(options.maxRequestBytes) || options.maxRequestBytes <= 0
+        ? options.maxRequestBytes
+        : Math.min(options.maxRequestBytes, WINDOWS_DECISION_MAX_REQUEST_BYTES))
+    : Math.min(DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES, WINDOWS_DECISION_MAX_REQUEST_BYTES);
   const maxChoices = Math.min(maxDecisionChoices, Math.max(1, Math.floor(options.maxChoices ?? maxDecisionChoices)));
   const singleAttemptTransport = singleAttemptFetcher ?? resolveSingleAttemptDecisionFetch(fetcher);
 
@@ -779,7 +786,7 @@ export function createJevReflexClassifier(
         turnId: v2Context.turnId,
         ...(v2Context.origin !== undefined ? { origin: v2Context.origin } : {}),
         ...(v2Context.turnLedger !== undefined ? { turnLedger: v2Context.turnLedger } : {}),
-        maxRequestBytes: Math.min(maxRequestBytes, DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES),
+        maxRequestBytes: v2MaxRequestBytes,
       });
     } catch {
       const fallbackError: WindowsAppDecisionExecutionError = overrideError ?? {
@@ -1053,7 +1060,7 @@ export function createJevReflexClassifier(
             ...(v2Context.voiceMode !== undefined ? { voiceMode: v2Context.voiceMode } : {}),
             turnId: v2Context.turnId,
             origin: v2Context.origin,
-            maxRequestBytes: Math.min(maxRequestBytes, DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES),
+            maxRequestBytes: v2MaxRequestBytes,
             baseTargets: targets,
             // Deduplicate v1 control/show-data targets BEFORE partitioning on eligible v2 turns only so
             // eligible turns collapse to flat when <= 255 or partition cleanly without phantom groups,
@@ -1221,10 +1228,16 @@ export function createJevReflexClassifier(
         if (qCriteria && Object.keys(qCriteria).length > maxChoices) return v2FailureOrBare({ failure: 'invalid_answer' });
       }
       const effectiveMaxRequestBytes = isActiveV2
-        ? Math.min(maxRequestBytes, DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES)
+        ? Math.min(v2MaxRequestBytes, WINDOWS_DECISION_MAX_REQUEST_BYTES)
         : maxRequestBytes;
       const body = JSON.stringify(activeRequest);
-      if (Buffer.byteLength(body) > effectiveMaxRequestBytes) return v2FailureOrBare({ failure: 'invalid_answer' });
+      if (
+        !Number.isFinite(effectiveMaxRequestBytes) ||
+        effectiveMaxRequestBytes <= 0 ||
+        Buffer.byteLength(body, 'utf8') > effectiveMaxRequestBytes
+      ) {
+        return v2FailureOrBare({ failure: 'invalid_answer' });
+      }
 
       if (signal.aborted) return null;
       // Windows turns use a strict single-attempt transport: never loop Microsoft Foundry hosts on 404
@@ -1597,7 +1610,8 @@ export function createJevReflexClassifier(
   return {
     async classify(text, targets, signal, context) {
       if (typeof text !== 'string' || !text.trim() || signal.aborted) return null;
-      if (text.length > 20_000) {
+      const v2OwnerText = context?.windowsV2?.rawText ?? text;
+      if (text.length > WINDOWS_OWNER_TEXT_MAX_CHARS || v2OwnerText.length > WINDOWS_OWNER_TEXT_MAX_CHARS) {
         return probeV2WithoutDecision(text, signal, context, undefined, {
           kind: 'error',
           code: 'unsupported',

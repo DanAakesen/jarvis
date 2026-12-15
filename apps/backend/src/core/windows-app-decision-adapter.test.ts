@@ -52,6 +52,7 @@ import {
   createWorkspaceReflexTargets,
   executeReflexAction,
   findChatReflexReplay,
+  maxDecisionChoices,
   runReflexTurn,
   startWindowsVoiceFastPath,
   windowsFastPathOutcome,
@@ -5822,20 +5823,33 @@ describe('windows-app-decision-adapter', () => {
 
       const promptWithUrls =
         '  \nReplace "14:00" with "15:30" in the reply draft, or check https://docs.example.com/q2, dr.dk, and D R dot D K\n  ';
-      // Large multibyte raw text (~14.8k chars, ~34.7k+ UTF-8 bytes) with leading/trailing whitespace, Danish, CJK, 4-byte emoji,
-      // explicit URLs, bare/spoken domains (from #2553 07ed8511b), and quoted spans so UTF-8 byte expansion is explicitly measured
-      // apart from character/token limits. (Note: above ~15.9k dense CJK+emoji chars + max 32 windows, the pessimistic 1.5 tok/non-ASCII
-      // upper bound reaches the 32,768 per-question ceiling even while @4 ch/tok stays ~17.6K and UTF-8 bytes stay ~112 KiB < 256 KiB.)
+      // Prior ~16K mixed multibyte regression (Danish, CJK, 4-byte emoji, explicit URLs, bare/spoken domains,
+      // quoted spans, leading/trailing whitespace) preserved verbatim without shrinking to any heuristic estimate.
       const multibyteChunk = 'Opfølgning 日本語メモ 🚀📊 — ÆØÅ résumé 한국어テスト ';
-      const largeMultibytePrompt =
+      const largeMultibyte16kPrompt =
         `  \nReplace "14:00" with "15:30" in the reply draft and check https://docs.example.com/q2, dr.dk, and D R dot D K\n` +
-        `${multibyteChunk.repeat(350)}\n  `;
-      expect(largeMultibytePrompt.length).toBeGreaterThan(14_000);
-      expect(largeMultibytePrompt.length).toBeLessThanOrEqual(20_000);
-      expect(Buffer.byteLength(largeMultibytePrompt, 'utf8')).toBeGreaterThan(largeMultibytePrompt.length * 1.8);
+        `${multibyteChunk.repeat(376)}\n  `;
+      expect(largeMultibyte16kPrompt.length).toBeGreaterThanOrEqual(15_900);
+      expect(largeMultibyte16kPrompt.length).toBeLessThanOrEqual(WINDOWS_OWNER_TEXT_MAX_CHARS);
+      expect(Buffer.byteLength(largeMultibyte16kPrompt, 'utf8')).toBeGreaterThan(largeMultibyte16kPrompt.length * 1.8);
+
+      // True 20,000 UTF-16 code-unit boundary inputs:
+      // - Pure CJK: 20,000 BMP CJK code units -> 60,000 UTF-8 bytes (3 bytes/char).
+      // - Pure emoji: 10,000 astral 4-byte UTF-8 emojis (2 UTF-16 code units each) -> 20,000 UTF-16 code units, 40,000 UTF-8 bytes.
+      const pureCjk20kPrompt = '日本語漢字仮名文'.repeat(2_500);
+      expect(pureCjk20kPrompt.length).toBe(WINDOWS_OWNER_TEXT_MAX_CHARS);
+      expect(Buffer.byteLength(pureCjk20kPrompt, 'utf8')).toBe(60_000);
+
+      const pureEmoji20kPrompt = '🚀📊🎯🧠🔥'.repeat(2_000);
+      expect(pureEmoji20kPrompt.length).toBe(WINDOWS_OWNER_TEXT_MAX_CHARS);
+      expect(Buffer.byteLength(pureEmoji20kPrompt, 'utf8')).toBe(40_000);
 
       const webDestinations = listWindowsWebDestinations(promptWithUrls);
       expect(webDestinations.length).toBeGreaterThanOrEqual(4); // 2 trusted sites + explicit URL + bare/spoken domain
+
+      // Confirm reflex.ts uses the #2553 7e2297c0e provider choice ceiling (255, not 450 or 512).
+      expect(maxDecisionChoices).toBe(DECISION_CHOICE_MAX_OPTIONS);
+      expect(maxDecisionChoices).toBe(255);
 
       const realisticTools: readonly RegisteredTool[] = [
         { ...workspaceCommandTool, moduleId: 'core' },
@@ -5865,29 +5879,29 @@ describe('windows-app-decision-adapter', () => {
         },
       ];
 
-      // Separate UTF-8 bytes from token estimation:
-      // - `charsAt4PerToken` reflects standard English/JSON + Microsoft's documented ~4 chars/token pre-check.
-      // - `multibyteUpperBoundTokens` conservatively charges ASCII JSON at 1/3 token/char and non-ASCII code points
-      //   (Danish, CJK, 4-byte emoji) at 1.5 tokens/code point so multibyte expansion is never conflated with UTF-8 bytes.
-      const estimateTokens = (text: string): { readonly at4CharsPerToken: number; readonly multibyteUpperBound: number } => {
-        let asciiChars = 0;
+      // Non-gating diagnostic heuristic ONLY — never treated as a tokenizer upper bound or provider capacity proof.
+      // (BPE/byte-fallback tokenizers can charge >1.5 tokens per CJK/emoji code point; real provider capacity is
+      // proven by explicit rejection handling below, not by shrinking fixtures to satisfy a formula.)
+      const computeDiagnosticHeuristic = (text: string): {
+        readonly charsDiv4Diagnostic: number;
+        readonly nonAsciiCodePoints: number;
+      } => {
         let nonAsciiCodePoints = 0;
         for (const ch of text) {
-          if (ch.codePointAt(0)! <= 0x7f) asciiChars += 1;
-          else nonAsciiCodePoints += 1;
+          if (ch.codePointAt(0)! > 0x7f) nonAsciiCodePoints += 1;
         }
         return {
-          at4CharsPerToken: Math.ceil(text.length / 4),
-          multibyteUpperBound: Math.ceil(asciiChars / 3 + nonAsciiCodePoints * 1.5),
+          charsDiv4Diagnostic: Math.ceil(text.length / 4),
+          nonAsciiCodePoints,
         };
       };
 
-      const estimateMaxQuestionTokens = (body: ReflexDecisionRequestShape): {
+      const computeRequestDiagnostics = (body: ReflexDecisionRequestShape): {
         readonly stateChars: number;
         readonly totalRequestChars: number;
         readonly largestSingleQuestionPromptChars: number;
-        readonly totalRequestTokens: { readonly at4CharsPerToken: number; readonly multibyteUpperBound: number };
-        readonly largestSingleQuestionTokens: { readonly at4CharsPerToken: number; readonly multibyteUpperBound: number };
+        readonly totalDiagnostic: { readonly charsDiv4Diagnostic: number; readonly nonAsciiCodePoints: number };
+        readonly largestQuestionDiagnostic: { readonly charsDiv4Diagnostic: number; readonly nonAsciiCodePoints: number };
       } => {
         const stateJson = JSON.stringify(body.state);
         const totalJson = JSON.stringify(body);
@@ -5901,13 +5915,17 @@ describe('windows-app-decision-adapter', () => {
           stateChars: stateJson.length,
           totalRequestChars: totalJson.length,
           largestSingleQuestionPromptChars: combinedSingleQ.length,
-          totalRequestTokens: estimateTokens(totalJson),
-          largestSingleQuestionTokens: estimateTokens(combinedSingleQ),
+          totalDiagnostic: computeDiagnosticHeuristic(totalJson),
+          largestQuestionDiagnostic: computeDiagnosticHeuristic(combinedSingleQ),
         };
       };
 
-      const verifyRawTextAndOffsets = (body: ReflexDecisionRequestShape, expectedRawText: string): void => {
-        // Zero earlier .trim() before augmentation: raw leading/trailing whitespace & newlines arrive intact.
+      const verifyRawTextAndOffsets = (
+        body: ReflexDecisionRequestShape,
+        expectedRawText: string,
+        expectQuotedReplacePrefix: boolean,
+      ): void => {
+        // Zero earlier .trim() or truncation before augmentation: exact raw UTF-16 text arrives intact.
         expect((body.state as { text?: string }).text).toBe(expectedRawText);
         const windowsAppState = (body.state as Record<string, unknown>)[WINDOWS_APP_DECISION_STATE_KEY] as {
           readonly owner_spans?: {
@@ -5917,14 +5935,16 @@ describe('windows-app-decision-adapter', () => {
         };
         expect(windowsAppState?.owner_spans).toBeDefined();
         const spans = windowsAppState.owner_spans?.spans ?? [];
-        const quotes = spans.filter((s) => s.id.startsWith('quote_'));
-        expect(quotes.length).toBeGreaterThanOrEqual(2);
-        // Every recorded span offset slices raw state.text directly without off-by-N shift from an earlier trim.
-        expect(expectedRawText.slice(quotes[0]!.start, quotes[0]!.end)).toBe('14:00');
-        expect(expectedRawText.slice(quotes[1]!.start, quotes[1]!.end)).toBe('15:30');
         const tokens = windowsAppState.owner_spans?.tokens ?? [];
-        expect(tokens.length).toBeGreaterThan(0);
-        expect(expectedRawText.slice(tokens[0]!.start, tokens[0]!.end)).toBe('Replace');
+        if (expectQuotedReplacePrefix) {
+          const quotes = spans.filter((s) => s.id.startsWith('quote_'));
+          expect(quotes.length).toBeGreaterThanOrEqual(2);
+          // Every recorded span offset slices raw state.text directly without off-by-N shift from an earlier trim.
+          expect(expectedRawText.slice(quotes[0]!.start, quotes[0]!.end)).toBe('14:00');
+          expect(expectedRawText.slice(quotes[1]!.start, quotes[1]!.end)).toBe('15:30');
+          expect(tokens.length).toBeGreaterThan(0);
+          expect(expectedRawText.slice(tokens[0]!.start, tokens[0]!.end)).toBe('Replace');
+        }
         for (const group of [spans, tokens]) {
           for (const span of group) {
             expect(span.start).toBeGreaterThanOrEqual(0);
@@ -5934,18 +5954,28 @@ describe('windows-app-decision-adapter', () => {
         }
       };
 
+      // Full 8-entry synthetic streaming-final history (fills already_executed.slice(-8) and adds 8 contradicted_action choices + none).
+      const eightExecutedActions = Array.from({ length: 8 }, (_, idx) => ({
+        id: `exec-${idx + 1}`,
+        summary: `Executed voice action ${idx + 1}: opened panel ${idx + 1} (日本語 🚀)`,
+      }));
+      const eightExecutedSummaries = eightExecutedActions.map((item) => item.summary);
+
       const recordMetrics = async (
         windowCount: number,
         mode: 'chat' | 'voice_partial' | 'voice_final' | 'voice_streaming_final',
         rawPrompt: string,
+        opts: { readonly expectQuotedReplacePrefix: boolean; readonly expectWebDestinations: boolean },
       ): Promise<{
         readonly utf8Bytes: number;
         readonly ownerTextChars: number;
         readonly ownerTextUtf8Bytes: number;
         readonly totalRequestChars: number;
         readonly largestSingleQuestionPromptChars: number;
-        readonly totalRequestTokens: { readonly at4CharsPerToken: number; readonly multibyteUpperBound: number };
-        readonly largestSingleQuestionTokens: { readonly at4CharsPerToken: number; readonly multibyteUpperBound: number };
+        readonly diagnosticOnly: {
+          readonly total: { readonly charsDiv4Diagnostic: number; readonly nonAsciiCodePoints: number };
+          readonly largestQuestion: { readonly charsDiv4Diagnostic: number; readonly nonAsciiCodePoints: number };
+        };
         readonly questionCount: number;
         readonly largestCriteria: number;
         readonly targetCriteria: number;
@@ -6010,6 +6040,7 @@ describe('windows-app-decision-adapter', () => {
             ),
           );
         } else if (mode === 'voice_partial' || mode === 'voice_final') {
+          // Real non-streaming Voice path via startWindowsVoiceFastPath (matches voice/relay.ts).
           await startWindowsVoiceFastPath(
             fullRequest,
             classifier,
@@ -6020,7 +6051,8 @@ describe('windows-app-decision-adapter', () => {
             { mode: mode === 'voice_partial' ? 'partial' : 'final', turnId: `turn-${mode}-${windowCount}` },
           );
         } else {
-          // Streaming voice final with prior executed actions -> adds `contradicted_action` too.
+          // Synthetic streaming voice-final shape (direct classifier.classify with 8 prior executed actions -> adds
+          // complete_command, 8-entry already_executed, and 9-option contradicted_action question).
           const targets = createReflexTargets(
             realisticTools,
             ['task-alpha', 'task-beta'],
@@ -6040,8 +6072,8 @@ describe('windows-app-decision-adapter', () => {
           await windowsTurn.run(voiceOrigin, () =>
             classifier.classify(rawPrompt, targets, new AbortController().signal, {
               windows: { surface: voiceOrigin.surface, sharedTab: true },
-              executed: ['Opened Calendar'],
-              executedActions: [{ id: 'exec-1', summary: 'Opened Calendar' }],
+              executed: eightExecutedSummaries,
+              executedActions: eightExecutedActions,
               final: true,
               windowsV2: streamV2Context,
             }),
@@ -6051,9 +6083,9 @@ describe('windows-app-decision-adapter', () => {
         expect(callCount).toBe(1);
         expect(capturedBody).toBeDefined();
         const body = capturedBody!;
-        verifyRawTextAndOffsets(body, rawPrompt);
+        verifyRawTextAndOffsets(body, rawPrompt, opts.expectQuotedReplacePrefix);
 
-        // Verify captured channel, surface, sharedTab, partial/final voice questions, and real contradiction options.
+        // Verify captured channel, surface, sharedTab, real voice partial/final vs synthetic streaming-final questions.
         const capturedState = body.state as Record<string, unknown>;
         const capturedWinApp = capturedState[WINDOWS_APP_DECISION_STATE_KEY] as {
           readonly channel?: unknown;
@@ -6070,46 +6102,66 @@ describe('windows-app-decision-adapter', () => {
           expect(Object.hasOwn(body.questions, 'contradicted_action'), `${mode}-${windowCount}w:no-contradict`).toBe(false);
         } else if (mode === 'voice_streaming_final') {
           expect(Object.hasOwn(body.questions, 'complete_command'), `${mode}-${windowCount}w:complete_command`).toBe(true);
-          expect(capturedState.already_executed, `${mode}-${windowCount}w:already_executed`).toEqual(['Opened Calendar']);
+          expect(capturedState.already_executed, `${mode}-${windowCount}w:already_executed`).toEqual(eightExecutedSummaries);
           const contradictedQuestion = body.questions.contradicted_action as {
             readonly type?: unknown;
             readonly criteria?: Record<string, string>;
           } | undefined;
           expect(contradictedQuestion?.type, `${mode}-${windowCount}w:contradict-type`).toBe('choice');
           expect(contradictedQuestion?.criteria?.none, `${mode}-${windowCount}w:contradict-none`).toBeDefined();
-          expect(contradictedQuestion?.criteria?.['exec-1'], `${mode}-${windowCount}w:contradict-exec-1`).toBe('Opened Calendar');
+          expect(Object.keys(contradictedQuestion?.criteria ?? {})).toHaveLength(9);
+          for (const action of eightExecutedActions) {
+            expect(contradictedQuestion?.criteria?.[action.id], `${mode}-${windowCount}w:contradict-${action.id}`).toBe(
+              action.summary,
+            );
+          }
         } else {
           expect(Object.hasOwn(body.questions, 'complete_command'), `${mode}-${windowCount}w:no-complete`).toBe(false);
           expect(Object.hasOwn(body.questions, 'contradicted_action'), `${mode}-${windowCount}w:no-contradict`).toBe(false);
         }
 
-        // Zero dropping of non-control choices: shared tab (within browser_do's 4,000-char goal schema bound) + explicit URLs
-        // stay intact whenever turnEnding allows web actions, and navigation, window controls, PC media, and pause_task stay
-        // intact in every mode (with zero v1 control duplication).
+        // Zero dropping of non-control choices: shared tab (within browser_do's 4,000-char goal schema bound) + explicit/trusted
+        // web destinations stay intact in EVERY mode including real `voice_partial` for eligible short prompts, and navigation,
+        // window controls, PC media, and pause_task stay intact in every mode (with zero v1 control duplication).
         const targetQuestionDef = body.questions.target as { readonly criteria: Record<string, string> };
         const targetCriteriaMap = targetQuestionDef.criteria;
-        if (mode !== 'voice_partial') {
-          if (rawPrompt.length <= 4_000) {
-            expect(targetCriteriaMap.browser_shared_page).toBeDefined();
-          }
-          expect(Object.keys(targetCriteriaMap).filter((k) => k.startsWith('open_web_')).length).toBeGreaterThanOrEqual(4);
+        if (rawPrompt.length <= 4_000) {
+          expect(targetCriteriaMap.browser_shared_page, `${mode}-${windowCount}w:shared-page`).toBeDefined();
+        }
+        if (opts.expectWebDestinations) {
+          expect(
+            Object.keys(targetCriteriaMap).filter((k) => k.startsWith('open_web_')).length,
+            `${mode}-${windowCount}w:open-web`,
+          ).toBeGreaterThanOrEqual(4);
         }
         expect(Object.values(targetCriteriaMap).some((desc) => desc.includes('"operation":"navigate"'))).toBe(true);
         expect(Object.values(targetCriteriaMap).some((desc) => desc.includes('"action":"play_pause"'))).toBe(true);
         expect(Object.values(targetCriteriaMap).some((desc) => desc.includes('"taskId":"task-alpha"'))).toBe(true);
         expect(Object.values(targetCriteriaMap).some((desc) => desc.includes('"operation":"control"'))).toBe(false);
 
+        // Every choice question in the serialized payload respects the hard <= 255 provider schema ceiling.
+        for (const [qKey, qDef] of Object.entries(body.questions)) {
+          const rec = qDef as { readonly type?: unknown; readonly criteria?: Record<string, unknown> };
+          if (rec.type === 'choice' && rec.criteria) {
+            expect(Object.keys(rec.criteria).length, `${mode}-${windowCount}w:${qKey}`).toBeLessThanOrEqual(
+              DECISION_CHOICE_MAX_OPTIONS,
+            );
+          }
+        }
+
         const measured = measureDecisionRequest(body, 0);
-        const tokenStats = estimateMaxQuestionTokens(body);
+        const diagnostics = computeRequestDiagnostics(body);
         const targetCriteria = Object.keys(targetCriteriaMap).length;
         return {
           utf8Bytes: measured.augmentedBytes,
           ownerTextChars: rawPrompt.length,
           ownerTextUtf8Bytes: Buffer.byteLength(rawPrompt, 'utf8'),
-          totalRequestChars: tokenStats.totalRequestChars,
-          largestSingleQuestionPromptChars: tokenStats.largestSingleQuestionPromptChars,
-          totalRequestTokens: tokenStats.totalRequestTokens,
-          largestSingleQuestionTokens: tokenStats.largestSingleQuestionTokens,
+          totalRequestChars: diagnostics.totalRequestChars,
+          largestSingleQuestionPromptChars: diagnostics.largestSingleQuestionPromptChars,
+          diagnosticOnly: {
+            total: diagnostics.totalDiagnostic,
+            largestQuestion: diagnostics.largestQuestionDiagnostic,
+          },
           questionCount: measured.questionCount,
           largestCriteria: measured.largestChoiceQuestionOptions,
           targetCriteria,
@@ -6118,15 +6170,42 @@ describe('windows-app-decision-adapter', () => {
         };
       };
 
-      const chat5 = await recordMetrics(5, 'chat', promptWithUrls);
-      const voicePartial5 = await recordMetrics(5, 'voice_partial', promptWithUrls);
-      const voiceFinal5 = await recordMetrics(5, 'voice_final', promptWithUrls);
-      const chat32 = await recordMetrics(32, 'chat', promptWithUrls);
-      const voicePartial32 = await recordMetrics(32, 'voice_partial', promptWithUrls);
-      const voiceFinal32 = await recordMetrics(32, 'voice_final', promptWithUrls);
-      const voiceStreamFinal32 = await recordMetrics(32, 'voice_streaming_final', promptWithUrls);
-      const chat32Multibyte = await recordMetrics(32, 'chat', largeMultibytePrompt);
-      const voiceFinal32Multibyte = await recordMetrics(32, 'voice_final', largeMultibytePrompt);
+      const shortOpts = { expectQuotedReplacePrefix: true, expectWebDestinations: true };
+      const boundaryPureOpts = { expectQuotedReplacePrefix: false, expectWebDestinations: false };
+
+      const chat5 = await recordMetrics(5, 'chat', promptWithUrls, shortOpts);
+      const voicePartial5 = await recordMetrics(5, 'voice_partial', promptWithUrls, shortOpts);
+      const voiceFinal5 = await recordMetrics(5, 'voice_final', promptWithUrls, shortOpts);
+      const chat32 = await recordMetrics(32, 'chat', promptWithUrls, shortOpts);
+      const voicePartial32 = await recordMetrics(32, 'voice_partial', promptWithUrls, shortOpts);
+      const voiceFinal32 = await recordMetrics(32, 'voice_final', promptWithUrls, shortOpts);
+      const voiceStreamFinal32 = await recordMetrics(32, 'voice_streaming_final', promptWithUrls, shortOpts);
+      const chat32Multibyte16k = await recordMetrics(32, 'chat', largeMultibyte16kPrompt, shortOpts);
+      const voiceFinal32Multibyte16k = await recordMetrics(32, 'voice_final', largeMultibyte16kPrompt, shortOpts);
+      const voiceStreamFinal32Multibyte16k = await recordMetrics(
+        32,
+        'voice_streaming_final',
+        largeMultibyte16kPrompt,
+        shortOpts,
+      );
+      const chat32PureCjk20k = await recordMetrics(32, 'chat', pureCjk20kPrompt, boundaryPureOpts);
+      const voicePartial32PureCjk20k = await recordMetrics(32, 'voice_partial', pureCjk20kPrompt, boundaryPureOpts);
+      const voiceFinal32PureCjk20k = await recordMetrics(32, 'voice_final', pureCjk20kPrompt, boundaryPureOpts);
+      const voiceStreamFinal32PureCjk20k = await recordMetrics(
+        32,
+        'voice_streaming_final',
+        pureCjk20kPrompt,
+        boundaryPureOpts,
+      );
+      const chat32PureEmoji20k = await recordMetrics(32, 'chat', pureEmoji20kPrompt, boundaryPureOpts);
+      const voicePartial32PureEmoji20k = await recordMetrics(32, 'voice_partial', pureEmoji20kPrompt, boundaryPureOpts);
+      const voiceFinal32PureEmoji20k = await recordMetrics(32, 'voice_final', pureEmoji20kPrompt, boundaryPureOpts);
+      const voiceStreamFinal32PureEmoji20k = await recordMetrics(
+        32,
+        'voice_streaming_final',
+        pureEmoji20kPrompt,
+        boundaryPureOpts,
+      );
 
       for (const [label, m] of [
         ['chat-5w', chat5],
@@ -6135,35 +6214,57 @@ describe('windows-app-decision-adapter', () => {
         ['chat-32w', chat32],
         ['voice-partial-32w', voicePartial32],
         ['voice-final-32w', voiceFinal32],
-        ['voice-stream-final-32w', voiceStreamFinal32],
-        ['chat-32w-multibyte', chat32Multibyte],
-        ['voice-final-32w-multibyte', voiceFinal32Multibyte],
+        ['voice-stream-final-32w-8exec', voiceStreamFinal32],
+        ['chat-32w-multibyte-16k', chat32Multibyte16k],
+        ['voice-final-32w-multibyte-16k', voiceFinal32Multibyte16k],
+        ['voice-stream-final-32w-multibyte-16k-8exec', voiceStreamFinal32Multibyte16k],
+        ['chat-32w-pure-cjk-20k', chat32PureCjk20k],
+        ['voice-partial-32w-pure-cjk-20k', voicePartial32PureCjk20k],
+        ['voice-final-32w-pure-cjk-20k', voiceFinal32PureCjk20k],
+        ['voice-stream-final-32w-pure-cjk-20k-8exec', voiceStreamFinal32PureCjk20k],
+        ['chat-32w-pure-emoji-20k', chat32PureEmoji20k],
+        ['voice-partial-32w-pure-emoji-20k', voicePartial32PureEmoji20k],
+        ['voice-final-32w-pure-emoji-20k', voiceFinal32PureEmoji20k],
+        ['voice-stream-final-32w-pure-emoji-20k-8exec', voiceStreamFinal32PureEmoji20k],
       ] as const) {
+        // Assert strictly measurable wire properties (UTF-8 bytes, choice counts, question counts); never gate on token guesses.
         expect(m.callCount, label).toBe(1);
-        expect(m.utf8Bytes, label).toBeLessThan(DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES);
-        // Jev OpenAPI Choice.criteria.maxProperties is 255; no arbitrary 32-question or 64-choice cap is imposed.
+        expect(m.utf8Bytes, label).toBeLessThanOrEqual(WINDOWS_DECISION_MAX_REQUEST_BYTES);
         expect(m.largestCriteria, label).toBeLessThanOrEqual(DECISION_CHOICE_MAX_OPTIONS);
         expect(m.targetCriteria, label).toBeLessThanOrEqual(DECISION_CHOICE_MAX_OPTIONS);
         expect(m.questionCount, label).toBeGreaterThan(32);
-        // Provider token context bounds (separate from UTF-8 byte count):
-        // - Jev: 64K (65,536) tokens per-request, 32K (32,768) tokens per-question (no question-count cap).
-        // - Microsoft-Decision-1.1: 32K (32,768) tokens per-question (~4 chars/token typical/pre-check).
-        expect(m.largestSingleQuestionTokens.at4CharsPerToken, label).toBeLessThan(32_768);
-        expect(m.largestSingleQuestionTokens.multibyteUpperBound, label).toBeLessThan(32_768);
-        expect(m.totalRequestTokens.at4CharsPerToken, label).toBeLessThan(65_536);
-        expect(m.totalRequestTokens.multibyteUpperBound, label).toBeLessThan(65_536);
+        expect(m.diagnosticOnly.total.charsDiv4Diagnostic, label).toBeGreaterThan(0);
       }
 
-      // Multibyte UTF-8 bytes grow well above character count while still fitting cleanly within both UTF-8 byte and token bounds.
-      expect(chat32Multibyte.ownerTextUtf8Bytes).toBeGreaterThan(chat32Multibyte.ownerTextChars * 1.8);
-      expect(chat32Multibyte.utf8Bytes).toBeGreaterThan(chat32.utf8Bytes + 30_000);
-      expect(voiceFinal32Multibyte.utf8Bytes).toBeGreaterThan(voiceFinal32.utf8Bytes + 30_000);
+      // Verify exact measurable UTF-16 & UTF-8 growth on 16K regression and true 20,000 UTF-16 pure CJK / emoji boundaries.
+      expect(chat32Multibyte16k.ownerTextUtf8Bytes).toBeGreaterThan(chat32Multibyte16k.ownerTextChars * 1.8);
+      expect(chat32Multibyte16k.utf8Bytes).toBeGreaterThan(chat32.utf8Bytes + 30_000);
+      expect(voiceFinal32Multibyte16k.utf8Bytes).toBeGreaterThan(voiceFinal32.utf8Bytes + 30_000);
+      expect(voiceStreamFinal32Multibyte16k.utf8Bytes).toBeGreaterThan(voiceFinal32Multibyte16k.utf8Bytes);
+
+      for (const m of [chat32PureCjk20k, voicePartial32PureCjk20k, voiceFinal32PureCjk20k, voiceStreamFinal32PureCjk20k]) {
+        expect(m.ownerTextChars).toBe(WINDOWS_OWNER_TEXT_MAX_CHARS);
+        expect(m.ownerTextUtf8Bytes).toBe(60_000);
+        expect(m.utf8Bytes).toBeGreaterThan(60_000);
+        expect(m.utf8Bytes).toBeLessThanOrEqual(WINDOWS_DECISION_MAX_REQUEST_BYTES);
+      }
+      for (const m of [
+        chat32PureEmoji20k,
+        voicePartial32PureEmoji20k,
+        voiceFinal32PureEmoji20k,
+        voiceStreamFinal32PureEmoji20k,
+      ]) {
+        expect(m.ownerTextChars).toBe(WINDOWS_OWNER_TEXT_MAX_CHARS);
+        expect(m.ownerTextUtf8Bytes).toBe(40_000);
+        expect(m.utf8Bytes).toBeGreaterThan(40_000);
+        expect(m.utf8Bytes).toBeLessThanOrEqual(WINDOWS_DECISION_MAX_REQUEST_BYTES);
+      }
 
       // 32 windows genuinely exceeds 64 choices even after v2 control dedup, proving no arbitrary 64-choice cap or choice dropping.
-      // Real #2553 non-streaming voice-final omits complete_command (same question count as chat); voice-partial adds complete_command;
-      // streaming voice-final with executed actions adds both complete_command and contradicted_action.
+      // Real #2553 non-streaming voice-final omits complete_command (same question count as chat); real voice-partial adds complete_command;
+      // synthetic streaming voice-final with 8 executed actions adds both complete_command and 9-choice contradicted_action.
       expect(chat32.targetCriteria).toBeGreaterThan(64);
-      expect(chat32.targetCriteria).toBeLessThanOrEqual(255);
+      expect(chat32.targetCriteria).toBeLessThanOrEqual(DECISION_CHOICE_MAX_OPTIONS);
       expect(voiceFinal32.questionCount).toBe(chat32.questionCount);
       expect(voicePartial32.questionCount).toBeGreaterThan(chat32.questionCount);
       expect(voiceStreamFinal32.questionCount).toBeGreaterThan(voicePartial32.questionCount);
@@ -6218,28 +6319,65 @@ describe('windows-app-decision-adapter', () => {
       expect(failAction?.terminalStatus).toBe('ambiguous');
       expect(failHarness.sentCommands).toHaveLength(0);
 
-      // B. Real transport failures and malformed provider responses on eligible v2 turns:
-      //    strictly 1 provider attempt, 0 PI invocations, 0 dispatched commands, terminal error outcome.
+      // B. Real transport failures, provider context/token rejections on true 20,000 UTF-16 CJK/emoji turns,
+      //    and malformed provider responses on eligible v2 turns: strictly 1 provider attempt, 0 retries,
+      //    0 PI invocations, 0 dispatched commands, explicit terminal error outcome.
       const providerErrorCases: ReadonlyArray<{
         readonly label: string;
+        readonly prompt: string;
+        readonly channel: 'chat' | 'voice_final';
         readonly respond: () => Promise<Response>;
       }> = [
         {
           label: 'transport network rejection',
+          prompt: 'Turn on Workspace control 01',
+          channel: 'chat',
           respond: async () => {
             throw new Error('ECONNRESET upstream socket closed');
           },
         },
         {
           label: 'transport HTTP 503',
+          prompt: 'Turn on Workspace control 01',
+          channel: 'chat',
           respond: async () => new Response('upstream unavailable', { status: 503 }),
         },
         {
+          label: 'provider HTTP 400 context-length rejection on 20k pure CJK chat',
+          prompt: pureCjk20kPrompt,
+          channel: 'chat',
+          respond: async () =>
+            new Response(JSON.stringify({ error: { code: 'context_length_exceeded', message: 'token limit exceeded' } }), {
+              status: 400,
+              headers: { 'content-type': 'application/json' },
+            }),
+        },
+        {
+          label: 'provider HTTP 413 payload-too-large rejection on 20k pure emoji voice final',
+          prompt: pureEmoji20kPrompt,
+          channel: 'voice_final',
+          respond: async () => new Response('payload too large', { status: 413 }),
+        },
+        {
+          label: 'provider HTTP 422 token-limit rejection on 20k pure CJK voice final',
+          prompt: pureCjk20kPrompt,
+          channel: 'voice_final',
+          respond: async () =>
+            new Response(JSON.stringify({ error: 'prompt exceeds model context window' }), {
+              status: 422,
+              headers: { 'content-type': 'application/json' },
+            }),
+        },
+        {
           label: 'malformed non-JSON body',
+          prompt: 'Turn on Workspace control 01',
+          channel: 'chat',
           respond: async () => new Response('not-json{', { status: 200, headers: { 'content-type': 'application/json' } }),
         },
         {
           label: 'malformed JSON answers shape',
+          prompt: 'Turn on Workspace control 01',
+          channel: 'chat',
           respond: async () =>
             new Response(JSON.stringify({ answers: 'not-an-object' }), {
               status: 200,
@@ -6251,29 +6389,48 @@ describe('windows-app-decision-adapter', () => {
         const errHarness = createTestHarness({ snapshot: failSnapshot });
         let attempts = 0;
         let piCalls = 0;
+        let sentText: string | undefined;
         const errClassifier = createJevReflexClassifier(
           async () => ({ provider: 'jev', endpoint: 'https://api.typesafe.ai/v1/systemone', model: 'jev-test', token: 'tok' }),
-          async () => {
+          async (_url, init) => {
             attempts += 1;
+            const sentBody = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+            sentText = (sentBody.state as { text?: string }).text;
             return tc.respond();
           },
         );
-        const errAction = await windowsTurn.run(errHarness.origin, () =>
-          runReflexTurn(
+        if (tc.channel === 'chat') {
+          const errAction = await windowsTurn.run(errHarness.origin, () =>
+            runReflexTurn(
+              makeReflexReq(errHarness),
+              errClassifier,
+              tc.prompt,
+              `msg-err-${tc.label}`,
+              new AbortController().signal,
+              { source: 'chat', budgetMs: 5_000, rawText: tc.prompt, turnEnding: true, turnId: `turn-err-${tc.label}` },
+            ),
+          );
+          if (!errAction) piCalls += 1;
+          expect(errAction, tc.label).not.toBeNull();
+          expect(errAction?.outcome, tc.label).toBe('error');
+          expect(errAction?.terminalStatus, tc.label).toBe('failed');
+        } else {
+          const voiceOutcome = await startWindowsVoiceFastPath(
             makeReflexReq(errHarness),
             errClassifier,
-            'Turn on Workspace control 01',
+            tc.prompt,
             `msg-err-${tc.label}`,
+            errHarness.origin,
             new AbortController().signal,
-            { source: 'chat', budgetMs: 5_000, turnEnding: true, turnId: `turn-err-${tc.label}` },
-          ),
-        );
-        if (!errAction) piCalls += 1;
+            { mode: 'final', turnId: `turn-err-${tc.label}` },
+          );
+          if (!voiceOutcome.reply) piCalls += 1;
+          expect(voiceOutcome.reply, tc.label).toBeDefined();
+          expect(voiceOutcome.terminalStatus, tc.label).toBe('failed');
+        }
         expect(attempts, tc.label).toBe(1);
+        expect(sentText, tc.label).toBe(tc.prompt);
         expect(piCalls, tc.label).toBe(0);
-        expect(errAction, tc.label).not.toBeNull();
-        expect(errAction?.outcome, tc.label).toBe('error');
-        expect(errAction?.terminalStatus, tc.label).toBe('failed');
         expect(errHarness.sentCommands, tc.label).toHaveLength(0);
       }
     });
@@ -8119,86 +8276,286 @@ describe('windows-app-decision-adapter', () => {
         expect(overflowChoiceRes.outcome.fallbackToPi).toBe(false);
       }
 
-      // 4. Valid 160-256 KiB merged payload (~190 KiB) succeeds under shared 256 KiB default, while intentional stricter maxRequestBytes is preserved.
-      const rawMidLargeBase = makeBaseDecisionRequest('Turn on Dark mode');
-      const midLargeBase: ReflexDecisionRequestShape = {
-        ...rawMidLargeBase,
-        state: { ...rawMidLargeBase.state, extra_padding: 'P'.repeat(185 * 1024) },
-      };
-      const midLargePrep = windowsTurn.run(harness.origin, () =>
-        prepareWindowsAppDecisionRequest(harness.request, midLargeBase, { text: 'Turn on Dark mode' }),
-      );
-      expect(midLargePrep.status).toBe('eligible');
-      if (midLargePrep.status === 'eligible') {
-        const exactBytes = Buffer.byteLength(JSON.stringify(midLargePrep.request), 'utf8');
-        expect(midLargePrep.metrics.augmentedBytes).toBe(exactBytes);
-        expect(exactBytes).toBeGreaterThan(160 * 1024);
-        expect(exactBytes).toBeLessThanOrEqual(WINDOWS_DECISION_MAX_REQUEST_BYTES);
-      }
-
-      const stricterLimitPrep = windowsTurn.run(harness.origin, () =>
-        prepareWindowsAppDecisionRequest(harness.request, midLargeBase, {
-          text: 'Turn on Dark mode',
-          maxRequestBytes: 160 * 1024,
-        }),
-      );
-      expect(stricterLimitPrep.status).toBe('degraded');
-      if (stricterLimitPrep.status === 'degraded') {
-        expect(stricterLimitPrep.degradedReason).toBe('decision_request_too_large');
-        expect(stricterLimitPrep.metrics.augmentedBytes).toBeLessThanOrEqual(160 * 1024);
-      }
-
-      // 5. Exact 256 KiB boundary vs 256 KiB + 1 byte (zero calls/reads/writes on +1 byte).
-      const rawProbeBase = makeBaseDecisionRequest('Turn on Dark mode');
+      // 4. Both sides of custom soft cap below hard limit (160 KiB), default hard cap (256 KiB), and custom cap
+      //    above hard limit (512 KiB clamped to 256 KiB): augmentation-only overflow degrades consistently to one
+      //    bounded classification when minimal classification fits (allowing clear conversation while refusing uncertain/app
+      //    commands, preserving exact raw text and Voice situation), while genuinely overlong base input (> 256 KiB) or
+      //    unfit minimal degraded input fails terminally with 0 calls and no truncation/retry.
+      const rawCustomSoftCap = 160 * 1024;
+      const rawProbeText = '  Turn on Dark mode\n';
+      const rawProbeBase = makeBaseDecisionRequest(rawProbeText, { voice: true });
       const probeBase: ReflexDecisionRequestShape = {
         ...rawProbeBase,
-        state: { ...rawProbeBase.state, boundary_pad: '' },
+        state: { ...rawProbeBase.state, text: rawProbeText, boundary_pad: '' },
       };
       const probePrep = windowsTurn.run(harness.origin, () =>
-        prepareWindowsAppDecisionRequest(harness.request, probeBase, { text: 'Turn on Dark mode' }),
+        prepareWindowsAppDecisionRequest(harness.request, probeBase, {
+          text: rawProbeText,
+          channel: 'voice',
+          voiceMode: 'final',
+          turnId: 'turn-cap-probe',
+        }),
       );
       expect(probePrep.status).toBe('eligible');
       if (probePrep.status !== 'eligible') return;
-      const neededForExact256K = WINDOWS_DECISION_MAX_REQUEST_BYTES - probePrep.metrics.augmentedBytes;
-      expect(neededForExact256K).toBeGreaterThan(0);
+      const neededForExactSoftCap = rawCustomSoftCap - probePrep.metrics.augmentedBytes;
+      const neededForExactHardCap = WINDOWS_DECISION_MAX_REQUEST_BYTES - probePrep.metrics.augmentedBytes;
+      expect(neededForExactSoftCap).toBeGreaterThan(0);
+      expect(neededForExactHardCap).toBeGreaterThan(neededForExactSoftCap);
 
-      const rawExact256KBase = makeBaseDecisionRequest('Turn on Dark mode');
-      const exact256KBase: ReflexDecisionRequestShape = {
-        ...rawExact256KBase,
-        state: { ...rawExact256KBase.state, boundary_pad: 'B'.repeat(neededForExact256K) },
+      const makeBoundaryBase = (padLen: number, rawText = rawProbeText): ReflexDecisionRequestShape => {
+        const base = makeBaseDecisionRequest(rawText, { voice: true });
+        return {
+          ...base,
+          state: { ...base.state, text: rawText, boundary_pad: 'B'.repeat(padLen) },
+        };
       };
-      const exact256KPrep = windowsTurn.run(harness.origin, () =>
-        prepareWindowsAppDecisionRequest(harness.request, exact256KBase, { text: 'Turn on Dark mode' }),
+
+      // 4a. Below-hard custom cap (160 KiB): exact 160 KiB succeeds; 160 KiB + 1 byte (augmentation-only overflow) degrades.
+      const exactSoftPrep = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, makeBoundaryBase(neededForExactSoftCap), {
+          text: rawProbeText,
+          channel: 'voice',
+          voiceMode: 'final',
+          turnId: 'turn-cap-exact-soft',
+          maxRequestBytes: rawCustomSoftCap,
+        }),
       );
-      expect(exact256KPrep.status).toBe('eligible');
-      if (exact256KPrep.status === 'eligible') {
-        expect(exact256KPrep.metrics.augmentedBytes).toBe(WINDOWS_DECISION_MAX_REQUEST_BYTES);
-        expect(Buffer.byteLength(JSON.stringify(exact256KPrep.request), 'utf8')).toBe(
-          WINDOWS_DECISION_MAX_REQUEST_BYTES,
-        );
+      expect(exactSoftPrep.status).toBe('eligible');
+      if (exactSoftPrep.status === 'eligible') {
+        expect(exactSoftPrep.metrics.augmentedBytes).toBe(rawCustomSoftCap);
       }
 
-      const rawOver256KBy1Base = makeBaseDecisionRequest('Turn on Dark mode');
-      const over256KBy1Base: ReflexDecisionRequestShape = {
-        ...rawOver256KBy1Base,
-        state: { ...rawOver256KBy1Base.state, boundary_pad: 'B'.repeat(neededForExact256K + 1) },
-      };
-      const over256KBy1Res = await windowsTurn.run(harness.origin, () =>
+      const overSoftBy1Base = makeBoundaryBase(neededForExactSoftCap + 1);
+      expect(Buffer.byteLength(JSON.stringify(overSoftBy1Base), 'utf8')).toBeLessThan(rawCustomSoftCap);
+      const overSoftBy1Prep = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, overSoftBy1Base, {
+          text: rawProbeText,
+          channel: 'voice',
+          voiceMode: 'final',
+          turnId: 'turn-cap-over-soft',
+          maxRequestBytes: rawCustomSoftCap,
+        }),
+      );
+      expect(overSoftBy1Prep.status).toBe('degraded');
+      if (overSoftBy1Prep.status === 'degraded') {
+        expect(overSoftBy1Prep.degradedReason).toBe('decision_request_too_large');
+        expect(overSoftBy1Prep.request.state.text).toBe(rawProbeText);
+        expect(typeof (overSoftBy1Prep.request.state as { situation?: unknown }).situation).toBe('string');
+        expect(Buffer.byteLength(JSON.stringify(overSoftBy1Prep.request), 'utf8')).toBeLessThanOrEqual(rawCustomSoftCap);
+      }
+
+      // 4b. Default hard cap (256 KiB) & above-hard cap (512 KiB clamped to 256 KiB):
+      //     - Exact 256 KiB -> eligible.
+      //     - Base <= 256 KiB, merged === 256 KiB + 1 byte (augmentation-only overflow) -> degraded (NOT dead code),
+      //       strictly <= 256 KiB, preserving exact raw text and Voice situation:
+      //         * clear ordinary conversation (`win_app_route: 'noncommand'`) -> allowed to PI in 1 call;
+      //         * app command or uncertain classification -> terminal refusal (`decision_request_too_large`), 1 call, 0 dispatches, 0 PI.
+      for (const configuredCap of [undefined, WINDOWS_DECISION_MAX_REQUEST_BYTES, 512 * 1024] as const) {
+        const capLabel = configuredCap === undefined ? 'default-256k' : `cap-${configuredCap}`;
+        const exact256KPrep = windowsTurn.run(harness.origin, () =>
+          prepareWindowsAppDecisionRequest(harness.request, makeBoundaryBase(neededForExactHardCap), {
+            text: rawProbeText,
+            channel: 'voice',
+            voiceMode: 'final',
+            turnId: `turn-cap-exact-${capLabel}`,
+            ...(configuredCap !== undefined ? { maxRequestBytes: configuredCap } : {}),
+          }),
+        );
+        expect(exact256KPrep.status, `${capLabel}:exact`).toBe('eligible');
+        if (exact256KPrep.status === 'eligible') {
+          expect(exact256KPrep.metrics.augmentedBytes, `${capLabel}:exact-bytes`).toBe(WINDOWS_DECISION_MAX_REQUEST_BYTES);
+          expect(Buffer.byteLength(JSON.stringify(exact256KPrep.request), 'utf8'), `${capLabel}:exact-wire`).toBe(
+            WINDOWS_DECISION_MAX_REQUEST_BYTES,
+          );
+        }
+
+        const rawConversation = '  What is the weather in Aarhus tomorrow?\n';
+        // Measure exact augmentation overhead for rawConversation so base <= 256 KiB and merged === 256 KiB + 1 byte.
+        const convProbe = windowsTurn.run(harness.origin, () =>
+          prepareWindowsAppDecisionRequest(harness.request, makeBoundaryBase(0, rawConversation), {
+            text: rawConversation,
+            channel: 'voice',
+            voiceMode: 'final',
+            turnId: `turn-cap-conv-probe-${capLabel}`,
+          }),
+        );
+        expect(convProbe.status).toBe('eligible');
+        if (convProbe.status !== 'eligible') return;
+        const convOverBy1Pad = WINDOWS_DECISION_MAX_REQUEST_BYTES - convProbe.metrics.augmentedBytes + 1;
+        const convOverBy1Base = makeBoundaryBase(convOverBy1Pad, rawConversation);
+        expect(Buffer.byteLength(JSON.stringify(convOverBy1Base), 'utf8')).toBeLessThan(WINDOWS_DECISION_MAX_REQUEST_BYTES);
+
+        let conversationCalls = 0;
+        let capturedConvBody: ReflexDecisionRequestShape | undefined;
+        const convRes = await windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            convOverBy1Base,
+            async (req) => {
+              conversationCalls += 1;
+              capturedConvBody = req;
+              return makeNativeDecisionResponse(req, {
+                complete_command: noul(0.99),
+                target: choice('main_agent', 0.99),
+                whole_request: noul(0.05),
+                win_app_route: choice('noncommand', 0.98),
+              });
+            },
+            new AbortController().signal,
+            {
+              text: rawConversation,
+              channel: 'voice',
+              voiceMode: 'final',
+              timeZone: OWNER_ZONE,
+              turnId: `turn-degraded-conv-${capLabel}`,
+              ...(configuredCap !== undefined ? { maxRequestBytes: configuredCap } : {}),
+            },
+          ),
+        );
+        expect(convRes.prepared.status, `${capLabel}:conv-degraded`).toBe('degraded');
+        expect(conversationCalls, `${capLabel}:conv-1call`).toBe(1);
+        expect(capturedConvBody?.state.text, `${capLabel}:conv-raw-text`).toBe(rawConversation);
+        expect(
+          typeof (capturedConvBody?.state as { situation?: unknown } | undefined)?.situation,
+          `${capLabel}:conv-voice-situation`,
+        ).toBe('string');
+        expect(
+          Buffer.byteLength(JSON.stringify(capturedConvBody), 'utf8'),
+          `${capLabel}:conv-hard-bound`,
+        ).toBeLessThanOrEqual(WINDOWS_DECISION_MAX_REQUEST_BYTES);
+        expect(convRes.outcome.kind, `${capLabel}:conv-noncommand`).toBe('noncommand');
+        if (convRes.outcome.kind === 'noncommand') {
+          expect(convRes.outcome.reason, `${capLabel}:conv-reason`).toBe('ordinary_conversation_while_degraded');
+          expect(convRes.outcome.fallbackToPi).toBe(true);
+        }
+
+        // Uncertain command while degraded under default/above-hard cap -> terminal refusal, 1 call, 0 retries, 0 dispatches, 0 PI.
+        let uncertainCalls = 0;
+        const uncertainRes = await windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBoundaryBase(neededForExactHardCap + 1),
+            async (req) => {
+              uncertainCalls += 1;
+              return makeNativeDecisionResponse(req, {
+                complete_command: noul(0.99),
+                target: choice('main_agent', 0.55),
+                win_app_route: {
+                  type: 'choice',
+                  choice: 'noncommand',
+                  confidence: 0.52,
+                  probabilities: { noncommand: 0.52, control: 0.48 },
+                },
+              });
+            },
+            new AbortController().signal,
+            {
+              text: '  Turn on Dark mode\n',
+              channel: 'voice',
+              voiceMode: 'final',
+              timeZone: OWNER_ZONE,
+              turnId: `turn-degraded-uncertain-${capLabel}`,
+              ...(configuredCap !== undefined ? { maxRequestBytes: configuredCap } : {}),
+            },
+          ),
+        );
+        expect(uncertainRes.prepared.status, `${capLabel}:uncertain-degraded`).toBe('degraded');
+        expect(uncertainCalls, `${capLabel}:uncertain-1call`).toBe(1);
+        expect(uncertainRes.outcome.kind, `${capLabel}:uncertain-error`).toBe('error');
+        if (uncertainRes.outcome.kind === 'error') {
+          expect(uncertainRes.outcome.code).toBe('failed');
+          expect(uncertainRes.outcome.reason).toBe('decision_request_too_large');
+          expect(uncertainRes.outcome.fallbackToPi).toBe(false);
+          expect(uncertainRes.outcome.dispatched).toBe(false);
+        }
+      }
+
+      // 5. Genuinely overlong base input (> 256 KiB before augmentation) AND unfit minimal degraded input
+      //    are ALWAYS terminal (`decision_request_too_large`, 0 calls, 0 retries, 0 truncation) across all caps.
+      const overHardBase = makeBoundaryBase(WINDOWS_DECISION_MAX_REQUEST_BYTES + 1);
+      expect(Buffer.byteLength(JSON.stringify(overHardBase), 'utf8')).toBeGreaterThan(WINDOWS_DECISION_MAX_REQUEST_BYTES);
+      for (const configuredCap of [rawCustomSoftCap, undefined, 512 * 1024] as const) {
+        const overBaseRes = await windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            overHardBase,
+            sender,
+            new AbortController().signal,
+            {
+              text: '  Turn on Dark mode\n',
+              timeZone: OWNER_ZONE,
+              ...(configuredCap !== undefined ? { maxRequestBytes: configuredCap } : {}),
+            },
+          ),
+        );
+        expect(overBaseRes.prepared.status).toBe('error');
+        expect(overBaseRes.decisionCalls).toBe(0);
+        expect(overBaseRes.outcome.kind).toBe('error');
+        if (overBaseRes.outcome.kind === 'error') {
+          expect(overBaseRes.outcome.code).toBe('failed');
+          expect(overBaseRes.outcome.reason).toBe('decision_request_too_large');
+          expect(overBaseRes.outcome.fallbackToPi).toBe(false);
+        }
+      }
+
+      // Minimal degraded itself exceeds custom soft cap (e.g., 20,000-char pure CJK raw text = 60 KiB UTF-8 under 24 KiB cap):
+      // zero truncation, zero calls, terminal error.
+      const pureCjk20k = '漢'.repeat(WINDOWS_OWNER_TEXT_MAX_CHARS);
+      const unfitMinimalRes = await windowsTurn.run(harness.origin, () =>
         runWindowsAppDecisionTurn(
           harness.request,
-          over256KBy1Base,
+          makeBaseDecisionRequest(pureCjk20k),
           sender,
           new AbortController().signal,
-          { text: 'Turn on Dark mode', timeZone: OWNER_ZONE },
+          { text: pureCjk20k, timeZone: OWNER_ZONE, maxRequestBytes: 24 * 1024 },
         ),
       );
-      expect(over256KBy1Res.prepared.status).toBe('error');
-      expect(over256KBy1Res.decisionCalls).toBe(0);
-      expect(over256KBy1Res.outcome.kind).toBe('error');
-      if (over256KBy1Res.outcome.kind === 'error') {
-        expect(over256KBy1Res.outcome.code).toBe('failed');
-        expect(over256KBy1Res.outcome.reason).toBe('decision_request_too_large');
-        expect(over256KBy1Res.outcome.fallbackToPi).toBe(false);
+      expect(unfitMinimalRes.prepared.status).toBe('error');
+      expect(unfitMinimalRes.decisionCalls).toBe(0);
+      expect(unfitMinimalRes.outcome.kind).toBe('error');
+      if (unfitMinimalRes.outcome.kind === 'error') {
+        expect(unfitMinimalRes.outcome.reason).toBe('decision_request_too_large');
+        expect(unfitMinimalRes.outcome.fallbackToPi).toBe(false);
+      }
+
+      // Outer reflex.ts reconciliation: trimmed `text` <= 20,000 while raw `windowsV2.rawText` is 20,001 ->
+      // rejected at the outer reflex gate before resolveTarget or any HTTP call.
+      let resolveTargetCalled = false;
+      let outerFetchCalled = false;
+      const outerClassifier = createJevReflexClassifier(
+        async () => {
+          resolveTargetCalled = true;
+          return { provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' };
+        },
+        async () => {
+          outerFetchCalled = true;
+          return new Response('{}', { status: 200 });
+        },
+        { maxRequestBytes: 512 * 1024 },
+      );
+      const paddedRawOver20k = ` ${'a'.repeat(WINDOWS_OWNER_TEXT_MAX_CHARS)}`;
+      expect(paddedRawOver20k.trim().length).toBe(WINDOWS_OWNER_TEXT_MAX_CHARS);
+      expect(paddedRawOver20k.length).toBe(WINDOWS_OWNER_TEXT_MAX_CHARS + 1);
+      const outerOverRaw = await windowsTurn.run(harness.origin, () =>
+        outerClassifier.classify(paddedRawOver20k.trim(), [], new AbortController().signal, {
+          windowsV2: {
+            request: harness.request,
+            channel: 'chat',
+            turnId: 'turn-outer-raw-20001',
+            origin: harness.origin,
+            rawText: paddedRawOver20k,
+          },
+        }),
+      );
+      expect(resolveTargetCalled).toBe(false);
+      expect(outerFetchCalled).toBe(false);
+      const outerPrepared =
+        outerOverRaw && !('failure' in outerOverRaw) ? outerOverRaw.windowsV2?.prepared : undefined;
+      expect(outerPrepared?.status).toBe('error');
+      if (outerPrepared?.status === 'error') {
+        expect(outerPrepared.error.reason).toBe('input_exceeds_decision_bound');
+        expect(outerPrepared.error.fallbackToPi).toBe(false);
       }
 
       expect(sender).not.toHaveBeenCalled();
@@ -11803,12 +12160,14 @@ describe('windows-app-decision-adapter', () => {
       try {
         // 2b. Foundry multi-host 404 on eligible v2 turn -> EXACTLY 1 transport POST, 0 PI, explicit truthful reply.
         transportPosts = 0;
+        let captured404Body: ReflexDecisionRequestShape | undefined;
         nextResponse = (_url, body) => {
-          expect(Object.hasOwn(body.questions, 'win_app_control_action')).toBe(true);
+          captured404Body = body;
           return new Response('not found', { status: 404 });
         };
         const body404 = await sendTurn('Enable Dark mode', v2Conn);
         expect(transportPosts).toBe(1);
+        expect(Object.hasOwn(captured404Body?.questions ?? {}, 'win_app_control_action')).toBe(true);
         expect(piInputs).toHaveLength(0);
         expect(sentCommands).toHaveLength(0);
         expect(body404).toContain('nothing was changed');
@@ -11829,12 +12188,22 @@ describe('windows-app-decision-adapter', () => {
         expect(piInputs).toHaveLength(0);
         expect(bodyBadJson).toContain('nothing was changed');
 
-        // 2e. Degraded v2 (request exceeds default 32 KiB cap for full v2 augmentation -> degraded route) with malformed base answer -> 1 POST, 0 PI, explicit truthful error.
-        const longDegradedText = `Enable Dark mode ${'note '.repeat(3600)}`;
+        // 2e. Degraded v2 (connected v2 client with invalid v2 controlContext -> degraded win_app_route) with malformed base answer ->
+        //     1 POST, 0 PI, explicit truthful error; assertions run outside fetcher so reflex catch{} cannot swallow them.
+        const degradedClientId = '33333333-3333-4333-8333-333333333333';
+        const degradedConn = app.workspaceCommands.connect(owner, () => true, false, degradedClientId);
+        const invalidV2Snap: WorkspaceSnapshot = {
+          ...v2Snap,
+          controlContext: {
+            ...v2Snap.controlContext!,
+            revision: '',
+          },
+        };
+        app.workspaceCommands.updateSnapshot(owner, degradedConn.sessionId, invalidV2Snap, degradedClientId);
         transportPosts = 0;
+        let capturedDegradedBody: ReflexDecisionRequestShape | undefined;
         nextResponse = (_url, body) => {
-          expect(Object.hasOwn(body.questions, 'win_app_route')).toBe(true);
-          expect(Object.hasOwn(body.questions, 'win_app_control_action')).toBe(false);
+          capturedDegradedBody = body;
           return new Response(
             JSON.stringify({
               answers: {
@@ -11848,10 +12217,16 @@ describe('windows-app-decision-adapter', () => {
             { status: 200, headers: { 'content-type': 'application/json' } },
           );
         };
-        const bodyDegradedBad = await sendTurn(longDegradedText, v2Conn);
-        expect(transportPosts).toBe(1);
-        expect(piInputs).toHaveLength(0);
-        expect(bodyDegradedBad).toContain('nothing was changed');
+        try {
+          const bodyDegradedBad = await sendTurn('Enable Dark mode', degradedConn);
+          expect(transportPosts).toBe(1);
+          expect(Object.hasOwn(capturedDegradedBody?.questions ?? {}, 'win_app_route')).toBe(true);
+          expect(Object.hasOwn(capturedDegradedBody?.questions ?? {}, 'win_app_control_action')).toBe(false);
+          expect(piInputs).toHaveLength(0);
+          expect(bodyDegradedBad).toContain('nothing was changed');
+        } finally {
+          degradedConn.close();
+        }
 
         // 2f. Budget abort on active v2 origin (`runReflexTurn` with 25ms budget and slow provider) -> 1 POST, explicit truthful error (NEVER falls through to PI).
         transportPosts = 0;

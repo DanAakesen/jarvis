@@ -63,8 +63,10 @@ import {
 
 /**
  * Default UTF-8 byte ceiling for a combined single Decision HTTP request payload.
- * Matches the planner's `WINDOWS_DECISION_MAX_REQUEST_BYTES` (`256 KiB`) so maximized 40-control + 10-recent +
- * 32-window screens with large multibyte UTF-8 owner text stay within one shared byte bound without premature degradation.
+ * Matches the planner's hard `WINDOWS_DECISION_MAX_REQUEST_BYTES` (`256 KiB`) bound so maximized 40-control +
+ * 10-recent + 32-window screens with large multibyte UTF-8 owner text stay within one shared byte bound; when
+ * only v2 augmentation overflows the effective cap (default or custom), the adapter degrades to one bounded
+ * classification request if minimal classification fits, while genuinely overlong owner/base input fails terminally.
  */
 export const DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES = WINDOWS_DECISION_MAX_REQUEST_BYTES;
 
@@ -2395,12 +2397,57 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
     effectiveBaseRequest.questions,
     effectiveBaseQuestionKeys,
   );
+  const effectiveBaseBytes = Buffer.byteLength(JSON.stringify(effectiveBaseRequest), 'utf8');
+  if (effectiveBaseBytes > WINDOWS_DECISION_MAX_REQUEST_BYTES) {
+    return {
+      status: 'error',
+      error: makeTerminalError(
+        'failed',
+        'decision_request_too_large',
+        'The base Decision request exceeded the single-request size bound, so nothing was changed.',
+      ),
+      metrics: {
+        ...baseMetrics,
+        baseBytes: effectiveBaseBytes,
+        augmentedBytes: effectiveBaseBytes,
+      },
+    };
+  }
+
+  const degradeForSizeOverflow = (): PreparedWindowsAppDecisionDegraded<TRequest> | PreparedWindowsAppDecisionError => {
+    const sizeErr = makeTerminalError(
+      'failed',
+      'decision_request_too_large',
+      'The combined Windows screen Decision request exceeded the configured size bound, so nothing was changed.',
+    );
+    return prepareDegradedDecisionResult(
+      effectiveBaseRequest,
+      baseMetrics,
+      maxRequestBytes,
+      ownerOrigin.origin,
+      bound.value.sessionId,
+      turnId,
+      channel,
+      options.voiceMode,
+      options.text,
+      rawTextHash,
+      sizeErr,
+      deduplicatedBaseTargets ?? options.baseTargets,
+      options.commandTarget,
+    );
+  };
 
   let mergedRequest: TRequest;
   try {
     mergedRequest = augmentDecisionRequest(effectiveBaseRequest, augmentation);
   } catch (error) {
     if (error instanceof WindowsAppDecisionBudgetError) {
+      if (error.code === 'request_bytes_exceeded') {
+        // Base input is already verified <= WINDOWS_DECISION_MAX_REQUEST_BYTES, so only v2 augmentation
+        // pushed the merged request over the 256 KiB ceiling; preserve one bounded degraded classification
+        // consistently for default (256 KiB) and custom caps whenever minimal classification fits.
+        return degradeForSizeOverflow();
+      }
       return {
         status: 'error',
         error: mapBudgetErrorToTerminalError(error),
@@ -2441,26 +2488,7 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
 
   const metrics = measureDecisionRequest(mergedRequest, baseMetrics.baseBytes, totalDeduplicated);
   if (metrics.augmentedBytes > maxRequestBytes) {
-    const sizeErr = makeTerminalError(
-      'failed',
-      'decision_request_too_large',
-      'The combined Windows screen Decision request exceeded the configured size bound, so nothing was changed.',
-    );
-    return prepareDegradedDecisionResult(
-      baseRequest,
-      baseMetrics,
-      maxRequestBytes,
-      ownerOrigin.origin,
-      bound.value.sessionId,
-      turnId,
-      channel,
-      options.voiceMode,
-      options.text,
-      rawTextHash,
-      sizeErr,
-      options.baseTargets,
-      options.commandTarget,
-    );
+    return degradeForSizeOverflow();
   }
 
   return Object.freeze({
