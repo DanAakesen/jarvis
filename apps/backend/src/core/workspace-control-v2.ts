@@ -752,39 +752,32 @@ type SnapshotSelectionExtractionResult =
   | { readonly status: 'absent' }
   | { readonly status: 'ambiguous' };
 
+const boundSnapshotViewIdPattern = /^[A-Za-z0-9_-]{1,128}$/;
+
+function isValidBoundSnapshotViewId(value: unknown): value is string {
+  return typeof value === 'string' && boundSnapshotViewIdPattern.test(value);
+}
+
 function extractBoundSnapshotSelection(snapshot: WorkspaceSnapshot | undefined): SnapshotSelectionExtractionResult {
   const windows = snapshot?.windows;
   if (!Array.isArray(windows) || windows.length === 0) return { status: 'absent' };
 
   const visibleWindows = windows.filter((window) => window.state !== 'minimised');
   const frontWindows = visibleWindows.filter((window) => window.front === true);
+  if (frontWindows.length === 0) return { status: 'absent' };
   if (frontWindows.length > 1) return { status: 'ambiguous' };
-  const frontWindow = frontWindows[0];
+  const frontWindow = frontWindows[0]!;
 
-  let selectedWindow = frontWindow;
-  if (!selectedWindow) {
-    const withSelection = visibleWindows.filter(
-      (window) => typeof window.selection === 'string' && window.selection.trim().length > 0,
-    );
-    if (withSelection.length === 1) {
-      selectedWindow = withSelection[0];
-    } else if (withSelection.length > 1) {
-      return { status: 'ambiguous' };
-    } else if (visibleWindows.length === 1) {
-      selectedWindow = visibleWindows[0];
-    }
-  }
-
-  if (!selectedWindow || typeof selectedWindow.selection !== 'string' || !isWorkspaceControlText(selectedWindow.selection)) {
+  if (typeof frontWindow.selection !== 'string' || !isWorkspaceControlText(frontWindow.selection)) {
     return { status: 'absent' };
   }
-  if (typeof selectedWindow.viewId !== 'string' || selectedWindow.viewId.length === 0) {
+  if (!isValidBoundSnapshotViewId(frontWindow.viewId)) {
     return { status: 'ambiguous' };
   }
   return {
     status: 'present',
-    text: selectedWindow.selection,
-    viewId: selectedWindow.viewId,
+    text: frontWindow.selection,
+    viewId: frontWindow.viewId,
   };
 }
 
@@ -922,8 +915,7 @@ function resolveBoundLiveContext(
     }
     const expectedViewId = guard.expectedSelectionViewId ?? boundSelection.viewId;
     if (
-      typeof expectedViewId !== 'string' ||
-      expectedViewId.length === 0 ||
+      !isValidBoundSnapshotViewId(expectedViewId) ||
       boundSelection.viewId !== expectedViewId ||
       liveSelection.viewId !== expectedViewId
     ) {
@@ -1045,8 +1037,7 @@ export function buildValidatedWindowsControlV2Command(
     typeof request.expectedSelection === 'string' &&
     isWorkspaceControlText(request.expectedSelection) &&
     request.expectedSelection === request.match &&
-    (request.expectedSelectionViewId === undefined ||
-      (typeof request.expectedSelectionViewId === 'string' && request.expectedSelectionViewId.length > 0))
+    (request.expectedSelectionViewId === undefined || isValidBoundSnapshotViewId(request.expectedSelectionViewId))
   ) {
     effectiveOptions = {
       ...options,
@@ -1108,7 +1099,7 @@ export function buildValidatedWindowsControlV2Command(
       ) {
         return fail('invalid_command', 'Draft replacement selection guard does not match the replacement target, so nothing was changed.');
       }
-      if (raw.expectedSelectionViewId !== undefined && (typeof raw.expectedSelectionViewId !== 'string' || raw.expectedSelectionViewId.length === 0)) {
+      if (raw.expectedSelectionViewId !== undefined && !isValidBoundSnapshotViewId(raw.expectedSelectionViewId)) {
         return fail('invalid_command', 'Draft replacement selection window guard is invalid, so nothing was changed.');
       }
       const boundSelection = boundSnapshotIntegrities.get(binding)?.selection;
@@ -1124,8 +1115,7 @@ export function buildValidatedWindowsControlV2Command(
       }
       const expectedViewId = raw.expectedSelectionViewId ?? boundSelection.viewId;
       if (
-        typeof expectedViewId !== 'string' ||
-        expectedViewId.length === 0 ||
+        !isValidBoundSnapshotViewId(expectedViewId) ||
         boundSelection.viewId !== expectedViewId ||
         liveSelection.viewId !== expectedViewId
       ) {

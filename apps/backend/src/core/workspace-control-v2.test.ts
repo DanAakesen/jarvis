@@ -1166,6 +1166,221 @@ describe('Windows control v2 broker (#2563)', () => {
     if (!ambigCheck.ok) expect(ambigCheck.reason).not.toContain(secretSelection);
   });
 
+  it('requires exactly one visible front:true window with a real nonblank viewId for snapshot selection (no background fallback, rejects focus loss with unchanged revision/text/ID, minimised, invalid viewId, and multi-front without leaking selection, while leaving unrelated actions unaffected)', async () => {
+    const secretSelection = 'PRIVATE_BG_SELECTION_TOKEN_8899';
+
+    // 1. One background window (`front: false`) with selection -> NO fallback at bind, revalidation, or pre-send,
+    //    zero command for selection replace, no raw leak; unrelated non-selection control action stays unaffected.
+    const bg = createHarness();
+    bg.broker.updateSnapshot(
+      owner,
+      bg.conn.sessionId,
+      {
+        ...v2Snapshot(),
+        windows: [{ viewId: 'draft-win', title: 'Draft A', state: 'open', front: false, selection: secretSelection }],
+      },
+      bg.clientId,
+    );
+    const bgBound = windowsTurn.run(bg.origin, () => bg.broker.bindWindowsControlV2(bg.origin));
+    expect(bgBound.ok).toBe(true);
+    if (!bgBound.ok) return;
+    expect(bgBound.value.snapshotSelection).toBeUndefined();
+
+    const bgRead = windowsTurn.run(bg.origin, () =>
+      bg.broker.readBoundWindowsControlV2Snapshot(bgBound.value, {
+        selectionGuard: { expectedSelection: secretSelection, expectedSelectionViewId: 'draft-win' },
+      }),
+    );
+    expect(bgRead).toMatchObject({ ok: false, code: 'stale_selection' });
+    if (!bgRead.ok) expect(bgRead.reason).not.toContain(secretSelection);
+
+    const bgReplaceErr = await windowsTurn.run(bg.origin, () =>
+      bg.broker.dispatchWindowsControlV2(
+        bgBound.value,
+        {
+          revision: 'rev-1',
+          ref: 'draft-1',
+          action: 'replace',
+          match: secretSelection,
+          text: 'updated',
+          expectedSelection: secretSelection,
+          expectedSelectionViewId: 'draft-win',
+        },
+        new AbortController().signal,
+      ),
+    ).then(() => undefined, (e: unknown) => e);
+    expect(bgReplaceErr).toBeInstanceOf(WindowsV2Refusal);
+    expect((bgReplaceErr as WindowsV2Refusal).v2Code).toBe('stale_selection');
+    expect((bgReplaceErr as Error).message).not.toContain(secretSelection);
+    expect(bg.sent).toHaveLength(0);
+
+    // Unrelated non-selection action (toggle enable) still succeeds on the same zero-front binding.
+    const unrelatedPromise = windowsTurn.run(bg.origin, () =>
+      bg.broker.dispatchWindowsControlV2(
+        bgBound.value,
+        { revision: 'rev-1', ref: 'tg-focus', action: 'enable' },
+        new AbortController().signal,
+      ),
+    );
+    expect(bg.sent).toHaveLength(1);
+    bg.broker.acknowledge(owner, bg.conn.sessionId, bg.sent[0]!.commandId!, true);
+    await expect(unrelatedPromise).resolves.toMatchObject({ applied: true, ref: 'tg-focus', action: 'enable' });
+
+    // 2. Focus loss (`front: true` -> `front: false`) with UNCHANGED revision, text, and viewId ->
+    //    rejected at revalidation AND immediate pre-send with zero command and zero raw leak.
+    const focusLoss = createHarness();
+    focusLoss.broker.updateSnapshot(
+      owner,
+      focusLoss.conn.sessionId,
+      {
+        ...v2Snapshot(),
+        windows: [{ viewId: 'draft-win', title: 'Draft A', state: 'open', front: true, selection: secretSelection }],
+      },
+      focusLoss.clientId,
+    );
+    const flBound = windowsTurn.run(focusLoss.origin, () => focusLoss.broker.bindWindowsControlV2(focusLoss.origin));
+    expect(flBound.ok).toBe(true);
+    if (!flBound.ok) return;
+    expect(flBound.value.snapshotSelection).toEqual({ text: secretSelection, viewId: 'draft-win' });
+
+    // Same revision, same viewId, same selection text — ONLY front flips to false.
+    focusLoss.broker.updateSnapshot(
+      owner,
+      focusLoss.conn.sessionId,
+      {
+        ...v2Snapshot(),
+        windows: [{ viewId: 'draft-win', title: 'Draft A', state: 'open', front: false, selection: secretSelection }],
+      },
+      focusLoss.clientId,
+    );
+    const flReval = windowsTurn.run(focusLoss.origin, () =>
+      focusLoss.broker.readBoundWindowsControlV2Snapshot(flBound.value, {
+        selectionGuard: { expectedSelection: secretSelection, expectedSelectionViewId: 'draft-win' },
+      }),
+    );
+    expect(flReval).toMatchObject({ ok: false, code: 'stale_selection' });
+    if (!flReval.ok) expect(flReval.reason).not.toContain(secretSelection);
+
+    const flValidate = windowsTurn.run(focusLoss.origin, () =>
+      focusLoss.broker.validateWindowsControlV2(flBound.value, {
+        revision: 'rev-1',
+        ref: 'draft-1',
+        action: 'replace',
+        match: secretSelection,
+        text: 'updated',
+        expectedSelection: secretSelection,
+        expectedSelectionViewId: 'draft-win',
+      }),
+    );
+    expect(flValidate).toMatchObject({ ok: false, code: 'stale_selection' });
+    if (!flValidate.ok) expect(flValidate.reason).not.toContain(secretSelection);
+
+    const flDispatchErr = await windowsTurn.run(focusLoss.origin, () =>
+      focusLoss.broker.dispatchWindowsControlV2(
+        flBound.value,
+        {
+          revision: 'rev-1',
+          ref: 'draft-1',
+          action: 'replace',
+          match: secretSelection,
+          text: 'updated',
+          expectedSelection: secretSelection,
+          expectedSelectionViewId: 'draft-win',
+        },
+        new AbortController().signal,
+      ),
+    ).then(() => undefined, (e: unknown) => e);
+    expect(flDispatchErr).toBeInstanceOf(WindowsV2Refusal);
+    expect((flDispatchErr as WindowsV2Refusal).v2Code).toBe('stale_selection');
+    expect((flDispatchErr as Error).message).not.toContain(secretSelection);
+    expect(focusLoss.sent).toHaveLength(0);
+
+    // 3. Minimised front window, blank/invalid viewId, and multiple front windows never produce snapshotSelection
+    //    at binding or revalidation and reject selection-backed replace with zero command and zero raw leak.
+    const invalidBindCases: ReadonlyArray<{ readonly label: string; readonly windows: WorkspaceSnapshot['windows'] }> = [
+      {
+        label: 'minimised front window with selection',
+        windows: [{ viewId: 'draft-win', title: 'Draft A', state: 'minimised', front: true, selection: secretSelection }],
+      },
+      {
+        label: 'empty viewId on front window',
+        windows: [{ viewId: '', title: 'Draft A', state: 'open', front: true, selection: secretSelection }],
+      },
+      {
+        label: 'whitespace-only viewId on front window',
+        windows: [{ viewId: '   ', title: 'Draft A', state: 'open', front: true, selection: secretSelection }],
+      },
+      {
+        label: 'invalid characters in viewId on front window',
+        windows: [{ viewId: 'bad view/id', title: 'Draft A', state: 'open', front: true, selection: secretSelection }],
+      },
+      {
+        label: 'multiple visible front windows with selection',
+        windows: [
+          { viewId: 'draft-win', title: 'Draft A', state: 'open', front: true, selection: secretSelection },
+          { viewId: 'other-win', title: 'Draft B', state: 'open', front: true, selection: 'other' },
+        ],
+      },
+    ];
+    for (const tc of invalidBindCases) {
+      const h = createHarness();
+      h.broker.updateSnapshot(owner, h.conn.sessionId, { ...v2Snapshot(), windows: tc.windows }, h.clientId);
+      const b = windowsTurn.run(h.origin, () => h.broker.bindWindowsControlV2(h.origin));
+      expect(b.ok, tc.label).toBe(true);
+      if (!b.ok) return;
+      expect(b.value.snapshotSelection, tc.label).toBeUndefined();
+      const err = await windowsTurn.run(h.origin, () =>
+        h.broker.dispatchWindowsControlV2(
+          b.value,
+          {
+            revision: 'rev-1',
+            ref: 'draft-1',
+            action: 'replace',
+            match: secretSelection,
+            text: 'updated',
+            expectedSelection: secretSelection,
+          },
+          new AbortController().signal,
+        ),
+      ).then(() => undefined, (e: unknown) => e);
+      expect(err, tc.label).toBeInstanceOf(WindowsV2Refusal);
+      expect((err as WindowsV2Refusal).v2Code, tc.label).toBe('stale_selection');
+      expect((err as Error).message, tc.label).not.toContain(secretSelection);
+      expect(h.sent, tc.label).toHaveLength(0);
+    }
+
+    // Blank/invalid expectedSelectionViewId on an otherwise valid binding is rejected as invalid_command.
+    const invalidGuard = createHarness();
+    invalidGuard.broker.updateSnapshot(
+      owner,
+      invalidGuard.conn.sessionId,
+      {
+        ...v2Snapshot(),
+        windows: [{ viewId: 'draft-win', title: 'Draft A', state: 'open', front: true, selection: secretSelection }],
+      },
+      invalidGuard.clientId,
+    );
+    const igBound = windowsTurn.run(invalidGuard.origin, () => invalidGuard.broker.bindWindowsControlV2(invalidGuard.origin));
+    expect(igBound.ok).toBe(true);
+    if (!igBound.ok) return;
+    for (const badViewId of ['', '   ', 'bad view/id']) {
+      const badCheck = windowsTurn.run(invalidGuard.origin, () =>
+        invalidGuard.broker.validateWindowsControlV2(igBound.value, {
+          revision: 'rev-1',
+          ref: 'draft-1',
+          action: 'replace',
+          match: secretSelection,
+          text: 'updated',
+          expectedSelection: secretSelection,
+          expectedSelectionViewId: badViewId,
+        }),
+      );
+      expect(badCheck, badViewId).toMatchObject({ ok: false, code: 'invalid_command' });
+      if (!badCheck.ok) expect(badCheck.reason, badViewId).not.toContain(secretSelection);
+    }
+    expect(invalidGuard.sent).toHaveLength(0);
+  });
+
   it('rejects URI schemes and untrimmed whitespace before issuing trusted Windows note paths while preserving legitimate paths', () => {
     const rejectedPaths = [
       'http:foo.md',

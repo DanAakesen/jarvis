@@ -2312,12 +2312,14 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
   if (augmentation.snapshotSelection !== undefined) {
     const boundSelection = bound.value.snapshotSelection;
     const augViewId =
-      typeof augmentation.selectionWindowViewId === 'string' && augmentation.selectionWindowViewId.length > 0
+      typeof augmentation.selectionWindowViewId === 'string' &&
+      /^[A-Za-z0-9_-]{1,128}$/.test(augmentation.selectionWindowViewId)
         ? augmentation.selectionWindowViewId
         : undefined;
     if (
       !boundSelection ||
       !boundSelection.viewId ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(boundSelection.viewId) ||
       !augViewId ||
       boundSelection.text !== augmentation.snapshotSelection ||
       boundSelection.viewId !== augViewId
@@ -3028,16 +3030,17 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
   ) {
     const boundSelection = prepared.binding.snapshotSelection;
     const boundViewId =
-      typeof boundSelection?.viewId === 'string' && boundSelection.viewId.length > 0
+      typeof boundSelection?.viewId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(boundSelection.viewId)
         ? boundSelection.viewId
         : undefined;
     const augmentationViewId =
       typeof prepared.augmentation.selectionWindowViewId === 'string' &&
-      prepared.augmentation.selectionWindowViewId.length > 0
+      /^[A-Za-z0-9_-]{1,128}$/.test(prepared.augmentation.selectionWindowViewId)
         ? prepared.augmentation.selectionWindowViewId
         : undefined;
     const plannedViewId =
-      typeof decoded.selectionWindowViewId === 'string' && decoded.selectionWindowViewId.length > 0
+      typeof decoded.selectionWindowViewId === 'string' &&
+      /^[A-Za-z0-9_-]{1,128}$/.test(decoded.selectionWindowViewId)
         ? decoded.selectionWindowViewId
         : undefined;
     if (
