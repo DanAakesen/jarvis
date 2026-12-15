@@ -2,7 +2,7 @@ import { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
-import { buildApp } from '../app.js';
+import { buildApp, type BuildAppOptions } from '../app.js';
 import { loadConfig } from '../config.js';
 import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
 import type { ConversationAgentInput } from '../core/chat-agent.js';
@@ -73,7 +73,7 @@ async function until(check: () => boolean, label: string, attempts = 800) {
 
 async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?: string[], extra: {
   reflexClassifier?: ReflexClassifier; toolCallStore?: ToolCallStore; modules?: BackendModule[];
-  piAuth?: Parameters<typeof buildApp>[2] extends { piAuth?: infer T } ? T : never;
+  piAuth?: BuildAppOptions['piAuth'];
 } = {}) {
   const upstream = new WebSocketServer({ port: 0 });
   const upstreamSockets: WebSocket[] = [];
@@ -94,10 +94,12 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
   const app = buildApp(
     config,
     logs
-      ? createLogger({ ...config, logLevel: 'info' } as typeof config, undefined, new Writable({
+      ? createLogger({ ...config, logLevel: 'info' }, undefined, new Writable({
         write(chunk: Buffer, _encoding, done) { logs.push(chunk.toString()); done(); },
       }))
-      : createLogger({ ...config, logLevel: 'silent' } as typeof config),
+      : createLogger({ ...config, logLevel: 'fatal' }, undefined, new Writable({
+        write(_chunk: Buffer, _encoding, done) { done(); },
+      })),
     {
       auth: async () => ({
         objectId: config.auth.ownerObjectId,
@@ -2867,9 +2869,8 @@ describe('GPT-Live authoritative client events', () => {
         },
         false,
         lease,
-        2,
       );
-      relay.broker.updateSnapshot(relay.owner, connection.sessionId, v2Snapshot, lease);
+      expect(relay.broker.updateSnapshot(relay.owner, connection.sessionId, v2Snapshot, lease)).toBe(true);
 
       relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
       relay.browser.send(JSON.stringify({
@@ -3151,7 +3152,7 @@ describe('GPT-Live authoritative client events', () => {
       } as unknown as ConversationStore;
       let decisionFetchCalls = 0;
       let nextDecisionHandler: (
-        body: { questions: Record<string, { type: string }> },
+        body: ReflexDecisionRequestShape,
         signal?: AbortSignal | null,
       ) => Promise<Response> | Response = () => {
         throw new Error('Unexpected decision fetch');
@@ -3170,7 +3171,7 @@ describe('GPT-Live authoritative client events', () => {
         },
         fetcher: async (_url, init) => {
           decisionFetchCalls += 1;
-          const body = JSON.parse(String(init?.body ?? '{}')) as { questions: Record<string, { type: string }> };
+          const body = JSON.parse(String(init?.body ?? '{}')) as ReflexDecisionRequestShape;
           return nextDecisionHandler(body, init?.signal);
         },
       });
