@@ -271,7 +271,14 @@ export function registerNowRoutes(app: FastifyInstance) {
     if (request.ownerSession) {
       unregisterSessionConnection = app.ownerSessionConnections?.register(request.ownerSession.id, end) ?? (() => {});
     }
+    let windowsSessionId: string | undefined;
     const heartbeat = setInterval(() => {
+      if (
+        windowsSessionId &&
+        app.workspaceCommands.tryRecoverStaleWindowsSession(principal.objectId, windowsSessionId)
+      ) {
+        return;
+      }
       if (!response.write(': heartbeat\n\n')) end();
     }, 25_000);
     response.once('close', cleanup);
@@ -286,12 +293,20 @@ export function registerNowRoutes(app: FastifyInstance) {
     });
     response.flushHeaders();
     const viewValidation = generatedViewValidationOptions(app);
-    // Older web bundles also identify their fetch through browser-supplied headers.
+    // Distinguish native Windows (`owner-service.mjs` uses Node global fetch, which sends `sec-fetch-mode: cors`
+    // alone without `sec-fetch-site`/`sec-fetch-dest`/`origin`) from same-origin or cross-origin browsers.
     const windowsClientId = request.headers['x-jarvis-windows-client'];
-    const windows = isWindowsClientId(windowsClientId) && !request.headers.origin &&
-      request.query.client !== 'browser';
-    const browser = !windows && (request.query.client === 'browser' || typeof request.headers.origin === 'string' ||
-      typeof request.headers['sec-fetch-mode'] === 'string');
+    const fetchMode = request.headers['sec-fetch-mode'];
+    const hasBrowserFetchMetadata =
+      typeof request.headers['sec-fetch-site'] === 'string' ||
+      typeof request.headers['sec-fetch-dest'] === 'string' ||
+      typeof request.headers['sec-fetch-user'] === 'string' ||
+      (typeof fetchMode === 'string' && fetchMode.toLowerCase() !== 'cors');
+    const browserClient = request.query.client === 'browser' ||
+      typeof request.headers.origin === 'string' ||
+      hasBrowserFetchMetadata;
+    const windows = isWindowsClientId(windowsClientId) && !browserClient;
+    const browser = !windows && (browserClient || typeof fetchMode === 'string');
     const workspaceConnection = app.workspaceCommands.connect(principal.objectId, (event, data) => {
       if(event==='windows-map'){
         if(!windows||closed||response.destroyed||response.writableEnded||response.writableLength>512*1024)return false;
@@ -303,7 +318,8 @@ export function registerNowRoutes(app: FastifyInstance) {
       const frame = formatSseEvent(workspaceEvent);
       if (response.writableLength + Buffer.byteLength(frame) > 1024 * 1024) return false;
       return writeSseEvent(response, workspaceEvent);
-    }, browser, windows ? windowsClientId : undefined);
+    }, browser, windows ? windowsClientId : undefined, windows ? end : undefined);
+    if (windows) windowsSessionId = workspaceConnection.sessionId;
     const detachBrowser = windows && request.headers['x-jarvis-panel-browser'] === '1' ?
       app.workspaceCommands.windowsBrowser.connect(principal.objectId, workspaceConnection.sessionId, frame => {
         if (closed || response.destroyed || response.writableEnded || response.writableLength > 512 * 1024) return false;
@@ -323,9 +339,14 @@ data: ${JSON.stringify(frame.data)}
       }) : undefined;
     closeWorkspace = () => { detachBrowser?.(); detachPc?.(); workspaceConnection.close(); };
     const trustedBlobHost = viewValidation.trustedBlobHost;
-    const ready = {
+    const ready: Extract<NowSseEvent, { event: 'workspace-ready' }>['data'] = {
       sessionId: workspaceConnection.sessionId,
-      ...(windows ? {windowsTurnOrigin: true, windowsVoiceTab: !!detachBrowser, ...(detachPc ? {pcHost: true} : {})} : {}),
+      ...(windows ? {
+        windowsControlVersion: 2 as const,
+        windowsTurnOrigin: true as const,
+        windowsVoiceTab: !!detachBrowser,
+        ...(detachPc ? { pcHost: true as const } : {}),
+      } : {}),
       ...(trustedBlobHost ? { trustedBlobHost } : {}),
     };
     if (!writeSseEvent(response, { event: 'workspace-ready', data: ready })) {

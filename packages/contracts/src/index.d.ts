@@ -682,17 +682,87 @@ export interface WorkspaceDevice {
 export const workspaceDeviceKinds: readonly WorkspaceDeviceKind[];
 export const workspaceCommandTargets: readonly WorkspaceCommandTarget[];
 
-export type WorkspaceControlAction = 'open' | 'select' | 'resume';
+export type WorkspaceControlV1Action = 'open' | 'select' | 'resume';
+export type WorkspaceControlExtendedAction =
+  | 'activate' | 'enable' | 'disable' | 'append' | 'replace' | 'save' | 'grow' | 'shrink' | 'move-before' | 'move-after';
+export type WorkspaceControlAction = WorkspaceControlV1Action | WorkspaceControlExtendedAction;
+export const workspaceControlV1Actions: readonly WorkspaceControlV1Action[];
+export const workspaceControlExtendedActions: readonly WorkspaceControlExtendedAction[];
 export const workspaceControlActions: readonly WorkspaceControlAction[];
+
+export type WorkspaceShowDataTopic = 'steps' | 'sleep' | 'training' | 'tasks' | 'calendar' | 'usage' | 'note';
+export type WorkspaceShowDataPeriod = 'today' | 'tomorrow' | 'last_month' | 'week' | 'month';
+export type WorkspaceShowDataStepsPeriod = 'today' | 'week' | 'month';
+export type WorkspaceShowDataTrendPeriod = 'week' | 'month' | 'last_month';
+export type WorkspaceShowDataTaskPeriod = 'today' | 'tomorrow';
+export type WorkspaceShowDataCalendarPeriod = WorkspaceShowDataPeriod;
+export type WorkspaceShowDataCalendarFreePeriod = 'today' | 'tomorrow';
+export type WorkspaceShowDataScope = 'work' | 'personal' | 'all';
+export type WorkspaceShowDataFilter = 'overdue' | 'free';
+export const workspaceShowDataTopics: readonly WorkspaceShowDataTopic[];
+export const workspaceShowDataPeriods: readonly WorkspaceShowDataPeriod[];
+export const workspaceShowDataStepsPeriods: readonly WorkspaceShowDataStepsPeriod[];
+export const workspaceShowDataTrendPeriods: readonly WorkspaceShowDataTrendPeriod[];
+export const workspaceShowDataTaskPeriods: readonly WorkspaceShowDataTaskPeriod[];
+export const workspaceShowDataCalendarPeriods: readonly WorkspaceShowDataCalendarPeriod[];
+export const workspaceShowDataCalendarFreePeriods: readonly WorkspaceShowDataCalendarFreePeriod[];
+export const workspaceShowDataTopicPeriods: Readonly<{
+  steps: readonly WorkspaceShowDataStepsPeriod[];
+  sleep: readonly WorkspaceShowDataTrendPeriod[];
+  training: readonly WorkspaceShowDataTrendPeriod[];
+  tasks: readonly WorkspaceShowDataTaskPeriod[];
+  calendar: readonly WorkspaceShowDataCalendarPeriod[];
+  usage: readonly WorkspaceShowDataTrendPeriod[];
+}>;
+export const workspaceShowDataScopes: readonly WorkspaceShowDataScope[];
+export const workspaceShowDataFilters: readonly WorkspaceShowDataFilter[];
+
+export interface WorkspaceCalendarAvailabilitySlot {
+  /** Canonical UTC ISO 8601 timestamp with milliseconds and Z suffix. */
+  start: string;
+  /** Canonical UTC ISO 8601 timestamp with milliseconds and Z suffix. */
+  end: string;
+}
+
+/** Server-populated verified personal-calendar free availability for one owner-local day (#2563). */
+export interface WorkspaceCalendarAvailability {
+  /** Valid IANA time zone identifier for the owner-local day. */
+  timeZone: string;
+  /** Canonical UTC ISO 8601 timestamp with milliseconds and Z marking local day start. */
+  start: string;
+  /** Canonical UTC ISO 8601 timestamp with milliseconds and Z marking next local day start (DST aware). */
+  end: string;
+  /** Integer minimum free-slot duration in minutes (15..480). */
+  minimumMinutes: number;
+  /** Sorted, disjoint, in-range slots each >= minimumMinutes (at most 100; [] means verified none). */
+  slots: readonly WorkspaceCalendarAvailabilitySlot[];
+}
+
+export function isWorkspaceNotePath(value: unknown): value is string;
+export function isWorkspaceControlText(value: unknown): value is string;
+export function isWorkspaceCalendarAvailability(value: unknown): value is WorkspaceCalendarAvailability;
+
+export type WorkspaceControlShowDataCapability =
+  | { topic: 'steps'; periods?: readonly WorkspaceShowDataStepsPeriod[] }
+  | { topic: 'sleep' | 'usage'; periods?: readonly WorkspaceShowDataTrendPeriod[] }
+  | { topic: 'training'; periods?: readonly WorkspaceShowDataTrendPeriod[]; muscle?: true }
+  | { topic: 'tasks'; periods?: readonly WorkspaceShowDataTaskPeriod[]; scopes?: readonly WorkspaceShowDataScope[]; filters?: readonly ['overdue'] }
+  | { topic: 'calendar'; periods?: readonly WorkspaceShowDataCalendarPeriod[]; filters?: readonly ['free'] }
+  | { topic: 'note' };
+
 export interface WorkspaceControlEntry {
   /** Opaque per-client reference, valid only for the revision it was sent with. */
   ref: string;
   /** Compact user-facing label; never a note body, hidden field or history. */
   label: string;
   actions: readonly WorkspaceControlAction[];
+  /** Required on v2 toggle entries (which offer both `enable` and `disable`); forbidden otherwise. */
+  checked?: boolean;
 }
-/** What the focused Windows surface offers for context-aware control (#2553). Ephemeral: never logged or stored. */
+/** What the focused Windows surface offers for context-aware control (#2553, #2563). Ephemeral: never logged or stored. */
 export interface WorkspaceControlContext {
+  /** Omitted on v1; `2` when the backend advertised `windowsControlVersion: 2`. */
+  version?: 2;
   revision: string;
   /** The focused Windows surface by its own name, such as tasks, notes or chat. */
   surface: string;
@@ -700,6 +770,8 @@ export interface WorkspaceControlContext {
   targets: readonly WorkspaceControlEntry[];
   /** Recent items, most recent first (at most 10). */
   recent: readonly WorkspaceControlEntry[];
+  /** Optional v2 bounded show-data capabilities (at most 7 unique topics). Omitted means no show-data. */
+  showData?: readonly WorkspaceControlShowDataCapability[];
 }
 export const workspaceControlContextSchema: Readonly<Record<string, unknown>>;
 export function isWorkspaceControlContext(value: unknown): value is WorkspaceControlContext;
@@ -773,7 +845,36 @@ export type WorkspaceCommand = { target?: WorkspaceCommandTarget } & (
   | { commandId: string; operation: 'navigate'; page: Exclude<WorkspaceNavigationPage, 'settings' | 'factory'> }
   | { commandId: string; operation: 'voice-window'; target?: 'phone'; action: 'previous' | 'next' | 'close' }
   /** Acts on one target the snapshot's controlContext advertised: same revision, a listed ref and one of its actions. */
-  | { commandId: string; operation: 'control'; revision: string; ref: string; action: WorkspaceControlAction }
+  | { commandId: string; operation: 'control'; revision: string; ref: string; action: WorkspaceControlV1Action }
+  | { commandId: string; operation: 'control'; target?: 'desktop'; revision: string; ref: string; action: 'activate' | 'enable' | 'disable' | 'save' | 'grow' | 'shrink' }
+  | { commandId: string; operation: 'control'; target?: 'desktop'; revision: string; ref: string; action: 'append'; text: string }
+  | { commandId: string; operation: 'control'; target?: 'desktop'; revision: string; ref: string; action: 'replace'; match: string; text: string }
+  | { commandId: string; operation: 'control'; target?: 'desktop'; revision: string; ref: string; action: 'move-before' | 'move-after'; relativeRef: string }
+  /** Opens a bounded Windows data surface or note by topic (#2563). */
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'steps'; period?: WorkspaceShowDataStepsPeriod }
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'sleep' | 'usage'; period?: WorkspaceShowDataTrendPeriod }
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'training'; period?: WorkspaceShowDataTrendPeriod; muscle?: string }
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'tasks'; period?: WorkspaceShowDataTaskPeriod; scope?: WorkspaceShowDataScope; filter?: never }
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'tasks'; period?: never; scope?: WorkspaceShowDataScope; filter: 'overdue' }
+  | {
+    commandId: string;
+    operation: 'show-data';
+    target?: 'desktop';
+    topic: 'calendar';
+    period?: WorkspaceShowDataCalendarPeriod;
+    filter?: never;
+    availability?: never;
+  }
+  | {
+    commandId: string;
+    operation: 'show-data';
+    target?: 'desktop';
+    topic: 'calendar';
+    period: WorkspaceShowDataCalendarFreePeriod;
+    filter: 'free';
+    availability: WorkspaceCalendarAvailability;
+  }
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'note'; notePath: string }
   | { commandId: string; operation: 'conversation'; action: 'show' | 'hide' }
   | { commandId: string; operation: 'session'; action: 'voice'; value: 'end' }
   | { commandId: string; operation: 'session'; action: 'camera'; value: 'front' | 'rear' | 'off' }
@@ -788,6 +889,15 @@ export type WorkspaceCommand = { target?: WorkspaceCommandTarget } & (
   | { commandId: string; operation: 'pin' | 'unpin'; viewId: string }
   | { commandId: string; operation: 'context-panel'; action: 'open'; view?: GeneratedView }
   | { commandId: string; operation: 'context-panel'; action: 'close' | 'toggle' });
+
+/** Commands permitted on the model-facing `workspace_command` tool surface (matches `workspaceCommandSchema`). */
+export type WorkspaceModelCommand = Exclude<
+  WorkspaceCommand,
+  | { operation: 'current-location' }
+  | { operation: 'apple-maps' }
+  | { operation: 'show-data' }
+  | { operation: 'control'; action: WorkspaceControlExtendedAction }
+>;
 
 export type UsageRole = 'chat' | 'smoke' | 'voice' | 'vision' | 'research' | 'embeddings';
 export type UsageVerification = 'measured' | 'estimated' | 'unverified';
@@ -1057,13 +1167,23 @@ export function isWorkspaceCommand(
   value: unknown,
   options?: { trustedBlobHost?: string; registeredTools?: readonly string[] },
 ): value is WorkspaceCommand;
+/** Validates only commands permitted on the model-facing `workspace_command` tool surface. */
+export function isWorkspaceModelCommand(
+  value: unknown,
+  options?: { trustedBlobHost?: string; registeredTools?: readonly string[] },
+): value is WorkspaceModelCommand;
 /** One concrete reason a workspace command is invalid: a property path and static, value-free text. */
 export interface WorkspaceCommandProblem {
   readonly path: string;
   readonly problem: string;
 }
-/** Explains an invalid workspace command in up to three problems; `[]` when nothing concrete is found. */
+/** Explains an invalid model-facing workspace command in up to three problems; `[]` when nothing concrete is found. */
 export function workspaceCommandProblems(
+  value: unknown,
+  options?: { trustedBlobHost?: string; registeredTools?: readonly string[] },
+): WorkspaceCommandProblem[];
+/** Explains an invalid internal/wire workspace command (including server-only v2 operations and fields). */
+export function workspaceWireCommandProblems(
   value: unknown,
   options?: { trustedBlobHost?: string; registeredTools?: readonly string[] },
 ): WorkspaceCommandProblem[];
@@ -1142,7 +1262,17 @@ export type NowSseEvent =
   | { event: 'voice-wake'; data: JarvisVoiceWakeEvent }
   | { event: 'job'; data: BackgroundJob }
   | { event: 'jarvis-activity'; data: JarvisActivityEvent }
-  | { event: 'workspace-ready'; data: { sessionId: string; trustedBlobHost?: string } }
+  | {
+    event: 'workspace-ready';
+    data: {
+      sessionId: string;
+      trustedBlobHost?: string;
+      windowsControlVersion?: 2;
+      windowsTurnOrigin?: true;
+      windowsVoiceTab?: boolean;
+      pcHost?: true;
+    };
+  }
   | { event: 'workspace-command'; data: { command: WorkspaceCommand; expiresAt: number } }
   | { event: 'workspace-cancel'; data: { commandId: string } };
 export type WorkspaceSseEvent = Extract<NowSseEvent, { event: 'workspace-command' | 'workspace-cancel' }>;

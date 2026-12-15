@@ -52,6 +52,10 @@ export interface BackendConfig {
   ownerSessionEnabled: boolean;
   /** Backend Voice startup greeting commentary (`JARVIS_VOICE_STARTUP_GREETING === 'true'`). Keep false until live Foundry `jarvis-pi-live` removes its unconditional auto-greeting. */
   voiceStartupGreetingEnabled: boolean;
+  /** Optional local opt-in for P0 Windows Voice control timing v1 (JARVIS_VOICE_CONTROL_TIMING_ENABLED). Default false. */
+  voiceControlTimingEnabled: boolean;
+  /** Optional local opt-in for side-effect-free Windows Voice delta prep & safe quiet wait (JARVIS_VOICE_INCREMENTAL_PREP_ENABLED). Default false. */
+  voiceIncrementalPrepEnabled: boolean;
   phone?: {
     acsEndpoint: string;
     acsResourceId: string;
@@ -338,6 +342,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
   if (voiceStartupGreetingSetting !== undefined && voiceStartupGreetingSetting !== 'true' && voiceStartupGreetingSetting !== 'false') {
     throw new ConfigurationError('JARVIS_VOICE_STARTUP_GREETING must be true or false');
   }
+  const voiceControlTimingSetting = env.JARVIS_VOICE_CONTROL_TIMING_ENABLED;
+  if (voiceControlTimingSetting !== undefined && voiceControlTimingSetting !== 'true' && voiceControlTimingSetting !== 'false') {
+    throw new ConfigurationError('JARVIS_VOICE_CONTROL_TIMING_ENABLED must be true or false');
+  }
+  const voiceIncrementalPrepSetting = env.JARVIS_VOICE_INCREMENTAL_PREP_ENABLED;
+  if (voiceIncrementalPrepSetting !== undefined && voiceIncrementalPrepSetting !== 'true' && voiceIncrementalPrepSetting !== 'false') {
+    throw new ConfigurationError('JARVIS_VOICE_INCREMENTAL_PREP_ENABLED must be true or false');
+  }
   const auth = loadAuthConfig(env);
   const backendLogs = loadBackendLogsConfig(env);
   const backendLogProbe = loadBackendLogProbeConfig(env);
@@ -379,6 +391,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     inboxNudgesEnabled: env.JARVIS_INBOX_NUDGES_ENABLED === 'true',
     ownerSessionEnabled: ownerSessionSetting === 'true',
     voiceStartupGreetingEnabled: voiceStartupGreetingSetting === 'true',
+    voiceControlTimingEnabled: voiceControlTimingSetting === 'true',
+    voiceIncrementalPrepEnabled: voiceIncrementalPrepSetting === 'true',
     ...(phone ? { phone } : {}),
     ...(healthSetting === 'true' ? { healthEnabled: true as const } : {}),
   };

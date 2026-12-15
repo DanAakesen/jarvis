@@ -15,11 +15,11 @@ function zoneOf(event: Event, field: string, value: Time, fallback: string) {
   return typeof zone === 'string' ? zone : fallback;
 }
 
-function instant(value: Time, zone: string) {
+function instant(value: Time, zone: string, disambiguation?: 'earlier') {
   if (value.zone === ICAL.Timezone.utcTimezone) return value.toJSDate();
   const local = value.toString() + (value.isDate ? 'T00:00:00' : '');
   try {
-    const date = localDateTimeUtc(local, zone);
+    const date = localDateTimeUtc(local, zone, disambiguation ? { disambiguation } : undefined);
     if (!date) throw unavailable();
     return date;
   } catch (error) {
@@ -50,15 +50,34 @@ export function readEvents(resource: Resource, calendar: Collection, timeZone: s
   function add(item: Event, startDate: Time, endDate: Time, original?: Time) {
     if (item.component.getFirstPropertyValue('status') === 'CANCELLED') return;
     const zone = zoneOf(item, 'dtstart', startDate, timeZone);
-    const start = instant(startDate, zone);
-    const end = instant(endDate, zoneOf(item, 'dtend', endDate, zone));
+    const start = instant(startDate, zone, 'earlier');
+    const endZone = zoneOf(item, 'dtend', endDate, zone);
+    const end = instant(endDate, endZone, 'earlier');
+    const allDay = startDate.isDate;
+    const malformed = allDay !== endDate.isDate || end < start || !Number.isFinite(+start) || !Number.isFinite(+end) ||
+      (allDay && +end === +start);
+    if (malformed) {
+      if (!window || !Number.isFinite(+start) || !Number.isFinite(+end)) throw unavailable();
+      const dayEnd = (value: Time, tz: string) => {
+        const next = value.clone();
+        next.adjust(1, 0, 0, 0);
+        return +instant(next, tz, 'earlier');
+      };
+      const lo = Math.min(+start, +end);
+      const hi = Math.max(
+        +start,
+        +end,
+        ...(startDate.isDate ? [dayEnd(startDate, zone)] : []),
+        ...(endDate.isDate ? [dayEnd(endDate, endZone)] : []),
+      );
+      if (lo < +window.to && hi > +window.from) throw unavailable();
+      return;
+    }
     if (window && (start >= window.to || (end <= window.from && start < window.from))) return;
     if (window?.query && ![item.summary, item.location, item.description, ...item.attendees.map((p) => p.toICALString())]
       .some((value) => value?.toLowerCase().includes(window.query!.toLowerCase()))) return;
-    const allDay = startDate.isDate;
-    if (allDay !== endDate.isDate || end < start || !Number.isFinite(+start) || !Number.isFinite(+end)) throw unavailable();
     const originalStartTime = original && (original.isDate
-      ? { date: original.toString() } : { dateTime: instant(original, seriesZone).toISOString(), timeZone: seriesZone });
+      ? { date: original.toString() } : { dateTime: instant(original, seriesZone, 'earlier').toISOString(), timeZone: seriesZone });
     const free = item.component.getFirstPropertyValue('transp') === 'TRANSPARENT';
     if (personal) {
       // The shared reader qualifies these resource-local IDs and deduplicates copies by UID and slot.
@@ -158,7 +177,11 @@ function writeTime(input: string, allDay: boolean, zone: string, previous?: Time
     }
     throw new CalendarError(400, 'Cannot preserve this event’s time zone.');
   }
-  if (localDateTimeUtc(local, zone)?.getTime() !== date.getTime()) throw new CalendarError(400, 'Choose an unambiguous local time.');
+  if (localDateTimeUtc(local, zone)?.getTime() !== date.getTime() ||
+      localDateTimeUtc(local, zone, { disambiguation: 'earlier' })?.getTime() !== date.getTime() ||
+      localDateTimeUtc(local, zone, { disambiguation: 'later' })?.getTime() !== date.getTime()) {
+    throw new CalendarError(400, 'Choose an unambiguous local time.');
+  }
   return ICAL.Time.fromDateTimeString(local);
 }
 
@@ -210,7 +233,7 @@ export function serialize(input: Appointment, uid: string, now: Date, timeZone: 
     const zone = old instanceof ICAL.Time && !old.isDate ? zoneOf(event, key, old, timeZone) : 'UTC';
     const requested = key === 'dtstart' ? input.start : input.end;
     if (old instanceof ICAL.Time && old.isDate === input.allDay &&
-      (old.isDate ? old.toString() === requested : instant(old, zone).getTime() === Date.parse(requested))) continue;
+      (old.isDate ? old.toString() === requested : instant(old, zone, 'earlier').getTime() === Date.parse(requested))) continue;
     const value = writeTime(requested, input.allDay, zone, old instanceof ICAL.Time ? old : undefined);
     const tzid = current?.getParameter('tzid');
     part.removeAllProperties(key);

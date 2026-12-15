@@ -2,16 +2,28 @@ import { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
-import { buildApp } from '../app.js';
+import { buildApp, type BuildAppOptions } from '../app.js';
 import { loadConfig } from '../config.js';
 import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
 import type { ConversationAgentInput } from '../core/chat-agent.js';
-import type { ReflexClassifier } from '../core/reflex.js';
+import { createDecisionResolver } from '../core/decision-provider.js';
+import {
+  createJevReflexClassifier,
+  findChatReflexReplay,
+  type ReflexClassifier,
+} from '../core/reflex.js';
 import type { ToolCallStore } from '../core/tool-calls.js';
+import type { RegisteredTool } from '../core/tool-registry.js';
 import type { WindowsBrowserFrame } from '../core/windows-browser.js';
-import { windowsOriginForMessage, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import {
+  WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS,
+  type ReflexDecisionRequestShape,
+} from '../core/windows-app-decision.js';
+import { lookupSequentialWindowsAppDecisionOutcome } from '../core/windows-app-decision-adapter.js';
+import { windowsOriginForMessage, windowsTurn, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import { workspaceCommandTool } from '../core/workspace-commands.js';
 import type { BackendModule } from '../modules.js';
-import { failureCopy } from '@jarvis/contracts';
+import { failureCopy, type WorkspaceCommand, type WorkspaceSnapshot } from '@jarvis/contracts';
 import type { ConversationMessage, ConversationStore } from '../core/conversation-store.js';
 import { createLogger } from '../logging.js';
 import type { PiVoiceAgent } from './pi-voice.js';
@@ -61,6 +73,7 @@ async function until(check: () => boolean, label: string, attempts = 800) {
 
 async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?: string[], extra: {
   reflexClassifier?: ReflexClassifier; toolCallStore?: ToolCallStore; modules?: BackendModule[];
+  piAuth?: BuildAppOptions['piAuth'];
 } = {}) {
   const upstream = new WebSocketServer({ port: 0 });
   const upstreamSockets: WebSocket[] = [];
@@ -81,10 +94,12 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
   const app = buildApp(
     config,
     logs
-      ? createLogger({ ...config, logLevel: 'info' } as typeof config, undefined, new Writable({
+      ? createLogger({ ...config, logLevel: 'info' }, undefined, new Writable({
         write(chunk: Buffer, _encoding, done) { logs.push(chunk.toString()); done(); },
       }))
-      : createLogger({ ...config, logLevel: 'silent' } as typeof config),
+      : createLogger({ ...config, logLevel: 'fatal' }, undefined, new Writable({
+        write(_chunk: Buffer, _encoding, done) { done(); },
+      })),
     {
       auth: async () => ({
         objectId: config.auth.ownerObjectId,
@@ -95,6 +110,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
       piAgent,
       ...(extra.reflexClassifier ? { reflexClassifier: extra.reflexClassifier } : {}),
       ...(extra.toolCallStore ? { toolCallStore: extra.toolCallStore } : {}),
+      ...(extra.piAuth ? { piAuth: extra.piAuth } : {}),
       modules: [...(extra.modules ?? []), createVoiceRelayModule({
         getToken: async () => 'token',
         connect: () => new WebSocket(upstreamUrl),
@@ -126,7 +142,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
       upstreamSockets.length === 1,
     'GPT-Live relay readiness',
   );
-  return { browser, received, upstreamEvents, upstreamSockets, broker: app.workspaceCommands, owner: config.auth.ownerObjectId };
+  return { app, browser, received, upstreamEvents, upstreamSockets, broker: app.workspaceCommands, owner: config.auth.ownerObjectId };
 }
 
 describe('GPT-Live authoritative client events', () => {
@@ -833,15 +849,17 @@ describe('GPT-Live authoritative client events', () => {
       const logs: string[] = [];
       const decide = vi.fn(async () => ({ operation: 'done' as const, confidence: 1 }));
       const browserAgent = createBrowserAgent({ decide }, { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) });
+      let decisionCalls = 0;
       const relay = await startRelay(storeFor('720'), {
         async *stream(input) { order.push('pi'); inputs.push(input); yield 'PI answered.'; },
       }, logs, {
         reflexClassifier: {
           classify: async (_text, targets) => {
+            decisionCalls += 1;
             order.push('decision');
             await later(30);
             return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
-              target: targets.find(({ choice }) => choice === 'open_web_address') ?? null };
+              target: decisionCalls === 1 ? targets.find(({ choice }) => choice === 'open_web_orca') ?? null : null };
           },
         },
         toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
@@ -915,6 +933,186 @@ describe('GPT-Live authoritative client events', () => {
       expect(frames.filter(({ kind }) => kind === 'open')).toHaveLength(1);
     }, 20_000);
 
+    it('proves Voice dispatch counts across browser open, shared-tab scroll, workspace nav, terminal errors, and PI pass-through (#2553)', async () => {
+      const inputs: ConversationAgentInput[] = [];
+      const workspaceSent: Array<Record<string, unknown>> = [];
+      const logs: string[] = [];
+      let scrolled = false;
+      let decisionStep = 0;
+      const browserAgent = createBrowserAgent(
+        { decide: async () => ({ operation: 'scroll_down', targetIndex: 0, confidence: 0.95, completesGoal: true }) },
+        { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' as const }) },
+      );
+      const relay = await startRelay(storeFor('72058'), {
+        async *stream(input) { inputs.push(input); yield 'PI answered.'; },
+      }, logs, {
+        reflexClassifier: {
+          classify: async (_text, targets) => {
+            decisionStep += 1;
+            if (decisionStep === 1) {
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null };
+            }
+            if (decisionStep === 2) {
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: targets.find(({ choice }) => choice === 'open_web_orca_new_tab') ?? null };
+            }
+            if (decisionStep === 3) {
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: targets.find(({ choice }) => choice === 'browser_shared_page') ?? null };
+            }
+            if (decisionStep === 4) {
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: targets.find(({ arguments: a }) => a.operation === 'navigate' && a.page === 'notes') ?? null };
+            }
+            if (decisionStep === 5) {
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: null, terminalCommand: 'missing' };
+            }
+            if (decisionStep === 6) {
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: null, terminalCommand: 'ambiguous' };
+            }
+            if (decisionStep === 7) {
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: null, terminalCommand: 'unsupported' };
+            }
+            if (decisionStep === 8) {
+              return { addressed: true, intent: 'question', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: null };
+            }
+            return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: false,
+              target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null };
+          },
+        },
+        toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+        modules: [
+          createBrowserAgentModule(browserAgent),
+          { id: 'workspace-test', tools: [workspaceCommandTool], registerRoutes: async () => {} },
+        ],
+      });
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      const lease = crypto.randomUUID(), tabId = 'web-' + crypto.randomUUID(), grant = crypto.randomUUID();
+      const connection: { sessionId: string } = relay.broker.connect(relay.owner, (event, data) => {
+        if (event === 'workspace-command' && 'command' in data) {
+          workspaceSent.push(data.command as unknown as Record<string, unknown>);
+          setImmediate(() => relay.broker.acknowledge(relay.owner, connection.sessionId, data.command.commandId, true));
+        }
+        return true;
+      }, false, lease);
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+        device: { kind: 'desktop' }, windows: [{ viewId: tabId, title: 'Start' }], contextPanelOpen: false,
+      }, lease);
+      const frames: WindowsBrowserFrame[] = [];
+      const tabUrls = new Map<string, string>([[tabId, 'https://www.youtube.com/']]);
+      const scrollSnapshotId = crypto.randomUUID();
+      let scrollInspectCount = 0;
+      relay.broker.windowsBrowser.connect(relay.owner, connection.sessionId, (frame) => {
+        if (frame.kind === 'cancel') return true;
+        frames.push(frame);
+        if (frame.kind === 'open') tabUrls.set(frame.tabId, frame.url);
+        if (frame.kind === 'act') scrolled = true;
+        const isScrollInspect = frame.kind === 'inspect' && frame.tabId === tabId && frames.length > 4;
+        if (isScrollInspect) scrollInspectCount += 1;
+        setImmediate(() => relay.broker.windowsBrowser.receipt(
+          relay.owner, connection.sessionId, frame.id, frame.tabId, true,
+          frame.kind === 'open'
+            ? { tabId: frame.tabId }
+            : frame.kind === 'act'
+              ? { acted: true, action: 'scroll' }
+              : {
+                tabId: frame.tabId,
+                snapshotId: isScrollInspect && scrollInspectCount === 1 ? scrollSnapshotId : crypto.randomUUID(),
+                title: 'Page',
+                url: tabUrls.get(frame.tabId) ?? 'https://www.youtube.com/',
+                elements: [
+                  { index: 0, role: 'scroll area', name: 'Page', value: scrolled ? 'more above and below' : 'more below' },
+                  { index: 1, role: 'link', name: 'Home', value: '' },
+                ],
+              },
+        ));
+        return true;
+      });
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append', audio: 'AAE=',
+        windowsOrigin: { sessionId: connection.sessionId, surface: 'browser', tabId },
+        windowsTabGrant: grant,
+      }));
+
+      // 1. Plain v1 open in the active shared tab -> 1 open + 1 inspect, 0 PI dispatches.
+      say(relay, 't58-yt', 'Open YouTube', 0, 120);
+      delegate(relay, 'del-t58-yt', 120);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'del-t58-yt'), 'YouTube voice open');
+      expect(commentary(relay).find(e => e.delegation_id === 'del-t58-yt')?.content).toContain('Opened YouTube.');
+      expect(frames.map(f => f.kind)).toEqual(['open', 'inspect']);
+      expect(frames[0]).toMatchObject({ kind: 'open', tabId, url: 'https://www.youtube.com/', create: false });
+      expect(inputs).toHaveLength(0);
+
+      // 2. Plain v1 new-tab open -> fresh unshared tab (create: true), 0 PI dispatches.
+      const beforeOrca = frames.length;
+      say(relay, 't58-orca', 'Open Orca in a new tab', 300, 450);
+      delegate(relay, 'del-t58-orca', 450);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'del-t58-orca'), 'Orca new tab voice open');
+      expect(commentary(relay).find(e => e.delegation_id === 'del-t58-orca')?.content).toContain('Opened Orca in a new tab.');
+      const orcaFrames = frames.slice(beforeOrca);
+      expect(orcaFrames.map(f => f.kind)).toEqual(['open', 'inspect']);
+      expect(orcaFrames[0]).toMatchObject({ kind: 'open', url: 'https://orca.dev/', create: true });
+      expect(orcaFrames[0]!.tabId).not.toBe(tabId);
+      expect(inputs).toHaveLength(0);
+
+      // 3. Model-driven scroll on the still-shared tab -> finishes directly on fast path, 0 PI dispatches!
+      const beforeScroll = frames.length;
+      say(relay, 't58-scroll', 'Move down a bit', 600, 720);
+      delegate(relay, 'del-t58-scroll', 720);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'del-t58-scroll'), 'shared-tab voice scroll');
+      const scrollFrames = frames.slice(beforeScroll);
+      expect(scrollFrames.map(f => f.kind)).toEqual(['inspect', 'act', 'inspect']);
+      expect(scrollFrames[1]).toMatchObject({
+        kind: 'act',
+        tabId,
+        input: { action: 'scroll', direction: 'down', elementIndex: 0, snapshotId: scrollSnapshotId },
+      });
+      expect(inputs).toHaveLength(0);
+
+      // 4. Workspace navigation command -> finishes directly on fast path, 0 PI dispatches!
+      const beforeNav = workspaceSent.length;
+      say(relay, 't58-nav', 'Go to Notes', 900, 1020);
+      delegate(relay, 'del-t58-nav', 1020);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'del-t58-nav'), 'workspace nav voice');
+      expect(commentary(relay).find(e => e.delegation_id === 'del-t58-nav')?.content).toContain('Opened Notes.');
+      expect(workspaceSent.slice(beforeNav)).toEqual([expect.objectContaining({ operation: 'navigate', page: 'notes' })]);
+      expect(inputs).toHaveLength(0);
+
+      // 5-7. Terminal no-exec statuses (missing, ambiguous, unsupported) -> clear spoken result, 0 tool calls, 0 PI dispatches!
+      const beforeNoExecFrames = frames.length;
+      const beforeNoExecWs = workspaceSent.length;
+      for (const [id, from, label] of [['missing', 1200, 'Click the missing thing'], ['ambiguous', 1500, 'Open the item'], ['unsupported', 1800, 'Do unsupported action']] as const) {
+        say(relay, `t58-${id}`, label, from, from + 100);
+        delegate(relay, `del-t58-${id}`, from + 100);
+        await until(() => commentary(relay).some(e => e.delegation_id === `del-t58-${id}`), `voice terminal ${id}`);
+        expect(commentary(relay).find(e => e.delegation_id === `del-t58-${id}`)?.content).toEqual(expect.any(String));
+      }
+      expect(frames).toHaveLength(beforeNoExecFrames);
+      expect(workspaceSent).toHaveLength(beforeNoExecWs);
+      expect(inputs).toHaveLength(0);
+
+      // 8-9. Normal non-command + separately requested analysis beyond app data -> PI runs once for each, 0 fast-path tool calls!
+      say(relay, 't58-q', 'What is the weather?', 2100, 2200);
+      delegate(relay, 'del-t58-q', 2200);
+      await until(() => inputs.length === 1, 'non-command PI voice turn');
+      say(relay, 't58-analyze', 'Open YouTube and summarize my feed', 2400, 2500);
+      delegate(relay, 'del-t58-analyze', 2500);
+      await until(() => inputs.length === 2, 'analysis PI voice turn');
+      expect(frames).toHaveLength(beforeNoExecFrames);
+      expect(workspaceSent).toHaveLength(beforeNoExecWs);
+      expect(decisionStep).toBe(9);
+      const fastPathLogs = logs.flatMap(c => c.split('\n').filter(Boolean))
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+        .filter(({ msg }) => msg === 'voice.fast_path_turn');
+      expect(fastPathLogs.map(({ terminalStatus }) => terminalStatus))
+        .toEqual(['completed', 'completed', 'completed', 'completed', 'missing', 'ambiguous', 'unsupported']);
+    }, 30_000);
+
     it('takes the Windows context handshake, and later shares, switches and unshares, only from the next utterance (#2553)', async () => {
       let count = 0;
       const store = {
@@ -944,7 +1142,7 @@ describe('GPT-Live authoritative client events', () => {
       relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
         device: { kind: 'desktop' }, windows: [{ viewId: first, title: 'Forecast' }, { viewId: second, title: 'Docs' }],
         contextPanelOpen: true,
-        controlContext: { revision: 'r-1', surface: 'tasks', targets: [{ ref: 'p1', label: 'Go to Proactive page in Jarvis', actions: ['select'] }] },
+        controlContext: { revision: 'r-1', surface: 'tasks', targets: [{ ref: 'p1', label: 'Go to Proactive page in Jarvis', actions: ['select'] }], recent: [] },
       }, lease);
       // A later, foreign Windows app of the same owner: the call never moves to it.
       const foreign = relay.broker.connect(relay.owner, () => true, false, crypto.randomUUID());
@@ -994,8 +1192,9 @@ describe('GPT-Live authoritative client events', () => {
       await expect(read(first, grant)).rejects.toThrow(/Sharing ended/u);
       delegate(relay, 'heard', 400);
       await until(() => inputs.length === 2, 'the utterance heard before the switch');
-      // That utterance keeps where it was bound; the old share is still revoked for it.
-      expect(bound[1]).toMatchObject({ tabId: first, grant });
+      // That utterance keeps its bound tab (no silent retarget to second), and strips the revoked grant at dispatch.
+      expect(bound[1]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: first });
+      expect(inputs[1]?.windowsVoiceTabShared).toBeUndefined();
       expect((await turn('switched', 600)).origin).toMatchObject({ clientId: lease, tabId: second, grant: next });
 
       // A duplicate or reordered revision changes nothing and keeps the current share.
@@ -1050,7 +1249,7 @@ describe('GPT-Live authoritative client events', () => {
         { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) });
       const relay = await startRelay(store, { async *stream() { yield 'PI answered.'; } }, undefined, {
         reflexClassifier: { classify: async (_text, targets) => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false,
-          wholeRequest: true, target: targets.find(({ choice }) => choice === 'open_web_address') ?? null }) },
+          wholeRequest: true, target: targets.find(({ choice }) => choice === 'open_web_orca') ?? null }) },
         toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
         modules: [createBrowserAgentModule(browserAgent)],
       });
@@ -1202,6 +1401,377 @@ describe('GPT-Live authoritative client events', () => {
         windowsTabGrant: grantA,
       }));
       expect(await closed).toBe(1008);
+    }, 30_000);
+
+    it('exposes bounded >12 mixed Windows controls (late rail, picker, open rows) to Voice Decision and PI fallback with validation and replay dedupe (#2553)', async () => {
+      const [{ createPiAuth }, { coreModule }] = await Promise.all([
+        import('../auth/pi-credential.js'), import('../core/index.js'),
+      ]);
+      const piAuth = createPiAuth(config.auth.tenantId, 'A'.repeat(43));
+      const lease = crypto.randomUUID();
+      const commands: Array<Record<string, unknown>> = [];
+      const toolResults: Array<Record<string, unknown>> = [];
+      const inputs: ConversationAgentInput[] = [];
+      let decisionPick: ((targets: readonly { choice: string; arguments: Readonly<Record<string, unknown>> }[]) => string | undefined) | undefined;
+      let plan: Array<Record<string, unknown>> = [];
+      const relay = await startRelay(storeFor('725'), {
+        async *stream(input) {
+          inputs.push(input);
+          for (const command of plan) {
+            const response = await relay.app.inject({
+              method: 'POST', url: '/tools/workspace_command',
+              headers: {
+                authorization: `Bearer ${piAuth.dispatch.token}`, 'content-type': 'application/json',
+                'x-jarvis-message-id': input.messageId, 'x-jarvis-pi': 'turn',
+              },
+              payload: { commandId: crypto.randomUUID(), ...command },
+            });
+            toolResults.push(response.json() as Record<string, unknown>);
+          }
+          yield 'Done.';
+        },
+      }, [], {
+        modules: [coreModule],
+        piAuth,
+        toolCallStore: { record: async () => {} } as never,
+        reflexClassifier: {
+          classify: async (_text, targets) => {
+            const picked = decisionPick?.(targets);
+            const match = picked ? targets.find(({ choice }) => choice === picked) ?? null : null;
+            return match
+              ? { addressed: true, intent: 'action' as const, confidence: 0.96, needsConfirmation: false, wholeRequest: true, target: match }
+              : { addressed: true, intent: 'action' as const, confidence: 0.4, needsConfirmation: false, wholeRequest: true, target: null };
+          },
+        },
+      });
+      const connection: { sessionId: string } = relay.broker.connect(relay.owner, (event, data) => {
+        if (event === 'workspace-command' && 'command' in data) {
+          const command = data.command as unknown as Record<string, unknown>;
+          commands.push(command);
+          setImmediate(() => relay.broker.acknowledge(relay.owner, connection.sessionId, String(command.commandId), true));
+        }
+        return true;
+      }, false, lease);
+      const foreign = relay.broker.connect(relay.owner, () => true, false, crypto.randomUUID());
+      relay.broker.updateSnapshot(relay.owner, foreign.sessionId, {
+        device: { kind: 'desktop' }, windows: [], contextPanelOpen: false,
+        controlContext: { revision: 'r-other', surface: 'home', targets: [{ ref: 'evil', label: 'Foreign', actions: ['select'] }], recent: [] },
+      });
+      const mixedTargets = [
+        { ref: 'side-chat', label: 'Open Chat beside this page', actions: ['select'] as const },
+        { ref: 'edit-home', label: 'Edit Home', actions: ['select'] as const },
+        { ref: 'steps-picker', label: 'Steps', actions: ['select'] as const },
+        { ref: 'draft-1', label: 'Draft: Morning brief', actions: ['select'] as const },
+        ...Array.from({ length: 11 }, (_, index) => ({
+          ref: `rail-${index + 5}`, label: `Rail option ${index + 5}`, actions: ['select'] as const,
+        })),
+        { ref: 'rail-chat', label: 'Go to full Chat page in Jarvis', actions: ['select'] as const },
+        { ref: 'rail-search', label: 'Go to Search page in Jarvis', actions: ['select'] as const },
+        { ref: 'note-1', label: 'Note (selected) · Weekly plan', actions: ['open'] as const },
+        { ref: 'note-2', label: 'Note · Shopping list', actions: ['open'] as const },
+      ];
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+        device: { kind: 'desktop' }, windows: [], contextPanelOpen: false,
+        controlContext: {
+          revision: 'r-voice-1', surface: 'notes', targets: mixedTargets,
+          recent: [{ ref: 'rec-open', label: 'Recent note: Hidden', actions: ['open'] }],
+        },
+      }, lease);
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append', audio: 'AAE=',
+        windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' },
+      }));
+      const voiceTurn = async (id: string, transcript: string, from: number) => {
+        const before = inputs.length;
+        say(relay, `${id}-in`, transcript, from, from + 100);
+        delegate(relay, id, from + 100);
+        await until(() => inputs.length > before, `voice PI turn ${id}`);
+        return inputs.at(-1)!;
+      };
+
+      // Turn 1 (PI fallback): late rail Search select + relative note open work; recent/resume/wrong-action/stale are refused.
+      plan = [
+        { operation: 'control', revision: 'r-voice-1', ref: 'rail-search', action: 'select' },
+        { operation: 'control', revision: 'r-voice-1', ref: 'note-2', action: 'open' },
+        { operation: 'control', revision: 'r-voice-1', ref: 'rec-open', action: 'open' },
+        { operation: 'control', revision: 'r-voice-1', ref: 'rail-search', action: 'open' },
+        { operation: 'control', revision: 'r-stale', ref: 'note-2', action: 'open' },
+      ];
+      const fallbackTurn = await voiceTurn('v1', 'Open the note below that', 0);
+      expect(fallbackTurn.windowsScreen).toContain('16. "Go to full Chat page in Jarvis" ref=rail-chat actions=select');
+      expect(fallbackTurn.windowsScreen).toContain('17. "Go to Search page in Jarvis" ref=rail-search actions=select');
+      expect(fallbackTurn.windowsScreen).toContain('18. "Note (selected) · Weekly plan" ref=note-1 actions=open (open 1/2)');
+      expect(fallbackTurn.windowsScreen).toContain('19. "Note · Shopping list" ref=note-2 actions=open (open 2/2)');
+      expect(fallbackTurn.windowsScreen).not.toContain('Foreign');
+      expect(fallbackTurn.windowsScreen).not.toContain('Hidden');
+      expect(toolResults.slice(0, 2)).toEqual([
+        expect.objectContaining({ outcome: 'ok', result: expect.objectContaining({ applied: true, ref: 'rail-search', action: 'select' }) }),
+        expect.objectContaining({ outcome: 'ok', result: expect.objectContaining({ applied: true, ref: 'note-2', action: 'open' }) }),
+      ]);
+      for (const refused of toolResults.slice(2, 5)) expect(refused.outcome).toBe('refused');
+
+      // Turn 2 (describe-only picker question): zero workspace commands sent while Edit Home/Steps picker & draft choices are listed.
+      const beforeDescribe = commands.length;
+      plan = [];
+      const describeTurn = await voiceTurn('v2', 'What options are in the Steps picker?', 400);
+      expect(describeTurn.windowsScreen).toContain('"Edit Home" ref=edit-home actions=select');
+      expect(describeTurn.windowsScreen).toContain('"Steps" ref=steps-picker actions=select');
+      expect(describeTurn.windowsScreen).toContain('"Draft: Morning brief" ref=draft-1 actions=select');
+      expect(commands.length).toBe(beforeDescribe);
+
+      // Turn 3 (Decision fast path on Voice): runs full Chat rail select once and finishes directly with 0 PI dispatches.
+      const beforeFastPath = commands.length;
+      const beforePiCount = inputs.length;
+      decisionPick = (targets) => targets.find(({ arguments: args }) =>
+        args.operation === 'control' && args.ref === 'rail-chat' && args.action === 'select')?.choice;
+      plan = [{ operation: 'control', revision: 'r-voice-1', ref: 'rail-chat', action: 'select' }];
+      say(relay, 'v3-in', 'Go to the Chat page', 800, 900);
+      delegate(relay, 'v3', 900);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'v3'), 'voice fast-path turn v3');
+      decisionPick = undefined;
+      expect(commentary(relay).find(e => e.delegation_id === 'v3')?.content).toBe('Selected Go to full Chat page in Jarvis.');
+      expect(inputs).toHaveLength(beforePiCount);
+      expect(commands.slice(beforeFastPath)).toEqual([
+        expect.objectContaining({ operation: 'control', revision: 'r-voice-1', ref: 'rail-chat', action: 'select' }),
+      ]);
+    }, 30_000);
+
+    it('pins starting Windows surface/tab for the whole turn, enforces next-utterance updates, and strips revoked grants (#2553)', async () => {
+      const { coreModule } = await import('../core/index.js');
+      const lease = crypto.randomUUID();
+      const tab1 = `web-${crypto.randomUUID()}`;
+      const tab2 = `web-${crypto.randomUUID()}`;
+      const grant1 = crypto.randomUUID();
+      const grant1b = crypto.randomUUID();
+      const grant2a = crypto.randomUUID();
+      const grant2b = crypto.randomUUID();
+      const grant2c = crypto.randomUUID();
+      const grant2 = crypto.randomUUID();
+      const grant3 = crypto.randomUUID();
+      const inputs: ConversationAgentInput[] = [];
+      const piOrigins: Array<WindowsTurnOrigin | undefined> = [];
+      const offeredToDecision: Array<string[]> = [];
+      let browserDoCalls = 0;
+      const seenToolOrigins: Array<WindowsTurnOrigin | undefined> = [];
+      let onClassifyStart: (() => Promise<void>) | undefined;
+      const relay = await startRelay(storeFor('726'), {
+        async *stream(input) {
+          inputs.push(input);
+          piOrigins.push(windowsOriginForMessage(relay.owner, input.messageId));
+          yield 'Handled by PI.';
+        },
+      }, [], {
+        modules: [coreModule, {
+          id: 'test-browser',
+          registerRoutes: async () => {},
+          tools: [{
+            name: 'browser_do',
+            description: 'Browser automation stub',
+            reflexSafe: true,
+            inputSchema: {
+              type: 'object',
+              properties: { goal: { type: 'string' }, url: { type: 'string' }, newTab: { type: 'boolean' } },
+              required: ['goal'],
+              additionalProperties: false,
+            },
+            execute: async () => {
+              browserDoCalls += 1;
+              const origin = windowsTurn.getStore();
+              seenToolOrigins.push(origin);
+              if (!origin?.grant || relay.broker.windowsBrowser.isRevoked(origin.grant)) {
+                throw new Error('Revoked or missing grant reached browser_do');
+              }
+              return {
+                status: 'completed',
+                actionOutcome: 'scrolled_down',
+                acted: true,
+                browser: 'shared internal browser tab',
+                tabId: origin.tabId ?? tab1,
+                steps: 1,
+                result: 'Scrolled down.',
+              };
+            },
+          }],
+        }],
+        toolCallStore: { record: async () => {} } as never,
+        reflexClassifier: {
+          classify: async (_text, targets) => {
+            offeredToDecision.push(targets.map(({ choice }) => choice));
+            if (onClassifyStart) {
+              const hook = onClassifyStart;
+              onClassifyStart = undefined;
+              await hook();
+            }
+            const sharedTarget = targets.find(({ choice }) => choice === 'browser_shared_page');
+            if (sharedTarget) {
+              return {
+                addressed: true, intent: 'action' as const, confidence: 0.96,
+                needsConfirmation: false, wholeRequest: true, target: sharedTarget,
+              };
+            }
+            return {
+              addressed: true, intent: 'action' as const, confidence: 0.96,
+              needsConfirmation: false, wholeRequest: false, target: null,
+            };
+          },
+        },
+      });
+      const connection = relay.broker.connect(relay.owner, () => true, false, lease);
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+        device: { kind: 'desktop' },
+        windows: [{ viewId: tab1, title: 'Tab 1' }, { viewId: tab2, title: 'Tab 2' }],
+        contextPanelOpen: true,
+      }, lease);
+
+      const sendUpdate = async (revision: number, origin: Record<string, unknown>, tabGrant?: string) => {
+        const before = relay.received.filter(e => e.type === 'jarvis.voice.windows.context.result').length;
+        relay.browser.send(JSON.stringify({
+          type: 'jarvis.voice.windows.context', revision, windowsOrigin: origin,
+          ...(tabGrant ? { windowsTabGrant: tabGrant } : {}),
+        }));
+        await until(() => relay.received.filter(e => e.type === 'jarvis.voice.windows.context.result').length > before,
+          `context result ${revision}`);
+        return relay.received.filter(e => e.type === 'jarvis.voice.windows.context.result').at(-1);
+      };
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      // Bind call on desktop (no tab, no grant).
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append',
+        audio: 'AAE=',
+        windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' },
+      }));
+
+      // Case 1: desktop -> browser(tab2, grant2a) mid-utterance BEFORE fast path:
+      // must stay pinned to desktop (never converted into a browser turn or granted tab2).
+      say(relay, 'desk-mid-in', 'Scroll down', 0, 100);
+      await until(() => heard(relay, 'Scroll down'), 'partial heard on desktop');
+      expect(await sendUpdate(1, { sessionId: connection.sessionId, surface: 'browser', tabId: tab2 }, grant2a))
+        .toMatchObject({ revision: 1, applied: true });
+      delegate(relay, 'desk-mid', 100);
+      await until(() => inputs.length === 1, 'desktop turn stays desktop at PI');
+      expect(offeredToDecision.at(-1)).not.toContain('browser_shared_page');
+      expect(browserDoCalls).toBe(0);
+      expect(piOrigins[0]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'desktop' });
+      expect(inputs[0]?.windowsVoiceTabShared).toBeUndefined();
+
+      // Case 2: desktop -> browser(tab2, grant2b) BETWEEN fast path and PI:
+      // must STILL stay pinned to desktop when PI starts.
+      expect(await sendUpdate(2, { sessionId: connection.sessionId, surface: 'desktop' }))
+        .toMatchObject({ revision: 2, applied: true });
+      onClassifyStart = async () => {
+        expect(await sendUpdate(3, { sessionId: connection.sessionId, surface: 'browser', tabId: tab2 }, grant2b))
+          .toMatchObject({ revision: 3, applied: true });
+      };
+      say(relay, 'desk-between-in', 'Check my day', 200, 300);
+      await until(() => heard(relay, 'Check my day'), 'partial heard before between-fast-path-and-PI switch');
+      delegate(relay, 'desk-between', 300);
+      await until(() => inputs.length === 2, 'desktop turn stays desktop after switch between fast path and PI');
+      expect(browserDoCalls).toBe(0);
+      expect(piOrigins[1]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'desktop' });
+      expect(inputs[1]?.windowsVoiceTabShared).toBeUndefined();
+
+      // Case 3: widget -> browser(tab2, grant2c) mid-utterance:
+      // must stay pinned to widget (never converted into a browser turn).
+      expect(await sendUpdate(4, { sessionId: connection.sessionId, surface: 'widget' }))
+        .toMatchObject({ revision: 4, applied: true });
+      say(relay, 'widget-mid-in', 'Scroll down', 400, 500);
+      await until(() => heard(relay, 'Scroll down'), 'partial heard on widget');
+      expect(await sendUpdate(5, { sessionId: connection.sessionId, surface: 'browser', tabId: tab2 }, grant2c))
+        .toMatchObject({ revision: 5, applied: true });
+      delegate(relay, 'widget-mid', 500);
+      await until(() => inputs.length === 3, 'widget turn stays widget at PI');
+      expect(offeredToDecision.at(-1)).not.toContain('browser_shared_page');
+      expect(browserDoCalls).toBe(0);
+      expect(piOrigins[2]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'widget' });
+
+      // Case 4: unshared browser(tab1) -> shared browser(tab1, grant1) mid-utterance:
+      // next-utterance rule forbids mid-utterance grant escalation; the NEXT utterance receives grant1.
+      expect(await sendUpdate(6, { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 }))
+        .toMatchObject({ revision: 6, applied: true });
+      say(relay, 'esc-mid-in', 'Scroll down', 600, 700);
+      await until(() => heard(relay, 'Scroll down'), 'partial heard on unshared tab1');
+      expect(await sendUpdate(7, { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 }, grant1))
+        .toMatchObject({ revision: 7, applied: true });
+      delegate(relay, 'esc-mid', 700);
+      await until(() => inputs.length === 4, 'unshared tab1 does not escalate mid-utterance');
+      expect(offeredToDecision.at(-1)).not.toContain('browser_shared_page');
+      expect(browserDoCalls).toBe(0);
+      expect(piOrigins[3]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1 });
+
+      // Next utterance starts on shared browser(tab1, grant1) -> runs fast-path shared action cleanly.
+      say(relay, 'next-shared-in', 'Scroll down', 800, 900);
+      await until(() => heard(relay, 'Scroll down'), 'next utterance on shared tab1');
+      delegate(relay, 'next-shared', 900);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'next-shared'), 'next utterance uses grant1');
+      expect(commentary(relay).find(e => e.delegation_id === 'next-shared')?.content)
+        .toBe('Scrolled down.');
+      expect(browserDoCalls).toBe(1);
+      expect(seenToolOrigins[0]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1, grant: grant1 });
+
+      // Case 5: shared browser(tab1, grant1) -> grant replacement browser(tab1, grant1b) mid-utterance:
+      // grant1 is revoked immediately and grant1b is NOT substituted mid-utterance; next utterance uses grant1b.
+      say(relay, 'sub-mid-in', 'Scroll again', 1000, 1100);
+      await until(() => heard(relay, 'Scroll again'), 'partial heard before grant replacement');
+      expect(await sendUpdate(8, { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 }, grant1b))
+        .toMatchObject({ revision: 8, applied: true });
+      delegate(relay, 'sub-mid', 1100);
+      await until(() => inputs.length === 5, 'replaced grant stripped without substitution');
+      expect(offeredToDecision.at(-1)).not.toContain('browser_shared_page');
+      expect(browserDoCalls).toBe(1);
+      expect(piOrigins[4]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1 });
+      expect(inputs[4]?.windowsVoiceTabShared).toBeUndefined();
+
+      // Case 6: shared browser(tab1, grant1b) -> unshared browser(tab1) mid-utterance -> revoked grant stripped.
+      say(relay, 'unshare-mid-in', 'Scroll once more', 1200, 1300);
+      await until(() => heard(relay, 'Scroll once more'), 'partial heard before unshare');
+      expect(await sendUpdate(9, { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 }))
+        .toMatchObject({ revision: 9, applied: true });
+      delegate(relay, 'unshare-mid', 1300);
+      await until(() => inputs.length === 6, 'unshared turn reaches PI without revoked grant');
+      expect(offeredToDecision.at(-1)).not.toContain('browser_shared_page');
+      expect(browserDoCalls).toBe(1);
+      expect(piOrigins[5]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1 });
+
+      // Case 7: shared browser(tab1, grant2) -> shared browser(tab2, grant3) mid-utterance:
+      // stays pinned to unshared tab1 (no retarget to tab2, no revoked grant2, no substituted grant3).
+      expect(await sendUpdate(10, { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 }, grant2))
+        .toMatchObject({ revision: 10, applied: true });
+      say(relay, 'switch-mid-in', 'Scroll this page', 1400, 1500);
+      await until(() => heard(relay, 'Scroll this page'), 'partial heard before tab switch');
+      expect(await sendUpdate(11, { sessionId: connection.sessionId, surface: 'browser', tabId: tab2 }, grant3))
+        .toMatchObject({ revision: 11, applied: true });
+      delegate(relay, 'switch-mid', 1500);
+      await until(() => inputs.length === 7, 'tab-switched turn preserves tab1 without revoked grant');
+      expect(offeredToDecision.at(-1)).not.toContain('browser_shared_page');
+      expect(browserDoCalls).toBe(1);
+      expect(piOrigins[6]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1 });
+      expect(inputs[6]?.windowsVoiceTabShared).toBeUndefined();
+
+      // Case 8: same-client SSE reconnect (`connection` closes, new SSE `connection2` connects with the same
+      // `windowsClientId` and posts snapshot) preserves the unchanged Voice tab grant (`grant3` on `tab2`) cleanly
+      // without revoking it, and delivers the next shared browser turn to `connection2`.
+      connection.close();
+      const connection2 = relay.broker.connect(relay.owner, () => true, false, lease);
+      relay.broker.updateSnapshot(relay.owner, connection2.sessionId, {
+        device: { kind: 'desktop' },
+        windows: [{ viewId: tab1, title: 'Tab 1' }, { viewId: tab2, title: 'Tab 2' }],
+        contextPanelOpen: true,
+      }, lease);
+      expect(await sendUpdate(12, { sessionId: connection2.sessionId, surface: 'browser', tabId: tab2 }, grant3))
+        .toMatchObject({ revision: 12, applied: true });
+      expect(relay.broker.windowsBrowser.isRevoked(grant3)).toBe(false);
+      say(relay, 'reconnect-shared-in', 'Scroll down', 1600, 1700);
+      await until(() => heard(relay, 'Scroll down'), 'utterance after same-client SSE reconnect');
+      delegate(relay, 'reconnect-shared', 1700);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'reconnect-shared'),
+        'reconnected SSE preserves unchanged grant3');
+      expect(commentary(relay).find(e => e.delegation_id === 'reconnect-shared')?.content)
+        .toBe('Scrolled down.');
+      expect(browserDoCalls).toBe(2);
+      expect(seenToolOrigins[1]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab2, grant: grant3 });
     }, 30_000);
 
     it('times a PI Voice turn on the relay clock, from the handover to PI to the spoken answer', async () => {
@@ -2107,6 +2677,1086 @@ describe('GPT-Live authoritative client events', () => {
         sinceLastMs: expect.any(Number), outputActive: true, piBusy: false, delegationPending: false,
       });
       expect(logs.join('')).not.toContain('Private');
+    }, 20_000);
+  });
+
+  describe('real /voice relay Windows v2 Decision integration (#2563)', () => {
+    const choiceAnswer = (choice: string, confidence = 0.99) => ({ type: 'choice' as const, choice, confidence });
+    const noulAnswer = (noul: number) => ({ type: 'noul' as const, noul });
+    const makeAnswers = (
+      req: ReflexDecisionRequestShape,
+      overrides: Record<string, unknown>,
+    ): { answers: Record<string, unknown> } => {
+      const answers: Record<string, unknown> = {};
+      for (const [key, q] of Object.entries(req.questions)) {
+        if (Object.hasOwn(overrides, key)) {
+          answers[key] = overrides[key];
+          continue;
+        }
+        const type = (q as { type?: string }).type;
+        if (type === 'noul') {
+          const positive = key === 'addressed' || key === 'whole_request' || key === 'complete_command' || key === 'win_app_single_action';
+          answers[key] = noulAnswer(positive ? 0.98 : 0.02);
+        } else if (type === 'choice') {
+          const criteria = (q as { criteria: Record<string, string> }).criteria;
+          const fallback = Object.hasOwn(criteria, 'none')
+            ? 'none'
+            : Object.hasOwn(criteria, 'unspecified')
+              ? 'unspecified'
+              : Object.hasOwn(criteria, 'main_agent')
+                ? 'main_agent'
+                : Object.keys(criteria)[0]!;
+          answers[key] = choiceAnswer(fallback, 0.98);
+        }
+      }
+      for (const [key, value] of Object.entries(overrides)) {
+        if (!Object.hasOwn(answers, key)) {
+          answers[key] = value;
+        }
+      }
+      return { answers };
+    };
+
+    const v2Snapshot: WorkspaceSnapshot = {
+      contextPanelOpen: false,
+      view: { page: 'home' },
+      device: { kind: 'desktop' },
+      windows: [{ viewId: 'win-notes', title: 'Notes', state: 'open', front: true }],
+      controlContext: {
+        version: 2,
+        revision: 'rev-voice-v2',
+        surface: 'home',
+        targets: [
+          { ref: 'dark_mode', label: 'Dark mode', actions: ['enable', 'disable'], checked: false },
+        ],
+        recent: [],
+        showData: [{ topic: 'steps', periods: ['today', 'week'] }],
+      },
+    };
+
+    it('routes v2 control, v2 show-data, v1 navigation, safe PC tool, separate PI analysis replay guard, ordinary conversation, and single-attempt 429/Microsoft-404/incomplete failure receipts through real /voice relay', async () => {
+      const writes: Array<{ id: string; role: string; text: string }> = [];
+      const store = {
+        createSession: async () => ({ id: '901', channel: 'voice', language: 'en', startedAt: new Date(), endedAt: null }),
+        endSession: async () => true,
+        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => {
+          const id = String(2000 + writes.length);
+          writes.push({ id, role: input.role, text: input.text });
+          return {
+            id,
+            sessionId: input.sessionId,
+            role: input.role,
+            text: input.text,
+            model: input.model,
+            at: new Date(),
+          } as ConversationMessage;
+        },
+      } as unknown as ConversationStore;
+
+      const decisionBodies: ReflexDecisionRequestShape[] = [];
+      let decisionFetchCalls = 0;
+      let nextDecisionHandler: (body: ReflexDecisionRequestShape) => Response = () => new Response('unset', { status: 500 });
+      const decisions = createDecisionResolver({
+        getProvider: async () => 'microsoft',
+        getJevApiKey: async () => undefined,
+        microsoft: {
+          hosts: [
+            'https://foundry-voice-a.services.ai.azure.com',
+            'https://foundry-voice-b.services.ai.azure.com',
+          ],
+          deployment: 'decision-1',
+          getToken: async () => 'ms-test-token',
+        },
+        fetcher: async (_url, init) => {
+          decisionFetchCalls += 1;
+          const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+          decisionBodies.push(body);
+          return nextDecisionHandler(body);
+        },
+      });
+      const reflexClassifier = createJevReflexClassifier(decisions.resolve, decisions.fetch);
+
+      const pcMediaCalls: Array<Record<string, unknown>> = [];
+      const pcMediaTool: RegisteredTool = {
+        name: 'pc_media',
+        moduleId: 'pc',
+        description: 'Control PC media playback',
+        inputSchema: { type: 'object', properties: { action: { type: 'string' } } },
+        reflexSafe: true,
+        execute: async (args) => {
+          pcMediaCalls.push(args as Record<string, unknown>);
+          return { ok: true, applied: true, action: (args as { action?: string }).action ?? 'play_pause' };
+        },
+      };
+
+      const healthQueryTool: RegisteredTool = {
+        name: 'health_query',
+        moduleId: 'health',
+        description: 'Health query stub',
+        inputSchema: { type: 'object', properties: {} },
+        execute: async () => ({
+          status: 'available',
+          items: [{ metric_date: new Date().toISOString().slice(0, 10), value: 6540 }],
+          coverage: {
+            returned: 1,
+            hasMore: false,
+            next: null,
+            sourceCompleteness: 'unknown' as const,
+          },
+        }),
+      };
+
+      const piInputs: ConversationAgentInput[] = [];
+      let duplicateVoicePiReplay: unknown;
+      let duplicateVoicePcMediaReplay: unknown;
+      const relay = await startRelay(
+        store,
+        {
+          async *stream(input) {
+            piInputs.push(input);
+            if (input.fastPathNote?.includes('pc_media')) {
+              duplicateVoicePcMediaReplay = await findChatReflexReplay(
+                input.messageId,
+                'pc_media',
+                { action: 'play_pause' },
+              );
+            }
+            if (input.fastPathNote?.includes('Windows v2 control')) {
+              duplicateVoicePiReplay = await findChatReflexReplay(
+                input.messageId,
+                'workspace_command',
+                { operation: 'control', ref: 'dark_mode', action: 'enable' },
+              );
+            }
+            yield 'PI voice answer.';
+          },
+        },
+        undefined,
+        {
+          reflexClassifier,
+          toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+          modules: [
+            { id: 'workspace-v2-voice', tools: [workspaceCommandTool], registerRoutes: async () => {} },
+            { id: 'pc', tools: [pcMediaTool], registerRoutes: async () => {} },
+            { id: 'health', tools: [healthQueryTool], registerRoutes: async () => {} },
+          ],
+        },
+      );
+
+      const lease = crypto.randomUUID();
+      const workspaceCommandsSent: WorkspaceCommand[] = [];
+      const connection = relay.broker.connect(
+        relay.owner,
+        (event, data) => {
+          if (event === 'workspace-command' && 'command' in data) {
+            const cmd = data.command as WorkspaceCommand;
+            workspaceCommandsSent.push(cmd);
+            setImmediate(() =>
+              relay.broker.acknowledge(
+                relay.owner,
+                connection.sessionId,
+                cmd.commandId,
+                true,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                lease,
+              ),
+            );
+          }
+          return true;
+        },
+        false,
+        lease,
+      );
+      expect(relay.broker.updateSnapshot(relay.owner, connection.sessionId, v2Snapshot, lease)).toBe(true);
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append',
+        audio: 'AAE=',
+        windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' },
+      }));
+      await until(() => relay.upstreamEvents.some(e => e.type === 'session.input_audio.append'), 'voice audio forwarded');
+
+      const send = (event: Record<string, unknown>) => relay.upstreamSockets[0]!.send(JSON.stringify(event));
+      const commentary = () => relay.upstreamEvents.filter(e => e.type === 'session.commentary.append');
+      let cursorMs = 0;
+      let eventSeq = 0;
+      const runUtterance = async (parts: string[], delegationId: string) => {
+        const before = commentary().length;
+        for (const delta of parts) {
+          eventSeq += 1;
+          send({
+            type: 'session.input_transcript.delta',
+            event_id: `ev-${eventSeq}`,
+            delta,
+            start_ms: cursorMs,
+            end_ms: cursorMs + 100,
+          });
+          cursorMs += 100;
+        }
+        eventSeq += 1;
+        send({
+          type: 'session.delegation.created',
+          event_id: `del-${eventSeq}`,
+          offset_ms: cursorMs,
+          delegation: { id: delegationId, target: 'client' },
+        });
+        cursorMs += 200;
+        await until(() => commentary().length > before, `commentary for ${delegationId}`);
+        return commentary().at(-1) as { delegation_id: string; content: string };
+      };
+
+      // 1. Multi-delta v2 control utterance (real #2553 non-streaming voice-final) -> single Decision call with
+      //    whole_request + target + win_app_route and NO complete_command, 1 dispatch, 0 PI calls.
+      nextDecisionHandler = (body) => {
+        expect(Object.hasOwn(body.questions, 'complete_command')).toBe(false);
+        expect(Object.hasOwn(body.questions, 'whole_request')).toBe(true);
+        expect(Object.hasOwn(body.questions, 'target')).toBe(true);
+        expect(Object.hasOwn(body.questions, 'win_app_route')).toBe(true);
+        return new Response(
+          JSON.stringify(makeAnswers(body, {
+            addressed: noulAnswer(0.99),
+            intent: choiceAnswer('action', 0.99),
+            target: choiceAnswer('main_agent', 0.96),
+            whole_request: noulAnswer(0.99),
+            win_app_route: choiceAnswer('control', 0.99),
+            win_app_control_action: choiceAnswer('enable', 0.99),
+            win_app_control_target: choiceAnswer('t_0', 0.99),
+          })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      };
+      const c1 = await runUtterance(['Turn on ', 'Dark mode'], 'del-v2-control');
+      expect(decisionFetchCalls).toBe(1);
+      expect(workspaceCommandsSent).toHaveLength(1);
+      expect(workspaceCommandsSent[0]).toMatchObject({ operation: 'control', ref: 'dark_mode', action: 'enable' });
+      expect(piInputs).toHaveLength(0);
+      expect(c1.delegation_id).toBe('del-v2-control');
+
+      // 2. v2 show-data (data) -> 1 Decision call, 1 health_query + 1 show-data dispatch, grounded commentary, 0 PI calls.
+      nextDecisionHandler = (body) =>
+        new Response(
+          JSON.stringify(makeAnswers(body, {
+            addressed: noulAnswer(0.99),
+            intent: choiceAnswer('question', 0.98),
+            target: choiceAnswer('main_agent', 0.96),
+            whole_request: noulAnswer(0.99),
+            complete_command: noulAnswer(0.99),
+            win_app_route: choiceAnswer('show_data', 0.99),
+            win_app_data_topic: choiceAnswer('steps', 0.99),
+            win_app_data_mode: choiceAnswer('data', 0.99),
+            win_app_data_period: choiceAnswer('today', 0.99),
+          })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      const c2 = await runUtterance(['Show my steps today'], 'del-v2-show-data');
+      expect(decisionFetchCalls).toBe(2);
+      expect(workspaceCommandsSent).toHaveLength(2);
+      expect(workspaceCommandsSent[1]).toMatchObject({ operation: 'show-data', topic: 'steps', period: 'today' });
+      expect(c2.content).toContain('6,540');
+      expect(piInputs).toHaveLength(0);
+
+      const selectBaseTarget = (
+        body: ReflexDecisionRequestShape,
+        matcher: (desc: string) => boolean,
+      ): Record<string, unknown> => {
+        const directCriteria = (body.questions.target as { criteria: Record<string, string> }).criteria;
+        const directKey = Object.entries(directCriteria).find(([, desc]) => matcher(desc))?.[0];
+        if (directKey) return { target: choiceAnswer(directKey, 0.99) };
+        for (const [qKey, q] of Object.entries(body.questions)) {
+          if (!qKey.startsWith('target_')) continue;
+          const criteria = (q as { criteria?: Record<string, string> }).criteria;
+          if (!criteria) continue;
+          const matchKey = Object.entries(criteria).find(([, desc]) => matcher(desc))?.[0];
+          if (matchKey) {
+            const domain = qKey.replace(/^target_/u, '').replace(/_\d+$/u, '');
+            return {
+              target: choiceAnswer(`group_${domain}`, 0.99),
+              [qKey]: choiceAnswer(matchKey, 0.99),
+            };
+          }
+        }
+        throw new Error(`No base target matched in questions: ${Object.keys(body.questions).join(', ')}`);
+      };
+
+      // 3. v1 navigation (win_app_route=noncommand, base target=navigate) -> 1 Decision call, 1 navigate command, 0 PI calls.
+      nextDecisionHandler = (body) =>
+        new Response(
+          JSON.stringify(makeAnswers(body, {
+            addressed: noulAnswer(0.99),
+            intent: choiceAnswer('action', 0.99),
+            ...selectBaseTarget(body, (desc) => desc.includes('"operation":"navigate"') && desc.includes('"page":"daily"')),
+            whole_request: noulAnswer(0.99),
+            complete_command: noulAnswer(0.99),
+            win_app_route: choiceAnswer('noncommand', 0.99),
+          })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      await runUtterance(['Go to Calendar'], 'del-v1-nav');
+      expect(decisionFetchCalls).toBe(3);
+      expect(workspaceCommandsSent).toHaveLength(3);
+      expect(workspaceCommandsSent[2]).toMatchObject({ operation: 'navigate', page: 'daily' });
+      expect(piInputs).toHaveLength(0);
+
+      // 4. Safe PC tool (pc_media) preserved after v2 dedup -> 1 Decision call, 1 pc_media execution, PI narrates via fastPathNote with replay guard blocking duplicate execution.
+      nextDecisionHandler = (body) =>
+        new Response(
+          JSON.stringify(makeAnswers(body, {
+            addressed: noulAnswer(0.99),
+            intent: choiceAnswer('action', 0.99),
+            ...selectBaseTarget(body, (desc) => desc.includes('"action":"play_pause"')),
+            whole_request: noulAnswer(0.99),
+            complete_command: noulAnswer(0.99),
+            win_app_route: choiceAnswer('noncommand', 0.99),
+          })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      await runUtterance(['Pause media'], 'del-pc-media');
+      expect(decisionFetchCalls).toBe(4);
+      expect(pcMediaCalls).toHaveLength(1);
+      expect(pcMediaCalls[0]).toMatchObject({ action: 'play_pause' });
+      expect(piInputs).toHaveLength(1);
+      expect(piInputs[0]?.fastPathNote).toContain('pc_media');
+      expect(duplicateVoicePcMediaReplay).toMatchObject({
+        tool: 'pc_media',
+        outcome: 'ok',
+      });
+
+      // 5. v2 control + separatePiAnalysisRequested=true -> 1 control dispatch, PI runs ONCE with fastPathNote, replay guard blocks duplicate workspace_command.
+      nextDecisionHandler = (body) =>
+        new Response(
+          JSON.stringify(makeAnswers(body, {
+            addressed: noulAnswer(0.99),
+            intent: choiceAnswer('action', 0.99),
+            target: choiceAnswer('main_agent', 0.96),
+            whole_request: noulAnswer(0.96),
+            complete_command: noulAnswer(0.99),
+            win_app_route: choiceAnswer('control', 0.99),
+            win_app_control_action: choiceAnswer('enable', 0.99),
+            win_app_control_target: choiceAnswer('t_0', 0.99),
+            win_app_pi_analysis: noulAnswer(0.95),
+          })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      const c5 = await runUtterance(['Turn on Dark mode and tell me why OLED likes dark mode'], 'del-v2-pi-analysis');
+      expect(decisionFetchCalls).toBe(5);
+      expect(workspaceCommandsSent).toHaveLength(4);
+      expect(piInputs).toHaveLength(2);
+      expect(piInputs[1]?.fastPathNote).toContain('Windows v2 control');
+      expect(duplicateVoicePiReplay).toMatchObject({
+        tool: 'workspace_command',
+        outcome: 'refused',
+        result: expect.objectContaining({ refused: expect.stringContaining('Not repeated') }),
+      });
+      expect(c5.content).toBe('PI voice answer.');
+
+      // 6. Ordinary conversation (win_app_route=noncommand, target=main_agent) -> reaches PI normally.
+      nextDecisionHandler = (body) =>
+        new Response(
+          JSON.stringify(makeAnswers(body, {
+            addressed: noulAnswer(0.99),
+            intent: choiceAnswer('question', 0.98),
+            target: choiceAnswer('main_agent', 0.99),
+            whole_request: noulAnswer(0.99),
+            complete_command: noulAnswer(0.99),
+            win_app_route: choiceAnswer('noncommand', 0.99),
+          })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      const c6 = await runUtterance(['What is the weather on Mars?'], 'del-ordinary');
+      expect(decisionFetchCalls).toBe(6);
+      expect(workspaceCommandsSent).toHaveLength(4);
+      expect(piInputs).toHaveLength(3);
+      expect(c6.content).toBe('PI voice answer.');
+
+      // 7. HTTP 429 on eligible v2 turn -> EXACTLY 1 attempt (zero retry), typed failure commentary, 0 dispatches, 0 PI fallback.
+      nextDecisionHandler = () => new Response('rate limited', { status: 429, headers: { 'retry-after': '0' } });
+      const c7 = await runUtterance(['Turn on Dark mode'], 'del-429');
+      expect(decisionFetchCalls).toBe(7);
+      expect(workspaceCommandsSent).toHaveLength(4);
+      expect(piInputs).toHaveLength(3);
+      expect(c7.content.toLowerCase()).toContain('rate limited');
+
+      // 8. Microsoft multi-host HTTP 404 on eligible v2 turn -> EXACTLY 1 attempt (no host fallback loop), typed 404 commentary, 0 PI fallback.
+      nextDecisionHandler = () => new Response('not found', { status: 404 });
+      const c8 = await runUtterance(['Turn on Dark mode'], 'del-ms-404');
+      expect(decisionFetchCalls).toBe(8);
+      expect(workspaceCommandsSent).toHaveLength(4);
+      expect(piInputs).toHaveLength(3);
+      expect(c8.content).toContain('nothing was changed');
+
+      // 9. Incomplete Voice final (complete_command = 0.10) -> 1 attempt, 0 dispatches, hands off to PI as noncommand (incomplete_voice_command).
+      nextDecisionHandler = (body) =>
+        new Response(
+          JSON.stringify(makeAnswers(body, {
+            addressed: noulAnswer(0.99),
+            intent: choiceAnswer('action', 0.99),
+            target: choiceAnswer('main_agent', 0.96),
+            whole_request: noulAnswer(0.99),
+            complete_command: noulAnswer(0.10),
+            win_app_route: choiceAnswer('control', 0.99),
+            win_app_control_action: choiceAnswer('enable', 0.99),
+            win_app_control_target: choiceAnswer('t_0', 0.99),
+          })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      const c9 = await runUtterance(['Turn on Dark...'], 'del-incomplete');
+      expect(decisionFetchCalls).toBe(9);
+      expect(workspaceCommandsSent).toHaveLength(4);
+      expect(piInputs).toHaveLength(4);
+      expect(c9.content).toBe('PI voice answer.');
+
+      // 10. Contradicted Voice final (contradicted_action != none) -> 1 attempt, terminal refusal commentary, 0 dispatches, 0 PI fallback.
+      nextDecisionHandler = (body) =>
+        new Response(
+          JSON.stringify(makeAnswers(body, {
+            addressed: noulAnswer(0.99),
+            intent: choiceAnswer('action', 0.99),
+            target: choiceAnswer('main_agent', 0.96),
+            whole_request: noulAnswer(0.99),
+            complete_command: noulAnswer(0.99),
+            win_app_route: choiceAnswer('control', 0.99),
+            win_app_control_action: choiceAnswer('enable', 0.99),
+            win_app_control_target: choiceAnswer('t_0', 0.99),
+            contradicted_action: choiceAnswer('action_0', 0.96),
+          })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      const c10 = await runUtterance(['Turn on Dark mode, actually never mind'], 'del-contradicted');
+      expect(decisionFetchCalls).toBe(10);
+      expect(workspaceCommandsSent).toHaveLength(4);
+      expect(piInputs).toHaveLength(4);
+      expect(c10.content).toContain('nothing was changed');
+    }, 30_000);
+
+    it('proves real /voice WebSocket relay for legacy v1, v2 degraded failure (bad JSON/404/429 -> 1 POST, 0 PI), and v2 cancellation/takeover without poisoning replacement', async () => {
+      const writes: Array<{ id: string; role: string; text: string }> = [];
+      const store = {
+        createSession: async () => ({ id: '902', channel: 'voice', language: 'en', startedAt: new Date(), endedAt: null }),
+        endSession: async () => true,
+        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => {
+          const id = String(3000 + writes.length);
+          writes.push({ id, role: input.role, text: input.text });
+          return {
+            id,
+            sessionId: input.sessionId,
+            role: input.role,
+            text: input.text,
+            model: input.model,
+            at: new Date(),
+          } as ConversationMessage;
+        },
+      } as unknown as ConversationStore;
+      let decisionFetchCalls = 0;
+      let nextDecisionHandler: (
+        body: ReflexDecisionRequestShape,
+        signal?: AbortSignal | null,
+      ) => Promise<Response> | Response = () => {
+        throw new Error('Unexpected decision fetch');
+      };
+
+      const decisions = createDecisionResolver({
+        getProvider: async () => 'microsoft',
+        getJevApiKey: async () => undefined,
+        microsoft: {
+          hosts: [
+            'https://jarvis-voice-unit.services.ai.azure.com',
+            'https://jarvis-voice-unit.cognitiveservices.azure.com',
+          ],
+          deployment: 'decision-1',
+          getToken: async () => 'foundry-token',
+        },
+        fetcher: async (_url, init) => {
+          decisionFetchCalls += 1;
+          const body = JSON.parse(String(init?.body ?? '{}')) as ReflexDecisionRequestShape;
+          return nextDecisionHandler(body, init?.signal);
+        },
+      });
+      const reflexClassifier = createJevReflexClassifier(
+        decisions.resolve,
+        decisions.fetch,
+        undefined,
+        decisions.singleAttemptFetch,
+      );
+
+      const piInputs: ConversationAgentInput[] = [];
+      const workspaceCommandsSent: WorkspaceCommand[] = [];
+
+      // 1. Legacy v1 client on real /voice relay: Foundry multi-host 404 -> strictly 1 POST (Windows scoped), falls back to PI gracefully.
+      {
+        const v1Relay = await startRelay(
+          store,
+          {
+            async *stream(input) {
+              piInputs.push(input);
+              yield 'PI fallback voice answer.';
+            },
+          },
+          undefined,
+          {
+            reflexClassifier,
+            toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+            modules: [{ id: 'workspace-v1-voice-e2e', tools: [workspaceCommandTool], registerRoutes: async () => {} }],
+          },
+        );
+        const v1Lease = crypto.randomUUID();
+        const v1Conn = v1Relay.broker.connect(
+          v1Relay.owner,
+          (event, data) => {
+            if (event === 'workspace-command' && 'command' in data) {
+              const cmd = data.command as WorkspaceCommand;
+              workspaceCommandsSent.push(cmd);
+              setImmediate(() =>
+                v1Relay.broker.acknowledge(v1Relay.owner, v1Conn.sessionId, cmd.commandId, true, undefined, undefined, undefined, undefined, v1Lease),
+              );
+            }
+            return true;
+          },
+          false,
+          v1Lease,
+        );
+        v1Relay.broker.updateSnapshot(
+          v1Relay.owner,
+          v1Conn.sessionId,
+          {
+            contextPanelOpen: false,
+            view: { page: 'home' },
+            device: { kind: 'desktop' },
+            windows: [],
+            controlContext: {
+              revision: 'v1-rev-1',
+              surface: 'home',
+              targets: [{ ref: 'btn_focus', label: 'Focus', actions: ['select'] }],
+              recent: [],
+            },
+          },
+          v1Lease,
+        );
+        v1Relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+        v1Relay.browser.send(
+          JSON.stringify({
+            type: 'jarvis.voice.input_audio.append',
+            audio: 'AAE=',
+            windowsOrigin: { sessionId: v1Conn.sessionId, surface: 'desktop' },
+          }),
+        );
+        await until(() => v1Relay.upstreamEvents.some((e) => e.type === 'session.input_audio.append'), 'v1 voice audio forwarded');
+
+        nextDecisionHandler = () => new Response('not found', { status: 404 });
+        const sendV1 = (event: Record<string, unknown>) => v1Relay.upstreamSockets[0]!.send(JSON.stringify(event));
+        sendV1({ type: 'session.input_transcript.delta', event_id: 'ev-v1-1', delta: 'Tell me a quick fact', start_ms: 0, end_ms: 100 });
+        sendV1({ type: 'session.delegation.created', event_id: 'del-v1-1', offset_ms: 100, delegation: { id: 'del-v1-404', target: 'client' } });
+        await until(() => v1Relay.upstreamEvents.some((e) => e.type === 'session.commentary.append'), 'v1 commentary');
+        const v1Res = v1Relay.upstreamEvents.filter((e) => e.type === 'session.commentary.append').at(-1) as { content: string };
+        expect(decisionFetchCalls).toBe(1);
+        expect(piInputs).toHaveLength(1);
+        expect(v1Res.content).toBe('PI fallback voice answer.');
+      }
+
+      // 2–4. v2 client on real /voice relay: degraded failure (bad JSON, Foundry multi-host 404) + real delegation cancellation/takeover.
+      const relay = await startRelay(
+        store,
+        {
+          async *stream(input) {
+            piInputs.push(input);
+            yield 'PI fallback voice answer.';
+          },
+        },
+        undefined,
+        {
+          reflexClassifier,
+          toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+          modules: [{ id: 'workspace-v2-voice-e2e', tools: [workspaceCommandTool], registerRoutes: async () => {} }],
+        },
+      );
+
+      const v2Lease = crypto.randomUUID();
+      const v2Conn = relay.broker.connect(
+        relay.owner,
+        (event, data) => {
+          if (event === 'workspace-command' && 'command' in data) {
+            const cmd = data.command as WorkspaceCommand;
+            workspaceCommandsSent.push(cmd);
+            setImmediate(() =>
+              relay.broker.acknowledge(relay.owner, v2Conn.sessionId, cmd.commandId, true, undefined, undefined, undefined, undefined, v2Lease),
+            );
+          }
+          return true;
+        },
+        false,
+        v2Lease,
+      );
+      relay.broker.updateSnapshot(relay.owner, v2Conn.sessionId, v2Snapshot, v2Lease);
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.browser.send(
+        JSON.stringify({
+          type: 'jarvis.voice.input_audio.append',
+          audio: 'AAE=',
+          windowsOrigin: { sessionId: v2Conn.sessionId, surface: 'desktop' },
+        }),
+      );
+      await until(() => relay.upstreamEvents.some((e) => e.type === 'session.input_audio.append'), 'v2 voice audio forwarded');
+
+      const send = (event: Record<string, unknown>) => relay.upstreamSockets[0]!.send(JSON.stringify(event));
+      const commentary = () => relay.upstreamEvents.filter((e) => e.type === 'session.commentary.append');
+      let cursorMs = 0;
+      let eventSeq = 0;
+      const runUtterance = async (text: string, delegationId: string) => {
+        const before = commentary().length;
+        eventSeq += 1;
+        send({
+          type: 'session.input_transcript.delta',
+          event_id: `ev-e2e-${eventSeq}`,
+          delta: text,
+          start_ms: cursorMs,
+          end_ms: cursorMs + 100,
+        });
+        cursorMs += 100;
+        eventSeq += 1;
+        send({
+          type: 'session.delegation.created',
+          event_id: `del-e2e-${eventSeq}`,
+          offset_ms: cursorMs,
+          delegation: { id: delegationId, target: 'client' },
+        });
+        cursorMs += 200;
+        await until(() => commentary().length > before, `commentary for ${delegationId}`);
+        return commentary().at(-1) as { delegation_id: string; content: string };
+      };
+
+      // 2. v2 degraded oversized prompt (exceeds real 32 KiB cap for full v2 augmentation) + bad JSON -> strictly 1 POST, 0 PI fallback, explicit truthful error.
+      const longDegradedSpeech = `Turn on Dark mode ${'note '.repeat(3600)}`;
+      nextDecisionHandler = (body) => {
+        expect(Object.hasOwn(body.questions, 'win_app_route')).toBe(true);
+        expect(Object.hasOwn(body.questions, 'win_app_control_action')).toBe(false);
+        return new Response('{bad json', { status: 200, headers: { 'content-type': 'application/json' } });
+      };
+      const degradedBadJson = await runUtterance(longDegradedSpeech, 'del-v2-degraded-json');
+      expect(decisionFetchCalls).toBe(2);
+      expect(piInputs).toHaveLength(1);
+      expect(workspaceCommandsSent).toHaveLength(0);
+      expect(degradedBadJson.content).toContain('nothing was changed');
+
+      // 3. v2 degraded Foundry multi-host 404 + 429 -> strictly 1 POST each, 0 PI fallback, explicit truthful error.
+      nextDecisionHandler = () => new Response('not found', { status: 404 });
+      const degraded404 = await runUtterance(longDegradedSpeech, 'del-v2-degraded-404');
+      expect(decisionFetchCalls).toBe(3);
+      expect(piInputs).toHaveLength(1);
+      expect(degraded404.content).toContain('nothing was changed');
+
+      nextDecisionHandler = () => new Response('rate limited', { status: 429 });
+      const degraded429 = await runUtterance(longDegradedSpeech, 'del-v2-degraded-429');
+      expect(decisionFetchCalls).toBe(4);
+      expect(piInputs).toHaveLength(1);
+      expect(degraded429.content).toContain('nothing was changed');
+
+      // 4. v2 cancellation + replacement on same relay:
+      //    First delegation starts slow Decision call; a replacement delegation with transcript aborts the first
+      //    delegation mid-flight and runs the replacement cleanly with 1 dispatch and 0 poisoning.
+      let firstDecisionStarted = false;
+      let firstAborted = false;
+      nextDecisionHandler = (_body, signal) => {
+        firstDecisionStarted = true;
+        return new Promise<Response>((_resolve, reject) => {
+          signal?.addEventListener(
+            'abort',
+            () => {
+              firstAborted = true;
+              reject(new DOMException('aborted', 'AbortError'));
+            },
+            { once: true },
+          );
+        });
+      };
+      eventSeq += 1;
+      send({
+        type: 'session.input_transcript.delta',
+        event_id: `ev-cancel-${eventSeq}`,
+        delta: 'Turn on Dark mode',
+        start_ms: cursorMs,
+        end_ms: cursorMs + 100,
+      });
+      cursorMs += 100;
+      eventSeq += 1;
+      send({
+        type: 'session.delegation.created',
+        event_id: `del-cancel-${eventSeq}`,
+        offset_ms: cursorMs,
+        delegation: { id: 'del-v2-cancel-first', target: 'client' },
+      });
+      cursorMs += 200;
+      await until(() => firstDecisionStarted, 'first v2 decision started');
+
+      nextDecisionHandler = (body) =>
+        new Response(
+          JSON.stringify(
+            makeAnswers(body, {
+              addressed: noulAnswer(0.99),
+              intent: choiceAnswer('action', 0.99),
+              target: choiceAnswer('main_agent', 0.96),
+              whole_request: noulAnswer(0.99),
+              win_app_route: choiceAnswer('control', 0.99),
+              win_app_control_action: choiceAnswer('enable', 0.99),
+              win_app_control_target: choiceAnswer('t_0', 0.99),
+            }),
+          ),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      const replaced = await runUtterance('Turn on Dark mode', 'del-v2-replacement');
+      expect(firstAborted).toBe(true);
+      expect(replaced.delegation_id).toBe('del-v2-replacement');
+      expect(decisionFetchCalls).toBe(6);
+      expect(workspaceCommandsSent).toHaveLength(1);
+      expect(workspaceCommandsSent[0]).toMatchObject({ operation: 'control', ref: 'dark_mode', action: 'enable' });
+      expect(piInputs).toHaveLength(1);
+    }, 30_000);
+
+    it('pins starting dispatchOrigin while revoking mid-utterance windowsTabGrant and records group.id in app.windowsAppTurnLedger for once-only replay protection', async () => {
+      const writes: Array<{ id: string; role: string; text: string }> = [];
+      const store = {
+        createSession: async () => ({ id: '903', channel: 'voice', language: 'en', startedAt: new Date(), endedAt: null }),
+        endSession: async () => true,
+        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => {
+          const id = String(4000 + writes.length);
+          writes.push({ id, role: input.role, text: input.text });
+          return {
+            id,
+            sessionId: input.sessionId,
+            role: input.role,
+            text: input.text,
+            model: input.model,
+            at: new Date(),
+          } as ConversationMessage;
+        },
+      } as unknown as ConversationStore;
+
+      const logs: string[] = [];
+      const decisionBodies: ReflexDecisionRequestShape[] = [];
+      const decisions = createDecisionResolver({
+        getProvider: async () => 'jev',
+        getJevApiKey: async () => 'test-key',
+        fetcher: async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+          decisionBodies.push(body);
+          return new Response(
+            JSON.stringify(
+              makeAnswers(body, {
+                addressed: noulAnswer(0.99),
+                intent: choiceAnswer('action', 0.99),
+                target: choiceAnswer('main_agent', 0.96),
+                whole_request: noulAnswer(0.99),
+                win_app_route: choiceAnswer('control', 0.99),
+                win_app_control_action: choiceAnswer('enable', 0.99),
+                win_app_control_target: choiceAnswer('t_0', 0.99),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+      const reflexClassifier = createJevReflexClassifier(decisions.resolve, decisions.fetch);
+
+      const piInputs: ConversationAgentInput[] = [];
+      const relay = await startRelay(
+        store,
+        {
+          async *stream(input) {
+            piInputs.push(input);
+            yield 'PI fallback.';
+          },
+        },
+        logs,
+        {
+          reflexClassifier,
+          toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+          modules: [{ id: 'workspace-v2-voice', tools: [workspaceCommandTool], registerRoutes: async () => {} }],
+        },
+      );
+
+      const lease = crypto.randomUUID();
+      const grantA = crypto.randomUUID();
+      const tabId = `web-${crypto.randomUUID()}`;
+      const workspaceCommandsSent: WorkspaceCommand[] = [];
+      const connection = relay.broker.connect(
+        relay.owner,
+        (event, data) => {
+          if (event === 'workspace-command' && 'command' in data) {
+            const cmd = data.command as WorkspaceCommand;
+            workspaceCommandsSent.push(cmd);
+            setImmediate(() =>
+              relay.broker.acknowledge(
+                relay.owner,
+                connection.sessionId,
+                cmd.commandId,
+                true,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                lease,
+              ),
+            );
+          }
+          return true;
+        },
+        false,
+        lease,
+      );
+      const snapshotWithTab: WorkspaceSnapshot = {
+        ...v2Snapshot,
+        windows: [...v2Snapshot.windows, { viewId: tabId, title: 'Docs', state: 'open' }],
+      };
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId, snapshotWithTab, lease);
+
+      // Start call bound to browser tab + grantA.
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append',
+        audio: 'AAE=',
+        windowsOrigin: { sessionId: connection.sessionId, surface: 'browser', tabId },
+        windowsTabGrant: grantA,
+      }));
+      await until(() => relay.upstreamEvents.some(e => e.type === 'session.input_audio.append'), 'voice audio forwarded');
+      expect(relay.broker.windowsBrowser.isRevoked(grantA)).toBe(false);
+
+      const send = (event: Record<string, unknown>) => relay.upstreamSockets[0]!.send(JSON.stringify(event));
+      const commentary = () => relay.upstreamEvents.filter(e => e.type === 'session.commentary.append');
+
+      // Start utterance 1 under browser + grantA, then revoke grantA mid-utterance via jarvis.voice.windows.context
+      // before the delegation quiet window completes!
+      send({
+        type: 'session.input_transcript.delta',
+        event_id: 'ev-rev-1',
+        delta: 'Turn on Dark mode',
+        start_ms: 0,
+        end_ms: 100,
+      });
+      send({
+        type: 'session.delegation.created',
+        event_id: 'del-rev-1',
+        offset_ms: 150,
+        delegation: { id: 'del-v2-revoke', target: 'client' },
+      });
+      await settle(liveSockets);
+
+      // Mid-utterance context update switches to desktop (dropping grantA -> immediate revocation).
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.windows.context',
+        revision: 1,
+        windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' },
+      }));
+      await until(
+        () => relay.received.some((e) => e.type === 'jarvis.voice.windows.context.result' && e.revision === 1),
+        'context update ack',
+      );
+      expect(relay.broker.windowsBrowser.isRevoked(grantA)).toBe(true);
+
+      await until(() => commentary().length >= 1, 'commentary for del-v2-revoke');
+
+      // Utterance 1 kept pinned starting surface 'browser' while stripping revoked grantA (windows_tab_shared === false).
+      expect(decisionBodies).toHaveLength(1);
+      expect(decisionBodies[0]!.state.windows_surface).toBe('browser');
+      expect(decisionBodies[0]!.state.windows_tab_shared).toBe(false);
+      expect((decisionBodies[0]!.questions.whole_request as { instructions: string }).instructions).toBe(
+        WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS,
+      );
+      expect(workspaceCommandsSent).toHaveLength(1);
+      expect(workspaceCommandsSent[0]).toMatchObject({ operation: 'control', ref: 'dark_mode', action: 'enable' });
+      expect(piInputs).toHaveLength(0);
+
+      // Extract the real group.id from the relay's voice.pi_turn_started log and verify app.windowsAppTurnLedger recorded it.
+      const turnStartedLog = logs
+        .map((line) => { try { return JSON.parse(line) as Record<string, unknown>; } catch { return null; } })
+        .find((entry) => entry?.msg === 'voice.pi_turn_started' && entry.delegationId === 'del-v2-revoke');
+      expect(typeof turnStartedLog?.groupId).toBe('string');
+      const groupId1 = String(turnStartedLog!.groupId);
+
+      const pinnedOrigin: WindowsTurnOrigin = {
+        clientId: lease,
+        ownerId: relay.owner,
+        surface: 'browser',
+        tabId,
+      };
+      const fakeReq = {
+        principal: { objectId: relay.owner },
+        server: relay.app,
+      } as unknown as Parameters<typeof lookupSequentialWindowsAppDecisionOutcome>[0];
+      const ledgerHit = windowsTurn.run(pinnedOrigin, () =>
+        lookupSequentialWindowsAppDecisionOutcome(fakeReq, {
+          text: 'Turn on Dark mode',
+          channel: 'voice',
+          voiceMode: 'final',
+          turnId: groupId1,
+          origin: pinnedOrigin,
+          turnLedger: relay.app.windowsAppTurnLedger,
+        }),
+      );
+      expect(ledgerHit.status).toBe('replay');
+      if (ledgerHit.status === 'replay') {
+        expect(ledgerHit.outcome.kind).toBe('control_applied');
+        expect(ledgerHit.outcome.dispatched).toBe(true);
+      }
+
+      // Utterance 2 picks up the new 'desktop' context + fresh group.id and executes cleanly once.
+      send({
+        type: 'session.input_transcript.delta',
+        event_id: 'ev-rev-2',
+        delta: 'Turn on Dark mode',
+        start_ms: 400,
+        end_ms: 500,
+      });
+      send({
+        type: 'session.delegation.created',
+        event_id: 'del-rev-2',
+        offset_ms: 550,
+        delegation: { id: 'del-v2-after-revoke', target: 'client' },
+      });
+      await until(() => commentary().length >= 2, 'commentary for del-v2-after-revoke');
+      expect(decisionBodies).toHaveLength(2);
+      expect(decisionBodies[1]!.state.windows_surface).toBe('desktop');
+      expect(decisionBodies[1]!.state.windows_tab_shared).toBe(false);
+      expect(workspaceCommandsSent).toHaveLength(2);
+      const turnStartedLog2 = logs
+        .map((line) => { try { return JSON.parse(line) as Record<string, unknown>; } catch { return null; } })
+        .find((entry) => entry?.msg === 'voice.pi_turn_started' && entry.delegationId === 'del-v2-after-revoke');
+      expect(typeof turnStartedLog2?.groupId).toBe('string');
+      expect(turnStartedLog2?.groupId).not.toBe(groupId1);
+    }, 30_000);
+
+    it('stops active shared-tab continuous scrolling promptly on Voice without extra inspect or duplicate stop on delegation', async () => {
+      const writes: Array<{ id: string; role: string; text: string }> = [];
+      const store = {
+        createSession: async () => ({ id: '904', channel: 'voice', language: 'en', startedAt: new Date(), endedAt: null }),
+        endSession: async () => true,
+        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => {
+          const id = String(5000 + writes.length);
+          writes.push({ id, role: input.role, text: input.text });
+          return {
+            id,
+            sessionId: input.sessionId,
+            role: input.role,
+            text: input.text,
+            model: input.model,
+            at: new Date(),
+          } as ConversationMessage;
+        },
+      } as unknown as ConversationStore;
+
+      const piInputs: ConversationAgentInput[] = [];
+      const browserOps: WindowsBrowserFrame[] = [];
+      let classifyCalls = 0;
+      const relay = await startRelay(
+        store,
+        {
+          async *stream(input) {
+            piInputs.push(input);
+            yield 'PI voice answer.';
+          },
+        },
+        [],
+        {
+          reflexClassifier: {
+            classify: async (_text, targets) => {
+              classifyCalls += 1;
+              return {
+                addressed: true,
+                intent: 'action',
+                confidence: 0.98,
+                needsConfirmation: false,
+                wholeRequest: true,
+                completeCommand: true,
+                target: targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null,
+              };
+            },
+          },
+          toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+          modules: [
+            createBrowserAgentModule(createBrowserAgent(
+              { decide: async () => ({ operation: 'scroll_stop', confidence: 0.96, completesGoal: true }) },
+              { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+            )),
+          ],
+        },
+      );
+
+      const lease = crypto.randomUUID();
+      const grant = crypto.randomUUID();
+      const tabId = `web-${crypto.randomUUID()}`;
+      const conn = relay.broker.connect(relay.owner, () => true, false, lease);
+      relay.broker.updateSnapshot(relay.owner, conn.sessionId, {
+        device: { kind: 'desktop' },
+        windows: [{ viewId: tabId, title: 'DR', state: 'open' }],
+        contextPanelOpen: false,
+      } as WorkspaceSnapshot, lease);
+      relay.broker.windowsBrowser.connect(relay.owner, conn.sessionId, (frame) => {
+        if (frame.kind === 'cancel') return true;
+        browserOps.push(frame);
+        setImmediate(() => {
+          relay.broker.windowsBrowser.receipt(relay.owner, conn.sessionId, frame.id, frame.tabId, true, {
+            acted: true,
+            action: 'scroll',
+            scrollState: 'stopped',
+          });
+        });
+        return true;
+      });
+      const activeOrigin: WindowsTurnOrigin = { ownerId: relay.owner, clientId: lease, surface: 'browser', tabId, grant };
+      relay.broker.recordWindowsBrowserSnapshot(activeOrigin, tabId, {
+        supportsContinuousScroll: true,
+        snapshotId: 'voice-snap-1',
+        url: 'https://www.dr.dk/',
+      });
+      relay.broker.recordWindowsBrowserScrollAct(activeOrigin, tabId, {
+        mode: 'continuous',
+        direction: 'down',
+        scrollState: 'running',
+      });
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append',
+        audio: 'AAE=',
+        windowsOrigin: { sessionId: conn.sessionId, surface: 'browser', tabId },
+        windowsTabGrant: grant,
+      }));
+      await until(() => relay.upstreamEvents.some((e) => e.type === 'session.input_audio.append'), 'voice audio forwarded');
+
+      const send = (event: Record<string, unknown>) => relay.upstreamSockets[0]!.send(JSON.stringify(event));
+      const commentary = () => relay.upstreamEvents.filter((e) => e.type === 'session.commentary.append');
+
+      send({
+        type: 'session.input_transcript.delta',
+        event_id: 'ev-stop-1',
+        delta: 'Stop',
+        start_ms: 0,
+        end_ms: 100,
+      });
+      send({
+        type: 'session.delegation.created',
+        event_id: 'del-stop-1',
+        offset_ms: 150,
+        delegation: { id: 'del-voice-scroll-stop', target: 'client' },
+      });
+
+      await until(() => commentary().length >= 1, 'voice scroll stop commentary');
+      // Exactly 1 zero-inspect stop act (no duplicate stop and no per-tab concurrency collision) and 0 PI calls!
+      expect(browserOps).toHaveLength(1);
+      expect(browserOps[0]).toMatchObject({
+        kind: 'act',
+        tabId,
+        input: { tabId, snapshotId: 'voice-snap-1', action: 'scroll', mode: 'stop' },
+      });
+      expect(classifyCalls).toBe(1);
+      expect(piInputs).toHaveLength(0);
+      expect(commentary()[0]).toMatchObject({
+        delegation_id: 'del-voice-scroll-stop',
+        content: 'Stopped scrolling.',
+      });
+      expect(relay.broker.windowsBrowserScrollState(activeOrigin, tabId)?.continuousScrollActive).toBe(false);
     }, 20_000);
   });
 });

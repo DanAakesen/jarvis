@@ -27,6 +27,16 @@ export function isFastPathToolCall(request: FastifyRequest): boolean {
   return request.principal.objectId.toLowerCase() === request.server.ownerObjectId.toLowerCase();
 }
 
+/**
+ * True when the current async execution is inside a model-issued tool call (`runModelToolCall`),
+ * regardless of whether the caller passed the original Fastify request or a derived/wrapped object
+ * (`Object.create(request)`, `Proxy`, shallow copy). Use this for denial guards; keep
+ * `isJarvisToolCall(request)` strict for privilege grants.
+ */
+export function isModelToolCallScopeActive(): boolean {
+  return modelToolCall.getStore() !== undefined;
+}
+
 /** True for Jarvis' agent identity, or for a model-issued call made on behalf of the authenticated workspace owner. */
 export function isJarvisToolCall(request: FastifyRequest): boolean {
   if (request.agentPrincipal) return true;

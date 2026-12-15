@@ -18,6 +18,14 @@ type Pending = {
   settle: (success: boolean, value?: unknown, ended?: Ended) => void;
   cancel: () => void;
 };
+export interface SharedTabScrollState {
+  readonly supportsContinuousScroll: boolean;
+  readonly snapshotId: string;
+  readonly url: string;
+  readonly lastScrollDirection?: 'up' | 'down';
+  readonly continuousScrollActive: boolean;
+}
+
 /** How an operation ended without its receipt, for the bounded diagnostic line. */
 type Ended = 'receipt' | 'timeout' | 'cancelled' | 'revoked' | 'disconnected';
 /** The fixed not-performed codes a receipt may carry; anything else is logged only as `failed`. */
@@ -25,6 +33,10 @@ const receiptReasons = new Set(['sharing_ended', 'widget_mode', 'tab_limit', 'pa
   'action_unavailable', 'tab_exists', 'page_changed', 'confirmation_required', 'covered', 'blocked']);
 /** Grants a Voice call revoked (unshared, switched, refused or ended), kept only to refuse their late use. */
 const maxRevokedGrants = 256;
+/** Bounded per-(owner, session, tabId, grant) shared-tab scroll capability and snapshot cache. */
+const maxScrollStates = 64;
+
+export const internalBrowserActionUnavailableMessage = 'That action is not available in this internal browser tab.';
 
 function notPerformedReasonError(value: unknown): ToolRefusal | ToolFailure | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
@@ -44,7 +56,7 @@ function notPerformedReasonError(value: unknown): ToolRefusal | ToolFailure | un
     case 'invalid_address':
       return new ToolRefusal('The internal browser rejected that web address.');
     case 'action_unavailable':
-      return new ToolRefusal('That action is not available in this internal browser tab.');
+      return new ToolRefusal(internalBrowserActionUnavailableMessage);
     case 'tab_exists':
       return new ToolRefusal('That internal browser tab already exists.');
     case 'page_changed':
@@ -65,12 +77,123 @@ export class WindowsBrowserChannel {
   private readonly connections = new Map<string, { owner: string; send: Sender }>();
   private readonly pending = new Map<string, Pending>();
   private readonly revoked = new Set<string>();
+  private readonly scrollStates = new Map<string, SharedTabScrollState & { owner: string; session: string; tabId: string; grant: string }>();
   /**
    * Set to the app's logger when the app builds the broker. One line per operation: its fixed kind, how it ended (`ok`, a fixed receipt code,
    * `failed`, `timeout`, `cancelled`, `revoked`, `disconnected` or `unsent`) and how long it took; never an address, tab,
    * grant, page content or free text (#2553).
    */
   log?: Pick<FastifyBaseLogger, 'info'>;
+
+  private scrollStateKey(owner: string, session: string, tabId: string, grant: string): string {
+    return `${owner}\u0000${session}\u0000${tabId}\u0000${grant}`;
+  }
+
+  private clearScrollState(owner: string, session: string, tabId: string, grant?: string): void {
+    if (grant) {
+      this.scrollStates.delete(this.scrollStateKey(owner, session, tabId, grant));
+      return;
+    }
+    for (const [key, entry] of this.scrollStates) {
+      if (entry.owner === owner && entry.session === session && entry.tabId === tabId) {
+        this.scrollStates.delete(key);
+      }
+    }
+  }
+
+  scrollState(owner: string, session: string, tabId: string, grant: string | undefined): SharedTabScrollState | undefined {
+    if (!grant || this.revoked.has(grant)) return undefined;
+    const connection = this.connections.get(session);
+    if (connection?.owner !== owner) return undefined;
+    const entry = this.scrollStates.get(this.scrollStateKey(owner, session, tabId, grant));
+    if (!entry) return undefined;
+    return {
+      supportsContinuousScroll: entry.supportsContinuousScroll,
+      snapshotId: entry.snapshotId,
+      url: entry.url,
+      ...(entry.lastScrollDirection ? { lastScrollDirection: entry.lastScrollDirection } : {}),
+      continuousScrollActive: entry.continuousScrollActive,
+    };
+  }
+
+  recordSnapshot(
+    owner: string,
+    session: string,
+    tabId: string,
+    grant: string | undefined,
+    snapshot: { readonly snapshotId: string; readonly url: string; readonly supportsContinuousScroll?: boolean },
+  ): void {
+    if (!grant || this.revoked.has(grant)) return;
+    const connection = this.connections.get(session);
+    if (connection?.owner !== owner) return;
+    const key = this.scrollStateKey(owner, session, tabId, grant);
+    const existing = this.scrollStates.get(key);
+    const sameUrl = existing !== undefined && existing.url === snapshot.url;
+    const supportsContinuousScroll = snapshot.supportsContinuousScroll === true;
+    this.scrollStates.delete(key);
+    this.scrollStates.set(key, {
+      owner,
+      session,
+      tabId,
+      grant,
+      supportsContinuousScroll,
+      snapshotId: snapshot.snapshotId,
+      url: snapshot.url,
+      ...(sameUrl && existing.lastScrollDirection ? { lastScrollDirection: existing.lastScrollDirection } : {}),
+      continuousScrollActive: supportsContinuousScroll && sameUrl ? existing.continuousScrollActive : false,
+    });
+    while (this.scrollStates.size > maxScrollStates) {
+      this.scrollStates.delete(this.scrollStates.keys().next().value!);
+    }
+  }
+
+  recordScrollAct(
+    owner: string,
+    session: string,
+    tabId: string,
+    grant: string | undefined,
+    update: { readonly mode?: 'continuous' | 'stop'; readonly direction?: 'up' | 'down'; readonly scrollState?: 'running' | 'stopped' },
+  ): void {
+    if (!grant || this.revoked.has(grant)) return;
+    const connection = this.connections.get(session);
+    if (connection?.owner !== owner) return;
+    const key = this.scrollStateKey(owner, session, tabId, grant);
+    const existing = this.scrollStates.get(key);
+    if (!existing) return;
+    let lastScrollDirection = existing.lastScrollDirection;
+    let continuousScrollActive = existing.continuousScrollActive;
+    if (update.mode === 'continuous' && update.scrollState === 'running' && update.direction) {
+      lastScrollDirection = update.direction;
+      continuousScrollActive = true;
+    } else if (update.mode === 'stop' && update.scrollState === 'stopped') {
+      continuousScrollActive = false;
+    } else if (!update.mode && update.direction) {
+      lastScrollDirection = update.direction;
+      continuousScrollActive = false;
+    }
+    this.scrollStates.set(key, {
+      ...existing,
+      ...(lastScrollDirection ? { lastScrollDirection } : {}),
+      continuousScrollActive,
+    });
+  }
+
+  recordNonScrollAct(owner: string, session: string, tabId: string, grant: string | undefined): void {
+    if (!grant || this.revoked.has(grant)) return;
+    const key = this.scrollStateKey(owner, session, tabId, grant);
+    const existing = this.scrollStates.get(key);
+    if (!existing) return;
+    this.scrollStates.set(key, {
+      owner: existing.owner,
+      session: existing.session,
+      tabId: existing.tabId,
+      grant: existing.grant,
+      supportsContinuousScroll: existing.supportsContinuousScroll,
+      snapshotId: existing.snapshotId,
+      url: existing.url,
+      continuousScrollActive: false,
+    });
+  }
 
   /**
    * Ends a share grant at once (#2553): every pending read or action under it stops as "sharing ended" and is cancelled
@@ -80,6 +203,9 @@ export class WindowsBrowserChannel {
     this.revoked.delete(grant);
     this.revoked.add(grant);
     while (this.revoked.size > maxRevokedGrants) this.revoked.delete(this.revoked.values().next().value!);
+    for (const [key, entry] of this.scrollStates) {
+      if (entry.grant === grant) this.scrollStates.delete(key);
+    }
     for (const call of [...this.pending.values()]) if (call.grant === grant) call.cancel();
   }
 
@@ -87,10 +213,20 @@ export class WindowsBrowserChannel {
     return this.revoked.has(grant);
   }
 
+  hasPendingForSession(session: string): boolean {
+    for (const call of this.pending.values()) {
+      if (call.session === session) return true;
+    }
+    return false;
+  }
+
   connect(owner: string, session: string, send: Sender): () => void {
     this.connections.set(session, { owner, send });
     return () => {
       this.connections.delete(session);
+      for (const [key, entry] of this.scrollStates) {
+        if (entry.session === session) this.scrollStates.delete(key);
+      }
       for (const call of [...this.pending.values()]) if (call.session === session) call.settle(false, undefined, 'disconnected');
     };
   }
@@ -110,6 +246,9 @@ export class WindowsBrowserChannel {
           : 'This internal browser tab is busy with another operation. Wait for it to finish and try again.');
       }
     }
+    if (request.kind === 'open') {
+      this.clearScrollState(owner, session, request.tabId, grant);
+    }
     const id = randomUUID();
     const expiresAt = Date.now() + 10_000;
     const startedAt = performance.now();
@@ -128,6 +267,9 @@ export class WindowsBrowserChannel {
         signal.removeEventListener('abort', stop);
         const reason = !success && ended === 'receipt' && value && typeof value === 'object' && !Array.isArray(value)
           ? (value as Record<string, unknown>).reason : undefined;
+        if (reason === 'page_changed' || reason === 'sharing_ended' || reason === 'tab_unavailable') {
+          this.clearScrollState(owner, session, request.tabId, grant);
+        }
         this.log?.info({
           kind: request.kind,
           outcome: !sent ? 'unsent' : ended !== 'receipt' ? ended : success ? 'ok'
