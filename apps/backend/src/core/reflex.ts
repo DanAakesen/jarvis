@@ -383,6 +383,10 @@ function classifyDecisionTargetDomain(target: ReflexTarget): DecisionTargetDomai
 function isReservedDecisionChoice(choice: string): boolean {
   return !choice ||
     choice.trim() !== choice ||
+    choice === '__proto__' ||
+    choice === 'prototype' ||
+    choice === 'constructor' ||
+    Object.hasOwn(Object.prototype, choice) ||
     choice === 'none' ||
     choice === 'main_agent' ||
     choice.startsWith('group_') ||
@@ -515,10 +519,11 @@ export function createJevReflexClassifier(
       } : {};
 
       const flatChoiceCount = 1 + Object.keys(terminalCriteria).length + targetEntries.length;
-      const choices: Record<string, string> = {
-        main_agent: 'Use the main Jarvis agent.',
-        ...terminalCriteria,
-      };
+      const choices: Record<string, string> = Object.assign(
+        Object.create(null) as Record<string, string>,
+        { main_agent: 'Use the main Jarvis agent.' },
+        terminalCriteria,
+      );
       const partitions: DecisionTargetPartition[] = [];
       const domainByGroupChoice = new Map<string, DecisionTargetDomain>();
 
@@ -556,12 +561,15 @@ export function createJevReflexClassifier(
                   [windowsTerminalChoices.unsupported]:
                     `Never choose this merely because a target is absent from part ${chunkIndex + 1} of ${chunkCount} (choose none for absence in this subset). Choose only if the request itself is unsupported by state.windows_surface or state.windows_tab_shared.`,
                 };
-            const criteria: Record<string, string> = {
-              none: chunkCount > 1
-                ? `No listed action in part ${chunkIndex + 1} of ${chunkCount} matches Dan's request (the requested target is simply not listed in this part, belongs to another part or category, or is ordinary conversation/external work).`
-                : 'Dan\'s request does not match any listed action in this category (it is ordinary conversation, external work, or belongs to a different category).',
-              ...partTerminalCriteria,
-            };
+            const criteria: Record<string, string> = Object.assign(
+              Object.create(null) as Record<string, string>,
+              {
+                none: chunkCount > 1
+                  ? `No listed action in part ${chunkIndex + 1} of ${chunkCount} matches Dan's request (the requested target is simply not listed in this part, belongs to another part or category, or is ordinary conversation/external work).`
+                  : 'Dan\'s request does not match any listed action in this category (it is ordinary conversation, external work, or belongs to a different category).',
+              },
+              partTerminalCriteria,
+            );
             for (const entry of chunk) {
               if (Object.hasOwn(criteria, entry.choice)) return { failure: 'invalid_answer' };
               criteria[entry.choice] = entry.description;

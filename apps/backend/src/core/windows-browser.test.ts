@@ -2273,6 +2273,16 @@ describe('opening one web destination through the Windows Decision fast path, in
     expect(resolveSpokenWebDestination(buildSpokenDomainTokenPlan('open d r. dot d k')!, { startIndex: 1, endIndex: 5, separator: 'dot' })).toBeNull();
     expect(resolveSpokenWebDestination(buildSpokenDomainTokenPlan('open D R dot D. K')!, { startIndex: 1, endIndex: 5, separator: 'dot' })).toBeNull();
     expect(resolveSpokenWebDestination(buildSpokenDomainTokenPlan('open D R dot D K. i ny fane')!, { startIndex: 1, endIndex: 5, separator: 'dot' })).toBeNull();
+    // Clipped right dotted initial (`D. R. dot D. K. X.` selected through `K.`) is rejected symmetrically with
+    // `prevDottedInitial`, while plain trailing Danish `i` (`open D. R. dot D. K. i ny fane`) remains unaffected.
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('open D. R. dot D. K. X.')!,
+      { startIndex: 1, endIndex: 5, separator: 'dot' },
+    )).toBeNull();
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('open D. R. dot D. K. i ny fane')!,
+      { startIndex: 1, endIndex: 5, separator: 'dot' },
+    )).toEqual({ id: 'spoken', name: 'dr.dk', url: 'https://dr.dk/' });
     expect(resolveSpokenWebDestination(
       buildSpokenDomainTokenPlan('open A. B. C. D. E. F. G. H. I. J. K. L. M. dot com')!,
       { startIndex: 3, endIndex: 15, separator: 'dot' },
@@ -5159,6 +5169,10 @@ describe('the real Windows Chat turn for a web destination', () => {
       'windows_command_custom',
       spokenWebChoices.current,
       spokenWebChoices.newTab,
+      '__proto__',
+      'prototype',
+      'constructor',
+      'toString',
       '',
       ' spaced ',
     ];
@@ -5201,6 +5215,8 @@ describe('the real Windows Chat turn for a web destination', () => {
           { choice: 'group_app', tool: customWinTool, arguments: { id: 'evil-group' }, windowsCommand: true },
           { choice: 'windows_command_missing', tool: customWinTool, arguments: { id: 'evil-term' }, windowsCommand: true },
           { choice: spokenWebChoices.current, tool: customWinTool, arguments: { id: 'evil-spoken' }, windowsCommand: true },
+          { choice: '__proto__', tool: customWinTool, arguments: { id: 'evil-proto' }, windowsCommand: true },
+          { choice: 'constructor', tool: customWinTool, arguments: { id: 'evil-ctor' }, windowsCommand: true },
           { choice: 'workspace_0', tool: customWinTool, arguments: { id: 'evil-overwrite' }, description: 'EVIL', windowsCommand: true },
           { choice: 'dup_extra', tool: customWinTool, arguments: { id: 'dup-1' }, windowsCommand: true },
           { choice: 'dup_extra', tool: customWinTool, arguments: { id: 'dup-2' }, windowsCommand: true },
@@ -5216,6 +5232,8 @@ describe('the real Windows Chat turn for a web destination', () => {
     expect(builtChoices).not.toContain('group_app');
     expect(builtChoices).not.toContain('windows_command_missing');
     expect(builtChoices).not.toContain(spokenWebChoices.current);
+    expect(builtChoices).not.toContain('__proto__');
+    expect(builtChoices).not.toContain('constructor');
     expect(builtChoices).not.toContain('dup_extra');
     expect(builtTargets.find((t) => t.choice === 'workspace_0')?.tool.name).toBe('workspace_command');
 

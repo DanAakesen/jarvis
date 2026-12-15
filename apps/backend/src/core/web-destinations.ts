@@ -260,6 +260,7 @@ export function resolveSpokenWebDestination(
     const nextRaw = nextToken.replace(leadingWrapperPattern, '');
     const nextStripped = stripTokenWrapper(nextToken, false);
     const nextSep = normalizeSeparatorToken(nextToken);
+    const nextDottedInitial = singleSpelledChar(nextToken)?.hadTrailingDot === true;
     const hasTokenAfterNext = endIndex + 2 < plan.tokens.length;
     // Reject attached or split URL continuations (`/docs`, `/ docs`, `#sec`, `# sec`, `:8080`, `: 8080`,
     // `?lang=da`, `? lang=da`) while keeping standalone final question punctuation (`open example dot com ?`).
@@ -269,7 +270,7 @@ export function resolveSpokenWebDestination(
       (nextRaw.startsWith(':') && (nextRaw.length > 1 || hasTokenAfterNext)) ||
       (nextRaw.startsWith('?') && (nextRaw.length > 1 || hasTokenAfterNext));
     if (nextSep === normalizedSep || nextSep === '.' || nextStripped === '.' || nextStripped.includes('..') ||
-        nextRaw.startsWith('.') || splitContinuation) {
+        nextRaw.startsWith('.') || nextDottedInitial || splitContinuation) {
       return null;
     }
   }
