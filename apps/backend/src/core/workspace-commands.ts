@@ -43,9 +43,21 @@ import {
   type WindowsShowDataV2PrecheckRequest,
   type WindowsShowDataV2Receipt,
   type WindowsShowDataV2Request,
+  type WindowsV2ErrorCode,
   type WindowsV2Result,
   type WindowsV2WireCommand,
 } from './workspace-control-v2.js';
+
+/** Structured refusal thrown by version 2 Windows broker dispatch so callers can map exact failure codes without message parsing. */
+export class WindowsV2Refusal extends ToolRefusal {
+  readonly v2Code: WindowsV2ErrorCode;
+
+  constructor(code: WindowsV2ErrorCode, message: string) {
+    super(message);
+    this.name = 'WindowsV2Refusal';
+    this.v2Code = code;
+  }
+}
 
 const commandTimeoutMs = 10_000;
 const phoneLookupTimeoutMs = 30_000;
@@ -692,7 +704,7 @@ export class WorkspaceCommandBroker {
     this.assertActiveWindowsTurnMatches(binding);
     const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
     const built = buildValidatedWindowsControlV2Command(ownerConnections, binding, request, this.now(), options);
-    if (!built.ok) throw new ToolRefusal(built.reason);
+    if (!built.ok) throw new WindowsV2Refusal(built.code, built.reason);
     const { command } = built.value;
     await this.dispatchWindowsV2(binding, command, signal);
     return {
@@ -721,7 +733,7 @@ export class WorkspaceCommandBroker {
     this.assertActiveWindowsTurnMatches(binding);
     const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
     const built = buildValidatedWindowsShowDataV2Command(ownerConnections, binding, request, this.now(), options);
-    if (!built.ok) throw new ToolRefusal(built.reason);
+    if (!built.ok) throw new WindowsV2Refusal(built.code, built.reason);
     const { command } = built.value;
     await this.dispatchWindowsV2(binding, command, signal);
     return {
@@ -738,8 +750,21 @@ export class WorkspaceCommandBroker {
 
   private assertActiveWindowsTurnMatches(binding: WindowsControlV2Binding): void {
     const activeOrigin = windowsTurn.getStore();
-    if (activeOrigin && (activeOrigin.ownerId !== binding.ownerId || activeOrigin.clientId !== binding.clientId)) {
-      throw new ToolRefusal('The version 2 binding does not match the active Windows turn origin, so nothing was changed.');
+    if (!activeOrigin) {
+      throw new WindowsV2Refusal(
+        'missing_origin',
+        'Only an active authenticated Windows turn can dispatch version 2 workspace commands.',
+      );
+    }
+    if (
+      activeOrigin.ownerId !== binding.ownerId ||
+      activeOrigin.clientId !== binding.clientId ||
+      activeOrigin.surface !== binding.originSurface
+    ) {
+      throw new WindowsV2Refusal(
+        'origin_disconnected',
+        'The version 2 binding does not match the active Windows turn origin, so nothing was changed.',
+      );
     }
   }
 
@@ -754,7 +779,19 @@ export class WorkspaceCommandBroker {
     const ownerConnections = this.connections.get(binding.ownerId);
     const connection = ownerConnections?.get(binding.sessionId);
     if (!connection || connection.windowsClientId !== binding.clientId || connection.browser) {
-      throw new ToolRefusal('The originating Windows app session is no longer active, so nothing was changed.');
+      throw new WindowsV2Refusal(
+        'origin_disconnected',
+        'The originating Windows app session is no longer active, so nothing was changed.',
+      );
+    }
+    if (
+      connection.snapshot?.controlContext?.version !== 2 ||
+      connection.snapshot.controlContext.revision !== binding.revision
+    ) {
+      throw new WindowsV2Refusal(
+        'stale_revision',
+        'The Windows screen changed since it was read, so nothing was changed.',
+      );
     }
 
     let ownerRecords = this.records.get(binding.ownerId);
@@ -763,7 +800,10 @@ export class WorkspaceCommandBroker {
       this.records.set(binding.ownerId, ownerRecords);
     }
     if (ownerRecords.has(command.commandId)) {
-      throw new ToolRefusal('This workspace command ID has already been used and cannot be replayed.');
+      throw new WindowsV2Refusal(
+        'duplicate_command_id',
+        'This workspace command ID has already been used and cannot be replayed.',
+      );
     }
 
     let pending = 0;

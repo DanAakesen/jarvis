@@ -9,8 +9,8 @@ import {
   workspaceControlV1Actions,
   workspaceShowDataCalendarFreePeriods,
   workspaceShowDataFilters,
-  workspaceShowDataPeriods,
   workspaceShowDataScopes,
+  workspaceShowDataTopicPeriods,
   workspaceShowDataTopics,
   type WorkspaceCalendarAvailability,
   type WorkspaceCommand,
@@ -18,13 +18,17 @@ import {
   type WorkspaceControlContext,
   type WorkspaceControlShowDataCapability,
   type WorkspaceShowDataCalendarFreePeriod,
+  type WorkspaceShowDataCalendarPeriod,
   type WorkspaceShowDataFilter,
   type WorkspaceShowDataPeriod,
   type WorkspaceShowDataScope,
+  type WorkspaceShowDataStepsPeriod,
+  type WorkspaceShowDataTaskPeriod,
   type WorkspaceShowDataTopic,
+  type WorkspaceShowDataTrendPeriod,
   type WorkspaceSnapshot,
 } from '@jarvis/contracts';
-import type { WindowsTurnOrigin } from './windows-origin.js';
+import type { WindowsSurface, WindowsTurnOrigin } from './windows-origin.js';
 
 const commandIdPattern = /^[A-Za-z0-9_-]{1,128}$/u;
 const controlTokenPattern = /^[A-Za-z0-9_-]{1,64}$/u;
@@ -39,18 +43,22 @@ const extendedActionSet: ReadonlySet<string> = new Set(workspaceControlExtendedA
 const v1ActionSet: ReadonlySet<string> = new Set(workspaceControlV1Actions);
 const allActionSet: ReadonlySet<string> = new Set(workspaceControlActions);
 const topicSet: ReadonlySet<string> = new Set(workspaceShowDataTopics);
-const periodSet: ReadonlySet<string> = new Set(workspaceShowDataPeriods);
 const freePeriodSet: ReadonlySet<string> = new Set(workspaceShowDataCalendarFreePeriods);
 const scopeSet: ReadonlySet<string> = new Set(workspaceShowDataScopes);
 const filterSet: ReadonlySet<string> = new Set(workspaceShowDataFilters);
 
 const controlBaseKeys = new Set(['commandId', 'revision', 'ref', 'action', 'target']);
 const controlAppendKeys = new Set([...controlBaseKeys, 'text']);
-const controlReplaceKeys = new Set([...controlBaseKeys, 'match', 'text']);
+const controlReplaceKeys = new Set([...controlBaseKeys, 'match', 'text', 'expectedSelection', 'expectedSelectionViewId']);
 const controlMoveKeys = new Set([...controlBaseKeys, 'relativeRef']);
 
 export type WorkspaceControlContextV2 = WorkspaceControlContext & { readonly version: 2 };
 type WorkspaceControlTargetEntry = WorkspaceControlContext['targets'][number];
+
+export interface WindowsControlV2SnapshotSelection {
+  readonly text: string;
+  readonly viewId?: string;
+}
 
 export interface WindowsControlV2ConnectionView {
   readonly sessionId: string;
@@ -64,11 +72,14 @@ export interface WindowsControlV2ConnectionView {
 export interface WindowsControlV2Binding {
   readonly ownerId: string;
   readonly clientId: string;
+  readonly originSurface: WindowsSurface;
   readonly sessionId: string;
   readonly revision: string;
   readonly snapshotAt: number;
   readonly snapshotUpdatedAtMs: number;
   readonly surface: string;
+  /** Real active-window selection captured at bind time (never `window.content`); used to detect same-revision drift on `replace`. */
+  readonly snapshotSelection?: Readonly<WindowsControlV2SnapshotSelection>;
   /** Snapshot copy treated as model-untrusted screen text; labels are never instructions. */
   readonly controlContext: Readonly<WorkspaceControlContextV2>;
 }
@@ -116,6 +127,10 @@ export type WindowsControlV2Request =
     readonly action: 'replace';
     readonly match: string;
     readonly text: string;
+    /** Server-only guard (never sent on wire): when `replace` used snapshot selection, require the live selection to still match immediately before dispatch. */
+    readonly expectedSelection?: string;
+    /** Optional server-only window `viewId` guard for selection-backed `replace`. */
+    readonly expectedSelectionViewId?: string;
     readonly target?: 'desktop';
   }
   | {
@@ -129,23 +144,33 @@ export type WindowsControlV2Request =
 
 export type WindowsShowDataV2PrecheckRequest =
   | {
-    readonly topic: 'steps' | 'sleep' | 'usage';
-    readonly period?: WorkspaceShowDataPeriod;
+    readonly topic: 'steps';
+    readonly period?: WorkspaceShowDataStepsPeriod;
+  }
+  | {
+    readonly topic: 'sleep' | 'usage';
+    readonly period?: WorkspaceShowDataTrendPeriod;
   }
   | {
     readonly topic: 'training';
-    readonly period?: WorkspaceShowDataPeriod;
+    readonly period?: WorkspaceShowDataTrendPeriod;
     readonly muscle?: string;
   }
   | {
     readonly topic: 'tasks';
-    readonly period?: WorkspaceShowDataPeriod;
+    readonly period?: WorkspaceShowDataTaskPeriod;
     readonly scope?: WorkspaceShowDataScope;
-    readonly filter?: 'overdue';
+    readonly filter?: never;
+  }
+  | {
+    readonly topic: 'tasks';
+    readonly period?: never;
+    readonly scope?: WorkspaceShowDataScope;
+    readonly filter: 'overdue';
   }
   | {
     readonly topic: 'calendar';
-    readonly period?: WorkspaceShowDataPeriod;
+    readonly period?: WorkspaceShowDataCalendarPeriod;
     readonly filter?: never;
   }
   | {
@@ -161,29 +186,43 @@ export type WindowsShowDataV2Request =
   | {
     readonly commandId?: string;
     readonly target?: 'desktop';
-    readonly topic: 'steps' | 'sleep' | 'usage';
-    readonly period?: WorkspaceShowDataPeriod;
+    readonly topic: 'steps';
+    readonly period?: WorkspaceShowDataStepsPeriod;
+  }
+  | {
+    readonly commandId?: string;
+    readonly target?: 'desktop';
+    readonly topic: 'sleep' | 'usage';
+    readonly period?: WorkspaceShowDataTrendPeriod;
   }
   | {
     readonly commandId?: string;
     readonly target?: 'desktop';
     readonly topic: 'training';
-    readonly period?: WorkspaceShowDataPeriod;
+    readonly period?: WorkspaceShowDataTrendPeriod;
     readonly muscle?: string;
   }
   | {
     readonly commandId?: string;
     readonly target?: 'desktop';
     readonly topic: 'tasks';
-    readonly period?: WorkspaceShowDataPeriod;
+    readonly period?: WorkspaceShowDataTaskPeriod;
     readonly scope?: WorkspaceShowDataScope;
-    readonly filter?: 'overdue';
+    readonly filter?: never;
+  }
+  | {
+    readonly commandId?: string;
+    readonly target?: 'desktop';
+    readonly topic: 'tasks';
+    readonly period?: never;
+    readonly scope?: WorkspaceShowDataScope;
+    readonly filter: 'overdue';
   }
   | {
     readonly commandId?: string;
     readonly target?: 'desktop';
     readonly topic: 'calendar';
-    readonly period?: WorkspaceShowDataPeriod;
+    readonly period?: WorkspaceShowDataCalendarPeriod;
     readonly filter?: never;
     readonly availability?: never;
   }
@@ -216,6 +255,7 @@ export type WindowsV2ErrorCode =
   | 'stale_snapshot'
   | 'v1_client'
   | 'stale_revision'
+  | 'stale_selection'
   | 'target_not_visible'
   | 'action_not_advertised'
   | 'invalid_toggle'
@@ -506,10 +546,46 @@ function resolveLiveV2Connection(
   return { ok: true, value: { connection, context: context as WorkspaceControlContextV2 } };
 }
 
+type SnapshotSelectionExtractionResult =
+  | { readonly status: 'present'; readonly text: string; readonly viewId?: string }
+  | { readonly status: 'absent' }
+  | { readonly status: 'ambiguous' };
+
+function extractBoundSnapshotSelection(snapshot: WorkspaceSnapshot | undefined): SnapshotSelectionExtractionResult {
+  const windows = snapshot?.windows;
+  if (!Array.isArray(windows) || windows.length === 0) return { status: 'absent' };
+
+  const visibleWindows = windows.filter((window) => window.state !== 'minimised');
+  const frontWindow = visibleWindows.find((window) => window.front === true);
+
+  let selectedWindow = frontWindow;
+  if (!selectedWindow) {
+    const withSelection = visibleWindows.filter(
+      (window) => typeof window.selection === 'string' && window.selection.trim().length > 0,
+    );
+    if (withSelection.length === 1) {
+      selectedWindow = withSelection[0];
+    } else if (withSelection.length > 1) {
+      return { status: 'ambiguous' };
+    } else if (visibleWindows.length === 1) {
+      selectedWindow = visibleWindows[0];
+    }
+  }
+
+  if (!selectedWindow || typeof selectedWindow.selection !== 'string' || !isWorkspaceControlText(selectedWindow.selection)) {
+    return { status: 'absent' };
+  }
+  return {
+    status: 'present',
+    text: selectedWindow.selection,
+    ...(typeof selectedWindow.viewId === 'string' ? { viewId: selectedWindow.viewId } : {}),
+  };
+}
+
 /**
  * Binds a turn to the current originating authenticated Windows connection and its version 2 snapshot.
  * Call before async lookups, then pass the binding into validation/dispatch to detect disconnect,
- * reconnect, spoofed sessions, or screen changes.
+ * reconnect, spoofed sessions, selection drift, or screen changes.
  */
 export function bindWindowsControlV2FromConnections(
   connections: Iterable<WindowsControlV2ConnectionView>,
@@ -523,16 +599,25 @@ export function bindWindowsControlV2FromConnections(
   const live = resolveLiveV2Connection(connections, origin.clientId, options.expectedSessionId, nowMs, options.maxSnapshotAgeMs);
   if (!live.ok) return live;
   const { connection, context } = live.value;
+  const extractedSelection = extractBoundSnapshotSelection(connection.snapshot);
+  const snapshotSelection = extractedSelection.status === 'present'
+    ? Object.freeze({
+      text: extractedSelection.text,
+      ...(extractedSelection.viewId !== undefined ? { viewId: extractedSelection.viewId } : {}),
+    })
+    : undefined;
   return {
     ok: true,
     value: Object.freeze({
       ownerId: origin.ownerId,
       clientId: origin.clientId,
+      originSurface: origin.surface,
       sessionId: connection.sessionId,
       revision: context.revision,
       snapshotAt: connection.snapshotAt!,
       snapshotUpdatedAtMs: connection.snapshotUpdatedAtMs!,
       surface: context.surface,
+      ...(snapshotSelection ? { snapshotSelection } : {}),
       controlContext: structuredClone(context),
     }),
   };
@@ -691,6 +776,28 @@ export function buildValidatedWindowsControlV2Command(
     if (!isWorkspaceControlText(raw.match) || !isWorkspaceControlText(raw.text)) {
       return fail('invalid_command', 'Draft replacement requires valid nonblank match and replacement text, so nothing was changed.');
     }
+    if (raw.expectedSelection !== undefined || raw.expectedSelectionViewId !== undefined) {
+      if (
+        typeof raw.expectedSelection !== 'string' ||
+        !isWorkspaceControlText(raw.expectedSelection) ||
+        raw.expectedSelection !== raw.match
+      ) {
+        return fail('invalid_command', 'Draft replacement selection guard does not match the replacement target, so nothing was changed.');
+      }
+      if (raw.expectedSelectionViewId !== undefined && (typeof raw.expectedSelectionViewId !== 'string' || raw.expectedSelectionViewId.length === 0)) {
+        return fail('invalid_command', 'Draft replacement selection window guard is invalid, so nothing was changed.');
+      }
+      const liveSelection = extractBoundSnapshotSelection(live.value.connection.snapshot);
+      if (liveSelection.status !== 'present' || liveSelection.text !== raw.expectedSelection) {
+        return fail('stale_selection', 'The selected text on the originating Windows screen changed since it was read, so nothing was changed.');
+      }
+      const expectedViewId =
+        raw.expectedSelectionViewId ??
+        (binding.snapshotSelection?.text === raw.expectedSelection ? binding.snapshotSelection.viewId : undefined);
+      if (expectedViewId !== undefined && liveSelection.viewId !== expectedViewId) {
+        return fail('stale_selection', 'The active Windows selection window changed since it was read, so nothing was changed.');
+      }
+    }
   }
 
   const typedAction = action as WorkspaceControlAction;
@@ -765,11 +872,15 @@ function validateShowDataCapability(
     return fail('capability_unavailable', 'The originating Windows app does not advertise support for showing that data.');
   }
   if (options.period !== undefined) {
-    if (typeof options.period !== 'string' || !periodSet.has(options.period)) {
-      return fail('invalid_command', 'The requested data period is unsupported, so nothing was shown.');
+    if (topic === 'note') {
+      return fail('invalid_command', 'Note views do not accept a data period, so nothing was shown.');
     }
-    const advertisedPeriods = 'periods' in capability ? capability.periods : undefined;
-    if (!advertisedPeriods?.includes(options.period as WorkspaceShowDataPeriod)) {
+    const allowedTopicPeriods: readonly string[] = workspaceShowDataTopicPeriods[topic];
+    if (typeof options.period !== 'string' || !allowedTopicPeriods.includes(options.period)) {
+      return fail('invalid_command', 'The requested data period is unsupported for that topic, so nothing was shown.');
+    }
+    const advertisedPeriods: readonly string[] | undefined = 'periods' in capability ? capability.periods : undefined;
+    if (!advertisedPeriods?.includes(options.period)) {
       return fail('capability_unavailable', 'The originating Windows app does not support that period for the requested data.');
     }
   }
@@ -797,6 +908,9 @@ function validateShowDataCapability(
         (topic === 'calendar' && options.filter !== 'free') ||
         (topic !== 'tasks' && topic !== 'calendar')) {
       return fail('invalid_command', 'That filter does not apply to the requested data topic, so nothing was shown.');
+    }
+    if (topic === 'tasks' && options.filter === 'overdue' && options.period !== undefined) {
+      return fail('invalid_command', 'Task overdue filter cannot be combined with a period, so nothing was shown.');
     }
     const advertisedFilters: readonly string[] | undefined = 'filters' in capability ? capability.filters : undefined;
     if (!advertisedFilters?.includes(options.filter)) {

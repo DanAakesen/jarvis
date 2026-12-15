@@ -686,7 +686,19 @@ export const workspaceControlExtendedActions = Object.freeze([
 export const workspaceControlActions = Object.freeze([...workspaceControlV1Actions, ...workspaceControlExtendedActions]);
 export const workspaceShowDataTopics = Object.freeze(['steps', 'sleep', 'training', 'tasks', 'calendar', 'usage', 'note']);
 export const workspaceShowDataPeriods = Object.freeze(['today', 'tomorrow', 'last_month', 'week', 'month']);
+export const workspaceShowDataStepsPeriods = Object.freeze(['today', 'week', 'month']);
+export const workspaceShowDataTrendPeriods = Object.freeze(['week', 'month', 'last_month']);
+export const workspaceShowDataTaskPeriods = Object.freeze(['today', 'tomorrow']);
+export const workspaceShowDataCalendarPeriods = workspaceShowDataPeriods;
 export const workspaceShowDataCalendarFreePeriods = Object.freeze(['today', 'tomorrow']);
+export const workspaceShowDataTopicPeriods = Object.freeze({
+  steps: workspaceShowDataStepsPeriods,
+  sleep: workspaceShowDataTrendPeriods,
+  training: workspaceShowDataTrendPeriods,
+  tasks: workspaceShowDataTaskPeriods,
+  calendar: workspaceShowDataCalendarPeriods,
+  usage: workspaceShowDataTrendPeriods,
+});
 export const workspaceShowDataScopes = Object.freeze(['work', 'personal', 'all']);
 export const workspaceShowDataFilters = Object.freeze(['overdue', 'free']);
 const workspaceControlTokenPattern = /^[A-Za-z0-9_-]{1,64}$/;
@@ -714,7 +726,11 @@ export function isWorkspaceNotePath(value) {
     return false;
   }
   const segments = value.split('/');
-  return segments.every((segment) => segment.length > 0 && !segment.startsWith('.'));
+  return segments.every((segment, index) => {
+    if (segment.length === 0 || segment.trim().length === 0 || segment.startsWith('.')) return false;
+    if (index === segments.length - 1 && segment.slice(0, -3).trim().length === 0) return false;
+    return true;
+  });
 }
 
 export function isWorkspaceControlText(value) {
@@ -739,22 +755,22 @@ function isWorkspaceControlShowData(value) {
         return keys.every((key) => key === 'topic');
       case 'training':
         return keys.every((key) => ['topic', 'periods', 'muscle'].includes(key)) &&
-          (entry.periods === undefined || isUniqueEnumArray(entry.periods, workspaceShowDataPeriods)) &&
+          (entry.periods === undefined || isUniqueEnumArray(entry.periods, workspaceShowDataTopicPeriods.training)) &&
           (entry.muscle === undefined || entry.muscle === true);
       case 'tasks':
         return keys.every((key) => ['topic', 'periods', 'scopes', 'filters'].includes(key)) &&
-          (entry.periods === undefined || isUniqueEnumArray(entry.periods, workspaceShowDataPeriods)) &&
+          (entry.periods === undefined || isUniqueEnumArray(entry.periods, workspaceShowDataTopicPeriods.tasks)) &&
           (entry.scopes === undefined || isUniqueEnumArray(entry.scopes, workspaceShowDataScopes)) &&
           (entry.filters === undefined || isUniqueEnumArray(entry.filters, ['overdue']));
       case 'calendar':
         return keys.every((key) => ['topic', 'periods', 'filters'].includes(key)) &&
-          (entry.periods === undefined || isUniqueEnumArray(entry.periods, workspaceShowDataPeriods)) &&
+          (entry.periods === undefined || isUniqueEnumArray(entry.periods, workspaceShowDataTopicPeriods.calendar)) &&
           (entry.filters === undefined || isUniqueEnumArray(entry.filters, ['free']));
       case 'steps':
       case 'sleep':
       case 'usage':
         return keys.every((key) => ['topic', 'periods'].includes(key)) &&
-          (entry.periods === undefined || isUniqueEnumArray(entry.periods, workspaceShowDataPeriods));
+          (entry.periods === undefined || isUniqueEnumArray(entry.periods, workspaceShowDataTopicPeriods[entry.topic]));
       default:
         return false;
     }
@@ -1432,13 +1448,14 @@ export function isWorkspaceCommand(value, options = {}) {
           return hasOnly('topic', 'notePath') && isWorkspaceNotePath(value.notePath);
         case 'training':
           return hasOnly('topic', 'period', 'muscle') &&
-            (value.period === undefined || workspaceShowDataPeriods.includes(value.period)) &&
+            (value.period === undefined || workspaceShowDataTopicPeriods.training.includes(value.period)) &&
             (value.muscle === undefined || isWorkspaceMuscle(value.muscle));
         case 'tasks':
           return hasOnly('topic', 'period', 'scope', 'filter') &&
-            (value.period === undefined || workspaceShowDataPeriods.includes(value.period)) &&
+            (value.period === undefined || workspaceShowDataTopicPeriods.tasks.includes(value.period)) &&
             (value.scope === undefined || workspaceShowDataScopes.includes(value.scope)) &&
-            (value.filter === undefined || value.filter === 'overdue');
+            (value.filter === undefined || value.filter === 'overdue') &&
+            !(value.period !== undefined && value.filter === 'overdue');
         case 'calendar':
           if (value.filter === 'free') {
             return hasOnly('topic', 'period', 'filter', 'availability') &&
@@ -1446,13 +1463,13 @@ export function isWorkspaceCommand(value, options = {}) {
               isWorkspaceCalendarAvailability(value.availability);
           }
           return hasOnly('topic', 'period', 'filter') &&
-            (value.period === undefined || workspaceShowDataPeriods.includes(value.period)) &&
+            (value.period === undefined || workspaceShowDataTopicPeriods.calendar.includes(value.period)) &&
             value.filter === undefined;
         case 'steps':
         case 'sleep':
         case 'usage':
           return hasOnly('topic', 'period') &&
-            (value.period === undefined || workspaceShowDataPeriods.includes(value.period));
+            (value.period === undefined || workspaceShowDataTopicPeriods[value.topic].includes(value.period));
         default:
           return false;
       }
@@ -1691,24 +1708,33 @@ function workspaceFieldProblem(command, key, wire = false) {
         ? undefined : 'must be 1-4000 nonblank characters (LF, CR and tab allowed, no other control characters)';
     case 'topic':
       return workspaceShowDataTopics.includes(value) ? undefined : `must be one of ${listText(workspaceShowDataTopics)}`;
-    case 'period':
+    case 'period': {
       if (command.topic === 'calendar' && command.filter === 'free') {
         return workspaceShowDataCalendarFreePeriods.includes(value)
           ? undefined : `must be ${listText(workspaceShowDataCalendarFreePeriods)} for topic calendar with filter free`;
       }
-      return workspaceShowDataPeriods.includes(value) ? undefined : `must be one of ${listText(workspaceShowDataPeriods)}`;
+      const topicPeriods = typeof command.topic === 'string' && Object.hasOwn(workspaceShowDataTopicPeriods, command.topic)
+        ? workspaceShowDataTopicPeriods[command.topic] : workspaceShowDataPeriods;
+      return topicPeriods.includes(value)
+        ? undefined
+        : `must be one of ${listText(topicPeriods)}${typeof command.topic === 'string' && Object.hasOwn(workspaceShowDataTopicPeriods, command.topic) ? ` for topic ${command.topic}` : ''}`;
+    }
     case 'muscle':
       return isWorkspaceMuscle(value) ? undefined : 'must be 1-64 nonblank characters with no control characters';
     case 'scope':
       return workspaceShowDataScopes.includes(value) ? undefined : `must be one of ${listText(workspaceShowDataScopes)}`;
     case 'filter':
-      if (command.topic === 'tasks') return value === 'overdue' ? undefined : 'must be overdue for topic tasks';
+      if (command.topic === 'tasks') {
+        if (value !== 'overdue') return 'must be overdue for topic tasks';
+        if (command.period !== undefined) return 'cannot be combined with period for topic tasks';
+        return undefined;
+      }
       if (command.topic === 'calendar') return value === 'free' ? undefined : 'must be free for topic calendar';
       return workspaceShowDataFilters.includes(value) ? undefined : `must be one of ${listText(workspaceShowDataFilters)}`;
     case 'notePath':
       return isWorkspaceNotePath(value)
         ? undefined
-        : 'must be an NFC vault-relative .md path of at most 180 characters with / separators, no drive or leading /, no hidden or dot segments, no control characters and no ?, # or %';
+        : 'must be an NFC vault-relative .md path of at most 180 characters with / separators, non-blank segments and filename stem, no drive or leading /, no hidden or dot segments, no control characters and no ?, # or %';
     case 'availability':
       return isWorkspaceCalendarAvailability(value)
         ? undefined

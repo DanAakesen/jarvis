@@ -16,6 +16,7 @@ import {
   measureDecisionRequest,
   prepareWindowsAppDecisionRequest,
   runWindowsAppDecisionTurn,
+  stripDuplicateV1ControlTargets,
 } from './windows-app-decision-adapter.js';
 import {
   WINDOWS_APP_DECISION_QUESTION_PREFIX,
@@ -23,9 +24,11 @@ import {
   type ReflexDecisionRequestShape,
   type WindowsAppShowDataPlanOutcome,
 } from './windows-app-decision.js';
+import { createWorkspaceReflexTargets, type ReflexTarget } from './reflex.js';
+import type { RegisteredTool } from './tool-registry.js';
 import { WindowsShowDataError } from './windows-show-data.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
-import { WorkspaceCommandBroker } from './workspace-commands.js';
+import { WorkspaceCommandBroker, workspaceCommandTool } from './workspace-commands.js';
 
 const OWNER_ID = '00000000-0000-4000-8000-000000000001';
 const CLIENT_ID = '11111111-1111-4111-8111-111111111111';
@@ -286,7 +289,7 @@ function createTestHarness(options?: {
   const origin: WindowsTurnOrigin = {
     ownerId: OWNER_ID,
     clientId: CLIENT_ID,
-    surface: 'chat',
+    surface: 'desktop',
   };
 
   const tools = new Map<string, { execute: (args: Record<string, unknown>, req: FastifyRequest, sig: AbortSignal) => Promise<unknown> }>([
@@ -300,6 +303,29 @@ function createTestHarness(options?: {
             total: 1,
             limit: 200,
             offset: 0,
+            hasMore: false,
+          };
+        },
+      },
+    ],
+    [
+      'gym_sessions',
+      {
+        execute: async (args) => {
+          toolCalls.push({ name: 'gym_sessions', args });
+          return {
+            items: [
+              {
+                gymDay: '2026-03-26',
+                durationMinutes: 55,
+                muscleGroups: ['chest'],
+              },
+              {
+                gymDay: '2026-03-22',
+                durationMinutes: 50,
+                muscleGroups: ['chest'],
+              },
+            ],
             hasMore: false,
           };
         },
@@ -467,6 +493,149 @@ describe('windows-app-decision-adapter', () => {
         expect(tooLarge.error.retryable).toBe(false);
         expect(tooLarge.error.fallbackToPi).toBe(false);
       }
+    });
+
+    it('deduplicates real createWorkspaceReflexTargets v1 control choices on a maximized 40+10 screen while preserving non-control targets', () => {
+      // Maximize every contract-legal bound on a 40-target + 10-recent v2 screen (80-char labels, full v1+v2 actions, 7 showData topics, draft window).
+      const targets40: WorkspaceControlTargetEntry[] = Array.from({ length: 40 }, (_, i) => ({
+        ref: `target_${String(i + 1).padStart(2, '0')}`,
+        label: `Maximal workspace target ${String(i + 1).padStart(2, '0')} — dense home dashboard tile control label padded to 80`.slice(0, 80),
+        actions: i === 0
+          ? ['enable', 'disable']
+          : i === 1
+            ? ['append', 'replace', 'save']
+            : i < 8
+              ? ['select', 'open', 'grow', 'shrink', 'move-before', 'move-after', 'save']
+              : ['select', 'open', 'activate'],
+        ...(i === 0 ? { checked: false } : {}),
+      }));
+      const recent10: WorkspaceControlTargetEntry[] = Array.from({ length: 10 }, (_, i) => ({
+        ref: `recent_${String(i + 1).padStart(2, '0')}`,
+        label: `Maximal recent item ${String(i + 1).padStart(2, '0')} — earlier workspace panel restored from session history`.slice(0, 80),
+        actions: ['resume'],
+      }));
+      const maxSnapshot: WorkspaceSnapshot = {
+        contextPanelOpen: true,
+        view: { page: 'home' },
+        device: { kind: 'desktop' },
+        windows: [
+          {
+            viewId: 'win-draft-max-1',
+            title: 'Reply draft to Alex — Q2 release readiness',
+            state: 'open',
+            front: true,
+            selection: 'See you at 14:00 tomorrow in room 4B.',
+          },
+          {
+            viewId: 'win-notes-max-2',
+            title: 'Weekly Architecture Notes',
+            state: 'open',
+            front: false,
+          },
+        ],
+        controlContext: {
+          version: 2,
+          revision: 'rev-max-40-10',
+          surface: 'home',
+          targets: targets40,
+          recent: recent10,
+          showData: [...fullShowDataCapabilities],
+        },
+      };
+      expect(isWorkspaceSnapshot(maxSnapshot)).toBe(true);
+
+      const registeredWorkspaceTool: RegisteredTool = { ...workspaceCommandTool, moduleId: 'core' };
+      const realWorkspaceTargets = createWorkspaceReflexTargets(registeredWorkspaceTool, maxSnapshot, {
+        health: true,
+      });
+      const pcOpenTool: RegisteredTool = {
+        name: 'pc_open',
+        description: 'Open an app on the PC',
+        inputSchema: { type: 'object' },
+        execute: async () => ({ ok: true }),
+        moduleId: 'pc',
+      };
+      const allBaseTargets: ReflexTarget[] = [
+        ...realWorkspaceTargets,
+        {
+          choice: 'pc_open_spotify',
+          tool: pcOpenTool,
+          description: 'Open Spotify on the PC',
+          arguments: { app: 'Spotify' },
+        },
+      ];
+
+      // Build the exact base Decision request criteria shape that createJevReflexClassifier constructs from targets.
+      const buildBaseWithTargets = (text: string, targets: readonly ReflexTarget[], voice: boolean): ReflexDecisionRequestShape => {
+        const base = makeBaseDecisionRequest(text, { voice });
+        const criteria: Record<string, string> = { main_agent: 'Use the main Jarvis agent.' };
+        for (const t of targets) {
+          criteria[t.choice] = `${t.description} with arguments ${JSON.stringify(t.arguments)}`;
+        }
+        return {
+          ...base,
+          questions: {
+            ...base.questions,
+            target: {
+              ...base.questions.target,
+              criteria,
+            },
+          },
+        };
+      };
+
+      const text = 'Replace "14:00" with "15:30" in the reply draft to Alex and explain the conflict';
+      const harness = createTestHarness({ snapshot: maxSnapshot });
+      const rawBaseChat = buildBaseWithTargets(text, allBaseTargets, false);
+      const rawBaseVoice = buildBaseWithTargets(text, allBaseTargets, true);
+
+      // Direct unit check on stripDuplicateV1ControlTargets.
+      const stripped = stripDuplicateV1ControlTargets(allBaseTargets, maxSnapshot.controlContext!);
+      expect(stripped.removedChoices.size).toBeGreaterThanOrEqual(80);
+      expect(stripped.targets.some((t) => t.choice === 'pc_open_spotify')).toBe(true);
+      expect(stripped.targets.some((t) => t.arguments.operation === 'navigate')).toBe(true);
+      expect(stripped.targets.some((t) => t.arguments.operation === 'layout')).toBe(true);
+      expect(stripped.targets.some((t) => t.arguments.operation === 'focus')).toBe(true);
+      expect(stripped.targets.some((t) => t.tool.name === 'workspace_command' && t.arguments.operation === 'control')).toBe(false);
+
+      // Compare actual single Decision request sizes WITHOUT vs WITH deduplication.
+      const undedupedPrep = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, rawBaseChat, { text }),
+      );
+      const dedupedChatPrep = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, rawBaseChat, { text, baseTargets: allBaseTargets }),
+      );
+      const dedupedVoicePrep = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, rawBaseVoice, { text, baseTargets: allBaseTargets }),
+      );
+
+      expect(undedupedPrep.status).toBe('eligible');
+      expect(dedupedChatPrep.status).toBe('eligible');
+      expect(dedupedVoicePrep.status).toBe('eligible');
+      if (
+        undedupedPrep.status !== 'eligible' ||
+        dedupedChatPrep.status !== 'eligible' ||
+        dedupedVoicePrep.status !== 'eligible'
+      ) return;
+
+      // Without deduplication, questions.target blows past the 64-option ceiling (duplicate v1 controls).
+      expect(undedupedPrep.metrics.largestChoiceQuestionOptions).toBeGreaterThan(64);
+      // With deduplication, every choice question fits within the 64-option ceiling and saves substantial bytes.
+      expect(dedupedChatPrep.metrics.deduplicatedV1ControlTargets).toBe(stripped.removedChoices.size);
+      expect(dedupedChatPrep.metrics.largestChoiceQuestionOptions).toBeLessThanOrEqual(64);
+      expect(dedupedVoicePrep.metrics.largestChoiceQuestionOptions).toBeLessThanOrEqual(64);
+      expect(dedupedChatPrep.metrics.augmentedBytes).toBeLessThan(undedupedPrep.metrics.augmentedBytes);
+      expect(dedupedChatPrep.metrics.augmentedBytes).toBeLessThan(DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES);
+      expect(dedupedVoicePrep.metrics.augmentedBytes).toBeLessThan(DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES);
+
+      // Non-control targets remain in the final Decision request; duplicate v1 control choices are gone.
+      const finalTargetCriteria = dedupedChatPrep.request.questions.target.criteria;
+      expect(finalTargetCriteria.main_agent).toBeDefined();
+      expect(finalTargetCriteria.pc_open_spotify).toBeDefined();
+      for (const removedChoice of stripped.removedChoices) {
+        expect(removedChoice in finalTargetCriteria).toBe(false);
+      }
+      expect(dedupedChatPrep.deduplicatedBaseTargets?.length).toBe(stripped.targets.length);
     });
   });
 
@@ -785,9 +954,206 @@ describe('windows-app-decision-adapter', () => {
         notePath: 'Personal/Project Alpha.md',
       });
     });
+
+    it('resolves yesterday note via server-side date lookup and training muscle via real muscle:true capability in both view and data modes', async () => {
+      // 1) Yesterday note -> server resolves authoritative notePath from /notes
+      const noteHarness = createTestHarness({
+        initialNowMs: Date.parse('2026-03-29T10:00:00.000Z'),
+        notesSearchResult: {
+          hasMore: false,
+          notes: [
+            {
+              path: 'Personal/Daily/2026-03-28.md',
+              title: '2026-03-28',
+              updatedAt: '2026-03-28T19:00:00.000Z',
+            },
+          ],
+        },
+      });
+      const yesterdayText = 'Open my note from yesterday';
+      const noteRes = await windowsTurn.run(noteHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          noteHarness.request,
+          makeBaseDecisionRequest(yesterdayText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              win_app_route: choice('show_data', 0.98),
+              win_app_data_topic: choice('note', 0.98),
+              win_app_data_mode: choice('show', 0.97),
+              win_app_note_mode: choice('yesterday', 0.97),
+            }),
+          new AbortController().signal,
+          { text: yesterdayText, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-note-yesterday-1' },
+        ),
+      );
+      expect(noteRes.outcome.kind).toBe('show_data_applied');
+      expect(noteHarness.sentCommands).toEqual([
+        {
+          commandId: 'cmd-note-yesterday-1',
+          operation: 'show-data',
+          topic: 'note',
+          notePath: 'Personal/Daily/2026-03-28.md',
+        },
+      ]);
+
+      // 2) Training with muscle: true in data mode -> calls gym_sessions and dispatches canonical show-data command
+      const trainingDataHarness = createTestHarness();
+      const trainingQueryText = 'How many chest sessions did I do this month?';
+      const trainingDataRes = await windowsTurn.run(trainingDataHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          trainingDataHarness.request,
+          makeBaseDecisionRequest(trainingQueryText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              intent: choice('question', 0.97),
+              win_app_route: choice('show_data', 0.98),
+              win_app_data_topic: choice('training', 0.98),
+              win_app_data_mode: choice('query', 0.97),
+              win_app_data_period: choice('month', 0.97),
+              win_app_training_muscle: choice('Chest', 0.97),
+            }),
+          new AbortController().signal,
+          { text: trainingQueryText, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-training-data-1' },
+        ),
+      );
+      expect(trainingDataRes.outcome.kind).toBe('show_data_applied');
+      if (trainingDataRes.outcome.kind === 'show_data_applied') {
+        expect(trainingDataRes.outcome.intent).toBe('data');
+        expect(trainingDataRes.outcome.answer.toLowerCase()).toContain('chest');
+      }
+      expect(trainingDataHarness.toolCalls).toHaveLength(1);
+      expect(trainingDataHarness.toolCalls[0]?.name).toBe('gym_sessions');
+      expect(trainingDataHarness.sentCommands).toEqual([
+        {
+          commandId: 'cmd-training-data-1',
+          operation: 'show-data',
+          topic: 'training',
+          period: 'month',
+          muscle: 'Chest',
+        },
+      ]);
+
+      // 3) Training with muscle: true in pure view mode -> skips gym_sessions read and still dispatches valid show-data command
+      const trainingViewHarness = createTestHarness();
+      const trainingViewText = 'Show my chest training this month';
+      const trainingViewRes = await windowsTurn.run(trainingViewHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          trainingViewHarness.request,
+          makeBaseDecisionRequest(trainingViewText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              intent: choice('action', 0.97),
+              win_app_route: choice('show_data', 0.98),
+              win_app_data_topic: choice('training', 0.98),
+              win_app_data_mode: choice('show', 0.97),
+              win_app_data_period: choice('month', 0.97),
+              win_app_training_muscle: choice('Chest', 0.97),
+            }),
+          new AbortController().signal,
+          { text: trainingViewText, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-training-view-1' },
+        ),
+      );
+      expect(trainingViewRes.outcome.kind).toBe('show_data_applied');
+      if (trainingViewRes.outcome.kind === 'show_data_applied') {
+        expect(trainingViewRes.outcome.intent).toBe('view');
+      }
+      expect(trainingViewHarness.toolCalls).toHaveLength(0);
+      expect(trainingViewHarness.sentCommands).toEqual([
+        {
+          commandId: 'cmd-training-view-1',
+          operation: 'show-data',
+          topic: 'training',
+          period: 'month',
+          muscle: 'Chest',
+        },
+      ]);
+    });
   });
 
   describe('wrapper validation and modifier preservation', () => {
+    it('supports direct WindowsDataRequest shape (intent data/view without operation/target wrappers) and rejects mixed or forged fields', () => {
+      const directView = bridgeShowDataPlanToResolverRequest({
+        kind: 'show-data',
+        request: { topic: 'steps', period: 'today', intent: 'view' },
+        revision: 'rev-1',
+        surface: 'home',
+        commandFingerprint: 'fp-direct-view',
+        separatePiAnalysisRequested: false,
+      });
+      expect(directView).toEqual({
+        resolverInput: { topic: 'steps', period: 'today', intent: 'view' },
+        intent: 'view',
+        mixedAnswerAndShow: false,
+      });
+
+      const directData = bridgeShowDataPlanToResolverRequest({
+        kind: 'show-data',
+        request: { topic: 'training', period: 'month', muscle: 'Chest', intent: 'data' },
+        revision: 'rev-1',
+        surface: 'home',
+        commandFingerprint: 'fp-direct-data',
+        separatePiAnalysisRequested: false,
+      });
+      expect(directData).toEqual({
+        resolverInput: { topic: 'training', period: 'month', muscle: 'Chest', intent: 'data' },
+        intent: 'data',
+        mixedAnswerAndShow: true,
+      });
+
+      // Mixed question/separatePiAnalysis upgrades direct intent:'view' to intent:'data'.
+      const directMixed = bridgeShowDataPlanToResolverRequest(
+        {
+          kind: 'show-data',
+          request: { topic: 'note', period: 'yesterday', intent: 'view' },
+          revision: 'rev-1',
+          surface: 'home',
+          commandFingerprint: 'fp-direct-mixed',
+          separatePiAnalysisRequested: true,
+        },
+        { baseIntent: 'question' },
+      );
+      expect(directMixed).toEqual({
+        resolverInput: { topic: 'note', period: 'yesterday', intent: 'data' },
+        intent: 'data',
+        mixedAnswerAndShow: true,
+      });
+
+      // Direct WindowsDataRequest MUST NOT carry legacy operation/target wrappers.
+      expect(() =>
+        bridgeShowDataPlanToResolverRequest({
+          kind: 'show-data',
+          request: { operation: 'show-data', topic: 'steps', period: 'today', intent: 'view' } as never,
+          revision: 'rev-1',
+          surface: 'home',
+          commandFingerprint: 'fp-mixed-wrapper',
+          separatePiAnalysisRequested: false,
+        }),
+      ).toThrow(WindowsShowDataError);
+
+      expect(() =>
+        bridgeShowDataPlanToResolverRequest({
+          kind: 'show-data',
+          request: { target: 'desktop', topic: 'steps', period: 'today', intent: 'view' } as never,
+          revision: 'rev-1',
+          surface: 'home',
+          commandFingerprint: 'fp-mixed-target',
+          separatePiAnalysisRequested: false,
+        }),
+      ).toThrow(WindowsShowDataError);
+
+      // Invalid direct intent must fail closed.
+      expect(() =>
+        bridgeShowDataPlanToResolverRequest({
+          kind: 'show-data',
+          request: { topic: 'steps', period: 'today', intent: 'query' } as never,
+          revision: 'rev-1',
+          surface: 'home',
+          commandFingerprint: 'fp-bad-intent',
+          separatePiAnalysisRequested: false,
+        }),
+      ).toThrow(WindowsShowDataError);
+    });
+
     it('rejects invalid operation/target wrappers, unsupported modifiers, and model-supplied notePath/availability', () => {
       const basePlan: WindowsAppShowDataPlanOutcome = {
         kind: 'show-data',
@@ -1059,6 +1425,170 @@ describe('windows-app-decision-adapter', () => {
 
       expect(harness.toolCalls).toHaveLength(0);
       expect(harness.sentCommands).toHaveLength(0);
+    });
+
+    it('refuses stale live selection on same-revision replace, hidden targets, and mismatched active turn origins with zero dispatch', async () => {
+      // 1. Live selection changes while revision remains rev-1 -> terminal stale (stale_selection), zero dispatch.
+      const selectionHarness = createTestHarness({
+        snapshot: makeRichV2Snapshot({
+          revision: 'rev-1',
+          includeDraftWindow: true,
+          draftBody: 'See you at 14:00 tomorrow.',
+        }),
+      });
+      const replaceText = 'Replace the selected text with "See you at 15:30 tomorrow." in Reply draft to Alex';
+      const preparedReplace = windowsTurn.run(selectionHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(selectionHarness.request, makeBaseDecisionRequest(replaceText), {
+          text: replaceText,
+        }),
+      );
+      expect(preparedReplace.status).toBe('eligible');
+      if (preparedReplace.status !== 'eligible') return;
+
+      // Update live snapshot on the SAME revision with a changed window selection before dispatch.
+      expect(
+        selectionHarness.broker.updateSnapshot(
+          OWNER_ID,
+          selectionHarness.sessionId,
+          makeRichV2Snapshot({
+            revision: 'rev-1',
+            includeDraftWindow: true,
+            draftBody: 'A different highlighted paragraph.',
+          }),
+          CLIENT_ID,
+        ),
+      ).toBe(true);
+
+      const replaceResp = makeNativeDecisionResponse(preparedReplace.request, {
+        win_app_route: choice('control', 0.98),
+        win_app_control_action: choice('replace', 0.97),
+        win_app_control_target: choice('t_1', 0.97),
+        win_app_match_source: choice('snapshot_selection', 0.97),
+        win_app_text_start: choice('quote_0', 0.97),
+        win_app_explicit_save: noul(0.05),
+      });
+      const staleSelOutcome = await windowsTurn.run(selectionHarness.origin, () =>
+        executeWindowsAppDecisionOutcome(
+          selectionHarness.request,
+          preparedReplace,
+          replaceResp,
+          new AbortController().signal,
+          { timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(staleSelOutcome.kind).toBe('error');
+      if (staleSelOutcome.kind === 'error') {
+        expect(staleSelOutcome.code).toBe('stale');
+        expect(staleSelOutcome.reason).toBe('stale_selection');
+        expect(staleSelOutcome.terminal).toBe(true);
+        expect(staleSelOutcome.dispatched).toBe(false);
+        expect(staleSelOutcome.fallbackToPi).toBe(false);
+      }
+      expect(selectionHarness.sentCommands).toHaveLength(0);
+
+      // 2. Hidden target removed on the same revision right before dispatch -> terminal error, zero dispatch.
+      const hiddenHarness = createTestHarness();
+      const toggleText = 'Turn on Dark mode';
+      const preparedHidden = windowsTurn.run(hiddenHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(hiddenHarness.request, makeBaseDecisionRequest(toggleText), {
+          text: toggleText,
+        }),
+      );
+      expect(preparedHidden.status).toBe('eligible');
+      if (preparedHidden.status !== 'eligible') return;
+
+      const hiddenSnapshot: WorkspaceSnapshot = {
+        ...makeRichV2Snapshot({ revision: 'rev-1' }),
+        controlContext: {
+          version: 2,
+          revision: 'rev-1',
+          surface: 'home',
+          targets: [{ ref: 'nav_tasks', label: 'Go to Tasks page', actions: ['select'] }],
+          recent: [],
+          showData: [...fullShowDataCapabilities],
+        },
+      };
+      expect(hiddenHarness.broker.updateSnapshot(OWNER_ID, hiddenHarness.sessionId, hiddenSnapshot, CLIENT_ID)).toBe(true);
+
+      const hiddenOutcome = await windowsTurn.run(hiddenHarness.origin, () =>
+        executeWindowsAppDecisionOutcome(
+          hiddenHarness.request,
+          preparedHidden,
+          makeNativeDecisionResponse(preparedHidden.request, {
+            win_app_route: choice('control', 0.98),
+            win_app_control_action: choice('enable', 0.97),
+            win_app_control_target: choice('t_0', 0.97),
+          }),
+          new AbortController().signal,
+          { timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(hiddenOutcome.kind).toBe('error');
+      if (hiddenOutcome.kind === 'error') {
+        expect(hiddenOutcome.terminal).toBe(true);
+        expect(hiddenOutcome.dispatched).toBe(false);
+        expect(hiddenOutcome.fallbackToPi).toBe(false);
+      }
+      expect(hiddenHarness.sentCommands).toHaveLength(0);
+
+      // 3. Mismatched active Windows turn surface right before execution -> refused, zero dispatch.
+      const originHarness = createTestHarness();
+      const preparedOrigin = windowsTurn.run(originHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(originHarness.request, makeBaseDecisionRequest(toggleText), {
+          text: toggleText,
+        }),
+      );
+      expect(preparedOrigin.status).toBe('eligible');
+      if (preparedOrigin.status !== 'eligible') return;
+
+      const wrongSurfaceOrigin: WindowsTurnOrigin = {
+        ownerId: OWNER_ID,
+        clientId: CLIENT_ID,
+        surface: 'widget',
+      };
+      const originOutcome = await windowsTurn.run(wrongSurfaceOrigin, () =>
+        executeWindowsAppDecisionOutcome(
+          originHarness.request,
+          preparedOrigin,
+          makeNativeDecisionResponse(preparedOrigin.request, {
+            win_app_route: choice('control', 0.98),
+            win_app_control_action: choice('enable', 0.97),
+            win_app_control_target: choice('t_0', 0.97),
+          }),
+          new AbortController().signal,
+          { timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(originOutcome.kind).toBe('error');
+      if (originOutcome.kind === 'error') {
+        expect(originOutcome.code).toBe('stale');
+        expect(originOutcome.reason).toBe('origin_disconnected');
+        expect(originOutcome.terminal).toBe(true);
+        expect(originOutcome.dispatched).toBe(false);
+        expect(originOutcome.fallbackToPi).toBe(false);
+      }
+
+      // 4. Missing active Windows turn right before execution -> refused (missing_origin), zero dispatch.
+      const missingOriginOutcome = await executeWindowsAppDecisionOutcome(
+        originHarness.request,
+        preparedOrigin,
+        makeNativeDecisionResponse(preparedOrigin.request, {
+          win_app_route: choice('control', 0.98),
+          win_app_control_action: choice('enable', 0.97),
+          win_app_control_target: choice('t_0', 0.97),
+        }),
+        new AbortController().signal,
+        { timeZone: OWNER_ZONE },
+      );
+      expect(missingOriginOutcome.kind).toBe('error');
+      if (missingOriginOutcome.kind === 'error') {
+        expect(missingOriginOutcome.code).toBe('unavailable');
+        expect(missingOriginOutcome.reason).toBe('missing_origin');
+        expect(missingOriginOutcome.terminal).toBe(true);
+        expect(missingOriginOutcome.dispatched).toBe(false);
+        expect(missingOriginOutcome.fallbackToPi).toBe(false);
+      }
+      expect(originHarness.sentCommands).toHaveLength(0);
     });
 
     it('enforces once-only dispatch per command fingerprint and never retries after refusal', async () => {

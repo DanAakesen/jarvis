@@ -6,6 +6,7 @@ import {
 } from '@jarvis/contracts';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { WindowsV2Refusal } from './workspace-commands.js';
 import {
   WindowsShowDataError,
   assertSnapshotSupportsShowData,
@@ -52,8 +53,12 @@ export interface WindowsShowDataAdapterResult {
 
 /**
  * Translates a contract-validated `@jarvis/contracts` v2 `WorkspaceControlContext` into the resolver's
- * `WindowsCapabilitySnapshotV2` shape without mutating resolver files or fabricating unadvertised capabilities.
+ * `WindowsCapabilitySnapshotV2` shape without mutating standalone resolver files or fabricating unadvertised capabilities.
  * Both `version` and `showData` are optional on `WorkspaceControlContext`; this fails closed when either is missing.
+ *
+ * Temporary compatibility shim for pre-fix standalone `windows-show-data.ts`: maps canonical wire `muscle: true`
+ * and `{ topic: 'note' }` to `muscles: true` / `{ topic: 'note', notePath: true }`. Collapses to direct pass-through
+ * `{ version: 2, showData: context.showData }` once the corrected standalone resolver commit lands.
  */
 export function buildResolverShowDataSnapshot(
   context: WorkspaceControlContextV2,
@@ -102,6 +107,10 @@ export function buildResolverShowDataSnapshot(
 function toBrokerPrecheckRequest(input: WindowsDataRequest): WindowsShowDataV2PrecheckRequest {
   switch (input.topic) {
     case 'steps':
+      return {
+        topic: 'steps',
+        ...(input.period !== undefined ? { period: input.period } : {}),
+      };
     case 'sleep':
     case 'usage':
       return {
@@ -152,6 +161,11 @@ function toTrustedBrokerShowDataRequest(
 ): WindowsShowDataV2Request {
   switch (command.topic) {
     case 'steps':
+      return {
+        commandId,
+        topic: 'steps',
+        period: command.period,
+      };
     case 'sleep':
     case 'usage':
       return {
@@ -255,12 +269,22 @@ export async function resolveAndDispatchWindowsShowData(
   }
 
   const activeOrigin = windowsTurn.getStore();
-  const origin = options.origin ?? activeOrigin;
-  if (!origin) {
-    throw new ToolRefusal('Only an authenticated Windows turn can run version 2 show-data commands.');
+  if (!activeOrigin) {
+    throw new WindowsV2Refusal(
+      'missing_origin',
+      'Only an active authenticated Windows turn can run version 2 show-data commands.',
+    );
   }
-  if (activeOrigin && (activeOrigin.ownerId !== origin.ownerId || activeOrigin.clientId !== origin.clientId)) {
-    throw new ToolRefusal('The Windows turn origin does not match the active request, so nothing was shown.');
+  const origin = options.origin ?? activeOrigin;
+  if (
+    activeOrigin.ownerId !== origin.ownerId ||
+    activeOrigin.clientId !== origin.clientId ||
+    activeOrigin.surface !== origin.surface
+  ) {
+    throw new WindowsV2Refusal(
+      'origin_disconnected',
+      'The Windows turn origin does not match the active request, so nothing was shown.',
+    );
   }
 
   const ownerObjectId = request.server?.ownerObjectId;
@@ -288,15 +312,18 @@ export async function resolveAndDispatchWindowsShowData(
     ...(options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : {}),
   });
   if (!bound.ok) {
-    throw new ToolRefusal(bound.reason);
+    throw new WindowsV2Refusal(bound.code, bound.reason);
   }
   const binding = bound.value;
   if (options.expectedRevision !== undefined && binding.revision !== options.expectedRevision) {
-    throw new ToolRefusal('The Windows screen changed since it was read, so nothing was shown.');
+    throw new WindowsV2Refusal('stale_revision', 'The Windows screen changed since it was read, so nothing was shown.');
   }
   const initialSnapshot = buildResolverShowDataSnapshot(binding.controlContext);
   if (!initialSnapshot) {
-    throw new ToolRefusal('The originating Windows app does not advertise version 2 show-data capabilities, so nothing was shown.');
+    throw new WindowsV2Refusal(
+      'capability_unavailable',
+      'The originating Windows app does not advertise version 2 show-data capabilities, so nothing was shown.',
+    );
   }
 
   const precheck = broker.precheckWindowsShowDataV2(
@@ -305,7 +332,7 @@ export async function resolveAndDispatchWindowsShowData(
     options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : undefined,
   );
   if (!precheck.ok) {
-    throw new ToolRefusal(precheck.reason);
+    throw new WindowsV2Refusal(precheck.code, precheck.reason);
   }
 
   const nowDate = options.now ?? (() => new Date(broker.currentTimeMs()));
@@ -325,17 +352,23 @@ export async function resolveAndDispatchWindowsShowData(
     options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : undefined,
   );
   if (!fresh.ok) {
-    throw new ToolRefusal(fresh.reason);
+    throw new WindowsV2Refusal(fresh.code, fresh.reason);
   }
   const freshSnapshot = buildResolverShowDataSnapshot(fresh.value);
   if (!freshSnapshot) {
-    throw new ToolRefusal('The originating Windows app no longer advertises version 2 show-data capabilities, so nothing was shown.');
+    throw new WindowsV2Refusal(
+      'capability_unavailable',
+      'The originating Windows app no longer advertises version 2 show-data capabilities, so nothing was shown.',
+    );
   }
   try {
     assertSnapshotSupportsShowData(freshSnapshot, resolved.command);
   } catch (error) {
     if (error instanceof WindowsShowDataError && error.code === 'capability_unavailable') {
-      throw new ToolRefusal('The originating Windows screen no longer advertises that view, so nothing was shown.');
+      throw new WindowsV2Refusal(
+        'capability_unavailable',
+        'The originating Windows screen no longer advertises that view, so nothing was shown.',
+      );
     }
     throw error;
   }

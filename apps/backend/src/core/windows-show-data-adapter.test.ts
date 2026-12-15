@@ -159,7 +159,7 @@ function createCrossModuleHarness(options: {
     },
   } as unknown as FastifyRequest;
 
-  const origin: WindowsTurnOrigin = { ownerId: OWNER_ID, clientId: WINDOWS_CLIENT_ID };
+  const origin: WindowsTurnOrigin = { ownerId: OWNER_ID, clientId: WINDOWS_CLIENT_ID, surface: 'desktop' };
 
   return {
     broker,
@@ -657,5 +657,20 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     )).rejects.toBeInstanceOf(ToolRefusal);
     expect(toolSpy).not.toHaveBeenCalled();
     expect(piHarness.sent).toHaveLength(0);
+
+    // Calling outside an active Windows turn fails closed before any data lookup or dispatch.
+    const noOriginHarness = createCrossModuleHarness({
+      tools: [makeTool('calendar_find_free_slots', toolSpy)],
+    });
+    await expect(
+      resolveAndDispatchWindowsShowData(
+        noOriginHarness.request,
+        { topic: 'calendar', period: 'today', filter: 'free' },
+        new AbortController().signal,
+        { timeZone: 'Europe/Copenhagen' },
+      ),
+    ).rejects.toBeInstanceOf(ToolRefusal);
+    expect(toolSpy).not.toHaveBeenCalled();
+    expect(noOriginHarness.sent).toHaveLength(0);
   });
 });

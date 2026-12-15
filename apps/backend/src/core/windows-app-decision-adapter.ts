@@ -26,12 +26,14 @@ import {
   type WindowsDataRequest,
 } from './windows-show-data.js';
 import { resolveAndDispatchWindowsShowData } from './windows-show-data-adapter.js';
+import { WindowsV2Refusal } from './workspace-commands.js';
 import type {
   WindowsControlV2Binding,
   WindowsControlV2Receipt,
   WindowsControlV2Request,
   WindowsShowDataV2Receipt,
   WindowsV2ErrorCode,
+  WorkspaceControlContextV2,
 } from './workspace-control-v2.js';
 
 /**
@@ -40,6 +42,13 @@ import type {
  */
 export const DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES = 160 * 1024;
 
+/** Minimal structural shape of a base reflex target (`ReflexTarget`) needed to deduplicate v1 control entries covered by v2. */
+export interface WindowsAppBaseReflexTarget {
+  readonly choice: string;
+  readonly tool: { readonly name: string };
+  readonly arguments: Readonly<Record<string, unknown>>;
+}
+
 export interface WindowsAppDecisionRequestMetrics {
   readonly baseBytes: number;
   readonly augmentedBytes: number;
@@ -47,6 +56,7 @@ export interface WindowsAppDecisionRequestMetrics {
   readonly questionCount: number;
   readonly totalChoiceOptions: number;
   readonly largestChoiceQuestionOptions: number;
+  readonly deduplicatedV1ControlTargets: number;
 }
 
 export interface WindowsAppDecisionPreparationOptions {
@@ -58,6 +68,13 @@ export interface WindowsAppDecisionPreparationOptions {
   readonly recentContext?: WindowsAppDecisionRecentContext;
   readonly commandTarget?: 'desktop';
   readonly maxRequestBytes?: number;
+  /**
+   * Optional base reflex target list (for example from `createReflexTargets` / `createWorkspaceReflexTargets`).
+   * When provided for an eligible v2 turn, duplicate v1 `workspace_command` `operation: 'control'` choices
+   * already covered by the bound v2 `controlContext` are stripped from the combined Decision request and
+   * returned cleanly via `deduplicatedBaseTargets` so final routing never offers duplicate targets for the same v2 control.
+   */
+  readonly baseTargets?: readonly WindowsAppBaseReflexTarget[];
 }
 
 export type WindowsAppDecisionIneligibleReason =
@@ -88,6 +105,8 @@ export interface PreparedWindowsAppDecisionEligible<TRequest extends ReflexDecis
   readonly augmentation: WindowsAppDecisionEligibleAugmentation;
   readonly request: TRequest;
   readonly metrics: WindowsAppDecisionRequestMetrics;
+  /** Present when `options.baseTargets` was supplied: base reflex targets with duplicate v1 v2-control entries removed. */
+  readonly deduplicatedBaseTargets?: readonly WindowsAppBaseReflexTarget[];
 }
 
 export interface PreparedWindowsAppDecisionIneligible<TRequest extends ReflexDecisionRequestShape> {
@@ -211,6 +230,7 @@ function fromPlannerError(error: WindowsAppDecisionError): WindowsAppDecisionExe
 function mapBrokerErrorCode(code: WindowsV2ErrorCode): WindowsAppDecisionErrorCode {
   switch (code) {
     case 'stale_revision':
+    case 'stale_selection':
     case 'stale_snapshot':
     case 'session_changed':
     case 'origin_disconnected':
@@ -257,11 +277,90 @@ function mapShowDataErrorCode(code: WindowsShowDataError['code']): WindowsAppDec
 }
 
 /**
+ * Strips duplicate v1 `workspace_command` `operation: 'control'` reflex targets whose `(ref, action)` is
+ * already represented by the bound v2 `controlContext`, while preserving all non-control workspace targets
+ * (window management, layout, context panel, page/settings navigation) and non-workspace targets.
+ */
+export function stripDuplicateV1ControlTargets<TTarget extends WindowsAppBaseReflexTarget>(
+  targets: readonly TTarget[],
+  controlContext: WorkspaceControlContextV2,
+): {
+  readonly targets: readonly TTarget[];
+  readonly removedChoices: ReadonlySet<string>;
+  readonly removedCount: number;
+} {
+  const covered = new Set<string>();
+  for (const entry of [...controlContext.targets, ...controlContext.recent]) {
+    for (const action of entry.actions) {
+      if (action === 'open' || action === 'select' || action === 'resume') {
+        covered.add(`${entry.ref}\0${action}`);
+      }
+    }
+  }
+
+  const kept: TTarget[] = [];
+  const removedChoices = new Set<string>();
+  for (const target of targets) {
+    const args = target.arguments;
+    const isDuplicateV1Control =
+      target.tool.name === 'workspace_command' &&
+      args.operation === 'control' &&
+      typeof args.ref === 'string' &&
+      typeof args.action === 'string' &&
+      (args.revision === undefined || args.revision === controlContext.revision) &&
+      covered.has(`${args.ref}\0${args.action}`);
+    if (isDuplicateV1Control) {
+      removedChoices.add(target.choice);
+    } else {
+      kept.push(target);
+    }
+  }
+
+  return Object.freeze({
+    targets: Object.freeze(kept),
+    removedChoices,
+    removedCount: removedChoices.size,
+  });
+}
+
+function removeChoicesFromBaseDecisionRequest<TRequest extends ReflexDecisionRequestShape>(
+  baseRequest: TRequest,
+  removedChoices: ReadonlySet<string>,
+): TRequest {
+  if (removedChoices.size === 0) return baseRequest;
+  const targetQuestion = baseRequest.questions.target;
+  if (!isPlainRecord(targetQuestion) || targetQuestion.type !== 'choice' || !isPlainRecord(targetQuestion.criteria)) {
+    return baseRequest;
+  }
+  const filteredCriteria: Record<string, unknown> = {};
+  let changed = false;
+  for (const [choice, description] of Object.entries(targetQuestion.criteria)) {
+    if (removedChoices.has(choice)) {
+      changed = true;
+      continue;
+    }
+    filteredCriteria[choice] = description;
+  }
+  if (!changed) return baseRequest;
+  return {
+    ...baseRequest,
+    questions: {
+      ...baseRequest.questions,
+      target: {
+        ...targetQuestion,
+        criteria: filteredCriteria,
+      },
+    },
+  };
+}
+
+/**
  * Measures the serialized UTF-8 byte size and choice-question counts of a native Decision request.
  */
 export function measureDecisionRequest(
   request: ReflexDecisionRequestShape,
   baseBytes?: number,
+  deduplicatedV1ControlTargets = 0,
 ): WindowsAppDecisionRequestMetrics {
   const augmentedBytes = Buffer.byteLength(JSON.stringify(request), 'utf8');
   let questionCount = 0;
@@ -283,6 +382,7 @@ export function measureDecisionRequest(
     questionCount,
     totalChoiceOptions,
     largestChoiceQuestionOptions,
+    deduplicatedV1ControlTargets,
   });
 }
 
@@ -293,7 +393,12 @@ function resolveAuthenticatedOwnerOrigin(
   const activeOrigin = windowsTurn.getStore();
   const origin = explicitOrigin ?? activeOrigin;
   if (!origin) return { ok: false, reason: 'missing_origin' };
-  if (activeOrigin && (activeOrigin.ownerId !== origin.ownerId || activeOrigin.clientId !== origin.clientId)) {
+  if (
+    activeOrigin &&
+    (activeOrigin.ownerId !== origin.ownerId ||
+      activeOrigin.clientId !== origin.clientId ||
+      activeOrigin.surface !== origin.surface)
+  ) {
     return { ok: false, reason: 'unauthorized' };
   }
   const ownerObjectId = request.server?.ownerObjectId;
@@ -332,9 +437,13 @@ export function bridgeWindowsShowDataModeToIntent(
 
 /**
  * Validates and bridges a planner `WindowsAppShowDataPlanOutcome` into a resolver `WindowsDataRequest`.
- * Only validated structural wrappers (`operation: 'show-data'`, optional `target: 'desktop'`) are removed;
- * all other keys are forwarded verbatim into `validateWindowsDataRequest` so unsupported modifiers or
- * model-supplied `notePath`/`availability`/`timeZone` are rejected rather than silently dropped.
+ *
+ * Accepts BOTH:
+ * 1. Direct `WindowsDataRequest` emitted by the corrected planner (`intent: 'data' | 'view'`, no `operation`/`target` wrappers).
+ * 2. Pre-fix wrapped planner shape (`plan.mode` + `operation: 'show-data'` and optional `target: 'desktop'`), stripping ONLY
+ *    those validated structural wrappers while forwarding all other keys verbatim into `validateWindowsDataRequest`.
+ *
+ * Model-supplied `notePath`, `availability`, and `timeZone` are always refused before handing off to the resolver validator.
  */
 export function bridgeShowDataPlanToResolverRequest(
   plan: WindowsAppShowDataPlanOutcome,
@@ -345,6 +454,47 @@ export function bridgeShowDataPlanToResolverRequest(
   const raw = plan.request as unknown as Record<string, unknown>;
   if (!isPlainRecord(raw)) {
     throw new WindowsShowDataError('invalid_request', 'Planned show-data request must be an object.');
+  }
+
+  // Explicitly refuse model-supplied server-resolved fields before handing off to the shared resolver validator.
+  if (
+    Object.hasOwn(raw, 'notePath') ||
+    Object.hasOwn(raw, 'availability') ||
+    Object.hasOwn(raw, 'timeZone')
+  ) {
+    throw new WindowsShowDataError(
+      'invalid_request',
+      'Model-supplied note paths, availability slots, and time zones are not permitted.',
+    );
+  }
+
+  const hasDirectIntent = Object.hasOwn(raw, 'intent');
+  if (hasDirectIntent) {
+    // Corrected planner emits WindowsDataRequest directly without operation/target wrappers.
+    if (Object.hasOwn(raw, 'operation') || Object.hasOwn(raw, 'target')) {
+      throw new WindowsShowDataError(
+        'invalid_request',
+        'Direct show-data requests must not carry operation or target wrappers, so nothing was shown.',
+      );
+    }
+    if (raw.intent !== 'data' && raw.intent !== 'view') {
+      throw new WindowsShowDataError(
+        'invalid_request',
+        'Planned show-data intent must be data or view, so nothing was shown.',
+      );
+    }
+    const mixedAnswerAndShow =
+      raw.intent === 'data' ||
+      options?.baseIntent === 'question' ||
+      plan.separatePiAnalysisRequested === true;
+    const effectiveIntent: 'view' | 'data' = mixedAnswerAndShow ? 'data' : 'view';
+    const forwarded: Record<string, unknown> = { ...raw, intent: effectiveIntent };
+    const resolverInput = validateWindowsDataRequest(forwarded);
+    return Object.freeze({
+      resolverInput,
+      intent: effectiveIntent,
+      mixedAnswerAndShow,
+    });
   }
 
   let validatedTarget: 'desktop' | undefined;
@@ -364,18 +514,6 @@ export function bridgeShowDataPlanToResolverRequest(
     validatedTarget = 'desktop';
   }
 
-  // Explicitly refuse model-supplied server-resolved fields before handing off to the shared resolver validator.
-  if (
-    Object.hasOwn(raw, 'notePath') ||
-    Object.hasOwn(raw, 'availability') ||
-    Object.hasOwn(raw, 'timeZone')
-  ) {
-    throw new WindowsShowDataError(
-      'invalid_request',
-      'Model-supplied note paths, availability slots, and time zones are not permitted.',
-    );
-  }
-
   const { intent, mixedAnswerAndShow } = bridgeWindowsShowDataModeToIntent(plan.mode, {
     ...(options?.baseIntent !== undefined ? { baseIntent: options.baseIntent } : {}),
     separatePiAnalysisRequested: plan.separatePiAnalysisRequested,
@@ -386,9 +524,6 @@ export function bridgeShowDataPlanToResolverRequest(
   const forwarded: Record<string, unknown> = { intent };
   for (const [key, value] of Object.entries(raw)) {
     if (key === 'operation' || key === 'target') continue;
-    if (key === 'intent') {
-      throw new WindowsShowDataError('invalid_request', 'Unexpected intent modifier on show-data plan.');
-    }
     forwarded[key] = value;
   }
 
@@ -581,9 +716,19 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
     return { status: 'ineligible', reason, request: baseRequest, metrics: baseMetrics };
   }
 
+  let deduplicatedBaseTargets: readonly WindowsAppBaseReflexTarget[] | undefined;
+  let deduplicatedCount = 0;
+  let effectiveBaseRequest = baseRequest;
+  if (options.baseTargets) {
+    const stripped = stripDuplicateV1ControlTargets(options.baseTargets, bound.value.controlContext);
+    deduplicatedBaseTargets = stripped.targets;
+    deduplicatedCount = stripped.removedCount;
+    effectiveBaseRequest = removeChoicesFromBaseDecisionRequest(baseRequest, stripped.removedChoices);
+  }
+
   let mergedRequest: TRequest;
   try {
-    mergedRequest = augmentDecisionRequest(baseRequest, augmentation);
+    mergedRequest = augmentDecisionRequest(effectiveBaseRequest, augmentation);
   } catch {
     return {
       status: 'error',
@@ -596,7 +741,7 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
     };
   }
 
-  const metrics = measureDecisionRequest(mergedRequest, baseMetrics.baseBytes);
+  const metrics = measureDecisionRequest(mergedRequest, baseMetrics.baseBytes, deduplicatedCount);
   if (metrics.augmentedBytes > maxRequestBytes) {
     return {
       status: 'error',
@@ -616,7 +761,24 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
     augmentation,
     request: mergedRequest,
     metrics,
+    ...(deduplicatedBaseTargets !== undefined ? { deduplicatedBaseTargets } : {}),
   });
+}
+
+function didReplaceUseSnapshotSelection(
+  decoded: WindowsAppControlPlanOutcome,
+  answers: Readonly<Record<string, unknown>> | JevFailure | null | undefined,
+): boolean {
+  if (decoded.command.action !== 'replace') return false;
+  const decodedRecord = decoded as unknown as Record<string, unknown>;
+  if (decodedRecord.matchSource === 'snapshot_selection') return true;
+  if (answers && !isJevFailure(answers) && isPlainRecord(answers)) {
+    const matchSourceAnswer = answers.win_app_match_source;
+    if (isPlainRecord(matchSourceAnswer) && matchSourceAnswer.choice === 'snapshot_selection') {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -673,6 +835,27 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
     return fromPlannerError(decoded);
   }
 
+  // Re-verify active Windows turn origin immediately before any side effect or async lookup.
+  const activeOrigin = windowsTurn.getStore();
+  if (!activeOrigin) {
+    return makeTerminalError(
+      'unavailable',
+      'missing_origin',
+      'Only an active authenticated Windows turn can execute version 2 workspace commands.',
+    );
+  }
+  if (
+    activeOrigin.ownerId !== prepared.binding.ownerId ||
+    activeOrigin.clientId !== prepared.binding.clientId ||
+    activeOrigin.surface !== prepared.binding.originSurface
+  ) {
+    return makeTerminalError(
+      'stale',
+      'origin_disconnected',
+      'The originating Windows turn is no longer active, so nothing was changed.',
+    );
+  }
+
   // Re-read the EXACT originating bound SSE session's live v2 snapshot before any data lookup or dispatch.
   const liveSnapshot = broker.readBoundWindowsControlV2Snapshot(
     prepared.binding,
@@ -708,10 +891,21 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
       return validatedBrokerRequest.error;
     }
 
+    const brokerRequest: WindowsControlV2Request =
+      validatedBrokerRequest.request.action === 'replace' && didReplaceUseSnapshotSelection(decoded, answers)
+        ? {
+          ...validatedBrokerRequest.request,
+          expectedSelection: validatedBrokerRequest.request.match,
+          ...(prepared.binding.snapshotSelection?.viewId !== undefined
+            ? { expectedSelectionViewId: prepared.binding.snapshotSelection.viewId }
+            : {}),
+        }
+        : validatedBrokerRequest.request;
+
     try {
       const receipt = await broker.dispatchWindowsControlV2(
         prepared.binding,
-        validatedBrokerRequest.request,
+        brokerRequest,
         signal,
         options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : undefined,
       );
@@ -736,6 +930,9 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
         dispatched: true,
       });
     } catch (error) {
+      if (error instanceof WindowsV2Refusal) {
+        return makeTerminalError(mapBrokerErrorCode(error.v2Code), error.v2Code, error.message, { dispatched: false });
+      }
       if (error instanceof ToolRefusal) {
         return makeTerminalError('refused', 'broker_refused', error.message, { dispatched: false });
       }
@@ -799,14 +996,14 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
       dispatched: true,
     });
   } catch (error) {
+    if (error instanceof WindowsV2Refusal) {
+      return makeTerminalError(mapBrokerErrorCode(error.v2Code), error.v2Code, error.message, { dispatched: false });
+    }
     if (error instanceof WindowsShowDataError) {
       return makeTerminalError(mapShowDataErrorCode(error.code), error.code, error.message, { dispatched: false });
     }
     if (error instanceof ToolRefusal) {
-      const stale = /changed|reconnected|stale|disconnected/i.test(error.message);
-      return makeTerminalError(stale ? 'stale' : 'refused', stale ? 'stale_after_resolution' : 'broker_refused', error.message, {
-        dispatched: false,
-      });
+      return makeTerminalError('refused', 'broker_refused', error.message, { dispatched: false });
     }
     if (error instanceof ToolFailure) {
       return makeTerminalError('failed', 'broker_failed', error.message, {

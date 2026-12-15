@@ -692,12 +692,28 @@ export const workspaceControlActions: readonly WorkspaceControlAction[];
 
 export type WorkspaceShowDataTopic = 'steps' | 'sleep' | 'training' | 'tasks' | 'calendar' | 'usage' | 'note';
 export type WorkspaceShowDataPeriod = 'today' | 'tomorrow' | 'last_month' | 'week' | 'month';
+export type WorkspaceShowDataStepsPeriod = 'today' | 'week' | 'month';
+export type WorkspaceShowDataTrendPeriod = 'week' | 'month' | 'last_month';
+export type WorkspaceShowDataTaskPeriod = 'today' | 'tomorrow';
+export type WorkspaceShowDataCalendarPeriod = WorkspaceShowDataPeriod;
 export type WorkspaceShowDataCalendarFreePeriod = 'today' | 'tomorrow';
 export type WorkspaceShowDataScope = 'work' | 'personal' | 'all';
 export type WorkspaceShowDataFilter = 'overdue' | 'free';
 export const workspaceShowDataTopics: readonly WorkspaceShowDataTopic[];
 export const workspaceShowDataPeriods: readonly WorkspaceShowDataPeriod[];
+export const workspaceShowDataStepsPeriods: readonly WorkspaceShowDataStepsPeriod[];
+export const workspaceShowDataTrendPeriods: readonly WorkspaceShowDataTrendPeriod[];
+export const workspaceShowDataTaskPeriods: readonly WorkspaceShowDataTaskPeriod[];
+export const workspaceShowDataCalendarPeriods: readonly WorkspaceShowDataCalendarPeriod[];
 export const workspaceShowDataCalendarFreePeriods: readonly WorkspaceShowDataCalendarFreePeriod[];
+export const workspaceShowDataTopicPeriods: Readonly<{
+  steps: readonly WorkspaceShowDataStepsPeriod[];
+  sleep: readonly WorkspaceShowDataTrendPeriod[];
+  training: readonly WorkspaceShowDataTrendPeriod[];
+  tasks: readonly WorkspaceShowDataTaskPeriod[];
+  calendar: readonly WorkspaceShowDataCalendarPeriod[];
+  usage: readonly WorkspaceShowDataTrendPeriod[];
+}>;
 export const workspaceShowDataScopes: readonly WorkspaceShowDataScope[];
 export const workspaceShowDataFilters: readonly WorkspaceShowDataFilter[];
 
@@ -727,10 +743,11 @@ export function isWorkspaceControlText(value: unknown): value is string;
 export function isWorkspaceCalendarAvailability(value: unknown): value is WorkspaceCalendarAvailability;
 
 export type WorkspaceControlShowDataCapability =
-  | { topic: 'steps' | 'sleep' | 'usage'; periods?: readonly WorkspaceShowDataPeriod[] }
-  | { topic: 'training'; periods?: readonly WorkspaceShowDataPeriod[]; muscle?: true }
-  | { topic: 'tasks'; periods?: readonly WorkspaceShowDataPeriod[]; scopes?: readonly WorkspaceShowDataScope[]; filters?: readonly ['overdue'] }
-  | { topic: 'calendar'; periods?: readonly WorkspaceShowDataPeriod[]; filters?: readonly ['free'] }
+  | { topic: 'steps'; periods?: readonly WorkspaceShowDataStepsPeriod[] }
+  | { topic: 'sleep' | 'usage'; periods?: readonly WorkspaceShowDataTrendPeriod[] }
+  | { topic: 'training'; periods?: readonly WorkspaceShowDataTrendPeriod[]; muscle?: true }
+  | { topic: 'tasks'; periods?: readonly WorkspaceShowDataTaskPeriod[]; scopes?: readonly WorkspaceShowDataScope[]; filters?: readonly ['overdue'] }
+  | { topic: 'calendar'; periods?: readonly WorkspaceShowDataCalendarPeriod[]; filters?: readonly ['free'] }
   | { topic: 'note' };
 
 export interface WorkspaceControlEntry {
@@ -834,15 +851,17 @@ export type WorkspaceCommand = { target?: WorkspaceCommandTarget } & (
   | { commandId: string; operation: 'control'; target?: 'desktop'; revision: string; ref: string; action: 'replace'; match: string; text: string }
   | { commandId: string; operation: 'control'; target?: 'desktop'; revision: string; ref: string; action: 'move-before' | 'move-after'; relativeRef: string }
   /** Opens a bounded Windows data surface or note by topic (#2563). */
-  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'steps' | 'sleep' | 'usage'; period?: WorkspaceShowDataPeriod }
-  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'training'; period?: WorkspaceShowDataPeriod; muscle?: string }
-  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'tasks'; period?: WorkspaceShowDataPeriod; scope?: WorkspaceShowDataScope; filter?: 'overdue' }
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'steps'; period?: WorkspaceShowDataStepsPeriod }
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'sleep' | 'usage'; period?: WorkspaceShowDataTrendPeriod }
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'training'; period?: WorkspaceShowDataTrendPeriod; muscle?: string }
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'tasks'; period?: WorkspaceShowDataTaskPeriod; scope?: WorkspaceShowDataScope; filter?: never }
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'tasks'; period?: never; scope?: WorkspaceShowDataScope; filter: 'overdue' }
   | {
     commandId: string;
     operation: 'show-data';
     target?: 'desktop';
     topic: 'calendar';
-    period?: WorkspaceShowDataPeriod;
+    period?: WorkspaceShowDataCalendarPeriod;
     filter?: never;
     availability?: never;
   }
