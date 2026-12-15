@@ -28,7 +28,7 @@ import {
   type WorkspaceShowDataTrendPeriod,
   type WorkspaceSnapshot,
 } from '@jarvis/contracts';
-import type { WindowsSurface, WindowsTurnOrigin } from './windows-origin.js';
+import { isWindowsClientId, type WindowsSurface, type WindowsTurnOrigin } from './windows-origin.js';
 
 const commandIdPattern = /^[A-Za-z0-9_-]{1,128}$/u;
 const controlTokenPattern = /^[A-Za-z0-9_-]{1,64}$/u;
@@ -81,6 +81,8 @@ export interface WindowsControlV2Binding {
   readonly ownerId: string;
   readonly clientId: string;
   readonly originSurface: WindowsSurface;
+  readonly originTabId?: string;
+  readonly originGrant?: string;
   readonly sessionId: string;
   readonly revision: string;
   readonly snapshotAt: number;
@@ -99,7 +101,11 @@ export interface WindowsControlV2BindOptions {
   readonly expectedSessionId?: string;
   readonly maxSnapshotAgeMs?: number;
   readonly maxBindingAgeMs?: number;
-  /** When true, broker guards require an active matching `windowsTurn` AsyncLocalStorage store even for bind/read calls. */
+  /**
+   * Defaults to `true` in broker production calls: require an active matching `windowsTurn`
+   * AsyncLocalStorage store (including `tabId` and `grant`) before reading or binding v2 state.
+   * Pass `false` only for explicit offline/opt-out unit checks without an active turn store.
+   */
   readonly requireActiveTurn?: boolean;
 }
 
@@ -112,7 +118,11 @@ export interface WindowsControlV2ValidationOptions {
   readonly maxSnapshotAgeMs?: number;
   readonly maxBindingAgeMs?: number;
   readonly expectedTimeZone?: string;
-  /** When true, broker guards require an active matching `windowsTurn` AsyncLocalStorage store before reading or validating. */
+  /**
+   * Defaults to `true` in broker production calls: require an active matching `windowsTurn`
+   * AsyncLocalStorage store (including `tabId` and `grant`) before reading or validating v2 state.
+   * Pass `false` only for explicit offline/opt-out unit checks without an active turn store.
+   */
   readonly requireActiveTurn?: boolean;
   /**
    * Optional selection-backed `replace` guard: when provided, requires both the bound and live
@@ -305,23 +315,30 @@ export interface WindowsControlV2Receipt {
   readonly applied: true;
   readonly commandId: string;
   readonly ownerId: string;
+  readonly clientId: string;
   readonly operation: 'control';
   readonly action: WorkspaceControlAction;
   readonly revision: string;
   readonly ref: string;
   readonly sessionId: string;
+  /** SHA-256 digest binding this receipt to the exact validated wire command without exposing draft text or match strings. */
+  readonly commandDigest: string;
 }
 
 export interface WindowsShowDataV2Receipt {
   readonly applied: true;
   readonly commandId: string;
   readonly ownerId: string;
+  readonly clientId: string;
   readonly operation: 'show-data';
   readonly topic: WorkspaceShowDataTopic;
   readonly period?: WorkspaceShowDataPeriod;
   readonly scope?: WorkspaceShowDataScope;
   readonly filter?: WorkspaceShowDataFilter;
+  readonly muscle?: string;
   readonly sessionId: string;
+  /** SHA-256 digest binding this receipt to the exact validated wire command without exposing private note paths or calendar availability. */
+  readonly commandDigest: string;
 }
 
 function fail<T>(code: WindowsV2ErrorCode, reason: string): WindowsV2Result<T> {
@@ -429,6 +446,49 @@ export function v2RecordSignature(command: WindowsV2WireCommand, sessionId: stri
       filter: 'filter' in command ? command.filter ?? null : null,
     };
   return createHash('sha256').update(JSON.stringify(safeMeta)).digest('hex');
+}
+
+/**
+ * Computes a deterministic SHA-256 digest associating a verified v2 receipt with the exact validated
+ * wire command without exposing private note paths, calendar availability, draft text, or match strings
+ * on the receipt object.
+ */
+export function computeWindowsV2CommandDigest(command: WindowsV2WireCommand): string {
+  const canonical = command.operation === 'control'
+    ? {
+      v: 2,
+      operation: 'control',
+      commandId: command.commandId,
+      target: command.target ?? null,
+      revision: command.revision,
+      ref: command.ref,
+      action: command.action,
+      text: 'text' in command ? command.text : null,
+      match: 'match' in command ? command.match : null,
+      relativeRef: 'relativeRef' in command ? command.relativeRef : null,
+    }
+    : {
+      v: 2,
+      operation: 'show-data',
+      commandId: command.commandId,
+      target: command.target ?? null,
+      topic: command.topic,
+      period: 'period' in command ? command.period ?? null : null,
+      scope: 'scope' in command ? command.scope ?? null : null,
+      filter: 'filter' in command ? command.filter ?? null : null,
+      muscle: 'muscle' in command ? command.muscle ?? null : null,
+      notePath: 'notePath' in command ? command.notePath : null,
+      availability: 'availability' in command
+        ? {
+          timeZone: command.availability.timeZone,
+          start: command.availability.start,
+          end: command.availability.end,
+          minimumMinutes: command.availability.minimumMinutes,
+          slots: command.availability.slots.map((slot) => ({ start: slot.start, end: slot.end })),
+        }
+        : null,
+    };
+  return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
 }
 
 /**
@@ -592,12 +652,33 @@ interface BoundFocusIdentity {
 }
 
 interface BoundSnapshotIntegrity {
+  readonly ownerId: string;
+  readonly clientId: string;
+  readonly originSurface: WindowsSurface;
+  readonly originTabId?: string;
+  readonly originGrant?: string;
+  readonly sessionId: string;
+  readonly revision: string;
   readonly controlContext: WorkspaceControlContextV2;
   readonly selection: SnapshotSelectionExtractionResult;
   readonly focus: BoundFocusIdentity;
   readonly view: WorkspaceSnapshot['view'];
   readonly maxBindingAgeMs: number;
   readonly maxSnapshotAgeMs: number;
+}
+
+function isValidBoundTurnOrigin(origin: WindowsTurnOrigin): boolean {
+  if (typeof origin.ownerId !== 'string' || origin.ownerId.trim().length === 0) return false;
+  if (!isWindowsClientId(origin.clientId)) return false;
+  if (origin.surface === 'browser') {
+    if (typeof origin.tabId !== 'string' || !origin.tabId.startsWith('web-') || !isWindowsClientId(origin.tabId.slice(4))) {
+      return false;
+    }
+    return origin.grant === undefined || isWindowsClientId(origin.grant);
+  }
+  return (origin.surface === 'desktop' || origin.surface === 'widget') &&
+    origin.tabId === undefined &&
+    origin.grant === undefined;
 }
 
 const boundSnapshotIntegrities = new WeakMap<WindowsControlV2Binding, BoundSnapshotIntegrity>();
@@ -721,6 +802,9 @@ export function bindWindowsControlV2FromConnections(
   if (!origin) {
     return fail('missing_origin', 'Only an authenticated Windows turn can run version 2 workspace commands.');
   }
+  if (!isValidBoundTurnOrigin(origin)) {
+    return fail('invalid_command', 'The originating Windows turn metadata is invalid, so nothing was changed.');
+  }
   if (!isValidMaxBindingAgeMs(options.maxBindingAgeMs)) {
     return fail('invalid_command', 'Binding freshness limit is invalid, so nothing was changed.');
   }
@@ -742,6 +826,8 @@ export function bindWindowsControlV2FromConnections(
     ownerId: origin.ownerId,
     clientId: origin.clientId,
     originSurface: origin.surface,
+    ...(origin.tabId !== undefined ? { originTabId: origin.tabId } : {}),
+    ...(origin.grant !== undefined ? { originGrant: origin.grant } : {}),
     sessionId: connection.sessionId,
     revision: context.revision,
     snapshotAt: connection.snapshotAt!,
@@ -754,6 +840,13 @@ export function bindWindowsControlV2FromConnections(
     controlContext: frozenContext,
   });
   boundSnapshotIntegrities.set(binding, Object.freeze({
+    ownerId: origin.ownerId,
+    clientId: origin.clientId,
+    originSurface: origin.surface,
+    ...(origin.tabId !== undefined ? { originTabId: origin.tabId } : {}),
+    ...(origin.grant !== undefined ? { originGrant: origin.grant } : {}),
+    sessionId: connection.sessionId,
+    revision: context.revision,
     controlContext: frozenContext,
     selection: Object.freeze({ ...extractedSelection }),
     focus: extractBoundFocusIdentity(connection.snapshot),
@@ -774,7 +867,17 @@ function resolveBoundLiveContext(
   options: WindowsControlV2ValidationOptions = {},
 ): WindowsV2Result<{ readonly connection: WindowsControlV2ConnectionView; readonly context: WorkspaceControlContextV2 }> {
   const integrity = boundSnapshotIntegrities.get(binding);
-  if (!integrity || !Number.isFinite(binding.boundAtMs)) {
+  if (
+    !integrity ||
+    !Number.isFinite(binding.boundAtMs) ||
+    binding.ownerId !== integrity.ownerId ||
+    binding.clientId !== integrity.clientId ||
+    binding.originSurface !== integrity.originSurface ||
+    binding.originTabId !== integrity.originTabId ||
+    binding.originGrant !== integrity.originGrant ||
+    binding.sessionId !== integrity.sessionId ||
+    binding.revision !== integrity.revision
+  ) {
     return fail('invalid_command', 'The Windows screen binding is invalid, so nothing was changed.');
   }
   if (!isValidMaxBindingAgeMs(options.maxBindingAgeMs)) {

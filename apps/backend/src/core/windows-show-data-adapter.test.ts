@@ -281,11 +281,13 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       applied: true,
       commandId: 'cmd-free-today-1',
       ownerId: OWNER_ID,
+      clientId: WINDOWS_CLIENT_ID,
       operation: 'show-data',
       topic: 'calendar',
       period: 'today',
       filter: 'free',
       sessionId: harness.conn.sessionId,
+      commandDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
     });
     expect(result.answer.toLowerCase()).toContain('personal calendar');
 
@@ -446,9 +448,11 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       applied: true,
       commandId: 'cmd-note-1',
       ownerId: OWNER_ID,
+      clientId: WINDOWS_CLIENT_ID,
       operation: 'show-data',
       topic: 'note',
       sessionId: harness.conn.sessionId,
+      commandDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
     });
 
     // Model-supplied raw notePath and availability must be rejected before any data access or dispatch.
@@ -1620,11 +1624,13 @@ describe('Windows show-data server-only adapter (#2563)', () => {
         applied: true,
         commandId: 'cmd-real-busy-0',
         ownerId: OWNER_ID,
+        clientId: WINDOWS_CLIENT_ID,
         operation: 'show-data',
         topic: 'calendar',
         period: 'today',
         filter: 'free',
         sessionId: busyHarness.conn.sessionId,
+        commandDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
       });
       expect(busyResult.answer).toContain('No free periods of at least 30 minutes');
       expect(busyResult.answer).toContain('Work calendar is not included.');

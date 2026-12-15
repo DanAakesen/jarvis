@@ -2904,9 +2904,10 @@ describe('GPT-Live authoritative client events', () => {
         return commentary().at(-1) as { delegation_id: string; content: string };
       };
 
-      // 1. Multi-delta v2 control utterance -> single Decision call with complete_command + whole_request + target, 1 dispatch, 0 PI calls.
+      // 1. Multi-delta v2 control utterance (real #2553 non-streaming voice-final) -> single Decision call with
+      //    whole_request + target + win_app_route and NO complete_command, 1 dispatch, 0 PI calls.
       nextDecisionHandler = (body) => {
-        expect(Object.hasOwn(body.questions, 'complete_command')).toBe(true);
+        expect(Object.hasOwn(body.questions, 'complete_command')).toBe(false);
         expect(Object.hasOwn(body.questions, 'whole_request')).toBe(true);
         expect(Object.hasOwn(body.questions, 'target')).toBe(true);
         expect(Object.hasOwn(body.questions, 'win_app_route')).toBe(true);
@@ -2916,7 +2917,6 @@ describe('GPT-Live authoritative client events', () => {
             intent: choiceAnswer('action', 0.99),
             target: choiceAnswer('main_agent', 0.96),
             whole_request: noulAnswer(0.99),
-            complete_command: noulAnswer(0.99),
             win_app_route: choiceAnswer('control', 0.99),
             win_app_control_action: choiceAnswer('enable', 0.99),
             win_app_control_target: choiceAnswer('t_0', 0.99),

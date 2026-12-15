@@ -30,6 +30,7 @@ import {
   bindWindowsControlV2FromConnections,
   buildValidatedWindowsControlV2Command,
   buildValidatedWindowsShowDataV2Command,
+  computeWindowsV2CommandDigest,
   DEFAULT_WINDOWS_CONTROL_V2_MAX_SNAPSHOT_AGE_MS,
   isWorkspaceV2OnlyCommand,
   precheckWindowsShowDataV2Request,
@@ -847,7 +848,7 @@ export class WorkspaceCommandBroker {
   ): WindowsV2Result<void> {
     const activeOrigin = windowsTurn.getStore();
     if (!activeOrigin) {
-      if (requireActiveTurn) {
+      if (requireActiveTurn !== false) {
         return {
           ok: false,
           code: 'missing_origin',
@@ -861,7 +862,8 @@ export class WorkspaceCommandBroker {
       (activeOrigin.ownerId !== origin.ownerId ||
         activeOrigin.clientId !== origin.clientId ||
         activeOrigin.surface !== origin.surface ||
-        activeOrigin.tabId !== origin.tabId)
+        activeOrigin.tabId !== origin.tabId ||
+        activeOrigin.grant !== origin.grant)
     ) {
       return {
         ok: false,
@@ -878,7 +880,7 @@ export class WorkspaceCommandBroker {
   ): WindowsV2Result<void> {
     const activeOrigin = windowsTurn.getStore();
     if (!activeOrigin) {
-      if (requireActiveTurn) {
+      if (requireActiveTurn !== false) {
         return {
           ok: false,
           code: 'missing_origin',
@@ -890,7 +892,9 @@ export class WorkspaceCommandBroker {
     if (
       activeOrigin.ownerId !== binding.ownerId ||
       activeOrigin.clientId !== binding.clientId ||
-      activeOrigin.surface !== binding.originSurface
+      activeOrigin.surface !== binding.originSurface ||
+      activeOrigin.tabId !== binding.originTabId ||
+      activeOrigin.grant !== binding.originGrant
     ) {
       return {
         ok: false,
@@ -1030,11 +1034,13 @@ export class WorkspaceCommandBroker {
       applied: true,
       commandId: command.commandId,
       ownerId: binding.ownerId,
+      clientId: binding.clientId,
       operation: 'control',
       action: command.action,
       revision: command.revision,
       ref: command.ref,
       sessionId: binding.sessionId,
+      commandDigest: computeWindowsV2CommandDigest(command),
     };
   }
 
@@ -1063,12 +1069,15 @@ export class WorkspaceCommandBroker {
       applied: true,
       commandId: command.commandId,
       ownerId: binding.ownerId,
+      clientId: binding.clientId,
       operation: 'show-data',
       topic: command.topic,
       ...('period' in command && command.period !== undefined ? { period: command.period } : {}),
       ...('scope' in command && command.scope !== undefined ? { scope: command.scope } : {}),
       ...('filter' in command && command.filter !== undefined ? { filter: command.filter } : {}),
+      ...('muscle' in command && command.muscle !== undefined ? { muscle: command.muscle } : {}),
       sessionId: binding.sessionId,
+      commandDigest: computeWindowsV2CommandDigest(command),
     };
   }
 
@@ -1083,7 +1092,9 @@ export class WorkspaceCommandBroker {
     if (
       activeOrigin.ownerId !== binding.ownerId ||
       activeOrigin.clientId !== binding.clientId ||
-      activeOrigin.surface !== binding.originSurface
+      activeOrigin.surface !== binding.originSurface ||
+      activeOrigin.tabId !== binding.originTabId ||
+      activeOrigin.grant !== binding.originGrant
     ) {
       throw new WindowsV2Refusal(
         'origin_disconnected',
@@ -1243,6 +1254,13 @@ export class WorkspaceCommandBroker {
     const record = this.records.get(ownerId)?.get(commandId);
     if (!record) return { status: 'unknown' };
     if (!record.sessionIds.has(sessionId)) return { status: 'stale' };
+    if (record.v2) {
+      // Version 2 commands strictly require a matching Windows client header on acknowledgement.
+      // Legacy v1 commands keep the existing optional-header contract for current apps/windows v1 clients.
+      if (connection.browser || !connection.windowsClientId || windowsClientId !== connection.windowsClientId) {
+        return { status: 'stale' };
+      }
+    }
     if (applied && (outcome !== undefined || reason !== undefined)) return { status: 'unknown' };
     if (mapReceipt !== undefined && !(record.receiptKind === 'map' && applied && isAppleMapsReceipt(mapReceipt))) return { status: 'unknown' };
     if (record.receiptKind === 'map' && applied && mapReceipt === undefined) return { status: 'unknown' };

@@ -21,6 +21,7 @@ import {
   workspaceCommandTool,
 } from './workspace-commands.js';
 import {
+  computeWindowsV2CommandDigest,
   createTrustedCalendarAvailability,
   createTrustedWindowsNotePath,
   isTrustedCalendarAvailability,
@@ -144,7 +145,7 @@ describe('Windows control v2 broker (#2563)', () => {
     expect(broker.updateSnapshot(owner, conn.sessionId, v1Snapshot(), clientId)).toBe(true);
 
     const origin: WindowsTurnOrigin = { ownerId: owner, clientId, surface: 'desktop' };
-    const binding = broker.bindWindowsControlV2(origin);
+    const binding = windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin));
     expect(binding).toMatchObject({ ok: false, code: 'v1_client' });
 
     const commandId = randomUUID();
@@ -157,12 +158,13 @@ describe('Windows control v2 broker (#2563)', () => {
       target: 'desktop',
     }, new AbortController().signal));
     expect(sent).toHaveLength(1);
+    // Legacy v1 ack without x-jarvis-windows-client continues to work.
     expect(broker.acknowledge(owner, conn.sessionId, commandId, true)).toEqual({ status: 'accepted' });
     await expect(pending).resolves.toBeUndefined();
   });
 
   it('rejects non-Windows v2 snapshots and isolates multiple connected clients', async () => {
-    const { broker, origin, conn, sent } = createHarness();
+    const { broker, clientId, origin, conn, sent } = createHarness();
     const secondClientId = randomUUID();
     const secondSent: WorkspaceCommand[] = [];
     const secondConn = broker.connect(owner, (event, data) => {
@@ -180,7 +182,7 @@ describe('Windows control v2 broker (#2563)', () => {
       device: { kind: 'phone' },
     })).toBe(false);
 
-    const bound = broker.bindWindowsControlV2(origin);
+    const bound = windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin));
     expect(bound.ok).toBe(true);
     if (!bound.ok) return;
 
@@ -195,13 +197,14 @@ describe('Windows control v2 broker (#2563)', () => {
     expect(secondSent).toHaveLength(0);
 
     const commandId = sent[0]!.commandId!;
-    // Spoofed acknowledgements from another session, wrong owner, or wrong client ID are rejected.
-    expect(broker.acknowledge(owner, secondConn.sessionId, commandId, true)).toEqual({ status: 'stale' });
-    expect(broker.acknowledge(otherOwner, conn.sessionId, commandId, true)).toEqual({ status: 'stale' });
+    // Spoofed acknowledgements from another session, wrong owner, missing client ID, or wrong client ID are rejected.
+    expect(broker.acknowledge(owner, secondConn.sessionId, commandId, true, undefined, undefined, undefined, undefined, secondClientId)).toEqual({ status: 'stale' });
+    expect(broker.acknowledge(otherOwner, conn.sessionId, commandId, true, undefined, undefined, undefined, undefined, clientId)).toEqual({ status: 'stale' });
+    expect(broker.acknowledge(owner, conn.sessionId, commandId, true)).toEqual({ status: 'stale' });
     expect(broker.acknowledge(owner, conn.sessionId, commandId, true, undefined, undefined, undefined, undefined, secondClientId)).toEqual({ status: 'stale' });
 
-    // Real originating session acknowledges and resolves the receipt.
-    expect(broker.acknowledge(owner, conn.sessionId, commandId, true)).toEqual({ status: 'accepted' });
+    // Real originating session acknowledges with matching clientId and resolves the receipt.
+    expect(broker.acknowledge(owner, conn.sessionId, commandId, true, undefined, undefined, undefined, undefined, clientId)).toEqual({ status: 'accepted' });
     await expect(pending).resolves.toMatchObject({
       applied: true,
       commandId,
@@ -210,12 +213,13 @@ describe('Windows control v2 broker (#2563)', () => {
       revision: 'rev-1',
       ref: 'btn-sync',
       sessionId: conn.sessionId,
+      clientId,
     });
   });
 
   it('refuses ambiguous duplicate Windows client IDs and mismatched active Windows turn origins', async () => {
     const { broker, clientId, origin } = createHarness();
-    const bound = broker.bindWindowsControlV2(origin);
+    const bound = windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin));
     expect(bound.ok).toBe(true);
     if (!bound.ok) return;
 
@@ -230,8 +234,8 @@ describe('Windows control v2 broker (#2563)', () => {
     // Second connection reusing same clientId creates ambiguity -> fail closed.
     const dup = broker.connect(owner, () => true, false, clientId);
     broker.updateSnapshot(owner, dup.sessionId, v2Snapshot(), clientId);
-    expect(broker.bindWindowsControlV2(origin)).toMatchObject({ ok: false, code: 'ambiguous_client' });
-    expect(broker.validateWindowsControlV2(bound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' })).toMatchObject({
+    expect(windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin))).toMatchObject({ ok: false, code: 'ambiguous_client' });
+    expect(windowsTurn.run(origin, () => broker.validateWindowsControlV2(bound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }))).toMatchObject({
       ok: false,
       code: 'ambiguous_client',
     });
@@ -241,6 +245,7 @@ describe('Windows control v2 broker (#2563)', () => {
     const initialMs = Date.parse('2026-04-19T09:00:00.000Z');
     const { broker, clientId, origin, conn, advanceClock, setClock } = createHarness(initialMs);
 
+    windowsTurn.run(origin, () => {
     // 1. Unchanged idle screen (published 20m ago, within 30m SSE stream lifetime) is accepted when freshly bound.
     advanceClock(20 * 60_000);
     const idleBound = broker.bindWindowsControlV2(origin);
@@ -474,14 +479,16 @@ describe('Windows control v2 broker (#2563)', () => {
       driftBound.value,
       { revision: 'rev-1', ref: 'btn-sync', action: 'activate' },
     )).toMatchObject({ ok: false, code: 'session_changed' });
+    });
   });
 
   it('enforces visible targets, checked toggle state, movable siblings, and verbatim draft/explicit save rules', async () => {
-    const { broker, origin, conn, sent } = createHarness();
-    const bound = broker.bindWindowsControlV2(origin);
+    const { broker, clientId, origin, conn, sent } = createHarness();
+    const bound = windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin));
     expect(bound.ok).toBe(true);
     if (!bound.ok) return;
 
+    windowsTurn.run(origin, () => {
     // Extended actions must target visible targets, never recent entries.
     expect(broker.validateWindowsControlV2(bound.value, { revision: 'rev-1', ref: 'recent-1', action: 'activate' }))
       .toMatchObject({ ok: false, code: 'target_not_visible' });
@@ -501,6 +508,7 @@ describe('Windows control v2 broker (#2563)', () => {
       .toMatchObject({ ok: false, code: 'invalid_sibling' });
     expect(broker.validateWindowsControlV2(bound.value, { revision: 'rev-1', ref: 'tile-a', action: 'move-after', relativeRef: 'tile-b' }))
       .toEqual({ ok: true, value: undefined });
+    });
 
     // Draft append/replace preserve verbatim text and never trigger save implicitly; save is explicit.
     const verbatimText = '  Keep leading and trailing spaces\nLine 2  ';
@@ -516,7 +524,7 @@ describe('Windows control v2 broker (#2563)', () => {
       ref: 'draft-1',
       text: verbatimText,
     });
-    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true);
+    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true, undefined, undefined, undefined, undefined, clientId);
     await expect(appendPromise).resolves.toMatchObject({ applied: true, action: 'append' });
 
     const replacePromise = windowsTurn.run(origin, () => broker.dispatchWindowsControlV2(
@@ -524,7 +532,7 @@ describe('Windows control v2 broker (#2563)', () => {
       { revision: 'rev-1', ref: 'draft-1', action: 'replace', match: 'Line 2', text: 'Line two' },
       new AbortController().signal,
     ));
-    broker.acknowledge(owner, conn.sessionId, sent[1]!.commandId!, true);
+    broker.acknowledge(owner, conn.sessionId, sent[1]!.commandId!, true, undefined, undefined, undefined, undefined, clientId);
     await expect(replacePromise).resolves.toMatchObject({ applied: true, action: 'replace' });
 
     const savePromise = windowsTurn.run(origin, () => broker.dispatchWindowsControlV2(
@@ -532,14 +540,14 @@ describe('Windows control v2 broker (#2563)', () => {
       { revision: 'rev-1', ref: 'draft-1', action: 'save' },
       new AbortController().signal,
     ));
-    broker.acknowledge(owner, conn.sessionId, sent[2]!.commandId!, true);
+    broker.acknowledge(owner, conn.sessionId, sent[2]!.commandId!, true, undefined, undefined, undefined, undefined, clientId);
     await expect(savePromise).resolves.toMatchObject({ applied: true, action: 'save' });
 
     // Extra/excess properties rejected even from unchecked JS callers.
-    expect(broker.validateWindowsControlV2(
+    expect(windowsTurn.run(origin, () => broker.validateWindowsControlV2(
       bound.value,
       { revision: 'rev-1', ref: 'draft-1', action: 'save', text: 'unexpected' } as unknown as WindowsControlV2Request,
-    )).toMatchObject({ ok: false, code: 'invalid_command' });
+    ))).toMatchObject({ ok: false, code: 'invalid_command' });
   });
 
   it('requires active matching turn origin and live snapshot selection immediately before replace dispatch', async () => {
@@ -557,7 +565,7 @@ describe('Windows control v2 broker (#2563)', () => {
     });
 
     expect(broker.updateSnapshot(owner, conn.sessionId, withSelection('old phrase'), clientId)).toBe(true);
-    const bound = broker.bindWindowsControlV2(origin);
+    const bound = windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin));
     expect(bound.ok).toBe(true);
     if (!bound.ok) return;
     expect(bound.value.snapshotSelection).toEqual({ text: 'old phrase', viewId: 'draft-win' });
@@ -615,7 +623,7 @@ describe('Windows control v2 broker (#2563)', () => {
       ),
     );
     expect(sent).toHaveLength(1);
-    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true);
+    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true, undefined, undefined, undefined, undefined, clientId);
     await expect(okDesktopDispatch).resolves.toMatchObject({ applied: true, action: 'activate' });
     sent.length = 0;
     // Dropping out of windowsTurn across an async boundary before dispatch also fails closed.
@@ -689,16 +697,17 @@ describe('Windows control v2 broker (#2563)', () => {
     });
     expect(Object.hasOwn(sent[0]!.command as Record<string, unknown>, 'expectedSelection')).toBe(false);
     expect(Object.hasOwn(sent[0]!.command as Record<string, unknown>, 'expectedSelectionViewId')).toBe(false);
-    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true);
+    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true, undefined, undefined, undefined, undefined, clientId);
     await expect(okReplace).resolves.toMatchObject({ applied: true, action: 'replace' });
   });
 
   it('validates show-data capabilities before and after async lookups and rejects untrusted note paths or availability', async () => {
     const { broker, clientId, origin, conn, sent } = createHarness();
-    const bound = broker.bindWindowsControlV2(origin);
+    const bound = windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin));
     expect(bound.ok).toBe(true);
     if (!bound.ok) return;
 
+    windowsTurn.run(origin, () => {
     // Precheck rejects unadvertised periods/filters, out-of-topic periods, and tasks period+overdue before async lookup runs.
     expect(broker.precheckWindowsShowDataV2(bound.value, { topic: 'steps', period: 'month' }))
       .toMatchObject({ ok: false, code: 'capability_unavailable' });
@@ -720,6 +729,7 @@ describe('Windows control v2 broker (#2563)', () => {
       topic: 'note',
       notePath: forgedNote as never,
     })).toMatchObject({ ok: false, code: 'untrusted_note_path' });
+    });
 
     expect(() => createTrustedWindowsNotePath('../escape.md')).toThrow(TypeError);
     expect(() => createTrustedWindowsNotePath('Personal/   /note.md')).toThrow(TypeError);
@@ -737,7 +747,7 @@ describe('Windows control v2 broker (#2563)', () => {
     expect(sent).toHaveLength(0);
 
     // Re-bind on rev-2 and dispatch note successfully.
-    const rebound = broker.bindWindowsControlV2(origin);
+    const rebound = windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin));
     expect(rebound.ok).toBe(true);
     if (!rebound.ok) return;
     const noteDispatch = windowsTurn.run(origin, () => broker.dispatchWindowsShowDataV2(
@@ -747,7 +757,7 @@ describe('Windows control v2 broker (#2563)', () => {
     ));
     expect(sent).toHaveLength(1);
     expect(sent[0]!.command).toMatchObject({ operation: 'show-data', topic: 'note', notePath: 'Personal/morning-plan.md' });
-    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true);
+    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true, undefined, undefined, undefined, undefined, clientId);
     await expect(noteDispatch).resolves.toMatchObject({ applied: true, topic: 'note' });
   });
 
@@ -796,7 +806,7 @@ describe('Windows control v2 broker (#2563)', () => {
     // Local midnight rollover between availability creation and dispatch (within binding lifetime, while UTC is still Apr 19) is caught!
     const preMidnightNow = Date.parse('2026-04-19T21:59:30.000Z'); // 23:59:30 local on 2026-04-19
     const { broker, origin, setClock } = createHarness(preMidnightNow);
-    const bound = broker.bindWindowsControlV2(origin);
+    const bound = windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin));
     expect(bound.ok).toBe(true);
     if (!bound.ok) return;
 
@@ -808,58 +818,58 @@ describe('Windows control v2 broker (#2563)', () => {
     expect(isTrustedCalendarAvailability(trustedToday)).toBe(true);
 
     // Omitted or mismatched expectedTimeZone at validation/dispatch fails closed even before midnight.
-    expect(broker.validateWindowsShowDataV2(
+    expect(windowsTurn.run(origin, () => broker.validateWindowsShowDataV2(
       bound.value,
       { topic: 'calendar', period: 'today', filter: 'free', availability: trustedToday },
-    )).toMatchObject({ ok: false, code: 'availability_timezone_mismatch' });
-    expect(broker.validateWindowsShowDataV2(
+    ))).toMatchObject({ ok: false, code: 'availability_timezone_mismatch' });
+    expect(windowsTurn.run(origin, () => broker.validateWindowsShowDataV2(
       bound.value,
       { topic: 'calendar', period: 'today', filter: 'free', availability: trustedToday },
       { expectedTimeZone: 'America/New_York' },
-    )).toMatchObject({ ok: false, code: 'availability_timezone_mismatch' });
+    ))).toMatchObject({ ok: false, code: 'availability_timezone_mismatch' });
 
     // Advance 45s across Copenhagen midnight (22:00:15Z = 00:00:15 local 2026-04-20, UTC still 2026-04-19).
     setClock(Date.parse('2026-04-19T22:00:15.000Z'));
-    expect(broker.validateWindowsShowDataV2(
+    expect(windowsTurn.run(origin, () => broker.validateWindowsShowDataV2(
       bound.value,
       { topic: 'calendar', period: 'today', filter: 'free', availability: trustedToday },
       { expectedTimeZone: 'Europe/Copenhagen' },
-    )).toMatchObject({ ok: false, code: 'availability_day_mismatch' });
+    ))).toMatchObject({ ok: false, code: 'availability_day_mismatch' });
 
     // Reset clock and verify untrusted availability, missing availability, availability on ordinary calendar, and unadvertised free filter all fail.
     setClock(preMidnightNow);
-    expect(broker.validateWindowsShowDataV2(bound.value, {
+    expect(windowsTurn.run(origin, () => broker.validateWindowsShowDataV2(bound.value, {
       topic: 'calendar',
       period: 'today',
       filter: 'free',
       availability: todayRange as never,
-    })).toMatchObject({ ok: false, code: 'untrusted_availability' });
+    }))).toMatchObject({ ok: false, code: 'untrusted_availability' });
 
-    expect(broker.validateWindowsShowDataV2(bound.value, {
+    expect(windowsTurn.run(origin, () => broker.validateWindowsShowDataV2(bound.value, {
       topic: 'calendar',
       period: 'today',
       availability: trustedToday,
-    } as unknown as WindowsShowDataV2Request)).toMatchObject({ ok: false, code: 'invalid_command' });
+    } as unknown as WindowsShowDataV2Request))).toMatchObject({ ok: false, code: 'invalid_command' });
 
     // If client stops advertising filters:['free'], free query fails rather than degrading to ordinary calendar.
     const { broker: noFreeBroker, origin: noFreeOrigin, conn: noFreeConn, clientId: noFreeClientId } = createHarness(normalNow);
     noFreeBroker.updateSnapshot(owner, noFreeConn.sessionId, v2Snapshot({
       showData: [{ topic: 'calendar', periods: ['today', 'tomorrow'] }],
     }), noFreeClientId);
-    const noFreeBound = noFreeBroker.bindWindowsControlV2(noFreeOrigin);
+    const noFreeBound = windowsTurn.run(noFreeOrigin, () => noFreeBroker.bindWindowsControlV2(noFreeOrigin));
     expect(noFreeBound.ok).toBe(true);
     if (!noFreeBound.ok) return;
-    expect(noFreeBroker.precheckWindowsShowDataV2(noFreeBound.value, {
+    expect(windowsTurn.run(noFreeOrigin, () => noFreeBroker.precheckWindowsShowDataV2(noFreeBound.value, {
       topic: 'calendar',
       period: 'today',
       filter: 'free',
-    })).toMatchObject({ ok: false, code: 'capability_unavailable' });
+    }))).toMatchObject({ ok: false, code: 'capability_unavailable' });
   });
 
   it('forbids replay, reports refusal vs error vs unknown outcome accurately, and rejects late acks as stale', async () => {
     vi.useFakeTimers();
-    const { broker, origin, conn, sent } = createHarness();
-    const bound = broker.bindWindowsControlV2(origin);
+    const { broker, clientId, origin, conn, sent } = createHarness();
+    const bound = windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin));
     expect(bound.ok).toBe(true);
     if (!bound.ok) return;
 
@@ -870,12 +880,12 @@ describe('Windows control v2 broker (#2563)', () => {
       new AbortController().signal,
     ));
     // Contradictory applied:true + outcome/reason receipts must be rejected without mutating or settling the pending record.
-    expect(broker.acknowledge(owner, conn.sessionId, fixedId, true, undefined, 'refused')).toEqual({ status: 'unknown' });
-    expect(broker.acknowledge(owner, conn.sessionId, fixedId, true, undefined, 'error')).toEqual({ status: 'unknown' });
-    expect(broker.acknowledge(owner, conn.sessionId, fixedId, true, 'Contradictory refusal reason.')).toEqual({ status: 'unknown' });
+    expect(broker.acknowledge(owner, conn.sessionId, fixedId, true, undefined, 'refused', undefined, undefined, clientId)).toEqual({ status: 'unknown' });
+    expect(broker.acknowledge(owner, conn.sessionId, fixedId, true, undefined, 'error', undefined, undefined, clientId)).toEqual({ status: 'unknown' });
+    expect(broker.acknowledge(owner, conn.sessionId, fixedId, true, 'Contradictory refusal reason.', undefined, undefined, undefined, clientId)).toEqual({ status: 'unknown' });
     // A valid subsequent receipt from the bound session still settles the command cleanly.
-    expect(broker.acknowledge(owner, conn.sessionId, fixedId, true)).toEqual({ status: 'accepted' });
-    await expect(first).resolves.toMatchObject({ applied: true, commandId: fixedId });
+    expect(broker.acknowledge(owner, conn.sessionId, fixedId, true, undefined, undefined, undefined, undefined, clientId)).toEqual({ status: 'accepted' });
+    await expect(first).resolves.toMatchObject({ applied: true, commandId: fixedId, clientId });
 
     // Reusing the same commandId is refused (no replay).
     await expect(windowsTurn.run(origin, () => broker.dispatchWindowsControlV2(
@@ -890,7 +900,7 @@ describe('Windows control v2 broker (#2563)', () => {
       { revision: 'rev-1', ref: 'btn-sync', action: 'activate' },
       new AbortController().signal,
     ));
-    broker.acknowledge(owner, conn.sessionId, sent[1]!.commandId!, false, 'Control was busy.', 'refused');
+    broker.acknowledge(owner, conn.sessionId, sent[1]!.commandId!, false, 'Control was busy.', 'refused', undefined, undefined, clientId);
     await expect(refused).rejects.toBeInstanceOf(ToolRefusal);
 
     // Client error -> ToolFailure with outcomeUnknown: false.
@@ -899,7 +909,7 @@ describe('Windows control v2 broker (#2563)', () => {
       { revision: 'rev-1', ref: 'btn-sync', action: 'activate' },
       new AbortController().signal,
     ));
-    broker.acknowledge(owner, conn.sessionId, sent[2]!.commandId!, false, 'Control action failed.', 'error');
+    broker.acknowledge(owner, conn.sessionId, sent[2]!.commandId!, false, 'Control action failed.', 'error', undefined, undefined, clientId);
     await expect(errored).rejects.toMatchObject({ name: 'ToolFailure', outcomeUnknown: false });
 
     // Timeout -> ToolFailure with outcomeUnknown: true, and late ack is rejected as stale.
@@ -913,7 +923,7 @@ describe('Windows control v2 broker (#2563)', () => {
     await vi.advanceTimersByTimeAsync(10_000);
     expect(await timedOutError).toBeInstanceOf(ToolFailure);
     expect(await timedOutError).toMatchObject({ outcomeUnknown: true });
-    expect(broker.acknowledge(owner, conn.sessionId, timedOutId, true)).toEqual({ status: 'stale' });
+    expect(broker.acknowledge(owner, conn.sessionId, timedOutId, true, undefined, undefined, undefined, undefined, clientId)).toEqual({ status: 'stale' });
 
     // Disconnect while pending -> ToolFailure with outcomeUnknown: true.
     const disconnected = windowsTurn.run(origin, () => broker.dispatchWindowsControlV2(
@@ -1054,7 +1064,7 @@ describe('Windows control v2 broker (#2563)', () => {
     ];
     const { broker, origin, conn, clientId, sent } = createHarness();
     broker.updateSnapshot(owner, conn.sessionId, { ...v2Snapshot(), windows: baseWindows }, clientId);
-    const bound = broker.bindWindowsControlV2(origin);
+    const bound = windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin));
     expect(bound.ok).toBe(true);
     if (!bound.ok) return;
     expect(bound.value.snapshotSelection).toEqual({ text: secretSelection, viewId: 'draft-win' });
@@ -1119,18 +1129,18 @@ describe('Windows control v2 broker (#2563)', () => {
         { viewId: 'other-win', title: 'Draft B', state: 'open', front: true, selection: secretSelection },
       ],
     }, clientId);
-    const ambiguousBound = broker.bindWindowsControlV2(origin);
+    const ambiguousBound = windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin));
     expect(ambiguousBound.ok).toBe(true);
     if (!ambiguousBound.ok) return;
     expect(ambiguousBound.value.snapshotSelection).toBeUndefined();
-    const ambigCheck = broker.validateWindowsControlV2(ambiguousBound.value, {
+    const ambigCheck = windowsTurn.run(origin, () => broker.validateWindowsControlV2(ambiguousBound.value, {
       revision: 'rev-1',
       ref: 'draft-1',
       action: 'replace',
       match: secretSelection,
       text: 'updated phrase',
       expectedSelection: secretSelection,
-    });
+    }));
     expect(ambigCheck).toMatchObject({ ok: false, code: 'stale_selection' });
     if (!ambigCheck.ok) expect(ambigCheck.reason).not.toContain(secretSelection);
   });
@@ -1281,8 +1291,8 @@ describe('Windows control v2 broker (#2563)', () => {
   });
 
   it('keeps private draft text, match strings, note paths, labels, muscles, and availability out of signatures, receipts, and errors', async () => {
-    const { broker, origin, conn, sent } = createHarness();
-    const bound = broker.bindWindowsControlV2(origin);
+    const { broker, clientId, origin, conn, sent } = createHarness();
+    const bound = windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin));
     expect(bound.ok).toBe(true);
     if (!bound.ok) return;
 
@@ -1348,17 +1358,17 @@ describe('Windows control v2 broker (#2563)', () => {
     expect(calSig1).toBe(calSig2);
 
     // Receipts and validation errors must never echo private inputs.
-    const badNote = broker.validateWindowsShowDataV2(bound.value, {
+    const badNote = windowsTurn.run(origin, () => broker.validateWindowsShowDataV2(bound.value, {
       topic: 'note',
       notePath: { notePath: secretPath } as never,
-    });
+    }));
     expect(badNote.ok).toBe(false);
     if (!badNote.ok) expect(badNote.reason).not.toContain(secretPath);
 
-    const badMuscle = broker.validateWindowsShowDataV2(bound.value, {
+    const badMuscle = windowsTurn.run(origin, () => broker.validateWindowsShowDataV2(bound.value, {
       topic: 'steps',
       muscle: secretMuscle,
-    } as unknown as WindowsShowDataV2Request);
+    } as unknown as WindowsShowDataV2Request));
     expect(badMuscle.ok).toBe(false);
     if (!badMuscle.ok) expect(badMuscle.reason).not.toContain(secretMuscle);
 
@@ -1368,7 +1378,7 @@ describe('Windows control v2 broker (#2563)', () => {
       { topic: 'note', notePath: trustedNote },
       new AbortController().signal,
     ));
-    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true);
+    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true, undefined, undefined, undefined, undefined, clientId);
     const noteReceipt = await pendingNote;
     expect(JSON.stringify(noteReceipt)).not.toContain(secretPath);
 
@@ -1377,7 +1387,7 @@ describe('Windows control v2 broker (#2563)', () => {
       { revision: 'rev-1', ref: 'draft-1', action: 'replace', match: secretMatch, text: secretText },
       new AbortController().signal,
     ));
-    broker.acknowledge(owner, conn.sessionId, sent[1]!.commandId!, true);
+    broker.acknowledge(owner, conn.sessionId, sent[1]!.commandId!, true, undefined, undefined, undefined, undefined, clientId);
     const replaceReceipt = await pendingReplace;
     expect(JSON.stringify(replaceReceipt)).not.toContain(secretText);
     expect(JSON.stringify(replaceReceipt)).not.toContain(secretMatch);
@@ -1394,7 +1404,7 @@ describe('Windows control v2 broker (#2563)', () => {
         { topic: 'usage' },
       ],
     }), clientId)).toBe(true);
-    const bound = broker.bindWindowsControlV2(origin);
+    const bound = windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin));
     expect(bound.ok).toBe(true);
     if (!bound.ok) return;
 
@@ -1406,15 +1416,15 @@ describe('Windows control v2 broker (#2563)', () => {
       { topic: 'calendar' as const },
       { topic: 'usage' as const },
     ]) {
-      const precheck = broker.precheckWindowsShowDataV2(bound.value, req);
+      const precheck = windowsTurn.run(origin, () => broker.precheckWindowsShowDataV2(bound.value, req));
       expect(precheck.ok).toBe(true);
       const pending = windowsTurn.run(origin, () =>
         broker.dispatchWindowsShowDataV2(bound.value, req, new AbortController().signal),
       );
       const dispatched = sent[sent.length - 1]!;
       expect(Object.hasOwn((dispatched.command ?? {}) as Record<string, unknown>, 'period')).toBe(false);
-      expect(broker.acknowledge(owner, conn.sessionId, dispatched.commandId!, true)).toEqual({ status: 'accepted' });
-      await expect(pending).resolves.toMatchObject({ applied: true, topic: req.topic });
+      expect(broker.acknowledge(owner, conn.sessionId, dispatched.commandId!, true, undefined, undefined, undefined, undefined, clientId)).toEqual({ status: 'accepted' });
+      await expect(pending).resolves.toMatchObject({ applied: true, topic: req.topic, clientId });
     }
 
     // Explicit unadvertised default period ('today' for steps when only 'month' advertised; 'month' for sleep when no periods advertised) is refused.
@@ -1424,7 +1434,7 @@ describe('Windows control v2 broker (#2563)', () => {
       { topic: 'sleep' as const, period: 'month' as const },
       { topic: 'sleep' as const, period: 'week' as const },
     ]) {
-      const precheck = broker.precheckWindowsShowDataV2(bound.value, req);
+      const precheck = windowsTurn.run(origin, () => broker.precheckWindowsShowDataV2(bound.value, req));
       expect(precheck.ok).toBe(false);
       if (!precheck.ok) expect(precheck.code).toBe('capability_unavailable');
       await expect(windowsTurn.run(origin, () =>
@@ -1436,7 +1446,7 @@ describe('Windows control v2 broker (#2563)', () => {
 
   it('distinguishes structured dispatch states: not_sent, sent_refused, and uncertain (timeout/abort/disconnect), and enforces active turn matching', async () => {
     const { broker, clientId, origin, conn, sent } = createHarness();
-    const bound = broker.bindWindowsControlV2(origin);
+    const bound = windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin));
     expect(bound.ok).toBe(true);
     if (!bound.ok) return;
 
@@ -1530,7 +1540,7 @@ describe('Windows control v2 broker (#2563)', () => {
         return true;
       }, false, clientId);
       timeoutBroker.updateSnapshot(owner, timeoutConn.sessionId, v2Snapshot(), clientId);
-      const timeoutBound = timeoutBroker.bindWindowsControlV2(origin);
+      const timeoutBound = windowsTurn.run(origin, () => timeoutBroker.bindWindowsControlV2(origin));
       expect(timeoutBound.ok).toBe(true);
       if (!timeoutBound.ok) return;
 
@@ -1557,7 +1567,7 @@ describe('Windows control v2 broker (#2563)', () => {
     const dropBroker = new WorkspaceCommandBroker();
     const dropConn = dropBroker.connect(owner, () => false, false, clientId);
     dropBroker.updateSnapshot(owner, dropConn.sessionId, v2Snapshot(), clientId);
-    const dropBound = dropBroker.bindWindowsControlV2(origin);
+    const dropBound = windowsTurn.run(origin, () => dropBroker.bindWindowsControlV2(origin));
     expect(dropBound.ok).toBe(true);
     if (!dropBound.ok) return;
     await expect(windowsTurn.run(origin, () =>
@@ -1634,7 +1644,7 @@ describe('Windows control v2 broker (#2563)', () => {
     const projectedV1 = projectLegacyV1(sampleV2);
     expect(isWorkspaceSnapshot(projectedV1)).toBe(true);
     expect(v1Broker.updateSnapshot(owner, v1Conn.sessionId, projectedV1, v1ClientId)).toBe(true);
-    expect(v1Broker.bindWindowsControlV2(v1Origin)).toMatchObject({ ok: false, code: 'v1_client' });
+    expect(windowsTurn.run(v1Origin, () => v1Broker.bindWindowsControlV2(v1Origin))).toMatchObject({ ok: false, code: 'v1_client' });
 
     for (const [ref, action] of [['rail-notes', 'select'], ['n1', 'open'], ['r1', 'resume']] as const) {
       const cmdId = randomUUID();
@@ -1662,7 +1672,7 @@ describe('Windows control v2 broker (#2563)', () => {
         ...(sampleV2.showData ? { showData: sampleV2.showData } : {}),
       },
     }, v2ClientId)).toBe(true);
-    const emptyBound = v2Broker.bindWindowsControlV2(v2Origin);
+    const emptyBound = windowsTurn.run(v2Origin, () => v2Broker.bindWindowsControlV2(v2Origin));
     expect(emptyBound.ok).toBe(true);
     if (!emptyBound.ok) return;
 
@@ -1681,8 +1691,8 @@ describe('Windows control v2 broker (#2563)', () => {
       ),
     );
     const showCmdId = v2Sent[0]!.commandId!;
-    v2Broker.acknowledge(owner, v2Conn.sessionId, showCmdId, true);
-    await expect(showPending).resolves.toMatchObject({ applied: true, commandId: showCmdId, ownerId: owner, sessionId: v2Conn.sessionId });
+    v2Broker.acknowledge(owner, v2Conn.sessionId, showCmdId, true, undefined, undefined, undefined, undefined, v2ClientId);
+    await expect(showPending).resolves.toMatchObject({ applied: true, commandId: showCmdId, ownerId: owner, sessionId: v2Conn.sessionId, clientId: v2ClientId });
 
     // 3. A df73dd0ae client refusal ack for an unsupported v2 command maps cleanly to WindowsV2ClientRefusal (sent_refused).
     expect(v2Broker.updateSnapshot(owner, v2Conn.sessionId, {
@@ -1691,7 +1701,7 @@ describe('Windows control v2 broker (#2563)', () => {
       device: { kind: 'desktop' },
       controlContext: sampleV2,
     }, v2ClientId)).toBe(true);
-    const fullBound = v2Broker.bindWindowsControlV2(v2Origin);
+    const fullBound = windowsTurn.run(v2Origin, () => v2Broker.bindWindowsControlV2(v2Origin));
     expect(fullBound.ok).toBe(true);
     if (!fullBound.ok) return;
 
@@ -1709,6 +1719,9 @@ describe('Windows control v2 broker (#2563)', () => {
       false,
       'This command is unavailable on this version of Jarvis Windows.',
       'refused',
+      undefined,
+      undefined,
+      v2ClientId,
     );
     await expect(refusedPending).rejects.toSatisfy((error: unknown) =>
       error instanceof WindowsV2ClientRefusal &&
@@ -1741,7 +1754,7 @@ describe('Windows control v2 broker (#2563)', () => {
     broker.updateSnapshot(owner, conn.sessionId, baseSnapshot(), clientId);
 
     // 1. Async show-data lookup: background browser tab title + unrelated selection refresh mid-lookup -> dispatches ONCE.
-    const showDataBound = broker.bindWindowsControlV2(origin);
+    const showDataBound = windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin));
     expect(showDataBound.ok).toBe(true);
     if (!showDataBound.ok) return;
 
@@ -1759,7 +1772,7 @@ describe('Windows control v2 broker (#2563)', () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(sent).toHaveLength(1);
-    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true);
+    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true, undefined, undefined, undefined, undefined, clientId);
     await expect(showDataPromise).resolves.toMatchObject({ applied: true, operation: 'show-data', topic: 'steps' });
 
     // 2. Async activate/append/save with background browser title + unrelated selection refresh -> each dispatches ONCE.
@@ -1771,7 +1784,7 @@ describe('Windows control v2 broker (#2563)', () => {
     ];
     for (const [idx, req] of nonSelectionActions.entries()) {
       broker.updateSnapshot(owner, conn.sessionId, baseSnapshot(), clientId);
-      const bound = broker.bindWindowsControlV2(origin);
+      const bound = windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin));
       expect(bound.ok).toBe(true);
       if (!bound.ok) return;
 
@@ -1788,7 +1801,7 @@ describe('Windows control v2 broker (#2563)', () => {
       await Promise.resolve();
       await Promise.resolve();
       expect(sent).toHaveLength(idx + 1);
-      broker.acknowledge(owner, conn.sessionId, sent[idx]!.commandId!, true);
+      broker.acknowledge(owner, conn.sessionId, sent[idx]!.commandId!, true, undefined, undefined, undefined, undefined, clientId);
       await expect(dispatched).resolves.toMatchObject({ applied: true, action: req.action });
     }
 
@@ -1848,7 +1861,7 @@ describe('Windows control v2 broker (#2563)', () => {
 
     for (const drift of relevantDrifts) {
       broker.updateSnapshot(owner, conn.sessionId, baseSnapshot(), clientId);
-      const bound = broker.bindWindowsControlV2(origin);
+      const bound = windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin));
       expect(bound.ok).toBe(true);
       if (!bound.ok) return;
 
@@ -1866,7 +1879,7 @@ describe('Windows control v2 broker (#2563)', () => {
     broker.updateSnapshot(owner, conn.sessionId, v2Snapshot(), clientId);
 
     // 1. Bind with stricter 10s maxBindingAgeMs, advance 20s (snapshot itself is still fresh under 30m default).
-    const shortBound = broker.bindWindowsControlV2(origin, { maxBindingAgeMs: 10_000 });
+    const shortBound = windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin, { maxBindingAgeMs: 10_000 }));
     expect(shortBound.ok).toBe(true);
     if (!shortBound.ok) return;
     expect(shortBound.value.maxBindingAgeMs).toBe(10_000);
@@ -1874,11 +1887,11 @@ describe('Windows control v2 broker (#2563)', () => {
     advanceClock(20_000);
     // Omitted options and looser later options (60s) must BOTH fail closed with stale_snapshot, zero dispatch.
     for (const opts of [undefined, { maxBindingAgeMs: 60_000 }]) {
-      expect(broker.readBoundWindowsControlV2Context(shortBound.value, opts)).toMatchObject({ ok: false, code: 'stale_snapshot' });
-      expect(broker.readBoundWindowsControlV2Snapshot(shortBound.value, opts)).toMatchObject({ ok: false, code: 'stale_snapshot' });
-      expect(broker.validateWindowsControlV2(shortBound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }, opts))
+      expect(windowsTurn.run(origin, () => broker.readBoundWindowsControlV2Context(shortBound.value, opts))).toMatchObject({ ok: false, code: 'stale_snapshot' });
+      expect(windowsTurn.run(origin, () => broker.readBoundWindowsControlV2Snapshot(shortBound.value, opts))).toMatchObject({ ok: false, code: 'stale_snapshot' });
+      expect(windowsTurn.run(origin, () => broker.validateWindowsControlV2(shortBound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }, opts)))
         .toMatchObject({ ok: false, code: 'stale_snapshot' });
-      expect(broker.validateWindowsShowDataV2(shortBound.value, { topic: 'steps', period: 'today' }, opts))
+      expect(windowsTurn.run(origin, () => broker.validateWindowsShowDataV2(shortBound.value, { topic: 'steps', period: 'today' }, opts)))
         .toMatchObject({ ok: false, code: 'stale_snapshot' });
       await expect(windowsTurn.run(origin, () =>
         broker.dispatchWindowsControlV2(shortBound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }, new AbortController().signal, opts),
@@ -1890,7 +1903,7 @@ describe('Windows control v2 broker (#2563)', () => {
     expect(sent).toHaveLength(0);
 
     // Fresh rebind at t+20s starts a fresh 10s binding lifetime and dispatches cleanly at t+25s.
-    const rebound = broker.bindWindowsControlV2(origin, { maxBindingAgeMs: 10_000 });
+    const rebound = windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin, { maxBindingAgeMs: 10_000 }));
     expect(rebound.ok).toBe(true);
     if (!rebound.ok) return;
     advanceClock(5_000);
@@ -1898,27 +1911,27 @@ describe('Windows control v2 broker (#2563)', () => {
       broker.dispatchWindowsControlV2(rebound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }, new AbortController().signal),
     );
     expect(sent).toHaveLength(1);
-    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true);
+    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true, undefined, undefined, undefined, undefined, clientId);
     await expect(reboundDispatch).resolves.toMatchObject({ applied: true, action: 'activate' });
 
     // Rebound expires once 10s have elapsed since rebind (t+31s).
     advanceClock(6_000);
-    expect(broker.validateWindowsControlV2(rebound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }, { maxBindingAgeMs: 60_000 }))
+    expect(windowsTurn.run(origin, () => broker.validateWindowsControlV2(rebound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }, { maxBindingAgeMs: 60_000 })))
       .toMatchObject({ ok: false, code: 'stale_snapshot' });
 
     // 2. Analogous bind-time maxSnapshotAgeMs override (10s): expires at +15s even inside 60s binding lifetime
     //    and even when later options omit maxSnapshotAgeMs or pass 30m.
     sent.length = 0;
     broker.updateSnapshot(owner, conn.sessionId, v2Snapshot(), clientId);
-    const shortSnapBound = broker.bindWindowsControlV2(origin, { maxSnapshotAgeMs: 10_000 });
+    const shortSnapBound = windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin, { maxSnapshotAgeMs: 10_000 }));
     expect(shortSnapBound.ok).toBe(true);
     if (!shortSnapBound.ok) return;
     expect(shortSnapBound.value.maxSnapshotAgeMs).toBe(10_000);
 
     advanceClock(15_000);
     for (const opts of [undefined, { maxSnapshotAgeMs: 30 * 60_000 }]) {
-      expect(broker.readBoundWindowsControlV2Context(shortSnapBound.value, opts)).toMatchObject({ ok: false, code: 'stale_snapshot' });
-      expect(broker.validateWindowsControlV2(shortSnapBound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }, opts))
+      expect(windowsTurn.run(origin, () => broker.readBoundWindowsControlV2Context(shortSnapBound.value, opts))).toMatchObject({ ok: false, code: 'stale_snapshot' });
+      expect(windowsTurn.run(origin, () => broker.validateWindowsControlV2(shortSnapBound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }, opts)))
         .toMatchObject({ ok: false, code: 'stale_snapshot' });
       await expect(windowsTurn.run(origin, () =>
         broker.dispatchWindowsControlV2(shortSnapBound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }, new AbortController().signal, opts),
@@ -1928,14 +1941,14 @@ describe('Windows control v2 broker (#2563)', () => {
 
     // Fresh snapshot + fresh rebind succeeds.
     broker.updateSnapshot(owner, conn.sessionId, v2Snapshot(), clientId);
-    const freshSnapRebound = broker.bindWindowsControlV2(origin, { maxSnapshotAgeMs: 10_000 });
+    const freshSnapRebound = windowsTurn.run(origin, () => broker.bindWindowsControlV2(origin, { maxSnapshotAgeMs: 10_000 }));
     expect(freshSnapRebound.ok).toBe(true);
     if (!freshSnapRebound.ok) return;
     const freshSnapDispatch = windowsTurn.run(origin, () =>
       broker.dispatchWindowsControlV2(freshSnapRebound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }, new AbortController().signal),
     );
     expect(sent).toHaveLength(1);
-    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true);
+    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true, undefined, undefined, undefined, undefined, clientId);
     await expect(freshSnapDispatch).resolves.toMatchObject({ applied: true, action: 'activate' });
   });
 
@@ -1966,7 +1979,7 @@ describe('Windows control v2 broker (#2563)', () => {
       broker.updateSnapshot(owner, connB.sessionId, v2Snapshot(), clientB);
 
       // 1. Busy session (pending v2 command) is NEVER closed while in flight even if snapshot crosses proactive refresh threshold.
-      const boundBusy = broker.bindWindowsControlV2(originA);
+      const boundBusy = windowsTurn.run(originA, () => broker.bindWindowsControlV2(originA));
       expect(boundBusy.ok).toBe(true);
       if (!boundBusy.ok) return;
       const sentIds: string[] = [];
@@ -1981,7 +1994,7 @@ describe('Windows control v2 broker (#2563)', () => {
         connA.close();
       });
       broker.updateSnapshot(owner, connA.sessionId, v2Snapshot(), clientA);
-      const busyBound = broker.bindWindowsControlV2(originA);
+      const busyBound = windowsTurn.run(originA, () => broker.bindWindowsControlV2(originA));
       expect(busyBound.ok).toBe(true);
       if (!busyBound.ok) return;
 
@@ -1995,7 +2008,7 @@ describe('Windows control v2 broker (#2563)', () => {
       expect(reconnectCalls).toHaveLength(0);
 
       // Once acknowledged, session is idle and proactive recovery closes ONLY stale clientA.
-      broker.acknowledge(owner, connA.sessionId, sentIds[0]!, true);
+      broker.acknowledge(owner, connA.sessionId, sentIds[0]!, true, undefined, undefined, undefined, undefined, clientA);
       await expect(inFlight).resolves.toMatchObject({ applied: true });
       broker.updateSnapshot(owner, connB.sessionId, v2Snapshot(), clientB); // clientB stays fresh
       expect(broker.tryRecoverStaleWindowsSession(owner, browserConn.sessionId)).toBe(false);
@@ -2012,20 +2025,20 @@ describe('Windows control v2 broker (#2563)', () => {
       });
       expect(reconnectedA.sessionId).not.toBe(prevSessionId);
       broker.updateSnapshot(owner, reconnectedA.sessionId, v2Snapshot(), clientA);
-      expect(broker.validateWindowsControlV2(busyBound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }))
+      expect(windowsTurn.run(originA, () => broker.validateWindowsControlV2(busyBound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' })))
         .toMatchObject({ ok: false, code: 'session_changed' });
-      expect(broker.bindWindowsControlV2(originA).ok).toBe(true);
+      expect(windowsTurn.run(originA, () => broker.bindWindowsControlV2(originA)).ok).toBe(true);
 
       // 3. Cooldown prevents rapid reconnect loops under repeated shorter-expiry stale_snapshot checks.
       nowMs += 15_000; // still inside WINDOWS_V2_STALE_RECONNECT_COOLDOWN_MS (60s)
       vi.setSystemTime(nowMs);
-      expect(broker.bindWindowsControlV2(originA, { maxSnapshotAgeMs: 10_000 })).toMatchObject({ ok: false, code: 'stale_snapshot' });
+      expect(windowsTurn.run(originA, () => broker.bindWindowsControlV2(originA, { maxSnapshotAgeMs: 10_000 }))).toMatchObject({ ok: false, code: 'stale_snapshot' });
       expect(reconnectCalls).toHaveLength(1); // rate-limited during cooldown
 
       // After cooldown expires, shorter-expiry stale_snapshot still fails closed AND triggers bounded recovery once.
       nowMs += WINDOWS_V2_STALE_RECONNECT_COOLDOWN_MS;
       vi.setSystemTime(nowMs);
-      expect(broker.bindWindowsControlV2(originA, { maxSnapshotAgeMs: 10_000 })).toMatchObject({ ok: false, code: 'stale_snapshot' });
+      expect(windowsTurn.run(originA, () => broker.bindWindowsControlV2(originA, { maxSnapshotAgeMs: 10_000 }))).toMatchObject({ ok: false, code: 'stale_snapshot' });
       expect(reconnectCalls).toEqual([prevSessionId, reconnectedA.sessionId]);
       // Unrelated clientB and browser were never touched.
       expect(reconnectCalls).not.toContain(connB.sessionId);
@@ -2035,5 +2048,130 @@ describe('Windows control v2 broker (#2563)', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('enforces full 5-field origin binding (including tabId and grant), default active-turn checks, v2 ack clientId matching, and receipt integrity without private leaks', async () => {
+    const { broker, clientId, conn, sent } = createHarness();
+    const tabId = `web-${randomUUID()}`;
+    const grant = randomUUID();
+    const browserOrigin: WindowsTurnOrigin = {
+      ownerId: owner,
+      clientId,
+      surface: 'browser',
+      tabId,
+      grant,
+    };
+
+    // 1. Default requireActiveTurn=true rejects bind outside windowsTurn.run.
+    expect(broker.bindWindowsControlV2(browserOrigin)).toMatchObject({ ok: false, code: 'missing_origin' });
+
+    const bound = windowsTurn.run(browserOrigin, () => broker.bindWindowsControlV2(browserOrigin));
+    expect(bound.ok).toBe(true);
+    if (!bound.ok) return;
+    expect(bound.value.originTabId).toBe(tabId);
+    expect(bound.value.originGrant).toBe(grant);
+
+    // 2. Default requireActiveTurn=true rejects reads, precheck, and validation outside windowsTurn.run.
+    expect(broker.readBoundWindowsControlV2Context(bound.value)).toMatchObject({ ok: false, code: 'missing_origin' });
+    expect(broker.readBoundWindowsControlV2Snapshot(bound.value)).toMatchObject({ ok: false, code: 'missing_origin' });
+    expect(broker.validateWindowsControlV2(bound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }))
+      .toMatchObject({ ok: false, code: 'missing_origin' });
+    expect(broker.precheckWindowsShowDataV2(bound.value, { topic: 'steps', period: 'today' }))
+      .toMatchObject({ ok: false, code: 'missing_origin' });
+    expect(broker.validateWindowsShowDataV2(bound.value, { topic: 'steps', period: 'today' }))
+      .toMatchObject({ ok: false, code: 'missing_origin' });
+
+    // 3. Changing tabId or grant in active turn fails closed on reads, validation, precheck, and dispatch.
+    const wrongTabOrigin: WindowsTurnOrigin = { ...browserOrigin, tabId: `web-${randomUUID()}` };
+    const wrongGrantOrigin: WindowsTurnOrigin = { ...browserOrigin, grant: randomUUID() };
+    for (const badOrigin of [wrongTabOrigin, wrongGrantOrigin]) {
+      expect(windowsTurn.run(badOrigin, () => broker.readBoundWindowsControlV2Context(bound.value)))
+        .toMatchObject({ ok: false, code: 'origin_disconnected' });
+      expect(windowsTurn.run(badOrigin, () => broker.readBoundWindowsControlV2Snapshot(bound.value)))
+        .toMatchObject({ ok: false, code: 'origin_disconnected' });
+      expect(windowsTurn.run(badOrigin, () => broker.validateWindowsControlV2(bound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' })))
+        .toMatchObject({ ok: false, code: 'origin_disconnected' });
+      expect(windowsTurn.run(badOrigin, () => broker.precheckWindowsShowDataV2(bound.value, { topic: 'steps', period: 'today' })))
+        .toMatchObject({ ok: false, code: 'origin_disconnected' });
+      expect(windowsTurn.run(badOrigin, () => broker.validateWindowsShowDataV2(bound.value, { topic: 'steps', period: 'today' })))
+        .toMatchObject({ ok: false, code: 'origin_disconnected' });
+      await expect(windowsTurn.run(badOrigin, () =>
+        broker.dispatchWindowsControlV2(bound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }, new AbortController().signal),
+      )).rejects.toMatchObject({ name: 'WindowsV2Refusal', v2Code: 'origin_disconnected' });
+      await expect(windowsTurn.run(badOrigin, () =>
+        broker.dispatchWindowsShowDataV2(bound.value, { topic: 'steps', period: 'today' }, new AbortController().signal),
+      )).rejects.toMatchObject({ name: 'WindowsV2Refusal', v2Code: 'origin_disconnected' });
+    }
+    expect(sent).toHaveLength(0);
+
+    // 4. Matching 5-field origin dispatches training show-data, requires matching clientId on v2 ack,
+    //    and returns receipt with clientId, muscle, and exact wire commandDigest.
+    const trainingPending = windowsTurn.run(browserOrigin, () =>
+      broker.dispatchWindowsShowDataV2(
+        bound.value,
+        { topic: 'training', period: 'week', muscle: 'Back' },
+        new AbortController().signal,
+      ),
+    );
+    expect(sent).toHaveLength(1);
+    const trainingWire = sent[0]!.command!;
+    // Missing or wrong clientId on v2 ack is rejected without settling pending command.
+    expect(broker.acknowledge(owner, conn.sessionId, trainingWire.commandId, true)).toEqual({ status: 'stale' });
+    expect(broker.acknowledge(owner, conn.sessionId, trainingWire.commandId, true, undefined, undefined, undefined, undefined, randomUUID())).toEqual({ status: 'stale' });
+    expect(broker.acknowledge(owner, conn.sessionId, trainingWire.commandId, true, undefined, undefined, undefined, undefined, clientId)).toEqual({ status: 'accepted' });
+    const trainingReceipt = await trainingPending;
+    expect(trainingReceipt).toEqual({
+      applied: true,
+      commandId: trainingWire.commandId,
+      operation: 'show-data',
+      topic: 'training',
+      period: 'week',
+      muscle: 'Back',
+      ownerId: owner,
+      sessionId: conn.sessionId,
+      clientId,
+      commandDigest: computeWindowsV2CommandDigest(trainingWire as never),
+    });
+
+    // 5. Note and calendar free receipts include exact commandDigest without leaking notePath or availability slots.
+    const privatePath = 'Personal/SECRET_JOURNAL_8821.md';
+    const notePending = windowsTurn.run(browserOrigin, () =>
+      broker.dispatchWindowsShowDataV2(
+        bound.value,
+        { topic: 'note', notePath: createTrustedWindowsNotePath(privatePath) },
+        new AbortController().signal,
+      ),
+    );
+    const noteWire = sent[1]!.command!;
+    expect(broker.acknowledge(owner, conn.sessionId, noteWire.commandId, true, undefined, undefined, undefined, undefined, clientId)).toEqual({ status: 'accepted' });
+    const noteReceipt = await notePending;
+    expect(noteReceipt.commandDigest).toBe(computeWindowsV2CommandDigest(noteWire as never));
+    expect(noteReceipt.clientId).toBe(clientId);
+    expect(JSON.stringify(noteReceipt)).not.toContain(privatePath);
+
+    const calPending = windowsTurn.run(browserOrigin, () =>
+      broker.dispatchWindowsShowDataV2(
+        bound.value,
+        {
+          topic: 'calendar',
+          period: 'today',
+          filter: 'free',
+          availability: createTrustedCalendarAvailability(
+            copenhagenDay('2026-04-18T22:00:00.000Z', '2026-04-19T22:00:00.000Z', [
+              { start: '2026-04-19T13:15:00.000Z', end: '2026-04-19T14:45:00.000Z' },
+            ]),
+            { period: 'today', expectedTimeZone: 'Europe/Copenhagen', nowMs: defaultNowMs },
+          ),
+        },
+        new AbortController().signal,
+        { expectedTimeZone: 'Europe/Copenhagen' },
+      ),
+    );
+    const calWire = sent[2]!.command!;
+    expect(broker.acknowledge(owner, conn.sessionId, calWire.commandId, true, undefined, undefined, undefined, undefined, clientId)).toEqual({ status: 'accepted' });
+    const calReceipt = await calPending;
+    expect(calReceipt.commandDigest).toBe(computeWindowsV2CommandDigest(calWire as never));
+    expect(JSON.stringify(calReceipt)).not.toContain('13:15');
+    expect(JSON.stringify(calReceipt)).not.toContain('availability');
   });
 });

@@ -33,9 +33,11 @@ import {
 } from './decision-provider.js';
 import { withConfirmationTurn } from './owner-interactions.js';
 import { sharedVoiceTab, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import type { WindowsControlV2Binding } from './workspace-control-v2.js';
 import {
   DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES,
   executeWindowsAppDecisionOutcome,
+  lookupSequentialWindowsAppDecisionOutcome,
   measureDecisionRequest,
   prepareWindowsAppDecisionRequest,
   WindowsAppDecisionTurnLedger,
@@ -901,12 +903,13 @@ export function createJevReflexClassifier(
         )) {
           return { failure: 'invalid_answer' };
         }
+        const askV2CompleteCommand = isStreaming || v2Context.voiceMode === 'partial';
         const v2InitialLayout = buildDecisionTargetLayout(targets, hasWindowsCommands, maxChoices, v2SpokenState)
           ?? placeholderLayout;
         const v2CandidateBaseRequest = buildRequestForLayout(
           v2InitialLayout,
           v2OwnerText,
-          v2Context.channel === 'voice',
+          askV2CompleteCommand,
           v2SpokenState,
         );
         let rebuiltV2Layout: DecisionTargetLayout | undefined;
@@ -931,7 +934,7 @@ export function createJevReflexClassifier(
             );
             if (!rebuilt) return null;
             rebuiltV2Layout = rebuilt;
-            return buildRequestForLayout(rebuilt, v2OwnerText, v2Context.channel === 'voice', v2SpokenState);
+            return buildRequestForLayout(rebuilt, v2OwnerText, askV2CompleteCommand, v2SpokenState);
           },
         });
 
@@ -986,14 +989,52 @@ export function createJevReflexClassifier(
             ),
           );
           singleAttemptOnly = true;
-          expectCompleteCommand = isStreaming || v2Context.channel === 'voice';
+          expectCompleteCommand = Object.hasOwn(activeRequest.questions, 'complete_command');
         } else if (v2Prepared.status === 'degraded') {
           activeRequest = v2Prepared.request;
-          activePartitions = [];
-          activeDomainByGroupChoice = Object.create(null) as Record<string, DecisionTargetDomain>;
+          const degradedTargetCriteria = record(record(activeRequest.questions.target)?.criteria);
+          activeChoices = degradedTargetCriteria
+            ? Object.assign(
+              Object.create(null) as Record<string, string>,
+              Object.fromEntries(
+                Object.entries(degradedTargetCriteria).filter(
+                  (entry): entry is [string, string] => typeof entry[1] === 'string',
+                ),
+              ),
+            )
+            : Object.create(null) as Record<string, string>;
+          activePartitions = v2InitialLayout.partitions.flatMap((partition) => {
+            const partCriteria = record(record(activeRequest.questions[partition.key])?.criteria);
+            if (!partCriteria) return [];
+            return [{
+              key: partition.key,
+              domain: partition.domain,
+              instructions: partition.instructions,
+              criteria: Object.assign(
+                Object.create(null) as Record<string, string>,
+                Object.fromEntries(
+                  Object.entries(partCriteria).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+                ),
+              ),
+            }];
+          });
+          activeDomainByGroupChoice = Object.assign(
+            Object.create(null) as Record<string, DecisionTargetDomain>,
+            Object.fromEntries(
+              Object.entries(v2InitialLayout.domainByGroupChoice).filter(([groupKey]) =>
+                Object.hasOwn(activeChoices, groupKey)),
+            ),
+          );
+          const survivingChoiceKeys = new Set<string>(Object.keys(activeChoices));
+          for (const partition of activePartitions) {
+            for (const key of Object.keys(partition.criteria)) {
+              survivingChoiceKeys.add(key);
+            }
+          }
+          activeTargets = targets.filter((target) => survivingChoiceKeys.has(target.choice));
           activeSpokenState = null;
           singleAttemptOnly = true;
-          expectCompleteCommand = v2Context.channel === 'voice';
+          expectCompleteCommand = Object.hasOwn(activeRequest.questions, 'complete_command');
         } else if (!baseLayout) {
           return { failure: 'invalid_answer' };
         }
@@ -1101,26 +1142,33 @@ export function createJevReflexClassifier(
       if (!answers) return v2FailureOrBare({ failure: 'invalid_answer' });
 
       if (v2Prepared?.status === 'degraded') {
-        const degradedAddressed = answer(answers, 'addressed', 'noul')?.noul;
-        const degradedComplete = expectCompleteCommand
-          ? answer(answers, 'complete_command', 'noul')?.noul
-          : undefined;
-        return {
-          addressed: validProbability(degradedAddressed) ? degradedAddressed >= reflexAddressedThreshold : true,
-          intent: 'action',
-          confidence: 1,
-          needsConfirmation: false,
-          ...(validProbability(degradedComplete)
-            ? { completeCommand: degradedComplete >= reflexCompleteCommandThreshold }
-            : {}),
-          target: null,
-          windowsV2: {
-            prepared: v2Prepared,
-            rawResponse: { answers },
-            metrics: v2Prepared.metrics,
-            providerAttempts,
-          },
-        };
+        const hasBaseRouteAnswers =
+          Object.hasOwn(activeRequest.questions, 'target') &&
+          answer(answers, 'intent', 'choice') !== undefined &&
+          answer(answers, 'target', 'choice') !== undefined &&
+          answer(answers, 'needs_confirmation', 'noul') !== undefined;
+        if (!hasBaseRouteAnswers) {
+          const degradedAddressed = answer(answers, 'addressed', 'noul')?.noul;
+          const degradedComplete = expectCompleteCommand
+            ? answer(answers, 'complete_command', 'noul')?.noul
+            : undefined;
+          return {
+            addressed: validProbability(degradedAddressed) ? degradedAddressed >= reflexAddressedThreshold : true,
+            intent: 'action',
+            confidence: 1,
+            needsConfirmation: false,
+            ...(validProbability(degradedComplete)
+              ? { completeCommand: degradedComplete >= reflexCompleteCommandThreshold }
+              : {}),
+            target: null,
+            windowsV2: {
+              prepared: v2Prepared,
+              rawResponse: { answers },
+              metrics: v2Prepared.metrics,
+              providerAttempts,
+            },
+          };
+        }
       }
 
       const addressed = answer(answers, 'addressed', 'noul')?.noul;
@@ -1542,11 +1590,11 @@ function mapWindowsV2ErrorTerminalStatus(error: WindowsAppDecisionExecutionError
 
 function windowsV2ControlReply(
   outcome: Extract<WindowsAppDecisionTurnOutcome, { kind: 'control_applied' }>,
-  prepared: WindowsV2ClassificationPayload['prepared'],
+  binding: WindowsControlV2Binding | undefined,
 ): string {
   const action = outcome.plan.command.action;
-  const boundTargets = prepared.status === 'eligible'
-    ? [...prepared.binding.controlContext.targets, ...(prepared.binding.controlContext.recent ?? [])]
+  const boundTargets = binding
+    ? [...binding.controlContext.targets, ...(binding.controlContext.recent ?? [])]
     : [];
   const label = boundTargets.find((entry) => entry.ref === outcome.receipt.ref)?.label?.trim();
   const safeTarget = label && label.length <= 120 ? label : 'that control';
@@ -1579,6 +1627,64 @@ function windowsV2ControlReply(
     default:
       return `Opened ${safeTarget}.`;
   }
+}
+
+function formatReplayedWindowsV2ReflexResult(
+  outcome: Extract<WindowsAppDecisionTurnOutcome, { kind: 'control_applied' | 'show_data_applied' }>,
+  binding: WindowsControlV2Binding,
+): ReflexActionResult {
+  if (outcome.kind === 'control_applied') {
+    const auditArgs = {
+      redacted: true,
+      operation: 'control',
+      action: outcome.plan.command.action,
+      ref: outcome.plan.command.ref,
+    };
+    const auditResult = {
+      redacted: true,
+      applied: true,
+      replayed: true,
+      action: outcome.receipt.action,
+      ref: outcome.receipt.ref,
+      ...(outcome.receipt.revision !== undefined ? { revision: outcome.receipt.revision } : {}),
+    };
+    const reply = windowsV2ControlReply(outcome, binding);
+    const note = `Windows v2 control (${outcome.plan.command.action}) applied: ${reply}`;
+    return {
+      tool: 'workspace_command',
+      arguments: auditArgs,
+      result: auditResult,
+      outcome: 'ok',
+      note,
+      ...(outcome.separatePiAnalysisRequested ? {} : { reply, terminalStatus: 'completed' as const }),
+    };
+  }
+  const showReq = outcome.plan.request;
+  const auditArgs = {
+    redacted: true,
+    operation: 'show-data',
+    topic: showReq.topic,
+    ...('period' in showReq && showReq.period !== undefined ? { period: showReq.period } : {}),
+    ...('scope' in showReq && showReq.scope !== undefined ? { scope: showReq.scope } : {}),
+    ...('filter' in showReq && showReq.filter !== undefined ? { filter: showReq.filter } : {}),
+  };
+  const auditResult = {
+    redacted: true,
+    applied: true,
+    replayed: true,
+    topic: outcome.receipt.topic,
+    intent: outcome.intent,
+  };
+  const reply = outcome.answer.trim() || `Showed ${showReq.topic} in the Windows app.`;
+  const note = `Windows v2 show-data (${showReq.topic}) applied: ${reply}`;
+  return {
+    tool: 'workspace_command',
+    arguments: auditArgs,
+    result: auditResult,
+    outcome: 'ok',
+    note,
+    ...(outcome.separatePiAnalysisRequested ? {} : { reply, terminalStatus: 'completed' as const }),
+  };
 }
 
 function windowsV2ErrorOutcomeAndStatus(error: WindowsAppDecisionExecutionError): {
@@ -1772,7 +1878,7 @@ async function executeWindowsV2ReflexAction(
     request.server.jarvisActivityHub.publish({
       type: 'tool-call-finished', activityId, source, toolName: 'workspace_command', outcome: 'ok', ...activityMessage,
     });
-    const reply = windowsV2ControlReply(outcome, v2.prepared);
+    const reply = windowsV2ControlReply(outcome, v2.prepared.status === 'eligible' ? v2.prepared.binding : undefined);
     const note = `Windows v2 control (${outcome.plan.command.action}) applied: ${reply}`;
     return {
       handled: true,
@@ -2691,27 +2797,89 @@ export interface ReflexTurnOptions {
   readonly turnLedger?: WindowsAppDecisionTurnLedger;
 }
 
-const inFlightWindowsV2Turns = new WeakMap<WindowsAppDecisionTurnLedger, Map<string, Promise<ReflexActionResult | null>>>();
+interface InFlightReflexV2Entry {
+  readonly controller: AbortController;
+  waiters: number;
+  readonly promise: Promise<ReflexActionResult | null>;
+}
+
+const inFlightWindowsV2Turns = new WeakMap<WindowsAppDecisionTurnLedger, Map<string, InFlightReflexV2Entry>>();
+
+function waitOnInFlightWindowsV2Entry(
+  active: Map<string, InFlightReflexV2Entry>,
+  coalesceKey: string,
+  entry: InFlightReflexV2Entry,
+  waiterSignal: AbortSignal,
+): Promise<ReflexActionResult | null> {
+  if (waiterSignal.aborted) {
+    entry.waiters = Math.max(0, entry.waiters - 1);
+    if (entry.waiters === 0) {
+      entry.controller.abort();
+      if (active.get(coalesceKey) === entry) active.delete(coalesceKey);
+      return entry.promise;
+    }
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      entry.waiters = Math.max(0, entry.waiters - 1);
+      if (entry.waiters === 0) {
+        entry.controller.abort();
+        if (active.get(coalesceKey) === entry) active.delete(coalesceKey);
+        entry.promise.then(resolve, reject);
+        return;
+      }
+      resolve(null);
+    };
+    waiterSignal.addEventListener('abort', onAbort, { once: true });
+    entry.promise.then(
+      (result) => {
+        if (settled) return;
+        settled = true;
+        waiterSignal.removeEventListener('abort', onAbort);
+        entry.waiters = Math.max(0, entry.waiters - 1);
+        resolve(result);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        waiterSignal.removeEventListener('abort', onAbort);
+        entry.waiters = Math.max(0, entry.waiters - 1);
+        reject(error);
+      },
+    );
+  });
+}
 
 function coalesceWindowsV2Run(
   ledger: WindowsAppDecisionTurnLedger,
   coalesceKey: string,
   serialKey: string,
-  work: () => Promise<ReflexActionResult | null>,
+  waiterSignal: AbortSignal,
+  work: (sharedSignal: AbortSignal) => Promise<ReflexActionResult | null>,
 ): Promise<ReflexActionResult | null> {
+  if (waiterSignal.aborted) return Promise.resolve(null);
   let active = inFlightWindowsV2Turns.get(ledger);
   if (!active) {
     active = new Map();
     inFlightWindowsV2Turns.set(ledger, active);
   }
   const existing = active.get(coalesceKey);
-  if (existing) return existing;
-  const run = ledger.runSerialized(serialKey, work).finally(() => {
+  if (existing) {
+    existing.waiters += 1;
+    return waitOnInFlightWindowsV2Entry(active, coalesceKey, existing, waiterSignal);
+  }
+  const controller = new AbortController();
+  const run = ledger.runSerialized(serialKey, () => work(controller.signal)).finally(() => {
     const current = inFlightWindowsV2Turns.get(ledger);
-    if (current?.get(coalesceKey) === run) current.delete(coalesceKey);
+    if (current?.get(coalesceKey)?.controller === controller) current.delete(coalesceKey);
   });
-  active.set(coalesceKey, run);
-  return run;
+  const entry: InFlightReflexV2Entry = { controller, waiters: 1, promise: run };
+  active.set(coalesceKey, entry);
+  return waitOnInFlightWindowsV2Entry(active, coalesceKey, entry, waiterSignal);
 }
 
 /**
@@ -2732,10 +2900,10 @@ export async function runReflexTurn(
   const rawText = options.rawText ?? text;
   const turnLedger = options.turnLedger ?? request.server.windowsAppTurnLedger;
 
-  const executeTurn = async (): Promise<ReflexActionResult | null> => {
+  const executeTurn = async (runSignal: AbortSignal): Promise<ReflexActionResult | null> => {
     const budgetController = new AbortController();
     const timeout = setTimeout(() => budgetController.abort(), options.budgetMs);
-    const classificationSignal = AbortSignal.any([signal, budgetController.signal]);
+    const classificationSignal = AbortSignal.any([runSignal, budgetController.signal]);
     const startedAt = performance.now();
     let attempted = false;
     let classification: ReflexClassification | null = null;
@@ -2784,6 +2952,25 @@ export async function runReflexTurn(
         }
         : undefined;
 
+      if (windowsContext?.windowsV2 && turnLedger) {
+        const sequential = lookupSequentialWindowsAppDecisionOutcome(request, {
+          text: rawText,
+          channel: v2Channel,
+          ...(v2VoiceMode !== undefined ? { voiceMode: v2VoiceMode } : {}),
+          turnId,
+          ...(origin !== undefined ? { origin } : {}),
+          turnLedger,
+        });
+        if (sequential.status === 'replay') {
+          action = formatReplayedWindowsV2ReflexResult(sequential.outcome, sequential.binding);
+          return action;
+        }
+        if (sequential.status === 'blocked') {
+          action = windowsV2ErrorResult(sequential.error, 0);
+          return action;
+        }
+      }
+
       const jevStartedAt = performance.now();
       attempted = true;
       try {
@@ -2809,7 +2996,7 @@ export async function runReflexTurn(
       decisionMs = performance.now() - startedAt;
       const actionStartedAt = performance.now();
       const executionMode: 'partial' | 'final' = options.source === 'voice-partial' ? 'partial' : 'final';
-      action = await executeReflexAction(classification, request, messageId, signal, executionMode, {
+      action = await executeReflexAction(classification, request, messageId, runSignal, executionMode, {
         ...(turnLedger ? { turnLedger } : {}),
       });
       // The action is timed apart from the decision: for a browser open it is the native open, its receipt and one read.
@@ -2834,9 +3021,9 @@ export async function runReflexTurn(
     const serialKey = `${origin.ownerId.toLowerCase()}\u0000${origin.clientId}\u0000${turnId}`;
     const textDigest = createHash('sha256').update(rawText, 'utf8').digest('hex');
     const coalesceKey = `${serialKey}\u0000${options.source}\u0000${textDigest}`;
-    return coalesceWindowsV2Run(turnLedger, coalesceKey, serialKey, executeTurn);
+    return coalesceWindowsV2Run(turnLedger, coalesceKey, serialKey, signal, executeTurn);
   }
-  return executeTurn();
+  return executeTurn(signal);
 }
 
 /** What the Windows fast path leaves for a turn: a finished reply (PI never starts), a note for PI, or nothing. */

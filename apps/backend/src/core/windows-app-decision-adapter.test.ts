@@ -461,6 +461,7 @@ function createTestHarness(options?: {
   ]);
 
   const request = {
+    id: `req-${randomUUID()}`,
     principal: { objectId: OWNER_ID },
     headers: { authorization: 'Bearer test-owner-token' },
     server: {
@@ -855,7 +856,7 @@ describe('windows-app-decision-adapter', () => {
             });
           },
           new AbortController().signal,
-          { text: replaceText, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-replace-1' },
+          { text: replaceText, turnId: 'turn-replace-1', timeZone: OWNER_ZONE, createCommandId: () => 'cmd-replace-1' },
         ),
       );
 
@@ -904,7 +905,7 @@ describe('windows-app-decision-adapter', () => {
               win_app_explicit_save: noul(0.4),
             }),
           new AbortController().signal,
-          { text: implicitSaveText, timeZone: OWNER_ZONE },
+          { text: implicitSaveText, turnId: 'turn-implicit-save-2', timeZone: OWNER_ZONE },
         ),
       );
 
@@ -935,7 +936,7 @@ describe('windows-app-decision-adapter', () => {
               win_app_explicit_save: noul(0.97),
             }),
           new AbortController().signal,
-          { text: explicitSaveText, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-save-1' },
+          { text: explicitSaveText, turnId: 'turn-explicit-save-3', timeZone: OWNER_ZONE, createCommandId: () => 'cmd-save-1' },
         ),
       );
 
@@ -2145,7 +2146,14 @@ describe('windows-app-decision-adapter', () => {
               win_app_data_filter: choice('free', 0.97),
             }),
           new AbortController().signal,
-          { text: freeText, channel: 'voice', voiceMode: 'final', timeZone: OWNER_ZONE, createCommandId: () => 'cmd-voice-1' },
+          {
+            text: freeText,
+            channel: 'voice',
+            voiceMode: 'final',
+            turnId: 'voice-turn-principal-1',
+            timeZone: OWNER_ZONE,
+            createCommandId: () => 'cmd-voice-1',
+          },
         ),
       );
       expect(voiceRes.outcome.kind).toBe('show_data_applied');
@@ -3316,9 +3324,42 @@ describe('windows-app-decision-adapter', () => {
 
       expect(prepared.metrics.largestChoiceQuestionOptions).toBeLessThanOrEqual(DECISION_CHOICE_MAX_OPTIONS);
       expect(prepared.metrics.augmentedBytes).toBeLessThan(DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES);
-      // Duplicate #2553 v1 control targets are stripped from base `target` criteria while preserving `main_agent` and navigation.
-      expect(Object.keys(prepared.request.questions.target!.criteria!)).toContain('main_agent');
-      expect(Object.keys(prepared.request.questions.target!.criteria!).some((k) => k.startsWith('workspace_control_'))).toBe(false);
+      // Duplicate #2553 v1 control targets (`workspace_0..N`) are stripped across flat `target` and
+      // `target_controls*` partitions without leaving an orphan `group_controls`, while preserving
+      // `main_agent` and every non-control navigation/window/layout choice.
+      const realControlChoices = new Set(
+        realReflexTargets
+          .filter((t) => t.arguments.operation === 'control' || t.arguments.operation === 'show-data')
+          .map((t) => t.choice),
+      );
+      const realNonControlChoices = realReflexTargets
+        .filter((t) => t.arguments.operation !== 'control' && t.arguments.operation !== 'show-data')
+        .map((t) => t.choice);
+      expect(realControlChoices.size).toBeGreaterThan(0);
+      expect(realNonControlChoices.length).toBeGreaterThan(0);
+      const preparedTargetCriteria = prepared.request.questions.target!.criteria!;
+      expect(Object.keys(preparedTargetCriteria)).toContain('main_agent');
+      expect(Object.hasOwn(preparedTargetCriteria, 'group_controls')).toBe(false);
+      for (const controlChoice of realControlChoices) {
+        expect(Object.hasOwn(preparedTargetCriteria, controlChoice)).toBe(false);
+      }
+      for (const nonControlChoice of realNonControlChoices) {
+        expect(Object.hasOwn(preparedTargetCriteria, nonControlChoice)).toBe(true);
+      }
+      for (const [qName, qDef] of Object.entries(prepared.request.questions)) {
+        if (qName !== 'target' && !qName.startsWith('target_controls')) continue;
+        const criteria = qDef.criteria ?? {};
+        for (const [choiceKey, desc] of Object.entries(criteria)) {
+          expect(realControlChoices.has(choiceKey)).toBe(false);
+          expect(choiceKey.startsWith('workspace_control_')).toBe(false);
+          if (choiceKey.startsWith('workspace_')) {
+            expect(desc).not.toMatch(/screen controls? on the active Windows page|the screen control "|the recent item "|"operation":"(?:control|show-data)"/i);
+          }
+        }
+      }
+      expect(
+        Object.keys(prepared.request.questions).some((qName) => qName.startsWith('target_controls')),
+      ).toBe(false);
 
       // Serialized provider payload must NEVER contain raw selection text, raw draft body, or server-only augmentation internals.
       const wireJson = JSON.stringify(prepared.request);
@@ -3777,7 +3818,7 @@ describe('windows-app-decision-adapter', () => {
       const voiceOrigin: WindowsTurnOrigin = {
         ownerId: owner,
         clientId: lease,
-        surface: 'desktop',
+        surface: 'browser',
         tabId,
       };
 
@@ -4134,7 +4175,9 @@ describe('windows-app-decision-adapter', () => {
       expect(finalOutcome.reply).toContain('Saved');
       expect(pipe.workspaceCommandsSent).toHaveLength(1);
 
-      // 3. Replay on the SAME turnId -> blocked by app.windowsAppTurnLedger (0 extra dispatches).
+      // 3. Identical sequential replay on the SAME turnId with verified owner + origin replays the
+      //    verified applied receipt (0 extra Decision calls, 0 extra dispatches).
+      const decisionCallsBeforeReplay = pipe.getDecisionCalls();
       const replayOutcome = await startWindowsVoiceFastPath(
         voiceReq,
         pipe.reflexClassifier,
@@ -4144,7 +4187,9 @@ describe('windows-app-decision-adapter', () => {
         signal,
         { mode: 'final', turnId: 'voice-group-1', turnLedger: pipe.app.windowsAppTurnLedger },
       );
-      expect(replayOutcome.terminalStatus).toBe('refused');
+      expect(replayOutcome.terminalStatus).toBe('completed');
+      expect(replayOutcome.reply).toContain('Saved');
+      expect(pipe.getDecisionCalls()).toBe(decisionCallsBeforeReplay);
       expect(pipe.workspaceCommandsSent).toHaveLength(1);
 
       // 4. Concurrent identical calls on a fresh turnId -> coalesced to ONE Decision call and ONE broker dispatch.
@@ -5267,11 +5312,12 @@ describe('windows-app-decision-adapter', () => {
       }> => {
         const snapshot = buildRealCombinedScreen(windowCount);
         const harness = createTestHarness({ snapshot });
+        const sharedTabId = `web-${randomUUID()}`;
         const toolMap = new Map(realisticTools.map((tool) => [tool.name, tool]));
         const fullRequest = Object.assign(Object.create(harness.request), {
           log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
           routeOptions: { url: mode === 'chat' ? '/chat' : '/voice' },
-          sharedScreenContext: { windowsTab: { id: 'tab-shared-1', url: 'https://docs.example.com/q2' } },
+          sharedScreenContext: { windowsTab: { id: sharedTabId, url: 'https://docs.example.com/q2' } },
           server: Object.assign(Object.create(harness.request.server), {
             jarvisTools: {
               list: () => realisticTools,
@@ -5306,7 +5352,8 @@ describe('windows-app-decision-adapter', () => {
 
         const voiceOrigin: WindowsTurnOrigin = {
           ...harness.origin,
-          tabId: 'tab-shared-1',
+          surface: 'browser',
+          tabId: sharedTabId,
         };
 
         if (mode === 'chat') {
@@ -5439,10 +5486,13 @@ describe('windows-app-decision-adapter', () => {
       expect(voiceFinal32Multibyte.utf8Bytes).toBeGreaterThan(voiceFinal32.utf8Bytes + 30_000);
 
       // 32 windows genuinely exceeds 64 choices even after v2 control dedup, proving no arbitrary 64-choice cap or choice dropping.
+      // Real #2553 non-streaming voice-final omits complete_command (same question count as chat); voice-partial adds complete_command;
+      // streaming voice-final with executed actions adds both complete_command and contradicted_action.
       expect(chat32.targetCriteria).toBeGreaterThan(64);
       expect(chat32.targetCriteria).toBeLessThanOrEqual(255);
-      expect(voiceFinal32.questionCount).toBeGreaterThan(chat32.questionCount);
-      expect(voiceStreamFinal32.questionCount).toBeGreaterThan(voiceFinal32.questionCount);
+      expect(voiceFinal32.questionCount).toBe(chat32.questionCount);
+      expect(voicePartial32.questionCount).toBeGreaterThan(chat32.questionCount);
+      expect(voiceStreamFinal32.questionCount).toBeGreaterThan(voicePartial32.questionCount);
 
       // Single-call failure never silently substitutes another control or retries via PI.
       const failSnapshot = buildRealCombinedScreen(5);
@@ -9325,6 +9375,973 @@ describe('windows-app-decision-adapter', () => {
         expect(malformedBody.toLowerCase()).toContain('malformed answer');
       } finally {
         await app.close();
+      }
+    });
+  });
+
+  describe('independent review cbeb5bacc Findings 1-5 regressions', () => {
+    it('Finding 1: preserves bounded owner context and non-app routes on degraded base without leaking app data, and aligns asked-vs-validated complete_command across real Voice partial/final/streaming shapes', async () => {
+      const secretNoteText = 'PRIVATE_DRAFT_SECRET_987654';
+      const snapshot = makeRichV2Snapshot({
+        revision: 'rev-f1-degraded',
+        targetCount: 25,
+        recentCount: 6,
+        includeDraftWindow: true,
+        draftBody: secretNoteText,
+        draftSelection: 'PRIVATE_SELECTION_SECRET_123456',
+      });
+      const harness = createTestHarness({ snapshot });
+      const pcCalls: Array<Record<string, unknown>> = [];
+      const pcTool: RegisteredTool = {
+        name: 'pc_media',
+        moduleId: 'pc',
+        description: 'Control PC media playback and volume',
+        inputSchema: { type: 'object', properties: { action: { type: 'string' } } },
+        reflexSafe: true,
+        execute: async (args) => {
+          pcCalls.push((args ?? {}) as Record<string, unknown>);
+          return { ok: true };
+        },
+      };
+      const baseReq: ReflexDecisionRequestShape = {
+        state: {
+          text: 'Open Spotify on my PC',
+          situation: 'Owner is on desktop chat.',
+          already_executed: ['checked_calendar'],
+          workspace_revision: snapshot.controlContext!.revision,
+          windows_app: { leaked_should_not_appear: secretNoteText },
+        },
+        questions: {
+          addressed: { type: 'noul', question: 'Addressed?' },
+          intent: { type: 'choice', question: 'Intent?', criteria: { action: 'Action', question: 'Question' } },
+          target: {
+            type: 'choice',
+            question: 'Which action route?',
+            criteria: {
+              main_agent: 'Use main agent',
+              pc_open: 'pc_open {"target":"spotify"}',
+              workspace_0: 'workspace_command {"operation":"control","revision":"rev-f1-degraded","ref":"dark_mode","action":"enable"}',
+            },
+          },
+          whole_request: { type: 'noul', question: 'Whole request?' },
+        },
+      };
+
+      // 1. Degraded preparation (stale snapshot forces degraded mode) preserves state.text, situation,
+      //    already_executed, and eligible non-app choices (`main_agent`, `pc_open`) while stripping
+      //    duplicate v1 control choices and leaking ZERO app snapshot / selection / draft data.
+      harness.setNow(Date.parse('2026-03-29T10:00:10.000Z'));
+      const degraded = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, baseReq, {
+          text: 'Open Spotify on my PC',
+          maxSnapshotAgeMs: 1,
+          baseTargets: [
+            { choice: 'pc_open', tool: pcTool, arguments: { target: 'spotify' } },
+            {
+              choice: 'workspace_0',
+              tool: workspaceCommandTool,
+              arguments: { operation: 'control', revision: 'rev-f1-degraded', ref: 'dark_mode', action: 'enable' },
+            },
+          ],
+        }),
+      );
+      expect(degraded.status).toBe('degraded');
+      if (degraded.status !== 'degraded') return;
+      const degradedState = degraded.request.state as Record<string, unknown>;
+      expect(degradedState.text).toBe('Open Spotify on my PC');
+      expect(degradedState.situation).toBe('Owner is on desktop chat.');
+      expect(degradedState.already_executed).toEqual(['checked_calendar']);
+      expect(degradedState.windows_app).toEqual({
+        version: 2,
+        channel: 'chat',
+        degraded: true,
+        reason: 'stale_snapshot',
+      });
+      expect(Object.hasOwn(degradedState, 'workspace_revision')).toBe(false);
+      const degradedTargetCriteria = (degraded.request.questions.target as { criteria?: Record<string, string> } | undefined)?.criteria ?? {};
+      expect(Object.hasOwn(degradedTargetCriteria, 'main_agent')).toBe(true);
+      expect(Object.hasOwn(degradedTargetCriteria, 'pc_open')).toBe(true);
+      expect(Object.hasOwn(degradedTargetCriteria, 'workspace_0')).toBe(false);
+      const degradedWire = JSON.stringify(degraded.request);
+      expect(degradedWire).not.toContain(secretNoteText);
+      expect(degradedWire).not.toContain('PRIVATE_SELECTION_SECRET_123456');
+
+      // Refresh live snapshot before exercising live Voice request shapes below.
+      harness.broker.updateSnapshot(OWNER_ID, harness.sessionId, snapshot, CLIENT_ID);
+
+      // 2. Real #2553 non-streaming `voice-final` omits `complete_command`, while `voice-partial`
+      //    and streaming `voice-final` ask and validate `complete_command`. Exercise ordinary Voice,
+      //    PC utility, and v2 app commands through real `runReflexTurn`.
+      const fullReq = Object.assign(Object.create(Object.getPrototypeOf(harness.request)), harness.request, {
+        routeOptions: { url: '/voice/turn' },
+        compileValidationSchema: () => () => true,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), trace: vi.fn(), fatal: vi.fn() },
+        server: Object.assign(Object.create(Object.getPrototypeOf(harness.request.server)), harness.request.server, {
+          jarvisTools: {
+            list: () => [{ ...workspaceCommandTool, moduleId: 'core' }, pcTool],
+            get: (name: string) => (name === 'pc_media' ? pcTool : name === 'workspace_command' ? workspaceCommandTool : undefined),
+          },
+          jarvisActivityHub: { publish: vi.fn() },
+          systemHealthDiagnostics: { record: vi.fn() },
+        }),
+      }) as FastifyRequest;
+
+      // 2a. Non-streaming voice-final v2 control: `complete_command` NOT asked, v2 command succeeds.
+      {
+        let askedCompleteCommand: boolean | undefined;
+        const classifier = createJevReflexClassifier(
+          async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+          async (_url, init) => {
+            const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+            askedCompleteCommand = Object.hasOwn(body.questions, 'complete_command');
+            return new Response(
+              JSON.stringify(
+                makeNativeDecisionResponse(body, {
+                  addressed: noul(0.99),
+                  whole_request: noul(0.99),
+                  target: choice('windows_command_missing', 0.99),
+                  win_app_route: choice('control', 0.99),
+                  win_app_control_action: choice('enable', 0.99),
+                  win_app_control_target: choice('t_0', 0.99),
+                }),
+              ),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          },
+        );
+        const res = await windowsTurn.run(harness.origin, () =>
+          runReflexTurn(fullReq, classifier, 'Enable Target 1', 'f1-vf-app', new AbortController().signal, {
+            source: 'voice-final',
+            turnEnding: true,
+            budgetMs: 5_000,
+            turnId: 'turn-f1-vf-app',
+          }),
+        );
+        expect(askedCompleteCommand).toBe(false);
+        expect(res).toMatchObject({ tool: 'workspace_command', outcome: 'ok', terminalStatus: 'completed' });
+        expect(harness.sentCommands).toHaveLength(1);
+      }
+
+      // 2b. Non-streaming voice-final PC utility: `complete_command` NOT asked, PC tool executes cleanly.
+      {
+        let askedCompleteCommand: boolean | undefined;
+        let sawPcTarget = false;
+        const classifier = createJevReflexClassifier(
+          async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+          async (_url, init) => {
+            const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+            askedCompleteCommand = Object.hasOwn(body.questions, 'complete_command');
+            const targetCriteria = (body.questions.target as { criteria: Record<string, string> }).criteria;
+            const flatPcKey = Object.entries(targetCriteria).find(([, d]) => d.includes('pc_media') && d.includes('mute'))?.[0];
+            const overrides: Record<string, unknown> = {
+              addressed: noul(0.99),
+              whole_request: noul(0.99),
+              win_app_route: choice('noncommand', 0.99),
+              win_app_pi_analysis: noul(0.02),
+            };
+            if (flatPcKey) {
+              sawPcTarget = true;
+              overrides.target = choice(flatPcKey, 0.99);
+            } else {
+              const partEntry = Object.entries(body.questions).find(
+                ([k, q]) =>
+                  k.startsWith('target_') &&
+                  typeof q === 'object' &&
+                  q !== null &&
+                  'criteria' in q &&
+                  Object.values((q as { criteria: Record<string, string> }).criteria).some(
+                    (d) => d.includes('pc_media') && d.includes('mute'),
+                  ),
+              );
+              if (partEntry) {
+                const [partKey, partQ] = partEntry;
+                const partPcKey = Object.entries((partQ as { criteria: Record<string, string> }).criteria).find(
+                  ([, d]) => d.includes('pc_media') && d.includes('mute'),
+                )?.[0];
+                if (partPcKey) {
+                  sawPcTarget = true;
+                  overrides.target = choice('group_tools', 0.99);
+                  overrides[partKey] = choice(partPcKey, 0.99);
+                }
+              }
+            }
+            return new Response(
+              JSON.stringify(makeNativeDecisionResponse(body, overrides)),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          },
+        );
+        const res = await windowsTurn.run(harness.origin, () =>
+          runReflexTurn(fullReq, classifier, 'Mute the PC', 'f1-vf-pc', new AbortController().signal, {
+            source: 'voice-final',
+            turnEnding: true,
+            budgetMs: 5_000,
+            turnId: 'turn-f1-vf-pc',
+          }),
+        );
+        expect(askedCompleteCommand).toBe(false);
+        expect(sawPcTarget).toBe(true);
+        expect(res?.tool).toBe('pc_media');
+        expect(pcCalls).toHaveLength(1);
+        expect(pcCalls[0]).toEqual({ action: 'mute' });
+      }
+
+      // 2c. Non-streaming voice-final ordinary conversation -> returns null (PI fallback) with 0 commands.
+      {
+        const classifier = createJevReflexClassifier(
+          async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+          async (_url, init) => {
+            const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+            return new Response(
+              JSON.stringify(
+                makeNativeDecisionResponse(body, {
+                  addressed: noul(0.99),
+                  whole_request: noul(0.99),
+                  target: choice('main_agent', 0.99),
+                  win_app_route: choice('noncommand', 0.99),
+                  win_app_pi_analysis: noul(0.05),
+                }),
+              ),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          },
+        );
+        const res = await windowsTurn.run(harness.origin, () =>
+          runReflexTurn(fullReq, classifier, 'How is my schedule looking?', 'f1-vf-conv', new AbortController().signal, {
+            source: 'voice-final',
+            turnEnding: true,
+            budgetMs: 5_000,
+            turnId: 'turn-f1-vf-conv',
+          }),
+        );
+        expect(res).toBeNull();
+        expect(harness.sentCommands).toHaveLength(1);
+        expect(pcCalls).toHaveLength(1);
+      }
+
+      // 2d. `voice-partial` asks `complete_command` and validates it (missing/low `complete_command` defers with 0 dispatch).
+      {
+        let askedCompleteCommand: boolean | undefined;
+        const classifier = createJevReflexClassifier(
+          async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+          async (_url, init) => {
+            const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+            askedCompleteCommand = Object.hasOwn(body.questions, 'complete_command');
+            return new Response(
+              JSON.stringify(
+                makeNativeDecisionResponse(body, {
+                  addressed: noul(0.99),
+                  complete_command: noul(0.25),
+                  whole_request: noul(0.99),
+                  target: choice('windows_command_missing', 0.99),
+                  win_app_route: choice('control', 0.99),
+                  win_app_control_action: choice('enable', 0.99),
+                  win_app_control_target: choice('t_0', 0.99),
+                }),
+              ),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          },
+        );
+        const res = await windowsTurn.run(harness.origin, () =>
+          runReflexTurn(fullReq, classifier, 'Enable Target', 'f1-vp-incomplete', new AbortController().signal, {
+            source: 'voice-partial',
+            budgetMs: 5_000,
+            turnId: 'turn-f1-vp-incomplete',
+          }),
+        );
+        expect(askedCompleteCommand).toBe(true);
+        expect(res).toBeNull();
+        expect(harness.sentCommands).toHaveLength(1);
+      }
+    });
+
+    it('Finding 2: strips exact duplicate workspace_0..N control keys across flat and target_controls* partitions with zero orphan group_controls for both structured metadata and missing-metadata fallback while preserving navigation and v1', () => {
+      const v2Snapshot = makeRichV2Snapshot({ revision: 'rev-f2', targetCount: 15, recentCount: 4 });
+      const harness = createTestHarness({ snapshot: v2Snapshot });
+      const realTargets = createWorkspaceReflexTargets(workspaceCommandTool, v2Snapshot, { windows: true });
+      const controlKeys = realTargets
+        .filter((t) => t.arguments.operation === 'control' || t.arguments.operation === 'show-data')
+        .map((t) => t.choice);
+      const navKeys = realTargets
+        .filter((t) => t.arguments.operation === 'navigate' || t.arguments.operation === 'focus')
+        .map((t) => t.choice);
+      expect(controlKeys.length).toBeGreaterThanOrEqual(4);
+      expect(navKeys.length).toBeGreaterThanOrEqual(2);
+      expect(controlKeys.every((k) => /^workspace_\d+$/.test(k))).toBe(true);
+
+      const half = Math.ceil(controlKeys.length / 2);
+      const part1Criteria = Object.fromEntries(
+        controlKeys.slice(0, half).map((k) => [k, realTargets.find((t) => t.choice === k)!.description]),
+      );
+      const part2Criteria = Object.fromEntries(
+        controlKeys.slice(half).map((k) => [k, realTargets.find((t) => t.choice === k)!.description]),
+      );
+      const navCriteria = Object.fromEntries(
+        navKeys.map((k) => [k, realTargets.find((t) => t.choice === k)!.description]),
+      );
+      const partitionedBaseReq: ReflexDecisionRequestShape = {
+        state: { text: 'Open Calendar or turn on Dark mode' },
+        questions: {
+          addressed: { type: 'noul', question: 'Addressed?' },
+          target: {
+            type: 'choice',
+            question: 'Group?',
+            criteria: {
+              main_agent: 'Main agent',
+              group_controls: 'Screen controls on the active Windows page',
+              group_navigation: 'Switch Windows pages or focus windows',
+            },
+          },
+          target_controls: { type: 'choice', question: 'Control part 1?', criteria: part1Criteria },
+          target_controls_2: { type: 'choice', question: 'Control part 2?', criteria: part2Criteria },
+          target_navigation: { type: 'choice', question: 'Navigation?', criteria: navCriteria },
+        },
+      };
+
+      // A. With structured `baseTargets` metadata AND B. With missing `baseTargets` metadata fallback:
+      for (const withMetadata of [true, false] as const) {
+        const prepared = windowsTurn.run(harness.origin, () =>
+          prepareWindowsAppDecisionRequest(harness.request, partitionedBaseReq, {
+            text: 'Open Calendar or turn on Dark mode',
+            ...(withMetadata ? { baseTargets: realTargets } : {}),
+          }),
+        );
+        expect(prepared.status, `withMetadata=${String(withMetadata)}`).toBe('eligible');
+        if (prepared.status !== 'eligible') return;
+        const qs = prepared.request.questions;
+        expect(Object.hasOwn(qs, 'target_controls'), `no target_controls (${String(withMetadata)})`).toBe(false);
+        expect(Object.hasOwn(qs, 'target_controls_2'), `no target_controls_2 (${String(withMetadata)})`).toBe(false);
+        const topCriteria = (qs.target as { criteria: Record<string, string> }).criteria;
+        expect(Object.hasOwn(topCriteria, 'group_controls'), `no orphan group_controls (${String(withMetadata)})`).toBe(false);
+        expect(Object.hasOwn(topCriteria, 'group_navigation'), `preserves group_navigation (${String(withMetadata)})`).toBe(true);
+        const navOutCriteria = (qs.target_navigation as { criteria: Record<string, string> }).criteria;
+        for (const navKey of navKeys) {
+          expect(Object.hasOwn(navOutCriteria, navKey), `preserves ${navKey} (${String(withMetadata)})`).toBe(true);
+        }
+        for (const [qName, qDef] of Object.entries(qs)) {
+          if (qName !== 'target' && !qName.startsWith('target_')) continue;
+          const criteria = (qDef as { criteria?: Record<string, string> }).criteria ?? {};
+          for (const ck of controlKeys) {
+            expect(Object.hasOwn(criteria, ck), `${qName} strips ${ck} (${String(withMetadata)})`).toBe(false);
+          }
+        }
+      }
+
+      // C. Legacy v1 snapshot keeps all v1 targets untouched (`ineligible` / `v1_client`).
+      const v1Snapshot: WorkspaceSnapshot = {
+        device: { kind: 'desktop' },
+        windows: [{ viewId: 'w-1', title: 'Notes', state: 'open', front: true }],
+        contextPanelOpen: false,
+        controlContext: {
+          surface: 'notes',
+          revision: 'rev-v1-only',
+          targets: [{ ref: 'note_1', label: 'Note 1', actions: ['open', 'select'] }],
+          recent: [],
+        },
+      };
+      const v1Harness = createTestHarness({ snapshot: v1Snapshot });
+      const v1Prep = windowsTurn.run(v1Harness.origin, () =>
+        prepareWindowsAppDecisionRequest(v1Harness.request, partitionedBaseReq, { text: 'Open Note 1' }),
+      );
+      expect(v1Prep.status).toBe('ineligible');
+      if (v1Prep.status === 'ineligible') {
+        expect(v1Prep.reason).toBe('v1_client');
+      }
+    });
+
+    it('Finding 3: enforces stable Voice turnId, serializes overlapping partial/final with fresh snapshot binding, coalesces concurrent identical calls with isolated waiter cancellation, revalidates origin on sequential replay, never redispatches on sent/uncertain, distinguishes pre-send cancel, honors TTL clock and capacity without evicting live work', async () => {
+      // 1. Voice call without stable real `turnId` fails closed (`invalid_turn_id`, 0 Decision calls).
+      {
+        const harness = createTestHarness();
+        const sender = vi.fn(async (req: ReflexDecisionRequestShape) => makeNativeDecisionResponse(req, {}));
+        const missingTurnRes = await windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest('Turn on Dark mode'),
+            sender,
+            new AbortController().signal,
+            { text: 'Turn on Dark mode', timeZone: OWNER_ZONE, channel: 'voice', voiceMode: 'final' },
+          ),
+        );
+        expect(sender).not.toHaveBeenCalled();
+        expect(missingTurnRes.outcome).toMatchObject({
+          kind: 'error',
+          code: 'failed',
+          reason: 'invalid_turn_id',
+          terminal: true,
+          fallbackToPi: false,
+          dispatchState: 'not_sent',
+        });
+      }
+
+      // 2. Concurrent identical coalescing + isolated waiter cancellation + sequential verified replay
+      //    with full origin (`tabId` + `grant`) revalidation and owner auth check.
+      {
+        let nowMs = Date.parse('2026-04-01T10:00:00.000Z');
+        const ledger = new WindowsAppDecisionTurnLedger({ ttlMs: 10_000, now: () => nowMs });
+        const browserOrigin: WindowsTurnOrigin = {
+          ownerId: OWNER_ID,
+          clientId: CLIENT_ID,
+          surface: 'browser',
+          tabId: 'web-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+          grant: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+        };
+        const harness = createTestHarness({ origin: browserOrigin, initialNowMs: nowMs });
+        let decisionCalls = 0;
+        let releaseDecision!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          releaseDecision = resolve;
+        });
+
+        const sender = async (req: ReflexDecisionRequestShape, signal: AbortSignal) => {
+          decisionCalls += 1;
+          await gate;
+          if (signal.aborted) throw new Error('aborted');
+          return makeNativeDecisionResponse(req, {
+            win_app_route: choice('control', 0.99),
+            win_app_control_action: choice('enable', 0.99),
+            win_app_control_target: choice('t_0', 0.99),
+          });
+        };
+
+        const waiterAController = new AbortController();
+        const waiterBController = new AbortController();
+        const pA = windowsTurn.run(browserOrigin, () =>
+          runWindowsAppDecisionTurn(harness.request, makeBaseDecisionRequest('Enable Target 1'), sender, waiterAController.signal, {
+            text: 'Enable Target 1',
+            timeZone: OWNER_ZONE,
+            channel: 'chat',
+            turnId: 'turn-f3-coalesce',
+            turnLedger: ledger,
+          }),
+        );
+        const pB = windowsTurn.run(browserOrigin, () =>
+          runWindowsAppDecisionTurn(harness.request, makeBaseDecisionRequest('Enable Target 1'), sender, waiterBController.signal, {
+            text: 'Enable Target 1',
+            timeZone: OWNER_ZONE,
+            channel: 'chat',
+            turnId: 'turn-f3-coalesce',
+            turnLedger: ledger,
+          }),
+        );
+
+        // Cancel Waiter A while Decision is in-flight: Waiter A gets cancelled, Waiter B still completes cleanly with 1 call & 1 dispatch.
+        waiterAController.abort();
+        releaseDecision();
+        const [resA, resB] = await Promise.all([pA, pB]);
+        expect(decisionCalls).toBe(1);
+        expect(harness.sentCommands).toHaveLength(1);
+        expect(resA.outcome).toMatchObject({ kind: 'error', reason: 'cancelled', dispatchState: 'not_sent' });
+        expect(resB.outcome.kind).toBe('control_applied');
+
+        // Sequential identical call with matching browser origin (`tabId` + `grant`) replays verified receipt (0 extra calls/dispatches).
+        const replayOk = await windowsTurn.run(browserOrigin, () =>
+          runWindowsAppDecisionTurn(harness.request, makeBaseDecisionRequest('Enable Target 1'), sender, new AbortController().signal, {
+            text: 'Enable Target 1',
+            timeZone: OWNER_ZONE,
+            channel: 'chat',
+            turnId: 'turn-f3-coalesce',
+            turnLedger: ledger,
+          }),
+        );
+        expect(decisionCalls).toBe(1);
+        expect(harness.sentCommands).toHaveLength(1);
+        expect(replayOk.outcome.kind).toBe('control_applied');
+
+        // Sequential identical call with mismatched `grant` must NOT replay -> fails closed (`originating_client_mismatch`).
+        const wrongGrantOrigin: WindowsTurnOrigin = {
+          ...browserOrigin,
+          grant: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+        };
+        const replayBadGrant = await windowsTurn.run(wrongGrantOrigin, () =>
+          runWindowsAppDecisionTurn(harness.request, makeBaseDecisionRequest('Enable Target 1'), sender, new AbortController().signal, {
+            text: 'Enable Target 1',
+            timeZone: OWNER_ZONE,
+            channel: 'chat',
+            turnId: 'turn-f3-coalesce',
+            turnLedger: ledger,
+          }),
+        );
+        expect(decisionCalls).toBe(1);
+        expect(replayBadGrant.outcome).toMatchObject({
+          kind: 'error',
+          code: 'refused',
+          reason: 'originating_client_mismatch',
+          dispatchState: 'not_sent',
+        });
+
+        // Advance injected clock past TTL -> entry expires so a fresh call runs Decision again.
+        nowMs += 15_000;
+        harness.setNow(nowMs);
+        const postTtl = await windowsTurn.run(browserOrigin, () =>
+          runWindowsAppDecisionTurn(harness.request, makeBaseDecisionRequest('Enable Target 1'), sender, new AbortController().signal, {
+            text: 'Enable Target 1',
+            timeZone: OWNER_ZONE,
+            channel: 'chat',
+            turnId: 'turn-f3-coalesce',
+            turnLedger: ledger,
+          }),
+        );
+        expect(decisionCalls).toBe(2);
+        expect(postTtl.outcome.kind).toBe('control_applied');
+      }
+
+      // 3. Overlapping partial + final with revised text & snapshot (`rev-1` -> `rev-2`):
+      //    queued final binds fresh `rev-2` after queue delay, and pre-send cancellation never blocks follow-up.
+      {
+        const ledger = new WindowsAppDecisionTurnLedger();
+        const snap1 = makeRichV2Snapshot({ revision: 'rev-1', targetCount: 4, recentCount: 1 });
+        const snap2 = makeRichV2Snapshot({ revision: 'rev-2', targetCount: 4, recentCount: 1 });
+        const harness = createTestHarness({ snapshot: snap1 });
+        let releasePartial!: () => void;
+        const partialGate = new Promise<void>((resolve) => {
+          releasePartial = resolve;
+        });
+        const observedRevisions: string[] = [];
+
+        const partialPromise = windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest('Enable Target'),
+            async (req) => {
+              observedRevisions.push(
+                String((req.state as { windows_app?: { revision?: string } }).windows_app?.revision ?? ''),
+              );
+              await partialGate;
+              // Advance snapshot to rev-2 before partial completes (and partial defers without dispatching).
+              harness.broker.updateSnapshot(OWNER_ID, harness.sessionId, snap2, CLIENT_ID);
+              return makeNativeDecisionResponse(req, {
+                complete_command: noul(0.2),
+                win_app_route: choice('control', 0.95),
+                win_app_control_action: choice('enable', 0.95),
+                win_app_control_target: choice('t_0', 0.95),
+              });
+            },
+            new AbortController().signal,
+            {
+              text: 'Enable Target',
+              timeZone: OWNER_ZONE,
+              channel: 'voice',
+              voiceMode: 'partial',
+              turnId: 'turn-f3-partial-final',
+              turnLedger: ledger,
+            },
+          ),
+        );
+
+        const finalPromise = windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest('Enable Target 1'),
+            async (req) => {
+              observedRevisions.push(
+                String((req.state as { windows_app?: { revision?: string } }).windows_app?.revision ?? ''),
+              );
+              return makeNativeDecisionResponse(req, {
+                win_app_route: choice('control', 0.99),
+                win_app_control_action: choice('enable', 0.99),
+                win_app_control_target: choice('t_0', 0.99),
+              });
+            },
+            new AbortController().signal,
+            {
+              text: 'Enable Target 1',
+              timeZone: OWNER_ZONE,
+              channel: 'voice',
+              voiceMode: 'final',
+              turnId: 'turn-f3-partial-final',
+              turnLedger: ledger,
+            },
+          ),
+        );
+
+        releasePartial();
+        const [partialRes, finalRes] = await Promise.all([partialPromise, finalPromise]);
+        expect(partialRes.outcome.kind).toBe('deferred_partial');
+        expect(finalRes.outcome.kind).toBe('control_applied');
+        expect(observedRevisions).toEqual(['rev-1', 'rev-2']);
+        expect(harness.sentCommands).toHaveLength(1);
+        expect(harness.sentCommands[0]).toMatchObject({ revision: 'rev-2', ref: 'sw_dark', action: 'enable' });
+      }
+
+      // 4. Pre-send cancellation (`not_sent`) does NOT block follow-up, whereas `sent_refused` / `uncertain` blocks redispatch.
+      {
+        const ledger = new WindowsAppDecisionTurnLedger();
+        const harness = createTestHarness();
+        harness.setAutoAck('decline');
+        const preCancel = new AbortController();
+        preCancel.abort();
+        const cancelledRes = await windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest('Enable Target 1'),
+            async (req) => makeNativeDecisionResponse(req, {}),
+            preCancel.signal,
+            { text: 'Enable Target 1', timeZone: OWNER_ZONE, channel: 'chat', turnId: 'turn-f3-sent', turnLedger: ledger },
+          ),
+        );
+        expect(cancelledRes.outcome).toMatchObject({ kind: 'error', reason: 'cancelled', dispatchState: 'not_sent' });
+        expect(harness.sentCommands).toHaveLength(0);
+
+        // Next attempt executes because the prior pre-send cancellation was `not_sent`; broker refuses after send -> `sent_refused`.
+        const refusedRes = await windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest('Enable Target 1'),
+            async (req) =>
+              makeNativeDecisionResponse(req, {
+                win_app_route: choice('control', 0.99),
+                win_app_control_action: choice('enable', 0.99),
+                win_app_control_target: choice('t_0', 0.99),
+              }),
+            new AbortController().signal,
+            { text: 'Enable Target 1', timeZone: OWNER_ZONE, channel: 'chat', turnId: 'turn-f3-sent', turnLedger: ledger },
+          ),
+        );
+        expect(refusedRes.outcome).toMatchObject({ kind: 'error', dispatchState: 'sent_refused', dispatched: true });
+        expect(harness.sentCommands).toHaveLength(1);
+
+        // Repeat with same turnId + revised wording targeting the same action -> NEVER redispatches.
+        const secondTry = await windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest('Please enable Target 1'),
+            async (req) =>
+              makeNativeDecisionResponse(req, {
+                win_app_route: choice('control', 0.99),
+                win_app_control_action: choice('enable', 0.99),
+                win_app_control_target: choice('t_0', 0.99),
+              }),
+            new AbortController().signal,
+            { text: 'Please enable Target 1', timeZone: OWNER_ZONE, channel: 'chat', turnId: 'turn-f3-sent', turnLedger: ledger },
+          ),
+        );
+        expect(harness.sentCommands).toHaveLength(1);
+        expect(secondTry.outcome).toMatchObject({ kind: 'error', reason: 'duplicate_attempt', dispatchState: 'not_sent' });
+      }
+
+      // 5. Capacity update never evicts live in-flight work (`maxEntries: 1` rejects a second active turn cleanly while first finishes).
+      {
+        const ledger = new WindowsAppDecisionTurnLedger({ maxEntries: 1 });
+        const harness = createTestHarness();
+        let releaseFirst!: () => void;
+        const firstGate = new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+
+        const firstPromise = windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest('Enable Target 1'),
+            async (req) => {
+              await firstGate;
+              return makeNativeDecisionResponse(req, {
+                win_app_route: choice('control', 0.99),
+                win_app_control_action: choice('enable', 0.99),
+                win_app_control_target: choice('t_0', 0.99),
+              });
+            },
+            new AbortController().signal,
+            { text: 'Enable Target 1', timeZone: OWNER_ZONE, channel: 'chat', turnId: 'turn-f3-cap-1', turnLedger: ledger },
+          ),
+        );
+
+        const secondSender = vi.fn(async (req: ReflexDecisionRequestShape) => makeNativeDecisionResponse(req, {}));
+        const secondRes = await windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest('Enable Target 2'),
+            secondSender,
+            new AbortController().signal,
+            { text: 'Enable Target 2', timeZone: OWNER_ZONE, channel: 'chat', turnId: 'turn-f3-cap-2', turnLedger: ledger },
+          ),
+        );
+        expect(secondSender).not.toHaveBeenCalled();
+        expect(secondRes.outcome).toMatchObject({
+          kind: 'error',
+          code: 'unavailable',
+          reason: 'turn_ledger_capacity',
+          dispatchState: 'not_sent',
+        });
+
+        releaseFirst();
+        const firstRes = await firstPromise;
+        expect(firstRes.outcome.kind).toBe('control_applied');
+        expect(harness.sentCommands).toHaveLength(1);
+      }
+    });
+
+    it('Finding 4: enforces verified owner before any provider/private lookup even on ineligible calls, allows legitimate wrapped Voice requests, and rejects wrapped model-tool, deploy-smoke, watch, and inbox credentials with zero calls', async () => {
+      const harness = createTestHarness();
+      const sender = vi.fn(async (req: ReflexDecisionRequestShape) => makeNativeDecisionResponse(req, {}));
+
+      // 1. Ineligible call (no Windows origin, empty text) with unauthenticated principal -> rejected as `unauthorized` before any lookup/provider call.
+      const unauthReq = Object.assign(Object.create(Object.getPrototypeOf(harness.request)), harness.request, {
+        principal: undefined,
+      }) as FastifyRequest;
+      const unauthIneligible = await runWindowsAppDecisionTurn(
+        unauthReq,
+        makeBaseDecisionRequest(''),
+        sender,
+        new AbortController().signal,
+        { text: '', timeZone: OWNER_ZONE, channel: 'chat', turnId: 'turn-f4-unauth' },
+      );
+      expect(sender).not.toHaveBeenCalled();
+      expect(unauthIneligible.outcome).toMatchObject({
+        kind: 'error',
+        code: 'refused',
+        reason: 'unauthorized',
+        terminal: true,
+        fallbackToPi: false,
+      });
+
+      // 2. Legitimate wrapped Voice request (Object.create(req)) succeeds when outside model-tool scope.
+      const wrappedVoiceReq = Object.create(harness.request) as FastifyRequest;
+      const wrappedVoiceRes = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          wrappedVoiceReq,
+          makeBaseDecisionRequest('Enable Target 1'),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              win_app_route: choice('control', 0.99),
+              win_app_control_action: choice('enable', 0.99),
+              win_app_control_target: choice('t_0', 0.99),
+            }),
+          new AbortController().signal,
+          { text: 'Enable Target 1', timeZone: OWNER_ZONE, channel: 'voice', voiceMode: 'final', turnId: 'turn-f4-voice-wrap' },
+        ),
+      );
+      expect(wrappedVoiceRes.outcome.kind).toBe('control_applied');
+      expect(harness.sentCommands).toHaveLength(1);
+
+      // 3. Wrapped model-tool request inside `runModelToolCall(req, ...)` -> rejected with zero Decision calls.
+      const modelToolRes = await windowsTurn.run(harness.origin, () =>
+        runModelToolCall(harness.request, async () =>
+          runWindowsAppDecisionTurn(
+            Object.create(harness.request) as FastifyRequest,
+            makeBaseDecisionRequest('Enable Target 1'),
+            sender,
+            new AbortController().signal,
+            { text: 'Enable Target 1', timeZone: OWNER_ZONE, channel: 'chat', turnId: 'turn-f4-model-tool' },
+          ),
+        ),
+      );
+      expect(sender).not.toHaveBeenCalled();
+      expect(modelToolRes.outcome).toMatchObject({
+        kind: 'error',
+        code: 'refused',
+        reason: 'unauthorized',
+        fallbackToPi: false,
+      });
+
+      // 4. Deploy smoke config/path/header, Watch (`jw.` / `watchCredentialHash` / `/watch/transcribe`),
+      //    and Inbox (`ji.` / `jp.` / `inboxCaptureCredentialHash` / `/inbox/mcp`) credentials all fail closed with 0 calls.
+      const forbiddenRequests: ReadonlyArray<{ readonly label: string; readonly req: FastifyRequest }> = [
+        {
+          label: 'deploy-smoke-path',
+          req: Object.assign(Object.create(Object.getPrototypeOf(harness.request)), harness.request, {
+            url: '/pi/smoke',
+            routeOptions: { url: '/pi/smoke' },
+          }) as FastifyRequest,
+        },
+        {
+          label: 'deploy-smoke-header',
+          req: Object.assign(Object.create(Object.getPrototypeOf(harness.request)), harness.request, {
+            headers: { ...harness.request.headers, 'x-jarvis-smoke': 'true' },
+          }) as FastifyRequest,
+        },
+        {
+          label: 'deploy-smoke-approval-header',
+          req: Object.assign(Object.create(Object.getPrototypeOf(harness.request)), harness.request, {
+            headers: { ...harness.request.headers, 'x-jarvis-smoke-approval': 'true' },
+          }) as FastifyRequest,
+        },
+        {
+          label: 'deploy-smoke-config',
+          req: Object.assign(Object.create(Object.getPrototypeOf(harness.request)), harness.request, {
+            routeOptions: { url: '/chat', config: { jarvisDeploySmoke: true } },
+          }) as FastifyRequest,
+        },
+        {
+          label: 'watch-bearer-jw',
+          req: Object.assign(Object.create(Object.getPrototypeOf(harness.request)), harness.request, {
+            headers: { ...harness.request.headers, authorization: 'Bearer jw.synthetic-watch-token' },
+          }) as FastifyRequest,
+        },
+        {
+          label: 'watch-credential-hash',
+          req: Object.assign(Object.create(Object.getPrototypeOf(harness.request)), harness.request, {
+            watchCredentialHash: 'watch-hash',
+          }) as FastifyRequest,
+        },
+        {
+          label: 'watch-route',
+          req: Object.assign(Object.create(Object.getPrototypeOf(harness.request)), harness.request, {
+            url: '/watch/transcribe',
+            routeOptions: { url: '/watch/transcribe' },
+          }) as FastifyRequest,
+        },
+        {
+          label: 'inbox-bearer-ji',
+          req: Object.assign(Object.create(Object.getPrototypeOf(harness.request)), harness.request, {
+            headers: { ...harness.request.headers, authorization: 'Bearer ji.synthetic-inbox-token' },
+          }) as FastifyRequest,
+        },
+        {
+          label: 'inbox-bearer-jp',
+          req: Object.assign(Object.create(Object.getPrototypeOf(harness.request)), harness.request, {
+            headers: { ...harness.request.headers, authorization: 'Bearer jp.synthetic-inbox-token' },
+          }) as FastifyRequest,
+        },
+        {
+          label: 'inbox-credential-hash',
+          req: Object.assign(Object.create(Object.getPrototypeOf(harness.request)), harness.request, {
+            inboxCaptureCredentialHash: 'inbox-hash',
+          }) as FastifyRequest,
+        },
+        {
+          label: 'inbox-route',
+          req: Object.assign(Object.create(Object.getPrototypeOf(harness.request)), harness.request, {
+            url: '/inbox/mcp',
+            routeOptions: { url: '/inbox/mcp' },
+          }) as FastifyRequest,
+        },
+      ];
+
+      for (const tc of forbiddenRequests) {
+        const res = await windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            tc.req,
+            makeBaseDecisionRequest('Enable Target 1'),
+            sender,
+            new AbortController().signal,
+            { text: 'Enable Target 1', timeZone: OWNER_ZONE, channel: 'chat', turnId: `turn-f4-${tc.label}` },
+          ),
+        );
+        expect(sender, tc.label).not.toHaveBeenCalled();
+        expect(res.outcome, tc.label).toMatchObject({
+          kind: 'error',
+          code: 'refused',
+          reason: 'unauthorized',
+          terminal: true,
+          fallbackToPi: false,
+          dispatchState: 'not_sent',
+        });
+      }
+      expect(harness.sentCommands).toHaveLength(1);
+    });
+
+    it('Finding 5: enforces single-attempt sender without retries and rejects forged/mismatched clientId, training muscle, or commandDigest receipts as unconfirmed_receipt without leaking private paths or availability', async () => {
+      // 1. Single-attempt sender never retries on 503 or thrown network error (attempts === 1).
+      for (const mode of ['503', 'network'] as const) {
+        let attempts = 0;
+        const sender = createSingleAttemptDecisionSender(
+          async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+          async () => {
+            attempts += 1;
+            if (mode === '503') return new Response('unavailable', { status: 503 });
+            throw new TypeError('network down');
+          },
+        );
+        const h = createTestHarness();
+        const res = await windowsTurn.run(h.origin, () =>
+          runWindowsAppDecisionTurn(
+            h.request,
+            makeBaseDecisionRequest('Enable Target 1'),
+            sender,
+            new AbortController().signal,
+            { text: 'Enable Target 1', timeZone: OWNER_ZONE, channel: 'chat', turnId: `turn-f5-${mode}` },
+          ),
+        );
+        expect(attempts, mode).toBe(1);
+        expect(res.decisionCalls, mode).toBe(1);
+        expect(res.outcome, mode).toMatchObject({
+          kind: 'error',
+          code: 'unavailable',
+          terminal: true,
+          retryable: false,
+          fallbackToPi: false,
+          dispatchState: 'not_sent',
+        });
+      }
+
+      // 2. Forged/tampered v2 control receipts (wrong clientId or wrong commandDigest) are rejected
+      //    as `unconfirmed_receipt` (`uncertain`, no retry, no PI fallback).
+      for (const tamper of ['wrong_client', 'wrong_digest'] as const) {
+        const harness = createTestHarness();
+        const origDispatch = harness.broker.dispatchWindowsControlV2.bind(harness.broker);
+        vi.spyOn(harness.broker, 'dispatchWindowsControlV2').mockImplementation(async (binding, cmd, signal, opts) => {
+          const receipt = await origDispatch(binding, cmd, signal, opts);
+          return {
+            ...receipt,
+            ...(tamper === 'wrong_client' ? { clientId: '22222222-2222-4222-8222-222222222222' } : {}),
+            ...(tamper === 'wrong_digest' ? { commandDigest: '0'.repeat(64) } : {}),
+          };
+        });
+
+        const res = await windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest('Enable Target 1'),
+            async (req) =>
+              makeNativeDecisionResponse(req, {
+                win_app_route: choice('control', 0.99),
+                win_app_control_action: choice('enable', 0.99),
+                win_app_control_target: choice('t_0', 0.99),
+              }),
+            new AbortController().signal,
+            { text: 'Enable Target 1', timeZone: OWNER_ZONE, channel: 'chat', turnId: `turn-f5-ctrl-${tamper}` },
+          ),
+        );
+        expect(res.outcome, tamper).toMatchObject({
+          kind: 'error',
+          code: 'failed',
+          reason: 'unconfirmed_receipt',
+          terminal: true,
+          retryable: false,
+          fallbackToPi: false,
+          dispatchState: 'uncertain',
+        });
+      }
+
+      // 3. Forged show-data training receipt with mismatched `muscle` is rejected as `unconfirmed_receipt`.
+      {
+        const harness = createTestHarness();
+        const origShowData = harness.broker.dispatchWindowsShowDataV2.bind(harness.broker);
+        vi.spyOn(harness.broker, 'dispatchWindowsShowDataV2').mockImplementation(async (binding, cmd, signal, opts) => {
+          const receipt = await origShowData(binding, cmd, signal, opts);
+          return {
+            ...receipt,
+            muscle: 'legs',
+          };
+        });
+
+        const res = await windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest('Show chest training'),
+            async (req) =>
+              makeNativeDecisionResponse(req, {
+                intent: choice('action', 0.99),
+                win_app_route: choice('show_data', 0.99),
+                win_app_data_topic: choice('training', 0.99),
+                win_app_data_mode: choice('view', 0.99),
+                win_app_data_muscle: choice('chest', 0.99),
+              }),
+            new AbortController().signal,
+            { text: 'Show chest training', timeZone: OWNER_ZONE, channel: 'chat', turnId: 'turn-f5-training-muscle' },
+          ),
+        );
+        expect(res.outcome).toMatchObject({
+          kind: 'error',
+          code: 'failed',
+          reason: 'unconfirmed_receipt',
+          terminal: true,
+          retryable: false,
+          fallbackToPi: false,
+          dispatchState: 'uncertain',
+        });
       }
     });
   });

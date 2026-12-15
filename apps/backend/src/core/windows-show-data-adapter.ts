@@ -8,7 +8,7 @@ import {
   type WorkspaceSnapshot,
 } from '@jarvis/contracts';
 import { ToolRefusal } from './tool-registry.js';
-import { isJarvisToolCall } from './tool-origin.js';
+import { isJarvisToolCall, isModelToolCallScopeActive } from './tool-origin.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { validateWindowsShowDataCommand } from './windows-app-decision.js';
 import { WindowsV2DispatchError, WindowsV2Refusal } from './workspace-commands.js';
@@ -22,8 +22,10 @@ import {
 } from './windows-show-data.js';
 import { assertValidTimeZone } from './windows-show-data-time.js';
 import {
+  computeWindowsV2CommandDigest,
   createTrustedCalendarAvailability,
   createTrustedWindowsNotePath,
+  type WindowsShowDataV2Command,
   type WindowsShowDataV2PrecheckRequest,
   type WindowsShowDataV2Receipt,
   type WindowsShowDataV2Request,
@@ -73,15 +75,48 @@ function hasTruthySmokeHeader(headers: FastifyRequest['headers'] | undefined): b
   });
 }
 
+function hasBlockedBearerCredentialPrefix(headers: FastifyRequest['headers'] | undefined): boolean {
+  const raw = headers?.authorization;
+  const values = typeof raw === 'string' ? [raw] : Array.isArray(raw) ? raw : [];
+  return values.some((value) => /^Bearer\s+(?:jw|ji|jp)\./i.test(value.trim()));
+}
+
+function hasBlockedRouteConfig(config: unknown): boolean {
+  if (!config || typeof config !== 'object') return false;
+  const record = config as Record<string, unknown>;
+  return Boolean(
+    record.jarvisDeploySmoke ||
+    record.jarvisAgent ||
+    record.jarvisRunner ||
+    record.jarvisPcBridge ||
+    record.jarvisPhoneEvents ||
+    record.jarvisPhoneMedia ||
+    record.jarvisPhoneCallback ||
+    record.jarvisHealthMcp ||
+    record.jarvisHealthMcpMetadata ||
+    record.jarvisHealthUpload ||
+    record.jarvisNutritionExport ||
+    record.githubWebhook,
+  );
+}
+
+const blockedRequestPathPattern = /(?:^|\/)(?:(?:deploy-)?smoke|watch\/transcribe|inbox\/(?:capture|mcp))(?:\/|\?|#|$)/i;
+
+function hasBlockedRequestPath(request: FastifyRequest): boolean {
+  const candidates = [request.routeOptions?.url, request.url, request.raw?.url];
+  return candidates.some((candidate) => typeof candidate === 'string' && blockedRequestPathPattern.test(candidate));
+}
+
 /**
  * Verifies that `request` carries a real authenticated owner principal (Chat HTTP or Voice WebSocket)
- * matching `request.server.ownerObjectId` and `origin.ownerId`, with no agent, wake, PI MCP, model-tool-call,
- * smoke, or service principal flags.
+ * matching `request.server.ownerObjectId` (and `origin.ownerId` when provided), with no agent, wake,
+ * PI MCP, model-tool-call (including wrapped requests), smoke config/path/headers, watch/inbox credentials,
+ * or service principal flags.
  * Never synthesizes or infers an owner principal from `agentPrincipal` or `origin.ownerId`.
  */
 export function hasAuthenticatedOwnerPrincipal(
   request: FastifyRequest,
-  origin: Pick<WindowsTurnOrigin, 'ownerId'>,
+  origin?: Pick<WindowsTurnOrigin, 'ownerId'>,
 ): boolean {
   const ownerObjectId = request.server?.ownerObjectId;
   if (typeof ownerObjectId !== 'string' || !ownerObjectId.trim()) return false;
@@ -94,25 +129,28 @@ export function hasAuthenticatedOwnerPrincipal(
     request.deployPrincipal ||
     request.healthConnectorPrincipal ||
     request.piMcpAccess ||
+    request.watchCredentialHash ||
+    request.inboxCaptureCredentialHash ||
+    request.inboxCredentialAccess ||
     request.jarvisPi !== undefined ||
     isJarvisToolCall(request) ||
+    isModelToolCallScopeActive() ||
     hasTruthySmokeHeader(request.headers) ||
-    hasPresentHeaderValue(request.headers, 'x-jarvis-pi')
+    hasPresentHeaderValue(request.headers, 'x-jarvis-pi') ||
+    hasBlockedBearerCredentialPrefix(request.headers) ||
+    hasBlockedRouteConfig(request.routeOptions?.config) ||
+    hasBlockedRequestPath(request)
   ) {
-    return false;
-  }
-  const routeUrl = request.routeOptions?.url;
-  if (typeof routeUrl === 'string' && /(?:^|\/)smoke(?:\/|$)/i.test(routeUrl)) {
     return false;
   }
   const principal = request.principal;
   if (!principal || typeof principal.objectId !== 'string' || !principal.objectId.trim()) {
     return false;
   }
-  return (
-    principal.objectId.toLowerCase() === ownerObjectId.toLowerCase() &&
-    origin.ownerId.toLowerCase() === ownerObjectId.toLowerCase()
-  );
+  if (principal.objectId.toLowerCase() !== ownerObjectId.toLowerCase()) {
+    return false;
+  }
+  return origin === undefined || origin.ownerId.toLowerCase() === ownerObjectId.toLowerCase();
 }
 
 /**
@@ -305,22 +343,29 @@ function toTrustedBrokerShowDataRequest(
 
 function isConfirmedShowDataReceipt(
   receipt: WindowsShowDataV2Receipt | undefined,
-  binding: { readonly ownerId: string; readonly sessionId: string },
+  binding: { readonly ownerId: string; readonly clientId: string; readonly sessionId: string },
   expectedCommandId: string,
   expectedRequest: WindowsShowDataV2Request,
+  expectedCommandDigest: string,
 ): receipt is WindowsShowDataV2Receipt {
   if (!receipt || receipt.applied !== true) return false;
   if (receipt.commandId !== expectedCommandId) return false;
   if (receipt.ownerId !== binding.ownerId) return false;
+  if (receipt.clientId !== binding.clientId) return false;
   if (receipt.sessionId !== binding.sessionId) return false;
   if (receipt.operation !== 'show-data') return false;
   if (receipt.topic !== expectedRequest.topic) return false;
   const expectedPeriod = 'period' in expectedRequest ? expectedRequest.period : undefined;
   const expectedScope = 'scope' in expectedRequest ? expectedRequest.scope : undefined;
   const expectedFilter = 'filter' in expectedRequest ? expectedRequest.filter : undefined;
+  const expectedMuscle = 'muscle' in expectedRequest ? expectedRequest.muscle : undefined;
   if (receipt.period !== expectedPeriod) return false;
   if (receipt.scope !== expectedScope) return false;
   if (receipt.filter !== expectedFilter) return false;
+  if (receipt.muscle !== expectedMuscle) return false;
+  if (receipt.commandDigest !== expectedCommandDigest) return false;
+  // Receipts must never expose private note paths or calendar availability.
+  if (Object.hasOwn(receipt, 'notePath') || Object.hasOwn(receipt, 'availability')) return false;
   return true;
 }
 
@@ -334,7 +379,7 @@ function isConfirmedShowDataReceipt(
  * 4. Post-async recheck of active turn, authenticated owner principal, client, session, freshness, revision,
  *    and `assertSnapshotSupportsShowData` on fresh context.
  * 5. Fresh `commandId`, shared `@jarvis/contracts` `isWorkspaceCommand` verification, single bound dispatch with no replay/fallback,
- *    and confirmed `applied: true` receipt matching commandId, owner, session, and topic before returning `{ receipt, answer }`.
+ *    and confirmed `applied: true` receipt matching commandId, owner, client, session, topic, muscle, and commandDigest before returning `{ receipt, answer }`.
  */
 export async function resolveAndDispatchWindowsShowData(
   request: FastifyRequest,
@@ -344,6 +389,11 @@ export async function resolveAndDispatchWindowsShowData(
 ): Promise<WindowsShowDataAdapterResult> {
   if (signal.aborted) {
     throw new WindowsV2DispatchError('not_sent', 'cancelled_before_send', 'Workspace command was cancelled.');
+  }
+
+  // Enforce verified owner principal BEFORE any origin, broker, or private lookup.
+  if (!hasAuthenticatedOwnerPrincipal(request)) {
+    throw new ToolRefusal('Version 2 Windows show-data requires an authenticated owner turn, so nothing was shown.');
   }
 
   const rawTarget = (options as { readonly target?: unknown }).target;
@@ -456,8 +506,8 @@ export async function resolveAndDispatchWindowsShowData(
     postAsyncOrigin.ownerId !== binding.ownerId ||
     postAsyncOrigin.clientId !== binding.clientId ||
     postAsyncOrigin.surface !== binding.originSurface ||
-    postAsyncOrigin.tabId !== activeOrigin.tabId ||
-    postAsyncOrigin.grant !== activeOrigin.grant
+    postAsyncOrigin.tabId !== binding.originTabId ||
+    postAsyncOrigin.grant !== binding.originGrant
   ) {
     throw new WindowsV2Refusal(
       'origin_disconnected',
@@ -526,6 +576,8 @@ export async function resolveAndDispatchWindowsShowData(
     ? { ...baseTrustedRequest, target: 'desktop' }
     : baseTrustedRequest;
 
+  const expectedCommandDigest = computeWindowsV2CommandDigest(wireCandidate as WindowsShowDataV2Command);
+
   // Single-session dispatch with no replay/fallback; throws unless exact originating session confirms applied receipt.
   const receipt = await broker.dispatchWindowsShowDataV2(binding, trustedRequest, signal, {
     requireActiveTurn: true,
@@ -533,7 +585,7 @@ export async function resolveAndDispatchWindowsShowData(
     expectedTimeZone: actualOwnerZone,
   });
 
-  if (!isConfirmedShowDataReceipt(receipt, binding, commandId, trustedRequest)) {
+  if (!isConfirmedShowDataReceipt(receipt, binding, commandId, trustedRequest, expectedCommandDigest)) {
     throw new WindowsV2DispatchError(
       'uncertain',
       'unconfirmed_receipt',
