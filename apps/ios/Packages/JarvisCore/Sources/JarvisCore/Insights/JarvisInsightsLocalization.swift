@@ -24,6 +24,7 @@ public enum JarvisInsightsLocalizationKey: String, CaseIterable, Sendable {
     case hoursAgo = "insights.hoursAgo"
     case daysAgo = "insights.daysAgo"
     case currencyUnit = "insights.currencyUnit"
+    case usageRangeToday = "insights.usageRangeToday"
     case usageRangeCurrentMonth = "insights.usageRangeCurrentMonth"
     case usageRangeLastMonth = "insights.usageRangeLastMonth"
     case usageRange7 = "insights.usageRange7"

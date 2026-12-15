@@ -1002,10 +1002,7 @@ struct JarvisChatCostResultSheet: View {
     }
 
     private var selectablePeriods: [JarvisUsagePeriod] {
-        switch link.source {
-        case .usage: JarvisUsagePeriod.designSelectablePeriods
-        case .azure: JarvisUsageClient.azurePeriods
-        }
+        link.allowedPeriods
     }
 
     var body: some View {
@@ -1276,6 +1273,7 @@ struct JarvisChatCostResultSheet: View {
 
     private func periodTitle(_ period: JarvisUsagePeriod) -> String {
         switch period {
+        case .today: "Today"
         case .currentMonth: "This month"
         case .lastMonth: "Last month"
         case .sevenDays: "7d"

@@ -135,57 +135,320 @@ final class ChatNativeResultTests: XCTestCase {
         XCTAssertTrue(message.nativeResults.isEmpty)
     }
 
-    func testInvalidMalformedDuplicateAndOverLimitNativeResultsAreDroppedWithoutBreakingBlock() throws {
-        let blocksJSON = (1...10).map { index -> String in
-            let id = String(format: "%08d-1111-4111-8111-111111111111", index)
-            return listViewBlockJSON(id: id, type: "view", title: "Block \(index)")
-        }.joined(separator: ",")
-
-        let firstId = "00000001-1111-4111-8111-111111111111"
-        let validLinks = (1...9).map { index -> String in
-            let id = String(format: "%08d-1111-4111-8111-111111111111", index)
-            return """
-            { "version": 1, "blockId": "\(id)", "kind": "cost", "source": "usage", "period": "30d" }
-            """
-        }
-
+    func testUnmatchedAndMalformedEntriesDoNotConsumeFollowingValidLink() throws {
         let json = """
         {
-          "id": "h1",
+          "id": "m-seq",
+          "sessionId": "s1",
+          "role": "jarvis",
+          "text": "Sequence check",
+          "at": "2026-04-14T10:00:00Z",
+          "blocks": [
+            \(listViewBlockJSON(id: blockA, type: "view", title: "Usage")),
+            \(listViewBlockJSON(id: blockB, type: "voice-window", title: "Training"))
+          ],
+          "nativeResults": [
+            { "version": 1, "blockId": "\(blockC)", "kind": "cost", "source": "usage", "period": "30d" },
+            { "version": 1, "blockId": "\(blockA)", "kind": "cost", "source": "usage", "period": "today" },
+            null,
+            42,
+            { "version": 2, "blockId": "not-a-uuid", "kind": "cost", "source": "usage", "period": "7d" },
+            { "version": 1, "blockId": "\(blockB)", "kind": "training", "startDate": "2026-04-01", "endDate": "2026-04-14" }
+          ]
+        }
+        """
+
+        let message = try JSONDecoder().decode(ChatMessage.self, from: Data(json.utf8))
+        let expectedCost = try XCTUnwrap(ChatNativeResult.CostLink(source: .usage, period: .today))
+        let expectedTraining = try XCTUnwrap(
+            ChatNativeResult.TrainingLink(startDate: "2026-04-01", endDate: "2026-04-14")
+        )
+        let expectedA = try XCTUnwrap(ChatNativeResult(blockId: blockA, payload: .cost(expectedCost)))
+        let expectedB = try XCTUnwrap(ChatNativeResult(blockId: blockB, payload: .training(expectedTraining)))
+        XCTAssertEqual(message.blocks.count, 2)
+        XCTAssertEqual(message.nativeResults, [expectedA, expectedB])
+    }
+
+    func testCompetingEntriesForSameBlockAreAllRejectedWhileUnrelatedValidLinksRemain() throws {
+        let blockD = "44444444-4444-4444-8444-444444444444"
+        let json = """
+        {
+          "id": "h-dup",
           "sessionId": "s1",
           "channel": "chat",
           "language": "en",
           "role": "jarvis",
-          "text": "Mixed",
+          "text": "Competing links",
+          "interrupted": false,
           "at": "2026-04-14T10:00:00Z",
           "toolCalls": [],
           "attachments": [],
-          "blocks": [\(blocksJSON)],
+          "blocks": [
+            \(listViewBlockJSON(id: blockA, type: "view", title: "A")),
+            \(listViewBlockJSON(id: blockB, type: "view", title: "B")),
+            \(listViewBlockJSON(id: blockD, type: "view", title: "D"))
+          ],
           "nativeResults": [
-            { "version": 2, "blockId": "\(firstId)", "kind": "cost", "source": "usage", "period": "30d" },
-            { "version": 1, "blockId": "not-a-uuid", "kind": "cost", "source": "usage", "period": "30d" },
-            { "version": 1, "blockId": "\(blockC)", "kind": "cost", "source": "usage", "period": "30d" },
-            { "version": 1, "blockId": "\(firstId)", "kind": "task", "taskId": "\(hex64A.uppercased())", "taskVersion": "\(hex64B)", "done": false },
-            { "version": 1, "blockId": "\(firstId)", "kind": "cost", "source": "azure", "period": "all" },
-            { "version": 1, "blockId": "\(firstId)", "kind": "training", "startDate": "2026-04-20", "endDate": "2026-04-10" },
-            { "version": 1, "blockId": "\(firstId)", "kind": "calendar", "events": [] },
-            { "version": 1, "blockId": "\(firstId)", "kind": "unknown" },
-            \(validLinks[0]),
-            { "version": 1, "blockId": "\(firstId)", "kind": "cost", "source": "usage", "period": "7d" },
-            \(validLinks.dropFirst().joined(separator: ","))
+            { "version": 1, "blockId": "\(blockA)", "kind": "cost", "source": "usage", "period": "30d" },
+            { "version": 1, "blockId": "\(blockA.uppercased())", "kind": "cost", "source": "usage", "period": "7d" },
+            { "version": 2, "blockId": "\(blockD)", "kind": "cost", "source": "usage", "period": "7d" },
+            { "version": 1, "blockId": "\(blockD)", "kind": "cost", "source": "usage", "period": "30d" },
+            { "version": 1, "blockId": "\(blockB)", "kind": "cost", "source": "usage", "period": "today" }
           ]
         }
         """
 
         let history = try JSONDecoder().decode(ChatHistoryMessage.self, from: Data(json.utf8))
-        let expectedFirst = try XCTUnwrap(ChatNativeResult.CostLink(source: .usage, period: .thirtyDays))
-        XCTAssertEqual(history.blocks.count, 10)
-        XCTAssertEqual(history.nativeResults.count, ChatNativeResult.maximumCount)
-        // First valid entry wins for duplicate blockId (30d, not 7d).
+        let expectedB = try XCTUnwrap(ChatNativeResult.CostLink(source: .usage, period: .today))
+        let expectedResultB = try XCTUnwrap(ChatNativeResult(blockId: blockB, payload: .cost(expectedB)))
+        XCTAssertEqual(history.blocks.count, 3)
+        XCTAssertEqual(history.nativeResults, [expectedResultB])
+    }
+
+    func testLinksToDuplicatedBlocksInSameMessageAreAllRejected() throws {
+        let json = """
+        {
+          "id": "m-dup-block",
+          "sessionId": "s1",
+          "role": "jarvis",
+          "text": "Duplicate block ids",
+          "at": "2026-04-14T10:00:00Z",
+          "blocks": [
+            \(listViewBlockJSON(id: blockA, type: "view", title: "First A")),
+            \(listViewBlockJSON(id: blockA.uppercased(), type: "view", title: "Second A")),
+            \(listViewBlockJSON(id: blockB, type: "view", title: "Unique B"))
+          ],
+          "nativeResults": [
+            { "version": 1, "blockId": "\(blockA)", "kind": "cost", "source": "usage", "period": "30d" },
+            { "version": 1, "blockId": "\(blockB)", "kind": "cost", "source": "usage", "period": "7d" }
+          ]
+        }
+        """
+
+        let message = try JSONDecoder().decode(ChatMessage.self, from: Data(json.utf8))
+        let expectedB = try XCTUnwrap(ChatNativeResult.CostLink(source: .usage, period: .sevenDays))
+        let expectedResultB = try XCTUnwrap(ChatNativeResult(blockId: blockB, payload: .cost(expectedB)))
+        XCTAssertEqual(message.blocks.count, 3)
+        XCTAssertEqual(message.nativeResults, [expectedResultB])
+    }
+
+    func testOversizedNativeResultsArrayOverEightIsDroppedCompletely() throws {
+        let blocksJSON = (1...9).map { index -> String in
+            let id = String(format: "%08d-1111-4111-8111-111111111111", index)
+            return listViewBlockJSON(id: id, type: "view", title: "Block \(index)")
+        }.joined(separator: ",")
+
+        func makeMessageJSON(resultCount: Int) -> String {
+            let links = (1...resultCount).map { index -> String in
+                let id = String(format: "%08d-1111-4111-8111-111111111111", index)
+                return """
+                { "version": 1, "blockId": "\(id)", "kind": "cost", "source": "usage", "period": "30d" }
+                """
+            }.joined(separator: ",")
+            return """
+            {
+              "id": "h-size-\(resultCount)",
+              "sessionId": "s1",
+              "channel": "chat",
+              "language": "en",
+              "role": "jarvis",
+              "text": "Count \(resultCount)",
+              "interrupted": false,
+              "at": "2026-04-14T10:00:00Z",
+              "toolCalls": [],
+              "attachments": [],
+              "blocks": [\(blocksJSON)],
+              "nativeResults": [\(links)]
+            }
+            """
+        }
+
+        let eight = try JSONDecoder().decode(ChatHistoryMessage.self, from: Data(makeMessageJSON(resultCount: 8).utf8))
+        XCTAssertEqual(eight.blocks.count, 9)
+        XCTAssertEqual(eight.nativeResults.count, ChatNativeResult.maximumCount)
+
+        let nine = try JSONDecoder().decode(ChatHistoryMessage.self, from: Data(makeMessageJSON(resultCount: 9).utf8))
+        XCTAssertEqual(nine.blocks.count, 9)
+        XCTAssertTrue(nine.nativeResults.isEmpty)
+    }
+
+    func testHtmlAppAndImageArtifactsAreExcludedFromNativeResults() throws {
+        let htmlBlockId = "11111111-1111-4111-8111-111111111111"
+        let imageViewBlockId = "22222222-2222-4222-8222-222222222222"
+        let imageArtifactBlockId = "33333333-3333-4333-8333-333333333333"
+        let voiceImageBlockId = "44444444-4444-4444-8444-444444444444"
+        let eligibleBlockId = "55555555-5555-4555-8555-555555555555"
+        let artifactId = "9a400b82-bb18-45a6-bb35-e6da757a3d27"
+
+        let json = """
+        {
+          "id": "m-artifacts",
+          "sessionId": "s1",
+          "role": "jarvis",
+          "text": "Artifacts",
+          "at": "2026-04-14T10:00:00Z",
+          "blocks": [
+            {
+              "version": 1,
+              "id": "\(htmlBlockId)",
+              "type": "view",
+              "title": "Interactive HTML",
+              "source": { "label": "Jarvis", "issuedAt": "2026-04-14T10:00:00Z" },
+              "summary": "HTML app",
+              "data": {
+                "view": {
+                  "version": 1,
+                  "title": "Interactive HTML",
+                  "renderer": "html-app",
+                  "source": { "id": "html_generation", "status": "complete" },
+                  "data": { "artifactId": "\(artifactId)" }
+                }
+              }
+            },
+            {
+              "version": 1,
+              "id": "\(imageViewBlockId)",
+              "type": "view",
+              "title": "Photo",
+              "source": { "label": "Jarvis", "issuedAt": "2026-04-14T10:00:00Z" },
+              "summary": "Image view",
+              "data": {
+                "view": {
+                  "version": 1,
+                  "title": "Photo",
+                  "renderer": "image",
+                  "source": { "id": "now", "status": "complete" },
+                  "data": { "images": [{ "url": "https://github.com/example.png", "alt": "Example" }] }
+                }
+              }
+            },
+            {
+              "version": 1,
+              "id": "\(imageArtifactBlockId)",
+              "type": "view",
+              "title": "Generated image",
+              "source": { "label": "Jarvis", "issuedAt": "2026-04-14T10:00:00Z" },
+              "summary": "Image artifact",
+              "data": { "imageArtifactId": "\(artifactId)" }
+            },
+            {
+              "version": 1,
+              "id": "\(voiceImageBlockId)",
+              "type": "voice-window",
+              "title": "Voice image",
+              "source": { "label": "Jarvis", "issuedAt": "2026-04-14T10:00:00Z" },
+              "summary": "Voice image artifact",
+              "data": { "imageArtifactId": "\(artifactId)" }
+            },
+            \(listViewBlockJSON(id: eligibleBlockId, type: "view", title: "Usage"))
+          ],
+          "nativeResults": [
+            { "version": 1, "blockId": "\(htmlBlockId)", "kind": "cost", "source": "usage", "period": "7d" },
+            { "version": 1, "blockId": "\(imageViewBlockId)", "kind": "cost", "source": "usage", "period": "7d" },
+            { "version": 1, "blockId": "\(imageArtifactBlockId)", "kind": "cost", "source": "usage", "period": "7d" },
+            { "version": 1, "blockId": "\(voiceImageBlockId)", "kind": "cost", "source": "usage", "period": "7d" },
+            { "version": 1, "blockId": "\(eligibleBlockId)", "kind": "cost", "source": "usage", "period": "today" }
+          ]
+        }
+        """
+
+        let message = try JSONDecoder().decode(ChatMessage.self, from: Data(json.utf8))
+        let expected = try XCTUnwrap(ChatNativeResult.CostLink(source: .usage, period: .today))
+        let expectedResult = try XCTUnwrap(ChatNativeResult(blockId: eligibleBlockId, payload: .cost(expected)))
+        XCTAssertEqual(message.blocks.count, 5)
+        if case .view(.htmlApp) = message.blocks[0].content {} else { XCTFail("Expected htmlApp block") }
+        if case .view(.image) = message.blocks[1].content {} else { XCTFail("Expected image view block") }
+        XCTAssertEqual(message.blocks[2].content, .imageArtifact(artifactId))
+        XCTAssertEqual(message.blocks[3].content, .imageArtifact(artifactId))
+        XCTAssertFalse(ChatNativeResult.isEligibleTargetBlock(message.blocks[0]))
+        XCTAssertFalse(ChatNativeResult.isEligibleTargetBlock(message.blocks[1]))
+        XCTAssertFalse(ChatNativeResult.isEligibleTargetBlock(message.blocks[2]))
+        XCTAssertFalse(ChatNativeResult.isEligibleTargetBlock(message.blocks[3]))
+        XCTAssertTrue(ChatNativeResult.isEligibleTargetBlock(message.blocks[4]))
+        XCTAssertEqual(message.nativeResults, [expectedResult])
+    }
+
+    func testUsageTodaySupportedEndToEndWhileAzureRemainsRestricted() async throws {
+        // Default usage pickers remain unchanged while exact `usage` `today` links work.
+        XCTAssertEqual(JarvisUsagePeriod.selectablePeriods.map(\.rawValue), ["current_month", "last_month", "all"])
         XCTAssertEqual(
-            history.nativeResults.first,
-            ChatNativeResult(blockId: firstId, payload: .cost(expectedFirst))
+            JarvisUsagePeriod.designSelectablePeriods.map(\.rawValue),
+            ["7d", "30d", "current_month", "last_month", "90d", "all"]
         )
+        XCTAssertEqual(
+            JarvisUsageClient.azurePeriods.map(\.rawValue),
+            ["7d", "30d", "current_month", "last_month", "90d"]
+        )
+
+        let usageToday = try XCTUnwrap(ChatNativeResult.CostLink(source: .usage, rawPeriod: "today"))
+        XCTAssertEqual(usageToday.period, .today)
+        XCTAssertTrue(usageToday.allowedPeriods.contains(.today))
+        XCTAssertEqual(JarvisInsightsLocalization.string(JarvisUsagePeriod.today.localizationKey, language: .en), "Today")
+
+        XCTAssertNil(ChatNativeResult.CostLink(source: .azure, rawPeriod: "today"))
+        XCTAssertNil(ChatNativeResult.CostLink(source: .azure, rawPeriod: "all"))
+        let azureMonth = try XCTUnwrap(ChatNativeResult.CostLink(source: .azure, rawPeriod: "current_month"))
+        XCTAssertFalse(azureMonth.allowedPeriods.contains(.today))
+        XCTAssertFalse(azureMonth.allowedPeriods.contains(.all))
+
+        let reportJSON = """
+        {
+          "period": "today",
+          "from": "2026-04-14T00:00:00Z",
+          "to": "2026-04-14T10:00:00Z",
+          "entries": [
+            {
+              "agent": "jarvis",
+              "source": "jarvis_model",
+              "metric": "input_tokens",
+              "quantity": 1200,
+              "costUsd": 0.05,
+              "costDkk": 0.35,
+              "at": "2026-04-14T09:15:00Z",
+              "estimated": true
+            }
+          ],
+          "totalEntries": "1",
+          "truncated": false,
+          "healthCostTotals": [
+            { "period": "2026-04-14", "dkk": 0.35, "usd": 0.05, "estimatedEntries": 1 }
+          ]
+        }
+        """
+        let transport = NativeResultRecordingTransport([
+            HTTPResponse(
+                statusCode: 200,
+                headers: ["content-type": "application/json"],
+                body: Data(reportJSON.utf8)
+            ),
+        ])
+        let client = try JarvisClient(
+            configuration: JarvisClientConfiguration(baseURL: URL(string: "https://api.example.invalid/api")!),
+            transport: transport,
+            tokenStore: NativeResultStaticTokenStore(),
+            accessTokenProvider: NativeResultStaticTokenProvider()
+        )
+        let usageClient = JarvisUsageClient(client: client)
+
+        let report = try await usageClient.report(period: .today)
+        XCTAssertTrue(report.isValid)
+        let summary = JarvisUsageSummary(report: report, period: .today)
+        XCTAssertEqual(summary.buckets.count, 1)
+        XCTAssertEqual(summary.buckets.first?.startKey, "2026-04-14")
+        XCTAssertEqual(summary.buckets.first?.endKey, "2026-04-14")
+        XCTAssertEqual(summary.totalValue, 0.35, accuracy: 0.0001)
+        let recorded = await transport.recordedRequests()
+        XCTAssertEqual(recorded.count, 1)
+        XCTAssertEqual(recorded.first?.url.absoluteString, "https://api.example.invalid/api/usage?period=today")
+
+        do {
+            _ = try await usageClient.azure(period: .today)
+            XCTFail("Expected azure(period: .today) to throw invalidResponse")
+        } catch let error as JarvisInsightsError {
+            XCTAssertEqual(error, .invalidResponse)
+        }
+        let requestsAfterAzure = await transport.recordedRequests()
+        XCTAssertEqual(requestsAfterAzure.count, 1)
     }
 
     func testTaskLinkRequiresExactIdVersionAndDoneState() throws {
@@ -280,4 +543,33 @@ final class ChatNativeResultTests: XCTestCase {
         let message = try JSONDecoder().decode(ChatMessage.self, from: Data(json.utf8))
         XCTAssertTrue(message.nativeResults.isEmpty)
     }
+}
+
+private actor NativeResultRecordingTransport: HTTPTransport {
+    private var responses: [HTTPResponse]
+    private var requests: [HTTPRequest] = []
+
+    init(_ responses: [HTTPResponse]) {
+        self.responses = responses
+    }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        requests.append(request)
+        return responses.isEmpty ? HTTPResponse(statusCode: 200) : responses.removeFirst()
+    }
+
+    func recordedRequests() -> [HTTPRequest] {
+        requests
+    }
+}
+
+private struct NativeResultStaticTokenStore: TokenStore {
+    func read() async throws -> String? { "session.fixture.token" }
+    func write(_ token: String) async throws {}
+    func delete() async throws {}
+}
+
+private struct NativeResultStaticTokenProvider: AccessTokenProvider {
+    func currentToken(for request: HTTPRequest) async throws -> String { "entra.fixture.token" }
+    func requestSignIn() async {}
 }

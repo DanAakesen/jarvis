@@ -200,7 +200,7 @@ struct JarvisChatBlockView<Lead: View>: View {
     }
 
     @ViewBuilder private var nativeResultButton: some View {
-        if let nativeResult, let onOpenNativeResult {
+        if let nativeResult, let onOpenNativeResult, ChatNativeResult.isEligibleTargetBlock(block) {
             JarvisLabelledButton(
                 title: Self.nativeResultTitle(nativeResult),
                 systemImage: Self.nativeResultIcon(nativeResult),

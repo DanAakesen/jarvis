@@ -1,6 +1,7 @@
 import Foundation
 
 public enum JarvisUsagePeriod: String, CaseIterable, Identifiable, Sendable {
+    case today
     case currentMonth = "current_month"
     case lastMonth = "last_month"
     case sevenDays = "7d"
@@ -20,13 +21,13 @@ public enum JarvisUsagePeriod: String, CaseIterable, Identifiable, Sendable {
         case .sevenDays: 7
         case .thirtyDays: 30
         case .ninetyDays: 90
-        case .currentMonth, .lastMonth, .all: nil
+        case .today, .currentMonth, .lastMonth, .all: nil
         }
     }
 
     public var bucketKind: JarvisUsageBucketKind {
         switch self {
-        case .currentMonth, .lastMonth, .sevenDays, .thirtyDays: .day
+        case .today, .currentMonth, .lastMonth, .sevenDays, .thirtyDays: .day
         case .ninetyDays: .week
         case .all: .month
         }
@@ -34,6 +35,7 @@ public enum JarvisUsagePeriod: String, CaseIterable, Identifiable, Sendable {
 
     public var localizationKey: JarvisInsightsLocalizationKey {
         switch self {
+        case .today: .usageRangeToday
         case .currentMonth: .usageRangeCurrentMonth
         case .lastMonth: .usageRangeLastMonth
         case .sevenDays: .usageRange7
@@ -809,6 +811,7 @@ public struct JarvisUsageSummary: Equatable, Sendable {
         case .day, .week:
             let first = report.from.flatMap(JarvisInsightsDates.parse)
                 ?? period.days.flatMap { calendar.date(byAdding: .day, value: 1 - $0, to: end) }
+                ?? (period == .today ? calendar.startOfDay(for: end) : nil)
                 ?? calendar.dateInterval(of: .month, for: end)?.start ?? end
             let unit: Calendar.Component = period.bucketKind == .day ? .day : .weekOfYear
             guard var cursor = calendar.dateInterval(of: unit, for: first)?.start,

@@ -72,8 +72,13 @@ struct JarvisChatRow: Identifiable, Equatable {
     }
 
     func nativeResult(for block: ChatBlock) -> ChatNativeResult? {
-        guard role == .jarvis else { return nil }
-        return nativeResults.first { $0.blockId == block.id }
+        guard role == .jarvis, ChatNativeResult.isEligibleTargetBlock(block) else { return nil }
+        guard let blockUUID = UUID(uuidString: block.id) else { return nil }
+        let matchingBlocks = blocks.filter { UUID(uuidString: $0.id) == blockUUID }
+        guard matchingBlocks.count == 1 else { return nil }
+        let matchingResults = nativeResults.filter { UUID(uuidString: $0.blockId) == blockUUID }
+        guard matchingResults.count == 1 else { return nil }
+        return matchingResults.first
     }
 }
 

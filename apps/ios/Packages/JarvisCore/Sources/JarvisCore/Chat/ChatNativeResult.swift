@@ -7,7 +7,6 @@ public struct ChatNativeResult: Equatable, Hashable, Sendable, Identifiable {
     public static let supportedVersion = 1
     public static let maximumCount = 8
     public static let maximumCalendarEvents = 50
-    private static let maximumRawScan = 64
 
     public enum Kind: String, Codable, Equatable, Hashable, Sendable {
         case task
@@ -132,7 +131,7 @@ public struct ChatNativeResult: Equatable, Hashable, Sendable, Identifiable {
         /// Period options valid strictly for this cost source.
         public var allowedPeriods: [JarvisUsagePeriod] {
             switch source {
-            case .usage: JarvisUsagePeriod.designSelectablePeriods
+            case .usage: [.today, .sevenDays, .thirtyDays, .currentMonth, .lastMonth, .ninetyDays, .all]
             case .azure: JarvisUsageClient.azurePeriods
             }
         }
@@ -203,15 +202,28 @@ public struct ChatNativeResult: Equatable, Hashable, Sendable, Identifiable {
     }
 
     /// Only confirmed same-message `view`, `chart`, or archived `voice-window` blocks with valid UUIDs are eligible.
-    static func isEligibleTargetBlock(_ block: ChatBlock) -> Bool {
+    /// Sandboxed HTML apps, image views/artifacts, and unsupported blocks are excluded from native actions.
+    public static func isEligibleTargetBlock(_ block: ChatBlock) -> Bool {
         guard block.type == "view" || block.type == "chart" || block.type == "voice-window" else { return false }
-        if case .unsupported = block.content { return false }
-        return parsedUUID(block.id) != nil
+        guard parsedUUID(block.id) != nil else { return false }
+        switch block.content {
+        case .chart:
+            return true
+        case .view(let view):
+            switch view {
+            case .htmlApp, .image, .unsupportedVersion, .unknown:
+                return false
+            case .table, .list, .detail, .map, .text, .timeline, .chart, .taskCard, .status, .knowledgeGraph, .code:
+                return true
+            }
+        case .imageArtifact, .forecast, .unsupported:
+            return false
+        }
     }
 }
 
 extension ChatNativeResult: Codable {
-    private enum Keys: String, CodingKey {
+    fileprivate enum Keys: String, CodingKey {
         case version, blockId, kind
         case taskId, taskVersion, done
         case events
@@ -227,6 +239,10 @@ extension ChatNativeResult: Codable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: Keys.self)
+        try self.init(from: container)
+    }
+
+    fileprivate init(from container: KeyedDecodingContainer<Keys>) throws {
         let version = try container.decode(Int.self, forKey: .version)
         guard version == Self.supportedVersion else {
             throw DecodingError.dataCorruptedError(forKey: .version, in: container, debugDescription: "Unsupported nativeResult version")
@@ -311,11 +327,28 @@ extension ChatNativeResult: Codable {
 }
 
 extension ChatNativeResult {
-    private struct Skipped: Decodable {}
+    private struct RawEntry: Decodable {
+        let result: ChatNativeResult?
+        let rawBlockUUID: UUID?
 
-    /// Lossily reads optional `nativeResults` for an authenticated Jarvis message: drops unsupported, malformed,
-    /// unmatched, duplicate-block, or non-Jarvis entries, capping at 8 entries so the original blocks always render
-    /// unchanged.
+        init(from decoder: Decoder) throws {
+            guard let container = try? decoder.container(keyedBy: Keys.self) else {
+                self.rawBlockUUID = nil
+                self.result = nil
+                return
+            }
+            if let rawId = try? container.decode(String.self, forKey: .blockId) {
+                self.rawBlockUUID = ChatNativeResult.parsedUUID(rawId)
+            } else {
+                self.rawBlockUUID = nil
+            }
+            self.result = try? ChatNativeResult(from: container)
+        }
+    }
+
+    /// Lossily reads optional `nativeResults` for an authenticated Jarvis message: drops oversized arrays (>8),
+    /// unsupported/malformed/unmatched entries, links to duplicated or ineligible blocks (including HTML/image
+    /// artifacts), and all competing entries for the same block UUID while keeping unrelated valid links.
     static func decodeLossy<Key: CodingKey>(
         from container: KeyedDecodingContainer<Key>,
         forKey key: Key,
@@ -323,27 +356,52 @@ extension ChatNativeResult {
         blocks: [ChatBlock]
     ) -> [ChatNativeResult] {
         guard role == .jarvis else { return [] }
+        var blockUUIDCounts: [UUID: Int] = [:]
+        for block in blocks {
+            if let uuid = parsedUUID(block.id) {
+                blockUUIDCounts[uuid, default: 0] += 1
+            }
+        }
         var eligibleByUUID: [UUID: String] = [:]
         for block in blocks where isEligibleTargetBlock(block) {
-            if let uuid = parsedUUID(block.id), eligibleByUUID[uuid] == nil {
+            if let uuid = parsedUUID(block.id), blockUUIDCounts[uuid] == 1 {
                 eligibleByUUID[uuid] = block.id
             }
         }
         guard !eligibleByUUID.isEmpty,
               var list = try? container.nestedUnkeyedContainer(forKey: key) else { return [] }
-        var results: [ChatNativeResult] = []
-        var seenBlocks: Set<UUID> = []
-        var scanned = 0
-        while !list.isAtEnd, scanned < maximumRawScan, results.count < maximumCount {
-            scanned += 1
-            if let item = try? list.decode(ChatNativeResult.self),
-               let uuid = parsedUUID(item.blockId),
-               let targetBlockId = eligibleByUUID[uuid],
-               seenBlocks.insert(uuid).inserted {
-                results.append(item.rebound(toBlockId: targetBlockId))
-            } else {
-                _ = try? list.decode(Skipped.self)
+        if let count = list.count, count > maximumCount { return [] }
+
+        var rawEntries: [RawEntry] = []
+        rawEntries.reserveCapacity(min(list.count ?? maximumCount, maximumCount))
+        var entryUUIDCounts: [UUID: Int] = [:]
+        var rawCount = 0
+
+        while !list.isAtEnd {
+            rawCount += 1
+            if rawCount > maximumCount { return [] }
+            let entry: RawEntry?
+            do {
+                entry = try list.decodeIfPresent(RawEntry.self)
+            } catch {
+                return []
             }
+            if let entry {
+                if let uuid = entry.rawBlockUUID {
+                    entryUUIDCounts[uuid, default: 0] += 1
+                }
+                rawEntries.append(entry)
+            }
+        }
+
+        var results: [ChatNativeResult] = []
+        results.reserveCapacity(rawEntries.count)
+        for entry in rawEntries {
+            guard let item = entry.result,
+                  let uuid = entry.rawBlockUUID,
+                  entryUUIDCounts[uuid] == 1,
+                  let targetBlockId = eligibleByUUID[uuid] else { continue }
+            results.append(item.rebound(toBlockId: targetBlockId))
         }
         return results
     }

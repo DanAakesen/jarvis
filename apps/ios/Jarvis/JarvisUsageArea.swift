@@ -1008,6 +1008,7 @@ struct JarvisUsageArea: View {
 
     private func periodShortLabel(_ period: JarvisUsagePeriod) -> String {
         switch period {
+        case .today: text(.usageRangeToday)
         case .currentMonth: text(.usagePeriodShortMonth)
         case .lastMonth: text(.usagePeriodShortLastMonth)
         case .sevenDays: text(.usageRange7)

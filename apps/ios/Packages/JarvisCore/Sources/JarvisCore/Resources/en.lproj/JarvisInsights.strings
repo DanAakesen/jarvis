@@ -17,6 +17,7 @@
 "insights.hoursAgo" = "%d h ago";
 "insights.daysAgo" = "%d d ago";
 "insights.currencyUnit" = "DKK";
+"insights.usageRangeToday" = "Today";
 "insights.usageRange7" = "7 d";
 "insights.usageRangeCurrentMonth" = "Current month";
 "insights.usageRangeLastMonth" = "Last month";
