@@ -725,9 +725,10 @@ function registerVoiceRoute(
     };
 
     /**
-     * Revalidates a group's Windows origin at dispatch against the latest authorized same-owner/same-client session
-     * state. Drops any revoked grant unconditionally, adopts a mid-utterance share/unshare on the same tab (or from a
-     * non-tab desktop/widget origin), and never silently retargets a tab-bound utterance to a different tab.
+     * Revalidates a group's pinned Windows origin at dispatch against the latest authorized same-owner/same-client
+     * session state. Never retargets an in-flight utterance to a new surface or tab (a `jarvis.windows.context` update
+     * applies to the next utterance), never escalates or substitutes a grant, and drops any revoked, dropped, or
+     * replaced starting grant unconditionally.
      */
     const resolveDispatchWindowsOrigin = (bound: WindowsTurnOrigin | undefined): WindowsTurnOrigin | undefined => {
       if (!bound) return undefined;
@@ -737,21 +738,17 @@ function registerVoiceRoute(
         surface: origin.surface,
         ...(origin.tabId ? { tabId: origin.tabId } : {}),
       });
+      if (!bound.grant) return stripGrant(bound);
       const live = windowsOrigin;
       if (!live || live.ownerId !== bound.ownerId || live.clientId !== bound.clientId) {
         return stripGrant(bound);
       }
-      const liveGrantValid = live.grant !== undefined && !app.workspaceCommands.windowsBrowser.isRevoked(live.grant);
-      if (bound.tabId) {
-        if (live.tabId === bound.tabId) {
-          return liveGrantValid ? live : stripGrant(live);
-        }
-        const boundGrantValid = bound.grant !== undefined &&
-          live.grant === bound.grant &&
-          !app.workspaceCommands.windowsBrowser.isRevoked(bound.grant);
-        return boundGrantValid ? bound : stripGrant(bound);
-      }
-      return liveGrantValid ? live : stripGrant(live);
+      const boundGrantValid =
+        live.grant === bound.grant &&
+        live.surface === bound.surface &&
+        live.tabId === bound.tabId &&
+        !app.workspaceCommands.windowsBrowser.isRevoked(bound.grant);
+      return boundGrantValid ? bound : stripGrant(bound);
     };
 
     const persistDelegatedTurn = async (group: InputGroup, delegationId: string, signal: AbortSignal) => {
@@ -1378,12 +1375,11 @@ function registerVoiceRoute(
 
     /**
      * A later Windows context for this call (#2553): what Dan now shares or looks at, sent on share, unshare and surface or
-     * tab change once the first audio bound the call to a Windows app. At dispatch, an in-flight utterance revalidates
-     * its origin against this latest authorized same-owner/same-client state so revoked grants are never used and a
-     * mid-utterance share or unshare on the same tab (or from desktop/widget) takes effect without silently retargeting a
-     * tab-bound utterance to another tab. A grant it drops, replaces or that comes with a refused update is revoked at
-     * once, also for reads and actions already waiting under it. A duplicate, reordered or early update changes nothing,
-     * and none of it ever reaches the audio provider, a model or a log.
+     * tab change once the first audio bound the call to a Windows app. Context changes apply to the next utterance; an
+     * in-flight utterance keeps its starting surface and tab and only revalidates its starting grant at dispatch so
+     * revoked, dropped, or replaced grants are never used. A grant it drops, replaces or that comes with a refused update
+     * is revoked at once, also for reads and actions already waiting under it. A duplicate, reordered or early update
+     * changes nothing, and none of it ever reaches the audio provider, a model or a log.
      */
     function receiveWindowsContext(event: Record<string, unknown>): void {
       const revision = event.revision;

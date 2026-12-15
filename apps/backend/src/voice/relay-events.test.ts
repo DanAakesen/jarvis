@@ -1129,7 +1129,7 @@ describe('GPT-Live authoritative client events', () => {
       relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
         device: { kind: 'desktop' }, windows: [{ viewId: first, title: 'Forecast' }, { viewId: second, title: 'Docs' }],
         contextPanelOpen: true,
-        controlContext: { revision: 'r-1', surface: 'tasks', targets: [{ ref: 'p1', label: 'Go to Proactive page in Jarvis', actions: ['select'] }] },
+        controlContext: { revision: 'r-1', surface: 'tasks', targets: [{ ref: 'p1', label: 'Go to Proactive page in Jarvis', actions: ['select'] }], recent: [] },
       }, lease);
       // A later, foreign Windows app of the same owner: the call never moves to it.
       const foreign = relay.broker.connect(relay.owner, () => true, false, crypto.randomUUID());
@@ -1525,18 +1525,24 @@ describe('GPT-Live authoritative client events', () => {
       ]);
     }, 30_000);
 
-    it('revalidates live Windows tab share/unshare grants at Voice dispatch without using revoked grants or retargeting tabs (#2553)', async () => {
+    it('pins starting Windows surface/tab for the whole turn, enforces next-utterance updates, and strips revoked grants (#2553)', async () => {
       const { coreModule } = await import('../core/index.js');
       const lease = crypto.randomUUID();
       const tab1 = `web-${crypto.randomUUID()}`;
       const tab2 = `web-${crypto.randomUUID()}`;
       const grant1 = crypto.randomUUID();
+      const grant1b = crypto.randomUUID();
+      const grant2a = crypto.randomUUID();
+      const grant2b = crypto.randomUUID();
+      const grant2c = crypto.randomUUID();
       const grant2 = crypto.randomUUID();
+      const grant3 = crypto.randomUUID();
       const inputs: ConversationAgentInput[] = [];
       const piOrigins: Array<WindowsTurnOrigin | undefined> = [];
       const offeredToDecision: Array<string[]> = [];
       let browserDoCalls = 0;
       const seenToolOrigins: Array<WindowsTurnOrigin | undefined> = [];
+      let onClassifyStart: (() => Promise<void>) | undefined;
       const relay = await startRelay(storeFor('726'), {
         async *stream(input) {
           inputs.push(input);
@@ -1550,7 +1556,6 @@ describe('GPT-Live authoritative client events', () => {
           tools: [{
             name: 'browser_do',
             description: 'Browser automation stub',
-            effect: 'external',
             reflexSafe: true,
             inputSchema: {
               type: 'object',
@@ -1581,6 +1586,11 @@ describe('GPT-Live authoritative client events', () => {
         reflexClassifier: {
           classify: async (_text, targets) => {
             offeredToDecision.push(targets.map(({ choice }) => choice));
+            if (onClassifyStart) {
+              const hook = onClassifyStart;
+              onClassifyStart = undefined;
+              await hook();
+            }
             const sharedTarget = targets.find(({ choice }) => choice === 'browser_shared_page');
             if (sharedTarget) {
               return {
@@ -1614,53 +1624,141 @@ describe('GPT-Live authoritative client events', () => {
       };
 
       relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
-      // Bind call on unshared tab1.
+      // Bind call on desktop (no tab, no grant).
       relay.browser.send(JSON.stringify({
         type: 'jarvis.voice.input_audio.append',
         audio: 'AAE=',
-        windowsOrigin: { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 },
+        windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' },
       }));
 
-      // Case 1: Utterance starts on unshared tab1; Dan shares tab1 mid-utterance before transcript settles.
-      say(relay, 'share-mid-in', 'Scroll down', 0, 100);
-      await until(() => heard(relay, 'Scroll down'), 'partial heard before mid-utterance share');
-      expect(await sendUpdate(1, { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 }, grant1))
+      // Case 1: desktop -> browser(tab2, grant2a) mid-utterance BEFORE fast path:
+      // must stay pinned to desktop (never converted into a browser turn or granted tab2).
+      say(relay, 'desk-mid-in', 'Scroll down', 0, 100);
+      await until(() => heard(relay, 'Scroll down'), 'partial heard on desktop');
+      expect(await sendUpdate(1, { sessionId: connection.sessionId, surface: 'browser', tabId: tab2 }, grant2a))
         .toMatchObject({ revision: 1, applied: true });
-      delegate(relay, 'share-mid', 100);
-      await until(() => commentary(relay).some(e => e.delegation_id === 'share-mid'), 'mid-utterance share fast path');
-      expect(commentary(relay).find(e => e.delegation_id === 'share-mid')?.content)
+      delegate(relay, 'desk-mid', 100);
+      await until(() => inputs.length === 1, 'desktop turn stays desktop at PI');
+      expect(offeredToDecision.at(-1)).not.toContain('browser_shared_page');
+      expect(browserDoCalls).toBe(0);
+      expect(piOrigins[0]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'desktop' });
+      expect(inputs[0]?.windowsVoiceTabShared).toBeUndefined();
+
+      // Case 2: desktop -> browser(tab2, grant2b) BETWEEN fast path and PI:
+      // must STILL stay pinned to desktop when PI starts.
+      expect(await sendUpdate(2, { sessionId: connection.sessionId, surface: 'desktop' }))
+        .toMatchObject({ revision: 2, applied: true });
+      onClassifyStart = async () => {
+        expect(await sendUpdate(3, { sessionId: connection.sessionId, surface: 'browser', tabId: tab2 }, grant2b))
+          .toMatchObject({ revision: 3, applied: true });
+      };
+      say(relay, 'desk-between-in', 'Check my day', 200, 300);
+      await until(() => heard(relay, 'Check my day'), 'partial heard before between-fast-path-and-PI switch');
+      delegate(relay, 'desk-between', 300);
+      await until(() => inputs.length === 2, 'desktop turn stays desktop after switch between fast path and PI');
+      expect(browserDoCalls).toBe(0);
+      expect(piOrigins[1]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'desktop' });
+      expect(inputs[1]?.windowsVoiceTabShared).toBeUndefined();
+
+      // Case 3: widget -> browser(tab2, grant2c) mid-utterance:
+      // must stay pinned to widget (never converted into a browser turn).
+      expect(await sendUpdate(4, { sessionId: connection.sessionId, surface: 'widget' }))
+        .toMatchObject({ revision: 4, applied: true });
+      say(relay, 'widget-mid-in', 'Scroll down', 400, 500);
+      await until(() => heard(relay, 'Scroll down'), 'partial heard on widget');
+      expect(await sendUpdate(5, { sessionId: connection.sessionId, surface: 'browser', tabId: tab2 }, grant2c))
+        .toMatchObject({ revision: 5, applied: true });
+      delegate(relay, 'widget-mid', 500);
+      await until(() => inputs.length === 3, 'widget turn stays widget at PI');
+      expect(offeredToDecision.at(-1)).not.toContain('browser_shared_page');
+      expect(browserDoCalls).toBe(0);
+      expect(piOrigins[2]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'widget' });
+
+      // Case 4: unshared browser(tab1) -> shared browser(tab1, grant1) mid-utterance:
+      // next-utterance rule forbids mid-utterance grant escalation; the NEXT utterance receives grant1.
+      expect(await sendUpdate(6, { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 }))
+        .toMatchObject({ revision: 6, applied: true });
+      say(relay, 'esc-mid-in', 'Scroll down', 600, 700);
+      await until(() => heard(relay, 'Scroll down'), 'partial heard on unshared tab1');
+      expect(await sendUpdate(7, { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 }, grant1))
+        .toMatchObject({ revision: 7, applied: true });
+      delegate(relay, 'esc-mid', 700);
+      await until(() => inputs.length === 4, 'unshared tab1 does not escalate mid-utterance');
+      expect(offeredToDecision.at(-1)).not.toContain('browser_shared_page');
+      expect(browserDoCalls).toBe(0);
+      expect(piOrigins[3]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1 });
+
+      // Next utterance starts on shared browser(tab1, grant1) -> runs fast-path shared action cleanly.
+      say(relay, 'next-shared-in', 'Scroll down', 800, 900);
+      await until(() => heard(relay, 'Scroll down'), 'next utterance on shared tab1');
+      delegate(relay, 'next-shared', 900);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'next-shared'), 'next utterance uses grant1');
+      expect(commentary(relay).find(e => e.delegation_id === 'next-shared')?.content)
         .toBe('Scrolled down on the shared browser page.');
       expect(browserDoCalls).toBe(1);
       expect(seenToolOrigins[0]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1, grant: grant1 });
-      expect(inputs).toHaveLength(0);
 
-      // Case 2: Utterance starts on shared tab1 (grant1); Dan unshares tab1 mid-utterance before transcript settles.
-      say(relay, 'unshare-mid-in', 'Scroll down again', 300, 400);
-      await until(() => heard(relay, 'Scroll down again'), 'partial heard before mid-utterance unshare');
-      expect(await sendUpdate(2, { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 }))
-        .toMatchObject({ revision: 2, applied: true });
-      delegate(relay, 'unshare-mid', 400);
-      await until(() => inputs.length === 1, 'unshared turn reaches PI without revoked grant');
+      // Case 5: shared browser(tab1, grant1) -> grant replacement browser(tab1, grant1b) mid-utterance:
+      // grant1 is revoked immediately and grant1b is NOT substituted mid-utterance; next utterance uses grant1b.
+      say(relay, 'sub-mid-in', 'Scroll again', 1000, 1100);
+      await until(() => heard(relay, 'Scroll again'), 'partial heard before grant replacement');
+      expect(await sendUpdate(8, { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 }, grant1b))
+        .toMatchObject({ revision: 8, applied: true });
+      delegate(relay, 'sub-mid', 1100);
+      await until(() => inputs.length === 5, 'replaced grant stripped without substitution');
       expect(offeredToDecision.at(-1)).not.toContain('browser_shared_page');
       expect(browserDoCalls).toBe(1);
-      expect(piOrigins[0]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1 });
-      expect(inputs[0]?.windowsVoiceTabShared).toBeUndefined();
+      expect(piOrigins[4]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1 });
+      expect(inputs[4]?.windowsVoiceTabShared).toBeUndefined();
 
-      // Case 3: Utterance starts on shared tab1 (grant2); Dan switches to shared tab2 mid-utterance.
-      // Must NOT retarget to tab2 and must NOT carry revoked grant2.
-      expect(await sendUpdate(3, { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 }, grant2))
-        .toMatchObject({ revision: 3, applied: true });
-      say(relay, 'switch-mid-in', 'Scroll this page', 600, 700);
-      await until(() => heard(relay, 'Scroll this page'), 'partial heard before mid-utterance tab switch');
-      const grant3 = crypto.randomUUID();
-      expect(await sendUpdate(4, { sessionId: connection.sessionId, surface: 'browser', tabId: tab2 }, grant3))
-        .toMatchObject({ revision: 4, applied: true });
-      delegate(relay, 'switch-mid', 700);
-      await until(() => inputs.length === 2, 'tab-switched turn preserves tab1 without revoked grant');
+      // Case 6: shared browser(tab1, grant1b) -> unshared browser(tab1) mid-utterance -> revoked grant stripped.
+      say(relay, 'unshare-mid-in', 'Scroll once more', 1200, 1300);
+      await until(() => heard(relay, 'Scroll once more'), 'partial heard before unshare');
+      expect(await sendUpdate(9, { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 }))
+        .toMatchObject({ revision: 9, applied: true });
+      delegate(relay, 'unshare-mid', 1300);
+      await until(() => inputs.length === 6, 'unshared turn reaches PI without revoked grant');
       expect(offeredToDecision.at(-1)).not.toContain('browser_shared_page');
       expect(browserDoCalls).toBe(1);
-      expect(piOrigins[1]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1 });
-      expect(inputs[1]?.windowsVoiceTabShared).toBeUndefined();
+      expect(piOrigins[5]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1 });
+
+      // Case 7: shared browser(tab1, grant2) -> shared browser(tab2, grant3) mid-utterance:
+      // stays pinned to unshared tab1 (no retarget to tab2, no revoked grant2, no substituted grant3).
+      expect(await sendUpdate(10, { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 }, grant2))
+        .toMatchObject({ revision: 10, applied: true });
+      say(relay, 'switch-mid-in', 'Scroll this page', 1400, 1500);
+      await until(() => heard(relay, 'Scroll this page'), 'partial heard before tab switch');
+      expect(await sendUpdate(11, { sessionId: connection.sessionId, surface: 'browser', tabId: tab2 }, grant3))
+        .toMatchObject({ revision: 11, applied: true });
+      delegate(relay, 'switch-mid', 1500);
+      await until(() => inputs.length === 7, 'tab-switched turn preserves tab1 without revoked grant');
+      expect(offeredToDecision.at(-1)).not.toContain('browser_shared_page');
+      expect(browserDoCalls).toBe(1);
+      expect(piOrigins[6]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1 });
+      expect(inputs[6]?.windowsVoiceTabShared).toBeUndefined();
+
+      // Case 8: same-client SSE reconnect (`connection` closes, new SSE `connection2` connects with the same
+      // `windowsClientId` and posts snapshot) preserves the unchanged Voice tab grant (`grant3` on `tab2`) cleanly
+      // without revoking it, and delivers the next shared browser turn to `connection2`.
+      connection.close();
+      const connection2 = relay.broker.connect(relay.owner, () => true, false, lease);
+      relay.broker.updateSnapshot(relay.owner, connection2.sessionId, {
+        device: { kind: 'desktop' },
+        windows: [{ viewId: tab1, title: 'Tab 1' }, { viewId: tab2, title: 'Tab 2' }],
+        contextPanelOpen: true,
+      }, lease);
+      expect(await sendUpdate(12, { sessionId: connection2.sessionId, surface: 'browser', tabId: tab2 }, grant3))
+        .toMatchObject({ revision: 12, applied: true });
+      expect(relay.broker.windowsBrowser.isRevoked(grant3)).toBe(false);
+      say(relay, 'reconnect-shared-in', 'Scroll down', 1600, 1700);
+      await until(() => heard(relay, 'Scroll down'), 'utterance after same-client SSE reconnect');
+      delegate(relay, 'reconnect-shared', 1700);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'reconnect-shared'),
+        'reconnected SSE preserves unchanged grant3');
+      expect(commentary(relay).find(e => e.delegation_id === 'reconnect-shared')?.content)
+        .toBe('Scrolled down on the shared browser page.');
+      expect(browserDoCalls).toBe(2);
+      expect(seenToolOrigins[1]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab2, grant: grant3 });
     }, 30_000);
 
     it('times a PI Voice turn on the relay clock, from the handover to PI to the spoken answer', async () => {

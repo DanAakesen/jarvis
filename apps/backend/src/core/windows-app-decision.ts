@@ -1431,14 +1431,25 @@ function hasSurvivingPartitionQuestion(
   return false;
 }
 
+const baseNonTargetChoiceQuestionKeys = new Set<string>([
+  'intent',
+  'spoken_domain_start',
+  'spoken_domain_end',
+  'spoken_domain_separator',
+  'contradicted_action',
+]);
+
 function rewritePrunedGroupInstructions(
   instructions: string,
   survivingGroups: readonly string[],
 ): string {
-  if (survivingGroups.length === 0) {
+  const listedGroups = instructions.includes('choose group_tools')
+    ? survivingGroups.filter((group) => group !== 'group_tools')
+    : survivingGroups;
+  if (listedGroups.length === 0) {
     return instructions.replace(/\s*\((?:group_[a-z0-9_]+(?:,\s*(?:or\s+)?|\s+or\s+))*group_[a-z0-9_]+\)/gu, '');
   }
-  const replacement = `(${formatChoiceKeyList(survivingGroups)})`;
+  const replacement = `(${formatChoiceKeyList(listedGroups)})`;
   return instructions.replace(basePartitionGroupListPattern, replacement);
 }
 
@@ -1449,7 +1460,7 @@ function alignBaseQuestionsForV2(
   const nextQuestions: Record<string, unknown> = { ...baseQuestions };
 
   for (const [questionKey, baseQuestion] of Object.entries(baseQuestions)) {
-    if (questionKey === 'intent') continue;
+    if (baseNonTargetChoiceQuestionKeys.has(questionKey)) continue;
     if (!isPlainRecord(baseQuestion) || baseQuestion.type !== 'choice' || !isPlainRecord(baseQuestion.criteria)) {
       continue;
     }

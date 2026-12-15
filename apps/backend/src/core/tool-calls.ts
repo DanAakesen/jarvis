@@ -274,8 +274,15 @@ export function confirmToolCall(
       if (browser === 'shared internal browser tab' || browser === 'internal browser' || browser === 'external browser (Chrome)') {
         const target = `the ${browser}`;
         if (browserResult?.status === 'unverified') {
-          if (browserResult.acted === true && browserResult.navigated !== true) {
-            return `Ran the requested browser action once in ${target}, but its effect could not be independently verified. Check the page before repeating.`;
+          if (browserResult.acted === true) {
+            const interstitialSuffix = browserResult.interstitial === 'login'
+              ? 'reached a sign-in page instead'
+              : browserResult.interstitial === 'consent'
+                ? 'reached a consent page instead'
+                : browserResult.interstitial === 'error'
+                  ? 'reached an error page instead'
+                  : 'its effect could not be independently verified';
+            return `Ran the requested browser action once in ${target}, but ${interstitialSuffix}. Check the page before repeating.`;
           }
           const noActionNote = browserResult.acted === false ? '; nothing was clicked or changed' : '';
           if (browserResult.verification === 'unavailable') {

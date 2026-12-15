@@ -665,14 +665,25 @@ function hasSurvivingBasePartition(
   return false;
 }
 
+const BASE_NON_TARGET_QUESTION_KEYS = new Set<string>([
+  'intent',
+  'spoken_domain_start',
+  'spoken_domain_end',
+  'spoken_domain_separator',
+  'contradicted_action',
+]);
+
 function rewriteAdapterPrunedGroupInstructions(
   instructions: string,
   survivingGroups: readonly string[],
 ): string {
-  if (survivingGroups.length === 0) {
+  const listedGroups = instructions.includes('choose group_tools')
+    ? survivingGroups.filter((group) => group !== 'group_tools')
+    : survivingGroups;
+  if (listedGroups.length === 0) {
     return instructions.replace(/\s*\((?:group_[a-z0-9_]+(?:,\s*(?:or\s+)?|\s+or\s+))*group_[a-z0-9_]+\)/gu, '');
   }
-  return instructions.replace(BASE_PARTITION_GROUP_LIST_PATTERN, `(${formatAdapterGroupList(survivingGroups)})`);
+  return instructions.replace(BASE_PARTITION_GROUP_LIST_PATTERN, `(${formatAdapterGroupList(listedGroups)})`);
 }
 
 function collectBaseChoiceKeys(
@@ -681,7 +692,7 @@ function collectBaseChoiceKeys(
 ): Set<string> {
   const keys = new Set<string>();
   for (const [questionKey, question] of Object.entries(questions)) {
-    if (questionKey === 'intent' || !baseQuestionKeys.has(questionKey)) continue;
+    if (BASE_NON_TARGET_QUESTION_KEYS.has(questionKey) || !baseQuestionKeys.has(questionKey)) continue;
     if (!isPlainRecord(question) || question.type !== 'choice' || !isPlainRecord(question.criteria)) {
       continue;
     }
@@ -703,7 +714,7 @@ function removeChoicesFromBaseDecisionRequest<TRequest extends ReflexDecisionReq
   const nextQuestions: Record<string, unknown> = { ...baseRequest.questions };
   let changed = false;
   for (const [questionKey, question] of Object.entries(baseRequest.questions)) {
-    if (questionKey === 'intent') continue;
+    if (BASE_NON_TARGET_QUESTION_KEYS.has(questionKey)) continue;
     if (!isPlainRecord(question) || question.type !== 'choice' || !isPlainRecord(question.criteria)) {
       continue;
     }
@@ -774,7 +785,7 @@ function countConcreteBaseTargetChoiceOptions(
 ): number {
   let count = 0;
   for (const [key, question] of Object.entries(questions)) {
-    if (key === 'intent') continue;
+    if (BASE_NON_TARGET_QUESTION_KEYS.has(key)) continue;
     if (baseQuestionKeys && !baseQuestionKeys.has(key)) continue;
     if (isPlainRecord(question) && question.type === 'choice' && isPlainRecord(question.criteria)) {
       for (const choiceKey of Object.keys(question.criteria)) {

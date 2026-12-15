@@ -7728,10 +7728,15 @@ describe('windows-app-decision-adapter', () => {
         );
 
         // Verify exact partition structure: NO phantom `group_controls`, NO zombie `target_controls*`,
-        // numbered `target_tools_1` + `target_tools_2` present, every chunk has `none` + 3 terminals scoped to `none`.
+        // numbered `target_tools_1` + `target_tools_2` present; Windows partitions retain `none` + 3 terminals
+        // scoped to `none`, while `group_tools` stays isolated (`none` + tool targets only, NO Windows sentinels).
         const targetQ = capturedBody!.questions.target as { instructions: string; criteria: Record<string, string> };
         expect(Object.hasOwn(targetQ.criteria, 'group_controls'), `${label}:no-phantom-group_controls`).toBe(false);
         expect(targetQ.instructions, `${label}:no-group_controls-in-instructions`).not.toContain('group_controls');
+        expect(targetQ.instructions, `${label}:group_tools-isolated-from-windows-parenthetical`).toContain(
+          '(group_windows or group_app)',
+        );
+        expect(targetQ.instructions, `${label}:group_tools-separate-sentence`).toContain('choose group_tools');
         expect(Object.hasOwn(targetQ.criteria, 'group_windows'), `${label}:group_windows`).toBe(true);
         expect(Object.hasOwn(targetQ.criteria, 'group_app'), `${label}:group_app`).toBe(true);
         expect(Object.hasOwn(targetQ.criteria, 'group_tools'), `${label}:group_tools`).toBe(true);
@@ -7743,13 +7748,22 @@ describe('windows-app-decision-adapter', () => {
         expect(Object.hasOwn(capturedBody!.questions, 'target_app'), `${label}:target_app`).toBe(true);
         expect(Object.hasOwn(capturedBody!.questions, 'target_tools_1'), `${label}:target_tools_1`).toBe(true);
         expect(Object.hasOwn(capturedBody!.questions, 'target_tools_2'), `${label}:target_tools_2`).toBe(true);
-        for (const pKey of ['target_windows', 'target_app', 'target_tools_1', 'target_tools_2'] as const) {
+        for (const pKey of ['target_windows', 'target_app'] as const) {
           const pQ = capturedBody!.questions[pKey] as { instructions: string; criteria: Record<string, string> };
           expect(Object.hasOwn(pQ.criteria, 'none'), `${label}:${pKey}:none`).toBe(true);
           expect(Object.hasOwn(pQ.criteria, 'windows_command_missing'), `${label}:${pKey}:missing`).toBe(true);
           expect(Object.hasOwn(pQ.criteria, 'windows_command_ambiguous'), `${label}:${pKey}:ambiguous`).toBe(true);
           expect(Object.hasOwn(pQ.criteria, 'windows_command_unsupported'), `${label}:${pKey}:unsupported`).toBe(true);
           expect(pQ.instructions, `${label}:${pKey}:none-scope`).toContain('choose `none`');
+          expect(pQ.instructions, `${label}:${pKey}:no-main_agent`).not.toContain('choose `main_agent`');
+        }
+        for (const pKey of ['target_tools_1', 'target_tools_2'] as const) {
+          const pQ = capturedBody!.questions[pKey] as { instructions: string; criteria: Record<string, string> };
+          expect(Object.hasOwn(pQ.criteria, 'none'), `${label}:${pKey}:none`).toBe(true);
+          expect(Object.hasOwn(pQ.criteria, 'windows_command_missing'), `${label}:${pKey}:no-missing`).toBe(false);
+          expect(Object.hasOwn(pQ.criteria, 'windows_command_ambiguous'), `${label}:${pKey}:no-ambiguous`).toBe(false);
+          expect(Object.hasOwn(pQ.criteria, 'windows_command_unsupported'), `${label}:${pKey}:no-unsupported`).toBe(false);
+          expect(pQ.instructions, `${label}:${pKey}:none-scope`).toContain('choose none');
           expect(pQ.instructions, `${label}:${pKey}:no-main_agent`).not.toContain('choose `main_agent`');
         }
         return { ...setup, res, capturedBody: capturedBody! };
@@ -7853,7 +7867,8 @@ describe('windows-app-decision-adapter', () => {
         expect(out.browserCalls).toHaveLength(0);
       }
 
-      // 2e. Ambiguity across numbered chunks (`target_tools_1` AND `target_tools_2` both pick concrete targets): 1 Decision, 0 actions, terminal ambiguous.
+      // 2e. Ambiguity across non-Windows numbered utility chunks (`target_tools_1` AND `target_tools_2` both pick
+      //     concrete tools): `group_tools` is isolated from Windows terminals -> 1 Decision, 0 actions, clean defer (`null`).
       {
         let tool001Choice: string | undefined;
         let tool270Choice: string | undefined;
@@ -7882,11 +7897,7 @@ describe('windows-app-decision-adapter', () => {
         );
         expect(tool001Choice).toBeDefined();
         expect(tool270Choice).toBeDefined();
-        expect(out.res).toMatchObject({
-          tool: 'windows_command',
-          outcome: 'refused',
-          terminalStatus: 'ambiguous',
-        });
+        expect(out.res).toBeNull();
         expect(out.harness.sentCommands).toHaveLength(0);
         expect(out.browserCalls).toHaveLength(0);
         expect(out.extraToolCalls).toHaveLength(0);
@@ -8010,6 +8021,419 @@ describe('windows-app-decision-adapter', () => {
         expect(harness.sentCommands).toHaveLength(0);
         expect(browserCalls).toHaveLength(0);
         expect(extraToolCalls).toHaveLength(0);
+      }
+    });
+
+    it('preserves #2553 7e2297c0e spoken-vs-literal conflict guard, provider question IDs, URL query/fragment, raw CRLF token alignment, v2 vs utility precedence, and 256 KiB pre-send cap', async () => {
+      const snapshot = makeRichV2Snapshot({
+        revision: 'rev-2553-7e2297',
+        targetCount: 12,
+        recentCount: 4,
+        includeDraftWindow: true,
+        draftBody: 'Hi Alex, let us meet at 14:00 to review the docs.',
+      });
+
+      const makeCombinedSetup = (extraToolCount: number, customSnapshot: WorkspaceSnapshot = snapshot) => {
+        const harness = createTestHarness({ snapshot: customSnapshot });
+        const browserCalls: Array<Record<string, unknown>> = [];
+        const utilityCalls: Array<{ readonly name: string; readonly args: Record<string, unknown> }> = [];
+        const extraTools: RegisteredTool[] = Array.from({ length: extraToolCount }, (_, i) => {
+          const name = `safe_util_tool_${String(i + 1).padStart(3, '0')}`;
+          return {
+            name,
+            moduleId: 'util',
+            description: `Run safe utility tool ${i + 1}`,
+            inputSchema: { type: 'object', properties: {} },
+            reflexSafe: true,
+            execute: async (args) => {
+              const record = (args && typeof args === 'object' ? args : {}) as Record<string, unknown>;
+              utilityCalls.push({ name, args: record });
+              return { ok: true, id: i + 1 };
+            },
+          };
+        });
+        const browserTool: RegisteredTool = {
+          name: 'browser_do',
+          moduleId: 'browser',
+          description: 'Control shared browser tab or open website',
+          inputSchema: { type: 'object', properties: { goal: { type: 'string' }, url: { type: 'string' } } },
+          reflexSafe: true,
+          execute: async (args) => {
+            const record = (args && typeof args === 'object' ? args : {}) as Record<string, unknown>;
+            browserCalls.push(record);
+            return { status: 'completed', navigated: true, url: record.url };
+          },
+        };
+        const registeredTools: readonly RegisteredTool[] = [
+          { ...workspaceCommandTool, moduleId: 'core' },
+          browserTool,
+          ...extraTools,
+        ];
+        const toolMap = new Map<string, RegisteredTool>(registeredTools.map((t) => [t.name, t]));
+        const fullRequest = Object.assign(Object.create(Object.getPrototypeOf(harness.request)), harness.request, {
+          routeOptions: { url: '/chat' },
+          compileValidationSchema: () => () => true,
+          log: {
+            info: vi.fn(),
+            warn: vi.fn(),
+            error: vi.fn(),
+            debug: vi.fn(),
+            trace: vi.fn(),
+            fatal: vi.fn(),
+          },
+          server: Object.assign(Object.create(Object.getPrototypeOf(harness.request.server)), harness.request.server, {
+            jarvisTools: {
+              list: () => registeredTools,
+              get: (name: string) => toolMap.get(name),
+            },
+            jarvisActivityHub: { publish: vi.fn() },
+            systemHealthDiagnostics: { record: vi.fn() },
+          }),
+        }) as FastifyRequest;
+        return { harness, fullRequest, browserCalls, utilityCalls };
+      };
+
+      // A. Literal vs spoken address conflict guard + exact provider question IDs + URL ?query/#fragment
+      //    verified on BOTH flat (extraToolCount = 1) and partitioned (extraToolCount = 270) v2-merged requests.
+      const literalUrl = 'https://example.org/docs?tab=1&mode=edit#section-2';
+      const mixedPrompt = `Open ${literalUrl} or dr dot dk`;
+      for (const mode of [
+        { label: 'flat', extraTools: 1 },
+        { label: 'partitioned', extraTools: 270 },
+      ] as const) {
+        // A1: Conflict — model selects BOTH literal `open_web_url` AND spoken `dr dot dk` -> blocked (null, 0 actions).
+        {
+          const setup = makeCombinedSetup(mode.extraTools);
+          let capturedBody: ReflexDecisionRequestShape | undefined;
+          let startIdx = -1;
+          let endIdx = -1;
+          let sepChoice: string | undefined;
+          const classifier = createJevReflexClassifier(
+            async () => ({ provider: 'jev', endpoint: 'https://api.typesafe.ai/v1/systemone', model: 'jev-test', token: 'tok' }),
+            async (_url, init) => {
+              capturedBody = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+              const tokens = (capturedBody.state as { text_tokens?: readonly string[] }).text_tokens ?? [];
+              startIdx = tokens.findIndex((t) => t.endsWith(': dr'));
+              endIdx = tokens.findIndex((t) => t.endsWith(': dk'));
+              const sepCriteria = (capturedBody.questions.spoken_domain_separator as { criteria?: Record<string, string> } | undefined)?.criteria ?? {};
+              sepChoice = Object.entries(sepCriteria).find(([, desc]) => desc.includes('"dot"'))?.[0];
+              const overrides: Record<string, unknown> = {
+                whole_request: noul(0.99),
+                win_app_route: choice('noncommand', 0.98),
+                win_app_pi_analysis: noul(0.02),
+                spoken_domain_start: choice(`tok_${startIdx}`, 0.98),
+                spoken_domain_end: choice(`tok_${endIdx}`, 0.98),
+                spoken_domain_separator: choice(sepChoice ?? 'none', 0.98),
+                ...(mode.label === 'partitioned'
+                  ? { target: choice('group_app', 0.98), target_app: choice('open_web_url', 0.98) }
+                  : { target: choice('open_web_url', 0.98) }),
+              };
+              return new Response(
+                JSON.stringify(makeNativeDecisionResponse(capturedBody, overrides)),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            },
+          );
+          const res = await windowsTurn.run(setup.harness.origin, () =>
+            runReflexTurn(setup.fullRequest, classifier, mixedPrompt, `msg-conflict-${mode.label}`, new AbortController().signal, {
+              source: 'chat',
+              budgetMs: 5_000,
+              turnId: `turn-conflict-${mode.label}`,
+            }),
+          );
+          expect(capturedBody, `${mode.label}:capturedBody`).toBeDefined();
+          expect(startIdx, `${mode.label}:startIdx`).toBeGreaterThanOrEqual(0);
+          expect(endIdx, `${mode.label}:endIdx`).toBeGreaterThan(startIdx);
+          expect(sepChoice, `${mode.label}:sepChoice`).toBeDefined();
+          // Exact provider question IDs preserved untouched through v2 augmentation.
+          expect(Object.hasOwn(capturedBody!.questions, 'spoken_domain_start'), `${mode.label}:spoken_domain_start`).toBe(true);
+          expect(Object.hasOwn(capturedBody!.questions, 'spoken_domain_end'), `${mode.label}:spoken_domain_end`).toBe(true);
+          expect(Object.hasOwn(capturedBody!.questions, 'spoken_domain_separator'), `${mode.label}:spoken_domain_separator`).toBe(true);
+          expect(res, `${mode.label}:conflict-ambiguous`).toMatchObject({
+            tool: 'windows_command',
+            outcome: 'refused',
+            terminalStatus: 'ambiguous',
+          });
+          expect(setup.browserCalls, `${mode.label}:zero-browser-calls`).toHaveLength(0);
+          expect(setup.harness.sentCommands, `${mode.label}:zero-win-commands`).toHaveLength(0);
+          expect(setup.utilityCalls, `${mode.label}:zero-util-calls`).toHaveLength(0);
+        }
+
+        // A2: Literal URL only (`spoken_domain_* = none`) -> preserves exact `?query` and `#fragment` verbatim.
+        {
+          const setup = makeCombinedSetup(mode.extraTools);
+          const classifier = createJevReflexClassifier(
+            async () => ({ provider: 'jev', endpoint: 'https://api.typesafe.ai/v1/systemone', model: 'jev-test', token: 'tok' }),
+            async (_url, init) => {
+              const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+              const overrides: Record<string, unknown> = {
+                whole_request: noul(0.99),
+                win_app_route: choice('noncommand', 0.98),
+                win_app_pi_analysis: noul(0.02),
+                ...(mode.label === 'partitioned'
+                  ? { target: choice('group_app', 0.98), target_app: choice('open_web_url', 0.98) }
+                  : { target: choice('open_web_url', 0.98) }),
+              };
+              return new Response(
+                JSON.stringify(makeNativeDecisionResponse(body, overrides)),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            },
+          );
+          const res = await windowsTurn.run(setup.harness.origin, () =>
+            runReflexTurn(setup.fullRequest, classifier, `Open ${literalUrl} now`, `msg-url-${mode.label}`, new AbortController().signal, {
+              source: 'chat',
+              budgetMs: 5_000,
+              turnId: `turn-url-${mode.label}`,
+            }),
+          );
+          expect(res?.terminalStatus, `${mode.label}:url-completed`).toBe('completed');
+          expect(setup.browserCalls, `${mode.label}:url-query-fragment`).toEqual([
+            { goal: `Open ${literalUrl}`, url: literalUrl },
+          ]);
+          expect(setup.harness.sentCommands).toHaveLength(0);
+          expect(setup.utilityCalls).toHaveLength(0);
+        }
+      }
+
+      // B. Raw owner text with leading whitespace + CRLF anchors `state.text`, `state.text_tokens`,
+      //    and `state.windows_app` edit spans identically through v2 augmentation.
+      {
+        const rawOwnerText = '  Open dr dot dk\r\nReplace "14:00" with "15:30"';
+        const setup = makeCombinedSetup(1);
+        let capturedBody: ReflexDecisionRequestShape | undefined;
+        let drIdx = -1;
+        let dkIdx = -1;
+        let sepChoice: string | undefined;
+        const classifier = createJevReflexClassifier(
+          async () => ({ provider: 'jev', endpoint: 'https://api.typesafe.ai/v1/systemone', model: 'jev-test', token: 'tok' }),
+          async (_url, init) => {
+            capturedBody = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+            const tokens = (capturedBody.state as { text_tokens?: readonly string[] }).text_tokens ?? [];
+            drIdx = tokens.findIndex((t) => t.endsWith(': dr'));
+            dkIdx = tokens.findIndex((t) => t.endsWith(': dk'));
+            const sepCriteria = (capturedBody.questions.spoken_domain_separator as { criteria?: Record<string, string> } | undefined)?.criteria ?? {};
+            sepChoice = Object.entries(sepCriteria).find(([, desc]) => desc.includes('"dot"'))?.[0];
+            return new Response(
+              JSON.stringify(makeNativeDecisionResponse(capturedBody, {
+                whole_request: noul(0.99),
+                target: choice('open_web_spoken', 0.98),
+                spoken_domain_start: choice(`tok_${drIdx}`, 0.98),
+                spoken_domain_end: choice(`tok_${dkIdx}`, 0.98),
+                spoken_domain_separator: choice(sepChoice ?? 'none', 0.98),
+                win_app_route: choice('noncommand', 0.98),
+                win_app_pi_analysis: noul(0.02),
+              })),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          },
+        );
+        const res = await windowsTurn.run(setup.harness.origin, () =>
+          runReflexTurn(setup.fullRequest, classifier, rawOwnerText, 'msg-raw-crlf', new AbortController().signal, {
+            source: 'chat',
+            budgetMs: 5_000,
+            turnId: 'turn-raw-crlf',
+          }),
+        );
+        expect(capturedBody).toBeDefined();
+        expect(drIdx).toBe(1);
+        expect(dkIdx).toBe(3);
+        expect(sepChoice).toBeDefined();
+        const state = capturedBody!.state as {
+          text: string;
+          text_tokens?: readonly string[];
+          windows_app?: {
+            owner_spans?: {
+              spans: ReadonlyArray<{ id: string; start: number; end: number; preview: string }>;
+              tokens: ReadonlyArray<{ id: string; start: number; end: number; text: string; line: number }>;
+            };
+          };
+        };
+        // Exact raw text preserved with leading spaces and `\r\n` (not trimmed/normalized).
+        expect(state.text).toBe(rawOwnerText);
+        expect(state.text_tokens).toEqual([
+          '0: Open',
+          '1: dr',
+          '2: dot',
+          '3: dk',
+          '4: Replace',
+          '5: "14:00"',
+          '6: with',
+          '7: "15:30"',
+        ]);
+        // Both `owner_spans.spans` (quoted `"14:00"`/`"15:30"`) and `owner_spans.tokens` anchor to the exact same
+        // raw owner text including the 2 leading spaces (`tok_0.start === 2`) and `\r\n` (`line: 2`).
+        const ownerSpans = state.windows_app?.owner_spans;
+        expect(ownerSpans).toBeDefined();
+        expect(ownerSpans!.spans.length).toBeGreaterThanOrEqual(2);
+        expect(ownerSpans!.tokens.length).toBeGreaterThanOrEqual(8);
+        expect(ownerSpans!.tokens[0]?.start).toBe(2);
+        expect(ownerSpans!.tokens.find((t) => t.text === 'Replace')?.line).toBe(2);
+        for (const tok of ownerSpans!.tokens) {
+          expect(rawOwnerText.slice(tok.start, tok.end)).toBe(tok.text);
+        }
+        for (const span of ownerSpans!.spans) {
+          expect(rawOwnerText.slice(span.start, span.end)).toBe(span.preview);
+        }
+        expect(res?.terminalStatus).toBe('completed');
+        expect(setup.browserCalls).toEqual([{ goal: 'Open https://dr.dk/', url: 'https://dr.dk/' }]);
+        expect(setup.harness.sentCommands).toHaveLength(0);
+      }
+
+      // C. V2 decode precedence vs ordinary utility routes without double action:
+      //    C1: v2 control wins over simultaneously selected base utility route -> 1 v2 action, 0 utility actions.
+      //    C2: v2 noncommand defers to ordinary utility route -> 0 v2 actions, 1 utility action.
+      {
+        const setup = makeCombinedSetup(1);
+        const classifier = createJevReflexClassifier(
+          async () => ({ provider: 'jev', endpoint: 'https://api.typesafe.ai/v1/systemone', model: 'jev-test', token: 'tok' }),
+          async (_url, init) => {
+            const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+            const targetCriteria = (body.questions.target as { criteria: Record<string, string> }).criteria;
+            const utilChoice = Object.entries(targetCriteria).find(([, desc]) =>
+              desc.startsWith('safe_util_tool_001 '),
+            )?.[0];
+            expect(utilChoice).toBeDefined();
+            return new Response(
+              JSON.stringify(makeNativeDecisionResponse(body, {
+                whole_request: noul(0.99),
+                target: choice(utilChoice!, 0.98),
+                win_app_route: choice('control', 0.99),
+                win_app_control_action: choice('enable', 0.99),
+                win_app_control_target: choice('t_0', 0.99),
+              })),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          },
+        );
+        const res = await windowsTurn.run(setup.harness.origin, () =>
+          runReflexTurn(setup.fullRequest, classifier, 'Enable Visible Control 01', 'msg-v2-vs-util', new AbortController().signal, {
+            source: 'chat',
+            budgetMs: 5_000,
+            turnId: 'turn-v2-vs-util',
+          }),
+        );
+        expect(res?.terminalStatus).toBe('completed');
+        expect(setup.harness.sentCommands).toHaveLength(1);
+        expect(setup.utilityCalls).toHaveLength(0);
+      }
+      {
+        const setup = makeCombinedSetup(1);
+        const classifier = createJevReflexClassifier(
+          async () => ({ provider: 'jev', endpoint: 'https://api.typesafe.ai/v1/systemone', model: 'jev-test', token: 'tok' }),
+          async (_url, init) => {
+            const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+            const targetCriteria = (body.questions.target as { criteria: Record<string, string> }).criteria;
+            const utilChoice = Object.entries(targetCriteria).find(([, desc]) =>
+              desc.startsWith('safe_util_tool_001 '),
+            )?.[0];
+            expect(utilChoice).toBeDefined();
+            return new Response(
+              JSON.stringify(makeNativeDecisionResponse(body, {
+                whole_request: noul(0.99),
+                target: choice(utilChoice!, 0.98),
+                win_app_route: choice('noncommand', 0.98),
+                win_app_pi_analysis: noul(0.02),
+              })),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          },
+        );
+        const res = await windowsTurn.run(setup.harness.origin, () =>
+          runReflexTurn(setup.fullRequest, classifier, 'Run safe utility tool 1', 'msg-util-when-v2-none', new AbortController().signal, {
+            source: 'chat',
+            budgetMs: 5_000,
+            turnId: 'turn-util-when-v2-none',
+          }),
+        );
+        expect(res?.tool).toBe('safe_util_tool_001');
+        expect(setup.utilityCalls).toHaveLength(1);
+        expect(setup.harness.sentCommands).toHaveLength(0);
+      }
+
+      // D. Merged planner 256 KiB pre-send budget enforced even when caller base `maxRequestBytes` is 512 KiB.
+      //    Create a valid v2 snapshot + enough extra utility tools with long descriptions that the un-degraded
+      //    merged payload exceeds 256 KiB while remaining under 512 KiB; verify the pre-send cap keeps every
+      //    outbound Decision body <= 256 KiB and degrades cleanly with zero dispatched actions.
+      {
+        const harness = createTestHarness({ snapshot });
+        const utilityCalls: Array<{ readonly name: string }> = [];
+        const namePad = 'x'.repeat(180);
+        const extraTools: RegisteredTool[] = Array.from({ length: 1200 }, (_, i) => {
+          const name = `safe_big_util_${namePad}_${String(i + 1).padStart(4, '0')}`;
+          return {
+            name,
+            moduleId: 'util',
+            description: `Run safe utility ${i + 1}`,
+            inputSchema: { type: 'object', properties: {} },
+            reflexSafe: true,
+            execute: async () => {
+              utilityCalls.push({ name });
+              return { ok: true };
+            },
+          };
+        });
+        const registeredTools: readonly RegisteredTool[] = [
+          { ...workspaceCommandTool, moduleId: 'core' },
+          ...extraTools,
+        ];
+        const toolMap = new Map<string, RegisteredTool>(registeredTools.map((t) => [t.name, t]));
+        const fullRequest = Object.assign(Object.create(Object.getPrototypeOf(harness.request)), harness.request, {
+          routeOptions: { url: '/chat' },
+          compileValidationSchema: () => () => true,
+          log: {
+            info: vi.fn(),
+            warn: vi.fn(),
+            error: vi.fn(),
+            debug: vi.fn(),
+            trace: vi.fn(),
+            fatal: vi.fn(),
+          },
+          server: Object.assign(Object.create(Object.getPrototypeOf(harness.request.server)), harness.request.server, {
+            jarvisTools: {
+              list: () => registeredTools,
+              get: (name: string) => toolMap.get(name),
+            },
+            jarvisActivityHub: { publish: vi.fn() },
+            systemHealthDiagnostics: { record: vi.fn() },
+          }),
+        }) as FastifyRequest;
+        const sentSizes: number[] = [];
+        let capturedBody: ReflexDecisionRequestShape | undefined;
+        const classifier = createJevReflexClassifier(
+          async () => ({ provider: 'jev', endpoint: 'https://api.typesafe.ai/v1/systemone', model: 'jev-test', token: 'tok' }),
+          async (_url, init) => {
+            const raw = String(init?.body ?? '');
+            sentSizes.push(Buffer.byteLength(raw, 'utf8'));
+            capturedBody = JSON.parse(raw) as ReflexDecisionRequestShape;
+            return new Response(
+              JSON.stringify(makeNativeDecisionResponse(capturedBody, {
+                win_app_route: choice('control', 0.99),
+              })),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          },
+          { maxRequestBytes: 512 * 1024 },
+        );
+        const res = await windowsTurn.run(harness.origin, () =>
+          runReflexTurn(fullRequest, classifier, 'Enable Visible Control 01', 'msg-256k-cap', new AbortController().signal, {
+            source: 'chat',
+            budgetMs: 5_000,
+            turnId: 'turn-256k-cap',
+          }),
+        );
+        // Blocked strictly before sending: zero outbound HTTP calls (never sends a >256 KiB body even when
+        // base `maxRequestBytes` is 512 KiB), terminal `decision_request_too_large`, zero actions.
+        expect(sentSizes).toHaveLength(0);
+        expect(capturedBody).toBeUndefined();
+        expect(res).toMatchObject({
+          tool: 'windows_command',
+          outcome: 'error',
+          terminalStatus: 'failed',
+          arguments: expect.objectContaining({ reason: 'decision_request_too_large' }),
+        });
+        expect(harness.sentCommands).toHaveLength(0);
+        expect(utilityCalls).toHaveLength(0);
       }
     });
   });
