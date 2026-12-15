@@ -148,5 +148,18 @@ describe('azureRetryAfterMs and azureRetryScope', () => {
     });
     expect(azureRetryAfterMs(httpDate, nowMs)).toBe(150_000);
     expect(azureRetryScope(httpDate, nowMs)).toBe('shared');
+
+    const consumptionHeader = new Response(null, {
+      status: 429,
+      headers: { 'x-ms-ratelimit-microsoft.consumption-retry-after': '7200' },
+    });
+    expect(azureRetryAfterMs(consumptionHeader, nowMs)).toBe(7_200_000);
+    expect(azureRetryScope(consumptionHeader, nowMs)).toBe('shared');
+
+    const oversized = new Response(null, {
+      status: 429,
+      headers: { 'retry-after': '99999999999999999999' },
+    });
+    expect(azureRetryAfterMs(oversized, nowMs)).toBe(86_400_000);
   });
 });

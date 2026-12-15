@@ -134,6 +134,7 @@ describe('daily Azure cost report', () => {
     expect(t.fetcher).toHaveBeenCalledTimes(1);
 
     // At +10 min: subscription returns entity-scoped 429 (180s), so group still proceeds and settles.
+    // Backoff on attempt 2 (10 min) exceeds the shorter 180s header, so subscription waits 10 min.
     advanceMs(t.time, 5 * 60_000);
     t.fetcher
       .mockResolvedValueOnce(new Response(null, {
@@ -144,13 +145,13 @@ describe('daily Azure cost report', () => {
     await t.report.tick();
     expect(t.fetcher).toHaveBeenCalledTimes(3);
 
-    // 2 min later: subscription still cooling down, group already settled -> zero calls.
-    advanceMs(t.time, 120_000);
+    // 5 min later: subscription still waiting out 10-minute backoff, group already settled -> zero calls.
+    advanceMs(t.time, 5 * 60_000);
     await t.report.tick();
     expect(t.fetcher).toHaveBeenCalledTimes(3);
 
-    // 1 min later (180s total): only subscription is queried; group is NOT re-queried.
-    advanceMs(t.time, 60_000);
+    // 5 min later (10 min total): only subscription is queried; group is NOT re-queried.
+    advanceMs(t.time, 5 * 60_000);
     t.fetcher.mockResolvedValueOnce(response(48));
     await t.report.tick();
     expect(t.fetcher).toHaveBeenCalledTimes(4);
@@ -160,16 +161,18 @@ describe('daily Azure cost report', () => {
     expect(t.deliver.mock.calls[0]?.[1].text.replace(/\u00a0/gu, ' ')).toContain('Subscription: DKK 48.00\nrg-jarvis: DKK 12.00');
   });
 
-  it('uses bounded exponential backoff through the morning instead of retrying every five minutes', async () => {
+  it('uses bounded exponential backoff over repeated short 429 Retry-After headers so afternoon recovery still runs once', async () => {
     const t = setup();
-    t.fetcher.mockImplementation(async () => new Response('internal detail sub-123', { status: 500 }));
-    // Simulate 5-minute ticks across 09:00..12:00 Copenhagen (37 ticks).
+    t.fetcher.mockImplementation(async () => new Response('throttled sub-123', {
+      status: 429,
+      headers: { 'retry-after': '30' },
+    }));
+    // 5-minute ticks from 09:00..12:00 Copenhagen (37 ticks): backoff floor keeps attempts at 6, not 16 by 10:15.
     for (let minute = 0; minute <= 180; minute += 5) {
       t.time.value = new Date(Date.parse('2026-11-29T08:00:00Z') + minute * 60_000).toISOString();
       await t.report.tick();
     }
-    // 6 morning attempts per scope (09:00, 09:05, 09:15, 09:35, 10:15, 11:15) -> 12 total calls, not 74.
-    expect(t.fetcher).toHaveBeenCalledTimes(12);
+    expect(t.fetcher).toHaveBeenCalledTimes(6);
     const subDelays = t.warn.mock.calls
       .map(([event]) => event)
       .filter((event) => event.reason === 'daily_cost_retry' && event.scope === 'subscription')
@@ -177,8 +180,92 @@ describe('daily Azure cost report', () => {
     expect(subDelays).toEqual([5 * 60_000, 10 * 60_000, 20 * 60_000, 40 * 60_000, 60 * 60_000, 60 * 60_000]);
     expect(t.deliver).toHaveBeenCalledTimes(1);
     expect(t.deliver.mock.calls[0]?.[1].runId).toBe('azure-cost:2026-11-29:fallback');
-    expect(t.deliver.mock.calls[0]?.[1].kind).toBe('fallback');
-    expect(JSON.stringify(t.warn.mock.calls)).not.toMatch(/sub-123|internal detail|DKK|rg-jarvis/u);
+    expect(JSON.stringify(t.warn.mock.calls)).not.toMatch(/sub-123|throttled|DKK|rg-jarvis/u);
+
+    // At 12:15 Copenhagen (60 min after 11:15 attempt), Azure recovers -> sends one update and stops.
+    t.time.value = '2026-11-29T11:15:00Z';
+    t.fetcher.mockReset();
+    t.fetcher.mockResolvedValueOnce(response(110)).mockResolvedValueOnce(response(25));
+    await t.report.tick();
+    expect(t.fetcher).toHaveBeenCalledTimes(2);
+    expect(t.deliver).toHaveBeenCalledTimes(2);
+    expect(t.deliver.mock.calls[1]?.[1].runId).toBe('azure-cost:2026-11-29');
+    expect(t.deliver.mock.calls[1]?.[1].kind).toBe('recovery');
+
+    t.time.value = '2026-11-29T13:15:00Z';
+    await t.report.tick();
+    expect(t.fetcher).toHaveBeenCalledTimes(2);
+    expect(t.deliver).toHaveBeenCalledTimes(2);
+  });
+
+  it('respects multi-hour consumption Retry-After from receipt time, keeps noon fallback independent, and honours waits crossing midnight', async () => {
+    const t = setup();
+    // 10:15 Copenhagen (09:15Z): slow request completes 30s later (receipt time 10:15:30) with 7200s (2h) header.
+    t.time.value = '2026-11-29T09:15:00Z';
+    t.fetcher.mockImplementationOnce(async () => {
+      advanceMs(t.time, 30_000);
+      return new Response(null, {
+        status: 429,
+        headers: { 'x-ms-ratelimit-microsoft.consumption-retry-after': '7200' },
+      });
+    });
+    await t.report.tick();
+    expect(t.fetcher).toHaveBeenCalledTimes(1);
+    expect(t.warn).toHaveBeenCalledWith(expect.objectContaining({
+      reason: 'daily_cost_retry',
+      scope: 'subscription',
+      retryScope: 'shared',
+      retryAfterMs: 7_200_000,
+      delayMs: 7_200_000,
+    }));
+
+    // 11:20 (past 1h, still inside 2h provider minimum): zero calls.
+    t.time.value = '2026-11-29T10:20:00Z';
+    await t.report.tick();
+    expect(t.fetcher).toHaveBeenCalledTimes(1);
+
+    // 12:00: noon fallback STILL fires independently of active cooldown with zero Azure calls.
+    t.time.value = '2026-11-29T11:00:00Z';
+    await t.report.tick();
+    expect(t.fetcher).toHaveBeenCalledTimes(1);
+    expect(t.deliver).toHaveBeenCalledTimes(1);
+    expect(t.deliver.mock.calls[0]?.[1].runId).toBe('azure-cost:2026-11-29:fallback');
+
+    // 12:15:00 (2h after request start, 30s before receipt + 7200s): still cooling down.
+    t.time.value = '2026-11-29T11:15:00Z';
+    await t.report.tick();
+    expect(t.fetcher).toHaveBeenCalledTimes(1);
+
+    // 12:15:30 (2h after receipt time): recovers once.
+    t.time.value = '2026-11-29T11:15:30Z';
+    t.fetcher.mockResolvedValueOnce(response(95)).mockResolvedValueOnce(response(20));
+    await t.report.tick();
+    expect(t.fetcher).toHaveBeenCalledTimes(3);
+    expect(t.deliver).toHaveBeenCalledTimes(2);
+    expect(t.deliver.mock.calls[1]?.[1].runId).toBe('azure-cost:2026-11-29');
+
+    // Next day at 18:00 Copenhagen (17:00Z): 16h provider minimum extends past 22:00 into tomorrow 10:00.
+    t.time.value = '2026-11-30T17:00:00Z';
+    t.fetcher.mockResolvedValueOnce(new Response(null, {
+      status: 429,
+      headers: { 'retry-after': '57600' },
+    }));
+    await t.report.tick();
+    expect(t.fetcher).toHaveBeenCalledTimes(4);
+
+    // Tomorrow 09:00 and 09:55 Copenhagen: provider minimum still honoured across day rollover.
+    t.time.value = '2026-12-01T08:00:00Z';
+    await t.report.tick();
+    t.time.value = '2026-12-01T08:55:00Z';
+    await t.report.tick();
+    expect(t.fetcher).toHaveBeenCalledTimes(4);
+
+    // Tomorrow 10:00 Copenhagen (09:00Z): cooldown elapsed -> queries and succeeds.
+    t.time.value = '2026-12-01T09:00:00Z';
+    t.fetcher.mockResolvedValueOnce(response(5)).mockResolvedValueOnce(response(2));
+    await t.report.tick();
+    expect(t.fetcher).toHaveBeenCalledTimes(6);
+    expect(t.deliver.mock.calls.at(-1)?.[1].runId).toBe('azure-cost:2026-12-01');
   });
 
   it('shows truthful same-month last-known figures with as-of time and period on fallback, never mixes months, and keeps the subscription banner accurate', async () => {
@@ -204,7 +291,7 @@ describe('daily Azure cost report', () => {
     expect(novFallback.text.replace(/\u00a0/gu, ' ')).toBe([
       'Azure costs · November so far (partial)',
       'Subscription: Billing temporarily unavailable (last known DKK 120.00, as of 28 Nov 09:00 for November so far)',
-      'rg-jarvis: DKK 35.00',
+      'rg-jarvis: DKK 35.00 (as of 09:00)',
     ].join('\n'));
     expect(novFallback.subscriptionSummary.replace(/\u00a0/gu, ' ')).toBe(
       'Billing temporarily unavailable (last known DKK 120.00, as of 28 Nov 09:00) · November so far',
@@ -227,9 +314,9 @@ describe('daily Azure cost report', () => {
     expect(decFallback.text).not.toContain('35');
   });
 
-  it('continues bounded recovery after fallback inside the owner window and sends one fresh correction', async () => {
+  it('continues bounded recovery after fallback inside the owner window and timestamps earlier settled scopes without re-querying them', async () => {
     const t = setup();
-    // 09:00: group settles, subscription returns 429 with HTTP-date Retry-After for 12:15 Copenhagen (11:15Z).
+    // 09:00: group settles, subscription returns entity-scoped 429 (3600s).
     t.time.value = '2026-11-29T08:00:00Z';
     t.fetcher
       .mockResolvedValueOnce(new Response(null, {
@@ -257,7 +344,7 @@ describe('daily Azure cost report', () => {
     expect(t.fetcher).toHaveBeenCalledTimes(3);
     expect(t.deliver).toHaveBeenCalledTimes(1);
 
-    // 12:30: subscription recovers -> sends ONE corrected report and stops for the day.
+    // 12:30: subscription recovers -> sends ONE corrected report labelling 09:00 group figure explicitly.
     t.time.value = '2026-11-29T11:30:00Z';
     t.fetcher.mockResolvedValueOnce(response(152));
     await t.report.tick();
@@ -269,7 +356,7 @@ describe('daily Azure cost report', () => {
     expect(recovery.text.replace(/\u00a0/gu, ' ')).toBe([
       'Azure costs · November so far (updated)',
       'Subscription: DKK 152.00',
-      'rg-jarvis: DKK 40.00',
+      'rg-jarvis: DKK 40.00 (as of 09:00)',
     ].join('\n'));
     expect(recovery.subscriptionSummary.replace(/\u00a0/gu, ' ')).toBe('DKK 152.00 · November so far (updated)');
     expect(t.info).toHaveBeenCalledWith({ reason: 'daily_cost_recovered', unsettled: 0 });
@@ -279,6 +366,39 @@ describe('daily Azure cost report', () => {
     await t.report.tick();
     expect(t.fetcher).toHaveBeenCalledTimes(4);
     expect(t.deliver).toHaveBeenCalledTimes(2);
+  });
+
+  it('timestamps an earlier morning subscription reading in both the late combined report and banner without re-querying it', async () => {
+    const t = setup();
+    // 09:00: subscription settles, group fails.
+    t.time.value = '2026-11-29T08:00:00Z';
+    t.fetcher.mockResolvedValueOnce(response(120)).mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await t.report.tick();
+
+    // 12:00: group still fails -> fallback labels 09:00 subscription reading accurately.
+    t.time.value = '2026-11-29T11:00:00Z';
+    t.fetcher.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await t.report.tick();
+    expect(t.deliver).toHaveBeenCalledTimes(1);
+    expect(t.deliver.mock.calls[0]?.[1].subscriptionSummary.replace(/\u00a0/gu, ' ')).toBe(
+      'DKK 120.00 (as of 09:00) · November so far',
+    );
+
+    // 14:30: group recovers -> ONLY group is queried; subscription keeps its 09:00 timestamp and banner is NOT falsely marked (updated).
+    t.time.value = '2026-11-29T13:30:00Z';
+    t.fetcher.mockResolvedValueOnce(response(35));
+    await t.report.tick();
+    expect(t.fetcher).toHaveBeenCalledTimes(4);
+    expect(String(t.fetcher.mock.calls[3]?.[0])).toContain('/resourceGroups/rg-jarvis/');
+    const recovery = t.deliver.mock.calls[1]![1];
+    expect(recovery.text.replace(/\u00a0/gu, ' ')).toBe([
+      'Azure costs · November so far (updated)',
+      'Subscription: DKK 120.00 (as of 09:00)',
+      'rg-jarvis: DKK 35.00',
+    ].join('\n'));
+    expect(recovery.subscriptionSummary.replace(/\u00a0/gu, ' ')).toBe(
+      'DKK 120.00 (as of 09:00) · November so far',
+    );
   });
 
   it('stops recovery cleanly at the daily attempt cap and outside the owner window', async () => {
@@ -374,7 +494,7 @@ describe('daily Azure cost report', () => {
     expect(p3Delivered).toHaveLength(1);
     expect(p3Delivered[0]!.runId).toBe('azure-cost:2026-12-15');
     expect(p3Delivered[0]!.kind).toBe('recovery');
-    expect(p3Delivered[0]!.text.replace(/\u00a0/gu, ' ')).toContain('Subscription: DKK 148.00\nrg-jarvis: DKK 38.00');
+    expect(p3Delivered[0]!.text.replace(/\u00a0/gu, ' ')).toContain('Subscription: DKK 148.00\nrg-jarvis: DKK 38.00 (as of 12:00)');
 
     // Process 4 (restarted at 13:30 after recovery): sees complete receipt -> ZERO Azure calls and ZERO deliveries.
     const p4 = setup({ readReceipts });

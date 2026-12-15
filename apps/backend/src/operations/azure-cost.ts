@@ -186,10 +186,13 @@ export class AzureUsageError extends Error {
   }
 }
 
+const maxRetryAfterMs = 24 * 60 * 60_000;
+
 const costManagementSharedRetryHeaders = [
   'x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after',
   'x-ms-ratelimit-microsoft.costmanagement-tenant-retry-after',
   'x-ms-ratelimit-microsoft.costmanagement-client-retry-after',
+  'x-ms-ratelimit-microsoft.consumption-retry-after',
 ] as const;
 
 const costManagementRetryHeaders = [
@@ -202,19 +205,22 @@ function parseRetryAfterHeader(name: string, raw: string | null, now: number): n
   const value = raw?.trim();
   if (!value) return undefined;
   if (/^\d+(\.\d+)?$/u.test(value)) {
-    const ms = Math.ceil(Number(value) * 1000);
-    return Number.isFinite(ms) ? ms : undefined;
+    const seconds = Number(value);
+    if (!Number.isFinite(seconds)) return maxRetryAfterMs;
+    return Math.min(maxRetryAfterMs, Math.max(0, Math.ceil(seconds * 1000)));
   }
-  if (name === 'retry-after') {
+  if (name === 'retry-after' && Number.isFinite(now)) {
     const date = Date.parse(value);
-    if (Number.isFinite(date)) return Math.max(0, Math.ceil(date - now));
+    if (Number.isFinite(date)) {
+      return Math.min(maxRetryAfterMs, Math.max(0, Math.ceil(date - now)));
+    }
   }
   return undefined;
 }
 
 /**
- * How long Azure asked us to wait, in milliseconds: Cost Management names its limits per QPU, entity, tenant or client,
- * other Azure APIs use `Retry-After` (delta seconds or HTTP-date). When multiple headers are present, returns the longest wait.
+ * How long Azure asked us to wait, in milliseconds: Cost Management names its limits per QPU, entity, tenant, client or
+ * consumption quota, and other Azure APIs use `Retry-After` (delta seconds or HTTP-date). Returns the longest bounded wait.
  */
 export function azureRetryAfterMs(response: Response, now = Date.now()): number | undefined {
   let max: number | undefined;
@@ -226,8 +232,8 @@ export function azureRetryAfterMs(response: Response, now = Date.now()): number 
 }
 
 /**
- * Whether a throttled Cost Management response reflects a shared quota (QPU, tenant, client or generic `Retry-After`)
- * or a single entity scope (`x-ms-ratelimit-microsoft.costmanagement-entity-retry-after` only).
+ * Whether a throttled Cost Management response reflects a shared quota (QPU, tenant, client, consumption or generic
+ * `Retry-After`) or a single entity scope (`x-ms-ratelimit-microsoft.costmanagement-entity-retry-after` only).
  */
 export function azureRetryScope(response: Response, now = Date.now()): 'shared' | 'entity' {
   for (const name of costManagementSharedRetryHeaders) {

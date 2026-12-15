@@ -66,6 +66,7 @@ type TransientFailure = {
   readonly kind: 'transient';
   readonly failure: AzureUsageFailure;
   readonly errorKind: 'http' | 'transport' | 'protocol' | 'timeout';
+  readonly receivedAtMs: number;
   readonly statusCode?: number;
   readonly retryAfterMs?: number;
   readonly retryScope?: 'shared' | 'entity';
@@ -87,8 +88,8 @@ interface ScopeState {
 }
 
 const POLL_INTERVAL_MS = 5 * 60_000;
-const MIN_RETRY_AFTER_MS = 5_000;
-const MAX_RETRY_DELAY_MS = 60 * 60_000;
+const MAX_PROVIDER_RETRY_AFTER_MS = 24 * 60 * 60_000;
+const EARLIER_RESULT_AGE_MS = 15 * 60_000;
 const BACKOFF_MS = [5 * 60_000, 10 * 60_000, 20 * 60_000, 40 * 60_000, 60 * 60_000] as const;
 const DEFAULT_MAX_ATTEMPTS_PER_DAY = 16;
 const DEFAULT_FIRST_TICK_MIN_MS = 30_000;
@@ -100,11 +101,21 @@ function backoffDelayMs(attempt: number): number {
   return BACKOFF_MS[index]!;
 }
 
+function boundedProviderDelayMs(retryAfterMs: number | undefined): number | undefined {
+  if (retryAfterMs === undefined || !Number.isFinite(retryAfterMs) || retryAfterMs < 0) return undefined;
+  return Math.min(MAX_PROVIDER_RETRY_AFTER_MS, Math.ceil(retryAfterMs));
+}
+
 function retryDelayMs(attempt: number, retryAfterMs: number | undefined): number {
-  if (retryAfterMs !== undefined) {
-    return Math.min(MAX_RETRY_DELAY_MS, Math.max(MIN_RETRY_AFTER_MS, retryAfterMs));
-  }
-  return backoffDelayMs(attempt);
+  const backoff = backoffDelayMs(attempt);
+  const providerFloor = boundedProviderDelayMs(retryAfterMs);
+  return providerFloor === undefined ? backoff : Math.max(backoff, providerFloor);
+}
+
+function safeTimestampAdd(baseMs: number, deltaMs: number): number {
+  if (!Number.isFinite(baseMs) || !Number.isFinite(deltaMs) || deltaMs <= 0) return baseMs;
+  const sum = baseMs + deltaMs;
+  return Number.isSafeInteger(sum) ? sum : Number.MAX_SAFE_INTEGER;
 }
 
 function isTimeoutError(error: unknown): boolean {
@@ -124,17 +135,27 @@ function formatAsOf(iso: string): string {
   return `${part('day')} ${part('month')} ${part('hour')}:${part('minute')}`;
 }
 
+function isEarlierResult(asOf: string, reportNowMs: number): boolean {
+  const observedMs = Date.parse(asOf);
+  return Number.isFinite(observedMs) && reportNowMs - observedMs >= EARLIER_RESULT_AGE_MS;
+}
+
+function formatSettledTime(asOf: string, today: string): string {
+  const date = new Date(asOf);
+  return dayKey(date) === today ? localTimeLabel(date) : formatAsOf(asOf);
+}
+
 async function queryCost(
   scope: string,
   from: string,
   month: string,
-  now: Date,
+  now: () => Date,
   token: string,
   fetcher: typeof fetch,
   signal: AbortSignal,
   stopSignal: AbortSignal,
 ): Promise<QueryOutcome> {
-  const asOf = now.toISOString();
+  const asOf = now().toISOString();
   let response: Response;
   try {
     response = await queryAzureActualCost(scope, from, asOf, token, fetcher, signal);
@@ -144,8 +165,10 @@ async function queryCost(
       kind: 'transient',
       failure: 'cost_query',
       errorKind: isTimeoutError(error) ? 'timeout' : 'transport',
+      receivedAtMs: now().getTime(),
     };
   }
+  const receivedAtMs = now().getTime();
 
   if (response.status === 401 || response.status === 403) {
     await response.body?.cancel().catch(() => undefined);
@@ -157,14 +180,15 @@ async function queryCost(
   }
   if (response.redirected || !response.ok) {
     const retryAfterMs = response.status === 429 || response.status === 503
-      ? azureRetryAfterMs(response, now.getTime())
+      ? azureRetryAfterMs(response, receivedAtMs)
       : undefined;
-    const retryScope = response.status === 429 ? azureRetryScope(response, now.getTime()) : undefined;
+    const retryScope = response.status === 429 ? azureRetryScope(response, receivedAtMs) : undefined;
     await response.body?.cancel().catch(() => undefined);
     return {
       kind: 'transient',
       failure: 'cost_query',
       errorKind: 'http',
+      receivedAtMs,
       statusCode: response.status,
       ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
       ...(retryScope === undefined ? {} : { retryScope }),
@@ -180,21 +204,22 @@ async function queryCost(
       kind: 'transient',
       failure: 'cost_response',
       errorKind: isTimeoutError(error) ? 'timeout' : 'protocol',
+      receivedAtMs: now().getTime(),
     };
   }
 
   const data = parsed && typeof parsed === 'object' ? (parsed as QueryResult).properties : undefined;
   if (!data || typeof data !== 'object' || !Array.isArray(data.rows)) {
-    return { kind: 'transient', failure: 'cost_response', errorKind: 'protocol' };
+    return { kind: 'transient', failure: 'cost_response', errorKind: 'protocol', receivedAtMs };
   }
   if (data.nextLink) {
-    return { kind: 'transient', failure: 'cost_paged', errorKind: 'protocol' };
+    return { kind: 'transient', failure: 'cost_paged', errorKind: 'protocol', receivedAtMs };
   }
   if (!data.rows.length) {
     return { kind: 'no_data', text: 'No billing data posted yet', month, asOf };
   }
   if (!Array.isArray(data.columns)) {
-    return { kind: 'transient', failure: 'cost_columns', errorKind: 'protocol' };
+    return { kind: 'transient', failure: 'cost_columns', errorKind: 'protocol', receivedAtMs };
   }
   const columns = data.columns.map((column) =>
     column && typeof column === 'object' && typeof (column as { name?: unknown }).name === 'string'
@@ -203,21 +228,21 @@ async function queryCost(
   const amount = columns.findIndex((name) => /^(PreTaxCost|Cost|totalCost|CostInBillingCurrency)$/iu.test(name));
   const currency = columns.findIndex((name) => name.toLowerCase() === 'currency');
   if (amount < 0 || currency < 0) {
-    return { kind: 'transient', failure: 'cost_columns', errorKind: 'protocol' };
+    return { kind: 'transient', failure: 'cost_columns', errorKind: 'protocol', receivedAtMs };
   }
 
   const parts: string[] = [];
   for (const row of data.rows) {
     if (!Array.isArray(row)) {
-      return { kind: 'transient', failure: 'cost_response', errorKind: 'protocol' };
+      return { kind: 'transient', failure: 'cost_response', errorKind: 'protocol', receivedAtMs };
     }
     const value = row[amount];
     const unit = row[currency];
     if (typeof value !== 'number' || !Number.isFinite(value)) {
-      return { kind: 'transient', failure: 'unexpected_amount', errorKind: 'protocol' };
+      return { kind: 'transient', failure: 'unexpected_amount', errorKind: 'protocol', receivedAtMs };
     }
     if (typeof unit !== 'string' || !/^[A-Z]{3}$/u.test(unit)) {
-      return { kind: 'transient', failure: 'unexpected_currency', errorKind: 'protocol' };
+      return { kind: 'transient', failure: 'unexpected_currency', errorKind: 'protocol', receivedAtMs };
     }
     parts.push(new Intl.NumberFormat('en-GB', { style: 'currency', currency: unit, currencyDisplay: 'code' }).format(value));
   }
@@ -232,6 +257,7 @@ export function createDailyCostReport(options: DailyCostOptions) {
   };
   const scopeOrder: readonly DailyCostScope[] = ['subscription', 'group'];
   const maxAttemptsPerDay = Math.max(1, options.maxAttemptsPerDay ?? DEFAULT_MAX_ATTEMPTS_PER_DAY);
+  const currentNow = () => options.now?.() ?? new Date();
   const controller = new AbortController();
 
   let stateDay: string | undefined;
@@ -239,8 +265,12 @@ export function createDailyCostReport(options: DailyCostOptions) {
   let completeDelivered = false;
   let fallbackDelivered = false;
   let sharedCooldownUntil = 0;
+  let providerSharedCooldownUntil = 0;
   let tokenAttempts = 0;
+  let tokenNextAttemptAt = 0;
   let receiptAttempts = 0;
+  let receiptsNextAttemptAt = 0;
+  const providerScopeCooldownUntil: Record<DailyCostScope, number> = { subscription: 0, group: 0 };
   const scopes: Record<DailyCostScope, ScopeState> = {
     subscription: { attempts: 0, nextAttemptAt: 0, exhaustedLogged: false },
     group: { attempts: 0, nextAttemptAt: 0, exhaustedLogged: false },
@@ -258,16 +288,19 @@ export function createDailyCostReport(options: DailyCostOptions) {
     }
   }
 
-  function resetDay(today: string, monthKey: string) {
+  function resetDay(today: string, monthKey: string, nowMs: number) {
     stateDay = today;
     hydrated = false;
     completeDelivered = false;
     fallbackDelivered = false;
-    sharedCooldownUntil = 0;
+    sharedCooldownUntil = providerSharedCooldownUntil > nowMs ? providerSharedCooldownUntil : 0;
     tokenAttempts = 0;
+    tokenNextAttemptAt = 0;
     receiptAttempts = 0;
+    receiptsNextAttemptAt = 0;
     for (const key of scopeOrder) {
-      scopes[key] = { attempts: 0, nextAttemptAt: 0, exhaustedLogged: false };
+      const providerFloor = providerScopeCooldownUntil[key] > nowMs ? providerScopeCooldownUntil[key] : 0;
+      scopes[key] = { attempts: 0, nextAttemptAt: providerFloor, exhaustedLogged: false };
       if (lastKnown[key] && lastKnown[key]!.month !== monthKey) {
         delete lastKnown[key];
       }
@@ -329,9 +362,19 @@ export function createDailyCostReport(options: DailyCostOptions) {
     return entries;
   }
 
-  function formatScopeLine(key: DailyCostScope, monthKey: string, period: string): string {
+  function formatScopeLine(
+    key: DailyCostScope,
+    monthKey: string,
+    period: string,
+    today: string,
+    reportNowMs: number,
+  ): string {
     const settled = scopes[key].settled;
-    if (settled) return settled.text;
+    if (settled) {
+      return isEarlierResult(settled.asOf, reportNowMs)
+        ? `${settled.text} (as of ${formatSettledTime(settled.asOf, today)})`
+        : settled.text;
+    }
     const prior = lastKnown[key];
     if (prior && prior.month === monthKey) {
       return `Billing temporarily unavailable (last known ${prior.formatted}, as of ${formatAsOf(prior.asOf)} for ${period})`;
@@ -339,9 +382,18 @@ export function createDailyCostReport(options: DailyCostOptions) {
     return 'Billing temporarily unavailable';
   }
 
-  function formatSubscriptionSummary(monthKey: string, period: string, kind: DailyCostMessage['kind']): string {
+  function formatSubscriptionSummary(
+    monthKey: string,
+    period: string,
+    today: string,
+    reportNowMs: number,
+    kind: DailyCostMessage['kind'],
+  ): string {
     const settled = scopes.subscription.settled;
     if (settled) {
+      if (isEarlierResult(settled.asOf, reportNowMs)) {
+        return `${settled.text} (as of ${formatSettledTime(settled.asOf, today)}) · ${period}`;
+      }
       return kind === 'recovery' ? `${settled.text} · ${period} (updated)` : `${settled.text} · ${period}`;
     }
     const prior = lastKnown.subscription;
@@ -354,51 +406,53 @@ export function createDailyCostReport(options: DailyCostOptions) {
   function buildMessage(today: string, monthKey: string, now: Date, kind: DailyCostMessage['kind']): DailyCostMessage {
     const month = new Intl.DateTimeFormat('en-GB', { month: 'long', timeZone: OWNER_TIME_ZONE }).format(now);
     const period = month + ' so far';
+    const reportNowMs = now.getTime();
     const anySettled = scopeOrder.some((key) => scopes[key].settled !== undefined);
     const header = kind === 'recovery'
       ? `Azure costs · ${period} (updated)`
       : kind === 'fallback'
         ? `Azure costs · ${period} (${anySettled ? 'partial' : 'temporarily unavailable'})`
         : `Azure costs · ${period}`;
-    const subscriptionLine = formatScopeLine('subscription', monthKey, period);
-    const groupLine = formatScopeLine('group', monthKey, period);
+    const subscriptionLine = formatScopeLine('subscription', monthKey, period, today, reportNowMs);
+    const groupLine = formatScopeLine('group', monthKey, period, today, reportNowMs);
     const runId = kind === 'fallback' ? `azure-cost:${today}:fallback` : `azure-cost:${today}`;
     return {
       runId,
       kind,
       text: [header, 'Subscription: ' + subscriptionLine, options.group + ': ' + groupLine].join('\n'),
-      subscriptionSummary: formatSubscriptionSummary(monthKey, period, kind),
+      subscriptionSummary: formatSubscriptionSummary(monthKey, period, today, reportNowMs, kind),
       evidence: buildEvidence(),
     };
   }
 
   async function run() {
-    const now = options.now?.() ?? new Date();
+    const now = currentNow();
     const nowMs = now.getTime();
     const today = dayKey(now);
     const local = localTimeLabel(now);
     if (local < '09:00' || local >= '22:00' || controller.signal.aborted) return;
 
     const monthKey = today.slice(0, 7);
-    if (stateDay !== today) resetDay(today, monthKey);
+    if (stateDay !== today) resetDay(today, monthKey, nowMs);
     if (completeDelivered) return;
 
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
 
     if (options.readReceipts && !hydrated) {
-      if (nowMs < sharedCooldownUntil) return;
+      if (nowMs < receiptsNextAttemptAt) return;
       try {
         // Subtract one day so Copenhagen-local month boundaries near 00:00 UTC are always included.
         const since = new Date(Date.parse(monthKey + '-01T00:00:00Z') - 86_400_000);
         const receipts = await options.readReceipts(since, signal);
-        hydrateFromReceipts(receipts, today, monthKey, now.toISOString());
+        hydrateFromReceipts(receipts, today, monthKey, currentNow().toISOString());
         hydrated = true;
         receiptAttempts = 0;
+        receiptsNextAttemptAt = 0;
       } catch (error) {
         if (controller.signal.aborted) return;
         receiptAttempts += 1;
         const delayMs = backoffDelayMs(receiptAttempts);
-        sharedCooldownUntil = nowMs + delayMs;
+        receiptsNextAttemptAt = safeTimestampAdd(currentNow().getTime(), delayMs);
         options.warn({
           reason: 'daily_cost_receipts',
           scope: 'receipts',
@@ -412,22 +466,24 @@ export function createDailyCostReport(options: DailyCostOptions) {
       if (completeDelivered) return;
     }
 
+    const queryCheckMs = currentNow().getTime();
     const unsettled = scopeOrder.filter((key) => !scopes[key].settled);
     const dueScopes = unsettled.filter((key) =>
       scopes[key].attempts < maxAttemptsPerDay &&
-      nowMs >= sharedCooldownUntil &&
-      nowMs >= scopes[key].nextAttemptAt);
+      queryCheckMs >= sharedCooldownUntil &&
+      queryCheckMs >= scopes[key].nextAttemptAt);
 
-    if (dueScopes.length > 0 && tokenAttempts < maxAttemptsPerDay) {
+    if (dueScopes.length > 0 && tokenAttempts < maxAttemptsPerDay && queryCheckMs >= tokenNextAttemptAt) {
       let token: string | undefined;
       try {
         token = await options.token(signal);
         tokenAttempts = 0;
+        tokenNextAttemptAt = 0;
       } catch (error) {
         if (controller.signal.aborted) return;
         tokenAttempts += 1;
         const delayMs = backoffDelayMs(tokenAttempts);
-        sharedCooldownUntil = nowMs + delayMs;
+        tokenNextAttemptAt = safeTimestampAdd(currentNow().getTime(), delayMs);
         options.warn({
           reason: 'daily_cost_retry',
           scope: 'token',
@@ -444,11 +500,11 @@ export function createDailyCostReport(options: DailyCostOptions) {
         // Query one scope at a time so Cost Management rate limits are respected and shared throttling stops the second call.
         for (const key of dueScopes) {
           if (controller.signal.aborted) return;
-          if (nowMs < sharedCooldownUntil) break;
+          if (currentNow().getTime() < sharedCooldownUntil) break;
           const state = scopes[key];
           state.attempts += 1;
           const outcome = await queryCost(
-            scopePaths[key], monthStart, monthKey, now, token, fetcher, signal, controller.signal,
+            scopePaths[key], monthStart, monthKey, currentNow, token, fetcher, signal, controller.signal,
           );
           if (outcome.kind !== 'transient') {
             state.settled = outcome;
@@ -458,9 +514,22 @@ export function createDailyCostReport(options: DailyCostOptions) {
             continue;
           }
           const delayMs = retryDelayMs(state.attempts, outcome.retryAfterMs);
-          state.nextAttemptAt = nowMs + delayMs;
+          const nextAt = safeTimestampAdd(outcome.receivedAtMs, delayMs);
+          state.nextAttemptAt = Math.max(state.nextAttemptAt, nextAt);
+          const providerFloor = boundedProviderDelayMs(outcome.retryAfterMs);
           if (outcome.retryScope === 'shared') {
-            sharedCooldownUntil = Math.max(sharedCooldownUntil, nowMs + delayMs);
+            sharedCooldownUntil = Math.max(sharedCooldownUntil, nextAt);
+            if (providerFloor !== undefined && providerFloor > 0) {
+              providerSharedCooldownUntil = Math.max(
+                providerSharedCooldownUntil,
+                safeTimestampAdd(outcome.receivedAtMs, providerFloor),
+              );
+            }
+          } else if (providerFloor !== undefined && providerFloor > 0) {
+            providerScopeCooldownUntil[key] = Math.max(
+              providerScopeCooldownUntil[key],
+              safeTimestampAdd(outcome.receivedAtMs, providerFloor),
+            );
           }
           options.warn({
             reason: 'daily_cost_retry',
@@ -468,7 +537,7 @@ export function createDailyCostReport(options: DailyCostOptions) {
             failure: outcome.failure,
             kind: outcome.errorKind,
             ...(outcome.statusCode === undefined ? {} : { statusCode: outcome.statusCode }),
-            ...(outcome.retryAfterMs === undefined ? {} : { retryAfterMs: outcome.retryAfterMs }),
+            ...(providerFloor === undefined ? {} : { retryAfterMs: providerFloor }),
             ...(outcome.retryScope === undefined ? {} : { retryScope: outcome.retryScope }),
             attempt: state.attempts,
             delayMs,
@@ -486,10 +555,11 @@ export function createDailyCostReport(options: DailyCostOptions) {
       }
     }
 
+    const reportNow = currentNow();
     const remainingUnsettled = scopeOrder.filter((key) => !scopes[key].settled);
     if (remainingUnsettled.length === 0) {
       const kind: DailyCostMessage['kind'] = fallbackDelivered ? 'recovery' : 'complete';
-      const message = buildMessage(today, monthKey, now, kind);
+      const message = buildMessage(today, monthKey, reportNow, kind);
       try {
         await options.deliver(today, message, controller.signal);
       } catch (error) {
@@ -509,8 +579,8 @@ export function createDailyCostReport(options: DailyCostOptions) {
       return;
     }
 
-    if (local >= '12:00' && !fallbackDelivered) {
-      const message = buildMessage(today, monthKey, now, 'fallback');
+    if (localTimeLabel(reportNow) >= '12:00' && !fallbackDelivered) {
+      const message = buildMessage(today, monthKey, reportNow, 'fallback');
       try {
         await options.deliver(today, message, controller.signal);
       } catch (error) {
