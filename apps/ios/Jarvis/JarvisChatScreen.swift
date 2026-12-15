@@ -80,10 +80,9 @@ struct JarvisChatScreen: View {
     @State private var sendRevision = 0
     @State private var keyboardRevision = 0
     @State private var liveToolsExpanded = true
-    @State private var replyOpenTracker: ChatReplyOpenTracker
-    @State private var replyOpenTask: Task<Void, Never>?
-    @State private var proactiveOpenTask: Task<Void, Never>?
-    @State private var handledProactiveOpenRevision: Int
+    @State private var warmOpenCoordinator: ChatWarmOpenCoordinator
+    @State private var warmOpenTask: Task<Void, Never>?
+    @State private var isRunningActiveResume = false
     @State private var didOpenInitialActivitySheet = false
 
     private var reduceMotion: Bool {
@@ -126,8 +125,10 @@ struct JarvisChatScreen: View {
         self.voiceModel = voiceModel
         self.onNavigate = onNavigate
         _handoff = handoff
-        _replyOpenTracker = State(initialValue: ChatReplyOpenTracker(initialRevision: replyOpenRevision))
-        _handledProactiveOpenRevision = State(initialValue: proactiveOpenRevision)
+        _warmOpenCoordinator = State(initialValue: ChatWarmOpenCoordinator(
+            initialReplyRevision: replyOpenRevision,
+            initialProactiveRevision: proactiveOpenRevision
+        ))
     }
 
     private var appLanguage: JarvisAppLanguage {
@@ -136,6 +137,10 @@ struct JarvisChatScreen: View {
 
     private var isActiveAndUnlocked: Bool {
         scenePhase == .active && !backgroundPaused
+    }
+
+    private var isActiveSession: Bool {
+        isActiveAndUnlocked && !model.isSessionInvalidated
     }
 
     private var isTurnBusy: Bool {
@@ -171,10 +176,10 @@ struct JarvisChatScreen: View {
         .onChange(of: notificationContextError, initial: true) { _, error in
             if let error { model.actionError = error }
         }
-        .task(id: isActiveAndUnlocked && (handoff?.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission)) ? handoff?.id : nil) {
+        .task(id: isActiveSession && (handoff?.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission)) ? handoff?.id : nil) {
             // Observe the root-owned action directly, even when navigation renders
             // Chat before its parent refreshes. Readiness replaces the old 10s poll.
-            guard !Task.isCancelled, isActiveAndUnlocked, let pending = handoff,
+            guard !Task.isCancelled, isActiveSession, let pending = handoff,
                   pending.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission) else { return }
             if let photo = pending.mealPhoto {
                 model.addAttachment(name: "Meal.jpg", contentType: "image/jpeg", data: photo)
@@ -192,8 +197,15 @@ struct JarvisChatScreen: View {
             }
             if handoff?.id == pending.id { handoff = nil }
         }
-        .task(id: isActiveAndUnlocked) {
-            guard isActiveAndUnlocked, !model.isSessionInvalidated else { return }
+        .task(id: isActiveSession) {
+            guard isActiveSession else { return }
+            let previousWarmOpen = warmOpenTask
+            warmOpenTask = nil
+            previousWarmOpen?.cancel()
+            isRunningActiveResume = true
+            defer { isRunningActiveResume = false }
+            await previousWarmOpen?.value
+            guard !Task.isCancelled, isActiveSession else { return }
             model.warmPiIfNeeded()
             if !model.hasLoaded {
                 model.prepareForActiveLoad()
@@ -203,11 +215,18 @@ struct JarvisChatScreen: View {
                 if hasInitialReplyTarget && completedInitialLoad {
                     reportReplyTargetOpenedIfNeeded(revision: initialReplyRevision, completed: true)
                 }
-                guard !Task.isCancelled, isActiveAndUnlocked, !model.isObservationSuspended, !model.isSessionInvalidated else {
+                guard !Task.isCancelled, isActiveSession, !model.isObservationSuspended else {
                     return
                 }
                 if completedInitialLoad {
                     await model.resumeIfSuspended()
+                }
+                guard !Task.isCancelled, isActiveSession, !model.isObservationSuspended else {
+                    return
+                }
+                await drainPendingWarmOpens()
+                guard !Task.isCancelled, isActiveSession, !model.isObservationSuspended else {
+                    return
                 }
                 if !didOpenInitialActivitySheet, let initialActivitySheet {
                     didOpenInitialActivitySheet = true
@@ -222,35 +241,34 @@ struct JarvisChatScreen: View {
 #endif
             } else {
                 await model.resumeIfSuspended()
+                guard !Task.isCancelled, isActiveSession, !model.isObservationSuspended else {
+                    return
+                }
+                await drainPendingWarmOpens()
             }
-            guard !Task.isCancelled, isActiveAndUnlocked, !model.isObservationSuspended, !model.isSessionInvalidated else {
+            guard !Task.isCancelled, isActiveSession, !model.isObservationSuspended else {
                 return
             }
+            isRunningActiveResume = false
             await model.watchActivity()
         }
-        .onChange(of: replyOpenRevision) { _, revision in
-            guard let target = replyTarget,
-                  replyOpenTracker.beginWarmOpen(revision: revision, hasTarget: true) else {
-                return
-            }
-            replyOpenTask?.cancel()
-            replyOpenTask = Task {
-                let completed = await model.openReplyTarget(target)
-                guard completed, !Task.isCancelled else { return }
-                reportReplyTargetOpenedIfNeeded(revision: revision, completed: true)
+        .onChange(of: isActiveSession) { _, active in
+            if !active {
+                warmOpenTask?.cancel()
+                warmOpenTask = nil
             }
         }
-        .onChange(of: proactiveOpenRevision) { _, revision in
-            guard revision != handledProactiveOpenRevision else { return }
-            handledProactiveOpenRevision = revision
-            proactiveOpenTask?.cancel()
-            proactiveOpenTask = Task {
-                if let error = notificationContextError {
-                    model.actionError = error
-                } else {
-                    await model.openProactiveContext()
-                }
+        .onChange(of: replyOpenRevision) { _, revision in
+            guard warmOpenCoordinator.noteReplyRevision(revision, hasTarget: replyTarget != nil) else {
+                return
             }
+            scheduleWarmOpenIfReady()
+        }
+        .onChange(of: proactiveOpenRevision) { _, revision in
+            guard warmOpenCoordinator.noteProactiveRevision(revision) else {
+                return
+            }
+            scheduleWarmOpenIfReady()
         }
     }
 
@@ -307,12 +325,12 @@ struct JarvisChatScreen: View {
         .jarvisComposerCovered(presentedSheet != nil || expandedChatBlock != nil || showsCameraScreen
             || fileImporterPresented || photosPickerPresented)
         .onAppear {
-            guard isActiveAndUnlocked, !model.isSessionInvalidated else { return }
+            guard isActiveSession else { return }
             model.warmPiIfNeeded()
         }
         .onChange(of: liveSource) { _, _ in updateLiveStream() }
-        .task(id: isActiveAndUnlocked) {
-            if isActiveAndUnlocked, !model.isSessionInvalidated { await model.sharedDraft?.follow() }
+        .task(id: isActiveSession) {
+            if isActiveSession { await model.sharedDraft?.follow() }
         }
         .task(id: scenePhase) {
             guard scenePhase != .background else { return }
@@ -369,14 +387,60 @@ struct JarvisChatScreen: View {
         expandedChatBlock = nil
         showsCameraScreen = false
         presentedSheet = nil
-        replyOpenTask?.cancel()
-        replyOpenTask = nil
-        proactiveOpenTask?.cancel()
-        proactiveOpenTask = nil
+        warmOpenTask?.cancel()
+        warmOpenTask = nil
+        warmOpenCoordinator.clearPending()
         dictation.stop()
         model.suspendObservation()
         model.stopLiveStream()
         if isScreenSharing { stopScreenSharing() }
+    }
+
+    private func scheduleWarmOpenIfReady() {
+        guard isActiveSession, !isRunningActiveResume, model.hasLoaded else { return }
+        let previous = warmOpenTask
+        previous?.cancel()
+        warmOpenTask = Task {
+            await previous?.value
+            guard !Task.isCancelled, isActiveSession, !isRunningActiveResume else { return }
+            await drainPendingWarmOpens()
+        }
+    }
+
+    private func drainPendingWarmOpens() async {
+        while !Task.isCancelled,
+              isActiveSession,
+              !model.isObservationSuspended,
+              let kind = warmOpenCoordinator.claimPendingOpen(
+                  isActiveSession: isActiveSession,
+                  hasReplyTarget: replyTarget != nil
+              ) {
+            await performWarmOpen(kind)
+        }
+    }
+
+    private func performWarmOpen(_ kind: ChatWarmOpenKind) async {
+        switch kind {
+        case .reply(let revision):
+            guard let target = replyTarget else { return }
+            let completed = await model.openReplyTarget(target)
+            let succeeded = completed && !Task.isCancelled && isActiveSession
+            if succeeded {
+                reportReplyTargetOpenedIfNeeded(revision: revision, completed: true)
+            } else if !model.isSessionInvalidated {
+                warmOpenCoordinator.restoreIfInterrupted(kind, completed: false)
+            }
+        case .proactive:
+            if let error = notificationContextError {
+                model.actionError = error
+                return
+            }
+            let completed = await model.openProactiveContext()
+            let succeeded = completed && !Task.isCancelled && isActiveSession
+            if !succeeded, !model.isSessionInvalidated {
+                warmOpenCoordinator.restoreIfInterrupted(kind, completed: false)
+            }
+        }
     }
 
     private func activitySheetDismissed() {
@@ -386,7 +450,7 @@ struct JarvisChatScreen: View {
     }
 
     private func reportReplyTargetOpenedIfNeeded(revision: Int, completed: Bool) {
-        guard let acknowledgedRevision = replyOpenTracker.acknowledgeIfCurrent(
+        guard let acknowledgedRevision = warmOpenCoordinator.acknowledgeReplyIfCurrent(
             revision: revision,
             currentRevision: replyOpenRevision,
             hasTarget: replyTarget != nil,

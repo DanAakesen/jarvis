@@ -14,6 +14,13 @@ public struct ChatReplyOpenTracker: Equatable, Sendable {
         return true
     }
 
+    /// Allows an interrupted/cancelled warm open attempt to retry on the next active resume without resetting an
+    /// already-acknowledged revision.
+    public mutating func resetHandledRevisionForRetry(before revision: Int) {
+        guard handledRevision == revision, reportedRevision != revision, revision > Int.min else { return }
+        handledRevision = revision - 1
+    }
+
     public mutating func acknowledgeIfCurrent(
         revision: Int,
         currentRevision: Int,
@@ -29,6 +36,108 @@ public struct ChatReplyOpenTracker: Equatable, Sendable {
         }
         reportedRevision = revision
         return revision
+    }
+}
+
+public enum ChatWarmOpenKind: Equatable, Sendable {
+    case reply(revision: Int)
+    case proactive(revision: Int)
+}
+
+/// Coordinates warm reply and proactive notification opens across suspended/locked transitions and active resume.
+/// Revisions arriving while suspended are retained without being consumed; once active and unlocked, the latest
+/// revision wins, runs serialized after resume without competing loads, and acknowledges a completed reply target once.
+public struct ChatWarmOpenCoordinator: Equatable, Sendable {
+    public private(set) var replyTracker: ChatReplyOpenTracker
+    public private(set) var handledProactiveRevision: Int
+    public private(set) var pendingOpen: ChatWarmOpenKind?
+    private var lastObservedReplyRevision: Int
+    private var lastObservedProactiveRevision: Int
+
+    public init(initialReplyRevision: Int, initialProactiveRevision: Int) {
+        replyTracker = ChatReplyOpenTracker(initialRevision: initialReplyRevision)
+        handledProactiveRevision = initialProactiveRevision
+        lastObservedReplyRevision = initialReplyRevision
+        lastObservedProactiveRevision = initialProactiveRevision
+    }
+
+    @discardableResult
+    public mutating func noteReplyRevision(_ revision: Int, hasTarget: Bool) -> Bool {
+        guard revision != lastObservedReplyRevision else { return false }
+        lastObservedReplyRevision = revision
+        guard hasTarget else { return false }
+        pendingOpen = .reply(revision: revision)
+        return true
+    }
+
+    @discardableResult
+    public mutating func noteProactiveRevision(_ revision: Int) -> Bool {
+        guard revision != lastObservedProactiveRevision else { return false }
+        lastObservedProactiveRevision = revision
+        pendingOpen = .proactive(revision: revision)
+        return true
+    }
+
+    public mutating func claimPendingOpen(
+        isActiveSession: Bool,
+        hasReplyTarget: Bool
+    ) -> ChatWarmOpenKind? {
+        guard isActiveSession, let pending = pendingOpen else { return nil }
+        switch pending {
+        case .reply(let revision):
+            guard hasReplyTarget else {
+                pendingOpen = nil
+                return nil
+            }
+            guard replyTracker.beginWarmOpen(revision: revision, hasTarget: true) else {
+                pendingOpen = nil
+                return nil
+            }
+            pendingOpen = nil
+            return .reply(revision: revision)
+        case .proactive(let revision):
+            guard revision != handledProactiveRevision else {
+                pendingOpen = nil
+                return nil
+            }
+            handledProactiveRevision = revision
+            pendingOpen = nil
+            return .proactive(revision: revision)
+        }
+    }
+
+    /// Re-queues an interrupted warm open when no newer revision has arrived so the next active resume completes it.
+    public mutating func restoreIfInterrupted(_ open: ChatWarmOpenKind, completed: Bool) {
+        guard !completed, pendingOpen == nil else { return }
+        switch open {
+        case .reply(let revision):
+            guard revision == lastObservedReplyRevision,
+                  replyTracker.reportedRevision != revision else { return }
+            replyTracker.resetHandledRevisionForRetry(before: revision)
+            pendingOpen = open
+        case .proactive(let revision):
+            guard revision == lastObservedProactiveRevision, revision > Int.min else { return }
+            handledProactiveRevision = revision - 1
+            pendingOpen = open
+        }
+    }
+
+    public mutating func acknowledgeReplyIfCurrent(
+        revision: Int,
+        currentRevision: Int,
+        hasTarget: Bool,
+        completed: Bool
+    ) -> Int? {
+        replyTracker.acknowledgeIfCurrent(
+            revision: revision,
+            currentRevision: currentRevision,
+            hasTarget: hasTarget,
+            completed: completed
+        )
+    }
+
+    public mutating func clearPending() {
+        pendingOpen = nil
     }
 }
 
@@ -103,6 +212,12 @@ public struct ChatHistoryLoadCoordinator: Equatable, Sendable {
         }
     }
 
+    public mutating func invalidate() {
+        generation += 1
+        activePrimaryGeneration = nil
+        activeOlderLoad = nil
+    }
+
     /// Completes or cancels a primary history load without letting a superseded load clear a newer load's busy state.
     /// When a load cancels before applying either history or an error on the current generation, `allowInitialLoadRetry`
     /// permits retry while `markReadyForHandoff` stays `false` so handoff sends wait for a completed, active load.
@@ -110,7 +225,8 @@ public struct ChatHistoryLoadCoordinator: Equatable, Sendable {
         _ generation: Int,
         completed: Bool,
         isObservationSuspended: Bool = false,
-        hasActiveSharedPreAckSubmission: Bool = false
+        hasActiveSharedPreAckSubmission: Bool = false,
+        isSessionValid: Bool = true
     ) -> PrimaryLoadCleanup {
         endPrimaryLoad(generation)
         guard isCurrentGeneration(generation) else {
@@ -122,17 +238,18 @@ public struct ChatHistoryLoadCoordinator: Equatable, Sendable {
         }
         return PrimaryLoadCleanup(
             clearLoading: true,
-            allowInitialLoadRetry: !completed,
-            markReadyForHandoff: completed && !isObservationSuspended && !hasActiveSharedPreAckSubmission
+            allowInitialLoadRetry: isSessionValid && !completed,
+            markReadyForHandoff: isSessionValid && completed && !isObservationSuspended && !hasActiveSharedPreAckSubmission
         )
     }
 
     public func canContinuePrimaryLoad(
         _ generation: Int,
         taskCancelled: Bool,
-        isObservationSuspended: Bool
+        isObservationSuspended: Bool,
+        isSessionValid: Bool = true
     ) -> Bool {
-        !taskCancelled && !isObservationSuspended && isCurrentGeneration(generation)
+        !taskCancelled && isSessionValid && !isObservationSuspended && isCurrentGeneration(generation)
     }
 
     public func isCurrentGeneration(_ generation: Int) -> Bool {

@@ -932,7 +932,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
 
     func testPreDispatchLeaseExpiryCancellationPreservesRetryWithoutDowngradingDispatchedRecovery() {
         var coordinator = ChatTurnObservationCoordinator()
-        let token = coordinator.beginSubmission()
+        let token = coordinator.beginSubmission(sessionID: nil)
 
         // Suspend observation (e.g. backgrounding during attachment upload/session creation before POST /turns),
         // then cancel when the background handoff lease expires.
@@ -1426,5 +1426,630 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
                 error: JarvisClientError.networkFailure
             )
         )
+    }
+
+    @MainActor
+    private final class ResumeUnwindHarness {
+        var lifecycle = ChatTurnObservationCoordinator()
+        var sendTask: Task<Void, Never>?
+        var failedDraftText: String?
+        var failedAttachmentNames: [String] = []
+        var restoredDraft = ComposerDraft()
+        var adoptedRetryID: UUID?
+        var restoreCount = 0
+        var reconcileCount = 0
+        var reattachCount = 0
+        var refreshActivityCount = 0
+        var resendCount = 0
+        var handoffReady = false
+        var unwindStarted: CheckedContinuation<Void, Never>?
+        var releaseUnwind: CheckedContinuation<Void, Never>?
+        var didStartUnwind = false
+    }
+
+    @MainActor
+    private final class InvalidationSideEffects {
+        var adopted = 0
+        var reconciled = 0
+        var reattached = 0
+        var refreshedHistory = 0
+        var markedHandoff = 0
+        var refreshedActivity = 0
+        var waiterStarted: CheckedContinuation<Void, Never>?
+    }
+
+    @MainActor
+    private final class AuthSteerHarness {
+        let queue = ChatSteeringQueueCoordinator()
+        var isSessionValid = true // Delayed sign-in notification has NOT fired yet.
+        var sessionID: String? = "12"
+        var isSending = true
+        var postCount = 0
+        var restoredTexts: [String] = []
+        var draft = ComposerDraft()
+        var releaseOriginalTurn: CheckedContinuation<Void, Never>?
+        var originalTurnStarted: CheckedContinuation<Void, Never>?
+        var didStartOriginalTurn = false
+    }
+
+    private struct UnwindRetryPayload: Equatable {
+        let text: String
+        let attachments: [String]
+    }
+
+    @MainActor
+    func testPerformResumeAwaitsDelayedUnwindAcrossPreDispatchPostDispatchAndAcceptedDetach() async {
+        // 1) Pre-dispatch lease expiry with delayed unwind + immediate foreground resume:
+        //    resume must await cancelled sendTask, then adopt retry/draft/attachments exactly once with zero resends.
+        do {
+            let store = ChatTurnRecoveryStore<UnwindRetryPayload>(initialEpoch: 1)
+            let harness = ResumeUnwindHarness()
+            let initialRev = harness.restoredDraft.revision
+            let submissionID = UUID()
+            let token = harness.lifecycle.beginSubmission(sessionID: nil)
+
+            let sendTask = Task<Void, Never> { @MainActor in
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    harness.didStartUnwind = true
+                    harness.unwindStarted?.resume()
+                    harness.unwindStarted = nil
+                    harness.releaseUnwind = cont
+                }
+                let action = harness.lifecycle.recordSubmissionFailure(
+                    error: CancellationError(),
+                    taskCancelled: Task.isCancelled,
+                    token: token
+                )
+                XCTAssertEqual(action, .cancelledBeforeDispatch)
+                _ = harness.lifecycle.finishObservation(token: token)
+                harness.sendTask = nil
+                // Lease expiry already consumed submissionID, so late unwind must not double-restore.
+                XCTAssertFalse(store.finishPreAckSubmission(id: submissionID, epoch: 1))
+            }
+            harness.sendTask = sendTask
+            XCTAssertTrue(store.beginPreAckSubmission(id: submissionID, epoch: 1, task: sendTask))
+            if !harness.didStartUnwind {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    harness.unwindStarted = cont
+                }
+            }
+
+            // Lease expires pre-dispatch while sendTask is still blocked unwinding (lifecycle.isSending == true).
+            XCTAssertEqual(harness.lifecycle.suspendObservation(), .waitForServerAcknowledgement)
+            XCTAssertTrue(store.publishUndispatchedRetry(
+                UnwindRetryPayload(text: "Photo draft", attachments: ["meal.jpg"]),
+                submissionID: submissionID,
+                epoch: 1
+            ))
+            sendTask.cancel()
+            XCTAssertTrue(harness.lifecycle.isSending)
+            XCTAssertTrue(sendTask.isCancelled)
+
+            // Foreground arrives immediately while cancelled sendTask is still unwinding.
+            harness.lifecycle.resumeObservation()
+            let resumeTask = Task<ChatResumeOutcome, Never> { @MainActor in
+                await ChatResumeCoordinator.run(
+                    isSessionValid: { store.isCurrent(epoch: 1) },
+                    isObservationSuspended: { harness.lifecycle.isObservationSuspended },
+                    isSending: { harness.lifecycle.isSending },
+                    cancelledObservationTask: {
+                        guard let task = harness.sendTask, task.isCancelled else { return nil }
+                        return task
+                    },
+                    unwindingObservationTask: {
+                        guard let task = harness.sendTask, !harness.lifecycle.isSending else { return nil }
+                        return task
+                    },
+                    waitForSharedPreAckHandoff: {
+                        await store.waitForPreAckHandoff(epoch: 1)
+                    },
+                    adoptRecovery: {
+                        if !harness.lifecycle.isSending,
+                           let payload = store.undispatchedRetry(epoch: 1),
+                           let retryID = store.undispatchedRetrySubmissionID(epoch: 1),
+                           harness.adoptedRetryID != retryID {
+                            harness.adoptedRetryID = retryID
+                            harness.failedDraftText = payload.text
+                            harness.failedAttachmentNames = payload.attachments
+                            if harness.restoredDraft.restore(payload.text, revision: initialRev) {
+                                harness.restoreCount += 1
+                            }
+                        }
+                    },
+                    hasPendingDispatchedSubmission: {
+                        store.hasPendingSubmissionRecovery(epoch: 1)
+                    },
+                    resolvePendingDispatchedSubmission: {
+                        harness.reconcileCount += 1
+                    },
+                    reattachActiveTurn: {
+                        harness.reattachCount += 1
+                        return .noActiveTurn
+                    },
+                    refreshHistory: { _ in },
+                    markReadyForHandoffIfEligible: { harness.handoffReady = true },
+                    refreshActivity: { harness.refreshActivityCount += 1 }
+                )
+            }
+
+            await Task.yield()
+            // Still blocked waiting for sendTask unwind; must NOT have returned early or adopted yet.
+            XCTAssertEqual(harness.restoreCount, 0)
+            XCTAssertEqual(harness.refreshActivityCount, 0)
+
+            harness.releaseUnwind?.resume()
+            harness.releaseUnwind = nil
+            let outcome = await resumeTask.value
+            XCTAssertEqual(outcome, .refreshed)
+            XCTAssertEqual(harness.restoreCount, 1)
+            XCTAssertEqual(harness.failedDraftText, "Photo draft")
+            XCTAssertEqual(harness.failedAttachmentNames, ["meal.jpg"])
+            XCTAssertEqual(harness.restoredDraft.text, "Photo draft")
+            XCTAssertEqual(harness.resendCount, 0)
+            XCTAssertTrue(harness.handoffReady)
+
+            // Dismissing the retry clears it so a subsequent resume never restores a dismissed draft.
+            store.clearUndispatchedRetry(epoch: 1)
+            harness.failedDraftText = nil
+            harness.restoredDraft.replace(with: "")
+            let secondOutcome = await ChatResumeCoordinator.run(
+                isSessionValid: { store.isCurrent(epoch: 1) },
+                isObservationSuspended: { harness.lifecycle.isObservationSuspended },
+                isSending: { harness.lifecycle.isSending },
+                cancelledObservationTask: { nil },
+                unwindingObservationTask: { nil },
+                waitForSharedPreAckHandoff: {},
+                adoptRecovery: {
+                    if let payload = store.undispatchedRetry(epoch: 1) {
+                        harness.failedDraftText = payload.text
+                        harness.restoreCount += 1
+                    }
+                },
+                hasPendingDispatchedSubmission: { false },
+                resolvePendingDispatchedSubmission: {},
+                reattachActiveTurn: { .noActiveTurn },
+                refreshHistory: { _ in },
+                markReadyForHandoffIfEligible: {},
+                refreshActivity: {}
+            )
+            XCTAssertEqual(secondOutcome, .refreshed)
+            XCTAssertNil(harness.failedDraftText)
+            XCTAssertEqual(harness.restoreCount, 1)
+        }
+
+        // 2) Post-dispatch lease expiry with delayed unwind + immediate foreground resume:
+        //    resume awaits unwind and reconciles pending dispatched submission once without resubmission.
+        do {
+            let store = ChatTurnRecoveryStore<String>(initialEpoch: 1)
+            let harness = ResumeUnwindHarness()
+            let submissionID = UUID()
+            let token = harness.lifecycle.beginSubmission(sessionID: "12")
+            harness.lifecycle.markSubmissionDispatched(sessionID: "12", token: token)
+
+            let sendTask = Task<Void, Never> { @MainActor in
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    harness.didStartUnwind = true
+                    harness.unwindStarted?.resume()
+                    harness.unwindStarted = nil
+                    harness.releaseUnwind = cont
+                }
+                _ = harness.lifecycle.recordSubmissionFailure(
+                    error: CancellationError(),
+                    taskCancelled: Task.isCancelled,
+                    token: token
+                )
+                _ = harness.lifecycle.finishObservation(token: token)
+                harness.sendTask = nil
+            }
+            harness.sendTask = sendTask
+            XCTAssertTrue(store.beginPreAckSubmission(id: submissionID, epoch: 1, task: sendTask))
+            if !harness.didStartUnwind {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    harness.unwindStarted = cont
+                }
+            }
+
+            XCTAssertEqual(harness.lifecycle.suspendObservation(), .waitForServerAcknowledgement)
+            XCTAssertTrue(store.publishPendingSubmission(
+                sessionID: "12",
+                payload: "Dispatched turn",
+                submissionID: submissionID,
+                epoch: 1
+            ))
+            sendTask.cancel()
+            harness.lifecycle.resumeObservation()
+
+            let resumeTask = Task<ChatResumeOutcome, Never> { @MainActor in
+                await ChatResumeCoordinator.run(
+                    isSessionValid: { store.isCurrent(epoch: 1) },
+                    isObservationSuspended: { harness.lifecycle.isObservationSuspended },
+                    isSending: { harness.lifecycle.isSending },
+                    cancelledObservationTask: {
+                        guard let task = harness.sendTask, task.isCancelled else { return nil }
+                        return task
+                    },
+                    unwindingObservationTask: {
+                        guard let task = harness.sendTask, !harness.lifecycle.isSending else { return nil }
+                        return task
+                    },
+                    waitForSharedPreAckHandoff: { await store.waitForPreAckHandoff(epoch: 1) },
+                    adoptRecovery: {
+                        harness.lifecycle.adoptSharedRecovery(
+                            rememberedTurn: store.rememberedTurn(epoch: 1),
+                            pendingSubmissionRecovery: store.hasPendingSubmissionRecovery(epoch: 1),
+                            pendingSubmissionSessionID: store.pendingSubmissionSessionID(epoch: 1)
+                        )
+                    },
+                    hasPendingDispatchedSubmission: { store.hasPendingSubmissionRecovery(epoch: 1) },
+                    resolvePendingDispatchedSubmission: { harness.reconcileCount += 1 },
+                    reattachActiveTurn: {
+                        harness.reattachCount += 1
+                        return .noActiveTurn
+                    },
+                    refreshHistory: { _ in },
+                    markReadyForHandoffIfEligible: { harness.handoffReady = true },
+                    refreshActivity: { harness.refreshActivityCount += 1 }
+                )
+            }
+
+            harness.releaseUnwind?.resume()
+            harness.releaseUnwind = nil
+            let outcome = await resumeTask.value
+            XCTAssertEqual(outcome, .reconciledPending)
+            XCTAssertEqual(harness.reconcileCount, 1)
+            XCTAssertEqual(harness.reattachCount, 0)
+            XCTAssertEqual(harness.resendCount, 0)
+        }
+
+        // 3) Accepted turn detach with delayed unwind + immediate foreground resume:
+        //    resume awaits unwind and reattaches remembered turn exactly once.
+        do {
+            let store = ChatTurnRecoveryStore<String>(initialEpoch: 1)
+            let harness = ResumeUnwindHarness()
+            let token = harness.lifecycle.beginSubmission(sessionID: "12")
+            let accepted = ActiveChatTurn(sessionId: "12", messageId: "m-accepted")
+            XCTAssertEqual(harness.lifecycle.recordServerAccepted(turn: accepted, token: token), .keepObserving)
+
+            let sendTask = Task<Void, Never> { @MainActor in
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    harness.didStartUnwind = true
+                    harness.unwindStarted?.resume()
+                    harness.unwindStarted = nil
+                    harness.releaseUnwind = cont
+                }
+                XCTAssertEqual(
+                    harness.lifecycle.recordSubmissionFailure(
+                        error: CancellationError(),
+                        taskCancelled: Task.isCancelled,
+                        token: token
+                    ),
+                    .detached
+                )
+                _ = harness.lifecycle.finishObservation(token: token)
+                harness.sendTask = nil
+            }
+            harness.sendTask = sendTask
+            if !harness.didStartUnwind {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    harness.unwindStarted = cont
+                }
+            }
+
+            XCTAssertEqual(harness.lifecycle.suspendObservation(), .cancelLocalObservation(accepted))
+            store.remember(accepted, epoch: 1)
+            sendTask.cancel()
+            harness.lifecycle.resumeObservation()
+
+            let resumeTask = Task<ChatResumeOutcome, Never> { @MainActor in
+                await ChatResumeCoordinator.run(
+                    isSessionValid: { store.isCurrent(epoch: 1) },
+                    isObservationSuspended: { harness.lifecycle.isObservationSuspended },
+                    isSending: { harness.lifecycle.isSending },
+                    cancelledObservationTask: {
+                        guard let task = harness.sendTask, task.isCancelled else { return nil }
+                        return task
+                    },
+                    unwindingObservationTask: {
+                        guard let task = harness.sendTask, !harness.lifecycle.isSending else { return nil }
+                        return task
+                    },
+                    waitForSharedPreAckHandoff: {},
+                    adoptRecovery: {
+                        harness.lifecycle.adoptSharedRecovery(
+                            rememberedTurn: store.rememberedTurn(epoch: 1),
+                            pendingSubmissionRecovery: false,
+                            pendingSubmissionSessionID: nil
+                        )
+                    },
+                    hasPendingDispatchedSubmission: { false },
+                    resolvePendingDispatchedSubmission: { harness.reconcileCount += 1 },
+                    reattachActiveTurn: {
+                        XCTAssertEqual(harness.lifecycle.rememberedTurn, accepted)
+                        harness.reattachCount += 1
+                        return .attached
+                    },
+                    refreshHistory: { _ in },
+                    markReadyForHandoffIfEligible: { harness.handoffReady = true },
+                    refreshActivity: { harness.refreshActivityCount += 1 }
+                )
+            }
+
+            harness.releaseUnwind?.resume()
+            harness.releaseUnwind = nil
+            let outcome = await resumeTask.value
+            XCTAssertEqual(outcome, .reattachedAndRefreshed)
+            XCTAssertEqual(harness.reattachCount, 1)
+            XCTAssertEqual(harness.reconcileCount, 0)
+        }
+
+        // 4) Genuine live foreground send stays nonblocking and returns immediately without awaiting sendTask.
+        do {
+            let harness = ResumeUnwindHarness()
+            _ = harness.lifecycle.beginSubmission(sessionID: "12")
+            let liveSend = Task<Void, Never> { @MainActor in
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    harness.releaseUnwind = cont
+                }
+            }
+            harness.sendTask = liveSend
+            let outcome = await ChatResumeCoordinator.run(
+                isSessionValid: { true },
+                isObservationSuspended: { false },
+                isSending: { harness.lifecycle.isSending },
+                cancelledObservationTask: {
+                    guard let task = harness.sendTask, task.isCancelled else { return nil }
+                    return task
+                },
+                unwindingObservationTask: {
+                    guard let task = harness.sendTask, !harness.lifecycle.isSending else { return nil }
+                    return task
+                },
+                waitForSharedPreAckHandoff: { XCTFail("Live send must not wait on pre-ack handoff") },
+                adoptRecovery: { XCTFail("Live send must not adopt recovery") },
+                hasPendingDispatchedSubmission: { false },
+                resolvePendingDispatchedSubmission: { XCTFail("Live send must not reconcile") },
+                reattachActiveTurn: {
+                    XCTFail("Live send must not reattach")
+                    return .noActiveTurn
+                },
+                refreshHistory: { _ in XCTFail("Live send must not replace history") },
+                markReadyForHandoffIfEligible: {},
+                refreshActivity: { harness.refreshActivityCount += 1 }
+            )
+            XCTAssertEqual(outcome, .keptLiveForegroundSend)
+            XCTAssertEqual(harness.refreshActivityCount, 1)
+            harness.releaseUnwind?.resume()
+            harness.releaseUnwind = nil
+            await liveSend.value
+        }
+    }
+
+    @MainActor
+    func testSessionInvalidationGuardsHistoryDeferWaiterWakeupAndResume() async {
+        let store = ChatTurnRecoveryStore<String>(initialEpoch: 1)
+        var history = ChatHistoryLoadCoordinator()
+        var lifecycle = ChatTurnObservationCoordinator()
+
+        let generation = history.beginPrimaryLoad()
+        _ = lifecycle.suspendObservation()
+        XCTAssertTrue(lifecycle.isObservationSuspended)
+
+        // Session invalidation resets suspension to false; revoked session must still block defer handoff and continuation.
+        store.invalidate()
+        history.invalidate()
+        lifecycle.resetForNewSession()
+        XCTAssertFalse(lifecycle.isObservationSuspended)
+
+        let cleanup = history.finishPrimaryLoad(
+            generation,
+            completed: true,
+            isObservationSuspended: lifecycle.isObservationSuspended,
+            hasActiveSharedPreAckSubmission: false,
+            isSessionValid: store.isCurrent(epoch: 1)
+        )
+        XCTAssertFalse(cleanup.markReadyForHandoff)
+        XCTAssertFalse(cleanup.allowInitialLoadRetry)
+        XCTAssertFalse(
+            history.canContinuePrimaryLoad(
+                generation,
+                taskCancelled: false,
+                isObservationSuspended: lifecycle.isObservationSuspended,
+                isSessionValid: store.isCurrent(epoch: 1)
+            )
+        )
+
+        // Waiter wakeup on session invalidation must abort resume without fetching, adopting, or marking handoff ready.
+        let waiterStore = ChatTurnRecoveryStore<String>(initialEpoch: 1)
+        let preAckID = UUID()
+        let holdTask = Task<Void, Never> {}
+        XCTAssertTrue(waiterStore.beginPreAckSubmission(id: preAckID, epoch: 1, task: holdTask))
+
+        let effects = InvalidationSideEffects()
+
+        let resumeTask = Task<ChatResumeOutcome, Never> { @MainActor in
+            await ChatResumeCoordinator.run(
+                isSessionValid: { waiterStore.isCurrent(epoch: 1) },
+                isObservationSuspended: { false },
+                isSending: { false },
+                cancelledObservationTask: { nil },
+                unwindingObservationTask: { nil },
+                waitForSharedPreAckHandoff: {
+                    effects.waiterStarted?.resume()
+                    effects.waiterStarted = nil
+                    await waiterStore.waitForPreAckHandoff(epoch: 1)
+                },
+                adoptRecovery: { effects.adopted += 1 },
+                hasPendingDispatchedSubmission: { true },
+                resolvePendingDispatchedSubmission: { effects.reconciled += 1 },
+                reattachActiveTurn: {
+                    effects.reattached += 1
+                    return .noActiveTurn
+                },
+                refreshHistory: { _ in effects.refreshedHistory += 1 },
+                markReadyForHandoffIfEligible: { effects.markedHandoff += 1 },
+                refreshActivity: { effects.refreshedActivity += 1 }
+            )
+        }
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            effects.waiterStarted = cont
+        }
+        await Task.yield()
+        waiterStore.invalidate()
+
+        let outcome = await resumeTask.value
+        XCTAssertEqual(outcome, .aborted)
+        XCTAssertEqual(effects.adopted, 0)
+        XCTAssertEqual(effects.reconciled, 0)
+        XCTAssertEqual(effects.reattached, 0)
+        XCTAssertEqual(effects.refreshedHistory, 0)
+        XCTAssertEqual(effects.markedHandoff, 0)
+        XCTAssertEqual(effects.refreshedActivity, 0)
+
+        // Pre-cancelled waiter returns immediately without hanging or leaving a stuck waiter.
+        let activeStore = ChatTurnRecoveryStore<String>(initialEpoch: 1)
+        let activeSubmission = UUID()
+        let activeTask = Task<Void, Never> {}
+        XCTAssertTrue(activeStore.beginPreAckSubmission(id: activeSubmission, epoch: 1, task: activeTask))
+        let cancelledWaiter = Task<Void, Never> { @MainActor in
+            while !Task.isCancelled { await Task.yield() }
+            await activeStore.waitForPreAckHandoff(epoch: 1)
+        }
+        cancelledWaiter.cancel()
+        await cancelledWaiter.value
+        XCTAssertTrue(activeStore.finishPreAckSubmission(id: activeSubmission, epoch: 1))
+        _ = (holdTask, activeTask)
+    }
+
+    @MainActor
+    func testOriginalTurn401BeforeDelayedNotificationCancelsChainedSteeringWithoutPostOrRestore() async {
+        let harness = AuthSteerHarness()
+        let originalTurn = Task<Void, Never> { @MainActor in
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                harness.didStartOriginalTurn = true
+                harness.originalTurnStarted?.resume()
+                harness.originalTurnStarted = nil
+                harness.releaseOriginalTurn = cont
+            }
+            // Original turn fails with 401 BEFORE any delayed sign-in notification flips external session state.
+            let authError = JarvisClientError.httpStatus(401)
+            XCTAssertTrue(ChatSteeringContinuationPolicy.isAuthInvalidationError(authError))
+            harness.queue.recordAuthInvalidation()
+            harness.isSending = false
+        }
+
+        if !harness.didStartOriginalTurn {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                harness.originalTurnStarted = cont
+            }
+        }
+
+        var steerTasks: [Task<Void, Never>] = []
+        for followUp in ["First follow-up", "Second follow-up", "Third follow-up"] {
+            let task = harness.queue.enqueue { previous in
+                await previous?.value
+                guard ChatSteeringContinuationPolicy.canContinue(
+                    taskCancelled: Task.isCancelled,
+                    isSessionValid: harness.isSessionValid
+                ), !harness.queue.originalTurnFailedWithAuthInvalidation else {
+                    return
+                }
+                // Simulate steer refusal at end of stream -> waiting for original turn to settle.
+                await originalTurn.value
+                if ChatSteeringContinuationPolicy.shouldRestartAsNextTurn(
+                    taskCancelled: Task.isCancelled,
+                    isSessionValid: harness.isSessionValid,
+                    currentSessionID: harness.sessionID,
+                    expectedSessionID: "12",
+                    isSending: harness.isSending,
+                    hasActiveSharedPreAckSubmission: false,
+                    originalTurnFailedWithAuthInvalidation: harness.queue.originalTurnFailedWithAuthInvalidation
+                ) {
+                    harness.postCount += 1
+                    return
+                }
+                if ChatSteeringContinuationPolicy.shouldRestoreDraftAfterFailure(
+                    taskCancelled: Task.isCancelled,
+                    isSessionValid: harness.isSessionValid,
+                    originalTurnFailedWithAuthInvalidation: harness.queue.originalTurnFailedWithAuthInvalidation
+                ) {
+                    harness.restoredTexts.append(followUp)
+                    harness.draft.replace(with: followUp)
+                }
+            }
+            XCTAssertNotNil(task)
+            if let task { steerTasks.append(task) }
+        }
+        XCTAssertEqual(harness.queue.activeTaskCount, 3)
+
+        // Release original turn with 401 while external isSessionValid is still true (delayed notification).
+        harness.releaseOriginalTurn?.resume()
+        harness.releaseOriginalTurn = nil
+        await originalTurn.value
+        for task in steerTasks {
+            await task.value
+        }
+
+        XCTAssertTrue(harness.queue.originalTurnFailedWithAuthInvalidation)
+        XCTAssertEqual(harness.postCount, 0, "401 on original turn must block any chained steer from posting a new turn")
+        XCTAssertTrue(harness.restoredTexts.isEmpty, "401 on original turn must not restore old follow-up text")
+        XCTAssertEqual(harness.draft.text, "")
+        XCTAssertEqual(harness.queue.activeTaskCount, 0)
+        // Enqueueing after auth invalidation is rejected synchronously.
+        XCTAssertNil(harness.queue.enqueue { _ in XCTFail("Must not run after invalidation") })
+    }
+
+    func testWarmOpenCoordinatorSerializesWithResumeLatestWinsAndAcknowledgesReplyOnce() {
+        var coordinator = ChatWarmOpenCoordinator(initialReplyRevision: 0, initialProactiveRevision: 0)
+
+        // 1) Suspended -> warm reply open -> superseded by proactive -> superseded by newer reply -> active resume.
+        XCTAssertTrue(coordinator.noteReplyRevision(1, hasTarget: true))
+        XCTAssertNil(coordinator.claimPendingOpen(isActiveSession: false, hasReplyTarget: true))
+        XCTAssertEqual(coordinator.pendingOpen, .reply(revision: 1))
+
+        XCTAssertTrue(coordinator.noteProactiveRevision(1))
+        XCTAssertEqual(coordinator.pendingOpen, .proactive(revision: 1))
+
+        XCTAssertTrue(coordinator.noteReplyRevision(2, hasTarget: true))
+        XCTAssertEqual(coordinator.pendingOpen, .reply(revision: 2))
+
+        // Active resume claims only the latest pending open once.
+        XCTAssertEqual(coordinator.claimPendingOpen(isActiveSession: true, hasReplyTarget: true), .reply(revision: 2))
+        XCTAssertNil(coordinator.claimPendingOpen(isActiveSession: true, hasReplyTarget: true))
+        XCTAssertEqual(
+            coordinator.acknowledgeReplyIfCurrent(revision: 2, currentRevision: 2, hasTarget: true, completed: true),
+            2
+        )
+        XCTAssertNil(
+            coordinator.acknowledgeReplyIfCurrent(revision: 2, currentRevision: 2, hasTarget: true, completed: true),
+            "Successful reply target must be acknowledged strictly once"
+        )
+
+        // 2) Interrupted warm open is restored for next active resume when no newer revision superseded it.
+        XCTAssertTrue(coordinator.noteReplyRevision(3, hasTarget: true))
+        XCTAssertEqual(coordinator.claimPendingOpen(isActiveSession: true, hasReplyTarget: true), .reply(revision: 3))
+        coordinator.restoreIfInterrupted(.reply(revision: 3), completed: false)
+        XCTAssertEqual(coordinator.pendingOpen, .reply(revision: 3))
+        XCTAssertEqual(coordinator.claimPendingOpen(isActiveSession: true, hasReplyTarget: true), .reply(revision: 3))
+
+        // 3) Interrupted older open does NOT overwrite a newer revision, and older revision is never acknowledged.
+        XCTAssertTrue(coordinator.noteProactiveRevision(2))
+        coordinator.restoreIfInterrupted(.reply(revision: 3), completed: false)
+        XCTAssertEqual(coordinator.pendingOpen, .proactive(revision: 2))
+        XCTAssertNil(
+            coordinator.acknowledgeReplyIfCurrent(revision: 3, currentRevision: 4, hasTarget: true, completed: true)
+        )
+        XCTAssertEqual(coordinator.claimPendingOpen(isActiveSession: true, hasReplyTarget: true), .proactive(revision: 2))
+
+        // 4) Normal active reply open completes and acknowledges once; invalidation/departure clears pending.
+        XCTAssertTrue(coordinator.noteReplyRevision(4, hasTarget: true))
+        XCTAssertEqual(coordinator.claimPendingOpen(isActiveSession: true, hasReplyTarget: true), .reply(revision: 4))
+        XCTAssertEqual(
+            coordinator.acknowledgeReplyIfCurrent(revision: 4, currentRevision: 4, hasTarget: true, completed: true),
+            4
+        )
+        XCTAssertTrue(coordinator.noteProactiveRevision(3))
+        coordinator.clearPending()
+        XCTAssertNil(coordinator.pendingOpen)
     }
 }
