@@ -105,8 +105,13 @@ public struct ChatHistoryLoadCoordinator: Equatable, Sendable {
 
     /// Completes or cancels a primary history load without letting a superseded load clear a newer load's busy state.
     /// When a load cancels before applying either history or an error on the current generation, `allowInitialLoadRetry`
-    /// permits retry while `markReadyForHandoff` stays `false` so handoff sends wait for a completed load.
-    public mutating func finishPrimaryLoad(_ generation: Int, completed: Bool) -> PrimaryLoadCleanup {
+    /// permits retry while `markReadyForHandoff` stays `false` so handoff sends wait for a completed, active load.
+    public mutating func finishPrimaryLoad(
+        _ generation: Int,
+        completed: Bool,
+        isObservationSuspended: Bool = false,
+        hasActiveSharedPreAckSubmission: Bool = false
+    ) -> PrimaryLoadCleanup {
         endPrimaryLoad(generation)
         guard isCurrentGeneration(generation) else {
             return PrimaryLoadCleanup(
@@ -118,8 +123,16 @@ public struct ChatHistoryLoadCoordinator: Equatable, Sendable {
         return PrimaryLoadCleanup(
             clearLoading: true,
             allowInitialLoadRetry: !completed,
-            markReadyForHandoff: completed
+            markReadyForHandoff: completed && !isObservationSuspended && !hasActiveSharedPreAckSubmission
         )
+    }
+
+    public func canContinuePrimaryLoad(
+        _ generation: Int,
+        taskCancelled: Bool,
+        isObservationSuspended: Bool
+    ) -> Bool {
+        !taskCancelled && !isObservationSuspended && isCurrentGeneration(generation)
     }
 
     public func isCurrentGeneration(_ generation: Int) -> Bool {

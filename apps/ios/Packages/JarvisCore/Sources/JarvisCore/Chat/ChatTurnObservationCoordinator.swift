@@ -54,6 +54,11 @@ public struct ChatTurnObservationCoordinator: Equatable, Sendable {
         case verifyDispatchedSubmission(sessionID: String?)
         /// Definite pre-acceptance failure; restore the draft and allow the owner to retry.
         case failedBeforeAcceptance
+        /// The submission was cancelled before `POST /turns` was ever dispatched (for example when the background
+        /// handoff lease expired during attachment upload, initial session creation, or visual frame upload).
+        /// Definitely not dispatched: restore untouched draft/attachments and keep explicit retry state without
+        /// leaking across invalidated account epochs.
+        case cancelledBeforeDispatch
         /// Stream dropped after acceptance; verify history before surfacing an unconfirmed-turn notice.
         case verifyHistory(turn: ActiveChatTurn)
     }
@@ -244,7 +249,7 @@ public struct ChatTurnObservationCoordinator: Equatable, Sendable {
 
         switch ending {
         case .detached:
-            return .detached
+            return .cancelledBeforeDispatch
         case .stopped:
             return .stopped
         case .failed, .unconfirmed:
@@ -352,13 +357,16 @@ public struct ChatTurnObservationCoordinator: Equatable, Sendable {
 }
 
 /// Pure epoch-scoped recovery ledger backing `JarvisChatTurnRecoveryStore`.
-/// Synchronously isolates remembered turns, pre-ack handoff tracking, and unconfirmed post-dispatch payloads
-/// to the active `sessionEpoch` so model recreation or account switches never adopt stale data or accept late writes.
+/// Synchronously isolates remembered turns, pre-ack handoff tracking, unconfirmed post-dispatch payloads, and
+/// definitely-undispatched retry payloads to the active `sessionEpoch` so model recreation or account switches
+/// never adopt stale data or accept late writes.
 public struct ChatTurnRecoveryLedger<PendingPayload> {
     public private(set) var activeEpoch: Int
+    public private(set) var isInvalidated = false
     public private(set) var rememberedTurn: ActiveChatTurn?
     public private(set) var pendingSubmission: PendingPayload?
     public private(set) var pendingSubmissionSessionID: String?
+    public private(set) var undispatchedRetry: PendingPayload?
     public private(set) var preAckSubmissionID: UUID?
 
     public init(initialEpoch: Int = 0) {
@@ -369,8 +377,23 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         pendingSubmission != nil || pendingSubmissionSessionID != nil
     }
 
+    public var hasUndispatchedRetry: Bool {
+        undispatchedRetry != nil
+    }
+
     public var hasPreAckSubmission: Bool {
         preAckSubmissionID != nil
+    }
+
+    /// Synchronously invalidates the current session epoch on sign-out, session revocation, or 401 expiry before
+    /// SwiftUI tears down or recreates the authenticated shell. Later writes for the invalidated epoch are rejected.
+    public mutating func invalidate() {
+        isInvalidated = true
+        rememberedTurn = nil
+        pendingSubmission = nil
+        pendingSubmissionSessionID = nil
+        undispatchedRetry = nil
+        preAckSubmissionID = nil
     }
 
     /// Synchronously advances to `epoch`. Returns `true` when the epoch changed and prior epoch state was cleared.
@@ -378,37 +401,42 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
     public mutating func activate(epoch: Int) -> Bool {
         guard epoch > activeEpoch else { return false }
         activeEpoch = epoch
+        isInvalidated = false
         rememberedTurn = nil
         pendingSubmission = nil
         pendingSubmissionSessionID = nil
+        undispatchedRetry = nil
         preAckSubmissionID = nil
         return true
     }
 
     public mutating func reset(toEpoch epoch: Int) {
         activeEpoch = max(activeEpoch, epoch)
+        isInvalidated = false
         rememberedTurn = nil
         pendingSubmission = nil
         pendingSubmissionSessionID = nil
+        undispatchedRetry = nil
         preAckSubmissionID = nil
     }
 
     public func isCurrent(epoch: Int) -> Bool {
-        epoch == activeEpoch
+        !isInvalidated && epoch == activeEpoch
     }
 
     @discardableResult
     public mutating func remember(_ turn: ActiveChatTurn, epoch: Int) -> Bool {
-        guard epoch == activeEpoch else { return false }
+        guard isCurrent(epoch: epoch) else { return false }
         rememberedTurn = turn
         pendingSubmission = nil
         pendingSubmissionSessionID = nil
+        undispatchedRetry = nil
         return true
     }
 
     @discardableResult
     public mutating func clearRememberedTurn(matching turn: ActiveChatTurn? = nil, epoch: Int) -> Bool {
-        guard epoch == activeEpoch else { return false }
+        guard isCurrent(epoch: epoch) else { return false }
         guard turn == nil || rememberedTurn == turn else { return false }
         rememberedTurn = nil
         return true
@@ -420,30 +448,45 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         payload: PendingPayload?,
         epoch: Int
     ) -> Bool {
-        guard epoch == activeEpoch else { return false }
+        guard isCurrent(epoch: epoch) else { return false }
         pendingSubmissionSessionID = sessionID
         pendingSubmission = payload
+        undispatchedRetry = nil
         return true
     }
 
     @discardableResult
     public mutating func clearPendingSubmission(epoch: Int) -> Bool {
-        guard epoch == activeEpoch else { return false }
+        guard isCurrent(epoch: epoch) else { return false }
         pendingSubmission = nil
         pendingSubmissionSessionID = nil
         return true
     }
 
     @discardableResult
+    public mutating func markUndispatchedRetry(_ payload: PendingPayload, epoch: Int) -> Bool {
+        guard isCurrent(epoch: epoch), !hasPendingSubmissionRecovery else { return false }
+        undispatchedRetry = payload
+        return true
+    }
+
+    @discardableResult
+    public mutating func clearUndispatchedRetry(epoch: Int) -> Bool {
+        guard isCurrent(epoch: epoch) else { return false }
+        undispatchedRetry = nil
+        return true
+    }
+
+    @discardableResult
     public mutating func beginPreAckSubmission(id: UUID, epoch: Int) -> Bool {
-        guard epoch == activeEpoch else { return false }
+        guard isCurrent(epoch: epoch) else { return false }
         preAckSubmissionID = id
         return true
     }
 
     @discardableResult
     public mutating func finishPreAckSubmission(id: UUID, epoch: Int) -> Bool {
-        guard epoch == activeEpoch, preAckSubmissionID == id else { return false }
+        guard isCurrent(epoch: epoch), preAckSubmissionID == id else { return false }
         preAckSubmissionID = nil
         return true
     }
@@ -451,6 +494,24 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
 
 extension ChatTurnRecoveryLedger: Equatable where PendingPayload: Equatable {}
 extension ChatTurnRecoveryLedger: Sendable where PendingPayload: Sendable {}
+
+/// Distinguishes temporary in-chat full-screen cover presentations (expanded block or in-chat camera)
+/// from true departures off the Chat destination (tab switch, notification jump, quick action, or URL handoff),
+/// including departures that happen while an in-chat cover is still presented.
+public struct ChatScreenDeparturePolicy: Equatable, Sendable {
+    public static func shouldTeardownOnDisappear(
+        isPresentingExpandedBlock: Bool,
+        isPresentingCamera: Bool,
+        isStillOnChatDestination: Bool
+    ) -> Bool {
+        guard isStillOnChatDestination else { return true }
+        return !(isPresentingExpandedBlock || isPresentingCamera)
+    }
+
+    public static func shouldTeardownOnDestinationChange(isStillOnChatDestination: Bool) -> Bool {
+        !isStillOnChatDestination
+    }
+}
 
 public enum ChatActiveTurnReattachOutcome: Equatable, Sendable {
     case attached

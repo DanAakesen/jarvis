@@ -13,8 +13,9 @@ struct ContentView: View {
     @StateObject private var healthSyncModel = JarvisHealthSyncModel()
     @Namespace private var carryOver
     @State private var chatHandoff: JarvisChatHandoff?
-    /// Chat turn recovery lives above Chat so tab switches and backgrounding while on another page preserve active turns.
-    @State private var chatTurnRecovery = JarvisChatTurnRecoveryStore()
+    /// Chat turn recovery is owned above ContentView by the gate model so sign-out and 401 expiry invalidate it
+    /// synchronously even when off Chat or while `signOutGeneration` replaces the shell.
+    private let chatTurnRecovery: JarvisChatTurnRecoveryStore
     /// Dictate lives above Home so a capture still answers after the owner leaves Home and comes back.
     @State private var dictateCapture = JarvisDictateCapture()
     @StateObject private var captureDictation = ChatDictation()
@@ -80,11 +81,13 @@ struct ContentView: View {
     /// settled, so the opening screen can end. It is never called by a timer.
     init(
         client: JarvisClient? = nil, sessionEpoch: Int = 0,
+        chatTurnRecovery: JarvisChatTurnRecoveryStore = JarvisChatTurnRecoveryStore(),
         onColdStartData: (@MainActor () -> Void)? = nil,
         openedURL: JarvisOpenedURL? = nil,
         openedNotification: JarvisOpenedNotification? = nil
     ) {
         self.sessionEpoch = sessionEpoch
+        self.chatTurnRecovery = chatTurnRecovery
         self.openedURL = openedURL
         self.openedNotification = openedNotification
         self.onColdStartData = onColdStartData
@@ -358,7 +361,7 @@ struct ContentView: View {
                 .environment(\.jarvisCarryOver, carryOver)
                 .task(id: sessionEpoch) {
                     if appliedSessionEpoch != sessionEpoch {
-                        chatTurnRecovery.reset(toEpoch: sessionEpoch)
+                        chatTurnRecovery.activate(epoch: sessionEpoch)
                         workspaceRuntime.resetSession()
                         proactiveSettingsModel.resetSession()
                         await voiceModel.end(returnToChat: false)

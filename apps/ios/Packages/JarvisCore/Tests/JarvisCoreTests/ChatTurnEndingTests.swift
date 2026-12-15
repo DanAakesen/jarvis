@@ -763,4 +763,177 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertTrue(draft.restore(submitted, revision: consumedRevision))
         XCTAssertEqual(draft.text, submitted)
     }
+
+    func testPreDispatchLeaseExpiryCancellationPreservesRetryWithoutDowngradingDispatchedRecovery() {
+        var coordinator = ChatTurnObservationCoordinator()
+        let token = coordinator.beginSubmission()
+
+        // Suspend observation (e.g. backgrounding during attachment upload/session creation before POST /turns),
+        // then cancel when the background handoff lease expires.
+        XCTAssertFalse(coordinator.suspendObservation())
+        XCTAssertEqual(
+            coordinator.recordSubmissionFailure(
+                error: CancellationError(),
+                taskCancelled: true,
+                token: token
+            ),
+            .cancelledBeforeDispatch,
+            "Pre-dispatch cancellation while suspended must preserve safe retry instead of detaching and dropping the draft"
+        )
+
+        var ledger = ChatTurnRecoveryLedger<String>(initialEpoch: 1)
+        XCTAssertTrue(ledger.markUndispatchedRetry("Unsent photo message", epoch: 1))
+        XCTAssertEqual(ledger.undispatchedRetry, "Unsent photo message")
+        XCTAssertTrue(ledger.hasUndispatchedRetry)
+
+        // Untouched recreated composer restores the unsent draft; a newer user edit is never clobbered.
+        var recreatedDraft = ComposerDraft()
+        let recreatedInitialRevision = recreatedDraft.revision
+        XCTAssertTrue(recreatedDraft.restore("Unsent photo message", revision: recreatedInitialRevision))
+        XCTAssertEqual(recreatedDraft.text, "Unsent photo message")
+
+        var newerDraft = ComposerDraft()
+        let newerInitialRevision = newerDraft.revision
+        newerDraft.replace(with: "Newer message")
+        XCTAssertFalse(newerDraft.restore("Unsent photo message", revision: newerInitialRevision))
+        XCTAssertEqual(newerDraft.text, "Newer message")
+
+        // Dispatched recovery clears any undispatched retry and refuses downgrading back to undispatched retry.
+        XCTAssertTrue(ledger.markPendingSubmission(sessionID: "12", payload: "Dispatched message", epoch: 1))
+        XCTAssertNil(ledger.undispatchedRetry)
+        XCTAssertFalse(ledger.markUndispatchedRetry("Should not override dispatched recovery", epoch: 1))
+        XCTAssertEqual(ledger.pendingSubmission, "Dispatched message")
+    }
+
+    func testChatScreenDeparturePolicyDistinguishesInChatCoversFromTrueDeparture() {
+        // Staying on Chat while presenting an expanded block or in-chat camera retains observation.
+        XCTAssertFalse(
+            ChatScreenDeparturePolicy.shouldTeardownOnDisappear(
+                isPresentingExpandedBlock: true,
+                isPresentingCamera: false,
+                isStillOnChatDestination: true
+            )
+        )
+        XCTAssertFalse(
+            ChatScreenDeparturePolicy.shouldTeardownOnDisappear(
+                isPresentingExpandedBlock: false,
+                isPresentingCamera: true,
+                isStillOnChatDestination: true
+            )
+        )
+
+        // True departure (notification, quick action, or tab switch) tears down even while an in-chat cover is up.
+        XCTAssertTrue(
+            ChatScreenDeparturePolicy.shouldTeardownOnDisappear(
+                isPresentingExpandedBlock: true,
+                isPresentingCamera: false,
+                isStillOnChatDestination: false
+            )
+        )
+        XCTAssertTrue(
+            ChatScreenDeparturePolicy.shouldTeardownOnDisappear(
+                isPresentingExpandedBlock: false,
+                isPresentingCamera: true,
+                isStillOnChatDestination: false
+            )
+        )
+        XCTAssertTrue(
+            ChatScreenDeparturePolicy.shouldTeardownOnDisappear(
+                isPresentingExpandedBlock: false,
+                isPresentingCamera: false,
+                isStillOnChatDestination: true
+            )
+        )
+        XCTAssertTrue(
+            ChatScreenDeparturePolicy.shouldTeardownOnDestinationChange(isStillOnChatDestination: false)
+        )
+        XCTAssertFalse(
+            ChatScreenDeparturePolicy.shouldTeardownOnDestinationChange(isStillOnChatDestination: true)
+        )
+    }
+
+    func testRecoveryLedgerInvalidateSynchronouslyBlocksOldEpochAndClearsState() {
+        var ledger = ChatTurnRecoveryLedger<String>(initialEpoch: 1)
+        let submissionID = UUID()
+        let turn = ActiveChatTurn(sessionId: "12", messageId: "42")
+        XCTAssertTrue(ledger.beginPreAckSubmission(id: submissionID, epoch: 1))
+        XCTAssertTrue(ledger.remember(turn, epoch: 1))
+        XCTAssertTrue(ledger.markUndispatchedRetry("Old account draft", epoch: 1))
+
+        // Sign-out / 401 expiry synchronously invalidates all recovery state without waiting for ContentView's async task.
+        ledger.invalidate()
+        XCTAssertTrue(ledger.isInvalidated)
+        XCTAssertFalse(ledger.isCurrent(epoch: 1))
+        XCTAssertNil(ledger.rememberedTurn)
+        XCTAssertNil(ledger.pendingSubmission)
+        XCTAssertNil(ledger.undispatchedRetry)
+        XCTAssertFalse(ledger.hasPreAckSubmission)
+
+        // Late writes from the invalidated epoch cannot repopulate or leak old account data.
+        XCTAssertFalse(ledger.remember(turn, epoch: 1))
+        XCTAssertFalse(ledger.markPendingSubmission(sessionID: "12", payload: "stale", epoch: 1))
+        XCTAssertFalse(ledger.markUndispatchedRetry("stale", epoch: 1))
+        XCTAssertFalse(ledger.beginPreAckSubmission(id: UUID(), epoch: 1))
+
+        // Next signed-in epoch resets cleanly and rejects the invalidated epoch.
+        ledger.reset(toEpoch: 2)
+        XCTAssertFalse(ledger.isInvalidated)
+        XCTAssertEqual(ledger.activeEpoch, 2)
+        XCTAssertTrue(ledger.isCurrent(epoch: 2))
+        XCTAssertFalse(ledger.isCurrent(epoch: 1))
+        XCTAssertTrue(ledger.markUndispatchedRetry("New session draft", epoch: 2))
+        XCTAssertEqual(ledger.undispatchedRetry, "New session draft")
+    }
+
+    func testPrimaryHistoryLoadRespectsObservationSuspensionAndPreAckBeforeHandoff() {
+        var coordinator = ChatHistoryLoadCoordinator()
+
+        // Backgrounding during load suppresses handoff readiness and stops further post-history work.
+        let suspendedGen = coordinator.beginPrimaryLoad()
+        XCTAssertFalse(
+            coordinator.canContinuePrimaryLoad(
+                suspendedGen,
+                taskCancelled: false,
+                isObservationSuspended: true
+            )
+        )
+        let suspendedCleanup = coordinator.finishPrimaryLoad(
+            suspendedGen,
+            completed: true,
+            isObservationSuspended: true,
+            hasActiveSharedPreAckSubmission: false
+        )
+        XCTAssertTrue(suspendedCleanup.clearLoading)
+        XCTAssertFalse(suspendedCleanup.markReadyForHandoff)
+        XCTAssertFalse(suspendedCleanup.allowInitialLoadRetry)
+
+        // Active load while a shared pre-ack submission is still in flight withholds handoff readiness.
+        let preAckGen = coordinator.beginPrimaryLoad()
+        let preAckCleanup = coordinator.finishPrimaryLoad(
+            preAckGen,
+            completed: true,
+            isObservationSuspended: false,
+            hasActiveSharedPreAckSubmission: true
+        )
+        XCTAssertTrue(preAckCleanup.clearLoading)
+        XCTAssertFalse(preAckCleanup.markReadyForHandoff)
+
+        // Active unlocked load with no pending pre-ack marks handoff ready and permits continuation.
+        let activeGen = coordinator.beginPrimaryLoad()
+        XCTAssertTrue(
+            coordinator.canContinuePrimaryLoad(
+                activeGen,
+                taskCancelled: false,
+                isObservationSuspended: false
+            )
+        )
+        let activeCleanup = coordinator.finishPrimaryLoad(
+            activeGen,
+            completed: true,
+            isObservationSuspended: false,
+            hasActiveSharedPreAckSubmission: false
+        )
+        XCTAssertTrue(activeCleanup.clearLoading)
+        XCTAssertTrue(activeCleanup.markReadyForHandoff)
+    }
 }

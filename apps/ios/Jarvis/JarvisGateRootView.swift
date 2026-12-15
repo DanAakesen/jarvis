@@ -162,6 +162,10 @@ private final class JarvisGateModel: ObservableObject {
     @Published private(set) var openedLink: JarvisOpenedURL?
     /// The tapped notification the gate has let through; ContentView opens it.
     @Published private(set) var openedNotification: JarvisOpenedNotification?
+    /// Chat turn recovery lives above ContentView so sign-out, session revocation, and 401 expiry invalidate
+    /// active pre-ack tasks, leases, waiters, and remembered turns synchronously — even when off Chat or before
+    /// `signOutGeneration` recreates ContentView.
+    let chatTurnRecovery = JarvisChatTurnRecoveryStore()
 
     private var heldLink = JarvisHeldLink<JarvisGateItem>()
     private var heldLinkExpiry: Task<Void, Never>?
@@ -528,6 +532,7 @@ private final class JarvisGateModel: ObservableObject {
             await JarvisAppCache.clear()
             JarvisComposition.setAccountAccessSuspended(false)
             contentEpoch += 1
+            chatTurnRecovery.reset(toEpoch: contentEpoch)
             presentation = .lock(.waiting)
             await authenticate()
         } catch {
@@ -545,6 +550,7 @@ private final class JarvisGateModel: ObservableObject {
         openedNotification = nil
         linkAccessMayHaveChanged()
         JarvisComposition.setAccountAccessSuspended(true)
+        chatTurnRecovery.invalidate()
         defer { isSigningOut = false }
         presentation = .loading
         refreshOverlay()
@@ -562,6 +568,7 @@ private final class JarvisGateModel: ObservableObject {
             JarvisSharedNotes.shared.resetSession()
             await JarvisAppCache.clear()
             contentEpoch += 1
+            chatTurnRecovery.reset(toEpoch: contentEpoch)
             signOutGeneration += 1
             watchRevocationNotice = watchRevoked ? nil :
                 "Signed out on this iPhone. Watch revocation could not be confirmed; existing credentials expire within 24 hours. Sign in when online, then sign out again to retry."
@@ -572,6 +579,7 @@ private final class JarvisGateModel: ObservableObject {
     }
 
     func sessionRevoked() {
+        chatTurnRecovery.invalidate()
         Task { await signOut() }
     }
 
@@ -618,6 +626,7 @@ private final class JarvisGateModel: ObservableObject {
         )
         if decision == .signIn {
             JarvisComposition.setAccountAccessSuspended(true)
+            chatTurnRecovery.invalidate()
             presentation = .lock(.signedOut)
             Task { await JarvisWatchBridge.shared.disconnect() }
         }
@@ -755,6 +764,7 @@ struct JarvisGateRootView: View {
                 } else {
                     ContentView(
                         sessionEpoch: model.contentEpoch,
+                        chatTurnRecovery: model.chatTurnRecovery,
                         onColdStartData: coldStartCallback,
                         openedURL: model.openedLink,
                         openedNotification: model.openedNotification

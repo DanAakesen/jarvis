@@ -169,10 +169,10 @@ struct JarvisChatScreen: View {
         .onChange(of: notificationContextError, initial: true) { _, error in
             if let error { model.actionError = error }
         }
-        .task(id: handoff?.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission) ? handoff?.id : nil) {
+        .task(id: isActiveAndUnlocked && (handoff?.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission)) ? handoff?.id : nil) {
             // Observe the root-owned action directly, even when navigation renders
             // Chat before its parent refreshes. Readiness replaces the old 10s poll.
-            guard !Task.isCancelled, let pending = handoff,
+            guard !Task.isCancelled, isActiveAndUnlocked, let pending = handoff,
                   pending.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission) else { return }
             if let photo = pending.mealPhoto {
                 model.addAttachment(name: "Meal.jpg", contentType: "image/jpeg", data: photo)
@@ -333,15 +333,34 @@ struct JarvisChatScreen: View {
             .allowsHitTesting(false)
             .accessibilityHidden(true)
         }
-        .onDisappear {
-            guard expandedChatBlock == nil else { return }
-            replyOpenTask?.cancel()
-            replyOpenTask = nil
-            dictation.stop()
-            model.suspendObservation()
-            model.stopLiveStream()
-            if isScreenSharing { stopScreenSharing() }
+        .onChange(of: navigation.currentDestination) { _, destination in
+            if ChatScreenDeparturePolicy.shouldTeardownOnDestinationChange(
+                isStillOnChatDestination: destination == .chat
+            ) {
+                teardownForDeparture()
+            }
         }
+        .onDisappear {
+            if ChatScreenDeparturePolicy.shouldTeardownOnDisappear(
+                isPresentingExpandedBlock: expandedChatBlock != nil,
+                isPresentingCamera: showsCameraScreen,
+                isStillOnChatDestination: navigation.currentDestination == .chat
+            ) {
+                teardownForDeparture()
+            }
+        }
+    }
+
+    private func teardownForDeparture() {
+        expandedChatBlock = nil
+        showsCameraScreen = false
+        presentedSheet = nil
+        replyOpenTask?.cancel()
+        replyOpenTask = nil
+        dictation.stop()
+        model.suspendObservation()
+        model.stopLiveStream()
+        if isScreenSharing { stopScreenSharing() }
     }
 
     private func activitySheetDismissed() {
@@ -611,7 +630,7 @@ struct JarvisChatScreen: View {
                         isDisabled: isTurnBusy,
                         accessibilityTitle: "Dismiss chat notice"
                     ) {
-                        if model.actionError != nil { model.actionError = nil }
+                        if model.actionError != nil { model.dismissActionError() }
                         else { model.dismissTurnNotice() }
                     }
                 }
