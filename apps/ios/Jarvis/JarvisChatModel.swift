@@ -275,6 +275,7 @@ final class JarvisChatModel: ObservableObject {
     private var stopBackgroundLease: JarvisBackgroundTaskLease?
     private var stopBackgroundLeaseID: UUID?
     private var didLoad = false
+    private var needsPostLoadResumeRecovery = false
     private var fixtureTurnUsed = false
     private var activityRefreshID = UUID()
     let fixtureMode: Bool
@@ -294,6 +295,10 @@ final class JarvisChatModel: ObservableObject {
     func prepareForActiveLoad() {
         guard isSessionValid else { return }
         lifecycle.resumeObservation()
+    }
+
+    func clearInitialReplyTarget() {
+        replyTarget = nil
     }
 
     private func chatCopy(_ key: JarvisChatLocalizationKey) -> String {
@@ -388,7 +393,9 @@ final class JarvisChatModel: ObservableObject {
     }
 
     @discardableResult
-    func loadPrimaryOutcome() async -> ChatWarmOpenOutcome {
+    func loadPrimaryOutcome(
+        onReplyTargetApplied: (@MainActor () -> Void)? = nil
+    ) async -> ChatWarmOpenOutcome {
         guard isSessionValid, !didLoad else { return .supersededOrInvalidated }
         didLoad = true
         guard let client else {
@@ -431,6 +438,7 @@ final class JarvisChatModel: ObservableObject {
             switch await loadReplyTarget(target, generation: generation) {
             case .finished:
                 completedHistoryLoad = true
+                onReplyTargetApplied?()
             case .unavailableOrFailed:
                 completedHistoryLoad = true
                 primaryLoadFailed = true
@@ -445,7 +453,7 @@ final class JarvisChatModel: ObservableObject {
                 guard isSessionValid, historyCoordinator.isCurrentGeneration(generation) else {
                     return .supersededOrInvalidated
                 }
-                guard !Task.isCancelled else { return .interrupted }
+                guard !Task.isCancelled, !lifecycle.isObservationSuspended else { return .interrupted }
                 apply(page, replacing: true)
                 historyPaging.replaceHistory(nextCursor: page.nextCursor)
                 historyError = nil
@@ -470,14 +478,26 @@ final class JarvisChatModel: ObservableObject {
             taskCancelled: Task.isCancelled,
             isObservationSuspended: lifecycle.isObservationSuspended,
             isSessionValid: isSessionValid
-        ) else { return interruptedOrSupersededOutcome(for: generation) }
+        ) else {
+            let outcome = interruptedOrSupersededOutcome(for: generation)
+            if outcome == .interrupted {
+                needsPostLoadResumeRecovery = true
+            }
+            return outcome
+        }
         await waitForSharedPreAckHandoffIfNeeded()
         guard historyCoordinator.canContinuePrimaryLoad(
             generation,
             taskCancelled: Task.isCancelled,
             isObservationSuspended: lifecycle.isObservationSuspended,
             isSessionValid: isSessionValid
-        ) else { return interruptedOrSupersededOutcome(for: generation) }
+        ) else {
+            let outcome = interruptedOrSupersededOutcome(for: generation)
+            if outcome == .interrupted {
+                needsPostLoadResumeRecovery = true
+            }
+            return outcome
+        }
         adoptSharedTurnRecovery()
         syncSharedSubmissionState()
         if hasPendingDispatchedSubmission {
@@ -490,7 +510,13 @@ final class JarvisChatModel: ObservableObject {
             taskCancelled: Task.isCancelled,
             isObservationSuspended: lifecycle.isObservationSuspended,
             isSessionValid: isSessionValid
-        ) else { return interruptedOrSupersededOutcome(for: generation) }
+        ) else {
+            let outcome = interruptedOrSupersededOutcome(for: generation)
+            if outcome == .interrupted {
+                needsPostLoadResumeRecovery = true
+            }
+            return outcome
+        }
         if !hasActiveSharedPreAckSubmission {
             isReadyForHandoff = true
         }
@@ -499,8 +525,10 @@ final class JarvisChatModel: ObservableObject {
             return .supersededOrInvalidated
         }
         guard !Task.isCancelled, !lifecycle.isObservationSuspended else {
+            needsPostLoadResumeRecovery = true
             return .interrupted
         }
+        needsPostLoadResumeRecovery = false
         return primaryLoadFailed ? .unavailableOrFailed : .completed
     }
 
@@ -513,9 +541,10 @@ final class JarvisChatModel: ObservableObject {
         Task { _ = try? await client.piWarm() }
     }
 
-    func retryHistory() async {
+    func retryHistory(onReplyTargetApplied: (@MainActor () -> Void)? = nil) async {
         guard isSessionValid, let client else { return }
         let generation = beginHistoryLoad()
+        let previousError = historyError
         isLoading = true
         historyError = nil
         defer {
@@ -523,7 +552,21 @@ final class JarvisChatModel: ObservableObject {
             if historyCoordinator.isCurrentGeneration(generation) { isLoading = false }
         }
         if let target = retryReplyTarget {
-            await loadReplyTarget(target, generation: generation)
+            switch await loadReplyTarget(target, generation: generation) {
+            case .finished:
+                onReplyTargetApplied?()
+            case .unavailableOrFailed:
+                // `loadReplyTarget` already updated `historyError`, `actionError`, and `retryReplyTarget`.
+                break
+            case .interrupted:
+                if isSessionValid,
+                   historyCoordinator.isCurrentGeneration(generation),
+                   historyError == nil {
+                    historyError = previousError
+                }
+            case .supersededOrInvalidated:
+                break
+            }
             return
         }
         do {
@@ -788,6 +831,7 @@ final class JarvisChatModel: ObservableObject {
                 fetchPage: { limit, before in
                     guard !Task.isCancelled,
                           self.isSessionValid,
+                          !self.lifecycle.isObservationSuspended,
                           self.historyCoordinator.isCurrentGeneration(generation) else {
                         throw CancellationError()
                     }
@@ -798,6 +842,7 @@ final class JarvisChatModel: ObservableObject {
                 applyPage: { page, replacing, older, updatedPaging in
                     guard !Task.isCancelled,
                           self.isSessionValid,
+                          !self.lifecycle.isObservationSuspended,
                           self.historyCoordinator.isCurrentGeneration(generation) else { return false }
                     self.apply(page, replacing: replacing, older: older)
                     self.historyPaging = updatedPaging
@@ -807,7 +852,7 @@ final class JarvisChatModel: ObservableObject {
             guard isSessionValid, historyCoordinator.isCurrentGeneration(generation) else {
                 return .supersededOrInvalidated
             }
-            guard !Task.isCancelled else { return .interrupted }
+            guard !Task.isCancelled, !lifecycle.isObservationSuspended else { return .interrupted }
             switch resolution {
             case .found:
                 retryReplyTarget = nil
@@ -1244,6 +1289,7 @@ final class JarvisChatModel: ObservableObject {
         syncSharedSubmissionState()
         guard lifecycle.isObservationSuspended
             || lifecycle.needsRecoveryOnResume
+            || needsPostLoadResumeRecovery
             || hasActiveSharedPreAckSubmission
             || sendTask?.isCancelled == true else {
             return
@@ -1265,7 +1311,7 @@ final class JarvisChatModel: ObservableObject {
     }
 
     private func performResume() async {
-        _ = await ChatResumeCoordinator.run(
+        let outcome = await ChatResumeCoordinator.run(
             isSessionValid: { self.isSessionValid },
             isObservationSuspended: { self.lifecycle.isObservationSuspended },
             isSending: { self.lifecycle.isSending },
@@ -1305,6 +1351,12 @@ final class JarvisChatModel: ObservableObject {
                 await self.refreshActivity()
             }
         )
+        if outcome != .aborted,
+           isSessionValid,
+           !Task.isCancelled,
+           !lifecycle.isObservationSuspended {
+            needsPostLoadResumeRecovery = false
+        }
     }
 
     func suspendObservation() {
@@ -1342,6 +1394,9 @@ final class JarvisChatModel: ObservableObject {
         }
         guard !isSessionInvalidated else { return }
         isSessionInvalidated = true
+        needsPostLoadResumeRecovery = false
+        replyTarget = nil
+        retryReplyTarget = nil
         turnAcceptance?.finish()
         turnAcceptance = nil
         acceptedTurnID?.cancel()

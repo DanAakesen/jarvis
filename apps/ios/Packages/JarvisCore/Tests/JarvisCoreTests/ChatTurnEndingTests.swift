@@ -2503,4 +2503,531 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(harness.acknowledgedRevisions, [2], "Teardown must prevent acknowledgement of unwinding reply(3)")
         XCTAssertFalse(harness.orchestrator.hasInFlightRun)
     }
+
+    @MainActor
+    private final class ColdOpenTestState {
+        var openingReplyTarget: String?
+        var replyOpenRevision: Int
+        var acknowledgedRevisions: [Int] = []
+        var appliedTargetIDs: [String] = []
+        var openedKinds: [ChatWarmOpenKind] = []
+        var historyCoordinator = ChatHistoryLoadCoordinator()
+        var didLoad = false
+        var modelReplyTarget: String?
+        var needsPostLoadResumeRecovery = false
+        var isActiveSession = true
+        var isObservationSuspended = false
+        var isSessionInvalidated = false
+        var postLoadResumeCount = 0
+        var coldAttempts = 0
+        var remountLoadedPlainHistory = false
+
+        init(openingReplyTarget: String?, replyOpenRevision: Int) {
+            self.openingReplyTarget = openingReplyTarget
+            self.replyOpenRevision = replyOpenRevision
+            self.modelReplyTarget = openingReplyTarget
+        }
+
+        func acknowledge(_ revision: Int) {
+            acknowledgedRevisions.append(revision)
+            if replyOpenRevision == revision {
+                openingReplyTarget = nil
+            }
+        }
+    }
+
+    @MainActor
+    func testColdOpenReplyInterruptionAfterTargetAppliedAcknowledgesOnceAndPreventsTabReturnResurrection() async {
+        // Simulates ContentView.openingReplyTarget + ChatWarmOpenOrchestrator + ChatHistoryLoadCoordinator.
+        let state = ColdOpenTestState(openingReplyTarget: "reply-1", replyOpenRevision: 1)
+        let orchestrator = ChatWarmOpenOrchestrator(initialReplyRevision: 1, initialProactiveRevision: 0)
+        let postLoadGate = WarmOpenGate()
+
+        let coldResume = Task<Bool, Never> { @MainActor in
+            await orchestrator.runActiveResume(
+                isActiveSession: { state.isActiveSession },
+                isObservationSuspended: { state.isObservationSuspended },
+                isSessionInvalidated: { state.isSessionInvalidated },
+                hasReplyTarget: { state.openingReplyTarget != nil },
+                currentReplyRevision: { state.replyOpenRevision },
+                beforeDrain: {
+                    guard !state.didLoad else { return true }
+                    let outcome = await orchestrator.runColdPrimaryLoad(
+                        isSessionInvalidated: { state.isSessionInvalidated },
+                        hasReplyTarget: { state.openingReplyTarget != nil },
+                        currentReplyRevision: { state.replyOpenRevision },
+                        clearInitialReplyTarget: { state.modelReplyTarget = nil },
+                        loadPrimary: { onReplyTargetApplied in
+                            state.didLoad = true
+                            let generation = state.historyCoordinator.beginPrimaryLoad()
+                            var completedHistoryLoad = false
+                            let initialTarget = state.modelReplyTarget
+                            defer {
+                                let cleanup = state.historyCoordinator.finishPrimaryLoad(
+                                    generation,
+                                    completed: completedHistoryLoad,
+                                    isObservationSuspended: state.isObservationSuspended,
+                                    hasActiveSharedPreAckSubmission: false,
+                                    isSessionValid: !state.isSessionInvalidated
+                                )
+                                if cleanup.allowInitialLoadRetry {
+                                    state.didLoad = false
+                                    if state.modelReplyTarget == nil, let initialTarget {
+                                        state.modelReplyTarget = initialTarget
+                                    }
+                                }
+                            }
+                            if let target = state.modelReplyTarget {
+                                state.modelReplyTarget = nil
+                                state.appliedTargetIDs.append(target)
+                                completedHistoryLoad = true
+                                onReplyTargetApplied()
+                            }
+                            state.historyCoordinator.endPrimaryLoad(generation)
+                            // Pause during post-load reattach/refresh await (Build 232 interruption window).
+                            await postLoadGate.enterAndWaitForRelease()
+                            guard state.historyCoordinator.canContinuePrimaryLoad(
+                                generation,
+                                taskCancelled: Task.isCancelled,
+                                isObservationSuspended: state.isObservationSuspended,
+                                isSessionValid: !state.isSessionInvalidated
+                            ) else {
+                                state.needsPostLoadResumeRecovery = true
+                                return .interrupted
+                            }
+                            state.needsPostLoadResumeRecovery = false
+                            return .completed
+                        },
+                        onReplyAcknowledged: { state.acknowledge($0) }
+                    )
+                    return outcome == .completed || outcome == .unavailableOrFailed
+                },
+                perform: { _ in .completed },
+                onReplyAcknowledged: { state.acknowledge($0) }
+            )
+        }
+
+        // Wait until target page/focus have been applied and execution is inside the post-load await.
+        await postLoadGate.waitUntilEntered()
+        XCTAssertEqual(state.appliedTargetIDs, ["reply-1"])
+        XCTAssertEqual(state.acknowledgedRevisions, [1], "Valid cold target application must acknowledge immediately once")
+        XCTAssertNil(state.openingReplyTarget, "ContentView.openingReplyTarget must clear at valid target application")
+
+        // Interrupt during post-load await (background/inactive).
+        state.isActiveSession = false
+        state.isObservationSuspended = true
+        orchestrator.cancelForInactivity()
+        postLoadGate.release()
+        let firstContinued = await coldResume.value
+        XCTAssertFalse(firstContinued)
+        XCTAssertTrue(state.didLoad, "Completed target load keeps didLoad true after post-load interruption")
+        XCTAssertNil(state.modelReplyTarget)
+        XCTAssertTrue(state.needsPostLoadResumeRecovery)
+        XCTAssertNil(orchestrator.coordinator.pendingOpen)
+
+        // Resume active session: should complete post-load recovery without re-loading or re-acknowledging target.
+        state.isActiveSession = true
+        state.isObservationSuspended = false
+        let resumed = await orchestrator.runActiveResume(
+            isActiveSession: { state.isActiveSession },
+            isObservationSuspended: { state.isObservationSuspended },
+            isSessionInvalidated: { state.isSessionInvalidated },
+            hasReplyTarget: { state.openingReplyTarget != nil },
+            currentReplyRevision: { state.replyOpenRevision },
+            beforeDrain: {
+                XCTAssertTrue(state.didLoad)
+                if state.needsPostLoadResumeRecovery {
+                    state.postLoadResumeCount += 1
+                    state.needsPostLoadResumeRecovery = false
+                }
+                return true
+            },
+            perform: { _ in
+                XCTFail("No warm open should run on resume after cold target was already applied")
+                return .completed
+            },
+            onReplyAcknowledged: { state.acknowledge($0) }
+        )
+        XCTAssertTrue(resumed)
+        XCTAssertEqual(state.postLoadResumeCount, 1)
+        XCTAssertEqual(state.appliedTargetIDs, ["reply-1"])
+        XCTAssertEqual(state.acknowledgedRevisions, [1], "Resume after post-application interruption must never duplicate acknowledgement")
+
+        // Leave Chat tab and remount Chat later: openingReplyTarget is already nil, so old target never resurrects.
+        orchestrator.teardown()
+        let remountOrchestrator = ChatWarmOpenOrchestrator(
+            initialReplyRevision: state.replyOpenRevision,
+            initialProactiveRevision: 0
+        )
+        state.modelReplyTarget = state.openingReplyTarget
+        let remounted = await remountOrchestrator.runActiveResume(
+            isActiveSession: { true },
+            isObservationSuspended: { false },
+            isSessionInvalidated: { false },
+            hasReplyTarget: { state.openingReplyTarget != nil },
+            currentReplyRevision: { state.replyOpenRevision },
+            beforeDrain: {
+                let outcome = await remountOrchestrator.runColdPrimaryLoad(
+                    isSessionInvalidated: { false },
+                    hasReplyTarget: { state.openingReplyTarget != nil },
+                    currentReplyRevision: { state.replyOpenRevision },
+                    clearInitialReplyTarget: { state.modelReplyTarget = nil },
+                    loadPrimary: { onReplyTargetApplied in
+                        if let target = state.modelReplyTarget {
+                            state.appliedTargetIDs.append(target)
+                            onReplyTargetApplied()
+                        } else {
+                            state.remountLoadedPlainHistory = true
+                        }
+                        return .completed
+                    },
+                    onReplyAcknowledged: { state.acknowledge($0) }
+                )
+                return outcome == .completed
+            },
+            perform: { _ in .completed },
+            onReplyAcknowledged: { state.acknowledge($0) }
+        )
+        XCTAssertTrue(remounted)
+        XCTAssertTrue(state.remountLoadedPlainHistory)
+        XCTAssertEqual(state.appliedTargetIDs, ["reply-1"], "Tab return must never reopen the already-applied cold notification")
+        XCTAssertEqual(state.acknowledgedRevisions, [1])
+    }
+
+    @MainActor
+    func testColdOpenReplyPreApplicationInterruptionRetriesSerializedAndSupersessionClearsStaleColdTarget() async {
+        // Part A: pre-application interruption leaves target unacknowledged, resets didLoad, and retries serialized on resume.
+        let stateA = ColdOpenTestState(openingReplyTarget: "reply-1", replyOpenRevision: 1)
+        let orchestratorA = ChatWarmOpenOrchestrator(initialReplyRevision: 1, initialProactiveRevision: 0)
+        let fetchGateA = WarmOpenGate()
+
+        let attempt1 = Task<Bool, Never> { @MainActor in
+            await orchestratorA.runActiveResume(
+                isActiveSession: { stateA.isActiveSession },
+                isObservationSuspended: { false },
+                isSessionInvalidated: { false },
+                hasReplyTarget: { stateA.openingReplyTarget != nil },
+                currentReplyRevision: { stateA.replyOpenRevision },
+                beforeDrain: {
+                    guard !stateA.didLoad else { return true }
+                    let outcome = await orchestratorA.runColdPrimaryLoad(
+                        isSessionInvalidated: { false },
+                        hasReplyTarget: { stateA.openingReplyTarget != nil },
+                        currentReplyRevision: { stateA.replyOpenRevision },
+                        clearInitialReplyTarget: { stateA.modelReplyTarget = nil },
+                        loadPrimary: { onReplyTargetApplied in
+                            stateA.coldAttempts += 1
+                            stateA.didLoad = true
+                            let generation = stateA.historyCoordinator.beginPrimaryLoad()
+                            var completedHistoryLoad = false
+                            let initialTarget = stateA.modelReplyTarget
+                            defer {
+                                let cleanup = stateA.historyCoordinator.finishPrimaryLoad(
+                                    generation,
+                                    completed: completedHistoryLoad,
+                                    isObservationSuspended: false,
+                                    hasActiveSharedPreAckSubmission: false,
+                                    isSessionValid: true
+                                )
+                                if cleanup.allowInitialLoadRetry {
+                                    stateA.didLoad = false
+                                    if stateA.modelReplyTarget == nil, let initialTarget {
+                                        stateA.modelReplyTarget = initialTarget
+                                    }
+                                }
+                            }
+                            if let target = stateA.modelReplyTarget {
+                                stateA.modelReplyTarget = nil
+                                await fetchGateA.enterAndWaitForRelease()
+                                guard !Task.isCancelled else { return .interrupted }
+                                stateA.appliedTargetIDs.append(target)
+                                completedHistoryLoad = true
+                                onReplyTargetApplied()
+                            }
+                            return .completed
+                        },
+                        onReplyAcknowledged: { stateA.acknowledge($0) }
+                    )
+                    return outcome == .completed
+                },
+                perform: { _ in .completed },
+                onReplyAcknowledged: { stateA.acknowledge($0) }
+            )
+        }
+
+        await fetchGateA.waitUntilEntered()
+        // Rapid inactive -> active while attempt 1 is still fetching before application.
+        stateA.isActiveSession = false
+        orchestratorA.cancelForInactivity()
+        stateA.isActiveSession = true
+
+        let attempt2 = Task<Bool, Never> { @MainActor in
+            await orchestratorA.runActiveResume(
+                isActiveSession: { stateA.isActiveSession },
+                isObservationSuspended: { false },
+                isSessionInvalidated: { false },
+                hasReplyTarget: { stateA.openingReplyTarget != nil },
+                currentReplyRevision: { stateA.replyOpenRevision },
+                beforeDrain: {
+                    guard !stateA.didLoad else { return true }
+                    let outcome = await orchestratorA.runColdPrimaryLoad(
+                        isSessionInvalidated: { false },
+                        hasReplyTarget: { stateA.openingReplyTarget != nil },
+                        currentReplyRevision: { stateA.replyOpenRevision },
+                        clearInitialReplyTarget: { stateA.modelReplyTarget = nil },
+                        loadPrimary: { onReplyTargetApplied in
+                            stateA.coldAttempts += 1
+                            stateA.didLoad = true
+                            let generation = stateA.historyCoordinator.beginPrimaryLoad()
+                            var completedHistoryLoad = false
+                            let initialTarget = stateA.modelReplyTarget
+                            defer {
+                                let cleanup = stateA.historyCoordinator.finishPrimaryLoad(
+                                    generation,
+                                    completed: completedHistoryLoad,
+                                    isObservationSuspended: false,
+                                    hasActiveSharedPreAckSubmission: false,
+                                    isSessionValid: true
+                                )
+                                if cleanup.allowInitialLoadRetry {
+                                    stateA.didLoad = false
+                                    if stateA.modelReplyTarget == nil, let initialTarget {
+                                        stateA.modelReplyTarget = initialTarget
+                                    }
+                                }
+                            }
+                            if let target = stateA.modelReplyTarget {
+                                stateA.modelReplyTarget = nil
+                                stateA.appliedTargetIDs.append(target)
+                                completedHistoryLoad = true
+                                onReplyTargetApplied()
+                            }
+                            return .completed
+                        },
+                        onReplyAcknowledged: { stateA.acknowledge($0) }
+                    )
+                    return outcome == .completed
+                },
+                perform: { _ in .completed },
+                onReplyAcknowledged: { stateA.acknowledge($0) }
+            )
+        }
+
+        await Task.yield()
+        XCTAssertEqual(stateA.coldAttempts, 1, "Retry must wait for pre-application interrupted cold load to unwind")
+        XCTAssertTrue(stateA.acknowledgedRevisions.isEmpty, "Pre-application interruption must never acknowledge")
+        XCTAssertEqual(stateA.openingReplyTarget, "reply-1")
+
+        fetchGateA.release()
+        let continued1 = await attempt1.value
+        let continued2 = await attempt2.value
+        XCTAssertFalse(continued1)
+        XCTAssertTrue(continued2)
+        XCTAssertEqual(stateA.coldAttempts, 2)
+        XCTAssertEqual(stateA.appliedTargetIDs, ["reply-1"])
+        XCTAssertEqual(stateA.acknowledgedRevisions, [1], "Serialized retry must acknowledge cold target strictly once")
+        XCTAssertNil(stateA.openingReplyTarget)
+
+        // Part B: pre-application interruption followed by newer reply (rev 2) while inactive clears stale cold target.
+        let stateB = ColdOpenTestState(openingReplyTarget: "reply-old", replyOpenRevision: 1)
+        let orchestratorB = ChatWarmOpenOrchestrator(initialReplyRevision: 1, initialProactiveRevision: 0)
+
+        // Newer reply arrives while inactive after pre-application interruption (didLoad still false).
+        stateB.openingReplyTarget = "reply-new"
+        stateB.replyOpenRevision = 2
+        XCTAssertTrue(orchestratorB.noteReplyRevision(2, hasTarget: true))
+
+        let resumedB = await orchestratorB.runActiveResume(
+            isActiveSession: { true },
+            isObservationSuspended: { false },
+            isSessionInvalidated: { false },
+            hasReplyTarget: { stateB.openingReplyTarget != nil },
+            currentReplyRevision: { stateB.replyOpenRevision },
+            beforeDrain: {
+                let outcome = await orchestratorB.runColdPrimaryLoad(
+                    isSessionInvalidated: { false },
+                    hasReplyTarget: { stateB.openingReplyTarget != nil },
+                    currentReplyRevision: { stateB.replyOpenRevision },
+                    clearInitialReplyTarget: { stateB.modelReplyTarget = nil },
+                    loadPrimary: { onReplyTargetApplied in
+                        if let stale = stateB.modelReplyTarget {
+                            stateB.appliedTargetIDs.append(stale)
+                            onReplyTargetApplied()
+                        }
+                        return .completed
+                    },
+                    onReplyAcknowledged: { stateB.acknowledge($0) }
+                )
+                return outcome == .completed
+            },
+            perform: { kind in
+                if case .reply = kind, let target = stateB.openingReplyTarget {
+                    stateB.appliedTargetIDs.append(target)
+                }
+                return .completed
+            },
+            onReplyAcknowledged: { stateB.acknowledge($0) }
+        )
+        XCTAssertTrue(resumedB)
+        XCTAssertEqual(stateB.appliedTargetIDs, ["reply-new"], "Superseded cold target must be cleared and never loaded")
+        XCTAssertEqual(stateB.acknowledgedRevisions, [2], "Only the newer warm reply revision must be acknowledged once")
+        XCTAssertNil(stateB.openingReplyTarget)
+
+        // Part C: pre-application interruption followed by equal-revision proactive (rev 1) clears stale cold target.
+        let stateC = ColdOpenTestState(openingReplyTarget: "reply-old", replyOpenRevision: 1)
+        let orchestratorC = ChatWarmOpenOrchestrator(initialReplyRevision: 1, initialProactiveRevision: 0)
+        stateC.openingReplyTarget = nil
+        XCTAssertTrue(orchestratorC.noteProactiveRevision(1))
+
+        let resumedC = await orchestratorC.runActiveResume(
+            isActiveSession: { true },
+            isObservationSuspended: { false },
+            isSessionInvalidated: { false },
+            hasReplyTarget: { stateC.openingReplyTarget != nil },
+            currentReplyRevision: { stateC.replyOpenRevision },
+            beforeDrain: {
+                let outcome = await orchestratorC.runColdPrimaryLoad(
+                    isSessionInvalidated: { false },
+                    hasReplyTarget: { stateC.openingReplyTarget != nil },
+                    currentReplyRevision: { stateC.replyOpenRevision },
+                    clearInitialReplyTarget: { stateC.modelReplyTarget = nil },
+                    loadPrimary: { onReplyTargetApplied in
+                        if stateC.modelReplyTarget != nil {
+                            XCTFail("Stale cold target must be cleared before load when proactive superseded it")
+                            onReplyTargetApplied()
+                        }
+                        return .completed
+                    },
+                    onReplyAcknowledged: { stateC.acknowledge($0) }
+                )
+                return outcome == .completed
+            },
+            perform: { kind in
+                stateC.openedKinds.append(kind)
+                return .completed
+            },
+            onReplyAcknowledged: { stateC.acknowledge($0) }
+        )
+        XCTAssertTrue(resumedC)
+        XCTAssertEqual(stateC.openedKinds, [.proactive(revision: 1)])
+        XCTAssertTrue(stateC.acknowledgedRevisions.isEmpty, "Proactive supersession must never acknowledge superseded cold reply")
+    }
+
+    @MainActor
+    func testColdOpenReplyRejectsAcknowledgementOnErrorStaleGenerationSupersessionAndInvalidationWhileRetrySucceedsOnce() async {
+        // 1. Error / unavailable does not acknowledge; subsequent manual Retry acknowledges strictly once.
+        let errorState = ColdOpenTestState(openingReplyTarget: "reply-1", replyOpenRevision: 1)
+        let orchestratorError = ChatWarmOpenOrchestrator(initialReplyRevision: 1, initialProactiveRevision: 0)
+
+        let failedOutcome = await orchestratorError.runColdPrimaryLoad(
+            isSessionInvalidated: { false },
+            hasReplyTarget: { errorState.openingReplyTarget != nil },
+            currentReplyRevision: { errorState.replyOpenRevision },
+            clearInitialReplyTarget: { errorState.modelReplyTarget = nil },
+            loadPrimary: { _ in .unavailableOrFailed },
+            onReplyAcknowledged: { errorState.acknowledge($0) }
+        )
+        XCTAssertEqual(failedOutcome, .unavailableOrFailed)
+        XCTAssertEqual(errorState.modelReplyTarget, "reply-1")
+        XCTAssertTrue(errorState.acknowledgedRevisions.isEmpty, "Failed/unavailable cold reply load must never acknowledge")
+        XCTAssertEqual(errorState.openingReplyTarget, "reply-1")
+
+        let retryAck = orchestratorError.acknowledgeColdReplyIfCurrent(
+            isSessionInvalidated: { false },
+            hasReplyTarget: { errorState.openingReplyTarget != nil },
+            currentReplyRevision: { errorState.replyOpenRevision },
+            onReplyAcknowledged: { errorState.acknowledge($0) }
+        )
+        XCTAssertEqual(retryAck, 1)
+        XCTAssertEqual(errorState.acknowledgedRevisions, [1])
+        XCTAssertNil(errorState.openingReplyTarget)
+        // Second acknowledgement is strictly rejected.
+        let duplicateAck = orchestratorError.acknowledgeColdReplyIfCurrent(
+            isSessionInvalidated: { false },
+            hasReplyTarget: { true },
+            currentReplyRevision: { errorState.replyOpenRevision },
+            onReplyAcknowledged: { errorState.acknowledge($0) }
+        )
+        XCTAssertNil(duplicateAck)
+        XCTAssertEqual(errorState.acknowledgedRevisions, [1])
+
+        // 2. Stale generation (manual Retry replaces generation in flight) never acknowledges cold target.
+        let genState = ColdOpenTestState(openingReplyTarget: "reply-1", replyOpenRevision: 1)
+        let orchestratorGen = ChatWarmOpenOrchestrator(initialReplyRevision: 1, initialProactiveRevision: 0)
+        let genGate = WarmOpenGate()
+
+        let staleColdTask = Task<ChatWarmOpenOutcome, Never> { @MainActor in
+            await orchestratorGen.runColdPrimaryLoad(
+                isSessionInvalidated: { false },
+                hasReplyTarget: { true },
+                currentReplyRevision: { 1 },
+                clearInitialReplyTarget: {},
+                loadPrimary: { onReplyTargetApplied in
+                    let gen = genState.historyCoordinator.beginPrimaryLoad()
+                    await genGate.enterAndWaitForRelease()
+                    guard genState.historyCoordinator.isCurrentGeneration(gen) else {
+                        return .supersededOrInvalidated
+                    }
+                    onReplyTargetApplied()
+                    return .completed
+                },
+                onReplyAcknowledged: { genState.acknowledge($0) }
+            )
+        }
+        await genGate.waitUntilEntered()
+        let retryGen = genState.historyCoordinator.beginPrimaryLoad()
+        genGate.release()
+        let staleOutcome = await staleColdTask.value
+        XCTAssertEqual(staleOutcome, .supersededOrInvalidated)
+        XCTAssertTrue(genState.historyCoordinator.isCurrentGeneration(retryGen))
+        XCTAssertTrue(genState.acknowledgedRevisions.isEmpty, "Stale generation must never acknowledge")
+
+        // 3. In-flight supersession by newer proactive blocks acknowledgement even if callback fires.
+        let proactiveState = ColdOpenTestState(openingReplyTarget: "reply-1", replyOpenRevision: 1)
+        let orchestratorProactive = ChatWarmOpenOrchestrator(initialReplyRevision: 1, initialProactiveRevision: 0)
+        let proactiveGate = WarmOpenGate()
+        let proactiveColdTask = Task<ChatWarmOpenOutcome, Never> { @MainActor in
+            await orchestratorProactive.runColdPrimaryLoad(
+                isSessionInvalidated: { false },
+                hasReplyTarget: { true },
+                currentReplyRevision: { 1 },
+                clearInitialReplyTarget: {},
+                loadPrimary: { onReplyTargetApplied in
+                    await proactiveGate.enterAndWaitForRelease()
+                    onReplyTargetApplied()
+                    return .completed
+                },
+                onReplyAcknowledged: { proactiveState.acknowledge($0) }
+            )
+        }
+        await proactiveGate.waitUntilEntered()
+        XCTAssertTrue(orchestratorProactive.noteProactiveRevision(1))
+        proactiveGate.release()
+        _ = await proactiveColdTask.value
+        XCTAssertTrue(proactiveState.acknowledgedRevisions.isEmpty, "In-flight proactive supersession must block cold reply acknowledgement")
+
+        // 4. Session invalidation / sign-out blocks acknowledgement even if callback fires.
+        let invalidState = ColdOpenTestState(openingReplyTarget: "reply-1", replyOpenRevision: 1)
+        let orchestratorInvalid = ChatWarmOpenOrchestrator(initialReplyRevision: 1, initialProactiveRevision: 0)
+        let invalidGate = WarmOpenGate()
+        let invalidColdTask = Task<ChatWarmOpenOutcome, Never> { @MainActor in
+            await orchestratorInvalid.runColdPrimaryLoad(
+                isSessionInvalidated: { invalidState.isSessionInvalidated },
+                hasReplyTarget: { true },
+                currentReplyRevision: { 1 },
+                clearInitialReplyTarget: {},
+                loadPrimary: { onReplyTargetApplied in
+                    await invalidGate.enterAndWaitForRelease()
+                    onReplyTargetApplied()
+                    return .supersededOrInvalidated
+                },
+                onReplyAcknowledged: { invalidState.acknowledge($0) }
+            )
+        }
+        await invalidGate.waitUntilEntered()
+        invalidState.isSessionInvalidated = true
+        invalidGate.release()
+        _ = await invalidColdTask.value
+        XCTAssertTrue(invalidState.acknowledgedRevisions.isEmpty, "Sign-out / session invalidation must block cold reply acknowledgement")
+    }
 }

@@ -247,22 +247,18 @@ struct JarvisChatScreen: View {
                     chatModel.warmPiIfNeeded()
                     if !chatModel.hasLoaded {
                         chatModel.prepareForActiveLoad()
-                        let initialReplyRevision = context.replyOpenRevision
-                        let initialSequence = orchestrator.coordinator.latestSequence
-                        let hasInitialReplyTarget = context.replyTarget != nil
-                        let outcome = await chatModel.loadPrimaryOutcome()
-                        if hasInitialReplyTarget,
-                           outcome == .completed,
-                           chatModel.hasValidSession,
-                           let acknowledged = orchestrator.acknowledgeInitialReplyIfCurrent(
-                               revision: initialReplyRevision,
-                               initialSequence: initialSequence,
-                               currentRevision: context.replyOpenRevision,
-                               hasTarget: context.replyTarget != nil,
-                               completed: true
-                           ) {
-                            context.onReplyTargetOpened?(acknowledged)
-                        }
+                        let outcome = await orchestrator.runColdPrimaryLoad(
+                            isSessionInvalidated: { !chatModel.hasValidSession },
+                            hasReplyTarget: { context.replyTarget != nil },
+                            currentReplyRevision: { context.replyOpenRevision },
+                            clearInitialReplyTarget: { chatModel.clearInitialReplyTarget() },
+                            loadPrimary: { onReplyTargetApplied in
+                                await chatModel.loadPrimaryOutcome(onReplyTargetApplied: onReplyTargetApplied)
+                            },
+                            onReplyAcknowledged: { acknowledged in
+                                context.onReplyTargetOpened?(acknowledged)
+                            }
+                        )
                         guard outcome == .completed || outcome == .unavailableOrFailed,
                               !Task.isCancelled,
                               context.isActiveSession,
@@ -464,6 +460,25 @@ struct JarvisChatScreen: View {
         warmOpenContext.onReplyTargetOpened = onReplyTargetOpened
     }
 
+    private func retryHistory() {
+        syncWarmOpenContext()
+        let context = warmOpenContext
+        let chatModel = model
+        let orchestrator = warmOpenOrchestrator
+        Task {
+            await chatModel.retryHistory {
+                _ = orchestrator.acknowledgeColdReplyIfCurrent(
+                    isSessionInvalidated: { !chatModel.hasValidSession },
+                    hasReplyTarget: { context.replyTarget != nil },
+                    currentReplyRevision: { context.replyOpenRevision },
+                    onReplyAcknowledged: { acknowledged in
+                        context.onReplyTargetOpened?(acknowledged)
+                    }
+                )
+            }
+        }
+    }
+
     private func scheduleWarmOpenIfReady() {
         syncWarmOpenContext()
         let context = warmOpenContext
@@ -551,7 +566,7 @@ struct JarvisChatScreen: View {
                     title: "Retry",
                     isDisabled: model.fixtureMode,
                     hint: model.fixtureMode ? "Retry is unavailable with fixture data." : ""
-                ) { Task { await model.retryHistory() } }
+                ) { retryHistory() }
                 )
             )
             .jarvisPageHeader { chatHeader }
@@ -570,7 +585,7 @@ struct JarvisChatScreen: View {
                                         title: "Retry",
                                         isDisabled: model.fixtureMode,
                                         hint: model.fixtureMode ? "Retry is unavailable with fixture data." : ""
-                                    ) { Task { await model.retryHistory() } }
+                                    ) { retryHistory() }
                                 }
                             }
                             if model.hasOlderMessages {

@@ -73,6 +73,7 @@ public struct ChatWarmOpenRequest: Equatable, Sendable {
 /// cross-kind restoration and acknowledgement are rejected in both directions, and a completed reply target is
 /// acknowledged strictly once.
 public struct ChatWarmOpenCoordinator: Equatable, Sendable {
+    public let initialReplyRevision: Int
     public private(set) var replyTracker: ChatReplyOpenTracker
     public private(set) var handledProactiveRevision: Int
     public private(set) var pendingOpen: ChatWarmOpenKind?
@@ -84,10 +85,17 @@ public struct ChatWarmOpenCoordinator: Equatable, Sendable {
     private var lastObservedProactiveRevision: Int
 
     public init(initialReplyRevision: Int, initialProactiveRevision: Int) {
+        self.initialReplyRevision = initialReplyRevision
         replyTracker = ChatReplyOpenTracker(initialRevision: initialReplyRevision)
         handledProactiveRevision = initialProactiveRevision
         lastObservedReplyRevision = initialReplyRevision
         lastObservedProactiveRevision = initialProactiveRevision
+    }
+
+    /// True while no newer warm reply/proactive notification or teardown has superseded the mount's
+    /// initial cold-open sequence.
+    public var isInitialColdOpenCurrent: Bool {
+        latestSequence == 0 && pendingOpen == nil
     }
 
     @discardableResult
@@ -289,6 +297,71 @@ public final class ChatWarmOpenOrchestrator {
             hasTarget: hasTarget,
             completed: completed
         )
+    }
+
+    /// Acknowledges this mount's initial cold reply open strictly once when it is still the active,
+    /// unsuperseded initial sequence (no newer warm reply/proactive revision or teardown), the session
+    /// is valid, and the current target prop still matches the initial cold reply revision.
+    @discardableResult
+    public func acknowledgeColdReplyIfCurrent(
+        isSessionInvalidated: () -> Bool,
+        hasReplyTarget: () -> Bool,
+        currentReplyRevision: () -> Int,
+        onReplyAcknowledged: (Int) -> Void
+    ) -> Int? {
+        guard !isSessionInvalidated(),
+              let acknowledged = coordinator.acknowledgeInitialReplyIfCurrent(
+                  revision: coordinator.initialReplyRevision,
+                  initialSequence: 0,
+                  currentRevision: currentReplyRevision(),
+                  hasTarget: hasReplyTarget(),
+                  completed: true
+              ) else {
+            return nil
+        }
+        onReplyAcknowledged(acknowledged)
+        return acknowledged
+    }
+
+    /// Coordinates one cold primary load (including an optional initial cold reply target) through the
+    /// orchestrator's cross-kind sequence and single-acknowledgement tracker.
+    ///
+    /// - If a newer warm reply or proactive revision already arrived before this cold load starts
+    ///   (for example while inactive after an earlier pre-application interruption), the stale initial
+    ///   cold target is cleared via `clearInitialReplyTarget` so it can never load or falsely acknowledge
+    ///   the newer revision.
+    /// - When the initial cold reply target's history page and focus (or definitive missing state) are
+    ///   validly applied (`onReplyTargetApplied`), the orchestrator acknowledges that exact initial
+    ///   revision strictly once immediately — before post-load reattach/activity awaits — so an
+    ///   interruption during those post-load awaits never leaves `ContentView.openingReplyTarget` stale.
+    /// - If interrupted before `onReplyTargetApplied` runs (or on failure, stale generation, supersession,
+    ///   or session invalidation), nothing is acknowledged so a pre-application interruption retries cleanly
+    ///   on the next active resume.
+    @discardableResult
+    public func runColdPrimaryLoad(
+        isSessionInvalidated: @escaping @MainActor @Sendable () -> Bool,
+        hasReplyTarget: @escaping @MainActor @Sendable () -> Bool,
+        currentReplyRevision: @escaping @MainActor @Sendable () -> Int,
+        clearInitialReplyTarget: @escaping @MainActor @Sendable () -> Void,
+        loadPrimary: @escaping @MainActor @Sendable (_ onReplyTargetApplied: @escaping @MainActor @Sendable () -> Void) async -> ChatWarmOpenOutcome,
+        onReplyAcknowledged: @escaping @MainActor @Sendable (Int) -> Void
+    ) async -> ChatWarmOpenOutcome {
+        let initialColdCurrent = coordinator.isInitialColdOpenCurrent
+        let hasInitialTarget = initialColdCurrent
+            && hasReplyTarget()
+            && currentReplyRevision() == coordinator.initialReplyRevision
+        if !initialColdCurrent {
+            clearInitialReplyTarget()
+        }
+        return await loadPrimary { [weak self] in
+            guard let self, hasInitialTarget else { return }
+            _ = self.acknowledgeColdReplyIfCurrent(
+                isSessionInvalidated: isSessionInvalidated,
+                hasReplyTarget: hasReplyTarget,
+                currentReplyRevision: currentReplyRevision,
+                onReplyAcknowledged: onReplyAcknowledged
+            )
+        }
     }
 
     /// Cancels in-flight warm-open work when the scene becomes inactive or backgrounded while retaining
