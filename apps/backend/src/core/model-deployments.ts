@@ -7,6 +7,7 @@ import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
 import {
   accountResourceIdPattern,
   armApiVersion,
+  fallbackModelCatalogue,
   inferCapabilities,
   isSafeArmUrl,
   readBoundedJson,
@@ -154,6 +155,33 @@ export interface ArmAccountModel {
   readonly skus: readonly ArmAccountModelSku[];
 }
 
+export interface ArmDeploymentSkuMeta {
+  readonly tier?: string;
+  readonly size?: string;
+  readonly family?: string;
+}
+
+export interface ArmDeploymentModelMeta {
+  readonly publisher?: string;
+  readonly source?: string;
+  readonly sourceAccount?: string;
+}
+
+export interface ArmDeploymentCapacitySettings {
+  readonly designatedCapacity?: number;
+  readonly priority?: number;
+}
+
+export interface ArmDeploymentPreservedSettings {
+  readonly tags?: Readonly<Record<string, string>>;
+  readonly skuMeta?: ArmDeploymentSkuMeta;
+  readonly modelMeta?: ArmDeploymentModelMeta;
+  readonly dynamicThrottlingEnabled?: boolean;
+  readonly spilloverDeploymentName?: string;
+  readonly parentDeploymentName?: string;
+  readonly capacitySettings?: ArmDeploymentCapacitySettings;
+}
+
 export interface ArmDeploymentRecord {
   readonly name: string;
   readonly etag?: string;
@@ -165,6 +193,9 @@ export interface ArmDeploymentRecord {
   readonly provisioningState: string;
   readonly versionUpgradeOption?: DeploymentVersionUpgradeOption;
   readonly raiPolicyName?: string;
+  readonly preserved?: ArmDeploymentPreservedSettings;
+  readonly hasUnpreservedWritableFields?: boolean;
+  readonly hasUnpreservedSkuFields?: boolean;
 }
 
 export interface ArmModelSkuCapacity {
@@ -193,6 +224,7 @@ export interface ArmDeploymentUpdateRequest {
   readonly capacity: number;
   readonly versionUpgradeOption?: DeploymentVersionUpgradeOption;
   readonly raiPolicyName?: string;
+  readonly preserved?: ArmDeploymentPreservedSettings;
 }
 
 export interface ModelDeploymentClient {
@@ -221,6 +253,14 @@ export interface PendingModelDeployment<T> {
   readonly completion: Promise<T>;
 }
 
+export interface DeleteModelDeploymentOptions {
+  readonly confirm?: <T>(
+    summary: string,
+    action: () => Promise<T>,
+    signal?: AbortSignal,
+  ) => Promise<T>;
+}
+
 export interface ModelDeploymentWorkflow {
   readDeploymentOptions?(filter?: DeploymentOptionsFilter, signal?: AbortSignal): Promise<DeploymentOptionsResponse>;
   startCreate(input: CreateModelDeploymentInput, signal?: AbortSignal): Promise<PendingModelDeployment<AcceptedModelDeployment>>;
@@ -232,14 +272,14 @@ export interface ModelDeploymentWorkflow {
   startDelete(
     name: string,
     signal?: AbortSignal,
-    options?: { readonly alreadyConfirmed?: boolean },
+    options?: DeleteModelDeploymentOptions,
   ): Promise<PendingModelDeployment<{ name: string; status: 'accepted' }>>;
   create(input: CreateModelDeploymentInput, signal?: AbortSignal): Promise<AcceptedModelDeployment>;
   update?(name: string, input: UpdateModelDeploymentInput, signal?: AbortSignal): Promise<AcceptedModelDeployment>;
   delete(
     name: string,
     signal?: AbortSignal,
-    options?: { readonly alreadyConfirmed?: boolean },
+    options?: DeleteModelDeploymentOptions,
   ): Promise<{ name: string; status: 'accepted' }>;
 }
 
@@ -339,6 +379,62 @@ function parseArmAccountModel(raw: unknown): ArmAccountModel | null {
   };
 }
 
+const knownDeploymentTopKeys = new Set([
+  'id', 'name', 'type', 'etag', 'systemData', 'sku', 'properties', 'tags',
+]);
+const knownSkuKeys = new Set(['name', 'capacity', 'tier', 'size', 'family']);
+const knownSkuTiers = new Set(['Free', 'Basic', 'Standard', 'Premium', 'Enterprise']);
+const knownDeploymentModelKeys = new Set([
+  'format', 'name', 'version', 'publisher', 'source', 'sourceAccount', 'callRateLimit',
+]);
+const knownDeploymentPropertyKeys = new Set([
+  'model',
+  'versionUpgradeOption',
+  'raiPolicyName',
+  'dynamicThrottlingEnabled',
+  'spilloverDeploymentName',
+  'parentDeploymentName',
+  'capacitySettings',
+  // Server-computed / read-only properties in ARM 2025-06-01
+  'provisioningState',
+  'callRateLimit',
+  'capabilities',
+  'rateLimits',
+  'currentCapacity',
+]);
+const knownCapacitySettingKeys = new Set(['designatedCapacity', 'priority']);
+
+function toSafeWholeUnits(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > Number.MAX_SAFE_INTEGER) {
+    return undefined;
+  }
+  const floored = Math.floor(value);
+  if (!Number.isSafeInteger(floored) || floored < 0) return undefined;
+  return floored === 0 ? 0 : floored;
+}
+
+function toSafeRemainingWholeUnits(limit: unknown, current: unknown): number | undefined {
+  if (typeof limit !== 'number' || !Number.isFinite(limit) || limit < 0 || limit > Number.MAX_SAFE_INTEGER ||
+      typeof current !== 'number' || !Number.isFinite(current) || current < 0 || current > Number.MAX_SAFE_INTEGER) {
+    return undefined;
+  }
+  const remaining = limit - current;
+  if (remaining <= 0) return 0;
+  return toSafeWholeUnits(remaining);
+}
+
+function parseOptionalStringField(
+  value: unknown,
+  onInvalid: () => void,
+): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') {
+    onInvalid();
+    return undefined;
+  }
+  return value.length > 0 ? value : undefined;
+}
+
 function parseArmDeploymentRecord(raw: unknown): ArmDeploymentRecord | null {
   if (!isObject(raw)) return null;
   const properties = raw.properties;
@@ -357,15 +453,169 @@ function parseArmDeploymentRecord(raw: unknown): ArmDeploymentRecord | null {
       typeof capacity !== 'number' || !Number.isSafeInteger(capacity) || capacity < 0) {
     return null;
   }
+
+  let hasUnpreservedWritableFields = false;
+  let hasUnpreservedSkuFields = false;
+  const markUnpreserved = () => { hasUnpreservedWritableFields = true; };
+  const markUnpreservedSku = () => {
+    hasUnpreservedSkuFields = true;
+    hasUnpreservedWritableFields = true;
+  };
+
+  for (const [key, value] of Object.entries(raw)) {
+    if (value !== undefined && value !== null && !knownDeploymentTopKeys.has(key)) {
+      markUnpreserved();
+    }
+  }
+  for (const [key, value] of Object.entries(sku)) {
+    if (value !== undefined && value !== null && !knownSkuKeys.has(key)) {
+      markUnpreservedSku();
+    }
+  }
+  for (const [key, value] of Object.entries(properties.model)) {
+    if (value !== undefined && value !== null && !knownDeploymentModelKeys.has(key)) {
+      markUnpreserved();
+    }
+  }
+  for (const [key, value] of Object.entries(properties)) {
+    if (value !== undefined && value !== null && !knownDeploymentPropertyKeys.has(key)) {
+      markUnpreserved();
+    }
+  }
+
   const provisioningState = typeof properties.provisioningState === 'string' && properties.provisioningState.length > 0
     ? properties.provisioningState
     : 'Unknown';
-  const versionUpgradeOption = isVersionUpgradeOption(properties.versionUpgradeOption)
-    ? properties.versionUpgradeOption
-    : undefined;
-  const raiPolicyName = typeof properties.raiPolicyName === 'string' && properties.raiPolicyName.length > 0
-    ? properties.raiPolicyName
-    : undefined;
+
+  let versionUpgradeOption: DeploymentVersionUpgradeOption | undefined;
+  if (properties.versionUpgradeOption !== undefined && properties.versionUpgradeOption !== null) {
+    if (isVersionUpgradeOption(properties.versionUpgradeOption)) {
+      versionUpgradeOption = properties.versionUpgradeOption;
+    } else {
+      markUnpreserved();
+    }
+  }
+
+  const raiPolicyName = parseOptionalStringField(properties.raiPolicyName, markUnpreserved);
+
+  let tags: Record<string, string> | undefined;
+  if (raw.tags !== undefined && raw.tags !== null) {
+    if (isObject(raw.tags)) {
+      const entries = Object.entries(raw.tags);
+      if (entries.every(([, value]) => typeof value === 'string')) {
+        if (entries.length > 0) {
+          tags = Object.fromEntries(entries as [string, string][]);
+        }
+      } else {
+        markUnpreserved();
+      }
+    } else {
+      markUnpreserved();
+    }
+  }
+
+  let skuTier: string | undefined;
+  if (sku.tier !== undefined && sku.tier !== null) {
+    if (typeof sku.tier === 'string' && knownSkuTiers.has(sku.tier)) {
+      skuTier = sku.tier;
+    } else {
+      markUnpreservedSku();
+    }
+  }
+  const skuSize = parseOptionalStringField(sku.size, markUnpreservedSku);
+  const skuFamily = parseOptionalStringField(sku.family, markUnpreservedSku);
+  const skuMeta: ArmDeploymentSkuMeta | undefined =
+    skuTier !== undefined || skuSize !== undefined || skuFamily !== undefined
+      ? {
+        ...(skuTier !== undefined ? { tier: skuTier } : {}),
+        ...(skuSize !== undefined ? { size: skuSize } : {}),
+        ...(skuFamily !== undefined ? { family: skuFamily } : {}),
+      }
+      : undefined;
+
+  const modelPublisher = parseOptionalStringField(properties.model.publisher, markUnpreserved);
+  const modelSource = parseOptionalStringField(properties.model.source, markUnpreserved);
+  const modelSourceAccount = parseOptionalStringField(properties.model.sourceAccount, markUnpreserved);
+  const modelMeta: ArmDeploymentModelMeta | undefined =
+    modelPublisher !== undefined || modelSource !== undefined || modelSourceAccount !== undefined
+      ? {
+        ...(modelPublisher !== undefined ? { publisher: modelPublisher } : {}),
+        ...(modelSource !== undefined ? { source: modelSource } : {}),
+        ...(modelSourceAccount !== undefined ? { sourceAccount: modelSourceAccount } : {}),
+      }
+      : undefined;
+
+  let dynamicThrottlingEnabled: boolean | undefined;
+  if (properties.dynamicThrottlingEnabled !== undefined && properties.dynamicThrottlingEnabled !== null) {
+    if (typeof properties.dynamicThrottlingEnabled === 'boolean') {
+      dynamicThrottlingEnabled = properties.dynamicThrottlingEnabled;
+    } else {
+      markUnpreserved();
+    }
+  }
+
+  const spilloverDeploymentName = parseOptionalStringField(properties.spilloverDeploymentName, markUnpreserved);
+  const parentDeploymentName = parseOptionalStringField(properties.parentDeploymentName, markUnpreserved);
+
+  let capacitySettings: ArmDeploymentCapacitySettings | undefined;
+  if (properties.capacitySettings !== undefined && properties.capacitySettings !== null) {
+    if (isObject(properties.capacitySettings)) {
+      let valid = true;
+      for (const [key, value] of Object.entries(properties.capacitySettings)) {
+        if (value !== undefined && value !== null && !knownCapacitySettingKeys.has(key)) {
+          valid = false;
+        }
+      }
+      const rawDesignated = properties.capacitySettings.designatedCapacity;
+      const rawPriority = properties.capacitySettings.priority;
+      let designatedCapacity: number | undefined;
+      let priority: number | undefined;
+      if (rawDesignated !== undefined && rawDesignated !== null) {
+        if (typeof rawDesignated === 'number' && Number.isSafeInteger(rawDesignated) && rawDesignated >= 0) {
+          designatedCapacity = rawDesignated;
+        } else {
+          valid = false;
+        }
+      }
+      if (rawPriority !== undefined && rawPriority !== null) {
+        if (typeof rawPriority === 'number' && Number.isSafeInteger(rawPriority) && rawPriority >= 0) {
+          priority = rawPriority;
+        } else {
+          valid = false;
+        }
+      }
+      if (!valid) {
+        markUnpreserved();
+      } else if (designatedCapacity !== undefined || priority !== undefined) {
+        capacitySettings = {
+          ...(designatedCapacity !== undefined ? { designatedCapacity } : {}),
+          ...(priority !== undefined ? { priority } : {}),
+        };
+      }
+    } else {
+      markUnpreserved();
+    }
+  }
+
+  const preserved: ArmDeploymentPreservedSettings | undefined =
+    tags !== undefined ||
+    skuMeta !== undefined ||
+    modelMeta !== undefined ||
+    dynamicThrottlingEnabled !== undefined ||
+    spilloverDeploymentName !== undefined ||
+    parentDeploymentName !== undefined ||
+    capacitySettings !== undefined
+      ? {
+        ...(tags !== undefined ? { tags } : {}),
+        ...(skuMeta !== undefined ? { skuMeta } : {}),
+        ...(modelMeta !== undefined ? { modelMeta } : {}),
+        ...(dynamicThrottlingEnabled !== undefined ? { dynamicThrottlingEnabled } : {}),
+        ...(spilloverDeploymentName !== undefined ? { spilloverDeploymentName } : {}),
+        ...(parentDeploymentName !== undefined ? { parentDeploymentName } : {}),
+        ...(capacitySettings !== undefined ? { capacitySettings } : {}),
+      }
+      : undefined;
+
   const etag = typeof raw.etag === 'string' && raw.etag.length > 0 ? raw.etag : undefined;
   return {
     name,
@@ -378,6 +628,9 @@ function parseArmDeploymentRecord(raw: unknown): ArmDeploymentRecord | null {
     provisioningState,
     ...(versionUpgradeOption ? { versionUpgradeOption } : {}),
     ...(raiPolicyName ? { raiPolicyName } : {}),
+    ...(preserved ? { preserved } : {}),
+    ...(hasUnpreservedWritableFields ? { hasUnpreservedWritableFields: true } : {}),
+    ...(hasUnpreservedSkuFields ? { hasUnpreservedSkuFields: true } : {}),
   };
 }
 
@@ -385,10 +638,10 @@ function parseArmModelSkuCapacity(raw: unknown): ArmModelSkuCapacity | null {
   if (!isObject(raw) || !isObject(raw.properties)) return null;
   const location = raw.location;
   const skuName = raw.properties.skuName;
-  const availableCapacity = raw.properties.availableCapacity;
+  const availableCapacity = toSafeWholeUnits(raw.properties.availableCapacity);
   if (typeof location !== 'string' || !safeLocationPattern.test(location) ||
       typeof skuName !== 'string' || !safeSkuPattern.test(skuName) ||
-      typeof availableCapacity !== 'number' || !Number.isFinite(availableCapacity) || availableCapacity < 0) {
+      availableCapacity === undefined) {
     return null;
   }
   return { location, skuName, availableCapacity };
@@ -658,14 +911,10 @@ export function createArmModelDeploymentClient({
         const remaining = new Map<string, number>();
         for (const entry of raw) {
           if (!isObject(entry) || !isObject(entry.name) || typeof entry.name.value !== 'string') continue;
-          const limit = typeof entry.limit === 'number' && Number.isFinite(entry.limit) && entry.limit >= 0
-            ? entry.limit
-            : undefined;
-          const current = typeof entry.currentValue === 'number' && Number.isFinite(entry.currentValue) && entry.currentValue >= 0
-            ? entry.currentValue
-            : undefined;
-          if (limit !== undefined && current !== undefined) {
-            remaining.set(entry.name.value.toLowerCase(), Math.max(0, limit - current));
+          if (typeof entry.status === 'string' && entry.status.toLowerCase() === 'unknown') continue;
+          const remainingUnits = toSafeRemainingWholeUnits(entry.limit, entry.currentValue);
+          if (remainingUnits !== undefined) {
+            remaining.set(entry.name.value.toLowerCase(), remainingUnits);
           }
         }
         return remaining;
@@ -716,26 +965,66 @@ export function createArmModelDeploymentClient({
     },
 
     update(request, signal) {
+      const skuPayload: Record<string, unknown> = {
+        name: request.sku,
+        capacity: request.capacity,
+        ...(request.preserved?.skuMeta?.tier !== undefined ? { tier: request.preserved.skuMeta.tier } : {}),
+        ...(request.preserved?.skuMeta?.size !== undefined ? { size: request.preserved.skuMeta.size } : {}),
+        ...(request.preserved?.skuMeta?.family !== undefined ? { family: request.preserved.skuMeta.family } : {}),
+      };
       if (request.mode === 'sku_only') {
         return writeRequest('PATCH', request.name, {
-          sku: { name: request.sku, capacity: request.capacity },
+          sku: skuPayload,
         }, signal);
       }
+      const modelPayload: Record<string, unknown> = {
+        format: request.format,
+        name: request.model,
+        version: request.version,
+        ...(request.preserved?.modelMeta?.publisher !== undefined
+          ? { publisher: request.preserved.modelMeta.publisher }
+          : {}),
+        ...(request.preserved?.modelMeta?.source !== undefined
+          ? { source: request.preserved.modelMeta.source }
+          : {}),
+        ...(request.preserved?.modelMeta?.sourceAccount !== undefined
+          ? { sourceAccount: request.preserved.modelMeta.sourceAccount }
+          : {}),
+      };
+      const propertiesPayload: Record<string, unknown> = {
+        model: modelPayload,
+        ...(request.versionUpgradeOption !== undefined
+          ? { versionUpgradeOption: request.versionUpgradeOption }
+          : {}),
+        ...(request.raiPolicyName !== undefined
+          ? { raiPolicyName: request.raiPolicyName }
+          : {}),
+        ...(request.preserved?.dynamicThrottlingEnabled !== undefined
+          ? { dynamicThrottlingEnabled: request.preserved.dynamicThrottlingEnabled }
+          : {}),
+        ...(request.preserved?.spilloverDeploymentName !== undefined
+          ? { spilloverDeploymentName: request.preserved.spilloverDeploymentName }
+          : {}),
+        ...(request.preserved?.parentDeploymentName !== undefined
+          ? { parentDeploymentName: request.preserved.parentDeploymentName }
+          : {}),
+        ...(request.preserved?.capacitySettings !== undefined
+          ? {
+            capacitySettings: {
+              ...(request.preserved.capacitySettings.designatedCapacity !== undefined
+                ? { designatedCapacity: request.preserved.capacitySettings.designatedCapacity }
+                : {}),
+              ...(request.preserved.capacitySettings.priority !== undefined
+                ? { priority: request.preserved.capacitySettings.priority }
+                : {}),
+            },
+          }
+          : {}),
+      };
       return writeRequest('PUT', request.name, {
-        sku: { name: request.sku, capacity: request.capacity },
-        properties: {
-          model: {
-            format: request.format,
-            name: request.model,
-            version: request.version,
-          },
-          ...(request.versionUpgradeOption !== undefined
-            ? { versionUpgradeOption: request.versionUpgradeOption }
-            : {}),
-          ...(request.raiPolicyName !== undefined
-            ? { raiPolicyName: request.raiPolicyName }
-            : {}),
-        },
+        ...(request.preserved?.tags !== undefined ? { tags: { ...request.preserved.tags } } : {}),
+        sku: skuPayload,
+        properties: propertiesPayload,
       }, signal);
     },
 
@@ -898,7 +1187,7 @@ function computeEditableFields(
   const currentModel = sameModelVersions.find((entry) => entry.version === deployment.version);
   const currentSku = currentModel?.skus.find((sku) => sku.name.toLowerCase() === deployment.sku.toLowerCase());
 
-  if (currentSku) {
+  if (currentSku && !deployment.hasUnpreservedSkuFields) {
     const hasMultipleAllowed = currentSku.allowedValues !== undefined && currentSku.allowedValues.length > 1;
     const hasRange = currentSku.minCapacity !== undefined &&
       currentSku.maxCapacity !== undefined &&
@@ -908,20 +1197,22 @@ function computeEditableFields(
     }
   }
 
-  const hasAlternativeVersion = sameModelVersions.some((entry) =>
-    entry.version !== deployment.version &&
-    entry.skus.some((sku) => sku.name.toLowerCase() === deployment.sku.toLowerCase()));
-  if (hasAlternativeVersion) {
-    fields.push('version');
-  }
+  if (!deployment.hasUnpreservedWritableFields) {
+    const hasAlternativeVersion = sameModelVersions.some((entry) =>
+      entry.version !== deployment.version &&
+      entry.skus.some((sku) => sku.name.toLowerCase() === deployment.sku.toLowerCase()));
+    if (hasAlternativeVersion) {
+      fields.push('version');
+    }
 
-  const isOpenAi = deployment.format?.toLowerCase() === 'openai';
-  if (deployment.versionUpgradeOption !== undefined || isOpenAi) {
-    fields.push('versionUpgradeOption');
-  }
+    const isOpenAi = deployment.format?.toLowerCase() === 'openai';
+    if (deployment.versionUpgradeOption !== undefined || isOpenAi) {
+      fields.push('versionUpgradeOption');
+    }
 
-  if (contentFilters && contentFilters.length > 0 && (deployment.raiPolicyName !== undefined || isOpenAi)) {
-    fields.push('raiPolicyName');
+    if (contentFilters && contentFilters.length > 0 && (deployment.raiPolicyName !== undefined || isOpenAi)) {
+      fields.push('raiPolicyName');
+    }
   }
 
   return fields;
@@ -966,6 +1257,58 @@ function formatUpdateSummary(
   return `Update deployment ${current.name} (model ${current.model}): ${changes.join(', ')} (resulting: ${resulting.join(', ')}).`;
 }
 
+function stringRecordEqual(
+  left: Readonly<Record<string, string>> | undefined,
+  right: Readonly<Record<string, string>> | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every((key) => Object.hasOwn(right, key) && left[key] === right[key]);
+}
+
+function skuMetaEqual(
+  left: ArmDeploymentSkuMeta | undefined,
+  right: ArmDeploymentSkuMeta | undefined,
+): boolean {
+  return left?.tier === right?.tier &&
+    left?.size === right?.size &&
+    left?.family === right?.family;
+}
+
+function modelMetaEqual(
+  left: ArmDeploymentModelMeta | undefined,
+  right: ArmDeploymentModelMeta | undefined,
+): boolean {
+  return left?.publisher === right?.publisher &&
+    left?.source === right?.source &&
+    left?.sourceAccount === right?.sourceAccount;
+}
+
+function capacitySettingsEqual(
+  left: ArmDeploymentCapacitySettings | undefined,
+  right: ArmDeploymentCapacitySettings | undefined,
+): boolean {
+  return left?.designatedCapacity === right?.designatedCapacity &&
+    left?.priority === right?.priority;
+}
+
+function preservedSettingsEqual(
+  left: ArmDeploymentPreservedSettings | undefined,
+  right: ArmDeploymentPreservedSettings | undefined,
+): boolean {
+  if (left === right) return true;
+  return stringRecordEqual(left?.tags, right?.tags) &&
+    skuMetaEqual(left?.skuMeta, right?.skuMeta) &&
+    modelMetaEqual(left?.modelMeta, right?.modelMeta) &&
+    left?.dynamicThrottlingEnabled === right?.dynamicThrottlingEnabled &&
+    left?.spilloverDeploymentName === right?.spilloverDeploymentName &&
+    left?.parentDeploymentName === right?.parentDeploymentName &&
+    capacitySettingsEqual(left?.capacitySettings, right?.capacitySettings);
+}
+
 function deploymentMatchesExpected(
   live: ArmDeploymentRecord,
   expected: {
@@ -976,9 +1319,10 @@ function deploymentMatchesExpected(
     readonly capacity: number;
     readonly versionUpgradeOption?: DeploymentVersionUpgradeOption;
     readonly raiPolicyName?: string;
+    readonly preserved?: ArmDeploymentPreservedSettings;
   },
 ): boolean {
-  if (live.name !== expected.name) return false;
+  if (live.name.toLowerCase() !== expected.name.toLowerCase()) return false;
   if (live.model.toLowerCase() !== expected.model.toLowerCase()) return false;
   if (live.version !== expected.version) return false;
   if (live.sku.toLowerCase() !== expected.sku.toLowerCase()) return false;
@@ -989,18 +1333,59 @@ function deploymentMatchesExpected(
   if (expected.raiPolicyName !== undefined && live.raiPolicyName !== expected.raiPolicyName) {
     return false;
   }
+  const preserved = expected.preserved;
+  if (preserved) {
+    if (preserved.tags !== undefined && !stringRecordEqual(live.preserved?.tags, preserved.tags)) {
+      return false;
+    }
+    if (preserved.skuMeta !== undefined && !skuMetaEqual(live.preserved?.skuMeta, preserved.skuMeta)) {
+      return false;
+    }
+    if (preserved.modelMeta !== undefined && !modelMetaEqual(live.preserved?.modelMeta, preserved.modelMeta)) {
+      return false;
+    }
+    if (preserved.dynamicThrottlingEnabled !== undefined &&
+        live.preserved?.dynamicThrottlingEnabled !== preserved.dynamicThrottlingEnabled) {
+      return false;
+    }
+    if (preserved.spilloverDeploymentName !== undefined &&
+        live.preserved?.spilloverDeploymentName !== preserved.spilloverDeploymentName) {
+      return false;
+    }
+    if (preserved.parentDeploymentName !== undefined &&
+        live.preserved?.parentDeploymentName !== preserved.parentDeploymentName) {
+      return false;
+    }
+    if (preserved.capacitySettings !== undefined &&
+        !capacitySettingsEqual(live.preserved?.capacitySettings, preserved.capacitySettings)) {
+      return false;
+    }
+  }
   return true;
 }
 
 function deploymentDrifted(snapshot: ArmDeploymentRecord, live: ArmDeploymentRecord): boolean {
-  if (snapshot.etag !== undefined && live.etag !== snapshot.etag) return true;
-  return snapshot.model !== live.model ||
+  if (snapshot.etag !== live.etag) return true;
+  if (snapshot.provisioningState !== live.provisioningState) return true;
+  if (Boolean(snapshot.hasUnpreservedWritableFields) !== Boolean(live.hasUnpreservedWritableFields)) return true;
+  if (Boolean(snapshot.hasUnpreservedSkuFields) !== Boolean(live.hasUnpreservedSkuFields)) return true;
+  return snapshot.name !== live.name ||
+    snapshot.model !== live.model ||
     snapshot.format !== live.format ||
     snapshot.version !== live.version ||
     snapshot.sku !== live.sku ||
     snapshot.capacity !== live.capacity ||
     snapshot.versionUpgradeOption !== live.versionUpgradeOption ||
-    snapshot.raiPolicyName !== live.raiPolicyName;
+    snapshot.raiPolicyName !== live.raiPolicyName ||
+    !preservedSettingsEqual(snapshot.preserved, live.preserved);
+}
+
+function catalogueDeploymentDrifted(snapshot: ModelDeployment, live: ModelDeployment): boolean {
+  return snapshot.name !== live.name ||
+    snapshot.model !== live.model ||
+    snapshot.version !== live.version ||
+    snapshot.sku !== live.sku ||
+    snapshot.capacity !== live.capacity;
 }
 
 function parseCreateInputMode(input: CreateModelDeploymentInput): 'by_name' | 'detailed' {
@@ -1075,17 +1460,63 @@ function requireLegacyModel(catalogue: ModelCatalogue, model: string): void {
   }
 }
 
+function parseStoredRoleModelName(rawValue: unknown): string | undefined {
+  if (rawValue === undefined || rawValue === null) return undefined;
+  const text = String(rawValue).trim();
+  if (!text) return undefined;
+  try {
+    const parsed = JSON.parse(text);
+    if (typeof parsed === 'string' && parsed.trim().length > 0) {
+      return parsed.trim();
+    }
+    return undefined;
+  } catch {
+    return text;
+  }
+}
+
+async function readProtectedDeploymentNames(
+  settingsStore: SettingsStore,
+  catalogue?: ModelCatalogue,
+): Promise<ReadonlySet<string>> {
+  let rawValues: Record<string, unknown>;
+  try {
+    rawValues = await settingsStore.read();
+  } catch {
+    throw new ModelDeploymentError(503, 'Model role settings are unavailable.', 'unavailable');
+  }
+  const snapshotStore: SettingsStore = {
+    read: async () => rawValues,
+    write: settingsStore.write,
+  };
+  const effective = await readSettings(snapshotStore, catalogue ?? fallbackModelCatalogue());
+  const protectedNames = new Set<string>([routineModel.toLowerCase()]);
+  for (const role of foundryProtectedRoles) {
+    protectedNames.add(effective.roles[role].model.toLowerCase());
+    const storedModel = parseStoredRoleModelName(rawValues[`roles.${role}.model`]);
+    if (storedModel) protectedNames.add(storedModel.toLowerCase());
+  }
+  const storedChatModel = parseStoredRoleModelName(rawValues['roles.chat.model']);
+  if (!storedChatModel) {
+    const legacyChatModel = parseStoredRoleModelName(rawValues['jarvis.model']);
+    if (legacyChatModel) protectedNames.add(legacyChatModel.toLowerCase());
+  }
+  return protectedNames;
+}
+
 function requireUnusedDeploymentFromCatalogue(
   catalogue: ModelCatalogue,
-  settings: Awaited<ReturnType<typeof readSettings>>,
+  protectedNames: ReadonlySet<string>,
   name: string,
 ): ModelDeployment {
   if (!isArmCatalogue(catalogue)) {
     throw new ModelDeploymentError(503, 'The live Foundry model catalogue is unavailable.', 'unavailable');
   }
-  const deployment = catalogue.deployments.find((candidate) => candidate.name === name);
+  const deployment = catalogue.deployments.find(
+    (candidate) => candidate.name.toLowerCase() === name.toLowerCase(),
+  );
   if (!deployment) throw new ModelDeploymentError(404, 'Foundry model deployment not found.', 'not_found');
-  if (name === routineModel || foundryProtectedRoles.some((role) => settings.roles[role].model === name)) {
+  if (protectedNames.has(name.toLowerCase()) || protectedNames.has(deployment.name.toLowerCase())) {
     throw new ModelDeploymentError(409, 'This deployment is selected by a model role and cannot be deleted.', 'conflict');
   }
   return deployment;
@@ -1093,19 +1524,21 @@ function requireUnusedDeploymentFromCatalogue(
 
 function requireUnusedDeploymentRecord(
   deployments: readonly ArmDeploymentRecord[],
-  settings: Awaited<ReturnType<typeof readSettings>>,
+  protectedNames: ReadonlySet<string>,
   name: string,
 ): ArmDeploymentRecord {
-  const deployment = deployments.find((candidate) => candidate.name === name);
+  const deployment = deployments.find(
+    (candidate) => candidate.name.toLowerCase() === name.toLowerCase(),
+  );
   if (!deployment) throw new ModelDeploymentError(404, 'Foundry model deployment not found.', 'not_found');
   if (activeTransitionStates.has(deployment.provisioningState)) {
     throw new ModelDeploymentError(
       409,
-      `Deployment ${name} is currently ${deployment.provisioningState} and cannot be deleted right now.`,
+      `Deployment ${deployment.name} is currently ${deployment.provisioningState} and cannot be deleted right now.`,
       'conflict',
     );
   }
-  if (name === routineModel || foundryProtectedRoles.some((role) => settings.roles[role].model === name)) {
+  if (protectedNames.has(name.toLowerCase()) || protectedNames.has(deployment.name.toLowerCase())) {
     throw new ModelDeploymentError(409, 'This deployment is selected by a model role and cannot be deleted.', 'conflict');
   }
   return deployment;
@@ -1130,7 +1563,7 @@ export function createModelDeploymentWorkflow({
     summary: string,
     signal: AbortSignal | undefined,
     action: () => Promise<T>,
-    options?: { readonly alreadyConfirmed?: boolean },
+    options?: DeleteModelDeploymentOptions,
   ): PendingModelDeployment<T> {
     const key = name.toLowerCase();
     if (pending.has(key)) {
@@ -1138,7 +1571,7 @@ export function createModelDeploymentWorkflow({
     }
     pending.add(key);
     const completion = Promise.resolve()
-      .then(() => (options?.alreadyConfirmed ? action() : confirm('model_deployment', summary, action, signal)))
+      .then(() => (options?.confirm ? options.confirm(summary, action, signal) : confirm('model_deployment', summary, action, signal)))
       .finally(() => pending.delete(key));
     void completion.catch(() => undefined);
     return { name, completion };
@@ -1242,7 +1675,13 @@ export function createModelDeploymentWorkflow({
     let availableCapacity: number | undefined;
     let regions: readonly string[] | undefined;
     if (capacities) {
-      const matchingSku = capacities.filter((entry) => entry.skuName.toLowerCase() === sku.name.toLowerCase());
+      const matchingSku = capacities
+        .filter((entry) => entry.skuName.toLowerCase() === sku.name.toLowerCase())
+        .map((entry) => {
+          const whole = toSafeWholeUnits(entry.availableCapacity);
+          return whole === undefined ? null : { location: entry.location, availableCapacity: whole };
+        })
+        .filter((entry): entry is { readonly location: string; readonly availableCapacity: number } => entry !== null);
       if (region) {
         const local = matchingSku.find((entry) => entry.location.toLowerCase() === region.toLowerCase());
         if (local) availableCapacity = local.availableCapacity;
@@ -1254,9 +1693,10 @@ export function createModelDeploymentWorkflow({
         regions = availableRegions;
       }
     }
-    const quotaRemaining = sku.usageName && usagesByName
+    const rawQuotaRemaining = sku.usageName && usagesByName
       ? usagesByName.get(sku.usageName.toLowerCase())
       : undefined;
+    const quotaRemaining = toSafeWholeUnits(rawQuotaRemaining);
     return {
       ...(availableCapacity !== undefined ? { availableCapacity } : {}),
       ...(quotaRemaining !== undefined ? { quotaRemaining } : {}),
@@ -1557,15 +1997,32 @@ export function createModelDeploymentWorkflow({
     requestedFields: readonly EditableDeploymentField[],
     context: Awaited<ReturnType<typeof readDiscoveryContext>>,
   ): { readonly current: ArmDeploymentRecord; readonly target: ArmDeploymentUpdateRequest } {
-    const current = context.deployments.find((d) => d.name === name);
+    const current = context.deployments.find((d) => d.name.toLowerCase() === name.toLowerCase());
     if (!current) {
       throw new ModelDeploymentError(404, 'Foundry model deployment not found.', 'not_found');
     }
     if (current.provisioningState !== 'Succeeded') {
       throw new ModelDeploymentError(
         409,
-        `Deployment ${name} is in state ${current.provisioningState} and cannot be edited right now.`,
+        `Deployment ${current.name} is in state ${current.provisioningState} and cannot be edited right now.`,
         'conflict',
+      );
+    }
+    const requestsPropertyEdit = requestedFields.some(
+      (field) => field === 'version' || field === 'versionUpgradeOption' || field === 'raiPolicyName',
+    );
+    if (requestsPropertyEdit && current.hasUnpreservedWritableFields) {
+      throw new ModelDeploymentError(
+        422,
+        `Deployment ${current.name} has additional Azure settings that cannot be safely preserved in an update.`,
+        'unsupported_field',
+      );
+    }
+    if (requestedFields.includes('capacity') && current.hasUnpreservedSkuFields) {
+      throw new ModelDeploymentError(
+        422,
+        `Deployment ${current.name} has additional Azure SKU settings that cannot be safely preserved in an update.`,
+        'unsupported_field',
       );
     }
     const editable = computeEditableFields(current, context.compatibleModels, context.contentFilters);
@@ -1573,7 +2030,7 @@ export function createModelDeploymentWorkflow({
       if (!editable.includes(field)) {
         throw new ModelDeploymentError(
           422,
-          `Field ${field} is not editable for deployment ${name}.`,
+          `Field ${field} is not editable for deployment ${current.name}.`,
           'unsupported_field',
         );
       }
@@ -1603,7 +2060,7 @@ export function createModelDeploymentWorkflow({
     if (!targetFormat) {
       throw new ModelDeploymentError(
         422,
-        `Model format for deployment ${name} could not be verified.`,
+        `Model format for deployment ${current.name} could not be verified.`,
         'unsupported_field',
       );
     }
@@ -1640,7 +2097,7 @@ export function createModelDeploymentWorkflow({
       if (!supportedUpgrade?.includes(patch.versionUpgradeOption)) {
         throw new ModelDeploymentError(
           422,
-          `versionUpgradeOption ${patch.versionUpgradeOption} is not supported for deployment ${name}.`,
+          `versionUpgradeOption ${patch.versionUpgradeOption} is not supported for deployment ${current.name}.`,
           'unsupported_field',
         );
       }
@@ -1672,6 +2129,7 @@ export function createModelDeploymentWorkflow({
         capacity: targetCapacity,
         ...(targetUpgrade !== undefined ? { versionUpgradeOption: targetUpgrade } : {}),
         ...(targetRaiPolicy !== undefined ? { raiPolicyName: targetRaiPolicy } : {}),
+        ...(current.preserved !== undefined ? { preserved: current.preserved } : {}),
       },
     };
   }
@@ -1685,6 +2143,7 @@ export function createModelDeploymentWorkflow({
       readonly capacity: number;
       readonly versionUpgradeOption?: DeploymentVersionUpgradeOption;
       readonly raiPolicyName?: string;
+      readonly preserved?: ArmDeploymentPreservedSettings;
     },
     receipt: ArmWriteReceipt | void,
     signal?: AbortSignal,
@@ -1899,10 +2358,10 @@ export function createModelDeploymentWorkflow({
     const { current: snapshot, target } = resolveUpdateAgainstDiscovery(name, input, requestedFields, preContext);
     const summary = formatUpdateSummary(snapshot, target, input);
 
-    return start(name, summary, signal, async () => {
+    return start(snapshot.name, summary, signal, async () => {
       const postContext = await readDiscoveryContext({ model: snapshot.model }, signal, true);
       const { current: liveCurrent, target: recheckedTarget } = resolveUpdateAgainstDiscovery(
-        name,
+        snapshot.name,
         input,
         requestedFields,
         postContext,
@@ -1910,7 +2369,7 @@ export function createModelDeploymentWorkflow({
       if (deploymentDrifted(snapshot, liveCurrent)) {
         throw new ModelDeploymentError(
           409,
-          `Deployment ${name} changed before approval completed. Refresh and try again.`,
+          `Deployment ${snapshot.name} changed before approval completed. Refresh and try again.`,
           'stale_state',
         );
       }
@@ -1939,7 +2398,7 @@ export function createModelDeploymentWorkflow({
   async function startDelete(
     name: string,
     signal?: AbortSignal,
-    options?: { readonly alreadyConfirmed?: boolean },
+    options?: DeleteModelDeploymentOptions,
   ): Promise<PendingModelDeployment<{ name: string; status: 'accepted' }>> {
     if (!deploymentNamePattern.test(name)) {
       throw new ModelDeploymentError(400, 'Invalid deployment name.', 'invalid_request');
@@ -1947,47 +2406,54 @@ export function createModelDeploymentWorkflow({
 
     if (!supportsAccountDiscovery) {
       const initialCatalogue = await catalogue.read();
-      const deployment = requireUnusedDeploymentFromCatalogue(
-        initialCatalogue,
-        await readSettings(settings, initialCatalogue),
-        name,
-      );
-      const summary = `Delete deployment ${deployment.name} (model ${deployment.model}, version ${deployment.version}, SKU ${deployment.sku}, capacity ${deployment.capacity}).`;
-      return start(name, summary, signal, async () => {
+      const initialProtected = await readProtectedDeploymentNames(settings, initialCatalogue);
+      const snapshot = requireUnusedDeploymentFromCatalogue(initialCatalogue, initialProtected, name);
+      const summary = `Delete deployment ${snapshot.name} (model ${snapshot.model}, version ${snapshot.version}, SKU ${snapshot.sku}, capacity ${snapshot.capacity}).`;
+      return start(snapshot.name, summary, signal, async () => {
         catalogue.invalidate?.();
         const currentCatalogue = await catalogue.read();
-        requireUnusedDeploymentFromCatalogue(currentCatalogue, await readSettings(settings, currentCatalogue), name);
-        const receipt = await client.delete(name, signal);
-        await verifyDeploymentDelete(name, receipt, signal);
+        const currentProtected = await readProtectedDeploymentNames(settings, currentCatalogue);
+        const liveCurrent = requireUnusedDeploymentFromCatalogue(currentCatalogue, currentProtected, snapshot.name);
+        if (catalogueDeploymentDrifted(snapshot, liveCurrent)) {
+          throw new ModelDeploymentError(
+            409,
+            `Deployment ${snapshot.name} changed before approval completed. Refresh and try again.`,
+            'stale_state',
+          );
+        }
+        const receipt = await client.delete(snapshot.name, signal);
+        await verifyDeploymentDelete(snapshot.name, receipt, signal);
         catalogue.invalidate?.();
         onChanged?.();
-        return { name, status: 'accepted' };
+        return { name: snapshot.name, status: 'accepted' };
       }, options);
     }
 
     const initialDeployments = await client.listDeployments!(signal).catch(() => {
       throw new ModelDeploymentError(503, 'Live Foundry deployments are unavailable.', 'unavailable');
     });
-    const initialCatalogue = await catalogue.read({ fresh: true });
-    const deployment = requireUnusedDeploymentRecord(
-      initialDeployments,
-      await readSettings(settings, initialCatalogue),
-      name,
-    );
-    const summary = `Delete deployment ${deployment.name} (model ${deployment.model}, version ${deployment.version}, SKU ${deployment.sku}, capacity ${deployment.capacity}).`;
+    const initialProtected = await readProtectedDeploymentNames(settings);
+    const snapshot = requireUnusedDeploymentRecord(initialDeployments, initialProtected, name);
+    const summary = `Delete deployment ${snapshot.name} (model ${snapshot.model}, version ${snapshot.version}, SKU ${snapshot.sku}, capacity ${snapshot.capacity}).`;
 
-    return start(name, summary, signal, async () => {
+    return start(snapshot.name, summary, signal, async () => {
       const currentDeployments = await client.listDeployments!(signal).catch(() => {
         throw new ModelDeploymentError(503, 'Live Foundry deployments are unavailable.', 'unavailable');
       });
-      catalogue.invalidate?.();
-      const currentCatalogue = await catalogue.read({ fresh: true });
-      requireUnusedDeploymentRecord(currentDeployments, await readSettings(settings, currentCatalogue), name);
-      const receipt = await client.delete(name, signal);
-      await verifyDeploymentDelete(name, receipt, signal);
+      const currentProtected = await readProtectedDeploymentNames(settings);
+      const liveCurrent = requireUnusedDeploymentRecord(currentDeployments, currentProtected, snapshot.name);
+      if (deploymentDrifted(snapshot, liveCurrent)) {
+        throw new ModelDeploymentError(
+          409,
+          `Deployment ${snapshot.name} changed before approval completed. Refresh and try again.`,
+          'stale_state',
+        );
+      }
+      const receipt = await client.delete(snapshot.name, signal);
+      await verifyDeploymentDelete(snapshot.name, receipt, signal);
       catalogue.invalidate?.();
       onChanged?.();
-      return { name, status: 'accepted' };
+      return { name: snapshot.name, status: 'accepted' };
     }, options);
   }
 
@@ -2133,20 +2599,26 @@ export const manageModelDeploymentTool: JarvisTool = {
       throw new ToolRefusal('Deleting a deployment needs only its name.');
     }
     try {
-      let alreadyConfirmed = false;
-      if (!create && isPiCall(request)) {
+      if (create) {
+        return await workflow.create({
+          model: value.model!, version: value.version!, sku: value.sku!, capacity: value.capacity!,
+        }, signal);
+      }
+      if (isPiCall(request)) {
         const owner = request.server.ownerInteractions;
         if (!owner) throw new ToolRefusal('Owner approval for deleting this deployment is unavailable.');
+        if (typeof workflow.startDelete === 'function') {
+          return await workflow.delete(value.name!, signal, {
+            confirm: async (summary, action, confirmSignal) => {
+              await owner.requestConfirmation('delete', summary, confirmSignal);
+              return action();
+            },
+          });
+        }
         await owner.requestConfirmation('delete', 'Delete the Foundry model deployment ' + value.name + '?', signal);
-        alreadyConfirmed = true;
+        return await workflow.delete(value.name!, signal);
       }
-      return create
-        ? await workflow.create({
-          model: value.model!, version: value.version!, sku: value.sku!, capacity: value.capacity!,
-        }, signal)
-        : alreadyConfirmed
-          ? await workflow.delete(value.name!, signal, { alreadyConfirmed: true })
-          : await workflow.delete(value.name!, signal);
+      return await workflow.delete(value.name!, signal);
     } catch (error) {
       if (error instanceof ToolRefusal) throw error;
       if (error instanceof ModelDeploymentError) throw new ToolRefusal(error.message);

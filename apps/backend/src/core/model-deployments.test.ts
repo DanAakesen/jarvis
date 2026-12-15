@@ -29,13 +29,35 @@ function jsonResponse(body: unknown, status = 200, headers: Record<string, strin
 interface FakeArmDeployment {
   name: string;
   etag: string;
-  sku: { name: string; capacity: number };
+  tags?: Record<string, string>;
+  sku: {
+    name: string;
+    capacity: number;
+    tier?: string;
+    size?: string;
+    family?: string;
+    [key: string]: unknown;
+  };
   properties: {
     provisioningState: string;
-    model: { format: string; name: string; version: string };
+    model: {
+      format: string;
+      name: string;
+      version: string;
+      publisher?: string;
+      source?: string;
+      sourceAccount?: string;
+      [key: string]: unknown;
+    };
     versionUpgradeOption?: string;
     raiPolicyName?: string;
+    dynamicThrottlingEnabled?: boolean;
+    spilloverDeploymentName?: string;
+    parentDeploymentName?: string;
+    capacitySettings?: { designatedCapacity?: number; priority?: number; [key: string]: unknown };
+    [key: string]: unknown;
   };
+  [key: string]: unknown;
 }
 
 interface FakeArmState {
@@ -54,6 +76,7 @@ interface FakeArmState {
   writeStatus?: number;
   writeAsyncUrl?: string;
   writeProvisioningSequence?: string[];
+  dropPreservedOnWrite?: boolean;
   writes: Array<{ method: string; path: string; body?: unknown }>;
   reads: string[];
 }
@@ -134,28 +157,34 @@ function createFakeArmFetcher(state: FakeArmState): typeof fetch {
       state.writes.push({ method, path, body });
       const existing = state.deployments.find((item) => item.name === name);
       if (method === 'PATCH' && existing && body?.sku && typeof body.sku === 'object') {
-        const sku = body.sku as { name: string; capacity: number };
-        existing.sku = { name: sku.name, capacity: sku.capacity };
+        const sku = body.sku as FakeArmDeployment['sku'];
+        existing.sku = { ...sku };
         existing.etag = `"etag-${state.writes.length}"`;
       } else if (method === 'PUT' && body) {
-        const sku = body.sku as { name: string; capacity: number };
-        const props = body.properties as {
-          model: { format: string; name: string; version: string };
-          versionUpgradeOption?: string;
-          raiPolicyName?: string;
-        };
+        const sku = body.sku as FakeArmDeployment['sku'];
+        const props = body.properties as Record<string, unknown>;
+        const rawTags = body.tags as Record<string, string> | undefined;
+        const storedProperties: FakeArmDeployment['properties'] = state.dropPreservedOnWrite
+          ? {
+            provisioningState: state.writeProvisioningSequence?.[0] ?? 'Succeeded',
+            model: props.model as FakeArmDeployment['properties']['model'],
+            ...(props.versionUpgradeOption !== undefined ? { versionUpgradeOption: String(props.versionUpgradeOption) } : {}),
+            ...(props.raiPolicyName !== undefined ? { raiPolicyName: String(props.raiPolicyName) } : {}),
+          }
+          : {
+            ...props,
+            provisioningState: state.writeProvisioningSequence?.[0] ?? 'Succeeded',
+            model: props.model as FakeArmDeployment['properties']['model'],
+          };
         const updated: FakeArmDeployment = {
           name,
           etag: `"etag-${state.writes.length}"`,
-          sku: { name: sku.name, capacity: sku.capacity },
-          properties: {
-            provisioningState: state.writeProvisioningSequence?.[0] ?? 'Succeeded',
-            model: props.model,
-            ...(props.versionUpgradeOption !== undefined ? { versionUpgradeOption: props.versionUpgradeOption } : {}),
-            ...(props.raiPolicyName !== undefined ? { raiPolicyName: props.raiPolicyName } : {}),
-          },
+          ...(rawTags && !state.dropPreservedOnWrite ? { tags: { ...rawTags } } : {}),
+          sku: state.dropPreservedOnWrite ? { name: sku.name, capacity: sku.capacity } : { ...sku },
+          properties: storedProperties,
         };
         if (existing) {
+          for (const key of Object.keys(existing)) delete existing[key];
           Object.assign(existing, updated);
         } else {
           state.deployments.push(updated);
@@ -798,7 +827,10 @@ describe('Model deployment create, update, approval, stale guard and async readb
     );
     expect(toolResult).toEqual({ status: 'accepted', name: 'gpt-6-luna-2026-10-15' });
     expect(confirmCalls).toEqual([
-      { kind: 'delete', summary: 'Delete the Foundry model deployment gpt-6-luna-2026-10-15?' },
+      {
+        kind: 'delete',
+        summary: 'Delete deployment gpt-6-luna-2026-10-15 (model gpt-6-luna, version 2026-10-15, SKU GlobalStandard, capacity 50).',
+      },
     ]);
 
     // Legacy minimal { create, delete } client stub (used by PI conformance) still works without account discovery.
@@ -842,5 +874,442 @@ describe('Model deployment create, update, approval, stale guard and async readb
     // Invalid error status mapping sanity check.
     expect(new ModelDeploymentError(422, 'bad', 'unsupported_field').code).toBe('unsupported_field');
     await app.close();
+  });
+
+  it('refuses delete on post-approval target drift, protects active roles despite fallback/filtered catalogues, and preserves PI exact-target single confirmation', async () => {
+    const state: FakeArmState = {
+      region: 'swedencentral',
+      modelsPages: [baseModels()],
+      deployments: [
+        {
+          name: 'custom-dep',
+          etag: '"e1"',
+          sku: { name: 'GlobalStandard', capacity: 20 },
+          properties: {
+            provisioningState: 'Succeeded',
+            model: { format: 'OpenAI', name: 'gpt-6-luna', version: '2026-10-15' },
+          },
+        },
+        {
+          name: 'failed-chat-dep',
+          etag: '"e-fail"',
+          sku: { name: 'GlobalStandard', capacity: 10 },
+          properties: {
+            provisioningState: 'Failed',
+            model: { format: 'OpenAI', name: 'gpt-6-luna', version: '2026-10-15' },
+          },
+        },
+        {
+          name: 'legacy-chat-dep',
+          etag: '"e-legacy"',
+          sku: { name: 'GlobalStandard', capacity: 10 },
+          properties: {
+            provisioningState: 'Succeeded',
+            model: { format: 'OpenAI', name: 'gpt-6-luna', version: '2026-10-15' },
+          },
+        },
+      ],
+      writes: [],
+      reads: [],
+    };
+    const fetcher = createFakeArmFetcher(state);
+    const client = createArmModelDeploymentClient({ resourceId, getToken: async () => 'token', fetcher });
+    // Catalogue always returns fallback (simulating ARM catalogue outage or filtered-out deployments).
+    const fallbackCatalogue = {
+      read: async () => ({
+        source: 'fallback' as const,
+        deployments: [],
+        reason: 'fallback',
+      }),
+      invalidate: () => {},
+    };
+
+    // 1. Post-approval drift on discovery delete (same name now targets different model/version/capacity/etag) -> 409 stale_state, zero DELETE.
+    const driftWorkflow = createModelDeploymentWorkflow({
+      catalogue: fallbackCatalogue,
+      settings: buildSettingsStore(),
+      client,
+      confirm: async (_kind, _summary, action) => {
+        state.deployments[0] = {
+          name: 'custom-dep',
+          etag: '"e2"',
+          sku: { name: 'GlobalStandard', capacity: 40 },
+          properties: {
+            provisioningState: 'Succeeded',
+            model: { format: 'OpenAI', name: 'gpt-6.1-terra', version: '2026-04-01' },
+          },
+        };
+        return action();
+      },
+      sleep: async () => {},
+    });
+    await expect(driftWorkflow.delete('custom-dep')).rejects.toMatchObject({ statusCode: 409, code: 'stale_state' });
+    expect(state.writes.filter((w) => w.method === 'DELETE')).toHaveLength(0);
+
+    // 2. Active role protection holds when catalogue falls back or filters out a Failed deployment or legacy jarvis.model.
+    const protectedWorkflow = createModelDeploymentWorkflow({
+      catalogue: fallbackCatalogue,
+      settings: buildSettingsStore({
+        'roles.vision.model': JSON.stringify('failed-chat-dep'),
+        'jarvis.model': JSON.stringify('legacy-chat-dep'),
+      }),
+      client,
+      confirm: async (_kind, _summary, action) => action(),
+      sleep: async () => {},
+    });
+    await expect(protectedWorkflow.delete('failed-chat-dep')).rejects.toMatchObject({ statusCode: 409, code: 'conflict' });
+    await expect(protectedWorkflow.delete('LEGACY-CHAT-DEP')).rejects.toMatchObject({ statusCode: 409, code: 'conflict' });
+    expect(state.writes.filter((w) => w.method === 'DELETE')).toHaveLength(0);
+
+    // 3. Legacy non-discovery delete also refuses stale_state when catalogue record drifts during approval.
+    let legacyReadCount = 0;
+    const legacyDeleteSpy = vi.fn(async () => undefined);
+    const legacyWorkflow = createModelDeploymentWorkflow({
+      catalogue: {
+        read: async () => {
+          legacyReadCount += 1;
+          return {
+            source: 'arm' as const,
+            fetchedAt: new Date().toISOString(),
+            deployments: [
+              {
+                name: 'swap-dep',
+                model: legacyReadCount === 1 ? 'gpt-6-luna' : 'gpt-6.1-terra',
+                version: legacyReadCount === 1 ? '2026-10-15' : '2026-04-01',
+                sku: 'GlobalStandard',
+                capacity: legacyReadCount === 1 ? 20 : 50,
+                capabilities: ['chat' as const],
+                reasoningEfforts: ['none' as const],
+              },
+            ],
+          };
+        },
+        invalidate: () => {},
+      },
+      settings: buildSettingsStore(),
+      client: { create: vi.fn(async () => undefined), delete: legacyDeleteSpy },
+      confirm: async (_kind, _summary, action) => action(),
+      sleep: async () => {},
+    });
+    await expect(legacyWorkflow.delete('swap-dep')).rejects.toMatchObject({ statusCode: 409, code: 'stale_state' });
+    expect(legacyDeleteSpy).not.toHaveBeenCalled();
+
+    // 4. PI tool delete triggers single confirmation with exact target and refuses drift during confirmation.
+    const piConfirmCalls: Array<{ kind: string; summary: string }> = [];
+    const piApp = Fastify();
+    const piWorkflow = createModelDeploymentWorkflow({
+      catalogue: fallbackCatalogue,
+      settings: buildSettingsStore(),
+      client,
+      confirm: async () => { throw new Error('workflow confirm should not double-prompt PI delete'); },
+      sleep: async () => {},
+    });
+    piApp.decorate('modelDeploymentWorkflow', piWorkflow);
+    piApp.decorate('ownerInteractions', {
+      notify: vi.fn(async () => {}),
+      requestConfirmation: vi.fn(async (kind: string, summary: string) => {
+        piConfirmCalls.push({ kind, summary });
+        state.deployments[0]!.etag = '"e3"';
+      }),
+    } as never);
+    await expect(manageModelDeploymentTool.execute(
+      { action: 'delete', name: 'custom-dep' },
+      { agentPrincipal: {}, jarvisPi: 'turn', server: piApp } as unknown as FastifyRequest,
+      new AbortController().signal,
+    )).rejects.toThrow(/changed before approval completed/i);
+    expect(piConfirmCalls).toEqual([
+      {
+        kind: 'delete',
+        summary: 'Delete deployment custom-dep (model gpt-6.1-terra, version 2026-04-01, SKU GlobalStandard, capacity 40).',
+      },
+    ]);
+    expect(state.writes.filter((w) => w.method === 'DELETE')).toHaveLength(0);
+    await piApp.close();
+  });
+
+  it('preserves ARM 2025-06-01 writable fields on PUT, verifies readback and drift, and refuses unsafe unpreserved edits', async () => {
+    const state: FakeArmState = {
+      region: 'swedencentral',
+      modelsPages: [[
+        ...baseModels(),
+        {
+          format: 'OpenAI',
+          name: 'gpt-6-luna',
+          version: '2026-11-01',
+          isDefaultVersion: false,
+          lifecycleStatus: 'GenerallyAvailable',
+          capabilities: { chatCompletion: 'true', vision: 'true' },
+          skus: [
+            {
+              name: 'GlobalStandard',
+              usageName: 'OpenAI.GlobalStandard.gpt-6-luna',
+              capacity: { minimum: 1, maximum: 500, step: 1, default: 20 },
+            },
+          ],
+        },
+      ]],
+      raiPolicies: ['Microsoft.DefaultV2', 'StrictFilter'],
+      deployments: [
+        {
+          name: 'rich-dep',
+          etag: '"r1"',
+          tags: { env: 'prod', owner: 'dan' },
+          sku: { name: 'GlobalStandard', capacity: 50, tier: 'Standard', size: 'S1', family: 'F1' },
+          properties: {
+            provisioningState: 'Succeeded',
+            model: {
+              format: 'OpenAI',
+              name: 'gpt-6-luna',
+              version: '2026-10-15',
+              publisher: 'OpenAI',
+              source: 'AzureOpenAI',
+              sourceAccount: '/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/src',
+            },
+            versionUpgradeOption: 'OnceCurrentVersionExpired',
+            raiPolicyName: 'Microsoft.DefaultV2',
+            dynamicThrottlingEnabled: true,
+            spilloverDeploymentName: 'spillover-dep',
+            parentDeploymentName: 'parent-dep',
+            capacitySettings: { designatedCapacity: 15, priority: 2 },
+            rateLimits: [{ key: 'token', count: 1000 }],
+            currentCapacity: 50,
+          },
+        },
+        {
+          name: 'legacy-scale-dep',
+          etag: '"s1"',
+          sku: { name: 'GlobalStandard', capacity: 30, tier: 'Standard' },
+          properties: {
+            provisioningState: 'Succeeded',
+            model: { format: 'OpenAI', name: 'gpt-6-luna', version: '2026-10-15' },
+            versionUpgradeOption: 'NoAutoUpgrade',
+            scaleSettings: { scaleType: 'Manual', capacity: 30 },
+          },
+        },
+        {
+          name: 'unknown-sku-dep',
+          etag: '"u1"',
+          sku: { name: 'GlobalStandard', capacity: 30, customSkuFlag: true },
+          properties: {
+            provisioningState: 'Succeeded',
+            model: { format: 'OpenAI', name: 'gpt-6-luna', version: '2026-10-15' },
+          },
+        },
+      ],
+      writes: [],
+      reads: [],
+    };
+    const fetcher = createFakeArmFetcher(state);
+    const client = createArmModelDeploymentClient({ resourceId, getToken: async () => 'token', fetcher });
+    const catalogue = createArmModelCatalogueReader({ resourceId, getToken: async () => 'token', fetcher });
+    const workflow = createModelDeploymentWorkflow({
+      catalogue,
+      settings: buildSettingsStore(),
+      client,
+      confirm: async (_kind, _summary, action) => action(),
+      sleep: async () => {},
+    });
+
+    // Editable fields expose full editing on rich-dep, capacity-only on legacy-scale-dep, and none on unknown-sku-dep.
+    const opts = await workflow.readDeploymentOptions();
+    expect(opts.deployments.find((d) => d.name === 'rich-dep')?.editableFields).toEqual([
+      'capacity', 'version', 'versionUpgradeOption', 'raiPolicyName',
+    ]);
+    expect(opts.deployments.find((d) => d.name === 'legacy-scale-dep')?.editableFields).toEqual(['capacity']);
+    expect(opts.deployments.find((d) => d.name === 'unknown-sku-dep')?.editableFields).toEqual([]);
+
+    // Non-capacity PUT preserves tags, sku metadata, model metadata, dynamicThrottlingEnabled, spilloverDeploymentName, parentDeploymentName, capacitySettings.
+    await workflow.update('rich-dep', { versionUpgradeOption: 'NoAutoUpgrade', raiPolicyName: 'StrictFilter' });
+    expect(state.writes).toHaveLength(1);
+    expect(state.writes[0]?.method).toBe('PUT');
+    expect(state.writes[0]?.body).toEqual({
+      tags: { env: 'prod', owner: 'dan' },
+      sku: { name: 'GlobalStandard', capacity: 50, tier: 'Standard', size: 'S1', family: 'F1' },
+      properties: {
+        model: {
+          format: 'OpenAI',
+          name: 'gpt-6-luna',
+          version: '2026-10-15',
+          publisher: 'OpenAI',
+          source: 'AzureOpenAI',
+          sourceAccount: '/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/src',
+        },
+        versionUpgradeOption: 'NoAutoUpgrade',
+        raiPolicyName: 'StrictFilter',
+        dynamicThrottlingEnabled: true,
+        spilloverDeploymentName: 'spillover-dep',
+        parentDeploymentName: 'parent-dep',
+        capacitySettings: { designatedCapacity: 15, priority: 2 },
+      },
+    });
+
+    // Preserved-field drift during approval refuses 409 stale_state with no write.
+    const driftUpdateWorkflow = createModelDeploymentWorkflow({
+      catalogue,
+      settings: buildSettingsStore(),
+      client,
+      confirm: async (_kind, _summary, action) => {
+        state.deployments[0]!.properties.spilloverDeploymentName = 'other-spillover';
+        return action();
+      },
+      sleep: async () => {},
+    });
+    const writesBeforeDrift = state.writes.length;
+    await expect(driftUpdateWorkflow.update('rich-dep', { versionUpgradeOption: 'OnceNewDefaultVersionAvailable' }))
+      .rejects.toMatchObject({ statusCode: 409, code: 'stale_state' });
+    expect(state.writes).toHaveLength(writesBeforeDrift);
+
+    // If ARM drops preserved writable settings on readback, verification fails instead of reporting false success.
+    state.dropPreservedOnWrite = true;
+    await expect(workflow.update('rich-dep', { versionUpgradeOption: 'OnceNewDefaultVersionAvailable' }))
+      .rejects.toMatchObject({ statusCode: 503, code: 'verification_pending' });
+    state.dropPreservedOnWrite = false;
+
+    // Legacy scaleSettings deployment refuses non-capacity PUT (422 unsupported_field) but allows capacity PATCH preserving sku.tier.
+    const writesBeforeUnsafe = state.writes.length;
+    await expect(workflow.update('legacy-scale-dep', { versionUpgradeOption: 'OnceCurrentVersionExpired' }))
+      .rejects.toMatchObject({ statusCode: 422, code: 'unsupported_field' });
+    expect(state.writes).toHaveLength(writesBeforeUnsafe);
+
+    await workflow.update('legacy-scale-dep', { capacity: 40 });
+    expect(state.writes.at(-1)).toMatchObject({
+      method: 'PATCH',
+      body: { sku: { name: 'GlobalStandard', capacity: 40, tier: 'Standard' } },
+    });
+    expect(state.deployments.find((d) => d.name === 'legacy-scale-dep')?.properties.scaleSettings).toEqual({
+      scaleType: 'Manual',
+      capacity: 30,
+    });
+
+    // Unknown SKU field refuses capacity PATCH too.
+    const writesBeforeSkuRefusal = state.writes.length;
+    await expect(workflow.update('unknown-sku-dep', { capacity: 40 }))
+      .rejects.toMatchObject({ statusCode: 422, code: 'unsupported_field' });
+    expect(state.writes).toHaveLength(writesBeforeSkuRefusal);
+  });
+
+  it('conservatively floors fractional ARM capacities and usages to safe whole units and omits unsafe/unknown values', async () => {
+    const state: FakeArmState = {
+      region: 'swedencentral',
+      modelsPages: [
+        [
+          {
+            format: 'OpenAI',
+            name: 'gpt-6-luna',
+            version: '2026-10-15',
+            isDefaultVersion: true,
+            lifecycleStatus: 'GenerallyAvailable',
+            capabilities: { chatCompletion: 'true' },
+            skus: [
+              {
+                name: 'GlobalStandard',
+                usageName: 'OpenAI.GlobalStandard.gpt-6-luna',
+                capacity: { minimum: 1, maximum: 500, step: 1, default: 20 },
+              },
+              {
+                name: 'Standard',
+                usageName: 'OpenAI.Standard.gpt-6-luna',
+                capacity: { minimum: 1, maximum: 100, step: 1, default: 10 },
+              },
+              {
+                name: 'DataZoneStandard',
+                usageName: 'OpenAI.DataZoneStandard.gpt-6-luna',
+                capacity: { minimum: 1, maximum: 100, step: 1, default: 10 },
+              },
+            ],
+          },
+        ],
+      ],
+      deployments: [
+        {
+          name: 'gpt-6-luna',
+          etag: '"c1"',
+          sku: { name: 'GlobalStandard', capacity: 20 },
+          properties: {
+            provisioningState: 'Succeeded',
+            model: { format: 'OpenAI', name: 'gpt-6-luna', version: '2026-10-15' },
+          },
+        },
+      ],
+      capacities: [
+        // Fractional positive capacity floors conservatively (never rounds up to 13).
+        { location: 'swedencentral', properties: { skuName: 'GlobalStandard', availableCapacity: 12.7 } },
+        // Sub-unit capacity floors to 0 and must not advertise the region as having whole-unit headroom.
+        { location: 'eastus2', properties: { skuName: 'GlobalStandard', availableCapacity: 0.9 } },
+        { location: 'westeurope', properties: { skuName: 'GlobalStandard', availableCapacity: 25.4 } },
+        // Unsafe / invalid capacity values must be omitted, never silently coerced to 0.
+        { location: 'swedencentral', properties: { skuName: 'Standard', availableCapacity: -3.5 } },
+        { location: 'swedencentral', properties: { skuName: 'DataZoneStandard', availableCapacity: 1e20 } },
+        { location: 'eastus', properties: { skuName: 'DataZoneStandard', availableCapacity: null } },
+      ],
+      usages: [
+        // 100.9 - 20.2 = 80.7 -> conservatively floored to 80.
+        { name: { value: 'OpenAI.GlobalStandard.gpt-6-luna' }, limit: 100.9, currentValue: 20.2, status: 'Included' },
+        // 10.9 - 10.1 = 0.8 -> conservatively floored to 0 (no whole unit remaining).
+        { name: { value: 'OpenAI.Standard.gpt-6-luna' }, limit: 10.9, currentValue: 10.1, status: 'Included' },
+        // Unknown status or unsafe/missing numbers must be omitted, never treated as 0.
+        { name: { value: 'OpenAI.DataZoneStandard.gpt-6-luna' }, limit: 0, currentValue: 0, status: 'Unknown' },
+      ],
+      writes: [],
+      reads: [],
+    };
+    const fetcher = createFakeArmFetcher(state);
+    const client = createArmModelDeploymentClient({ resourceId, getToken: async () => 'token', fetcher });
+    const catalogue = createArmModelCatalogueReader({ resourceId, getToken: async () => 'token', fetcher });
+    const workflow = createModelDeploymentWorkflow({
+      catalogue,
+      settings: buildSettingsStore(),
+      client,
+      confirm: async (_kind, _summary, action) => action(),
+      sleep: async () => {},
+    });
+
+    const assertAllNumbersSafeNonNegativeInts = (value: unknown): void => {
+      if (typeof value === 'number') {
+        expect(Number.isSafeInteger(value) && value >= 0).toBe(true);
+      } else if (Array.isArray(value)) {
+        for (const item of value) assertAllNumbersSafeNonNegativeInts(item);
+      } else if (value && typeof value === 'object') {
+        for (const entry of Object.values(value)) assertAllNumbersSafeNonNegativeInts(entry);
+      }
+    };
+
+    // Unfiltered response omits optional capacity/usage metadata and emits only safe whole integers.
+    const unfiltered = await workflow.readDeploymentOptions();
+    assertAllNumbersSafeNonNegativeInts(unfiltered);
+    for (const sku of unfiltered.models[0]!.skus) {
+      expect(sku.availableCapacity).toBeUndefined();
+      expect(sku.quotaRemaining).toBeUndefined();
+      expect(sku.regions).toBeUndefined();
+    }
+
+    // Filtered response floors fractional headroom and omits unsafe/unknown values.
+    const filtered = await workflow.readDeploymentOptions({ model: 'gpt-6-luna' });
+    assertAllNumbersSafeNonNegativeInts(filtered);
+    const globalSku = filtered.models[0]!.skus.find((s) => s.sku === 'GlobalStandard');
+    const standardSku = filtered.models[0]!.skus.find((s) => s.sku === 'Standard');
+    const dataZoneSku = filtered.models[0]!.skus.find((s) => s.sku === 'DataZoneStandard');
+
+    expect(globalSku).toMatchObject({
+      availableCapacity: 12,
+      quotaRemaining: 80,
+      regions: ['swedencentral', 'westeurope'],
+    });
+    expect(standardSku?.availableCapacity).toBeUndefined();
+    expect(standardSku?.regions).toBeUndefined();
+    expect(standardSku?.quotaRemaining).toBe(0);
+    expect(dataZoneSku?.availableCapacity).toBeUndefined();
+    expect(dataZoneSku?.regions).toBeUndefined();
+    expect(dataZoneSku?.quotaRemaining).toBeUndefined();
+
+    // Over-quota fractional usage clamps cleanly to 0, while unsafe > MAX_SAFE_INTEGER limit is omitted.
+    state.usages = [
+      { name: { value: 'OpenAI.GlobalStandard.gpt-6-luna' }, limit: 10.2, currentValue: 12.8, status: 'InOverage' },
+      { name: { value: 'OpenAI.Standard.gpt-6-luna' }, limit: 1e20, currentValue: 0, status: 'Included' },
+    ];
+    const filteredOverQuota = await workflow.readDeploymentOptions({ model: 'gpt-6-luna' });
+    assertAllNumbersSafeNonNegativeInts(filteredOverQuota);
+    expect(filteredOverQuota.models[0]!.skus.find((s) => s.sku === 'GlobalStandard')?.quotaRemaining).toBe(0);
+    expect(filteredOverQuota.models[0]!.skus.find((s) => s.sku === 'Standard')?.quotaRemaining).toBeUndefined();
   });
 });
