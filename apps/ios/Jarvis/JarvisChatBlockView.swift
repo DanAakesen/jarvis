@@ -32,6 +32,8 @@ struct JarvisChatBlockView<Lead: View>: View {
     let hasLead: Bool
     let leadIsTitle: Bool
     var isExpanded = false
+    var nativeResult: ChatNativeResult? = nil
+    var onOpenNativeResult: ((ChatNativeResult) -> Void)? = nil
     let toggleWindow: () -> Void
     @ViewBuilder let lead: () -> Lead
 
@@ -64,6 +66,7 @@ struct JarvisChatBlockView<Lead: View>: View {
                 HStack { Spacer(); expandButton }
             }
             preview
+            nativeResultButton
             if block.source.isPartial {
                 Label(block.source.reason ?? text(.blockPartial), systemImage: "exclamationmark.triangle")
                     .font(JarvisFont.font(.bodySmall))
@@ -88,9 +91,10 @@ struct JarvisChatBlockView<Lead: View>: View {
 
     private var expandedWindow: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: theme.spacing.small) {
                 Text(heading).font(JarvisFont.font(.heading)).lineLimit(1).accessibilityAddTraits(.isHeader)
                 Spacer()
+                nativeResultButton
                 JarvisSheetCloseButton(title: text(.close), action: toggleWindow)
                     .accessibilityIdentifier("chat.block.close.\(block.id)")
             }
@@ -191,6 +195,48 @@ struct JarvisChatBlockView<Lead: View>: View {
             JarvisIconButton(title: "\(text(.blockExpandVisual)), \(block.title)", systemImage: "arrow.up.left.and.arrow.down.right",
                              identifier: "chat.block.open.\(block.id)", showsBackground: false) {
                 toggleWindow()
+            }
+        }
+    }
+
+    @ViewBuilder private var nativeResultButton: some View {
+        if let nativeResult, let onOpenNativeResult {
+            JarvisLabelledButton(
+                title: Self.nativeResultTitle(nativeResult),
+                systemImage: Self.nativeResultIcon(nativeResult),
+                identifier: "chat.block.native.\(block.id)",
+                isCompact: true
+            ) {
+                onOpenNativeResult(nativeResult)
+            }
+        }
+    }
+
+    private static func nativeResultTitle(_ result: ChatNativeResult) -> String {
+        switch result.payload {
+        case .task:
+            return "Open task"
+        case .calendar(let link):
+            return link.events.count == 1 ? "Open event" : "Open events (\(link.events.count))"
+        case .training:
+            return "Explore training"
+        case .cost(let link):
+            switch link.source {
+            case .usage: return "Explore usage"
+            case .azure: return "Open Azure billing"
+            }
+        }
+    }
+
+    private static func nativeResultIcon(_ result: ChatNativeResult) -> String {
+        switch result.payload {
+        case .task: return "checklist"
+        case .calendar: return "calendar"
+        case .training: return "figure.strengthtraining.traditional"
+        case .cost(let link):
+            switch link.source {
+            case .usage: return "chart.bar.xaxis"
+            case .azure: return "creditcard"
             }
         }
     }

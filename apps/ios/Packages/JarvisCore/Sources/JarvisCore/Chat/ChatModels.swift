@@ -44,9 +44,11 @@ public struct ChatMessage: Codable, Equatable, Sendable {
     public let at: String
     /// Structured content saved with an assistant reply.
     public let blocks: [ChatBlock]
+    /// Optional server-attached native navigation/context links bound to confirmed blocks on this reply.
+    public let nativeResults: [ChatNativeResult]
 
     private enum CodingKeys: String, CodingKey {
-        case id, sessionId, role, text, model, at, blocks
+        case id, sessionId, role, text, model, at, blocks, nativeResults
     }
 
     public init(from decoder: Decoder) throws {
@@ -58,6 +60,9 @@ public struct ChatMessage: Codable, Equatable, Sendable {
         model = try container.decodeIfPresent(String.self, forKey: .model)
         at = try container.decode(String.self, forKey: .at)
         blocks = ChatBlock.decodeLossy(from: container, forKey: .blocks)
+        nativeResults = ChatNativeResult.decodeLossy(
+            from: container, forKey: .nativeResults, role: role, blocks: blocks
+        )
     }
 }
 
@@ -187,9 +192,10 @@ public struct ChatHistoryMessage: Codable, Equatable, Sendable {
     public let toolCalls: [ChatHistoryToolCall]
     public let attachments: [ChatHistoryAttachment]
     public let blocks: [ChatBlock]
+    public let nativeResults: [ChatNativeResult]
 
     private enum CodingKeys: String, CodingKey {
-        case id, sessionId, channel, language, role, text, model, replyToTurnId, interrupted, voiceMinutes, at, toolCalls, attachments, blocks
+        case id, sessionId, channel, language, role, text, model, replyToTurnId, interrupted, voiceMinutes, at, toolCalls, attachments, blocks, nativeResults
     }
 
     public init(from decoder: Decoder) throws {
@@ -208,6 +214,9 @@ public struct ChatHistoryMessage: Codable, Equatable, Sendable {
         toolCalls = try container.decode([ChatHistoryToolCall].self, forKey: .toolCalls)
         attachments = try container.decode([ChatHistoryAttachment].self, forKey: .attachments)
         blocks = ChatBlock.decodeLossy(from: container, forKey: .blocks)
+        nativeResults = ChatNativeResult.decodeLossy(
+            from: container, forKey: .nativeResults, role: role, blocks: blocks
+        )
     }
 }
 

@@ -17,6 +17,8 @@ struct JarvisChatRow: Identifiable, Equatable {
     var previewData: [String: Data] = [:]
     /// Generated content that belongs to this reply; it is saved with the reply and never refetched.
     var blocks: [ChatBlock] = []
+    /// Optional server-verified links from a Jarvis reply block to a native interactive surface (#2588).
+    var nativeResults: [ChatNativeResult] = []
 
     init(_ message: ChatHistoryMessage) {
         id = message.id
@@ -30,6 +32,7 @@ struct JarvisChatRow: Identifiable, Equatable {
         toolCalls = message.toolCalls
         attachments = message.attachments.filter { !Self.isLiveFrame($0) }
         blocks = message.blocks
+        nativeResults = message.nativeResults
     }
 
     /// Frames from older live sessions were stored as attachments; they are never shown in the history.
@@ -65,6 +68,12 @@ struct JarvisChatRow: Identifiable, Equatable {
         toolCalls = []
         self.attachments = attachments
         blocks = message.blocks
+        nativeResults = message.nativeResults
+    }
+
+    func nativeResult(for block: ChatBlock) -> ChatNativeResult? {
+        guard role == .jarvis else { return nil }
+        return nativeResults.first { $0.blockId == block.id }
     }
 }
 

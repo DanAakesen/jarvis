@@ -439,6 +439,26 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         editor = makeSession(CalendarEventDraft(entry), readOnly: isReadOnly(entry), entry: entry)
     }
 
+    /// Opens a fresh event confirmed by exact `eventId` + `calendarId` from a Chat native result (#2588).
+    /// Never falls back to a primary or default-writable calendar when resolving identity or permissions.
+    @MainActor func openVerifiedEditor(
+        _ entry: JarvisTodayCalendarEntry,
+        calendarId: String,
+        forceReadOnly: Bool
+    ) async {
+        guard await prepareForNewEditor() else { return }
+        var draft = CalendarEventDraft(entry)
+        draft.calendarId = calendarId
+        let matchedCalendar = calendars.first(where: { $0.id == calendarId })
+        let effectiveReadOnly = forceReadOnly || entry.readOnly == true || matchedCalendar?.isReadOnly == true
+        editor = makeSession(
+            draft,
+            readOnly: effectiveReadOnly,
+            entry: entry,
+            calendarNameOverride: .some(matchedCalendar?.name)
+        )
+    }
+
     @MainActor func createEditor(on day: Date, minutes: Int? = nil, endMinutes: Int? = nil) async {
         guard await prepareForNewEditor() else { return }
         let start = format.dateSetting(day: day, minutes: minutes ?? JarvisCalendarMetrics.creationHour * 60)
@@ -502,10 +522,15 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
     }
 
     private func makeSession(_ draft: CalendarEventDraft, readOnly: Bool,
-                             entry: JarvisTodayCalendarEntry?) -> JarvisCalendarEditSession {
+                             entry: JarvisTodayCalendarEntry?,
+                             calendarNameOverride: String?? = nil) -> JarvisCalendarEditSession {
+        let resolvedCalendarName: String? = switch calendarNameOverride {
+        case .some(let exact): exact
+        case .none: entry.flatMap { name(of: $0) } ?? newEventCalendar?.name
+        }
         let session = JarvisCalendarEditSession(
             draft: draft, source: source, calendar: calendar, readOnly: readOnly,
-            calendarName: entry.flatMap { name(of: $0) } ?? newEventCalendar?.name, drafts: JarvisDraftStore.shared,
+            calendarName: resolvedCalendarName, drafts: JarvisDraftStore.shared,
             onSaved: { [weak self] in await self?.didChange() },
             onDeleted: { [weak self] undo in
                 guard let self else { return }

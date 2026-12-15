@@ -28,12 +28,21 @@ enum ActivitySheetKind: String, Identifiable {
 
 private enum ChatSheet: Identifiable {
     case activity(ActivitySheetKind)
+    case nativeResult(ChatNativeResult)
 
     var id: String {
         switch self {
         case .activity(let kind): "activity-\(kind.id)"
+        case .nativeResult(let result): "native-\(result.blockId)"
         }
     }
+}
+
+private struct ExpandedChatBlock: Identifiable {
+    let block: ChatBlock
+    let nativeResult: ChatNativeResult?
+
+    var id: String { block.id }
 }
 
 /// Compute the draft-dependent controls inside this view, not inside the transcript's parent.
@@ -78,7 +87,8 @@ struct JarvisChatScreen: View {
     @Environment(\.jarvisBackgroundPaused) private var backgroundPaused
     @StateObject private var model: JarvisChatModel
     @State private var presentedSheet: ChatSheet?
-    @State private var expandedChatBlock: ChatBlock?
+    @State private var expandedChatBlock: ExpandedChatBlock?
+    @State private var pendingNativeResult: ChatNativeResult?
     @State private var pendingActivityTaskID: String?
     @StateObject private var dictation = ChatDictation()
     @State private var fileImporterPresented = false
@@ -357,6 +367,21 @@ struct JarvisChatScreen: View {
                 }
                     .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
                     .presentationCornerRadius(theme.radius.scaled(JarvisChatScreenMetrics.chatSheetCornerRadius))
+            case .nativeResult(let result):
+                if let client = dictationClient, !model.isSessionInvalidated {
+                    JarvisChatNativeResultSheet(
+                        result: result,
+                        client: client,
+                        language: appLanguage
+                    ) {
+                        presentedSheet = nil
+                    }
+                    .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
+                    .presentationCornerRadius(theme.radius.scaled(JarvisChatScreenMetrics.chatSheetCornerRadius))
+                } else {
+                    EmptyView()
+                        .task { presentedSheet = nil }
+                }
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -372,10 +397,20 @@ struct JarvisChatScreen: View {
 
     var body: some View {
         attachmentPickers
-        .fullScreenCover(item: $expandedChatBlock) { block in
+        .fullScreenCover(item: $expandedChatBlock, onDismiss: presentPendingNativeResult) { item in
             JarvisChatBlockView(
-                block: block, language: appLanguage, showsData: .constant(false), hasLead: false,
-                leadIsTitle: false, isExpanded: true, toggleWindow: { expandedChatBlock = nil }
+                block: item.block,
+                language: appLanguage,
+                showsData: .constant(false),
+                hasLead: false,
+                leadIsTitle: false,
+                isExpanded: true,
+                nativeResult: canOpenNativeResults ? item.nativeResult : nil,
+                onOpenNativeResult: canOpenNativeResults ? { result in
+                    pendingNativeResult = result
+                    expandedChatBlock = nil
+                } : nil,
+                toggleWindow: { expandedChatBlock = nil }
             ) { EmptyView() }
         }
         .jarvisAmbientBackground(transparentNavigationBar: true)
@@ -528,6 +563,17 @@ struct JarvisChatScreen: View {
         }
     }
 
+    private var canOpenNativeResults: Bool {
+        !model.fixtureMode && dictationClient != nil && !model.isSessionInvalidated
+    }
+
+    private func presentPendingNativeResult() {
+        guard let result = pendingNativeResult else { return }
+        pendingNativeResult = nil
+        guard canOpenNativeResults else { return }
+        presentedSheet = .nativeResult(result)
+    }
+
     private func activitySheetDismissed() {
         guard let taskID = pendingActivityTaskID else { return }
         pendingActivityTaskID = nil
@@ -608,7 +654,14 @@ struct JarvisChatScreen: View {
                                     expandedTools: $expandedTools,
                                     expandedBlockDataIDs: $model.expandedBlockDataIDs,
                                     selectedTimestampID: $selectedTimestampID,
-                                    onExpandBlock: { expandedChatBlock = $0 },
+                                    canOpenNativeResults: canOpenNativeResults,
+                                    onExpandBlock: { block, nativeResult in
+                                        expandedChatBlock = ExpandedChatBlock(block: block, nativeResult: nativeResult)
+                                    },
+                                    onOpenNativeResult: { result in
+                                        guard canOpenNativeResults else { return }
+                                        presentedSheet = .nativeResult(result)
+                                    },
                                     loadAttachment: { try await model.attachmentImageData($0) },
                                     timeString: timeString
                                 )
@@ -1177,7 +1230,9 @@ struct JarvisChatTranscriptRow: View {
     @Binding var expandedTools: Set<String>
     @Binding var expandedBlockDataIDs: Set<String>
     @Binding var selectedTimestampID: String?
-    let onExpandBlock: (ChatBlock) -> Void
+    var canOpenNativeResults = false
+    let onExpandBlock: (ChatBlock, ChatNativeResult?) -> Void
+    var onOpenNativeResult: (ChatNativeResult) -> Void = { _ in }
     let loadAttachment: (ChatHistoryAttachment) async throws -> Data
     let timeString: (String) -> String
 
@@ -1217,6 +1272,7 @@ struct JarvisChatTranscriptRow: View {
             if !row.message.blocks.isEmpty {
                 JarvisThemeVStack(alignment: .leading, spacing: .small) {
                     ForEach(row.message.blocks) { block in
+                        let nativeResult = canOpenNativeResults ? row.message.nativeResult(for: block) : nil
                         JarvisChatBlockView(
                             block: block,
                             language: appLanguage,
@@ -1230,7 +1286,9 @@ struct JarvisChatTranscriptRow: View {
                             hasLead: singleResult && (hasText || !row.replyTools.isEmpty),
                             leadIsTitle: singleResult && row.message.text.trimmingCharacters(in: .whitespacesAndNewlines)
                                 .localizedCaseInsensitiveCompare(block.title) == .orderedSame,
-                            toggleWindow: { onExpandBlock(block) }
+                            nativeResult: nativeResult,
+                            onOpenNativeResult: canOpenNativeResults ? onOpenNativeResult : nil,
+                            toggleWindow: { onExpandBlock(block, nativeResult) }
                         ) {
                             if !row.replyTools.isEmpty { completedTools(row.replyTools, messageID: row.id) }
                             else if textBesideMenu { messageText }
