@@ -11,6 +11,9 @@ import {
   type WorkspaceSnapshot,
 } from '@jarvis/contracts';
 import { ToolFailure, ToolRefusal, type JarvisTool, type RegisteredTool, type ToolRegistry } from './tool-registry.js';
+import { GoogleApiError, type GoogleApiClient } from '../google/api-client.js';
+import { createGoogleModule } from '../google/tools.js';
+import { calendarDiscovery, type CalendarProvider } from '../proactive/sources/calendar-reader.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { WindowsV2Refusal, WorkspaceCommandBroker } from './workspace-commands.js';
 import { WindowsShowDataError } from './windows-show-data.js';
@@ -1084,5 +1087,348 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     });
     expect(isWorkspaceNotePath(noteWire.notePath)).toBe(true);
     expect(isWorkspaceCommand(noteWire)).toBe(true);
+  });
+
+  describe('real calendar_find_free_slots -> resolver -> adapter -> broker integration (#2563)', () => {
+    const ownedCalendars = [
+      { id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' },
+      { id: 'fixture@group.calendar.google.com', dataOwner: 'fixture.owner@gmail.com', accessRole: 'reader' },
+      { id: 'work@example.test', accessRole: 'owner' },
+    ];
+
+    function makeRealGoogleTools(options: {
+      readonly now: () => Date;
+      readonly timeZone?: string;
+      readonly primaryEvents?: readonly Record<string, unknown>[];
+      readonly secondaryEvents?: readonly Record<string, unknown>[];
+      readonly calendarProviders?: readonly CalendarProvider[];
+      readonly failPath?: (path: string) => GoogleApiError | undefined;
+      readonly primaryPage?: (query: URLSearchParams) => Record<string, unknown>;
+    }) {
+      const requestedPaths: string[] = [];
+      const googleClient: GoogleApiClient = {
+        calendarProviders: options.calendarProviders ? [...options.calendarProviders] : [],
+        async request(_api, path, { signal }) {
+          signal?.throwIfAborted();
+          const basePath = path.split('?')[0]!;
+          requestedPaths.push(basePath);
+          const failure = options.failPath?.(basePath);
+          if (failure) throw failure;
+          if (basePath === '/users/me/calendarList') {
+            return { items: ownedCalendars };
+          }
+          if (basePath === '/calendars/primary/events') {
+            if (options.primaryPage) {
+              return options.primaryPage(new URLSearchParams(path.split('?')[1] ?? ''));
+            }
+            return { items: options.primaryEvents ? [...options.primaryEvents] : [] };
+          }
+          if (basePath === '/calendars/fixture%40group.calendar.google.com/events') {
+            return { items: options.secondaryEvents ? [...options.secondaryEvents] : [] };
+          }
+          throw new GoogleApiError('not-found', 404);
+        },
+      };
+      const googleModule = createGoogleModule(googleClient, {
+        timeZone: options.timeZone ?? 'Europe/Copenhagen',
+        now: options.now,
+      });
+      return {
+        tools: googleModule.tools,
+        requestedPaths,
+      };
+    }
+
+    it('fails closed with zero dispatch and no ordinary-day substitution when a configured personal calendar is unreadable or truncated, while preserving legacy reads', async () => {
+      const fixedNow = Date.parse('2026-04-19T08:00:00.000Z');
+      const primaryEvent = {
+        id: 'evt-1',
+        summary: 'Morning walk',
+        start: { dateTime: '2026-04-19T09:00:00+02:00' },
+        end: { dateTime: '2026-04-19T10:00:00+02:00' },
+      };
+
+      // 1. Secondary configured personal calendar fails -> explicit upstream failure, zero dispatch, no substitution.
+      const unreadableSecondary = makeRealGoogleTools({
+        now: () => new Date(fixedNow),
+        primaryEvents: [primaryEvent],
+        failPath: (path) =>
+          path === '/calendars/fixture%40group.calendar.google.com/events'
+            ? new GoogleApiError('unavailable', 503)
+            : undefined,
+      });
+      const secondaryHarness = createCrossModuleHarness({
+        initialNowMs: fixedNow,
+        tools: unreadableSecondary.tools,
+      });
+      await expect(windowsTurn.run(secondaryHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          secondaryHarness.request,
+          { topic: 'calendar', period: 'today', filter: 'free', durationMinutes: 30 },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen' },
+        ),
+      )).rejects.toSatisfy((error: unknown) =>
+        error instanceof WindowsShowDataError && error.code === 'upstream_unavailable',
+      );
+      expect(secondaryHarness.sent).toHaveLength(0);
+      expect(secondaryHarness.otherSent).toHaveLength(0);
+
+      // 2. Best-effort external personal calendar provider fails discovery -> free-slot show-data fails closed with
+      //    zero dispatch even inside a shared calendarDiscovery scope, while legacy calendar_today_agenda still works.
+      const failingProvider: CalendarProvider = {
+        bestEffort: true,
+        discover: async () => { throw new Error('Optional personal provider unavailable'); },
+      };
+      const providerOutage = makeRealGoogleTools({
+        now: () => new Date(fixedNow),
+        primaryEvents: [primaryEvent],
+        calendarProviders: [failingProvider],
+      });
+      const providerHarness = createCrossModuleHarness({
+        initialNowMs: fixedNow,
+        tools: providerOutage.tools,
+      });
+      const agendaTool = providerOutage.tools.find((tool) => tool.name === 'calendar_today_agenda')!;
+      await calendarDiscovery.run({}, async () => {
+        const legacyAgenda = await agendaTool.execute({}, providerHarness.request, new AbortController().signal) as {
+          events: Array<{ id: string }>;
+        };
+        expect(legacyAgenda.events.map((item) => item.id)).toContain('evt-1');
+
+        await expect(windowsTurn.run(providerHarness.origin, () =>
+          resolveAndDispatchWindowsShowData(
+            providerHarness.request,
+            { topic: 'calendar', period: 'today', filter: 'free', durationMinutes: 30 },
+            new AbortController().signal,
+            { timeZone: 'Europe/Copenhagen' },
+          ),
+        )).rejects.toSatisfy((error: unknown) =>
+          error instanceof WindowsShowDataError && error.code === 'upstream_unavailable',
+        );
+      });
+      expect(providerHarness.sent).toHaveLength(0);
+
+      // 3. Connected personal provider returns a truncated range -> explicit failure, zero dispatch, no substitution.
+      const truncatedProvider: CalendarProvider = {
+        bestEffort: true,
+        discover: async () => ({
+          state: 'connected',
+          calendars: () => [{
+            key: 'icloud:personal',
+            range: async () => ({ events: [], incomplete: false, truncated: true }),
+            exact: async () => undefined,
+          }],
+        }),
+      };
+      const truncatedSetup = makeRealGoogleTools({
+        now: () => new Date(fixedNow),
+        primaryEvents: [primaryEvent],
+        calendarProviders: [truncatedProvider],
+      });
+      const truncatedHarness = createCrossModuleHarness({
+        initialNowMs: fixedNow,
+        tools: truncatedSetup.tools,
+      });
+      await expect(windowsTurn.run(truncatedHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          truncatedHarness.request,
+          { topic: 'calendar', period: 'today', filter: 'free', durationMinutes: 30 },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen' },
+        ),
+      )).rejects.toSatisfy((error: unknown) =>
+        error instanceof WindowsShowDataError && error.code === 'upstream_unavailable',
+      );
+      expect(truncatedHarness.sent).toHaveLength(0);
+    });
+
+    it('dispatches verified show-data commands for genuinely complete empty, fully busy, and DST transition days', async () => {
+      // 1. Genuinely complete calendar with 0 free slots (fully busy across primary + secondary personal calendars).
+      const busyNow = Date.parse('2026-04-19T08:00:00.000Z');
+      const busyGoogle = makeRealGoogleTools({
+        now: () => new Date(busyNow),
+        primaryEvents: [{
+          id: 'busy-morning',
+          summary: 'Morning block',
+          start: { dateTime: '2026-04-19T00:00:00+02:00' },
+          end: { dateTime: '2026-04-19T13:00:00+02:00' },
+        }],
+        secondaryEvents: [{
+          id: 'busy-afternoon',
+          summary: 'Afternoon block',
+          start: { dateTime: '2026-04-19T12:45:00+02:00' },
+          end: { dateTime: '2026-04-20T00:00:00+02:00' },
+        }],
+        calendarProviders: [{ bestEffort: true, discover: async () => ({ state: 'not_connected' }) }],
+      });
+      const busyHarness = createCrossModuleHarness({
+        initialNowMs: busyNow,
+        tools: busyGoogle.tools,
+        autoAck: (broker, sessionId, commandId) => {
+          broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+        },
+      });
+      const busyResult = await windowsTurn.run(busyHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          busyHarness.request,
+          { topic: 'calendar', period: 'today', filter: 'free', durationMinutes: 30 },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-real-busy-0' },
+        ),
+      );
+      expect(busyResult.receipt).toEqual({
+        applied: true,
+        commandId: 'cmd-real-busy-0',
+        operation: 'show-data',
+        topic: 'calendar',
+        period: 'today',
+        filter: 'free',
+        sessionId: busyHarness.conn.sessionId,
+      });
+      expect(busyResult.answer).toContain('No free periods of at least 30 minutes');
+      expect(busyResult.answer).toContain('Work calendar is not included.');
+      expect(busyGoogle.requestedPaths.some((path) => path.includes('work%40'))).toBe(false);
+      expect(busyHarness.sent).toHaveLength(1);
+      const busyWire = (busyHarness.sent[0]!.data as { command: Record<string, unknown> }).command;
+      expect(isWorkspaceCommand(busyWire)).toBe(true);
+      expect(busyWire).toMatchObject({
+        commandId: 'cmd-real-busy-0',
+        operation: 'show-data',
+        topic: 'calendar',
+        period: 'today',
+        filter: 'free',
+        availability: {
+          timeZone: 'Europe/Copenhagen',
+          start: '2026-04-18T22:00:00.000Z',
+          end: '2026-04-19T22:00:00.000Z',
+          minimumMinutes: 30,
+          slots: [],
+        },
+      });
+
+      // 2. Genuinely complete empty personal calendar -> full-day verified free slot.
+      const emptyGoogle = makeRealGoogleTools({
+        now: () => new Date(busyNow),
+        calendarProviders: [{ bestEffort: true, discover: async () => ({ state: 'not_connected' }) }],
+      });
+      const emptyHarness = createCrossModuleHarness({
+        initialNowMs: busyNow,
+        tools: emptyGoogle.tools,
+        autoAck: (broker, sessionId, commandId) => {
+          broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+        },
+      });
+      const emptyResult = await windowsTurn.run(emptyHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          emptyHarness.request,
+          { topic: 'calendar', period: 'today', filter: 'free', durationMinutes: 60 },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-real-empty-day' },
+        ),
+      );
+      expect(emptyResult.receipt.applied).toBe(true);
+      expect(emptyResult.answer).toContain('00:00–24:00');
+      const emptyWire = (emptyHarness.sent[0]!.data as { command: Record<string, unknown> }).command;
+      expect(isWorkspaceCommand(emptyWire)).toBe(true);
+      expect(emptyWire).toMatchObject({
+        availability: {
+          timeZone: 'Europe/Copenhagen',
+          start: '2026-04-18T22:00:00.000Z',
+          end: '2026-04-19T22:00:00.000Z',
+          minimumMinutes: 60,
+          slots: [{
+            start: '2026-04-18T22:00:00.000Z',
+            end: '2026-04-19T22:00:00.000Z',
+          }],
+        },
+      });
+
+      // 3. DST spring-forward (Europe/Copenhagen 2026-03-29: 23-hour day 2026-03-28T23:00Z..2026-03-29T22:00Z).
+      const springNow = Date.parse('2026-03-29T07:00:00.000Z');
+      const springGoogle = makeRealGoogleTools({
+        now: () => new Date(springNow),
+        primaryEvents: [{
+          id: 'spring-event',
+          summary: 'Brunch',
+          start: { dateTime: '2026-03-29T10:00:00+02:00' },
+          end: { dateTime: '2026-03-29T12:00:00+02:00' },
+        }],
+      });
+      const springHarness = createCrossModuleHarness({
+        initialNowMs: springNow,
+        tools: springGoogle.tools,
+        autoAck: (broker, sessionId, commandId) => {
+          broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+        },
+      });
+      const springResult = await windowsTurn.run(springHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          springHarness.request,
+          { topic: 'calendar', period: 'today', filter: 'free', durationMinutes: 60 },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-real-dst-spring' },
+        ),
+      );
+      expect(springResult.receipt.applied).toBe(true);
+      expect(springResult.answer).toContain('00:00–10:00, 12:00–24:00');
+      const springWire = (springHarness.sent[0]!.data as { command: Record<string, unknown> }).command;
+      expect(isWorkspaceCommand(springWire)).toBe(true);
+      expect(springWire).toMatchObject({
+        availability: {
+          timeZone: 'Europe/Copenhagen',
+          start: '2026-03-28T23:00:00.000Z',
+          end: '2026-03-29T22:00:00.000Z',
+          minimumMinutes: 60,
+          slots: [
+            { start: '2026-03-28T23:00:00.000Z', end: '2026-03-29T08:00:00.000Z' },
+            { start: '2026-03-29T10:00:00.000Z', end: '2026-03-29T22:00:00.000Z' },
+          ],
+        },
+      });
+
+      // 4. DST fall-back (Europe/Copenhagen 2026-10-25: 25-hour day 2026-10-24T22:00Z..2026-10-25T23:00Z).
+      const fallNow = Date.parse('2026-10-25T07:00:00.000Z');
+      const fallGoogle = makeRealGoogleTools({
+        now: () => new Date(fallNow),
+        secondaryEvents: [{
+          id: 'fall-event',
+          summary: 'Family lunch',
+          start: { dateTime: '2026-10-25T09:00:00+01:00' },
+          end: { dateTime: '2026-10-25T11:00:00+01:00' },
+        }],
+      });
+      const fallHarness = createCrossModuleHarness({
+        initialNowMs: fallNow,
+        tools: fallGoogle.tools,
+        autoAck: (broker, sessionId, commandId) => {
+          broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+        },
+      });
+      const fallResult = await windowsTurn.run(fallHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          fallHarness.request,
+          { topic: 'calendar', period: 'today', filter: 'free', durationMinutes: 60 },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-real-dst-fall' },
+        ),
+      );
+      expect(fallResult.receipt.applied).toBe(true);
+      expect(fallResult.answer).toContain('00:00–09:00, 11:00–24:00');
+      const fallWire = (fallHarness.sent[0]!.data as { command: Record<string, unknown> }).command;
+      expect(isWorkspaceCommand(fallWire)).toBe(true);
+      expect(fallWire).toMatchObject({
+        availability: {
+          timeZone: 'Europe/Copenhagen',
+          start: '2026-10-24T22:00:00.000Z',
+          end: '2026-10-25T23:00:00.000Z',
+          minimumMinutes: 60,
+          slots: [
+            { start: '2026-10-24T22:00:00.000Z', end: '2026-10-25T08:00:00.000Z' },
+            { start: '2026-10-25T10:00:00.000Z', end: '2026-10-25T23:00:00.000Z' },
+          ],
+        },
+      });
+    });
   });
 });
