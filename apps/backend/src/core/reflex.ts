@@ -1844,7 +1844,10 @@ function resolveWindowsNoExecTerminal(
       );
     }
     if (isSharedBrowserTarget(classification.target) && isVerifiedWindowsV2OwnerOrigin(request)) {
-      return windowsV2SafeConversationResult('shared_browser_whole_request_rejected');
+      return windowsV2SafeConversationResult(
+        'shared_browser_whole_request_rejected',
+        classification.windowsV2?.providerAttempts,
+      );
     }
     // Genuine separate analysis beyond the single app command stays on PI.
     return null;
@@ -2206,6 +2209,7 @@ function isUnclassifiedPreDispatchSafeError(
 }
 
 async function executeWindowsV2ReflexAction(
+  classification: ReflexClassification,
   v2: WindowsV2ClassificationPayload,
   request: FastifyRequest,
   messageId: string,
@@ -2323,6 +2327,14 @@ async function executeWindowsV2ReflexAction(
         handled: true,
         result: windowsV2SafeConversationResult(outcome.reason, v2.providerAttempts),
       };
+    }
+    if (
+      isSharedBrowserTarget(classification.target) &&
+      classification.wholeRequest !== true &&
+      isVerifiedWindowsV2OwnerOrigin(request)
+    ) {
+      const guarded = resolveWindowsNoExecTerminal(classification, request, signal, mode);
+      if (guarded) return { handled: true, result: guarded };
     }
     return { handled: true, result: null };
   }
@@ -2555,6 +2567,7 @@ export async function executeReflexAction(
   if (signal.aborted || !request.principal) return null;
   if (classification?.windowsV2) {
     const v2Outcome = await executeWindowsV2ReflexAction(
+      classification,
       classification.windowsV2,
       request,
       messageId,

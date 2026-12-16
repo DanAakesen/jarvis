@@ -8060,8 +8060,8 @@ describe('the real Windows Chat turn for a web destination', () => {
     expect(incapable.result).toMatchObject({ status: 'completed', actionOutcome: 'scrolled_down' });
   });
 
-  it('shared-page whole_request guards clarify action scope on uncertain mixed requests and enforce server-side safeConversationOnly on negative whole_request', async () => {
-    const owner = 'owner-shared-whole-request';
+  it('shared-page whole_request guards hold under real v2 noncommand and pi_analysis without bypassing or falling through to execution', async () => {
+    const owner = config.auth.ownerObjectId;
     const lease = randomUUID();
     const tabId = 'web-' + randomUUID();
     const grant = randomUUID();
@@ -8071,107 +8071,214 @@ describe('the real Windows Chat turn for a web destination', () => {
     const conn = broker.connect(owner, () => true, false, lease);
     broker.updateSnapshot(owner, conn.sessionId, {
       device: { kind: 'desktop' },
-      windows: [{ viewId: tabId, title: 'DR' }],
+      windows: [{ viewId: tabId, title: 'DR', state: 'open' }],
       contextPanelOpen: false,
-    } as WorkspaceSnapshot, lease);
+      controlContext: {
+        version: 2,
+        revision: 'rev-shared-guard',
+        surface: 'home',
+        targets: [{ ref: 'home_draft_add_usage', label: 'Add Usage widget', actions: ['activate'] }],
+        recent: [],
+        showData: [{ topic: 'usage', periods: ['week'] }],
+      },
+    } as unknown as WorkspaceSnapshot, lease);
     broker.windowsBrowser.connect(owner, conn.sessionId, () => true);
     broker.recordWindowsBrowserSnapshot(origin, tabId, {
       supportsContinuousScroll: true,
       snapshotId: 'snap-shared',
       url: 'https://www.dr.dk/',
     });
-    const req = {
+    const fakeBrowserTool: RegisteredTool = {
+      name: 'browser_do',
+      moduleId: 'core',
+      description: 'shared browser',
+      reflexSafe: true,
+      inputSchema: { type: 'object', properties: { goal: { type: 'string' } }, required: ['goal'] },
+      execute: browserExec,
+    };
+    const makeReq = (source: 'chat' | 'voice-final' | 'voice-partial') => ({
       principal: { objectId: owner },
-      routeOptions: { url: '/chat' },
+      routeOptions: { url: source === 'chat' ? '/chat' : '/voice/relay' },
       sharedScreenContext: { screenDescription: 'DR', windowsTab: { id: tabId, grant } },
+      compileValidationSchema: () => () => true,
       log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
       server: {
+        ownerObjectId: owner,
         jarvisTools: {
-          list: () => [{
-            name: 'browser_do',
-            description: 'shared browser',
-            reflexSafe: true,
-            inputSchema: { type: 'object', properties: { goal: { type: 'string' } }, required: ['goal'] },
-            execute: browserExec,
-          }],
-          get: () => undefined,
+          list: () => [fakeBrowserTool],
+          get: (name: string) => (name === 'browser_do' ? fakeBrowserTool : undefined),
         },
         toolCallStore: { record: async () => undefined },
         jarvisActivityHub: { publish: () => undefined },
+        systemHealthDiagnostics: { record: () => undefined },
         workspaceCommands: broker,
       },
-    } as unknown as FastifyRequest;
+    }) as unknown as FastifyRequest;
 
-    const runCase = (
+    const v2Target: DecisionTarget = {
+      provider: 'jev',
+      endpoint: 'https://decision.test/v1/systemone',
+      model: 'system-one-test',
+      token: 'test-token',
+    };
+    let nextScenario: {
+      intent: 'action' | 'question';
+      choice: string;
+      confidence: number;
+      wholeRequest: number;
+      piAnalysis: number;
+    } = { intent: 'action', choice: 'browser_shared_page', confidence: 1, wholeRequest: 0.21, piAnalysis: 0.01 };
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const v2Classifier = createJevReflexClassifier(
+      async () => v2Target,
+      (async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sentBodies.push(body);
+        const questions = body.questions as Record<string, { type: string; criteria?: Record<string, string> }>;
+        const answers: Record<string, unknown> = {};
+        for (const [qKey, q] of Object.entries(questions)) {
+          if (q.type === 'noul') {
+            answers[qKey] = { type: 'noul', noul: 0.01 };
+          } else if (q.criteria) {
+            const fallback = Object.hasOwn(q.criteria, 'none') ? 'none' : Object.keys(q.criteria)[0]!;
+            answers[qKey] = { type: 'choice', choice: fallback, confidence: 0.99 };
+          }
+        }
+        answers.addressed = { type: 'noul', noul: 0.99 };
+        answers.intent = { type: 'choice', choice: nextScenario.intent, confidence: 0.98 };
+        answers.whole_request = { type: 'noul', noul: nextScenario.wholeRequest };
+        answers.needs_confirmation = { type: 'noul', noul: 0.01 };
+        if (questions.complete_command) answers.complete_command = { type: 'noul', noul: 0.99 };
+        if (questions.win_app_route) answers.win_app_route = { type: 'choice', choice: 'noncommand', confidence: 1 };
+        if (questions.win_app_pi_analysis) answers.win_app_pi_analysis = { type: 'noul', noul: nextScenario.piAnalysis };
+        if (questions.target?.criteria && Object.hasOwn(questions.target.criteria, nextScenario.choice)) {
+          answers.target = { type: 'choice', choice: nextScenario.choice, confidence: nextScenario.confidence };
+        } else {
+          const matchPartition = Object.entries(questions).find(
+            ([qKey, q]) => qKey.startsWith('target_') && q.criteria && Object.hasOwn(q.criteria, nextScenario.choice),
+          );
+          const groupKey = matchPartition
+            ? `group_${matchPartition[0].slice('target_'.length).replace(/_\d+$/u, '')}`
+            : 'main_agent';
+          answers.target = { type: 'choice', choice: groupKey, confidence: nextScenario.confidence };
+          for (const [qKey, q] of Object.entries(questions)) {
+            if (!qKey.startsWith('target_')) continue;
+            answers[qKey] = {
+              type: 'choice',
+              choice: q.criteria && Object.hasOwn(q.criteria, nextScenario.choice) ? nextScenario.choice : 'none',
+              confidence: nextScenario.confidence,
+            };
+          }
+        }
+        return new Response(JSON.stringify({ answers }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }) as typeof fetch,
+    );
+
+    const runCase = async (
       text: string,
-      answers: { intent: 'action' | 'question'; choice: string; confidence: number; wholeRequest: number },
-    ) => windowsTurn.run(origin, () => runReflexTurn(
-      req,
-      {
-        classify: async (_t, targets) => ({
-          addressed: true,
-          intent: answers.intent,
-          confidence: answers.confidence,
-          needsConfirmation: false,
-          wholeRequest: answers.wholeRequest >= 0.9,
-          wholeRequestScore: answers.wholeRequest,
-          target: targets.find(({ choice }) => choice === answers.choice) ?? null,
-        }),
-      },
-      text,
-      '9401',
-      AbortSignal.timeout(5_000),
-      { source: 'chat', budgetMs: windowsReflexBudgetMs },
-    ));
+      scenario: typeof nextScenario,
+      source: 'chat' | 'voice-final' | 'voice-partial' = 'chat',
+    ) => {
+      nextScenario = scenario;
+      const out = await windowsTurn.run(origin, () => runReflexTurn(
+        makeReq(source),
+        v2Classifier,
+        text,
+        '9401',
+        AbortSignal.timeout(5_000),
+        { source, budgetMs: windowsReflexBudgetMs },
+      ));
+      const sentQ = sentBodies.at(-1)?.questions as Record<string, unknown> | undefined;
+      expect(sentQ?.win_app_route, `${source}:${text}`).toBeDefined();
+      expect(sentQ?.win_app_pi_analysis, `${source}:${text}`).toBeDefined();
+      return out;
+    };
 
-    // 1. Known shared-page target with uncertain whole_request (0.21 mixed command): clarifies action scope, 0 dispatch, no PI fallback.
-    const mixed = await runCase('Scroll down one page and then click More stories.', {
-      intent: 'action',
-      choice: 'browser_shared_page',
-      confidence: 1.0,
-      wholeRequest: 0.21,
-    });
-    expect(mixed).toMatchObject({
-      tool: 'windows_command',
-      outcome: 'refused',
-      terminalStatus: 'ambiguous',
-      reply: 'Please ask for one browser action at a time on this page.',
-    });
-    expect(mixed?.reply).not.toContain('which target');
-    expect(browserExec).not.toHaveBeenCalled();
+    // 1. Uncertain whole_request (0.21 mixed command) on browser_shared_page & browser_shared_scroll_stop:
+    // clarifies action scope with 0 dispatch under BOTH noncommand (pi_analysis 0.01) and pi_analysis (0.99), Chat & Voice.
+    for (const [choice, piAnalysis, source] of [
+      ['browser_shared_page', 0.01, 'chat'],
+      ['browser_shared_page', 0.99, 'chat'],
+      ['browser_shared_page', 0.99, 'voice-final'],
+      ['browser_shared_scroll_stop', 0.99, 'chat'],
+    ] as const) {
+      const mixed = await runCase('Scroll down one page and then click More stories.', {
+        intent: 'action',
+        choice,
+        confidence: 1.0,
+        wholeRequest: 0.21,
+        piAnalysis,
+      }, source);
+      expect(mixed, `${choice}/${piAnalysis}/${source}`).toMatchObject({
+        tool: 'windows_command',
+        outcome: 'refused',
+        terminalStatus: 'ambiguous',
+        reply: 'Please ask for one browser action at a time on this page.',
+      });
+      expect(mixed?.reply).not.toContain('which target');
+    }
 
-    // 2. Negative whole_request (0.06 negated command) with selected browser_shared_page + intent action:
-    // hands off to PI ONLY under server-side safeConversationOnly (blocks browser/Windows/PC actions, preserves non-Windows reads).
-    const negated = await runCase('Do not scroll down.', {
-      intent: 'action',
-      choice: 'browser_shared_page',
-      confidence: 0.93,
-      wholeRequest: 0.06,
-    });
-    expect(negated).toMatchObject({
-      safeConversationOnly: true,
-      safeConversationReason: 'shared_browser_whole_request_rejected',
-      outcome: 'refused',
-    });
-    expect(negated?.reply).toBeUndefined();
-    expect(windowsFastPathOutcome(negated)).toMatchObject({
-      safeConversationOnly: true,
-      safeConversationReason: 'shared_browser_whole_request_rejected',
-    });
+    // 2. Negative whole_request (0.06 negated command) on browser_shared_page & browser_shared_scroll_stop:
+    // enforces server-side safeConversationOnly under BOTH noncommand (0.01) and pi_analysis (0.99), Chat & Voice.
+    for (const [choice, piAnalysis, source] of [
+      ['browser_shared_page', 0.01, 'chat'],
+      ['browser_shared_page', 0.99, 'chat'],
+      ['browser_shared_page', 0.99, 'voice-final'],
+      ['browser_shared_scroll_stop', 0.99, 'chat'],
+    ] as const) {
+      const negated = await runCase('Do not scroll down.', {
+        intent: 'action',
+        choice,
+        confidence: 0.93,
+        wholeRequest: 0.06,
+        piAnalysis,
+      }, source);
+      expect(negated, `${choice}/${piAnalysis}/${source}`).toMatchObject({
+        safeConversationOnly: true,
+        safeConversationReason: 'shared_browser_whole_request_rejected',
+        outcome: 'refused',
+      });
+      expect(negated?.reply).toBeUndefined();
+      expect(windowsFastPathOutcome(negated)).toMatchObject({
+        safeConversationOnly: true,
+        safeConversationReason: 'shared_browser_whole_request_rejected',
+      });
+    }
     expect(windowsActionsBlockedToolRefusal({ name: 'browser_do_shared' }, { goal: 'Scroll down' }))
       .toBe(windowsActionsBlockedRefusalMessage);
     expect(windowsActionsBlockedToolRefusal({ name: 'calendar_list' }, {})).toBeUndefined();
     expect(windowsActionsBlockedToolRefusal({ name: 'weather' }, { report: false })).toBeUndefined();
-    expect(browserExec).not.toHaveBeenCalled();
 
-    // 3. Genuine question / general read stays unrestricted on PI (returns null from fast path).
+    // 3. Affirmative shared browser action under pi_analysis (whole_request 0.98) stays in pi_analysis (does NOT fall through to execute browser_do).
+    const affirmativePi = await runCase('Scroll down and explain the chart', {
+      intent: 'action',
+      choice: 'browser_shared_page',
+      confidence: 0.99,
+      wholeRequest: 0.98,
+      piAnalysis: 0.99,
+    });
+    expect(affirmativePi).toBeNull();
+
+    // 4. Normal PI analysis (question / main_agent) and voice-partial transcripts stay unblocked with zero partial dispatch.
     const question = await runCase('What is on my calendar tomorrow?', {
       intent: 'question',
       choice: 'main_agent',
       confidence: 0.98,
       wholeRequest: 0.02,
+      piAnalysis: 0.99,
     });
     expect(question).toBeNull();
+    const partial = await runCase('Do not scroll down', {
+      intent: 'action',
+      choice: 'browser_shared_page',
+      confidence: 0.93,
+      wholeRequest: 0.06,
+      piAnalysis: 0.99,
+    }, 'voice-partial');
+    expect(partial).toBeNull();
     expect(browserExec).not.toHaveBeenCalled();
   });
 });
