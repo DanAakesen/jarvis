@@ -107,6 +107,7 @@ export interface PhoneCallModuleOptions {
   readonly getAllowlist: () => Promise<PhoneAllowlist>;
   readonly getToken: (scope: string, signal: AbortSignal) => Promise<string>;
   readonly connect: (token: string, signal: AbortSignal, agentSessionId?: string) => websocket;
+  readonly transcriptionModel?: string;
 }
 
 export interface PhoneCallModule extends BackendModule {
@@ -392,6 +393,7 @@ export function createPhoneCallModule(options: PhoneCallModuleOptions): PhoneCal
           request,
           getToken: options.getToken,
           connect: options.connect,
+          ...(options.transcriptionModel ? { transcriptionModel: options.transcriptionModel } : {}),
         });
         socket.once('close', (code) => {
           if (!app.isStopping && activeCalls.has(sessionId) && code !== 1000) {

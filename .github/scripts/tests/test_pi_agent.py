@@ -158,7 +158,9 @@ class DefinitionTest(unittest.TestCase):
                 }), mock.patch.object(pi, "configure_voice_backend", return_value="ca-jarvis--revision-1") as voice_backend, \
                 mock.patch.object(pi, "arm_request", fake_arm):
             result = pi.provision(args)
-        voice_backend.assert_called_once_with("app", "rg", "sub", "gpt-realtime-2.1", True)
+        voice_backend.assert_called_once_with(
+            "app", "rg", "sub", "gpt-realtime-2.1", True, "gpt-4o-mini-transcribe",
+        )
         # The Jarvis connection is written, and the two old harness connections (GitHub with the token, Azure) are removed.
         self.assertEqual([m for m, _ in arm], ["GET", "PUT", "DELETE", "DELETE"])
         self.assertTrue(arm[1][1].endswith("/accounts/acct/projects/proj/connections/jarvis-pi-mcp"))
@@ -448,13 +450,27 @@ class VoiceDeploymentTest(unittest.TestCase):
 
         def fake_arm(method, account, name, group, subscription):
             calls.append((method, account, name, group, subscription))
+            if name == "gpt-4o-mini-transcribe":
+                return {
+                    "name": "gpt-4o-mini-transcribe",
+                    "sku": {"name": "GlobalStandard", "capacity": 10},
+                    "properties": {
+                        "provisioningState": "Succeeded",
+                        "model": {"format": "OpenAI", "name": "gpt-4o-mini-transcribe", "version": "2025-12-15"},
+                    },
+                }
             return self.active_deployment()
 
         with mock.patch.object(pi, "arm_deployment_request", fake_arm):
             result = pi.verify_voice_readiness(self.spec, "acct", "rg", "sub")
-        self.assertEqual(calls, [("GET", "acct", "gpt-realtime-2.1", "rg", "sub")])
+        self.assertEqual(calls, [
+            ("GET", "acct", "gpt-realtime-2.1", "rg", "sub"),
+            ("GET", "acct", "gpt-4o-mini-transcribe", "rg", "sub"),
+        ])
         self.assertEqual(result["deployment"], "gpt-realtime-2.1")
         self.assertEqual(result["modelVersion"], "2026-07-07")
+        self.assertEqual(result["transcriptionDeployment"], "gpt-4o-mini-transcribe")
+        self.assertEqual(result["transcriptionModelVersion"], "2025-12-15")
         self.assertIs(result["startupGreeting"], True)
 
     def test_arm_deployment_request_refuses_non_get_methods(self):
@@ -522,7 +538,7 @@ class VoiceDeploymentTest(unittest.TestCase):
             {"name": "UNRELATED_SETTING", "value": "keep"},
         ]
 
-        # Cutover from legacy JARVIS_VOICE_AGENT_NAME removes the obsolete env var and sets the new deployment name.
+        # Cutover preserves legacy JARVIS_VOICE_AGENT_NAME for rollback safety while setting deployment, ASR, and greeting.
         revision, _commands, updates, wait = run(
             [*unrelated, {"name": "JARVIS_VOICE_AGENT_NAME", "value": "jarvis-pi-live"}],
             True,
@@ -530,26 +546,29 @@ class VoiceDeploymentTest(unittest.TestCase):
         self.assertEqual(revision, "ca-jarvis--rev-9")
         self.assertEqual(len(updates), 1)
         self.assertIn("JARVIS_VOICE_DEPLOYMENT_NAME=gpt-realtime-2.1", updates[0])
+        self.assertIn("JARVIS_VOICE_TRANSCRIPTION_MODEL=gpt-4o-mini-transcribe", updates[0])
         self.assertIn("JARVIS_VOICE_STARTUP_GREETING=true", updates[0])
-        self.assertIn("--remove-env-vars", updates[0])
-        self.assertIn("JARVIS_VOICE_AGENT_NAME", updates[0])
+        self.assertNotIn("--remove-env-vars", updates[0])
+        self.assertNotIn("JARVIS_VOICE_AGENT_NAME", updates[0])
         self.assertNotIn("UNRELATED_SETTING=keep", updates[0])
         wait.assert_called_once_with("app", "rg", "sub")
 
-        # Opt-in when both are missing: single update setting both without --remove-env-vars.
+        # Opt-in when missing: single update setting deployment, ASR model, and greeting without --remove-env-vars.
         _revision, _commands, updates, wait = run(unrelated, True)
         self.assertEqual(len(updates), 1)
         self.assertIn("JARVIS_VOICE_DEPLOYMENT_NAME=gpt-realtime-2.1", updates[0])
+        self.assertIn("JARVIS_VOICE_TRANSCRIPTION_MODEL=gpt-4o-mini-transcribe", updates[0])
         self.assertIn("JARVIS_VOICE_STARTUP_GREETING=true", updates[0])
         self.assertNotIn("--remove-env-vars", updates[0])
         wait.assert_called_once_with("app", "rg", "sub")
 
-        # Idempotent when both already match (enabled and disabled): no update, existing wait_ready still runs.
+        # Idempotent when all three already match (enabled and disabled): no update, existing wait_ready still runs.
         for greeting_flag, expected_value in ((True, "true"), (False, "false")):
             revision, _commands, updates, wait = run(
                 [
                     *unrelated,
                     {"name": "JARVIS_VOICE_DEPLOYMENT_NAME", "value": "gpt-realtime-2.1"},
+                    {"name": "JARVIS_VOICE_TRANSCRIPTION_MODEL", "value": "gpt-4o-mini-transcribe"},
                     {"name": "JARVIS_VOICE_STARTUP_GREETING", "value": expected_value},
                 ],
                 greeting_flag,
@@ -563,6 +582,7 @@ class VoiceDeploymentTest(unittest.TestCase):
             [
                 *unrelated,
                 {"name": "JARVIS_VOICE_DEPLOYMENT_NAME", "value": "gpt-realtime-2.1"},
+                {"name": "JARVIS_VOICE_TRANSCRIPTION_MODEL", "value": "gpt-4o-mini-transcribe"},
                 {"name": "JARVIS_VOICE_STARTUP_GREETING", "value": "true"},
             ],
             False,
@@ -570,6 +590,7 @@ class VoiceDeploymentTest(unittest.TestCase):
         self.assertEqual(revision, "ca-jarvis--rev-9")
         self.assertEqual(len(updates), 1)
         self.assertIn("JARVIS_VOICE_DEPLOYMENT_NAME=gpt-realtime-2.1", updates[0])
+        self.assertIn("JARVIS_VOICE_TRANSCRIPTION_MODEL=gpt-4o-mini-transcribe", updates[0])
         self.assertIn("JARVIS_VOICE_STARTUP_GREETING=false", updates[0])
         self.assertNotIn("--remove-env-vars", updates[0])
         wait.assert_called_once_with("app", "rg", "sub")

@@ -142,17 +142,30 @@ describe('GA GPT-Realtime 2.1 graceful termination and startup lifecycle', () =>
     );
     startupRead.resolve('Earlier suggestion.');
     sockets[0]!.send(JSON.stringify({
+      type: 'input_audio_buffer.committed',
+      event_id: 'commit-1',
+      item_id: 'item-1',
+    }));
+    sockets[0]!.send(JSON.stringify({
       type: 'conversation.item.input_audio_transcription.completed',
       event_id: 'input-1',
       item_id: 'item-1',
       transcript: 'Do that',
     }));
     sockets[0]!.send(JSON.stringify({
-      type: 'response.function_call_arguments.done',
+      type: 'response.done',
       event_id: 'call-1',
-      call_id: 'call_do_that',
-      name: 'ask_jarvis',
-      arguments: JSON.stringify({ request: 'Do that' }),
+      response: {
+        id: 'resp-do-that',
+        status: 'completed',
+        output: [{
+          type: 'function_call',
+          status: 'completed',
+          call_id: 'call_do_that',
+          name: 'ask_jarvis',
+          arguments: JSON.stringify({ request: 'Do that' }),
+        }],
+      },
     }));
     await until(() => inputs.length === 1, 'ask_jarvis PI turn', 600);
     expect(reads).toBeGreaterThanOrEqual(2);

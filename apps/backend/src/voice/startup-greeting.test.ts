@@ -294,7 +294,13 @@ describe('voice startup greeting and direct-speech continuity', () => {
     enabled.upstreamSockets[0]!.send(JSON.stringify({
       type: 'response.output_audio_transcript.delta',
       event_id: 'evt-rendered-1',
+      response_id: 'resp-greet-1',
       delta: 'Good morning Dan. Design review at 10:00. Want help prepping?',
+    }));
+    enabled.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'response.done',
+      event_id: 'evt-rendered-done-1',
+      response: { id: 'resp-greet-1', status: 'completed', output: [] },
     }));
     await advanceUntil(
       () => enabled.clientEvents.some((e) => e.type === 'jarvis.voice.response.completed'),
@@ -390,17 +396,25 @@ describe('voice startup greeting and direct-speech continuity', () => {
       item_id: 'item-in-2',
     }));
     harness.upstreamSockets[0]!.send(JSON.stringify({
-      type: 'conversation.item.input_audio_transcription.delta',
+      type: 'conversation.item.input_audio_transcription.completed',
       event_id: 'evt-in-2',
       item_id: 'item-in-2',
-      delta: 'You tell me',
+      transcript: 'You tell me',
     }));
     harness.upstreamSockets[0]!.send(JSON.stringify({
-      type: 'response.function_call_arguments.done',
+      type: 'response.done',
       event_id: 'evt-call-1',
-      call_id: 'call-1',
-      name: 'ask_jarvis',
-      arguments: JSON.stringify({ request: 'You tell me' }),
+      response: {
+        id: 'resp-call-1',
+        status: 'completed',
+        output: [{
+          type: 'function_call',
+          status: 'completed',
+          call_id: 'call-1',
+          name: 'ask_jarvis',
+          arguments: JSON.stringify({ request: 'You tell me' }),
+        }],
+      },
     }));
 
     await advanceUntil(() => harness.receivedPiTurns.length === 1, 'delegated PI turn');
@@ -556,7 +570,13 @@ describe('voice startup greeting and direct-speech continuity', () => {
     harness.upstreamSockets[0]!.send(JSON.stringify({
       type: 'response.output_audio_transcript.delta',
       event_id: 'evt-later-reply',
+      response_id: 'resp-later-1',
       delta: 'It is half past eight.',
+    }));
+    harness.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'response.done',
+      event_id: 'evt-later-reply-done',
+      response: { id: 'resp-later-1', status: 'completed', output: [] },
     }));
     await advanceUntil(
       () => harness.clientEvents.some((e) => e.type === 'jarvis.voice.response.completed'),
@@ -617,7 +637,13 @@ describe('voice startup greeting and direct-speech continuity', () => {
     pendingHarness.upstreamSockets[0]!.send(JSON.stringify({
       type: 'response.output_audio_transcript.delta',
       event_id: 'evt-status-out',
+      response_id: 'resp-status-1',
       delta: 'A deployment has failed.',
+    }));
+    pendingHarness.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'response.done',
+      event_id: 'evt-status-out-done',
+      response: { id: 'resp-status-1', status: 'completed', output: [] },
     }));
     await advanceUntil(
       () => pendingHarness.clientEvents.some((e) => e.type === 'jarvis.voice.response.completed'),
@@ -652,7 +678,13 @@ describe('voice startup greeting and direct-speech continuity', () => {
     afterGreeting.upstreamSockets[0]!.send(JSON.stringify({
       type: 'response.output_audio_transcript.delta',
       event_id: 'evt-greet-then-status',
+      response_id: 'resp-greet-status',
       delta: 'Good morning Dan.',
+    }));
+    afterGreeting.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'response.done',
+      event_id: 'evt-greet-then-status-done',
+      response: { id: 'resp-greet-status', status: 'completed', output: [] },
     }));
     await advanceUntil(
       () => announcementEvents(afterGreeting.upstreamEvents).length === 2,

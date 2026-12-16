@@ -4,6 +4,13 @@
   "modelVersion": "2026-07-07",
   "sku": "GlobalStandard",
   "capacity": 10,
+  "transcriptionDeployment": {
+    "deploymentName": "gpt-4o-mini-transcribe",
+    "model": "gpt-4o-mini-transcribe",
+    "modelVersion": "2025-12-15",
+    "sku": "GlobalStandard",
+    "capacity": 10
+  },
   "instructionsFile": "voice-instructions.md",
   "backendStartupGreeting": true,
   "audio": {

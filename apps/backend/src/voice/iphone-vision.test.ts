@@ -521,14 +521,21 @@ describe('/voice relay iPhone vision integration', () => {
       type: 'input_audio_buffer.speech_started', event_id: 'photo-speech', item_id: 'item-photo-1',
     }));
     relay.upstreamSockets[0]!.send(JSON.stringify({
-      type: 'conversation.item.input_audio_transcription.delta', event_id: 'photo-q', item_id: 'item-photo-1', delta: 'What is in this photo?',
+      type: 'conversation.item.input_audio_transcription.completed', event_id: 'photo-q', item_id: 'item-photo-1', transcript: 'What is in this photo?',
     }));
     relay.upstreamSockets[0]!.send(JSON.stringify({
-      type: 'response.function_call_arguments.done',
+      type: 'response.done',
       event_id: 'photo-del',
-      call_id: 'del-photo',
-      name: 'ask_jarvis',
-      arguments: JSON.stringify({ request: 'What is in this photo?' }),
+      response: {
+        id: 'resp-photo-1',
+        status: 'completed',
+        output: [{
+          type: 'function_call',
+          call_id: 'del-photo',
+          name: 'ask_jarvis',
+          arguments: JSON.stringify({ request: 'What is in this photo?' }),
+        }],
+      },
     }));
     const toolOutputFor = (callId: string) => relay.upstreamEvents.find(event => {
       if (event.type !== 'conversation.item.create') return false;
@@ -550,14 +557,21 @@ describe('/voice relay iPhone vision integration', () => {
       type: 'input_audio_buffer.speech_started', event_id: 'cam-speech', item_id: 'item-cam-1',
     }));
     relay.upstreamSockets[0]!.send(JSON.stringify({
-      type: 'conversation.item.input_audio_transcription.delta', event_id: 'cam-q', item_id: 'item-cam-1', delta: 'What am I holding?',
+      type: 'conversation.item.input_audio_transcription.completed', event_id: 'cam-q', item_id: 'item-cam-1', transcript: 'What am I holding?',
     }));
     relay.upstreamSockets[0]!.send(JSON.stringify({
-      type: 'response.function_call_arguments.done',
+      type: 'response.done',
       event_id: 'cam-del',
-      call_id: 'del-cam',
-      name: 'ask_jarvis',
-      arguments: JSON.stringify({ request: 'What am I holding?' }),
+      response: {
+        id: 'resp-cam-1',
+        status: 'completed',
+        output: [{
+          type: 'function_call',
+          call_id: 'del-cam',
+          name: 'ask_jarvis',
+          arguments: JSON.stringify({ request: 'What am I holding?' }),
+        }],
+      },
     }));
     await relay.until(
       () => relay.received.some(event => event.type === 'jarvis.voice.input_transcript.completed' && event.transcript === 'What am I holding?'),

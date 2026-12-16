@@ -1667,6 +1667,7 @@ try {
     }),
     'foundry.voice': async () => {
       const deployment = config.foundryVoiceDeploymentName;
+      const transcriptionDeployment = config.voiceTranscriptionModel;
       const configured = Boolean(credential && config.foundryProjectEndpoint && deployment);
       if (!configured || !deployment) {
         return {
@@ -1674,15 +1675,37 @@ try {
           details: {
             configured: false,
             engine: 'realtime',
+            piAvailable: Boolean(piGateway),
             reason: 'active_engine_unconfigured',
           },
         };
       }
+      if (!piGateway) {
+        return {
+          status: 'down' as const,
+          details: {
+            configured: true,
+            engine: 'realtime',
+            deployment,
+            ...(transcriptionDeployment ? { transcriptionDeployment } : {}),
+            piAvailable: false,
+            reason: 'pi_unconfigured',
+          },
+        };
+      }
       try {
-        const catalogue = await modelCatalogue.read({ fresh: true });
+        const catalogue = await modelCatalogue.read();
         const deploymentAvailable = catalogue.deployments.some(
           (item) => item.name === deployment && item.capabilities.includes('realtime'),
         );
+        const transcriptionDetails: Record<string, string | boolean> = {};
+        let transcriptionMissing = false;
+        if (transcriptionDeployment) {
+          const available = catalogue.deployments.some((item) => item.name === transcriptionDeployment);
+          transcriptionDetails.transcriptionDeployment = transcriptionDeployment;
+          transcriptionDetails.transcriptionDeploymentAvailable = available;
+          transcriptionMissing = !available;
+        }
         if (catalogue.source !== 'arm') {
           return {
             status: 'unknown' as const,
@@ -1691,19 +1714,33 @@ try {
               engine: 'realtime',
               deployment,
               deploymentAvailable,
+              ...transcriptionDetails,
+              piAvailable: true,
               catalogue: 'fallback',
             },
           };
         }
+        const status = !deploymentAvailable
+          ? 'down' as const
+          : transcriptionMissing
+            ? 'degraded' as const
+            : 'ok' as const;
+        const reason = !deploymentAvailable
+          ? 'voice_deployment_missing'
+          : transcriptionMissing
+            ? 'voice_transcription_deployment_missing'
+            : undefined;
         return {
-          status: deploymentAvailable ? 'ok' as const : 'down' as const,
+          status,
           details: {
             configured: true,
             engine: 'realtime',
             deployment,
             deploymentAvailable,
+            ...transcriptionDetails,
+            piAvailable: true,
             catalogue: 'live',
-            ...(deploymentAvailable ? {} : { reason: 'voice_deployment_missing' }),
+            ...(reason ? { reason } : {}),
           },
         };
       } catch {
@@ -1714,6 +1751,8 @@ try {
             engine: 'realtime',
             deployment,
             deploymentAvailable: false,
+            ...(transcriptionDeployment ? { transcriptionDeployment } : {}),
+            piAvailable: true,
           },
         };
       }

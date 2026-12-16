@@ -50,7 +50,7 @@ SECRET_NAME = "pi-mcp-secret"
 GITHUB_SECRET_NAME = "pi-github-token"
 # Settings the backend only has while the owner has provided the input behind them.
 MANAGED_OPTIONAL_ENV = ("JARVIS_PI_GITHUB_TOKEN", "JARVIS_PI_GITHUB_FP", "JARVIS_PI_AZURE_MCP_URL", "JARVIS_PI_AZURE_MCP_CLIENT_ID")
-OBSOLETE_VOICE_ENV = ("JARVIS_VOICE_AGENT_NAME", "JARVIS_VOICE_INCREMENTAL_PREP_ENABLED")
+OBSOLETE_VOICE_ENV = ("JARVIS_VOICE_INCREMENTAL_PREP_ENABLED",)
 ARM = "https://management.azure.com"
 CONNECTIONS_API = "2025-04-01-preview"
 FINGERPRINT_KEY = "jarvis_pi_fingerprint"
@@ -96,6 +96,15 @@ def load_voice_spec() -> dict:
     require(spec.get("model") == "gpt-realtime-2.1", "voice_model_invalid")
     require(spec.get("modelVersion") == "2026-07-07", "voice_model_version_invalid")
     require(spec.get("sku") == "GlobalStandard" and spec.get("capacity") == 10, "voice_deployment_sku_invalid")
+    transcription = spec.get("transcriptionDeployment")
+    require(isinstance(transcription, dict), "voice_transcription_spec_invalid")
+    require(transcription.get("deploymentName") == "gpt-4o-mini-transcribe", "voice_transcription_deployment_invalid")
+    require(transcription.get("model") == "gpt-4o-mini-transcribe", "voice_transcription_model_invalid")
+    require(transcription.get("modelVersion") == "2025-12-15", "voice_transcription_version_invalid")
+    require(
+        transcription.get("sku") == "GlobalStandard" and transcription.get("capacity") == 10,
+        "voice_transcription_sku_invalid",
+    )
     require(type(spec.get("backendStartupGreeting")) is bool, "voice_startup_greeting_invalid")
     audio = spec.get("audio")
     require(isinstance(audio, dict) and audio.get("format") == VOICE_AUDIO_FORMAT, "voice_audio_invalid")
@@ -355,14 +364,17 @@ def configure_voice_backend(
     subscription: str,
     voice_deployment_name: str,
     startup_greeting: bool,
+    transcription_deployment_name: str = "gpt-4o-mini-transcribe",
 ) -> str:
     require(voice_deployment_name == "gpt-realtime-2.1", "voice_deployment_name_invalid")
+    require(transcription_deployment_name == "gpt-4o-mini-transcribe", "voice_transcription_deployment_invalid")
     require(type(startup_greeting) is bool, "voice_startup_greeting_invalid")
     env = json.loads(shell("az", "containerapp", "show", "--name", app, "--resource-group", group, "--subscription", subscription,
                            "--query", "properties.template.containers[0].env", "--only-show-errors", "--output", "json"))
     current = {item["name"]: item.get("value") for item in (env or [])}
     desired = {
         "JARVIS_VOICE_DEPLOYMENT_NAME": voice_deployment_name,
+        "JARVIS_VOICE_TRANSCRIPTION_MODEL": transcription_deployment_name,
         "JARVIS_VOICE_STARTUP_GREETING": "true" if startup_greeting else "false",
     }
     obsolete = [key for key in OBSOLETE_VOICE_ENV if key in current]
@@ -612,7 +624,7 @@ def verify_voice_readiness(
     group: str,
     subscription: str,
 ) -> dict:
-    """Verify that the GA GPT-Realtime 2.1 deployment provisioned by infra/main.bicep is active.
+    """Verify that the GA GPT-Realtime 2.1 and gpt-4o-mini-transcribe deployments provisioned by infra/main.bicep are active.
 
     Never creates or deletes Azure deployments or legacy Foundry voice agents.
     """
@@ -620,12 +632,19 @@ def verify_voice_readiness(
         arm_deployment_request("GET", account, spec["deploymentName"], group, subscription),
         spec,
     )
+    transcription = spec["transcriptionDeployment"]
+    verify_voice_deployment(
+        arm_deployment_request("GET", account, transcription["deploymentName"], group, subscription),
+        transcription,
+    )
     return {
         "deployment": spec["deploymentName"],
         "model": spec["model"],
         "modelVersion": spec["modelVersion"],
         "sku": spec["sku"],
         "capacity": spec["capacity"],
+        "transcriptionDeployment": transcription["deploymentName"],
+        "transcriptionModelVersion": transcription["modelVersion"],
         "startupGreeting": spec["backendStartupGreeting"],
     }
 
@@ -704,6 +723,7 @@ def provision(args: argparse.Namespace) -> dict:
         args.subscription,
         voice_spec["deploymentName"],
         voice_spec["backendStartupGreeting"],
+        voice_spec["transcriptionDeployment"]["deploymentName"],
     )
     return {
         **result,

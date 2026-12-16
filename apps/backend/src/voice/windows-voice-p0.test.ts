@@ -530,11 +530,25 @@ describe('P0 #2581 Windows Voice relay integration', () => {
 
     // Selected control_windows tool call runs a single validated Jev/Decision call and emits timing.
     harness.upstream.send(JSON.stringify({
-      type: 'response.function_call_arguments.done',
+      type: 'conversation.item.input_audio_transcription.completed',
+      event_id: 'itm-done-1',
+      item_id: 'item-1',
+      transcript: 'Go to the Calendar page now.',
+    }));
+    harness.upstream.send(JSON.stringify({
+      type: 'response.done',
       event_id: 'call-ev-1',
-      call_id: 'call-1',
-      name: 'control_windows',
-      arguments: JSON.stringify({ request: 'Go to the Calendar page now.' }),
+      response: {
+        id: 'resp-p0-1',
+        status: 'completed',
+        output: [{
+          type: 'function_call',
+          status: 'completed',
+          call_id: 'call-1',
+          name: 'control_windows',
+          arguments: JSON.stringify({ request: 'Go to the Calendar page now.' }),
+        }],
+      },
     }));
     await until(() => harness.received.some((e) => e.type === 'jarvis.voice.control_timing'), 'control timing event');
 
@@ -659,11 +673,25 @@ describe('P0 #2581 Windows Voice relay integration', () => {
         delta: 'Open Calendar',
       }));
       harness.upstream.send(JSON.stringify({
-        type: 'response.function_call_arguments.done',
+        type: 'conversation.item.input_audio_transcription.completed',
+        event_id: `neg-done-${index}`,
+        item_id: `item-neg-${index}`,
+        transcript: 'Open Calendar',
+      }));
+      harness.upstream.send(JSON.stringify({
+        type: 'response.done',
         event_id: `call-ev-${index}`,
-        call_id: `call-${index}`,
-        name: 'control_windows',
-        arguments: JSON.stringify({ request: 'Open Calendar' }),
+        response: {
+          id: `resp-neg-${index}`,
+          status: 'completed',
+          output: [{
+            type: 'function_call',
+            status: 'completed',
+            call_id: `call-${index}`,
+            name: 'control_windows',
+            arguments: JSON.stringify({ request: 'Open Calendar' }),
+          }],
+        },
       }));
       await until(
         () => harness.upstreamEvents.some((e) => e.type === 'conversation.item.create'),
@@ -754,11 +782,25 @@ describe('P0 #2581 Windows Voice relay integration', () => {
         }));
       });
       harness.upstream.send(JSON.stringify({
-        type: 'response.function_call_arguments.done',
+        type: 'conversation.item.input_audio_transcription.completed',
+        event_id: `o-done-${index}`,
+        item_id: itemId,
+        transcript: deltas.join(''),
+      }));
+      harness.upstream.send(JSON.stringify({
+        type: 'response.done',
         event_id: `od-${index}`,
-        call_id: `ocall-${index}`,
-        name: 'control_windows',
-        arguments: JSON.stringify({ request: deltas.join('') }),
+        response: {
+          id: `resp-o-${index}`,
+          status: 'completed',
+          output: [{
+            type: 'function_call',
+            status: 'completed',
+            call_id: `ocall-${index}`,
+            name: 'control_windows',
+            arguments: JSON.stringify({ request: deltas.join('') }),
+          }],
+        },
       }));
     };
 
@@ -919,11 +961,25 @@ describe('P0 #2581 Windows Voice relay integration', () => {
 
     // Explicit control_windows call executes one-shot validated scroll stop and emits completed timing.
     harness.upstream.send(JSON.stringify({
-      type: 'response.function_call_arguments.done',
+      type: 'conversation.item.input_audio_transcription.completed',
+      event_id: 'itm-scroll-done',
+      item_id: 'item-scroll',
+      transcript: 'Stop',
+    }));
+    harness.upstream.send(JSON.stringify({
+      type: 'response.done',
       event_id: 'call-ev-scroll',
-      call_id: 'call-scroll',
-      name: 'control_windows',
-      arguments: JSON.stringify({ request: 'Stop' }),
+      response: {
+        id: 'resp-scroll',
+        status: 'completed',
+        output: [{
+          type: 'function_call',
+          status: 'completed',
+          call_id: 'call-scroll',
+          name: 'control_windows',
+          arguments: JSON.stringify({ request: 'Stop' }),
+        }],
+      },
     }));
     await until(() => browserActs.length === 1 && harness.received.some((e) => e.type === 'jarvis.voice.control_timing'), 'scroll stop executed');
 

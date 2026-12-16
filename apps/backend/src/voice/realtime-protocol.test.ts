@@ -1,13 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildRealtimeInstructions,
+  buildRealtimeSessionMutableUpdate,
   buildRealtimeSessionUpdate,
   buildRealtimeTools,
   buildSpokenAnnouncementEvent,
   endLateVoiceSession,
   extractCompletedFunctionCalls,
+  extractCompletedResponseFunctionCalls,
   foundryRealtimeEndpoint,
   GPT_REALTIME_DEPLOYMENT,
+  GPT_VOICE_TRANSCRIPTION_MODEL,
   isCompatibleRealtimeSessionFormat,
   RealtimeUsageTracker,
   settleVoiceSessionCreation,
@@ -199,13 +202,92 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
     }]);
   });
 
-  it('tracks token usage from response.done and deduplicates repeated response IDs', () => {
+  it('defaults input transcription to gpt-4o-mini-transcribe without language pin and omits audio/voice from mutable updates', () => {
+    const initial = buildRealtimeSessionUpdate({
+      language: 'da',
+      windowsControlAvailable: false,
+    }) as { session: { audio: { input: { transcription?: Record<string, unknown> }; output: { voice: string } } } };
+    expect(initial.session.audio.input.transcription).toEqual({ model: GPT_VOICE_TRANSCRIPTION_MODEL });
+    expect(initial.session.audio.input.transcription).not.toHaveProperty('language');
+    expect(initial.session.audio.output.voice).toBe(VOICE_OUTPUT_VOICE);
+
+    const mutable = buildRealtimeSessionMutableUpdate({
+      language: 'da',
+      windowsControlAvailable: true,
+      proactiveContext: 'Flight moved to 15:10',
+    }) as { type: string; session: Record<string, unknown> };
+    expect(mutable.type).toBe('session.update');
+    expect(mutable.session).not.toHaveProperty('audio');
+    expect(mutable.session).not.toHaveProperty('output_modalities');
+    expect(mutable.session.instructions).toContain('Flight moved to 15:10');
+    expect(mutable.session.instructions).toContain(VOICE_TOOL_CONTROL_WINDOWS);
+    expect((mutable.session.tools as { name: string }[]).map((t) => t.name)).toEqual([
+      VOICE_TOOL_ASK_JARVIS,
+      VOICE_TOOL_CONTROL_WINDOWS,
+    ]);
+
+    const completed = extractCompletedResponseFunctionCalls({
+      type: 'response.done',
+      response: {
+        id: 'resp_multi',
+        status: 'completed',
+        output: [
+          { type: 'function_call', status: 'completed', call_id: 'call_a', name: VOICE_TOOL_ASK_JARVIS, arguments: '{"request":"Agenda"}' },
+          { type: 'function_call', status: 'completed', call_id: 'call_b', name: VOICE_TOOL_CONTROL_WINDOWS, arguments: '{bad json' },
+        ],
+      },
+    });
+    expect(completed.status).toBe('completed');
+    expect(completed.calls).toEqual([
+      { callId: 'call_a', name: VOICE_TOOL_ASK_JARVIS, responseId: 'resp_multi', requestText: 'Agenda', rawArguments: '{"request":"Agenda"}', valid: true },
+      { callId: 'call_b', name: VOICE_TOOL_CONTROL_WINDOWS, responseId: 'resp_multi', valid: false },
+    ]);
+    expect(extractCompletedResponseFunctionCalls({
+      type: 'response.done',
+      response: {
+        id: 'resp_cancelled',
+        status: 'cancelled',
+        output: [
+          { type: 'function_call', status: 'completed', call_id: 'call_c', name: VOICE_TOOL_ASK_JARVIS, arguments: '{"request":"Agenda"}' },
+        ],
+      },
+    }).calls).toEqual([]);
+  });
+
+  it('tracks token usage with GA modality breakdown and ASR transcription usage, deduplicating repeated IDs', () => {
     const tracker = new RealtimeUsageTracker();
     expect(tracker.acceptResponseDone({
       type: 'response.done',
       event_id: 'ev1',
-      response: { id: 'resp_1', usage: { input_tokens: 120, output_tokens: 45 } },
-    })).toEqual({ eventId: 'resp_1', inputTokens: 120, outputTokens: 45 });
+      response: {
+        id: 'resp_1',
+        usage: {
+          input_tokens: 120,
+          output_tokens: 45,
+          input_token_details: {
+            text_tokens: 70,
+            audio_tokens: 50,
+            cached_tokens: 30,
+            cached_tokens_details: { text_tokens: 20, audio_tokens: 10 },
+          },
+          output_token_details: { text_tokens: 15, audio_tokens: 30 },
+        },
+      },
+    })).toEqual({
+      eventId: 'resp_1',
+      inputTokens: 120,
+      outputTokens: 45,
+      breakdown: {
+        textInputTokens: 50,
+        cachedTextInputTokens: 20,
+        audioInputTokens: 40,
+        cachedAudioInputTokens: 10,
+        imageInputTokens: 0,
+        cachedImageInputTokens: 0,
+        textOutputTokens: 15,
+        audioOutputTokens: 30,
+      },
+    });
     expect(tracker.acceptResponseDone({
       type: 'response.done',
       event_id: 'ev1_dup',
@@ -215,13 +297,40 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
       type: 'response.done',
       event_id: 'ev2',
       response: { id: 'resp_2', usage: { input_tokens: 80, output_tokens: 25 } },
-    })).toEqual({ eventId: 'resp_2', inputTokens: 80, outputTokens: 25 });
+    })).toEqual({ eventId: 'resp_2', inputTokens: 80, outputTokens: 25, breakdown: { incomplete: true } });
     expect(tracker.inputTokens).toBe(200);
     expect(tracker.outputTokens).toBe(70);
     expect(tracker.acceptResponseDone({
       type: 'response.done',
       event_id: 'ev3',
       response: { id: 'resp_3', usage: { input_tokens: -1, output_tokens: 0 } },
+    })).toBeUndefined();
+
+    expect(tracker.acceptTranscriptionCompleted({
+      type: 'conversation.item.input_audio_transcription.completed',
+      item_id: 'item_asr_1',
+      transcript: 'Hej Jarvis',
+      usage: {
+        type: 'tokens',
+        input_tokens: 100,
+        output_tokens: 12,
+        input_token_details: { audio_tokens: 90, text_tokens: 10 },
+      },
+    })).toEqual({
+      eventId: 'item_asr_1',
+      inputTokens: 100,
+      outputTokens: 12,
+      breakdown: {
+        audioInputTokens: 90,
+        textInputTokens: 10,
+        textOutputTokens: 12,
+      },
+    });
+    expect(tracker.acceptTranscriptionCompleted({
+      type: 'conversation.item.input_audio_transcription.completed',
+      item_id: 'item_asr_1',
+      transcript: 'Hej Jarvis',
+      usage: { type: 'tokens', input_tokens: 100, output_tokens: 12 },
     })).toBeUndefined();
   });
 

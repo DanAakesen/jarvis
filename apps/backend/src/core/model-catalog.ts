@@ -18,6 +18,10 @@ const fallback: ModelDeployment[] = [
     capacity: 10, capabilities: ['realtime'], reasoningEfforts: ['none'],
   },
   {
+    name: 'gpt-4o-mini-transcribe', model: 'gpt-4o-mini-transcribe', version: '2025-12-15', sku: 'GlobalStandard',
+    capacity: 10, capabilities: [], reasoningEfforts: ['none'],
+  },
+  {
     name: 'text-embedding-3-small', model: 'text-embedding-3-small', version: '1', sku: 'GlobalStandard',
     capacity: 150, capabilities: ['embeddings'], reasoningEfforts: ['none'],
   },

@@ -537,11 +537,30 @@ resource gptRealtime21Deployment 'Microsoft.CognitiveServices/accounts/deploymen
   }
 }
 
+resource gpt4oMiniTranscribeDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
+  parent: foundryAccount
+  name: 'gpt-4o-mini-transcribe'
+  dependsOn: [
+    gptRealtime21Deployment
+  ]
+  sku: {
+    name: 'GlobalStandard'
+    capacity: 10
+  }
+  properties: {
+    model: {
+      format: 'OpenAI'
+      name: 'gpt-4o-mini-transcribe'
+      version: '2025-12-15'
+    }
+  }
+}
+
 resource memoryEmbeddingDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
   parent: foundryAccount
   name: 'text-embedding-3-small'
   dependsOn: [
-    gptRealtime21Deployment
+    gpt4oMiniTranscribeDeployment
   ]
   sku: {
     name: 'GlobalStandard'
@@ -1044,6 +1063,14 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
               value: gptRealtime21Deployment.name
             }
             {
+              name: 'JARVIS_VOICE_TRANSCRIPTION_MODEL'
+              value: gpt4oMiniTranscribeDeployment.name
+            }
+            {
+              name: 'JARVIS_VOICE_STARTUP_GREETING'
+              value: contains(piAgentConfiguration, 'voiceStartupGreeting') && !empty(piAgentConfiguration.voiceStartupGreeting) ? piAgentConfiguration.voiceStartupGreeting : 'true'
+            }
+            {
               name: 'BACKEND_CONTAINER_APP_RESOURCE_ID'
               value: resourceId('Microsoft.App/containerApps', 'ca-jarvis-backend-${suffix}')
             }
@@ -1101,6 +1128,11 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
             {
               name: 'JARVIS_PI_MONTHLY_CAP_DKK'
               value: piAgentConfiguration.monthlyCapDkk
+            }
+          ] : [], contains(piAgentConfiguration, 'voiceAgentName') && !empty(piAgentConfiguration.voiceAgentName) ? [
+            {
+              name: 'JARVIS_VOICE_AGENT_NAME'
+              value: piAgentConfiguration.voiceAgentName
             }
           ] : [], empty(foundryCopilotAgentName) ? [] : [
             {

@@ -140,6 +140,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
       ...(extra.toolCallStore ? { toolCallStore: extra.toolCallStore } : {}),
       ...(extra.usageStore ? { usageStore: extra.usageStore } : {}),
       ...(extra.piAuth ? { piAuth: extra.piAuth } : {}),
+      ...(extra.proactiveConversationContext ? { proactiveConversationContext: extra.proactiveConversationContext } : {}),
       modules: [...(extra.modules ?? []), createVoiceRelayModule({
         getToken: async () => 'token',
         connect: () => new WebSocket(upstreamUrl),
@@ -201,8 +202,33 @@ function functionOutputs(events: Record<string, unknown>[]) {
 function sessionUpdates(events: Record<string, unknown>[]) {
   return events.filter((event) => event.type === 'session.update') as Array<{
     type: 'session.update';
-    session: { tools?: Array<{ name: string }> };
+    session: {
+      tools?: Array<{ name: string }>;
+      audio?: Record<string, unknown>;
+      instructions?: string;
+    };
   }>;
+}
+
+function completedToolResponse(
+  callId: string,
+  name: string,
+  args: Record<string, unknown>,
+  responseId = `resp_${callId}`,
+) {
+  return {
+    type: 'response.done',
+    response: {
+      id: responseId,
+      status: 'completed',
+      output: [{
+        type: 'function_call',
+        call_id: callId,
+        name,
+        arguments: JSON.stringify(args),
+      }],
+    },
+  };
 }
 
 describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
@@ -311,7 +337,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
     ]);
   });
 
-  it('handles barge-in on speech_started, ignores function argument deltas, dedupes completed calls, and keeps PI turns running through speech and audio', async () => {
+  it('handles barge-in on speech_started, ignores partial function deltas, dedupes completed calls, and aborts superseded PI work on barge-in', async () => {
     const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
     const piInputs: Array<{ input: ConversationAgentInput; signal?: AbortSignal }> = [];
     const reflexSpy = vi.fn();
@@ -335,7 +361,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
 
     relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
 
-    // Active audio response gets cancelled on speech_started (real barge-in)
+    // Active audio response gets cancelled on speech_started (real barge-in), and response_cancel_not_active does not disconnect
     relay.sendUpstream({ type: 'response.created', response: { id: 'resp_barge_1' } });
     relay.sendUpstream({
       type: 'response.output_audio.delta',
@@ -352,19 +378,20 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         relay.upstreamEvents.some(e => e.type === 'response.cancel'),
       'barge-in cancellation',
     );
+    relay.sendUpstream({
+      type: 'error',
+      error: { type: 'invalid_request_error', code: 'response_cancel_not_active', message: 'No active response' },
+    });
+    await settle(liveSockets);
+    expect(relay.browser.readyState).toBe(WebSocket.OPEN);
 
-    // Partial function call deltas NEVER trigger PI or Jev
+    // Partial function call deltas and intermediate done events NEVER trigger PI or Jev before response.done
     relay.sendUpstream({
       type: 'response.function_call_arguments.delta',
       call_id: 'call_agenda_1',
       name: VOICE_TOOL_ASK_JARVIS,
       delta: '{"request":"What is on my ',
     });
-    await settle(liveSockets);
-    expect(piInputs).toHaveLength(0);
-    expect(reflexSpy).not.toHaveBeenCalled();
-
-    // Completed function call arrives via arguments.done AND duplicate output_item.done / response.done -> executed ONCE
     relay.sendUpstream({
       type: 'conversation.item.input_audio_transcription.completed',
       item_id: 'item_barge_1',
@@ -385,19 +412,31 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         arguments: JSON.stringify({ request: 'What is on my agenda today?' }),
       },
     });
+    await settle(liveSockets);
+    expect(piInputs).toHaveLength(0);
+    expect(reflexSpy).not.toHaveBeenCalled();
+
+    // Cancelled response.done NEVER executes tool calls
     relay.sendUpstream({
       type: 'response.done',
       response: {
-        id: 'resp_tool_1',
-        status: 'completed',
+        id: 'resp_cancelled_1',
+        status: 'cancelled',
         output: [{
           type: 'function_call',
-          call_id: 'call_agenda_1',
+          call_id: 'call_cancelled_1',
           name: VOICE_TOOL_ASK_JARVIS,
-          arguments: JSON.stringify({ request: 'What is on my agenda today?' }),
+          arguments: JSON.stringify({ request: 'Should never run' }),
         }],
       },
     });
+    await settle(liveSockets);
+    expect(piInputs).toHaveLength(0);
+
+    // Completed response.done triggers PI ONCE (duplicate replay ignored)
+    const completedAgenda = completedToolResponse('call_agenda_1', VOICE_TOOL_ASK_JARVIS, { request: 'What is on my agenda today?' }, 'resp_tool_1');
+    relay.sendUpstream(completedAgenda);
+    relay.sendUpstream(completedAgenda);
     await until(() => piInputs.length === 1, 'ask_jarvis PI turn started');
     await until(
       () => relay.received.some(e => e.type === 'jarvis.voice.tool.started' && typeof e.toolCallId === 'string'),
@@ -405,9 +444,8 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
     );
     const startedToolCallId = relay.received.find(e => e.type === 'jarvis.voice.tool.started')?.toolCallId;
 
-    // Continuous input audio and speech_started while PI is running do NOT overwrite thinking or cancel PI
+    // Continuous input audio without barge-in keeps thinking state
     relay.browser.send(JSON.stringify({ type: 'jarvis.voice.input_audio.append', audio: 'AAE=' }));
-    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_during_pi' });
     await settle(liveSockets);
     const activities = relay.received.filter(e => e.type === 'jarvis.voice.activity');
     expect(activities.at(-1)?.state).toBe('thinking');
@@ -429,7 +467,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
     expect(relay.upstreamEvents.some(e => e.type === 'response.create')).toBe(true);
   });
 
-  it('supersedes an in-flight ask_jarvis call, aborts on session end, and handles PI failure without switching engines or calling Decision', async () => {
+  it('supersedes an in-flight ask_jarvis call with once-only settlement, aborts on barge-in and session end, and handles PI failure without switching engines or calling Decision', async () => {
     const piInputs: Array<{ input: ConversationAgentInput; signal?: AbortSignal }> = [];
     const reflexSpy = vi.fn();
     let callCount = 0;
@@ -459,24 +497,28 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
 
     relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
 
-    // Call 1 starts and blocks; Call 2 supersedes it
-    relay.sendUpstream({
-      type: 'response.function_call_arguments.done',
-      call_id: 'call_first',
-      name: VOICE_TOOL_ASK_JARVIS,
-      arguments: JSON.stringify({ request: 'First question' }),
-    });
+    // Call 1 starts and blocks; barge-in speech_started aborts it and settles once with interrupted_after_dispatch
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_sup_1' });
+    relay.sendUpstream({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'item_sup_1', transcript: 'First question' });
+    relay.sendUpstream(completedToolResponse('call_first', VOICE_TOOL_ASK_JARVIS, { request: 'First question' }));
     await until(() => piInputs.length === 1, 'first PI call started');
 
-    relay.sendUpstream({
-      type: 'response.function_call_arguments.done',
-      call_id: 'call_second',
-      name: VOICE_TOOL_ASK_JARVIS,
-      arguments: JSON.stringify({ request: 'Second question' }),
-    });
-    await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_second'), 'second PI call output');
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_sup_2' });
+    await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_first'), 'first PI call interrupted settlement');
     expect(piInputs[0]!.signal?.aborted).toBe(true);
-    expect(functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_first')).toBe(false);
+    expect(functionOutputs(relay.upstreamEvents).filter(o => o.callId === 'call_first')).toHaveLength(1);
+    expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_first')?.payload).toMatchObject({
+      ok: false,
+      status: 'interrupted_after_dispatch',
+      interrupted: true,
+      uncertainEffect: true,
+    });
+    expect(relay.upstreamEvents.filter(e => e.type === 'response.create')).toHaveLength(0);
+
+    // Call 2 runs cleanly on the new turn
+    relay.sendUpstream({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'item_sup_2', transcript: 'Second question' });
+    relay.sendUpstream(completedToolResponse('call_second', VOICE_TOOL_ASK_JARVIS, { request: 'Second question' }));
+    await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_second'), 'second PI call output');
     expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_second')?.payload).toEqual({
       ok: true,
       outcome: 'ok',
@@ -484,12 +526,9 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
     });
 
     // Call 3 fails inside PI -> structured failure returned to GPT-Realtime 2.1, zero Decision calls, session stays open
-    relay.sendUpstream({
-      type: 'response.function_call_arguments.done',
-      call_id: 'call_fail',
-      name: VOICE_TOOL_ASK_JARVIS,
-      arguments: JSON.stringify({ request: 'Failing question' }),
-    });
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_sup_3' });
+    relay.sendUpstream({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'item_sup_3', transcript: 'Failing question' });
+    relay.sendUpstream(completedToolResponse('call_fail', VOICE_TOOL_ASK_JARVIS, { request: 'Failing question' }));
     await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_fail'), 'failed PI output');
     expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_fail')?.payload).toMatchObject({
       ok: false,
@@ -516,12 +555,9 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
     );
 
     relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
-    relay.sendUpstream({
-      type: 'response.function_call_arguments.done',
-      call_id: 'call_abort_end',
-      name: VOICE_TOOL_ASK_JARVIS,
-      arguments: JSON.stringify({ request: 'Search my inbox' }),
-    });
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_abort_end' });
+    relay.sendUpstream({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'item_abort_end', transcript: 'Search my inbox' });
+    relay.sendUpstream(completedToolResponse('call_abort_end', VOICE_TOOL_ASK_JARVIS, { request: 'Search my inbox' }));
     await until(
       () => relay.received.some(e => e.type === 'jarvis.voice.tool.started' && typeof e.toolCallId === 'string'),
       'mail_search started',
@@ -600,13 +636,22 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       const initialTools = sessionUpdates(relay.upstreamEvents)[0]?.session.tools?.map(t => t.name) ?? [];
       expect(initialTools).toEqual([VOICE_TOOL_ASK_JARVIS]);
 
-      // Even if upstream ever emits control_windows on an unbound session, relay fails closed with 0 Jev/PI calls
-      relay.sendUpstream({
-        type: 'response.function_call_arguments.done',
-        call_id: 'call_unbound_win',
-        name: VOICE_TOOL_CONTROL_WINDOWS,
-        arguments: JSON.stringify({ request: 'Open Notes' }),
+      // Uncorrelated tool call without owner turn fails closed cleanly
+      relay.sendUpstream(completedToolResponse('call_uncorr_win', VOICE_TOOL_CONTROL_WINDOWS, { request: 'Open Notes' }));
+      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_uncorr_win'), 'uncorrelated denial');
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_uncorr_win')?.payload).toMatchObject({
+        ok: false,
+        status: 'uncorrelated_turn',
       });
+
+      // Even with a correlated owner turn, control_windows on an unbound session fails closed with 0 Jev/PI calls
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_unbound_win' });
+      relay.sendUpstream({
+        type: 'conversation.item.input_audio_transcription.completed',
+        item_id: 'item_unbound_win',
+        transcript: 'Open Notes',
+      });
+      relay.sendUpstream(completedToolResponse('call_unbound_win', VOICE_TOOL_CONTROL_WINDOWS, { request: 'Open Notes' }));
       await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_unbound_win'), 'unbound denial');
       expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_unbound_win')?.payload).toMatchObject({
         ok: false,
@@ -695,12 +740,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
           item_id: `item_${callId}`,
           transcript: `Request ${callId}`,
         });
-        relay.sendUpstream({
-          type: 'response.function_call_arguments.done',
-          call_id: callId,
-          name: VOICE_TOOL_ASK_JARVIS,
-          arguments: JSON.stringify({ request: `Request ${callId}` }),
-        });
+        relay.sendUpstream(completedToolResponse(callId, VOICE_TOOL_ASK_JARVIS, { request: `Request ${callId}` }));
         await until(() => inputs.length > before, `PI turn ${callId}`);
         return { input: inputs.at(-1)!, origin: bound.at(-1) };
       };
@@ -738,11 +778,11 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
 
       // Dispatching that in-flight utterance keeps its pinned tab (`first`) and strips the revoked `grant`.
       relay.sendUpstream({
-        type: 'response.function_call_arguments.done',
-        call_id: 'call_heard',
-        name: VOICE_TOOL_ASK_JARVIS,
-        arguments: JSON.stringify({ request: 'Request heard' }),
+        type: 'conversation.item.input_audio_transcription.completed',
+        item_id: 'item_heard',
+        transcript: 'Request heard',
       });
+      relay.sendUpstream(completedToolResponse('call_heard', VOICE_TOOL_ASK_JARVIS, { request: 'Request heard' }));
       await until(() => inputs.length === 2, 'heard utterance dispatched');
       expect(bound[1]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: first });
       expect(inputs[1]?.windowsVoiceTabShared).toBeUndefined();
@@ -923,12 +963,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
           item_id: `item_${callId}`,
           transcript: request,
         });
-        relay.sendUpstream({
-          type: 'response.function_call_arguments.done',
-          call_id: callId,
-          name,
-          arguments: JSON.stringify({ request }),
-        });
+        relay.sendUpstream(completedToolResponse(callId, name, { request }));
         await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === callId), `tool output ${callId}`);
         return functionOutputs(relay.upstreamEvents).find(o => o.callId === callId)!.payload;
       };
@@ -1179,12 +1214,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
           item_id: `item_${callId}`,
           transcript: text,
         });
-        relay.sendUpstream({
-          type: 'response.function_call_arguments.done',
-          call_id: callId,
-          name: VOICE_TOOL_CONTROL_WINDOWS,
-          arguments: JSON.stringify({ request: text }),
-        });
+        relay.sendUpstream(completedToolResponse(callId, VOICE_TOOL_CONTROL_WINDOWS, { request: text }));
         await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === callId), `output ${callId}`);
         return functionOutputs(relay.upstreamEvents).find(o => o.callId === callId)!.payload;
       };
@@ -1227,12 +1257,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
           { status: 200, headers: { 'content-type': 'application/json' } },
         );
       };
-      relay.sendUpstream({
-        type: 'response.function_call_arguments.done',
-        call_id: 'call_v2_ctrl_1',
-        name: VOICE_TOOL_CONTROL_WINDOWS,
-        arguments: JSON.stringify({ request: 'Turn on Dark mode' }),
-      });
+      relay.sendUpstream(completedToolResponse('call_v2_ctrl_1', VOICE_TOOL_CONTROL_WINDOWS, { request: 'Turn on Dark mode' }));
       await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_v2_ctrl_1'), 'v2 control output');
       expect(decisionFetchCalls).toBe(1);
       expect(decisionBodies[0]!.state.windows_surface).toBe('browser');
@@ -1337,12 +1362,13 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
           }, { once: true });
         });
       };
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_cancel_first' });
       relay.sendUpstream({
-        type: 'response.function_call_arguments.done',
-        call_id: 'call_cancel_first',
-        name: VOICE_TOOL_CONTROL_WINDOWS,
-        arguments: JSON.stringify({ request: 'Turn on Dark mode' }),
+        type: 'conversation.item.input_audio_transcription.completed',
+        item_id: 'item_cancel_first',
+        transcript: 'Turn on Dark mode',
       });
+      relay.sendUpstream(completedToolResponse('call_cancel_first', VOICE_TOOL_CONTROL_WINDOWS, { request: 'Turn on Dark mode' }));
       await until(() => firstDecisionStarted, 'first control decision started');
 
       nextDecisionHandler = (body) =>
@@ -1361,9 +1387,271 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       const replaced = await runControl('call_cancel_second', 'Turn on Dark mode');
       expect(firstAborted).toBe(true);
       expect(replaced).toMatchObject({ ok: true, status: 'completed' });
-      expect(functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_cancel_first')).toBe(false);
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_cancel_first')?.payload).toMatchObject({
+        ok: false,
+        status: 'interrupted_after_dispatch',
+        interrupted: true,
+        uncertainEffect: true,
+      });
       expect(workspaceCommandsSent).toHaveLength(3);
       expect(piInputs).toHaveLength(0);
     }, 30_000);
+  });
+
+  describe('Independent review regression guards (#2600)', () => {
+    it('binds input_audio_buffer.committed to owner group without item_id on speech_started, trusts delayed final ASR over model paraphrase, and preserves follow-up context', async () => {
+      const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+      const piInputs: ConversationAgentInput[] = [];
+      const relay = await startRelay(
+        storeFor('750', writes),
+        {
+          async *stream(input) {
+            piInputs.push(input);
+            yield piInputs.length === 1 ? 'Your flight to Aarhus is at 08:30.' : 'Gate B4.';
+          },
+        },
+      );
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+
+      // Turn 1: speech_started lacks item_id; input_audio_buffer.committed supplies item_id; response.done arrives BEFORE ASR finishes
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started' });
+      relay.sendUpstream({ type: 'input_audio_buffer.committed', item_id: 'item_late_asr_1' });
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_late_asr_1' } });
+      relay.sendUpstream(completedToolResponse(
+        'call_late_1',
+        VOICE_TOOL_ASK_JARVIS,
+        { request: 'Paraphrased travel query from model' },
+        'resp_late_asr_1',
+      ));
+      await settle(liveSockets);
+      // Must wait for final ASR instead of dispatching or persisting model paraphrase
+      expect(piInputs).toHaveLength(0);
+      expect(writes).toHaveLength(0);
+
+      // Final ASR arrives with Dan's actual words -> persisted once and forwarded verbatim to PI
+      relay.sendUpstream({
+        type: 'conversation.item.input_audio_transcription.completed',
+        item_id: 'item_late_asr_1',
+        transcript: 'Hvornår går mit fly til Aarhus?',
+      });
+      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_late_1'), 'turn 1 PI output');
+      expect(piInputs[0]?.text).toBe('Hvornår går mit fly til Aarhus?');
+      expect(writes.filter(w => w.role === 'dan')).toHaveLength(1);
+      expect(writes[0]?.text).toBe('Hvornår går mit fly til Aarhus?');
+
+      // Model speaks answer to Turn 1
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_ans_1' } });
+      relay.sendUpstream({
+        type: 'response.output_audio_transcript.done',
+        response_id: 'resp_ans_1',
+        transcript: 'Your flight to Aarhus is at 08:30.',
+      });
+      relay.sendUpstream({ type: 'response.done', response: { id: 'resp_ans_1', status: 'completed' } });
+      await until(() => writes.length === 2, 'turn 1 answer persisted');
+
+      // Short follow-up turn preserves prior conversational context via voiceConversationContext
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_followup_2' });
+      relay.sendUpstream({
+        type: 'conversation.item.input_audio_transcription.completed',
+        item_id: 'item_followup_2',
+        transcript: 'Which gate?',
+      });
+      relay.sendUpstream(completedToolResponse('call_followup_2', VOICE_TOOL_ASK_JARVIS, { request: 'Which gate?' }, 'resp_followup_2'));
+      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_followup_2'), 'turn 2 PI output');
+      expect(piInputs[1]?.text).toBe('Which gate?');
+      expect(piInputs[1]?.voiceConversationContext).toContain('Hvornår går mit fly til Aarhus?');
+      expect(piInputs[1]?.voiceConversationContext).toContain('Your flight to Aarhus is at 08:30.');
+    });
+
+    it('never splits output responses or writes duplicate SQL rows across >600ms speech pauses', async () => {
+      const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+      const relay = await startRelay(
+        storeFor('751', writes),
+        { async *stream() { yield 'unused'; } },
+      );
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_pause_1' } });
+      relay.sendUpstream({
+        type: 'response.output_audio_transcript.delta',
+        response_id: 'resp_pause_1',
+        item_id: 'out_pause_1',
+        delta: 'First half before pause, ',
+      });
+
+      // Wait longer than the old 600ms quiet heuristic
+      await new Promise(resolve => setTimeout(resolve, 750));
+      expect(relay.received.filter(e => e.type === 'jarvis.voice.response.completed')).toHaveLength(0);
+
+      relay.sendUpstream({
+        type: 'response.output_audio_transcript.delta',
+        response_id: 'resp_pause_1',
+        item_id: 'out_pause_1',
+        delta: 'second half after pause.',
+      });
+      relay.sendUpstream({
+        type: 'response.output_audio_transcript.done',
+        response_id: 'resp_pause_1',
+        item_id: 'out_pause_1',
+        transcript: 'First half before pause, second half after pause.',
+      });
+      relay.sendUpstream({ type: 'response.done', response: { id: 'resp_pause_1', status: 'completed' } });
+      await until(() => relay.received.some(e => e.type === 'jarvis.voice.response.completed'), 'response completed');
+
+      expect(relay.received.filter(e => e.type === 'jarvis.voice.response.completed')).toHaveLength(1);
+      expect(writes.filter(w => w.role === 'jarvis')).toHaveLength(1);
+      expect(writes[0]?.text).toBe('First half before pause, second half after pause.');
+    });
+
+    it('executes multiple read-only calls with one single resume, refuses mixed/ambiguous mutations without executing, and distinguishes cancelled_before_dispatch', async () => {
+      const piInputs: ConversationAgentInput[] = [];
+      const reflexSpy = vi.fn();
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+      const relay = await startRelay(
+        storeFor('752'),
+        {
+          async *stream(input, _instructions, signal) {
+            piInputs.push(input);
+            if (input.text.includes('hold')) {
+              await new Promise<void>((resolve, reject) => {
+                releaseFirst = resolve;
+                signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+              });
+            }
+            yield `Answer ${piInputs.length}`;
+          },
+        },
+        undefined,
+        { reflexClassifier: { classify: reflexSpy } },
+      );
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+
+      // 1. Two ask_jarvis calls in one completed response -> two matching outputs, ONE response.create
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_multi_1' });
+      relay.sendUpstream({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'item_multi_1', transcript: 'Check calendar and weather' });
+      const resumesBefore = relay.upstreamEvents.filter(e => e.type === 'response.create').length;
+      relay.sendUpstream({
+        type: 'response.done',
+        response: {
+          id: 'resp_multi_1',
+          status: 'completed',
+          output: [
+            { type: 'function_call', call_id: 'call_m1', name: VOICE_TOOL_ASK_JARVIS, arguments: JSON.stringify({ request: 'Check calendar' }) },
+            { type: 'function_call', call_id: 'call_m2', name: VOICE_TOOL_ASK_JARVIS, arguments: JSON.stringify({ request: 'Check weather' }) },
+          ],
+        },
+      });
+      await until(
+        () => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_m2'),
+        'both multi-call outputs sent',
+      );
+      expect(functionOutputs(relay.upstreamEvents).filter(o => o.callId === 'call_m1' || o.callId === 'call_m2')).toHaveLength(2);
+      expect(relay.upstreamEvents.filter(e => e.type === 'response.create').length - resumesBefore).toBe(1);
+
+      // 2. Mixed ask_jarvis + control_windows in one response -> refused_ambiguous for both, 0 PI / 0 Jev executed
+      const piCountBefore = piInputs.length;
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_mixed_1' });
+      relay.sendUpstream({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'item_mixed_1', transcript: 'Check mail and close tab' });
+      relay.sendUpstream({
+        type: 'response.done',
+        response: {
+          id: 'resp_mixed_1',
+          status: 'completed',
+          output: [
+            { type: 'function_call', call_id: 'call_mix_1', name: VOICE_TOOL_ASK_JARVIS, arguments: JSON.stringify({ request: 'Check mail' }) },
+            { type: 'function_call', call_id: 'call_mix_2', name: VOICE_TOOL_CONTROL_WINDOWS, arguments: JSON.stringify({ request: 'Close tab' }) },
+          ],
+        },
+      });
+      await until(
+        () => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_mix_2'),
+        'mixed mutation refusal',
+      );
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_mix_1')?.payload).toMatchObject({ ok: false, status: 'refused_ambiguous' });
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_mix_2')?.payload).toMatchObject({ ok: false, status: 'refused_ambiguous' });
+      expect(piInputs).toHaveLength(piCountBefore);
+      expect(reflexSpy).not.toHaveBeenCalled();
+
+      // 3. Barge-in during slot 1 of a 2-slot batch settles slot 1 as interrupted_after_dispatch and slot 2 as cancelled_before_dispatch
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_barge_batch' });
+      relay.sendUpstream({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'item_barge_batch', transcript: 'Please hold this request' });
+      relay.sendUpstream({
+        type: 'response.done',
+        response: {
+          id: 'resp_barge_batch',
+          status: 'completed',
+          output: [
+            { type: 'function_call', call_id: 'call_bb_1', name: VOICE_TOOL_ASK_JARVIS, arguments: JSON.stringify({ request: 'Please hold' }) },
+            { type: 'function_call', call_id: 'call_bb_2', name: VOICE_TOOL_ASK_JARVIS, arguments: JSON.stringify({ request: 'Second queued' }) },
+          ],
+        },
+      });
+      await until(() => piInputs.length === piCountBefore + 1, 'slot 1 dispatched');
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_barge_interrupt' });
+      await until(
+        () => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_bb_2'),
+        'both interrupted batch slots settled',
+      );
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_bb_1')?.payload).toMatchObject({
+        ok: false,
+        status: 'interrupted_after_dispatch',
+      });
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_bb_2')?.payload).toMatchObject({
+        ok: false,
+        status: 'cancelled_before_dispatch',
+      });
+      void firstGate;
+      void releaseFirst;
+    });
+
+    it('syncs late proactive context via mutable session.update without audio/voice, deduplicates unchanged revisions, and preserves Voice privacy framing', async () => {
+      let currentProactive: string | undefined;
+      const listeners = new Set<() => Promise<void>>();
+      const relay = await startRelay(
+        storeFor('753'),
+        { async *stream() { yield 'unused'; } },
+        undefined,
+        {
+          proactiveConversationContext: {
+            select: async () => true,
+            read: async () => currentProactive,
+            subscribe: (listener) => {
+              listeners.add(listener);
+              return () => { listeners.delete(listener); };
+            },
+          },
+        },
+      );
+
+      const initialUpdate = sessionUpdates(relay.upstreamEvents)[0];
+      expect(initialUpdate?.session.audio).toBeDefined();
+
+      // Late proactive context arrives after connection -> mutable session.update carries instructions with privacy framing, NO audio field
+      const beforeCount = sessionUpdates(relay.upstreamEvents).length;
+      currentProactive = 'Flight SK123 delayed by 20 minutes.';
+      await Promise.all([...listeners].map(listener => listener()));
+      await until(() => sessionUpdates(relay.upstreamEvents).length > beforeCount, 'late proactive mutable update');
+      const lateUpdate = sessionUpdates(relay.upstreamEvents).at(-1);
+      expect(lateUpdate?.session.audio).toBeUndefined();
+      expect(lateUpdate?.session.instructions).toContain('Flight SK123 delayed by 20 minutes.');
+      expect(lateUpdate?.session.instructions).toContain('without volunteering private mail, health, financial, or note details aloud');
+
+      // Re-firing with the exact same proactive context does NOT send a duplicate session.update
+      const countAfterFirst = sessionUpdates(relay.upstreamEvents).length;
+      await Promise.all([...listeners].map(listener => listener()));
+      await settle(liveSockets);
+      expect(sessionUpdates(relay.upstreamEvents)).toHaveLength(countAfterFirst);
+
+      // Clearing proactive context sends a mutable update removing it, still without audio field
+      currentProactive = undefined;
+      await Promise.all([...listeners].map(listener => listener()));
+      await until(() => sessionUpdates(relay.upstreamEvents).length > countAfterFirst, 'cleared proactive mutable update');
+      const clearedUpdate = sessionUpdates(relay.upstreamEvents).at(-1);
+      expect(clearedUpdate?.session.audio).toBeUndefined();
+      expect(clearedUpdate?.session.instructions).not.toContain('Flight SK123 delayed by 20 minutes.');
+    });
   });
 });

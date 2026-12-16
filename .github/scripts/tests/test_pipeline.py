@@ -68,11 +68,10 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual({check for check, needed in selected.items() if needed}, {"python"})
 
     def test_pi_skill_copied_into_the_backend_image_selects_backend_deploy(self):
-        skill = "agents/pi/skills/jarvis-brain/SKILL.md"
-        self.assertEqual(deploy_parts(skill), {"backend"})
-        self.assertTrue(selection([skill])["backend"])
-        for other in ("agents/pi/skills/jarvis-workers/SKILL.md", "agents/pi/instructions.md",
-                      "agents/pi/voice-instructions.md"):
+        for bundled in ("agents/pi/skills/jarvis-brain/SKILL.md", "agents/pi/voice-instructions.md"):
+            self.assertEqual(deploy_parts(bundled), {"backend"}, bundled)
+            self.assertTrue(selection([bundled])["backend"], bundled)
+        for other in ("agents/pi/skills/jarvis-workers/SKILL.md", "agents/pi/instructions.md"):
             self.assertEqual(deploy_parts(other), set())
             selected = selection([other])
             self.assertEqual({c for c, on in selected.items() if on}, {"backend", "python"}, other)

@@ -586,10 +586,10 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 90_000);
 
-    it.each(NOTE_LAGS_MS)('S12c more speech or a second typed message while PI works never cancels the turn in flight (first note %i ms late)', async (lag) => {
+    it.each(NOTE_LAGS_MS)('S12c second typed message gets 409 while Voice barge-in speech aborts the turn in flight (first note %i ms late)', async (lag) => {
       const side = { second: 0 };
-      const { rows, chatWorld, voiceWorld } = await runBoth({
-        title: lagged('S12c A second message while PI works (chat POST / voice speech without a delegation)', lag),
+      const { chatWorld, voiceWorld } = await runBoth({
+        title: lagged('S12c A second message while PI works (chat POST 409 / voice barge-in speech_started aborts PI)', lag),
         world: firstNoteLate(lag),
         setup: prewarmed,
         script: world => [{ steps: [
@@ -607,24 +607,19 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
           voice.say('What is on my calendar tomorrow?');
           await world.foundry.reached('working');
           voice.say('Also, what about Friday?', { delegate: false });
-          await until(() => world.store.messages.some(message => message.role === 'dan' && message.text === 'Also, what about Friday?'), 'the aside to be persisted');
-          world.foundry.release('working');
-          await voiceTurn(world, voice, 1);
+          await until(() => world.store.messages.some(message => message.role === 'dan' && message.text === 'Also, what about Friday?'), 'the barge-in utterance to be persisted');
+          await until(() => world.foundry.cancels.length === 1, 'barge-in cancels the in-flight Foundry PI response');
+          await until(() => world.piStore.turns.some(turn => turn.kind === 'chat' && turn.outcome === 'cancelled'), 'the cancelled PI turn to be recorded');
         },
         background: (text, role) => role === 'dan' && text === 'Also, what about Friday?',
-        rules: {
-          ...warmedBeforehand,
-          'messages stored outside the reply flow (a proactive push, a spoken aside)': rule(
-            'a spoken aside is stored as Dan\'s next message; a second typed message is refused with 409 while a reply is in flight, and stores nothing',
-            ((chat: string[], voice: string[]) => chat.length === 0 && voice.length === 1) as never),
-        },
+        rules: warmedBeforehand,
       });
       expect(side.second).toBe(409);
-      for (const world of [chatWorld, voiceWorld]) {
-        expect(world.piStore.turns.filter(turn => turn.kind === 'chat').map(turn => turn.outcome)).toEqual(['ok']);
-        expect(world.foundry.cancels).toEqual([]);
-      }
-      expectParity(rows);
+      expect(chatWorld.piStore.turns.filter(turn => turn.kind === 'chat').map(turn => turn.outcome)).toEqual(['ok']);
+      expect(chatWorld.foundry.cancels).toEqual([]);
+      expect(voiceWorld.piStore.turns.filter(turn => turn.kind === 'chat').map(turn => turn.outcome)).toEqual(['cancelled']);
+      expect(voiceWorld.foundry.cancels).toHaveLength(1);
+      expect(voiceWorld.registrySize()).toBe(0);
     }, 90_000);
 
     it('S17 a brain wake in the middle of a turn leaves both channels untouched', async () => {

@@ -22,6 +22,8 @@ export interface PiVoiceTurn {
   /** Realtime function call identifier correlated with this voice turn. */
   readonly delegationId?: string;
   readonly proactiveContext?: string | undefined;
+  /** Bounded preceding Voice conversation turns (Dan's actual speech and Jarvis's completed replies) for follow-up continuity. */
+  readonly voiceConversationContext?: string | undefined;
   readonly voiceSurface?: 'carplay';
   readonly windowsOrigin?: WindowsTurnOrigin;
   /** When set, Windows/browser/PC action tools are hard-blocked server-side for this PI turn. */
@@ -160,6 +162,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
           ...(turn.windowsOrigin && turn.windowsScreen ? { windowsScreen: turn.windowsScreen } : {}),
           ...(fastPathNote ? { fastPathNote } : {}),
           ...(turn.proactiveContext ? { proactiveContext: turn.proactiveContext } : {}),
+          ...(turn.voiceConversationContext ? { voiceConversationContext: turn.voiceConversationContext } : {}),
           ...(options.tool ? { onToolActivity } : {}),
           onTurnDeadline(text) {
             if (timeoutSpoken || options.signal.aborted || controller.signal.aborted) return;

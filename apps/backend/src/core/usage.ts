@@ -26,12 +26,26 @@ export interface HealthToolCount {
   count: string;
 }
 
+export interface FoundryTokenModalityBreakdown {
+  readonly textInputTokens?: number;
+  readonly cachedTextInputTokens?: number;
+  readonly audioInputTokens?: number;
+  readonly cachedAudioInputTokens?: number;
+  readonly imageInputTokens?: number;
+  readonly cachedImageInputTokens?: number;
+  readonly textOutputTokens?: number;
+  readonly audioOutputTokens?: number;
+  /** True when the provider omitted or reported an inconsistent modality/cache split; cost must remain unverified. */
+  readonly incomplete?: boolean;
+}
+
 export interface FoundryModelUsage {
   role: UsageRole;
   model: string;
   inputTokens: number;
   outputTokens: number;
   eventId: string;
+  breakdown?: FoundryTokenModalityBreakdown;
   imageReservation?: { sessionId: string; itemId: string };
 }
 
@@ -74,8 +88,8 @@ const roleCoverage: UsageRoleCoverage[] = [
   {
     role: 'voice',
     usageStatus: 'measured',
-    costStatus: 'unverified',
-    note: 'Foundry-reported GPT-Realtime 2.1 tokens and session duration are measured; realtime audio/text token list rates are not yet verified.',
+    costStatus: 'estimated',
+    note: 'Foundry-reported GPT-Realtime 2.1 and gpt-4o-mini-transcribe tokens use verified Sweden Central Global modality/cached list rates when full breakdown is reported; turns without breakdown remain unverified.',
   },
   {
     role: 'vision',

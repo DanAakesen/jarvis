@@ -500,11 +500,18 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
         // Without a tool call the words are only heard: GPT-Realtime 2.1 did not invoke `ask_jarvis`.
         if (sayOptions.delegate !== false) {
           events.push({
-            type: 'response.function_call_arguments.done',
+            type: 'response.done',
             event_id: `${id}-call`,
-            call_id: `${id}-d`,
-            name: 'ask_jarvis',
-            arguments: JSON.stringify({ request: text }),
+            response: {
+              id: `${id}-resp`,
+              status: 'completed',
+              output: [{
+                type: 'function_call',
+                call_id: `${id}-d`,
+                name: 'ask_jarvis',
+                arguments: JSON.stringify({ request: text }),
+              }],
+            },
           });
         }
         for (const event of events) socket.send(JSON.stringify(event));

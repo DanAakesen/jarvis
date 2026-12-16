@@ -1,4 +1,7 @@
-import { createOutboundAudioData } from '@azure/communication-call-automation';
+import {
+  createOutboundAudioData,
+  createOutboundStopAudioData,
+} from '@azure/communication-call-automation';
 import WebSocket, { type RawData } from 'ws';
 import type { FastifyRequest } from 'fastify';
 import {
@@ -14,6 +17,7 @@ const MAX_MEDIA_MESSAGE_BYTES = 1_048_576;
 const MAX_PCM_BYTES = 512_000;
 const MAX_TRANSCRIPT_CHARACTERS = 20_000;
 const MAX_TRANSCRIPTS = 1_000;
+const VALID_ITEM_ID = /^[A-Za-z0-9_-]{1,128}$/u;
 
 export interface PhoneMediaSession {
   readonly sessionId: string;
@@ -57,6 +61,15 @@ function getAudioData(data: RawData, binary: boolean): string | undefined {
   return validPcm24Base64(audio, MAX_PCM_BYTES) ? audio : undefined;
 }
 
+function providerItemId(value: unknown): string | undefined {
+  return typeof value === 'string' && VALID_ITEM_ID.test(value) ? value : undefined;
+}
+
+function appendBounded(current: string, delta: string): string {
+  if (!delta || current.length >= MAX_TRANSCRIPT_CHARACTERS) return current;
+  return (current + delta).slice(0, MAX_TRANSCRIPT_CHARACTERS);
+}
+
 export function bridgePhoneMedia({
   access,
   browser,
@@ -74,26 +87,21 @@ export function bridgePhoneMedia({
   const queuedAudio: string[] = [];
   const savedUserItems = new Set<string>();
   const savedAssistantItems = new Set<string>();
+  const pendingInputs = new Map<string, string>();
+  const pendingOutputs = new Map<string, string>();
+  let syntheticInputSeq = 0;
+  let syntheticOutputSeq = 0;
+  let activeSyntheticInputId: string | undefined;
+  let activeSyntheticOutputId: string | undefined;
+  let activeResponseId: string | undefined;
+  let responseCancelSentForId: string | undefined;
   let transcriptQueue = Promise.resolve();
-  let inputText = '';
-  let inputTimer: ReturnType<typeof setTimeout> | undefined;
-  let outputText = '';
-  let outputTimer: ReturnType<typeof setTimeout> | undefined;
 
   const sendUpstream = (event: unknown) => {
     if (upstream?.readyState === WebSocket.OPEN) upstream.send(JSON.stringify(event));
   };
-  const end = (code: number, reason: string) => {
-    if (closed) return;
-    closed = true;
-    clearTimeout(inputTimer);
-    clearTimeout(outputTimer);
-    controller.abort();
-    if (upstream) close(upstream, code, reason);
-    close(browser, code, reason);
-  };
   const saveTranscript = (role: 'dan' | 'jarvis', itemId: unknown, transcript: unknown) => {
-    if (typeof itemId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/u.test(itemId) ||
+    if (typeof itemId !== 'string' || !VALID_ITEM_ID.test(itemId) ||
         typeof transcript !== 'string' || !transcript.trim() ||
         transcript.length > MAX_TRANSCRIPT_CHARACTERS) return;
     const saved = role === 'dan' ? savedUserItems : savedAssistantItems;
@@ -114,6 +122,25 @@ export function bridgePhoneMedia({
       request.log.warn('phone.transcript_persistence_failed');
       end(1011, 'Phone session storage unavailable');
     });
+  };
+  const flushPendingMap = (role: 'dan' | 'jarvis', pending: Map<string, string>) => {
+    for (const [itemId, buffered] of pending.entries()) {
+      pending.delete(itemId);
+      saveTranscript(role, itemId, buffered);
+    }
+  };
+  const end = (code: number, reason: string) => {
+    if (closed) return;
+    closed = true;
+    flushPendingMap('dan', pendingInputs);
+    flushPendingMap('jarvis', pendingOutputs);
+    activeSyntheticInputId = undefined;
+    activeSyntheticOutputId = undefined;
+    activeResponseId = undefined;
+    responseCancelSentForId = undefined;
+    controller.abort();
+    if (upstream) close(upstream, code, reason);
+    close(browser, code, reason);
   };
 
   browser.on('message', (data, binary) => {
@@ -201,44 +228,66 @@ export function bridgePhoneMedia({
           }
           return;
         }
-        if (event.type === 'conversation.item.input_audio_transcription.completed') {
-          clearTimeout(inputTimer);
-          inputText = '';
-          const itemId = typeof event.item_id === 'string'
-            ? event.item_id
-            : `phone_input_${access.sessionId}_${Date.now()}`;
-          saveTranscript('dan', itemId, event.transcript);
+        if (event.type === 'response.created') {
+          const response = typeof event.response === 'object' && event.response !== null && !Array.isArray(event.response)
+            ? event.response as Record<string, unknown> : undefined;
+          activeResponseId = typeof response?.id === 'string' && response.id ? response.id : undefined;
+          responseCancelSentForId = undefined;
+          return;
+        }
+        if (event.type === 'input_audio_buffer.speech_started') {
+          if (browser.readyState === WebSocket.OPEN) {
+            browser.send(createOutboundStopAudioData());
+          }
+          if (activeResponseId && responseCancelSentForId !== activeResponseId) {
+            responseCancelSentForId = activeResponseId;
+            sendUpstream({ type: 'response.cancel' });
+          }
           return;
         }
         if (event.type === 'conversation.item.input_audio_transcription.delta' && typeof event.delta === 'string') {
-          inputText += event.delta;
-          clearTimeout(inputTimer);
-          inputTimer = setTimeout(() => {
-            const transcript = inputText;
-            inputText = '';
-            saveTranscript('dan', `phone_input_${access.sessionId}_${Date.now()}`, transcript);
-          }, 600);
-          inputTimer.unref();
+          const itemId = providerItemId(event.item_id) ??
+            (activeSyntheticInputId ??= `phone_input_${access.sessionId}_${++syntheticInputSeq}`);
+          if (savedUserItems.has(itemId)) return;
+          pendingInputs.set(itemId, appendBounded(pendingInputs.get(itemId) ?? '', event.delta));
           return;
         }
-        if (event.type === 'response.output_audio_transcript.done') {
-          clearTimeout(outputTimer);
-          outputText = '';
-          const itemId = typeof event.item_id === 'string'
-            ? event.item_id
-            : `phone_output_${access.sessionId}_${Date.now()}`;
-          saveTranscript('jarvis', itemId, event.transcript);
+        if (event.type === 'conversation.item.input_audio_transcription.completed') {
+          const explicitId = providerItemId(event.item_id);
+          const itemId = explicitId ??
+            activeSyntheticInputId ?? `phone_input_${access.sessionId}_${++syntheticInputSeq}`;
+          const buffered = pendingInputs.get(itemId) ?? '';
+          pendingInputs.delete(itemId);
+          if (!explicitId || activeSyntheticInputId === itemId) activeSyntheticInputId = undefined;
+          const finalText = typeof event.transcript === 'string' && event.transcript.trim()
+            ? event.transcript : buffered;
+          saveTranscript('dan', itemId, finalText);
           return;
         }
         if (event.type === 'response.output_audio_transcript.delta' && typeof event.delta === 'string') {
-          outputText += event.delta;
-          clearTimeout(outputTimer);
-          outputTimer = setTimeout(() => {
-            const transcript = outputText;
-            outputText = '';
-            saveTranscript('jarvis', `phone_output_${access.sessionId}_${Date.now()}`, transcript);
-          }, 600);
-          outputTimer.unref();
+          const itemId = providerItemId(event.item_id) ??
+            (activeSyntheticOutputId ??= `phone_output_${access.sessionId}_${++syntheticOutputSeq}`);
+          if (savedAssistantItems.has(itemId)) return;
+          pendingOutputs.set(itemId, appendBounded(pendingOutputs.get(itemId) ?? '', event.delta));
+          return;
+        }
+        if (event.type === 'response.output_audio_transcript.done') {
+          const explicitId = providerItemId(event.item_id);
+          const itemId = explicitId ??
+            activeSyntheticOutputId ?? `phone_output_${access.sessionId}_${++syntheticOutputSeq}`;
+          const buffered = pendingOutputs.get(itemId) ?? '';
+          pendingOutputs.delete(itemId);
+          if (!explicitId || activeSyntheticOutputId === itemId) activeSyntheticOutputId = undefined;
+          const finalText = typeof event.transcript === 'string' && event.transcript.trim()
+            ? event.transcript : buffered;
+          saveTranscript('jarvis', itemId, finalText);
+          return;
+        }
+        if (event.type === 'response.done' || event.type === 'response.cancelled') {
+          activeResponseId = undefined;
+          responseCancelSentForId = undefined;
+          flushPendingMap('jarvis', pendingOutputs);
+          activeSyntheticOutputId = undefined;
           return;
         }
         if (event.type === 'response.output_audio.delta' &&
@@ -253,7 +302,11 @@ export function bridgePhoneMedia({
         if (event.type === 'error') {
           const body = typeof event.error === 'object' && event.error !== null && !Array.isArray(event.error)
             ? event.error as Record<string, unknown> : event;
-          if (body.code === 'response_cancel_not_active') return;
+          if (body.code === 'response_cancel_not_active') {
+            activeResponseId = undefined;
+            responseCancelSentForId = undefined;
+            return;
+          }
           end(1011, 'Voice session failed');
         }
       });
