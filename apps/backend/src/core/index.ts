@@ -26,7 +26,14 @@ import { registerWorkspaceCommandRoutes, workspaceCommandTool } from './workspac
 import { readWindowTool } from './read-window.js';
 import { cancelJobTool, getJobTool, listJobsTool, registerJobRoutes } from './jobs.js';
 import { findChatReflexReplay } from './reflex.js';
-import { sharedVoiceTab, windowsOriginForMessage, windowsTurn } from './windows-origin.js';
+import {
+  isWindowsActionsBlockedForMessage,
+  sharedVoiceTab,
+  windowsActionsBlockedToolRefusal,
+  windowsActionsBlockedTurn,
+  windowsOriginForMessage,
+  windowsTurn,
+} from './windows-origin.js';
 import { sharedScreenForMessage } from './shared-screen.js';
 import { executePhoneTool } from '../phone/approval.js';
 import { systemSmokeHttpResponse, systemSmokeResponseSchema, systemStatusResponseSchema } from '../system-status.js';
@@ -252,15 +259,24 @@ export const coreModule: BackendModule = {
           request.jarvisMemorySourceMessageId = messageId;
         }
         // The page Dan shares with a chat message belongs to the PI turn for that message, never to anything a caller sends.
-        const windowsOrigin = request.jarvisPi === 'turn' && validMessageId ? windowsOriginForMessage(app.ownerObjectId, messageId!) : undefined;
-        const sharedScreen = sharedVoiceTab(windowsOrigin) ??
-          (request.jarvisPi === 'turn' && validMessageId ? sharedScreenForMessage(messageId!) : undefined);
+        // When a Windows turn fell back to PI for safe conversation only (unclassified pre-dispatch failure or close noncommand),
+        // Windows app, browser, and PC action tools are blocked server-side and refused with an audit record.
+        const windowsActionsBlocked = validMessageId
+          ? isWindowsActionsBlockedForMessage(app.ownerObjectId, messageId!)
+          : undefined;
+        const windowsOrigin = windowsActionsBlocked === undefined && request.jarvisPi === 'turn' && validMessageId
+          ? windowsOriginForMessage(app.ownerObjectId, messageId!)
+          : undefined;
+        const sharedScreen = windowsActionsBlocked === undefined
+          ? (sharedVoiceTab(windowsOrigin) ??
+            (request.jarvisPi === 'turn' && validMessageId ? sharedScreenForMessage(messageId!) : undefined))
+          : undefined;
         if (sharedScreen) {
           request.requireSharedScreenContext = true;
           request.sharedScreenContext = sharedScreen;
         }
         if (validMessageId && !app.toolCallStore) return reply.code(503).send({ error: 'Tool execution unavailable' });
-        if (validMessageId && phoneSessionId === undefined && voiceItemHeader === undefined &&
+        if (windowsActionsBlocked === undefined && validMessageId && phoneSessionId === undefined && voiceItemHeader === undefined &&
             (tool.reflexSafe || tool.name === 'workspace_command' || tool.name === 'browser_do_shared')) {
           const reflex = await findChatReflexReplay(messageId!, tool.name, request.body);
           if (reflex) {
@@ -306,9 +322,11 @@ export const coreModule: BackendModule = {
           : isVoiceTurn || voiceItemHeader !== undefined || phoneSessionId !== undefined
             ? 'voice'
             : 'chat';
-        const presentation = smoke || brain ? undefined : windowsTurn.run(windowsOrigin, () => startWorkPresentation(tool.name, request.body, request, activityId,
-          messageId ?? (typeof voiceItemHeader === 'string' ? voiceItemHeader : activityId), controller.signal,
-          presentationSurface));
+        const presentation = smoke || brain || windowsActionsBlocked !== undefined
+          ? undefined
+          : windowsTurn.run(windowsOrigin, () => startWorkPresentation(tool.name, request.body, request, activityId,
+            messageId ?? (typeof voiceItemHeader === 'string' ? voiceItemHeader : activityId), controller.signal,
+            presentationSurface));
         const archiveVoiceResult = (isVoiceTurn || (voiceItemHeader !== undefined && validMessageId)) && phoneSessionId === undefined;
         const nativeTurnContext: NativeResultTurnContext | undefined = validMessageId && !smoke && !brain
           ? { ownerId: app.ownerObjectId, turnId: messageId!, staged: [], deletedCalendarEvents: [] }
@@ -316,6 +334,12 @@ export const coreModule: BackendModule = {
         let outcome: ToolCallOutcome = 'ok';
         let result: unknown;
         try {
+          const blockedRefusal = windowsActionsBlocked !== undefined
+            ? windowsActionsBlockedToolRefusal(tool, request.body)
+            : undefined;
+          if (blockedRefusal) {
+            throw new ToolRefusal(blockedRefusal);
+          }
           const execute = async () => phoneSessionId === undefined
             ? tool.execute(request.body, request, controller.signal)
             : executePhoneTool({
@@ -330,8 +354,12 @@ export const coreModule: BackendModule = {
           const withNativeTurn = nativeTurnContext
             ? () => nativeResultTurn.run(nativeTurnContext, execute)
             : execute;
-          const run = isVoiceTurn
+          const withVoiceTurn = isVoiceTurn
             ? () => voiceWindowTurn.run({ app, turnId: messageId!, carPlay }, withNativeTurn) : withNativeTurn;
+          const blockedContext = windowsActionsBlocked !== undefined
+            ? { ownerId: app.ownerObjectId, reason: windowsActionsBlocked }
+            : undefined;
+          const run = () => windowsActionsBlockedTurn.run(blockedContext, withVoiceTurn);
           result = validMessageId
             ? await windowsTurn.run(windowsOrigin, () => withConfirmationTurn(messageId!, run))
             : await run();

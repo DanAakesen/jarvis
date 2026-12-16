@@ -1,4 +1,4 @@
-import { bindWindowsTurn, releaseWindowsTurn, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import { bindWindowsTurn, blockWindowsActionsForTurn, releaseWindowsTurn, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { randomUUID } from 'node:crypto';
 import { failureCopy } from '@jarvis/contracts';
 import { PiGatewayError } from '../pi/errors.js';
@@ -24,7 +24,9 @@ export interface PiVoiceTurn {
   readonly proactiveContext?: string | undefined;
   readonly voiceSurface?: 'carplay';
   readonly windowsOrigin?: WindowsTurnOrigin;
-  /** The originating Windows screen and its select controls when the turn started (see WorkspaceCommandBroker.windowsScreen). */
+  /** When set, Windows/browser/PC action tools are hard-blocked server-side for this PI turn. */
+  readonly windowsActionsBlocked?: { readonly ownerId: string; readonly reason: string };
+  /** The originating Windows screen and its visible controls when the turn started (see WorkspaceCommandBroker.windowsScreen). */
   readonly windowsScreen?: string;
   /**
    * The settled Windows Decision fast path for this message: a finished reply is spoken as the whole answer and PI never
@@ -50,6 +52,7 @@ export interface PiVoiceTurnLog {
   /** `fast_path` when the Decision fast path answered the turn and PI did not run. */
   readonly engine: 'pi' | 'fast_path';
   readonly outcome: 'ok' | 'failed' | 'timeout' | 'cancelled' | 'superseded';
+  readonly terminalStatus?: import('../core/reflex.js').WindowsCommandTerminalStatus;
   readonly transcriptToFirstTextMs: number | null;
   readonly transcriptToDoneMs: number;
   readonly acknowledged: boolean;
@@ -187,7 +190,15 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     if (outcome === 'ok' && !reply) { outcome = 'failed'; reply = failureCopy.no_reply.voice; }
     // A cancelled or superseded turn says nothing: the session ended, or Dan has already moved on.
     if (reply && !timeoutSpoken && !options.signal.aborted && !controller.signal.aborted) options.speak(reply, turn.delegationId);
-    options.log({ reqId: requestId, engine, outcome, transcriptToFirstTextMs: firstTextMs, transcriptToDoneMs: Math.round(now() - turn.startedAt), acknowledged });
+    options.log({
+      reqId: requestId,
+      engine,
+      outcome,
+      ...(turn.fastPath?.terminalStatus ? { terminalStatus: turn.fastPath.terminalStatus } : {}),
+      transcriptToFirstTextMs: firstTextMs,
+      transcriptToDoneMs: Math.round(now() - turn.startedAt),
+      acknowledged,
+    });
   }
 
   return {
@@ -197,9 +208,13 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       current = controller;
       running += 1;
       options.busy(true);
-      if (turn.windowsOrigin) bindWindowsTurn(turn.messageId, turn.windowsOrigin);
+      if (turn.windowsActionsBlocked) {
+        blockWindowsActionsForTurn(turn.messageId, turn.windowsActionsBlocked.ownerId, turn.windowsActionsBlocked.reason);
+      } else if (turn.windowsOrigin) {
+        bindWindowsTurn(turn.messageId, turn.windowsOrigin);
+      }
       void run(turn, controller).catch(() => undefined).finally(() => {
-        if (turn.windowsOrigin) releaseWindowsTurn(turn.messageId);
+        if (turn.windowsActionsBlocked || turn.windowsOrigin) releaseWindowsTurn(turn.messageId);
         running -= 1;
         if (current === controller) current = undefined;
         if (running === 0) options.busy(false);

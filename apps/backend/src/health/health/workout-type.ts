@@ -116,6 +116,21 @@ const countedGymAppleTypes = new Set([
   'functional_strength_training',
 ]);
 
+const countedLegacyGymTypes = new Set([
+  'chest',
+  'back',
+  'arms',
+  'legs',
+  'chesttricepscore',
+  'backbicepscore',
+  'armsshoulders',
+  'legscore',
+]);
+
+const countedLegacyRunTypes = new Set([
+  'runs',
+]);
+
 const fallbackAppleWorkoutTypes = new Set([
   'other',
   'unknown',
@@ -125,10 +140,18 @@ const fallbackAppleWorkoutTypes = new Set([
 const countedManualGymSessionTypes = new Set([
   'strength',
   'gym',
+  'chest',
+  'back',
+  'arms',
+  'legs',
   'chest_triceps_core',
   'back_biceps_core',
   'arms_shoulders',
   'legs_core',
+  'chesttricepscore',
+  'backbicepscore',
+  'armsshoulders',
+  'legscore',
 ]);
 
 const nonCountedActivityPattern =
@@ -151,6 +174,23 @@ function fallbackSnakeCase(trimmed: string): string {
   return snake || trimmed;
 }
 
+function compactWorkoutType(value: unknown): string | null {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null;
+    return String(Math.trunc(value));
+  }
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const compact = trimmed
+    .toLowerCase()
+    .replace(/^hkworkoutactivitytype/u, '')
+    .replace(/[^a-z0-9]/gu, '')
+    .replace(/^(?:init)?(?:rawvalue|healthkit)(\d+)$/u, '$1')
+    .replaceAll('strenght', 'strength');
+  return compact || null;
+}
+
 /** Return the canonical snake_case Apple Health workout type for a stored workout_type value. */
 export function normalizeAppleWorkoutType(value: unknown): string | null {
   if (typeof value === 'number') {
@@ -161,13 +201,8 @@ export function normalizeAppleWorkoutType(value: unknown): string | null {
   if (typeof value !== 'string') return value === null || value === undefined ? null : String(value);
   const trimmed = value.trim();
   if (!trimmed) return null;
-  const compact = trimmed
-    .toLowerCase()
-    .replace(/^hkworkoutactivitytype/u, '')
-    .replace(/[^a-z0-9]/gu, '')
-    .replace(/^(?:init)?(?:rawvalue|healthkit)(\d+)$/u, '$1')
-    .replaceAll('strenght', 'strength');
-  return canonicalWorkoutTypes[compact] ?? fallbackSnakeCase(trimmed);
+  const compact = compactWorkoutType(trimmed);
+  return (compact ? canonicalWorkoutTypes[compact] : undefined) ?? fallbackSnakeCase(trimmed);
 }
 
 function classifyNormalizedAppleType(normalized: string | null): CountedWorkoutCategory | null {
@@ -178,7 +213,13 @@ function classifyNormalizedAppleType(normalized: string | null): CountedWorkoutC
 }
 
 function classifyAppleWorkoutValue(value: unknown): CountedWorkoutCategory | null {
-  return classifyNormalizedAppleType(normalizeAppleWorkoutType(value));
+  const direct = classifyNormalizedAppleType(normalizeAppleWorkoutType(value));
+  if (direct) return direct;
+  const compact = compactWorkoutType(value);
+  if (!compact) return null;
+  if (countedLegacyGymTypes.has(compact)) return 'gym';
+  if (countedLegacyRunTypes.has(compact)) return 'run';
+  return null;
 }
 
 /** Classify a synced Apple Health workout as a counted gym session, counted run, or excluded (null). */
@@ -186,9 +227,9 @@ export function classifySyncedWorkout(
   workoutType: unknown,
   activityIdentifier?: unknown,
 ): CountedWorkoutCategory | null {
-  const normalizedType = normalizeAppleWorkoutType(workoutType);
-  const direct = classifyNormalizedAppleType(normalizedType);
+  const direct = classifyAppleWorkoutValue(workoutType);
   if (direct) return direct;
+  const normalizedType = normalizeAppleWorkoutType(workoutType);
   if (normalizedType !== null && !fallbackAppleWorkoutTypes.has(normalizedType)) {
     return null;
   }

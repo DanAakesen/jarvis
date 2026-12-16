@@ -263,6 +263,7 @@ export function confirmToolCall(
     if (tool === 'browser_do' || tool === 'browser_do_shared') {
       const browserResult = result as {
         status?: unknown;
+        actionOutcome?: unknown;
         verification?: unknown;
         browser?: unknown;
         acted?: unknown;
@@ -274,6 +275,20 @@ export function confirmToolCall(
       if (browser === 'shared internal browser tab' || browser === 'internal browser' || browser === 'external browser (Chrome)') {
         const target = `the ${browser}`;
         if (browserResult?.status === 'unverified') {
+          if (browserResult.acted === true) {
+            if (browserResult.actionOutcome === 'scrolled_down' || browserResult.actionOutcome === 'scrolled_up') {
+              const direction = browserResult.actionOutcome === 'scrolled_down' ? 'down' : 'up';
+              return `Scrolled ${direction} once in ${target} and confirmed movement, but could not verify whether the entire goal is complete; nothing further ran.`;
+            }
+            const interstitialSuffix = browserResult.interstitial === 'login'
+              ? 'reached a sign-in page instead'
+              : browserResult.interstitial === 'consent'
+                ? 'reached a consent page instead'
+                : browserResult.interstitial === 'error'
+                  ? 'reached an error page instead'
+                  : 'its effect could not be independently verified';
+            return `Ran the requested browser action once in ${target}, but ${interstitialSuffix}. Check the page before repeating.`;
+          }
           const noActionNote = browserResult.acted === false ? '; nothing was clicked or changed' : '';
           if (browserResult.verification === 'unavailable') {
             const interstitialLead = browserResult.interstitial === 'login'
@@ -301,6 +316,9 @@ export function confirmToolCall(
           return `${lead} completion could not be verified${noActionNote}. Check the page before repeating.`;
         }
         if (browserResult?.status === 'not_completed') {
+          if (browserResult.acted === true) {
+            return `Ran the requested browser action once in ${target}, but the page did not change. Check the page before repeating.`;
+          }
           return `Not done. Could not complete the browser task in ${target}; nothing was clicked or changed.`;
         }
         if (browserResult?.acted === false && browserResult?.navigated === true) {
