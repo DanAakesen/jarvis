@@ -445,8 +445,23 @@ describe('ARM 2025-06-01 model discovery, safety and catalogue filtering', () =>
 
     const settingsRes = await app.inject({ method: 'GET', url: '/settings' });
     expect(settingsRes.statusCode).toBe(200);
-    const settingsBody = settingsRes.json() as { options: { roles: { chat: { models: string[] } } } };
+    const settingsBody = settingsRes.json() as {
+      options: {
+        roles: { chat: { models: string[] } };
+        taskOnlyModels: {
+          codex: { models: string[]; reasoningEffortsByModel: Record<string, string[]> };
+          copilot: { models: string[]; reasoningEffortsByModel: Record<string, string[]> };
+        };
+      };
+    };
     expect(settingsBody.options.roles.chat.models).toEqual(['gpt-6.1-terra']);
+    expect(settingsBody.options.taskOnlyModels).toEqual({
+      codex: { models: [], reasoningEffortsByModel: {} },
+      copilot: {
+        models: ['gpt-6.2-astra'],
+        reasoningEffortsByModel: { 'gpt-6.2-astra': ['none', 'low', 'medium', 'high'] },
+      },
+    });
 
     await app.close();
   });

@@ -15,7 +15,7 @@ import type {
 } from '@jarvis/contracts';
 import { recordWorkMirrorEmailChange, validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
 import {
-  defaultRoleModels, fallbackModelCatalogue, isRoleModelSupported, modelsForRole, reasoningForModel,
+  defaultRoleModels, fallbackModelCatalogue, isRoleModelSupported, modelsForRole, reasoningForModel, taskOnlyModelsForAgent,
 } from './model-catalog.js';
 import { decisionProviders, defaultDecisionProvider, type DecisionProviderId } from './decision-provider.js';
 import { identityCompositionRevision, identityContract } from './identity-composition.js';
@@ -1043,9 +1043,14 @@ export function settingsOptionsForCatalogue(catalogue: ModelCatalogue, current?:
     : codexModels.includes(defaultRoleModels.codex)
       ? defaultRoleModels.codex
       : codexModels[0];
+  const taskOnlyModels = {
+    codex: taskOnlyModelsForAgent(catalogue, 'codex'),
+    copilot: taskOnlyModelsForAgent(catalogue, 'copilot'),
+  };
   return {
     ...settingsOptions,
     roles,
+    taskOnlyModels,
     jarvisModels: modelsForRole(catalogue, 'chat'),
     codexModels,
     codexReasoningEfforts: [

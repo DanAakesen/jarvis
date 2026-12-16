@@ -336,8 +336,57 @@ const roleCapabilities: Partial<Record<ModelRole, readonly ModelCapability[]>> =
   embedding: ['embeddings'],
 };
 
+export type FactoryAgent = 'codex' | 'copilot';
+
 export function codexTaskModels(catalogue: ModelCatalogue): string[] {
   return catalogue.codex?.models.map((model) => model.id) ?? [];
+}
+
+export function taskEligibleModels(catalogue: ModelCatalogue, agent: FactoryAgent): string[] {
+  if (agent === 'codex') return codexTaskModels(catalogue);
+  return [...new Set([...modelsForRole(catalogue, 'copilot'), advancedCodingModel])];
+}
+
+export function taskModelOptionsForAgent(catalogue: ModelCatalogue, agent: FactoryAgent): string[] {
+  return ['default', ...taskEligibleModels(catalogue, agent)];
+}
+
+export function taskReasoningOptionsForAgent(
+  catalogue: ModelCatalogue,
+  agent: FactoryAgent,
+  model: string,
+  defaultCodexModel?: string,
+): readonly string[] {
+  if (agent === 'codex') {
+    const models = codexTaskModels(catalogue);
+    const resolved = model === 'default'
+      ? (defaultCodexModel && models.includes(defaultCodexModel)
+        ? defaultCodexModel
+        : models.includes(defaultRoleModels.codex)
+          ? defaultRoleModels.codex
+          : models[0])
+      : model;
+    return ['default', ...(resolved ? reasoningForModel(catalogue, 'codex', resolved) : [])];
+  }
+  if (model === 'default' || model === advancedCodingModel) {
+    return copilotReasoningEfforts;
+  }
+  return reasoningForModel(catalogue, agent, model);
+}
+
+export function taskOnlyModelsForAgent(
+  catalogue: ModelCatalogue,
+  agent: FactoryAgent,
+): { models: string[]; reasoningEffortsByModel: Record<string, string[]> } {
+  const roleModels = new Set(modelsForRole(catalogue, agent));
+  const models = taskEligibleModels(catalogue, agent).filter(
+    (model) => model !== 'default' && !roleModels.has(model),
+  );
+  const reasoningEffortsByModel = Object.fromEntries(models.map((model) => [
+    model,
+    [...taskReasoningOptionsForAgent(catalogue, agent, model)],
+  ]));
+  return { models, reasoningEffortsByModel };
 }
 
 export function modelsForRole(catalogue: ModelCatalogue, role: ModelRole): string[] {

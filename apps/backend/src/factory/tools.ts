@@ -15,7 +15,7 @@ import { projectFields, type Project, type UpdateProject } from './projects.js';
 import type { IssueWorkerChoice, TaskDetail, TaskListFilters, TaskRecord } from './task-store.js';
 import { readSettings, settingsOptions } from '../core/settings.js';
 import {
-  advancedCodingModel, codexTaskModels, copilotReasoningEfforts, defaultRoleModels, modelsForRole, reasoningForModel,
+  advancedCodingModel, defaultRoleModels, taskModelOptionsForAgent, taskReasoningOptionsForAgent,
 } from '../core/model-catalog.js';
 import type { ModelCatalogue } from '@jarvis/contracts';
 import { createGitHubActionsRunClient } from '../github/actions-runs.js';
@@ -211,9 +211,7 @@ function optionsList(options: readonly string[]): string {
 }
 
 function taskModelOptions(agent: TaskRecord['agent'], catalogue: ModelCatalogue): readonly string[] {
-  if (agent === 'codex') return ['default', ...codexTaskModels(catalogue)];
-  const models = modelsForRole(catalogue, agent);
-  return ['default', ...models, advancedCodingModel];
+  return taskModelOptionsForAgent(catalogue, agent);
 }
 
 function taskReasoningOptions(
@@ -222,21 +220,7 @@ function taskReasoningOptions(
   catalogue: ModelCatalogue,
   defaultCodexModel?: string,
 ): readonly string[] {
-  if (agent === 'codex') {
-    const models = codexTaskModels(catalogue);
-    const resolved = model === 'default'
-      ? (defaultCodexModel && models.includes(defaultCodexModel)
-        ? defaultCodexModel
-        : models.includes(defaultRoleModels.codex)
-          ? defaultRoleModels.codex
-          : models[0])
-      : model;
-    return ['default', ...(resolved ? reasoningForModel(catalogue, 'codex', resolved) : [])];
-  }
-  if (model === 'default' || model === advancedCodingModel) {
-    return copilotReasoningEfforts;
-  }
-  return reasoningForModel(catalogue, agent, model);
+  return taskReasoningOptionsForAgent(catalogue, agent, model, defaultCodexModel);
 }
 
 async function configuredCodexModel(request: FastifyRequest, catalogue: ModelCatalogue): Promise<string> {

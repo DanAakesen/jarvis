@@ -105,6 +105,47 @@ describe('model roles across providers', () => {
       'gpt-6.3-astra': ['default', 'medium', 'high', 'xhigh'],
       'gpt-9-future': ['default', 'medium', 'ultra'],
     });
+    expect(options.taskOnlyModels).toEqual({
+      codex: {
+        models: ['gpt-6.2-astra'],
+        reasoningEffortsByModel: {
+          'gpt-6.2-astra': ['default', 'low', 'medium', 'high', 'xhigh'],
+        },
+      },
+      copilot: {
+        models: ['gpt-6.2-astra'],
+        reasoningEffortsByModel: {
+          'gpt-6.2-astra': ['none', 'low', 'medium', 'high'],
+        },
+      },
+    });
+    for (const agent of ['codex', 'copilot'] as const) {
+      expect(options.taskOnlyModels[agent].models).not.toContain('default');
+      for (const model of options.taskOnlyModels[agent].models) {
+        expect(options.roles[agent].models).not.toContain(model);
+        expect(validateSettingsPatch({ roles: { [agent]: { model } } }, catalogueWithCodex)).toBeNull();
+      }
+    }
+    const withoutCodexAstra: ModelCatalogue = {
+      ...catalogue,
+      codex: {
+        ...discoveredCodex,
+        models: discoveredCodex.models.filter((entry) => entry.id !== 'gpt-6.2-astra'),
+      },
+    };
+    expect(settingsOptionsForCatalogue(withoutCodexAstra).taskOnlyModels.codex).toEqual({
+      models: [],
+      reasoningEffortsByModel: {},
+    });
+    expect(settingsOptionsForCatalogue(empty).taskOnlyModels).toEqual({
+      codex: { models: [], reasoningEffortsByModel: {} },
+      copilot: {
+        models: ['gpt-6.2-astra'],
+        reasoningEffortsByModel: {
+          'gpt-6.2-astra': ['none', 'low', 'medium', 'high'],
+        },
+      },
+    });
     // Non-Codex roles are unaffected by runner Codex discovery.
     expect(modelsForRole(catalogueWithCodex, 'image')).toEqual(modelsForRole(catalogue, 'image'));
     expect(modelsForRole(catalogueWithCodex, 'copilot')).toEqual(modelsForRole(catalogue, 'copilot'));
