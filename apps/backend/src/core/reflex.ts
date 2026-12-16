@@ -2174,10 +2174,10 @@ function windowsV2SafeConversationResult(
     'If Dan asked for a Windows app, browser, or PC action, briefly say you could not confirm or run it automatically and ask him to clarify or repeat the specific command.]';
   return {
     tool: 'windows_command',
-    arguments: { redacted: true, status: 'safe_conversation', reason },
+    arguments: { redacted: true, status: 'refused', reason },
     result: {
       redacted: true,
-      status: 'safe_conversation',
+      status: 'refused',
       reason,
       dispatched: false,
       dispatchState: 'not_sent',

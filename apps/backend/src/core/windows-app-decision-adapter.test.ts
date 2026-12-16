@@ -13057,11 +13057,12 @@ describe('windows-app-decision-adapter', () => {
           outcome: 'refused',
           safeConversationOnly: true,
           safeConversationReason: 'input_exceeds_decision_bound',
-          arguments: expect.objectContaining({ status: 'safe_conversation', reason: 'input_exceeds_decision_bound' }),
+          arguments: expect.objectContaining({ status: 'refused', reason: 'input_exceeds_decision_bound' }),
           result: expect.objectContaining({
-            status: 'safe_conversation',
+            status: 'refused',
             reason: 'input_exceeds_decision_bound',
             dispatched: false,
+            dispatchState: 'not_sent',
             safeConversationOnly: true,
           }),
         });
@@ -14070,9 +14071,10 @@ describe('windows-app-decision-adapter', () => {
         expect(errRes?.safeConversationOnly).toBe(true);
         expect(errRes?.safeConversationReason).toBe('input_exceeds_decision_bound');
         expect(errRes?.result).toMatchObject({
-          status: 'safe_conversation',
+          status: 'refused',
           reason: 'input_exceeds_decision_bound',
           dispatched: false,
+          dispatchState: 'not_sent',
           safeConversationOnly: true,
         });
         expect(auditCalls).toBe(callsBeforeErr);
