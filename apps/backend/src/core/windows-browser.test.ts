@@ -7300,8 +7300,8 @@ describe('the real Windows Chat turn for a web destination', () => {
       moduleId: options?.moduleId ?? 'core',
       description: `Probe ${name}`,
       inputSchema: { type: 'object', properties: {}, additionalProperties: true },
-      execute: options?.execute ?? (async (_request, input) => {
-        mutations.push(`${name}:${JSON.stringify(input)}`);
+      execute: options?.execute ?? (async () => {
+        mutations.push(name);
         return { ok: true, tool: name };
       }),
     });
