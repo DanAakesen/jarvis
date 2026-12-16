@@ -85,7 +85,6 @@ interface WindowBinding {
 interface VoiceCalendarViewRecord {
   readonly viewId: string;
   readonly titles: readonly string[];
-  readonly isEmpty: boolean;
 }
 
 interface TurnEntry {
@@ -412,19 +411,10 @@ function buildFallbackBlock(spec: FallbackBlockSpec, now: Date): ChatBlock {
   };
 }
 
-const calendarAgendaHeadingPattern =
-  /(?<![\p{L}\p{N}])(?:calendar|agenda|schedule|events?|meetings?|appointments?|kalender|dagsorden|aftaler?|møder?)(?![\p{L}\p{N}])/iu;
-const leadingTimePrefixPattern =
-  /^(?:(?:all[\s-]*day|heldags|hele\s+dagen)|(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)?(?:\s*[-–—]\s*\d{1,2}(?::\d{2})?\s*(?:am|pm)?)?))(?:\s*[-–—:·•|]\s*|\s+)/iu;
-const timeOnlyLabelPattern =
-  /^(?:all[\s-]*day|heldags|hele\s+dagen|\d{1,2}(?::\d{2})?\s*(?:am|pm)?(?:\s*[-–—]\s*\d{1,2}(?::\d{2})?\s*(?:am|pm)?)?)$/iu;
-
 function normalizeAgendaLabel(value: string): string {
-  const cleaned = value.normalize('NFKC').trim().toLowerCase()
-    .replace(leadingTimePrefixPattern, '')
+  return value.normalize('NFKC').trim().toLowerCase()
     .replace(/^[-–—:·•|\s]+|[-–—:·•|\s]+$/gu, '')
     .replace(/\s+/gu, ' ');
-  return cleaned;
 }
 
 function matchesArchivedAgendaTitle(candidate: string, archivedTitles: readonly string[]): boolean {
@@ -432,20 +422,9 @@ function matchesArchivedAgendaTitle(candidate: string, archivedTitles: readonly 
   if (!normalized) return false;
   for (const archived of archivedTitles) {
     if (normalized === archived) return true;
-    if (normalized.length >= 3 && archived.length >= 3 && (normalized.includes(archived) || archived.includes(normalized))) {
+    if (archived.length >= 3 && normalized.includes(archived)) {
       return true;
     }
-  }
-  return false;
-}
-
-function looksLikeCalendarAgendaHeading(view: GeneratedView): boolean {
-  if (calendarAgendaHeadingPattern.test(view.title)) return true;
-  if (view.renderer === 'status' && typeof view.data.label === 'string' && calendarAgendaHeadingPattern.test(view.data.label)) {
-    return true;
-  }
-  if (view.renderer === 'text' && typeof view.data.content === 'string' && calendarAgendaHeadingPattern.test(view.data.content)) {
-    return true;
   }
   return false;
 }
@@ -454,7 +433,7 @@ function looksLikeCalendarAgendaHeading(view: GeneratedView): boolean {
 export function extractCalendarResultTitles(
   result: unknown,
   fallbackView?: GeneratedView,
-): { readonly titles: string[]; readonly isEmpty: boolean } | undefined {
+): string[] | undefined {
   const titles: string[] = [];
   const push = (raw: unknown) => {
     if (typeof raw !== 'string') return;
@@ -469,17 +448,17 @@ export function extractCalendarResultTitles(
       for (const item of result.events) {
         if (isObject(item)) push(item.subject ?? item.title);
       }
-      return { titles, isEmpty: result.events.length === 0 };
+      return titles;
     }
     if (isObject(result.event)) {
       push(result.event.subject ?? result.event.title);
-      return { titles, isEmpty: titles.length === 0 };
+      return titles;
     }
     if (result.event === null) {
-      return { titles: [], isEmpty: true };
+      return [];
     }
   }
-  if (titles.length > 0) return { titles, isEmpty: false };
+  if (titles.length > 0) return titles;
   return undefined;
 }
 
@@ -746,14 +725,13 @@ export class NativeResultBuffer {
 
   /**
    * Records the server-owned Calendar view archived for a Voice turn (`google-${turnId}`) so a duplicate
-   * model-authored agenda list for the same events in the same turn can be suppressed without collapsing distinct views.
+   * model-authored list/table for the same returned event subjects in the same turn can be suppressed without collapsing distinct views.
    */
   recordVoiceCalendarView(
     ownerId: string,
     turnId: string,
     viewId: string,
     titles: readonly string[],
-    isEmpty: boolean,
     now = Date.now(),
   ): void {
     if (!ownerId || !turnId || !viewId) return;
@@ -764,13 +742,12 @@ export class NativeResultBuffer {
     entry.voiceCalendarView = {
       viewId,
       titles: normalizedTitles,
-      isEmpty: isEmpty && normalizedTitles.length === 0,
     };
   }
 
   /**
-   * Returns the server-owned Voice Calendar `viewId` if `view` targets or duplicates the same calendar agenda already
-   * presented and archived in this exact Voice turn; otherwise returns `undefined` so distinct results are preserved.
+   * Returns the server-owned Voice Calendar `viewId` if `view` targets or duplicates the same returned calendar events
+   * already presented and archived in this exact Voice turn; otherwise returns `undefined` so distinct results are preserved.
    */
   findDuplicateVoiceCalendarView(
     ownerId: string,
@@ -784,45 +761,31 @@ export class NativeResultBuffer {
     if (!archived) return undefined;
     // Never let a model-authored workspace_command overwrite the server-owned native Calendar window in the same turn.
     if (archived.viewId === viewId) return archived.viewId;
+    if (archived.titles.length === 0) return undefined;
     if (view.renderer === 'list') {
       const items = view.data.items;
-      if (archived.titles.length > 0) {
-        if (items.length === 0 || items.length > archived.titles.length + 2) return undefined;
-        let matched = 0;
-        for (const item of items) {
-          const itemTitle = item.title.trim();
-          const titleMatched = matchesArchivedAgendaTitle(itemTitle, archived.titles);
-          const detailMatched = !titleMatched &&
-            timeOnlyLabelPattern.test(itemTitle) &&
-            typeof item.description === 'string' &&
-            matchesArchivedAgendaTitle(item.description, archived.titles);
-          if (titleMatched || detailMatched) matched += 1;
-        }
-        return matched > 0 && matched * 2 >= items.length ? archived.viewId : undefined;
+      if (items.length === 0 || items.length > archived.titles.length + 2) return undefined;
+      let matched = 0;
+      for (const item of items) {
+        const titleMatched = matchesArchivedAgendaTitle(item.title, archived.titles);
+        const detailMatched = !titleMatched &&
+          typeof item.description === 'string' &&
+          matchesArchivedAgendaTitle(item.description, archived.titles);
+        if (titleMatched || detailMatched) matched += 1;
       }
-      return archived.isEmpty && items.length === 0 && looksLikeCalendarAgendaHeading(view)
-        ? archived.viewId
-        : undefined;
+      return matched > 0 && matched * 2 >= items.length ? archived.viewId : undefined;
     }
     if (view.renderer === 'table') {
       const rows = view.data.rows;
-      if (archived.titles.length > 0) {
-        if (rows.length === 0 || rows.length > archived.titles.length + 2) return undefined;
-        let matched = 0;
-        for (const row of rows) {
-          const rowMatched = row.some(
-            (cell) => typeof cell === 'string' && matchesArchivedAgendaTitle(cell, archived.titles),
-          );
-          if (rowMatched) matched += 1;
-        }
-        return matched > 0 && matched * 2 >= rows.length ? archived.viewId : undefined;
+      if (rows.length === 0 || rows.length > archived.titles.length + 2) return undefined;
+      let matched = 0;
+      for (const row of rows) {
+        const rowMatched = row.some(
+          (cell) => typeof cell === 'string' && matchesArchivedAgendaTitle(cell, archived.titles),
+        );
+        if (rowMatched) matched += 1;
       }
-      return archived.isEmpty && rows.length === 0 && looksLikeCalendarAgendaHeading(view)
-        ? archived.viewId
-        : undefined;
-    }
-    if ((view.renderer === 'status' || view.renderer === 'text') && archived.isEmpty && looksLikeCalendarAgendaHeading(view)) {
-      return archived.viewId;
+      return matched > 0 && matched * 2 >= rows.length ? archived.viewId : undefined;
     }
     return undefined;
   }

@@ -363,9 +363,9 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
     if (!calendar || !app.conversationStore?.saveVoiceWindow) return;
     const viewId = `google-${turnId}`;
     const recordCalendar = (fallbackView?: GeneratedView) => {
-      const extracted = extractCalendarResultTitles(value, fallbackView);
-      if (extracted) {
-        app.nativeResults?.recordVoiceCalendarView(app.ownerObjectId, turnId, viewId, extracted.titles, extracted.isEmpty);
+      const titles = extractCalendarResultTitles(value, fallbackView);
+      if (titles) {
+        app.nativeResults?.recordVoiceCalendarView(app.ownerObjectId, turnId, viewId, titles);
       }
     };
     const resolved = built ?? buildGoogleView(value);

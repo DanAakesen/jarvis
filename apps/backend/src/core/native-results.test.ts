@@ -1847,20 +1847,20 @@ describe('server-derived nativeResults (#2588)', () => {
       expect(saved[1]!.sourceItemId).not.toBe(saved[0]!.sourceItemId);
     });
 
-    // 4. Empty calendar agenda suppresses duplicate empty agenda card but preserves unrelated empty lists/statuses.
+    // 4. Empty calendar read still protects google-${turnId} from overwrite without guessing on unrelated headings/views.
     const emptyTurnId = '602';
-    nativeResults.recordVoiceCalendarView(ownerId, emptyTurnId, `google-${emptyTurnId}`, [], true);
+    nativeResults.recordVoiceCalendarView(ownerId, emptyTurnId, `google-${emptyTurnId}`, []);
     expect(
-      nativeResults.findDuplicateVoiceCalendarView(ownerId, emptyTurnId, 'empty-agenda', {
+      nativeResults.findDuplicateVoiceCalendarView(ownerId, emptyTurnId, `google-${emptyTurnId}`, {
         version: 1,
-        title: "Today's agenda",
-        renderer: 'list',
+        title: 'Calendar',
+        renderer: 'status',
         source: { id: 'now', status: 'complete' },
-        data: { items: [] },
+        data: { label: 'Nothing scheduled', state: 'ok' },
       }),
     ).toBe(`google-${emptyTurnId}`);
     expect(
-      nativeResults.findDuplicateVoiceCalendarView(ownerId, emptyTurnId, 'empty-tasks', {
+      nativeResults.findDuplicateVoiceCalendarView(ownerId, emptyTurnId, 'other-empty-list', {
         version: 1,
         title: 'Tasks',
         renderer: 'list',

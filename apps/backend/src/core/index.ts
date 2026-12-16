@@ -413,14 +413,13 @@ export const coreModule: BackendModule = {
             });
             committedCalendarResult = committed?.calendarResult;
             if (archiveVoiceResult && (tool.name === 'calendar_list_events' || tool.name === 'calendar_today_agenda' || tool.name === 'calendar_next_event')) {
-              const extracted = extractCalendarResultTitles(result, committedCalendarResult?.fallbackView);
-              if (extracted) {
+              const titles = extractCalendarResultTitles(result, committedCalendarResult?.fallbackView);
+              if (titles) {
                 app.nativeResults?.recordVoiceCalendarView(
                   nativeTurnContext.ownerId,
                   nativeTurnContext.turnId,
                   `google-${messageId!}`,
-                  extracted.titles,
-                  extracted.isEmpty,
+                  titles,
                 );
               }
             }
