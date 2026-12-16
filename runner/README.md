@@ -29,8 +29,8 @@ live in `tools/package.json` and `tools/package-lock.json`.
 | Python | 3.12.14 |
 | Node | 22.23.3 |
 | Copilot CLI | 1.0.91 |
-| Codex CLI | 0.172.0 |
-| Codex ACP adapter | 2.12.1 (embedded Codex 0.172.0) |
+| Codex CLI | 0.177.3 (official GitHub release `rust-v0.177.3` npm tarballs) |
+| Codex ACP adapter | 2.12.1 (overridden to Codex 0.177.3) |
 | GitHub CLI | 2.98.0 |
 | PowerShell | 7 (Microsoft Debian package) |
 | .NET SDK (separate image) | 8.0.419 |
@@ -77,8 +77,9 @@ values, or general task results. Pause uses ACP cancellation; a later turn
 reloads the persisted ACP session.
 The backend passes the effective model and reasoning selected from the task
 override or settings default; `default` or an omitted value leaves the provider
-setting unchanged. Codex `none` is passed as an explicit effort, while Copilot
-`none` omits the CLI flag. The dispatcher owns settings resolution. Copilot
+setting unchanged. Copilot `none` omits the CLI flag, while Codex passes only
+reasoning efforts advertised by the active runner catalogue. The dispatcher owns
+settings resolution. Copilot
 receives `--model` and `--reasoning-effort` when specified. Codex uses ACP
 config options `model` and `reasoning_effort`; the runner validates supported
 reasoning values and persists the choices with session metadata so
