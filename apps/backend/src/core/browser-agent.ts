@@ -760,25 +760,27 @@ function createJevQuestions(
           : 'Choose a quoted option in a matching observed control.',
         scroll_up: scrollAreaElements.length > 0
           ? canScrollUpHint
-            ? `Perform one single finite scroll step upward (a specified amount, ordinary single scroll, or short follow-up) on a listed scroll area whose direction hint allows up ("more above" or "more above and below").${followUpUpNote}${supportsContinuousScroll ? ' Not for slow or continuous scrolling to read along without a fixed distance.' : ''}`
-            : `Perform one ordinary single scroll step upward. Note: every listed scroll area currently reports "more below" (already at top), so scrolling up cannot move.${followUpUpNote}`
-          : `Perform one ordinary single scroll step upward on the page or a matching observed element.${followUpUpNote}`,
+            ? supportsContinuousScroll
+              ? `Scroll upward (single step or ongoing/slow reading) on a listed scroll area whose direction hint allows up ("more above" or "more above and below").${followUpUpNote}`
+              : `Perform one ordinary single scroll step upward on a listed scroll area whose direction hint allows up ("more above" or "more above and below").${followUpUpNote}`
+            : supportsContinuousScroll
+              ? `Scroll upward. Note: every listed scroll area currently reports "more below" (already at top), so scrolling up cannot move.${followUpUpNote}`
+              : `Perform one ordinary single scroll step upward. Note: every listed scroll area currently reports "more below" (already at top), so scrolling up cannot move.${followUpUpNote}`
+          : supportsContinuousScroll
+            ? `Scroll upward on the page or a matching observed element.${followUpUpNote}`
+            : `Perform one ordinary single scroll step upward on the page or a matching observed element.${followUpUpNote}`,
         scroll_down: scrollAreaElements.length > 0
           ? canScrollDownHint
-            ? `Perform one single finite scroll step downward (a specified amount, ordinary single scroll, or short follow-up) on a listed scroll area whose direction hint allows down ("more below" or "more above and below").${followUpDownNote}${supportsContinuousScroll ? ' Not for slow or continuous scrolling to read along without a fixed distance.' : ''}`
-            : `Perform one ordinary single scroll step downward. Note: every listed scroll area currently reports "more above" (already at bottom), so scrolling down cannot move.${followUpDownNote}`
-          : `Perform one ordinary single scroll step downward on the page or a matching observed element.${followUpDownNote}`,
+            ? supportsContinuousScroll
+              ? `Scroll downward (single step or ongoing/slow reading) on a listed scroll area whose direction hint allows down ("more below" or "more above and below") — including natural forward reading without naming a direction while listed scroll-area evidence supports downward movement${!canScrollUpHint ? ' (every listed scroll area currently reports "more below")' : ''} and nothing asks to go upward.${followUpDownNote}`
+              : `Perform one ordinary single scroll step downward on a listed scroll area whose direction hint allows down ("more below" or "more above and below").${followUpDownNote}`
+            : supportsContinuousScroll
+              ? `Scroll downward. Note: every listed scroll area currently reports "more above" (already at bottom), so scrolling down cannot move.${followUpDownNote}`
+              : `Perform one ordinary single scroll step downward. Note: every listed scroll area currently reports "more above" (already at bottom), so scrolling down cannot move.${followUpDownNote}`
+          : supportsContinuousScroll
+            ? `Scroll downward on the page or a matching observed element.${followUpDownNote}`
+            : `Perform one ordinary single scroll step downward on the page or a matching observed element.${followUpDownNote}`,
         ...(supportsContinuousScroll ? {
-          scroll_continuous_up: scrollAreaElements.length > 0
-            ? canScrollUpHint
-              ? 'Start continuous slow scrolling upward on a listed scroll area whose direction hint allows up ("more above" or "more above and below") when Dan asks for ongoing motion or slow scrolling for reading without a fixed distance (no explicit stop wording required). Never choose this for a specified amount, finite distance, or short follow-up. Requires a listed scroll area.'
-              : 'Start continuous slow scrolling upward. Note: every listed scroll area currently reports "more below" (already at top), so scrolling up cannot move.'
-            : 'Continuous scrolling upward requires a listed scroll area; none is listed on this page.',
-          scroll_continuous_down: scrollAreaElements.length > 0
-            ? canScrollDownHint
-              ? `Start continuous slow scrolling downward on a listed scroll area whose direction hint allows down ("more below" or "more above and below") when Dan asks for ongoing motion or slow scrolling for reading without a fixed distance (no explicit stop wording required) — either downward, or as natural forward reading without naming a direction while listed scroll-area evidence supports downward movement${!canScrollUpHint ? ' (every listed scroll area currently reports "more below")' : ''} and nothing asks to go upward. Never choose this for a specified amount, finite distance, or short follow-up. Requires a listed scroll area.`
-              : 'Start continuous slow scrolling downward. Note: every listed scroll area currently reports "more above" (already at bottom), so scrolling down cannot move.'
-            : 'Continuous scrolling downward requires a listed scroll area; none is listed on this page.',
           scroll_stop: 'Stop continuous scrolling on this shared internal browser tab (for example "stop", "stop scrolling", "stop med at scrolle"). Requires no scroll area or direction.',
         } : {}),
         wait: 'Wait briefly for a page change.',
@@ -786,6 +788,16 @@ function createJevQuestions(
         blocked: `The goal is unsafe, ambiguous, or cannot be performed.${internalBrowser?.shared && !supportsContinuousScroll ? ' Choose blocked if Dan explicitly asked for continuous/slow scrolling or stopping continuous scroll, because this browser does not support continuous scrolling.' : ''}${noDirectionBlockedNote}`,
       },
     },
+    ...(supportsContinuousScroll ? {
+      scroll_mode: {
+        type: 'choice',
+        instructions: 'If the goal scrolls up or down, choose whether it asks for one bounded scroll step or ongoing/slow scrolling for reading without a fixed distance.',
+        criteria: {
+          single: 'One finite scroll step: an ordinary single scroll, a specified amount or distance, or a short follow-up continuing a prior scroll.',
+          continuous: 'Ongoing motion or slow scrolling for reading without a fixed distance (no explicit stop wording required). Never choose continuous for a specified amount, finite distance, or short follow-up.',
+        },
+      },
+    } : {}),
     completes_goal: {
       type: 'noul',
       instructions: internalBrowser?.shared
@@ -929,17 +941,14 @@ export function createJevBrowserPlanner(
       if (!isRecord(payload) || !isRecord(payload.answers)) return { failure: 'invalid_answer' };
       const answers = payload.answers;
       const operation = readChoice(answers.operation);
-      const allowedOperations: readonly BrowserOperation[] = supportsContinuousScroll
-        ? [
-          'click', 'type', 'type_focused', 'keys', 'select',
-          'scroll_up', 'scroll_down', 'scroll_continuous_up', 'scroll_continuous_down', 'scroll_stop',
-          'wait', 'done', 'blocked',
-        ]
+      type PlannedOperation = Exclude<BrowserOperation, 'scroll_continuous_up' | 'scroll_continuous_down'>;
+      const allowedOperations: readonly PlannedOperation[] = supportsContinuousScroll
+        ? ['click', 'type', 'type_focused', 'keys', 'select', 'scroll_up', 'scroll_down', 'scroll_stop', 'wait', 'done', 'blocked']
         : ['click', 'type', 'type_focused', 'keys', 'select', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked'];
-      if (!operation || !allowedOperations.includes(operation.choice as BrowserOperation)) {
+      if (!operation || !allowedOperations.includes(operation.choice as PlannedOperation)) {
         return { failure: 'invalid_answer' };
       }
-      const selectedOperation = operation.choice as BrowserOperation;
+      const selectedOperation = operation.choice as PlannedOperation;
       const confidence = operation.confidence;
       let completesGoal: boolean | undefined;
       if (answers.completes_goal !== undefined) {
@@ -989,20 +998,35 @@ export function createJevBrowserPlanner(
         };
       }
 
+      let resolvedOperation: BrowserOperation = selectedOperation;
+      let combinedConfidence = confidence;
+      const isScrollOperation = selectedOperation === 'scroll_up' || selectedOperation === 'scroll_down';
+      if (supportsContinuousScroll && isScrollOperation) {
+        const scrollMode = readChoice(answers.scroll_mode);
+        if (!scrollMode || (scrollMode.choice !== 'single' && scrollMode.choice !== 'continuous')) {
+          return { failure: 'invalid_answer' };
+        }
+        combinedConfidence = Math.min(confidence, scrollMode.confidence);
+        if (scrollMode.confidence < jevChoiceConfidenceThreshold) {
+          return { operation: selectedOperation, confidence: combinedConfidence, ...completionField };
+        }
+        if (scrollMode.choice === 'continuous') {
+          resolvedOperation = selectedOperation === 'scroll_up' ? 'scroll_continuous_up' : 'scroll_continuous_down';
+        }
+      }
+
       const targetAnswerName = {
         click: 'target_click',
         type: 'target_type',
         select: 'target_select',
         scroll_up: 'target_scroll',
         scroll_down: 'target_scroll',
-        scroll_continuous_up: 'target_scroll',
-        scroll_continuous_down: 'target_scroll',
         wait: 'target_wait',
       }[selectedOperation];
       const target = readChoice(answers[targetAnswerName]);
       if (!target) return { failure: 'invalid_answer' };
       if (target.confidence < jevChoiceConfidenceThreshold || target.choice === 'none') {
-        return { operation: selectedOperation, confidence: Math.min(confidence, target.confidence), ...completionField };
+        return { operation: resolvedOperation, confidence: Math.min(combinedConfidence, target.confidence), ...completionField };
       }
       const targetMatch = /^element_(\d{1,3})$/u.exec(target.choice);
       const targetIndex = targetMatch ? Number(targetMatch[1]) : -1;
@@ -1010,11 +1034,6 @@ export function createJevBrowserPlanner(
       if (!targetElement) {
         return { failure: 'invalid_answer' };
       }
-      const isScrollOperation =
-        selectedOperation === 'scroll_up' ||
-        selectedOperation === 'scroll_down' ||
-        selectedOperation === 'scroll_continuous_up' ||
-        selectedOperation === 'scroll_continuous_down';
       if (!isScrollOperation && isScrollAreaElement(targetElement)) {
         return { failure: 'invalid_answer' };
       }
@@ -1043,8 +1062,8 @@ export function createJevBrowserPlanner(
         };
       }
       return {
-        operation: selectedOperation,
-        confidence: Math.min(confidence, target.confidence),
+        operation: resolvedOperation,
+        confidence: Math.min(combinedConfidence, target.confidence),
         targetIndex,
         ...completionField,
       };

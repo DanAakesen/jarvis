@@ -7849,4 +7849,179 @@ describe('the real Windows Chat turn for a web destination', () => {
       await app.close();
     }
   });
+
+  it('factors scroll_mode on capable shared tabs without defaulting on ambiguous or invalid mode', async () => {
+    const tabId = 'web-' + randomUUID();
+    const grant = randomUUID();
+    const origin: WindowsTurnOrigin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser', tabId, grant };
+    const resolveTarget = async () => ({
+      provider: 'jev' as const,
+      endpoint: 'https://jev.invalid/decide',
+      model: 'jev-test',
+      token: 'tok',
+    });
+    const runShared = async (opts: {
+      supportsContinuousScroll?: boolean;
+      goal: string;
+      answers: Record<string, unknown>;
+      actsOut?: Array<Record<string, unknown>>;
+    }) => {
+      const sentBodies: Array<{ questions: Record<string, { criteria?: Record<string, string> }> }> = [];
+      const acts: Array<Record<string, unknown>> = opts.actsOut ?? [];
+      let inspectCount = 0;
+      const req = {
+        user: { id: 'owner' },
+        routeOptions: { url: '/conversation/sessions/1/turns' },
+        log: { info: () => {}, warn: () => {}, error: () => {} },
+        sharedScreenContext: { screenDescription: 'DR', windowsTab: { id: tabId, grant } },
+        requireSharedScreenContext: true,
+        server: {
+          workspaceCommands: {
+            execute: async () => undefined,
+            recordWindowsBrowserSnapshot: () => undefined,
+            recordWindowsBrowserScrollAct: () => undefined,
+            windowsBrowserScrollState: () => (opts.supportsContinuousScroll
+              ? { supportsContinuousScroll: true, continuousScrollActive: false, snapshotId: 'snap-1', url: 'https://www.dr.dk/' }
+              : undefined),
+            requestWindowsBrowser: async (_origin: unknown, op: WindowsBrowserRequest) => {
+              if (op.kind === 'inspect') {
+                inspectCount += 1;
+                return {
+                  tabId,
+                  snapshotId: `snap-${inspectCount}`,
+                  title: 'DR',
+                  url: 'https://www.dr.dk/',
+                  ...(opts.supportsContinuousScroll ? { supportsContinuousScroll: true } : {}),
+                  elements: [
+                    { index: 0, role: 'scroll area', name: 'Page', value: 'more above and below' },
+                    { index: 1, role: 'link', name: 'Nyheder', value: '' },
+                  ],
+                };
+              }
+              if (op.kind === 'act') {
+                acts.push(op.input as unknown as Record<string, unknown>);
+                return { acted: true, action: op.input.action, ...(op.input.mode === 'continuous' ? { scrollState: 'running' } : op.input.mode === 'stop' ? { scrollState: 'stopped' } : {}) };
+              }
+              return { tabId };
+            },
+          },
+        },
+      } as unknown as FastifyRequest;
+      const planner = createJevBrowserPlanner(resolveTarget, (async (_url, init) => {
+        sentBodies.push(JSON.parse(String(init?.body)) as { questions: Record<string, { criteria?: Record<string, string> }> });
+        return new Response(JSON.stringify({ answers: opts.answers }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }) as typeof fetch);
+      const agent = createBrowserAgent(planner, {
+        generateText: async () => null,
+        verifyCompletion: async () => ({ status: 'complete' }),
+      });
+      const result = await windowsTurn.run(origin, () =>
+        agent.runSharedTask({ goal: opts.goal, screenDescription: 'DR' }, req, AbortSignal.timeout(5_000)));
+      return { result, sentBodies, acts };
+    };
+
+    // 1. Capable shared tab emits scroll_mode + scroll_stop, removes scroll_continuous_* from operation, and maps continuous.
+    const cont = await runShared({
+      supportsContinuousScroll: true,
+      goal: 'Scroll slowly',
+      answers: {
+        operation: { type: 'choice', choice: 'scroll_down', confidence: 0.96 },
+        scroll_mode: { type: 'choice', choice: 'continuous', confidence: 0.93 },
+        target_scroll: { type: 'choice', choice: 'element_0', confidence: 0.98 },
+        completes_goal: { type: 'noul', noul: 0.50 },
+      },
+    });
+    expect(cont.sentBodies[0]!.questions.operation!.criteria).not.toHaveProperty('scroll_continuous_up');
+    expect(cont.sentBodies[0]!.questions.operation!.criteria).not.toHaveProperty('scroll_continuous_down');
+    expect(cont.sentBodies[0]!.questions.operation!.criteria).toHaveProperty('scroll_stop');
+    expect(Object.keys(cont.sentBodies[0]!.questions.scroll_mode!.criteria ?? {})).toEqual(['single', 'continuous']);
+    expect(cont.acts).toEqual([expect.objectContaining({ action: 'scroll', direction: 'down', mode: 'continuous', elementIndex: 0 })]);
+    expect(cont.result).toMatchObject({ status: 'completed', actionOutcome: 'continuous_scroll_started_down' });
+
+    // 2. Confident single mode maps scroll_up back to bounded scroll_up (no continuous mode sent).
+    const single = await runShared({
+      supportsContinuousScroll: true,
+      goal: 'Scroll up',
+      answers: {
+        operation: { type: 'choice', choice: 'scroll_up', confidence: 0.97 },
+        scroll_mode: { type: 'choice', choice: 'single', confidence: 0.95 },
+        target_scroll: { type: 'choice', choice: 'element_0', confidence: 0.92 },
+        completes_goal: { type: 'noul', noul: 0.96 },
+      },
+    });
+    expect(single.acts).toEqual([expect.objectContaining({ action: 'scroll', direction: 'up', elementIndex: 0 })]);
+    expect(single.acts[0]).not.toHaveProperty('mode');
+    expect(single.result).toMatchObject({ status: 'completed', actionOutcome: 'scrolled_up' });
+
+    // 3. Low-confidence, missing, or invalid scroll_mode (or legacy wire scroll_continuous_down) blocks without executing.
+    for (const badAnswers of [
+      {
+        operation: { type: 'choice', choice: 'scroll_down', confidence: 0.98 },
+        scroll_mode: { type: 'choice', choice: 'single', confidence: 0.84 },
+        target_scroll: { type: 'choice', choice: 'element_0', confidence: 0.99 },
+      },
+      {
+        operation: { type: 'choice', choice: 'scroll_down', confidence: 0.98 },
+        target_scroll: { type: 'choice', choice: 'element_0', confidence: 0.99 },
+      },
+      {
+        operation: { type: 'choice', choice: 'scroll_down', confidence: 0.98 },
+        scroll_mode: { type: 'choice', choice: 'none', confidence: 0.99 },
+        target_scroll: { type: 'choice', choice: 'element_0', confidence: 0.99 },
+      },
+      {
+        operation: { type: 'choice', choice: 'scroll_continuous_down', confidence: 0.98 },
+        scroll_mode: { type: 'choice', choice: 'continuous', confidence: 0.98 },
+        target_scroll: { type: 'choice', choice: 'element_0', confidence: 0.99 },
+      },
+    ]) {
+      const blockedActs: Array<Record<string, unknown>> = [];
+      await expect(runShared({
+        supportsContinuousScroll: true,
+        goal: 'Scroll down',
+        answers: badAnswers,
+        actsOut: blockedActs,
+      })).rejects.toThrow(/not confident enough|valid browser decision/iu);
+      expect(blockedActs).toHaveLength(0);
+    }
+
+    // 4. scroll_stop and click do not require scroll_mode.
+    const stopped = await runShared({
+      supportsContinuousScroll: true,
+      goal: 'Stop',
+      answers: { operation: { type: 'choice', choice: 'scroll_stop', confidence: 0.99 } },
+    });
+    expect(stopped.acts).toEqual([expect.objectContaining({ action: 'scroll', mode: 'stop' })]);
+    expect(stopped.result).toMatchObject({ status: 'completed', actionOutcome: 'continuous_scroll_stopped' });
+
+    const clicked = await runShared({
+      supportsContinuousScroll: true,
+      goal: 'Open Nyheder',
+      answers: {
+        operation: { type: 'choice', choice: 'click', confidence: 0.97 },
+        target_click: { type: 'choice', choice: 'element_1', confidence: 0.96 },
+        completes_goal: { type: 'noul', noul: 0.95 },
+      },
+    });
+    expect(clicked.acts).toEqual([expect.objectContaining({ action: 'click', elementIndex: 1 })]);
+    expect(clicked.result).toMatchObject({ acted: true });
+
+    // 5. Incapable shared tab omits scroll_mode and scroll_stop and executes bounded scroll directly.
+    const incapable = await runShared({
+      supportsContinuousScroll: false,
+      goal: 'Scroll down',
+      answers: {
+        operation: { type: 'choice', choice: 'scroll_down', confidence: 0.95 },
+        target_scroll: { type: 'choice', choice: 'element_0', confidence: 0.94 },
+        completes_goal: { type: 'noul', noul: 0.95 },
+      },
+    });
+    expect(incapable.sentBodies[0]!.questions).not.toHaveProperty('scroll_mode');
+    expect(incapable.sentBodies[0]!.questions.operation!.criteria).not.toHaveProperty('scroll_stop');
+    expect(incapable.acts).toEqual([expect.objectContaining({ action: 'scroll', direction: 'down', elementIndex: 0 })]);
+    expect(incapable.result).toMatchObject({ status: 'completed', actionOutcome: 'scrolled_down' });
+  });
 });
