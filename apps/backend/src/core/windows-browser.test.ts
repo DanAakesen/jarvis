@@ -129,6 +129,62 @@ describe('Windows pane operations', () => {
     }
   });
 
+  it('logs fixed client receipt reasons expired, load_failed, superseded and client_cancelled separately from server cancellation/timeout without changing outcomes (#2563)', async () => {
+    vi.useFakeTimers();
+    try {
+      const channel = new WindowsBrowserChannel();
+      const lines: unknown[][] = [];
+      channel.log = { info: (...args: unknown[]) => lines.push(args) };
+      const sessionId = randomUUID();
+      const tabId = 'web-' + randomUUID();
+      let pendingFrame: WindowsBrowserFrame | undefined;
+      channel.connect('owner', sessionId, (frame) => {
+        if (frame.kind !== 'cancel') pendingFrame = frame;
+        return true;
+      });
+
+      const expectedOpenMessage = 'The internal browser did not confirm navigation; the page may have loaded. Check the tab before repeating it.';
+      for (const reason of ['expired', 'load_failed', 'superseded', 'cancelled', 'arbitrary private text https://secret.example/x']) {
+        pendingFrame = undefined;
+        const call = channel.request('owner', sessionId, { kind: 'open', tabId, url: 'https://www.youtube.com/watch?v=secret', create: false }, new AbortController().signal);
+        expect(pendingFrame).toBeDefined();
+        channel.receipt('owner', sessionId, pendingFrame!.id, tabId, false, { reason, extra: 'secret-id' });
+        await expect(call).rejects.toMatchObject({
+          name: 'ToolFailure',
+          message: expectedOpenMessage,
+          outcomeUnknown: true,
+        });
+      }
+
+      // Server-side abort stays `cancelled`, distinct from client receipt `cancelled` (`client_cancelled`).
+      const abortController = new AbortController();
+      const aborted = channel.request('owner', sessionId, { kind: 'open', tabId, url: 'https://www.youtube.com/', create: false }, abortController.signal);
+      abortController.abort();
+      await expect(aborted).rejects.toMatchObject({ name: 'ToolFailure', message: expectedOpenMessage, outcomeUnknown: true });
+
+      // Server-side 10s timer stays `timeout`, distinct from client receipt `expired`.
+      const timedOut = channel.request('owner', sessionId, { kind: 'open', tabId, url: 'https://www.youtube.com/', create: false }, new AbortController().signal);
+      const timedOutCheck = expect(timedOut).rejects.toMatchObject({ name: 'ToolFailure', message: expectedOpenMessage, outcomeUnknown: true });
+      await vi.advanceTimersByTimeAsync(10_000);
+      await timedOutCheck;
+
+      expect(lines.map(([fields, message]) => [{ ...(fields as Record<string, unknown>), ms: 0 }, message])).toEqual([
+        [{ kind: 'open', outcome: 'expired', ms: 0 }, 'windows_browser.operation'],
+        [{ kind: 'open', outcome: 'load_failed', ms: 0 }, 'windows_browser.operation'],
+        [{ kind: 'open', outcome: 'superseded', ms: 0 }, 'windows_browser.operation'],
+        [{ kind: 'open', outcome: 'client_cancelled', ms: 0 }, 'windows_browser.operation'],
+        [{ kind: 'open', outcome: 'failed', ms: 0 }, 'windows_browser.operation'],
+        [{ kind: 'open', outcome: 'cancelled', ms: 0 }, 'windows_browser.operation'],
+        [{ kind: 'open', outcome: 'timeout', ms: 0 }, 'windows_browser.operation'],
+      ]);
+      for (const secret of [sessionId, tabId, 'youtube', 'secret', 'arbitrary']) {
+        expect(JSON.stringify(lines)).not.toContain(secret);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('opens an explicit new tab for PI fresh in the originating app without the shared tab’s grant, and the broker refuses any other create', async () => {
     const owner = 'owner';
     const clientId = randomUUID();
