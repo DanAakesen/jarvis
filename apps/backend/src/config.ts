@@ -52,9 +52,9 @@ export interface BackendConfig {
   ownerSessionEnabled: boolean;
   /** Backend Voice startup greeting commentary (`JARVIS_VOICE_STARTUP_GREETING === 'true'`). Keep false until live Foundry `jarvis-pi-live` removes its unconditional auto-greeting. */
   voiceStartupGreetingEnabled: boolean;
-  /** Optional local opt-in for P0 Windows Voice control timing v1 (JARVIS_VOICE_CONTROL_TIMING_ENABLED). Default false. */
+  /** P0 Windows Voice control timing v1 (JARVIS_VOICE_CONTROL_TIMING_ENABLED). Default true; set false to roll back. */
   voiceControlTimingEnabled: boolean;
-  /** Optional local opt-in for side-effect-free Windows Voice delta prep & safe quiet wait (JARVIS_VOICE_INCREMENTAL_PREP_ENABLED). Default false. */
+  /** Side-effect-free Windows Voice delta prep & safe quiet wait (JARVIS_VOICE_INCREMENTAL_PREP_ENABLED). Default true; set false to roll back. */
   voiceIncrementalPrepEnabled: boolean;
   phone?: {
     acsEndpoint: string;
@@ -391,8 +391,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     inboxNudgesEnabled: env.JARVIS_INBOX_NUDGES_ENABLED === 'true',
     ownerSessionEnabled: ownerSessionSetting === 'true',
     voiceStartupGreetingEnabled: voiceStartupGreetingSetting === 'true',
-    voiceControlTimingEnabled: voiceControlTimingSetting === 'true',
-    voiceIncrementalPrepEnabled: voiceIncrementalPrepSetting === 'true',
+    voiceControlTimingEnabled: voiceControlTimingSetting !== 'false',
+    voiceIncrementalPrepEnabled: voiceIncrementalPrepSetting !== 'false',
     ...(phone ? { phone } : {}),
     ...(healthSetting === 'true' ? { healthEnabled: true as const } : {}),
   };

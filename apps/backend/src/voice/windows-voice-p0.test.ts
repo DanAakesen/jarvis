@@ -1129,15 +1129,33 @@ describe('P0 #2581 Windows Voice relay integration', () => {
     expect(harness.piTurns[0]).toContain('Stop and explain this article');
   });
 
-  it('defaults both P0 opt-in config flags to false and supports explicit opt-in', () => {
+  it('defaults both P0 Windows Voice flags to true, supports explicit false rollback per flag, and validates boolean strings', () => {
     const defaults = loadConfig({});
-    expect(defaults.voiceControlTimingEnabled).toBe(false);
-    expect(defaults.voiceIncrementalPrepEnabled).toBe(false);
-    const optedIn = loadConfig({
+    expect(defaults.voiceControlTimingEnabled).toBe(true);
+    expect(defaults.voiceIncrementalPrepEnabled).toBe(true);
+    const explicitTrue = loadConfig({
       JARVIS_VOICE_CONTROL_TIMING_ENABLED: 'true',
       JARVIS_VOICE_INCREMENTAL_PREP_ENABLED: 'true',
     });
-    expect(optedIn.voiceControlTimingEnabled).toBe(true);
-    expect(optedIn.voiceIncrementalPrepEnabled).toBe(true);
+    expect(explicitTrue.voiceControlTimingEnabled).toBe(true);
+    expect(explicitTrue.voiceIncrementalPrepEnabled).toBe(true);
+    const timingOff = loadConfig({ JARVIS_VOICE_CONTROL_TIMING_ENABLED: 'false' });
+    expect(timingOff.voiceControlTimingEnabled).toBe(false);
+    expect(timingOff.voiceIncrementalPrepEnabled).toBe(true);
+    const prepOff = loadConfig({ JARVIS_VOICE_INCREMENTAL_PREP_ENABLED: 'false' });
+    expect(prepOff.voiceControlTimingEnabled).toBe(true);
+    expect(prepOff.voiceIncrementalPrepEnabled).toBe(false);
+    const bothOff = loadConfig({
+      JARVIS_VOICE_CONTROL_TIMING_ENABLED: 'false',
+      JARVIS_VOICE_INCREMENTAL_PREP_ENABLED: 'false',
+    });
+    expect(bothOff.voiceControlTimingEnabled).toBe(false);
+    expect(bothOff.voiceIncrementalPrepEnabled).toBe(false);
+    for (const invalid of ['', 'yes', '1', '0', 'TRUE']) {
+      expect(() => loadConfig({ JARVIS_VOICE_CONTROL_TIMING_ENABLED: invalid }))
+        .toThrow('JARVIS_VOICE_CONTROL_TIMING_ENABLED must be true or false');
+      expect(() => loadConfig({ JARVIS_VOICE_INCREMENTAL_PREP_ENABLED: invalid }))
+        .toThrow('JARVIS_VOICE_INCREMENTAL_PREP_ENABLED must be true or false');
+    }
   });
 });
