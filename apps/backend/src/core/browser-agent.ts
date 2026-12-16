@@ -723,7 +723,7 @@ function createJevQuestions(
     scrollAreaElements.some((element) => scrollDirectionAllowed(scrollDirectionHint(element.value), 'down'));
   const noDirectionBlockedNote = !lastScrollDirection
     ? supportsContinuousScroll && scrollAreaElements.length > 0 && canScrollDownHint
-      ? ' Choose blocked for a directionless follow-up scroll (like "a little more" / "lidt mere") when no previous scroll direction exists on this page; do not choose blocked for natural forward continuous/slow reading when downward scroll is supported.'
+      ? ' Choose blocked for a directionless follow-up scroll (like "a little more" / "lidt mere") when no previous scroll direction exists on this page; do not choose blocked for ongoing natural forward continuous/slow reading when downward scroll is supported.'
       : ' Choose blocked if Dan asked to scroll "a little more" / "lidt mere" without a direction and no previous scroll direction exists on this page.'
     : '';
   const selectionChoices = Object.fromEntries([
@@ -760,23 +760,23 @@ function createJevQuestions(
           : 'Choose a quoted option in a matching observed control.',
         scroll_up: scrollAreaElements.length > 0
           ? canScrollUpHint
-            ? `Perform one ordinary single scroll step upward on a listed scroll area whose direction hint allows up ("more above" or "more above and below").${followUpUpNote}${supportsContinuousScroll ? ' Do not use for continuous/slow reading.' : ''}`
+            ? `Perform one ordinary single bounded scroll step upward (a finite move or short follow-up, not ongoing hands-free motion) on a listed scroll area whose direction hint allows up ("more above" or "more above and below").${followUpUpNote}${supportsContinuousScroll ? ' Do not use for ongoing continuous motion to read along.' : ''}`
             : `Perform one ordinary single scroll step upward. Note: every listed scroll area currently reports "more below" (already at top), so scrolling up cannot move.${followUpUpNote}`
           : `Perform one ordinary single scroll step upward on the page or a matching observed element.${followUpUpNote}`,
         scroll_down: scrollAreaElements.length > 0
           ? canScrollDownHint
-            ? `Perform one ordinary single scroll step downward on a listed scroll area whose direction hint allows down ("more below" or "more above and below").${followUpDownNote}${supportsContinuousScroll ? ' Do not use for continuous/slow reading.' : ''}`
+            ? `Perform one ordinary single bounded scroll step downward (a finite move or short follow-up, not ongoing hands-free motion) on a listed scroll area whose direction hint allows down ("more below" or "more above and below").${followUpDownNote}${supportsContinuousScroll ? ' Do not use for ongoing continuous motion to read along.' : ''}`
             : `Perform one ordinary single scroll step downward. Note: every listed scroll area currently reports "more above" (already at bottom), so scrolling down cannot move.${followUpDownNote}`
           : `Perform one ordinary single scroll step downward on the page or a matching observed element.${followUpDownNote}`,
         ...(supportsContinuousScroll ? {
           scroll_continuous_up: scrollAreaElements.length > 0
             ? canScrollUpHint
-              ? 'Start continuous slow scrolling upward on a listed scroll area for explicit continuous/slow reading (for example "scroll slowly up", "keep scrolling up", "scroll langsomt op", "bliv ved med at scrolle op"). Requires a listed scroll area.'
+              ? 'Start ongoing continuous slow scrolling upward on a listed scroll area whose direction hint allows up ("more above" or "more above and below") when Dan asks for ongoing hands-free reading motion upward that keeps moving until stopped. Never choose this for a single bounded scroll step or finite distance. Requires a listed scroll area.'
               : 'Start continuous slow scrolling upward. Note: every listed scroll area currently reports "more below" (already at top), so scrolling up cannot move.'
             : 'Continuous scrolling upward requires a listed scroll area; none is listed on this page.',
           scroll_continuous_down: scrollAreaElements.length > 0
             ? canScrollDownHint
-              ? `Start continuous slow scrolling downward on a listed scroll area whose direction hint allows down ("more below" or "more above and below") when Dan asks for continuous or slow reading downward, or asks for natural forward continuous/slow reading without naming a direction while listed scroll-area evidence supports downward movement${!canScrollUpHint ? ' (every listed scroll area currently reports "more below")' : ''} and nothing asks to go upward. Requires a listed scroll area.`
+              ? `Start ongoing continuous slow scrolling downward on a listed scroll area whose direction hint allows down ("more below" or "more above and below") when Dan asks for ongoing hands-free reading motion that keeps moving until stopped — either downward, or as natural forward reading without naming a direction while listed scroll-area evidence supports downward movement${!canScrollUpHint ? ' (every listed scroll area currently reports "more below")' : ''} and nothing asks to go upward. Never choose this for a single bounded scroll step or finite distance. Requires a listed scroll area.`
               : 'Start continuous slow scrolling downward. Note: every listed scroll area currently reports "more above" (already at bottom), so scrolling down cannot move.'
             : 'Continuous scrolling downward requires a listed scroll area; none is listed on this page.',
           scroll_stop: 'Stop continuous scrolling on this shared internal browser tab (for example "stop", "stop scrolling", "stop med at scrolle"). Requires no scroll area or direction.',
@@ -788,7 +788,9 @@ function createJevQuestions(
     },
     completes_goal: {
       type: 'noul',
-      instructions: 'Looking only at state.goal, state.page, state.openedUrl, and state.previousActions, will at most one single browser action on state.page (or no further action if state.goal is already satisfied) completely satisfy Dan’s entire goal? Answer 1 when the goal is already complete or one single click, scroll, type, select, wait, or key step on state.page finishes the whole goal with no later browser steps needed. Answer 0 when multiple further browser steps remain afterwards.',
+      instructions: internalBrowser?.shared
+        ? 'Looking only at state.goal, state.page, state.openedUrl, state.previousActions, and state.scrollContext, will at most one single browser action on state.page (or no further action if state.goal is already satisfied) completely satisfy Dan’s entire goal? Answer 1 when the goal is already complete or one single click, bounded scroll step (including a short directionless scroll follow-up using state.scrollContext.lastScrollDirection), type, select, wait, or key step on state.page finishes the whole goal with no later browser steps needed. Answer 0 when multiple further browser steps remain afterwards (such as scrolling to find and then click or open something).'
+        : 'Looking only at state.goal, state.page, state.openedUrl, and state.previousActions, will at most one single browser action on state.page (or no further action if state.goal is already satisfied) completely satisfy Dan’s entire goal? Answer 1 when the goal is already complete or one single click, scroll, type, select, wait, or key step on state.page finishes the whole goal with no later browser steps needed. Answer 0 when multiple further browser steps remain afterwards.',
     },
     target_click: { type: 'choice', instructions: 'Choose the observed target for click (never a scroll area), or none.', criteria: nonScrollChoices },
     target_type: { type: 'choice', instructions: 'Choose the observed target for type (never a scroll area), or none.', criteria: nonScrollChoices },
@@ -2477,7 +2479,9 @@ export function createBrowserAgent(
           const pageChanged = postSnapshot.url !== snapshot.url || elementsDiffer(snapshot.elements, postSnapshot.elements);
           if (confirmedScrollArea) {
             // Confirmed Windows client contract: acted:true + action:"scroll" is returned only after >= 1px movement.
-            if (decision.completesGoal === true) {
+            // On a shared tab, continue to another step only when Jev explicitly marks the goal multi-step (false);
+            // uncertain completion (undefined) stops after one verified scroll rather than repeating or re-verifying.
+            if (decision.completesGoal === true || (decision.completesGoal === undefined && Boolean(internalOrigin.grant))) {
               return {
                 tabId: tab.id, step, operation: decision.operation, ...targetField,
                 completed: true, outcome: 'completed', actionOutcome: direction === 'down' ? 'scrolled_down' : 'scrolled_up',

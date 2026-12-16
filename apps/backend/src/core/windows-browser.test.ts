@@ -6706,6 +6706,39 @@ describe('the real Windows Chat turn for a web destination', () => {
       lastScrollDirection: 'down',
     });
     expect((ops[1] as Extract<WindowsBrowserRequest, { kind: 'act' }>).input).not.toHaveProperty('mode');
+    // Uncertain completesGoal (undefined) on a confirmed scroll area stops after one verified scroll with no repeat or verification call,
+    // while explicit completesGoal: false preserves multi-step browsing (scroll then click).
+    ops.length = 0;
+    const uncertainVerify = vi.fn(async () => ({ status: 'complete' as const }));
+    const uncertainScrollAgent = createBrowserAgent(
+      { decide: async () => ({ operation: 'scroll_down', targetIndex: 0, confidence: 0.96 }) },
+      { generateText: async () => null, verifyCompletion: uncertainVerify },
+    );
+    const uncertainOut = await windowsTurn.run(origin, () =>
+      uncertainScrollAgent.runSharedTask({ goal: 'lidt mere', screenDescription: 'DR' }, makeReq(), AbortSignal.timeout(5_000)));
+    expect(uncertainOut).toMatchObject({ status: 'completed', actionOutcome: 'scrolled_down', acted: true, steps: 1 });
+    expect(ops.filter((o) => o.kind === 'act')).toHaveLength(1);
+    expect(uncertainVerify).not.toHaveBeenCalled();
+
+    ops.length = 0;
+    let mixedStep = 0;
+    const mixedScrollAgent = createBrowserAgent(
+      {
+        decide: async () => {
+          mixedStep += 1;
+          return mixedStep === 1
+            ? { operation: 'scroll_down', targetIndex: 0, confidence: 0.96, completesGoal: false }
+            : { operation: 'done', confidence: 0.96 };
+        },
+      },
+      { generateText: async () => null, verifyCompletion: uncertainVerify },
+    );
+    const mixedOut = await windowsTurn.run(origin, () =>
+      mixedScrollAgent.runSharedTask({ goal: 'Scroll down and check the footer', screenDescription: 'DR' }, makeReq(), AbortSignal.timeout(5_000)));
+    expect(mixedOut).toMatchObject({ status: 'completed', acted: true, steps: 2 });
+    expect(ops.filter((o) => o.kind === 'act')).toHaveLength(1);
+    expect(uncertainVerify).toHaveBeenCalledTimes(1);
+
     broker.recordWindowsBrowserNonScrollAct(origin, tabId);
     expect(broker.windowsBrowserScrollState(origin, tabId)?.lastScrollDirection).toBeUndefined();
 
