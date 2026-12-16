@@ -1528,6 +1528,7 @@ const baseNeedsConfirmationV2Addendum =
 interface SharedTabDecisionState {
   readonly sharedTab: boolean;
   readonly hasScrollState: boolean;
+  readonly continuousScrollActive?: boolean;
   readonly lastScrollDirection?: 'up' | 'down';
 }
 
@@ -1542,6 +1543,7 @@ function readSharedTabDecisionState(
   return {
     sharedTab: true,
     hasScrollState: scroll !== undefined,
+    ...(scroll?.continuousScrollActive === true ? { continuousScrollActive: true } : {}),
     ...(dir === 'up' || dir === 'down' ? { lastScrollDirection: dir } : {}),
   };
 }
@@ -1549,14 +1551,23 @@ function readSharedTabDecisionState(
 function buildSharedTabV2WholeRequestInstructions(
   hasScrollState: boolean,
   lastScrollDirection?: 'up' | 'down',
+  continuousScrollActive?: boolean,
 ): string {
-  const stateFields = hasScrollState
-    ? 'state.text, state.windows_app, state.windows_surface, state.windows_tab_shared, and state.windows_shared_scroll'
-    : 'state.text, state.windows_app, state.windows_surface, and state.windows_tab_shared';
-  const followUpItem = lastScrollDirection
-    ? `, or a brief ${lastScrollDirection} scroll follow-up using state.windows_shared_scroll.lastScrollDirection`
+  const priorFollowUpDirection = !continuousScrollActive ? lastScrollDirection : undefined;
+  const stateFields = priorFollowUpDirection
+    ? 'state.text, state.situation, state.windows_app, state.windows_surface, state.windows_tab_shared, and state.windows_shared_scroll'
+    : hasScrollState
+      ? 'state.text, state.windows_app, state.windows_surface, state.windows_tab_shared, and state.windows_shared_scroll'
+      : 'state.text, state.windows_app, state.windows_surface, and state.windows_tab_shared';
+  const followUpItem = priorFollowUpDirection
+    ? `, or a brief directionless follow-up continuation to keep scrolling ${priorFollowUpDirection} grounded by state.situation and state.windows_shared_scroll.lastScrollDirection`
+    : lastScrollDirection
+      ? `, or a brief ${lastScrollDirection} scroll follow-up using state.windows_shared_scroll.lastScrollDirection`
+      : '';
+  const followUpNote = priorFollowUpDirection
+    ? ` Because state.situation records a prior ${priorFollowUpDirection} scroll on this shared page, a terse continuation asking to move further in that recorded direction is one complete affirmative command.`
     : '';
-  return `Looking at ${stateFields}, is Dan's entire message a single immediate, unconditional, affirmative command (in any language, including polite question phrasing) for the shared internal browser tab, the Jarvis Windows app, or a safe PC media/pause-task utility, with nothing else requested? Answer 1 for: (a) one action on the shared internal browser tab — scrolling (finite step, continuous/slow reading scroll, or stop${followUpItem}), clicking or choosing a page or cookie/consent option (including a positive command to decline or reject a consent choice), typing, selecting, or pressing a key — even though web page controls and scroll areas are inspected by the subsequent browser planner rather than listed in \`windows_app\`; (b) opening one website or web address in the internal browser; (c) one Jarvis Windows app navigation, workspace/panel/layout or \`windows_app\` screen control (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}), or factual app data view/question covered by \`windows_app\` (${WINDOWS_APP_V2_TOPICS_ENUM_TEXT}), including a standalone app/browser command whose target may be missing, ambiguous, or unsupported on this screen, or paired only with explicitly requested separate analysis/advice on that \`windows_app\` result; or (d) one safe PC media or pause-task command. A purpose clause explaining why (such as reading along) does not make a single command into two actions. Answer 0 if the message negates or cancels an instruction by telling Jarvis not to act (as opposed to positively declining a page/consent choice), is conditional or delayed/later, combines multiple actions, is ordinary conversation, asks a general question or read/list/describe request outside \`windows_app\` views, or asks for external work (email, reminders, calendar writes or general calendar reasoning outside \`windows_app\` views, memory, web search, an explicitly requested external browser such as Chrome or Edge, or another installed PC app).`;
+  return `Looking at ${stateFields}, is Dan's entire message a single immediate, unconditional, affirmative command (in any language, including polite question phrasing) for the shared internal browser tab, the Jarvis Windows app, or a safe PC media/pause-task utility, with nothing else requested? Answer 1 for: (a) one action on the shared internal browser tab — scrolling (finite step, continuous/slow reading scroll, or stop${followUpItem}), clicking or choosing a page or cookie/consent option (including a positive command to decline or reject a consent choice), typing, selecting, or pressing a key — even though web page controls and scroll areas are inspected by the subsequent browser planner rather than listed in \`windows_app\`; (b) opening one website or web address in the internal browser; (c) one Jarvis Windows app navigation, workspace/panel/layout or \`windows_app\` screen control (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}), or factual app data view/question covered by \`windows_app\` (${WINDOWS_APP_V2_TOPICS_ENUM_TEXT}), including a standalone app/browser command whose target may be missing, ambiguous, or unsupported on this screen, or paired only with explicitly requested separate analysis/advice on that \`windows_app\` result; or (d) one safe PC media or pause-task command. A purpose clause explaining why (such as reading along) does not make a single command into two actions.${followUpNote} Answer 0 if the message negates or cancels an instruction by telling Jarvis not to act (as opposed to positively declining a page/consent choice), is conditional or delayed/later, combines multiple actions, is ordinary conversation, asks a general question or read/list/describe request outside \`windows_app\` views, or asks for external work (email, reminders, calendar writes or general calendar reasoning outside \`windows_app\` views, memory, web search, an explicitly requested external browser such as Chrome or Edge, or another installed PC app).`;
 }
 
 function alignRouteQuestionForSharedTab(
@@ -1606,13 +1617,19 @@ export function alignWholeRequestQuestionForV2(
     return question;
   }
   const targetInstructions = sharedState?.sharedTab
-    ? buildSharedTabV2WholeRequestInstructions(sharedState.hasScrollState, sharedState.lastScrollDirection)
+    ? buildSharedTabV2WholeRequestInstructions(
+      sharedState.hasScrollState,
+      sharedState.lastScrollDirection,
+      sharedState.continuousScrollActive,
+    )
     : WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS;
   const isAlreadySharedAligned =
     question.instructions === buildSharedTabV2WholeRequestInstructions(false) ||
     question.instructions === buildSharedTabV2WholeRequestInstructions(true) ||
-    question.instructions === buildSharedTabV2WholeRequestInstructions(true, 'up') ||
-    question.instructions === buildSharedTabV2WholeRequestInstructions(true, 'down');
+    question.instructions === buildSharedTabV2WholeRequestInstructions(true, 'up', false) ||
+    question.instructions === buildSharedTabV2WholeRequestInstructions(true, 'down', false) ||
+    question.instructions === buildSharedTabV2WholeRequestInstructions(true, 'up', true) ||
+    question.instructions === buildSharedTabV2WholeRequestInstructions(true, 'down', true);
   if (
     question.instructions === targetInstructions ||
     (!sharedState && isAlreadySharedAligned) ||
