@@ -148,12 +148,13 @@ function fingerprintOf(text: string): string {
 }
 
 function overlapsRecentMentions(
-  item: Pick<GreetingBriefingItem, 'text' | 'fingerprint'>,
+  item: Pick<GreetingBriefingItem, 'text' | 'fingerprint' | 'source'>,
   recentTokenSets: readonly ReadonlySet<string>[],
 ): boolean {
   const tokens = distinctiveTokens(item.text);
   if (tokens.length === 0) return false;
-  const threshold = tokens.length <= 1 ? 1 : Math.min(3, Math.max(2, Math.ceil(tokens.length * 0.5)));
+  const baseThreshold = tokens.length === 1 ? 1 : Math.max(2, Math.ceil(tokens.length * 0.5));
+  const threshold = item.source === 'vault_p0' ? Math.min(3, baseThreshold) : baseThreshold;
   for (const set of recentTokenSets) {
     let hits = 0;
     for (const token of tokens) {
@@ -251,20 +252,21 @@ function extractPrioritySummaries(vaultContext: string | undefined, maxItems = M
     if (extracted.length > 0) perSection.push(extracted);
   }
 
-  // Ensure every section gets its primary entry represented before a multi-line section fills the cap,
-  // while keeping selected entries in their natural p0.md document order (no forced rotation).
-  const chosen: { sectionIndex: number; lineIndex: number; label: string }[] = [];
-  for (const entries of perSection) {
-    if (chosen.length >= maxItems) break;
-    chosen.push(entries[0]!);
-  }
-  for (const entries of perSection) {
-    for (let i = 1; i < entries.length && chosen.length < maxItems; i += 1) {
-      chosen.push(entries[i]!);
+  // Take one entry per section per pass in natural p0.md section order so a multi-line first section
+  // does not crowd out later sections under the greeting display cap (no forced rotation).
+  const chosen: string[] = [];
+  for (let lineIndex = 0; chosen.length < maxItems; lineIndex += 1) {
+    let added = false;
+    for (const entries of perSection) {
+      if (chosen.length >= maxItems) break;
+      const entry = entries[lineIndex];
+      if (!entry) continue;
+      chosen.push(entry.label);
+      added = true;
     }
+    if (!added) break;
   }
-  chosen.sort((a, b) => a.sectionIndex - b.sectionIndex || a.lineIndex - b.lineIndex);
-  return chosen.map((entry) => entry.label);
+  return chosen;
 }
 
 function classifySourceKind(source: SourceId): BriefingKind {

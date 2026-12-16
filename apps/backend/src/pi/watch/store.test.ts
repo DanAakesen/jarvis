@@ -10,7 +10,7 @@ import { withWakeReadEvidence } from '../brain/read-evidence.js';
 import type { PiBrainRun } from '../turns.js';
 import { createMemoryProactiveStore } from '../../proactive/store.js';
 import { createMemoryPiSituationStore, createPiSituationService } from '../situation.js';
-import type { ProactiveEventInput } from '../../proactive/events/types.js';
+import type { ProactiveEventInput, QueuedEvent } from '../../proactive/events/types.js';
 import { createWatches } from './store.js';
 
 const signal = new AbortController().signal;
@@ -457,12 +457,12 @@ it('surfaces actionable context, coverage, freshness and evidence for due uncove
   await picture.told(t.run('quiet-run'), signal);
   expect((await picture.active(signal)).find(f => f.id === uncovered.id)?.lastTold).toBeUndefined();
 
-  // Direct message citing watch:<id> records lastTold with the verified HTTPS source link.
+  // Direct message citing watch:<id> records lastTold with its own standing reference (never guessing a URL from message text).
   const sentRun: PiBrainRun = {
     ...t.run('told-run'),
     sent: [{
       messageId: 'msg-42',
-      text: 'Registration is now open: https://example.net/register.',
+      text: 'Registration is now open: https://example.net/register?q=private-query.',
       title: 'Registration open',
       eventRefs: [`watch:${uncovered.id}`],
     }],
@@ -472,8 +472,124 @@ it('surfaces actionable context, coverage, freshness and evidence for due uncove
   expect(updated?.lastTold).toMatchObject({
     message: 'msg-42',
     event: `watch:${uncovered.id}`,
-    link: 'https://example.net/register',
+    link: 'https://example.net/',
+    kind: 'standing',
   });
+});
+
+it('preserves per-watch feed receipts and distinct standing references across two questions and two links in one mixed message (#2579)', async () => {
+  const t = setup('2026-11-16T08:00:00Z');
+  const now = () => t.clock.t;
+  const owner = '00000000-0000-4000-8000-000000000001';
+  const proactive = createMemoryProactiveStore(owner, now);
+  const settings = async () => {
+    const s = await proactive.settings.read();
+    return { ...s, paused: false, sources: { ...s.sources, news: true, notes: true } };
+  };
+  const area = createPiArea({ vault: t.vault });
+  const picture = createPicture({
+    area,
+    now,
+    settings,
+    fetch: async url => {
+      if (url.hostname === 'example.org') {
+        return `<rss><channel><item><title>Init</title><link>https://example.org/init</link><pubDate>${now().toUTCString()}</pubDate></item></channel></rss>`;
+      }
+      return '<html><body>No feed</body></html>';
+    },
+  });
+
+  const reviewRun: PiBrainRun = { ...t.run('review'), reviewWatches: true };
+  withWakeReadEvidence(reviewRun, 'vault_read', { path: 'p0.md', sha: 'sha-p0', content: 'A and B and C' }, now());
+  const q1 = await picture.reconcile(
+    'Alpha release watch',
+    { why: 'Track alpha', change: 'New alpha release', inferred: false, refs: ['p0.md'], stop: 'Done', address: 'https://example.org' },
+    'Checked alpha',
+    new Date(now().getTime() + hours(1)),
+    reviewRun,
+    signal,
+  );
+  const q2 = await picture.reconcile(
+    'Beta schedule watch',
+    { why: 'Track beta', change: 'Beta dates posted', inferred: false, refs: ['p0.md'], stop: 'Done', address: 'https://example.net' },
+    'Checked beta',
+    new Date(now().getTime() + hours(1)),
+    reviewRun,
+    signal,
+  );
+  const q3 = await picture.reconcile(
+    'Internal note follow-up',
+    { why: 'Track note', change: 'Note updated', inferred: false, refs: ['p0.md'], stop: 'Done' },
+    'Checked note',
+    new Date(now().getTime() + hours(1)),
+    reviewRun,
+    signal,
+  );
+
+  // Poll once so Q1 has a verified feed while Q2 stays uncovered.
+  await picture.poll({ enqueue: async () => {} }, signal);
+
+  const feedEvent: QueuedEvent = {
+    id: 'ev-alpha',
+    source: 'news',
+    kind: 'watch.changed',
+    identity: 'watch:alpha-v2',
+    dedupeKey: 'watch:alpha-v2',
+    summary: 'A watched source changed',
+    detail: { watchId: q1.id, link: 'https://example.org/releases/v2', content: 'Alpha v2 released' },
+    occurredAt: now(),
+    receivedAt: now(),
+    status: 'pending',
+    attempts: 0,
+  };
+  const mixedRun: PiBrainRun = {
+    ...t.run('mixed-morning'),
+    watchChanges: [feedEvent],
+    sent: [{
+      messageId: 'msg-mixed',
+      title: 'Morning check-in',
+      text: 'Alpha v2 is out at https://example.org/releases/v2 and Beta details at https://example.net/search?q=private-owner-query.',
+      eventRefs: ['ev-alpha', `watch:${q1.id}`, `watch:${q2.id}`, `watch:${q3.id}`],
+    }],
+  };
+  await picture.readChanges(['ev-alpha'], mixedRun, signal);
+  await picture.told(mixedRun, signal);
+
+  const active = await picture.active(signal);
+  const afterQ1 = active.find(f => f.id === q1.id);
+  const afterQ2 = active.find(f => f.id === q2.id);
+  const afterQ3 = active.find(f => f.id === q3.id);
+
+  // Q1 preserves its exact feed/event finding receipt even when watch:<id1> is also cited.
+  expect(afterQ1?.lastTold).toMatchObject({
+    message: 'msg-mixed',
+    event: 'ev-alpha',
+    link: 'https://example.org/releases/v2',
+    kind: 'finding',
+  });
+  // Q2 keeps its own bare standing reference — never Q1's link and never the private query URL from message.text.
+  expect(afterQ2?.lastTold).toMatchObject({
+    message: 'msg-mixed',
+    event: `watch:${q2.id}`,
+    link: 'https://example.net/',
+    kind: 'standing',
+  });
+  // Q3 (no address) falls back to the watch document path — never any link from message.text.
+  expect(afterQ3?.lastTold).toMatchObject({
+    message: 'msg-mixed',
+    event: `watch:${q3.id}`,
+    link: picturePath,
+    kind: 'standing',
+  });
+
+  // Wake context labels findings and standing references distinctly.
+  const watches = createWatches({ area, now, store: t.store, picture });
+  t.advance(hours(1) + 60_000);
+  const wake = await watches.sections(now(), signal);
+  const q1Detail = wake.sections.find(s => s.includes('Derived watch due now: Alpha release watch'))!;
+  const q2Detail = wake.sections.find(s => s.includes('Derived watch due now: Beta schedule watch'))!;
+  expect(q1Detail).toContain('(finding: https://example.org/releases/v2)');
+  expect(q2Detail).toContain('(standing reference: https://example.net/)');
 });
 
 vi.mock('node:https', async importOriginal => ({ ...await importOriginal<typeof import('node:https')>(), request: vi.fn() }));

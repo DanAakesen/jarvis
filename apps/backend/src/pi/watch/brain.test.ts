@@ -283,7 +283,8 @@ describe('standing watches inside the brain loop', () => {
     const afterMorning = (await picture.active(signal())).find(f => f.id === uncovered.id);
     expect(afterMorning?.lastTold).toMatchObject({
       event: `watch:${uncovered.id}`,
-      link: 'https://example.net/autumn',
+      link: 'https://example.net/',
+      kind: 'standing',
     });
 
     // Advance past 09:00Z -> due watch wake runs with full context, finds no news, records look and stays quiet.
@@ -293,7 +294,7 @@ describe('standing watches inside the brain loop', () => {
     expect(gateway.wakes).toHaveLength(2);
     expect(gateway.wakes[1]!.body).toContain('Why: a watch came due. No new events.');
     expect(gateway.wakes[1]!.body).toContain('Derived watch due now: Check autumn workshop dates');
-    expect(gateway.wakes[1]!.body).toContain('last told 2026-11-16T06:01:00.000Z');
+    expect(gateway.wakes[1]!.body).toContain('last told 2026-11-16T06:01:00.000Z (standing reference: https://example.net/)');
     expect(pushes).toHaveLength(1);
     expect((await picture.active(signal())).find(f => f.id === uncovered.id)?.next).toBe('2026-11-17T09:00:00.000Z');
   });

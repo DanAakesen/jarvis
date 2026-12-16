@@ -549,8 +549,120 @@ describe('owner shared greeting and continuity', () => {
     expect(selectedA.items.map((item) => item.source)).toEqual(['vault_p0', 'vault_p0', 'vault_p0']);
     expect(selectedA.items.every((item) => !item.aloudSafe)).toBe(true);
     expect(selectedA.items[0]?.text).toContain('solar inverter firmware');
-    expect(selectedA.items[1]?.text).toContain('Nordic fiber router');
-    expect(selectedA.items[2]?.text).toContain('Bornholm trip');
+    expect(selectedA.items[1]?.text).toContain('Bornholm trip');
+    expect(selectedA.items[2]?.text).toContain('Nordic fiber router');
+
+    // A multi-line first section does not crowd out later sections under the 3-item greeting cap.
+    const multiSectionVault = await readVault([
+      {
+        heading: 'Section One',
+        content: [
+          '- Track solar inverter firmware release notes and warranty terms',
+          '- Compare Nordic fiber router replacements before renewal window',
+          '- Review heat pump night tariff calculator settings',
+        ].join('\n'),
+      },
+      {
+        heading: 'Section Two',
+        content: '- Decide summer ferry booking dates for Bornholm trip',
+      },
+      {
+        heading: 'Section Three',
+        content: '- Finalize garden shed permit drawings with municipality',
+      },
+    ]);
+    const continuityBalanced = createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen',
+      now: () => NOW,
+    });
+    const balancedChat = continuityBalanced.buildPiTurnNotes({
+      channel: 'chat',
+      sessionId: 'chat-balanced',
+      messageId: 'm-balanced',
+      situation: null,
+      vaultContext: multiSectionVault,
+      localState: { nowFeed: null, history: [] },
+    });
+    const balancedNote = balancedChat.notes.find((n) => n.includes('[Shared greeting & fresh briefing context'))!;
+    expect(balancedNote).toContain('solar inverter firmware');
+    expect(balancedNote).toContain('Bornholm trip');
+    expect(balancedNote).toContain('garden shed permit');
+    expect(balancedNote).not.toContain('heat pump night tariff');
+
+    // High-priority live items still occupy the 3-item cap without a forced standing-priority slot.
+    const threeLiveSituation = makeSituation({
+      state: {
+        summary: 'Busy morning',
+        summaryRefIds: ['ref-cal-1'],
+        refs: [
+          { id: 'ref-cal-1', source: 'calendar', identity: 'cal:1', label: 'A', observedAt: '2026-04-15T07:00:00Z', expiresAt: '2026-04-15T12:00:00Z' },
+          { id: 'ref-cal-2', source: 'calendar', identity: 'cal:2', label: 'B', observedAt: '2026-04-15T07:00:00Z', expiresAt: '2026-04-15T12:00:00Z' },
+          { id: 'ref-x-1', source: 'x', identity: 'x:1', label: 'C', observedAt: '2026-04-15T07:00:00Z', expiresAt: '2026-04-15T12:00:00Z' },
+        ],
+        facts: [
+          { id: 'f1', source: 'calendar', refIds: ['ref-cal-1'], text: 'Quarterly architecture review board presentation slides Copenhagen', observedAt: '2026-04-15T07:00:00Z', expiresAt: '2026-04-15T12:00:00Z', stale: false },
+          { id: 'f2', source: 'calendar', refIds: ['ref-cal-2'], text: 'Dentist appointment moved to Thursday afternoon', observedAt: '2026-04-15T07:00:00Z', expiresAt: '2026-04-15T12:00:00Z', stale: false },
+          { id: 'f3', source: 'x', refIds: ['ref-x-1'], text: 'Major runtime security patch announced overnight', observedAt: '2026-04-15T07:00:00Z', expiresAt: '2026-04-15T12:00:00Z', stale: false },
+        ],
+        followUps: [],
+      },
+    });
+    const livePriorityChat = continuityBalanced.buildPiTurnNotes({
+      channel: 'chat',
+      sessionId: 'chat-live-cap',
+      messageId: 'm-live-cap',
+      situation: threeLiveSituation,
+      vaultContext: multiSectionVault,
+      localState: { nowFeed: null, history: [] },
+    });
+    const liveCapNote = livePriorityChat.notes.find((n) => n.includes('[Shared greeting & fresh briefing context'))!;
+    expect(liveCapNote).toContain('Quarterly architecture review');
+    expect(liveCapNote).toContain('Dentist appointment');
+    expect(liveCapNote).toContain('Major runtime security patch');
+    expect(liveCapNote).not.toContain('solar inverter firmware');
+
+    // Dedup cap of 3 tokens applies only to vault_p0 summaries, preserving the 50% threshold for live agenda/work items.
+    const partialOverlapHistory: ConversationHistoryMessage[] = [
+      makeHistoryMessage({
+        id: 'm-partial-1',
+        role: 'jarvis',
+        text: 'Mentioned quarterly architecture review and solar inverter firmware briefly.',
+        at: new Date(NOW.getTime() - 10 * 60_000),
+      }),
+    ];
+    const scopedThresholdChat = continuityBalanced.buildPiTurnNotes({
+      channel: 'chat',
+      sessionId: 'chat-threshold',
+      messageId: 'm-threshold',
+      situation: makeSituation({
+        state: {
+          summary: 'Architecture review',
+          summaryRefIds: ['ref-cal-1'],
+          refs: [
+            { id: 'ref-cal-1', source: 'calendar', identity: 'cal:1', label: 'A', observedAt: '2026-04-15T07:00:00Z', expiresAt: '2026-04-15T12:00:00Z' },
+          ],
+          facts: [
+            {
+              id: 'f-long-live',
+              source: 'calendar',
+              refIds: ['ref-cal-1'],
+              // 8 distinctive tokens -> live threshold is ceil(8 * 0.5) = 4, so 3 shared tokens do NOT suppress it.
+              text: 'Quarterly architecture review board presentation slides Copenhagen venue',
+              observedAt: '2026-04-15T07:00:00Z',
+              expiresAt: '2026-04-15T12:00:00Z',
+              stale: false,
+            },
+          ],
+          followUps: [],
+        },
+      }),
+      vaultContext: orderA,
+      localState: { nowFeed: null, history: partialOverlapHistory },
+    });
+    const scopedThresholdNote = scopedThresholdChat.notes.find((n) => n.includes('[Shared greeting & fresh briefing context'))!;
+    expect(scopedThresholdNote).toContain('Quarterly architecture review board presentation slides Copenhagen venue');
+    expect(scopedThresholdNote).not.toContain('solar inverter firmware');
+    expect(scopedThresholdNote).toContain('Bornholm trip');
 
     // Reordering p0.md changes selection order naturally without hardcoded subjects or forced rotation.
     const orderB = await readVault([

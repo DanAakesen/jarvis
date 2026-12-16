@@ -35,7 +35,10 @@ const itemSchema = derivation.omit({ refs: true }).extend({
     url: line(2048), baseline: z.iso.datetime(), seen: z.array(z.string()).max(120),
     verified: z.iso.datetime(), gap: z.string().optional(),
   }).optional(),
-  lastTold: z.object({ at: z.string(), event: z.string(), message: z.string(), link: z.string() }).optional(),
+  lastTold: z.object({
+    at: z.string(), event: z.string(), message: z.string(), link: z.string(),
+    kind: z.enum(['finding', 'standing']).optional(),
+  }).optional(),
 });
 export type Focus = z.infer<typeof itemSchema>;
 // The write-tool schema stays strict. Disk records may have additive fields from a newer revision.
@@ -295,29 +298,28 @@ export function createPicture(options: {
         message.eventRefs?.some(event => event.startsWith('watch:')),
       );
       if (!run.readChanges?.size && !hasDerivedWatchCitation) return;
-      const firstSafeLink = (text: string): string | undefined => {
-        for (const match of text.match(/https:\/\/[^\s<>()[\]"']+/gu) ?? []) {
-          const cleaned = match.replace(/[.,;:!?)\]]+$/u, '');
-          if (hasCredentialMarker(cleaned)) continue;
-          const valid = validateFeedUrl(cleaned)?.href;
-          if (valid) return valid;
-        }
-        return undefined;
-      };
+      const standingReference = (entry: Focus): string =>
+        (entry.address ? discoveryAddress(entry.address)?.href : undefined) ?? picturePath;
       await mutate(signal, p => {
-        for (const message of run.sent) for (const event of message.eventRefs ?? []) {
-          const feedLink = run.readChanges?.get(event);
-          if (feedLink) {
+        const at = now().toISOString();
+        for (const message of run.sent) {
+          const refs = message.eventRefs ?? [];
+          const recordedFindings = new Set<string>();
+          for (const event of refs) {
+            const feedLink = run.readChanges?.get(event);
+            if (!feedLink) continue;
             const f = p.open.find(entry => entry.id === run.watchChanges?.find(e => e.id === event)?.detail.watchId);
-            if (f) f.lastTold = { at: now().toISOString(), message: message.messageId, event, link: feedLink };
-            continue;
+            if (!f) continue;
+            f.lastTold = { at, message: message.messageId, event, link: feedLink, kind: 'finding' };
+            recordedFindings.add(f.id);
           }
-          if (event.startsWith('watch:')) {
+          for (const event of refs) {
+            if (!event.startsWith('watch:')) continue;
             const watchId = event.slice('watch:'.length);
+            if (recordedFindings.has(watchId)) continue;
             const f = p.open.find(entry => entry.id === watchId);
             if (f) {
-              const link = firstSafeLink(message.text) ?? f.address ?? picturePath;
-              f.lastTold = { at: now().toISOString(), message: message.messageId, event, link };
+              f.lastTold = { at, message: message.messageId, event, link: standingReference(f), kind: 'standing' };
             }
           }
         }
