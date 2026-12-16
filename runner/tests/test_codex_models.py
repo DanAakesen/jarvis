@@ -1,0 +1,128 @@
+import hashlib
+import json
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+import app
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import deploy  # noqa: E402
+
+
+SAMPLE_CATALOGUE = {
+    "schemaVersion": 1,
+    "source": "runner",
+    "codexCliVersion": "0.177.3",
+    "codexAcpVersion": "2.12.1",
+    "generatedAt": "2026-12-10T10:00:00Z",
+    "models": [
+        {"id": "gpt-6.2-sol", "reasoningEfforts": ["low", "medium", "high", "xhigh"]},
+        {"id": "gpt-6.3-astra", "reasoningEfforts": ["medium", "high", "xhigh"]},
+        {"id": "gpt-9-future", "reasoningEfforts": ["medium", "ultra"]},
+    ],
+}
+
+
+def test_codex_validation_uses_runner_catalogue_and_accepts_future_models(monkeypatch, tmp_path):
+    catalogue_file = tmp_path / "codex-models.json"
+    raw_bytes = json.dumps(SAMPLE_CATALOGUE).encode("utf-8")
+    catalogue_file.write_bytes(raw_bytes)
+    monkeypatch.setenv("JARVIS_CODEX_MODELS_PATH", str(catalogue_file))
+
+    catalogue, digest = app._load_codex_catalogue()
+    assert catalogue is not None
+    assert digest == hashlib.sha256(raw_bytes).hexdigest()
+    assert catalogue["codexCliVersion"] == "0.177.3"
+
+    # Unknown future model and effort advertised by catalogue are accepted.
+    assert app._optional_model({"model": "gpt-9-future"}, "codex", catalogue) == "gpt-9-future"
+    assert app._optional_reasoning({"reasoning": "ultra"}, "codex", "gpt-9-future", catalogue) == "ultra"
+    assert app._optional_model({"model": "gpt-6.3-astra"}, "codex", catalogue) == "gpt-6.3-astra"
+    assert app._optional_reasoning({"reasoning": "high"}, "codex", "gpt-6.3-astra", catalogue) == "high"
+    assert app._optional_reasoning({"reasoning": "default"}, "codex", "gpt-6.3-astra", catalogue) is None
+
+    # Unsupported efforts (none, minimal, or effort not advertised for that model) and unadvertised models are rejected.
+    with pytest.raises(ValueError, match="not supported"):
+        app._optional_model({"model": "gpt-unknown-unlisted"}, "codex", catalogue)
+    for bad_effort in ("none", "minimal", "high"):
+        with pytest.raises(ValueError, match="not supported"):
+            app._optional_reasoning({"reasoning": bad_effort}, "codex", "gpt-9-future", catalogue)
+
+    # Copilot validation remains independent of Codex catalogue.
+    assert app._optional_reasoning({"reasoning": "high"}, "copilot", None, catalogue) == "high"
+    with pytest.raises(ValueError, match="not supported"):
+        app._optional_reasoning({"reasoning": "ultra"}, "copilot", None, catalogue)
+
+
+def test_deploy_load_codex_models_and_mixed_version_digest_gate(monkeypatch, tmp_path):
+    catalogue_file = tmp_path / "codex-models.json"
+    raw_bytes = json.dumps(SAMPLE_CATALOGUE).encode("utf-8")
+    catalogue_file.write_bytes(raw_bytes)
+
+    parsed, digest = deploy.load_codex_models(catalogue_file)
+    assert parsed["codexCliVersion"] == "0.177.3"
+    assert digest == hashlib.sha256(raw_bytes).hexdigest()
+
+    def make_foundry(reported_digest: str):
+        foundry = Mock()
+
+        def fake_request(method, url, body=None, merge=False):
+            if method == "POST" and "/sessions" in url:
+                return {"agent_session_id": "sess-1"}
+            if method == "POST" and "/protocols/invocations" in url:
+                if body.get("agent") == "codex":
+                    return {"key_vault_access": True, "codex_models_digest": reported_digest}
+                return {"key_vault_access": True}
+            if method == "DELETE":
+                return {}
+            raise AssertionError(f"Unexpected call {method} {url}")
+
+        foundry.request.side_effect = fake_request
+        return foundry
+
+    # Probe rejects mismatched digest (mixed-version rollout protection).
+    with pytest.raises(RuntimeError, match="Codex catalogue digest"):
+        deploy.probe(
+            make_foundry("0" * 64),
+            "https://foundry.example.test",
+            "jarvis-runner-base-1x2",
+            expected_codex_digest=digest,
+        )
+
+    # Matching digest passes and cleans up session.
+    matching = make_foundry(digest)
+    deploy.probe(
+        matching,
+        "https://foundry.example.test",
+        "jarvis-runner-base-1x2",
+        expected_codex_digest=digest,
+    )
+    assert any(call.args[0] == "DELETE" for call in matching.request.call_args_list)
+
+    # Publish stamps publishedAt and sha256-prefixed runnerDigest without mutating model list.
+    uploaded = {}
+
+    def fake_az(subscription, *args):
+        if args[:3] == ("role", "assignment", "list"):
+            return [{"principalId": "principal-1", "roleDefinitionId": f"/x/{deploy.BLOB_DATA_CONTRIBUTOR_ROLE}",
+                     "scope": "/subscriptions/sub-1/resourceGroups/rg-jarvis/providers/Microsoft.Storage/storageAccounts/stjarvistest"}]
+        if args[:3] == ("storage", "blob", "upload"):
+            file_idx = args.index("--file") + 1
+            uploaded["payload"] = json.loads(Path(args[file_idx]).read_text(encoding="utf-8"))
+            return {}
+        raise AssertionError(f"Unexpected az args: {args}")
+
+    monkeypatch.setattr(deploy, "az", fake_az)
+    deploy.publish_codex_models(
+        "sub-1",
+        {"storageAccountName": {"value": "stjarvistest"}},
+        "principal-1",
+        parsed,
+        digest,
+    )
+    assert uploaded["payload"]["runnerDigest"] == f"sha256:{digest}"
+    assert uploaded["payload"]["publishedAt"]
+    assert [m["id"] for m in uploaded["payload"]["models"]] == ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-9-future"]

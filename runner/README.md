@@ -37,9 +37,15 @@ live in `tools/package.json` and `tools/package-lock.json`.
 
 The aggregate `CI` workflow runs runner lint and tests in its Python job and calls
 `runner-ci.yml` for both image builds, packaged CLI checks, and an
-HTTP smoke request against the container's OpenAPI route. The offline ACP check
-opens a session with the packaged adapter and verifies both Factory models and
-high reasoning. Run it against any built runner image from the repository root:
+HTTP smoke request against the container's OpenAPI route. During the image build,
+`runner/tools/discover-codex-models.mjs` runs `codex debug models --bundled`
+offline, filters to visible API-supported models (`visibility === "list"` and
+`supported_in_api === true`), intersects them with the offline `@agentclientprotocol/codex-acp`
+session configuration options (`session/new` + `session/set_config_option`), and writes
+the verified catalogue to `/opt/cli/codex-models.json`. The offline ACP check
+verifies `/opt/cli/codex-models.json` against the packaged adapter (`codex-acp`) for
+every advertised model and reasoning effort. Run it against any built runner image
+from the repository root:
 
 ```sh
 docker run --rm --network none -i -w /opt/cli "$RUNNER_IMAGE" node --input-type=module < runner/tools/check-codex-acp.mjs
@@ -284,11 +290,17 @@ workflow and on manual dispatch, with the bootstrap OIDC identity. It queues und
 `jarvis-production-deploy`, the concurrency group that `deploy.yml`
 (infrastructure and backend) also uses. It builds both images with `docker build`
 on the GitHub runner (`runner/Dockerfile`, then `runner/Dockerfile.dotnet` on top of
-that base image) and pushes them to ACR. `runner/scripts/deploy.py` then checks
+that base image), extracts `/opt/cli/codex-models.json` from the built base image,
+and pushes both images to ACR. `runner/scripts/deploy.py` then checks
 their manifests, deploys immutable digest references, selects the active
 Invocations version, grants each dedicated agent identity secret-specific read
 access and write access only to `codex-login`, then probes both providers from
-a session it deletes in `finally`. Existing resources, credentials, and task
+a session it deletes in `finally` — verifying that every deployed runner variant
+reports the exact `codex_models_digest` of the extracted catalogue. Only after all
+four runner variants pass their probes does `deploy.py` publish the verified
+`codex-models.json` to the private `runner-metadata` blob container in the Jarvis
+Storage account (preventing mixed-version rollouts from advertising unselectable
+Codex models or efforts). Existing resources, credentials, and task
 sessions are not deleted. The deployment evidence artifact records each variant
 only after its identity probe passes; partial deployment is visible if a later
 variant fails. New versions apply to new sessions, not existing running tasks.

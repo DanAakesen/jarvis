@@ -1,74 +1,79 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
-import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { createInterface } from 'node:readline';
+import { pathToFileURL } from 'node:url';
 
 // Run in the directory containing the runner's installed CLI packages.
-const require = createRequire(resolve('package.json'));
+const toolsDir = process.cwd();
+const discoveryModuleUrl = pathToFileURL(resolve(toolsDir, 'discover-codex-models.mjs')).href;
+const {
+  discoverCodexModels,
+  extractConfigCurrentValue,
+  withOfflineAcpSession,
+} = await import(discoveryModuleUrl);
+const require = createRequire(resolve(toolsDir, 'package.json'));
 const codex = require.resolve('@openai/codex/bin/codex.js');
 const codexVersion = execFileSync(process.execPath, [codex, '--version'], { encoding: 'utf8' }).trim();
 const version = /^codex-cli (\d+)\.(\d+)\.\d+/.exec(codexVersion);
 assert.ok(version && (Number(version[1]) > 0 || Number(version[2]) >= 166),
   `The standalone Codex CLI must support GPT-6.2: ${codexVersion}`);
 console.log(`Standalone ${codexVersion} meets the GPT-6.2 CLI requirement`);
-const adapter = require.resolve('@agentclientprotocol/codex-acp');
+
+const catalogue = await discoverCodexModels({ toolsDir });
+assert.ok(catalogue.models.length > 0, 'Expected at least one discovered usable Codex model');
+console.log(`Discovered ${catalogue.models.length} usable Codex models from CLI ${catalogue.codexCliVersion} / ACP ${catalogue.codexAcpVersion}`);
+
+const bundledCataloguePath = resolve(toolsDir, 'codex-models.json');
+let hasBundledCatalogue = false;
+try {
+  await access(bundledCataloguePath);
+  hasBundledCatalogue = true;
+} catch {
+  hasBundledCatalogue = false;
+}
+if (hasBundledCatalogue) {
+  const existing = JSON.parse(await readFile(bundledCataloguePath, 'utf8'));
+  assert.deepEqual(existing.models, catalogue.models,
+    'Built-in codex-models.json does not match live CLI/ACP discovery');
+  assert.equal(existing.codexCliVersion, catalogue.codexCliVersion,
+    'Built-in codex-models.json CLI version mismatch');
+  console.log('Verified built-in codex-models.json matches live discovery');
+}
+
 const home = await mkdtemp(join(tmpdir(), 'jarvis-acp-check-'));
 try {
-  // A local fixture unlocks session setup. No request in this check submits a model prompt.
-  await writeFile(join(home, 'auth.json'), JSON.stringify({ auth_mode: 'apikey', OPENAI_API_KEY: 'offline-fixture' }), { mode: 0o600 });
-  await writeFile(join(home, 'config.toml'), 'chatgpt_base_url = "http://127.0.0.1:9"\n');
-  const child = spawn(process.execPath, [adapter], {
-    cwd: home,
-    env: {
-      PATH: process.env.PATH,
-      ...(process.platform === 'win32' && { SystemRoot: process.env.SystemRoot, TEMP: tmpdir(), USERPROFILE: home }),
-      HOME: home,
-      CODEX_HOME: home,
-      HTTPS_PROXY: 'http://127.0.0.1:9',
-      HTTP_PROXY: 'http://127.0.0.1:9',
-      OPENAI_BASE_URL: 'http://127.0.0.1:9/v1',
-      GIT_ALLOW_PROTOCOL: 'file',
-    },
-    stdio: ['pipe', 'pipe', 'ignore'],
-  });
-  const closed = once(child, 'close');
-  const timeout = setTimeout(() => child.kill('SIGKILL'), 60_000);
-  const responses = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  let nextId = 0;
-  async function request(method, params) {
-    const id = ++nextId;
-    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-    while (true) {
-      const { value, done } = await responses.next();
-      assert.ok(!done, `ACP stopped before replying to ${method}`);
-      const reply = JSON.parse(value);
-      if (reply.id !== id) continue;
-      assert.ok(!reply.error, `${method}: ${JSON.stringify(reply.error)}`);
-      return reply.result;
-    }
-  }
-  try {
-    await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
-    const { sessionId } = await request('session/new', { cwd: home, mcpServers: [] });
-    assert.ok(sessionId);
-    for (const model of ['gpt-6.2-sol', 'gpt-6.2-astra']) {
+  await withOfflineAcpSession({ toolsDir, home }, async ({ sessionId, request, requestRaw }) => {
+    for (const model of catalogue.models) {
       const set = (configId, value) => request('session/set_config_option', { sessionId, configId, value });
-      await set('model', model);
-      const { configOptions } = await set('reasoning_effort', 'high');
-      for (const [id, value] of [['model', model], ['reasoning_effort', 'high']]) {
-        assert.equal(configOptions.find(option => option.id === id)?.currentValue, value);
-      }
-      console.log(`ACP confirmed ${model} with high reasoning`);
+      await set('model', model.id);
+      const effortToTest = model.reasoningEfforts.includes('high')
+        ? 'high'
+        : model.defaultReasoningEffort ?? model.reasoningEfforts[0];
+      const { configOptions } = await set('reasoning_effort', effortToTest);
+      assert.equal(extractConfigCurrentValue(configOptions, 'model'), model.id);
+      assert.equal(extractConfigCurrentValue(configOptions, 'reasoning_effort'), effortToTest);
+      console.log(`ACP confirmed ${model.id} with ${effortToTest} reasoning (${model.reasoningEfforts.join(', ')})`);
     }
-  } finally {
-    child.stdin.end();
-    await closed;
-    clearTimeout(timeout);
-  }
+
+    const unsupportedModel = await requestRaw('session/set_config_option', {
+      sessionId,
+      configId: 'model',
+      value: 'gpt-nonexistent-model-check',
+    });
+    assert.ok(unsupportedModel.error, 'ACP must reject an unknown Codex model');
+
+    const firstModel = catalogue.models[0];
+    await request('session/set_config_option', { sessionId, configId: 'model', value: firstModel.id });
+    const unsupportedEffort = await requestRaw('session/set_config_option', {
+      sessionId,
+      configId: 'reasoning_effort',
+      value: 'unsupported_effort_check',
+    });
+    assert.ok(unsupportedEffort.error, 'ACP must reject an unsupported Codex reasoning effort');
+  });
 } finally {
   await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 }

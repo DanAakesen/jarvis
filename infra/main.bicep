@@ -347,6 +347,14 @@ resource vaultMirrorStatusContainer 'Microsoft.Storage/storageAccounts/blobServi
   }
 }
 
+resource runnerMetadataContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  parent: blobService
+  name: 'runner-metadata'
+  properties: {
+    publicAccess: 'None'
+  }
+}
+
 resource blobDataAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(storage.id, backendIdentity.id, blobDataContributorRoleId)
   scope: storage

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import quote, urlparse
@@ -16,6 +19,12 @@ import httpx
 READ_SECRET_ROLE = "4633458b-17de-408a-b874-0445c86b69e6"
 WRITE_SECRET_ROLE = "b86a8fe4-44ce-4948-aee5-eccb2c155cd7"
 METRICS_ROLE = "3913510d-42f4-4e42-8a64-420c390055eb"
+BLOB_DATA_CONTRIBUTOR_ROLE = "ba92f5b4-2d11-453d-a403-e96b0029c9fe"
+RUNNER_METADATA_CONTAINER = "runner-metadata"
+CODEX_MODELS_BLOB = "codex-models.json"
+CODEX_MODELS_MAX_BYTES = 128 * 1024
+CODEX_MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+CODEX_REASONING_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 TIERS = {"1x2": ("1", "2Gi"), "2x4": ("2", "4Gi")}
 DEFAULT_DISK_LOW_THRESHOLD_BYTES = 1024**3
 
@@ -126,7 +135,57 @@ class Foundry:
                 time.sleep(15)
 
 
-def probe(foundry: Foundry, runtime_endpoint: str, agent: str) -> None:
+def load_codex_models(path: Path) -> tuple[dict, str]:
+    raw = path.read_bytes()
+    if len(raw) > CODEX_MODELS_MAX_BYTES:
+        raise ValueError("Codex model catalogue exceeds maximum size")
+    data = json.loads(raw.decode("utf-8"))
+    if (not isinstance(data, dict) or data.get("source") != "runner"
+            or not isinstance(data.get("codexCliVersion"), str) or not data["codexCliVersion"].strip()
+            or not isinstance(data.get("models"), list) or not data["models"]):
+        raise ValueError("Codex model catalogue is invalid")
+    models = []
+    seen_ids: set[str] = set()
+    for entry in data["models"]:
+        if not isinstance(entry, dict):
+            raise ValueError("Codex model catalogue entry must be an object")
+        model_id = entry.get("id")
+        efforts = entry.get("reasoningEfforts")
+        if (not isinstance(model_id, str) or not CODEX_MODEL_ID_PATTERN.fullmatch(model_id)
+                or model_id in seen_ids):
+            raise ValueError("Codex model catalogue contains an invalid or duplicate model id")
+        if (not isinstance(efforts, list) or not efforts
+                or len(set(efforts)) != len(efforts)
+                or any(not isinstance(effort, str) or effort == "default"
+                       or not CODEX_REASONING_PATTERN.fullmatch(effort) for effort in efforts)):
+            raise ValueError("Codex model catalogue contains invalid reasoning efforts")
+        model_doc: dict = {"id": model_id, "reasoningEfforts": list(efforts)}
+        name = entry.get("name")
+        if isinstance(name, str) and name.strip():
+            model_doc["name"] = name.strip()[:128]
+        default_effort = entry.get("defaultReasoningEffort")
+        if isinstance(default_effort, str) and default_effort in efforts:
+            model_doc["defaultReasoningEffort"] = default_effort
+        seen_ids.add(model_id)
+        models.append(model_doc)
+    catalogue: dict = {
+        "source": "runner",
+        "codexCliVersion": data["codexCliVersion"].strip(),
+        "models": models,
+    }
+    if isinstance(data.get("codexAcpVersion"), str) and data["codexAcpVersion"].strip():
+        catalogue["codexAcpVersion"] = data["codexAcpVersion"].strip()
+    if isinstance(data.get("generatedAt"), str) and data["generatedAt"].strip():
+        catalogue["generatedAt"] = data["generatedAt"].strip()
+    return catalogue, sha256(raw).hexdigest()
+
+
+def probe(
+    foundry: Foundry,
+    runtime_endpoint: str,
+    agent: str,
+    expected_codex_digest: str | None = None,
+) -> None:
     root = f"{runtime_endpoint}/agents/{agent}/endpoint"
     # Explicitly create the session so cleanup can run even if invocation fails.
     session = foundry.request("POST", f"{root}/sessions?api-version=v1", {})
@@ -143,8 +202,61 @@ def probe(foundry: Foundry, runtime_endpoint: str, agent: str) -> None:
             )
             if result.get("key_vault_access") is not True:
                 raise RuntimeError(f"{provider} Key Vault identity probe failed")
+            if provider == "codex" and expected_codex_digest is not None:
+                actual_digest = result.get("codex_models_digest")
+                if actual_digest != expected_codex_digest:
+                    raise RuntimeError(
+                        f"{agent} reported Codex catalogue digest {actual_digest!r}, "
+                        f"expected {expected_codex_digest!r}"
+                    )
     finally:
         foundry.request("DELETE", f"{root}/sessions/{escaped}?api-version=v1")
+
+
+def publish_codex_models(
+    subscription: str,
+    outputs: dict,
+    principal: str,
+    catalogue: dict,
+    digest: str,
+) -> None:
+    storage_account = outputs["storageAccountName"]["value"]
+    storage_scope = (
+        f"/subscriptions/{subscription}/resourceGroups/rg-jarvis/providers/"
+        f"Microsoft.Storage/storageAccounts/{storage_account}"
+    )
+    grant(subscription, principal, BLOB_DATA_CONTRIBUTOR_ROLE, storage_scope)
+    published = {
+        **catalogue,
+        "publishedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "runnerDigest": f"sha256:{digest}",
+    }
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".json", delete=False) as handle:
+        handle.write(json.dumps(published, indent=2) + "\n")
+        temp_path = Path(handle.name)
+    try:
+        az(
+            subscription,
+            "storage",
+            "blob",
+            "upload",
+            "--account-name",
+            storage_account,
+            "--container-name",
+            RUNNER_METADATA_CONTAINER,
+            "--name",
+            CODEX_MODELS_BLOB,
+            "--file",
+            str(temp_path),
+            "--content-type",
+            "application/json",
+            "--overwrite",
+            "true",
+            "--auth-mode",
+            "login",
+        )
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 def grant(subscription: str, principal: str, role: str, scope: str) -> None:
@@ -176,6 +288,7 @@ def deploy(
     api_scope: str,
     disk_low_threshold_bytes: int = DEFAULT_DISK_LOW_THRESHOLD_BYTES,
     github_app_tokens_enabled: bool = False,
+    expected_codex_digest: str | None = None,
 ) -> dict:
     admin = outputs["foundryAdminEndpoint"]["value"]
     runtime = outputs["foundryRuntimeEndpoint"]["value"]
@@ -229,14 +342,15 @@ def deploy(
     deadline = time.monotonic() + 300
     while True:
         try:
-            probe(foundry, runtime, name)
+            probe(foundry, runtime, name, expected_codex_digest=expected_codex_digest)
             break
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code != 503 or time.monotonic() >= deadline:
                 raise
             time.sleep(15)
     return {"agent": name, "version": str(version_number), "image": image,
-            "tier": tier, "principal_id": principal, "key_vault_probe": True}
+            "tier": tier, "principal_id": principal, "key_vault_probe": True,
+            **({"codex_models_digest": expected_codex_digest} if expected_codex_digest else {})}
 
 
 def main() -> None:
@@ -248,8 +362,13 @@ def main() -> None:
     parser.add_argument("--registry", required=True)
     parser.add_argument("--tag", required=True)
     parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--codex-models", type=Path, default=None)
     args = parser.parse_args()
     outputs = json.loads(args.outputs.read_text())
+    codex_catalogue: dict | None = None
+    codex_digest: str | None = None
+    if args.codex_models is not None:
+        codex_catalogue, codex_digest = load_codex_models(args.codex_models)
     bootstrap = json.loads(Path("infra/bootstrap.output.json").read_text())
     backend_url, api_scope = backend_settings(outputs, bootstrap)
     disk_low_threshold_bytes = _disk_low_threshold_bytes()
@@ -287,10 +406,14 @@ def main() -> None:
                 result = deploy(
                     foundry, args.subscription, outputs, image, f"jarvis-runner-{tech}-{tier}",
                     tier, backend_url, api_scope, disk_low_threshold_bytes,
-                    github_app_tokens_enabled,
+                    github_app_tokens_enabled, expected_codex_digest=codex_digest,
                 )
                 results.append(result)
                 args.state.write_text(json.dumps(results, indent=2) + "\n")
+        # Publish the discovered Codex model catalogue only after every runner agent
+        # is active and probed with the matching catalogue digest.
+        if codex_catalogue is not None and codex_digest is not None:
+            publish_codex_models(args.subscription, outputs, principal, codex_catalogue, codex_digest)
     finally:
         foundry.client.close()
 

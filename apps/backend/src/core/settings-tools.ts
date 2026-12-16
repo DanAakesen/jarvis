@@ -185,7 +185,7 @@ export const getSettingsTool: JarvisTool = {
     if (!store) throw new ToolRefusal('Settings are unavailable.');
     const catalogue = await request.server.modelCatalogue.read();
     const settings = await readSettings(store, catalogue);
-    const options = settingsOptionsForCatalogue(catalogue);
+    const options = settingsOptionsForCatalogue(catalogue, settings);
     const fields = settingsFieldsForCatalogue(catalogue, settings);
     const optionKeys = {
       roles: ['roles', 'reasoningEfforts', 'jarvisModels', 'codexModels', 'codexReasoningEfforts', 'copilotModels', 'copilotReasoningEfforts'],

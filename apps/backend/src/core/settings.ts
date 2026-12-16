@@ -6,7 +6,7 @@ import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from 
 import { capabilityIndex } from './capability-index.js';
 import {
   appearanceBuiltInThemeAccents, appearanceBuiltInThemeIds, appearanceClearableKeys, appearanceDefaults, appearanceFieldRegistry, appearanceFieldSchemas, appearanceOrbPresets,
-  calendarSettingsSchema, homeLocationSettingsSchema, isAppearanceFieldValue, isModelCatalogue, isValidAppearanceThemeId, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
+  calendarSettingsSchema, homeLocationSettingsSchema, isAppearanceFieldValue, isCodexReasoningEffort, isModelCatalogue, isValidAppearanceThemeId, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
   memorySettingsBounds, memorySettingsSchema,
   timeoutSettingsBounds, timeoutSettingsSchema,
 } from '@jarvis/contracts';
@@ -20,10 +20,14 @@ import {
 import { decisionProviders, defaultDecisionProvider, type DecisionProviderId } from './decision-provider.js';
 import { identityCompositionRevision, identityContract } from './identity-composition.js';
 
-export interface RoleModelSettings {
+export interface RoleModelSettings<T extends string = ReasoningEffort> {
   model: string;
-  reasoningEffort: ReasoningEffort;
+  reasoningEffort: T;
 }
+
+export type RoleSettingsMap = {
+  [Role in ModelRole]: Role extends 'codex' ? RoleModelSettings<string> : RoleModelSettings<ReasoningEffort>;
+};
 
 
 export interface Settings {
@@ -66,7 +70,7 @@ export interface Settings {
   copilot: {
     model: string;
   };
-  roles: Record<ModelRole, RoleModelSettings>;
+  roles: RoleSettingsMap;
   global: {
     maxParallelTasks: number;
     maxCheckAttempts: number;
@@ -93,7 +97,7 @@ export type SettingsPatch = {
       modeInstructions?: Partial<Settings['personality']['modeInstructions']>;
     }
     : Area extends 'roles'
-      ? Partial<Record<ModelRole, Partial<RoleModelSettings>>>
+      ? Partial<{ [Role in ModelRole]: Partial<RoleSettingsMap[Role]> }>
     : Area extends 'appearance'
       ? { [Key in keyof Settings['appearance']]?: Key extends ClearableAppearanceKey
         ? Settings['appearance'][Key] | null
@@ -167,8 +171,8 @@ export const defaultSettings: Settings = {
   copilot: { model: defaultRoleModels.copilot },
   roles: Object.fromEntries(modelRoles.map((role) => [role, {
     model: defaultRoleModels[role],
-    reasoningEffort: 'none',
-  }])) as Record<ModelRole, RoleModelSettings>,
+    reasoningEffort: role === 'codex' ? 'default' : 'none',
+  }])) as RoleSettingsMap,
   global: {
     maxParallelTasks: 1,
     maxCheckAttempts: 3,
@@ -378,7 +382,7 @@ function validSetting(
   }
   if (area === 'codex') {
     if (key === 'model') return typeof value === 'string' && modelsForRole(catalogue, 'codex').includes(value);
-    if (key === 'reasoning') return isOption(value, ['default', ...reasoningEfforts]);
+    if (key === 'reasoning') return value === 'default' || isCodexReasoningEffort(value);
   }
   if (area === 'copilot' && key === 'model') {
     return typeof value === 'string' && modelsForRole(catalogue, 'copilot').includes(value);
@@ -429,13 +433,19 @@ function validSetting(
 
 const selectSchema = (values: readonly string[]) => ({ type: 'string', enum: [...values] });
 const boundedModelSchema = { type: 'string', minLength: 1, maxLength: 128 };
+const codexReasoningEffortSchema = {
+  type: 'string',
+  minLength: 1,
+  maxLength: 32,
+  pattern: '^(?:default|[a-z][a-z0-9_-]{0,31})$',
+};
 const rolesSchema = {
   type: 'object', minProperties: 1, additionalProperties: false,
   properties: Object.fromEntries(modelRoles.map((role) => [role, {
     type: 'object', minProperties: 1, additionalProperties: false,
     properties: {
       model: boundedModelSchema,
-      reasoningEffort: selectSchema(reasoningEfforts),
+      reasoningEffort: role === 'codex' ? codexReasoningEffortSchema : selectSchema(reasoningEfforts),
     },
   }])),
 };
@@ -527,7 +537,7 @@ const settingsPatchSchema = {
           type: 'object', minProperties: 1, additionalProperties: true,
           properties: {
             model: boundedModelSchema,
-            reasoning: selectSchema(['default', ...reasoningEfforts]),
+            reasoning: codexReasoningEffortSchema,
           },
         },
         copilot: {
@@ -622,7 +632,7 @@ export function settingsFieldsForCatalogue(catalogue: ModelCatalogue, current: S
       const allowedValues = role
         ? modelField ? modelsForRole(catalogue, role)
           : [
-            ...(path === 'codex.reasoning' ? ['default'] : []),
+            ...(role === 'codex' ? ['default'] : []),
             ...reasoningForModel(catalogue, role, current.roles[role].model),
           ]
         : schema.enum ?? (schema.type === 'boolean' ? [true, false] : undefined);
@@ -716,7 +726,7 @@ export function settingsPatchRefusal(value: unknown, catalogue: ModelCatalogue, 
       return hint(path, {
         path, type: 'string', nowConfirmation: true,
         allowedValues: [
-          ...(path === 'codex.reasoning' ? ['default'] : []),
+          ...(role === 'codex' ? ['default'] : []),
           ...reasoningForModel(catalogue, role, model),
         ],
       });
@@ -732,9 +742,9 @@ function isObject(value: unknown): value is Record<string, unknown> {
 function isRolePatch(
   role: ModelRole,
   value: unknown,
-  current: RoleModelSettings,
+  current: RoleModelSettings<string>,
   catalogue: ModelCatalogue,
-): value is Partial<RoleModelSettings> {
+): value is Partial<RoleModelSettings<string>> {
   if (!isObject(value) || Object.keys(value).length === 0 ||
       Object.keys(value).some((key) => !['model', 'reasoningEffort'].includes(key))) return false;
   const model = value.model ?? current.model;
@@ -804,18 +814,33 @@ function mergeSettings(stored: Partial<Settings>, catalogue: ModelCatalogue = fa
     }
   }
   for (const role of modelRoles) {
+    if (role === 'codex') {
+      const saved = stored.roles?.codex;
+      const model = saved?.model ?? stored.codex?.model ?? merged.roles.codex.model;
+      const rawEffort = saved?.reasoningEffort ?? stored.codex?.reasoning ?? 'default';
+      const supported = reasoningForModel(catalogue, 'codex', model);
+      let effort: string;
+      if (rawEffort === 'default') {
+        effort = 'default';
+      } else if (supported.length > 0) {
+        effort = supported.includes(rawEffort) ? rawEffort : 'default';
+      } else if (rawEffort === 'none') {
+        effort = 'default';
+      } else if (isCodexReasoningEffort(rawEffort)) {
+        effort = rawEffort;
+      } else {
+        effort = 'default';
+      }
+      merged.roles.codex = { model, reasoningEffort: effort };
+      continue;
+    }
     const legacy = role === 'chat'
       ? { model: stored.jarvis?.model, reasoningEffort: stored.jarvis?.reasoning }
       : role === 'voice'
         ? {}
-        : role === 'codex'
-          ? {
-            model: stored.codex?.model,
-            reasoningEffort: stored.codex?.reasoning === 'default' ? 'none' : stored.codex?.reasoning,
-          }
-          : role === 'copilot'
-            ? { model: stored.copilot?.model }
-            : {};
+        : role === 'copilot'
+          ? { model: stored.copilot?.model }
+          : {};
     const saved = stored.roles?.[role];
     const model = saved?.model ?? legacy.model ?? merged.roles[role].model;
     const effort = saved?.reasoningEffort ?? legacy.reasoningEffort ?? 'none';
@@ -832,7 +857,7 @@ function mergeSettings(stored: Partial<Settings>, catalogue: ModelCatalogue = fa
   };
   merged.codex = {
     model: merged.roles.codex.model,
-    reasoning: merged.roles.codex.reasoningEffort === 'none' ? 'default' : merged.roles.codex.reasoningEffort,
+    reasoning: merged.roles.codex.reasoningEffort,
   };
   merged.copilot.model = merged.roles.copilot.model;
   return merged;
@@ -843,7 +868,7 @@ function parseStoredValues(
   catalogue: ModelCatalogue = fallbackModelCatalogue(),
 ): Partial<Settings> {
   const stored: Record<string, Record<string, unknown>> = {};
-  const storedRoles: Partial<Record<ModelRole, Partial<RoleModelSettings>>> = {};
+  const storedRoles: Partial<Record<ModelRole, Partial<RoleModelSettings<string>>>> = {};
   for (const area of Object.keys(settingKeys).filter((key) => key !== 'roles') as Exclude<keyof Settings, 'roles'>[]) {
     for (const [key, storeKey] of Object.entries(settingKeys[area])) {
       if (typeof storeKey === 'string') {
@@ -880,7 +905,11 @@ function parseStoredValues(
     if (typeof model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(model)) {
       (storedRoles[role] ??= {}).model = model;
     }
-    if (typeof effort === 'string' && (reasoningEfforts as readonly string[]).includes(effort)) {
+    if (role === 'codex') {
+      if (effort === 'default' || isCodexReasoningEffort(effort)) {
+        (storedRoles.codex ??= {}).reasoningEffort = effort;
+      }
+    } else if (typeof effort === 'string' && (reasoningEfforts as readonly string[]).includes(effort)) {
       (storedRoles[role] ??= {}).reasoningEffort = effort as ReasoningEffort;
     }
   }
@@ -932,8 +961,8 @@ function flattenSettings(settings: SettingsPatch): { key: string; value: string 
 }
 
 function withRoleSettings(settings: SettingsPatch): SettingsPatch {
-  const roles: Partial<Record<ModelRole, Partial<RoleModelSettings>>> = {};
-  const merge = (role: ModelRole, update: Partial<RoleModelSettings>) => {
+  const roles: Partial<Record<ModelRole, Partial<RoleModelSettings<string>>>> = {};
+  const merge = (role: ModelRole, update: Partial<RoleModelSettings<string>>) => {
     roles[role] = { ...roles[role], ...update };
   };
   const explicitRoles = settings.roles;
@@ -946,16 +975,14 @@ function withRoleSettings(settings: SettingsPatch): SettingsPatch {
   if (settings.codex) {
     merge('codex', {
       ...(settings.codex.model === undefined ? {} : { model: settings.codex.model }),
-      ...(settings.codex.reasoning === undefined || settings.codex.reasoning === 'default'
-        ? settings.codex.reasoning === 'default' ? { reasoningEffort: 'none' } : {}
-        : { reasoningEffort: settings.codex.reasoning as ReasoningEffort }),
+      ...(settings.codex.reasoning === undefined ? {} : { reasoningEffort: settings.codex.reasoning }),
     });
   }
   if (settings.copilot?.model !== undefined) merge('copilot', { model: settings.copilot.model });
-  for (const [role, update] of Object.entries(explicitRoles ?? {}) as [ModelRole, Partial<RoleModelSettings>][]) {
+  for (const [role, update] of Object.entries(explicitRoles ?? {}) as [ModelRole, Partial<RoleModelSettings<string>>][]) {
     merge(role, update);
   }
-  return { ...settings, ...(Object.keys(roles).length === 0 ? {} : { roles }) };
+  return { ...settings, ...(Object.keys(roles).length === 0 ? {} : { roles: roles as NonNullable<SettingsPatch['roles']> }) };
 }
 
 export function validateSettingsPatch(
@@ -997,21 +1024,34 @@ export function validateSettingsPatch(
   return isSettingsPatch(patch, catalogue, current) ? patch : null;
 }
 
-export function settingsOptionsForCatalogue(catalogue: ModelCatalogue) {
+export function settingsOptionsForCatalogue(catalogue: ModelCatalogue, current?: Settings) {
   const roles = Object.fromEntries(modelRoles.map((role) => {
     const models = modelsForRole(catalogue, role);
     return [role, {
       models,
-      reasoningEffortsByModel: Object.fromEntries(models.map((model) =>
-        [model, [...reasoningForModel(catalogue, role, model)]])),
+      reasoningEffortsByModel: Object.fromEntries(models.map((model) => [
+        model,
+        role === 'codex'
+          ? ['default', ...reasoningForModel(catalogue, 'codex', model)]
+          : [...reasoningForModel(catalogue, role, model)],
+      ])),
     }];
   }));
+  const codexModels = modelsForRole(catalogue, 'codex');
+  const codexEffortModel = current && codexModels.includes(current.roles.codex.model)
+    ? current.roles.codex.model
+    : codexModels.includes(defaultRoleModels.codex)
+      ? defaultRoleModels.codex
+      : codexModels[0];
   return {
     ...settingsOptions,
     roles,
     jarvisModels: modelsForRole(catalogue, 'chat'),
-    codexModels: modelsForRole(catalogue, 'codex'),
-    codexReasoningEfforts: ['default', ...reasoningForModel(catalogue, 'codex', defaultRoleModels.codex)],
+    codexModels,
+    codexReasoningEfforts: [
+      'default',
+      ...(codexEffortModel ? reasoningForModel(catalogue, 'codex', codexEffortModel) : []),
+    ],
     copilotModels: modelsForRole(catalogue, 'copilot'),
     copilotReasoningEfforts: reasoningForModel(catalogue, 'copilot', defaultRoleModels.copilot),
   };
@@ -1139,7 +1179,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
   // Older clients require every role before showing any model settings.
   // Keep the retired values on this HTTP boundary only, never in the store or PI tools.
   async function clientSettings(settings: Settings, catalogue: ModelCatalogue) {
-    const options = settingsOptionsForCatalogue(catalogue);
+    const options = settingsOptionsForCatalogue(catalogue, settings);
     return {
       settings: {
         ...settings,
@@ -1189,7 +1229,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
                 type: 'object',
                 properties: {
                   model: { type: 'string', minLength: 1, maxLength: 128 },
-                  reasoningEffort: selectSchema(reasoningEfforts),
+                  reasoningEffort: role === 'codex' ? codexReasoningEffortSchema : selectSchema(reasoningEfforts),
                 },
                 required: ['model', 'reasoningEffort'],
                 additionalProperties: false,

@@ -326,11 +326,53 @@ export const homeLocationSettingsSchema = Object.freeze({
     }),
   }),
 });
+const codexModelIdPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
+const codexReasoningEffortPattern = /^[a-z][a-z0-9_-]{0,31}$/u;
+
+export function isCodexModelId(value) {
+  return typeof value === 'string' && codexModelIdPattern.test(value);
+}
+
+export function isCodexReasoningEffort(value) {
+  return typeof value === 'string' && value !== 'default' && codexReasoningEffortPattern.test(value);
+}
+
+export function isCodexModelCatalogue(value) {
+  if (!isObject(value) || value.source !== 'runner' ||
+      !boundedText(value.codexCliVersion, 64) ||
+      !Array.isArray(value.models) || value.models.length === 0 || value.models.length > 200 ||
+      Object.keys(value).some((key) =>
+        !['source', 'codexCliVersion', 'codexAcpVersion', 'generatedAt', 'publishedAt', 'runnerDigest', 'models'].includes(key)) ||
+      (value.codexAcpVersion !== undefined && !boundedText(value.codexAcpVersion, 64)) ||
+      (value.generatedAt !== undefined && !boundedText(value.generatedAt, 64)) ||
+      (value.publishedAt !== undefined && !boundedText(value.publishedAt, 64)) ||
+      (value.runnerDigest !== undefined && !boundedText(value.runnerDigest, 128))) return false;
+  const ids = new Set();
+  return value.models.every((model) => {
+    if (!isObject(model) ||
+        Object.keys(model).some((key) =>
+          !['id', 'name', 'defaultReasoningEffort', 'reasoningEfforts'].includes(key)) ||
+        !isCodexModelId(model.id) || ids.has(model.id) ||
+        (model.name !== undefined && !boundedText(model.name, 128)) ||
+        !Array.isArray(model.reasoningEfforts) ||
+        model.reasoningEfforts.length === 0 || model.reasoningEfforts.length > 32 ||
+        !model.reasoningEfforts.every((effort) => isCodexReasoningEffort(effort)) ||
+        new Set(model.reasoningEfforts).size !== model.reasoningEfforts.length ||
+        (model.defaultReasoningEffort !== undefined &&
+          (!isCodexReasoningEffort(model.defaultReasoningEffort) ||
+            !model.reasoningEfforts.includes(model.defaultReasoningEffort)))) return false;
+    ids.add(model.id);
+    return true;
+  });
+}
+
 export function isModelCatalogue(value) {
   if (!isObject(value) || !['arm', 'fallback'].includes(value.source) ||
       !Array.isArray(value.deployments) || value.deployments.length > 1_000 ||
-      Object.keys(value).some((key) => !['source', 'deployments', 'reason'].includes(key)) ||
-      (value.reason !== undefined && !boundedText(value.reason, 500))) return false;
+      Object.keys(value).some((key) => !['source', 'deployments', 'reason', 'codex', 'codexReason'].includes(key)) ||
+      (value.reason !== undefined && !boundedText(value.reason, 500)) ||
+      (value.codex !== undefined && !isCodexModelCatalogue(value.codex)) ||
+      (value.codexReason !== undefined && !boundedText(value.codexReason, 500))) return false;
   const names = new Set();
   return value.deployments.every((deployment) => {
     if (!isObject(deployment) ||

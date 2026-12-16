@@ -1,5 +1,5 @@
 import { createHash, randomInt } from 'node:crypto';
-import { issueAttachmentFields, reasoningEfforts, type IssueAttachmentInput } from '@jarvis/contracts';
+import { issueAttachmentFields, type IssueAttachmentInput } from '@jarvis/contracts';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { approvalInstruction, approvalNotPending } from '../core/approval.js';
 import { approvalDeciderFor } from '../core/approval-interpreter.js';
@@ -13,8 +13,10 @@ import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import { taskStates, type TaskState } from './task-lifecycle.js';
 import { projectFields, type Project, type UpdateProject } from './projects.js';
 import type { IssueWorkerChoice, TaskDetail, TaskListFilters, TaskRecord } from './task-store.js';
-import { settingsOptions } from '../core/settings.js';
-import { advancedCodingModel, copilotReasoningEfforts, modelsForRole, reasoningForModel } from '../core/model-catalog.js';
+import { readSettings, settingsOptions } from '../core/settings.js';
+import {
+  advancedCodingModel, codexTaskModels, copilotReasoningEfforts, defaultRoleModels, modelsForRole, reasoningForModel,
+} from '../core/model-catalog.js';
 import type { ModelCatalogue } from '@jarvis/contracts';
 import { createGitHubActionsRunClient } from '../github/actions-runs.js';
 import { getWorkStatus, steeringRestartsTask, taskRestartReason, workStatusSchema } from './work-status.js';
@@ -209,6 +211,7 @@ function optionsList(options: readonly string[]): string {
 }
 
 function taskModelOptions(agent: TaskRecord['agent'], catalogue: ModelCatalogue): readonly string[] {
+  if (agent === 'codex') return ['default', ...codexTaskModels(catalogue)];
   const models = modelsForRole(catalogue, agent);
   return ['default', ...models, advancedCodingModel];
 }
@@ -217,11 +220,29 @@ function taskReasoningOptions(
   agent: TaskRecord['agent'],
   model: string,
   catalogue: ModelCatalogue,
+  defaultCodexModel?: string,
 ): readonly string[] {
-  if (model === 'default' || model === advancedCodingModel) {
-    return agent === 'codex' ? ['default', ...reasoningEfforts] : copilotReasoningEfforts;
+  if (agent === 'codex') {
+    const models = codexTaskModels(catalogue);
+    const resolved = model === 'default'
+      ? (defaultCodexModel && models.includes(defaultCodexModel)
+        ? defaultCodexModel
+        : models.includes(defaultRoleModels.codex)
+          ? defaultRoleModels.codex
+          : models[0])
+      : model;
+    return ['default', ...(resolved ? reasoningForModel(catalogue, 'codex', resolved) : [])];
   }
-  return [...(agent === 'codex' ? ['default'] : []), ...reasoningForModel(catalogue, agent, model)];
+  if (model === 'default' || model === advancedCodingModel) {
+    return copilotReasoningEfforts;
+  }
+  return reasoningForModel(catalogue, agent, model);
+}
+
+async function configuredCodexModel(request: FastifyRequest, catalogue: ModelCatalogue): Promise<string> {
+  if (!request.server.settingsStore) return defaultRoleModels.codex;
+  const configured = (await readSettings(request.server.settingsStore, catalogue)).roles.codex.model;
+  return configured === advancedCodingModel ? defaultRoleModels.codex : configured;
 }
 
 async function issueWorkerChoice(input: IssueWorkerInput, request: FastifyRequest, project: Project | undefined, executor: IssueExecutor = 'jarvis'): Promise<IssueWorkerChoice | undefined> {
@@ -234,7 +255,10 @@ async function issueWorkerChoice(input: IssueWorkerInput, request: FastifyReques
     const catalogue = await request.server.modelCatalogue.read();
     const models = taskModelOptions(agent, catalogue);
     if (model && !isOption(model, models)) throw new ToolRefusal(`Unsupported coding-agent model. Valid models: ${optionsList(models)}.`);
-    const levels = taskReasoningOptions(agent, model ?? 'default', catalogue);
+    const defaultCodex = agent === 'codex' && (model === undefined || model === 'default')
+      ? await configuredCodexModel(request, catalogue)
+      : undefined;
+    const levels = taskReasoningOptions(agent, model ?? 'default', catalogue, defaultCodex);
     if (reasoning && !isOption(reasoning, levels)) throw new ToolRefusal(`Unsupported reasoning. Valid levels: ${optionsList(levels)}.`);
   }
   return { agent, ...(model ? { model } : {}), ...(reasoning ? { reasoning } : {}) };
@@ -1411,9 +1435,12 @@ export const factoryTools: readonly JarvisTool[] = [
       if (model !== undefined && !isOption(model, modelOptions)) {
         throw new ToolRefusal(`Unsupported coding-agent model. Valid models: ${optionsList(modelOptions)}.`);
       }
+      const defaultCodex = (agent === 'codex' || agent === undefined) && (model === undefined || model === 'default')
+        ? await configuredCodexModel(request, catalogue)
+        : undefined;
       const reasoningOptions = agent
-        ? taskReasoningOptions(agent, model ?? 'default', catalogue)
-        : taskReasoningOptions('codex', model ?? 'default', catalogue);
+        ? taskReasoningOptions(agent, model ?? 'default', catalogue, defaultCodex)
+        : taskReasoningOptions('codex', model ?? 'default', catalogue, defaultCodex);
       if (reasoning !== undefined && (
         agent === undefined || !isOption(reasoning, reasoningOptions)
       )) {
@@ -1488,7 +1515,11 @@ export const factoryTools: readonly JarvisTool[] = [
       if (model !== undefined && !isOption(model, modelOptions)) {
         throw new ToolRefusal(`Unsupported ${agent} model. Valid models: ${optionsList(modelOptions)}.`);
       }
-      const reasoningOptions = taskReasoningOptions(agent, model ?? current.modelOverride ?? 'default', catalogue);
+      const effectiveModel = model ?? current.modelOverride ?? 'default';
+      const defaultCodex = agent === 'codex' && effectiveModel === 'default'
+        ? await configuredCodexModel(request, catalogue)
+        : undefined;
+      const reasoningOptions = taskReasoningOptions(agent, effectiveModel, catalogue, defaultCodex);
       if (reasoning !== undefined && !isOption(reasoning, reasoningOptions)) {
         throw new ToolRefusal(`Unsupported ${agent} reasoning. Valid ${agent} reasoning levels: ${optionsList(reasoningOptions)}.`);
       }

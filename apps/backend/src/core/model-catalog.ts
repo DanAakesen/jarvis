@@ -1,5 +1,6 @@
 import { modelCapabilities, reasoningEfforts } from '@jarvis/contracts';
 import type { ModelCapability, ModelCatalogue, ModelDeployment, ModelRole, ReasoningEffort } from '@jarvis/contracts';
+import type { CodexCatalogueReader } from './codex-model-catalog.js';
 
 const armScope = 'https://management.azure.com/.default';
 export const armApiVersion = '2025-06-01';
@@ -272,6 +273,30 @@ export function createArmModelCatalogueReader({
   };
 }
 
+export function composeModelCatalogueReader(
+  base: ModelCatalogueReader,
+  codex?: CodexCatalogueReader,
+): ModelCatalogueReader {
+  if (!codex) return base;
+  return {
+    async read(options) {
+      const [armCatalogue, codexResult] = await Promise.all([
+        base.read(options),
+        codex.read(options),
+      ]);
+      return {
+        ...armCatalogue,
+        ...(codexResult.codex ? { codex: codexResult.codex } : {}),
+        ...(codexResult.reason ? { codexReason: codexResult.reason } : {}),
+      };
+    },
+    invalidate() {
+      base.invalidate?.();
+      codex.invalidate?.();
+    },
+  };
+}
+
 export const defaultRoleModels: Readonly<Record<ModelRole, string>> = Object.freeze({
   chat: 'gpt-6.1-terra',
   vision: 'gpt-6.1-terra',
@@ -282,14 +307,14 @@ export const defaultRoleModels: Readonly<Record<ModelRole, string>> = Object.fre
   copilot: 'gpt-6.2-sol',
 });
 
-// Astra is available only when explicitly selecting a model for a Factory task.
-export const codexModels = ['gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'] as const;
+// 6.2 Astra is available only when explicitly selecting a model for a Factory task.
+export const imageModels = ['gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'] as const;
 export const advancedCodingModel = 'gpt-6.2-astra';
 const retiredAzureModels = new Set(['gpt-5.6-luna', 'gpt-6.1-sol', 'gpt-6-astra']);
 export const routineModel = 'gpt-6-luna';
 
 export const copilotModels = [
-  ...codexModels,
+  'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna',
   'claude-fable-5', 'claude-fable-5.1', 'claude-haiku-4.5', 'claude-haiku-5.5',
   'claude-opus-4.8', 'claude-opus-5', 'claude-opus-5.5',
   'claude-sonnet-4.6', 'claude-sonnet-5', 'claude-sonnet-5.5',
@@ -311,8 +336,15 @@ const roleCapabilities: Partial<Record<ModelRole, readonly ModelCapability[]>> =
   embedding: ['embeddings'],
 };
 
+export function codexTaskModels(catalogue: ModelCatalogue): string[] {
+  return catalogue.codex?.models.map((model) => model.id) ?? [];
+}
+
 export function modelsForRole(catalogue: ModelCatalogue, role: ModelRole): string[] {
-  if (role === 'codex' || role === 'image') return [...codexModels];
+  if (role === 'codex') {
+    return codexTaskModels(catalogue).filter((model) => model !== advancedCodingModel);
+  }
+  if (role === 'image') return [...imageModels];
   if (role === 'copilot') return [...copilotModels];
   if (role === 'voice') {
     return gptLiveModels.filter((model) =>
@@ -334,11 +366,29 @@ export function modelsForRole(catalogue: ModelCatalogue, role: ModelRole): strin
 
 export function reasoningForModel(
   catalogue: ModelCatalogue,
+  role: 'codex',
+  model: string,
+): readonly string[];
+export function reasoningForModel(
+  catalogue: ModelCatalogue,
+  role: Exclude<ModelRole, 'codex'>,
+  model: string,
+): readonly ReasoningEffort[];
+export function reasoningForModel(
+  catalogue: ModelCatalogue,
   role: ModelRole,
   model: string,
-): readonly ReasoningEffort[] {
-  if (role === 'codex' || role === 'image') {
-    return codexModels.includes(model as typeof codexModels[number]) ? reasoningEfforts : [];
+): readonly string[];
+export function reasoningForModel(
+  catalogue: ModelCatalogue,
+  role: ModelRole,
+  model: string,
+): readonly string[] {
+  if (role === 'codex') {
+    return catalogue.codex?.models.find((entry) => entry.id === model)?.reasoningEfforts ?? [];
+  }
+  if (role === 'image') {
+    return imageModels.includes(model as typeof imageModels[number]) ? reasoningEfforts : [];
   }
   if (role === 'copilot') {
     return copilotModels.includes(model as typeof copilotModels[number]) ? copilotReasoningEfforts : [];
@@ -353,8 +403,11 @@ export function isRoleModelSupported(
   model: string,
   effort: string,
 ): boolean {
-  return modelsForRole(catalogue, role).includes(model) &&
-    reasoningForModel(catalogue, role, model).includes(effort as ReasoningEffort);
+  if (!modelsForRole(catalogue, role).includes(model)) return false;
+  if (role === 'codex') {
+    return effort === 'default' || reasoningForModel(catalogue, 'codex', model).includes(effort);
+  }
+  return reasoningForModel(catalogue, role, model).includes(effort as ReasoningEffort);
 }
 
 export function fallbackModelCatalogue(): ModelCatalogue {
