@@ -917,11 +917,20 @@ export function createJevReflexClassifier(
 
       const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
       // System One questions execute independently against shared `state` only — never reference `target` or "listed choices".
+      const sharedScroll = context?.windows?.sharedTab ? context.windows.sharedTabScroll : undefined;
       const turnScopes = targets.flatMap(({ turnReply, turnScope }) => turnReply && turnScope ? [turnScope] : []);
       const askWholeRequest = hasWindowsCommands || turnScopes.length > 0;
+      const sharedFollowUpClause = sharedScroll?.lastScrollDirection
+        ? `, or a brief directionless follow-up continuation to keep scrolling ${sharedScroll.lastScrollDirection} using state.windows_shared_scroll.lastScrollDirection`
+        : '';
+      const sharedFollowUpAnswerNote = sharedScroll?.lastScrollDirection
+        ? `, brief ${sharedScroll.lastScrollDirection} scroll follow-up using state.windows_shared_scroll.lastScrollDirection`
+        : '';
       const wholeRequestInstructions = turnScopes.length === 1 && !context?.windows
         ? `Looking only at state.text, is Dan's whole message only a request for Jarvis to ${turnScopes[0]}? Answer 1 only if doing exactly that leaves nothing else in the message to do. Answer 0 if the message also or instead asks for anything else, such as a search, playing something, signing in, clicking or typing on a page, another website, Chrome or another browser, an app, an answer to a question, a reminder, a later time or a condition, or if it says not to open it.`
-        : 'Looking only at state.text, state.windows_surface, and state.windows_tab_shared, is Dan\'s whole message only a single standalone Jarvis Windows app or internal browser command, or an eligible safe PC media or pause-task utility command (such as navigating Jarvis, controlling a workspace window, panel, layout, or screen control, opening one website or web address in the internal browser, acting on the internal browser tab, adjusting PC media playback/volume, or pausing one running task — including a standalone Windows app/browser command whose target may be missing, ambiguous, or unsupported on this screen), with nothing else requested? Answer 1 if the entire message is only that single standalone command (in any language, including polite question phrasing such as "can you open ...?"; a plain request to open a website or web address without naming an external browser or another app counts as opening it in the internal browser even when state.windows_tab_shared is false). Answer 0 if the message is a mixed request combining multiple actions, ordinary conversation, a question or request to read/list/describe information, external work (email, reminders, calendar, memory, web search, an explicitly requested external browser such as Chrome or Edge, or another installed PC app), or asks for separate analysis, summary, or follow-up work in addition to or instead of a single command.';
+        : context?.windows?.sharedTab
+          ? `Looking only at state.text, state.windows_surface, state.windows_tab_shared${sharedScroll ? ', and state.windows_shared_scroll' : ''}, is Dan's whole message only a single standalone Jarvis Windows app or internal browser command, or an eligible safe PC media or pause-task utility command (such as navigating Jarvis, controlling a workspace window, panel, layout, or screen control, opening one website or web address in the internal browser, performing a single in-page action on the shared internal browser tab — one bounded scroll step, starting or stopping ongoing continuous/slow reading scroll, clicking or choosing one page or consent/cookie control, typing, selecting, or pressing a key${sharedFollowUpClause} — adjusting PC media playback/volume, or pausing one running task, including a standalone Windows app/browser command whose target may be missing, ambiguous, or unsupported on this screen), with nothing else requested? Answer 1 if the entire message is only that single standalone command (in any language, including polite question phrasing such as "can you open ...?"; on this shared internal browser tab, a single in-page scroll, continuous/stop reading scroll where stating the reading purpose is not a second action${sharedFollowUpAnswerNote}, or single page/consent control action counts as 1 even though page controls and scroll areas are inspected by the subsequent browser planner). Answer 0 if the message is a mixed request combining multiple actions, negates the action, makes it conditional or delayed/later, is ordinary conversation, is a question or request to read/list/describe information, external work (email, reminders, calendar, memory, web search, an explicitly requested external browser such as Chrome or Edge, or another installed PC app), or asks for separate analysis, summary, or follow-up work in addition to or instead of a single command.`
+          : 'Looking only at state.text, state.windows_surface, and state.windows_tab_shared, is Dan\'s whole message only a single standalone Jarvis Windows app or internal browser command, or an eligible safe PC media or pause-task utility command (such as navigating Jarvis, controlling a workspace window, panel, layout, or screen control, opening one website or web address in the internal browser, acting on the internal browser tab, adjusting PC media playback/volume, or pausing one running task — including a standalone Windows app/browser command whose target may be missing, ambiguous, or unsupported on this screen), with nothing else requested? Answer 1 if the entire message is only that single standalone command (in any language, including polite question phrasing such as "can you open ...?"; a plain request to open a website or web address without naming an external browser or another app counts as opening it in the internal browser even when state.windows_tab_shared is false). Answer 0 if the message is a mixed request combining multiple actions, ordinary conversation, a question or request to read/list/describe information, external work (email, reminders, calendar, memory, web search, an explicitly requested external browser such as Chrome or Edge, or another installed PC app), or asks for separate analysis, summary, or follow-up work in addition to or instead of a single command.';
 
       const buildRequestForLayout = (
         layout: DecisionTargetLayout,
@@ -944,9 +953,13 @@ export function createJevReflexClassifier(
           },
           intent: {
             type: 'choice',
-            instructions: 'Classify the requested intent.',
+            instructions: sharedScroll?.lastScrollDirection
+              ? 'Classify the requested intent using state.text, state.situation, and state.windows_shared_scroll.'
+              : 'Classify the requested intent.',
             criteria: {
-              action: 'Dan asks Jarvis to perform an action.',
+              action: sharedScroll?.lastScrollDirection
+                ? `Dan asks Jarvis to perform an action (including a brief follow-up continuation in the recorded ${sharedScroll.lastScrollDirection} scroll direction from state.windows_shared_scroll.lastScrollDirection on the shared internal browser tab).`
+                : 'Dan asks Jarvis to perform an action.',
               question: 'Dan asks Jarvis for information or an answer.',
               other: 'No clear request is present.',
             },
@@ -1004,7 +1017,6 @@ export function createJevReflexClassifier(
             criteria: contradictedActionChoices,
           };
         }
-        const sharedScroll = context?.windows?.sharedTab ? context.windows.sharedTabScroll : undefined;
         return {
           model,
           state: {
@@ -1012,7 +1024,9 @@ export function createJevReflexClassifier(
             // Without this, Jev judged every voice turn as "not addressed" (L105).
             situation: sharedScroll?.continuousScrollActive
               ? 'Dan is speaking or typing directly to Jarvis in Jarvis\'s own chat or voice interface, and continuous scrolling is currently running on the shared internal browser tab. Brief commands like "stop" or "hold" are addressed to Jarvis to stop scrolling unless Dan clearly means something else (such as media playback or a background task). Voice transcripts can contain background speech or noise fragments.'
-              : 'Dan is speaking or typing directly to Jarvis in Jarvis\'s own chat or voice interface, so his requests—including brief acknowledgements or continuations—are addressed to Jarvis unless he is clearly talking to someone else. Voice transcripts can contain background speech or noise fragments.',
+              : sharedScroll?.lastScrollDirection
+                ? `Dan is speaking or typing directly to Jarvis in Jarvis's own chat or voice interface, and the shared internal browser tab was just scrolled ${sharedScroll.lastScrollDirection} (recorded in state.windows_shared_scroll.lastScrollDirection). Brief follow-up continuations to keep moving further on that shared page are addressed to Jarvis as page scroll actions unless Dan clearly means something else. Voice transcripts can contain background speech or noise fragments.`
+                : 'Dan is speaking or typing directly to Jarvis in Jarvis\'s own chat or voice interface, so his requests—including brief acknowledgements or continuations—are addressed to Jarvis unless he is clearly talking to someone else. Voice transcripts can contain background speech or noise fragments.',
             ...(spokenState ? { text_tokens: spokenState.plan.tokens.map((token, index) => `${index}: ${token}`) } : {}),
             ...(isStreaming ? { already_executed: context!.executed!.slice(-8) } : {}),
             ...(context?.windows ? {

@@ -1525,17 +1525,100 @@ const reflexWindowsWholeRequestPattern = /Looking only at state\.text|state\.win
 const baseNeedsConfirmationV2Addendum =
   ' Reversible Windows v2 controls (open, select, resume, activate including staging a reversible Home layout draft widget add/remove, enable, disable, staged append/replace/grow/shrink/move-before/move-after edits), read-only `show-data` queries, opening a listed website or web address in the internal browser on desktop (even when state.windows_tab_shared is false), explicit user-requested save actions on a visible draft/layout, and explicitly requested page/cookie-consent clicks or continuous/stop scroll on a shared internal browser tab need no extra confirmation; still answer yes for any destructive, irreversible, external, credential/system-permission, spending, or unrequested save action.';
 
+interface SharedTabDecisionState {
+  readonly sharedTab: boolean;
+  readonly hasScrollState: boolean;
+  readonly lastScrollDirection?: 'up' | 'down';
+}
+
+function readSharedTabDecisionState(
+  state: Readonly<Record<string, unknown>> | undefined,
+): SharedTabDecisionState {
+  if (!state || state.windows_tab_shared !== true) {
+    return { sharedTab: false, hasScrollState: false };
+  }
+  const scroll = isPlainRecord(state.windows_shared_scroll) ? state.windows_shared_scroll : undefined;
+  const dir = scroll?.lastScrollDirection;
+  return {
+    sharedTab: true,
+    hasScrollState: scroll !== undefined,
+    ...(dir === 'up' || dir === 'down' ? { lastScrollDirection: dir } : {}),
+  };
+}
+
+function buildSharedTabV2WholeRequestInstructions(
+  hasScrollState: boolean,
+  lastScrollDirection?: 'up' | 'down',
+): string {
+  const stateFields = hasScrollState
+    ? 'state.text, state.windows_app, state.windows_surface, state.windows_tab_shared, and state.windows_shared_scroll'
+    : 'state.text, state.windows_app, state.windows_surface, and state.windows_tab_shared';
+  const followUpClause = lastScrollDirection
+    ? `, or a brief directionless follow-up continuation to keep scrolling ${lastScrollDirection} using state.windows_shared_scroll.lastScrollDirection`
+    : '';
+  const followUpAnswerNote = lastScrollDirection
+    ? `, brief ${lastScrollDirection} scroll follow-up using state.windows_shared_scroll.lastScrollDirection`
+    : '';
+  return `Looking at ${stateFields}, is Dan's whole message only a single unconditional, immediate, non-negated Jarvis Windows app command, internal browser command, or eligible safe PC media or pause-task utility command — including navigating Jarvis, controlling a workspace window, panel, layout, or Windows app screen control (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}), showing or answering a standalone factual app data view/question covered by \`windows_app\` (${WINDOWS_APP_V2_TOPICS_ENUM_TEXT}), opening one website or web address in the internal browser, performing a single in-page action on the shared internal browser tab (such as one bounded scroll step, starting or stopping ongoing continuous/slow reading scroll, clicking or choosing one page or consent/cookie control, typing, selecting, or pressing a key${followUpClause}), adjusting PC media playback/volume, or pausing one running task (including a standalone Windows app/browser command whose target may be missing, ambiguous, or unsupported on this screen) — with nothing else requested? Answer 1 if the entire message is only that single unconditional, immediate, non-negated command or factual app data view/question (in any language, including polite question phrasing such as "can you open ...?" and translated or compound UI terms matching \`windows_app\`; on this shared internal browser tab, a single in-page scroll, continuous/stop reading scroll where stating the reading purpose is not a second action${followUpAnswerNote}, or single page/consent control action counts as 1 even though web page controls and scroll areas are not listed in \`windows_app\` and are inspected by the subsequent browser planner), OR that single \`windows_app\` command/view paired only with explicitly requested separate analysis, advice, or recommendations on its result. Answer 0 if the message negates the action (for example telling Jarvis not to save or change), makes it conditional or delayed/later, combines multiple actions, is ordinary conversation, asks a general question or read/list/describe request outside Jarvis's \`windows_app\` data views, or asks for external work (email, reminders, calendar writes or general calendar reasoning outside \`windows_app\` views, memory, web search, an explicitly requested external browser such as Chrome or Edge, or another installed PC app), even if analysis or advice is also requested.`;
+}
+
+function alignRouteQuestionForSharedTab(
+  routeQuestion: unknown,
+  sharedState: SharedTabDecisionState,
+): unknown {
+  if (!sharedState.sharedTab || !isPlainRecord(routeQuestion) || routeQuestion.type !== 'choice' || !isPlainRecord(routeQuestion.criteria)) {
+    return routeQuestion;
+  }
+  const existingInstructions = typeof routeQuestion.instructions === 'string' ? routeQuestion.instructions : '';
+  const stateIntro = sharedState.hasScrollState
+    ? 'Using `text`, `windows_app`, `windows_tab_shared`, and `windows_shared_scroll`,'
+    : 'Using `text`, `windows_app`, and `windows_tab_shared`,';
+  const updatedIntro = existingInstructions.startsWith('Using `text` and `windows_app`,')
+    ? `${stateIntro}${existingInstructions.slice('Using `text` and `windows_app`,'.length)}`
+    : existingInstructions;
+  const sharedFollowUpNote = sharedState.lastScrollDirection
+    ? `, and a brief follow-up continuation in the recorded ${sharedState.lastScrollDirection} scroll direction from \`windows_shared_scroll.lastScrollDirection\``
+    : '';
+  const sharedRouteAddendum = ` On this shared internal browser tab, in-page browser actions (scrolling, continuous/stop reading scroll, single page or consent/cookie control actions${sharedFollowUpNote}) are internal-browser actions — choose \`noncommand\`, never \`ambiguous_app_command\`.`;
+  const nextInstructions = updatedIntro.includes(sharedRouteAddendum)
+    ? updatedIntro
+    : `${updatedIntro}${sharedRouteAddendum}`;
+  const nextNoncommand = sharedState.lastScrollDirection
+    ? `Not a Windows app v2 command (ordinary chat, pure analysis/advice without an app command, other tools, internal-browser open/page/scroll/consent actions including a brief ${sharedState.lastScrollDirection} scroll follow-up using \`windows_shared_scroll.lastScrollDirection\`, or non-v2 navigation).`
+    : 'Not a Windows app v2 command (ordinary chat, pure analysis/advice without an app command, other tools, internal-browser open/page/scroll/consent actions, or non-v2 navigation).';
+  return {
+    ...routeQuestion,
+    instructions: nextInstructions,
+    criteria: {
+      ...routeQuestion.criteria,
+      noncommand: nextNoncommand,
+    },
+  };
+}
+
 /**
  * Reconciles a base `whole_request` noul question with Windows v2 screen-control actions and factual
  * `show-data` queries as one consistent numeric 1/0 rule before final request byte measurement
  * (used by both eligible and degraded v2 paths; leaves v1 requests untouched).
  */
-export function alignWholeRequestQuestionForV2(question: unknown): unknown {
+export function alignWholeRequestQuestionForV2(
+  question: unknown,
+  sharedState?: SharedTabDecisionState,
+): unknown {
   if (!isPlainRecord(question) || question.type !== 'noul' || typeof question.instructions !== 'string') {
     return question;
   }
+  const targetInstructions = sharedState?.sharedTab
+    ? buildSharedTabV2WholeRequestInstructions(sharedState.hasScrollState, sharedState.lastScrollDirection)
+    : WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS;
+  const isAlreadySharedAligned =
+    question.instructions === buildSharedTabV2WholeRequestInstructions(false) ||
+    question.instructions === buildSharedTabV2WholeRequestInstructions(true) ||
+    question.instructions === buildSharedTabV2WholeRequestInstructions(true, 'up') ||
+    question.instructions === buildSharedTabV2WholeRequestInstructions(true, 'down');
   if (
-    question.instructions === WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS ||
+    question.instructions === targetInstructions ||
+    (!sharedState && isAlreadySharedAligned) ||
     question.instructions.includes(baseWholeRequestV2Addendum)
   ) {
     return question;
@@ -1543,7 +1626,7 @@ export function alignWholeRequestQuestionForV2(question: unknown): unknown {
   if (reflexWindowsWholeRequestPattern.test(question.instructions)) {
     return {
       ...question,
-      instructions: WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS,
+      instructions: targetInstructions,
     };
   }
   return {
@@ -1620,6 +1703,7 @@ export function rewritePrunedBaseGroupInstructions(
 
 function alignBaseQuestionsForV2(
   baseQuestions: Readonly<Record<string, unknown>>,
+  sharedState?: SharedTabDecisionState,
 ): Readonly<Record<string, unknown>> {
   let changed = false;
   const nextQuestions: Record<string, unknown> = { ...baseQuestions };
@@ -1731,7 +1815,7 @@ function alignBaseQuestionsForV2(
   }
 
   const wholeRequestQuestion = baseQuestions.whole_request;
-  const alignedWholeRequest = alignWholeRequestQuestionForV2(wholeRequestQuestion);
+  const alignedWholeRequest = alignWholeRequestQuestionForV2(wholeRequestQuestion, sharedState);
   if (alignedWholeRequest !== wholeRequestQuestion) {
     nextQuestions.whole_request = alignedWholeRequest;
     changed = true;
@@ -1811,11 +1895,15 @@ export function augmentDecisionRequest<TRequest extends ReflexDecisionRequestSha
     text: rawOwnerText,
   };
 
-  const alignedBaseQuestions = alignBaseQuestionsForV2(baseRequest.questions);
+  const sharedState = readSharedTabDecisionState(nextState);
+  const alignedBaseQuestions = alignBaseQuestionsForV2(baseRequest.questions, sharedState);
   const mergedQuestions: Record<string, unknown> = {
     ...alignedBaseQuestions,
     ...augmentation.questions,
   };
+  if (sharedState.sharedTab && Object.hasOwn(mergedQuestions, Q_ROUTE)) {
+    mergedQuestions[Q_ROUTE] = alignRouteQuestionForSharedTab(mergedQuestions[Q_ROUTE], sharedState);
+  }
 
   for (const [questionKey, question] of Object.entries(mergedQuestions)) {
     if (isPlainRecord(question) && question.type === 'choice' && isPlainRecord(question.criteria)) {
