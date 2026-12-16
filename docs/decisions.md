@@ -21,6 +21,14 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-16 · Bind Windows actions to the requesting session ([#2598](https://github.com/DanAakesen/jarvis/pull/2598))
+
+Chat and Voice use the same Windows v2 routing rules. Bind each control to the owner, active session and current snapshot. Dispatch a confirmed command once. If routing is unavailable, PI can continue the conversation with Windows actions disabled. Ask for separate requests when a browser command combines uncertain steps. Report only the movement observed, and never repeat a click or scroll to resolve an uncertain result.
+
+A shared tab advertises continuous scrolling and reports when motion ends. A short follow-up can reuse the last confirmed direction for three minutes on the same page. Stop remains available independently. Windows Voice prepares targets as speech arrives without running commands. Timing requires client negotiation. Both features default on and each can be disabled separately. The Windows training reply counts manual gym sessions and runs and identifies the exclusion of synced workouts.
+
+[CI](https://github.com/DanAakesen/jarvis/actions/runs/49755198257) qualified the same tree that reached main. Offline replay covered single actions, refusals and duplicate prevention. A short Danish scroll continuation could still be refused. Real desktop effects and speech-to-action latency need device confirmation.
+
 ### 2026-12-15 · Keep routine acknowledgements brief ([#2595](https://github.com/DanAakesen/jarvis/pull/2595))
 
 A clear service response is enough to report the outcome it establishes. Keep failures and unresolved writes distinct so a successful action does not prompt a redundant warning and an uncertain one is not repeated. Voice passes the request to PI silently and speaks each result once unless the owner asks for repetition or a detail needs clarification or approval.
