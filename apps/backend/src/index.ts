@@ -66,7 +66,14 @@ import {
   normalizeFoundryProjectEndpoint,
 } from './voice/realtime-protocol.js';
 import { createArmContainerAppScaler } from './operations/container-app-scale.js';
-import { createArmModelCatalogueReader, fallbackModelCatalogue, routineModel, type ModelCatalogueReader } from './core/model-catalog.js';
+import {
+  createArmModelCatalogueReader,
+  fallbackModelCatalogue,
+  isCompatibleVoiceDeployment,
+  isTranscriptionDeployment,
+  routineModel,
+  type ModelCatalogueReader,
+} from './core/model-catalog.js';
 import { createFoundryAgentAdmin } from './core/foundry-agents.js';
 import { createArmModelDeploymentClient, createModelDeploymentWorkflow } from './core/model-deployments.js';
 import { createSleepModule } from './operations/sleep.js';
@@ -530,17 +537,19 @@ try {
       try { return value ? [new URL(value).origin] : []; } catch { return []; }
     })
     .filter((origin, index, all) => all.indexOf(origin) === index);
+  const effectiveDecisionDeployment = config.microsoftDecisionDeploymentName ?? microsoftDecisionDeployment;
+  const microsoftDecisionConfigured = Boolean(credential && decisionHosts.length > 0);
   let decisionUnavailableLoggedAt = 0;
   const decisions = createDecisionResolver({
     getProvider: createCachedDecisionProviderReader(async () =>
       settingsStore ? (await readSettings(settingsStore)).decisions.provider : undefined),
     getJevApiKey,
-    ...(credential && decisionHosts.length > 0 ? {
+    ...(microsoftDecisionConfigured ? {
       microsoft: {
         hosts: decisionHosts,
-        deployment: microsoftDecisionDeployment,
+        deployment: effectiveDecisionDeployment,
         getToken: async (signal?: AbortSignal) => {
-          const token = await credential.getToken(microsoftDecisionScope, signal ? { abortSignal: signal } : {});
+          const token = await credential!.getToken(microsoftDecisionScope, signal ? { abortSignal: signal } : {});
           if (!token) throw new Error('Foundry decision identity unavailable');
           return token.token;
         },
@@ -1555,6 +1564,7 @@ try {
       readRuntimeAssignments: () => ({
         ...(config.foundryVoiceDeploymentName ? { voice: config.foundryVoiceDeploymentName } : {}),
         ...(config.voiceTranscriptionModel ? { transcription: config.voiceTranscriptionModel } : {}),
+        ...(microsoftDecisionConfigured ? { decision: effectiveDecisionDeployment, decisionProviderConfigured: true } : {}),
       }),
       client: createArmModelDeploymentClient({
         resourceId: config.foundryAccountResourceId,
@@ -1704,13 +1714,13 @@ try {
       try {
         const catalogue = await modelCatalogue.read();
         const deploymentAvailable = catalogue.deployments.some(
-          (item) => item.name === deployment && item.capabilities.includes('realtime'),
+          (item) => item.name.toLowerCase() === deployment.toLowerCase() && isCompatibleVoiceDeployment(item),
         );
         const transcriptionDetails: Record<string, string | boolean> = {};
         let transcriptionMissing = false;
         if (transcriptionDeployment) {
           const available = catalogue.deployments.some(
-            (item) => item.name === transcriptionDeployment && item.capabilities.includes('transcription'),
+            (item) => item.name.toLowerCase() === transcriptionDeployment.toLowerCase() && isTranscriptionDeployment(item),
           );
           transcriptionDetails.transcriptionDeployment = transcriptionDeployment;
           transcriptionDetails.transcriptionDeploymentAvailable = available;
@@ -1917,6 +1927,12 @@ try {
       },
     }) } : {}),
     modelCatalogue,
+    runtimeModelAssignments: () => ({
+      ...(config.foundryVoiceDeploymentName ? { voice: config.foundryVoiceDeploymentName } : {}),
+      ...(config.voiceTranscriptionModel ? { transcription: config.voiceTranscriptionModel } : {}),
+      decision: effectiveDecisionDeployment,
+      decisionProviderConfigured: microsoftDecisionConfigured,
+    }),
     ...(config.foundryProjectEndpoint && credential ? { foundryAgentAdmin: createFoundryAgentAdmin({
       projectEndpoint: config.foundryProjectEndpoint,
       managedAgents: [config.pi?.agentName].filter((name): name is string => Boolean(name)),

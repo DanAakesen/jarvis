@@ -330,7 +330,7 @@ export const modelRoles: readonly ['chat', 'vision', 'image', 'voice', 'embeddin
 export type ModelRole = typeof modelRoles[number];
 export const reasoningEfforts: readonly ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
 export type ReasoningEffort = typeof reasoningEfforts[number];
-export const modelCapabilities: readonly ['chat', 'responses', 'realtime', 'transcription', 'embeddings', 'image'];
+export const modelCapabilities: readonly ['chat', 'responses', 'realtime', 'embeddings', 'image'];
 export type ModelCapability = typeof modelCapabilities[number];
 export const clipboardTextMaxBytes: 20480;
 export interface ClipboardReadResult {

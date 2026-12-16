@@ -17,6 +17,7 @@ export interface BackendConfig {
   keyVaultUri?: string;
   foundryVoiceDeploymentName?: string;
   voiceTranscriptionModel?: string;
+  microsoftDecisionDeploymentName?: string;
   foundryEndpoints?: {
     admin: string;
     runtime: string;
@@ -169,6 +170,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
   }
   if (voiceTranscriptionModel !== undefined && foundryProjectEndpoint === undefined) {
     throw new ConfigurationError('FOUNDRY_PROJECT_ENDPOINT is required when JARVIS_VOICE_TRANSCRIPTION_MODEL is configured');
+  }
+  const microsoftDecisionDeploymentName = env.JARVIS_DECISION_DEPLOYMENT_NAME?.trim() || undefined;
+  if (microsoftDecisionDeploymentName !== undefined &&
+      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(microsoftDecisionDeploymentName)) {
+    throw new ConfigurationError('JARVIS_DECISION_DEPLOYMENT_NAME must be a valid deployment name');
   }
   const copilotAgentName = env.FOUNDRY_COPILOT_AGENT_NAME || undefined;
   const copilotVersion = env.FOUNDRY_COPILOT_AGENT_VERSION || undefined;
@@ -369,6 +375,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     ...(keyVaultUri === undefined ? {} : { keyVaultUri }),
     ...(foundryVoiceDeploymentName === undefined ? {} : { foundryVoiceDeploymentName }),
     ...(voiceTranscriptionModel === undefined ? {} : { voiceTranscriptionModel }),
+    ...(microsoftDecisionDeploymentName === undefined ? {} : { microsoftDecisionDeploymentName }),
     ...(foundryAdminEndpoint === undefined || foundryRuntimeEndpoint === undefined ? {} : {
       foundryEndpoints: { admin: foundryAdminEndpoint, runtime: foundryRuntimeEndpoint },
     }),

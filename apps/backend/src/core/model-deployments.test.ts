@@ -1969,10 +1969,10 @@ describe('Model deployment create, update, approval, stale guard and async readb
       sleep: async () => {},
     });
 
-    // 1. ARM catalogue infers ['transcription'] exclusively and passes @jarvis/contracts validation.
+    // 1. Legacy GET /models ARM catalogue omits non-legacy capability values so installed apps pass isModelCatalogue.
     const cat = await catalogue.read({ fresh: true });
-    expect(cat.deployments.find((d) => d.name === 'MAI-Transcribe-2-Streaming')?.capabilities).toEqual(['transcription']);
-    expect(cat.deployments.find((d) => d.name === 'whisper-unused')?.capabilities).toEqual(['transcription']);
+    expect(cat.deployments.find((d) => d.name === 'MAI-Transcribe-2-Streaming')?.capabilities).toEqual([]);
+    expect(cat.deployments.find((d) => d.name === 'whisper-unused')?.capabilities).toEqual([]);
 
     // 2. deployment-options marks active Voice + Transcription deployments inUse with activeRoles, while unused compatible whisper is not inUse.
     const options = await workflow.readDeploymentOptions();
@@ -2069,6 +2069,207 @@ describe('Model deployment create, update, approval, stale guard and async readb
       payload: { roles: { transcription: { model: 'whisper-unused' } } },
     });
     expect(patchRes.statusCode).toBe(400);
+    await app.close();
+  });
+
+  it('discovers Microsoft-Decision-1.1 with dedicated decision capability honoring exact Microsoft format, excludes Deprecating Decision-1 from create options, creates deployment decision-1.1, and protects active serving decision deployment from deletion', async () => {
+    const state: FakeArmState = {
+      region: 'swedencentral',
+      modelsPages: [[
+        {
+          format: 'Microsoft',
+          name: 'Microsoft-Decision-1.1',
+          version: '1',
+          isDefaultVersion: true,
+          lifecycleStatus: 'GenerallyAvailable',
+          capabilities: { decision: 'true', chatCompletion: 'false' },
+          skus: [
+            { name: 'GlobalStandard', capacity: { minimum: 1, maximum: 100, step: 1, default: 60 } },
+            { name: 'DataZoneStandard', capacity: { minimum: 1, maximum: 100, step: 1, default: 60 } },
+          ],
+        },
+        {
+          format: 'Microsoft',
+          name: 'Microsoft-Decision-1',
+          version: '1',
+          isDefaultVersion: true,
+          lifecycleStatus: 'Deprecating',
+          capabilities: { decision: 'true', chatCompletion: 'false' },
+          skus: [{ name: 'GlobalStandard', capacity: { minimum: 1, maximum: 100, step: 1, default: 60 } }],
+        },
+        {
+          format: 'OpenAI',
+          name: 'Microsoft-Decision-1.1',
+          version: '1',
+          lifecycleStatus: 'GenerallyAvailable',
+          capabilities: { decision: 'true', chatCompletion: 'false' },
+          skus: [{ name: 'GlobalStandard', capacity: { minimum: 1, maximum: 100, step: 1, default: 60 } }],
+        },
+      ]],
+      deployments: [
+        {
+          name: 'decision-1',
+          sku: { name: 'GlobalStandard', capacity: 60 },
+          properties: {
+            provisioningState: 'Succeeded',
+            model: { format: 'Microsoft', name: 'Microsoft-Decision-1', version: '1' },
+          },
+        },
+        {
+          name: 'gpt-realtime-2.1',
+          sku: { name: 'GlobalStandard', capacity: 5 },
+          properties: {
+            provisioningState: 'Succeeded',
+            model: { format: 'OpenAI', name: 'gpt-realtime-2.1', version: '2026-08-01' },
+          },
+        },
+      ],
+      writes: [],
+      reads: [],
+    };
+    const fetcher = createFakeArmFetcher(state);
+    const client = createArmModelDeploymentClient({
+      resourceId,
+      getToken: async () => 'arm-token',
+      fetcher,
+    });
+    const catalogue = createArmModelCatalogueReader({
+      resourceId,
+      getToken: async () => 'arm-token',
+      fetcher,
+    });
+    let runtimeAssignments: { voice?: string; transcription?: string; decision?: string; decisionProviderConfigured?: boolean } = {
+      voice: 'gpt-realtime-2.1',
+      decision: 'decision-1.1',
+      decisionProviderConfigured: true,
+    };
+    const settingsStore = {
+      read: async () => ({
+        'roles.chat.model': '"gpt-6.1-terra"',
+        'roles.vision.model': '"gpt-6.1-terra"',
+        'roles.image.model': '"gpt-6-luna"',
+        'roles.voice.model': '"gpt-live-1.5"',
+        'roles.embedding.model': '"text-embedding-3-small"',
+      }),
+      write: async () => {},
+    };
+    const workflow = createModelDeploymentWorkflow({
+      catalogue,
+      settings: settingsStore,
+      client,
+      readRuntimeAssignments: () => runtimeAssignments,
+      confirm: async (_kind, _summary, action) => action(),
+      sleep: async () => {},
+    });
+
+    // 1. Discovery lists only GA Microsoft-format Microsoft-Decision-1.1 with dedicated ['decision'] capability (never chat/voice).
+    const options = await workflow.readDeploymentOptions!();
+    expect(options.models).toHaveLength(1);
+    expect(options.models[0]).toMatchObject({
+      model: 'Microsoft-Decision-1.1',
+      version: '1',
+      format: 'Microsoft',
+      capabilities: ['decision'],
+    });
+    const existingDecision1 = options.deployments.find((d) => d.name === 'decision-1');
+    expect(existingDecision1).toMatchObject({
+      model: 'Microsoft-Decision-1',
+      capabilities: ['decision'],
+      activeRoles: [],
+      inUse: false,
+    });
+
+    // 2. Creating Microsoft-Decision-1.1 version '1' uses deployment name 'decision-1.1' and format 'Microsoft'.
+    const created = await workflow.create({
+      model: 'Microsoft-Decision-1.1',
+      version: '1',
+      sku: 'GlobalStandard',
+      capacity: 60,
+    });
+    expect(created).toMatchObject({
+      name: 'decision-1.1',
+      model: 'Microsoft-Decision-1.1',
+      version: '1',
+      sku: 'GlobalStandard',
+      capacity: 60,
+    });
+    const putWrite = state.writes.find((w) => w.method === 'PUT' && w.path.includes('/deployments/decision-1.1'));
+    expect((putWrite?.body as { properties?: { model?: { format?: string } } })?.properties?.model?.format).toBe('Microsoft');
+
+    // 3. Discovery now marks decision-1.1 as active serving decision deployment and blocks deletion pre-approval.
+    const afterCreate = await workflow.readDeploymentOptions!();
+    expect(afterCreate.deployments.find((d) => d.name === 'decision-1.1')).toMatchObject({
+      model: 'Microsoft-Decision-1.1',
+      capabilities: ['decision'],
+      activeRoles: ['decision'],
+      inUse: true,
+    });
+    await expect(workflow.delete('decision-1.1')).rejects.toMatchObject({ statusCode: 409, code: 'conflict' });
+    expect(state.writes.filter((w) => w.method === 'DELETE')).toHaveLength(0);
+
+    // 4. Post-approval protection blocks deleting decision-1 if runtime switches to decision-1 before approval finishes.
+    const postApprovalWorkflow = createModelDeploymentWorkflow({
+      catalogue,
+      settings: settingsStore,
+      client,
+      readRuntimeAssignments: () => runtimeAssignments,
+      confirm: async (_kind, _summary, action) => {
+        runtimeAssignments = { ...runtimeAssignments, decision: 'decision-1' };
+        return action();
+      },
+      sleep: async () => {},
+    });
+    await expect(postApprovalWorkflow.delete('decision-1')).rejects.toMatchObject({ statusCode: 409, code: 'conflict' });
+    expect(state.writes.filter((w) => w.method === 'DELETE')).toHaveLength(0);
+
+    // 5. GET /settings exposes options.decisionProviderModels and clean Voice visibility.
+    runtimeAssignments = {
+      voice: 'gpt-realtime-2.1',
+      decision: 'decision-1.1',
+      decisionProviderConfigured: true,
+    };
+    const app = Fastify();
+    app.decorate('ownerObjectId', ownerObjectId);
+    app.decorate('modelCatalogue', catalogue);
+    app.decorate('settingsStore', settingsStore);
+    app.decorate('runtimeModelAssignments', () => runtimeAssignments);
+    app.addHook('preHandler', async (req) => {
+      req.principal = { objectId: ownerObjectId, name: 'Owner', issuer: 'test', scopes: [] };
+    });
+    registerSettingsRoutes(app);
+
+    const getRes = await app.inject({ method: 'GET', url: '/settings' });
+    expect(getRes.statusCode).toBe(200);
+    const body = getRes.json() as {
+      settings: {
+        decisions: { provider: string };
+        roles: { voice: { model: string; reasoningEffort: string } };
+      };
+      options: {
+        decisionProviders: string[];
+        decisionProviderModels: {
+          jev: { model: string };
+          microsoft: { model: string; deployment: string; version: string; available: boolean };
+        };
+        roles: { voice: { models: string[]; reasoningEffortsByModel: Record<string, string[]> } };
+      };
+    };
+    expect(body.settings.decisions.provider).toBe('jev');
+    expect(body.options.decisionProviders).toEqual(['jev', 'microsoft']);
+    expect(body.options.decisionProviderModels).toEqual({
+      jev: { model: 'jev-latest' },
+      microsoft: {
+        model: 'Microsoft-Decision-1.1',
+        deployment: 'decision-1.1',
+        version: '1',
+        available: true,
+      },
+    });
+    expect(body.settings.roles.voice).toEqual({ model: 'gpt-realtime-2.1', reasoningEffort: 'none' });
+    expect(body.options.roles.voice).toEqual({
+      models: ['gpt-realtime-2.1'],
+      reasoningEffortsByModel: { 'gpt-realtime-2.1': ['none'] },
+    });
     await app.close();
   });
 });

@@ -82,16 +82,47 @@ export async function readBoundedJson(response: Response, maxBytes = maxResponse
   catch { throw new Error('Foundry ARM response was invalid'); }
 }
 
+export const deploymentDiscoveryCapabilities = [
+  ...modelCapabilities,
+  'transcription',
+  'decision',
+] as const;
+
+export type DeploymentDiscoveryCapability = typeof deploymentDiscoveryCapabilities[number];
+
 function enabled(value: unknown): boolean {
   return value === true || (typeof value === 'string' && value.toLowerCase() === 'true');
 }
 
-export function inferCapabilities(model: string, raw: unknown): ModelCapability[] {
+function isMicrosoftFormat(format: string | undefined): boolean {
+  return format === undefined || format === 'Microsoft';
+}
+
+export function inferDiscoveryCapabilities(
+  model: string,
+  raw: unknown,
+  format?: string,
+): DeploymentDiscoveryCapability[] {
   const key = model.toLowerCase();
-  if (/mai-transcribe|transcribe|whisper/u.test(key)) {
+  const normalizedRawEntries = isObject(raw)
+    ? Object.entries(raw).map(([name, value]) => [name.toLowerCase().replace(/[^a-z]/gu, ''), value] as const)
+    : [];
+  const hasRawEnabled = (names: readonly string[]) =>
+    normalizedRawEntries.some(([normalized, value]) => names.includes(normalized) && enabled(value));
+
+  if (/mai-transcribe|transcribe|whisper/u.test(key) ||
+      hasRawEnabled(['transcription', 'audiotranscription', 'speechtotext'])) {
     return ['transcription'];
   }
-  const capabilities = new Set<ModelCapability>();
+
+  const decisionModelName = /^microsoft-decision(?:[.-]|$)/u.test(key);
+  const decisionRawCapability = hasRawEnabled(['decision']);
+  if (decisionModelName || decisionRawCapability) {
+    // Dedicated Microsoft Decision capability: honor exact Microsoft format and never classify as chat/voice.
+    return isMicrosoftFormat(format) ? ['decision'] : [];
+  }
+
+  const capabilities = new Set<DeploymentDiscoveryCapability>();
   if (/^gpt-[56](?:[.-]|$)/u.test(key)) {
     capabilities.add('chat');
     capabilities.add('responses');
@@ -101,19 +132,20 @@ export function inferCapabilities(model: string, raw: unknown): ModelCapability[
   }
   if (/embedding/u.test(key)) capabilities.add('embeddings');
   if (/vision|image|gpt-6/u.test(key)) capabilities.add('image');
-  if (isObject(raw)) {
-    for (const [name, value] of Object.entries(raw)) {
-      if (!enabled(value)) continue;
-      const normalized = name.toLowerCase().replace(/[^a-z]/gu, '');
-      if (['chat', 'chatcompletion', 'chatcompletions'].includes(normalized)) capabilities.add('chat');
-      if (['responses', 'responsesapi', 'responseapi'].includes(normalized)) capabilities.add('responses');
-      if (['realtime', 'realtimeapi', 'realtimespeech'].includes(normalized)) capabilities.add('realtime');
-      if (['transcription', 'audiotranscription', 'speechtotext'].includes(normalized)) capabilities.add('transcription');
-      if (['embedding', 'embeddings'].includes(normalized)) capabilities.add('embeddings');
-      if (['image', 'images', 'vision', 'visioninput'].includes(normalized)) capabilities.add('image');
-    }
+  for (const [normalized, value] of normalizedRawEntries) {
+    if (!enabled(value)) continue;
+    if (['chat', 'chatcompletion', 'chatcompletions'].includes(normalized)) capabilities.add('chat');
+    if (['responses', 'responsesapi', 'responseapi'].includes(normalized)) capabilities.add('responses');
+    if (['realtime', 'realtimeapi', 'realtimespeech'].includes(normalized)) capabilities.add('realtime');
+    if (['embedding', 'embeddings'].includes(normalized)) capabilities.add('embeddings');
+    if (['image', 'images', 'vision', 'visioninput'].includes(normalized)) capabilities.add('image');
   }
-  return modelCapabilities.filter((capability) => capabilities.has(capability));
+  return deploymentDiscoveryCapabilities.filter((capability) => capabilities.has(capability));
+}
+
+export function inferCapabilities(model: string, raw: unknown, format?: string): ModelCapability[] {
+  const discovered = new Set<DeploymentDiscoveryCapability>(inferDiscoveryCapabilities(model, raw, format));
+  return modelCapabilities.filter((capability) => discovered.has(capability));
 }
 
 function inferredEfforts(model: string, raw: unknown): ReasoningEffort[] {
@@ -160,7 +192,8 @@ function parseDeployment(value: unknown): ModelDeployment | null {
   if (properties.provisioningState !== 'Succeeded') return null;
   const rawCapabilities = isObject(model.capabilities) ? model.capabilities : properties.capabilities;
   const reasoningRaw = isObject(rawCapabilities) ? rawCapabilities : properties.capabilities;
-  const capabilities = inferCapabilities(modelName, rawCapabilities);
+  const format = typeof model.format === 'string' && model.format.trim().length > 0 ? model.format.trim() : undefined;
+  const capabilities = inferCapabilities(modelName, rawCapabilities, format);
   const reasoningEffortList = inferredEfforts(modelName, reasoningRaw);
   return {
     name,
@@ -315,12 +348,44 @@ const roleCapabilities: Partial<Record<ModelRole, readonly ModelCapability[]>> =
   embedding: ['embeddings'],
 };
 
-export function modelsForRole(catalogue: ModelCatalogue, role: ModelRole): string[] {
+export function isTranscriptionDeployment(
+  deployment: Pick<ModelDeployment, 'model' | 'capabilities'>,
+): boolean {
+  return inferDiscoveryCapabilities(deployment.model, undefined).includes('transcription');
+}
+
+export function isDecisionDeployment(
+  deployment: Pick<ModelDeployment, 'model' | 'capabilities'>,
+): boolean {
+  return inferDiscoveryCapabilities(deployment.model, undefined).includes('decision');
+}
+
+export function isCompatibleVoiceDeployment(
+  deployment: Pick<ModelDeployment, 'name' | 'model' | 'capabilities'>,
+): boolean {
+  return !isTranscriptionDeployment(deployment) &&
+    !isDecisionDeployment(deployment) &&
+    deployment.capabilities.includes('realtime') &&
+    realtimeVoiceModels.includes(deployment.model.toLowerCase() as typeof realtimeVoiceModels[number]);
+}
+
+export function modelsForRole(
+  catalogue: ModelCatalogue,
+  role: ModelRole,
+  configuredVoice?: string,
+): string[] {
   if (role === 'codex' || role === 'image') return [...codexModels];
   if (role === 'copilot') return [...copilotModels];
   if (role === 'voice') {
-    return realtimeVoiceModels.filter((model) =>
-      catalogue.deployments.some((deployment) => deployment.name === model && deployment.capabilities.includes('realtime')));
+    const target = configuredVoice?.trim().toLowerCase();
+    return catalogue.deployments
+      .filter((deployment) =>
+        isCompatibleVoiceDeployment(deployment) &&
+        (target
+          ? deployment.name.toLowerCase() === target
+          : realtimeVoiceModels.includes(deployment.name.toLowerCase() as typeof realtimeVoiceModels[number])))
+      .map((deployment) => deployment.name)
+      .sort();
   }
   if (role === 'vision') {
     return catalogue.deployments
@@ -331,7 +396,12 @@ export function modelsForRole(catalogue: ModelCatalogue, role: ModelRole): strin
   }
   const required = roleCapabilities[role] ?? [];
   return catalogue.deployments
-    .filter((deployment) => deployment.model !== advancedCodingModel && !retiredAzureModels.has(deployment.model) && required.some((capability) => deployment.capabilities.includes(capability)))
+    .filter((deployment) =>
+      !isTranscriptionDeployment(deployment) &&
+      !isDecisionDeployment(deployment) &&
+      deployment.model !== advancedCodingModel &&
+      !retiredAzureModels.has(deployment.model) &&
+      required.some((capability) => deployment.capabilities.includes(capability)))
     .map((deployment) => deployment.name)
     .sort();
 }
@@ -363,7 +433,14 @@ export function isRoleModelSupported(
 
 export function transcriptionModels(catalogue: ModelCatalogue): string[] {
   return catalogue.deployments
-    .filter((deployment) => deployment.capabilities.includes('transcription'))
+    .filter((deployment) => isTranscriptionDeployment(deployment))
+    .map((deployment) => deployment.name)
+    .sort();
+}
+
+export function decisionModels(catalogue: ModelCatalogue): string[] {
+  return catalogue.deployments
+    .filter((deployment) => isDecisionDeployment(deployment))
     .map((deployment) => deployment.name)
     .sort();
 }

@@ -100,15 +100,18 @@ Foundry resource names use the 14-digit UTC timestamp (`yyyyMMddHHmmss`) in
 a new value creates a different account and project. Change it only for an
 authorised rebuild after the previous account is removed.
 
-### Decision-1 deployment
+### Decision deployment
 
-[`main.bicep`](main.bicep) also deploys `Microsoft-Decision-1` version `1` as
-the Foundry deployment `decision-1` (GlobalStandard, capacity 60). The backend
-uses it when Settings select the Microsoft [Decision](../docs/architecture.md#stack-overview)
-provider; Jev is the default. The deployment name cannot contain "microsoft", a
-reserved word. The Bicep comment records the model's quota as 60 requests per
-minute. As with Terra, Deploy validates Azure's current limits, not offline
-Bicep CI.
+[`main.bicep`](main.bicep) deploys `Microsoft-Decision-1.1` version `1` (format `Microsoft`) as
+the Foundry deployment `decision-1.1` (GlobalStandard, capacity 60) and wires
+`JARVIS_DECISION_DEPLOYMENT_NAME` to `decision-1.1` on the backend container app
+after the deployment is provisioned. The existing `Microsoft-Decision-1`
+(`decision-1`) deployment remains intact in Bicep for rollback while migrating.
+The backend uses the configured deployment when Settings select the Microsoft
+[Decision](../docs/architecture.md#stack-overview) provider; Jev remains the
+default. The deployment name cannot contain "microsoft", a reserved word. The
+Bicep comment records the model's quota as 60 requests per minute. As with
+Terra, Deploy validates Azure's current limits, not offline Bicep CI.
 
 ## GitHub vault setup
 

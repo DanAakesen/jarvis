@@ -1,5 +1,6 @@
-import type { ModelCapability, ModelCatalogue, ModelDeployment } from '@jarvis/contracts';
+import type { ModelCatalogue, ModelDeployment } from '@jarvis/contracts';
 import type { FastifyInstance } from 'fastify';
+import { microsoftDecisionDeployment } from './decision-provider.js';
 import type { RuntimeModelAssignments, SettingsStore } from './settings.js';
 import { isPiCall } from './pi-authority.js';
 import { readSettings } from './settings.js';
@@ -8,10 +9,11 @@ import {
   accountResourceIdPattern,
   armApiVersion,
   fallbackModelCatalogue,
-  inferCapabilities,
+  inferDiscoveryCapabilities,
   isSafeArmUrl,
   readBoundedJson,
   routineModel,
+  type DeploymentDiscoveryCapability,
   type ModelCatalogueReader,
 } from './model-catalog.js';
 
@@ -107,7 +109,7 @@ export interface DeploymentOptionModel {
   readonly version: string;
   readonly format: string;
   readonly isDefaultVersion: boolean;
-  readonly capabilities?: readonly ModelCapability[];
+  readonly capabilities?: readonly DeploymentDiscoveryCapability[];
   readonly skus: readonly DeploymentOptionSku[];
 }
 
@@ -120,7 +122,7 @@ export interface DeploymentOptionExisting {
   readonly provisioningState: string;
   readonly versionUpgradeOption?: DeploymentVersionUpgradeOption;
   readonly raiPolicyName?: string;
-  readonly capabilities?: readonly ModelCapability[];
+  readonly capabilities?: readonly DeploymentDiscoveryCapability[];
   readonly activeRoles?: readonly string[];
   readonly inUse?: boolean;
   readonly editableFields: readonly EditableDeploymentField[];
@@ -1028,7 +1030,11 @@ function isArmCatalogue(catalogue: ModelCatalogue): boolean {
 }
 
 function deploymentNameFor(model: string, version: string): string {
-  const name = `${model}-${version}`;
+  // Azure Cognitive Services forbids the reserved word "microsoft" in deployment names.
+  const base = /^microsoft-decision-/iu.test(model)
+    ? model.replace(/^microsoft-/iu, '').toLowerCase()
+    : model;
+  const name = base !== model && version === '1' ? base : `${base}-${version}`;
   if (!deploymentNamePattern.test(name)) {
     throw new ModelDeploymentError(400, 'The model and version do not produce a valid deployment name.', 'invalid_request');
   }
@@ -1036,8 +1042,9 @@ function deploymentNameFor(model: string, version: string): string {
 }
 
 function isCompatibleAccountModel(entry: ArmAccountModel): boolean {
-  if (entry.lifecycleStatus?.toLowerCase() === 'deprecated') return false;
-  return inferCapabilities(entry.model, entry.capabilities).length > 0;
+  const lifecycle = entry.lifecycleStatus?.trim().toLowerCase();
+  if (lifecycle === 'deprecated' || lifecycle === 'deprecating') return false;
+  return inferDiscoveryCapabilities(entry.model, entry.capabilities, entry.format).length > 0;
 }
 
 function validateCapacityAgainstSku(
@@ -1451,6 +1458,11 @@ async function readDeploymentUsage(
     set.add(role);
   };
   for (const role of foundryProtectedRoles) {
+    if (role === 'voice') {
+      const activeVoice = runtimeAssignments?.voice?.trim() || effective.roles.voice.model;
+      if (activeVoice) recordActiveRole(activeVoice, 'voice');
+      continue;
+    }
     recordActiveRole(effective.roles[role].model, role);
     const storedModel = parseStoredRoleModelName(rawValues[`roles.${role}.model`]);
     if (storedModel) recordActiveRole(storedModel, role);
@@ -1460,10 +1472,11 @@ async function readDeploymentUsage(
     const legacyChatModel = parseStoredRoleModelName(rawValues['jarvis.model']);
     if (legacyChatModel) recordActiveRole(legacyChatModel, 'chat');
   }
-  const effectiveVoice = runtimeAssignments?.voice?.trim();
-  if (effectiveVoice) recordActiveRole(effectiveVoice, 'voice');
   const effectiveTranscription = runtimeAssignments?.transcription?.trim();
   if (effectiveTranscription) recordActiveRole(effectiveTranscription, 'transcription');
+  const effectiveDecision = runtimeAssignments?.decision?.trim() ||
+    (effective.decisions.provider === 'microsoft' ? microsoftDecisionDeployment : undefined);
+  if (effectiveDecision) recordActiveRole(effectiveDecision, 'decision');
   const activeRolesByName = new Map<string, readonly string[]>();
   for (const [key, roles] of rolesByName) {
     activeRolesByName.set(key, [...roles]);
@@ -1817,7 +1830,7 @@ export function createModelDeploymentWorkflow({
         version: entry.version,
         format: entry.format,
         isDefaultVersion: entry.isDefaultVersion,
-        capabilities: inferCapabilities(entry.model, entry.capabilities),
+        capabilities: inferDiscoveryCapabilities(entry.model, entry.capabilities, entry.format),
         skus,
       };
     });
@@ -1830,7 +1843,11 @@ export function createModelDeploymentWorkflow({
           entry.model.toLowerCase() === deployment.model.toLowerCase() &&
           entry.version === deployment.version &&
           (!deployment.format || entry.format.toLowerCase() === deployment.format.toLowerCase()));
-        const capabilities = inferCapabilities(deployment.model, matchedModel?.capabilities);
+        const capabilities = inferDiscoveryCapabilities(
+          deployment.model,
+          matchedModel?.capabilities,
+          deployment.format ?? matchedModel?.format,
+        );
         const key = deployment.name.toLowerCase();
         const activeRoles = usage?.activeRolesByName.get(key) ?? [];
         return {

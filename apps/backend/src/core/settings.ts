@@ -15,9 +15,13 @@ import type {
 } from '@jarvis/contracts';
 import { recordWorkMirrorEmailChange, validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
 import {
-  defaultRoleModels, fallbackModelCatalogue, isRoleModelSupported, modelsForRole, reasoningForModel, transcriptionModels,
+  defaultRoleModels, fallbackModelCatalogue, isCompatibleVoiceDeployment, isDecisionDeployment, isRoleModelSupported,
+  isTranscriptionDeployment, modelsForRole, realtimeVoiceModels, reasoningForModel, transcriptionModels,
 } from './model-catalog.js';
-import { decisionProviders, defaultDecisionProvider, type DecisionProviderId } from './decision-provider.js';
+import {
+  decisionProviders, defaultDecisionProvider, jevDecisionModel, microsoftDecisionDeployment,
+  microsoftDecisionModel, microsoftDecisionVersion, type DecisionProviderId,
+} from './decision-provider.js';
 import { identityCompositionRevision, identityContract } from './identity-composition.js';
 
 export interface RoleModelSettings {
@@ -28,6 +32,20 @@ export interface RoleModelSettings {
 export interface RuntimeModelAssignments {
   readonly voice?: string;
   readonly transcription?: string;
+  readonly decision?: string;
+  readonly decisionProviderConfigured?: boolean;
+}
+
+export interface DecisionProviderModelsMetadata {
+  readonly jev: {
+    readonly model: string;
+  };
+  readonly microsoft: {
+    readonly model: string;
+    readonly deployment: string;
+    readonly version: string;
+    readonly available: boolean;
+  };
 }
 
 export interface RuntimeRoleAssignmentInfo {
@@ -58,7 +76,7 @@ export interface Settings {
     maxVisibleLines: number;
   };
   decisions: {
-    /** Which service scores decisions: Jev (Typesafe) or Microsoft-Decision-1 (Foundry). */
+    /** Which service scores decisions: Jev (Typesafe) or Microsoft-Decision-1.1 (Foundry). */
     provider: DecisionProviderId;
   };
   appearance: AppearancePreferences;
@@ -835,7 +853,11 @@ function mergeSettings(stored: Partial<Settings>, catalogue: ModelCatalogue = fa
             ? { model: stored.copilot?.model }
             : {};
     const saved = stored.roles?.[role];
-    const model = saved?.model ?? legacy.model ?? merged.roles[role].model;
+    const rawModel = saved?.model ?? legacy.model ?? merged.roles[role].model;
+    const model = role === 'voice' &&
+        !realtimeVoiceModels.includes(rawModel.toLowerCase() as typeof realtimeVoiceModels[number])
+      ? defaultRoleModels.voice
+      : rawModel;
     const effort = saved?.reasoningEffort ?? legacy.reasoningEffort ?? 'none';
     const supported = reasoningForModel(catalogue, role, model);
     const knownEfforts = supported.length ? supported : reasoningEfforts;
@@ -1015,6 +1037,39 @@ export function validateSettingsPatch(
   return isSettingsPatch(patch, catalogue, current) ? patch : null;
 }
 
+export function decisionProviderModelsForCatalogue(
+  catalogue: ModelCatalogue,
+  assignments?: RuntimeModelAssignments,
+): DecisionProviderModelsMetadata {
+  const configuredDeployment = assignments?.decision?.trim() || microsoftDecisionDeployment;
+  const providerConfigured = assignments?.decisionProviderConfigured !== false;
+  const liveArm = catalogue.source === 'arm';
+  const matched = liveArm && providerConfigured
+    ? catalogue.deployments.find((deployment) =>
+      deployment.name.toLowerCase() === configuredDeployment.toLowerCase() &&
+      isDecisionDeployment(deployment))
+    : undefined;
+  const fallbackModel = configuredDeployment.toLowerCase() === 'decision-1'
+    ? 'Microsoft-Decision-1'
+    : microsoftDecisionModel;
+  return {
+    jev: { model: jevDecisionModel },
+    microsoft: matched
+      ? {
+        model: matched.model,
+        deployment: matched.name,
+        version: matched.version,
+        available: true,
+      }
+      : {
+        model: fallbackModel,
+        deployment: configuredDeployment,
+        version: microsoftDecisionVersion,
+        available: false,
+      },
+  };
+}
+
 export function runtimeRoleAssignmentsForCatalogue(
   catalogue: ModelCatalogue,
   assignments?: RuntimeModelAssignments,
@@ -1022,17 +1077,17 @@ export function runtimeRoleAssignmentsForCatalogue(
   const configuredVoice = assignments?.voice?.trim() || null;
   const configuredTranscription = assignments?.transcription?.trim() || null;
   const liveArm = catalogue.source === 'arm';
-  const compatibleVoice = liveArm ? modelsForRole(catalogue, 'voice') : [];
+  const compatibleVoice = liveArm ? modelsForRole(catalogue, 'voice', configuredVoice ?? undefined) : [];
   const compatibleTranscription = liveArm ? transcriptionModels(catalogue) : [];
   const activeVoice = liveArm && configuredVoice
     ? catalogue.deployments.find((deployment) =>
       deployment.name.toLowerCase() === configuredVoice.toLowerCase() &&
-      deployment.capabilities.includes('realtime'))?.name ?? null
+      isCompatibleVoiceDeployment(deployment))?.name ?? null
     : null;
   const activeTranscription = liveArm && configuredTranscription
     ? catalogue.deployments.find((deployment) =>
       deployment.name.toLowerCase() === configuredTranscription.toLowerCase() &&
-      deployment.capabilities.includes('transcription'))?.name ?? null
+      isTranscriptionDeployment(deployment))?.name ?? null
     : null;
   return {
     voice: {
@@ -1056,8 +1111,11 @@ export function settingsOptionsForCatalogue(
   catalogue: ModelCatalogue,
   assignments?: RuntimeModelAssignments,
 ) {
+  const configuredVoice = assignments?.voice?.trim() || undefined;
   const roles = Object.fromEntries(modelRoles.map((role) => {
-    const models = modelsForRole(catalogue, role);
+    const models = role === 'voice'
+      ? modelsForRole(catalogue, 'voice', configuredVoice)
+      : modelsForRole(catalogue, role);
     return [role, {
       models,
       reasoningEffortsByModel: Object.fromEntries(models.map((model) =>
@@ -1066,6 +1124,7 @@ export function settingsOptionsForCatalogue(
   }));
   return {
     ...settingsOptions,
+    decisionProviderModels: decisionProviderModelsForCatalogue(catalogue, assignments),
     roles,
     ...(assignments ? { runtimeRoles: runtimeRoleAssignmentsForCatalogue(catalogue, assignments) } : {}),
     jarvisModels: modelsForRole(catalogue, 'chat'),
@@ -1112,9 +1171,18 @@ export function buildClientSettingsResponse(
   runtimeAssignments: RuntimeModelAssignments = {},
 ) {
   const options = settingsOptionsForCatalogue(catalogue, runtimeAssignments);
+  const activeVoice = options.runtimeRoles?.voice.activeDeployment ?? null;
+  const configuredVoice = runtimeAssignments.voice?.trim();
+  const effectiveVoiceModel = activeVoice ??
+    (configuredVoice && realtimeVoiceModels.includes(configuredVoice.toLowerCase() as typeof realtimeVoiceModels[number])
+      ? configuredVoice
+      : realtimeVoiceModels.includes(settings.roles.voice.model.toLowerCase() as typeof realtimeVoiceModels[number])
+        ? settings.roles.voice.model
+        : defaultRoleModels.voice);
   const activeTranscription = options.runtimeRoles?.transcription.activeDeployment ?? null;
   const clientRoles: Record<string, unknown> = {
     ...settings.roles,
+    voice: { model: effectiveVoiceModel, reasoningEffort: 'none' },
     ...(activeTranscription ? { transcription: { model: activeTranscription, reasoningEffort: 'none' } } : {}),
     research: { model: 'retired', reasoningEffort: 'none' },
   };

@@ -677,6 +677,7 @@ resource gpt61TerraChatDeployment 'Microsoft.CognitiveServices/accounts/deployme
 
 // Alternative decision provider (Dan's choice, 10 October): selectable in Settings next to Jev. The deployment
 // name cannot contain "microsoft" (reserved word). Quota for this model is 60 requests per minute.
+// Kept intact for rollback while decision-1.1 serves Microsoft-Decision-1.1.
 resource decision1Deployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
   parent: foundryAccount
   name: 'decision-1'
@@ -691,6 +692,27 @@ resource decision1Deployment 'Microsoft.CognitiveServices/accounts/deployments@2
     model: {
       format: 'Microsoft'
       name: 'Microsoft-Decision-1'
+      version: '1'
+    }
+  }
+}
+
+// Upgraded Microsoft Decision target (replaces deprecating Microsoft-Decision-1; decision-1 remains intact for rollback).
+// Deployment name cannot contain "microsoft" (reserved word). Retains capacity 60 on GlobalStandard.
+resource decision11Deployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
+  parent: foundryAccount
+  name: 'decision-1.1'
+  dependsOn: [
+    decision1Deployment
+  ]
+  sku: {
+    name: 'GlobalStandard'
+    capacity: 60
+  }
+  properties: {
+    model: {
+      format: 'Microsoft'
+      name: 'Microsoft-Decision-1.1'
       version: '1'
     }
   }
@@ -1065,6 +1087,10 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
             {
               name: 'JARVIS_VOICE_TRANSCRIPTION_MODEL'
               value: maiTranscribe2StreamingDeployment.name
+            }
+            {
+              name: 'JARVIS_DECISION_DEPLOYMENT_NAME'
+              value: decision11Deployment.name
             }
             {
               name: 'JARVIS_VOICE_STARTUP_GREETING'

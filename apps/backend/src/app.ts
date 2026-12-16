@@ -18,6 +18,7 @@ import type { OwnerSessionService } from './auth/session/service.js';
 import { OwnerSessionConnectionRegistry } from './auth/session/connections.js';
 import type { TokenVerifier } from './auth/verify.js';
 import { coreModule } from './core/index.js';
+import { microsoftDecisionDeployment } from './core/decision-provider.js';
 import { createEventHub } from './core/event-hub.js';
 import type { JarvisActivityHub } from './core/activity.js';
 import { BackgroundJobRegistry } from './core/jobs.js';
@@ -431,9 +432,16 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.addHook('onClose', async () => { workspaceCommands.dispose(); });
   app.decorate('settingsStore', options.settingsStore ?? null);
   app.decorate('modelCatalogue', options.modelCatalogue ?? { read: async () => fallbackModelCatalogue() });
+  const foundryConfigured = Boolean(config.foundryEndpoints || config.foundryProjectEndpoint);
   app.decorate('runtimeModelAssignments', options.runtimeModelAssignments ?? (() => ({
     ...(config.foundryVoiceDeploymentName ? { voice: config.foundryVoiceDeploymentName } : {}),
     ...(config.voiceTranscriptionModel ? { transcription: config.voiceTranscriptionModel } : {}),
+    ...(foundryConfigured || config.microsoftDecisionDeploymentName
+      ? {
+        decision: config.microsoftDecisionDeploymentName ?? microsoftDecisionDeployment,
+        decisionProviderConfigured: foundryConfigured,
+      }
+      : {}),
   })));
   app.decorate('foundryAgentAdmin', options.foundryAgentAdmin ?? null);
   app.decorate('modelDeploymentWorkflow', options.modelDeploymentWorkflow ?? null);
