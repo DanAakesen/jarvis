@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { PI_PREVIEW_HEADER } from '../pi/definition.js';
-import { normalizeFoundryProjectEndpoint } from '../voice/live-protocol.js';
+import { normalizeFoundryProjectEndpoint } from '../voice/realtime-protocol.js';
 import { isPiCall } from './pi-authority.js';
 import { FOUNDRY_AGENT_SCOPE } from './chat-agent.js';
 import { readFoundryObject } from './managed-target-reader.js';

@@ -10,11 +10,17 @@ export const voiceTimeoutStages = new Set<VoiceStage>([
   'session_creation', 'proactive_context', 'credential', 'upstream_connecting', 'upstream_ready',
 ]);
 export const voiceEventTypes = new Set([
-  'error', 'session.start', 'session.started', 'session.closed', 'session.usage.updated',
-  'session.input_audio.muted', 'session.input_audio.unmuted',
-  'session.input_transcript.delta', 'session.output_transcript.delta',
-  'session.output_audio.delta', 'session.delegation.created',
-  'session.commentary.appended',
+  'error', 'session.created', 'session.updated',
+  'input_audio_buffer.speech_started', 'input_audio_buffer.speech_stopped', 'input_audio_buffer.committed',
+  'conversation.item.created', 'conversation.item.done',
+  'conversation.item.input_audio_transcription.delta',
+  'conversation.item.input_audio_transcription.completed',
+  'conversation.item.input_audio_transcription.failed',
+  'response.created', 'response.done', 'response.cancelled',
+  'response.output_item.done',
+  'response.output_audio.delta', 'response.output_audio.done',
+  'response.output_audio_transcript.delta', 'response.output_audio_transcript.done',
+  'response.function_call_arguments.delta', 'response.function_call_arguments.done',
 ]);
 
 export const VOICE_STARTUP_CLOSE_CODE = 4010;

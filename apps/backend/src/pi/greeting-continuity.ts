@@ -4,7 +4,7 @@ import type {
 } from '../core/conversation-store.js';
 import type { NowFeedSnapshot, NowFeedStore } from '../core/now.js';
 import type { SourceId } from '../proactive/types.js';
-import { GPT_LIVE_DEPLOYMENT } from '../voice/live-protocol.js';
+import { GPT_REALTIME_DEPLOYMENT } from '../voice/realtime-protocol.js';
 import type { PiSituationService, PiSituationView } from './situation.js';
 import { parseVaultPriorities } from './vault-context.js';
 
@@ -43,7 +43,7 @@ export interface VoiceStartupGreetingPlan {
   readonly deduped: boolean;
   readonly spokenItemCount: number;
   readonly fingerprints: readonly string[];
-  /** Records continuity only when GPT-Live actually rendered spoken output. */
+  /** Records continuity only when GPT-Realtime actually rendered spoken output. */
   confirmRendered(sessionId: string | undefined, renderedText: string): void;
 }
 
@@ -557,7 +557,7 @@ function summarizeToolCalls(message: ConversationHistoryMessage): string {
 }
 
 function channelLabel(channel: ConversationChannel, model: string | null): string {
-  if (channel === 'voice' && model === GPT_LIVE_DEPLOYMENT) return 'voice direct / gpt-live-1';
+  if (channel === 'voice' && model === GPT_REALTIME_DEPLOYMENT) return `voice direct / ${GPT_REALTIME_DEPLOYMENT}`;
   return channel;
 }
 
@@ -670,7 +670,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         : null;
 
     const hasDirectVoiceJarvis = includeLiveVoice || recentTurns.some(
-      (message) => message.role === 'jarvis' && message.channel === 'voice' && message.model === GPT_LIVE_DEPLOYMENT,
+      (message) => message.role === 'jarvis' && message.channel === 'voice' && message.model === GPT_REALTIME_DEPLOYMENT,
     );
     const hasCrossSurface = recentTurns.some((message) => message.channel !== input.channel) ||
       (includeLiveVoice && input.channel !== 'voice');
@@ -710,7 +710,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         lines.push(`- ${speaker}: ${JSON.stringify(clean.slice(0, MAX_NOTE_MESSAGE_CHARS))}${summarizeToolCalls(message)}`);
       }
       if (includeLiveVoice && recentDirectVoice) {
-        lines.push(`- Jarvis (voice direct / ${GPT_LIVE_DEPLOYMENT}, just spoken): ${JSON.stringify(sanitizePlainText(recentDirectVoice.text).slice(0, MAX_NOTE_MESSAGE_CHARS))}`);
+        lines.push(`- Jarvis (voice direct / ${GPT_REALTIME_DEPLOYMENT}, just spoken): ${JSON.stringify(sanitizePlainText(recentDirectVoice.text).slice(0, MAX_NOTE_MESSAGE_CHARS))}`);
       }
       if (lines.length > 1) notes.push(lines.join('\n'));
     }

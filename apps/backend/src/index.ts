@@ -61,9 +61,9 @@ import {
 } from './voice/relay.js';
 import { createVoiceFrameCaptioner } from './voice/iphone-vision.js';
 import {
-  createFoundryVoiceAgentConnector,
+  createFoundryRealtimeConnector,
   normalizeFoundryProjectEndpoint,
-} from './voice/live-protocol.js';
+} from './voice/realtime-protocol.js';
 import { createArmContainerAppScaler } from './operations/container-app-scale.js';
 import { createArmModelCatalogueReader, fallbackModelCatalogue, routineModel, type ModelCatalogueReader } from './core/model-catalog.js';
 import { createFoundryAgentAdmin } from './core/foundry-agents.js';
@@ -385,7 +385,7 @@ try {
     alertNotifier,
     onAlert: () => nowEventHub.publish({ type: 'refresh' }),
   }) : undefined;
-  const credential = archiveStorageAccount || config.keyVaultUri || config.foundryVoiceAgentName || config.foundryProjectEndpoint ||
+  const credential = archiveStorageAccount || config.keyVaultUri || config.foundryVoiceDeploymentName || config.foundryProjectEndpoint ||
     config.foundryEndpoints || config.foundryAccountResourceId || config.githubAppId || config.googleTimeZone ||
     config.phone || sleepResourceId || config.backendLogs || config.backendLogProbe
     ? new DefaultAzureCredential(managedIdentityClientId
@@ -1299,20 +1299,20 @@ try {
       },
     })
     : undefined;
-  const voiceRelayModule = config.foundryProjectEndpoint && config.foundryVoiceAgentName && credential
+  const voiceRelayModule = config.foundryProjectEndpoint && config.foundryVoiceDeploymentName && credential
     ? createVoiceRelayModule({
       ...(voiceVision ? { vision: voiceVision } : {}),
       ...(visionWatch ? { visionWatch } : {}),
       ...(ownerGreetingContinuity ? { greetingContinuity: ownerGreetingContinuity } : {}),
       startupGreetingEnabled: config.voiceStartupGreetingEnabled,
       ...(config.voiceControlTimingEnabled ? { windowsControlTimingEnabled: true } : {}),
-      ...(config.voiceIncrementalPrepEnabled ? { windowsIncrementalPrepEnabled: true } : {}),
+      ...(config.voiceTranscriptionModel ? { transcriptionModel: config.voiceTranscriptionModel } : {}),
       getToken: async (scope, signal) => {
         const token = await credential.getToken(scope, { abortSignal: signal });
         if (!token) throw new Error('Voice identity unavailable');
         return token.token;
       },
-      connect: createFoundryVoiceAgentConnector(config.foundryProjectEndpoint, config.foundryVoiceAgentName),
+      connect: createFoundryRealtimeConnector(config.foundryProjectEndpoint, config.foundryVoiceDeploymentName),
     })
     : undefined;
   let scheduleOwnerReminderWake: (fireAt: Date) => void = () => {};
@@ -1666,16 +1666,57 @@ try {
       },
     }),
     'foundry.voice': async () => {
-      const configured = Boolean(piGateway && credential &&
-        config.foundryProjectEndpoint && config.foundryVoiceAgentName);
-      return {
-        status: configured ? 'ok' : 'down',
-        details: {
-          configured,
-          engine: 'pi',
-          ...(configured ? {} : { reason: 'active_engine_unconfigured' }),
-        },
-      };
+      const deployment = config.foundryVoiceDeploymentName;
+      const configured = Boolean(credential && config.foundryProjectEndpoint && deployment);
+      if (!configured || !deployment) {
+        return {
+          status: 'down' as const,
+          details: {
+            configured: false,
+            engine: 'realtime',
+            reason: 'active_engine_unconfigured',
+          },
+        };
+      }
+      try {
+        const catalogue = await modelCatalogue.read({ fresh: true });
+        const deploymentAvailable = catalogue.deployments.some(
+          (item) => item.name === deployment && item.capabilities.includes('realtime'),
+        );
+        if (catalogue.source !== 'arm') {
+          return {
+            status: 'unknown' as const,
+            details: {
+              configured: true,
+              engine: 'realtime',
+              deployment,
+              deploymentAvailable,
+              catalogue: 'fallback',
+            },
+          };
+        }
+        return {
+          status: deploymentAvailable ? 'ok' as const : 'down' as const,
+          details: {
+            configured: true,
+            engine: 'realtime',
+            deployment,
+            deploymentAvailable,
+            catalogue: 'live',
+            ...(deploymentAvailable ? {} : { reason: 'voice_deployment_missing' }),
+          },
+        };
+      } catch {
+        return {
+          status: 'degraded' as const,
+          details: {
+            configured: true,
+            engine: 'realtime',
+            deployment,
+            deploymentAvailable: false,
+          },
+        };
+      }
     },
     'foundry.embeddings': () => foundryCapabilityStatus(
       Boolean(config.foundryProjectEndpoint && credential),
@@ -1829,7 +1870,7 @@ try {
     modelCatalogue,
     ...(config.foundryProjectEndpoint && credential ? { foundryAgentAdmin: createFoundryAgentAdmin({
       projectEndpoint: config.foundryProjectEndpoint,
-      managedAgents: [config.pi?.agentName, config.foundryVoiceAgentName].filter((name): name is string => Boolean(name)),
+      managedAgents: [config.pi?.agentName].filter((name): name is string => Boolean(name)),
       getToken: async (scope, signal) => {
         const token = await credential.getToken(scope, { abortSignal: signal });
         if (!token) throw new Error('Foundry identity unavailable');

@@ -26,16 +26,41 @@ async function until(check: () => boolean, label: string, attempts = 200) {
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-describe('GPT-Live graceful termination', () => {
-  it('starts audio without waiting for proactive context and refreshes at the delegated turn boundary', async () => {
+function attachRealtimeHandshake(
+  socket: WebSocket,
+  onEvent?: (event: Record<string, unknown>) => void,
+) {
+  socket.on('message', (data) => {
+    const event = JSON.parse(data.toString()) as Record<string, unknown>;
+    onEvent?.(event);
+    if (event.type === 'session.update') {
+      socket.send(JSON.stringify({
+        type: 'session.updated',
+        event_id: `updated-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+        session: {
+          id: 'rt-session',
+          audio: {
+            input: { format: { type: 'audio/pcm', rate: 24_000 } },
+            output: { format: { type: 'audio/pcm', rate: 24_000 }, voice: 'marin' },
+          },
+        },
+      }));
+    }
+  });
+  socket.send(JSON.stringify({
+    type: 'session.created',
+    event_id: 'created-1',
+    session: { id: 'rt-session' },
+  }));
+}
+
+describe('GA GPT-Realtime 2.1 graceful termination and startup lifecycle', () => {
+  it('starts audio without waiting for proactive context and refreshes at the ask_jarvis turn boundary', async () => {
     const upstream = new WebSocketServer({ port: 0 });
     const sockets: WebSocket[] = [];
     upstream.on('connection', (socket) => {
       sockets.push(socket);
-      socket.send(JSON.stringify({
-        type: 'session.started',
-        session: { id: 'live-session', audio: { format: { type: 'audio/pcm', rate: 24_000 } } },
-      }));
+      attachRealtimeHandshake(socket);
     });
     await new Promise<void>(resolve => upstream.once('listening', resolve));
     const upstreamUrl = `ws://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
@@ -117,43 +142,39 @@ describe('GPT-Live graceful termination', () => {
     );
     startupRead.resolve('Earlier suggestion.');
     sockets[0]!.send(JSON.stringify({
-      type: 'session.input_transcript.delta',
+      type: 'conversation.item.input_audio_transcription.completed',
       event_id: 'input-1',
-      delta: 'Do that',
-      start_ms: 0,
-      end_ms: 100,
+      item_id: 'item-1',
+      transcript: 'Do that',
     }));
     sockets[0]!.send(JSON.stringify({
-      type: 'session.delegation.created',
-      event_id: 'delegation-1',
-      offset_ms: 100,
-      delegation: { id: 'delegate-1', target: 'client' },
+      type: 'response.function_call_arguments.done',
+      event_id: 'call-1',
+      call_id: 'call_do_that',
+      name: 'ask_jarvis',
+      arguments: JSON.stringify({ request: 'Do that' }),
     }));
-    // The delegated turn is sent after 1.5 s without new transcript, so it needs more than the default second.
-    await until(() => inputs.length === 1, 'native delegated PI turn', 600);
+    await until(() => inputs.length === 1, 'ask_jarvis PI turn', 600);
     expect(reads).toBeGreaterThanOrEqual(2);
     expect(inputs[0]).toMatchObject({
       text: 'Do that',
       channel: 'voice',
       proactiveContext: 'Latest suggestion and evidence.',
-    }, 10_000);
+    });
   });
 
-  it('waits for session.closed usage before reporting a clean client end', async () => {
+  it('finalizes cleanly on client End, persists token usage from response.done, and acknowledges jarvis.session.ended', async () => {
     const upstream = new WebSocketServer({ port: 0 });
     const upstreamEvents: Record<string, unknown>[] = [];
     const sockets: WebSocket[] = [];
     upstream.on('connection', (socket) => {
       sockets.push(socket);
-      socket.on('message', (data) => upstreamEvents.push(JSON.parse(data.toString()) as Record<string, unknown>));
-      socket.send(JSON.stringify({
-        type: 'session.started',
-        session: { id: 'live-session', audio: { format: { type: 'audio/pcm', rate: 24_000 } } },
-      }));
+      attachRealtimeHandshake(socket, (event) => upstreamEvents.push(event));
     });
     await new Promise<void>(resolve => upstream.once('listening', resolve));
     const upstreamUrl = `ws://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
     let endedUsage: { providerVoiceSeconds?: number; allowWallClockFallback: boolean } | undefined;
+    const recordedUsage: Array<Record<string, unknown>> = [];
     const store = {
       createSession: async () => ({
         id: '7', channel: 'voice', language: 'en', startedAt: new Date(), endedAt: null,
@@ -165,6 +186,14 @@ describe('GPT-Live graceful termination', () => {
         endedUsage = usage;
         return true;
       },
+      addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => ({
+        id: 'msg-1',
+        sessionId: input.sessionId,
+        role: input.role,
+        text: input.text,
+        model: input.model,
+        at: new Date(),
+      } as ConversationMessage),
     } as unknown as ConversationStore;
     const agent: PiVoiceAgent = {
       warm: async () => undefined,
@@ -180,6 +209,9 @@ describe('GPT-Live graceful termination', () => {
           displayName: 'Dan',
         }),
         conversationStore: store,
+        usageStore: {
+          recordFoundryUsage: async (entry) => { recordedUsage.push(entry as unknown as Record<string, unknown>); },
+        } as never,
         piAgent: agent,
         modules: [createVoiceRelayModule({
           getToken: async () => 'token',
@@ -206,41 +238,37 @@ describe('GPT-Live graceful termination', () => {
       () => received.some(event => event.type === 'jarvis.session.ready') && sockets.length === 1,
       'voice readiness',
     );
+    sockets[0]!.send(JSON.stringify({
+      type: 'response.done',
+      event_id: 'done-1',
+      response: {
+        id: 'resp-1',
+        status: 'completed',
+        usage: { input_tokens: 150, output_tokens: 40 },
+      },
+    }));
+    await until(() => recordedUsage.length === 1, 'realtime token usage recorded');
+    expect(recordedUsage[0]).toMatchObject({
+      role: 'voice',
+      model: 'gpt-realtime-2.1',
+      inputTokens: 150,
+      outputTokens: 40,
+    });
     browser.send(JSON.stringify({ type: 'jarvis.session.end' }));
-    await until(
-      () => upstreamEvents.some(event => event.type === 'session.close'),
-      'native session close',
-    );
-    expect(received.some(event => event.type === 'jarvis.session.ended')).toBe(false);
-
-    sockets[0]!.send(JSON.stringify({
-      type: 'session.usage.updated',
-      event_id: 'usage-1',
-      usage: { seconds: 7 },
-    }));
-    sockets[0]!.send(JSON.stringify({
-      type: 'session.closed',
-      event_id: 'closed-1',
-      usage: { seconds: 9.5 },
-    }));
     await until(
       () => received.some(event => event.type === 'jarvis.session.ended') && endedUsage !== undefined,
       'persisted final termination',
     );
-    expect(endedUsage).toEqual({ providerVoiceSeconds: 9.5, allowWallClockFallback: true });
+    expect(endedUsage).toEqual({ allowWallClockFallback: true });
+    expect(upstreamEvents.some(event => event.type === 'session.update')).toBe(true);
   });
 
-  it('retries and does not invent wall-clock success when the provider closes before session.closed', async () => {
+  it('retries and does not invent wall-clock success when the provider disconnects unexpectedly', async () => {
     const upstream = new WebSocketServer({ port: 0 });
-    const upstreamEvents: Record<string, unknown>[] = [];
     const sockets: WebSocket[] = [];
     upstream.on('connection', (socket) => {
       sockets.push(socket);
-      socket.on('message', (data) => upstreamEvents.push(JSON.parse(data.toString()) as Record<string, unknown>));
-      socket.send(JSON.stringify({
-        type: 'session.started',
-        session: { id: 'live-session' },
-      }));
+      attachRealtimeHandshake(socket);
     });
     await new Promise<void>(resolve => upstream.once('listening', resolve));
     const upstreamUrl = `ws://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
@@ -293,16 +321,11 @@ describe('GPT-Live graceful termination', () => {
       () => received.some(event => event.type === 'jarvis.session.ready') && sockets.length === 1,
       'voice readiness',
     );
-    browser.send(JSON.stringify({ type: 'jarvis.session.end' }));
-    await until(
-      () => upstreamEvents.some(event => event.type === 'session.close'),
-      'native session close',
-    );
-    sockets[0]!.close(1011, 'lost before terminal');
+    sockets[0]!.close(1011, 'upstream drop');
     await until(
       () => endedUsage !== undefined &&
         received.some(event => event.type === 'jarvis.session.failed' && event.retryable === true),
-      'retryable close without a terminal event',
+      'retryable close on unexpected upstream drop',
     );
     expect(received.some(event => event.type === 'jarvis.session.ended')).toBe(false);
     expect(received).toContainEqual(expect.objectContaining({
@@ -312,7 +335,7 @@ describe('GPT-Live graceful termination', () => {
     expect(endedUsage).toEqual({ allowWallClockFallback: false });
   });
 
-  it('fails a connecting End without enqueueing native session.close', async () => {
+  it('fails a connecting End without inventing wall-clock usage', async () => {
     const upstream = new WebSocketServer({ port: 0 });
     const upstreamEvents: Record<string, unknown>[] = [];
     const sockets: WebSocket[] = [];
@@ -378,22 +401,16 @@ describe('GPT-Live graceful termination', () => {
           event.closeCode === 1011 && event.retryable === true),
       'connecting End failure',
     );
-    expect(upstreamEvents.some(event => event.type === 'session.close')).toBe(false);
     expect(received.some(event => event.type === 'jarvis.session.ended')).toBe(false);
     expect(endedUsage).toEqual({ allowWallClockFallback: false });
   });
 
-  it('turns cleanup failure after provider close into 1011 without an Ended acknowledgement', async () => {
+  it('turns cleanup failure on End into 1011 without an Ended acknowledgement', async () => {
     const upstream = new WebSocketServer({ port: 0 });
-    const upstreamEvents: Record<string, unknown>[] = [];
     const sockets: WebSocket[] = [];
     upstream.on('connection', (socket) => {
       sockets.push(socket);
-      socket.on('message', (data) => upstreamEvents.push(JSON.parse(data.toString()) as Record<string, unknown>));
-      socket.send(JSON.stringify({
-        type: 'session.started',
-        session: { id: 'live-session', audio: { format: { type: 'audio/pcm', rate: 24_000 } } },
-      }));
+      attachRealtimeHandshake(socket);
     });
     await new Promise<void>(resolve => upstream.once('listening', resolve));
     const upstreamUrl = `ws://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
@@ -446,17 +463,8 @@ describe('GPT-Live graceful termination', () => {
       () => received.some(event => event.type === 'jarvis.session.ready') && sockets.length === 1,
       'voice readiness',
     );
-    browser.send(JSON.stringify({ type: 'jarvis.session.end' }));
-    await until(
-      () => upstreamEvents.some(event => event.type === 'session.close'),
-      'native close before cleanup failure',
-    );
     const closed = new Promise<number>(resolve => browser.once('close', resolve));
-    sockets[0]!.send(JSON.stringify({
-      type: 'session.closed',
-      event_id: 'closed-cleanup-failure',
-      usage: { seconds: 4 },
-    }));
+    browser.send(JSON.stringify({ type: 'jarvis.session.end' }));
     await until(
       () => cleanupUsage !== undefined &&
         received.some(event => event.type === 'jarvis.session.failed' &&
@@ -464,13 +472,12 @@ describe('GPT-Live graceful termination', () => {
       'cleanup failure acknowledgement',
     );
     expect(await closed).toBe(1011);
-    // Both peers must finish closing before the fixture starts a separate service shutdown.
     await until(() => app.websocketServer.clients.size === 0, 'relay close handshake');
     expect(received.some(event => event.type === 'jarvis.session.ended')).toBe(false);
-    expect(cleanupUsage).toEqual({ providerVoiceSeconds: 4, allowWallClockFallback: true });
+    expect(cleanupUsage).toEqual({ allowWallClockFallback: true });
   });
 
-  it('fails pre-connect End when session.close cannot be enqueued', async () => {
+  it('fails pre-connect End cleanly without wall-clock usage', async () => {
     let endedUsage: { providerVoiceSeconds?: number; allowWallClockFallback: boolean } | undefined;
     const store = {
       createSession: async () => ({

@@ -1,4 +1,4 @@
-"""Provision PI and its GPT-Live voice front end from the files in agents/pi.
+"""Provision PI and verify the GA GPT-Realtime 2.1 voice deployment from the files in agents/pi.
 
 Runs in the Deploy workflow with the deployment identity. It creates the Jarvis skills, a Foundry project connection
 that holds the MCP secret (Foundry refuses credentials in an MCP tool's own headers), then one prompt agent version
@@ -11,8 +11,10 @@ exist. Afterwards this script never compares, verifies or restores the text; whe
 settings) needs a new version, the new version carries forward the text of the version that serves traffic (the pinned
 version, otherwise the latest).
 
-The voice agent `jarvis-pi-live` is owned the same way: Foundry owns its instructions, voice and greeting. This script creates its first
-version from the files in agents/pi once, and afterwards only verifies the technical contract the backend relay depends on.
+Voice runs directly on the GA Azure OpenAI GPT-Realtime 2.1 deployment (`gpt-realtime-2.1`, model version `2026-07-07`)
+provisioned by `infra/main.bicep`. This script verifies that deployment is active and configures the backend voice
+settings (`JARVIS_VOICE_DEPLOYMENT_NAME`, `JARVIS_VOICE_STARTUP_GREETING`) without deleting any live deployments or
+legacy Foundry agents.
 
 Reach: the full GitHub MCP server and the Azure MCP server (Contributor on the Jarvis resource group, scale to zero) are
 attached when their inputs exist. Neither is a harness tool: listing every tool of every server in each turn cost seconds and
@@ -42,22 +44,20 @@ PI = ROOT / "agents" / "pi"
 # The harness needs MicrosoftCopilot; skills need Skills. A skill reference in an agent definition needs both.
 AGENT_FEATURES = "MicrosoftCopilot=V1Preview,Skills=V1Preview"
 SKILL_FEATURES = "Skills=V1Preview"
-VOICE_FEATURES = "VoiceAgents=V1Preview"
 # Values that must never reach a log, even when Foundry echoes part of the request back in its error message.
 REDACT: list[str] = []
 SECRET_NAME = "pi-mcp-secret"
 GITHUB_SECRET_NAME = "pi-github-token"
 # Settings the backend only has while the owner has provided the input behind them.
 MANAGED_OPTIONAL_ENV = ("JARVIS_PI_GITHUB_TOKEN", "JARVIS_PI_GITHUB_FP", "JARVIS_PI_AZURE_MCP_URL", "JARVIS_PI_AZURE_MCP_CLIENT_ID")
+OBSOLETE_VOICE_ENV = ("JARVIS_VOICE_AGENT_NAME", "JARVIS_VOICE_INCREMENTAL_PREP_ENABLED")
 ARM = "https://management.azure.com"
 CONNECTIONS_API = "2025-04-01-preview"
 FINGERPRINT_KEY = "jarvis_pi_fingerprint"
 GITHUB_TOKEN_PATTERN = re.compile(r"github_pat_[A-Za-z0-9_]{50,255}")
 UUID_PATTERN = re.compile(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
-VOICE_FINGERPRINT_KEY = "jarvis_pi_voice_fingerprint"
 VOICE_AUDIO_FORMAT = {"type": "audio/pcm", "rate": 24000}
 DEPLOYMENTS_API = "2024-10-01"
-REPLACED_VOICE_DEPLOYMENTS = ("gpt-realtime-2.1", "gpt-realtime-2.1-mini")
 
 
 class Blocked(Exception):
@@ -90,34 +90,22 @@ def load_spec() -> dict:
     return spec
 
 
-def load_voice_spec() -> tuple[dict, str, dict]:
+def load_voice_spec() -> dict:
     spec = json.loads((PI / "voice-definition.json").read_text(encoding="utf-8"))
-    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", spec["agentName"]) is not None, "voice_agent_name_invalid")
-    require(spec["model"] == "gpt-live-1", "voice_model_invalid")
-    require(spec["modelVersion"] == "2026-09-10", "voice_model_version_invalid")
-    require(spec["sku"] == "GlobalStandard" and spec["capacity"] == 10, "voice_deployment_sku_invalid")
-    require(spec["delegation"] == {"type": "client"}, "voice_delegation_invalid")
+    require(spec.get("deploymentName") == "gpt-realtime-2.1", "voice_deployment_name_invalid")
+    require(spec.get("model") == "gpt-realtime-2.1", "voice_model_invalid")
+    require(spec.get("modelVersion") == "2026-07-07", "voice_model_version_invalid")
+    require(spec.get("sku") == "GlobalStandard" and spec.get("capacity") == 10, "voice_deployment_sku_invalid")
     require(type(spec.get("backendStartupGreeting")) is bool, "voice_startup_greeting_invalid")
-    audio = spec["audio"]
-    # The format is a contract with the relay. The output voice only seeds a first version; Foundry owns it after that.
+    audio = spec.get("audio")
     require(isinstance(audio, dict) and audio.get("format") == VOICE_AUDIO_FORMAT, "voice_audio_invalid")
     output = audio.get("output")
-    require(isinstance(output, dict) and isinstance(output.get("voice"), str) and output["voice"].strip() != "", "voice_audio_invalid")
-    instructions_file = spec["instructionsFile"]
-    require(re.fullmatch(r"[A-Za-z0-9._-]+\.md", instructions_file) is not None, "voice_instructions_file_invalid")
-    instructions = (PI / instructions_file).read_text(encoding="utf-8").strip() + "\n"
-    definition = {
-        "kind": "voice",
-        "sub_protocol": "live",
-        "model_type": "self_deployed",
-        "model": spec["model"],
-        "instructions": instructions,
-        "audio": audio,
-        "delegation": spec["delegation"],
-        # Seed only: Foundry owns store afterwards (the portal saves new versions with true).
-        "store": spec["store"],
-    }
-    return spec, instructions, definition
+    require(isinstance(output, dict) and output.get("voice") == "marin", "voice_audio_invalid")
+    instructions_file = spec.get("instructionsFile")
+    require(isinstance(instructions_file, str) and re.fullmatch(r"[A-Za-z0-9._-]+\.md", instructions_file) is not None,
+            "voice_instructions_file_invalid")
+    require((PI / instructions_file).read_text(encoding="utf-8").strip() != "", "voice_instructions_empty")
+    return spec
 
 
 def instructions_text() -> str:
@@ -365,27 +353,32 @@ def configure_voice_backend(
     app: str,
     group: str,
     subscription: str,
-    voice_agent_name: str,
+    voice_deployment_name: str,
     startup_greeting: bool,
 ) -> str:
+    require(voice_deployment_name == "gpt-realtime-2.1", "voice_deployment_name_invalid")
     require(type(startup_greeting) is bool, "voice_startup_greeting_invalid")
     env = json.loads(shell("az", "containerapp", "show", "--name", app, "--resource-group", group, "--subscription", subscription,
                            "--query", "properties.template.containers[0].env", "--only-show-errors", "--output", "json"))
     current = {item["name"]: item.get("value") for item in (env or [])}
     desired = {
-        "JARVIS_VOICE_AGENT_NAME": voice_agent_name,
+        "JARVIS_VOICE_DEPLOYMENT_NAME": voice_deployment_name,
         "JARVIS_VOICE_STARTUP_GREETING": "true" if startup_greeting else "false",
     }
-    if any(current.get(key) != value for key, value in desired.items()):
-        shell(
+    obsolete = [key for key in OBSOLETE_VOICE_ENV if key in current]
+    if obsolete or any(current.get(key) != value for key, value in desired.items()):
+        command = [
             "az", "containerapp", "update", "--name", app, "--resource-group", group, "--subscription", subscription,
             "--set-env-vars", *[f"{key}={value}" for key, value in desired.items()],
-            "--only-show-errors", "--output", "none",
-        )
+        ]
+        if obsolete:
+            command += ["--remove-env-vars", *obsolete]
+        shell(*command, "--only-show-errors", "--output", "none")
     return wait_ready(app, group, subscription)
 
 
 def arm_deployment_request(method: str, account: str, name: str, group: str, subscription: str) -> dict | None:
+    require(method == "GET", "arm_deployment_method_unsupported")
     path = (
         f"/subscriptions/{subscription}/resourceGroups/{group}/providers/"
         f"Microsoft.CognitiveServices/accounts/{account}/deployments/{quote(name, safe='')}"
@@ -407,22 +400,6 @@ def arm_deployment_request(method: str, account: str, name: str, group: str, sub
             f"arm_{method.lower()}_failed:{name}:{classify(result.stderr)}" + describe_error(result.stderr),
         )
     return json.loads(result.stdout) if result.stdout.strip() else {}
-
-
-def delete_replaced_voice_deployments(account: str, group: str, subscription: str) -> list[str]:
-    removed: list[str] = []
-    for name in REPLACED_VOICE_DEPLOYMENTS:
-        if arm_deployment_request("GET", account, name, group, subscription) is None:
-            continue
-        arm_deployment_request("DELETE", account, name, group, subscription)
-        for _ in range(60):
-            if arm_deployment_request("GET", account, name, group, subscription) is None:
-                removed.append(name)
-                break
-            time.sleep(5)
-        else:
-            raise Blocked(f"arm_delete_incomplete:{name}")
-    return removed
 
 
 def ensure_skills(azure: Az, skills: list[dict], existing_fingerprint_matches: bool, versions: dict[str, str]) -> None:
@@ -561,31 +538,8 @@ def verify(readback: dict, spec: dict) -> None:
         require(mcp[label].get("project_connection_id") == connection and not mcp[label].get("headers"), "readback_mcp_connection_mismatch")
 
 
-def voice_contract(spec: dict) -> dict:
-    """The part of the voice agent's definition the backend relay depends on. Everything else is owned in Foundry."""
-    return {
-        "kind": "voice",
-        "sub_protocol": "live",
-        "model_type": "self_deployed",
-        "model": spec["model"],
-        "audio_format": VOICE_AUDIO_FORMAT,
-        "delegation": spec["delegation"],
-    }
-
-
-def verify_voice_agent(readback: dict, spec: dict) -> None:
-    """Fail on drift in the technical contract. Instructions, voice, greeting, store and the rest are never read."""
-    require(readback.get("status") == "active", "voice_agent_not_active")
-    actual = readback.get("definition") or {}
-    wanted = voice_contract(spec)
-    for key in ("kind", "sub_protocol", "model_type", "model", "delegation"):
-        require(actual.get(key) == wanted[key], f"voice_readback_{key}_mismatch")
-    audio = actual.get("audio")
-    require(isinstance(audio, dict) and audio.get("format") == wanted["audio_format"], "voice_readback_audio_format_mismatch")
-
-
 def verify_voice_deployment(deployment: dict | None, spec: dict) -> None:
-    require(deployment is not None and deployment.get("name") == spec["model"], "voice_deployment_missing")
+    require(deployment is not None and deployment.get("name") == spec["deploymentName"], "voice_deployment_missing")
     properties = deployment.get("properties") or {}
     model = properties.get("model") or {}
     sku = deployment.get("sku") or {}
@@ -626,11 +580,6 @@ def effective_version(azure: Az, name: str, features: str | None, unknown_code: 
     return version, bool(rules)
 
 
-def effective_voice_version(azure: Az, name: str) -> str | None:
-    found = effective_version(azure, name, VOICE_FEATURES, "voice_agent_version_unknown")
-    return None if found is None else found[0]
-
-
 def effective_state(azure: Az, name: str) -> dict | None:
     """What the serving version of the main agent holds. None when the agent does not exist yet."""
     found = effective_version(azure, name, None, "agent_version_unknown")
@@ -657,52 +606,33 @@ def require_effective(azure: Az, name: str, version: str | None, instructions: s
         require(now is not None and now["version"] == version and now["instructions"] == instructions, "agent_changed_during_deploy")
 
 
-def provision_voice_agent(
-    azure: Az,
+def verify_voice_readiness(
     spec: dict,
-    definition: dict,
     account: str,
     group: str,
     subscription: str,
 ) -> dict:
-    """Seed the voice agent once; afterwards only verify the technical contract.
+    """Verify that the GA GPT-Realtime 2.1 deployment provisioned by infra/main.bicep is active.
 
-    Instructions, voice and greeting are edited in Foundry. An existing agent is never given a new version, never re-pinned
-    and never auto-fixed: drift fails with a reason code.
+    Never creates or deletes Azure deployments or legacy Foundry voice agents.
     """
-    name = spec["agentName"]
     verify_voice_deployment(
-        arm_deployment_request("GET", account, spec["model"], group, subscription),
+        arm_deployment_request("GET", account, spec["deploymentName"], group, subscription),
         spec,
     )
-    existing = effective_voice_version(azure, name)
-    if existing is not None:
-        verify_voice_agent(azure.rest("GET", f"/agents/{name}/versions/{existing}", features=VOICE_FEATURES), spec)
-        return {"agent": name, "version": existing, "created": False, "model": spec["model"]}
-    version = as_version(azure.rest(
-        "POST",
-        f"/agents/{name}/versions",
-        {"metadata": {VOICE_FINGERPRINT_KEY: sha256(canonical(voice_contract(spec)))}, "definition": definition},
-        features=VOICE_FEATURES,
-    ).get("version"))
-    require(
-        isinstance(version, str)
-        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", version) is not None,
-        "voice_agent_version_unknown",
-    )
-    verify_voice_agent(wait_active(azure, name, version, VOICE_FEATURES), spec)
-    pin(azure, name, version, VOICE_FEATURES)
-    pinned = current_state(azure, name, VOICE_FEATURES)
-    require(
-        bool(pinned and pinned["pinned"] == version and pinned.get("status") == "active"),
-        "voice_agent_not_pinned",
-    )
-    return {"agent": name, "version": version, "created": True, "model": spec["model"]}
+    return {
+        "deployment": spec["deploymentName"],
+        "model": spec["model"],
+        "modelVersion": spec["modelVersion"],
+        "sku": spec["sku"],
+        "capacity": spec["capacity"],
+        "startupGreeting": spec["backendStartupGreeting"],
+    }
 
 
 def provision(args: argparse.Namespace) -> dict:
     spec = load_spec()
-    voice_spec, _voice_instructions, voice_definition = load_voice_spec()
+    voice_spec = load_voice_spec()
     name = spec["agentName"]
     skills = [parse_skill(skill) for skill in spec["skills"]]
     experiment = getattr(args, "experiment", "none") or "none"
@@ -762,10 +692,8 @@ def provision(args: argparse.Namespace) -> dict:
         require_effective(foundry, name, serving, instructions)
         pin(foundry, name, version)
         created = True
-    voice = provision_voice_agent(
-        foundry,
+    voice = verify_voice_readiness(
         voice_spec,
-        voice_definition,
         args.foundry_account,
         args.resource_group,
         args.subscription,
@@ -774,20 +702,14 @@ def provision(args: argparse.Namespace) -> dict:
         args.backend_app,
         args.resource_group,
         args.subscription,
-        voice_spec["agentName"],
+        voice_spec["deploymentName"],
         voice_spec["backendStartupGreeting"],
-    )
-    removed = delete_replaced_voice_deployments(
-        args.foundry_account,
-        args.resource_group,
-        args.subscription,
     )
     return {
         **result,
         "version": version,
         "created": created,
-        "voiceAgent": voice,
-        "replacedVoiceDeploymentsDeleted": removed,
+        "voiceDeployment": voice,
         "backendRevision": backend_revision,
     }
 

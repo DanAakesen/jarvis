@@ -1,7 +1,7 @@
 {
-  "agentName": "jarvis-pi-live",
-  "model": "gpt-live-1",
-  "modelVersion": "2026-09-10",
+  "deploymentName": "gpt-realtime-2.1",
+  "model": "gpt-realtime-2.1",
+  "modelVersion": "2026-07-07",
   "sku": "GlobalStandard",
   "capacity": 10,
   "instructionsFile": "voice-instructions.md",
@@ -14,9 +14,5 @@
     "output": {
       "voice": "marin"
     }
-  },
-  "delegation": {
-    "type": "client"
-  },
-  "store": false
+  }
 }

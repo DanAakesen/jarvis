@@ -74,8 +74,8 @@ const roleCoverage: UsageRoleCoverage[] = [
   {
     role: 'voice',
     usageStatus: 'measured',
-    costStatus: 'estimated',
-    note: 'Foundry-reported model tokens; list-price costs are estimates, not provider invoices.',
+    costStatus: 'unverified',
+    note: 'Foundry-reported GPT-Realtime 2.1 tokens and session duration are measured; realtime audio/text token list rates are not yet verified.',
   },
   {
     role: 'vision',

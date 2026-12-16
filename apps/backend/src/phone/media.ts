@@ -1,7 +1,14 @@
 import { createOutboundAudioData } from '@azure/communication-call-automation';
 import WebSocket, { type RawData } from 'ws';
 import type { FastifyRequest } from 'fastify';
-import { parseVoiceEvent, validPcm24Base64 } from '../voice/live-protocol.js';
+import {
+  buildRealtimeSessionUpdate,
+  FOUNDRY_VOICE_SCOPE,
+  GPT_REALTIME_DEPLOYMENT,
+  isCompatibleRealtimeSessionFormat,
+  parseVoiceEvent,
+  validPcm24Base64,
+} from '../voice/realtime-protocol.js';
 
 const MAX_MEDIA_MESSAGE_BYTES = 1_048_576;
 const MAX_PCM_BYTES = 512_000;
@@ -18,6 +25,7 @@ export interface PhoneMediaRelayOptions {
   readonly request: FastifyRequest;
   readonly getToken: (scope: string, signal: AbortSignal) => Promise<string>;
   readonly connect: (token: string, signal: AbortSignal, agentSessionId?: string) => WebSocket;
+  readonly transcriptionModel?: string;
 }
 
 function size(data: RawData): number {
@@ -55,6 +63,7 @@ export function bridgePhoneMedia({
   request,
   getToken,
   connect,
+  transcriptionModel,
 }: PhoneMediaRelayOptions): () => void {
   const controller = new AbortController();
   let upstream: WebSocket | undefined;
@@ -97,7 +106,7 @@ export function bridgePhoneMedia({
         sessionId: access.sessionId,
         role,
         text: transcript.trim(),
-        model: null,
+        model: role === 'jarvis' ? GPT_REALTIME_DEPLOYMENT : null,
         ...(role === 'dan' ? { sourceItemId: itemId } : {}),
       });
       if (!message) throw new Error('Phone transcript was not stored');
@@ -140,7 +149,7 @@ export function bridgePhoneMedia({
         return;
       }
       if (upstreamReady) {
-        sendUpstream({ type: 'session.input_audio.append', audio });
+        sendUpstream({ type: 'input_audio_buffer.append', audio });
       } else {
         queuedAudioBytes += Buffer.byteLength(audio, 'base64');
         if (queuedAudioBytes > MAX_PCM_BYTES) {
@@ -159,7 +168,7 @@ export function bridgePhoneMedia({
 
   void (async () => {
     try {
-      const token = await getToken('https://ai.azure.com/.default', controller.signal);
+      const token = await getToken(FOUNDRY_VOICE_SCOPE, controller.signal);
       if (closed) return;
       upstream = connect(token, controller.signal, `phone_${access.sessionId}`);
       upstream.on('message', (data, binary) => {
@@ -168,44 +177,85 @@ export function bridgePhoneMedia({
           return;
         }
         const event = parseVoiceEvent(data as Buffer, binary);
-        if (!event) return;
-        if (event.type === 'session.started') {
-          upstreamReady = true;
-          for (const audio of queuedAudio.splice(0)) {
-            queuedAudioBytes -= Buffer.byteLength(audio, 'base64');
-            sendUpstream({ type: 'session.input_audio.append', audio });
+        if (!event || typeof event.type !== 'string') return;
+        if (event.type === 'session.created') {
+          sendUpstream(buildRealtimeSessionUpdate({
+            language: 'en',
+            windowsControlAvailable: false,
+            phoneMode: true,
+            ...(transcriptionModel ? { transcriptionModel } : {}),
+          }));
+          return;
+        }
+        if (event.type === 'session.updated') {
+          if (!isCompatibleRealtimeSessionFormat(event)) {
+            end(1011, 'Voice audio format conflicted with the provisioned format');
+            return;
+          }
+          if (!upstreamReady) {
+            upstreamReady = true;
+            for (const audio of queuedAudio.splice(0)) {
+              queuedAudioBytes -= Buffer.byteLength(audio, 'base64');
+              sendUpstream({ type: 'input_audio_buffer.append', audio });
+            }
           }
           return;
         }
-        if (event.type === 'session.input_transcript.delta' && typeof event.delta === 'string') {
+        if (event.type === 'conversation.item.input_audio_transcription.completed') {
+          clearTimeout(inputTimer);
+          inputText = '';
+          const itemId = typeof event.item_id === 'string'
+            ? event.item_id
+            : `phone_input_${access.sessionId}_${Date.now()}`;
+          saveTranscript('dan', itemId, event.transcript);
+          return;
+        }
+        if (event.type === 'conversation.item.input_audio_transcription.delta' && typeof event.delta === 'string') {
           inputText += event.delta;
           clearTimeout(inputTimer);
           inputTimer = setTimeout(() => {
-            const text = inputText;
+            const transcript = inputText;
             inputText = '';
-            saveTranscript('dan', `phone_input_${access.sessionId}_${Date.now()}`, text);
+            saveTranscript('dan', `phone_input_${access.sessionId}_${Date.now()}`, transcript);
           }, 600);
           inputTimer.unref();
           return;
         }
-        if (event.type === 'session.output_transcript.delta' && typeof event.delta === 'string') {
+        if (event.type === 'response.output_audio_transcript.done') {
+          clearTimeout(outputTimer);
+          outputText = '';
+          const itemId = typeof event.item_id === 'string'
+            ? event.item_id
+            : `phone_output_${access.sessionId}_${Date.now()}`;
+          saveTranscript('jarvis', itemId, event.transcript);
+          return;
+        }
+        if (event.type === 'response.output_audio_transcript.delta' && typeof event.delta === 'string') {
           outputText += event.delta;
           clearTimeout(outputTimer);
           outputTimer = setTimeout(() => {
-            const text = outputText;
+            const transcript = outputText;
             outputText = '';
-            saveTranscript('jarvis', `phone_output_${access.sessionId}_${Date.now()}`, text);
+            saveTranscript('jarvis', `phone_output_${access.sessionId}_${Date.now()}`, transcript);
           }, 600);
           outputTimer.unref();
           return;
         }
-        if (event.type === 'session.output_audio.delta' &&
+        if (event.type === 'response.output_audio.delta' &&
             validPcm24Base64(event.delta, MAX_PCM_BYTES) && browser.readyState === WebSocket.OPEN) {
           browser.send(createOutboundAudioData(event.delta));
+          return;
         }
-        if (event.type === 'session.delegation.created') end(1011, 'Phone client delegation is unavailable');
-        if (event.type === 'session.closed') end(1000, 'Voice session ended');
-        if (event.type === 'error') end(1011, 'Voice session failed');
+        if (event.type === 'response.function_call_arguments.done') {
+          end(1011, 'Phone tool execution is unavailable');
+          return;
+        }
+        if (event.type === 'error') {
+          const body = typeof event.error === 'object' && event.error !== null && !Array.isArray(event.error)
+            ? event.error as Record<string, unknown> : event;
+          if (body.code === 'response_cancel_not_active') return;
+          end(1011, 'Voice session failed');
+        }
       });
       upstream.once('error', () => {
         if (closed) return;

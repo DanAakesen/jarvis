@@ -2,11 +2,11 @@ import type { ConversationLanguage } from '../core/conversation-store.js';
 import type { OwnerGreetingContinuity, VoiceStartupGreetingPlan } from '../pi/greeting-continuity.js';
 
 export interface VoiceStartupGreetingController {
-  /** Called immediately when GPT-Live emits `session.started`. Never blocks or introduces artificial delay. */
+  /** Called immediately when GPT-Realtime 2.1 confirms `session.updated`. Never blocks or introduces artificial delay. */
   onSessionStarted(sessionId?: string): void;
   /** Stops an unsent startup read when output begins, preserving any sent plan awaiting rendered transcript evidence. */
   cancelPendingSend(): void;
-  /** Cancels both unsent reads and any unrendered startup commentary because Dan started speaking or delegated. */
+  /** Cancels both unsent reads and any unrendered startup greeting because Dan started speaking or invoked a tool. */
   onOwnerInput(): void;
   /**
    * Confirms startup greeting delivery using actual rendered direct Voice transcript evidence.
@@ -18,10 +18,9 @@ export interface VoiceStartupGreetingController {
 }
 
 /**
- * Coordinates one protocol-compliant opening commentary (`session.commentary.append` with `delegation_id: null`)
- * when backend Voice startup greeting is enabled alongside the live Foundry `jarvis-pi-live` instruction contract.
- * Starts the bounded local SQL briefing read in parallel with session setup so `session.started` adds zero delay,
- * skips delivery if GPT-Live already started speaking or Dan already spoke/delegated, and records continuity only
+ * Coordinates one opening spoken greeting when backend Voice startup greeting is enabled on GPT-Realtime 2.1.
+ * Starts the bounded local SQL briefing read in parallel with session setup so `session.updated` adds zero delay,
+ * skips delivery if Realtime already started speaking or Dan already spoke, and records continuity only
  * after actual rendered direct Voice transcript evidence arrives.
  */
 export function createVoiceStartupGreeting(options: {

@@ -4,7 +4,7 @@ import { ConfigurationError } from './configuration-error.js';
 import { defaultWebSearchDailyCreditCap, defaultWebSearchMonthlyCreditCap } from './core/web-search.js';
 import { loadBackendLogsConfig, type BackendLogsConfig } from './operations/backend-logs.js';
 import { loadBackendLogProbeConfig, type BackendLogProbeConfig } from './operations/backend-log-authorization.js';
-import { JARVIS_VOICE_AGENT_NAME, normalizeFoundryProjectEndpoint } from './voice/live-protocol.js';
+import { GPT_REALTIME_DEPLOYMENT, normalizeFoundryProjectEndpoint } from './voice/realtime-protocol.js';
 export { ConfigurationError } from './configuration-error.js';
 
 export interface BackendConfig {
@@ -15,7 +15,8 @@ export interface BackendConfig {
   backendLogs?: BackendLogsConfig;
   backendLogProbe?: BackendLogProbeConfig;
   keyVaultUri?: string;
-  foundryVoiceAgentName?: string;
+  foundryVoiceDeploymentName?: string;
+  voiceTranscriptionModel?: string;
   foundryEndpoints?: {
     admin: string;
     runtime: string;
@@ -50,12 +51,10 @@ export interface BackendConfig {
   inboxNudgesEnabled: boolean;
   /** Owner session tokens (JARVIS_OWNER_SESSION_ENABLED). False keeps the backend accepting Entra tokens only. */
   ownerSessionEnabled: boolean;
-  /** Backend Voice startup greeting commentary (`JARVIS_VOICE_STARTUP_GREETING === 'true'`). Keep false until live Foundry `jarvis-pi-live` removes its unconditional auto-greeting. */
+  /** Backend Voice startup greeting announcement (`JARVIS_VOICE_STARTUP_GREETING === 'true'`). */
   voiceStartupGreetingEnabled: boolean;
   /** P0 Windows Voice control timing v1 (JARVIS_VOICE_CONTROL_TIMING_ENABLED). Default true; set false to roll back. */
   voiceControlTimingEnabled: boolean;
-  /** Side-effect-free Windows Voice delta prep & safe quiet wait (JARVIS_VOICE_INCREMENTAL_PREP_ENABLED). Default true; set false to roll back. */
-  voiceIncrementalPrepEnabled: boolean;
   phone?: {
     acsEndpoint: string;
     acsResourceId: string;
@@ -155,12 +154,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
   if (foundryChatAgentName !== undefined && foundryProjectEndpoint === undefined) {
     throw new ConfigurationError('FOUNDRY_PROJECT_ENDPOINT is required when JARVIS_CHAT_AGENT_NAME is configured');
   }
-  const foundryVoiceAgentName = env.JARVIS_VOICE_AGENT_NAME || undefined;
-  if (foundryVoiceAgentName !== undefined && foundryVoiceAgentName !== JARVIS_VOICE_AGENT_NAME) {
-    throw new ConfigurationError(`JARVIS_VOICE_AGENT_NAME must be ${JARVIS_VOICE_AGENT_NAME}`);
+  const foundryVoiceDeploymentName = env.JARVIS_VOICE_DEPLOYMENT_NAME || undefined;
+  if (foundryVoiceDeploymentName !== undefined && foundryVoiceDeploymentName !== GPT_REALTIME_DEPLOYMENT) {
+    throw new ConfigurationError(`JARVIS_VOICE_DEPLOYMENT_NAME must be ${GPT_REALTIME_DEPLOYMENT}`);
   }
-  if (foundryVoiceAgentName !== undefined && foundryProjectEndpoint === undefined) {
-    throw new ConfigurationError('FOUNDRY_PROJECT_ENDPOINT is required when JARVIS_VOICE_AGENT_NAME is configured');
+  if (foundryVoiceDeploymentName !== undefined && foundryProjectEndpoint === undefined) {
+    throw new ConfigurationError('FOUNDRY_PROJECT_ENDPOINT is required when JARVIS_VOICE_DEPLOYMENT_NAME is configured');
+  }
+  const voiceTranscriptionModel = env.JARVIS_VOICE_TRANSCRIPTION_MODEL?.trim() || undefined;
+  if (voiceTranscriptionModel !== undefined &&
+      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(voiceTranscriptionModel)) {
+    throw new ConfigurationError('JARVIS_VOICE_TRANSCRIPTION_MODEL must be a valid deployment name');
+  }
+  if (voiceTranscriptionModel !== undefined && foundryProjectEndpoint === undefined) {
+    throw new ConfigurationError('FOUNDRY_PROJECT_ENDPOINT is required when JARVIS_VOICE_TRANSCRIPTION_MODEL is configured');
   }
   const copilotAgentName = env.FOUNDRY_COPILOT_AGENT_NAME || undefined;
   const copilotVersion = env.FOUNDRY_COPILOT_AGENT_VERSION || undefined;
@@ -346,10 +353,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
   if (voiceControlTimingSetting !== undefined && voiceControlTimingSetting !== 'true' && voiceControlTimingSetting !== 'false') {
     throw new ConfigurationError('JARVIS_VOICE_CONTROL_TIMING_ENABLED must be true or false');
   }
-  const voiceIncrementalPrepSetting = env.JARVIS_VOICE_INCREMENTAL_PREP_ENABLED;
-  if (voiceIncrementalPrepSetting !== undefined && voiceIncrementalPrepSetting !== 'true' && voiceIncrementalPrepSetting !== 'false') {
-    throw new ConfigurationError('JARVIS_VOICE_INCREMENTAL_PREP_ENABLED must be true or false');
-  }
   const auth = loadAuthConfig(env);
   const backendLogs = loadBackendLogsConfig(env);
   const backendLogProbe = loadBackendLogProbeConfig(env);
@@ -363,7 +366,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     ...(origin === undefined ? {} : { staticWebAppOrigin: origin }),
     ...(connectionString === undefined ? {} : { applicationInsightsConnectionString: connectionString }),
     ...(keyVaultUri === undefined ? {} : { keyVaultUri }),
-    ...(foundryVoiceAgentName === undefined ? {} : { foundryVoiceAgentName }),
+    ...(foundryVoiceDeploymentName === undefined ? {} : { foundryVoiceDeploymentName }),
+    ...(voiceTranscriptionModel === undefined ? {} : { voiceTranscriptionModel }),
     ...(foundryAdminEndpoint === undefined || foundryRuntimeEndpoint === undefined ? {} : {
       foundryEndpoints: { admin: foundryAdminEndpoint, runtime: foundryRuntimeEndpoint },
     }),
@@ -392,7 +396,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     ownerSessionEnabled: ownerSessionSetting === 'true',
     voiceStartupGreetingEnabled: voiceStartupGreetingSetting === 'true',
     voiceControlTimingEnabled: voiceControlTimingSetting !== 'false',
-    voiceIncrementalPrepEnabled: voiceIncrementalPrepSetting !== 'false',
     ...(phone ? { phone } : {}),
     ...(healthSetting === 'true' ? { healthEnabled: true as const } : {}),
   };

@@ -6,24 +6,23 @@ import { createApprovalInterpreter } from '../core/approval-interpreter.js';
 import { GoogleApiError } from '../google/api-client.js';
 import { answerClientTool } from '../pi/client-tools.js';
 import type { PiMessageRecord } from '../pi/store.js';
-import { VOICE_TURN_QUIET_MS } from './live-protocol.js';
 import type { McpRecord, ScriptedResponse } from './parity-foundry.testkit.js';
 import {
   chatProactiveContextHeader, compare, facetsOf, observeChat, observeVoice, renderTable, voiceProactiveContextHeader,
   type FacetRow, type IntentionalRule, type Observation, type Rules,
 } from './parity-report.testkit.js';
 import {
-  closeParityWorlds, createParityWorld, parityOwner, sleep, until, type ChatTurn, type ParityWorld, type VoiceCall, type WorldOptions,
+  closeParityWorlds, createParityWorld, parityOwner, until, type ChatTurn, type ParityWorld, type VoiceCall, type WorldOptions,
 } from './parity-world.testkit.js';
 
 /**
  * The same owner request and the same scripted model, through the chat route and through the voice relay, with the real PI gateway,
- * the real Jarvis MCP door and tool route, and a stub Foundry harness and stub GPT-Live. Every facet of the two outcomes must be equal,
+ * the real Jarvis MCP door and tool route, and a stub Foundry harness and stub GPT-Realtime 2.1. Every facet of the two outcomes must be equal,
  * unless the facet is an intentional channel difference that is declared and checked, here or in `channelDifferences`:
  *
  *   - Voice carries a [Channel: voice] line in the PI input and returns a short spoken text; chat streams markdown.
- *   - Voice speaks the first progress note and the answer; chat shows every progress note and streams the answer.
- *   - A spoken reply is stored as GPT-Live's transcript (model gpt-live-1, progress note included, no reply push); a chat reply is
+ *   - Voice returns the verified PI answer via `function_call_output` while showing orb tool activity; chat shows every progress note and streams the answer.
+ *   - A spoken reply is stored as GPT-Realtime 2.1's transcript (model gpt-realtime-2.1, no reply push); a chat reply is
  *     stored as PI's text (model pi, reply push queued).
  *   - The voice session warms PI when it opens; the chat clients call POST /pi/warm.
  *   - A stopped chat turn shows a notice; a stopped or superseded voice turn says nothing.
@@ -138,15 +137,10 @@ const warmedBeforehand: Rules = {
   'ledger: warm-up rows': { why: 'one warm-up was billed', allowed: true, holds: ((chat: number, voice: number) => chat === 1 && voice === 1) as never },
 };
 const rule = (why: string, holds: (chat: never, voice: never) => boolean, allowed?: true): IntentionalRule => ({ why, holds, ...(allowed ? { allowed } : {}) });
-/** What the relay has passed on to the client so far: GPT-Live's speech, and Dan's words as the relay received them. */
-const relayed = (voice: VoiceCall, type: 'jarvis.voice.output_transcript.delta' | 'jarvis.voice.input_transcript.delta') =>
-  collapse(voice.received.filter(event => event.type === type).map(event => String(event.delta)).join(''));
-/** Whether a spoken text has been stored as a transcript of its own. */
-const storedAlone = (world: ParityWorld, text: string) => world.store.messages.some(message => message.role === 'jarvis' && collapse(message.text) === text);
 
 /**
- * GPT-Live starts speaking the first progress note late, and what follows is quick, as it is once a response is under way. The outcome
- * must not depend on how late: the note can reach the relay after Dan has already said the next thing.
+ * GPT-Realtime 2.1 may deliver the first progress-delayed turn at different timings. The outcome
+ * must not depend on how late the PI tool response arrives.
  */
 const NOTE_LAGS_MS = [0, 1_800] as const;
 const firstNoteLate = (lagMs: number): WorldOptions => ({ speechLagMs: text => text === 'Checking your calendar.' ? lagMs : 0 });
@@ -478,7 +472,6 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         expect(world.store.messages.filter(message => message.role === 'dan').map(message => message.text)).toEqual([note, task]);
         expect(world.daily.vault.files.get('Personal/Tandlæge.md')?.content).toBe('Tandlægen er torsdag klokken ni.');
       }
-      expect(voice.commentary.maxBytes).toBeLessThanOrEqual(256);
       expect(voice.turns[1]!.reply).toContain('æøå');
       expect(voice.turns[1]!.reply).not.toContain('\uFFFD');
       expectParity(rows);
@@ -515,15 +508,11 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         async voice(world, voice) {
           voice.say('What is on my calendar tomorrow?');
           await world.foundry.reached('stop');
-          // The session ends while the first note is being spoken, not before it has reached the relay: speech that arrives after the end is dropped.
-          await until(() => relayed(voice, 'jarvis.voice.output_transcript.delta').includes('Checking your calendar.'), 'the first progress note to reach the relay as speech');
           await voice.end();
           await voiceTurn(world, voice, 1, false);
         },
         rules: {
           ...warmedBeforehand, ...stopped('explicit stop', 'chat Stop / voice session end'),
-          'speech stored for turns that gave no answer': rule('the progress note spoken before the stop stays as a transcript; chat stores nothing for a stopped turn',
-            ((chat: string[], voice: string[]) => chat.length === 0 && voice.length === 1 && voice[0] === 'Checking your calendar.') as never),
         },
         extra: async (chatSide, voiceSide) => ({ 'turn reference replayed after the turn is refused': { chat: await stale(chatSide), voice: await stale(voiceSide) } }),
       });
@@ -561,9 +550,6 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         async voice(world, voice) {
           voice.say('What is on my calendar tomorrow?');
           await world.foundry.reached('first');
-          // PI is held mid-turn. Dan speaks again once the first note has been spoken and stored on its own: speech that reaches the relay
-          // after his next words have begun joins the reply to those words, and then the two turns' transcripts run together.
-          await until(() => storedAlone(world, 'Checking your calendar.'), 'the first progress note to be stored as a transcript');
           voice.say('Actually, check Friday instead.');
           await voiceTurn(world, voice, 2);
         },
@@ -577,15 +563,11 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
           'budget: usage records': rule('the first chat response reports usage; interrupted voice usage is estimated',
             (chat: { inputTokens: number }[], voice: { inputTokens: number }[]) => chat.length === 2 && voice.length === 2 &&
               chat[0]!.inputTokens === 11_000 && voice[0]!.inputTokens === 18_000 && isDeepStrictEqual(chat[1], voice[1])),
-          'speech stored for turns that gave no answer': rule('the superseded turn keeps the progress note it spoke as a transcript; chat stores nothing for it',
-            ((chat: string[], voice: string[]) => chat.length === 0 && voice.length === 1 && voice[0] === 'Checking your calendar.') as never),
-          'what Dan gets: kind': finalOnly('chat steering continues one stream; voice runs the second delegation as its own turn, and the first says nothing'),
-          'what Dan gets: reply text': finalOnly('chat steering continues one stream; voice runs the second delegation as its own turn'),
-          'what Dan gets: failure text': finalOnly('chat steering continues one stream; voice runs the second delegation as its own turn'),
-          'what Dan gets: failure code': finalOnly('chat steering continues one stream; voice runs the second delegation as its own turn'),
-          'reply text, flattened': finalOnly('chat steering continues one stream; voice runs the second delegation as its own turn'),
-          'what Dan gets: progress notes': rule('chat shows both progress notes in its one stream; voice speaks the first note of each turn',
-            ((chat: string[][], voice: string[][]) => chat.at(-1)!.at(-1) === voice.at(-1)![0]) as never),
+          'what Dan gets: kind': finalOnly('chat steering continues one stream; voice runs the second tool call as its own turn, and the first says nothing'),
+          'what Dan gets: reply text': finalOnly('chat steering continues one stream; voice runs the second tool call as its own turn'),
+          'what Dan gets: failure text': finalOnly('chat steering continues one stream; voice runs the second tool call as its own turn'),
+          'what Dan gets: failure code': finalOnly('chat steering continues one stream; voice runs the second tool call as its own turn'),
+          'reply text, flattened': finalOnly('chat steering continues one stream; voice runs the second tool call as its own turn'),
         },
         extra: async (chatSide, voiceSide) => ({ 'turn reference replayed after the turn is refused': { chat: await stale(chatSide), voice: await stale(voiceSide) } }),
       });
@@ -625,10 +607,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
           voice.say('What is on my calendar tomorrow?');
           await world.foundry.reached('working');
           voice.say('Also, what about Friday?', { delegate: false });
-          // The relay stores the aside once it has been quiet for its quiet window, counted from the relay's receipt of the last word. Waiting for
-          // that receipt first, then the window, means no delay in delivering the words can leave the aside short of it when the answer starts.
-          await until(() => relayed(voice, 'jarvis.voice.input_transcript.delta').endsWith('Also, what about Friday?'), 'the aside to reach the relay');
-          await sleep(VOICE_TURN_QUIET_MS + 250);
+          await until(() => world.store.messages.some(message => message.role === 'dan' && message.text === 'Also, what about Friday?'), 'the aside to be persisted');
           world.foundry.release('working');
           await voiceTurn(world, voice, 1);
         },
@@ -800,15 +779,15 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
           await voiceTurn(world, voice, 1);
           const stored = world.store.messages.map(message => message.id);
           const requests = world.foundry.requests.length;
-          const delegated = () => world.logs.filter(record => record.msg === 'voice.delegation_received').length;
+          const piTurnCount = () => world.logs.filter(record => record.msg === 'voice.pi_turn').length;
           const echoed = () => voice.received.filter(event => event.type === 'jarvis.voice.input_transcript.delta').map(event => event.eventId);
-          const before = delegated();
+          const before = piTurnCount();
           said.replay();
-          // Once the relay has taken the replay in, a duplicate it wrongly accepted has already shown: a second delegation, or a word echoed twice.
+          // Once the relay has taken the replay in, a duplicate it wrongly accepted has already shown: a second tool run, or a word echoed twice.
           // What it would then do with them (store a second owner message, send a second request) is checked at the end, after the session closes.
           await voice.settle();
           side.voice.unchanged = isDeepStrictEqual(world.store.messages.map(message => message.id), stored) && world.foundry.requests.length === requests
-            && delegated() === before && new Set(echoed()).size === echoed().length;
+            && piTurnCount() === before && new Set(echoed()).size === echoed().length;
           await voice.end();
           const reconnected = await world.openVoice();
           reconnected.say('And the day after?');

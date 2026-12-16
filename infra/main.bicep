@@ -518,9 +518,9 @@ resource backendFoundryUserAssignment 'Microsoft.Authorization/roleAssignments@2
 
 // Foundry allows one operation at a time per account: create the project first,
 // then each model deployment in turn (the first deploy failed with RequestConflict).
-resource gptLive1Deployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
+resource gptRealtime21Deployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
   parent: foundryAccount
-  name: 'gpt-live-1'
+  name: 'gpt-realtime-2.1'
   dependsOn: [
     foundryProject
   ]
@@ -531,8 +531,8 @@ resource gptLive1Deployment 'Microsoft.CognitiveServices/accounts/deployments@20
   properties: {
     model: {
       format: 'OpenAI'
-      name: 'gpt-live-1'
-      version: '2026-09-10'
+      name: 'gpt-realtime-2.1'
+      version: '2026-07-07'
     }
   }
 }
@@ -541,7 +541,7 @@ resource memoryEmbeddingDeployment 'Microsoft.CognitiveServices/accounts/deploym
   parent: foundryAccount
   name: 'text-embedding-3-small'
   dependsOn: [
-    gptLive1Deployment
+    gptRealtime21Deployment
   ]
   sku: {
     name: 'GlobalStandard'
@@ -1038,6 +1038,10 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
             {
               name: 'JARVIS_MEMORY_EMBEDDING_DEPLOYMENT_NAME'
               value: memoryEmbeddingDeployment.name
+            }
+            {
+              name: 'JARVIS_VOICE_DEPLOYMENT_NAME'
+              value: gptRealtime21Deployment.name
             }
             {
               name: 'BACKEND_CONTAINER_APP_RESOURCE_ID'

@@ -1,6 +1,6 @@
 import { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
 import type { WorkspaceCommand, WorkspaceSnapshot } from '@jarvis/contracts';
 import { buildApp } from '../app.js';
@@ -23,13 +23,6 @@ import {
   WINDOWS_VOICE_CONTROL_TIMING_OUTCOMES,
   WINDOWS_VOICE_CONTROL_TIMING_VERSION,
 } from './windows-control-timing.js';
-import {
-  computeDelegatedQuietWaitMs,
-  createWindowsVoiceIncrementalPrep,
-  VOICE_WINDOWS_SAFE_QUIET_MS,
-  VOICE_WINDOWS_STOP_QUIET_MS,
-} from './windows-incremental-prep.js';
-import { VOICE_TURN_QUIET_MS } from './live-protocol.js';
 
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
 const cleanups: Array<() => Promise<void>> = [];
@@ -111,7 +104,6 @@ function createNoopPiAgent(): { agent: PiVoiceAgent; turns: string[] } {
 
 async function startWindowsVoiceRelay(options: {
   windowsControlTimingEnabled?: boolean;
-  windowsIncrementalPrepEnabled?: boolean;
   reflexClassifier?: ReflexClassifier;
   piAgent?: PiVoiceAgent;
   modules?: BackendModule[];
@@ -124,11 +116,23 @@ async function startWindowsVoiceRelay(options: {
     upstreamSockets.push(socket);
     liveSockets.push(socket);
     socket.on('message', (data) => {
-      upstreamEvents.push(JSON.parse(data.toString()) as Record<string, unknown>);
+      const event = JSON.parse(data.toString()) as Record<string, unknown>;
+      upstreamEvents.push(event);
+      if (event.type === 'session.update') {
+        socket.send(JSON.stringify({
+          type: 'session.updated',
+          session: {
+            audio: {
+              input: { format: { type: 'audio/pcm', rate: 24_000 } },
+              output: { format: { type: 'audio/pcm', rate: 24_000 } },
+            },
+          },
+        }));
+      }
     });
     socket.send(JSON.stringify({
-      type: 'session.started',
-      session: { id: 'live-session', audio: { format: { type: 'audio/pcm', rate: 24_000 } } },
+      type: 'session.created',
+      session: { id: 'realtime-session' },
     }));
   });
   await new Promise<void>((resolve) => upstream.once('listening', resolve));
@@ -160,7 +164,6 @@ async function startWindowsVoiceRelay(options: {
           drainTimeoutMs: 50,
           clock,
           windowsControlTimingEnabled: options.windowsControlTimingEnabled ?? false,
-          windowsIncrementalPrepEnabled: options.windowsIncrementalPrepEnabled ?? false,
         }),
       ],
     },
@@ -450,185 +453,6 @@ describe('P0 #2581 Windows Voice control timing contract v1', () => {
   });
 });
 
-describe('P0 #2581 side-effect-free incremental prep and conservative quiet wait', () => {
-  it('only shortens quiet wait when safe and never cuts off trailing qualifiers', () => {
-    // Opt-in disabled -> always default quiet wait.
-    expect(computeDelegatedQuietWaitMs(false, {
-      text: 'Stop',
-      revision: 1,
-      hasWindowsOrigin: true,
-      continuousScrollActive: true,
-    })).toEqual({ waitMs: VOICE_TURN_QUIET_MS, shortened: false, reason: 'default' });
-
-    // Standalone EN/DA stop during active continuous scroll -> 250ms.
-    for (const stopPhrase of ['Stop', 'stop scrolling', 'Hold op', 'Stop nu.']) {
-      expect(computeDelegatedQuietWaitMs(true, {
-        text: stopPhrase,
-        revision: 1,
-        hasWindowsOrigin: true,
-        continuousScrollActive: true,
-      })).toEqual({ waitMs: VOICE_WINDOWS_STOP_QUIET_MS, shortened: true, reason: 'active_scroll_stop' });
-    }
-
-    // Without active continuous scroll, "Stop" does NOT shorten.
-    expect(computeDelegatedQuietWaitMs(true, {
-      text: 'Stop',
-      revision: 1,
-      hasWindowsOrigin: true,
-      continuousScrollActive: false,
-    }).waitMs).toBe(VOICE_TURN_QUIET_MS);
-
-    // Stop with trailing words stays at default so nothing is swallowed.
-    expect(computeDelegatedQuietWaitMs(true, {
-      text: 'Stop and open settings',
-      revision: 2,
-      hasWindowsOrigin: true,
-      continuousScrollActive: true,
-    }).waitMs).toBe(VOICE_TURN_QUIET_MS);
-
-    // Short open-ended commands keep full 1500ms so trailing qualifiers ("in a new tab", "slowly") survive.
-    for (const openEnded of ['Open dr.dk.', 'Åbn tv2.dk.', 'Scroll down.', 'Go to notes.']) {
-      expect(computeDelegatedQuietWaitMs(true, {
-        text: openEnded,
-        revision: 1,
-        hasWindowsOrigin: true,
-        continuousScrollActive: false,
-      }).waitMs).toBe(VOICE_TURN_QUIET_MS);
-    }
-
-    // Trailing connectors, ellipsis, or unbalanced quotes/parens keep full 1500ms.
-    for (const incomplete of [
-      'Add Usage widget to Home and.',
-      'Add Usage widget to Home...',
-      'Type "hello world in the box.',
-      'Switch to the Home (draft page.',
-    ]) {
-      expect(computeDelegatedQuietWaitMs(true, {
-        text: incomplete,
-        revision: 1,
-        hasWindowsOrigin: true,
-        continuousScrollActive: false,
-      }).waitMs).toBe(VOICE_TURN_QUIET_MS);
-    }
-
-    // Complete closed terminal-punctuated utterance safely shortens to 850ms.
-    expect(computeDelegatedQuietWaitMs(true, {
-      text: 'Add Usage widget to Home layout draft.',
-      revision: 2,
-      hasWindowsOrigin: true,
-      continuousScrollActive: false,
-    })).toEqual({
-      waitMs: VOICE_WINDOWS_SAFE_QUIET_MS,
-      shortened: true,
-      reason: 'complete_terminal_utterance',
-    });
-  });
-
-  it('precomputes targets once per utterance and invalidates on delta, grant, context revision, or visual source changes', async () => {
-    const listTasks = vi.fn(async () => [{ id: 'task-1' }]);
-    const app = buildApp(config, createLogger({ ...config, logLevel: 'fatal' }), {
-      conversationStore: createTestStore(),
-      toolCallStore: createSilentToolCallStore(),
-      modules: [{
-        id: 'prep-test-tools',
-        tools: [
-          workspaceCommandTool,
-          {
-            name: 'pause_task',
-            description: 'Pause task',
-            inputSchema: { type: 'object', properties: {} },
-            reflexSafe: true,
-            execute: async () => ({}),
-          },
-        ],
-        registerRoutes: async () => {},
-      }],
-    });
-    await app.ready();
-    (app as unknown as { taskStore: { list: typeof listTasks } }).taskStore = { list: listTasks };
-    cleanups.push(async () => { await app.close(); });
-
-    const owner = config.auth.ownerObjectId;
-    const { clientId } = registerDesktopSession(app.workspaceCommands, owner);
-    const origin: WindowsTurnOrigin = {
-      clientId,
-      ownerId: owner,
-      surface: 'browser',
-      tabId: 'web-11111111-1111-4111-8111-111111111111',
-      grant: '22222222-2222-4222-8222-222222222222',
-    };
-    const fakeRequest = {
-      server: app,
-      principal: { objectId: owner, tenantId: config.auth.tenantId, displayName: 'Dan' },
-    } as unknown as Parameters<typeof createWindowsVoiceIncrementalPrep>[0]['request'];
-
-    const prep = createWindowsVoiceIncrementalPrep({ enabled: true, request: fakeRequest });
-
-    prep.onDelta({
-      groupId: 'grp-1',
-      text: 'Open settings',
-      revision: 1,
-      origin,
-      contextRevision: 1,
-      visualSource: undefined,
-    });
-    const firstTargets = await prep.takeTargets({
-      groupId: 'grp-1',
-      text: 'Open settings',
-      revision: 1,
-      origin,
-      contextRevision: 1,
-      visualSource: undefined,
-      signal: new AbortController().signal,
-    });
-    expect(firstTargets && firstTargets.length > 0).toBe(true);
-    expect(listTasks).toHaveBeenCalledTimes(1);
-
-    // Subsequent delta on same group reuses cached taskIds without a second taskStore query.
-    prep.onDelta({
-      groupId: 'grp-1',
-      text: 'Open settings now',
-      revision: 2,
-      origin,
-      contextRevision: 1,
-      visualSource: undefined,
-    });
-    // Grant change invalidates prepared targets.
-    const mismatchedGrant = await prep.takeTargets({
-      groupId: 'grp-1',
-      text: 'Open settings now',
-      revision: 2,
-      origin: { ...origin, grant: '33333333-3333-4333-8333-333333333333' },
-      contextRevision: 1,
-      visualSource: undefined,
-      signal: new AbortController().signal,
-    });
-    expect(mismatchedGrant).toBeUndefined();
-    expect(listTasks).toHaveBeenCalledTimes(1);
-
-    // Explicit invalidation on context_revision / visual_source drops cached prep immediately.
-    prep.onDelta({
-      groupId: 'grp-1',
-      text: 'Open settings now',
-      revision: 3,
-      origin,
-      contextRevision: 2,
-      visualSource: 'screen',
-    });
-    prep.invalidate('visual_source');
-    const afterInvalidation = await prep.takeTargets({
-      groupId: 'grp-1',
-      text: 'Open settings now',
-      revision: 3,
-      origin,
-      contextRevision: 2,
-      visualSource: 'screen',
-      signal: new AbortController().signal,
-    });
-    expect(afterInvalidation).toBeUndefined();
-  });
-});
-
 describe('P0 #2581 Windows Voice relay integration', () => {
   function deriveClientTimingVersion(ready: Record<string, unknown> | undefined, developerOptIn = true): number | undefined {
     if (!developerOptIn || !ready) return undefined;
@@ -637,7 +461,7 @@ describe('P0 #2581 Windows Voice relay integration', () => {
       : undefined;
   }
 
-  it('advertises timingVersion: 1 on ready, derives client negotiation from ready without forwarding to Foundry, runs single Decision call, and emits ID-free completed timing', async () => {
+  it('advertises timingVersion: 1 on ready, negotiates without forwarding to Foundry, never runs Decision on transcription deltas, and emits ID-free completed timing on control_windows', async () => {
     const logs: string[] = [];
     let classifyCalls = 0;
     const reflexClassifier: ReflexClassifier = {
@@ -661,7 +485,6 @@ describe('P0 #2581 Windows Voice relay integration', () => {
     };
     const harness = await startWindowsVoiceRelay({
       windowsControlTimingEnabled: true,
-      windowsIncrementalPrepEnabled: true,
       reflexClassifier,
       logs,
     });
@@ -674,7 +497,6 @@ describe('P0 #2581 Windows Voice relay integration', () => {
       },
     });
 
-    // Desktop client reads ready.timingVersion and only sends numeric 1 when advertised and opted in.
     const ready = harness.received.find((e) => e.type === 'jarvis.session.ready');
     expect(ready?.timingVersion).toBe(1);
     expect(JSON.stringify(ready)).not.toContain(harness.owner);
@@ -689,29 +511,31 @@ describe('P0 #2581 Windows Voice relay integration', () => {
       windowsOrigin: { sessionId, surface: 'desktop' },
       ...(negotiatedVersion !== undefined ? { timingVersion: negotiatedVersion } : {}),
     }));
-    await until(() => harness.upstreamEvents.some((e) => e.type === 'session.input_audio.append'), 'forwarded audio');
+    await until(() => harness.upstreamEvents.some((e) => e.type === 'input_audio_buffer.append'), 'forwarded audio');
 
-    // timingVersion must NEVER be forwarded to Foundry.
-    const forwardedAudio = harness.upstreamEvents.find((e) => e.type === 'session.input_audio.append');
-    expect(forwardedAudio).toEqual({ type: 'session.input_audio.append', audio: LOUD_AUDIO });
+    // timingVersion and windowsOrigin must NEVER be forwarded to Foundry.
+    const forwardedAudio = harness.upstreamEvents.find((e) => e.type === 'input_audio_buffer.append');
+    expect(forwardedAudio).toEqual({ type: 'input_audio_buffer.append', audio: LOUD_AUDIO });
 
-    // Send 3 deltas — Decision must NOT run speculatively on deltas (single paid budget).
-    harness.upstream.send(JSON.stringify({ type: 'session.input_transcript.delta', event_id: 'itm-1', delta: 'Go to ', start_ms: 0, end_ms: 100 }));
+    // Transcription deltas alone must NEVER trigger Decision or PI (zero transcript-driven reflex).
+    harness.upstream.send(JSON.stringify({ type: 'input_audio_buffer.speech_started', event_id: 'sp-1', item_id: 'item-1' }));
+    harness.upstream.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.delta', event_id: 'itm-1', item_id: 'item-1', delta: 'Go to ' }));
     await sleep(50);
-    harness.upstream.send(JSON.stringify({ type: 'session.input_transcript.delta', event_id: 'itm-2', delta: 'the Calendar ', start_ms: 100, end_ms: 200 }));
+    harness.upstream.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.delta', event_id: 'itm-2', item_id: 'item-1', delta: 'the Calendar ' }));
     await sleep(50);
-    harness.upstream.send(JSON.stringify({ type: 'session.input_transcript.delta', event_id: 'itm-3', delta: 'page now.', start_ms: 200, end_ms: 300 }));
+    harness.upstream.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.delta', event_id: 'itm-3', item_id: 'item-1', delta: 'page now.' }));
     await sleep(50);
     expect(classifyCalls).toBe(0);
+    expect(harness.piTurns).toHaveLength(0);
 
-    // Delegate the turn and verify shortened safe quiet wait (850ms) fires before default 1500ms.
+    // Selected control_windows tool call runs a single validated Jev/Decision call and emits timing.
     harness.upstream.send(JSON.stringify({
-      type: 'session.delegation.created',
-      event_id: 'del-ev-1',
-      offset_ms: 350,
-      delegation: { id: 'del-1', target: 'client' },
+      type: 'response.function_call_arguments.done',
+      event_id: 'call-ev-1',
+      call_id: 'call-1',
+      name: 'control_windows',
+      arguments: JSON.stringify({ request: 'Go to the Calendar page now.' }),
     }));
-    await sleep(VOICE_WINDOWS_SAFE_QUIET_MS + 200);
     await until(() => harness.received.some((e) => e.type === 'jarvis.voice.control_timing'), 'control timing event');
 
     expect(classifyCalls).toBe(1);
@@ -736,7 +560,7 @@ describe('P0 #2581 Windows Voice relay integration', () => {
     expect(timingLogLine).toBeDefined();
     expect(timingLogLine).not.toContain(expectedItemId);
     expect(timingLogLine).not.toContain('itm-1');
-    expect(timingLogLine).not.toContain('del-1');
+    expect(timingLogLine).not.toContain('call-1');
     expect(timingLogLine).not.toContain(sessionId);
     expect(timingLogLine).not.toContain('Calendar');
     expect(timingLogLine).not.toContain('clientClock');
@@ -780,7 +604,6 @@ describe('P0 #2581 Windows Voice relay integration', () => {
     for (const [index, testCase] of negativeCases.entries()) {
       const harness = await startWindowsVoiceRelay({
         windowsControlTimingEnabled: testCase.backendEnabled,
-        windowsIncrementalPrepEnabled: false,
         reflexClassifier: navClassifier,
       });
       const ready = harness.received.find((e) => e.type === 'jarvis.session.ready');
@@ -817,30 +640,34 @@ describe('P0 #2581 Windows Voice relay integration', () => {
       }
       const expectedAppends = testCase.secondTimingVersion !== undefined ? 2 : 1;
       await until(
-        () => harness.upstreamEvents.filter((e) => e.type === 'session.input_audio.append').length >= expectedAppends,
+        () => harness.upstreamEvents.filter((e) => e.type === 'input_audio_buffer.append').length >= expectedAppends,
         `audio forwarded (${testCase.name})`,
       );
-      for (const forwarded of harness.upstreamEvents.filter((e) => e.type === 'session.input_audio.append')) {
-        expect(forwarded, testCase.name).toEqual({ type: 'session.input_audio.append', audio: LOUD_AUDIO });
+      for (const forwarded of harness.upstreamEvents.filter((e) => e.type === 'input_audio_buffer.append')) {
+        expect(forwarded, testCase.name).toEqual({ type: 'input_audio_buffer.append', audio: LOUD_AUDIO });
       }
 
       harness.upstream.send(JSON.stringify({
-        type: 'session.input_transcript.delta',
-        event_id: `neg-${index}`,
-        delta: 'Open Calendar',
-        start_ms: 0,
-        end_ms: 100,
+        type: 'input_audio_buffer.speech_started',
+        event_id: `sp-neg-${index}`,
+        item_id: `item-neg-${index}`,
       }));
       harness.upstream.send(JSON.stringify({
-        type: 'session.delegation.created',
-        event_id: `del-ev-${index}`,
-        offset_ms: 150,
-        delegation: { id: `del-${index}`, target: 'client' },
+        type: 'conversation.item.input_audio_transcription.delta',
+        event_id: `neg-${index}`,
+        item_id: `item-neg-${index}`,
+        delta: 'Open Calendar',
       }));
-      await sleep(VOICE_TURN_QUIET_MS + 200);
+      harness.upstream.send(JSON.stringify({
+        type: 'response.function_call_arguments.done',
+        event_id: `call-ev-${index}`,
+        call_id: `call-${index}`,
+        name: 'control_windows',
+        arguments: JSON.stringify({ request: 'Open Calendar' }),
+      }));
       await until(
-        () => harness.upstreamEvents.some((e) => e.type === 'session.commentary.append') || harness.piTurns.length > 0,
-        `turn finished (${testCase.name})`,
+        () => harness.upstreamEvents.some((e) => e.type === 'conversation.item.create'),
+        `tool output returned (${testCase.name})`,
       );
 
       expect(harness.received.some((e) => e.type === 'jarvis.voice.control_timing'), testCase.name).toBe(false);
@@ -889,7 +716,6 @@ describe('P0 #2581 Windows Voice relay integration', () => {
     };
     const harness = await startWindowsVoiceRelay({
       windowsControlTimingEnabled: true,
-      windowsIncrementalPrepEnabled: false,
       reflexClassifier,
       logs,
     });
@@ -913,15 +739,32 @@ describe('P0 #2581 Windows Voice relay integration', () => {
       windowsOrigin: { sessionId, surface: 'desktop' },
       timingVersion,
     }));
-    await until(() => harness.upstreamEvents.some((e) => e.type === 'session.input_audio.append'), 'outcome audio');
+    await until(() => harness.upstreamEvents.some((e) => e.type === 'input_audio_buffer.append'), 'outcome audio');
 
     const timingEvents = () => harness.received.filter((e) => e.type === 'jarvis.voice.control_timing');
+    const sendControlTurn = (index: number, deltas: string[]) => {
+      const itemId = `item-o-${index}`;
+      harness.upstream.send(JSON.stringify({ type: 'input_audio_buffer.speech_started', event_id: `osp-${index}`, item_id: itemId }));
+      deltas.forEach((delta, dIdx) => {
+        harness.upstream.send(JSON.stringify({
+          type: 'conversation.item.input_audio_transcription.delta',
+          event_id: `o-${index}-${dIdx}`,
+          item_id: itemId,
+          delta,
+        }));
+      });
+      harness.upstream.send(JSON.stringify({
+        type: 'response.function_call_arguments.done',
+        event_id: `od-${index}`,
+        call_id: `ocall-${index}`,
+        name: 'control_windows',
+        arguments: JSON.stringify({ request: deltas.join('') }),
+      }));
+    };
 
     // 1. Confirmation refusal -> refused (never collapsed into failed or completed, no dispatch/receipt zeros).
     mode = 'refused';
-    harness.upstream.send(JSON.stringify({ type: 'session.input_transcript.delta', event_id: 'o-0', delta: 'Delete draft', start_ms: 0, end_ms: 50 }));
-    harness.upstream.send(JSON.stringify({ type: 'session.delegation.created', event_id: 'od-0', offset_ms: 70, delegation: { id: 'odel-0', target: 'client' } }));
-    await sleep(VOICE_TURN_QUIET_MS + 200);
+    sendControlTurn(0, ['Delete draft']);
     await until(() => timingEvents().length === 1, 'refused timing');
     expect(timingEvents()[0]).toMatchObject({ outcome: 'refused', revision: 1 });
     expect((timingEvents()[0]?.decisionMs as number) >= 0).toBe(true);
@@ -930,9 +773,7 @@ describe('P0 #2581 Windows Voice relay integration', () => {
 
     // 2. Execution failure -> failed (never completed, never collapsed into refused).
     mode = 'failed';
-    harness.upstream.send(JSON.stringify({ type: 'session.input_transcript.delta', event_id: 'o-1', delta: 'Open Calendar', start_ms: 100, end_ms: 150 }));
-    harness.upstream.send(JSON.stringify({ type: 'session.delegation.created', event_id: 'od-1', offset_ms: 170, delegation: { id: 'odel-1', target: 'client' } }));
-    await sleep(VOICE_TURN_QUIET_MS + 200);
+    sendControlTurn(1, ['Open Calendar']);
     await until(() => timingEvents().length === 2, 'failed timing');
     expect(timingEvents()[1]).toMatchObject({ outcome: 'failed', revision: 1 });
     expect((timingEvents()[1]?.decisionMs as number) >= 0).toBe(true);
@@ -940,10 +781,7 @@ describe('P0 #2581 Windows Voice relay integration', () => {
 
     // 3. Non-command -> no_match with dispatch/receipt omitted (no invented zeros).
     mode = 'no_match';
-    harness.upstream.send(JSON.stringify({ type: 'session.input_transcript.delta', event_id: 'o-2a', delta: 'Tell me ', start_ms: 200, end_ms: 250 }));
-    harness.upstream.send(JSON.stringify({ type: 'session.input_transcript.delta', event_id: 'o-2b', delta: 'a story', start_ms: 250, end_ms: 300 }));
-    harness.upstream.send(JSON.stringify({ type: 'session.delegation.created', event_id: 'od-2', offset_ms: 320, delegation: { id: 'odel-2', target: 'client' } }));
-    await sleep(VOICE_TURN_QUIET_MS + 200);
+    sendControlTurn(2, ['Tell me ', 'a story']);
     await until(() => timingEvents().length === 3, 'no_match timing');
     expect(timingEvents()[2]).toMatchObject({ outcome: 'no_match', revision: 2 });
     expect(timingEvents()[2]).not.toHaveProperty('decisionToDispatchMs');
@@ -951,9 +789,7 @@ describe('P0 #2581 Windows Voice relay integration', () => {
 
     // 4. Decision null -> decision_unavailable with dispatch/receipt omitted.
     mode = 'decision_unavailable';
-    harness.upstream.send(JSON.stringify({ type: 'session.input_transcript.delta', event_id: 'o-3', delta: 'Something else', start_ms: 400, end_ms: 450 }));
-    harness.upstream.send(JSON.stringify({ type: 'session.delegation.created', event_id: 'od-3', offset_ms: 470, delegation: { id: 'odel-3', target: 'client' } }));
-    await sleep(VOICE_TURN_QUIET_MS + 200);
+    sendControlTurn(3, ['Something else']);
     await until(() => timingEvents().length === 4, 'decision_unavailable timing');
     expect(timingEvents()[3]).toMatchObject({ outcome: 'decision_unavailable', revision: 1 });
     expect(timingEvents()[3]).not.toHaveProperty('decisionToDispatchMs');
@@ -961,14 +797,11 @@ describe('P0 #2581 Windows Voice relay integration', () => {
 
     // 5. Superseded mid-Decision -> superseded with decisionMs omitted (no invented zero!).
     mode = 'hang';
-    harness.upstream.send(JSON.stringify({ type: 'session.input_transcript.delta', event_id: 'o-4', delta: 'Open Notes', start_ms: 500, end_ms: 550 }));
-    harness.upstream.send(JSON.stringify({ type: 'session.delegation.created', event_id: 'od-4', offset_ms: 570, delegation: { id: 'odel-4', target: 'client' } }));
-    await sleep(VOICE_TURN_QUIET_MS + 50);
+    sendControlTurn(4, ['Open Notes']);
     await until(() => releaseHang !== undefined, 'hung Decision started');
 
     mode = 'no_match';
-    harness.upstream.send(JSON.stringify({ type: 'session.input_transcript.delta', event_id: 'o-5', delta: 'Actually never mind', start_ms: 700, end_ms: 750 }));
-    harness.upstream.send(JSON.stringify({ type: 'session.delegation.created', event_id: 'od-5', offset_ms: 770, delegation: { id: 'odel-5', target: 'client' } }));
+    sendControlTurn(5, ['Actually never mind']);
     await until(() => timingEvents().some((e) => e.outcome === 'superseded'), 'superseded timing');
     const superseded = timingEvents().find((e) => e.outcome === 'superseded')!;
     expect(superseded.revision).toBe(1);
@@ -976,7 +809,6 @@ describe('P0 #2581 Windows Voice relay integration', () => {
     expect(superseded).not.toHaveProperty('decisionToDispatchMs');
     expect(superseded).not.toHaveProperty('dispatchToReceiptMs');
 
-    await sleep(VOICE_TURN_QUIET_MS + 200);
     await until(() => timingEvents().length === 6, 'replacement turn timing');
 
     // Every emitted outcome belongs to the closed 12-code desktop set and logs contain no IDs/payloads/clocks.
@@ -995,14 +827,16 @@ describe('P0 #2581 Windows Voice relay integration', () => {
     }
   });
 
-  it('stops active continuous scroll promptly without swallowing trailing words from a later delta', async () => {
+  it('never runs speculative pre-stop on transcription deltas during active scroll, and executes one-shot scroll stop when control_windows is selected', async () => {
     const tabId = 'web-11111111-1111-4111-8111-111111111111';
     const grant = '44444444-4444-4444-8444-444444444444';
     const browserActs: Array<Record<string, unknown>> = [];
+    let classifyCalls = 0;
     const reflexClassifier: ReflexClassifier = {
       classify: async (text, targets) => {
+        classifyCalls += 1;
         const stopTarget = targets.find((t) => t.choice === 'browser_shared_scroll_stop');
-        if (text.trim().toLowerCase() === 'stop' && stopTarget) {
+        if (text.trim().toLowerCase().startsWith('stop') && stopTarget) {
           return {
             addressed: true,
             intent: 'action',
@@ -1020,7 +854,6 @@ describe('P0 #2581 Windows Voice relay integration', () => {
     };
     const harness = await startWindowsVoiceRelay({
       windowsControlTimingEnabled: true,
-      windowsIncrementalPrepEnabled: true,
       reflexClassifier,
       modules: [
         createBrowserAgentModule(createBrowserAgent(
@@ -1044,7 +877,6 @@ describe('P0 #2581 Windows Voice relay integration', () => {
       },
     });
 
-    // Seed active continuous scroll state for this shared tab.
     const seededOrigin: WindowsTurnOrigin = {
       clientId,
       ownerId: harness.owner,
@@ -1076,19 +908,26 @@ describe('P0 #2581 Windows Voice relay integration', () => {
       windowsTabGrant: grant,
       timingVersion,
     }));
-    await until(() => harness.upstreamEvents.some((e) => e.type === 'session.input_audio.append'), 'scroll audio');
+    await until(() => harness.upstreamEvents.some((e) => e.type === 'input_audio_buffer.append'), 'scroll audio');
 
-    // Case 1: standalone "Stop" while continuous scroll is active finishes within shortened 250ms quiet wait.
-    harness.upstream.send(JSON.stringify({ type: 'session.input_transcript.delta', event_id: 'itm-scroll', delta: 'Stop', start_ms: 0, end_ms: 100 }));
+    // Transcription delta alone — even "Stop" while actively scrolling — must NOT trigger unselected Decision/pre-stop.
+    harness.upstream.send(JSON.stringify({ type: 'input_audio_buffer.speech_started', event_id: 'sp-scroll', item_id: 'item-scroll' }));
+    harness.upstream.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.delta', event_id: 'itm-scroll', item_id: 'item-scroll', delta: 'Stop' }));
+    await sleep(500);
+    expect(classifyCalls).toBe(0);
+    expect(browserActs).toHaveLength(0);
+
+    // Explicit control_windows call executes one-shot validated scroll stop and emits completed timing.
     harness.upstream.send(JSON.stringify({
-      type: 'session.delegation.created',
-      event_id: 'del-ev-scroll',
-      offset_ms: 150,
-      delegation: { id: 'del-scroll', target: 'client' },
+      type: 'response.function_call_arguments.done',
+      event_id: 'call-ev-scroll',
+      call_id: 'call-scroll',
+      name: 'control_windows',
+      arguments: JSON.stringify({ request: 'Stop' }),
     }));
-    await sleep(VOICE_WINDOWS_STOP_QUIET_MS + 100);
-    await until(() => browserActs.length === 1 && harness.received.some((e) => e.type === 'jarvis.voice.control_timing'), 'shortened scroll stop');
+    await until(() => browserActs.length === 1 && harness.received.some((e) => e.type === 'jarvis.voice.control_timing'), 'scroll stop executed');
 
+    expect(classifyCalls).toBe(1);
     expect(browserActs).toEqual([{ tabId, snapshotId: 'snap-scroll-1', action: 'scroll', mode: 'stop' }]);
     expect(harness.piTurns).toHaveLength(0);
     const stopDelta = harness.received.find((e) => e.type === 'jarvis.voice.input_transcript.delta');
@@ -1097,65 +936,18 @@ describe('P0 #2581 Windows Voice relay integration', () => {
       revision: 1,
       outcome: 'completed',
     });
-
-    // Case 2: if a trailing continuation arrives within the 250ms stop window, quiet wait resets to full 1500ms
-    // and the trailing words are never cut off or swallowed.
-    harness.broker.recordWindowsBrowserScrollAct(seededOrigin, tabId, {
-      mode: 'continuous',
-      direction: 'down',
-      scrollState: 'running',
-    });
-    harness.upstream.send(JSON.stringify({ type: 'session.input_transcript.delta', event_id: 'itm-scroll-2', delta: 'Stop', start_ms: 500, end_ms: 600 }));
-    harness.upstream.send(JSON.stringify({
-      type: 'session.delegation.created',
-      event_id: 'del-ev-scroll-2',
-      offset_ms: 650,
-      delegation: { id: 'del-scroll-2', target: 'client' },
-    }));
-    await sleep(100);
-    expect(browserActs).toHaveLength(1);
-    harness.upstream.send(JSON.stringify({
-      type: 'session.input_transcript.delta',
-      event_id: 'itm-scroll-2b',
-      delta: ' and explain this article',
-      start_ms: 600,
-      end_ms: 900,
-    }));
-    await sleep(VOICE_WINDOWS_STOP_QUIET_MS + 200);
-    // Must still be waiting (not cut off prematurely at 250ms).
-    expect(harness.piTurns).toHaveLength(0);
-    await sleep(VOICE_TURN_QUIET_MS);
-    await until(() => harness.piTurns.length === 1, 'trailing words reach PI');
-    expect(harness.piTurns[0]).toContain('Stop and explain this article');
   });
 
-  it('defaults both P0 Windows Voice flags to true, supports explicit false rollback per flag, and validates boolean strings', () => {
+  it('defaults JARVIS_VOICE_CONTROL_TIMING_ENABLED to true, supports explicit false rollback, and validates boolean strings', () => {
     const defaults = loadConfig({});
     expect(defaults.voiceControlTimingEnabled).toBe(true);
-    expect(defaults.voiceIncrementalPrepEnabled).toBe(true);
-    const explicitTrue = loadConfig({
-      JARVIS_VOICE_CONTROL_TIMING_ENABLED: 'true',
-      JARVIS_VOICE_INCREMENTAL_PREP_ENABLED: 'true',
-    });
+    const explicitTrue = loadConfig({ JARVIS_VOICE_CONTROL_TIMING_ENABLED: 'true' });
     expect(explicitTrue.voiceControlTimingEnabled).toBe(true);
-    expect(explicitTrue.voiceIncrementalPrepEnabled).toBe(true);
     const timingOff = loadConfig({ JARVIS_VOICE_CONTROL_TIMING_ENABLED: 'false' });
     expect(timingOff.voiceControlTimingEnabled).toBe(false);
-    expect(timingOff.voiceIncrementalPrepEnabled).toBe(true);
-    const prepOff = loadConfig({ JARVIS_VOICE_INCREMENTAL_PREP_ENABLED: 'false' });
-    expect(prepOff.voiceControlTimingEnabled).toBe(true);
-    expect(prepOff.voiceIncrementalPrepEnabled).toBe(false);
-    const bothOff = loadConfig({
-      JARVIS_VOICE_CONTROL_TIMING_ENABLED: 'false',
-      JARVIS_VOICE_INCREMENTAL_PREP_ENABLED: 'false',
-    });
-    expect(bothOff.voiceControlTimingEnabled).toBe(false);
-    expect(bothOff.voiceIncrementalPrepEnabled).toBe(false);
     for (const invalid of ['', 'yes', '1', '0', 'TRUE']) {
       expect(() => loadConfig({ JARVIS_VOICE_CONTROL_TIMING_ENABLED: invalid }))
         .toThrow('JARVIS_VOICE_CONTROL_TIMING_ENABLED must be true or false');
-      expect(() => loadConfig({ JARVIS_VOICE_INCREMENTAL_PREP_ENABLED: invalid }))
-        .toThrow('JARVIS_VOICE_INCREMENTAL_PREP_ENABLED must be true or false');
     }
   });
 });

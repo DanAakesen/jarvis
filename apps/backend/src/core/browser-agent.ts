@@ -7,7 +7,7 @@ import type { FastifyRequest } from 'fastify';
 import type { BackendModule } from '../modules.js';
 import { FOUNDRY_SCOPE } from '../foundry/client.js';
 import { errorClassName } from '../logging.js';
-import { normalizeFoundryProjectEndpoint } from '../voice/live-protocol.js';
+import { normalizeFoundryProjectEndpoint } from '../voice/realtime-protocol.js';
 import { defaultSettings, readSettings } from './settings.js';
 import type { RoleModelSettings } from './settings.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';

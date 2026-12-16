@@ -385,9 +385,14 @@ export const channelDifferences: Rules = {
     why: 'that voice warm-up is billed as one warm turn',
     holds: ((chat: number, voice: number) => chat === 0 && voice === 1) as never,
   },
+  'what Dan gets: progress notes': {
+    why: 'chat streams progress notes inline; GPT-Realtime 2.1 voice shows tool activity on the orb and speaks the verified tool output when PI finishes',
+    allowed: true,
+    holds: ((_chat: string[][], voice: string[][]) => voice.every(notes => notes.length === 0)) as never,
+  },
   'assistant stored model': {
-    why: 'chat stores PI\'s reply (model pi); voice stores GPT-Live\'s transcript of what it spoke (gpt-live-1)',
-    holds: ((chat: string[], voice: string[]) => chat.length === voice.length && chat.every(model => model === 'pi') && voice.every(model => model === 'gpt-live-1')) as never,
+    why: 'chat stores PI\'s reply (model pi); voice stores GPT-Realtime 2.1\'s transcript of what it spoke (gpt-realtime-2.1)',
+    holds: ((chat: string[], voice: string[]) => chat.length === voice.length && chat.every(model => model === 'pi') && voice.every(model => model === 'gpt-realtime-2.1')) as never,
   },
   'stored session channel': {
     why: 'chat turns live in a chat session, spoken turns in a voice session',

@@ -14,7 +14,7 @@ const fallback: ModelDeployment[] = [
     capacity: 600, capabilities: ['chat', 'responses', 'image'], reasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh'],
   },
   {
-    name: 'gpt-live-1', model: 'gpt-live-1', version: '2026-09-10', sku: 'GlobalStandard',
+    name: 'gpt-realtime-2.1', model: 'gpt-realtime-2.1', version: '2026-07-07', sku: 'GlobalStandard',
     capacity: 10, capabilities: ['realtime'], reasoningEfforts: ['none'],
   },
   {
@@ -276,7 +276,7 @@ export const defaultRoleModels: Readonly<Record<ModelRole, string>> = Object.fre
   chat: 'gpt-6.1-terra',
   vision: 'gpt-6.1-terra',
   image: 'gpt-6-luna',
-  voice: 'gpt-live-1',
+  voice: 'gpt-realtime-2.1',
   embedding: 'text-embedding-3-small',
   codex: 'gpt-6.2-sol',
   copilot: 'gpt-6.2-sol',
@@ -298,7 +298,7 @@ export const copilotModels = [
 ] as const;
 export const copilotReasoningEfforts: readonly ReasoningEffort[] = ['none', 'low', 'medium', 'high'];
 
-export const gptLiveModels = ['gpt-live-1'] as const;
+export const realtimeVoiceModels = ['gpt-realtime-2.1'] as const;
 export const visionModelRatesDkkPerMillionTokens: ReadonlyMap<string, { input: number; output: number }> = new Map([
   ['gpt-6.1-terra', { input: 6.5785, output: 32.8925 }],
   ['gpt-6-luna', { input: 0.6579, output: 3.2893 }],
@@ -315,7 +315,7 @@ export function modelsForRole(catalogue: ModelCatalogue, role: ModelRole): strin
   if (role === 'codex' || role === 'image') return [...codexModels];
   if (role === 'copilot') return [...copilotModels];
   if (role === 'voice') {
-    return gptLiveModels.filter((model) =>
+    return realtimeVoiceModels.filter((model) =>
       catalogue.deployments.some((deployment) => deployment.name === model && deployment.capabilities.includes('realtime')));
   }
   if (role === 'vision') {
