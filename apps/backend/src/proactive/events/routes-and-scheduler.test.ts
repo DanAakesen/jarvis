@@ -276,33 +276,56 @@ describe('proactive PI policy', () => {
     }
   });
 
-  it('keeps the combined allowance in 1-30 and the hard spend cap at 100 DKK', async () => {
+  it('keeps the combined allowance in 1-30, exposes monthlyBudgetMaxDkk=1000, and accepts integer 0..1000 budgets', async () => {
     const { app, store } = await build();
     const current = (await app.inject({ method: 'GET', url: '/proactive/settings' })).json();
     expect(current.backgroundTurnsPerDay).toBe(12);
+    expect(current.monthlyBudgetDkk).toBe(100);
+    expect(current.monthlyBudgetMaxDkk).toBe(1000);
+    const status = (await app.inject({ method: 'GET', url: '/proactive/status' })).json();
+    expect(status.quietNow).toBe(false);
     const tooMany = await app.inject({
       method: 'PATCH', url: '/proactive/settings',
       payload: { backgroundTurnsPerDay: 31, expectedRevision: current.revision },
     });
     expect(tooMany.statusCode).toBe(400);
-    const overBudget = await app.inject({
+    for (const invalid of [-1, 1001, 10.5]) {
+      const rejected = await app.inject({
+        method: 'PATCH', url: '/proactive/settings',
+        payload: { monthlyBudgetDkk: invalid, expectedRevision: current.revision },
+      });
+      expect(rejected.statusCode).toBe(400);
+    }
+    const readOnlyCap = await app.inject({
       method: 'PATCH', url: '/proactive/settings',
-      payload: { monthlyBudgetDkk: 101, expectedRevision: current.revision },
+      payload: { monthlyBudgetMaxDkk: 500, expectedRevision: current.revision },
     });
-    expect(overBudget.statusCode).toBe(400);
+    expect(readOnlyCap.statusCode).toBe(400);
     const saved = await app.inject({
       method: 'PATCH', url: '/proactive/settings',
-      payload: { backgroundTurnsPerDay: 30, expectedRevision: current.revision },
+      payload: { backgroundTurnsPerDay: 30, monthlyBudgetDkk: 250, expectedRevision: current.revision },
     });
     expect(saved.statusCode).toBe(200);
-    expect(saved.json()).toMatchObject({ backgroundTurnsPerDay: 30 });
+    expect(saved.json()).toMatchObject({ backgroundTurnsPerDay: 30, monthlyBudgetDkk: 250, monthlyBudgetMaxDkk: 1000 });
+    const atCeiling = await app.inject({
+      method: 'PATCH', url: '/proactive/settings',
+      payload: { monthlyBudgetDkk: 1000, expectedRevision: saved.json().revision },
+    });
+    expect(atCeiling.statusCode).toBe(200);
+    expect(atCeiling.json()).toMatchObject({ monthlyBudgetDkk: 1000, monthlyBudgetMaxDkk: 1000 });
+    const atZero = await app.inject({
+      method: 'PATCH', url: '/proactive/settings',
+      payload: { monthlyBudgetDkk: 0, expectedRevision: atCeiling.json().revision },
+    });
+    expect(atZero.statusCode).toBe(200);
+    expect(atZero.json()).toMatchObject({ monthlyBudgetDkk: 0, monthlyBudgetMaxDkk: 1000 });
     const reloaded = await app.inject({ method: 'GET', url: '/proactive/settings' });
-    expect(reloaded.json().backgroundTurnsPerDay).toBe(30);
+    expect(reloaded.json()).toMatchObject({ backgroundTurnsPerDay: 30, monthlyBudgetDkk: 0, monthlyBudgetMaxDkk: 1000 });
     // A value above the maximum that is already stored (the database allows 40) is read as 30, revision included.
     await store.settings.patch({ backgroundTurnsPerDay: 40 });
     const clamped = (await app.inject({ method: 'GET', url: '/proactive/settings' })).json();
     expect(clamped.backgroundTurnsPerDay).toBe(30);
-    expect(clamped.revision).toBe(saved.json().revision);
+    expect(clamped.revision).toBe(atZero.json().revision);
     await app.close();
   });
 
@@ -316,8 +339,10 @@ describe('proactive PI policy', () => {
 });
 
 describe('scheduler event tick', () => {
-  it('runs the event pipeline on every tick, also during quiet hours, without touching the 07:00 and 18:00 slots', async () => {
+  it('runs the event pipeline on every tick overnight without adding extra scheduled slots beyond 07:00 and 18:00', async () => {
     const store = createMemoryProactiveStore(OWNER);
+    // Yesterday's 18:00 slot already completed; overnight ticks do not create new scheduled wakes.
+    await store.runs.claim({ trigger: 'scheduled', slot: '2026-11-14T18:00', now: new Date('2026-11-14T17:00:00.000Z') });
     const run = vi.fn(async () => undefined);
     const onTick = vi.fn(async () => undefined);
     const scheduler = createProactiveScheduler({ store, now: () => NOW, run, onTick });
@@ -326,6 +351,25 @@ describe('scheduler event tick', () => {
     expect(onTick).toHaveBeenCalledTimes(2);
     expect(run).not.toHaveBeenCalled();
     await scheduler.stop();
+  });
+
+  it('still respects explicit pause while allowing overnight scheduled recovery when unpaused', async () => {
+    const pausedStore = createMemoryProactiveStore(OWNER);
+    await pausedStore.settings.patch({ paused: true });
+    const pausedRun = vi.fn(async () => undefined);
+    const pausedScheduler = createProactiveScheduler({ store: pausedStore, now: () => NOW, run: pausedRun });
+    await pausedScheduler.tick();
+    expect(pausedRun).not.toHaveBeenCalled();
+    expect(await pausedStore.runs.latest()).toMatchObject({ slot: '2026-11-14T18:00', status: 'skipped', reason: 'paused' });
+    await pausedScheduler.stop();
+
+    const activeStore = createMemoryProactiveStore(OWNER);
+    const activeRun = vi.fn(async () => undefined);
+    const activeScheduler = createProactiveScheduler({ store: activeStore, now: () => NOW, run: activeRun });
+    await activeScheduler.tick();
+    await vi.waitFor(() => expect(activeRun).toHaveBeenCalledTimes(1));
+    expect(await activeStore.runs.latest()).toMatchObject({ slot: '2026-11-14T18:00', status: 'running' });
+    await activeScheduler.stop();
   });
 
   it('still starts the 07:00 check when it is due', async () => {

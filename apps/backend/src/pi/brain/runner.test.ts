@@ -2303,7 +2303,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(await t.queue.hasWork(t.now())).toBe(false);
   });
 
-  it('defers a due follow-up through quiet hours and then wakes once', async () => {
+  it('wakes once for a due follow-up overnight without a quiet-hours hold', async () => {
     const t = setup({ start: '2026-11-16T01:00:00Z' });
     await t.enqueue({
       source: 'followup',
@@ -2316,13 +2316,9 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       occurredAt: t.now(),
       notBeforeAt: t.now(),
     });
-    expect((await t.tick()).outcome).toBe('filtered');
-    expect(t.gateway.wakes).toEqual([]);
-    const next = await t.queue.nextDueAt();
-    expect(next).not.toBeNull();
-    t.advance(next!.getTime() - t.now().getTime());
     expect((await t.tick()).outcome).toBe('done');
     expect(t.gateway.wakes).toHaveLength(1);
+    expect(await t.queue.hasWork(t.now())).toBe(false);
   });
 
   it('stays silent when the model decides nothing is worth saying: no message, no push', async () => {

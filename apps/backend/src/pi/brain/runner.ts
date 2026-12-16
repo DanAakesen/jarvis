@@ -20,7 +20,7 @@ import {
 import type { ProactiveStore } from '../../proactive/store.js';
 import { wakeFacts } from '../../proactive/wake-log.js';
 import {
-  dayKey, isQuietHour, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
+  dayKey, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
 } from '../../proactive/time.js';
 import { sourceIds, type FindingsStoredContext, type SourceId } from '../../proactive/types.js';
 import { proactiveSettingsRevision } from '../../proactive/preferences.js';
@@ -288,7 +288,7 @@ export function createBrain(options: BrainOptions) {
   let scheduledActive = false;
   let reflectionRetryAfter = 0;
   const reflectionDue = (at: Date) => Boolean(options.runReflection) &&
-    at.getTime() >= reflectionRetryAfter && localTimeLabel(at) >= '21:00' && !isQuietHour(at);
+    at.getTime() >= reflectionRetryAfter && localTimeLabel(at) >= '21:00';
   const slots = options.slots ?? createPiBackgroundSlotService({ queue, proactive: options.proactive, now });
   const pendingLogs: DecisionRecord[] = [];
   const notified = new Set<string>();
@@ -1138,7 +1138,7 @@ export function createBrain(options: BrainOptions) {
     if (claimed.length === MAX_WAKE_EVENTS) wake(current);
     const survivors: QueuedEvent[] = [];
     const heldDigestIds: string[] = [];
-    const currentDigestWindow = isQuietHour(current) ? null : digestWindow(current);
+    const currentDigestWindow = digestWindow(current);
     const settled: { id: string; outcome: string; reopenable?: boolean }[] = [];
     for (const event of await finishExpiredClaims(claimed, settings, current)) {
       const contextOnly = contextOnlyReason(event);
@@ -1155,18 +1155,6 @@ export function createBrain(options: BrainOptions) {
     if (heldDigestIds.length > 0) {
       const retryAt = nextDigestAt(current);
       await queue.retryLater(heldDigestIds, retryAt, 'deferred');
-      wake(retryAt);
-    }
-    const deferredFollowUps = isQuietHour(current) && !extraNow
-      ? survivors.filter((event) => event.source === 'followup' || event.kind === 'action.resume')
-      : [];
-    if (deferredFollowUps.length > 0) {
-      const retryAt = nextSlotAfter(current).at;
-      await queue.retryLater(deferredFollowUps.map(({ id }) => id), retryAt, 'deferred');
-      for (const event of deferredFollowUps) {
-        const index = survivors.findIndex(({ id }) => id === event.id);
-        if (index >= 0) survivors.splice(index, 1);
-      }
       wake(retryAt);
     }
     if (settled.length > 0) await queue.settle(settled, current);

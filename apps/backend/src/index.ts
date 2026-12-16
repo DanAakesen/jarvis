@@ -885,6 +885,7 @@ try {
       ops: inboxOps,
       routes: [createInboxRoutes({
         store: inboxStore,
+        index: inboxIndex,
         ownerObjectId: config.auth.ownerObjectId,
         credentials: inboxCredentials,
         capture: createInboxCapture({

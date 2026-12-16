@@ -154,8 +154,8 @@ describe('reminder answers', () => {
     expect(wake).not.toHaveBeenCalled();
   });
 
-  it('keeps the first snooze across retries, including quiet hours and the spring clock change', async () => {
-    for (const [decision, at] of [['in_one_hour', '2026-03-29T05:00:00.000Z'], ['tomorrow', '2026-03-29T05:00:00.000Z']] as const) {
+  it('keeps the first snooze across retries, including overnight one-hour snoozes and the spring clock change', async () => {
+    for (const [decision, at] of [['in_one_hour', '2026-03-28T21:30:00.000Z'], ['tomorrow', '2026-03-29T05:00:00.000Z']] as const) {
       const { options, complete, id, wake } = await fixture(true);
       const result = await answerReminder(options, id, decision);
       expect(result).toEqual({ status: 'moved', fireAt: at });

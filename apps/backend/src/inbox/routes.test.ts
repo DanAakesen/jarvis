@@ -6,6 +6,7 @@ import {
 } from '../auth/inbox-capture-credential.js';
 import { VaultWriteConflictError, type VaultFile, type VaultTreeFile } from '../vault/github-client.js';
 import { createInboxCapture } from './capture.js';
+import { createInboxIndex, type InboxIndexRow, type InboxIndexStore } from './item-index.js';
 import { createInboxModule } from './module.js';
 import { blobSha } from './note.js';
 import { createInboxRoutes } from './routes.js';
@@ -34,9 +35,66 @@ function memoryVault() {
       files.set(path, content);
       return 'c'.repeat(40);
     },
-    async move() { throw new Error('not used'); },
+    async move(from: string, to: string, content: string, expected: string) {
+      if (!files.has(from) || expected !== blobSha(files.get(from)!) || files.has(to)) throw new VaultWriteConflictError();
+      files.delete(from);
+      files.set(to, content);
+      return 'm'.repeat(40);
+    },
   };
   return { files, vault };
+}
+
+function memoryIndexStore(now: () => Date): InboxIndexStore & { rows: Map<string, InboxIndexRow> } {
+  const rows = new Map<string, InboxIndexRow>();
+  const store: InboxIndexStore & { rows: Map<string, InboxIndexRow> } = {
+    rows,
+    async all() { return [...rows.values()]; },
+    async get(itemId) { return rows.get(itemId) ?? null; },
+    async reserve(itemId) {
+      const existing = rows.get(itemId);
+      if (existing) return { row: existing, inserted: false };
+      const row: InboxIndexRow = {
+        itemId, path: null, sha: null, lastNudgedAt: null, lastNudgeItemId: null,
+        lastFeedback: null, lastFeedbackAt: null, createdAt: now(),
+      };
+      rows.set(itemId, row);
+      return { row, inserted: true };
+    },
+    async upsert(value) {
+      const existing = rows.get(value.itemId);
+      rows.set(value.itemId, {
+        itemId: value.itemId,
+        path: value.path,
+        sha: value.sha,
+        lastNudgedAt: existing?.lastNudgedAt ?? value.lastNudgedAt ?? null,
+        lastNudgeItemId: existing?.lastNudgeItemId ?? null,
+        lastFeedback: existing?.lastFeedback ?? null,
+        lastFeedbackAt: existing?.lastFeedbackAt ?? null,
+        createdAt: existing?.createdAt ?? now(),
+      });
+    },
+    async upsertMany(values, signal) { for (const value of values) await store.upsert(value, signal); },
+    async remove(ids) { for (const id of ids) rows.delete(id); },
+    async markNudged(itemId, at, _signal, nudgeItemId) {
+      const row = rows.get(itemId);
+      if (!row) return false;
+      rows.set(itemId, { ...row, lastNudgedAt: at, lastNudgeItemId: nudgeItemId ?? null });
+      return true;
+    },
+    async setFeedback(itemId, feedback, at, _signal, options) {
+      const row = rows.get(itemId);
+      if (!row || (row.lastFeedbackAt !== null && row.lastFeedbackAt > at)) return false;
+      rows.set(itemId, {
+        ...row,
+        lastFeedback: feedback,
+        lastFeedbackAt: at,
+        lastNudgeItemId: options?.detachNudgeCard ? null : row.lastNudgeItemId,
+      });
+      return true;
+    },
+  };
+  return store;
 }
 
 function credentialStore() {
@@ -63,21 +121,33 @@ function credentialStore() {
   return { rows, verify, credentials: new InboxCaptureCredentials(store, config.auth.ownerObjectId) };
 }
 
-function fixture(options: { model?: (prompt: { system: string; user: string }, signal: AbortSignal) => Promise<string | undefined>; owner?: boolean; triageTimeoutMs?: number } = {}) {
+function fixture(options: {
+  model?: (prompt: { system: string; user: string }, signal: AbortSignal) => Promise<string | undefined>;
+  owner?: boolean;
+  triageTimeoutMs?: number;
+  withIndex?: boolean;
+  now?: () => Date;
+} = {}) {
+  const clock = options.now ?? (() => new Date('2026-11-14T21:41:00Z'));
   const { files, vault } = memoryVault();
-  const store = createInboxStore({ vault, now: () => new Date('2026-11-14T21:41:00Z') });
+  const store = createInboxStore({ vault, now: clock });
+  const indexStore = options.withIndex === false ? undefined : memoryIndexStore(clock);
+  const index = indexStore ? createInboxIndex({ store: indexStore, inbox: store, now: clock }) : undefined;
   const creds = credentialStore();
   const capture = createInboxCapture({
     store,
     ...(options.model ? { model: async (prompt, signal) => options.model!(prompt, signal) } : {}),
     ...(options.triageTimeoutMs === undefined ? {} : { triageTimeoutMs: options.triageTimeoutMs }),
-    now: () => new Date('2026-11-14T21:41:00Z'),
+    now: clock,
   });
   const module = createInboxModule({
     store,
     memoryStore: { getSourceMessage: async () => null },
     credentials: creds.credentials,
-    routes: [createInboxRoutes({ capture, store, credentials: creds.credentials, ownerObjectId: config.auth.ownerObjectId })],
+    routes: [createInboxRoutes({
+      capture, store, ...(index ? { index } : {}), credentials: creds.credentials,
+      ownerObjectId: config.auth.ownerObjectId, now: clock,
+    })],
   });
   const owner = options.owner === false
     ? { objectId: 'someone-else', tenantId: config.auth.tenantId, displayName: 'Other' }
@@ -92,7 +162,7 @@ function fixture(options: { model?: (prompt: { system: string; user: string }, s
     method: 'POST', url, payload: payload as object, ...(authorization ? { headers: { authorization } } : {}),
     remoteAddress: '10.0.0.7',
   });
-  return { app, files, creds, post };
+  return { app, files, creds, post, indexStore };
 }
 
 describe('inbox capture endpoint', () => {
@@ -323,5 +393,201 @@ describe('inbox capture endpoint', () => {
     const second = await post('/inbox/capture', { captureId, text: 'private thought' }, bearer(credential));
     expect(second.statusCode).toBe(200);
     expect(files.size).toBe(1);
+  });
+});
+
+describe('inbox owner inspect, close, and feedback routes', () => {
+  const headers = { authorization: ownerToken };
+
+  it('enriches GET /inbox/items from the real index while keeping date when time is unknown', async () => {
+    const { app, files, indexStore } = fixture();
+    const noteA = '# Work item\n\nbody A\n\n<!-- jarvis-inbox-scope:work -->\n\n<!-- jarvis-inbox:11111111 -->\n';
+    const noteB = '# Legacy item\n\nbody B\n\n<!-- jarvis-inbox:22222222 -->\n';
+    files.set('Inbox/2026-11-10 Work item.md', noteA);
+    files.set('Inbox/2026-11-09 Legacy item.md', noteB);
+    indexStore!.rows.set('11111111', {
+      itemId: '11111111',
+      path: 'Inbox/2026-11-10 Work item.md',
+      sha: blobSha(noteA),
+      createdAt: new Date('2026-11-10T08:15:00.000Z'),
+      lastNudgedAt: new Date('2026-11-12T10:00:00.000Z'),
+      lastNudgeItemId: 'aaaaaaaa-0000-4000-8000-000000000001',
+      lastFeedback: 'up',
+      lastFeedbackAt: new Date('2026-11-13T11:30:00.000Z'),
+    });
+
+    const response = await app.inject({ method: 'GET', url: '/inbox/items', headers });
+    expect(response.statusCode).toBe(200);
+    expect(response.headers['cache-control']).toBe('no-store');
+    const items = response.json().items as Array<Record<string, unknown>>;
+    expect(items.find((item) => item.id === '11111111')).toEqual({
+      id: '11111111',
+      title: 'Work item',
+      date: '2026-11-10',
+      closed: false,
+      path: 'Inbox/2026-11-10 Work item.md',
+      excerpt: 'body A',
+      scope: 'work',
+      createdAt: '2026-11-10T08:15:00.000Z',
+      lastNudgedAt: '2026-11-12T10:00:00.000Z',
+      lastFeedback: 'up',
+      lastFeedbackAt: '2026-11-13T11:30:00.000Z',
+    });
+    expect(items.find((item) => item.id === '22222222')).toEqual({
+      id: '22222222',
+      title: 'Legacy item',
+      date: '2026-11-09',
+      closed: false,
+      path: 'Inbox/2026-11-09 Legacy item.md',
+      excerpt: 'body B',
+    });
+  });
+
+  it('inspects one item by exact hex id, guards bad/missing/ambiguous ids, and stays owner-only', async () => {
+    const { app, files, creds, indexStore } = fixture();
+    const { credential } = await creds.credentials.issue('Shortcut');
+    const content = '# Padel night\n\nBook a court\n\n<!-- jarvis-inbox-scope:personal -->\n\n<!-- jarvis-inbox:abcdef12 -->\n';
+    files.set('Inbox/2026-11-14 Padel night.md', content);
+    indexStore!.rows.set('abcdef12', {
+      itemId: 'abcdef12',
+      path: 'Inbox/2026-11-14 Padel night.md',
+      sha: blobSha(content),
+      createdAt: new Date('2026-11-14T20:00:00.000Z'),
+      lastNudgedAt: null,
+      lastNudgeItemId: null,
+      lastFeedback: null,
+      lastFeedbackAt: null,
+    });
+
+    const detail = await app.inject({ method: 'GET', url: '/inbox/items/abcdef12', headers });
+    expect(detail.statusCode).toBe(200);
+    expect(detail.headers['cache-control']).toBe('no-store');
+    expect(detail.json()).toEqual({
+      item: {
+        id: 'abcdef12',
+        title: 'Padel night',
+        date: '2026-11-14',
+        closed: false,
+        path: 'Inbox/2026-11-14 Padel night.md',
+        excerpt: 'Book a court',
+        scope: 'personal',
+        createdAt: '2026-11-14T20:00:00.000Z',
+        sha: blobSha(content),
+        content: '# Padel night\n\nBook a court\n\n\n<!-- jarvis-inbox:abcdef12 -->\n',
+      },
+    });
+    expect(JSON.stringify(detail.json())).not.toContain('jarvis-inbox-scope');
+
+    for (const badId of ['short', 'ABCDEF12', '1234567g', 'a'.repeat(33)]) {
+      expect((await app.inject({ method: 'GET', url: `/inbox/items/${badId}`, headers })).statusCode).toBe(400);
+    }
+    expect((await app.inject({ method: 'GET', url: '/inbox/items/99999999', headers })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'GET', url: '/inbox/items/abcdef12', headers: { authorization: bearer(credential) } })).statusCode).toBe(403);
+
+    // Duplicate IDs across live/closed files fail closed with 409 rather than picking one arbitrarily.
+    files.set('Inbox/Closed/2026-11-14 Padel night.md', content);
+    const ambiguous = await app.inject({ method: 'GET', url: '/inbox/items/abcdef12', headers });
+    expect(ambiguous.statusCode).toBe(409);
+    expect(ambiguous.headers['cache-control']).toBe('no-store');
+
+    const stranger = fixture({ owner: false });
+    stranger.files.set('Inbox/2026-11-14 Padel night.md', content);
+    expect((await stranger.app.inject({ method: 'GET', url: '/inbox/items/abcdef12', headers })).statusCode).toBe(403);
+  });
+
+  it('reversibly closes an open item with expectedSha, forgets its index row, and rejects stale/closed/bad requests', async () => {
+    const { app, files, creds, indexStore } = fixture();
+    const { credential } = await creds.credentials.issue('Shortcut');
+    const content = '# Tax check\n\nCheck deduction\n\n<!-- jarvis-inbox:1234abcd -->\n';
+    files.set('Inbox/2026-11-14 Tax check.md', content);
+    const sha = blobSha(content);
+    indexStore!.rows.set('1234abcd', {
+      itemId: '1234abcd', path: 'Inbox/2026-11-14 Tax check.md', sha,
+      createdAt: new Date('2026-11-14T19:00:00.000Z'), lastNudgedAt: null, lastNudgeItemId: null, lastFeedback: null, lastFeedbackAt: null,
+    });
+
+    expect((await app.inject({ method: 'POST', url: '/inbox/items/1234abcd/close', headers, payload: { expectedSha: 'not-a-sha' } })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'POST', url: '/inbox/items/1234abcd/close', headers, payload: { expectedSha: sha, extra: true } })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'POST', url: '/inbox/items/1234abcd/close', headers: { authorization: bearer(credential) }, payload: { expectedSha: sha } })).statusCode).toBe(403);
+    expect((await app.inject({ method: 'POST', url: '/inbox/items/1234abcd/close', headers, payload: { expectedSha: '0'.repeat(40) } })).statusCode).toBe(409);
+    expect((await app.inject({ method: 'POST', url: '/inbox/items/ffffffff/close', headers, payload: { expectedSha: sha } })).statusCode).toBe(404);
+
+    const closed = await app.inject({ method: 'POST', url: '/inbox/items/1234abcd/close', headers, payload: { expectedSha: sha } });
+    expect(closed.statusCode).toBe(200);
+    expect(closed.headers['cache-control']).toBe('no-store');
+    expect(closed.json().item).toMatchObject({ id: '1234abcd', title: 'Tax check', date: '2026-11-14', closed: true });
+    expect(closed.json().item.content).toContain('closed: in Jarvis Inbox');
+    expect(files.has('Inbox/2026-11-14 Tax check.md')).toBe(false);
+    expect(files.has('Inbox/Closed/2026-11-14 Tax check.md')).toBe(true);
+    expect(indexStore!.rows.has('1234abcd')).toBe(false);
+
+    // Already-closed item returns 409 on a second close.
+    const repeat = await app.inject({
+      method: 'POST', url: '/inbox/items/1234abcd/close', headers, payload: { expectedSha: closed.json().item.sha },
+    });
+    expect(repeat.statusCode).toBe(409);
+  });
+
+  it('records thumbs up/down feedback in the trail and index without overwriting newer feedback or losing lastNudgedAt', async () => {
+    let at = new Date('2026-11-14T21:41:00.000Z');
+    const { app, files, creds, indexStore } = fixture({ now: () => at });
+    const { credential } = await creds.credentials.issue('Shortcut');
+    const content = '# Dentist\n\nCall dentist\n\n<!-- jarvis-inbox:abcd1234 -->\n';
+    files.set('Inbox/2026-11-14 Dentist.md', content);
+    const sha1 = blobSha(content);
+    indexStore!.rows.set('abcd1234', {
+      itemId: 'abcd1234',
+      path: 'Inbox/2026-11-14 Dentist.md',
+      sha: sha1,
+      createdAt: new Date('2026-11-14T18:00:00.000Z'),
+      lastNudgedAt: new Date('2026-11-14T19:00:00.000Z'),
+      lastNudgeItemId: 'bbbbbbbb-0000-4000-8000-000000000002',
+      lastFeedback: null,
+      lastFeedbackAt: null,
+    });
+
+    expect((await app.inject({ method: 'POST', url: '/inbox/items/abcd1234/feedback', headers, payload: { rating: 'maybe', expectedSha: sha1 } })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'POST', url: '/inbox/items/abcd1234/feedback', headers, payload: { rating: 'up', expectedSha: 'bad' } })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'POST', url: '/inbox/items/abcd1234/feedback', headers: { authorization: bearer(credential) }, payload: { rating: 'up', expectedSha: sha1 } })).statusCode).toBe(403);
+    expect((await app.inject({ method: 'POST', url: '/inbox/items/abcd1234/feedback', headers, payload: { rating: 'up', expectedSha: '0'.repeat(40) } })).statusCode).toBe(409);
+
+    const first = await app.inject({
+      method: 'POST', url: '/inbox/items/abcd1234/feedback', headers, payload: { rating: 'up', expectedSha: sha1 },
+    });
+    expect(first.statusCode).toBe(200);
+    expect(first.headers['cache-control']).toBe('no-store');
+    expect(first.json().item).toMatchObject({
+      id: 'abcd1234',
+      title: 'Dentist',
+      createdAt: '2026-11-14T18:00:00.000Z',
+      lastNudgedAt: '2026-11-14T19:00:00.000Z',
+      lastFeedback: 'up',
+      lastFeedbackAt: '2026-11-14T21:41:00.000Z',
+    });
+    expect(first.json().item.content).toContain('thumbs up');
+    expect(indexStore!.rows.get('abcd1234')?.lastNudgeItemId).toBeNull();
+
+    // Changing rating appends a changed-thumb Trail entry and updates lastFeedback.
+    at = new Date('2026-11-14T22:00:00.000Z');
+    const second = await app.inject({
+      method: 'POST', url: '/inbox/items/abcd1234/feedback', headers,
+      payload: { rating: 'down', expectedSha: first.json().item.sha },
+    });
+    expect(second.statusCode).toBe(200);
+    expect(second.json().item).toMatchObject({
+      lastFeedback: 'down',
+      lastFeedbackAt: '2026-11-14T22:00:00.000Z',
+      lastNudgedAt: '2026-11-14T19:00:00.000Z',
+    });
+    expect(second.json().item.content).toContain('changed the thumb to down');
+
+    // Refuses to overwrite newer feedback if clock/request is older than stored lastFeedbackAt.
+    at = new Date('2026-11-14T21:50:00.000Z');
+    const older = await app.inject({
+      method: 'POST', url: '/inbox/items/abcd1234/feedback', headers,
+      payload: { rating: 'up', expectedSha: second.json().item.sha },
+    });
+    expect(older.statusCode).toBe(409);
+    expect(indexStore!.rows.get('abcd1234')?.lastFeedback).toBe('down');
   });
 });

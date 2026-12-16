@@ -35,7 +35,13 @@ export interface InboxIndexStore {
   ): Promise<void>;
   remove(itemIds: readonly string[], signal: AbortSignal): Promise<void>;
   markNudged(itemId: string, at: Date, signal: AbortSignal, nudgeItemId?: string): Promise<boolean>;
-  setFeedback(itemId: string, feedback: InboxFeedback, at: Date, signal: AbortSignal): Promise<boolean>;
+  setFeedback(
+    itemId: string,
+    feedback: InboxFeedback,
+    at: Date,
+    signal: AbortSignal,
+    options?: { readonly detachNudgeCard?: boolean },
+  ): Promise<boolean>;
 }
 
 export interface InboxSyncResult {
@@ -166,8 +172,13 @@ export function createInboxIndex(options: {
       store.upsert({ itemId, path, sha }, signal),
     /** Called by the nudge pass when a nudge for the item was sent. */
     markNudged: (itemId: string, at: Date, signal: AbortSignal, nudgeItemId?: string) => store.markNudged(itemId, at, signal, nudgeItemId),
-    setFeedback: (itemId: string, feedback: InboxFeedback, at: Date, signal: AbortSignal) =>
-      store.setFeedback(itemId, feedback, at, signal),
+    setFeedback: (
+      itemId: string,
+      feedback: InboxFeedback,
+      at: Date,
+      signal: AbortSignal,
+      feedbackOptions?: { readonly detachNudgeCard?: boolean },
+    ) => store.setFeedback(itemId, feedback, at, signal, feedbackOptions),
     /** Rows for live items, for building the digest. */
     rows: (signal: AbortSignal) => store.all(signal),
     /** Called after the store closes a note, so a closed item stops being tracked straight away. */

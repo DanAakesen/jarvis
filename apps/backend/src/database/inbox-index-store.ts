@@ -128,10 +128,18 @@ export function createInboxIndexStore(pool: sql.ConnectionPool): InboxIndexStore
       `UPDATE dbo.inbox_items SET last_nudged_at=@at, last_nudge_item_id=@nudge, updated_at=SYSUTCDATETIME() WHERE item_id=@id;`, signal);
       return result.rowsAffected[0] === 1;
     },
-    async setFeedback(itemId, feedback, at, signal) {
+    async setFeedback(itemId, feedback, at, signal, options) {
       const result = await query(pool.request()
-        .input('id', sql.VarChar(32), itemId).input('feedback', sql.VarChar(4), feedback).input('at', sql.DateTime2(7), at),
-      `UPDATE dbo.inbox_items SET last_feedback=@feedback, last_feedback_at=@at, updated_at=SYSUTCDATETIME() WHERE item_id=@id;`, signal);
+        .input('id', sql.VarChar(32), itemId)
+        .input('feedback', sql.VarChar(4), feedback)
+        .input('at', sql.DateTime2(7), at)
+        .input('detach', sql.Bit, options?.detachNudgeCard === true),
+      `UPDATE dbo.inbox_items
+        SET last_feedback=@feedback,
+          last_feedback_at=@at,
+          last_nudge_item_id=CASE WHEN @detach=1 THEN NULL ELSE last_nudge_item_id END,
+          updated_at=SYSUTCDATETIME()
+        WHERE item_id=@id AND (last_feedback_at IS NULL OR last_feedback_at <= @at);`, signal);
       return result.rowsAffected[0] === 1;
     },
   };

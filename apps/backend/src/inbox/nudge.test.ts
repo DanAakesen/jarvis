@@ -50,10 +50,16 @@ function memoryIndexStore(): InboxIndexStore & { rows: Map<string, InboxIndexRow
       if (row) rows.set(itemId, { ...row, lastNudgedAt: at, lastNudgeItemId: nudgeItemId ?? null });
       return Boolean(row);
     },
-    async setFeedback(itemId, feedback, at) {
+    async setFeedback(itemId, feedback, at, _signal, options) {
       const row = rows.get(itemId);
-      if (row) rows.set(itemId, { ...row, lastFeedback: feedback, lastFeedbackAt: at });
-      return Boolean(row);
+      if (!row || (row.lastFeedbackAt !== null && row.lastFeedbackAt > at)) return false;
+      rows.set(itemId, {
+        ...row,
+        lastFeedback: feedback,
+        lastFeedbackAt: at,
+        lastNudgeItemId: options?.detachNudgeCard ? null : row.lastNudgeItemId,
+      });
+      return true;
     },
   };
   return store;
@@ -250,6 +256,33 @@ describe('inbox nudge pass', () => {
     const sent = JSON.parse(prompts[0]!.user) as { recentReactions: Array<{ reaction: string; title: string }>; inbox: Array<{ lastReaction: string | null }> };
     expect(sent.recentReactions).toMatchObject([{ reaction: 'down', title: 'Padel night' }]);
     expect(sent.inbox.find((item) => item.lastReaction === 'down')).toBeDefined();
+  });
+  it('does not overwrite newer direct Inbox feedback with an older nudge card thumb, while feeding it to the next prompt', async () => {
+    const { pass, index, indexStore, files, prompts } = setup({ thumb: 'up' });
+    await index.sync(signal);
+    indexStore.rows.set('11111111', {
+      ...indexStore.rows.get('11111111')!,
+      lastNudgedAt: new Date('2026-11-10T06:00:00Z'),
+      lastNudgeItemId: 'bbbbbbbb-0000-4000-8000-000000000002',
+    });
+    const updated = await indexStore.setFeedback('11111111', 'down', new Date('2026-11-12T08:00:00Z'), signal, { detachNudgeCard: true });
+    expect(updated).toBe(true);
+    expect(indexStore.rows.get('11111111')?.lastNudgeItemId).toBeNull();
+    expect(indexStore.rows.get('11111111')?.lastNudgedAt).toEqual(new Date('2026-11-10T06:00:00Z'));
+
+    await pass.run(signal);
+    expect(indexStore.rows.get('11111111')).toMatchObject({
+      lastFeedback: 'down',
+      lastFeedbackAt: new Date('2026-11-12T08:00:00Z'),
+      lastNudgedAt: new Date('2026-11-10T06:00:00Z'),
+    });
+    expect(files.get('Inbox/2026-11-01 Padel night.md')).not.toContain('thumbs up on the nudge');
+    const sent = JSON.parse(prompts[0]!.user) as {
+      recentReactions: Array<{ reaction: string; title: string }>;
+      inbox: Array<{ id: string; lastReaction: string | null }>;
+    };
+    expect(sent.recentReactions).toMatchObject([{ reaction: 'down', title: 'Padel night' }]);
+    expect(sent.inbox.find((item) => item.id === '11111111')?.lastReaction).toBe('down');
   });
 });
 
