@@ -1094,7 +1094,7 @@ describe('windows-app-decision-adapter', () => {
   });
 
   describe('single-call end-to-end show-data bridge & resolver', () => {
-    it('routes flat view (no tool read), data, and mixed view_and_data preserving separatePiAnalysisRequested', async () => {
+    it('routes flat view (no tool read) and data (including combined show+answer) preserving separatePiAnalysisRequested', async () => {
       // 1) Pure view -> intent: 'view', skips health_query tool read
       const showHarness = createTestHarness();
       const showText = 'Show my steps today';
@@ -1128,7 +1128,7 @@ describe('windows-app-decision-adapter', () => {
       expect(showHarness.toolCalls).toHaveLength(0);
       expect(showHarness.sentCommands).toHaveLength(1);
 
-      // 2) Mixed answer+show: view_and_data + base intent='question' + separatePiAnalysisRequested=true -> intent: 'data' (reads tool!)
+      // 2) Mixed answer+show: data + base intent='question' + separatePiAnalysisRequested=true -> intent: 'data' (reads tool!)
       const mixedHarness = createTestHarness();
       const mixedText = 'Show my steps today and explain why I am behind my goal';
       const mixedRes = await windowsTurn.run(mixedHarness.origin, () =>
@@ -1140,7 +1140,7 @@ describe('windows-app-decision-adapter', () => {
               intent: choice('question', 0.94),
               win_app_route: choice('show_data', 0.98),
               win_app_data_topic: choice('steps', 0.98),
-              win_app_data_mode: choice('view_and_data', 0.96),
+              win_app_data_mode: choice('data', 0.96),
               win_app_data_period: choice('today', 0.97),
               win_app_pi_analysis: noul(0.92),
             }),
@@ -5759,7 +5759,7 @@ describe('windows-app-decision-adapter', () => {
         'legacy operation',
       );
 
-      // Mixed query + show end-to-end: win_app_data_mode='view_and_data' fetches live data, dispatches show-data, and returns grounded answer.
+      // Mixed query + show end-to-end: win_app_data_mode='data' fetches live data, dispatches show-data, and returns grounded answer.
       const fixedNowMs = Date.parse('2026-04-19T10:00:00.000Z');
       const mixedHarness = createTestHarness({
         initialNowMs: fixedNowMs,
@@ -5773,7 +5773,7 @@ describe('windows-app-decision-adapter', () => {
           async (req) => makeNativeDecisionResponse(req, {
             win_app_route: choice('show_data', 0.99),
             win_app_data_topic: choice('steps', 0.99),
-            win_app_data_mode: choice('view_and_data', 0.99),
+            win_app_data_mode: choice('data', 0.99),
             win_app_data_period: choice('today', 0.99),
           }),
           new AbortController().signal,
@@ -8589,7 +8589,7 @@ describe('windows-app-decision-adapter', () => {
       expect(harness.sentCommands).toHaveLength(0);
     });
 
-    it('Item 3: preserves planner view intent on month-only Steps and week-only Sleep without inserting defaults or lookups, while honoring explicit data/view_and_data and separate PI analysis without duplicate execution', async () => {
+    it('Item 3: preserves planner view intent on month-only Steps and week-only Sleep without inserting defaults or lookups, while honoring explicit data (standalone or show+answer) and separate PI analysis without duplicate execution', async () => {
       const monthOnlyStepsSnapshot: WorkspaceSnapshot = {
         ...makeRichV2Snapshot({ revision: 'rev-month-steps' }),
         controlContext: {
@@ -8675,36 +8675,38 @@ describe('windows-app-decision-adapter', () => {
       });
       expect('period' in (sleepHarness.sentCommands[0] as unknown as Record<string, unknown>)).toBe(false);
 
-      // 3. Explicit data and view_and_data still resolve intent='data' and perform exactly 1 lookup + 1 dispatch.
-      for (const mode of ['data', 'view_and_data'] as const) {
+      // 3. Explicit data (both standalone question and combined show+answer) still resolves intent='data' and performs exactly 1 lookup + 1 dispatch.
+      for (const tc of [
+        { label: 'standalone_question', prompt: 'How many steps did I walk today?' },
+        { label: 'combined_show_and_answer', prompt: 'Show my steps today and tell me the total' },
+      ] as const) {
         const dataHarness = createTestHarness();
-        const dataPrompt = mode === 'data' ? 'How many steps did I walk today?' : 'Show my steps today and tell me the total';
         const dataRes = await windowsTurn.run(dataHarness.origin, () =>
           runWindowsAppDecisionTurn(
             dataHarness.request,
-            makeBaseDecisionRequest(dataPrompt),
+            makeBaseDecisionRequest(tc.prompt),
             async (req) =>
               makeNativeDecisionResponse(req, {
                 intent: choice('question', 0.97),
                 win_app_route: choice('show_data', 0.98),
                 win_app_data_topic: choice('steps', 0.98),
-                win_app_data_mode: choice(mode, 0.98),
+                win_app_data_mode: choice('data', 0.98),
                 win_app_data_period: choice('today', 0.98),
                 win_app_pi_analysis: noul(0.05),
               }),
             new AbortController().signal,
-            { text: dataPrompt, timeZone: OWNER_ZONE, createCommandId: () => `cmd-steps-${mode}` },
+            { text: tc.prompt, timeZone: OWNER_ZONE, createCommandId: () => `cmd-steps-${tc.label}` },
           ),
         );
-        expect(dataRes.outcome.kind, mode).toBe('show_data_applied');
+        expect(dataRes.outcome.kind, tc.label).toBe('show_data_applied');
         if (dataRes.outcome.kind === 'show_data_applied') {
-          expect(dataRes.outcome.intent, mode).toBe('data');
-          expect(dataRes.outcome.mixedAnswerAndShow, mode).toBe(true);
-          expect(dataRes.outcome.answer, mode).toContain('9,420');
+          expect(dataRes.outcome.intent, tc.label).toBe('data');
+          expect(dataRes.outcome.mixedAnswerAndShow, tc.label).toBe(true);
+          expect(dataRes.outcome.answer, tc.label).toContain('9,420');
         }
-        expect(dataHarness.toolCalls, mode).toHaveLength(1);
-        expect(dataHarness.sentCommands, mode).toHaveLength(1);
-        expect(dataHarness.sentCommands[0], mode).toMatchObject({
+        expect(dataHarness.toolCalls, tc.label).toHaveLength(1);
+        expect(dataHarness.sentCommands, tc.label).toHaveLength(1);
+        expect(dataHarness.sentCommands[0], tc.label).toMatchObject({
           operation: 'show-data',
           topic: 'steps',
           period: 'today',

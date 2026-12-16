@@ -1095,7 +1095,7 @@ describe('windows-app-decision resolver-compatible WindowsDataRequest (Review #4
         answers: baseAnswers({
           win_app_route: choice('show_data'),
           win_app_data_topic: choice('steps'),
-          win_app_data_mode: choice('view_and_data'),
+          win_app_data_mode: choice('data'),
           win_app_data_period: choice('today'),
         }),
         expectedIntent: 'data' as const,
@@ -4912,7 +4912,7 @@ describe('windows-app-decision controls, toggles, contextual follow-ups, calenda
         win_app_route: choice('show_data'),
         win_app_pi_analysis: noul(0.93),
         win_app_data_topic: choice('sleep'),
-        win_app_data_mode: choice('view_and_data'),
+        win_app_data_mode: choice('data'),
         win_app_data_period: choice('month'),
       }),
     );
@@ -6006,5 +6006,81 @@ describe('windows-app-decision restored 37ee4e2e9 coverage & post-lookup show-da
       );
       expect(planAdd).toMatchObject({ kind: 'error', code: 'stale', fallbackToPi: false });
     }
+  });
+
+  it('keeps Q_DATA_MODE binary (none/view/data without view_and_data), preserves 0.90 certainty gate, and emits multilingual semantic control + unshared-tab web-open guidance', () => {
+    const snapshot = makeSnapshot(
+      makeRichV2Context({
+        revision: 'rev-routing-clarity',
+        surface: 'home',
+        targets: [
+          {
+            ref: 'home_draft_remove_usage',
+            label: 'Remove Usage widget from Home layout draft',
+            actions: ['activate'],
+          },
+        ],
+        showData: [
+          { topic: 'steps', periods: ['today', 'week', 'month'] },
+        ],
+      }),
+      [{ viewId: 'home', title: 'Home', front: true }],
+    );
+
+    const aug = buildWindowsAppDecisionAugmentation({ text: 'Vis mine skridt i dag', snapshot });
+    expect(aug.eligible).toBe(true);
+    if (!aug.eligible) return;
+
+    // 1. Q_DATA_MODE exposes strictly none/view/data (eliminates overlapping view_and_data choice).
+    const dataModeQ = aug.questions.win_app_data_mode as { instructions: string; criteria: Record<string, string> };
+    expect(Object.keys(dataModeQ.criteria)).toEqual(['none', 'view', 'data']);
+    expect(Object.hasOwn(dataModeQ.criteria, 'view_and_data')).toBe(false);
+
+    // Certainty threshold remains 0.90 (never lowered): low-confidence data_mode still fails closed.
+    const lowModeConf = decodeWindowsAppDecision(
+      aug,
+      baseAnswers({
+        win_app_route: choice('show_data', 0.99),
+        win_app_data_topic: choice('steps', 1),
+        win_app_data_mode: choice('view', 0.6),
+        win_app_data_period: choice('today', 1),
+      }),
+    );
+    expect(lowModeConf).toMatchObject({
+      kind: 'error',
+      code: 'ambiguous',
+      reason: 'low_choice_confidence',
+      fallbackToPi: false,
+    });
+
+    // 2. Multilingual semantic matching instructions exist on route/control_target/control_action without leaking untrusted labels into criteria.
+    const routeQ = aug.questions.win_app_route as { instructions: string; criteria: Record<string, string> };
+    const targetQ = aug.questions.win_app_control_target as { instructions: string; criteria: Record<string, string> };
+    const actionQ = aug.questions.win_app_control_action as { instructions: string; criteria: Record<string, string> };
+    expect(routeQ.instructions).toContain('any language');
+    expect(routeQ.criteria.noncommand).toContain('internal-browser');
+    expect(targetQ.instructions).toContain('any language');
+    expect(targetQ.instructions).toContain('semantic meaning');
+    expect(JSON.stringify(targetQ.criteria)).not.toContain('Remove Usage widget');
+    expect(actionQ.instructions).toContain('any language');
+    expect(actionQ.instructions).toContain('advertised action');
+
+    // 3. v2 whole_request and needs_confirmation clarify polite question phrasing and desktop web opening when windows_tab_shared is false.
+    expect(WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS).toContain('polite question phrasing');
+    expect(WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS).toContain('state.windows_tab_shared is false');
+    const merged = augmentDecisionRequest(
+      {
+        model: 'jev-test',
+        state: { text: 'Vis mine skridt i dag', situation: 'Direct message.', windows_surface: 'desktop', windows_tab_shared: false },
+        questions: {
+          addressed: { type: 'noul', instructions: 'Addressed?' },
+          intent: { type: 'choice', instructions: 'Intent?', criteria: { action: 'Action', question: 'Question', other: 'Other' } },
+          target: { type: 'choice', instructions: 'Route', criteria: { main_agent: 'Main agent' } },
+          needs_confirmation: { type: 'noul', instructions: 'Needs confirmation?' },
+        },
+      },
+      aug,
+    );
+    expect((merged.questions.needs_confirmation as { instructions: string }).instructions).toContain('state.windows_tab_shared is false');
   });
 });

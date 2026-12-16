@@ -202,7 +202,7 @@ function buildDecisionTerminalCriteria(hasWindowsCommands: boolean): Record<stri
     [windowsTerminalChoices.ambiguous]:
       'Dan gave a Windows app or internal browser command whose target is ambiguous among multiple listed controls, items, tabs, destinations, or options.',
     [windowsTerminalChoices.unsupported]:
-      'Dan gave a Windows app or internal browser command that this screen, mode, or capability does not support (such as using the internal browser on the compact widget, acting on an unshared internal browser tab, opening an invalid or unverified destination, or requesting a page or action not offered here).',
+      'Dan gave a Windows app or internal browser command that this screen, mode, or capability does not support (such as using the internal browser on the compact widget, performing an in-page action on an unshared internal browser tab when state.windows_tab_shared is false — NOT opening a listed open_web_* website or verified web address, which is supported on desktop even when state.windows_tab_shared is false — opening an invalid or unverified destination not listed here, or requesting a page or action not offered here).',
   };
 }
 
@@ -217,7 +217,7 @@ function decisionPartitionInstructions(
     : domain === 'controls'
       ? 'active-screen visible and recently viewed item/control commands (open, select, resume; count ordinals such as "the second one" and relative references such as "the note below that" after a "(selected)" item strictly in listed display order for the requested action)'
       : domain === 'app'
-        ? 'Jarvis app navigation, settings, layout, context panel, internal browser destinations/shared tab actions, and extra Jarvis Windows app commands (an explicit request for the Chat page means the full Chat page control, never side/split Chat or the context panel unless explicitly asked; Search uses its listed Search rail select control)'
+        ? 'Jarvis app navigation, settings, layout, context panel, internal browser destinations/shared tab actions, and extra Jarvis Windows app commands (an explicit request for the Chat page means the full Chat page control, never side/split Chat or the context panel unless explicitly asked; Search uses its listed Search rail select control; opening a listed website or verified web address in any language without naming an external browser uses the matching open_web_* target on desktop even when state.windows_tab_shared is false)'
         : 'safe PC and task utility tool actions (such as PC media controls or pausing a running task)';
   const partPrefix = chunkCount > 1
     ? `This question lists only part ${chunkIndex + 1} of ${chunkCount} of the ${domain} targets; other targets in this category are listed in other parts. `
@@ -230,11 +230,11 @@ function decisionPartitionInstructions(
     return `${partPrefix}Looking only at state.text, state.windows_surface, and state.windows_tab_shared, evaluate only the ${scope} listed in this part. ` +
       'Choose one exact listed target if it completely matches Dan\'s request; never substitute a different target. ' +
       'Choose none when the requested target is simply not listed in this part, belongs to another part or category, or is ordinary conversation/external work; do NOT choose windows_command_missing or windows_command_unsupported merely from absence in this subset. ' +
-      'Choose windows_command_ambiguous only when multiple targets listed in this part match Dan\'s request, or windows_command_unsupported only when the request itself is clearly unsupported by state.windows_surface or state.windows_tab_shared (such as the internal browser on the compact widget or acting on an unshared tab).';
+      'Choose windows_command_ambiguous only when multiple targets listed in this part match Dan\'s request, or windows_command_unsupported only when the request itself is clearly unsupported by state.windows_surface or state.windows_tab_shared (such as the internal browser on the compact widget or an in-page action on an unshared tab; opening a listed open_web_* destination works on desktop even when state.windows_tab_shared is false).';
   }
   return `Looking only at state.text, state.windows_surface, and state.windows_tab_shared, evaluate only ${scope}. ` +
     'Choose one exact listed target if it completely matches Dan\'s request; never substitute a different target. ' +
-    'If Dan\'s request is in this category but cannot match one listed target cleanly, choose windows_command_missing (missing item/ordinal/relative target), windows_command_ambiguous (matches more than one target), or windows_command_unsupported (not supported in this screen/mode/unshared tab or invalid destination). ' +
+    'If Dan\'s request is in this category but cannot match one listed target cleanly, choose windows_command_missing (missing item/ordinal/relative target), windows_command_ambiguous (matches more than one target), or windows_command_unsupported (not supported in this screen/mode, in-page action on an unshared tab, or invalid/unlisted destination; opening a listed open_web_* destination works on desktop even when state.windows_tab_shared is false). ' +
     'Choose none if Dan\'s request is ordinary conversation, external work, or belongs to a different category.';
 }
 
@@ -262,12 +262,12 @@ function buildDecisionTargetLayout(
     targetEntries.push(
       {
         choice: spokenWebChoices.current,
-        description: 'open a spoken or spaced web domain from state.text (whose domain labels are separated by a spoken dot word in any language or a spaced literal ".", including mixed literal-and-spoken addresses such as "news dot bbc.co.uk" or "docs.example punkt org", not already listed as one complete literal URL or trusted site, and NOT an ordinary non-address phrase merely mentioning a dot) in the current or reused tab of the Jarvis internal browser, and nothing more',
+        description: 'open a spoken or spaced web domain from state.text (ONLY when domain labels are separated by a spoken dot word in any language or a spaced literal ".", including mixed literal-and-spoken addresses such as "news dot bbc.co.uk" or "docs.example punkt org"; NEVER choose this when a single complete literal URL or listed website is already among the open_web_* targets, and NOT an ordinary non-address phrase merely mentioning a dot) in the current or reused tab of the Jarvis internal browser, and nothing more',
         domain: 'app',
       },
       {
         choice: spokenWebChoices.newTab,
-        description: 'open a spoken or spaced web domain from state.text (whose domain labels are separated by a spoken dot word in any language or a spaced literal ".", including mixed literal-and-spoken addresses such as "news dot bbc.co.uk" or "docs.example punkt org", not already listed as one complete literal URL or trusted site, and NOT an ordinary non-address phrase merely mentioning a dot) in a new tab of the Jarvis internal browser, and nothing more',
+        description: 'open a spoken or spaced web domain from state.text (ONLY when domain labels are separated by a spoken dot word in any language or a spaced literal ".", including mixed literal-and-spoken addresses such as "news dot bbc.co.uk" or "docs.example punkt org"; NEVER choose this when a single complete literal URL or listed website is already among the open_web_* targets, and NOT an ordinary non-address phrase merely mentioning a dot) in a new tab of the Jarvis internal browser, and nothing more',
         domain: 'app',
       },
     );
@@ -278,8 +278,10 @@ function buildDecisionTargetLayout(
   const flatChoiceCount = 1 + terminalCount + targetEntries.length;
 
   const flatTargetInstructions = hasWindowsCommands
-    ? 'Choose one exact route. Use main_agent for normal non-commands, questions, asking to read, list, or describe visible choices or options (such as Edit Home, Steps picker, or draft choices), external or non-app work (email, reminders, calendar reasoning, memory, web search, installed PC apps, or Chrome/external browser), or any request that includes separately requested analysis beyond app data. ' +
-      'For a Windows app, internal browser, or eligible safe PC media/pause-task command, choose the one exact matching listed target. Never substitute a different target. Only for a Windows app or internal browser command that cannot match one listed target cleanly, choose windows_command_missing (missing item/ordinal/relative target), windows_command_ambiguous (matches more than one target), or windows_command_unsupported (not supported in this screen/mode/unshared tab or invalid destination) instead of main_agent; for non-app utility actions that do not match, choose main_agent. ' +
+    ? 'Choose one exact route. Use main_agent for normal non-commands, questions, asking to read, list, or describe visible choices or options (such as Edit Home, Steps picker, or draft choices), external or non-app work (email, reminders, calendar reasoning, memory, web search, installed PC apps, or an explicitly named external browser such as Chrome or Edge), or any request that includes separately requested analysis beyond app data. ' +
+      'For a Windows app, internal browser, or eligible safe PC media/pause-task command (in any language, including polite question form such as "can you open ...?"), choose the one exact matching listed target. Never substitute a different target. ' +
+      'When Dan asks to open a listed website or web address without naming an external browser or another task, choose the matching listed open_web_* target: listed open_web_* destinations are already verified and open on desktop even when state.windows_tab_shared is false (only in-page actions on an already-open tab require state.windows_tab_shared to be true). ' +
+      'Only for a Windows app or internal browser command that cannot match one listed target cleanly, choose windows_command_missing (missing item/ordinal/relative target), windows_command_ambiguous (matches more than one target), or windows_command_unsupported (not supported in this screen/mode, in-page action on an unshared tab, or invalid/unlisted destination) instead of main_agent; for non-app utility actions that do not match, choose main_agent. ' +
       'An explicit request for the Chat page means the full Chat page control, never the context panel or a side/split/beside Chat control unless Dan explicitly asks for side or split Chat; Search uses its listed Search rail select control. ' +
       'For an ordinal such as "the second one" or a relative reference such as "the note below that" after a "(selected)" item, count only the listed items with the requested action in display order, as their descriptions number them; if none matches or nothing is below the selected item, choose windows_command_missing; if ambiguous, choose windows_command_ambiguous.'
     : 'Choose one exact route. Use main_agent unless one listed safe action completely matches the request. ' +
@@ -919,7 +921,7 @@ export function createJevReflexClassifier(
       const askWholeRequest = hasWindowsCommands || turnScopes.length > 0;
       const wholeRequestInstructions = turnScopes.length === 1 && !context?.windows
         ? `Looking only at state.text, is Dan's whole message only a request for Jarvis to ${turnScopes[0]}? Answer 1 only if doing exactly that leaves nothing else in the message to do. Answer 0 if the message also or instead asks for anything else, such as a search, playing something, signing in, clicking or typing on a page, another website, Chrome or another browser, an app, an answer to a question, a reminder, a later time or a condition, or if it says not to open it.`
-        : 'Looking only at state.text, state.windows_surface, and state.windows_tab_shared, is Dan\'s whole message only a single standalone Jarvis Windows app or internal browser command, or an eligible safe PC media or pause-task utility command (such as navigating Jarvis, controlling a workspace window, panel, layout, or screen control, opening one website or web address in the internal browser, acting on the internal browser tab, adjusting PC media playback/volume, or pausing one running task — including a standalone Windows app/browser command whose target may be missing, ambiguous, or unsupported on this screen), with nothing else requested? Answer 1 if the entire message is only that single standalone command. Answer 0 if the message is a mixed request combining multiple actions, ordinary conversation, a question or request to read/list/describe information, external work (email, reminders, calendar, memory, web search, Chrome or another external browser, or another installed PC app), or asks for separate analysis, summary, or follow-up work in addition to or instead of a single command.';
+        : 'Looking only at state.text, state.windows_surface, and state.windows_tab_shared, is Dan\'s whole message only a single standalone Jarvis Windows app or internal browser command, or an eligible safe PC media or pause-task utility command (such as navigating Jarvis, controlling a workspace window, panel, layout, or screen control, opening one website or web address in the internal browser, acting on the internal browser tab, adjusting PC media playback/volume, or pausing one running task — including a standalone Windows app/browser command whose target may be missing, ambiguous, or unsupported on this screen), with nothing else requested? Answer 1 if the entire message is only that single standalone command (in any language, including polite question phrasing such as "can you open ...?"; a plain request to open a website or web address without naming an external browser or another app counts as opening it in the internal browser even when state.windows_tab_shared is false). Answer 0 if the message is a mixed request combining multiple actions, ordinary conversation, a question or request to read/list/describe information, external work (email, reminders, calendar, memory, web search, an explicitly requested external browser such as Chrome or Edge, or another installed PC app), or asks for separate analysis, summary, or follow-up work in addition to or instead of a single command.';
 
       const buildRequestForLayout = (
         layout: DecisionTargetLayout,
@@ -3113,8 +3115,8 @@ function createWebDestinationTarget(
   const replyName = newTab ? `${destination.name} in a new tab` : destination.name;
   const isLiteralUrl = destination.id === 'url' || destination.id.startsWith('url_');
   const description = isLiteralUrl
-    ? `${scope} (ONLY when this exact literal URL is the complete address Dan asked for, never when it is a fragment of a wider spoken or spaced domain), and nothing more`
-    : `${scope}, and nothing more`;
+    ? `${scope} (supported on desktop even when state.windows_tab_shared is false; ONLY when this exact literal URL is the complete address Dan asked for, never when it is a fragment of a wider spoken or spaced domain), and nothing more`
+    : `${scope} (supported on desktop even when state.windows_tab_shared is false), and nothing more`;
   return {
     choice,
     tool,

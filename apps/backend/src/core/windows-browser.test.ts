@@ -4605,10 +4605,20 @@ describe('the real Windows Chat turn for a web destination', () => {
       };
       const litRes = await windowsTurn.run(desktopOrigin, () =>
         runReflexTurn(makeRequest(), classifier, lit.text, `9912${idx}`, AbortSignal.timeout(5_000), turnOpts('chat')));
+      if (lit.newTab) {
+        const q = sentBodies.at(-1)!.questions as Record<string, { instructions?: string; criteria?: Record<string, string> }>;
+        expect(q.target?.criteria?.[spokenWebChoices.newTab]).toContain('NEVER choose this when a single complete literal URL');
+        expect(q.target?.criteria?.open_web_url_new_tab).toContain('supported on desktop even when state.windows_tab_shared is false');
+      }
       if (lit.text === 'open www.example.org?lang=da') {
-        const q = sentBodies.at(-1)!.questions as Record<string, { criteria?: Record<string, string> }>;
+        const q = sentBodies.at(-1)!.questions as Record<string, { instructions?: string; criteria?: Record<string, string> }>;
         expect(q.target?.criteria?.open_web_url).toContain('https://www.example.org/?lang=da');
+        expect(q.target?.criteria?.open_web_url).toContain('supported on desktop even when state.windows_tab_shared is false');
         expect(q.target?.criteria?.open_web_url_2).toBeUndefined();
+        expect(q.target?.criteria?.[windowsTerminalChoices.unsupported]).toContain('NOT opening a listed open_web_*');
+        expect(q.target?.instructions).toContain('even when state.windows_tab_shared is false');
+        expect(q.whole_request?.instructions).toContain('polite question phrasing');
+        expect(q.whole_request?.instructions).toContain('state.windows_tab_shared is false');
       }
       expect(litRes, lit.text).toMatchObject({
         tool: 'browser_do',
