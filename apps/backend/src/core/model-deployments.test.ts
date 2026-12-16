@@ -2270,6 +2270,42 @@ describe('Model deployment create, update, approval, stale guard and async readb
       models: ['gpt-realtime-2.1'],
       reasoningEffortsByModel: { 'gpt-realtime-2.1': ['none'] },
     });
+
+    // 6. HTTP GET /models preserves all live deployments (including MAI transcription and Microsoft Decision)
+    //    and strictly passes the installed-client legacy isModelCatalogue validator (5 capabilities only, no extra keys).
+    state.deployments.push({
+      name: 'MAI-Transcribe-2-Streaming',
+      sku: { name: 'GlobalStandard', capacity: 10 },
+      properties: {
+        provisioningState: 'Succeeded',
+        model: { format: 'Microsoft', name: 'MAI-Transcribe-2-Streaming', version: '2026-08-06' },
+      },
+    });
+    const modelsRes = await app.inject({ method: 'GET', url: '/models?fresh=1' });
+    expect(modelsRes.statusCode).toBe(200);
+    const modelsPayload = modelsRes.json() as {
+      source: string;
+      deployments: Array<{ name: string; model: string; capabilities: string[] }>;
+    };
+    const legacyAllowedCaps = new Set(['chat', 'responses', 'realtime', 'embeddings', 'image']);
+    const legacyAllowedTopKeys = new Set(['source', 'deployments', 'reason']);
+    const legacyAllowedDepKeys = new Set(['name', 'model', 'version', 'sku', 'capacity', 'capabilities', 'reasoningEfforts']);
+    expect(Object.keys(modelsPayload).every((k) => legacyAllowedTopKeys.has(k))).toBe(true);
+    expect(modelsPayload.deployments.map((d) => d.name).sort()).toEqual([
+      'MAI-Transcribe-2-Streaming',
+      'decision-1',
+      'decision-1.1',
+      'gpt-realtime-2.1',
+    ]);
+    for (const dep of modelsPayload.deployments) {
+      expect(Object.keys(dep).every((k) => legacyAllowedDepKeys.has(k))).toBe(true);
+      expect(dep.capabilities.every((c) => legacyAllowedCaps.has(c))).toBe(true);
+    }
+    expect(modelsPayload.deployments.find((d) => d.name === 'MAI-Transcribe-2-Streaming')?.capabilities).toEqual([]);
+    expect(modelsPayload.deployments.find((d) => d.name === 'decision-1')?.capabilities).toEqual([]);
+    expect(modelsPayload.deployments.find((d) => d.name === 'decision-1.1')?.capabilities).toEqual([]);
+    expect(modelsPayload.deployments.find((d) => d.name === 'gpt-realtime-2.1')?.capabilities).toEqual(['realtime']);
+
     await app.close();
   });
 });
