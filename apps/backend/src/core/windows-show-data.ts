@@ -15,6 +15,7 @@ import {
   type WorkoutMuscleGroup,
 } from '@jarvis/contracts';
 import { AuthenticationDenied } from '../auth/verify.js';
+import { classifyManualWorkout } from '../health/health/workout-type.js';
 import type { AzureUsagePeriod } from '../operations/azure-cost.js';
 import { VaultHistoryAuthorizationError } from '../vault/index.js';
 import { VOICE_SUBPROTOCOL } from '../websocket.js';
@@ -1477,7 +1478,7 @@ async function resolveTraining(
     throw new WindowsShowDataError('upstream_unavailable', 'Training sessions service returned an invalid payload.', { topic: 'training' });
   }
   const limited = raw.limited === true || raw.hasMore === true;
-  const activeEntries: { day: string; muscleGroups: string[]; durationMinutes: number | null }[] = [];
+  const activeEntries: { day: string; muscleGroups: string[]; durationMinutes: number | null; counted: boolean }[] = [];
   for (const item of raw.items) {
     if (!isPlainRecord(item)) {
       throw new WindowsShowDataError('upstream_unavailable', 'Training sessions service returned a malformed session entry.', { topic: 'training' });
@@ -1497,7 +1498,12 @@ async function resolveTraining(
     const durationMinutes = typeof item.durationMinutes === 'number' && Number.isFinite(item.durationMinutes)
       ? item.durationMinutes
       : null;
-    activeEntries.push({ day, muscleGroups, durationMinutes });
+    const counted = classifyManualWorkout({
+      sessionType: item.sessionType,
+      muscleGroups: Array.isArray(item.muscleGroups) ? item.muscleGroups : undefined,
+      title: item.title,
+    }) !== null;
+    activeEntries.push({ day, muscleGroups, durationMinutes, counted });
   }
 
   const oldestDay = activeEntries.reduce<string | null>(
@@ -1521,6 +1527,7 @@ async function resolveTraining(
   }
   const matching = activeEntries
     .filter((entry) =>
+      entry.counted &&
       entry.day >= startDate &&
       entry.day <= endDate &&
       (!parsed.muscle || entry.muscleGroups.includes(parsed.muscle)))
