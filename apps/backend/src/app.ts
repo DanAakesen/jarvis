@@ -60,6 +60,7 @@ import type { TaskStatusNotificationStore } from './database/task-status-notific
 import type { GitHubIssueClient } from './github/issues.js';
 import { recordIssueTaskProgress } from './factory/issues.js';
 import { WorkspaceCommandBroker } from './core/workspace-commands.js';
+import { WindowsAppDecisionTurnLedger } from './core/windows-app-decision-adapter.js';
 import type { AppleMapsServer } from './core/apple-maps-server.js';
 import type { WorkspaceHtmlArtifactStore } from './database/workspace-html-artifact-store.js';
 import type { ConversationAttachmentStore } from './database/conversation-attachment-store.js';
@@ -167,6 +168,10 @@ export interface BuildAppOptions {
   readonly phoneSessionStore?: PhoneSessionStore | null;
   readonly taskStatusNotificationStore?: TaskStatusNotificationStore | null;
   readonly workspaceCommands?: WorkspaceCommandBroker;
+  /** Shared per-app turn ledger for once-only Windows v2 fast-path dispatch across Chat and Voice (#2563). */
+  readonly windowsAppTurnLedger?: WindowsAppDecisionTurnLedger;
+  /** Canonical IANA time zone for owner-relative date resolution (defaults to config.googleTimeZone ?? 'Europe/Copenhagen'). */
+  readonly ownerTimeZone?: string;
   /** Apple Maps Server API; production supplies it only when the APPLE_MAPS_* settings are present. */
   readonly appleMapsServer?: AppleMapsServer;
   readonly workspaceHtmlArtifacts?: Pick<WorkspaceHtmlArtifactStore, 'read'> & Partial<Pick<WorkspaceHtmlArtifactStore, 'readVersion'>>;
@@ -234,6 +239,8 @@ declare module 'fastify' {
     taskStatusNotificationStore: TaskStatusNotificationStore | null;
     reconcileFactoryDelivery: (mapping: GithubWebhookMapping) => Promise<void>;
     workspaceCommands: WorkspaceCommandBroker;
+    windowsAppTurnLedger: WindowsAppDecisionTurnLedger;
+    ownerTimeZone: string;
     appleMapsServer: AppleMapsServer | null;
     workspaceHtmlArtifacts: NonNullable<BuildAppOptions['workspaceHtmlArtifacts']> | null;
     backgroundJobs: BackgroundJobRegistry;
@@ -456,6 +463,8 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   }
   app.decorate('conversationAgent', options.conversationAgent ?? null);
   app.decorate('reflexClassifier', options.reflexClassifier ?? null);
+  app.decorate('windowsAppTurnLedger', options.windowsAppTurnLedger ?? new WindowsAppDecisionTurnLedger());
+  app.decorate('ownerTimeZone', options.ownerTimeZone ?? config.googleTimeZone ?? 'Europe/Copenhagen');
   app.decorate('approvalInterpreter', options.approvalInterpreter ?? createApprovalInterpreter());
   app.decorate('browserAgent', options.browserAgent ?? null);
   app.decorate('ownerInteractions', options.ownerInteractions ?? null);

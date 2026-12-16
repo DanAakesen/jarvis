@@ -79,6 +79,10 @@ describe('Apple Health workout_type read normalisation and narrow classifier', (
     expect(normalizeAppleWorkoutType('HKWorkoutActivityType(rawValue: 37)')).toBe('running');
     expect(normalizeAppleWorkoutType('Indoor Cycle')).toBe('cycling');
     expect(normalizeAppleWorkoutType('Custom Rowing Drill')).toBe('custom_rowing_drill');
+    expect(normalizeAppleWorkoutType('runs')).toBe('runs');
+    expect(normalizeAppleWorkoutType('chest')).toBe('chest');
+    expect(normalizeAppleWorkoutType('chest_triceps_core')).toBe('chest_triceps_core');
+    expect(normalizeAppleWorkoutType('chesttricepscore')).toBe('chesttricepscore');
     expect(normalizeAppleWorkoutType('')).toBeNull();
     expect(normalizeAppleWorkoutType(null)).toBeNull();
   });
@@ -95,11 +99,25 @@ describe('Apple Health workout_type read normalisation and narrow classifier', (
       'Strenght Training',
       'WeightTraining',
       'Gym',
+      'chest',
+      'back',
+      'arms',
+      'legs',
+      'chesttricepscore',
+      'backbicepscore',
+      'armsshoulders',
+      'legscore',
+      'chest_triceps_core',
+      'back_biceps_core',
+      'arms_shoulders',
+      'legs_core',
     ]) {
       expect(classifySyncedWorkout(gymType)).toBe('gym');
     }
     for (const runType of [
       'Running',
+      'runs',
+      'Runs',
       'Outdoor Run',
       'Indoor Run',
       'Trail Run',
@@ -112,12 +130,16 @@ describe('Apple Health workout_type read normalisation and narrow classifier', (
     }
     // Fallback to activityIdentifier only for missing/unknown/ambiguous types
     expect(classifySyncedWorkout('Other', 'HKWorkoutActivityType(rawValue: 50)')).toBe('gym');
+    expect(classifySyncedWorkout('Other', 'chesttricepscore')).toBe('gym');
     expect(classifySyncedWorkout(null, '37')).toBe('run');
+    expect(classifySyncedWorkout('Other', 'runs')).toBe('run');
     expect(classifySyncedWorkout('Treadmill', 'HKWorkoutActivityType(rawValue: 37)')).toBe('run');
     expect(classifySyncedWorkout('Treadmill', 'HKWorkoutActivityType(rawValue: 52)')).toBeNull();
     // Known non-counted synced types must not fall through to a conflicting activityIdentifier
     expect(classifySyncedWorkout('Walking', 'HKWorkoutActivityType(rawValue: 37)')).toBeNull();
+    expect(classifySyncedWorkout('Walking', 'runs')).toBeNull();
     expect(classifySyncedWorkout('Outdoor Walk', 'running')).toBeNull();
+    expect(classifySyncedWorkout('Outdoor Walk', 'chest')).toBeNull();
     expect(classifySyncedWorkout('Treadmill Walk', '37')).toBeNull();
     expect(classifySyncedWorkout('Cycling', '50')).toBeNull();
     expect(classifySyncedWorkout('High Intensity Interval Training', '50')).toBeNull();
@@ -158,7 +180,10 @@ describe('Apple Health workout_type read normalisation and narrow classifier', (
     }
 
     expect(appleWorkoutGroup('Traditional Strength Training')).toBe('strength');
+    expect(appleWorkoutGroup('chest')).toBe('strength');
+    expect(appleWorkoutGroup('chesttricepscore')).toBe('strength');
     expect(appleWorkoutGroup('Outdoor Run')).toBe('cardio');
+    expect(appleWorkoutGroup('runs')).toBe('cardio');
     expect(appleWorkoutGroup('High Intensity Interval Training')).toBe('other');
     expect(appleWorkoutGroup('Core Training')).toBe('other');
     expect(appleWorkoutGroup('Outdoor Walk')).toBe('other');
@@ -169,7 +194,20 @@ describe('Apple Health workout_type read normalisation and narrow classifier', (
     expect(classifyManualWorkout({ muscleGroups: ['Core'] })).toBe('gym');
     expect(classifyManualWorkout({ muscleGroups: ['Chest', 'Cardio'] })).toBe('gym');
     expect(classifyManualWorkout({ sessionType: 'strength' })).toBe('gym');
-    expect(classifyManualWorkout({ sessionType: 'legs_core' })).toBe('gym');
+    for (const splitType of [
+      'chest',
+      'back',
+      'arms',
+      'legs',
+      'chesttricepscore',
+      'backbicepscore',
+      'armsshoulders',
+      'legscore',
+      'legs_core',
+    ]) {
+      expect(classifyManualWorkout({ sessionType: splitType })).toBe('gym');
+    }
+    expect(classifyManualWorkout({ sessionType: 'runs' })).toBe('run');
     expect(classifyManualWorkout({ sessionType: 'other', title: 'Gym session' })).toBe('gym');
     expect(classifyManualWorkout({ sessionType: 'other', title: 'Strength training' })).toBe('gym');
     expect(classifyManualWorkout({ sessionType: 'other', title: 'Styrketræning' })).toBe('gym');
@@ -181,6 +219,13 @@ describe('Apple Health workout_type read normalisation and narrow classifier', (
     expect(classifyManualWorkout({ sessionType: 'other', title: 'Løbetur' })).toBe('run');
 
     expect(classifyManualWorkout({ sessionType: 'cardio' })).toBeNull();
+    expect(classifyManualWorkout({ sessionType: 'cardio', title: 'Runs' })).toBeNull();
+    expect(classifyManualWorkout({ sessionType: 'other', title: 'Runs' })).toBeNull();
+    expect(classifyManualWorkout({ sessionType: 'other', title: 'Chest' })).toBeNull();
+    expect(classifyManualWorkout({ sessionType: 'other', title: 'Back' })).toBeNull();
+    expect(classifyManualWorkout({ sessionType: 'other', title: 'Arms' })).toBeNull();
+    expect(classifyManualWorkout({ sessionType: 'other', title: 'Legs' })).toBeNull();
+    expect(classifyManualWorkout({ sessionType: 'other', title: 'chesttricepscore' })).toBeNull();
     expect(classifyManualWorkout({ sessionType: 'cardio', title: 'Treadmill' })).toBeNull();
     expect(classifyManualWorkout({ sessionType: 'cardio', title: 'Treadmill walk' })).toBeNull();
     expect(classifyManualWorkout({ sessionType: 'other', title: 'Treadmill' })).toBeNull();

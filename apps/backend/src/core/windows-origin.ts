@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { ToolRefusal } from './tool-registry.js';
 
 export type WindowsSurface = 'widget' | 'desktop' | 'browser';
 export interface WindowsOriginInput {
@@ -35,14 +36,76 @@ export const windowsOriginSchema = {
 
 // Separate PI tool requests inherit only the origin bound by the authenticated turn handler.
 const turns = new Map<string, WindowsTurnOrigin>();
+// Turns that fell back to PI for safe conversation only (unclassified pre-dispatch failure or close noncommand):
+// PI may answer conversationally, but Windows app, browser, and PC action tools are refused server-side for that turn.
+const blockedActionTurns = new Map<string, { readonly ownerId: string; readonly reason: string }>();
+export const windowsActionsBlockedRefusalMessage =
+  'Windows app, browser, and PC actions are disabled on this turn because fast command classification did not confirm a safe command. Answer conversationally or ask Dan to clarify.';
+export const weatherReportBlockedRefusalMessage =
+  'Windows app, browser, and PC actions are disabled on this turn because fast command classification did not confirm a safe command. Use weather with report: false for a read-only forecast, answer conversationally, or ask Dan to clarify.';
+const blockedWindowsActionTools = new Set([
+  'workspace_command',
+  'workspaces_open',
+  'folio_open',
+  'workspaces_manage',
+  'folio_manage',
+  'pin_restore',
+  'show_knowledge',
+  'create_html_view',
+  'update_html_view',
+  'health_show',
+  'image_generation',
+  'browser_do',
+  'browser_do_shared',
+]);
 export const windowsTurn = new AsyncLocalStorage<WindowsTurnOrigin | undefined>();
+export const windowsActionsBlockedTurn = new AsyncLocalStorage<
+  { readonly ownerId: string; readonly reason: string } | undefined
+>();
+export function isWindowsActionsBlockedInContext(ownerId: string): boolean {
+  const blocked = windowsActionsBlockedTurn.getStore();
+  return blocked !== undefined && blocked.ownerId.toLowerCase() === ownerId.toLowerCase();
+}
+export function assertWindowsActionsAllowed(ownerId: string): void {
+  if (isWindowsActionsBlockedInContext(ownerId)) {
+    throw new ToolRefusal(windowsActionsBlockedRefusalMessage);
+  }
+}
+export function windowsActionsBlockedToolRefusal(
+  tool: { readonly name: string; readonly moduleId?: string },
+  input: unknown,
+): string | undefined {
+  if (blockedWindowsActionTools.has(tool.name) || tool.name.startsWith('pc_') || tool.moduleId === 'pc') {
+    return windowsActionsBlockedRefusalMessage;
+  }
+  if (tool.name === 'weather') {
+    const reportFlag = input !== null && typeof input === 'object' && !Array.isArray(input)
+      ? (input as Record<string, unknown>).report
+      : undefined;
+    if (reportFlag !== false) return weatherReportBlockedRefusalMessage;
+  }
+  return undefined;
+}
 export function bindWindowsTurn(messageId: string, origin: WindowsTurnOrigin) {
+  blockedActionTurns.delete(messageId);
   turns.set(messageId, origin);
 }
-export function releaseWindowsTurn(messageId: string) { turns.delete(messageId); }
+export function blockWindowsActionsForTurn(messageId: string, ownerId: string, reason: string) {
+  turns.delete(messageId);
+  blockedActionTurns.set(messageId, { ownerId, reason });
+}
+export function releaseWindowsTurn(messageId: string) {
+  turns.delete(messageId);
+  blockedActionTurns.delete(messageId);
+}
 export function windowsOriginForMessage(ownerId: string, messageId: string) {
+  if (blockedActionTurns.has(messageId)) return undefined;
   const origin = turns.get(messageId);
   return origin?.ownerId === ownerId ? origin : undefined;
+}
+export function isWindowsActionsBlockedForMessage(ownerId: string, messageId: string): string | undefined {
+  const entry = blockedActionTurns.get(messageId);
+  return entry && entry.ownerId.toLowerCase() === ownerId.toLowerCase() ? entry.reason : undefined;
 }
 // Only an authenticated Windows browser origin can name a shared Voice tab.
 export function withVoiceTab(origin: WindowsTurnOrigin | undefined, grant: unknown): WindowsTurnOrigin | undefined {

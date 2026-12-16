@@ -552,7 +552,12 @@ try {
       logger.warn({ provider }, 'decision.provider_unavailable');
     },
   });
-  const reflexClassifier = createJevReflexClassifier(decisions.resolve, decisions.fetch);
+  const reflexClassifier = createJevReflexClassifier(
+    decisions.resolve,
+    decisions.fetch,
+    undefined,
+    decisions.singleAttemptFetch,
+  );
   const decisionsAvailable = Boolean(jevSecretClient || (credential && decisionHosts.length > 0));
   const pcActPlanner = decisionsAvailable ? createJevPcActPlanner(decisions.resolve, decisions.fetch) : undefined;
   const browserAgent = decisionsAvailable && config.foundryProjectEndpoint && credential
@@ -1300,6 +1305,8 @@ try {
       ...(visionWatch ? { visionWatch } : {}),
       ...(ownerGreetingContinuity ? { greetingContinuity: ownerGreetingContinuity } : {}),
       startupGreetingEnabled: config.voiceStartupGreetingEnabled,
+      ...(config.voiceControlTimingEnabled ? { windowsControlTimingEnabled: true } : {}),
+      ...(config.voiceIncrementalPrepEnabled ? { windowsIncrementalPrepEnabled: true } : {}),
       getToken: async (scope, signal) => {
         const token = await credential.getToken(scope, { abortSignal: signal });
         if (!token) throw new Error('Voice identity unavailable');
