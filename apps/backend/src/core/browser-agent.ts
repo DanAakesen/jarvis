@@ -2500,14 +2500,25 @@ export function createBrowserAgent(
           const pageChanged = postSnapshot.url !== snapshot.url || elementsDiffer(snapshot.elements, postSnapshot.elements);
           if (confirmedScrollArea) {
             // Confirmed Windows client contract: acted:true + action:"scroll" is returned only after >= 1px movement.
-            // On a shared tab, continue to another step only when Jev explicitly marks the goal multi-step (false);
-            // uncertain completion (undefined) stops after one verified scroll rather than repeating or re-verifying.
-            if (decision.completesGoal === true || (decision.completesGoal === undefined && Boolean(internalOrigin.grant))) {
+            // On a shared tab, distinguish confirmed movement from whole-goal completion:
+            // - completesGoal === true: whole goal completed.
+            // - completesGoal === false: genuine multi-step goal, continue to the next step.
+            // - completesGoal === undefined: stop after ONE confirmed movement without repeating or re-verifying,
+            //   reporting unverified whole-goal completion rather than full completion.
+            if (decision.completesGoal === true) {
               return {
                 tabId: tab.id, step, operation: decision.operation, ...targetField,
                 completed: true, outcome: 'completed', actionOutcome: direction === 'down' ? 'scrolled_down' : 'scrolled_up',
                 verification: 'verified', observed,
                 detail: `Scrolled ${direction} on ${targetLabel} in ${surfacePhrase} and confirmed movement.`,
+              };
+            }
+            if (decision.completesGoal === undefined && Boolean(internalOrigin.grant)) {
+              return {
+                tabId: tab.id, step, operation: decision.operation, ...targetField,
+                completed: true, outcome: 'unverified', actionOutcome: direction === 'down' ? 'scrolled_down' : 'scrolled_up',
+                observed,
+                detail: `Scrolled ${direction} on ${targetLabel} in ${surfacePhrase} and confirmed movement, but could not verify whether the entire request is complete; nothing further ran.`,
               };
             }
             runtime.state.progress.nextSnapshot = postSnapshot;

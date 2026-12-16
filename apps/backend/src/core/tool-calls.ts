@@ -263,6 +263,7 @@ export function confirmToolCall(
     if (tool === 'browser_do' || tool === 'browser_do_shared') {
       const browserResult = result as {
         status?: unknown;
+        actionOutcome?: unknown;
         verification?: unknown;
         browser?: unknown;
         acted?: unknown;
@@ -275,6 +276,10 @@ export function confirmToolCall(
         const target = `the ${browser}`;
         if (browserResult?.status === 'unverified') {
           if (browserResult.acted === true) {
+            if (browserResult.actionOutcome === 'scrolled_down' || browserResult.actionOutcome === 'scrolled_up') {
+              const direction = browserResult.actionOutcome === 'scrolled_down' ? 'down' : 'up';
+              return `Scrolled ${direction} once in ${target} and confirmed movement, but could not verify whether the entire goal is complete; nothing further ran.`;
+            }
             const interstitialSuffix = browserResult.interstitial === 'login'
               ? 'reached a sign-in page instead'
               : browserResult.interstitial === 'consent'

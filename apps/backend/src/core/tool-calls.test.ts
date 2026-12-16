@@ -101,6 +101,13 @@ describe('the confirmation of a failed or refused tool call', () => {
     expect(confirmToolCall('browser_do_shared', 'ok', {
       status: 'unverified',
       acted: true,
+      actionOutcome: 'scrolled_down',
+      browser: 'shared internal browser tab',
+      result: 'Scrolled down on Page in the shared internal browser tab and confirmed movement, but could not verify whether the entire request is complete; nothing further ran.',
+    })).toBe('Scrolled down once in the shared internal browser tab and confirmed movement, but could not verify whether the entire goal is complete; nothing further ran.');
+    expect(confirmToolCall('browser_do_shared', 'ok', {
+      status: 'unverified',
+      acted: true,
       browser: 'shared internal browser tab',
       result: 'Sent one scroll down command in the shared internal browser tab and the browser confirmed it, but this client snapshot does not report scroll position so movement could not be independently verified. I did not scroll again.',
     })).toBe('Ran the requested browser action once in the shared internal browser tab, but its effect could not be independently verified. Check the page before repeating.');

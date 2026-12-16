@@ -31,6 +31,7 @@ import { runFastPathToolCall } from './tool-origin.js';
 import { ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
 import {
   DEFAULT_CONTINUOUS_SCROLL_MAX_MS,
+  DEFAULT_LAST_SCROLL_DIRECTION_MAX_MS,
   WindowsBrowserChannel,
   type WindowsBrowserFrame,
   type WindowsBrowserRequest,
@@ -42,6 +43,7 @@ import {
   releaseWindowsTurn,
   weatherReportBlockedRefusalMessage,
   windowsActionsBlockedRefusalMessage,
+  windowsActionsBlockedToolRefusal,
   windowsTurn,
   type WindowsTurnOrigin,
 } from './windows-origin.js';
@@ -6706,8 +6708,8 @@ describe('the real Windows Chat turn for a web destination', () => {
       lastScrollDirection: 'down',
     });
     expect((ops[1] as Extract<WindowsBrowserRequest, { kind: 'act' }>).input).not.toHaveProperty('mode');
-    // Uncertain completesGoal (undefined) on a confirmed scroll area stops after one verified scroll with no repeat or verification call,
-    // while explicit completesGoal: false preserves multi-step browsing (scroll then click).
+    // Uncertain completesGoal (undefined) on a confirmed scroll area stops after ONE confirmed scroll without
+    // claiming whole-goal completion, repeating, or re-verifying; explicit completesGoal: false preserves multi-step browsing.
     ops.length = 0;
     const uncertainVerify = vi.fn(async () => ({ status: 'complete' as const }));
     const uncertainScrollAgent = createBrowserAgent(
@@ -6715,10 +6717,16 @@ describe('the real Windows Chat turn for a web destination', () => {
       { generateText: async () => null, verifyCompletion: uncertainVerify },
     );
     const uncertainOut = await windowsTurn.run(origin, () =>
-      uncertainScrollAgent.runSharedTask({ goal: 'lidt mere', screenDescription: 'DR' }, makeReq(), AbortSignal.timeout(5_000)));
-    expect(uncertainOut).toMatchObject({ status: 'completed', actionOutcome: 'scrolled_down', acted: true, steps: 1 });
+      uncertainScrollAgent.runSharedTask({ goal: 'Scroll down one page and then click More stories.', screenDescription: 'DR' }, makeReq(), AbortSignal.timeout(5_000)));
+    expect(uncertainOut).toMatchObject({ status: 'unverified', actionOutcome: 'scrolled_down', acted: true, steps: 1 });
     expect(ops.filter((o) => o.kind === 'act')).toHaveLength(1);
     expect(uncertainVerify).not.toHaveBeenCalled();
+    expect(browserSharedTerminal('ok', uncertainOut)).toEqual({
+      status: 'unverified',
+      reply: 'Scrolled down; nothing further ran.',
+    });
+    expect(confirmToolCall('browser_do_shared', 'ok', uncertainOut)).toContain('Scrolled down once');
+    expect(confirmToolCall('browser_do_shared', 'ok', uncertainOut)).toContain('nothing further ran');
 
     ops.length = 0;
     let mixedStep = 0;
@@ -7101,7 +7109,8 @@ describe('the real Windows Chat turn for a web destination', () => {
     await start1;
     channel.recordScrollAct(owner, sessionId, tabId, grant, { mode: 'continuous', direction: 'down', scrollState: 'running' });
 
-    // Past 90s (120s and 12h): still active, same-URL snapshot keeps active, and bare stop is still reachable.
+    // Past 90s (120s < 3m direction TTL): still active and lastScrollDirection is fresh.
+    // Same-URL snapshot (inspect) keeps active and preserves original direction age without refreshing it.
     nowMs += 120_000;
     expect(channel.scrollState(owner, sessionId, tabId, grant)).toMatchObject({
       continuousScrollActive: true,
@@ -7112,11 +7121,21 @@ describe('the real Windows Chat turn for a web destination', () => {
       snapshotId: 'snap-1b',
       url: 'https://example.org/article',
     });
-    nowMs += 12 * 60 * 60 * 1000;
-    expect(channel.scrollState(owner, sessionId, tabId, grant)).toMatchObject({
+    // Advancing past DEFAULT_LAST_SCROLL_DIRECTION_MAX_MS since the confirmed scroll (even < 3m after inspect!)
+    // expires stale lastScrollDirection while preserving 24h continuousScrollActive.
+    nowMs += DEFAULT_LAST_SCROLL_DIRECTION_MAX_MS - 120_000;
+    expect(channel.scrollState(owner, sessionId, tabId, grant)).toEqual({
+      supportsContinuousScroll: true,
       continuousScrollActive: true,
-      lastScrollDirection: 'down',
       snapshotId: 'snap-1b',
+      url: 'https://example.org/article',
+    });
+    nowMs += 12 * 60 * 60 * 1000;
+    expect(channel.scrollState(owner, sessionId, tabId, grant)).toEqual({
+      supportsContinuousScroll: true,
+      continuousScrollActive: true,
+      snapshotId: 'snap-1b',
+      url: 'https://example.org/article',
     });
 
     // Wrong owner / wrong session / wrong tab / wrong op ID -> strict no-op.
@@ -7126,11 +7145,13 @@ describe('the real Windows Chat turn for a web destination', () => {
     expect(channel.scrollEnded(owner, sessionId, randomUUID(), tabId)).toBe(false);
     expect(channel.scrollState(owner, sessionId, tabId, grant)?.continuousScrollActive).toBe(true);
 
-    // Exact match clears continuousScrollActive while preserving lastScrollDirection; duplicate is a no-op.
+    // Exact match clears continuousScrollActive (stale lastScrollDirection stays absent); duplicate is a no-op.
     expect(channel.scrollEnded(owner, sessionId, frame1.id, tabId)).toBe(true);
-    expect(channel.scrollState(owner, sessionId, tabId, grant)).toMatchObject({
+    expect(channel.scrollState(owner, sessionId, tabId, grant)).toEqual({
+      supportsContinuousScroll: true,
       continuousScrollActive: false,
-      lastScrollDirection: 'down',
+      snapshotId: 'snap-1b',
+      url: 'https://example.org/article',
     });
     expect(channel.scrollEnded(owner, sessionId, frame1.id, tabId)).toBe(false);
 
@@ -7150,14 +7171,17 @@ describe('the real Windows Chat turn for a web destination', () => {
       lastScrollDirection: 'up',
     });
 
-    // 1c. Eventual 24h lost-notification expiry clears active scroll while keeping lastScrollDirection.
+    // 1c. Eventual 24h lost-notification expiry clears active scroll and stale lastScrollDirection.
     nowMs += DEFAULT_CONTINUOUS_SCROLL_MAX_MS;
-    expect(channel.scrollState(owner, sessionId, tabId, grant)).toMatchObject({
+    expect(channel.scrollState(owner, sessionId, tabId, grant)).toEqual({
+      supportsContinuousScroll: true,
       continuousScrollActive: false,
-      lastScrollDirection: 'up',
+      snapshotId: 'snap-1b',
+      url: 'https://example.org/article',
     });
 
-    // 1d. Ordering race: scroll-ended arrives BEFORE start #3's receipt settles; receipt + recordScrollAct do NOT resurrect active scroll.
+    // 1d. Ordering race: scroll-ended arrives BEFORE start #3's receipt settles; receipt + recordScrollAct do NOT resurrect active scroll
+    // while keeping fresh lastScrollDirection within TTL.
     const start3 = channel.request(owner, sessionId, {
       kind: 'act',
       tabId,
@@ -7172,8 +7196,11 @@ describe('the real Windows Chat turn for a web destination', () => {
       continuousScrollActive: false,
       lastScrollDirection: 'down',
     });
+    // Session or grant mismatch never exposes another session's/grant's lastScrollDirection.
+    expect(channel.scrollState(owner, otherSessionId, tabId, grant)).toBeUndefined();
+    expect(channel.scrollState(owner, sessionId, tabId, randomUUID())).toBeUndefined();
 
-    // 1e. Immediate cleanup on navigation (changed URL), revoke, and disconnect.
+    // 1e. Immediate cleanup on navigation (changed URL), revoke, and disconnect (clears both active scroll and lastScrollDirection).
     const start4 = channel.request(owner, sessionId, {
       kind: 'act',
       tabId,
@@ -7182,13 +7209,21 @@ describe('the real Windows Chat turn for a web destination', () => {
     const frame4 = frames.at(-1)!;
     channel.receipt(owner, sessionId, frame4.id, tabId, true, { acted: true, action: 'scroll', scrollState: 'running' });
     await start4;
-    expect(channel.scrollState(owner, sessionId, tabId, grant)?.continuousScrollActive).toBe(true);
+    expect(channel.scrollState(owner, sessionId, tabId, grant)).toMatchObject({
+      continuousScrollActive: true,
+      lastScrollDirection: 'down',
+    });
     channel.recordSnapshot(owner, sessionId, tabId, grant, {
       supportsContinuousScroll: true,
       snapshotId: 'snap-2',
       url: 'https://example.org/other-page',
     });
-    expect(channel.scrollState(owner, sessionId, tabId, grant)?.continuousScrollActive).toBe(false);
+    expect(channel.scrollState(owner, sessionId, tabId, grant)).toEqual({
+      supportsContinuousScroll: true,
+      continuousScrollActive: false,
+      snapshotId: 'snap-2',
+      url: 'https://example.org/other-page',
+    });
     disconnect();
     expect(channel.scrollState(owner, sessionId, tabId, grant)).toBeUndefined();
 
@@ -8023,5 +8058,120 @@ describe('the real Windows Chat turn for a web destination', () => {
     expect(incapable.sentBodies[0]!.questions.operation!.criteria).not.toHaveProperty('scroll_stop');
     expect(incapable.acts).toEqual([expect.objectContaining({ action: 'scroll', direction: 'down', elementIndex: 0 })]);
     expect(incapable.result).toMatchObject({ status: 'completed', actionOutcome: 'scrolled_down' });
+  });
+
+  it('shared-page whole_request guards clarify action scope on uncertain mixed requests and enforce server-side safeConversationOnly on negative whole_request', async () => {
+    const owner = 'owner-shared-whole-request';
+    const lease = randomUUID();
+    const tabId = 'web-' + randomUUID();
+    const grant = randomUUID();
+    const origin = { ownerId: owner, clientId: lease, surface: 'browser' as const, tabId, grant };
+    const browserExec = vi.fn(async () => ({ status: 'completed', acted: true, actionOutcome: 'scrolled_down' }));
+    const broker = new WorkspaceCommandBroker();
+    const conn = broker.connect(owner, () => true, false, lease);
+    broker.updateSnapshot(owner, conn.sessionId, {
+      device: { kind: 'desktop' },
+      windows: [{ viewId: tabId, title: 'DR' }],
+      contextPanelOpen: false,
+    } as WorkspaceSnapshot, lease);
+    broker.windowsBrowser.connect(owner, conn.sessionId, () => true);
+    broker.recordWindowsBrowserSnapshot(origin, tabId, {
+      supportsContinuousScroll: true,
+      snapshotId: 'snap-shared',
+      url: 'https://www.dr.dk/',
+    });
+    const req = {
+      principal: { objectId: owner },
+      routeOptions: { url: '/chat' },
+      sharedScreenContext: { screenDescription: 'DR', windowsTab: { id: tabId, grant } },
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      server: {
+        jarvisTools: {
+          list: () => [{
+            name: 'browser_do',
+            description: 'shared browser',
+            reflexSafe: true,
+            inputSchema: { type: 'object', properties: { goal: { type: 'string' } }, required: ['goal'] },
+            execute: browserExec,
+          }],
+          get: () => undefined,
+        },
+        toolCallStore: { record: async () => undefined },
+        jarvisActivityHub: { publish: () => undefined },
+        workspaceCommands: broker,
+      },
+    } as unknown as FastifyRequest;
+
+    const runCase = (
+      text: string,
+      answers: { intent: 'action' | 'question'; choice: string; confidence: number; wholeRequest: number },
+    ) => windowsTurn.run(origin, () => runReflexTurn(
+      req,
+      {
+        classify: async (_t, targets) => ({
+          addressed: true,
+          intent: answers.intent,
+          confidence: answers.confidence,
+          needsConfirmation: false,
+          wholeRequest: answers.wholeRequest >= 0.9,
+          wholeRequestScore: answers.wholeRequest,
+          target: targets.find(({ choice }) => choice === answers.choice) ?? null,
+        }),
+      },
+      text,
+      '9401',
+      AbortSignal.timeout(5_000),
+      { source: 'chat', budgetMs: windowsReflexBudgetMs },
+    ));
+
+    // 1. Known shared-page target with uncertain whole_request (0.21 mixed command): clarifies action scope, 0 dispatch, no PI fallback.
+    const mixed = await runCase('Scroll down one page and then click More stories.', {
+      intent: 'action',
+      choice: 'browser_shared_page',
+      confidence: 1.0,
+      wholeRequest: 0.21,
+    });
+    expect(mixed).toMatchObject({
+      tool: 'windows_command',
+      outcome: 'refused',
+      terminalStatus: 'ambiguous',
+      reply: 'Please ask for one browser action at a time on this page.',
+    });
+    expect(mixed?.reply).not.toContain('which target');
+    expect(browserExec).not.toHaveBeenCalled();
+
+    // 2. Negative whole_request (0.06 negated command) with selected browser_shared_page + intent action:
+    // hands off to PI ONLY under server-side safeConversationOnly (blocks browser/Windows/PC actions, preserves non-Windows reads).
+    const negated = await runCase('Do not scroll down.', {
+      intent: 'action',
+      choice: 'browser_shared_page',
+      confidence: 0.93,
+      wholeRequest: 0.06,
+    });
+    expect(negated).toMatchObject({
+      safeConversationOnly: true,
+      safeConversationReason: 'shared_browser_whole_request_rejected',
+      outcome: 'refused',
+    });
+    expect(negated?.reply).toBeUndefined();
+    expect(windowsFastPathOutcome(negated)).toMatchObject({
+      safeConversationOnly: true,
+      safeConversationReason: 'shared_browser_whole_request_rejected',
+    });
+    expect(windowsActionsBlockedToolRefusal({ name: 'browser_do_shared' }, { goal: 'Scroll down' }))
+      .toBe(windowsActionsBlockedRefusalMessage);
+    expect(windowsActionsBlockedToolRefusal({ name: 'calendar_list' }, {})).toBeUndefined();
+    expect(windowsActionsBlockedToolRefusal({ name: 'weather' }, { report: false })).toBeUndefined();
+    expect(browserExec).not.toHaveBeenCalled();
+
+    // 3. Genuine question / general read stays unrestricted on PI (returns null from fast path).
+    const question = await runCase('What is on my calendar tomorrow?', {
+      intent: 'question',
+      choice: 'main_agent',
+      confidence: 0.98,
+      wholeRequest: 0.02,
+    });
+    expect(question).toBeNull();
+    expect(browserExec).not.toHaveBeenCalled();
   });
 });

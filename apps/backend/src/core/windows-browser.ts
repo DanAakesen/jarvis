@@ -32,6 +32,7 @@ type StoredScrollState = SharedTabScrollState & {
   session: string;
   tabId: string;
   grant: string;
+  lastScrollDirectionAtMs?: number | undefined;
   activeScrollOpId?: string | undefined;
   lastContinuousStartOpId?: string | undefined;
   continuousScrollStartedAtMs?: number | undefined;
@@ -50,6 +51,8 @@ const maxScrollStates = 64;
 const maxEndedScrollOps = 64;
 /** Upper bound on assumed active continuous scroll matching the desktop's bounded 24-hour continuous watcher for lost notifications. */
 export const DEFAULT_CONTINUOUS_SCROLL_MAX_MS = 24 * 60 * 60 * 1000;
+/** Upper bound on remembered `lastScrollDirection` for brief directionless follow-ups since the last confirmed scroll. */
+export const DEFAULT_LAST_SCROLL_DIRECTION_MAX_MS = 3 * 60 * 1000;
 
 export const internalBrowserActionUnavailableMessage = 'That action is not available in this internal browser tab.';
 
@@ -96,6 +99,7 @@ export class WindowsBrowserChannel {
   private readonly endedScrollOps = new Set<string>();
   private readonly now: () => number;
   private readonly continuousScrollMaxMs: number;
+  private readonly lastScrollDirectionMaxMs: number;
   /**
    * Set to the app's logger when the app builds the broker. One line per operation: its fixed kind, how it ended (`ok`, a fixed receipt code,
    * `failed`, `timeout`, `cancelled`, `revoked`, `disconnected` or `unsent`) and how long it took; never an address, tab,
@@ -103,10 +107,31 @@ export class WindowsBrowserChannel {
    */
   log?: Pick<FastifyBaseLogger, 'info'>;
 
-  constructor(options?: { readonly now?: () => number; readonly continuousScrollMaxMs?: number }) {
+  constructor(options?: {
+    readonly now?: () => number;
+    readonly continuousScrollMaxMs?: number;
+    readonly lastScrollDirectionMaxMs?: number;
+  }) {
     this.now = options?.now ?? (() => Date.now());
     const maxMs = options?.continuousScrollMaxMs ?? DEFAULT_CONTINUOUS_SCROLL_MAX_MS;
     this.continuousScrollMaxMs = Number.isFinite(maxMs) && maxMs > 0 ? maxMs : DEFAULT_CONTINUOUS_SCROLL_MAX_MS;
+    const directionMaxMs = options?.lastScrollDirectionMaxMs ?? DEFAULT_LAST_SCROLL_DIRECTION_MAX_MS;
+    this.lastScrollDirectionMaxMs = Number.isFinite(directionMaxMs) && directionMaxMs > 0
+      ? directionMaxMs
+      : DEFAULT_LAST_SCROLL_DIRECTION_MAX_MS;
+  }
+
+  private hasFreshScrollDirection(entry: StoredScrollState): boolean {
+    return entry.lastScrollDirection !== undefined &&
+      entry.lastScrollDirectionAtMs !== undefined &&
+      this.now() - entry.lastScrollDirectionAtMs < this.lastScrollDirectionMaxMs;
+  }
+
+  private withoutScrollDirection(entry: StoredScrollState): StoredScrollState {
+    const copy: { -readonly [K in keyof StoredScrollState]: StoredScrollState[K] } = { ...entry };
+    delete copy.lastScrollDirection;
+    delete copy.lastScrollDirectionAtMs;
+    return copy;
   }
 
   private scrollStateKey(owner: string, session: string, tabId: string, grant: string): string {
@@ -150,24 +175,26 @@ export class WindowsBrowserChannel {
     const entry = this.scrollStates.get(key);
     if (!entry) return undefined;
     let continuousScrollActive = entry.continuousScrollActive;
-    if (
-      continuousScrollActive &&
+    const continuousExpired = continuousScrollActive &&
       entry.continuousScrollStartedAtMs !== undefined &&
-      this.now() - entry.continuousScrollStartedAtMs >= this.continuousScrollMaxMs
-    ) {
-      continuousScrollActive = false;
-      this.scrollStates.set(key, {
-        ...entry,
-        continuousScrollActive: false,
-        activeScrollOpId: undefined,
-        continuousScrollStartedAtMs: undefined,
-      });
+      this.now() - entry.continuousScrollStartedAtMs >= this.continuousScrollMaxMs;
+    if (continuousExpired) continuousScrollActive = false;
+    const directionFresh = this.hasFreshScrollDirection(entry);
+    const directionExpired = entry.lastScrollDirection !== undefined && !directionFresh;
+    if (continuousExpired || directionExpired) {
+      const base = directionExpired ? this.withoutScrollDirection(entry) : entry;
+      const updated: StoredScrollState = {
+        ...base,
+        continuousScrollActive,
+        ...(continuousExpired ? { activeScrollOpId: undefined, continuousScrollStartedAtMs: undefined } : {}),
+      };
+      this.scrollStates.set(key, updated);
     }
     return {
       supportsContinuousScroll: entry.supportsContinuousScroll,
       snapshotId: entry.snapshotId,
       url: entry.url,
-      ...(entry.lastScrollDirection ? { lastScrollDirection: entry.lastScrollDirection } : {}),
+      ...(directionFresh && entry.lastScrollDirection ? { lastScrollDirection: entry.lastScrollDirection } : {}),
       continuousScrollActive,
     };
   }
@@ -189,6 +216,7 @@ export class WindowsBrowserChannel {
     const notExpired = existing?.continuousScrollStartedAtMs === undefined ||
       this.now() - existing.continuousScrollStartedAtMs < this.continuousScrollMaxMs;
     const keepContinuous = supportsContinuousScroll && sameUrl && existing.continuousScrollActive && notExpired;
+    const keepDirection = sameUrl && existing !== undefined && this.hasFreshScrollDirection(existing);
     this.scrollStates.delete(key);
     this.scrollStates.set(key, {
       owner,
@@ -198,7 +226,9 @@ export class WindowsBrowserChannel {
       supportsContinuousScroll,
       snapshotId: snapshot.snapshotId,
       url: snapshot.url,
-      ...(sameUrl && existing.lastScrollDirection ? { lastScrollDirection: existing.lastScrollDirection } : {}),
+      ...(keepDirection && existing.lastScrollDirection
+        ? { lastScrollDirection: existing.lastScrollDirection, lastScrollDirectionAtMs: existing.lastScrollDirectionAtMs }
+        : {}),
       continuousScrollActive: keepContinuous,
       ...(keepContinuous && existing.activeScrollOpId ? { activeScrollOpId: existing.activeScrollOpId } : {}),
       ...(keepContinuous && existing.lastContinuousStartOpId ? { lastContinuousStartOpId: existing.lastContinuousStartOpId } : {}),
@@ -226,13 +256,15 @@ export class WindowsBrowserChannel {
     const existing = this.scrollStates.get(key);
     if (!existing) return;
     const alreadyEnded = this.hasEndedScrollOp(owner, session, tabId, grant, opId);
+    const now = this.now();
     this.scrollStates.set(key, {
       ...existing,
       lastScrollDirection: direction,
+      lastScrollDirectionAtMs: now,
       lastContinuousStartOpId: opId,
       continuousScrollActive: !alreadyEnded,
       activeScrollOpId: alreadyEnded ? undefined : opId,
-      continuousScrollStartedAtMs: alreadyEnded ? undefined : this.now(),
+      continuousScrollStartedAtMs: alreadyEnded ? undefined : now,
     });
   }
 
@@ -249,6 +281,7 @@ export class WindowsBrowserChannel {
     const key = this.scrollStateKey(owner, session, tabId, grant);
     const existing = this.scrollStates.get(key);
     if (!existing) return;
+    const now = this.now();
     if (update.mode === 'continuous' && update.scrollState === 'running' && update.direction) {
       // Receipt settlement already recorded the start op ID (and honored any early scroll-ended race).
       if (
@@ -259,20 +292,23 @@ export class WindowsBrowserChannel {
         this.scrollStates.set(key, {
           ...existing,
           lastScrollDirection: update.direction,
+          lastScrollDirectionAtMs: now,
         });
         return;
       }
       this.scrollStates.set(key, {
         ...existing,
         lastScrollDirection: update.direction,
+        lastScrollDirectionAtMs: now,
         continuousScrollActive: true,
-        continuousScrollStartedAtMs: this.now(),
+        continuousScrollStartedAtMs: now,
       });
       return;
     }
     if (update.mode === 'stop' && update.scrollState === 'stopped') {
+      const base = this.hasFreshScrollDirection(existing) ? existing : this.withoutScrollDirection(existing);
       this.scrollStates.set(key, {
-        ...existing,
+        ...base,
         continuousScrollActive: false,
         activeScrollOpId: undefined,
         lastContinuousStartOpId: undefined,
@@ -284,6 +320,7 @@ export class WindowsBrowserChannel {
       this.scrollStates.set(key, {
         ...existing,
         lastScrollDirection: update.direction,
+        lastScrollDirectionAtMs: now,
         continuousScrollActive: false,
         activeScrollOpId: undefined,
         lastContinuousStartOpId: undefined,
@@ -340,8 +377,9 @@ export class WindowsBrowserChannel {
         entry.continuousScrollActive
       ) {
         this.rememberEndedScrollOp(entry.owner, entry.session, entry.tabId, entry.grant, id);
+        const base = this.hasFreshScrollDirection(entry) ? entry : this.withoutScrollDirection(entry);
         this.scrollStates.set(key, {
-          ...entry,
+          ...base,
           continuousScrollActive: false,
           activeScrollOpId: undefined,
           continuousScrollStartedAtMs: undefined,

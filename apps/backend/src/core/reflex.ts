@@ -1783,6 +1783,10 @@ function isWholeRequestUncertain(classification: ReflexClassification): boolean 
     classification.wholeRequestScore < reflexCompleteCommandThreshold;
 }
 
+function isSharedBrowserTarget(target: ReflexTarget | null | undefined): boolean {
+  return target?.choice === 'browser_shared_page' || target?.choice === 'browser_shared_scroll_stop';
+}
+
 /**
  * Resolves an identified Windows app command that cannot execute (missing, ambiguous, unsupported,
  * confirmation-required, or low-confidence command selection) into a clear terminal result with
@@ -1790,6 +1794,7 @@ function isWholeRequestUncertain(classification: ReflexClassification): boolean 
  */
 function resolveWindowsNoExecTerminal(
   classification: ReflexClassification | null,
+  request: FastifyRequest,
   signal: AbortSignal,
   mode: 'partial' | 'final' | 'undo',
 ): ReflexActionResult | null {
@@ -1824,13 +1829,22 @@ function resolveWindowsNoExecTerminal(
   if (classification.target?.windowsCommand !== true) return null;
   if (classification.wholeRequest !== true) {
     if (isWholeRequestUncertain(classification)) {
-      const reply = windowsNoExecReply('ambiguous', origin?.surface);
+      const sharedPageScopeAmbiguous = isSharedBrowserTarget(classification.target) &&
+        classification.confidence >= jevChoiceConfidenceThreshold;
+      const reply = sharedPageScopeAmbiguous
+        ? 'Please ask for one browser action at a time on this page.'
+        : windowsNoExecReply('ambiguous', origin?.surface);
       return windowsNoExecAction(
         'ambiguous',
         'ambiguous',
         reply,
-        `Fast path resolved uncertain Windows command as ambiguous without running a tool: ${reply}`,
+        sharedPageScopeAmbiguous
+          ? `Fast path resolved uncertain shared-page browser request as ambiguous action scope without running a tool: ${reply}`
+          : `Fast path resolved uncertain Windows command as ambiguous without running a tool: ${reply}`,
       );
+    }
+    if (isSharedBrowserTarget(classification.target) && isVerifiedWindowsV2OwnerOrigin(request)) {
+      return windowsV2SafeConversationResult('shared_browser_whole_request_rejected');
     }
     // Genuine separate analysis beyond the single app command stays on PI.
     return null;
@@ -2552,7 +2566,7 @@ export async function executeReflexAction(
     if (v2Outcome.handled) return v2Outcome.result;
   }
   if (!request.server.toolCallStore) return null;
-  const noExecTerminal = resolveWindowsNoExecTerminal(classification, signal, mode);
+  const noExecTerminal = resolveWindowsNoExecTerminal(classification, request, signal, mode);
   if (noExecTerminal) return noExecTerminal;
   if (reflexSkipReason(classification, request, signal, mode)) return null;
   const target = classification!.target!;
@@ -2999,6 +3013,12 @@ export function browserSharedTerminal(outcome: ToolCallOutcome, result: unknown)
             ? 'Acted on the page, but reached an error page.'
             : 'Reached an error page and stopped.',
         };
+      }
+      if (actionOutcome === 'scrolled_down') {
+        return { status: 'unverified', reply: 'Scrolled down; nothing further ran.' };
+      }
+      if (actionOutcome === 'scrolled_up') {
+        return { status: 'unverified', reply: 'Scrolled up; nothing further ran.' };
       }
       if (actionOutcome) return { status: 'unverified', reply: browserActionOutcomeReplies[actionOutcome] };
       if (value.acted === false) {
