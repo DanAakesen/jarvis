@@ -291,12 +291,35 @@ export function createPicture(options: {
       });
     },
     async told(run: PiBrainRun, signal: AbortSignal) {
-      if (!run.readChanges?.size) return;
+      const hasDerivedWatchCitation = run.sent.some(message =>
+        message.eventRefs?.some(event => event.startsWith('watch:')),
+      );
+      if (!run.readChanges?.size && !hasDerivedWatchCitation) return;
+      const firstSafeLink = (text: string): string | undefined => {
+        for (const match of text.match(/https:\/\/[^\s<>()[\]"']+/gu) ?? []) {
+          const cleaned = match.replace(/[.,;:!?)\]]+$/u, '');
+          if (hasCredentialMarker(cleaned)) continue;
+          const valid = validateFeedUrl(cleaned)?.href;
+          if (valid) return valid;
+        }
+        return undefined;
+      };
       await mutate(signal, p => {
         for (const message of run.sent) for (const event of message.eventRefs ?? []) {
-          const link = run.readChanges?.get(event);
-          const f = p.open.find(f => f.id === run.watchChanges?.find(e => e.id === event)?.detail.watchId);
-          if (f && link) f.lastTold = { at: now().toISOString(), message: message.messageId, event, link };
+          const feedLink = run.readChanges?.get(event);
+          if (feedLink) {
+            const f = p.open.find(entry => entry.id === run.watchChanges?.find(e => e.id === event)?.detail.watchId);
+            if (f) f.lastTold = { at: now().toISOString(), message: message.messageId, event, link: feedLink };
+            continue;
+          }
+          if (event.startsWith('watch:')) {
+            const watchId = event.slice('watch:'.length);
+            const f = p.open.find(entry => entry.id === watchId);
+            if (f) {
+              const link = firstSafeLink(message.text) ?? f.address ?? picturePath;
+              f.lastTold = { at: now().toISOString(), message: message.messageId, event, link };
+            }
+          }
         }
       });
     },

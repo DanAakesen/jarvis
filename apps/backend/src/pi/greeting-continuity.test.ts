@@ -514,4 +514,132 @@ describe('owner shared greeting and continuity', () => {
     });
     expect(voiceReply.notes[0]).toContain('On Voice/CarPlay, avoid volunteering sensitive private mail, health, financial or note details aloud');
   });
+
+  it('extracts distinct priorities across reordered p0.md sections, suppresses recently covered topics across channels, stays filler-free on no-news, and preserves Voice privacy (#2579)', async () => {
+    const readVault = async (sections: Array<{ heading: string; content: string }>) => {
+      const vault = createVaultPiContext({
+        mapFiles: async () => [{ path: 'p0.md', blobSha: 'sha-p0', title: 'P0', updatedAt: NOW }],
+        searchByPath: async (path) => path === 'p0.md'
+          ? sections.map((section) => ({ path: 'p0.md', ...section }))
+          : [],
+      });
+      return vault.read(new AbortController().signal);
+    };
+
+    const orderA = await readVault([
+      {
+        heading: 'Active Priorities',
+        content: [
+          '- Track solar inverter firmware release notes and warranty terms',
+          '  - Sub-detail that should not crowd out top-level items',
+          '- Compare Nordic fiber router replacements before renewal window',
+        ].join('\n'),
+      },
+      {
+        heading: 'Open Decisions',
+        content: '- Decide summer ferry booking dates for Bornholm trip',
+      },
+    ]);
+    const selectedA = selectBriefingItems({
+      situation: null,
+      nowFeed: null,
+      vaultContext: orderA,
+      now: NOW,
+    });
+    expect(selectedA.items.map((item) => item.source)).toEqual(['vault_p0', 'vault_p0', 'vault_p0']);
+    expect(selectedA.items.every((item) => !item.aloudSafe)).toBe(true);
+    expect(selectedA.items[0]?.text).toContain('solar inverter firmware');
+    expect(selectedA.items[1]?.text).toContain('Nordic fiber router');
+    expect(selectedA.items[2]?.text).toContain('Bornholm trip');
+
+    // Reordering p0.md changes selection order naturally without hardcoded subjects or forced rotation.
+    const orderB = await readVault([
+      {
+        heading: 'Open Decisions',
+        content: '- Decide summer ferry booking dates for Bornholm trip',
+      },
+      {
+        heading: 'Active Priorities',
+        content: '- Track solar inverter firmware release notes and warranty terms',
+      },
+    ]);
+    const selectedB = selectBriefingItems({
+      situation: null,
+      nowFeed: null,
+      vaultContext: orderB,
+      now: NOW,
+    });
+    expect(selectedB.items[0]?.text).toContain('Bornholm trip');
+    expect(selectedB.items[1]?.text).toContain('solar inverter firmware');
+
+    // Cross-channel recent coverage suppresses the already-covered first priority and surfaces uncovered ones.
+    let nowMs = NOW.getTime();
+    const continuity = createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen',
+      now: () => new Date(nowMs),
+      vaultContext: { read: async () => orderA },
+    });
+    const voiceStartup = await continuity.prepareVoiceStartupGreeting({
+      sessionId: 'voice-p0',
+      language: 'en',
+      signal: new AbortController().signal,
+    });
+    // Voice startup never reads private p0.md contents aloud.
+    expect(voiceStartup.spokenItemCount).toBe(0);
+    expect(voiceStartup.text).not.toContain('solar inverter');
+    expect(voiceStartup.text).not.toContain('Bornholm');
+
+    // Simulate earlier Chat coverage of the first priority (2 hours ago) -> a new Chat opening skips it and surfaces uncovered priorities.
+    const recentChatHistory: ConversationHistoryMessage[] = [
+      makeHistoryMessage({
+        id: 'm-old-1',
+        role: 'jarvis',
+        text: 'Checked solar inverter firmware release notes and warranty terms — no update yet.',
+        at: new Date(nowMs - 2 * 60 * 60_000),
+      }),
+    ];
+    const uncoveredOpening = continuity.buildPiTurnNotes({
+      channel: 'chat',
+      sessionId: 'chat-new-1',
+      messageId: 'm-open-1',
+      situation: null,
+      vaultContext: orderA,
+      localState: { nowFeed: null, history: recentChatHistory },
+    });
+    const uncoveredNote = uncoveredOpening.notes.find((n) => n.includes('[Shared greeting & fresh briefing context'));
+    expect(uncoveredNote).toBeDefined();
+    expect(uncoveredNote).not.toContain('solar inverter firmware');
+    expect(uncoveredNote).toContain('Bornholm trip');
+    expect(uncoveredNote).toContain('Nordic fiber router');
+    expect(uncoveredNote).toContain('any concrete request from Dan always wins');
+
+    // When all priorities were recently covered across Chat/Voice, emit no filler and never invent urgency.
+    nowMs += 60_000;
+    const allCoveredHistory: ConversationHistoryMessage[] = [
+      ...recentChatHistory,
+      makeHistoryMessage({
+        id: 'm-old-2',
+        sessionId: 'voice-old',
+        channel: 'voice',
+        role: 'jarvis',
+        text: 'Reviewed Bornholm trip ferry booking dates and compared Nordic fiber router replacements.',
+        at: new Date(nowMs - 60 * 60_000),
+      }),
+    ];
+    const noNewsOpening = continuity.buildPiTurnNotes({
+      channel: 'chat',
+      sessionId: 'chat-new-2',
+      messageId: 'm-open-2',
+      situation: null,
+      vaultContext: orderA,
+      localState: { nowFeed: null, history: allCoveredHistory },
+    });
+    const noNewsNote = noNewsOpening.notes.find((n) => n.includes('[Shared greeting & fresh briefing context'));
+    expect(noNewsNote).toBeDefined();
+    expect(noNewsNote).toContain('already covered recently');
+    expect(noNewsNote).toContain('no filler');
+    expect(noNewsNote).not.toContain('solar inverter');
+    expect(noNewsNote).not.toContain('Bornholm');
+    expect(noNewsNote).not.toContain('Nordic fiber router');
+  });
 });

@@ -11,6 +11,8 @@ import { parseVaultPriorities } from './vault-context.js';
 type PiSituationRef = NonNullable<PiSituationView['state']>['refs'][number];
 
 const DEDUP_WINDOW_MS = 45 * 60_000;
+const PRIORITY_RECENT_COVERAGE_MS = 6 * 60 * 60_000;
+const MAX_PRIORITY_ITEMS = 6;
 const RECENT_GREETING_QUIET_MS = 5 * 60_000;
 const OPENING_QUIET_MS = 15 * 60_000;
 const CONTINUITY_WINDOW_MS = 45 * 60_000;
@@ -151,7 +153,7 @@ function overlapsRecentMentions(
 ): boolean {
   const tokens = distinctiveTokens(item.text);
   if (tokens.length === 0) return false;
-  const threshold = tokens.length === 1 ? 1 : Math.max(2, Math.ceil(tokens.length * 0.5));
+  const threshold = tokens.length <= 1 ? 1 : Math.min(3, Math.max(2, Math.ceil(tokens.length * 0.5)));
   for (const set of recentTokenSets) {
     let hits = 0;
     for (const token of tokens) {
@@ -212,19 +214,57 @@ function inspectRefs(
   return { allFresh, allAloudSafe, hasExpiredOrStale };
 }
 
-function extractPrioritySummary(vaultContext: string | undefined): string | null {
+function extractPrioritySummaries(vaultContext: string | undefined, maxItems = MAX_PRIORITY_ITEMS): string[] {
   const sections = parseVaultPriorities(vaultContext);
-  for (const section of sections) {
+  const perSection: { sectionIndex: number; lineIndex: number; label: string; fingerprint: string }[][] = [];
+  const seenFingerprints = new Set<string>();
+
+  for (let sectionIndex = 0; sectionIndex < sections.length; sectionIndex += 1) {
+    const section = sections[sectionIndex]!;
     const raw = section.content || section.heading;
-    const firstLine = raw.split(/\r?\n/u).map((line) => line.trim()).find((line) => line && !/^#{1,6}\s/u.test(line)) ?? '';
-    const cleaned = sanitizePlainText(firstLine.replace(/^[-*•\d.)]+\s*/u, ''));
-    if (cleaned.length < 6 || hasCredentialMarker(cleaned)) continue;
-    const label = section.heading && !cleaned.toLowerCase().startsWith(section.heading.toLowerCase())
-      ? `${sanitizePlainText(section.heading)}: ${cleaned}`
-      : cleaned;
-    return label.slice(0, 120);
+    const rawLines = raw
+      .split(/\r?\n/u)
+      .filter((line) => {
+        const trimmed = line.trim();
+        return trimmed.length > 0 && !/^#{1,6}\s/u.test(trimmed) && !/^[-*_]{3,}$/u.test(trimmed);
+      });
+    const topLevelLines = rawLines.filter((line) => !/^(?:\t|\s{2,})/u.test(line));
+    const candidateLines = topLevelLines.length > 0 ? topLevelLines : rawLines;
+    const sectionHeading = sanitizePlainText(section.heading);
+    const extracted: { sectionIndex: number; lineIndex: number; label: string; fingerprint: string }[] = [];
+
+    for (let lineIndex = 0; lineIndex < candidateLines.length; lineIndex += 1) {
+      const stripped = candidateLines[lineIndex]!
+        .trim()
+        .replace(/^(?:[-*•]\s*(?:\[[ xX]\]\s*)?|\d+[.)]\s*)/u, '');
+      const cleaned = sanitizePlainText(stripped);
+      if (cleaned.length < 6 || hasCredentialMarker(cleaned)) continue;
+      const includeHeading = sectionHeading.length > 0 &&
+        sectionHeading.toLowerCase() !== 'p0' &&
+        !cleaned.toLowerCase().startsWith(sectionHeading.toLowerCase());
+      const label = (includeHeading ? `${sectionHeading}: ${cleaned}` : cleaned).slice(0, 120);
+      const fingerprint = fingerprintOf(label) || label.toLowerCase();
+      if (seenFingerprints.has(fingerprint)) continue;
+      seenFingerprints.add(fingerprint);
+      extracted.push({ sectionIndex, lineIndex, label, fingerprint });
+    }
+    if (extracted.length > 0) perSection.push(extracted);
   }
-  return null;
+
+  // Ensure every section gets its primary entry represented before a multi-line section fills the cap,
+  // while keeping selected entries in their natural p0.md document order (no forced rotation).
+  const chosen: { sectionIndex: number; lineIndex: number; label: string }[] = [];
+  for (const entries of perSection) {
+    if (chosen.length >= maxItems) break;
+    chosen.push(entries[0]!);
+  }
+  for (const entries of perSection) {
+    for (let i = 1; i < entries.length && chosen.length < maxItems; i += 1) {
+      chosen.push(entries[i]!);
+    }
+  }
+  chosen.sort((a, b) => a.sectionIndex - b.sectionIndex || a.lineIndex - b.lineIndex);
+  return chosen.map((entry) => entry.label);
 }
 
 function classifySourceKind(source: SourceId): BriefingKind {
@@ -414,14 +454,14 @@ export function selectBriefingItems(input: {
     }
   }
 
-  const priority = extractPrioritySummary(input.vaultContext);
-  if (priority) {
+  const priorities = extractPrioritySummaries(input.vaultContext);
+  for (let index = 0; index < priorities.length; index += 1) {
     // Vault p0.md is arbitrary private owner note data: available for Chat/PI context, never recited aloud at Voice startup.
     push({
-      id: 'vault:p0',
+      id: index === 0 ? 'vault:p0' : `vault:p0:${index}`,
       kind: 'priority',
       source: 'vault_p0',
-      text: priority,
+      text: priorities[index]!,
       aloudSafe: false,
       observedAt: null,
     });
@@ -570,7 +610,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
   const mentions: SurfaceMention[] = [];
 
   const prune = (nowMs: number) => {
-    while (mentions.length > 0 && nowMs - mentions[0]!.at > DEDUP_WINDOW_MS) {
+    while (mentions.length > 0 && nowMs - mentions[0]!.at > PRIORITY_RECENT_COVERAGE_MS) {
       mentions.shift();
     }
     if (lastGreeting && nowMs - lastGreeting.at > DEDUP_WINDOW_MS) {
@@ -592,13 +632,14 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
   const recentTokenSetsFrom = (
     history: readonly ConversationHistoryMessage[],
     nowMs: number,
+    maxAgeMs = DEDUP_WINDOW_MS,
   ): ReadonlySet<string>[] => {
     const sets: ReadonlySet<string>[] = mentions
-      .filter((entry) => nowMs - entry.at <= DEDUP_WINDOW_MS)
+      .filter((entry) => nowMs - entry.at <= maxAgeMs)
       .map((entry) => entry.tokens);
     for (const message of history) {
       if (message.role !== 'jarvis') continue;
-      if (nowMs - message.at.getTime() > DEDUP_WINDOW_MS) continue;
+      if (nowMs - message.at.getTime() > maxAgeMs) continue;
       const tokens = new Set(distinctiveTokens(message.text));
       if (tokens.size > 0) sets.push(tokens);
     }
@@ -733,8 +774,13 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
     const isOpeningTurn = !hasRecentJarvisInCurrentSession;
 
     if (isOpeningTurn) {
-      const recentTokenSets = recentTokenSetsFrom(local.history, nowMs);
-      const freshUnmentioned = items.filter((item) => !overlapsRecentMentions(item, recentTokenSets));
+      const recentTokenSets = recentTokenSetsFrom(local.history, nowMs, DEDUP_WINDOW_MS);
+      const priorityRecentTokenSets = recentTokenSetsFrom(local.history, nowMs, PRIORITY_RECENT_COVERAGE_MS);
+      const freshUnmentioned = items.filter((item) => !overlapsRecentMentions(
+        item,
+        item.source === 'vault_p0' ? priorityRecentTokenSets : recentTokenSets,
+      ));
+      const suppressedByRecentCoverage = items.length > 0 && freshUnmentioned.length === 0;
       const displayItems = (input.channel === 'voice'
         ? freshUnmentioned.filter((item) => item.aloudSafe)
         : freshUnmentioned
@@ -758,16 +804,18 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
             lines.push(`  - [${item.kind}/${item.source}] ${JSON.stringify(item.text)}`);
           }
           if (hasOnlyP0 && freshness !== 'fresh') {
-            lines.push('- Note: live situational feeds are unavailable or stale; do not invent calendar, mail or live updates. You may reference one Vault priority above as owner context.');
+            lines.push('- Note: live situational feeds are unavailable or stale; do not invent calendar, mail or live updates. You may reference one uncovered Vault priority above only if it suggests a worthwhile next step.');
           }
-          lines.push('- If Dan is just greeting: reply briefly in his language (English or Danish), mention at most one relevant highlight above, and add one concise useful suggestion or question (e.g., offering quick research or prep).');
+          lines.push('- If Dan is just greeting: reply briefly in his language (English or Danish), prefer meaningful new evidence or an uncovered priority with a worthwhile next step (at most one highlight above, or keep it brief and neutral with no filler if none merits opening), and never fabricate urgency.');
+        } else if (suppressedByRecentCoverage) {
+          lines.push('- Fresh highlights were already covered recently across Chat/Voice; if Dan is just greeting, keep it brief and neutral with no filler without repeating them.');
         } else if (freshness !== 'fresh') {
           const stale = input.situation?.staleSources.length ? `stale: ${input.situation.staleSources.join(', ')}` : '';
           const missing = input.situation?.missingSources.length ? `missing: ${input.situation.missingSources.join(', ')}` : '';
           const detail = [stale, missing].filter(Boolean).join('; ') || 'unavailable';
           lines.push(`- Freshness: no fresh situational highlights (${detail}). If Dan is just greeting, give a brief neutral greeting in his language (e.g. ready when he is) without inventing facts, citing stale items, or pushing the agenda back on Dan.`);
         } else {
-          lines.push('- Fresh highlights were already covered recently across Chat/Voice; if Dan is just greeting, keep it brief and neutral without repeating them.');
+          lines.push('- Fresh highlights were already covered recently across Chat/Voice; if Dan is just greeting, keep it brief and neutral with no filler without repeating them.');
         }
         if (input.channel === 'voice') {
           lines.push(input.carPlay

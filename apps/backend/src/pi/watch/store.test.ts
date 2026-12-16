@@ -359,6 +359,123 @@ it('derives from real read handles, carries the question through the compact sit
   expect(t.vault.files.has(picturePath)).toBe(false);
 });
 
+it('surfaces actionable context, coverage, freshness and evidence for due uncovered derived questions and records lastTold on direct watch citations (#2579)', async () => {
+  const t = setup('2026-11-16T08:00:00Z');
+  const now = () => t.clock.t;
+  const owner = '00000000-0000-4000-8000-000000000001';
+  const proactive = createMemoryProactiveStore(owner, now);
+  const settings = async () => {
+    const s = await proactive.settings.read();
+    return { ...s, paused: false, sources: { ...s.sources, news: true, notes: true } };
+  };
+  const area = createPiArea({ vault: t.vault });
+  const picture = createPicture({
+    area,
+    now,
+    settings,
+    fetch: async url => {
+      if (url.hostname === 'example.org') {
+        return `<rss><channel><item><title>Init</title><link>https://example.org/init</link><pubDate>${now().toUTCString()}</pubDate></item></channel></rss>`;
+      }
+      return '<html><body>No feed on this site</body></html>';
+    },
+  });
+  const reviewRun: PiBrainRun = { ...t.run('review-1'), reviewWatches: true };
+  for (const path of ['p0.md', 'Topics/Earlier.md', 'Topics/Later.md']) {
+    withWakeReadEvidence(reviewRun, 'vault_read', { path, sha: `sha-${path}`, content: 'Example' }, now());
+  }
+  const withFeed = await picture.reconcile(
+    'Earlier topic with feed',
+    {
+      why: 'Track routine releases',
+      change: 'New release published',
+      inferred: false,
+      refs: ['Topics/Earlier.md'],
+      stop: 'When upgraded',
+      address: 'https://example.org',
+    },
+    'Initial check',
+    new Date(now().getTime() + hours(24)),
+    reviewRun,
+    signal,
+  );
+  const uncovered = await picture.reconcile(
+    'Later priority without feed',
+    {
+      why: 'Decide before autumn registration closes',
+      change: 'Registration date or pricing published',
+      inferred: false,
+      refs: ['p0.md', 'Topics/Later.md'],
+      stop: 'Once registered or declined',
+      address: 'https://example.net',
+    },
+    'No dates posted yet on last review',
+    new Date(now().getTime() + hours(2)),
+    reviewRun,
+    signal,
+  );
+  // Poll once: earlier topic gets a feed; later priority remains uncovered with no automatic reader.
+  const events: ProactiveEventInput[] = [];
+  await picture.poll({ enqueue: async e => { events.push(e); } }, signal);
+  expect(events).toHaveLength(0);
+
+  const watches = createWatches({ area, now, store: t.store, picture });
+  t.advance(hours(2) + 60_000);
+
+  const wake = await watches.sections(now(), signal);
+  expect(wake.due).toEqual([uncovered.id]);
+  expect(wake.lines).toEqual([`derived watch due: Later priority without feed`]);
+  expect(wake.evidence).toEqual([expect.objectContaining({
+    source: 'notes',
+    ref: `watch:${uncovered.id}`,
+    identity: picturePath,
+    label: 'Later priority without feed',
+    observedAt: uncovered.next,
+    origin: 'event',
+  })]);
+
+  const overview = wake.sections.find(s => s.includes('Active derived questions'))!;
+  expect(overview).toContain(withFeed.id);
+  expect(overview).toContain('feed verified');
+  expect(overview).toContain(`${uncovered.id} | Later priority without feed [DUE NOW] | uncovered (no automatic reader)`);
+  expect(overview).toContain('never told');
+
+  const detail = wake.sections.find(s => s.includes(`Derived watch due now: Later priority without feed`))!;
+  expect(detail).toContain(`Event ID for this watch: ${JSON.stringify(`watch:${uncovered.id}`)} (notes)`);
+  expect(detail).toContain('Why: Decide before autumn registration closes');
+  expect(detail).toContain('Change that matters: Registration date or pricing published');
+  expect(detail).toContain('Stop when: Once registered or declined');
+  expect(detail).toContain('Coverage: uncovered (no automatic public reader; verify directly with permitted tools such as search_web or vault_read)');
+  expect(detail).toContain('Address: https://example.net');
+  expect(detail).toContain('notes:Topics/Later.md');
+  expect(detail).toContain('Freshness: checked ');
+  expect(detail).toContain('last told never');
+  expect(detail).toContain('Last look: No dates posted yet on last review');
+  expect(detail).toContain(`watch_look (name: ${JSON.stringify(uncovered.id)})`);
+
+  // No-news quiet run does not fabricate a lastTold marker.
+  await picture.told(t.run('quiet-run'), signal);
+  expect((await picture.active(signal)).find(f => f.id === uncovered.id)?.lastTold).toBeUndefined();
+
+  // Direct message citing watch:<id> records lastTold with the verified HTTPS source link.
+  const sentRun: PiBrainRun = {
+    ...t.run('told-run'),
+    sent: [{
+      messageId: 'msg-42',
+      text: 'Registration is now open: https://example.net/register.',
+      title: 'Registration open',
+      eventRefs: [`watch:${uncovered.id}`],
+    }],
+  };
+  await picture.told(sentRun, signal);
+  const updated = (await picture.active(signal)).find(f => f.id === uncovered.id);
+  expect(updated?.lastTold).toMatchObject({
+    message: 'msg-42',
+    event: `watch:${uncovered.id}`,
+    link: 'https://example.net/register',
+  });
+});
+
 vi.mock('node:https', async importOriginal => ({ ...await importOriginal<typeof import('node:https')>(), request: vi.fn() }));
 
 it('stops discovery at a redirected private address before trying any fallback paths', async () => {

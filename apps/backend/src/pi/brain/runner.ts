@@ -22,7 +22,7 @@ import { wakeFacts } from '../../proactive/wake-log.js';
 import {
   dayKey, isQuietHour, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
 } from '../../proactive/time.js';
-import { sourceIds, type FindingsStoredContext } from '../../proactive/types.js';
+import { sourceIds, type FindingsStoredContext, type SourceId } from '../../proactive/types.js';
 import { proactiveSettingsRevision } from '../../proactive/preferences.js';
 import { PI_WAKE_PREFLIGHT_DKK, piCostDkk, type PiUsage } from '../pricing.js';
 import type { PiBrainRun } from '../turns.js';
@@ -1453,16 +1453,22 @@ export function createBrain(options: BrainOptions) {
           const link = outcome.run.readChanges?.get(e.id);
           return link && baseText.includes(link);
         });
-        const baseMessage = { ...message, text: baseText, ...(cited.length ? { evidence: activationEvidence(cited) } : {}) };
+        const citedWatchEvidence = (extra.evidence ?? []).filter(entry =>
+          entry.origin === 'event' && entry.ref !== null && named.has(entry.ref),
+        );
+        const morningEvidence = [...activationEvidence(cited), ...citedWatchEvidence];
+        const baseMessage = { ...message, text: baseText, ...(morningEvidence.length ? { evidence: morningEvidence } : {}) };
         const told = actions.length ? `${baseText}\n\n${actionReceiptText(actions)}` : '';
         const withActions = told && Array.from(told).length <= MAX_BRAIN_MESSAGE_CHARACTERS
           // The lock screen keeps the check-in's own words; what was changed stays in Chat (as with message_dan).
           ? { ...baseMessage, text: told, checkInText: baseText, actionIds: actions.map(action => action.id),
             notificationBody: safeProactiveNotificationBody(message.text) ?? 'Open Chat for details.' } : undefined;
         try {
-          if (cited.length) {
+          if (cited.length || citedWatchEvidence.length) {
             const latest = await proactive.settings.read();
-            if (latest.paused || cited.some(e => eventSourceSwitches(e).some(source => !latest.sources[source])))
+            if (latest.paused ||
+                cited.some(e => eventSourceSwitches(e).some(source => !latest.sources[source])) ||
+                citedWatchEvidence.some(e => !latest.sources[e.source as SourceId]))
               throw new Error('Supporting source disabled');
           }
           if (withActions) {
@@ -1474,7 +1480,7 @@ export function createBrain(options: BrainOptions) {
               // The combined write committed but its reply was lost. Its receipts and evidence went with it.
               if (retry.delivery === 'existing' && !outcome.run.sent.some(sent => sent.messageId === retry.messageId)) {
                 outcome.run.sent.push({ messageId: retry.messageId, text: told, title: message.notificationTitle ?? null,
-                  actionIds: withActions.actionIds, eventRefs: cited.map(event => event.id) });
+                  actionIds: withActions.actionIds, eventRefs: morningEvidence.flatMap(entry => entry.ref ? [entry.ref] : []) });
               }
             }
           } else {
