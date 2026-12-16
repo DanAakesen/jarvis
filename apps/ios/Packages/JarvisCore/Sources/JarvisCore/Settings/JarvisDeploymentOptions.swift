@@ -55,6 +55,7 @@ public struct JarvisDeploymentCatalogModel: Codable, Equatable, Sendable, Identi
     public let format: String
     public let isDefaultVersion: Bool
     public let skus: [JarvisDeploymentCatalogSKU]
+    public let capabilities: [String]?
 
     public var id: String { "\(model)::\(version)" }
 
@@ -63,17 +64,19 @@ public struct JarvisDeploymentCatalogModel: Codable, Equatable, Sendable, Identi
         version: String,
         format: String,
         isDefaultVersion: Bool,
-        skus: [JarvisDeploymentCatalogSKU]
+        skus: [JarvisDeploymentCatalogSKU],
+        capabilities: [String]? = nil
     ) {
         self.model = model
         self.version = version
         self.format = format
         self.isDefaultVersion = isDefaultVersion
         self.skus = skus
+        self.capabilities = capabilities
     }
 
     private enum CodingKeys: String, CodingKey {
-        case model, version, format, isDefaultVersion, skus
+        case model, version, format, isDefaultVersion, skus, capabilities
     }
 
     public init(from decoder: Decoder) throws {
@@ -83,6 +86,7 @@ public struct JarvisDeploymentCatalogModel: Codable, Equatable, Sendable, Identi
         format = try container.decodeIfPresent(String.self, forKey: .format) ?? ""
         isDefaultVersion = try container.decodeIfPresent(Bool.self, forKey: .isDefaultVersion) ?? false
         skus = try container.decodeIfPresent([JarvisDeploymentCatalogSKU].self, forKey: .skus) ?? []
+        capabilities = try container.decodeIfPresent([String].self, forKey: .capabilities)
     }
 }
 
@@ -96,6 +100,9 @@ public struct JarvisManagedDeployment: Codable, Equatable, Sendable, Identifiabl
     public let versionUpgradeOption: String?
     public let raiPolicyName: String?
     public let editableFields: [String]
+    public let capabilities: [String]?
+    public let activeRoles: [String]?
+    public let inUse: Bool?
 
     public var id: String { name }
 
@@ -108,6 +115,10 @@ public struct JarvisManagedDeployment: Codable, Equatable, Sendable, Identifiabl
         Set(editableFields.compactMap(JarvisDeploymentEditableField.init(rawValue:)))
     }
 
+    public var isProtectedFromRemoval: Bool {
+        inUse == true || !(activeRoles ?? []).isEmpty
+    }
+
     public init(
         name: String,
         model: String,
@@ -117,7 +128,10 @@ public struct JarvisManagedDeployment: Codable, Equatable, Sendable, Identifiabl
         provisioningState: String,
         versionUpgradeOption: String? = nil,
         raiPolicyName: String? = nil,
-        editableFields: [String] = []
+        editableFields: [String] = [],
+        capabilities: [String]? = nil,
+        activeRoles: [String]? = nil,
+        inUse: Bool? = nil
     ) {
         self.name = name
         self.model = model
@@ -128,10 +142,14 @@ public struct JarvisManagedDeployment: Codable, Equatable, Sendable, Identifiabl
         self.versionUpgradeOption = versionUpgradeOption
         self.raiPolicyName = raiPolicyName
         self.editableFields = editableFields
+        self.capabilities = capabilities
+        self.activeRoles = activeRoles
+        self.inUse = inUse
     }
 
     private enum CodingKeys: String, CodingKey {
         case name, model, version, sku, capacity, provisioningState, versionUpgradeOption, raiPolicyName, editableFields
+        case capabilities, activeRoles, inUse
     }
 
     public init(from decoder: Decoder) throws {
@@ -145,6 +163,9 @@ public struct JarvisManagedDeployment: Codable, Equatable, Sendable, Identifiabl
         versionUpgradeOption = try container.decodeIfPresent(String.self, forKey: .versionUpgradeOption)
         raiPolicyName = try container.decodeIfPresent(String.self, forKey: .raiPolicyName)
         editableFields = try container.decodeIfPresent([String].self, forKey: .editableFields) ?? []
+        capabilities = try container.decodeIfPresent([String].self, forKey: .capabilities)
+        activeRoles = try container.decodeIfPresent([String].self, forKey: .activeRoles)
+        inUse = try container.decodeIfPresent(Bool.self, forKey: .inUse)
     }
 }
 

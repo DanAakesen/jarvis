@@ -724,7 +724,7 @@ final class PiRuntimeTests: XCTestCase {
             (brainResponse(enabled: false), JarvisProactiveStatusLine.off),
             (brainResponse(enabled: true, paused: true), .off),
             (brainResponse(enabled: false, available: false), .unavailable),
-            (brainResponse(enabled: true), .quietHours(next: nil)),
+            (brainResponse(enabled: true), .none),
         ]
         for (response, expected) in fixtures {
             let background = try JSONDecoder().decode(PiBrainStatus.self, from: response.body)
@@ -740,6 +740,51 @@ final class PiRuntimeTests: XCTestCase {
                 XCTAssertEqual(phrase.plainText, "Dan, proactive suggestions are off.")
             }
         }
+        let omittedQuietNowJSON = Data(#"{"paused":false,"nextSlotAt":null,"lastRun":null,"budget":{"month":"2026-11","monthlyLimitDkk":250,"estimatedSpendDkk":10,"state":"ok"},"sources":[]}"#.utf8)
+        let decodedStatus = try JSONDecoder().decode(JarvisProactiveStatus.self, from: omittedQuietNowJSON)
+        XCTAssertFalse(decodedStatus.quietNow)
+        XCTAssertEqual(JarvisProactiveLogic.statusLine(decodedStatus), .unavailable)
+    }
+
+    func testProactiveMonthlyBudgetRespectsServerMaximumAndLegacyFallback() throws {
+        let legacyBody = try proactiveConfigResponse(paused: false).body
+        let legacyConfig = try JSONDecoder().decode(JarvisProactiveConfig.self, from: legacyBody)
+        XCTAssertEqual(legacyConfig.monthlyBudgetMaxDkk, 100)
+        XCTAssertEqual(legacyConfig.monthlyBudgetDkk, 50)
+        XCTAssertTrue(legacyConfig.isValid)
+        var legacyDraft = JarvisProactiveSettingsDraft(legacyConfig)
+        legacyDraft.budgetText = "101"
+        XCTAssertNil(legacyDraft.budget)
+
+        let raisedPayload: [String: Any] = [
+            "paused": false,
+            "monthlyBudgetDkk": 50,
+            "monthlyBudgetMaxDkk": 1000,
+            "backgroundTurnsPerDay": 12,
+            "sources": JarvisProactiveSourceID.allCases.map { ["id": $0.rawValue, "enabled": true] as [String: Any] },
+            "categories": JarvisProactiveCategory.allCases.map { ["id": $0.rawValue, "enabled": true] as [String: Any] },
+            "suggestionScope": "all",
+            "newsFeeds": [],
+            "preferences": [],
+            "revision": String(repeating: "b", count: 64),
+        ]
+        let raisedData = try JSONSerialization.data(withJSONObject: raisedPayload)
+        let raisedConfig = try JSONDecoder().decode(JarvisProactiveConfig.self, from: raisedData)
+        XCTAssertEqual(raisedConfig.monthlyBudgetMaxDkk, 1000)
+        XCTAssertEqual(raisedConfig.monthlyBudgetDkk, 50)
+        XCTAssertTrue(raisedConfig.isValid)
+
+        var editor = JarvisProactiveSettingsEditor(settings: raisedConfig)
+        XCTAssertNil(editor.beginSave())
+        editor.draft.budgetText = "1001"
+        XCTAssertNil(editor.draft.budget)
+        XCTAssertFalse(editor.canConfirm)
+
+        editor.draft.budgetText = "250"
+        XCTAssertEqual(editor.draft.budget, 250)
+        let patch = try XCTUnwrap(editor.beginSave())
+        XCTAssertEqual(patch.monthlyBudgetDkk, 250)
+        XCTAssertEqual(patch.expectedRevision, raisedConfig.revision)
     }
 
     func testPiBrainStatusAndMemoryReadsRemainRetryableAfterUnavailableResponses() async throws {

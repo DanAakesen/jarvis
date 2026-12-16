@@ -27,12 +27,12 @@ struct JarvisNotesCopy {
         }
         if let error = error as? JarvisNotesClientError {
             switch error {
-            case .noteConflict: return self.conflict
+            case .noteConflict, .inboxConflict: return self.conflict
             case .writeOutcomeUnknown: return self.unknownWrite
             case .taskConflict: return self.taskChanged
             case .destinationExists: return self[.noteExists]
             case .folderAlreadyExists: return self.folderAlreadyExists
-            case .noteNotFound: return self.noteMissing
+            case .noteNotFound, .inboxNotFound: return self.noteMissing
             case .invalidRequest, .invalidResponse: return self.unavailable
             case .writeRefused: return self.saveRefused
             }

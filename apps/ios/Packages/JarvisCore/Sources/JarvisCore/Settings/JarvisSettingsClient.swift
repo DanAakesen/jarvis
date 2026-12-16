@@ -118,6 +118,39 @@ private struct DynamicCodingKey: CodingKey, Hashable {
     }
 }
 
+public struct JarvisRuntimeRoleAssignment: Equatable, Sendable {
+    public let configuredDeployment: String?
+    public let activeDeployment: String?
+    public let deployed: Bool
+    public let compatibleDeployments: [String]
+    public let readOnly: Bool
+
+    public init(
+        configuredDeployment: String?,
+        activeDeployment: String?,
+        deployed: Bool,
+        compatibleDeployments: [String],
+        readOnly: Bool
+    ) {
+        self.configuredDeployment = configuredDeployment
+        self.activeDeployment = activeDeployment
+        self.deployed = deployed
+        self.compatibleDeployments = compatibleDeployments
+        self.readOnly = readOnly
+    }
+
+    init?(value: JarvisSettingsValue) {
+        guard case .object = value else { return nil }
+        let configured = value["configuredDeployment"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let active = value["activeDeployment"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        configuredDeployment = (configured?.isEmpty == false) ? configured : nil
+        activeDeployment = (active?.isEmpty == false) ? active : nil
+        deployed = value["deployed"]?.booleanValue ?? false
+        compatibleDeployments = value["compatibleDeployments"]?.arrayValues ?? []
+        readOnly = value["readOnly"]?.booleanValue ?? false
+    }
+}
+
 public struct JarvisSettingsResponse: Codable, Equatable, Sendable {
     public let settings: JarvisSettingsValue
     public let options: JarvisSettingsValue
@@ -139,6 +172,17 @@ public struct JarvisSettingsResponse: Codable, Equatable, Sendable {
 
     public func boolean(area: String, key: String) -> Bool? {
         value(area: area, key: key)?.booleanValue
+    }
+
+    public func runtimeRole(_ role: String) -> JarvisRuntimeRoleAssignment? {
+        options["runtimeRoles"]?[role].flatMap(JarvisRuntimeRoleAssignment.init(value:))
+    }
+
+    public func isRoleReadOnly(_ role: String) -> Bool {
+        if role == "transcription" { return true }
+        if options["roles"]?[role]?["readOnly"]?.booleanValue == true { return true }
+        if runtimeRole(role)?.readOnly == true { return true }
+        return false
     }
 }
 

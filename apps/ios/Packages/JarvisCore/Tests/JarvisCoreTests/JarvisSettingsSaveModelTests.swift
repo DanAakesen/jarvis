@@ -335,4 +335,59 @@ final class JarvisSettingsSaveModelTests: XCTestCase {
             )
         }
     }
+
+    func testReadOnlyTranscriptionAndRuntimeRolesPreventMutation() async throws {
+        let settingsPayload = JarvisSettingsValue.object([
+            "roles": .object([
+                "voice": .object(["model": .string("gpt-realtime-1.5"), "reasoningEffort": .string("none")]),
+                "transcription": .object(["model": .string("gpt-4o-mini-transcribe"), "reasoningEffort": .string("none")]),
+            ]),
+        ])
+        let optionsPayload = JarvisSettingsValue.object([
+            "roles": .object([
+                "voice": .object(["models": .array([.string("gpt-realtime-1.5")])]),
+                "transcription": .object([
+                    "models": .array([.string("gpt-4o-mini-transcribe")]),
+                    "readOnly": .boolean(true),
+                ]),
+            ]),
+            "runtimeRoles": .object([
+                "voice": .object([
+                    "configuredDeployment": .string("gpt-realtime-1.5"),
+                    "activeDeployment": .string("gpt-realtime-1.5"),
+                    "deployed": .boolean(true),
+                    "compatibleDeployments": .array([.string("gpt-realtime-1.5")]),
+                    "readOnly": .boolean(false),
+                ]),
+                "transcription": .object([
+                    "configuredDeployment": .string("gpt-4o-mini-transcribe"),
+                    "activeDeployment": .string("gpt-4o-mini-transcribe"),
+                    "deployed": .boolean(true),
+                    "compatibleDeployments": .array([.string("gpt-4o-mini-transcribe")]),
+                    "readOnly": .boolean(true),
+                ]),
+            ]),
+        ])
+        let initial = JarvisSettingsResponse(settings: settingsPayload, options: optionsPayload, credentials: [])
+        XCTAssertTrue(initial.isRoleReadOnly("transcription"))
+        XCTAssertFalse(initial.isRoleReadOnly("voice"))
+        XCTAssertEqual(initial.runtimeRole("transcription")?.activeDeployment, "gpt-4o-mini-transcribe")
+        XCTAssertEqual(initial.runtimeRole("transcription")?.deployed, true)
+        XCTAssertEqual(initial.runtimeRole("transcription")?.readOnly, true)
+
+        let server = FakeSettingsServer(settingsPayload)
+        let model = JarvisSettingsSaveModel(save: { try await server.save($0) }, sleep: { _ in })
+        _ = model.receive(initial)
+        model.set("roles.transcription.model", .string("other-transcribe"))
+        await model.settle()
+        let patchCount = await server.patches.count
+        XCTAssertEqual(patchCount, 0)
+        XCTAssertEqual(model.string("roles.transcription.model"), "gpt-4o-mini-transcribe")
+
+        XCTAssertThrowsError(
+            try JarvisSettingsLogic.validateSettingsPatch(
+                JarvisSettingsPatch(role: "transcription", values: ["model": .string("other-transcribe")])
+            )
+        )
+    }
 }

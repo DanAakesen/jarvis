@@ -172,6 +172,7 @@
 "settings.role.research" = "Research";
 "settings.role.image" = "Image prompts";
 "settings.role.voice" = "Voice";
+"settings.role.transcription" = "Transcription";
 "settings.role.embedding" = "Embedding";
 "settings.role.codex" = "Codex";
 "settings.role.copilot" = "Copilot";

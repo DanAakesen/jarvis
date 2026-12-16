@@ -630,6 +630,14 @@ final class JarvisDeploymentsController {
         onRefreshSettings: @escaping () async -> Void
     ) async {
         guard let client, !readOnly, busyDeploymentName == nil else { return }
+        if let target = managedDeployments.first(where: { $0.name == deploymentName }),
+           target.isProtectedFromRemoval {
+            let roles = (target.activeRoles ?? []).joined(separator: ", ")
+            errorMessage = roles.isEmpty
+                ? "This deployment is in use and cannot be removed."
+                : "In use by \(roles). Switch active roles before removing."
+            return
+        }
         busyDeploymentName = deploymentName
         errorMessage = nil
         defer { busyDeploymentName = nil }
@@ -1199,6 +1207,33 @@ private struct JarvisManagedDeploymentRow: View {
         return parts.joined(separator: " · ")
     }
 
+    private var isProtectedFromRemoval: Bool {
+        deployment.isProtectedFromRemoval
+    }
+
+    private func roleLabel(_ raw: String) -> String {
+        let key: JarvisSettingsLocalizationKey? = switch raw {
+        case "chat": .roleChat
+        case "vision": .roleVision
+        case "image": .roleImage
+        case "voice": .roleVoice
+        case "transcription": .roleTranscription
+        case "embedding": .roleEmbedding
+        case "codex": .roleCodex
+        case "copilot": .roleCopilot
+        default: nil
+        }
+        return key.map { copy($0) } ?? raw
+    }
+
+    private var activeRolesNote: String? {
+        guard isProtectedFromRemoval else { return nil }
+        if let roles = deployment.activeRoles, !roles.isEmpty {
+            return "In use by \(roles.map(roleLabel).joined(separator: ", ")) · cannot be removed while active"
+        }
+        return "In use · cannot be removed while active"
+    }
+
     private var isEditing: Bool {
         controller.editingDeploymentName == deployment.name
     }
@@ -1227,9 +1262,12 @@ private struct JarvisManagedDeploymentRow: View {
                         title: "\(copy(.removeDeployment)) \(deployment.name)",
                         systemImage: "trash",
                         identifier: "settings.deployment.remove.\(deployment.name)",
-                        isDisabled: readOnly || controller.busyDeploymentName != nil,
+                        isDisabled: readOnly || isProtectedFromRemoval || controller.busyDeploymentName != nil,
                         tint: JarvisStatusRole.failure.color
-                    ) { pendingRemovalName = deployment.name }
+                    ) {
+                        guard !isProtectedFromRemoval else { return }
+                        pendingRemovalName = deployment.name
+                    }
                     .confirmationDialog(
                         copy(.removeDeploymentConfirm),
                         isPresented: Binding(
@@ -1257,6 +1295,17 @@ private struct JarvisManagedDeploymentRow: View {
                 Text(metadataLine)
                     .font(JarvisFont.font(size: 12))
                     .foregroundStyle(design.palette.inkMuted)
+                if let capabilities = deployment.capabilities, !capabilities.isEmpty {
+                    Text(capabilities.joined(separator: " · "))
+                        .font(JarvisFont.font(size: 12))
+                        .foregroundStyle(design.palette.inkMuted)
+                }
+                if let activeRolesNote {
+                    Text(activeRolesNote)
+                        .font(JarvisFont.font(size: 12, weight: .medium))
+                        .foregroundStyle(design.palette.inkMuted)
+                        .accessibilityIdentifier("settings.deployment.inUse.\(deployment.name)")
+                }
             }
             .jarvisPadding(.horizontal, .large)
             .jarvisPadding(.vertical, .medium)

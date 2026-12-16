@@ -161,11 +161,23 @@ public final class JarvisSettingsSaveModel {
         }
     }
 
+    public func runtimeRole(_ role: String) -> JarvisRuntimeRoleAssignment? {
+        response?.runtimeRole(role)
+    }
+
+    public func isRoleReadOnly(_ role: String) -> Bool {
+        response?.isRoleReadOnly(role) == true
+    }
+
     // MARK: Editing
 
     /// `path` is `area.key`, `area.key.field` or `roles.role.field`.
     public func set(_ path: String, _ value: JarvisSettingsValue, timing: Timing = .now) {
         guard canEdit else { return }
+        if path.hasPrefix("roles.") {
+            let parts = path.split(separator: ".").map(String.init)
+            if parts.count >= 2, isRoleReadOnly(parts[1]) { return }
+        }
         keptText.remove(path)
         write(path, value, timing: timing)
         if path == "jarvis.model" {

@@ -461,6 +461,7 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
         return [
             "paused": paused,
             "monthlyBudgetDkk": budget,
+            "monthlyBudgetMaxDkk": 1000,
             "backgroundTurnsPerDay": backgroundTurns,
             "sources": sources.map { ["id": $0, "enabled": sourceEnabled[$0] ?? false] },
             "categories": categories.map { ["id": $0, "enabled": categoryEnabled[$0] ?? false] },
@@ -481,7 +482,10 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
             return Self.response(409, ["error": "settings_changed"])
         }
         if let value = patch["paused"] as? Bool { paused = value }
-        if let value = patch["monthlyBudgetDkk"] as? Int { budget = value }
+        if let value = patch["monthlyBudgetDkk"] as? Int {
+            guard (0...1000).contains(value) else { return Self.response(400, ["error": "invalid_budget"]) }
+            budget = value
+        }
         if let value = patch["backgroundTurnsPerDay"] as? Int { backgroundTurns = value }
         if let value = patch["suggestionScope"] as? String { scope = value }
         if let value = patch["newsFeeds"] as? [String] { feeds = value }

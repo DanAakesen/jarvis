@@ -404,7 +404,7 @@
 "insights.proactiveTodayCount" = "%d today";
 "insights.proactiveTodayCountOne" = "1 today";
 "insights.proactiveConfigure" = "Configure";
-"insights.proactiveConfigureNote" = "Sources, budget, quiet hours and routine";
+"insights.proactiveConfigureNote" = "Sources, budget and routine";
 "insights.proactiveXWatch" = "People and topics on X";
 "insights.proactiveXWatchNote" = "Accounts and topics Jarvis follows on X";
 "insights.proactiveEmptyAllTitle" = "Nothing from Proactive yet";

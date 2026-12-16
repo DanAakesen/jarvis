@@ -202,8 +202,6 @@ struct JarvisProactiveSettingsTabView: View {
         case .checking: return "Checking now."
         case .off: return "Off."
         case .unavailable: return nil
-        case .quietHours(let next):
-            return next.map { "Quiet hours. Next check \($0.formatted(date: .omitted, time: .shortened))." } ?? "Quiet hours."
         case .nextCheck(let date): return "Next check \(date.formatted(date: .omitted, time: .shortened))."
         case .none: return nil
         }
@@ -256,15 +254,25 @@ struct JarvisProactiveSettingsTabView: View {
     }
 
     private var budgetPanel: some View {
-        JarvisSettingsGroupPanel(title: text(.budgetLimits), note: budgetNote) {
-            JarvisSettingsSliderRow(
-                title: text(.editorBudget), value: Double(draft?.budget ?? 0),
-                range: Double(JarvisProactiveLimits.budgetRange.lowerBound)...Double(JarvisProactiveLimits.budgetRange.upperBound),
-                step: 10, isUnsaved: isUnsaved(\.budgetText), isDisabled: !canEdit, showsDivider: false,
-                identifier: "settings.proactive.budget"
-            ) { value in
-                model.edit { $0.budgetText = String(Int(value.rounded())) }
-            }
+        let maxBudget = draft?.monthlyBudgetMaxDkk ?? JarvisProactiveLimits.defaultMonthlyBudgetMaxDkk
+        return JarvisSettingsGroupPanel(title: text(.budgetLimits), note: budgetNote) {
+            JarvisSettingsNumberRow(
+                title: text(.editorBudget),
+                note: "0–\(maxBudget) \(text(.currencyUnit))",
+                value: draft?.budget.map { .integer($0) },
+                range: 0...Double(maxBudget),
+                isInteger: true,
+                isUnsaved: isUnsaved(\.budgetText),
+                isDisabled: !canEdit,
+                showsDivider: false,
+                identifier: "settings.proactive.budget",
+                onChange: { value in
+                    if let whole = value.integerValue {
+                        model.edit { $0.budgetText = String(whole) }
+                    }
+                },
+                onCommit: { model.flush() }
+            )
             JarvisSettingsStepperRow(
                 title: text(.editorBackgroundTurns), value: draft?.backgroundTurnsPerDay ?? 12,
                 range: JarvisProactiveLimits.backgroundTurnsRange,

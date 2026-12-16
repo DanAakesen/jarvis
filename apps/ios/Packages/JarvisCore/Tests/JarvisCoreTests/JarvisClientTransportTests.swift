@@ -152,6 +152,138 @@ final class JarvisClientTransportTests: XCTestCase {
         let notes = JarvisNotesClient(client: try makeClient(transport: transport))
         let items = try await notes.inboxItems()
         XCTAssertEqual(items.map(\.id), ["11111111"])
+        XCTAssertNil(items[0].createdAt)
+        XCTAssertNil(items[0].lastNudgedAt)
+        XCTAssertNil(items[0].lastFeedback)
+        XCTAssertNil(items[0].lastFeedbackAt)
+    }
+
+    func testInboxItemDatesDetailFeedbackCloseAndErrors() async throws {
+        let sha1 = String(repeating: "a", count: 40)
+        let sha2 = String(repeating: "b", count: 40)
+        let listBody: [String: Any] = [
+            "items": [
+                [
+                    "id": "abcdef01",
+                    "path": "Inbox/Follow up.md",
+                    "title": "Follow up",
+                    "excerpt": "Short note",
+                    "closed": false,
+                    "scope": "work",
+                    "date": "2026-11-16",
+                    "createdAt": "2026-11-16T08:00:00.000Z",
+                    "lastNudgedAt": "2026-11-16T10:30:00.000Z",
+                    "lastFeedback": "up",
+                    "lastFeedbackAt": "2026-11-16T11:00:00.000Z",
+                ],
+            ],
+            "truncated": false,
+        ]
+        let detailBody: [String: Any] = [
+            "item": [
+                "id": "abcdef01",
+                "path": "Inbox/Follow up.md",
+                "title": "Follow up",
+                "excerpt": "Short note",
+                "closed": false,
+                "scope": "work",
+                "date": "2026-11-16",
+                "createdAt": "2026-11-16T08:00:00.000Z",
+                "sha": sha1,
+                "content": "# Follow up\nFull body text.",
+            ],
+        ]
+        let feedbackBody: [String: Any] = [
+            "item": [
+                "id": "abcdef01",
+                "path": "Inbox/Follow up.md",
+                "title": "Follow up",
+                "excerpt": "Short note",
+                "closed": false,
+                "scope": "work",
+                "date": "2026-11-16",
+                "createdAt": "2026-11-16T08:00:00.000Z",
+                "lastFeedback": "down",
+                "lastFeedbackAt": "2026-11-16T12:00:00.000Z",
+                "sha": sha2,
+                "content": "# Follow up\nFull body text.",
+            ],
+        ]
+        let closeBody: [String: Any] = [
+            "item": [
+                "id": "abcdef01",
+                "path": "Inbox/Follow up.md",
+                "title": "Follow up",
+                "excerpt": "Short note",
+                "closed": true,
+                "scope": "work",
+            ],
+        ]
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 200, body: listBody)),
+            .response(jsonResponse(status: 200, body: detailBody)),
+            .response(jsonResponse(status: 200, body: feedbackBody)),
+            .response(jsonResponse(status: 200, body: closeBody)),
+            .response(jsonResponse(status: 404, body: ["error": "not_found"])),
+            .response(jsonResponse(status: 409, body: ["error": "conflict"])),
+        ])
+        let notes = JarvisNotesClient(client: try makeClient(transport: transport))
+
+        let listed = try await notes.inboxItems()
+        XCTAssertEqual(listed.count, 1)
+        XCTAssertEqual(listed[0].createdAt, "2026-11-16T08:00:00.000Z")
+        XCTAssertEqual(listed[0].lastNudgedAt, "2026-11-16T10:30:00.000Z")
+        XCTAssertEqual(listed[0].lastFeedback, .up)
+        XCTAssertEqual(listed[0].lastFeedbackAt, "2026-11-16T11:00:00.000Z")
+
+        let detail = try await notes.inboxItem(id: "abcdef01")
+        XCTAssertEqual(detail.sha, sha1)
+        XCTAssertEqual(detail.content, "# Follow up\nFull body text.")
+
+        let feedback = try await notes.sendInboxFeedback(id: "abcdef01", rating: .down, expectedSha: sha1)
+        XCTAssertEqual(feedback.item.lastFeedback, .down)
+        XCTAssertEqual(feedback.sha, sha2)
+
+        let closed = try await notes.closeInboxItem(id: "abcdef01", expectedSha: sha2)
+        XCTAssertTrue(closed.item.closed)
+
+        do {
+            _ = try await notes.inboxItem(id: "abcdef01")
+            XCTFail("Expected 404 to map to inboxNotFound")
+        } catch let error as JarvisNotesClientError {
+            XCTAssertEqual(error, .inboxNotFound)
+        }
+
+        do {
+            _ = try await notes.closeInboxItem(id: "abcdef01", expectedSha: sha2)
+            XCTFail("Expected 409 to map to inboxConflict")
+        } catch let error as JarvisNotesClientError {
+            XCTAssertEqual(error, .inboxConflict)
+        }
+
+        do {
+            _ = try await notes.inboxItem(id: "BAD-ID")
+            XCTFail("Expected invalid ID to be rejected before network")
+        } catch let error as JarvisNotesClientError {
+            XCTAssertEqual(error, .invalidRequest)
+        }
+
+        do {
+            _ = try await notes.closeInboxItem(id: "abcdef01", expectedSha: "UPPER" + String(repeating: "a", count: 35))
+            XCTFail("Expected invalid SHA to be rejected before network")
+        } catch let error as JarvisNotesClientError {
+            XCTAssertEqual(error, .invalidRequest)
+        }
+
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.url.path), [
+            "/api/inbox/items",
+            "/api/inbox/items/abcdef01",
+            "/api/inbox/items/abcdef01/feedback",
+            "/api/inbox/items/abcdef01/close",
+            "/api/inbox/items/abcdef01",
+            "/api/inbox/items/abcdef01/close",
+        ])
     }
 
     func testTodayBudgetKeepsVisibleTargetsWhenActiveEnergyIsUnknown() throws {

@@ -477,6 +477,77 @@ final class JarvisDeploymentOptionsTests: XCTestCase {
         XCTAssertTrue(coalescer.deferredWhileHidden)
     }
 
+    func testDeploymentOptionsDecodeCapabilitiesAndInUseDeleteProtection() throws {
+        let json = Data(#"""
+        {
+          "schemaVersion": 1,
+          "region": "swedencentral",
+          "models": [
+            {
+              "model": "gpt-4o-mini-transcribe",
+              "version": "2025-03-20",
+              "format": "OpenAI",
+              "isDefaultVersion": true,
+              "capabilities": ["transcription"],
+              "skus": []
+            }
+          ],
+          "deployments": [
+            {
+              "name": "gpt-4o-mini-transcribe",
+              "model": "gpt-4o-mini-transcribe",
+              "version": "2025-03-20",
+              "sku": "GlobalStandard",
+              "capacity": 10,
+              "provisioningState": "Succeeded",
+              "capabilities": ["transcription"],
+              "activeRoles": ["transcription"],
+              "inUse": true
+            },
+            {
+              "name": "unused-chat",
+              "model": "gpt-5.4",
+              "version": "2026-04-01",
+              "sku": "GlobalStandard",
+              "capacity": 10,
+              "provisioningState": "Succeeded",
+              "capabilities": ["chat", "responses"],
+              "activeRoles": [],
+              "inUse": false
+            },
+            {
+              "name": "legacy-deployment",
+              "model": "gpt-5.4",
+              "version": "2026-04-01",
+              "sku": "GlobalStandard",
+              "capacity": 10,
+              "provisioningState": "Succeeded"
+            }
+          ]
+        }
+        """#.utf8)
+        let decoded = try JSONDecoder().decode(JarvisDeploymentOptionsResponse.self, from: json)
+        XCTAssertEqual(decoded.models.first?.capabilities, ["transcription"])
+        XCTAssertEqual(decoded.deployments.count, 3)
+
+        let protected = decoded.deployments[0]
+        XCTAssertEqual(protected.capabilities, ["transcription"])
+        XCTAssertEqual(protected.activeRoles, ["transcription"])
+        XCTAssertEqual(protected.inUse, true)
+        XCTAssertTrue(protected.isProtectedFromRemoval)
+
+        let unused = decoded.deployments[1]
+        XCTAssertEqual(unused.capabilities, ["chat", "responses"])
+        XCTAssertEqual(unused.inUse, false)
+        XCTAssertFalse(unused.isProtectedFromRemoval)
+
+        let legacy = decoded.deployments[2]
+        XCTAssertNil(legacy.capabilities)
+        XCTAssertNil(legacy.activeRoles)
+        XCTAssertNil(legacy.inUse)
+        XCTAssertFalse(legacy.isProtectedFromRemoval)
+    }
+
     private func makeClient(
         transport: DeploymentOptionsFakeTransport,
         tokenStore: DeploymentOptionsTokenStore = DeploymentOptionsTokenStore(),

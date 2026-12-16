@@ -23,6 +23,11 @@ public enum JarvisInboxScope: String, Codable, Equatable, Sendable {
     case personal
 }
 
+public enum JarvisInboxFeedback: String, Codable, Equatable, Sendable {
+    case up
+    case down
+}
+
 public struct JarvisInboxItem: Decodable, Equatable, Sendable, Identifiable {
     public let id: String
     public let path: String
@@ -31,18 +36,181 @@ public struct JarvisInboxItem: Decodable, Equatable, Sendable, Identifiable {
     public let scope: JarvisInboxScope?
     public let date: String?
     public let closed: Bool
+    public let createdAt: String?
+    public let lastNudgedAt: String?
+    public let lastFeedback: JarvisInboxFeedback?
+    public let lastFeedbackAt: String?
+
+    public init(
+        id: String,
+        path: String,
+        title: String,
+        excerpt: String,
+        scope: JarvisInboxScope? = nil,
+        date: String? = nil,
+        closed: Bool = false,
+        createdAt: String? = nil,
+        lastNudgedAt: String? = nil,
+        lastFeedback: JarvisInboxFeedback? = nil,
+        lastFeedbackAt: String? = nil
+    ) {
+        self.id = id
+        self.path = path
+        self.title = title
+        self.excerpt = excerpt
+        self.scope = scope
+        self.date = date
+        self.closed = closed
+        self.createdAt = createdAt
+        self.lastNudgedAt = lastNudgedAt
+        self.lastFeedback = lastFeedback
+        self.lastFeedbackAt = lastFeedbackAt
+    }
+
+    public static func validID(_ id: String) -> Bool {
+        id.range(of: "^[0-9a-f]{8,32}$", options: .regularExpression) != nil
+    }
+
+    public static func validSha(_ sha: String) -> Bool {
+        sha.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil
+    }
 
     public var isValid: Bool {
-        id.range(of: "^[0-9a-f]{8,32}$", options: .regularExpression) != nil &&
+        Self.validID(id) &&
             path.hasPrefix("Inbox/") && path.hasSuffix(".md") && path.count <= 180 &&
             !path.split(separator: "/").contains("..") && title.count <= 120 && excerpt.count <= 280 &&
-            (date.map { $0.range(of: "^\\d{4}-\\d{2}-\\d{2}$", options: .regularExpression) != nil } ?? true)
+            (date.map { $0.range(of: "^\\d{4}-\\d{2}-\\d{2}$", options: .regularExpression) != nil } ?? true) &&
+            (createdAt.map(JarvisNotesLogic.isISODateTime) ?? true) &&
+            (lastNudgedAt.map(JarvisNotesLogic.isISODateTime) ?? true) &&
+            (lastFeedbackAt.map(JarvisNotesLogic.isISODateTime) ?? true)
+    }
+}
+
+public struct JarvisInboxItemDetail: Decodable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let path: String
+    public let title: String
+    public let excerpt: String
+    public let scope: JarvisInboxScope?
+    public let date: String?
+    public let closed: Bool
+    public let createdAt: String?
+    public let lastNudgedAt: String?
+    public let lastFeedback: JarvisInboxFeedback?
+    public let lastFeedbackAt: String?
+    public let sha: String
+    public let content: String
+
+    public init(
+        summary: JarvisInboxItem,
+        sha: String,
+        content: String
+    ) {
+        id = summary.id
+        path = summary.path
+        title = summary.title
+        excerpt = summary.excerpt
+        scope = summary.scope
+        date = summary.date
+        closed = summary.closed
+        createdAt = summary.createdAt
+        lastNudgedAt = summary.lastNudgedAt
+        lastFeedback = summary.lastFeedback
+        lastFeedbackAt = summary.lastFeedbackAt
+        self.sha = sha
+        self.content = content
+    }
+
+    public var summary: JarvisInboxItem {
+        JarvisInboxItem(
+            id: id,
+            path: path,
+            title: title,
+            excerpt: excerpt,
+            scope: scope,
+            date: date,
+            closed: closed,
+            createdAt: createdAt,
+            lastNudgedAt: lastNudgedAt,
+            lastFeedback: lastFeedback,
+            lastFeedbackAt: lastFeedbackAt
+        )
+    }
+
+    public var isValid: Bool {
+        summary.isValid && JarvisInboxItem.validSha(sha) && JarvisNotesLogic.validNoteText(content)
+    }
+}
+
+public struct JarvisInboxItemUpdate: Equatable, Sendable {
+    public let item: JarvisInboxItem
+    public let sha: String?
+    public let content: String?
+
+    public init(item: JarvisInboxItem, sha: String? = nil, content: String? = nil) {
+        self.item = item
+        self.sha = sha
+        self.content = content
+    }
+
+    public var detail: JarvisInboxItemDetail? {
+        guard let sha, let content else { return nil }
+        return JarvisInboxItemDetail(summary: item, sha: sha, content: content)
     }
 }
 
 private struct InboxItemsEnvelope: Decodable {
     let items: JarvisLossyArray<JarvisInboxItem>
     let truncated: Bool
+}
+
+private struct InboxItemDetailEnvelope: Decodable {
+    let item: JarvisInboxItemDetail
+}
+
+private struct InboxItemUpdateEnvelope: Decodable {
+    struct Payload: Decodable {
+        let id: String
+        let path: String
+        let title: String
+        let excerpt: String
+        let scope: JarvisInboxScope?
+        let date: String?
+        let closed: Bool
+        let createdAt: String?
+        let lastNudgedAt: String?
+        let lastFeedback: JarvisInboxFeedback?
+        let lastFeedbackAt: String?
+        let sha: String?
+        let content: String?
+
+        var summary: JarvisInboxItem {
+            JarvisInboxItem(
+                id: id,
+                path: path,
+                title: title,
+                excerpt: excerpt,
+                scope: scope,
+                date: date,
+                closed: closed,
+                createdAt: createdAt,
+                lastNudgedAt: lastNudgedAt,
+                lastFeedback: lastFeedback,
+                lastFeedbackAt: lastFeedbackAt
+            )
+        }
+    }
+
+    let item: Payload
+}
+
+private struct InboxCloseRequest: Encodable {
+    let expectedSha: String
+}
+
+private struct InboxFeedbackRequest: Encodable {
+    let rating: JarvisInboxFeedback
+    let expectedSha: String
 }
 
 public struct VaultNotePage: Codable, Equatable, Sendable {
@@ -239,6 +407,8 @@ public enum JarvisNotesClientError: Error, Equatable, Sendable {
     case invalidResponse
     case noteNotFound
     case noteConflict(currentSha: String?, content: String?)
+    case inboxNotFound
+    case inboxConflict
     case taskConflict
     case destinationExists
     case folderAlreadyExists
@@ -384,6 +554,96 @@ public final class JarvisNotesClient: Sendable {
         }
         // One note that does not fit the app's checks is left out; it does not hide the rest of the Inbox.
         return Array(envelope.items.elements.filter(\.isValid).prefix(200))
+    }
+
+    public func inboxItem(id: String) async throws -> JarvisInboxItemDetail {
+        guard JarvisInboxItem.validID(id) else { throw JarvisNotesClientError.invalidRequest }
+        let response = try await request(
+            method: .get,
+            path: ["inbox", "items", id],
+            idempotent: true,
+            additionalSuccessStatuses: [404]
+        )
+        if response.statusCode == 404 { throw JarvisNotesClientError.inboxNotFound }
+        guard response.body.count <= JarvisNotesLogic.maximumNoteBytes + 32 * 1024,
+              let envelope = try? JSONDecoder().decode(InboxItemDetailEnvelope.self, from: response.body),
+              envelope.item.isValid,
+              envelope.item.id == id else {
+            throw JarvisNotesClientError.invalidResponse
+        }
+        return envelope.item
+    }
+
+    public func closeInboxItem(id: String, expectedSha: String) async throws -> JarvisInboxItemUpdate {
+        guard JarvisInboxItem.validID(id), JarvisInboxItem.validSha(expectedSha) else {
+            throw JarvisNotesClientError.invalidRequest
+        }
+        do {
+            let response = try await request(
+                method: .post,
+                path: ["inbox", "items", id, "close"],
+                body: try JSONEncoder().encode(InboxCloseRequest(expectedSha: expectedSha)),
+                idempotent: false,
+                additionalSuccessStatuses: [404, 409]
+            )
+            if response.statusCode == 404 { throw JarvisNotesClientError.inboxNotFound }
+            if response.statusCode == 409 { throw JarvisNotesClientError.inboxConflict }
+            let update = try Self.parseInboxUpdate(response.body, expectedID: id)
+            guard update.item.closed else { throw JarvisNotesClientError.invalidResponse }
+            return update
+        } catch JarvisClientError.serviceUnavailable {
+            throw JarvisNotesClientError.writeOutcomeUnknown
+        } catch JarvisClientError.networkFailure {
+            throw JarvisNotesClientError.writeOutcomeUnknown
+        } catch JarvisClientError.timedOut {
+            throw JarvisNotesClientError.writeOutcomeUnknown
+        } catch JarvisClientError.responseDecodingFailure {
+            throw JarvisNotesClientError.writeOutcomeUnknown
+        }
+    }
+
+    public func sendInboxFeedback(
+        id: String,
+        rating: JarvisInboxFeedback,
+        expectedSha: String
+    ) async throws -> JarvisInboxItemUpdate {
+        guard JarvisInboxItem.validID(id), JarvisInboxItem.validSha(expectedSha) else {
+            throw JarvisNotesClientError.invalidRequest
+        }
+        do {
+            let response = try await request(
+                method: .post,
+                path: ["inbox", "items", id, "feedback"],
+                body: try JSONEncoder().encode(InboxFeedbackRequest(rating: rating, expectedSha: expectedSha)),
+                idempotent: false,
+                additionalSuccessStatuses: [404, 409]
+            )
+            if response.statusCode == 404 { throw JarvisNotesClientError.inboxNotFound }
+            if response.statusCode == 409 { throw JarvisNotesClientError.inboxConflict }
+            return try Self.parseInboxUpdate(response.body, expectedID: id)
+        } catch JarvisClientError.serviceUnavailable {
+            throw JarvisNotesClientError.writeOutcomeUnknown
+        } catch JarvisClientError.networkFailure {
+            throw JarvisNotesClientError.writeOutcomeUnknown
+        } catch JarvisClientError.timedOut {
+            throw JarvisNotesClientError.writeOutcomeUnknown
+        } catch JarvisClientError.responseDecodingFailure {
+            throw JarvisNotesClientError.writeOutcomeUnknown
+        }
+    }
+
+    private static func parseInboxUpdate(_ body: Data, expectedID: String) throws -> JarvisInboxItemUpdate {
+        guard body.count <= JarvisNotesLogic.maximumNoteBytes + 32 * 1024,
+              let envelope = try? JSONDecoder().decode(InboxItemUpdateEnvelope.self, from: body) else {
+            throw JarvisNotesClientError.invalidResponse
+        }
+        let summary = envelope.item.summary
+        guard summary.isValid, summary.id == expectedID,
+              (envelope.item.sha.map(JarvisInboxItem.validSha) ?? true),
+              (envelope.item.content.map(JarvisNotesLogic.validNoteText) ?? true) else {
+            throw JarvisNotesClientError.invalidResponse
+        }
+        return JarvisInboxItemUpdate(item: summary, sha: envelope.item.sha, content: envelope.item.content)
     }
 
     private static func parseTree(_ body: Data) throws -> VaultNoteTree {

@@ -190,7 +190,12 @@ struct JarvisSettingsModelsPage: View {
     }
 
     private var roles: [String] {
-        (model.response?.settings["roles"]?.objectValues.keys.sorted() ?? []).filter { $0 != "research" }
+        var names = Set((model.response?.settings["roles"]?.objectValues ?? [:]).keys)
+        names.remove("research")
+        if model.runtimeRole("transcription") != nil {
+            names.insert("transcription")
+        }
+        return names.sorted()
     }
 
     private func roleTitle(_ role: String) -> String {
@@ -199,6 +204,7 @@ struct JarvisSettingsModelsPage: View {
         case "vision": .roleVision
         case "image": .roleImage
         case "voice": .roleVoice
+        case "transcription": .roleTranscription
         case "embedding": .roleEmbedding
         case "codex": .roleCodex
         case "copilot": .roleCopilot
@@ -208,7 +214,8 @@ struct JarvisSettingsModelsPage: View {
     }
 
     private func selectableModels(for role: String) -> [String] {
-        let raw = model.response?.options["roles"]?[role]?["models"]?.arrayValues ?? []
+        let configured = model.response?.options["roles"]?[role]?["models"]?.arrayValues ?? []
+        let raw = configured.isEmpty ? (model.runtimeRole(role)?.compatibleDeployments ?? []) : configured
         return JarvisDeploymentOptionsLogic.selectableCompatibleNames(
             forRole: role,
             roleOptions: raw,
@@ -383,17 +390,21 @@ struct JarvisSettingsModelsPage: View {
             }
             ForEach(roles, id: \.self) { role in
                 JarvisSettingsGroupPanel(title: roleTitle(role)) {
-                    fields.dropdown(
-                        JarvisSettingsLocalization.string(.model, language: language),
-                        path: "roles.\(role).model",
-                        options: selectableModels(for: role),
-                        divider: false
-                    )
-                    fields.choice(
-                        JarvisSettingsCopy.reasoning,
-                        path: "roles.\(role).reasoningEffort",
-                        options: model.reasoningOptions(role: role, model: model.string("roles.\(role).model") ?? "")
-                    )
+                    if model.isRoleReadOnly(role) {
+                        JarvisReadOnlyRoleModelRow(model: model, role: role, language: language)
+                    } else {
+                        fields.dropdown(
+                            JarvisSettingsLocalization.string(.model, language: language),
+                            path: "roles.\(role).model",
+                            options: selectableModels(for: role),
+                            divider: false
+                        )
+                        fields.choice(
+                            JarvisSettingsCopy.reasoning,
+                            path: "roles.\(role).reasoningEffort",
+                            options: model.reasoningOptions(role: role, model: model.string("roles.\(role).model") ?? "")
+                        )
+                    }
                 }
             }
         }
@@ -436,7 +447,12 @@ struct JarvisSettingsRoleModelsPage: View {
     private var fields: JarvisSettingsFields { JarvisSettingsFields(model: model, language: language) }
 
     private var roles: [String] {
-        (model.response?.settings["roles"]?.objectValues.keys.sorted() ?? []).filter { $0 != "research" }
+        var names = Set((model.response?.settings["roles"]?.objectValues ?? [:]).keys)
+        names.remove("research")
+        if model.runtimeRole("transcription") != nil {
+            names.insert("transcription")
+        }
+        return names.sorted()
     }
 
     private func title(_ role: String) -> String {
@@ -445,6 +461,7 @@ struct JarvisSettingsRoleModelsPage: View {
         case "vision": .roleVision
         case "image": .roleImage
         case "voice": .roleVoice
+        case "transcription": .roleTranscription
         case "embedding": .roleEmbedding
         case "codex": .roleCodex
         case "copilot": .roleCopilot
@@ -453,22 +470,89 @@ struct JarvisSettingsRoleModelsPage: View {
         return key.map { JarvisSettingsLocalization.string($0, language: language) } ?? role.capitalized
     }
 
+    private func roleOptions(for role: String) -> [String] {
+        let configured = model.response?.options["roles"]?[role]?["models"]?.arrayValues ?? []
+        return configured.isEmpty ? (model.runtimeRole(role)?.compatibleDeployments ?? []) : configured
+    }
+
     var body: some View {
         JarvisSettingsPage(title: JarvisSettingsCopy.roleModels, model: model) {
             ForEach(roles, id: \.self) { role in
                 JarvisSettingsGroupPanel(title: title(role)) {
-                    fields.dropdown(
-                        JarvisSettingsLocalization.string(.model, language: language),
-                        path: "roles.\(role).model",
-                        options: model.response?.options["roles"]?[role]?["models"]?.arrayValues ?? [],
-                        divider: false
-                    )
-                    fields.choice(
-                        JarvisSettingsCopy.reasoning,
-                        path: "roles.\(role).reasoningEffort",
-                        options: model.reasoningOptions(role: role, model: model.string("roles.\(role).model") ?? "")
-                    )
+                    if model.isRoleReadOnly(role) {
+                        JarvisReadOnlyRoleModelRow(model: model, role: role, language: language)
+                    } else {
+                        fields.dropdown(
+                            JarvisSettingsLocalization.string(.model, language: language),
+                            path: "roles.\(role).model",
+                            options: roleOptions(for: role),
+                            divider: false
+                        )
+                        fields.choice(
+                            JarvisSettingsCopy.reasoning,
+                            path: "roles.\(role).reasoningEffort",
+                            options: model.reasoningOptions(role: role, model: model.string("roles.\(role).model") ?? "")
+                        )
+                    }
                 }
+            }
+        }
+    }
+}
+
+private struct JarvisReadOnlyRoleModelRow: View {
+    @Environment(\.jarvisDesign) private var design
+    let model: JarvisSettingsSaveModel
+    let role: String
+    let language: JarvisAppLanguage
+
+    private var runtime: JarvisRuntimeRoleAssignment? {
+        model.runtimeRole(role)
+    }
+
+    private var confirmedDeployment: String? {
+        if let active = runtime?.activeDeployment, !active.isEmpty {
+            return active
+        }
+        if let runtime, !runtime.deployed {
+            return nil
+        }
+        if let saved = model.string("roles.\(role).model"), !saved.isEmpty {
+            return saved
+        }
+        return nil
+    }
+
+    private var statusNote: String {
+        if confirmedDeployment != nil {
+            return "Read-only · confirmed deployment"
+        }
+        if let configured = runtime?.configuredDeployment, !configured.isEmpty {
+            return "Read-only · configured \(configured) is not confirmed in deployed models"
+        }
+        if let compatible = runtime?.compatibleDeployments, !compatible.isEmpty {
+            return "Read-only · compatible deployments: \(compatible.joined(separator: ", "))"
+        }
+        return "Read-only · no confirmed deployment"
+    }
+
+    var body: some View {
+        JarvisSettingsRow(
+            title: JarvisSettingsLocalization.string(.model, language: language),
+            note: statusNote,
+            showsDivider: false
+        ) {
+            if let confirmedDeployment {
+                Text(confirmedDeployment)
+                    .font(JarvisFont.font(size: 13, weight: .medium, mono: true))
+                    .foregroundStyle(design.palette.ink)
+                    .multilineTextAlignment(.trailing)
+                    .accessibilityIdentifier("settings.role.\(role).readonly")
+            } else {
+                Text("Not confirmed")
+                    .font(JarvisFont.font(size: 13, weight: .medium))
+                    .foregroundStyle(design.palette.inkMuted)
+                    .accessibilityIdentifier("settings.role.\(role).unconfirmed")
             }
         }
     }

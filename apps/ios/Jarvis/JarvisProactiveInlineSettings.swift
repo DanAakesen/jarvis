@@ -154,7 +154,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
                         .monospacedDigit()
                         .foregroundStyle(JarvisTextTone.secondary.style)
                 }
-                Slider(value: budgetSlider, in: Double(JarvisProactiveLimits.budgetRange.lowerBound)...Double(JarvisProactiveLimits.budgetRange.upperBound), step: 10)
+                Slider(value: budgetSlider, in: 0...Double(budgetMax), step: budgetMax > 100 ? 10 : 5)
                     .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                     .accessibilityLabel(text(.editorBudget))
                     .accessibilityValue("\(budgetValue)")
@@ -297,12 +297,13 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
         .accessibilityValue(pendingText)
     }
 
+    private var budgetMax: Int { editor?.draft.monthlyBudgetMaxDkk ?? JarvisProactiveLimits.defaultMonthlyBudgetMaxDkk }
     private var budgetValue: Int { editor?.draft.budget ?? 0 }
     private var backgroundTurns: Int { editor?.draft.backgroundTurnsPerDay ?? 12 }
 
     private var budgetSlider: Binding<Double> {
         Binding(
-            get: { Double(budgetValue) },
+            get: { min(Double(budgetMax), max(0, Double(budgetValue))) },
             set: { editor?.draft.budgetText = String(Int($0.rounded())) }
         )
     }

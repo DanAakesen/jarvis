@@ -248,8 +248,12 @@ public struct JarvisProactiveStatus: Codable, Equatable, Sendable {
     public let sources: [JarvisProactiveSourceStatus]
     public let background: PiBrainStatus?
 
+    private enum CodingKeys: String, CodingKey {
+        case paused, quietNow, nextSlotAt, lastRun, budget, sources, background
+    }
+
     public init(
-        paused: Bool, quietNow: Bool, nextSlotAt: String?, lastRun: JarvisProactiveRun?,
+        paused: Bool, quietNow: Bool = false, nextSlotAt: String?, lastRun: JarvisProactiveRun?,
         budget: JarvisProactiveBudget, sources: [JarvisProactiveSourceStatus],
         background: PiBrainStatus? = nil
     ) {
@@ -260,6 +264,17 @@ public struct JarvisProactiveStatus: Codable, Equatable, Sendable {
         self.budget = budget
         self.sources = sources
         self.background = background
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        paused = try container.decode(Bool.self, forKey: .paused)
+        quietNow = try container.decodeIfPresent(Bool.self, forKey: .quietNow) ?? false
+        nextSlotAt = try container.decodeIfPresent(String.self, forKey: .nextSlotAt)
+        lastRun = try container.decodeIfPresent(JarvisProactiveRun.self, forKey: .lastRun)
+        budget = try container.decode(JarvisProactiveBudget.self, forKey: .budget)
+        sources = try container.decode([JarvisProactiveSourceStatus].self, forKey: .sources)
+        background = try container.decodeIfPresent(PiBrainStatus.self, forKey: .background)
     }
 
     var isValid: Bool {
@@ -298,6 +313,7 @@ public struct JarvisProactiveToggle<ID: Codable & Hashable & Sendable>: Codable,
 public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
     public let paused: Bool
     public let monthlyBudgetDkk: Int
+    public let monthlyBudgetMaxDkk: Int
     public let backgroundTurnsPerDay: Int
     public let sources: [JarvisProactiveToggle<JarvisProactiveSourceID>]
     public let categories: [JarvisProactiveToggle<JarvisProactiveCategory>]
@@ -307,9 +323,15 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
     public let revision: String
     public let preferences: [String]
 
+    private enum CodingKeys: String, CodingKey {
+        case paused, monthlyBudgetDkk, monthlyBudgetMaxDkk, backgroundTurnsPerDay
+        case sources, categories, suggestionScope, newsFeeds, brainInstructions, revision, preferences
+    }
+
     public init(
         paused: Bool = false,
         monthlyBudgetDkk: Int = 50,
+        monthlyBudgetMaxDkk: Int = JarvisProactiveLimits.defaultMonthlyBudgetMaxDkk,
         backgroundTurnsPerDay: Int = 12,
         sources: [JarvisProactiveToggle<JarvisProactiveSourceID>]? = nil,
         categories: [JarvisProactiveToggle<JarvisProactiveCategory>]? = nil,
@@ -321,6 +343,7 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
     ) {
         self.paused = paused
         self.monthlyBudgetDkk = monthlyBudgetDkk
+        self.monthlyBudgetMaxDkk = monthlyBudgetMaxDkk
         self.backgroundTurnsPerDay = backgroundTurnsPerDay
         self.sources = sources ?? JarvisProactiveSourceID.allCases.map { JarvisProactiveToggle(id: $0, enabled: true) }
         self.categories = categories ?? JarvisProactiveCategory.allCases.map { JarvisProactiveToggle(id: $0, enabled: true) }
@@ -331,8 +354,25 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
         self.preferences = preferences
     }
 
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        paused = try container.decode(Bool.self, forKey: .paused)
+        monthlyBudgetDkk = try container.decode(Int.self, forKey: .monthlyBudgetDkk)
+        monthlyBudgetMaxDkk = try container.decodeIfPresent(Int.self, forKey: .monthlyBudgetMaxDkk)
+            ?? JarvisProactiveLimits.defaultMonthlyBudgetMaxDkk
+        backgroundTurnsPerDay = try container.decode(Int.self, forKey: .backgroundTurnsPerDay)
+        sources = try container.decode([JarvisProactiveToggle<JarvisProactiveSourceID>].self, forKey: .sources)
+        categories = try container.decode([JarvisProactiveToggle<JarvisProactiveCategory>].self, forKey: .categories)
+        suggestionScope = try container.decode(JarvisProactiveScope.self, forKey: .suggestionScope)
+        newsFeeds = try container.decode([String].self, forKey: .newsFeeds)
+        brainInstructions = try container.decodeIfPresent(String.self, forKey: .brainInstructions)
+        revision = try container.decode(String.self, forKey: .revision)
+        preferences = try container.decode([String].self, forKey: .preferences)
+    }
+
     var isValid: Bool {
-        JarvisProactiveLimits.budgetRange.contains(monthlyBudgetDkk)
+        monthlyBudgetMaxDkk >= 0
+            && JarvisProactiveLimits.budgetRange(max: monthlyBudgetMaxDkk).contains(monthlyBudgetDkk)
             && JarvisProactiveLimits.backgroundTurnsRange.contains(backgroundTurnsPerDay)
             && sources.count == JarvisProactiveSourceID.allCases.count
             && Set(sources.map(\.id)).count == sources.count
@@ -346,7 +386,9 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
 }
 
 public enum JarvisProactiveLimits {
-    public static let budgetRange = 0...100
+    public static let defaultMonthlyBudgetMaxDkk = 100
+    public static let budgetRange = 0...defaultMonthlyBudgetMaxDkk
+    public static func budgetRange(max: Int) -> ClosedRange<Int> { 0...Swift.max(0, max) }
     public static let brainInstructionsLength = 16_000
     public static let preferenceCount = 12
     public static let preferenceLength = 300
@@ -415,6 +457,7 @@ public enum JarvisProactiveIssue: Equatable, Sendable {
 /// The values being edited. Budget and feeds stay as text while typing and are checked before they are saved.
 public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
     public var budgetText: String
+    public let monthlyBudgetMaxDkk: Int
     public var backgroundTurnsPerDay: Int
     public var sources: [JarvisProactiveToggle<JarvisProactiveSourceID>]
     public var categories: [JarvisProactiveToggle<JarvisProactiveCategory>]
@@ -425,6 +468,7 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
 
     public init(_ settings: JarvisProactiveConfig) {
         budgetText = String(settings.monthlyBudgetDkk)
+        monthlyBudgetMaxDkk = settings.monthlyBudgetMaxDkk
         backgroundTurnsPerDay = settings.backgroundTurnsPerDay
         sources = settings.sources
         categories = settings.categories
@@ -434,9 +478,13 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
         preferences = settings.preferences
     }
 
+    public var budgetRange: ClosedRange<Int> {
+        JarvisProactiveLimits.budgetRange(max: monthlyBudgetMaxDkk)
+    }
+
     public var budget: Int? {
         let trimmed = budgetText.trimmingCharacters(in: .whitespaces)
-        guard let value = Int(trimmed), JarvisProactiveLimits.budgetRange.contains(value) else { return nil }
+        guard let value = Int(trimmed), budgetRange.contains(value) else { return nil }
         return value
     }
 
@@ -606,7 +654,6 @@ public enum JarvisProactiveStatusLine: Equatable, Sendable {
     case checking
     case off
     case unavailable
-    case quietHours(next: Date?)
     case nextCheck(Date)
     case none
 }
@@ -621,7 +668,6 @@ public enum JarvisProactiveLogic {
         guard background.allowsProactiveWakes else { return .off }
         if status.lastRun?.status == .running { return .checking }
         let next = status.nextSlotAt.flatMap(JarvisInsightsDates.parse)
-        if status.quietNow { return .quietHours(next: next) }
         if let next { return .nextCheck(next) }
         return .none
     }
