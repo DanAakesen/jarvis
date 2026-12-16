@@ -639,7 +639,7 @@ export class WorkspaceCommandBroker {
     ownerId: string,
     command: WorkspaceCommand,
     signal: AbortSignal,
-    options?: { readonly visibleControlsOnly?: boolean },
+    options?: { readonly visibleControlsOnly?: boolean; readonly archiveInVoiceHistory?: boolean },
   ): Promise<keyof typeof chatDeliveryReceipts | void> {
     if (command.operation === 'current-location') throw new ToolRefusal('Use the location tool to request a current fix.');
     if (command.target !== 'phone') assertWindowsActionsAllowed(ownerId);
@@ -647,23 +647,24 @@ export class WorkspaceCommandBroker {
       throw new ToolRefusal('Version 2 Windows workspace commands require the server-only bound dispatch path, so nothing was changed or shown.');
     }
     const turn = voiceWindowTurn.getStore();
+    const archiveInVoiceHistory = options?.archiveInVoiceHistory !== false;
     const window = 'view' in command && command.view && (command.operation === 'create' || command.operation === 'update' ||
       (command.operation === 'context-panel' && command.action === 'open'))
       ? { id: 'viewId' in command ? command.viewId : command.commandId, view: command.view } : undefined;
     if (turn?.carPlay && window && command.target !== 'desktop') {
       signal.throwIfAborted();
-      await archiveVoiceWindow(turn, window.id, window.view);
-      if (command.target !== 'all') return 'chat';
+      if (archiveInVoiceHistory) await archiveVoiceWindow(turn, window.id, window.view);
+      if (command.target !== 'all') return archiveInVoiceHistory ? 'chat' : undefined;
       try {
         await this.dispatch(ownerId, command, signal, 'desktops', options);
-        return 'chatAndDesktop';
+        return archiveInVoiceHistory ? 'chatAndDesktop' : undefined;
       } catch {
-        return 'chatWithoutDesktop';
+        return archiveInVoiceHistory ? 'chatWithoutDesktop' : undefined;
       }
     }
     await this.dispatch(ownerId, command, signal, undefined, options);
     const record = this.records.get(ownerId)?.get(command.commandId);
-    if (turn && record && window) {
+    if (turn && record && window && archiveInVoiceHistory) {
       record.archive ??= archiveVoiceWindow(turn, window.id, window.view)
         .catch(() => {
           delete record.archive;
@@ -1706,6 +1707,24 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
     if (input.operation === 'navigate' && (input.page === 'daily' || input.page === 'health') && !windowsCalendar &&
         request.server.jarvisTools.get('health_query')?.moduleId !== 'health') {
       throw new ToolRefusal('Health services are not enabled. No page was opened.');
+    }
+    if ((input.operation === 'create' || input.operation === 'update') && isJarvisToolCall(request)) {
+      const voiceTurn = voiceWindowTurn.getStore();
+      const reusedViewId = voiceTurn
+        ? request.server.nativeResults?.findDuplicateVoiceCalendarView(
+          request.server.ownerObjectId,
+          voiceTurn.turnId,
+          input.viewId,
+          input.view,
+        )
+        : undefined;
+      if (reusedViewId) {
+        return {
+          applied: true,
+          reusedViewId,
+          confirmation: 'The Calendar view with native event links is already shown and saved in Chat for this turn.',
+        };
+      }
     }
     if ((input.operation === 'create' || input.operation === 'update') && input.target !== 'desktop' && input.target !== 'all') {
       const sessionId = await chatReplySession(request);

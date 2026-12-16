@@ -361,3 +361,98 @@ describe('navigation-only goal allowlist, URL matching, and interstitial detecti
     }, live())).resolves.toEqual({ operation: 'scroll_down', confidence: 0.75 });
   });
 });
+
+describe('browser automation progress cards do not archive into Voice Chat history (#2563)', () => {
+  it('suppresses Browser task cards in saveVoiceWindow while preserving live desktop updates, requested views, and browser receipts', async () => {
+    const { voiceWindowTurn } = await import('./chat-blocks.js');
+    const { WorkspaceCommandBroker, workspaceCommandTool } = await import('./workspace-commands.js');
+    const { windowsTurn } = await import('./windows-origin.js');
+
+    const ownerId = 'owner-browser-voice';
+    const broker = new WorkspaceCommandBroker();
+    const dispatchedViews: Array<{ viewId?: string; title?: string }> = [];
+    let sessionId = '';
+    const tab = broker.connect(ownerId, (_event, data) => {
+      const command = (data as { command?: { commandId: string; operation: string; viewId?: string; view?: { title?: string } } }).command;
+      if (command) {
+        dispatchedViews.push({ viewId: command.viewId, title: command.view?.title });
+        queueMicrotask(() => {
+          broker.acknowledge(ownerId, sessionId, command.commandId, true);
+        });
+      }
+      return true;
+    }, false, 'client-1');
+    sessionId = tab.sessionId;
+
+    const savedVoiceWindows: Array<{ sourceItemId: string; title: string }> = [];
+    const chromeTools: Record<string, unknown> = {
+      pc_open: { opened: true },
+      pc_browser_tabs: { tabs: [{ id: 'tab_1', title: 'Example', url: 'https://example.com/', focused: true }], nextOffset: null },
+      pc_browser_snapshot: {
+        ...snapshot,
+        tabId: 'tab_1',
+        title: 'Example',
+        url: 'https://example.com/',
+        elements: [],
+      },
+    };
+    const appStub = {
+      ownerObjectId: ownerId,
+      workspaceCommands: broker,
+      nowEventHub: { publish: () => {} },
+      jarvisTools: { get: (name: string) => (name in chromeTools ? { execute: async () => chromeTools[name] } : undefined), list: () => [] },
+      settingsStore: undefined,
+      conversationStore: {
+        saveVoiceWindow: vi.fn(async (_owner: string, _turnId: string, sourceItemId: string, block: { data: { view: { title: string } } }) => {
+          savedVoiceWindows.push({ sourceItemId, title: block.data.view.title });
+          return true;
+        }),
+      },
+    };
+
+    const browserReq = {
+      headers: {},
+      agentPrincipal: { kind: 'agent' },
+      principal: { objectId: ownerId },
+      server: appStub,
+      log: { info: vi.fn(), warn: vi.fn() },
+    } as unknown as FastifyRequest;
+
+    const agent = createBrowserAgent(
+      { decide: async () => ({ operation: 'done', confidence: 1 }) },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+    );
+
+    const outcome = await voiceWindowTurn.run({ app: appStub as never, turnId: '701' }, () =>
+      windowsTurn.run({ ownerId, clientId: 'client-1', surface: 'voice' }, async () => {
+        const result = await agent.runTask({ goal: 'Open https://example.com', url: 'https://example.com' }, browserReq, live());
+        // A user-requested view on the same Voice turn still archives normally.
+        await workspaceCommandTool.execute(
+          {
+            commandId: '2ed79a11-b638-5283-84d6-a362ee8fc50e',
+            operation: 'create',
+            viewId: 'requested-summary',
+            view: {
+              version: 1,
+              title: 'Requested items',
+              renderer: 'list',
+              source: { id: 'now', status: 'complete', updatedAt: '2026-04-20T08:00:00.000Z' },
+              data: { items: [{ title: 'Item A' }] },
+            },
+          },
+          browserReq,
+          live(),
+        );
+        return result;
+      }),
+    );
+
+    expect(outcome).toMatchObject({
+      status: 'completed',
+      tabId: 'tab_1',
+      result: 'The goal was independently verified in the external browser (Chrome).',
+    });
+    expect(dispatchedViews.some((v) => v.title === 'Browser task')).toBe(true);
+    expect(savedVoiceWindows.map((w) => w.title)).toEqual(['Requested items']);
+  });
+});

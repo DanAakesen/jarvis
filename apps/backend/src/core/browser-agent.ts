@@ -2016,7 +2016,7 @@ async function publishProgress(
       operation: created.value ? 'update' : 'create',
       viewId,
       view,
-    }, signal);
+    }, signal, { archiveInVoiceHistory: false });
     created.value = true;
   } catch (error) {
     if (error instanceof ToolRefusal || error instanceof ToolFailure) throw error;
