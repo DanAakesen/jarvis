@@ -1772,6 +1772,53 @@ describe('server-derived nativeResults (#2588)', () => {
       expect(saved).toHaveLength(1);
       expect(dispatched.some((d) => d.viewId === 'today-agenda')).toBe(false);
 
+      // 2b. Attempting to overwrite the server-owned google-${turnId} native Calendar window directly, or
+      //     creating a duplicate agenda table for the same events, is also suppressed so native links stay intact.
+      const beforeOverwriteCount = dispatched.filter((d) => d.viewId === `google-${turnId}`).length;
+      const overwriteAttempt = await workspaceCommandTool.execute(
+        {
+          commandId: '2ed79a11-b638-5283-84d6-a362ee8fc512',
+          operation: 'update',
+          viewId: `google-${turnId}`,
+          view: {
+            version: 1,
+            title: 'Calendar',
+            renderer: 'list',
+            source: { id: 'now', status: 'complete', updatedAt },
+            data: { items: [{ title: 'Standup' }] },
+          },
+        },
+        reqStub,
+        new AbortController().signal,
+      );
+      expect(overwriteAttempt).toMatchObject({ applied: true, reusedViewId: `google-${turnId}` });
+      const dupTableAttempt = await workspaceCommandTool.execute(
+        {
+          commandId: '2ed79a11-b638-5283-84d6-a362ee8fc513',
+          operation: 'create',
+          viewId: 'today-agenda-table',
+          view: {
+            version: 1,
+            title: "Today's Schedule",
+            renderer: 'table',
+            source: { id: 'now', status: 'complete', updatedAt },
+            data: {
+              columns: ['Time', 'Event'],
+              rows: [
+                ['09:00', 'Standup'],
+                ['13:00', 'Design Review'],
+              ],
+            },
+          },
+        },
+        reqStub,
+        new AbortController().signal,
+      );
+      expect(dupTableAttempt).toMatchObject({ applied: true, reusedViewId: `google-${turnId}` });
+      expect(saved).toHaveLength(1);
+      expect(dispatched.some((d) => d.viewId === 'today-agenda-table')).toBe(false);
+      expect(dispatched.filter((d) => d.viewId === `google-${turnId}`)).toHaveLength(beforeOverwriteCount);
+
       // 3. Distinct views in the same turn (different day's events or unrelated list) are NOT collapsed.
       const distinctResult = await workspaceCommandTool.execute(
         {

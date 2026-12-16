@@ -455,4 +455,94 @@ describe('browser automation progress cards do not archive into Voice Chat histo
     expect(dispatchedViews.some((v) => v.title === 'Browser task')).toBe(true);
     expect(savedVoiceWindows.map((w) => w.title)).toEqual(['Requested items']);
   });
+
+  it('stops boundedly after repeated unverified done on an unchanged opened page without spinning inspections or extra verify calls (#2563)', async () => {
+    const { WorkspaceCommandBroker } = await import('./workspace-commands.js');
+    const { windowsTurn } = await import('./windows-origin.js');
+    const ownerId = 'owner-1';
+    const clientId = '11111111-1111-4111-8111-111111111111';
+    const broker = new WorkspaceCommandBroker();
+    let openCalls = 0;
+    let inspectCalls = 0;
+    let verifyCalls = 0;
+    let sessionId = '';
+    const tab = broker.connect(ownerId, (_event, data) => {
+      const command = (data as { command?: { commandId: string; operation: string } }).command;
+      if (command) {
+        queueMicrotask(() => {
+          broker.acknowledge(ownerId, sessionId, command.commandId, true);
+        });
+      }
+      return true;
+    }, false, clientId);
+    sessionId = tab.sessionId;
+    expect(broker.updateSnapshot(ownerId, sessionId, { device: { kind: 'desktop' }, windows: [], contextPanelOpen: false }, clientId)).toBe(true);
+
+    const loadedSnapshot = {
+      url: 'https://example.org/',
+      title: 'Example Home',
+      elements: [{ index: 0, role: 'link', name: 'News', value: '' }],
+    };
+    broker.windowsBrowser.connect(ownerId, sessionId, (frame) => {
+      if (frame.kind === 'open') {
+        openCalls += 1;
+        setImmediate(() => broker.windowsBrowser.receipt(ownerId, sessionId, frame.id, frame.tabId, true, { tabId: frame.tabId }));
+        return true;
+      }
+      if (frame.kind === 'inspect') {
+        inspectCalls += 1;
+        const snapshotId = `snap-${inspectCalls}`;
+        setImmediate(() => broker.windowsBrowser.receipt(ownerId, sessionId, frame.id, frame.tabId, true, {
+          tabId: frame.tabId,
+          snapshotId,
+          ...loadedSnapshot,
+        }));
+        return true;
+      }
+      return false;
+    });
+    const appStub = {
+      ownerObjectId: ownerId,
+      workspaceCommands: broker,
+      nowEventHub: { publish: () => {} },
+      jarvisTools: { get: () => undefined, list: () => [] },
+      settingsStore: undefined,
+    };
+
+    const browserReq = {
+      headers: {},
+      agentPrincipal: { kind: 'agent' },
+      principal: { objectId: ownerId },
+      server: appStub,
+      log: { info: vi.fn(), warn: vi.fn() },
+    } as unknown as FastifyRequest;
+
+    const agent = createBrowserAgent(
+      { decide: async () => ({ operation: 'done', confidence: 1 }) },
+      {
+        generateText: async () => null,
+        verifyCompletion: async () => {
+          verifyCalls += 1;
+          return { status: 'not_complete' };
+        },
+      },
+    );
+
+    const { createBrowserAgentModule } = await import('./browser-agent.js');
+    const browserDo = createBrowserAgentModule(agent).tools.find((t) => t.name === 'browser_do')!;
+    const outcome = await windowsTurn.run({ ownerId, clientId, surface: 'desktop' }, () =>
+      browserDo.execute({ goal: 'Open example.org and check the homepage', url: 'https://example.org/' }, browserReq, live()));
+
+    expect(outcome).toMatchObject({
+      status: 'unverified',
+      acted: false,
+      navigated: true,
+      steps: 2,
+      observed: { url: 'https://example.org/', title: 'Example Home' },
+    });
+    expect(outcome.result).toContain('completion could not be independently verified');
+    expect(openCalls).toBe(1);
+    expect(inspectCalls).toBe(3);
+    expect(verifyCalls).toBe(1);
+  });
 });

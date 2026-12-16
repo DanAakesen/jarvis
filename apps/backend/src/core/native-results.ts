@@ -769,7 +769,7 @@ export class NativeResultBuffer {
   }
 
   /**
-   * Returns the server-owned Voice Calendar `viewId` if `view` duplicates the same calendar agenda already
+   * Returns the server-owned Voice Calendar `viewId` if `view` targets or duplicates the same calendar agenda already
    * presented and archived in this exact Voice turn; otherwise returns `undefined` so distinct results are preserved.
    */
   findDuplicateVoiceCalendarView(
@@ -781,7 +781,9 @@ export class NativeResultBuffer {
   ): string | undefined {
     this.prune(now);
     const archived = this.turns.get(this.key(ownerId, turnId))?.voiceCalendarView;
-    if (!archived || archived.viewId === viewId) return undefined;
+    if (!archived) return undefined;
+    // Never let a model-authored workspace_command overwrite the server-owned native Calendar window in the same turn.
+    if (archived.viewId === viewId) return archived.viewId;
     if (view.renderer === 'list') {
       const items = view.data.items;
       if (archived.titles.length > 0) {
@@ -799,6 +801,23 @@ export class NativeResultBuffer {
         return matched > 0 && matched * 2 >= items.length ? archived.viewId : undefined;
       }
       return archived.isEmpty && items.length === 0 && looksLikeCalendarAgendaHeading(view)
+        ? archived.viewId
+        : undefined;
+    }
+    if (view.renderer === 'table') {
+      const rows = view.data.rows;
+      if (archived.titles.length > 0) {
+        if (rows.length === 0 || rows.length > archived.titles.length + 2) return undefined;
+        let matched = 0;
+        for (const row of rows) {
+          const rowMatched = row.some(
+            (cell) => typeof cell === 'string' && matchesArchivedAgendaTitle(cell, archived.titles),
+          );
+          if (rowMatched) matched += 1;
+        }
+        return matched > 0 && matched * 2 >= rows.length ? archived.viewId : undefined;
+      }
+      return archived.isEmpty && rows.length === 0 && looksLikeCalendarAgendaHeading(view)
         ? archived.viewId
         : undefined;
     }

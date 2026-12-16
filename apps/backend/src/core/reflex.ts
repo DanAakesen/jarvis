@@ -200,7 +200,7 @@ function buildDecisionTerminalCriteria(hasWindowsCommands: boolean): Record<stri
     [windowsTerminalChoices.missing]:
       'Dan gave a Windows app or internal browser command targeting a specific item, ordinal, relative item (such as "below that"), window, or control that is not present among the listed choices.',
     [windowsTerminalChoices.ambiguous]:
-      'Dan gave a Windows app or internal browser command whose target is ambiguous among multiple listed controls, items, tabs, destinations, or options.',
+      'Dan gave a Windows app or internal browser command whose target is ambiguous among multiple listed controls, items, tabs, destinations, or options (opening one website in a requested new tab is NOT ambiguous when the matching *_new_tab target is listed).',
     [windowsTerminalChoices.unsupported]:
       'Dan gave a Windows app or internal browser command that this screen, mode, or capability does not support (such as using the internal browser on the compact widget, performing an in-page action on an unshared internal browser tab when state.windows_tab_shared is false — NOT opening a listed open_web_* website or verified web address, which is supported on desktop even when state.windows_tab_shared is false — opening an invalid or unverified destination not listed here, or requesting a page or action not offered here).',
   };
@@ -262,7 +262,7 @@ function buildDecisionTargetLayout(
     targetEntries.push(
       {
         choice: spokenWebChoices.current,
-        description: 'open a spoken or spaced web domain from state.text (ONLY when domain labels are separated by a spoken dot word in any language or a spaced literal ".", including mixed literal-and-spoken addresses such as "news dot bbc.co.uk" or "docs.example punkt org"; NEVER choose this when a single complete literal URL or listed website is already among the open_web_* targets, and NOT an ordinary non-address phrase merely mentioning a dot) in the current or reused tab of the Jarvis internal browser, and nothing more',
+        description: 'open a spoken or spaced web domain from state.text (ONLY when domain labels are separated by a spoken dot word in any language or a spaced literal ".", including mixed literal-and-spoken addresses such as "news dot bbc.co.uk" or "docs.example punkt org"; NEVER choose this when a single complete literal URL or listed website is already among the open_web_* targets, and NOT an ordinary non-address phrase merely mentioning a dot) in the current or reused tab of the Jarvis internal browser (do not choose this when Dan asks for a new tab), and nothing more',
         domain: 'app',
       },
       {
