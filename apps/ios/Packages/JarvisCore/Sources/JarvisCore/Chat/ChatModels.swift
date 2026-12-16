@@ -100,7 +100,7 @@ public enum ChatConnectionState: Equatable, Sendable {
     case connected
 }
 
-public struct ActiveChatTurn: Codable, Equatable, Sendable {
+public struct ActiveChatTurn: Codable, Equatable, Hashable, Sendable {
     public let sessionId: String
     public let messageId: String
 
@@ -113,13 +113,20 @@ public struct ActiveChatTurn: Codable, Equatable, Sendable {
 public enum ActiveChatTurnSelection {
     public static func select(
         turns: [ActiveChatTurn],
-        forSessionID sessionID: String?
+        forSessionID sessionID: String?,
+        excluding excludedTurns: Set<ActiveChatTurn> = [],
+        allowDifferentSessionFallback: Bool = false
     ) -> ActiveChatTurn? {
-        guard let sessionID,
-              let matchingTurn = turns.first(where: { $0.sessionId == sessionID }) else {
-            return turns.first
+        let candidates = excludedTurns.isEmpty
+            ? turns
+            : turns.filter { !excludedTurns.contains($0) }
+        guard let sessionID else {
+            return candidates.first
         }
-        return matchingTurn
+        if let matchingTurn = candidates.first(where: { $0.sessionId == sessionID }) {
+            return matchingTurn
+        }
+        return allowDifferentSessionFallback ? candidates.first : nil
     }
 }
 
@@ -219,13 +226,73 @@ public enum ChatHistoryOrdering {
 }
 
 public struct ChatHistoryPage: Codable, Equatable, Sendable {
+    public enum DispatchedSubmissionStatus: Equatable, Sendable {
+        case confirmedComplete(userMessageID: String)
+        case acceptedWithoutReply(userMessageID: String)
+        case unknown
+        case absent
+    }
+
     public let messages: [ChatHistoryMessage]
     public let nextCursor: String?
 
-    public func confirmsReply(toTurn messageID: String) -> Bool {
+    public init(messages: [ChatHistoryMessage], nextCursor: String? = nil) {
+        self.messages = messages
+        self.nextCursor = nextCursor
+    }
+
+    public func confirmsReply(toTurn messageID: String, inSession sessionID: String? = nil) -> Bool {
         messages.contains {
-            $0.channel == .chat && $0.role == .jarvis && !$0.interrupted && $0.replyToTurnId == messageID
+            $0.channel == .chat &&
+                (sessionID == nil || $0.sessionId == sessionID) &&
+                $0.role == .jarvis &&
+                !$0.interrupted &&
+                $0.replyToTurnId == messageID
         }
+    }
+
+    /// Reconciles whether an unacknowledged `POST /turns` actually landed on the server in `sessionID`.
+    /// Requires a known non-empty Chat `sessionID` and positive content correlation: exact trimmed text and exact
+    /// server attachment ID set equality (including zero attachments `[]`). Ignores Voice, proactive/other channels,
+    /// other sessions, and pre-existing `priorMessageIDs`. Returns `.unknown` whenever absence cannot be proved
+    /// (missing session, no positive correlation key, or a truncated page that did not reach `priorMessageIDs`).
+    public func dispatchedSubmissionStatus(
+        sessionID: String?,
+        submittedText: String,
+        submittedAttachmentIDs: [String] = [],
+        priorMessageIDs: Set<String>
+    ) -> DispatchedSubmissionStatus {
+        guard let sessionID, !sessionID.isEmpty else {
+            return .unknown
+        }
+        let normalizedTarget = submittedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expectedAttachmentIDs = Set(submittedAttachmentIDs)
+        guard !normalizedTarget.isEmpty || !submittedAttachmentIDs.isEmpty else {
+            return .unknown
+        }
+        let ordered = ChatHistoryOrdering.ordered(messages.filter { message in
+            message.channel == .chat && message.sessionId == sessionID
+        })
+        let matchedRequest = ordered.last { message in
+            guard message.role == .dan, !priorMessageIDs.contains(message.id) else {
+                return false
+            }
+            let textMatches = message.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedTarget
+            guard textMatches else { return false }
+            guard message.attachments.count == submittedAttachmentIDs.count else {
+                return false
+            }
+            return Set(message.attachments.map(\.id)) == expectedAttachmentIDs
+        }
+        guard let matchedRequest else {
+            let reachedPriorWatermark = nextCursor == nil ||
+                (!priorMessageIDs.isEmpty && ordered.contains { priorMessageIDs.contains($0.id) })
+            return reachedPriorWatermark ? .absent : .unknown
+        }
+        if confirmsReply(toTurn: matchedRequest.id, inSession: sessionID) {
+            return .confirmedComplete(userMessageID: matchedRequest.id)
+        }
+        return .acceptedWithoutReply(userMessageID: matchedRequest.id)
     }
 
     /// In an isolated test, the next Dan message bounds what could be this request's reply.

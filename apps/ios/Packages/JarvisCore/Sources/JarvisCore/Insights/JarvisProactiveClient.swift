@@ -504,6 +504,7 @@ public struct JarvisProactiveSettingsEditor: Equatable, Sendable {
     public private(set) var saved: JarvisProactiveConfig
     public var draft: JarvisProactiveSettingsDraft
     public private(set) var state: JarvisProactiveSaveState = .idle
+    private var sentDraft: JarvisProactiveSettingsDraft?
 
     public init(settings: JarvisProactiveConfig) {
         saved = settings
@@ -511,56 +512,93 @@ public struct JarvisProactiveSettingsEditor: Equatable, Sendable {
     }
 
     public var isDirty: Bool { draft != JarvisProactiveSettingsDraft(saved) }
-    public var canConfirm: Bool { state != .saving && draft.isValid && isDirty }
+    /// True when the draft is valid and produces a non-empty patch against `saved`.
+    public var hasPendingPatch: Bool {
+        guard let patch = draft.patch(from: saved) else { return false }
+        return !patch.isEmpty
+    }
+    public var isFailed: Bool {
+        if case .failed = state { return true }
+        return false
+    }
+    public var canConfirm: Bool { state != .saving && hasPendingPatch }
     public var canRetry: Bool {
-        if case .failed = state { return draft.isValid }
+        if case .failed = state { return hasPendingPatch }
         return false
     }
 
-    /// Starts a save. Returns the patch to send, or `nil` when there is nothing valid to save.
+    /// Starts a save. Captures the sent snapshot so edits made while the request is in flight can be preserved
+    /// when `saveSucceeded(_:)` adopts the server response.
     public mutating func beginSave() -> JarvisProactiveSettingsPatch? {
         guard state != .saving, let patch = draft.patch(from: saved), !patch.isEmpty else { return nil }
+        sentDraft = draft
         state = .saving
         return patch
     }
 
+    /// Adopts the server's saved response and rebases only edits made since `beginSave()` captured the sent snapshot.
     public mutating func saveSucceeded(_ settings: JarvisProactiveConfig) {
+        let baseline = sentDraft ?? JarvisProactiveSettingsDraft(saved)
+        let merged = Self.merge(draft: draft, since: baseline, onto: settings)
+        sentDraft = nil
         saved = settings
-        draft = JarvisProactiveSettingsDraft(settings)
-        state = .saved
+        draft = merged
+        state = (merged == JarvisProactiveSettingsDraft(settings)) ? .saved : .idle
     }
 
     public mutating func saveFailed(_ error: Error) {
+        sentDraft = nil
         state = .failed(JarvisInsightsFailure(error))
     }
 
-    /// After a conflict: adopt the newer saved values and revision but keep what was typed.
+    /// Clears a previous failure before an explicit retry or a new user edit.
+    public mutating func clearFailure() {
+        if case .failed = state { state = .idle }
+    }
+
+    /// After a conflict or reload: adopt the newer saved values and revision while keeping unsaved edits.
     public mutating func rebase(onto settings: JarvisProactiveConfig) {
         let prior = JarvisProactiveSettingsDraft(saved)
-        var merged = JarvisProactiveSettingsDraft(settings)
-        if draft.budgetText != prior.budgetText { merged.budgetText = draft.budgetText }
-        if draft.backgroundTurnsPerDay != prior.backgroundTurnsPerDay { merged.backgroundTurnsPerDay = draft.backgroundTurnsPerDay }
-        if draft.scope != prior.scope { merged.scope = draft.scope }
-        if draft.feedsText != prior.feedsText { merged.feedsText = draft.feedsText }
-        if draft.brainInstructions != prior.brainInstructions { merged.brainInstructions = draft.brainInstructions }
-        for index in merged.sources.indices {
-            let id = merged.sources[index].id
-            if let edited = draft.sources.first(where: { $0.id == id }),
-               edited != prior.sources.first(where: { $0.id == id }) { merged.sources[index] = edited }
-        }
-        for index in merged.categories.indices {
-            let id = merged.categories[index].id
-            if let edited = draft.categories.first(where: { $0.id == id }),
-               edited != prior.categories.first(where: { $0.id == id }) { merged.categories[index] = edited }
-        }
+        let merged = Self.merge(draft: draft, since: prior, onto: settings)
         saved = settings
         draft = merged
         if case .failed(.conflict) = state { state = .idle }
     }
 
     public mutating func discard() {
+        sentDraft = nil
         draft = JarvisProactiveSettingsDraft(saved)
         state = .idle
+    }
+
+    private static func merge(
+        draft: JarvisProactiveSettingsDraft,
+        since baseline: JarvisProactiveSettingsDraft,
+        onto settings: JarvisProactiveConfig
+    ) -> JarvisProactiveSettingsDraft {
+        var merged = JarvisProactiveSettingsDraft(settings)
+        if draft.budgetText != baseline.budgetText { merged.budgetText = draft.budgetText }
+        if draft.backgroundTurnsPerDay != baseline.backgroundTurnsPerDay {
+            merged.backgroundTurnsPerDay = draft.backgroundTurnsPerDay
+        }
+        if draft.scope != baseline.scope { merged.scope = draft.scope }
+        if draft.feedsText != baseline.feedsText { merged.feedsText = draft.feedsText }
+        if draft.brainInstructions != baseline.brainInstructions { merged.brainInstructions = draft.brainInstructions }
+        for index in merged.sources.indices {
+            let id = merged.sources[index].id
+            if let edited = draft.sources.first(where: { $0.id == id }),
+               edited != baseline.sources.first(where: { $0.id == id }) {
+                merged.sources[index] = edited
+            }
+        }
+        for index in merged.categories.indices {
+            let id = merged.categories[index].id
+            if let edited = draft.categories.first(where: { $0.id == id }),
+               edited != baseline.categories.first(where: { $0.id == id }) {
+                merged.categories[index] = edited
+            }
+        }
+        return merged
     }
 }
 
@@ -1032,6 +1070,11 @@ public final class JarvisProactiveClient: Sendable {
 
     private struct ItemsEnvelope: Decodable { let items: JarvisLossyArray<JarvisProactiveItem> }
     private struct RunsEnvelope: Decodable { let runs: JarvisLossyArray<JarvisProactiveRun> }
+
+    /// The same checked read for reads kept in other files (the wake log).
+    func read<Value: Decodable>(_ path: [String], query: [URLQueryItem]) async throws -> Value {
+        try await get(path, query: query)
+    }
 
     private func get<Value: Decodable>(_ path: [String], query: [URLQueryItem] = []) async throws -> Value {
         let response = try await client.performAuthenticatedRequest(

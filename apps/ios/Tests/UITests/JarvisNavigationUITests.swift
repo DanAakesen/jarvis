@@ -211,6 +211,536 @@ final class JarvisNavigationUITests: XCTestCase {
         }
     }
 
+    /// Synthetic Voice hourly forecast + Working + long caption history coverage (#2498, #2550):
+    private static let voiceWeatherBaseArguments = [
+        "--screenshot-chat-fixture", "--screenshot-voice-fixture",
+        "--screenshot-voice-state=acting", "--screenshot-voice-panel",
+        "--screenshot-voice-weather", "--screenshot-voice-long-captions",
+    ]
+
+    /// Verifies follow-up Working state, compact chart-to-action bounds (CC on), unified Show values / Close content
+    /// row, balanced short-caption placement above controls, and expandable/collapsible caption history.
+    func testVoiceWeatherWindowAndCaptionHistoryPictures() {
+        app.terminate()
+        app.launchArguments = Self.voiceWeatherBaseArguments + ["--screenshot-voice-followup"]
+        app.launch()
+        guard element("voice.panel").waitForExistence(timeout: 30) else {
+            attachTree("voice-weather-missing-panel")
+            return XCTFail("Voice weather window did not appear")
+        }
+        let chart = element("voice.chart.hourly")
+        let panelScroll = app.scrollViews["voice.panel.scroll"].firstMatch
+        let pager = element("voice.window.pager")
+        let valuesButton = element("voice.window.values")
+        let closeButton = element("voice.window.close")
+        let stateRow = element("voice.state")
+        let currentCaption = element("voice.captions.current")
+        let compactScroll = app.scrollViews["voice.captions.compact"].firstMatch
+        let historyToggle = app.buttons["voice.captions.history"].firstMatch
+        let endButton = element("voice.end")
+        XCTAssertTrue(chart.waitForExistence(timeout: 5), "Hourly forecast chart missing")
+        XCTAssertTrue(panelScroll.waitForExistence(timeout: 5), "Voice window scroll viewport missing")
+        XCTAssertTrue(pager.waitForExistence(timeout: 5), "Voice window pager missing")
+        XCTAssertTrue(valuesButton.waitForExistence(timeout: 5), "Show values action missing")
+        XCTAssertTrue(closeButton.waitForExistence(timeout: 5), "Close content action missing")
+        XCTAssertTrue(stateRow.waitForExistence(timeout: 5), "Working state row missing")
+        XCTAssertTrue(element("voice.panel.previous").waitForExistence(timeout: 5),
+                      "Previous result note missing during genuine follow-up Working")
+        XCTAssertTrue(currentCaption.waitForExistence(timeout: 5), "Current caption missing")
+        XCTAssertTrue(compactScroll.waitForExistence(timeout: 5), "Compact caption scroll viewport missing")
+        XCTAssertTrue(historyToggle.waitForExistence(timeout: 5), "Receded earlier caption toggle missing")
+        XCTAssertTrue(endButton.waitForExistence(timeout: 5), "Voice end control missing")
+        var chartFrame = CGRect.zero
+        var scrollFrame = CGRect.zero
+        var pagerFrame = CGRect.zero
+        var closeFrame = CGRect.zero
+        var stateFrame = CGRect.zero
+        var captionFrame = CGRect.zero
+        var compactFrame = CGRect.zero
+        var endFrame = CGRect.zero
+        _ = waitUntil(timeout: 5) {
+            chartFrame = chart.frame
+            scrollFrame = panelScroll.frame
+            pagerFrame = pager.frame
+            closeFrame = closeButton.frame
+            stateFrame = stateRow.frame
+            captionFrame = currentCaption.frame
+            compactFrame = compactScroll.frame
+            endFrame = endButton.frame
+            let gap = closeFrame.minY - chartFrame.maxY
+            return gap >= -2 && gap <= 56
+                && chartFrame.height >= 160
+                && chartFrame.minY >= scrollFrame.minY - 1
+                && chartFrame.maxY <= scrollFrame.maxY + 1
+                && chartFrame.maxY <= pagerFrame.minY + 1
+                && closeFrame.maxY <= stateFrame.minY + 4
+                && stateFrame.maxY <= captionFrame.minY + 4
+                && captionFrame.maxY <= compactFrame.maxY + 4
+                && endFrame.minY - captionFrame.maxY < 220
+        }
+        let valuesFrame = valuesButton.frame
+        let ccOnChartGap = closeFrame.minY - chartFrame.maxY
+        XCTAssertGreaterThanOrEqual(chartFrame.height, 160,
+                                    "Hourly forecast chart must retain full readable plot and axis height (CC on)")
+        XCTAssertGreaterThanOrEqual(chartFrame.minY, scrollFrame.minY - 1,
+                                    "Chart top must stay inside the initial un-scrolled viewport (CC on)")
+        XCTAssertLessThanOrEqual(chartFrame.maxY, scrollFrame.maxY + 1,
+                                 "Chart plot, y-axis ticks and bottom x-axis labels must stay unclipped without scrolling (CC on)")
+        XCTAssertLessThanOrEqual(chartFrame.maxY, pagerFrame.minY + 1,
+                                 "Chart must end cleanly above the page indicator and action row (CC on)")
+        assertHourlyPlotAndAxesClearance(chart: chart, scroll: panelScroll, pager: pager, context: "CC on")
+        assertPagerActionsContainedAndHittable(pager: pager, values: valuesButton, close: closeButton, context: "CC on")
+        XCTAssertGreaterThanOrEqual(ccOnChartGap, -2, "Chart must not overlap the action row (CC on)")
+        XCTAssertLessThanOrEqual(ccOnChartGap, 56,
+                                 "Compact chart must fit tightly above Show values / Close content without a dead gap (CC on, gap=\(ccOnChartGap))")
+        XCTAssertLessThanOrEqual(abs(valuesFrame.midY - closeFrame.midY), 12,
+                                 "Show values and Close content should share one row at standard text size")
+        XCTAssertLessThanOrEqual(closeFrame.maxY, stateFrame.minY + 4,
+                                 "Window action row must not overlap the Working state row")
+        XCTAssertLessThanOrEqual(stateFrame.maxY, captionFrame.minY + 4,
+                                 "Working state row must not overlap captions")
+        XCTAssertLessThanOrEqual(captionFrame.maxY, compactFrame.maxY + 4,
+                                 "Short compact caption must stay unclipped inside the compact caption viewport")
+        XCTAssertLessThanOrEqual(captionFrame.maxY, endFrame.minY,
+                                 "Short compact captions must stay above the Voice control row")
+        XCTAssertLessThan(endFrame.minY - captionFrame.maxY, 220,
+                          "Short compact captions must not leave an excessive dead gap above the Voice control row")
+        picture("design-voice-weather-working")
+
+        // Expand and collapse values from the unified action row, confirming compact spacing restores.
+        valuesButton.tap()
+        XCTAssertTrue(element("voice.chart.values").waitForExistence(timeout: 5), "Chart values did not expand")
+        picture("design-voice-weather-values")
+        valuesButton.tap()
+        XCTAssertTrue(waitUntil(timeout: 5) {
+            !self.element("voice.chart.values").exists && closeButton.frame.minY - chart.frame.maxY <= 56
+        }, "Chart values did not collapse back to compact spacing")
+        XCTAssertLessThanOrEqual(closeButton.frame.minY - chart.frame.maxY, 56,
+                                 "Compact spacing must restore after collapsing chart values")
+
+        // Expand and collapse earlier caption history.
+        XCTAssertTrue(historyToggle.isHittable, "Earlier caption history toggle must be hittable in compact mode")
+        historyToggle.tap()
+        XCTAssertTrue(historyToggle.waitForExistence(timeout: 5), "Hide earlier captions control missing")
+        XCTAssertTrue(historyToggle.isHittable, "Hide earlier captions control must remain hittable after expanding")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "temperature curve"))
+            .firstMatch.waitForExistence(timeout: 5), "Expanded caption history did not reveal earlier turns")
+        historyToggle.tap()
+        XCTAssertTrue(currentCaption.waitForExistence(timeout: 5), "Compact current caption missing after collapse")
+    }
+
+    /// Verifies fresh Working state + single-entry streaming multiline live captions stay pinned to the latest line
+    /// above the bottom controls, while the history toggle remains pinned and hittable before and after expanding.
+    func testVoiceWeatherWindowStreamingCaptionsAndHistoryToggle() {
+        app.terminate()
+        app.launchArguments = Self.voiceWeatherBaseArguments + ["--screenshot-voice-stream-captions"]
+        app.launch()
+        XCTAssertTrue(element("voice.panel").waitForExistence(timeout: 30), "Voice weather window missing for fresh result")
+        XCTAssertTrue(element("voice.state").waitForExistence(timeout: 5), "Working state row missing for fresh result")
+        XCTAssertFalse(element("voice.panel.previous").exists,
+                       "Fresh chart presented during active Working must not be labelled Previous result")
+        let streamingCaption = element("voice.captions.current")
+        let compactScroll = app.scrollViews["voice.captions.compact"]
+        let endButton = element("voice.end")
+        XCTAssertTrue(streamingCaption.waitForExistence(timeout: 5), "Streaming current caption missing")
+        XCTAssertTrue(compactScroll.waitForExistence(timeout: 5), "Compact live-caption scroll viewport missing")
+        XCTAssertTrue(endButton.waitForExistence(timeout: 5), "Voice end control missing")
+        XCTAssertTrue(
+            waitUntil(timeout: 6) {
+                streamingCaption.label.contains("Latest streamed line stays visible at the bottom.")
+            },
+            "Streamed caption did not receive the final line"
+        )
+        var captionFrame = CGRect.zero
+        var compactFrame = CGRect.zero
+        var endFrame = CGRect.zero
+        _ = waitUntil(timeout: 4) {
+            captionFrame = streamingCaption.frame
+            compactFrame = compactScroll.frame
+            endFrame = endButton.frame
+            return captionFrame.height > compactFrame.height
+                && captionFrame.minY < compactFrame.minY
+                && captionFrame.maxY <= compactFrame.maxY + 8
+                && compactFrame.maxY <= endFrame.minY + 4
+        }
+        XCTAssertGreaterThan(captionFrame.height, compactFrame.height,
+                             "Long single-entry live caption should overflow the compact caption viewport")
+        XCTAssertLessThan(captionFrame.minY, compactFrame.minY,
+                          "Compact live caption should scroll upward as the single entry grows")
+        XCTAssertLessThanOrEqual(captionFrame.maxY, compactFrame.maxY + 8,
+                                 "Newest streamed caption line must remain visible at the bottom of the compact viewport")
+        XCTAssertLessThanOrEqual(compactFrame.maxY, endFrame.minY + 4,
+                                 "Compact captions must not overlap the Voice control row")
+        let streamHistoryToggle = app.buttons["voice.captions.history"].firstMatch
+        XCTAssertTrue(streamHistoryToggle.waitForExistence(timeout: 5),
+                      "Earlier history toggle must remain reachable above overflowing live captions")
+        XCTAssertTrue(streamHistoryToggle.isHittable,
+                      "Earlier history toggle must be hittable above overflowing live captions")
+        streamHistoryToggle.tap()
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "temperature curve"))
+            .firstMatch.waitForExistence(timeout: 5), "Expanded history must stay readable after live streaming")
+        XCTAssertTrue(streamHistoryToggle.waitForExistence(timeout: 5),
+                      "Hide earlier captions toggle must stay visible when history overflows")
+        XCTAssertTrue(streamHistoryToggle.isHittable,
+                      "Hide earlier captions toggle must stay pinned and hittable above overflowing history")
+        XCTAssertGreaterThanOrEqual(streamHistoryToggle.frame.minY, element("voice.state").frame.maxY - 2,
+                                    "Hide earlier captions toggle must stay below the Working row, never behind the panel")
+        streamHistoryToggle.tap()
+        XCTAssertTrue(streamingCaption.waitForExistence(timeout: 5),
+                      "Compact current caption must return after collapsing overflowing history")
+    }
+
+    /// Verifies compact hourly weather chart layout with captions turned off (independent of streaming/large checks).
+    func testVoiceWeatherWindowCaptionsOff() {
+        app.terminate()
+        app.launchArguments = Self.voiceWeatherBaseArguments + ["--screenshot-voice-captions-off"]
+        app.launch()
+        XCTAssertTrue(element("voice.panel").waitForExistence(timeout: 30), "Voice weather window missing with CC off")
+        let ccOffChart = element("voice.chart.hourly")
+        let ccOffScroll = app.scrollViews["voice.panel.scroll"].firstMatch
+        let ccOffPager = element("voice.window.pager")
+        let ccOffValues = element("voice.window.values")
+        let ccOffClose = element("voice.window.close")
+        let ccOffState = element("voice.state")
+        XCTAssertTrue(ccOffChart.waitForExistence(timeout: 5), "Hourly forecast chart missing with CC off")
+        XCTAssertTrue(ccOffScroll.waitForExistence(timeout: 5), "Voice window scroll viewport missing with CC off")
+        XCTAssertTrue(ccOffPager.waitForExistence(timeout: 5), "Voice window pager missing with CC off")
+        XCTAssertTrue(ccOffValues.waitForExistence(timeout: 5), "Show values action missing with CC off")
+        XCTAssertTrue(ccOffClose.waitForExistence(timeout: 5), "Close content action missing with CC off")
+        XCTAssertTrue(ccOffState.waitForExistence(timeout: 5), "Working state row missing with CC off")
+        XCTAssertFalse(element("voice.captions.current").exists, "Captions should stay hidden when CC is off")
+        XCTAssertFalse(element("voice.panel.previous").exists,
+                       "Fresh chart with CC off must not be labelled Previous result")
+        var chartFrame = CGRect.zero
+        var scrollFrame = CGRect.zero
+        var pagerFrame = CGRect.zero
+        var closeFrame = CGRect.zero
+        var stateFrame = CGRect.zero
+        _ = waitUntil(timeout: 5) {
+            chartFrame = ccOffChart.frame
+            scrollFrame = ccOffScroll.frame
+            pagerFrame = ccOffPager.frame
+            closeFrame = ccOffClose.frame
+            stateFrame = ccOffState.frame
+            let gap = closeFrame.minY - chartFrame.maxY
+            return gap >= -2 && gap <= 56
+                && chartFrame.height >= 160
+                && chartFrame.minY >= scrollFrame.minY - 1
+                && chartFrame.maxY <= scrollFrame.maxY + 1
+                && chartFrame.maxY <= pagerFrame.minY + 1
+                && stateFrame.maxY <= chartFrame.minY + 4
+        }
+        let ccOffChartGap = closeFrame.minY - chartFrame.maxY
+        XCTAssertGreaterThanOrEqual(chartFrame.height, 160,
+                                    "Hourly forecast chart must retain full readable plot and axis height (CC off)")
+        XCTAssertGreaterThanOrEqual(chartFrame.minY, scrollFrame.minY - 1,
+                                    "Chart top must stay inside the initial un-scrolled viewport (CC off)")
+        XCTAssertLessThanOrEqual(chartFrame.maxY, scrollFrame.maxY + 1,
+                                 "Chart plot and bottom x-axis labels must stay unclipped without scrolling (CC off)")
+        XCTAssertLessThanOrEqual(chartFrame.maxY, pagerFrame.minY + 1,
+                                 "Chart must end cleanly above the page indicator and action row (CC off)")
+        assertHourlyPlotAndAxesClearance(chart: ccOffChart, scroll: ccOffScroll, pager: ccOffPager, context: "CC off")
+        assertPagerActionsContainedAndHittable(pager: ccOffPager, values: ccOffValues, close: ccOffClose, context: "CC off")
+        XCTAssertGreaterThanOrEqual(ccOffChartGap, -2, "Chart must not overlap the action row (CC off)")
+        XCTAssertLessThanOrEqual(ccOffChartGap, 56,
+                                 "Compact chart must fit tightly above actions with CC off (gap=\(ccOffChartGap))")
+        XCTAssertLessThanOrEqual(stateFrame.maxY, chartFrame.minY + 4,
+                                 "Working state row must not overlap the chart when CC is off")
+        picture("design-voice-weather-cc-off")
+    }
+
+    /// Verifies complete unclipped chart plot/axes containment, reserved Working row, window actions, and balanced
+    /// receded captions on initial presentation at Accessibility Large Dynamic Type (#2550).
+    func testVoiceWeatherWindowAccessibilityLargeText() {
+        app.terminate()
+        app.launchArguments = Self.voiceWeatherBaseArguments + [
+            "--screenshot-voice-followup",
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL",
+        ]
+        app.launch()
+        XCTAssertTrue(element("voice.panel").waitForExistence(timeout: 30), "Voice weather window missing at AccessibilityL")
+        let largeChart = element("voice.chart.hourly")
+        let largeScroll = app.scrollViews["voice.panel.scroll"].firstMatch
+        let largePager = element("voice.window.pager")
+        let largeValues = element("voice.window.values")
+        let largeClose = element("voice.window.close")
+        let largeState = element("voice.state")
+        let largeCaption = element("voice.captions.current")
+        let largeCompactScroll = app.scrollViews["voice.captions.compact"].firstMatch
+        let largeHistoryToggle = app.buttons["voice.captions.history"].firstMatch
+        let largeEnd = element("voice.end")
+        XCTAssertTrue(largeChart.waitForExistence(timeout: 5), "Hourly forecast chart missing at AccessibilityL")
+        XCTAssertTrue(largeScroll.waitForExistence(timeout: 5), "Voice window scroll viewport missing at AccessibilityL")
+        XCTAssertTrue(largePager.waitForExistence(timeout: 5), "Voice window pager missing at AccessibilityL")
+        XCTAssertTrue(largeValues.waitForExistence(timeout: 5), "Show values missing at AccessibilityL")
+        XCTAssertTrue(largeClose.waitForExistence(timeout: 5), "Close content missing at AccessibilityL")
+        XCTAssertTrue(largeState.waitForExistence(timeout: 5), "Working state row missing at AccessibilityL")
+        XCTAssertTrue(element("voice.panel.previous").waitForExistence(timeout: 5),
+                      "Previous result note missing at AccessibilityL")
+        XCTAssertTrue(largeCaption.waitForExistence(timeout: 5), "Current caption missing at AccessibilityL")
+        XCTAssertTrue(largeCompactScroll.waitForExistence(timeout: 5), "Compact caption viewport missing at AccessibilityL")
+        XCTAssertTrue(largeHistoryToggle.waitForExistence(timeout: 5), "Earlier caption history toggle missing at AccessibilityL")
+        XCTAssertTrue(largeEnd.waitForExistence(timeout: 5), "End control missing at AccessibilityL")
+        var chartFrame = CGRect.zero
+        var scrollFrame = CGRect.zero
+        var pagerFrame = CGRect.zero
+        var closeFrame = CGRect.zero
+        var stateFrame = CGRect.zero
+        var captionFrame = CGRect.zero
+        var compactFrame = CGRect.zero
+        var endFrame = CGRect.zero
+        _ = waitUntil(timeout: 5) {
+            chartFrame = largeChart.frame
+            scrollFrame = largeScroll.frame
+            pagerFrame = largePager.frame
+            closeFrame = largeClose.frame
+            stateFrame = largeState.frame
+            captionFrame = largeCaption.frame
+            compactFrame = largeCompactScroll.frame
+            endFrame = largeEnd.frame
+            return chartFrame.height >= 160
+                && chartFrame.minY >= scrollFrame.minY - 1
+                && chartFrame.maxY <= scrollFrame.maxY + 1
+                && chartFrame.maxY <= pagerFrame.minY + 1
+                && stateFrame.height >= 34
+                && pagerFrame.maxY <= stateFrame.minY + 4
+                && closeFrame.maxY <= stateFrame.minY + 4
+                && stateFrame.maxY <= captionFrame.minY + 4
+                && captionFrame.maxY <= compactFrame.maxY + 4
+                && captionFrame.maxY <= endFrame.minY
+        }
+        let valuesFrame = largeValues.frame
+        XCTAssertGreaterThanOrEqual(chartFrame.height, 160,
+                                    "Hourly forecast chart must retain full readable plot and axis height at AccessibilityL")
+        XCTAssertGreaterThanOrEqual(chartFrame.minY, scrollFrame.minY - 1,
+                                    "Chart top must stay inside the initial un-scrolled viewport at AccessibilityL")
+        XCTAssertLessThanOrEqual(chartFrame.maxY, scrollFrame.maxY + 1,
+                                 "Chart lower plot, 0°C/-2°C ticks and bottom time labels must be visible on initial presentation without scrolling at AccessibilityL")
+        XCTAssertLessThanOrEqual(chartFrame.maxY, pagerFrame.minY + 1,
+                                 "Chart must end cleanly above the page indicator hairline without slicing at AccessibilityL")
+        assertHourlyPlotAndAxesClearance(chart: largeChart, scroll: largeScroll, pager: largePager, context: "AccessibilityL CC on")
+        assertPagerActionsContainedAndHittable(pager: largePager, values: largeValues, close: largeClose, context: "AccessibilityL CC on")
+        XCTAssertLessThanOrEqual(pagerFrame.minY - chartFrame.maxY, 56,
+                                 "Compact chart must sit tightly above the pager without a dead gap at AccessibilityL")
+        XCTAssertLessThanOrEqual(chartFrame.maxY, valuesFrame.minY + 1,
+                                 "Chart must not overlap Show values at AccessibilityL")
+        XCTAssertLessThanOrEqual(chartFrame.maxY, closeFrame.minY + 1,
+                                 "Chart must not overlap Close content at AccessibilityL")
+        XCTAssertGreaterThanOrEqual(stateFrame.height, 34,
+                                    "Working row must have unclipped room at AccessibilityL")
+        XCTAssertLessThanOrEqual(pagerFrame.maxY, stateFrame.minY + 4,
+                                 "Window pager must not overlap Working at AccessibilityL")
+        XCTAssertLessThanOrEqual(closeFrame.maxY, stateFrame.minY + 4,
+                                 "Window actions must not overlap Working at AccessibilityL")
+        XCTAssertLessThanOrEqual(stateFrame.maxY, captionFrame.minY + 4,
+                                 "Working must not overlap captions at AccessibilityL")
+        XCTAssertGreaterThanOrEqual(captionFrame.minY, compactFrame.minY - 1,
+                                    "Short AccessibilityL caption top must stay inside the compact viewport")
+        XCTAssertLessThanOrEqual(captionFrame.maxY, compactFrame.maxY + 4,
+                                 "Short AccessibilityL caption must stay unclipped inside the compact viewport")
+        XCTAssertLessThanOrEqual(captionFrame.maxY, endFrame.minY,
+                                 "Short AccessibilityL captions must stay cleanly above the Voice control row")
+        XCTAssertLessThan(endFrame.minY - captionFrame.maxY, 160,
+                          "Short AccessibilityL captions must keep balanced spacing above the Voice control row")
+        XCTAssertTrue(largeHistoryToggle.isHittable,
+                      "Earlier caption history toggle must remain hittable at AccessibilityL")
+        XCTAssertLessThanOrEqual(stateFrame.maxY, endFrame.minY,
+                                 "Working must stay cleanly above controls at AccessibilityL")
+        picture("design-voice-weather-large")
+
+        // Expand Show values at AccessibilityL: values grid remains scrollable, Working and compact captions keep
+        // readable room for history + current line(s) above the footer, and toggling CC off/on restores cleanly.
+        largeValues.tap()
+        let expandedValues = element("voice.chart.values")
+        XCTAssertTrue(expandedValues.waitForExistence(timeout: 5),
+                      "Chart values did not expand at AccessibilityL")
+        var expandedPagerFrame = CGRect.zero
+        var expandedStateFrame = CGRect.zero
+        var expandedCompactFrame = CGRect.zero
+        var expandedEndFrame = CGRect.zero
+        _ = waitUntil(timeout: 4) {
+            expandedPagerFrame = largePager.frame
+            expandedStateFrame = largeState.frame
+            expandedCompactFrame = largeCompactScroll.frame
+            expandedEndFrame = largeEnd.frame
+            return expandedPagerFrame.maxY <= expandedStateFrame.minY + 4
+                && expandedCompactFrame.height >= 44
+                && expandedCompactFrame.maxY <= expandedEndFrame.minY + 4
+        }
+        XCTAssertLessThanOrEqual(expandedPagerFrame.maxY, expandedStateFrame.minY + 4,
+                                 "Expanded values pager must not overlap Working at AccessibilityL")
+        XCTAssertGreaterThanOrEqual(expandedCompactFrame.height, 44,
+                                    "Compact caption viewport must keep at least one full readable line below history when values expand at AccessibilityL")
+        XCTAssertLessThanOrEqual(expandedCompactFrame.maxY, expandedEndFrame.minY + 4,
+                                 "Compact captions must stay cleanly above Voice controls when values expand at AccessibilityL")
+        XCTAssertTrue(largeHistoryToggle.isHittable,
+                      "Earlier caption history toggle must remain hittable when values expand at AccessibilityL")
+        assertPagerActionsContainedAndHittable(pager: largePager, values: largeValues, close: largeClose,
+                                              context: "AccessibilityL expanded values")
+        largeScroll.swipeUp()
+        XCTAssertTrue(expandedValues.exists, "Expanded values must remain scrollable at AccessibilityL")
+        picture("design-voice-weather-large-values")
+
+        // Toggle CC off and back on while values are expanded, then collapse back to compact unclipped chart.
+        let ccButton = app.buttons["voice.captions"].firstMatch
+        XCTAssertTrue(ccButton.waitForExistence(timeout: 5), "CC toggle button missing at AccessibilityL")
+        XCTAssertTrue(ccButton.isEnabled, "CC toggle button must be enabled at AccessibilityL")
+        XCTAssertTrue(ccButton.isHittable, "CC toggle button must be hittable in synthetic Voice weather fixture")
+        XCTAssertTrue(ccButton.isSelected, "CC toggle button must start selected when captions are on")
+        ccButton.tap()
+        XCTAssertTrue(
+            waitUntil(timeout: 4) {
+                !largeCaption.exists && !largeCompactScroll.exists && !largeHistoryToggle.exists && !ccButton.isSelected
+            },
+            "Captions and history toggle must hide and CC deselect when toggling CC off at AccessibilityL"
+        )
+        XCTAssertTrue(expandedValues.exists, "Expanded values must stay open when toggling CC off at AccessibilityL")
+        XCTAssertTrue(ccButton.isHittable, "CC toggle button must stay hittable after toggling captions off")
+        ccButton.tap()
+        XCTAssertTrue(
+            waitUntil(timeout: 5) {
+                ccButton.isSelected && largeCaption.exists && largeCompactScroll.exists && largeHistoryToggle.exists
+            },
+            "Captions and history toggle must return when toggling CC back on at AccessibilityL"
+        )
+        XCTAssertGreaterThanOrEqual(largeCompactScroll.frame.height, 44,
+                                    "Compact captions must restore readable height after toggling CC back on at AccessibilityL")
+        XCTAssertLessThanOrEqual(largeCompactScroll.frame.maxY, largeEnd.frame.minY + 4,
+                                 "Restored captions must stay above Voice controls at AccessibilityL")
+        XCTAssertTrue(largeHistoryToggle.isHittable,
+                      "Earlier caption history toggle must remain hittable after toggling CC back on at AccessibilityL")
+        XCTAssertTrue(expandedValues.exists, "Expanded values must remain open after CC off/on round-trip")
+        largeValues.tap()
+        XCTAssertTrue(waitUntil(timeout: 5) { !expandedValues.exists },
+                      "Chart values did not collapse at AccessibilityL")
+        XCTAssertTrue(largeChart.waitForExistence(timeout: 5),
+                      "Hourly forecast chart must remain reachable after collapsing values at AccessibilityL")
+        XCTAssertTrue(largeCaption.exists && largeHistoryToggle.isHittable,
+                      "Captions and history toggle must remain reachable after collapsing values at AccessibilityL")
+    }
+
+    /// Verifies Accessibility Large hourly weather chart with CC off reclaims orb area to keep the chart, axes,
+    /// Working row, pager actions and bottom controls unclipped (#2550).
+    func testVoiceWeatherWindowAccessibilityLargeCaptionsOff() {
+        app.terminate()
+        app.launchArguments = Self.voiceWeatherBaseArguments + [
+            "--screenshot-voice-captions-off",
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL",
+        ]
+        app.launch()
+        XCTAssertTrue(element("voice.panel").waitForExistence(timeout: 30),
+                      "Voice weather window missing at AccessibilityL with CC off")
+        let chart = element("voice.chart.hourly")
+        let scroll = app.scrollViews["voice.panel.scroll"].firstMatch
+        let pager = element("voice.window.pager")
+        let values = element("voice.window.values")
+        let close = element("voice.window.close")
+        let state = element("voice.state")
+        let end = element("voice.end")
+        XCTAssertTrue(chart.waitForExistence(timeout: 5), "Hourly forecast chart missing at AccessibilityL CC off")
+        XCTAssertTrue(scroll.waitForExistence(timeout: 5), "Voice window scroll viewport missing at AccessibilityL CC off")
+        XCTAssertTrue(pager.waitForExistence(timeout: 5), "Voice window pager missing at AccessibilityL CC off")
+        XCTAssertTrue(values.waitForExistence(timeout: 5), "Show values missing at AccessibilityL CC off")
+        XCTAssertTrue(close.waitForExistence(timeout: 5), "Close content missing at AccessibilityL CC off")
+        XCTAssertTrue(state.waitForExistence(timeout: 5), "Working state row missing at AccessibilityL CC off")
+        XCTAssertTrue(end.waitForExistence(timeout: 5), "End control missing at AccessibilityL CC off")
+        XCTAssertFalse(element("voice.captions.current").exists, "Captions must stay hidden at AccessibilityL CC off")
+        var chartFrame = CGRect.zero
+        var scrollFrame = CGRect.zero
+        var pagerFrame = CGRect.zero
+        var stateFrame = CGRect.zero
+        var endFrame = CGRect.zero
+        _ = waitUntil(timeout: 5) {
+            chartFrame = chart.frame
+            scrollFrame = scroll.frame
+            pagerFrame = pager.frame
+            stateFrame = state.frame
+            endFrame = end.frame
+            return chartFrame.height >= 168
+                && chartFrame.minY >= scrollFrame.minY - 1
+                && chartFrame.maxY <= scrollFrame.maxY + 1
+                && chartFrame.maxY <= pagerFrame.minY + 1
+                && stateFrame.maxY <= chartFrame.minY + 4
+                && pagerFrame.maxY <= endFrame.minY + 4
+        }
+        XCTAssertGreaterThanOrEqual(chartFrame.height, 168,
+                                    "Hourly chart must retain full readable height at AccessibilityL CC off")
+        XCTAssertGreaterThanOrEqual(chartFrame.minY, scrollFrame.minY - 1,
+                                    "Chart top must stay inside the initial un-scrolled viewport at AccessibilityL CC off")
+        XCTAssertLessThanOrEqual(chartFrame.maxY, scrollFrame.maxY + 1,
+                                 "Chart plot and bottom x-axis labels must stay unclipped at AccessibilityL CC off")
+        XCTAssertLessThanOrEqual(chartFrame.maxY, pagerFrame.minY + 1,
+                                 "Chart must end cleanly above the pager at AccessibilityL CC off")
+        XCTAssertLessThanOrEqual(stateFrame.maxY, chartFrame.minY + 4,
+                                 "Working state row must stay cleanly above the chart at AccessibilityL CC off")
+        XCTAssertLessThanOrEqual(pagerFrame.maxY, endFrame.minY + 4,
+                                 "Window pager must stay cleanly above Voice controls at AccessibilityL CC off")
+        assertHourlyPlotAndAxesClearance(chart: chart, scroll: scroll, pager: pager, context: "AccessibilityL CC off")
+        assertPagerActionsContainedAndHittable(pager: pager, values: values, close: close, context: "AccessibilityL CC off")
+        picture("design-voice-weather-large-cc-off")
+    }
+
+    private func assertHourlyPlotAndAxesClearance(
+        chart: XCUIElement,
+        scroll: XCUIElement,
+        pager: XCUIElement,
+        context: String
+    ) {
+        let plot = element("voice.chart.hourly.plot")
+        XCTAssertTrue(plot.waitForExistence(timeout: 5), "Rendered hourly plot frame marker missing (\(context))")
+        let plotFrame = plot.frame
+        let chartFrame = chart.frame
+        let scrollFrame = scroll.frame
+        let pagerFrame = pager.frame
+        let leadingGutter = plotFrame.minX - chartFrame.minX
+        let bottomAxisBand = chartFrame.maxY - plotFrame.maxY
+        XCTAssertGreaterThanOrEqual(leadingGutter, 16,
+                                    "Leading y-axis temperature gutter must stay outside the plot (\(context), gutter=\(leadingGutter))")
+        XCTAssertGreaterThanOrEqual(bottomAxisBand, 12,
+                                    "Bottom x-axis time labels must reserve dedicated space below the plot (\(context), band=\(bottomAxisBand))")
+        XCTAssertGreaterThanOrEqual(plotFrame.width, 150,
+                                    "Inner hourly plot width must remain readable after leading gutter (\(context), width=\(plotFrame.width))")
+        XCTAssertGreaterThanOrEqual(plotFrame.height, 100,
+                                    "Inner hourly plot height must remain readable after axis labels (\(context), height=\(plotFrame.height))")
+        XCTAssertLessThanOrEqual(plotFrame.maxY, scrollFrame.maxY + 1,
+                                 "Inner hourly plot must stay unclipped inside scroll viewport (\(context))")
+        XCTAssertLessThanOrEqual(plotFrame.maxY, pagerFrame.minY + 1,
+                                 "Inner hourly plot must end cleanly above pager (\(context))")
+    }
+
+    private func assertPagerActionsContainedAndHittable(
+        pager: XCUIElement,
+        values: XCUIElement?,
+        close: XCUIElement,
+        context: String
+    ) {
+        let pagerFrame = pager.frame
+        let closeFrame = close.frame
+        XCTAssertTrue(close.isHittable, "Close content must be hittable (\(context))")
+        XCTAssertGreaterThanOrEqual(closeFrame.minY, pagerFrame.minY - 2,
+                                    "Close content must stay contained within pager top (\(context))")
+        XCTAssertLessThanOrEqual(closeFrame.maxY, pagerFrame.maxY + 2,
+                                 "Close content must stay contained within pager bottom (\(context))")
+        XCTAssertGreaterThanOrEqual(closeFrame.minX, pagerFrame.minX - 2,
+                                    "Close content must stay contained within pager leading edge (\(context))")
+        XCTAssertLessThanOrEqual(closeFrame.maxX, pagerFrame.maxX + 2,
+                                 "Close content must stay contained within pager trailing edge (\(context))")
+        if let values {
+            let valuesFrame = values.frame
+            XCTAssertTrue(values.isHittable, "Show values must be hittable (\(context))")
+            XCTAssertGreaterThanOrEqual(valuesFrame.minY, pagerFrame.minY - 2,
+                                        "Show values must stay contained within pager top (\(context))")
+            XCTAssertLessThanOrEqual(valuesFrame.maxY, pagerFrame.maxY + 2,
+                                     "Show values must stay contained within pager bottom (\(context))")
+            XCTAssertGreaterThanOrEqual(valuesFrame.minX, pagerFrame.minX - 2,
+                                        "Show values must stay contained within pager leading edge (\(context))")
+            XCTAssertLessThanOrEqual(valuesFrame.maxX, pagerFrame.maxX + 2,
+                                     "Show values must stay contained within pager trailing edge (\(context))")
+            XCTAssertFalse(valuesFrame.intersects(closeFrame),
+                           "Show values and Close content must never overlap (\(context))")
+        }
+    }
+
     /// Pictures for #2455 at the appearance extremes (`--appearance-material`): every setting at 0, every setting at
     /// its top, the most see-through mix (Glass at its top, Frost, Gradient and Glow at 0), and last the primary set,
     /// `device-profile-a`: a saved mix seen on a phone (dark, Glass 100, Frost 10, Gradient 7, Glow full, a custom card
@@ -251,10 +781,12 @@ final class JarvisNavigationUITests: XCTestCase {
         // Every view tab is whole inside the bar's tabs, none cut at their end (#2455).
         let tabs = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Calendar view'")).firstMatch
         XCTAssertTrue(tabs.exists, "The Calendar's view tabs are missing")
+        let tabsFrame = tabs.frame
+        let tabsInset = tabsFrame.insetBy(dx: -1, dy: -1)
         for mode in ["agenda", "days", "month"] {
             let tab = element("calendar.mode.\(mode)").frame
-            XCTAssertTrue(tabs.frame.insetBy(dx: -1, dy: -1).contains(tab),
-                          "The \(mode) tab is cut: \(tab) in \(tabs.frame)")
+            XCTAssertTrue(tabsInset.contains(tab),
+                          "The \(mode) tab is cut: \(tab) in \(tabsFrame)")
         }
         let first = heads.firstMatch.identifier
         // The all-day row is there only while a day shown has an all-day event (#2455): one picture with and one
@@ -284,8 +816,14 @@ final class JarvisNavigationUITests: XCTestCase {
         // The bottom of each view: the last hours scroll clear of the bars, and the view runs on under them.
         scrollToBottom("calendar.days")
         picture("legibility-device-profile-a-calendar-days-bottom")
+        let beforeToday = heads.firstMatch.identifier
         tapElement("calendar.today")
-        XCTAssertTrue(waitUntil(timeout: 3) { heads.firstMatch.identifier == first }, "Today did not bring back today")
+        // Calendar uses Europe/Copenhagen; if the run crosses Copenhagen midnight between opening Calendar and tapping
+        // Today, Today lands on the new day rather than `first`.
+        XCTAssertTrue(waitUntil(timeout: 3) {
+            let current = heads.firstMatch.identifier
+            return current != beforeToday && (current == first || current == self.copenhagenDayIdentifier(Date()))
+        }, "Today did not bring back today")
         for mode in ["agenda", "month"] {
             tapElement("calendar.mode.\(mode)")
             _ = waitUntil(timeout: 2) { false }
@@ -298,19 +836,1200 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertTrue(moreSheet.waitForExistence(timeout: 5), "More did not open from Calendar")
         _ = waitUntil(timeout: 1) { false }
         let middle = element("navigation.health")
-        XCTAssertEqual(middle.frame.midY, bounds.midY, accuracy: 4,
-                       "More did not open on its middle title at the centre of the screen: \(middle.frame) in \(bounds)")
+        let middleFrame = middle.frame
+        XCTAssertEqual(middleFrame.midY, bounds.midY, accuracy: 4,
+                       "More did not open on its middle title at the centre of the screen: \(middleFrame) in \(bounds)")
         XCTAssertTrue(element("navigation.calendar").label.hasSuffix("current page"), "The current page is not marked")
         // The accent light stays inside its own row (#2455): where the row above begins, the strip behind the title
         // is as dark as the same strip far from the light.
         let shot = XCUIScreen.main.screenshot()
-        let edge = middle.frame.midY - 32 // half the wheel's 64 pt row pitch
-        let lit = meanLuma(at: CGRect(x: middle.frame.minX + 10, y: edge - 2, width: 160, height: 4), in: shot)
+        let edge = middleFrame.midY - 32 // half the wheel's 64 pt row pitch
+        let lit = meanLuma(at: CGRect(x: middleFrame.minX + 10, y: edge - 2, width: 160, height: 4), in: shot)
         let plain = meanLuma(at: CGRect(x: bounds.maxX - 130, y: edge - 2, width: 100, height: 4), in: shot)
         XCTAssertLessThan(abs(lit - plain), 0.04, "The accent light reaches the row above: \(lit) against \(plain)")
         picture("legibility-device-profile-a-wheel-from-calendar")
         tapIcon("more")
         _ = waitUntil(timeout: 3) { !self.moreSheet.exists }
+    }
+
+    /// Real-tap regression for Proactive Settings consolidation (#2498): navigates via the normal screens without
+    /// `--screenshot-x-watches`, opens People and topics on X even with X source off in fixture, opens Add person
+    /// or topic, returns via Back to Proactive > Settings, and checks Usage > Edit limits and Settings search.
+    func testProactiveSettingsAndXWatchNavigation() {
+        launch(["--ui-test-navigation", "--ui-test-today"])
+        XCTAssertTrue(screen(.today).waitForExistence(timeout: 15), "Home did not appear after launch")
+        openFromWheel("navigation.proactive", picture: nil)
+        XCTAssertTrue(screen(.proactive).waitForExistence(timeout: 15), "Proactive did not open from More")
+        XCTAssertTrue(element("proactive.status").waitForExistence(timeout: 15), "Proactive Log summary is missing")
+        XCTAssertTrue(element("proactive.filter").waitForExistence(timeout: 5), "Filter must sit in the top-right header")
+        XCTAssertTrue(element("proactive.refresh").waitForExistence(timeout: 5), "Refresh must sit in the top-right header")
+        XCTAssertFalse(element("proactive.settings").exists, "Redundant Settings shortcut row must be removed from Log")
+
+        tapElement("proactive.tab.settings")
+        XCTAssertTrue(element("proactive.settings.tab").waitForExistence(timeout: 10),
+                      "Proactive Settings tab did not open from floating bar")
+        XCTAssertTrue(element("proactive.xWatch.open").waitForExistence(timeout: 10),
+                      "People and topics on X row must be visible even when X source is off")
+
+        tapElement("proactive.xWatch.open")
+        XCTAssertTrue(element("proactive.xWatch.add").waitForExistence(timeout: 10),
+                      "X updates view did not open with Add person or topic")
+        XCTAssertTrue(element("proactive.xWatch.sample-person").waitForExistence(timeout: 5),
+                      "X updates view did not load existing watches")
+        tapElement("proactive.xWatch.add")
+        XCTAssertTrue(element("proactive.xWatch.interest").waitForExistence(timeout: 5),
+                      "Add person or topic editor did not open")
+        let cancel = app.buttons["Cancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5), "Cancel button missing in Add person or topic")
+        cancel.tap()
+        XCTAssertTrue(waitUntil(timeout: 5) { !self.element("proactive.xWatch.interest").exists },
+                      "Add person or topic editor did not close")
+
+        tapElement("proactive.xWatch.back")
+        XCTAssertTrue(element("proactive.settings.tab").waitForExistence(timeout: 5),
+                      "Back from X updates must return to Proactive > Settings")
+        XCTAssertTrue(element("proactive.xWatch.open").waitForExistence(timeout: 5),
+                      "People and topics on X row must stay visible after returning from X updates")
+
+        // Usage > GitHub > Edit limits opens Proactive > Settings directly.
+        openFromWheel("navigation.usage", picture: nil)
+        XCTAssertTrue(screen(.usage).waitForExistence(timeout: 15), "Usage did not open")
+        let githubTab = app.buttons["GitHub"]
+        XCTAssertTrue(githubTab.waitForExistence(timeout: 10), "Usage GitHub tab missing")
+        githubTab.tap()
+        let editLimits = element("usage.proactiveSettings")
+        for _ in 0..<4 where !editLimits.exists || !editLimits.isHittable {
+            app.swipeUp(velocity: .fast)
+        }
+        XCTAssertTrue(editLimits.waitForExistence(timeout: 5), "Usage Edit limits row missing")
+        tapElement("usage.proactiveSettings")
+        XCTAssertTrue(screen(.proactive).waitForExistence(timeout: 10), "Edit limits must open Proactive")
+        XCTAssertTrue(element("proactive.settings.tab").waitForExistence(timeout: 10),
+                      "Edit limits must land on Proactive > Settings")
+
+        // General Settings has no duplicate Proactive or Location pages, and Search redirects to Proactive > Settings.
+        tapIcon("more")
+        XCTAssertTrue(moreSheet.waitForExistence(timeout: 5), "More did not open for Settings check")
+        openSettings("proactive-single-home")
+        tapElement("settings.group.jarvis")
+        XCTAssertTrue(element("settings.row.instructions").waitForExistence(timeout: 5), "Jarvis group did not expand")
+        XCTAssertFalse(element("settings.row.proactive").exists, "Duplicate Proactive row must not appear in Settings")
+        tapElement("settings.group.phone")
+        XCTAssertTrue(element("settings.row.appearance").waitForExistence(timeout: 5), "Phone group did not expand")
+        XCTAssertFalse(element("settings.row.location").exists, "Duplicate Location row must not appear in Settings")
+
+        let searchField = element("settings.search")
+        XCTAssertTrue(searchField.waitForExistence(timeout: 5), "Settings search field missing")
+        searchField.tap()
+        searchField.typeText("proactive")
+        XCTAssertTrue(element("settings.row.proactiveRedirect").waitForExistence(timeout: 5),
+                      "Settings search must redirect proactive queries to Proactive > Settings")
+        tapElement("settings.row.proactiveRedirect")
+        XCTAssertTrue(screen(.proactive).waitForExistence(timeout: 10), "Settings redirect must open Proactive")
+        XCTAssertTrue(element("proactive.settings.tab").waitForExistence(timeout: 10),
+                      "Settings redirect must land on Proactive > Settings")
+    }
+
+    /// Proactive > Settings and People and topics on X remain reachable when Log/Checks fail to load.
+    func testProactiveSettingsReachableWhenLogFails() {
+        launch(["--ui-test-navigation", "--ui-test-today", "--ui-test-insights=error"])
+        XCTAssertTrue(screen(.today).waitForExistence(timeout: 15), "Home did not appear after launch")
+        openFromWheel("navigation.proactive", picture: nil)
+        XCTAssertTrue(screen(.proactive).waitForExistence(timeout: 15), "Proactive did not open from More")
+        XCTAssertTrue(element("proactive.error").waitForExistence(timeout: 15), "Proactive Log error state did not appear")
+
+        tapElement("proactive.tab.settings")
+        XCTAssertTrue(element("proactive.settings.tab").waitForExistence(timeout: 10),
+                      "Proactive Settings tab must remain reachable when Log fails")
+        XCTAssertTrue(element("proactive.xWatch.open").waitForExistence(timeout: 10),
+                      "People and topics on X must remain reachable when Proactive reads fail")
+
+        tapElement("proactive.xWatch.open")
+        XCTAssertTrue(element("proactive.xWatch.add").waitForExistence(timeout: 10),
+                      "X updates must still open from Proactive > Settings when Proactive reads fail")
+        tapElement("proactive.xWatch.back")
+        XCTAssertTrue(element("proactive.settings.tab").waitForExistence(timeout: 5),
+                      "Back from X updates must return to Proactive > Settings")
+    }
+
+    /// Verifies the Notes floating Back and unified open-note editor across Notes and Home (#2498 / #2530):
+    /// 1. Nested folders show one floating Back on the left above the Notes bar (none at root, no duplicate chevron)
+    ///    and step up one folder level at a time.
+    /// 2. Opening the SAME synthetic saved long pinned note (`Work/Projects/long-handbook.md`) from Notes and from Home
+    ///    presents the same compact header (`note.location` + `note.freshness`, no generic `"Notes"` heading, no top
+    ///    `sheet.cancel`, no persistent `editor.linkedNotes` row), the same single-row Back + formatting + Pin/More
+    ///    chrome, keyboard-up/down transitions, end scroll clearance, and Linked notes / Move to folder via More.
+    /// 3. Opening from Home preserves clean Back return, dirty Keep editing / Discard confirmation, and explicit Save.
+    func testNotesFloatingBackAndEditorToolbar() {
+        launch([
+            "--ui-test-navigation", "--ui-test-today",
+            "--screenshot-notes-fixture", "--screenshot-notes-pinned",
+            "--appearance-material=device-profile-a",
+        ])
+        let bounds = app.frame
+
+        // 1. Notes Library root vs nested folders: floating Back above the Notes bar on the left, none at root.
+        // Opening Notes also refreshes the fixture's pinned note preferences into JarvisSharedNotes for Home.
+        openFromWheel("navigation.notes", picture: nil)
+        guard screen(.notes).waitForExistence(timeout: 15) else {
+            attachTree("notes-not-open")
+            XCTFail("Notes did not open from More")
+            return
+        }
+        let notesScroll = element("notes.scroll")
+        guard notesScroll.waitForExistence(timeout: 15) else {
+            attachTree("notes-scroll-missing")
+            XCTFail("Notes list did not load")
+            return
+        }
+        XCTAssertFalse(element("notes.folder.up").exists, "Folder Back must not appear at the vault root")
+        XCTAssertTrue(element("notes.tags").waitForExistence(timeout: 5), "Tags button must appear at the vault root")
+        XCTAssertTrue(element("notes.plus").waitForExistence(timeout: 5), "Floating + must appear on Notes")
+
+        guard revealAndTapNotesRow("notes.folder.Work", in: notesScroll, bounds: bounds) else { return }
+        guard element("notes.folder.Work/Projects").waitForExistence(timeout: 10) else {
+            attachTree("work-folder-did-not-open")
+            XCTFail("Work folder did not open. \(notesListDiagnostics(scroll: notesScroll))")
+            return
+        }
+        guard revealAndTapNotesRow("notes.folder.Work/Projects", in: notesScroll, bounds: bounds) else { return }
+        guard element("notes.note.Work/Projects/release.md").waitForExistence(timeout: 10) else {
+            attachTree("work-projects-did-not-open")
+            XCTFail("Nested Work/Projects folder did not open. \(notesListDiagnostics(scroll: notesScroll))")
+            return
+        }
+
+        let folderBackMatches = app.buttons.matching(identifier: "notes.folder.up")
+        XCTAssertEqual(folderBackMatches.count, 1, "Nested folder must show exactly one Back button (no duplicate chevron)")
+        let folderBack = element("notes.folder.up")
+        let plusButton = element("notes.plus")
+        let notesTab = element("notes.tab.notes")
+        XCTAssertFalse(element("notes.tags").exists, "Root Tags button must not appear inside a nested folder")
+        XCTAssertLessThan(folderBack.frame.midX, bounds.midX, "Folder Back must sit on the left: \(folderBack.frame)")
+        XCTAssertLessThanOrEqual(folderBack.frame.maxY, notesTab.frame.minY + 1,
+                                 "Folder Back must float above the Notes bar: \(folderBack.frame) vs \(notesTab.frame)")
+        XCTAssertEqual(folderBack.frame.midY, plusButton.frame.midY, accuracy: 6,
+                       "Folder Back and + must align on the row above the Notes bar")
+        XCTAssertFalse(folderBack.frame.intersects(plusButton.frame), "Folder Back and + must not overlap")
+        picture("notes-nested-folder-back")
+
+        // 2. Pushed long pinned note (`JarvisNotePageView`): compact header, single-row Back + formatting + Pin/More
+        // just above the bottom tab bar, end clearance on scroll, keyboard-up/down, and Linked notes via More.
+        let longNotePath = "Work/Projects/long-handbook.md"
+        guard revealAndTapNotesRow("notes.note.\(longNotePath)", in: notesScroll, bounds: bounds) else { return }
+        guard verifyOpenNoteSurface(route: "notes", expectedLocation: "long-handbook.md", expectedLinkCount: 2,
+                                    aboveTabBar: true, bounds: bounds) else { return }
+
+        tapElement("note.back")
+        guard element("notes.note.Work/Projects/release.md").waitForExistence(timeout: 10) else {
+            attachTree("note-back-to-folder-failed")
+            XCTFail("Open-note Back must return to the nested folder the note was opened from. \(notesListDiagnostics(scroll: notesScroll))")
+            return
+        }
+
+        // Step up one folder at a time: Work/Projects -> Work -> root (Back disappears).
+        tapElement("notes.folder.up")
+        guard element("notes.folder.Work/Projects").waitForExistence(timeout: 5) else {
+            attachTree("folder-back-to-work-failed")
+            XCTFail("Folder Back must move up one level to Work. \(notesListDiagnostics(scroll: notesScroll))")
+            return
+        }
+        XCTAssertTrue(element("notes.folder.up").exists, "Folder Back must stay visible in Work")
+        tapElement("notes.folder.up")
+        XCTAssertTrue(waitUntil(timeout: 5) { !self.element("notes.folder.up").exists },
+                      "Folder Back must disappear once back at the vault root")
+        XCTAssertTrue(element("notes.tags").waitForExistence(timeout: 5), "Tags button must return at the vault root")
+
+        // 3. Return to Home and open the EXACT SAME pinned long note (`JarvisNoteEditSheet`).
+        tapIcon("today")
+        guard screen(.today).waitForExistence(timeout: 10) else {
+            attachTree("home-not-reopened")
+            XCTFail("Home did not reopen from Notes")
+            return
+        }
+        let homeScroll = element("today.list")
+        guard homeScroll.waitForExistence(timeout: 10) else {
+            attachTree("home-scroll-missing")
+            XCTFail("Home scroll container did not appear")
+            return
+        }
+        let pinnedIdentifier = "today.pin.\(longNotePath)"
+        let pinnedTile = revealPinnedTile(pinnedIdentifier, in: homeScroll, bounds: bounds)
+        guard pinnedTile.waitForExistence(timeout: 10), pinnedTile.isHittable else {
+            attachTree("home-pinned-note-missing")
+            XCTFail("Synthetic pinned long note tile missing or not hittable on Home (exists=\(pinnedTile.exists), hittable=\(pinnedTile.isHittable), frame=\(pinnedTile.frame))")
+            return
+        }
+        XCTAssertTrue(pinnedTile.label.localizedCaseInsensitiveContains("Synthetic long handbook"),
+                      "Synthetic pinned note tile must be populated with its note title: \(pinnedTile.label)")
+        pinnedTile.tap()
+
+        guard verifyOpenNoteSurface(route: "home", expectedLocation: "long-handbook.md", expectedLinkCount: 2,
+                                    aboveTabBar: false, bounds: bounds) else { return }
+        let baselineBodies = editorBodyTexts()
+        XCTAssertFalse(baselineBodies.isEmpty, "Note body editor must expose baseline text")
+        XCTAssertTrue(baselineBodies.joined(separator: "\n").contains("Section 1: Synthetic rollout check"),
+                      "Opened pinned note must show its synthetic body text")
+        XCTAssertFalse(element("sheet.confirm").exists,
+                       "Clean open note from Home must not show an extra Save button until edited")
+
+        // Untouched Back dismisses cleanly back to Home without prompting.
+        let noteToolbar = element("note.toolbar")
+        tapElement("note.back")
+        XCTAssertTrue(waitUntil(timeout: 5) { !noteToolbar.exists && self.screen(.today).exists },
+                      "Clean Back in Home open-note editor must return to Home")
+
+        // Dirty edit: Keep editing preserves the draft, Discard returns without persisting, Save persists.
+        let reopenPinnedTile = revealPinnedTile(pinnedIdentifier, in: homeScroll, bounds: bounds)
+        XCTAssertTrue(reopenPinnedTile.isHittable, "Pinned note tile must remain hittable before dirty edit")
+        reopenPinnedTile.tap()
+        let noteBody = app.textViews.matching(identifier: "editor.body").firstMatch
+        XCTAssertTrue(noteToolbar.waitForExistence(timeout: 10), "Home open-note editor did not reopen")
+        XCTAssertTrue(noteBody.waitForExistence(timeout: 5), "Note body missing on reopen")
+
+        noteBody.tap()
+        let hideKeyboard = element("note.keyboard.hide")
+        XCTAssertTrue(hideKeyboard.waitForExistence(timeout: 8), "Keyboard bar missing when editing from Home")
+        noteBody.typeText(" [draft]")
+        XCTAssertTrue(waitUntil(timeout: 5) { self.editorBodyTexts() != baselineBodies },
+                      "Typing into the body must update the open-note text")
+        let saveButton = element("sheet.confirm")
+        XCTAssertTrue(saveButton.waitForExistence(timeout: 5),
+                      "Explicit Save must appear on the keyboard bar once dirty")
+        hideKeyboard.tap()
+        let noteBack = element("note.back")
+        XCTAssertTrue(noteBack.waitForExistence(timeout: 8), "Single-row Back did not return after hiding keyboard")
+        XCTAssertTrue(noteToolbar.waitForExistence(timeout: 8), "Single-row toolbar did not return after hiding keyboard")
+        XCTAssertTrue(saveButton.waitForExistence(timeout: 5),
+                      "Explicit Save must stay visible on the single bottom row while dirty")
+        XCTAssertEqual(noteBack.frame.midY, saveButton.frame.midY, accuracy: 6,
+                       "Explicit Save must align on the same bottom row as Back and toolbar")
+        XCTAssertFalse(noteToolbar.frame.intersects(saveButton.frame),
+                       "Explicit Save must not overlap the formatting toolbar")
+        let dirtyBodies = editorBodyTexts()
+        XCTAssertTrue(dirtyBodies.joined(separator: "\n").contains("[draft]"),
+                      "Typed edit must be present in the body: \(dirtyBodies)")
+        picture("home-pinned-note-dirty")
+
+        tapElement("note.back")
+        let keepEditing = app.buttons["Keep editing"]
+        let discard = app.buttons["Discard"]
+        XCTAssertTrue(keepEditing.waitForExistence(timeout: 5), "Dirty Back must offer Keep editing")
+        XCTAssertTrue(discard.exists, "Dirty Back must offer Discard")
+        keepEditing.tap()
+        XCTAssertTrue(waitUntil(timeout: 5) { !keepEditing.exists }, "Discard sheet did not close on Keep editing")
+        XCTAssertTrue(noteToolbar.exists, "Keep editing must leave the open-note editor open with the draft")
+        XCTAssertEqual(editorBodyTexts(), dirtyBodies, "Keep editing must preserve the unsaved body text")
+
+        tapElement("note.back")
+        XCTAssertTrue(discard.waitForExistence(timeout: 5), "Second dirty Back must still confirm discard")
+        discard.tap()
+        XCTAssertTrue(waitUntil(timeout: 5) { !noteToolbar.exists && self.screen(.today).exists },
+                      "Confirming Discard must return to Home")
+
+        // Reopening confirms Discard did not persist the edit; explicit Save persists and returns cleanly.
+        let verifyTile = revealPinnedTile(pinnedIdentifier, in: homeScroll, bounds: bounds)
+        XCTAssertTrue(verifyTile.isHittable, "Pinned note tile must remain hittable after Discard")
+        verifyTile.tap()
+        XCTAssertTrue(noteToolbar.waitForExistence(timeout: 10), "Home open-note editor did not reopen after Discard")
+        XCTAssertTrue(noteBody.waitForExistence(timeout: 5), "Note body missing after Discard")
+        XCTAssertEqual(editorBodyTexts(), baselineBodies, "Discarded edit must not persist when reopening the note")
+        XCTAssertFalse(saveButton.exists, "Clean note reopened after Discard must not show Save")
+
+        noteBody.tap()
+        XCTAssertTrue(hideKeyboard.waitForExistence(timeout: 8), "Keyboard bar missing before explicit Save")
+        noteBody.typeText(" [saved]")
+        XCTAssertTrue(saveButton.waitForExistence(timeout: 5), "Save checkmark missing after typing before Save")
+        hideKeyboard.tap()
+        XCTAssertTrue(saveButton.waitForExistence(timeout: 5), "Save checkmark missing on bottom row before Save")
+        saveButton.tap()
+        XCTAssertTrue(waitUntil(timeout: 8) { !noteToolbar.exists && self.screen(.today).exists },
+                      "Explicit Save must persist the Home edit and return to Home")
+
+        let savedTile = revealPinnedTile(pinnedIdentifier, in: homeScroll, bounds: bounds)
+        XCTAssertTrue(savedTile.isHittable, "Pinned note tile must remain hittable after Save")
+        savedTile.tap()
+        XCTAssertTrue(noteToolbar.waitForExistence(timeout: 10), "Home open-note editor did not reopen after Save")
+        XCTAssertTrue(noteBody.waitForExistence(timeout: 5), "Note body missing after Save")
+        XCTAssertTrue(editorBodyTexts().joined(separator: "\n").contains("[saved]"),
+                      "Explicitly saved edit must persist when reopening the note")
+        XCTAssertFalse(saveButton.exists, "Saved note must reopen clean without Save")
+        tapElement("note.back")
+        XCTAssertTrue(waitUntil(timeout: 5) { !noteToolbar.exists && self.screen(.today).exists },
+                      "Saved note must dismiss cleanly on Back")
+        XCTAssertFalse(discard.exists, "Clean Back after Save must not show a discard confirmation")
+    }
+
+    @discardableResult
+    private func verifyOpenNoteSurface(route: String, expectedLocation: String, expectedLinkCount: Int,
+                                       aboveTabBar: Bool, bounds: CGRect) -> Bool {
+        let noteLocation = element("note.location")
+        let noteFreshness = element("note.freshness")
+        let noteBack = element("note.back")
+        let noteToolbar = element("note.toolbar")
+        let notePin = element("note.pin")
+        let noteMore = element("note.more")
+        let noteScroll = element("note.scroll")
+        let noteBody = app.textViews.matching(identifier: "editor.body").firstMatch
+
+        guard noteLocation.waitForExistence(timeout: 10),
+              noteBack.waitForExistence(timeout: 10),
+              noteToolbar.waitForExistence(timeout: 10),
+              noteScroll.waitForExistence(timeout: 10),
+              noteBody.waitForExistence(timeout: 10) else {
+            attachTree("\(route)-open-note-prerequisites-missing")
+            XCTFail("[\(route)] Open-note surface did not appear (location=\(noteLocation.exists), back=\(noteBack.exists), toolbar=\(noteToolbar.exists), scroll=\(noteScroll.exists), body=\(noteBody.exists))")
+            return false
+        }
+        XCTAssertTrue(noteLocation.label.contains(expectedLocation),
+                      "[\(route)] Header location must show file path: \(noteLocation.label)")
+        XCTAssertTrue(noteFreshness.waitForExistence(timeout: 10), "[\(route)] Header freshness missing")
+        XCTAssertTrue(notePin.waitForExistence(timeout: 10), "[\(route)] Pin action missing in open-note bottom bar")
+        XCTAssertTrue(noteMore.waitForExistence(timeout: 10), "[\(route)] More menu missing in open-note bottom bar")
+
+        // Old divergent modal chrome must not reappear on either route.
+        XCTAssertFalse(element("sheet.cancel").exists, "[\(route)] Duplicate top Close (sheet.cancel) must not exist")
+        XCTAssertFalse(element("editor.linkedNotes").exists, "[\(route)] Persistent Linked notes bar must not exist")
+        XCTAssertFalse(element("editor.back").exists, "[\(route)] Separate floating editor.back must not exist")
+        XCTAssertEqual(app.buttons.matching(identifier: "note.back").count, 1,
+                       "[\(route)] Open note must expose exactly one Back button")
+
+        // Back aligns on the same low row as the toolbar and Pin/More.
+        let backFrame = noteBack.frame
+        let toolbarFrame = noteToolbar.frame
+        let pinFrame = notePin.frame
+        let moreFrame = noteMore.frame
+        XCTAssertLessThan(backFrame.midX, bounds.midX, "[\(route)] Open-note Back must sit on the left: \(backFrame)")
+        XCTAssertEqual(backFrame.midY, toolbarFrame.midY, accuracy: 6,
+                       "[\(route)] Back must align on the same row as the formatting toolbar: \(backFrame) vs \(toolbarFrame)")
+        XCTAssertEqual(backFrame.midY, pinFrame.midY, accuracy: 6,
+                       "[\(route)] Back must align with Pin: \(backFrame) vs \(pinFrame)")
+        XCTAssertEqual(backFrame.midY, moreFrame.midY, accuracy: 6,
+                       "[\(route)] Back must align with More: \(backFrame) vs \(moreFrame)")
+        XCTAssertFalse(backFrame.intersects(toolbarFrame),
+                       "[\(route)] Back must not overlap the formatting toolbar: \(backFrame) vs \(toolbarFrame)")
+        if aboveTabBar {
+            let tabTodayFrame = navButton("today").frame
+            XCTAssertLessThanOrEqual(backFrame.maxY, tabTodayFrame.minY + 2,
+                                     "[\(route)] Back must sit above the bottom tab bar: \(backFrame) vs \(tabTodayFrame)")
+            XCTAssertLessThanOrEqual(tabTodayFrame.minY - toolbarFrame.maxY, 24,
+                                     "[\(route)] Toolbar must sit close above the bottom tab bar: \(toolbarFrame) vs \(tabTodayFrame)")
+        }
+        let toolbarInset = toolbarFrame.insetBy(dx: -2, dy: -2)
+        XCTAssertTrue(toolbarInset.contains(pinFrame),
+                      "[\(route)] Pin must sit inside the open-note toolbar: \(pinFrame) in \(toolbarFrame)")
+        XCTAssertTrue(toolbarInset.contains(moreFrame),
+                      "[\(route)] More must sit inside the open-note toolbar: \(moreFrame) in \(toolbarFrame)")
+        for tool in ["note.tool.undo", "note.tool.redo", "note.tool.linkNote"] {
+            let button = element(tool)
+            XCTAssertTrue(button.exists, "[\(route)] Formatting tool \(tool) must be available with keyboard down")
+            let buttonFrame = button.frame
+            XCTAssertTrue(toolbarInset.contains(buttonFrame),
+                          "[\(route)] Formatting tool \(tool) must stay inside note.toolbar: \(buttonFrame) in \(toolbarFrame)")
+        }
+        picture("\(route)-open-note-back")
+
+        // Scroll to the end of the long dark note and verify bottom end clearance above the single-row toolbar.
+        let initialBodyFrame = noteBody.frame
+        let initialBodyMaxY = initialBodyFrame.maxY
+        XCTAssertFalse(initialBodyFrame.isEmpty, "[\(route)] Initial note body frame must be valid before scrolling")
+        XCTAssertFalse(toolbarFrame.isEmpty, "[\(route)] Initial open-note toolbar frame must be valid before scrolling")
+        XCTAssertGreaterThan(initialBodyMaxY, toolbarFrame.minY,
+                             "[\(route)] Synthetic long note must overflow the initial viewport before scrolling")
+        for _ in 0..<12 {
+            let currentBodyFrame = noteBody.frame
+            if !currentBodyFrame.isEmpty {
+                let currentToolbarFrame = noteToolbar.frame
+                if !currentToolbarFrame.isEmpty && currentBodyFrame.maxY <= currentToolbarFrame.minY + 2 {
+                    break
+                }
+            }
+            noteScroll.swipeUp()
+        }
+        let scrolledBodyFrame = noteBody.frame
+        let scrolledToolbarFrame = noteToolbar.frame
+        XCTAssertFalse(scrolledBodyFrame.isEmpty, "[\(route)] Final note body frame must be valid")
+        XCTAssertFalse(scrolledToolbarFrame.isEmpty, "[\(route)] Final open-note toolbar frame must be valid")
+        XCTAssertLessThan(scrolledBodyFrame.maxY, initialBodyMaxY - 120, "[\(route)] Long note must scroll cleanly")
+        XCTAssertLessThanOrEqual(scrolledBodyFrame.maxY, scrolledToolbarFrame.minY + 2,
+                                 "[\(route)] Final note line must scroll clear above the bottom toolbar: \(scrolledBodyFrame) vs \(scrolledToolbarFrame)")
+        picture("\(route)-open-note-scrolled-end")
+
+        // Keyboard up: focusing the body swaps smoothly to the keyboard bar; Hide keyboard restores the single-row bar.
+        noteBody.tap()
+        let hideKeyboard = element("note.keyboard.hide")
+        XCTAssertTrue(hideKeyboard.waitForExistence(timeout: 8), "[\(route)] Keyboard bar Hide button missing when editing")
+        XCTAssertTrue(element("note.tool.undo").exists, "[\(route)] Formatting tools must stay available with keyboard up")
+        picture("\(route)-open-note-keyboard-up")
+        hideKeyboard.tap()
+        XCTAssertTrue(noteBack.waitForExistence(timeout: 8), "[\(route)] Single-row Back did not return after hiding keyboard")
+        XCTAssertTrue(noteToolbar.waitForExistence(timeout: 8), "[\(route)] Single-row toolbar did not return after hiding keyboard")
+        XCTAssertEqual(noteBack.frame.midY, noteToolbar.frame.midY, accuracy: 6,
+                       "[\(route)] Back must stay aligned with toolbar after dismissing keyboard")
+
+        // Linked notes (with count) and Move to folder remain accessible via More without a persistent bar.
+        // Require BOTH the identifier and the localized count so an unloaded graph cannot pass on identifier alone.
+        noteMore.tap()
+        let expectedLinksLabel = "Linked notes (\(expectedLinkCount))"
+        let linksMenuItem = app.buttons.matching(
+            NSPredicate(format: "identifier == 'note.more.links' AND label CONTAINS %@", expectedLinksLabel)
+        ).firstMatch
+        let moveMenuItem = app.buttons.matching(NSPredicate(format: "label == 'Move to folder'")).firstMatch
+        XCTAssertTrue(linksMenuItem.waitForExistence(timeout: 5),
+                      "[\(route)] \(expectedLinksLabel) (identifier note.more.links) must appear in More once graph loads")
+        XCTAssertTrue(moveMenuItem.exists, "[\(route)] Move to folder must remain accessible in More")
+        linksMenuItem.tap()
+        let connectionsSheet = element("connections.sheet")
+        XCTAssertTrue(connectionsSheet.waitForExistence(timeout: 8), "[\(route)] Linked notes sheet did not open")
+        let connectionsDone = element("connections.done")
+        XCTAssertTrue(connectionsDone.waitForExistence(timeout: 5), "[\(route)] Linked notes Done button missing")
+        connectionsDone.tap()
+        XCTAssertTrue(waitUntil(timeout: 5) { !connectionsSheet.exists }, "[\(route)] Linked notes sheet did not close")
+        return true
+    }
+
+    /// Verifies the unified open-note single-row Back + frosted formatting + Pin/More toolbar under large Dynamic Type
+    /// and Appearance material settings over the SAME long dark synthetic pinned note opened from BOTH Notes and Home.
+    func testNotesOpenNoteToolbarLargeTextAndAppearance() {
+        launch([
+            "--ui-test-navigation", "--ui-test-today",
+            "--screenshot-notes-fixture", "--screenshot-notes-pinned",
+            "--appearance-material=device-profile-a",
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL",
+        ])
+        let bounds = app.frame
+        let longNotePath = "Work/Projects/long-handbook.md"
+
+        openFromWheel("navigation.notes", picture: nil)
+        guard screen(.notes).waitForExistence(timeout: 15) else {
+            attachTree("notes-xl-not-open")
+            XCTFail("Notes did not open from More")
+            return
+        }
+        let notesScroll = element("notes.scroll")
+        guard notesScroll.waitForExistence(timeout: 15) else {
+            attachTree("notes-xl-scroll-missing")
+            XCTFail("Notes list did not load")
+            return
+        }
+        guard revealAndTapNotesRow("notes.folder.Work", in: notesScroll, bounds: bounds) else { return }
+        guard element("notes.folder.Work/Projects").waitForExistence(timeout: 10) else {
+            attachTree("work-folder-xl-did-not-open")
+            XCTFail("Work folder did not open at large text. \(notesListDiagnostics(scroll: notesScroll))")
+            return
+        }
+        guard revealAndTapNotesRow("notes.folder.Work/Projects", in: notesScroll, bounds: bounds) else { return }
+        guard element("notes.note.\(longNotePath)").waitForExistence(timeout: 10) else {
+            attachTree("long-note-xl-missing")
+            XCTFail("Synthetic long note did not appear in Work/Projects at large text. \(notesListDiagnostics(scroll: notesScroll))")
+            return
+        }
+        guard revealAndTapNotesRow("notes.note.\(longNotePath)", in: notesScroll, bounds: bounds) else { return }
+        guard verifyLargeTextOpenNoteChrome(route: "notes", aboveTabBar: true, bounds: bounds) else { return }
+
+        tapElement("note.back")
+        guard element("notes.note.Work/Projects/release.md").waitForExistence(timeout: 10) else {
+            attachTree("note-back-xl-failed")
+            XCTFail("Open-note Back must return to Work/Projects at large text. \(notesListDiagnostics(scroll: notesScroll))")
+            return
+        }
+        tapIcon("today")
+        guard screen(.today).waitForExistence(timeout: 10) else {
+            attachTree("home-xl-not-open")
+            XCTFail("Home did not open at large text")
+            return
+        }
+        let homeScroll = element("today.list")
+        guard homeScroll.waitForExistence(timeout: 10) else {
+            attachTree("home-xl-list-missing")
+            XCTFail("Home list missing at large text")
+            return
+        }
+        let pinnedTile = revealPinnedTile("today.pin.\(longNotePath)", in: homeScroll, bounds: bounds)
+        guard pinnedTile.waitForExistence(timeout: 10), pinnedTile.isHittable else {
+            attachTree("home-xl-pinned-missing")
+            XCTFail("Pinned long note missing or not hittable on Home at large text (exists=\(pinnedTile.exists), hittable=\(pinnedTile.isHittable), frame=\(pinnedTile.frame))")
+            return
+        }
+        pinnedTile.tap()
+        _ = verifyLargeTextOpenNoteChrome(route: "home", aboveTabBar: false, bounds: bounds)
+    }
+
+    @discardableResult
+    private func verifyLargeTextOpenNoteChrome(route: String, aboveTabBar: Bool, bounds: CGRect) -> Bool {
+        let noteLocation = element("note.location")
+        let noteBack = element("note.back")
+        let noteToolbar = element("note.toolbar")
+        let notePin = element("note.pin")
+        let noteMore = element("note.more")
+        let noteScroll = element("note.scroll")
+        let noteBody = app.textViews.matching(identifier: "editor.body").firstMatch
+        guard noteLocation.waitForExistence(timeout: 10),
+              noteBack.waitForExistence(timeout: 10),
+              noteToolbar.waitForExistence(timeout: 10),
+              notePin.waitForExistence(timeout: 10),
+              noteMore.waitForExistence(timeout: 10),
+              noteScroll.waitForExistence(timeout: 10),
+              noteBody.waitForExistence(timeout: 10) else {
+            attachTree("\(route)-open-note-xl-prerequisites-missing")
+            XCTFail("[\(route)] Open-note chrome missing at large text (location=\(noteLocation.exists), back=\(noteBack.exists), toolbar=\(noteToolbar.exists), pin=\(notePin.exists), more=\(noteMore.exists), scroll=\(noteScroll.exists), body=\(noteBody.exists))")
+            return false
+        }
+        XCTAssertFalse(element("sheet.cancel").exists, "[\(route)] Top Close must not appear at large text")
+        XCTAssertFalse(element("editor.linkedNotes").exists, "[\(route)] Persistent Linked notes bar must not appear at large text")
+        let backFrame = noteBack.frame
+        let toolbarFrame = noteToolbar.frame
+        let pinFrame = notePin.frame
+        let moreFrame = noteMore.frame
+        XCTAssertLessThan(backFrame.midX, bounds.midX, "[\(route)] Back must stay on the left at large text")
+        XCTAssertEqual(backFrame.midY, toolbarFrame.midY, accuracy: 8,
+                       "[\(route)] Back and toolbar must stay aligned on one row at large text")
+        XCTAssertFalse(backFrame.intersects(toolbarFrame),
+                       "[\(route)] Back and toolbar must not overlap at large text")
+        if aboveTabBar {
+            let tabTodayFrame = navButton("today").frame
+            XCTAssertLessThanOrEqual(toolbarFrame.maxY, tabTodayFrame.minY + 2,
+                                     "[\(route)] Toolbar must remain above the bottom tab bar at large text")
+        }
+        let toolbarInset = toolbarFrame.insetBy(dx: -2, dy: -2)
+        XCTAssertTrue(toolbarInset.contains(pinFrame),
+                      "[\(route)] Pin must not clip out of note.toolbar at large text")
+        XCTAssertTrue(toolbarInset.contains(moreFrame),
+                      "[\(route)] More must not clip out of note.toolbar at large text")
+        XCTAssertTrue(element("note.tool.undo").exists, "[\(route)] Formatting tools must remain available at large text")
+        for _ in 0..<12 {
+            let currentBodyFrame = noteBody.frame
+            if !currentBodyFrame.isEmpty {
+                let currentToolbarFrame = noteToolbar.frame
+                if !currentToolbarFrame.isEmpty && currentBodyFrame.maxY <= currentToolbarFrame.minY + 2 {
+                    break
+                }
+            }
+            noteScroll.swipeUp()
+        }
+        let finalBodyFrame = noteBody.frame
+        let finalToolbarFrame = noteToolbar.frame
+        XCTAssertFalse(finalBodyFrame.isEmpty, "[\(route)] Final note body frame must be valid at large text")
+        XCTAssertFalse(finalToolbarFrame.isEmpty, "[\(route)] Final open-note toolbar frame must be valid at large text")
+        XCTAssertLessThanOrEqual(finalBodyFrame.maxY, finalToolbarFrame.minY + 2,
+                                 "[\(route)] End of long note must clear toolbar at large text: \(finalBodyFrame) vs \(finalToolbarFrame)")
+        picture("\(route)-open-note-large-text")
+        return true
+    }
+
+    /// Real touch-swipe regression for Calendar vertical scrolling starting on event items (#2498): verifies that slow
+    /// and ordinary vertical swipes beginning inside editable, read-only and overlapping 5-day event blocks scroll the
+    /// grid immediately just like empty-slot swipes, with no accidental open/edit/move/create or sideways paging, while
+    /// preserving tap-to-open, deliberate hold-then-drag move (editable only), hold-empty-slot-to-create, sideways
+    /// paging, and scrolling/tapping in Agenda and Month.
+    func testCalendarScrollStartingOnEventsAndInteractions() {
+        launch(["--ui-test-navigation", "--ui-test-today", "--screenshot-calendar-fixture", "--screenshot-calendar-mode=days"])
+        openFromWheel("navigation.calendar", picture: nil)
+        guard element("calendar.days").waitForExistence(timeout: 15) else {
+            return XCTFail("Calendar 5-day view did not open")
+        }
+
+        let scroll = element("calendar.days")
+        let heads = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.days.day.'"))
+        let dayEvents = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.days.event.'"))
+        let movedToast = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Moved to '")).firstMatch
+        XCTAssertTrue(dayEvents.firstMatch.waitForExistence(timeout: 10), "Synthetic 5-day events did not load")
+        XCTAssertEqual(heads.count, 5, "Expected five visible day columns")
+
+        let scrollFrame = scroll.frame
+        let safeBottom = scrollFrame.maxY - 140
+        let initialFirstDay = heads.firstMatch.identifier
+
+        // 1. Editable timed event ("Check-up", 11:00–12:00 on Today): slow vertical swipe starting inside the block
+        // must scroll immediately without opening, moving or paging.
+        let checkUp = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.days.event.' AND label BEGINSWITH 'Check-up,'"))
+            .firstMatch
+        XCTAssertTrue(checkUp.waitForExistence(timeout: 5), "Today's synthetic Check-up event is missing")
+        let beforeEventSwipeY = checkUp.frame.minY
+        dragVertically(
+            from: CGPoint(x: checkUp.frame.midX, y: checkUp.frame.midY),
+            deltaY: -180,
+            within: scrollFrame,
+            safeBottom: safeBottom
+        )
+        XCTAssertTrue(
+            waitUntil(timeout: 3) { beforeEventSwipeY - checkUp.frame.minY > 40 },
+            "Slow vertical swipe starting on an editable event left Calendar stuck: \(beforeEventSwipeY) -> \(checkUp.frame.minY)"
+        )
+        XCTAssertFalse(element("calendar.editor").exists, "Vertical scroll starting on an event must not open the editor")
+        XCTAssertFalse(movedToast.exists, "Vertical scroll starting on an event must not move the event")
+        XCTAssertEqual(heads.firstMatch.identifier, initialFirstDay, "Vertical scroll on an event must not page sideways")
+
+        // Swipe back down starting inside a visible timed event to verify scrolling in both directions.
+        guard let visibleForDown = visibleTimedEvent(
+            in: dayEvents,
+            scrollFrame: scrollFrame,
+            maxMidY: safeBottom - 180,
+            safeBottom: safeBottom
+        ) ?? visibleTimedEvent(in: dayEvents, scrollFrame: scrollFrame, safeBottom: safeBottom) else {
+            return XCTFail("No visible timed event available for downward scroll check")
+        }
+        let beforeDownY = visibleForDown.frame.minY
+        dragVertically(
+            from: CGPoint(x: visibleForDown.frame.midX, y: visibleForDown.frame.midY),
+            deltaY: 180,
+            within: scrollFrame,
+            safeBottom: safeBottom
+        )
+        XCTAssertTrue(
+            waitUntil(timeout: 3) { visibleForDown.frame.minY - beforeDownY > 40 },
+            "Downward vertical swipe starting on a timed event left Calendar stuck: \(beforeDownY) -> \(visibleForDown.frame.minY)"
+        )
+        XCTAssertFalse(element("calendar.editor").exists, "Downward scroll on an event must not open the editor")
+        XCTAssertEqual(heads.firstMatch.identifier, initialFirstDay, "Downward scroll on an event must not page sideways")
+
+        // Compare against an empty-slot vertical swipe on the same grid (pick a mid-grid point with full drag room).
+        guard let emptyPoint = emptyGridPoint(
+            avoiding: dayEvents,
+            scrollFrame: scrollFrame,
+            minY: scrollFrame.minY + 180,
+            maxY: safeBottom - 120
+        ) ?? emptyGridPoint(avoiding: dayEvents, scrollFrame: scrollFrame, minY: scrollFrame.minY + 60, maxY: safeBottom - 40) else {
+            return XCTFail("Could not locate an empty slot point in the 5-day grid")
+        }
+        let beforeEmptySwipeY = checkUp.frame.minY
+        dragVertically(from: emptyPoint, deltaY: -180, within: scrollFrame, safeBottom: safeBottom)
+        XCTAssertTrue(
+            waitUntil(timeout: 3) { beforeEmptySwipeY - checkUp.frame.minY > 40 },
+            "Empty-slot baseline vertical swipe did not scroll: \(beforeEmptySwipeY) -> \(checkUp.frame.minY)"
+        )
+        XCTAssertFalse(element("calendar.editor").exists, "Empty-slot vertical swipe must not create an event")
+
+        // Return to top-of-day view around Check-up before testing tap, hold-to-move and hold-to-create.
+        dragVertically(from: emptyPoint, deltaY: 180, within: scrollFrame, safeBottom: safeBottom)
+        _ = waitUntil(timeout: 2) { checkUp.frame.midY > scrollFrame.minY + 40 && checkUp.frame.midY < safeBottom - 90 }
+
+        // 2. Tap-to-open still opens the inline editor cleanly.
+        point(checkUp.frame.midX, checkUp.frame.midY).tap()
+        guard element("calendar.editor").waitForExistence(timeout: 5) else {
+            attachTree("missing-calendar.editor-open")
+            return XCTFail("Tapping an event must still open its editor")
+        }
+        guard dismissCalendarEditor(in: "calendar.days", step: "checkup", failureMessage: "Event editor did not close on Done") else {
+            return
+        }
+
+        // 3. Deliberate hold-then-drag moves an editable event without opening the editor or paging sideways.
+        scrollEventIntoView(checkUp, scrollFrame: scrollFrame, safeBottom: safeBottom)
+        let moveStart = point(checkUp.frame.midX, checkUp.frame.midY)
+        let moveEnd = point(checkUp.frame.midX, min(safeBottom - 10, checkUp.frame.midY + 80))
+        moveStart.press(forDuration: 0.6, thenDragTo: moveEnd, withVelocity: .slow, thenHoldForDuration: 0.05)
+        XCTAssertTrue(movedToast.waitForExistence(timeout: 5), "Deliberate hold-then-drag on an editable event must move it")
+        XCTAssertFalse(element("calendar.editor").exists, "Moving an event must not open the editor on release")
+        XCTAssertEqual(heads.firstMatch.identifier, initialFirstDay, "Vertical move drag must not page sideways")
+
+        // 4. Holding an empty slot still opens new-event creation.
+        if let createPoint = emptyGridPoint(avoiding: dayEvents, scrollFrame: scrollFrame, minY: scrollFrame.minY + 60, maxY: safeBottom - 40) {
+            point(createPoint.x, createPoint.y).press(forDuration: 0.6)
+            guard element("calendar.editor").waitForExistence(timeout: 5) else {
+                attachTree("missing-calendar.editor-create")
+                return XCTFail("Holding an empty slot must open new-event creation")
+            }
+            guard dismissCalendarEditor(
+                in: "calendar.days",
+                preferring: "calendar.editor.discard",
+                step: "new-event",
+                failureMessage: "New-event editor did not dismiss"
+            ) else {
+                return
+            }
+        }
+
+        // 5. Horizontal paging + read-only event (Company update, Wed) + overlapping events (Market / Swim class, Sat).
+        let bounds = app.frame
+        var checkedReadOnly = false
+        var checkedOverlapping = false
+        for page in 0..<3 {
+            let currentFirst = heads.firstMatch.identifier
+            if !checkedReadOnly {
+                let readOnly = app.descendants(matching: .any)
+                    .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.days.event.' AND label BEGINSWITH 'Company update,'"))
+                    .firstMatch
+                if readOnly.exists {
+                    scrollEventIntoView(readOnly, scrollFrame: scrollFrame, safeBottom: safeBottom)
+                    let startY = readOnly.frame.minY
+                    let deltaY: CGFloat = readOnly.frame.midY > scrollFrame.midY ? -160 : 160
+                    dragVertically(
+                        from: CGPoint(x: readOnly.frame.midX, y: readOnly.frame.midY),
+                        deltaY: deltaY,
+                        within: scrollFrame,
+                        safeBottom: safeBottom
+                    )
+                    XCTAssertTrue(
+                        waitUntil(timeout: 3) { abs(readOnly.frame.minY - startY) > 40 },
+                        "Vertical swipe starting on a read-only event left Calendar stuck: \(startY) -> \(readOnly.frame.minY)"
+                    )
+                    XCTAssertFalse(element("calendar.editor").exists, "Scrolling on a read-only event must not open the editor")
+                    XCTAssertEqual(heads.firstMatch.identifier, currentFirst, "Scrolling on a read-only event must not page")
+
+                    // Wait for any earlier move toast to clear before verifying read-only refuses hold-then-drag move.
+                    _ = waitUntil(timeout: 7) { !movedToast.exists }
+                    scrollEventIntoView(readOnly, scrollFrame: scrollFrame, safeBottom: safeBottom)
+                    let roStart = point(readOnly.frame.midX, readOnly.frame.midY)
+                    let roEnd = point(readOnly.frame.midX, min(safeBottom - 10, readOnly.frame.midY + 80))
+                    roStart.press(forDuration: 0.6, thenDragTo: roEnd, withVelocity: .slow, thenHoldForDuration: 0.05)
+                    _ = waitUntil(timeout: 1) { movedToast.exists || self.element("calendar.editor").exists }
+                    XCTAssertFalse(movedToast.exists, "Read-only event must not move on hold-then-drag")
+                    XCTAssertFalse(element("calendar.editor").exists, "Failed move on read-only event must not open the editor")
+
+                    // Tapping a read-only event still opens its details and closes cleanly via calendar.editor.done.
+                    scrollEventIntoView(readOnly, scrollFrame: scrollFrame, safeBottom: safeBottom)
+                    point(readOnly.frame.midX, readOnly.frame.midY).tap()
+                    guard element("calendar.editor").waitForExistence(timeout: 5) else {
+                        attachTree("missing-calendar.editor-readonly")
+                        return XCTFail("Tapping a read-only event must open its details")
+                    }
+                    guard dismissCalendarEditor(
+                        in: "calendar.days",
+                        step: "readonly",
+                        failureMessage: "Read-only event details did not close on Done"
+                    ) else {
+                        return
+                    }
+                    checkedReadOnly = true
+                }
+            }
+            if !checkedOverlapping {
+                let overlap = app.descendants(matching: .any)
+                    .matching(NSPredicate(
+                        format: "identifier BEGINSWITH 'calendar.days.event.' AND (label BEGINSWITH 'Market,' OR label BEGINSWITH 'Swim class,')"
+                    ))
+                    .firstMatch
+                if overlap.exists {
+                    scrollEventIntoView(overlap, scrollFrame: scrollFrame, safeBottom: safeBottom)
+                    let startY = overlap.frame.minY
+                    let deltaY: CGFloat = overlap.frame.midY > scrollFrame.midY ? -160 : 160
+                    dragVertically(
+                        from: CGPoint(x: overlap.frame.midX, y: overlap.frame.midY),
+                        deltaY: deltaY,
+                        within: scrollFrame,
+                        safeBottom: safeBottom
+                    )
+                    XCTAssertTrue(
+                        waitUntil(timeout: 3) { abs(overlap.frame.minY - startY) > 40 },
+                        "Vertical swipe starting on an overlapping event left Calendar stuck: \(startY) -> \(overlap.frame.minY)"
+                    )
+                    XCTAssertFalse(element("calendar.editor").exists, "Scrolling on an overlapping event must not open the editor")
+                    XCTAssertEqual(heads.firstMatch.identifier, currentFirst, "Scrolling on an overlapping event must not page")
+                    checkedOverlapping = true
+                }
+            }
+            if checkedReadOnly && checkedOverlapping && page > 0 { break }
+            point(bounds.maxX - 40, scrollFrame.midY).press(
+                forDuration: 0.05,
+                thenDragTo: point(bounds.minX + 60, scrollFrame.midY),
+                withVelocity: XCUIGestureVelocity(900),
+                thenHoldForDuration: 0.1
+            )
+            guard waitUntil(timeout: 3, { heads.firstMatch.identifier != currentFirst }) else {
+                attachTree("calendar-page-stuck-\(page)")
+                return XCTFail("Horizontal paging swipe \(page) did not advance the 5-day window")
+            }
+        }
+        XCTAssertTrue(checkedReadOnly, "Fixture sweep must verify scrolling and move-blocking on a read-only event")
+        XCTAssertTrue(checkedOverlapping, "Fixture sweep must verify scrolling on an overlapping event block")
+
+        // 6. Agenda view: real vertical touch swipe starting inside a visible event row scrolls with no accidental open.
+        tapElement("calendar.mode.agenda")
+        let agenda = element("calendar.agenda")
+        guard agenda.waitForExistence(timeout: 10) else {
+            attachTree("missing-calendar.agenda")
+            return XCTFail("Calendar Agenda view did not open")
+        }
+        let agendaEvents = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.agenda.event.'"))
+        guard agendaEvents.firstMatch.waitForExistence(timeout: 5) else {
+            attachTree("missing-calendar.agenda.events")
+            return XCTFail("Synthetic Agenda events did not load")
+        }
+        let agendaFrame = agenda.frame
+        let agendaSafeBottom = calendarSafeBottom(for: agendaFrame)
+        if let agendaRow = visibleElement(
+            in: agendaEvents,
+            within: agendaFrame,
+            minMidY: agendaFrame.minY + 180,
+            safeBottom: agendaSafeBottom
+        ) ?? visibleElement(in: agendaEvents, within: agendaFrame, safeBottom: agendaSafeBottom) {
+            let beforeAgendaY = agendaRow.frame.minY
+            dragVertically(
+                from: CGPoint(x: agendaRow.frame.midX, y: agendaRow.frame.midY),
+                deltaY: -180,
+                within: agendaFrame,
+                safeBottom: agendaSafeBottom
+            )
+            XCTAssertTrue(
+                waitUntil(timeout: 3) { beforeAgendaY - agendaRow.frame.minY > 40 },
+                "Vertical swipe starting on an Agenda event row did not scroll: \(beforeAgendaY) -> \(agendaRow.frame.minY)"
+            )
+            XCTAssertFalse(element("calendar.editor").exists, "Scrolling on an Agenda event must not open its editor")
+        } else {
+            XCTFail("No visible synthetic Agenda event row found for scroll check")
+        }
+        guard let tappableAgenda = visibleElement(in: agendaEvents, within: agendaFrame, safeBottom: agendaSafeBottom) else {
+            attachTree("missing-tappable-calendar.agenda.event")
+            return XCTFail("No unobstructed Agenda event row found to tap")
+        }
+        let agendaTapFrame = tappableAgenda.frame
+        point(agendaTapFrame.midX, agendaTapFrame.midY).tap()
+        guard element("calendar.editor").waitForExistence(timeout: 5) else {
+            attachTree("missing-calendar.editor-agenda")
+            return XCTFail("Tapping an Agenda event must open its editor")
+        }
+        guard dismissCalendarEditor(
+            in: "calendar.agenda",
+            step: "agenda",
+            failureMessage: "Agenda event editor did not close"
+        ) else {
+            return
+        }
+
+        // 7. Month view: vertical touch swipe starting inside a day cell/event pill does not open an editor, and tap still opens.
+        tapElement("calendar.mode.month")
+        let month = element("calendar.month")
+        guard month.waitForExistence(timeout: 10) else {
+            attachTree("missing-calendar.month")
+            return XCTFail("Calendar Month view did not open")
+        }
+        let monthDays = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.month.day.'"))
+        let monthEvents = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.month.event.'"))
+        guard monthDays.firstMatch.waitForExistence(timeout: 5) else {
+            attachTree("missing-calendar.month.days")
+            return XCTFail("Month day cells did not load")
+        }
+        let monthFrame = month.frame
+        let monthSafeBottom = calendarSafeBottom(for: monthFrame)
+        guard let dayCell = visibleElement(in: monthDays, within: monthFrame, safeBottom: monthSafeBottom) else {
+            attachTree("missing-tappable-calendar.month.day")
+            return XCTFail("No unobstructed Month day cell found for scroll check")
+        }
+        let dayCellFrame = dayCell.frame
+        dragVertically(
+            from: CGPoint(x: dayCellFrame.midX, y: dayCellFrame.midY),
+            deltaY: -160,
+            within: monthFrame,
+            safeBottom: monthSafeBottom
+        )
+        XCTAssertFalse(element("calendar.editor").exists, "Vertical swipe on a Month cell must not open an editor")
+        if monthEvents.firstMatch.waitForExistence(timeout: 5) {
+            guard let monthRow = visibleElement(in: monthEvents, within: monthFrame, safeBottom: monthSafeBottom) else {
+                attachTree("missing-tappable-calendar.month.event")
+                return XCTFail("No unobstructed Month event row found to tap")
+            }
+            let monthTapFrame = monthRow.frame
+            point(monthTapFrame.midX, monthTapFrame.midY).tap()
+            guard element("calendar.editor").waitForExistence(timeout: 5) else {
+                attachTree("missing-calendar.editor-month")
+                return XCTFail("Tapping a Month event must open its editor")
+            }
+            guard dismissCalendarEditor(
+                in: "calendar.month",
+                step: "month",
+                failureMessage: "Month event editor did not close"
+            ) else {
+                return
+            }
+        }
+    }
+
+    /// Dismisses an open inline calendar editor, scrolling the enclosing calendar scroll view if an inline Agenda or
+    /// Month editor's footer sits beneath the floating bar, and fails early with an accessibility tree dump on error.
+    private func dismissCalendarEditor(
+        in scrollIdentifier: String,
+        preferring preferredButtonIdentifier: String = "calendar.editor.done",
+        step: String,
+        failureMessage: String
+    ) -> Bool {
+        let preferred = element(preferredButtonIdentifier)
+        let fallback = element("calendar.editor.done")
+        let target: XCUIElement
+        let targetIdentifier: String
+        if preferred.waitForExistence(timeout: preferredButtonIdentifier == "calendar.editor.done" ? 5 : 2) {
+            target = preferred
+            targetIdentifier = preferredButtonIdentifier
+        } else if preferredButtonIdentifier != "calendar.editor.done", fallback.waitForExistence(timeout: 5) {
+            target = fallback
+            targetIdentifier = "calendar.editor.done"
+        } else {
+            attachTree("missing-\(preferredButtonIdentifier)-\(step)")
+            XCTFail("\(failureMessage): missing \(preferredButtonIdentifier) button")
+            return false
+        }
+        let scroll = element(scrollIdentifier)
+        let scrollExists = scroll.exists
+        let safeBottom = scrollExists ? calendarSafeBottom(for: scroll.frame) : app.frame.maxY - 140
+        for _ in 0..<4 {
+            if target.isHittable {
+                let frame = target.frame
+                if !frame.isEmpty, frame.maxY <= safeBottom { break }
+            }
+            if scrollExists {
+                scroll.swipeUp(velocity: .slow)
+            } else {
+                app.swipeUp(velocity: .slow)
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        }
+        target.tap()
+        guard waitUntil(timeout: 5, { !self.element("calendar.editor").exists }) else {
+            attachTree("stuck-calendar.editor-\(step)-after-\(targetIdentifier)")
+            XCTFail(failureMessage)
+            return false
+        }
+        return true
+    }
+
+    private func dragVertically(from start: CGPoint, deltaY: CGFloat, within scrollFrame: CGRect, safeBottom: CGFloat) {
+        let clampedEndY = min(safeBottom, max(scrollFrame.minY + 24, start.y + deltaY))
+        point(start.x, start.y).press(
+            forDuration: 0.05,
+            thenDragTo: point(start.x, clampedEndY),
+            withVelocity: .slow,
+            thenHoldForDuration: 0
+        )
+    }
+
+    private func visibleTimedEvent(
+        in query: XCUIElementQuery,
+        scrollFrame: CGRect,
+        maxMidY: CGFloat? = nil,
+        safeBottom: CGFloat
+    ) -> XCUIElement? {
+        let upperBound = maxMidY ?? safeBottom
+        let count = min(query.count, 20)
+        for index in 0..<count {
+            let candidate = query.element(boundBy: index)
+            guard candidate.exists, candidate.isHittable, !candidate.label.hasSuffix(", all day") else { continue }
+            let frame = candidate.frame
+            if frame.width >= 18, frame.height >= 18, frame.midY > scrollFrame.minY + 40, frame.midY < upperBound {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    /// Top safe bound for full-screen calendar scroll views (`calendar.agenda`, `calendar.month`) whose frame starts at
+    /// `y = 0` under the floating `.safeAreaBar(edge: .top)` header (`page.title`). Tapping a row scrolled behind that
+    /// header hits the header bar instead of the event button underneath.
+    private func calendarSafeTop(for scrollFrame: CGRect) -> CGFloat {
+        let title = element("page.title")
+        let titleFrame = title.exists ? title.frame : .zero
+        let headerBottom = titleFrame.isEmpty ? 0 : titleFrame.maxY + 20
+        return max(scrollFrame.minY + 40, headerBottom)
+    }
+
+    /// Bottom safe bound above the Calendar floating bar (`calendar.page`) and bottom navigation dock.
+    private func calendarSafeBottom(for scrollFrame: CGRect) -> CGFloat {
+        let bar = element("calendar.page")
+        let barFrame = bar.exists ? bar.frame : .zero
+        let barTop = barFrame.isEmpty ? scrollFrame.maxY - 140 : barFrame.minY - 12
+        return min(scrollFrame.maxY - 140, barTop)
+    }
+
+    private func visibleElement(
+        in query: XCUIElementQuery,
+        within scrollFrame: CGRect,
+        minMidY: CGFloat? = nil,
+        safeBottom: CGFloat
+    ) -> XCUIElement? {
+        let safeTop = calendarSafeTop(for: scrollFrame)
+        let lowerMidBound = max(safeTop, minMidY ?? safeTop)
+        let count = min(query.count, 20)
+        var fallback: XCUIElement?
+        for index in 0..<count {
+            let candidate = query.element(boundBy: index)
+            guard candidate.exists, candidate.isHittable else { continue }
+            let frame = candidate.frame
+            guard frame.width >= 18, frame.height >= 18 else { continue }
+            if frame.minY >= safeTop, frame.maxY <= safeBottom, frame.midY >= lowerMidBound {
+                return candidate
+            }
+            if fallback == nil, frame.midY >= max(lowerMidBound, safeTop + 16), frame.midY <= safeBottom - 16 {
+                fallback = candidate
+            }
+        }
+        return fallback
+    }
+
+    private func emptyGridPoint(
+        avoiding events: XCUIElementQuery,
+        scrollFrame: CGRect,
+        minY: CGFloat,
+        maxY: CGFloat
+    ) -> CGPoint? {
+        guard minY < maxY else { return nil }
+        let count = min(events.count, 24)
+        let frames = (0..<count).map { events.element(boundBy: $0).frame }.filter { !$0.isEmpty }
+        let xs = stride(from: scrollFrame.minX + 70, to: scrollFrame.maxX - 24, by: 56)
+        let ys = stride(from: minY, to: maxY, by: 44)
+        for y in ys {
+            for x in xs {
+                let probe = CGRect(x: x - 12, y: y - 12, width: 24, height: 24)
+                if !frames.contains(where: { $0.intersects(probe) }) {
+                    return CGPoint(x: x, y: y)
+                }
+            }
+        }
+        return nil
+    }
+
+    private func scrollEventIntoView(_ target: XCUIElement, scrollFrame: CGRect, safeBottom: CGFloat) {
+        let scroll = element("calendar.days")
+        for _ in 0..<4 {
+            let midY = target.frame.midY
+            if target.isHittable, midY > scrollFrame.minY + 50, midY < safeBottom - 90 { return }
+            if midY >= safeBottom - 90 {
+                scroll.swipeUp(velocity: .default)
+            } else {
+                scroll.swipeDown(velocity: .default)
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        }
+    }
+
+    private func editorBodyTexts() -> [String] {
+        let bodies = app.textViews.matching(identifier: "editor.body")
+        return (0..<bodies.count).map { (bodies.element(boundBy: $0).value as? String) ?? "" }
+    }
+
+    private func revealPinnedTile(_ identifier: String, in scroll: XCUIElement, bounds: CGRect) -> XCUIElement {
+        // Resolve the actual Button action target so the test proves the tappable tile itself exposes its note title.
+        let tile = app.buttons.matching(identifier: identifier).firstMatch
+        _ = tile.waitForExistence(timeout: 5)
+        let maxBottom = bounds.maxY - 120
+        for _ in 0..<6 {
+            if tile.exists && tile.isHittable && tile.frame.maxY <= maxBottom { break }
+            scroll.swipeUp(velocity: .default)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        }
+        return tile
+    }
+
+    /// Scrolls `notes.scroll` only when needed so `identifier` is genuinely visible above the floating Notes bar,
+    /// verifies it is hittable at an unobstructed point clear of the floating Back and `+` buttons, and performs one
+    /// real tap. Rows already visible beside `+` (such as `notes.folder.Work` at standard text size) are tapped directly
+    /// without scrolling away, preserving regression coverage against bottom-overlay hit-testing regressions.
+    private func revealAndTapNotesRow(
+        _ identifier: String,
+        in scroll: XCUIElement,
+        bounds: CGRect,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) -> Bool {
+        let row = app.buttons[identifier].firstMatch
+        _ = row.waitForExistence(timeout: 5)
+
+        let rawScrollFrame = scroll.frame
+        let scrollFrame = rawScrollFrame.height > 0 ? rawScrollFrame : bounds
+        let topLimit = max(scrollFrame.minY + 12, bounds.minY + 104)
+        let tabBar = app.buttons["notes.tab.notes"].firstMatch
+        let barTop = tabBar.exists ? tabBar.frame.minY - 10 : bounds.maxY - 140
+        let plus = app.buttons["notes.plus"].firstMatch
+        let plusFrame = plus.exists ? plus.frame : .zero
+        let back = app.buttons["notes.folder.up"].firstMatch
+        let backFrame = back.exists ? back.frame : .zero
+
+        func unobstructedTapPoint(for frame: CGRect) -> CGPoint? {
+            guard frame.width > 0, frame.height > 0,
+                  frame.minY >= topLimit, frame.maxY <= barTop else { return nil }
+            let plusGuard = plusFrame.isEmpty ? .null : plusFrame.insetBy(dx: -4, dy: -4)
+            let backGuard = backFrame.isEmpty ? .null : backFrame.insetBy(dx: -4, dy: -4)
+            let candidateXs = [
+                frame.minX + min(60, frame.width * 0.25),
+                frame.midX,
+                frame.minX + frame.width * 0.35,
+            ]
+            for x in candidateXs {
+                let candidate = CGPoint(x: x, y: frame.midY)
+                if bounds.contains(candidate),
+                   !plusGuard.contains(candidate),
+                   !backGuard.contains(candidate) {
+                    return candidate
+                }
+            }
+            return nil
+        }
+
+        let safeBottom = max(topLimit + 80, barTop - 48)
+        for _ in 0..<8 {
+            let exists = row.exists
+            let currentFrame = exists ? row.frame : .zero
+            if exists, let tapPoint = unobstructedTapPoint(for: currentFrame), row.isHittable {
+                point(tapPoint.x, tapPoint.y).tap()
+                return true
+            }
+            let scrollDownToRevealLowerRow = !exists || currentFrame.isEmpty || currentFrame.minY >= topLimit
+            if scrollDownToRevealLowerRow {
+                let startY = max(topLimit + 60, safeBottom - 40)
+                dragVertically(
+                    from: CGPoint(x: bounds.midX, y: startY),
+                    deltaY: -260,
+                    within: scrollFrame,
+                    safeBottom: safeBottom
+                )
+            } else {
+                let startY = min(safeBottom - 60, topLimit + 60)
+                dragVertically(
+                    from: CGPoint(x: bounds.midX, y: startY),
+                    deltaY: 260,
+                    within: scrollFrame,
+                    safeBottom: safeBottom
+                )
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        }
+
+        let finalExists = row.exists
+        let finalFrame = finalExists ? row.frame : .zero
+        if finalExists, let tapPoint = unobstructedTapPoint(for: finalFrame), row.isHittable {
+            point(tapPoint.x, tapPoint.y).tap()
+            return true
+        }
+
+        attachTree("notes-row-unreachable-\(identifier)")
+        XCTFail(
+            "Notes row '\(identifier)' was not visibly unobstructed and hittable "
+                + "(exists=\(finalExists), hittable=\(finalExists && row.isHittable), frame=\(finalFrame), "
+                + "topLimit=\(topLimit), barTop=\(barTop), plus=\(plusFrame), back=\(backFrame)). "
+                + notesListDiagnostics(scroll: scroll),
+            file: file,
+            line: line
+        )
+        return false
+    }
+
+    private func notesListDiagnostics(scroll: XCUIElement) -> String {
+        let trail = element("notes.folder.trail")
+        let plus = element("notes.plus")
+        let back = element("notes.folder.up")
+        let tab = element("notes.tab.notes")
+        let rows = app.buttons.matching(
+            NSPredicate(format: "identifier BEGINSWITH 'notes.folder.' OR identifier BEGINSWITH 'notes.note.'")
+        )
+        let rowSummaries = (0..<min(rows.count, 8)).map { index -> String in
+            let item = rows.element(boundBy: index)
+            return "\(item.identifier)@\(item.frame)(hittable=\(item.isHittable))"
+        }
+        return "scroll=\(scroll.frame), trail=\(trail.exists ? trail.label : "root"), "
+            + "plus=\(plus.exists ? "\(plus.frame)" : "none"), "
+            + "back=\(back.exists ? "\(back.frame)" : "none"), "
+            + "tab=\(tab.exists ? "\(tab.frame)" : "none"), "
+            + "rows=[\(rowSummaries.joined(separator: ", "))]"
+    }
+
+    private func copenhagenDayIdentifier(_ date: Date) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/Copenhagen") ?? TimeZone(secondsFromGMT: 0)!
+        return "calendar.days.day.\(calendar.component(.day, from: date))"
     }
 
     /// Swipes up a few times over a view (its element, or the middle of the screen) to reach its bottom.

@@ -77,11 +77,12 @@ struct JarvisComposerTextInput: UIViewRepresentable {
         var isDetached = false
         private var editorRevision: UUID
         private var isReconcilingText = false
-        private var focusRequest = 0
+        private var focusSync: ComposerFocusSync
 
         init(parent: JarvisComposerTextInput) {
             self.parent = parent
             editorRevision = parent.draft.revision
+            focusSync = ComposerFocusSync(isFocused: parent.isFocused.wrappedValue)
         }
 
         func reconcileText(in view: JarvisComposerTextView) {
@@ -166,33 +167,70 @@ struct JarvisComposerTextInput: UIViewRepresentable {
         }
 
         func textViewDidBeginEditing(_ textView: UITextView) {
-            guard !isDetached, !isUpdatingView, !parent.isFocused.wrappedValue else { return }
-            parent.isFocused.wrappedValue = true
+            guard !isDetached else { return }
+            if isUpdatingView {
+                // Defer rather than drop a tap that began editing while updateUIView was active.
+                if let view = textView as? JarvisComposerTextView {
+                    scheduleFocusUpdate(for: view)
+                }
+                return
+            }
+            focusSync.didSyncFocused()
+            if !parent.isFocused.wrappedValue {
+                parent.isFocused.wrappedValue = true
+            }
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
-            guard !isDetached, !isUpdatingView, parent.isFocused.wrappedValue else { return }
-            parent.isFocused.wrappedValue = false
+            guard !isDetached else { return }
+            focusSync.didEndEditing(duringUpdate: isUpdatingView)
+            if isUpdatingView {
+                if let view = textView as? JarvisComposerTextView {
+                    scheduleFocusUpdate(for: view)
+                }
+                return
+            }
+            if parent.isFocused.wrappedValue {
+                parent.isFocused.wrappedValue = false
+            }
         }
 
         func scheduleFocusUpdate(for view: JarvisComposerTextView) {
-            focusRequest &+= 1
-            let wantsFocus = parent.isFocused.wrappedValue
-            guard (parent.isDisabled && wantsFocus) ||
-                    ((wantsFocus && !parent.isDisabled) != view.isFirstResponder) else { return }
-            let request = focusRequest
+            guard let request = focusSync.scheduleReconcile(
+                wantsFocus: parent.isFocused.wrappedValue,
+                isDisabled: parent.isDisabled,
+                isFirstResponder: view.isFirstResponder
+            ) else { return }
             // UIKit delegate callbacks must not write SwiftUI focus state during updateUIView.
             DispatchQueue.main.async { [weak self, weak view] in
-                guard let self, let view, !self.isDetached, request == self.focusRequest else { return }
-                let shouldFocus = self.parent.isFocused.wrappedValue && !self.parent.isDisabled
-                if self.parent.isDisabled, self.parent.isFocused.wrappedValue {
-                    self.parent.isFocused.wrappedValue = false
-                }
-                if shouldFocus {
-                    guard view.window != nil, !view.isFirstResponder else { return }
+                guard let self, let view, !self.isDetached, self.focusSync.isCurrent(request) else { return }
+                switch request.action {
+                case .none:
+                    break
+                case .becomeFirstResponder:
+                    guard self.parent.isFocused.wrappedValue, !self.parent.isDisabled,
+                          view.window != nil, !view.isFirstResponder else { return }
                     view.becomeFirstResponder()
-                } else if view.isFirstResponder {
-                    view.resignFirstResponder()
+                case .resignFirstResponder(let clearBinding):
+                    guard self.parent.isDisabled || !self.parent.isFocused.wrappedValue else { return }
+                    if clearBinding, self.parent.isFocused.wrappedValue {
+                        self.parent.isFocused.wrappedValue = false
+                    }
+                    if view.isFirstResponder {
+                        view.resignFirstResponder()
+                    }
+                case .syncBindingFocused:
+                    guard !self.parent.isDisabled, view.isFirstResponder else { return }
+                    self.focusSync.didSyncFocused()
+                    if !self.parent.isFocused.wrappedValue {
+                        self.parent.isFocused.wrappedValue = true
+                    }
+                case .syncBindingBlurred:
+                    guard !view.isFirstResponder else { return }
+                    self.focusSync.didEndEditing(duringUpdate: false)
+                    if self.parent.isFocused.wrappedValue {
+                        self.parent.isFocused.wrappedValue = false
+                    }
                 }
             }
         }

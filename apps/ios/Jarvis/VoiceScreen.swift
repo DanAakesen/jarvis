@@ -39,6 +39,12 @@ struct VoiceScreenView: View {
     /// The control row's measured block (its gap above, the row and its margin to the bottom safe area), so the
     /// stage, captions included, ends above it at any text size (#2436).
     @State private var controlsBlock: CGFloat?
+    /// The height a short window needs, so the stage closes up around it; nil while a window fills its slot.
+    @State private var windowContentHeight: CGFloat?
+    /// The state line as laid out, taller at large text, so the window under it never overlaps it.
+    @State private var stateLineHeight: CGFloat?
+    @ScaledMetric(relativeTo: .body) private var scaledCaptionOlderSize = JarvisFont.readable(VoiceDesign.captionOlderSize)
+    @ScaledMetric(relativeTo: .body) private var scaledCaptionCurrentSize = JarvisFont.readable(VoiceDesign.captionCurrentSize)
 
     var body: some View {
         GeometryReader { geometry in
@@ -88,6 +94,7 @@ struct VoiceScreenView: View {
             if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--screenshot-camera=") }) {
                 showsCameraScreen = true
             }
+            model.startFixtureCaptionStreamIfNeeded()
 #endif
             // The voice screen shows the stopped call itself.
             model.acknowledgeStop()
@@ -162,13 +169,28 @@ struct VoiceScreenView: View {
         model.isCaptionsEnabled && !isError && !expandedWindow
     }
 
-    /// The stage uses the height down to the controls, so a tall phone shows no empty band above them.
+    private var compactCaptionsMinimumHeight: Double {
+        VoiceCaptionLayout.compactMinimumHeight(
+            scaledOlderFontSize: Double(scaledCaptionOlderSize),
+            scaledCurrentFontSize: Double(scaledCaptionCurrentSize),
+            lineSpacing: Double(VoiceDesign.captionLineSpacing),
+            bottomPadding: Double(VoiceDesign.columnGap),
+            baseMinimum: VoiceStageLayout.compactCaptionsMinHeight
+        )
+    }
+
+    /// The stage uses the height down to the controls, so a tall phone shows no empty band above them, and closes up
+    /// around a short window instead of leaving a gap under it. The camera and photo windows fill their slot.
     private func stageLayout(size: CGSize, insets: EdgeInsets) -> VoiceStageLayout {
-        .fitting(
-            hasWindow: windowPresent || showsVideoWindow || photoWindowData != nil,
+        let fillsSlot = showsVideoWindow || photoWindowData != nil
+        return .fitting(
+            hasWindow: windowPresent || fillsSlot,
             captionsVisible: model.isCaptionsEnabled,
             availableHeight: Double(size.height - controlsTopClearance(insets: insets) - VoiceDesign.columnTopInset),
-            maximumOrbDiameter: Double(size.width - 2 * VoiceDesign.columnSideInset)
+            maximumOrbDiameter: Double(size.width - 2 * VoiceDesign.columnSideInset),
+            windowContentHeight: windowPresent && !fillsSlot ? windowContentHeight.map(Double.init) : nil,
+            stateLineHeight: stateLineHeight.map(Double.init) ?? VoiceStageLayout.stateHeight,
+            compactCaptionsMinimumHeight: compactCaptionsMinimumHeight
         )
     }
 
@@ -257,9 +279,11 @@ struct VoiceScreenView: View {
         case .idle, .connecting: return voice(.connectingJarvis)
         case .listening:
             if !model.isAudioReady { return voice(.openingMicrophone) }
-            return voice(model.isMuted ? .microphoneMuted : .listening)
-        case .thinking: return voice(model.isRunningTool ? .acting : .thinking)
-        case .speaking: return voice(model.isRunningTool ? .acting : .speaking)
+            if model.isMuted { return voice(.microphoneMuted) }
+            return voice(model.showsWorking ? .acting : .listening)
+        case .thinking: return voice(model.showsWorking ? .acting : .thinking)
+        // The orb follows the speech, but the words say Working while a tool still runs, so the work is seen (#2498).
+        case .speaking: return voice(model.showsWorking ? .acting : .speaking)
         case .reconnecting: return voice(.reconnecting) + "…"
         case .failed: return voice(.voiceStopped)
         case .ended: return voice(.ended)
@@ -274,6 +298,7 @@ struct VoiceScreenView: View {
     private var stateTone: VoiceTone {
         if isError { return .critical }
         if isReconnecting || (model.voiceState == .listening && model.isMuted) { return .caution }
+        if model.showsWorking { return .accent }
         switch model.voiceState {
         case .thinking, .speaking: return .accent
         default: return .neutral
@@ -343,11 +368,13 @@ struct VoiceScreenView: View {
                     cameraNote: model.isCameraEnabled || model.isCameraStarting
                         ? voice(model.isCameraInterrupted ? .videoPaused : .videoOn) : nil,
                     tone: stateTone,
-                    isWaiting: !fixtureMode && model.voiceState == .thinking,
+                    isWaiting: !fixtureMode && (model.voiceState == .thinking || model.showsWorking),
                     live: isError ? nil : JarvisLiveIcon.Kind.voice(model.voiceState, isAudioReady: model.isAudioReady,
                                                                    isMuted: model.isMuted),
+                    isWorking: !isError && model.showsWorking,
                     isAnimated: !fixtureMode
                 )
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { stateLineHeight = $0 }
                 .opacity(dimmed ? VoiceDesign.sheetDimmedOpacity : 1)
                 .contentShape(Rectangle())
                 .gesture(minimizeGesture)
@@ -357,7 +384,11 @@ struct VoiceScreenView: View {
                 ))
 
                 if showsCaptionsArea {
-                    VoiceCaptionsView(model: model)
+                    VoiceCaptionsView(
+                        model: model,
+                        isCompactForWindow: windowPresent,
+                        compactMinHeight: CGFloat(compactCaptionsMinimumHeight)
+                    )
                         .opacity(isReconnecting ? VoiceDesign.captionsReconnectingOpacity : 1)
                         .transition(.opacity)
                 }
@@ -422,14 +453,17 @@ struct VoiceScreenView: View {
                     runtime: workspaceRuntime,
                     language: language,
                     maximumHeight: maximum,
+                    allowsPreviousResult: !isError && model.hasActiveToolWork,
                     isPresent: $windowPresent,
-                    isExpanded: $expandedWindow
+                    isExpanded: $expandedWindow,
+                    contentHeight: $windowContentHeight
                 )
                 Spacer(minLength: 0)
             }
             .padding(.top, expandedWindow ? 0 : CGFloat(layout.windowTop))
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .jarvisAnimation(VoiceScreenMetrics.panelMotion, value: expandedWindow)
+            .jarvisAnimation(VoiceDesign.stageAnimation, value: layout)
         }
     }
 
@@ -438,6 +472,19 @@ struct VoiceScreenView: View {
     private func controlsTopClearance(insets: EdgeInsets) -> CGFloat {
         controlsBlock
             ?? max(0, VoiceDesign.controlBottom - insets.bottom) + VoiceDesign.controlSize + VoiceDesign.controlGap
+    }
+
+    /// Allows local CC toggling only in the synthetic Simulator Voice weather fixture while keeping mic, add, and End
+    /// non-interactive in fixture mode and leaving live UI unchanged.
+    private var allowsFixtureCaptionsToggle: Bool {
+#if targetEnvironment(simulator) && DEBUG
+        let arguments = ProcessInfo.processInfo.arguments
+        return fixtureMode
+            && arguments.contains("--screenshot-voice-fixture")
+            && arguments.contains("--screenshot-voice-weather")
+#else
+        return false
+#endif
     }
 
     private func controlsLayer(insets: EdgeInsets) -> some View {
@@ -452,8 +499,14 @@ struct VoiceScreenView: View {
                 tone: model.isCaptionsEnabled ? .on : .normal,
                 isEnabled: live,
                 identifier: "voice.captions"
-            ) { model.toggleCaptions() }
+            ) {
+                if !model.isCaptionsEnabled && expandedWindow {
+                    expandedWindow = false
+                }
+                model.toggleCaptions()
+            }
             .opacity(dimmed ? VoiceDesign.sheetDimmedOpacity : 1)
+            .allowsHitTesting(!fixtureMode || allowsFixtureCaptionsToggle)
 
             VoiceRoundButton(
                 title: voice(model.isMuted ? .unmute : .mute),
@@ -462,6 +515,7 @@ struct VoiceScreenView: View {
                 isEnabled: live,
                 identifier: "voice.mic"
             ) { Task { await model.toggleMute() } }
+            .allowsHitTesting(!fixtureMode)
 
             VoiceRoundButton(
                 title: voice(.add),
@@ -470,15 +524,16 @@ struct VoiceScreenView: View {
                 isEnabled: live,
                 identifier: "voice.add"
             ) { showsPlus.toggle() }
+            .allowsHitTesting(!fixtureMode)
 
             VoiceEndButton(title: voice(.end), isEnabled: model.canEnd, action: endVoice)
+                .allowsHitTesting(!fixtureMode)
         }
         .padding(.top, VoiceDesign.controlGap)
         .padding(.bottom, max(0, VoiceDesign.controlBottom - insets.bottom))
         // The page margin at the sides, so CC and End never reach the screen edges at large text (#2449).
         .padding(.horizontal, theme.spacing.large)
         .frame(maxWidth: .infinity)
-        .allowsHitTesting(!fixtureMode)
         .offset(y: hasEntered ? 0 : VoiceDesign.controlsRise)
         .opacity(hasEntered ? 1 : 0)
         .jarvisAnimation(VoiceDesign.entranceAnimation.delay(VoiceDesign.entranceStagger), value: hasEntered)
@@ -785,8 +840,10 @@ struct VoiceMiniBar: View {
     private var stateLine: some View {
         let palette = design.palette
         return HStack(spacing: VoiceDesign.miniStateGap) {
-            if let kind = JarvisLiveIcon.Kind.voice(model.voiceState, isAudioReady: model.isAudioReady,
-                                                     isMuted: model.isMuted) {
+            if model.showsWorking {
+                JarvisToolActivityIcon(kind: .generic, status: .running)
+            } else if let kind = JarvisLiveIcon.Kind.voice(model.voiceState, isAudioReady: model.isAudioReady,
+                                                            isMuted: model.isMuted) {
                 JarvisLiveIcon(kind: kind, size: VoiceDesign.miniLiveIcon, isAnimated: !model.isPreview)
             } else {
                 Circle().fill(model.isMuted ? palette.caution : palette.inkFaint)

@@ -2,9 +2,10 @@ import JarvisCore
 import SwiftUI
 
 /// The pages Settings pushes. Rows that need the older resource views (targets, deployments and so on)
-/// keep those views until they are rebuilt.
+/// keep those views until they are rebuilt. Proactive settings (including background location for Proactive)
+/// live exclusively in Proactive > Settings.
 enum JarvisSettingsPageID: Hashable {
-    case instructions, models, roleModels, limits, factory, appearance, proactive, account, location, notifications
+    case instructions, models, roleModels, limits, factory, appearance, account, notifications
     case savedMemories, trainingTargets, nutritionTargets, healthGoals, healthCredential
     case deployments, newDeployment
 }

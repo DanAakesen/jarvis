@@ -24,6 +24,20 @@ public enum VoiceOrbPresentation {
         }
     }
 
+    /// The state line says Working while a tool runs (#2498, test 11): also once Jarvis already speaks about it, so real
+    /// work is never hidden behind Thinking or Speaking. Opening the microphone and Microphone muted still come first,
+    /// and the orb keeps following the speech. Nothing says Working without a tool event from the relay.
+    public static func showsWorking(
+        _ voiceState: VoiceSessionState, isRunningTool: Bool, isAudioReady: Bool, isMuted: Bool
+    ) -> Bool {
+        guard isRunningTool else { return false }
+        switch voiceState {
+        case .thinking, .speaking: return true
+        case .listening: return isAudioReady && !isMuted
+        case .idle, .connecting, .reconnecting, .failed, .ended: return false
+        }
+    }
+
     /// The playback level while Jarvis speaks and the microphone level while it listens. Nil lets the orb use its
     /// own gentle voice (a muted microphone, or a state that does not follow sound).
     public static func audioLevel(
@@ -63,24 +77,48 @@ public struct VoiceStageLayout: Equatable, Sendable {
     public static let columnGap = 6.0
     public static let stateHeight = 20.0
     public static let captionsHeight = 132.0
+    public static let compactCaptionsMinHeight = 96.0
+    public static let stateToCaptionsGap = 12.0
     public static let standardWindowHeight = 358.0
+    /// Smallest undimmed orb kept above the Working row when captions are off and a tall measured window (such as an
+    /// Accessibility Dynamic Type chart) reclaims vertical space above the pager.
+    public static let minimumOrbDiameterWithWindow = 88.0
 
     /// The design sizes stretched to the phone, so the height left between the column and the controls is used
     /// instead of an empty band. `availableHeight` runs from the top of the column to the top of the controls and
     /// `maximumOrbDiameter` is the widest the orb may get. The captions are flexible, so they take whatever the
     /// orb and the window leave. A phone no taller than the design gets the design sizes.
+    /// `windowContentHeight` is the height a short window needs (its content and the Close row); nil fills the slot.
+    /// A short window keeps that height and the stage closes up around it instead of leaving a gap: with captions the
+    /// state line and captions follow right under it, without captions the orb above takes the room. When captions are
+    /// off and a measured window needs more room than the default slot, the orb shrinks down to
+    /// `minimumOrbDiameterWithWindow` while preserving the Working gap and bottom controls. `stateLineHeight` is the
+    /// measured state line, taller at large text, so nothing under it is overlapped. `compactCaptionsMinimumHeight` is
+    /// the Dynamic Type–scaled compact captions floor reserved below `Working` when captions and a window share the
+    /// stage.
     public static func fitting(
         hasWindow: Bool,
         captionsVisible: Bool,
         availableHeight: Double,
-        maximumOrbDiameter: Double
+        maximumOrbDiameter: Double,
+        windowContentHeight: Double? = nil,
+        stateLineHeight: Double = stateHeight,
+        compactCaptionsMinimumHeight: Double = compactCaptionsMinHeight
     ) -> VoiceStageLayout {
         var layout = make(hasWindow: hasWindow, captionsVisible: captionsVisible)
+        let stateExtra = max(0, stateLineHeight - stateHeight)
+        let requestedCaptionsFloor = compactCaptionsMinimumHeight.isFinite
+            ? max(compactCaptionsMinHeight, compactCaptionsMinimumHeight)
+            : compactCaptionsMinHeight
+        let effectiveCaptionsFloor = min(
+            requestedCaptionsFloor,
+            max(compactCaptionsMinHeight, availableHeight * 0.36)
+        )
         let orbBlock = layout.orbTopMargin + layout.orbDiameter + layout.orbBottomMargin
-        let column = orbBlock + columnGap + stateHeight
+        let column = orbBlock + columnGap + stateHeight + stateExtra
         let baseDiameter = layout.orbDiameter
-        func grown(_ extra: Double) -> Double {
-            max(0, min(extra, maximumOrbDiameter - baseDiameter))
+        func grown(_ extra: Double, upTo limit: Double = maximumOrbDiameter) -> Double {
+            max(0, min(extra, limit - baseDiameter))
         }
         switch (captionsVisible, hasWindow) {
         case (true, false):
@@ -93,14 +131,67 @@ public struct VoiceStageLayout: Equatable, Sendable {
             layout.orbDiameter += growth
             layout.orbBottomMargin += shift - growth
             layout.windowHeight += shift
+            // Keep room for the measured Working / state line and Dynamic Type–scaled compact captions so the window
+            // action row never overlaps the state line or squeezes readable captions below one line.
+            let reservedBelowWindow = columnGap + stateLineHeight + stateToCaptionsGap + effectiveCaptionsFloor
+            let maximumWindowHeight = max(0, availableHeight + columnTopInset - reservedBelowWindow - layout.windowTop)
+            let enforcesAccessibilityBudget = stateExtra > 0 || effectiveCaptionsFloor > compactCaptionsMinHeight
+            if enforcesAccessibilityBudget {
+                layout.windowHeight = min(layout.windowHeight, maximumWindowHeight)
+            }
+            if let content = windowContentHeight {
+                // A measured compact window (such as an hourly chart at Accessibility Dynamic Type) grows or shrinks
+                // to fit its complete plot, axes and action row without clipping, capped so Working and compact
+                // captions keep their reserved space below while expanded values remain scrollable.
+                let fitted = min(content, maximumWindowHeight)
+                let block = max(0, layout.windowTop + fitted - columnTopInset)
+                layout.windowHeight = fitted
+                layout.orbDiameter = min(layout.orbDiameter, block)
+                layout.orbTopMargin = 0
+                layout.orbBottomMargin = block - layout.orbDiameter
+            } else if enforcesAccessibilityBudget {
+                // Align the dimmed orb block to the window bottom so the measured state line starts cleanly below the
+                // action row even when the window fills its slot or expands values.
+                let block = max(0, layout.windowTop + layout.windowHeight - columnTopInset)
+                layout.orbDiameter = min(layout.orbDiameter, block)
+                layout.orbTopMargin = 0
+                layout.orbBottomMargin = block - layout.orbDiameter
+            }
         case (false, false):
             let extra = max(0, availableHeight - column)
             let growth = grown(extra)
             layout.orbDiameter += growth
             layout.orbTopMargin += (extra - growth) / 2
         case (false, true):
+            layout.windowTop += stateExtra
             let bottom = layout.windowTop + layout.windowHeight
-            layout.windowHeight += max(0, availableHeight + columnTopInset - bottom)
+            if stateExtra > 0 {
+                layout.windowHeight = max(0, availableHeight + columnTopInset - layout.windowTop)
+            } else {
+                layout.windowHeight += max(0, availableHeight + columnTopInset - bottom)
+            }
+            if let content = windowContentHeight, content.isFinite, content > 0 {
+                if content < layout.windowHeight {
+                    // The orb above takes the room the short window leaves, up to its size without a window, and what is
+                    // still left is shared above and below, so the orb, state line and window stay one group.
+                    let spare = layout.windowHeight - content
+                    let limit = min(maximumOrbDiameter, make(hasWindow: false, captionsVisible: false).orbDiameter)
+                    let growth = grown(spare, upTo: limit)
+                    let margin = (spare - growth) / 2
+                    layout.orbDiameter += growth
+                    layout.orbTopMargin += margin
+                    layout.windowTop += growth + margin
+                    layout.windowHeight = content
+                } else if content > layout.windowHeight {
+                    // Reclaim only as much orb height as needed (down to `minimumOrbDiameterWithWindow`) so large-text
+                    // charts fit without clipping while keeping the orb, Working row gap and controls intact.
+                    let maxReclaim = max(0, layout.orbDiameter - minimumOrbDiameterWithWindow)
+                    let reclaim = min(content - layout.windowHeight, maxReclaim)
+                    layout.orbDiameter -= reclaim
+                    layout.windowTop -= reclaim
+                    layout.windowHeight += reclaim
+                }
+            }
         }
         return layout
     }

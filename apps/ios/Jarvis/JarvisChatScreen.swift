@@ -13,7 +13,6 @@ enum JarvisChatScreenMetrics {
     static let chatUserBubbleBorderWidth: CGFloat = 1
     static let chatSheetCornerRadius: CGFloat = 28
     static let chatGlassOpacity: CGFloat = 0.16
-    static let chatMessageAnimationDuration: Double = 0.18
     static let chatBubbleVerticalInset: CGFloat = 4
     static let chatComposerPhotoSize: CGFloat = 76
     static let chatMessagePhotoSize: CGFloat = 220
@@ -45,11 +44,38 @@ private struct JarvisChatComposerEditor<Content: View>: View {
     var body: some View { content($draft.value) }
 }
 
+/// Live `@MainActor` reference box so long-lived serialized warm-open closures always read the latest
+/// SwiftUI props (`replyTarget`, `replyOpenRevision`, `isActiveSession`, `notificationContextError`)
+/// without capturing a stale value-type `JarvisChatScreen` snapshot.
+@MainActor
+private final class ChatWarmOpenLiveContext {
+    var isActiveSession: Bool
+    var replyTarget: JarvisReplyNotificationTarget?
+    var replyOpenRevision: Int
+    var notificationContextError: String?
+    var onReplyTargetOpened: ((Int) -> Void)?
+
+    init(
+        isActiveSession: Bool,
+        replyTarget: JarvisReplyNotificationTarget?,
+        replyOpenRevision: Int,
+        notificationContextError: String?,
+        onReplyTargetOpened: ((Int) -> Void)?
+    ) {
+        self.isActiveSession = isActiveSession
+        self.replyTarget = replyTarget
+        self.replyOpenRevision = replyOpenRevision
+        self.notificationContextError = notificationContextError
+        self.onReplyTargetOpened = onReplyTargetOpened
+    }
+}
+
 struct JarvisChatScreen: View {
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.jarvisDesign) private var design
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.jarvisBackgroundPaused) private var backgroundPaused
     @StateObject private var model: JarvisChatModel
     @State private var presentedSheet: ChatSheet?
     @State private var expandedChatBlock: ChatBlock?
@@ -66,7 +92,9 @@ struct JarvisChatScreen: View {
     private let initialActivitySheet: ActivitySheetKind?
     private let notificationContextError: String?
     private let replyTarget: JarvisReplyNotificationTarget?
-    private let onReplyTargetOpened: (() -> Void)?
+    private let replyOpenRevision: Int
+    private let proactiveOpenRevision: Int
+    private let onReplyTargetOpened: ((Int) -> Void)?
     private let voiceModel: VoiceScreenModel?
     let onNavigate: (JarvisDestination) -> Void
     @Binding private var handoff: JarvisChatHandoff?
@@ -78,7 +106,9 @@ struct JarvisChatScreen: View {
     @State private var sendRevision = 0
     @State private var keyboardRevision = 0
     @State private var liveToolsExpanded = true
-    @State private var reportedReplyTarget: JarvisReplyNotificationTarget?
+    @State private var warmOpenOrchestrator: ChatWarmOpenOrchestrator
+    @State private var warmOpenContext: ChatWarmOpenLiveContext
+    @State private var didOpenInitialActivitySheet = false
 
     private var reduceMotion: Bool {
         systemReduceMotion || (JarvisChatFeedbackFixtureTransport.isEnabled &&
@@ -93,7 +123,11 @@ struct JarvisChatScreen: View {
         startupError: String? = nil,
         notificationContextError: String? = nil,
         replyTarget: JarvisReplyNotificationTarget? = nil,
-        onReplyTargetOpened: (() -> Void)? = nil,
+        replyOpenRevision: Int = 0,
+        proactiveOpenRevision: Int = 0,
+        onReplyTargetOpened: ((Int) -> Void)? = nil,
+        turnRecovery: JarvisChatTurnRecoveryStore? = nil,
+        sessionEpoch: Int = 0,
         handoff: Binding<JarvisChatHandoff?> = .constant(nil),
         onNavigate: @escaping (JarvisDestination) -> Void
     ) {
@@ -101,21 +135,48 @@ struct JarvisChatScreen: View {
             client: client,
             fixtureMode: fixtureMode,
             startupError: startupError,
-            replyTarget: replyTarget
+            replyTarget: replyTarget,
+            turnRecovery: turnRecovery,
+            sessionEpoch: sessionEpoch
         )
         _model = StateObject(wrappedValue: chatModel)
         dictationClient = client
         self.initialActivitySheet = fixtureMode ? initialActivitySheet : nil
         self.notificationContextError = notificationContextError
         self.replyTarget = replyTarget
+        self.replyOpenRevision = replyOpenRevision
+        self.proactiveOpenRevision = proactiveOpenRevision
         self.onReplyTargetOpened = onReplyTargetOpened
         self.voiceModel = voiceModel
         self.onNavigate = onNavigate
         _handoff = handoff
+        _warmOpenOrchestrator = State(initialValue: ChatWarmOpenOrchestrator(
+            initialReplyRevision: replyOpenRevision,
+            initialProactiveRevision: proactiveOpenRevision
+        ))
+        _warmOpenContext = State(initialValue: ChatWarmOpenLiveContext(
+            isActiveSession: false,
+            replyTarget: replyTarget,
+            replyOpenRevision: replyOpenRevision,
+            notificationContextError: notificationContextError,
+            onReplyTargetOpened: onReplyTargetOpened
+        ))
     }
 
     private var appLanguage: JarvisAppLanguage {
         .default
+    }
+
+    private var isActiveAndUnlocked: Bool {
+        scenePhase == .active && !backgroundPaused
+    }
+
+    private var isActiveSession: Bool {
+        isActiveAndUnlocked && !model.isSessionInvalidated
+    }
+
+    private var isTurnBusy: Bool {
+        model.isSending || model.isAwaitingSharedSubmission
     }
 
     private var displayedNeedsYouCount: Int {
@@ -144,23 +205,15 @@ struct JarvisChatScreen: View {
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .navigationBar)
-        .jarvisPageHeader {
-            JarvisChatHeader(
-                title: JarvisDestination.chat.localizedTitle(language: appLanguage),
-                language: appLanguage,
-                needsYouCount: displayedNeedsYouCount
-            ) {
-                presentedSheet = .activity(.activity)
-            }
-        }
         .onChange(of: notificationContextError, initial: true) { _, error in
+            syncWarmOpenContext()
             if let error { model.actionError = error }
         }
-        .task(id: handoff?.action != nil || model.isReadyForHandoff ? handoff?.id : nil) {
+        .task(id: isActiveSession && (handoff?.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission)) ? handoff?.id : nil) {
             // Observe the root-owned action directly, even when navigation renders
             // Chat before its parent refreshes. Readiness replaces the old 10s poll.
-            guard !Task.isCancelled, let pending = handoff,
-                  pending.action != nil || model.isReadyForHandoff else { return }
+            guard !Task.isCancelled, isActiveSession, let pending = handoff,
+                  pending.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission) else { return }
             if let photo = pending.mealPhoto {
                 model.addAttachment(name: "Meal.jpg", contentType: "image/jpeg", data: photo)
                 composerFocused = true
@@ -177,29 +230,99 @@ struct JarvisChatScreen: View {
             }
             if handoff?.id == pending.id { handoff = nil }
         }
-        .task {
-            await model.load()
-            await model.resumeIfSuspended()
-            reportReplyTargetOpenedIfNeeded()
-            if let initialActivitySheet {
-                presentedSheet = .activity(initialActivitySheet)
+        .task(id: isActiveSession) {
+            syncWarmOpenContext()
+            guard isActiveSession else { return }
+            let wasColdLoad = !model.hasLoaded
+            let context = warmOpenContext
+            let chatModel = model
+            let orchestrator = warmOpenOrchestrator
+            let shouldContinue = await orchestrator.runActiveResume(
+                isActiveSession: { context.isActiveSession },
+                isObservationSuspended: { chatModel.isObservationSuspended },
+                isSessionInvalidated: { !chatModel.hasValidSession },
+                hasReplyTarget: { context.replyTarget != nil },
+                currentReplyRevision: { context.replyOpenRevision },
+                beforeDrain: {
+                    chatModel.warmPiIfNeeded()
+                    if !chatModel.hasLoaded {
+                        chatModel.prepareForActiveLoad()
+                        let outcome = await orchestrator.runColdPrimaryLoad(
+                            isSessionInvalidated: { !chatModel.hasValidSession },
+                            hasReplyTarget: { context.replyTarget != nil },
+                            currentReplyRevision: { context.replyOpenRevision },
+                            clearInitialReplyTarget: { chatModel.clearInitialReplyTarget() },
+                            loadPrimary: { onReplyTargetApplied in
+                                await chatModel.loadPrimaryOutcome(onReplyTargetApplied: onReplyTargetApplied)
+                            },
+                            onReplyAcknowledged: { acknowledged in
+                                context.onReplyTargetOpened?(acknowledged)
+                            }
+                        )
+                        guard outcome == .completed || outcome == .unavailableOrFailed,
+                              !Task.isCancelled,
+                              context.isActiveSession,
+                              !chatModel.isObservationSuspended else {
+                            return false
+                        }
+                        await chatModel.resumeIfSuspended()
+                        return !Task.isCancelled
+                            && context.isActiveSession
+                            && !chatModel.isObservationSuspended
+                    } else {
+                        await chatModel.resumeIfSuspended()
+                        return !Task.isCancelled
+                            && context.isActiveSession
+                            && !chatModel.isObservationSuspended
+                    }
+                },
+                perform: { kind in
+                    await Self.performWarmOpen(kind, model: chatModel, context: context)
+                },
+                onReplyAcknowledged: { acknowledged in
+                    context.onReplyTargetOpened?(acknowledged)
+                }
+            )
+            guard shouldContinue,
+                  !Task.isCancelled,
+                  isActiveSession,
+                  !model.isObservationSuspended else {
+                return
             }
+            if wasColdLoad {
+                if !didOpenInitialActivitySheet, let initialActivitySheet {
+                    didOpenInitialActivitySheet = true
+                    presentedSheet = .activity(initialActivitySheet)
+                }
 #if targetEnvironment(simulator)
-            // Simulator captures only: `--screenshot-chat-keyboard` opens the keyboard to show the latest message above it.
-            if ProcessInfo.processInfo.arguments.contains("--screenshot-chat-keyboard") {
-                try? await Task.sleep(for: .seconds(2))
-                composerFocused = true
-            }
+                // Simulator captures only: `--screenshot-chat-keyboard` opens the keyboard to show the latest message above it.
+                if ProcessInfo.processInfo.arguments.contains("--screenshot-chat-keyboard") {
+                    try? await Task.sleep(for: .seconds(2))
+                    composerFocused = true
+                }
 #endif
+            }
             await model.watchActivity()
         }
-        .onChange(of: replyTarget) { _, target in
-            guard let target else { return }
-            Task {
-                if await model.openReplyTarget(target) {
-                    reportReplyTargetOpenedIfNeeded()
-                }
+        .onChange(of: isActiveSession, initial: true) { _, active in
+            syncWarmOpenContext(isActive: active)
+            if !active {
+                warmOpenOrchestrator.cancelForInactivity()
             }
+        }
+        .onChange(of: replyOpenRevision) { _, revision in
+            syncWarmOpenContext()
+            guard warmOpenOrchestrator.noteReplyRevision(revision, hasTarget: replyTarget != nil) else {
+                return
+            }
+            scheduleWarmOpenIfReady()
+        }
+        .onChange(of: proactiveOpenRevision) { _, revision in
+            syncWarmOpenContext()
+            guard warmOpenOrchestrator.noteProactiveRevision(revision) else {
+                return
+            }
+            scheduleWarmOpenIfReady()
         }
     }
 
@@ -237,12 +360,13 @@ struct JarvisChatScreen: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            guard phase != .active else {
-                model.warmPiIfNeeded()
-                Task { await model.resume() }
-                return
-            }
             if phase == .background { model.suspendObservation() }
+        }
+        .onChange(of: backgroundPaused) { _, isPaused in
+            if isPaused { model.suspendObservation() }
+        }
+        .onChange(of: replyTarget, initial: true) { _, _ in
+            syncWarmOpenContext()
         }
     }
 
@@ -258,11 +382,12 @@ struct JarvisChatScreen: View {
         .jarvisComposerCovered(presentedSheet != nil || expandedChatBlock != nil || showsCameraScreen
             || fileImporterPresented || photosPickerPresented)
         .onAppear {
+            guard isActiveSession else { return }
             model.warmPiIfNeeded()
         }
         .onChange(of: liveSource) { _, _ in updateLiveStream() }
-        .task(id: scenePhase) {
-            if scenePhase == .active { await model.sharedDraft?.follow() }
+        .task(id: isActiveSession) {
+            if isActiveSession { await model.sharedDraft?.follow() }
         }
         .task(id: scenePhase) {
             guard scenePhase != .background else { return }
@@ -289,17 +414,118 @@ struct JarvisChatScreen: View {
             .allowsHitTesting(false)
             .accessibilityHidden(true)
         }
-        .onDisappear {
-            guard expandedChatBlock == nil else { return }
-            dictation.stop()
-            model.suspendObservation()
-            model.stopLiveStream()
-            if isScreenSharing { stopScreenSharing() }
+        .onChange(of: navigation.currentDestination) { _, destination in
+            if ChatScreenDeparturePolicy.shouldTeardownOnDestinationChange(
+                isStillOnChatDestination: destination == .chat
+            ) {
+                teardownForDeparture()
+            }
         }
-        .jarvisAnimation(
-            reduceMotion ? nil : .easeOut(duration: JarvisChatScreenMetrics.chatMessageAnimationDuration),
-            value: model.messages.count
+        .onChange(of: model.isSessionInvalidated) { _, invalidated in
+            if ChatScreenDeparturePolicy.shouldTeardownOnSessionInvalidation(
+                isSessionInvalidated: invalidated
+            ) {
+                teardownForDeparture()
+            }
+        }
+        .onDisappear {
+            if ChatScreenDeparturePolicy.shouldTeardownOnDisappear(
+                isPresentingExpandedBlock: expandedChatBlock != nil,
+                isPresentingCamera: showsCameraScreen,
+                isStillOnChatDestination: navigation.currentDestination == .chat,
+                isSessionInvalidated: model.isSessionInvalidated
+            ) {
+                teardownForDeparture()
+            }
+        }
+    }
+
+    private func teardownForDeparture() {
+        expandedChatBlock = nil
+        showsCameraScreen = false
+        presentedSheet = nil
+        warmOpenContext.isActiveSession = false
+        warmOpenOrchestrator.teardown()
+        dictation.stop()
+        model.suspendObservation()
+        model.stopLiveStream()
+        if isScreenSharing { stopScreenSharing() }
+    }
+
+    private func syncWarmOpenContext(isActive: Bool? = nil) {
+        warmOpenContext.isActiveSession = isActive ?? isActiveSession
+        warmOpenContext.replyTarget = replyTarget
+        warmOpenContext.replyOpenRevision = replyOpenRevision
+        warmOpenContext.notificationContextError = notificationContextError
+        warmOpenContext.onReplyTargetOpened = onReplyTargetOpened
+    }
+
+    private func retryHistory() {
+        syncWarmOpenContext()
+        let context = warmOpenContext
+        let chatModel = model
+        let orchestrator = warmOpenOrchestrator
+        Task {
+            await chatModel.retryHistory {
+                _ = orchestrator.acknowledgeColdReplyIfCurrent(
+                    isSessionInvalidated: { !chatModel.hasValidSession },
+                    hasReplyTarget: { context.replyTarget != nil },
+                    currentReplyRevision: { context.replyOpenRevision },
+                    onReplyAcknowledged: { acknowledged in
+                        context.onReplyTargetOpened?(acknowledged)
+                    }
+                )
+            }
+        }
+    }
+
+    private func scheduleWarmOpenIfReady() {
+        syncWarmOpenContext()
+        let context = warmOpenContext
+        let chatModel = model
+        _ = warmOpenOrchestrator.scheduleWarmOpenIfReady(
+            hasLoaded: chatModel.hasLoaded,
+            isActiveSession: { context.isActiveSession },
+            isObservationSuspended: { chatModel.isObservationSuspended },
+            isSessionInvalidated: { !chatModel.hasValidSession },
+            hasReplyTarget: { context.replyTarget != nil },
+            currentReplyRevision: { context.replyOpenRevision },
+            perform: { kind in
+                await Self.performWarmOpen(kind, model: chatModel, context: context)
+            },
+            onReplyAcknowledged: { acknowledged in
+                context.onReplyTargetOpened?(acknowledged)
+            }
         )
+    }
+
+    @MainActor
+    private static func performWarmOpen(
+        _ kind: ChatWarmOpenKind,
+        model: JarvisChatModel,
+        context: ChatWarmOpenLiveContext
+    ) async -> ChatWarmOpenOutcome {
+        switch kind {
+        case .reply:
+            guard let target = context.replyTarget else {
+                return .unavailableOrFailed
+            }
+            let outcome = await model.openReplyTarget(target)
+            if outcome == .completed, (Task.isCancelled || !context.isActiveSession) {
+                return .interrupted
+            }
+            return outcome
+        case .proactive:
+            if let error = context.notificationContextError {
+                model.actionError = error
+                return .completed
+            }
+            let outcome = await model.openProactiveContext()
+            if outcome == .completed, (Task.isCancelled || !context.isActiveSession) {
+                return .interrupted
+            }
+            return outcome
+        }
     }
 
     private func activitySheetDismissed() {
@@ -308,14 +534,14 @@ struct JarvisChatScreen: View {
         navigation.openFactoryTask(taskID)
     }
 
-    private func reportReplyTargetOpenedIfNeeded() {
-        guard let replyTarget,
-              replyTarget.messageID == model.replyTargetMessageID,
-              reportedReplyTarget != replyTarget else {
-            return
+    private var chatHeader: some View {
+        JarvisChatHeader(
+            title: JarvisDestination.chat.localizedTitle(language: appLanguage),
+            language: appLanguage,
+            needsYouCount: displayedNeedsYouCount
+        ) {
+            presentedSheet = .activity(.activity)
         }
-        reportedReplyTarget = replyTarget
-        onReplyTargetOpened?()
     }
 
     @ViewBuilder
@@ -328,6 +554,7 @@ struct JarvisChatScreen: View {
                 fillsAvailableHeight: true,
                 identifier: "chat.history.loading"
             )
+            .jarvisPageHeader { chatHeader }
         } else if let error = model.historyError, model.messages.isEmpty {
             JarvisStateView(
                 title: "Chat unavailable",
@@ -339,86 +566,96 @@ struct JarvisChatScreen: View {
                     title: "Retry",
                     isDisabled: model.fixtureMode,
                     hint: model.fixtureMode ? "Retry is unavailable with fixture data." : ""
-                ) { Task { await model.retryHistory() } }
+                ) { retryHistory() }
                 )
             )
+            .jarvisPageHeader { chatHeader }
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: theme.spacing.large) {
-                        if let error = model.historyError {
-                            HStack {
-                                Text(error)
-                                    .font(JarvisFont.font(.bodySmall))
-                                    .foregroundStyle(JarvisStatusRole.failure.color)
-                                Spacer()
+                    VStack(spacing: 0) {
+                        LazyVStack(spacing: theme.spacing.large) {
+                            if let error = model.historyError {
+                                HStack {
+                                    Text(error)
+                                        .font(JarvisFont.font(.bodySmall))
+                                        .foregroundStyle(JarvisStatusRole.failure.color)
+                                    Spacer()
+                                    JarvisLabelledButton(
+                                        title: "Retry",
+                                        isDisabled: model.fixtureMode,
+                                        hint: model.fixtureMode ? "Retry is unavailable with fixture data." : ""
+                                    ) { retryHistory() }
+                                }
+                            }
+                            if model.hasOlderMessages {
                                 JarvisLabelledButton(
-                                    title: "Retry",
-                                    isDisabled: model.fixtureMode,
-                                    hint: model.fixtureMode ? "Retry is unavailable with fixture data." : ""
-                                ) { Task { await model.retryHistory() } }
+                                    title: "Load earlier messages",
+                                    identifier: "chat.loadOlder",
+                                    isBusy: model.isLoadingOlder
+                                ) {
+                                    Task { await model.loadOlder() }
+                                }
+                                .frame(maxWidth: .infinity)
+                                .jarvisPadding(.bottom, .medium)
                             }
-                        }
-                        if model.hasOlderMessages {
-                            JarvisLabelledButton(
-                                title: "Load earlier messages",
-                                isBusy: model.isLoadingOlder
-                            ) {
-                                Task { await model.loadOlder() }
-                            }
-                            .frame(maxWidth: .infinity)
-                            .jarvisPadding(.bottom, .medium)
-                        }
-                        ForEach(Array(model.renderedRows.enumerated()), id: \.element.id) { index, row in
-                            if let label = dayDividerLabel(at: index) {
-                                JarvisChatDayDivider(label: label)
-                                    .accessibilityIdentifier("chat.day.\(row.id)")
-                            }
-                            messageRow(row)
+                            ForEach(Array(model.renderedRows.enumerated()), id: \.element.id) { index, row in
+                                JarvisChatTranscriptRow(
+                                    row: row,
+                                    dayDivider: dayDividerLabel(at: index),
+                                    appLanguage: appLanguage,
+                                    isSending: model.isSending,
+                                    expandedTools: $expandedTools,
+                                    expandedBlockDataIDs: $model.expandedBlockDataIDs,
+                                    selectedTimestampID: $selectedTimestampID,
+                                    onExpandBlock: { expandedChatBlock = $0 },
+                                    loadAttachment: { try await model.attachmentImageData($0) },
+                                    timeString: timeString
+                                )
                                 .id(row.message.id)
-                            if !row.unansweredTools.isEmpty && !model.isSending {
-                                completedTools(row.unansweredTools, messageID: "unanswered-\(row.id)")
+                            }
+                            if isTurnBusy || !model.streamingText.isEmpty || model.acknowledgment != nil || !model.progressUpdates.isEmpty {
+                                JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                                    if model.isSending, let startedAt = model.turnStartedAt {
+                                        JarvisChatWorkHeader(startedAt: startedAt, isReconnecting: model.isReconnecting,
+                                                            language: appLanguage, identifier: "chat.turn.elapsed")
+                                    }
+                                    if let acknowledgment = model.acknowledgment {
+                                        messageBubble(text: acknowledgment, role: .jarvis, messageID: "acknowledgment")
+                                    }
+                                    ForEach(Array(model.progressUpdates.enumerated()), id: \.offset) { index, text in
+                                        messageBubble(text: text, role: .jarvis, messageID: "update-\(index)")
+                                    }
+                                    if !model.streamingText.isEmpty {
+                                        messageBubble(text: model.streamingText, role: .jarvis,
+                                                      note: model.isSending ? nil : copy(.turnPartial), messageID: "streaming")
+                                            .id("streaming-message")
+                                    }
+                                    if isTurnBusy { turnStatus }
+                                    if model.isSending && liveToolsExpanded && !model.liveTools.isEmpty {
+                                        JarvisChatToolActivityList(groups: ChatToolActivityGroup.grouping(model.liveTools),
+                                                                  language: appLanguage, identifierPrefix: "chat.live")
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        // Keep the container identifier from replacing individual tool identifiers.
+                                        .accessibilityElement(children: .contain)
+                                        .accessibilityIdentifier("chat.tools.live")
+                                    }
+                                }
+                                .jarvisTypeBoundary()
                             }
                         }
-                        // The messages are their own type (#2454): inside the transcript's type they made the
-                        // conversation too large to build safely on the phone. Erased once, as a list, never per row.
-                        .jarvisTypeBoundary()
-                        if model.isSending || !model.streamingText.isEmpty || model.acknowledgment != nil || !model.progressUpdates.isEmpty {
-                            JarvisThemeVStack(alignment: .leading, spacing: .small) {
-                                if model.isSending, let startedAt = model.turnStartedAt {
-                                    JarvisChatWorkHeader(startedAt: startedAt, isReconnecting: model.isReconnecting,
-                                                        language: appLanguage, identifier: "chat.turn.elapsed")
-                                }
-                                if let acknowledgment = model.acknowledgment {
-                                    messageBubble(text: acknowledgment, role: .jarvis, messageID: "acknowledgment")
-                                }
-                                ForEach(Array(model.progressUpdates.enumerated()), id: \.offset) { index, text in
-                                    messageBubble(text: text, role: .jarvis, messageID: "update-\(index)")
-                                }
-                                if !model.streamingText.isEmpty {
-                                    messageBubble(text: model.streamingText, role: .jarvis,
-                                                  note: model.isSending ? nil : copy(.turnPartial), messageID: "streaming")
-                                        .id("streaming-message")
-                                }
-                                if model.isSending { turnStatus }
-                                if model.isSending && liveToolsExpanded && !model.liveTools.isEmpty {
-                                    JarvisChatToolActivityList(groups: ChatToolActivityGroup.grouping(model.liveTools),
-                                                              language: appLanguage, identifierPrefix: "chat.live")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    // Keep the container identifier from replacing individual tool identifiers.
-                                    .accessibilityElement(children: .contain)
-                                    .accessibilityIdentifier("chat.tools.live")
-                                }
-                            }
-                            .jarvisTypeBoundary()
-                        }
+                        .jarvisPadding(.horizontal, .large)
+                        .jarvisPadding(.vertical, .medium)
+                        // Keep the 1 pt bottom sentinel outside LazyVStack's large inter-row spacing so
+                        // scrolling down to reveal the final timestamp never leaves > bottomTolerance of empty tail.
+                        Color.clear
+                            .frame(height: 1) // design-guard: allow numericFrame — zero-chrome bottom sentinel for follow-latest alignment
+                            .id(JarvisChatFollowLatest.bottomAnchorID)
+                            .accessibilityHidden(true)
                     }
-                    .jarvisPadding(.horizontal, .large)
-                    .jarvisPadding(.vertical, .medium)
                 }
                 .accessibilityIdentifier("chat.transcript")
                 .scrollDismissesKeyboard(.interactively)
-                .scrollEdgeEffectHidden(true, for: .bottom)
                 .modifier(JarvisChatFollowLatest(
                     proxy: proxy,
                     contentState: JarvisChatFollowContent(
@@ -431,12 +668,25 @@ struct JarvisChatScreen: View {
                         isReconnecting: model.isReconnecting,
                         errors: [model.historyError, model.actionError, model.turnNotice]
                     ),
+                    layoutState: JarvisChatFollowLayout(
+                        liveToolsExpanded: liveToolsExpanded,
+                        expandedTools: expandedTools,
+                        expandedBlockDataIDs: model.expandedBlockDataIDs,
+                        selectedTimestampID: selectedTimestampID,
+                        showsNowBar: model.shouldShowNowBar,
+                        nowTitle: model.nowTitle,
+                        pendingAttachmentCount: model.pendingAttachments.count,
+                        composerFocused: composerFocused
+                    ),
                     sendRevision: sendRevision,
                     keyboardRevision: keyboardRevision,
                     jumpToLatestTitle: JarvisChatLocalization.string(.jumpToLatest, language: appLanguage),
                     windowIsExpanded: expandedChatBlock != nil,
-                    focusMessageID: model.replyTargetMessageID,
-                    followsCarPlayVoice: voiceModel?.carPlayConnected == true && voiceModel?.isSessionActive == true
+                    focusRequest: model.replyFocusRequest,
+                    latestMessageID: model.renderedRows.last?.id,
+                    prependAnchor: model.prependAnchor,
+                    followsCarPlayVoice: voiceModel?.carPlayConnected == true && voiceModel?.isSessionActive == true,
+                    header: chatHeader.jarvisTypeBoundary()
                 ))
                 .onChange(of: model.isSending) { _, sending in
                     if sending { liveToolsExpanded = true }
@@ -456,135 +706,6 @@ struct JarvisChatScreen: View {
         return JarvisChatTime.dayLabel(date)
     }
 
-    @ViewBuilder
-    private func messageRow(_ row: RenderedChatRow) -> some View {
-        let images = row.message.attachments.filter { $0.contentType.hasPrefix("image/") }
-        let files = row.message.attachments.filter { !$0.contentType.hasPrefix("image/") }
-        let hasText = !row.message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let singleResult = row.message.blocks.count == 1 && row.message.role != .dan
-        let textBesideMenu = singleResult && row.replyTools.isEmpty && hasText
-        // A reply with its own Tool activity row carries its time at the end of that row (#2436).
-        let timeInTools = !singleResult && !row.replyTools.isEmpty && row.message.role == .jarvis
-        VStack(alignment: row.message.role == .dan ? .trailing : .leading, spacing: theme.spacing.small) {
-            if hasText && !textBesideMenu {
-                messageText(row)
-            }
-            if !singleResult && !row.replyTools.isEmpty {
-                completedTools(row.replyTools, messageID: row.id, time: timeInTools ? row.message.at : nil)
-            }
-            if !row.message.blocks.isEmpty {
-                JarvisThemeVStack(alignment: .leading, spacing: .small) {
-                    ForEach(row.message.blocks) { block in
-                        JarvisChatBlockView(
-                            block: block,
-                            language: appLanguage,
-                            showsData: Binding(
-                                get: { model.expandedBlockDataIDs.contains(block.id) },
-                                set: { isOpen in
-                                    if isOpen { model.expandedBlockDataIDs.insert(block.id) }
-                                    else { model.expandedBlockDataIDs.remove(block.id) }
-                                }
-                            ),
-                            hasLead: singleResult && (hasText || !row.replyTools.isEmpty),
-                            leadIsTitle: singleResult && row.message.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                                .localizedCaseInsensitiveCompare(block.title) == .orderedSame,
-                            toggleWindow: { expandedChatBlock = block }
-                        ) {
-                            if !row.replyTools.isEmpty { completedTools(row.replyTools, messageID: row.id) }
-                            else if textBesideMenu { messageText(row) }
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if !row.message.attachments.isEmpty {
-                VStack(alignment: row.message.role == .dan ? .trailing : .leading,
-                       spacing: theme.spacing.small) {
-                    ForEach(images, id: \.id) { attachment in
-                        JarvisChatPhotoPreview(
-                            name: attachment.name,
-                            size: JarvisChatScreenMetrics.chatMessagePhotoSize,
-                            language: appLanguage,
-                            loadData: {
-                                if let preview = row.message.previewData[attachment.id] { return preview }
-                                return try await model.attachmentImageData(attachment)
-                            }
-                        )
-                        .accessibilityIdentifier("chat.attachment.\(attachment.id)")
-                    }
-                    if !files.isEmpty {
-                        JarvisThemeHStack(spacing: .small) {
-                            ForEach(files, id: \.id) { attachment in
-                                Label(attachment.name, systemImage: "doc")
-                                    .font(JarvisFont.font(.caption))
-                                    .lineLimit(1)
-                                    .accessibilityLabel(attachment.name)
-                            }
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
-            }
-            if !timeInTools && (row.message.role == .jarvis || selectedTimestampID == row.id) {
-                messageTime(row.message.at, messageID: row.id)
-                    .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
-    }
-
-    private func messageText(_ row: RenderedChatRow) -> some View {
-        messageBubble(text: row.message.text, role: row.message.role,
-                      note: row.message.interrupted ? copy(.turnPartial) : nil,
-                      messageID: row.message.id, onTap: { toggleTimestamp(row.id) })
-            .accessibilityAction(named: copy(.turnShowTime)) { toggleTimestamp(row.id) }
-    }
-
-    private func toggleTimestamp(_ id: String) {
-        selectedTimestampID = selectedTimestampID == id ? nil : id
-    }
-
-    private func messageTime(_ at: String, messageID: String) -> some View {
-        JarvisChatMeta(text: timeString(at))
-            .accessibilityLabel("Message time, \(timeString(at))")
-            .accessibilityIdentifier("chat.timestamp.\(messageID)")
-    }
-
-    /// The Tool activity row of a reply. With `time` the reply's time sits at the end of the same row, on its
-    /// baseline, and the expanded list opens below the row, so the time never moves.
-    private func completedTools(_ tools: [ChatHistoryToolCall], messageID: String, time: String? = nil) -> some View {
-        let expanded = expandedTools.contains(messageID)
-        // The header is a tool row too: the same height, icon column and gap as the rows it opens (#2436).
-        return JarvisThemeVStack(alignment: .leading, spacing: .compact) {
-            HStack(alignment: .center, spacing: theme.spacing.small) {
-                JarvisRowButton(identifier: "chat.tools.\(messageID)", isCompact: true, action: {
-                    if expanded { expandedTools.remove(messageID) } else { expandedTools.insert(messageID) }
-                }) {
-                    JarvisThemeHStack(spacing: .compact) {
-                        JarvisIcon(.wrenchAndScrewdriver)
-                            .modifier(JarvisToolIconColumn())
-                        Text(copy(.toolActivity))
-                        JarvisIcon(expanded ? .chevronDown : .chevronRight)
-                            .accessibilityHidden(true)
-                    }
-                    .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
-                    .foregroundStyle(design.palette.inkFaint)
-                    .modifier(JarvisToolRowHeight())
-                }
-                .accessibilityValue(copy(expanded ? .menuExpanded : .menuCollapsed))
-                if let time {
-                    Spacer(minLength: theme.spacing.small)
-                    messageTime(time, messageID: messageID)
-                }
-            }
-            if expanded {
-                JarvisChatToolActivityList(groups: ChatToolActivityGroup.grouping(tools),
-                                          language: appLanguage, identifierPrefix: "chat.\(messageID)")
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
     private func messageBubble(
         text: String,
         role: ConversationRole,
@@ -592,48 +713,23 @@ struct JarvisChatScreen: View {
         messageID: String,
         onTap: (() -> Void)? = nil
     ) -> some View {
-        let isUser = role == .dan
-        let content = JarvisThemeVStack(alignment: .leading, spacing: .small) {
-            JarvisThemeHStack(alignment: .center, spacing: .small) {
-                messageText(text, role: role, messageID: messageID, onTap: onTap)
-                    .font(JarvisFont.font(size: JarvisChatThreadMetrics.bodySize))
-                    .foregroundStyle(design.palette.ink)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: isUser ? nil : .infinity, alignment: .leading)
-            }
-            if let note {
-                Text(note)
-                    .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
-                    .foregroundStyle(design.palette.inkFaint)
-            }
-        }
-        return Group {
-            if isUser {
-                JarvisChatUserBubble { content }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel("You: \(text)")
-                    .accessibilityIdentifier("chat.message.user")
-            } else {
-                content
-                    .frame(maxWidth: JarvisChatScreenMetrics.chatMessageMaximumWidth, alignment: .leading)
-                    .accessibilityElement(children: .contain)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
-    }
-
-    private func messageText(_ text: String, role: ConversationRole, messageID: String, onTap: (() -> Void)?) -> some View {
-        JarvisSelectableReply(text: text, identifier: "chat.reply.\(messageID)",
-                              rendersMarkdown: role == .jarvis, onTap: onTap)
+        JarvisChatMessageBubble(
+            text: text,
+            role: role,
+            note: note,
+            messageID: messageID,
+            onTap: onTap
+        )
     }
 
     private var turnStatus: some View {
-        JarvisRowButton(identifier: "chat.turn.status", isCompact: true, action: { liveToolsExpanded.toggle() }) {
+        let reconnecting = model.isReconnecting || model.isAwaitingSharedSubmission
+        return JarvisRowButton(identifier: "chat.turn.status", isCompact: true, action: { liveToolsExpanded.toggle() }) {
             JarvisThemeHStack(spacing: .compact) {
-                JarvisLiveIcon(kind: model.isReconnecting ? .connect : (!model.streamingText.isEmpty ? .wave : .think),
+                JarvisLiveIcon(kind: reconnecting ? .connect : (!model.streamingText.isEmpty ? .wave : .think),
                                size: JarvisChatThreadMetrics.metaSize + 2, isAnimated: !model.fixtureMode)
                     .modifier(JarvisToolIconColumn())
-                Text(model.isReconnecting ? copy(.thinkingReconnecting) :
+                Text(reconnecting ? copy(.thinkingReconnecting) :
                         (model.liveTools.contains(where: { $0.outcome == nil }) ? copy(.turnWorking) :
                             (!model.streamingText.isEmpty ? copy(.turnWriting) : copy(.turnThinking))))
                 JarvisIcon(liveToolsExpanded ? .chevronDown : .chevronRight)
@@ -675,19 +771,19 @@ struct JarvisChatScreen: View {
                         .foregroundStyle(model.actionError == nil ? design.palette.inkMuted : design.palette.critical)
                         .accessibilityAddTraits(.isStaticText)
                     Spacer(minLength: 0)
-                    if model.actionError != nil && model.failedTurn != nil {
+                    if model.failedTurn != nil {
                         JarvisLabelledButton(
                             title: "Retry",
-                            isDisabled: model.isSending,
+                            isDisabled: isTurnBusy,
                             accessibilityTitle: "Retry the message that failed"
                         ) { model.retryFailedTurn() }
                     }
                     JarvisLabelledButton(
                         title: "Dismiss",
-                        isDisabled: model.isSending,
+                        isDisabled: isTurnBusy,
                         accessibilityTitle: "Dismiss chat notice"
                     ) {
-                        if model.actionError != nil { model.actionError = nil }
+                        if model.actionError != nil { model.dismissActionError() }
                         else { model.dismissTurnNotice() }
                     }
                 }
@@ -766,7 +862,7 @@ struct JarvisChatScreen: View {
     }
 
     private var rimState: JarvisRimState {
-        if model.isSending { return .thinking }
+        if isTurnBusy { return .thinking }
         if dictation.isListening { return .listening }
         return model.canSend ? .typing : .idle
     }
@@ -776,7 +872,7 @@ struct JarvisChatScreen: View {
             title: "\(copy(.photoRemove)) \(attachment.name)",
             systemImage: attachment.contentType.hasPrefix("image/") ? "xmark" : "xmark.circle.fill",
             identifier: "chat.attachment.remove",
-            isDisabled: model.isSending,
+            isDisabled: isTurnBusy,
             isCompact: attachment.contentType.hasPrefix("image/")
         ) { model.removeAttachment(attachment) }
     }
@@ -803,20 +899,23 @@ struct JarvisChatScreen: View {
     /// One ring, one slot: Voice while the field is empty, Send once there is text, Stop while Jarvis answers. It is
     /// one button whose slot changes, so the icons swap inside the ring instead of a new button replacing it.
     private var trailingButton: some View {
-        let stops = model.isSending && !model.canSend
+        let stops = isTurnBusy && !model.canSend
         let slot: JarvisComposerTrailingButton.Slot = stops ? .stop : (model.canSend ? .send : .voice)
+        let stopDisabledByFixture = model.fixtureMode && !JarvisChatFeedbackFixtureTransport.isEnabled
+        let stopTitle = model.isCancelling
+            ? "Cancelling turn"
+            : (model.isAwaitingSharedSubmission ? "Reconnecting turn" : "Stop response")
         return JarvisComposerTrailingButton(
             slot: slot,
-            title: stops ? (model.isCancelling ? "Cancelling turn" : "Stop response")
-                : copy(model.canSend ? .sendMessage : .voiceMode),
+            title: stops ? stopTitle : copy(model.canSend ? .sendMessage : .voiceMode),
             identifier: stops ? "chat.stop" : (model.canSend ? "chat.send" : "chat.mode"),
-            hint: stops ? (model.fixtureMode ? "Cancellation is disabled with fixture data." : "")
+            hint: stops ? (stopDisabledByFixture ? "Cancellation is disabled with fixture data." : "")
                 : (model.canSend ? sendHint : ""),
-            isDisabled: stops && (model.fixtureMode || model.isCancelling || !model.canCancel),
-            isBusy: stops && model.isCancelling,
+            isDisabled: stops && (stopDisabledByFixture || model.isCancelling || !model.canCancel || model.isAwaitingSharedSubmission),
+            isBusy: stops && (model.isCancelling || model.isAwaitingSharedSubmission),
             action: {
                 // Read the state at the tap, as the two buttons did before.
-                if model.isSending && !model.canSend {
+                if isTurnBusy && !model.canSend {
                     Task { await model.cancel() }
                 } else {
                     dictation.stop()
@@ -832,7 +931,7 @@ struct JarvisChatScreen: View {
             title: copy(.plusMenuLabel),
             hint: copy(.plusMenuHint),
             identifier: "chat.plus",
-            isDisabled: model.isSending,
+            isDisabled: isTurnBusy,
             copy: copy,
             isScreenSharing: isScreenSharing,
             screenShareDisabled: model.fixtureMode || screenShare.state == .starting,
@@ -1061,6 +1160,221 @@ struct JarvisChatScreen: View {
                 return
             }
         }
+    }
+}
+
+/// One history row in the scrolling transcript. Kept as a concrete `View` instead of wrapping the parent `ForEach`
+/// in `AnyView` so `ScrollViewProxy.scrollTo` resolves unmaterialized lazy row IDs while keeping `JarvisChatScreen`'s
+/// view type small (#2454).
+struct JarvisChatTranscriptRow: View {
+    @Environment(\.jarvisTheme) private var theme
+    @Environment(\.jarvisDesign) private var design
+
+    let row: RenderedChatRow
+    let dayDivider: String?
+    let appLanguage: JarvisAppLanguage
+    let isSending: Bool
+    @Binding var expandedTools: Set<String>
+    @Binding var expandedBlockDataIDs: Set<String>
+    @Binding var selectedTimestampID: String?
+    let onExpandBlock: (ChatBlock) -> Void
+    let loadAttachment: (ChatHistoryAttachment) async throws -> Data
+    let timeString: (String) -> String
+
+    private func copy(_ key: JarvisChatLocalizationKey) -> String {
+        JarvisChatLocalization.string(key, language: appLanguage)
+    }
+
+    var body: some View {
+        VStack(spacing: theme.spacing.large) {
+            if let dayDivider {
+                JarvisChatDayDivider(label: dayDivider)
+                    .accessibilityIdentifier("chat.day.\(row.id)")
+            }
+            messageRow
+            if !row.unansweredTools.isEmpty && !isSending {
+                completedTools(row.unansweredTools, messageID: "unanswered-\(row.id)")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var messageRow: some View {
+        let images = row.message.attachments.filter { $0.contentType.hasPrefix("image/") }
+        let files = row.message.attachments.filter { !$0.contentType.hasPrefix("image/") }
+        let hasText = !row.message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let singleResult = row.message.blocks.count == 1 && row.message.role != .dan
+        let textBesideMenu = singleResult && row.replyTools.isEmpty && hasText
+        // A reply with its own Tool activity row carries its time at the end of that row (#2436).
+        let timeInTools = !singleResult && !row.replyTools.isEmpty && row.message.role == .jarvis
+        VStack(alignment: row.message.role == .dan ? .trailing : .leading, spacing: theme.spacing.small) {
+            if hasText && !textBesideMenu {
+                messageText
+            }
+            if !singleResult && !row.replyTools.isEmpty {
+                completedTools(row.replyTools, messageID: row.id, time: timeInTools ? row.message.at : nil)
+            }
+            if !row.message.blocks.isEmpty {
+                JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                    ForEach(row.message.blocks) { block in
+                        JarvisChatBlockView(
+                            block: block,
+                            language: appLanguage,
+                            showsData: Binding(
+                                get: { expandedBlockDataIDs.contains(block.id) },
+                                set: { isOpen in
+                                    if isOpen { expandedBlockDataIDs.insert(block.id) }
+                                    else { expandedBlockDataIDs.remove(block.id) }
+                                }
+                            ),
+                            hasLead: singleResult && (hasText || !row.replyTools.isEmpty),
+                            leadIsTitle: singleResult && row.message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                                .localizedCaseInsensitiveCompare(block.title) == .orderedSame,
+                            toggleWindow: { onExpandBlock(block) }
+                        ) {
+                            if !row.replyTools.isEmpty { completedTools(row.replyTools, messageID: row.id) }
+                            else if textBesideMenu { messageText }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if !row.message.attachments.isEmpty {
+                VStack(alignment: row.message.role == .dan ? .trailing : .leading,
+                       spacing: theme.spacing.small) {
+                    ForEach(images, id: \.id) { attachment in
+                        JarvisChatPhotoPreview(
+                            name: attachment.name,
+                            size: JarvisChatScreenMetrics.chatMessagePhotoSize,
+                            language: appLanguage,
+                            loadData: {
+                                if let preview = row.message.previewData[attachment.id] { return preview }
+                                return try await loadAttachment(attachment)
+                            }
+                        )
+                        .accessibilityIdentifier("chat.attachment.\(attachment.id)")
+                    }
+                    if !files.isEmpty {
+                        JarvisThemeHStack(spacing: .small) {
+                            ForEach(files, id: \.id) { attachment in
+                                Label(attachment.name, systemImage: "doc")
+                                    .font(JarvisFont.font(.caption))
+                                    .lineLimit(1)
+                                    .accessibilityLabel(attachment.name)
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
+            }
+            if !timeInTools && (row.message.role == .jarvis || selectedTimestampID == row.id) {
+                messageTime(row.message.at, messageID: row.id)
+                    .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
+    }
+
+    private var messageText: some View {
+        JarvisChatMessageBubble(
+            text: row.message.text,
+            role: row.message.role,
+            note: row.message.interrupted ? copy(.turnPartial) : nil,
+            messageID: row.message.id,
+            onTap: { toggleTimestamp(row.id) }
+        )
+        .accessibilityAction(named: copy(.turnShowTime)) { toggleTimestamp(row.id) }
+    }
+
+    private func toggleTimestamp(_ id: String) {
+        selectedTimestampID = selectedTimestampID == id ? nil : id
+    }
+
+    private func messageTime(_ at: String, messageID: String) -> some View {
+        JarvisChatMeta(text: timeString(at))
+            .accessibilityLabel("Message time, \(timeString(at))")
+            .accessibilityIdentifier("chat.timestamp.\(messageID)")
+    }
+
+    /// The Tool activity row of a reply. With `time` the reply's time sits at the end of the same row, on its
+    /// baseline, and the expanded list opens below the row, so the time never moves.
+    private func completedTools(_ tools: [ChatHistoryToolCall], messageID: String, time: String? = nil) -> some View {
+        let expanded = expandedTools.contains(messageID)
+        // The header is a tool row too: the same height, icon column and gap as the rows it opens (#2436).
+        return JarvisThemeVStack(alignment: .leading, spacing: .compact) {
+            HStack(alignment: .center, spacing: theme.spacing.small) {
+                JarvisRowButton(identifier: "chat.tools.\(messageID)", isCompact: true, action: {
+                    if expanded { expandedTools.remove(messageID) } else { expandedTools.insert(messageID) }
+                }) {
+                    JarvisThemeHStack(spacing: .compact) {
+                        JarvisIcon(.wrenchAndScrewdriver)
+                            .modifier(JarvisToolIconColumn())
+                        Text(copy(.toolActivity))
+                        JarvisIcon(expanded ? .chevronDown : .chevronRight)
+                            .accessibilityHidden(true)
+                    }
+                    .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
+                    .foregroundStyle(design.palette.inkFaint)
+                    .modifier(JarvisToolRowHeight())
+                }
+                .accessibilityValue(copy(expanded ? .menuExpanded : .menuCollapsed))
+                if let time {
+                    Spacer(minLength: theme.spacing.small)
+                    messageTime(time, messageID: messageID)
+                }
+            }
+            if expanded {
+                JarvisChatToolActivityList(groups: ChatToolActivityGroup.grouping(tools),
+                                          language: appLanguage, identifierPrefix: "chat.\(messageID)")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct JarvisChatMessageBubble: View {
+    @Environment(\.jarvisDesign) private var design
+
+    let text: String
+    let role: ConversationRole
+    var note: String? = nil
+    let messageID: String
+    var onTap: (() -> Void)? = nil
+
+    var body: some View {
+        let isUser = role == .dan
+        let content = JarvisThemeVStack(alignment: .leading, spacing: .small) {
+            JarvisThemeHStack(alignment: .center, spacing: .small) {
+                JarvisSelectableReply(
+                    text: text,
+                    identifier: "chat.reply.\(messageID)",
+                    rendersMarkdown: role == .jarvis,
+                    onTap: onTap
+                )
+                .font(JarvisFont.font(size: JarvisChatThreadMetrics.bodySize))
+                .foregroundStyle(design.palette.ink)
+                .textSelection(.enabled)
+                .frame(maxWidth: isUser ? nil : .infinity, alignment: .leading)
+            }
+            if let note {
+                Text(note)
+                    .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
+                    .foregroundStyle(design.palette.inkFaint)
+            }
+        }
+        Group {
+            if isUser {
+                JarvisChatUserBubble { content }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("You: \(text)")
+                    .accessibilityIdentifier("chat.message.user")
+            } else {
+                content
+                    .frame(maxWidth: JarvisChatScreenMetrics.chatMessageMaximumWidth, alignment: .leading)
+                    .accessibilityElement(children: .contain)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
     }
 }
 

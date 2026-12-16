@@ -13,6 +13,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     // StateObject owns the lifetime; views observe individual fields, not objectWillChange.
     private(set) var voiceState: VoiceSessionState = .idle {
         didSet {
+            // Connecting again, reconnecting, a failure or the end: the server starts its tool count again at zero.
+            switch voiceState {
+            case .listening, .thinking, .speaking: break
+            case .idle, .connecting, .reconnecting, .failed, .ended: clearToolActivity()
+            }
             // A minimised call that ends or fails by itself gives the composer back at once, and says so.
             guard isMinimized, !isSessionActive else { return }
             isMinimized = false
@@ -52,9 +57,25 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private(set) var camera: VoiceCameraCapture?
     /// Images and video frames handed to the assistant this session, newest last, shown with the transcript.
     private(set) var sentMedia: [VoiceSentMedia] = []
-    /// True while Jarvis runs a tool for the current turn, so the orb can act. The voice socket reports no tool
-    /// events yet, so only the simulator fixture sets it.
+    /// True while Jarvis runs a tool for the current turn, so the orb acts (#2323) and the state line says Working
+    /// (#2498): from the relay's `jarvis.voice.tool.started` and `.finished` through `VoiceToolActivity`, which also
+    /// lets a lost finish lapse and keeps a quick tool on screen for a moment.
     private(set) var isRunningTool = false
+    /// True only while a tool is actually running (without `VoiceToolActivity.minimumShown`'s 1 s visual floor), so
+    /// follow-up "Previous result" tracking starts and ends with real tool work and catches back-to-back runs.
+    private(set) var isActivelyRunningTool = false {
+        didSet {
+            guard isActivelyRunningTool != oldValue else { return }
+            onActiveToolWorkChange?(isActivelyRunningTool)
+        }
+    }
+    @ObservationIgnored var onActiveToolWorkChange: ((Bool) -> Void)?
+    private var toolActivity = VoiceToolActivity()
+    private var toolLapseTask: Task<Void, Never>?
+#if DEBUG && targetEnvironment(simulator)
+    @ObservationIgnored private var fixtureCaptionStreamTask: Task<Void, Never>?
+    @ObservationIgnored private var startedFixtureCaptionStream = false
+#endif
     /// Simulator screenshots only: opens the plus sheet on launch.
     private(set) var screenshotOpensPlus = false
     /// Simulator screenshots only: the live video is shown expanded on launch.
@@ -120,6 +141,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             case "acting":
                 voiceState = .thinking
                 isRunningTool = true
+                isActivelyRunningTool = true
             case "muted":
                 voiceState = .listening
                 isMuted = true
@@ -146,19 +168,43 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             let showsPanel = arguments.contains("--screenshot-voice-panel")
             if showsPanel || arguments.contains("--screenshot-voice-captions") {
                 isCaptionsEnabled = !arguments.contains("--screenshot-voice-captions-off")
-                captions.receive(.transcriptionCompleted(
-                    transcript: "Can you show me the rainfall chart and then bring up Wednesday's outlook?",
-                    itemID: "fixture"
-                ))
-                let responseID = "fixture-assistant"
-                captions.receive(.responseCreated(responseID: responseID, delegationID: nil))
-                captions.receive(.assistantTranscriptDelta(
-                    delta: "This is a synthetic conversation for the simulator. The rainfall chart is still in the carousel. "
-                    + "Swipe back to compare it with the outlook. The controls stay below the captions in the compact layout. "
-                    + "The newest line stays readable while earlier lines fade at the top.",
-                    responseID: responseID,
-                    eventID: nil
-                ))
+                if arguments.contains("--screenshot-voice-long-captions")
+                    || arguments.contains("--screenshot-voice-stream-captions") {
+                    captions.receive(.transcriptionCompleted(
+                        transcript: "What does the temperature curve look like for today?",
+                        itemID: "fixture-1"
+                    ))
+                    captions.receive(.responseCreated(responseID: "fixture-assistant-1", delegationID: nil))
+                    captions.receive(.assistantTranscriptDelta(
+                        delta: "It starts just below freezing overnight and warms to six degrees around midday.",
+                        responseID: "fixture-assistant-1",
+                        eventID: nil
+                    ))
+                    captions.receive(.transcriptionCompleted(
+                        transcript: "Now check whether the wind picks up this evening.",
+                        itemID: "fixture-2"
+                    ))
+                    captions.receive(.responseCreated(responseID: "fixture-assistant-2", delegationID: nil))
+                    captions.receive(.assistantTranscriptDelta(
+                        delta: "Checking the evening wind outlook now.",
+                        responseID: "fixture-assistant-2",
+                        eventID: nil
+                    ))
+                } else {
+                    captions.receive(.transcriptionCompleted(
+                        transcript: "Can you show me the rainfall chart and then bring up Wednesday's outlook?",
+                        itemID: "fixture"
+                    ))
+                    let responseID = "fixture-assistant"
+                    captions.receive(.responseCreated(responseID: responseID, delegationID: nil))
+                    captions.receive(.assistantTranscriptDelta(
+                        delta: "This is a synthetic conversation for the simulator. The rainfall chart is still in the carousel. "
+                        + "Swipe back to compare it with the outlook. The controls stay below the captions in the compact layout. "
+                        + "The newest line stays readable while earlier lines fade at the top.",
+                        responseID: responseID,
+                        eventID: nil
+                    ))
+                }
                 errorMessage = voiceState == .failed ? errorMessage : nil
                 visualInputUnavailable = false
             } else if arguments.contains("--screenshot-voice-captions-off") {
@@ -230,9 +276,58 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         connectionPresentationState == .lost || connectionPresentationState == .retrying
     }
 
+    /// A tool runs: the state line and the minimised bar say Working, also while Jarvis already speaks.
+    var showsWorking: Bool {
+        VoiceOrbPresentation.showsWorking(voiceState, isRunningTool: isRunningTool, isAudioReady: isAudioReady,
+                                          isMuted: isMuted)
+    }
+
+    /// True while real tool work is in flight for an active, unblocked voice state (without Working's minimum-visible
+    /// floor), used to show "Previous result" only on windows that pre-dated this work turn.
+    var hasActiveToolWork: Bool {
+        guard !microphoneDenied, !signInRequired else { return false }
+        return VoiceOrbPresentation.showsWorking(voiceState, isRunningTool: isActivelyRunningTool,
+                                                 isAudioReady: isAudioReady, isMuted: isMuted)
+    }
+
+#if DEBUG && targetEnvironment(simulator)
+    /// Simulator UI test only: streams additional deltas onto the same active caption entry so compact live-tail
+    /// following is verified through genuine single-entry multiline growth.
+    func startFixtureCaptionStreamIfNeeded() {
+        guard !startedFixtureCaptionStream,
+              ProcessInfo.processInfo.arguments.contains("--screenshot-voice-stream-captions") else { return }
+        startedFixtureCaptionStream = true
+        let chunks = [
+            " Gusts stay light around six metres per second through late afternoon.",
+            " Around seven o'clock the breeze turns westerly along the harbour.",
+            " Between eight and ten o'clock gusts rise briefly toward eleven metres per second.",
+            " Skies stay mostly dry with broken cloud cover and crisp visibility.",
+            " Along the coast the breeze feels sharper near exposed piers and bridges.",
+            " Inland streets stay noticeably calmer behind the residential blocks.",
+            " Humidity remains moderate so frost holds off until the early morning hours.",
+            " Cycling back after nine should still be dry with a steady crosswind from the west.",
+            " After midnight the wind eases back down as temperatures dip near freezing.",
+            " Early tomorrow starts bright and calm before light clouds return around noon.",
+            " Latest streamed line stays visible at the bottom.",
+        ]
+        fixtureCaptionStreamTask = Task { @MainActor [weak self] in
+            for (index, chunk) in chunks.enumerated() {
+                try? await Task.sleep(for: .milliseconds(90))
+                guard !Task.isCancelled, let self else { return }
+                self.captions.receive(.assistantTranscriptDelta(
+                    delta: chunk,
+                    responseID: "fixture-assistant-2",
+                    eventID: "fixture-stream-\(index + 1)"
+                ))
+            }
+        }
+    }
+#endif
+
     var statusText: String {
         if case .reconnecting = voiceState { return JarvisVoiceLocalization.string(.reconnecting) }
         if voiceState == .failed || microphoneDenied { return JarvisVoiceLocalization.string(.offline) }
+        if showsWorking { return JarvisVoiceLocalization.string(.acting) }
         switch voiceState {
         case .idle, .connecting:
             return JarvisVoiceLocalization.string(.connecting)
@@ -864,7 +959,14 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             // Keep the pending state until playback starts or the relay explicitly returns to listening.
             if activity != .speaking { relayThinking = activity == .thinking }
             updateSpeechPresentation()
+        case .toolStarted(let id, let running):
+            toolActivity.started(id, running: running, at: Date())
+            refreshToolActivity()
+        case .toolFinished(let id, let running):
+            toolActivity.finished(id, running: running, at: Date())
+            refreshToolActivity()
         case .sessionReady(let sessionID):
+            clearToolActivity()
             voiceSessionID = String(sessionID)
             updateLiveStream()
             beginAudioIfNeeded()
@@ -916,6 +1018,29 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             }
         case .unknown:
             break
+        }
+    }
+
+    private func clearToolActivity() {
+        guard screenshotState == nil else { return }
+        toolActivity.reset()
+        refreshToolActivity()
+    }
+
+    /// Shows acting while a tool runs and looks again when a lost finish would lapse or a quick tool's moment ends, so
+    /// acting never sticks.
+    private func refreshToolActivity() {
+        guard screenshotState == nil else { return }
+        let now = Date()
+        isActivelyRunningTool = toolActivity.isRunning(at: now)
+        isRunningTool = toolActivity.isShown(at: now)
+        toolLapseTask?.cancel()
+        toolLapseTask = nil
+        guard isRunningTool, let lapse = toolActivity.shownChangesAt(now) else { return }
+        toolLapseTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, lapse.timeIntervalSinceNow) + 0.5))
+            guard !Task.isCancelled else { return }
+            self?.refreshToolActivity()
         }
     }
 

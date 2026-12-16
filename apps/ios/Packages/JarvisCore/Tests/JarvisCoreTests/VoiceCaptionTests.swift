@@ -162,4 +162,126 @@ final class VoiceCaptionTests: XCTestCase {
             ["101", "102", "103", "104"]
         )
     }
+
+    func testCompactCaptionDisplayRecedesEarlierLinesToAtMostOnePreviousEntry() {
+        let empty = VoiceCaptionDisplay.compact(from: [])
+        XCTAssertNil(empty.previous)
+        XCTAssertNil(empty.current)
+        XCTAssertEqual(empty.hiddenEarlierCount, 0)
+        XCTAssertFalse(empty.hasEarlierHistory)
+
+        let single = VoiceCaptionDisplay.compact(from: [
+            VoiceCaptionEntry(id: "1", speaker: .jarvis, text: "Current reply"),
+        ])
+        XCTAssertNil(single.previous)
+        XCTAssertEqual(single.current?.id, "1")
+        XCTAssertFalse(single.hasEarlierHistory)
+
+        let pair = VoiceCaptionDisplay.compact(from: [
+            VoiceCaptionEntry(id: "1", speaker: .dan, text: "First question"),
+            VoiceCaptionEntry(id: "2", speaker: .jarvis, text: "Current reply"),
+        ])
+        XCTAssertEqual(pair.previous?.id, "1")
+        XCTAssertEqual(pair.current?.id, "2")
+        XCTAssertFalse(pair.hasEarlierHistory)
+
+        let long = VoiceCaptionDisplay.compact(from: [
+            VoiceCaptionEntry(id: "1", speaker: .dan, text: "First question"),
+            VoiceCaptionEntry(id: "2", speaker: .jarvis, text: "First reply"),
+            VoiceCaptionEntry(id: "3", speaker: .dan, text: "Follow-up question"),
+            VoiceCaptionEntry(id: "4", speaker: .jarvis, text: "Current reply"),
+            VoiceCaptionEntry(id: "5", speaker: .jarvis, text: "   "),
+        ])
+        XCTAssertEqual(long.previous?.id, "3")
+        XCTAssertEqual(long.current?.id, "4")
+        XCTAssertEqual(long.hiddenEarlierCount, 2)
+        XCTAssertTrue(long.hasEarlierHistory)
+    }
+
+    func testCompactCaptionFollowTracksGrowingSingleEntryAndRespectsManualScroll() {
+        var follow = VoiceCaptionCompactFollow()
+        let start = VoiceCaptionEntry(id: "reply-1", speaker: .jarvis, text: "Checking the evening wind.")
+        XCTAssertTrue(follow.captionChanged(to: start))
+        XCTAssertTrue(follow.shouldFollow)
+
+        // Repeated identical entry does not trigger redundant scroll calls.
+        XCTAssertFalse(follow.captionChanged(to: start))
+
+        // Same entry growing multiline keeps following the live tail.
+        let grown = VoiceCaptionEntry(
+            id: "reply-1",
+            speaker: .jarvis,
+            text: "Checking the evening wind. Gusts rise along the harbour around eight."
+        )
+        XCTAssertTrue(follow.captionChanged(to: grown))
+        XCTAssertTrue(follow.shouldFollow)
+
+        // Growing viewport content while pinned requests realignment to the bottom.
+        let beforeGrow = ChatFollowState.Viewport(offset: 0, top: 0, bottom: 0)
+        let afterGrow = ChatFollowState.Viewport(offset: 0, top: 0, bottom: 90)
+        XCTAssertTrue(follow.viewportChanged(from: beforeGrow, to: afterGrow))
+        XCTAssertTrue(follow.shouldFollow)
+
+        // User scrolls up manually to read the start of the long caption: follow pauses.
+        let atBottom = ChatFollowState.Viewport(offset: 90, top: 0, bottom: 90)
+        let scrolledUp = ChatFollowState.Viewport(offset: 10, top: 0, bottom: 90)
+        _ = follow.scrollPhaseChanged(.dragging)
+        _ = follow.viewportChanged(from: atBottom, to: scrolledUp)
+        _ = follow.scrollPhaseChanged(.idle)
+        XCTAssertFalse(follow.shouldFollow)
+
+        // Further streaming on the same entry does not yank the user back to the bottom.
+        let grownMore = VoiceCaptionEntry(
+            id: "reply-1",
+            speaker: .jarvis,
+            text: grown.text + " Latest streamed line stays at the bottom."
+        )
+        XCTAssertFalse(follow.captionChanged(to: grownMore))
+        XCTAssertFalse(follow.shouldFollow)
+
+        // A new caption entry resets compact following to the new live line.
+        let next = VoiceCaptionEntry(id: "reply-2", speaker: .jarvis, text: "Next spoken turn.")
+        XCTAssertTrue(follow.captionChanged(to: next))
+        XCTAssertTrue(follow.shouldFollow)
+
+        // Collapsing from expanded history back to compact resumes live-tail following.
+        _ = follow.scrollPhaseChanged(.dragging)
+        _ = follow.viewportChanged(from: atBottom, to: scrolledUp)
+        _ = follow.scrollPhaseChanged(.idle)
+        XCTAssertFalse(follow.shouldFollow)
+        follow.resumedCompactMode()
+        XCTAssertTrue(follow.shouldFollow)
+    }
+
+    func testShortCaptionTopPaddingCentersShortLinesAndDropsToZeroOnOverflow() {
+        // Short two-line caption inside a 322 pt compact area (like build 210 capture163) gets optical vertical padding
+        // so it no longer leaves a large empty band above the bottom controls, while leaving >= contentHeight below.
+        let shortPadding = VoiceCaptionLayout.shortCaptionTopPadding(
+            availableHeight: 322, headerHeight: 20, contentHeight: 48, lineSpacing: 6
+        )
+        XCTAssertEqual(shortPadding, (322 - 74) * VoiceCaptionLayout.shortCaptionCenterRatio, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(322 - shortPadding - 20 - 6, 48)
+
+        // Overflowing streamed caption or AccessibilityL text drops padding straight to 0 without oscillation.
+        XCTAssertEqual(
+            VoiceCaptionLayout.shortCaptionTopPadding(
+                availableHeight: 322, headerHeight: 20, contentHeight: 572, lineSpacing: 6
+            ),
+            0
+        )
+        XCTAssertEqual(
+            VoiceCaptionLayout.shortCaptionTopPadding(
+                availableHeight: 110, headerHeight: 34, contentHeight: 90, lineSpacing: 6
+            ),
+            0
+        )
+        // Missing header does not add stray line spacing.
+        XCTAssertEqual(
+            VoiceCaptionLayout.shortCaptionTopPadding(
+                availableHeight: 200, headerHeight: 0, contentHeight: 50, lineSpacing: 6
+            ),
+            150 * VoiceCaptionLayout.shortCaptionCenterRatio,
+            accuracy: 0.001
+        )
+    }
 }

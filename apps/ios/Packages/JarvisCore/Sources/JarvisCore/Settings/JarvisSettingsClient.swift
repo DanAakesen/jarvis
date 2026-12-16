@@ -729,6 +729,80 @@ public enum JarvisSettingsLogic {
         }
     }
 
+    /// Search terms (English and Danish) that redirect general Settings search to Proactive > Settings
+    /// without duplicating any proactive options inside general Settings.
+    public static let proactiveRedirectSearchTerms: [String] = [
+        "proactive", "proaktiv", "proaktive",
+        "people and topics on x", "personer og emner pa x", "x updates", "x watch", "x-opdateringer",
+        "quiet hours", "stille timer", "stilletid",
+        "proactive sources", "kilder", "news feeds", "nyhedsfeeds",
+        "background location", "baggrundslokation", "location", "lokation", "placering",
+        "lokationsindstillinger", "placeringsindstillinger",
+        "daily turns", "monthly budget", "budget", "review routine", "rutine",
+    ]
+
+    private static let proactiveRedirectCompanionWords: [String] = [
+        "settings", "setting", "indstillinger", "indstilling",
+    ]
+
+    private static let proactiveRedirectQualifierWords: [String] = [
+        "proactive", "proaktiv", "proaktive",
+    ]
+
+    private static let proactiveRedirectStopWords: Set<String> = [
+        "and", "og", "on", "pa", "for", "i", "til",
+    ]
+
+    public static func matchesProactiveRedirect(query: String, language: JarvisAppLanguage) -> Bool {
+        let queryTokens = searchTokens(query, locale: language.locale)
+        guard !queryTokens.isEmpty else { return false }
+        // Avoid single-letter noise while keeping explicit "x" searches.
+        if queryTokens.count == 1, queryTokens[0].count == 1 {
+            return queryTokens[0] == "x"
+        }
+        return proactiveRedirectSearchTerms.contains { candidate in
+            let candidateTokens = searchTokens(candidate, locale: language.locale)
+            guard !candidateTokens.isEmpty else { return false }
+            // Keep bare "watch" from hijacking Watch queries; require explicit "x" for "x watch".
+            if candidateTokens == ["x", "watch"], !queryTokens.contains("x") {
+                return false
+            }
+            var matchedTopicWord = false
+            for token in queryTokens {
+                let matchesTopic = candidateTokens.contains { word in
+                    !proactiveRedirectStopWords.contains(word) && tokenMatchesWord(token, word)
+                }
+                if matchesTopic {
+                    matchedTopicWord = true
+                    continue
+                }
+                let matchesStop = candidateTokens.contains { word in
+                    proactiveRedirectStopWords.contains(word) && tokenMatchesWord(token, word)
+                }
+                let matchesCompanion = proactiveRedirectCompanionWords.contains { tokenMatchesWord(token, $0) }
+                let matchesQualifier = proactiveRedirectQualifierWords.contains { tokenMatchesWord(token, $0) }
+                guard matchesStop || matchesCompanion || matchesQualifier else {
+                    return false
+                }
+            }
+            return matchedTopicWord
+        }
+    }
+
+    private static func searchTokens(_ text: String, locale: Locale) -> [String] {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: locale)
+            .split { !$0.isLetter && !$0.isNumber }
+            .map(String.init)
+            .filter { !$0.isEmpty }
+    }
+
+    private static func tokenMatchesWord(_ token: String, _ word: String) -> Bool {
+        if token.count == 1 {
+            return token == "x" && word == "x"
+        }
+        return word.hasPrefix(token)
+    }
+
     public static func changes(from saved: JarvisSettingsValue, to edited: JarvisSettingsValue) -> JarvisSettingsPatch? {
         guard case .object(let savedAreas) = saved, case .object(let editedAreas) = edited else { return nil }
         var areas: [String: [String: JarvisSettingsValue]] = [:]

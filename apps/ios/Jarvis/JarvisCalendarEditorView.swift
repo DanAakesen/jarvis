@@ -3,6 +3,7 @@ import SwiftUI
 
 /// The inline editor from ScreenPhoneCalendarEdit. In the Agenda it grows inside the list with every field; in the
 /// day view and Month it is the short box at the event, with place, busy, notes and the note link behind one disclosure.
+/// A new event always shows every field, wherever it was started, the same as Agenda's Create (build 191).
 struct JarvisCalendarEditorBox: View {
     let session: JarvisCalendarEditSession
     let model: JarvisCalendarModel
@@ -48,6 +49,7 @@ struct JarvisCalendarEditorBox: View {
         .overlay(shape.strokeBorder(palette.lineStrong, lineWidth: 1))
         .environment(\.calendar, session.calendar)
         .environment(\.timeZone, session.calendar.timeZone)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("calendar.editor")
         .task(id: session.occurrence.id) { await session.load() }
         .sheet(isPresented: $showsCalendarPicker) {
@@ -90,7 +92,7 @@ struct JarvisCalendarEditorBox: View {
                                message: "Change the event where it was made.")
             HStack {
                 Spacer()
-                JarvisLabelledButton(title: "Done", isCompact: true, role: .primary) {
+                JarvisLabelledButton(title: "Done", identifier: "calendar.editor.done", isCompact: true, role: .primary) {
                     Task { await model.closeEditor() }
                 }
             }
@@ -154,7 +156,7 @@ struct JarvisCalendarEditorBox: View {
             whenRows.jarvisTypeBoundary()
             if session.showsRepeat { repeatRows.jarvisTypeBoundary() } else { reminderRow.jarvisTypeBoundary() }
             calendarRow.jarvisTypeBoundary()
-            if !isShort || showsMore {
+            if !isShort || showsMore || session.isNew {
                 Group {
                     placeField
                     busyRow

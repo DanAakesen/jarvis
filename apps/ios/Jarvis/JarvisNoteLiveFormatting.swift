@@ -71,6 +71,11 @@ extension JarvisNoteTextView: NSLayoutManagerDelegate {
             if !showMarkup, prefix.length > 0 {
                 formatPrefix(block, range: prefix)
             }
+            if block.isBullet || block.isChecklist {
+                // A wrapped list line starts under the item's text, not under its marker (build 191).
+                hangIndent(block, paragraph: NSRange(location: line.location, length: line.length + ending.length),
+                           showsMarkup: showMarkup, font: baseFont)
+            }
             for span in JarvisNoteInlineSpan.parse(block.text) {
                 let inner = NSRange(location: body.location + span.content.location, length: span.content.length)
                 switch span.style {
@@ -125,6 +130,25 @@ extension JarvisNoteTextView: NSLayoutManagerDelegate {
         } else if !block.isBullet {
             hide(range)
         }
+    }
+
+    /// The hanging indent of a list item: the width its marker takes as drawn, so the second and later lines of a
+    /// wrapped item line up with its text. With the caret on the line the raw marker shows, so that width is used.
+    private func hangIndent(_ block: JarvisNoteDocument.Block, paragraph: NSRange, showsMarkup: Bool, font: UIFont) {
+        let width: (String) -> CGFloat = { ($0 as NSString).size(withAttributes: [.font: font]).width }
+        let token = block.prefix.trimmingCharacters(in: .whitespaces)
+        let leading = width(String(block.prefix.prefix(while: { $0.isWhitespace })))
+        let indent: CGFloat
+        if showsMarkup || (!block.isChecklist && token.first?.isNumber == true) {
+            indent = width(block.prefix)
+        } else if block.isChecklist {
+            indent = leading + JarvisNoteLayoutManager.side + Self.checkboxGap + width(" ")
+        } else {
+            indent = leading + width("\u{2022} ")
+        }
+        let style = NSMutableParagraphStyle()
+        style.headIndent = ceil(indent)
+        textStorage.addAttribute(.paragraphStyle, value: style, range: paragraph)
     }
 
     private func applyTrait(_ trait: UIFontDescriptor.SymbolicTraits, to range: NSRange) {

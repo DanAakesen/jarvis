@@ -16,15 +16,19 @@ struct JarvisCalendarPage: View {
     @State private var model: JarvisCalendarModel
     /// A tapped event alert waiting to open its event; cleared once it has been opened.
     @Binding private var openRequest: JarvisCalendarOpenRequest?
+    /// A quick action from Home (#2523): New event opens what this page's own + opens.
+    @Binding private var quickAction: JarvisQuickAction?
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.scenePhase) private var scenePhase
 
     init(source: JarvisBackendCalendarSource?, language: JarvisAppLanguage,
          openRequest: Binding<JarvisCalendarOpenRequest?> = .constant(nil),
+         quickAction: Binding<JarvisQuickAction?> = .constant(nil),
          onChanged: @escaping () async -> Void) {
         self.language = language
         _openRequest = openRequest
+        _quickAction = quickAction
         let created = JarvisCalendarModel(
             source: source, language: language, calendar: JarvisHealthSyncWindow.calendar, onChanged: onChanged
         )
@@ -61,6 +65,11 @@ struct JarvisCalendarPage: View {
             if openRequest?.id == request.id { openRequest = nil }
         }
         .task { await keepNowCurrent() }
+        .task(id: quickAction) {
+            guard quickAction == .newEvent else { return }
+            quickAction = nil
+            model.create(on: model.selectedDay)
+        }
         .onAppear { model.reloadDrafts() }
         .onReceive(NotificationCenter.default.publisher(for: JarvisDraftStore.didChange).receive(on: DispatchQueue.main)) { _ in
             model.reloadDrafts()
@@ -140,7 +149,7 @@ struct JarvisCalendarPage: View {
                 .padding(.horizontal, theme.spacing.large)
             }
         } else if model.lastSynced == nil {
-            JarvisLoadingView(title: "Loading calendar", size: .area)
+            JarvisLoadingPlaceholder(shape: .rows(4), label: "Loading calendar", isInset: true)
         } else {
             Group {
                 switch model.mode {

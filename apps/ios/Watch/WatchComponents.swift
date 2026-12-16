@@ -343,11 +343,13 @@ struct WatchStateView: View {
                 JarvisIcon(icon).font(WatchFonts.icon()).foregroundStyle(WatchColor.inkMuted)
             }
             Text(title).watchType(.state).foregroundStyle(WatchColor.ink).multilineTextAlignment(.center)
-            if let message {
-                Text(message).watchType(.caption).foregroundStyle(WatchColor.inkMuted).multilineTextAlignment(.center)
-            }
+            // Retry and the other actions come straight under the title, so they sit on the first screen of a small
+            // Watch; the explanation follows below them (#2389: Retry was below the fold on Agenda and Home offline).
             ForEach(Array(actions.enumerated()), id: \.offset) { _, action in
                 WatchPill(title: action.title, icon: action.icon, kind: action.kind, action: action.run)
+            }
+            if let message {
+                Text(message).watchType(.caption).foregroundStyle(WatchColor.inkMuted).multilineTextAlignment(.center)
             }
         }
         .frame(maxWidth: .infinity)

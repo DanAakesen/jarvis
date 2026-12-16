@@ -180,7 +180,7 @@
 "voice.voiceStopped" = "Voice stopped";
 "voice.startVoiceAgain" = "Start voice again";
 "voice.disableVideo" = "Disable video";
-"voice.acting" = "Acting";
+"voice.acting" = "Working";
 "voice.cameraStarting" = "Starting the camera";
 "voice.cameraNotAllowed" = "Jarvis cannot use the camera";
 "voice.cameraNotAllowedBody" = "Allow the camera for Jarvis in Settings, then come back.";
@@ -210,6 +210,8 @@
 "voice.photoSending" = "Sending to Jarvis";
 "voice.photoSent" = "Sent to Jarvis";
 "voice.photoQuestion" = "Describe this photo.";
+"voice.showEarlierCaptions" = "Show earlier captions";
+"voice.hideEarlierCaptions" = "Hide earlier captions";
 "notes.priority" = "Priority";
 "notes.folderName" = "Folder name";
 "notes.newFolderHere" = "New folder here";
@@ -272,6 +274,9 @@
 "notes.startWriting" = "Start writing";
 "notes.destination" = "Destination";
 "notes.saveNeedsTitle" = "Add a title to enable Save.";
+"notes.addTitle" = "Add a title";
+"notes.notSaved" = "Not saved";
+"notes.saveInvalidText" = "This note cannot be saved as written. Shorten it or remove unsupported characters.";
 "notes.saveNothingChanged" = "Make a change to enable Save.";
 "notes.noteExists" = "A note with this name already exists in this folder.";
 "notes.keepEditing" = "Keep editing";

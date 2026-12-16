@@ -28,7 +28,7 @@ struct JarvisDeploymentsSettingsView: View {
                 Text(notice).foregroundStyle(JarvisTextTone.secondary.style)
             }
             if loading && catalogue == nil {
-                JarvisLoadingView(title: copy(.loading))
+                JarvisLoadingPlaceholder(shape: .rows(3), label: copy(.loading))
             } else if let catalogue {
                 if catalogue.deployments.isEmpty {
                     Text(copy(.noItems)).foregroundStyle(JarvisTextTone.secondary.style)

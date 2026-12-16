@@ -66,4 +66,45 @@ public enum JarvisNoteSavePolicy {
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         return formatter.string(from: date)
     }
+
+    public enum EditBlockReason: Equatable, Sendable {
+        case missingTitle
+        case invalidContent
+    }
+
+    /// Why an explicit-save edit cannot be sent yet, keeping the owner's draft intact.
+    public static func editBlockReason(draftTitle: String, draftContent: String) -> EditBlockReason? {
+        if draftTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .missingTitle }
+        return JarvisNotesLogic.validNoteText(draftContent) ? nil : .invalidContent
+    }
+
+    public enum EditStatusKind: Equatable, Sendable {
+        case saving, refused, failed, needsTitle, invalidContent, unsaved, saved
+    }
+
+    /// Header status for an explicit-save note editor, separating a missing/whitespace title from rejected body text.
+    public static func editStatus(
+        saving: Bool,
+        failureRefused: Bool,
+        hasFailure: Bool,
+        blockReason: EditBlockReason?,
+        isDirty: Bool
+    ) -> EditStatusKind {
+        if saving { return .saving }
+        if failureRefused { return .refused }
+        if hasFailure { return .failed }
+        if let blockReason, isDirty {
+            switch blockReason {
+            case .missingTitle: return .needsTitle
+            case .invalidContent: return .invalidContent
+            }
+        }
+        if isDirty { return .unsaved }
+        return .saved
+    }
+
+    /// Missing-title already appears in the header freshness slot; only rejected body text needs a separate footer line.
+    public static func showsFooterBlockReason(blockReason: EditBlockReason?, isDirty: Bool) -> Bool {
+        blockReason == .invalidContent && isDirty
+    }
 }

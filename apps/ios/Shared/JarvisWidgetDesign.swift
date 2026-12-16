@@ -239,6 +239,18 @@ struct JarvisWidgetTaskRow: View {
 }
 
 /// The label of a pill button inside a widget: icon and text on the accent, or a quiet control fill.
+extension JarvisWidgetTopic {
+    /// The launcher glyph (`launcherSymbol`) as a Jarvis icon, for the widgets and controls that start Voice or Dictate.
+    var launcherIcon: JarvisIconName {
+        launcherSymbol.flatMap(JarvisIconName.init(rawValue:)) ?? .waveform
+    }
+
+    /// The launcher word (`launcherTitle`) in English, as the controls and Lock Screen circles draw it.
+    var launcherText: String {
+        launcherTitle?.text(language: .default) ?? ""
+    }
+}
+
 struct JarvisWidgetPill: View {
     let icon: JarvisIconName?
     let title: String?

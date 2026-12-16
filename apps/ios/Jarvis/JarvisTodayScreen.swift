@@ -52,6 +52,8 @@ struct JarvisTodayScreen: View {
     /// Set by the Dictate widget or control; Home starts listening and clears it.
     @Binding var startCapture: Bool
     var onOpenChat: () -> Void = {}
+    /// The + above Dictate (#2523): the root opens the page that owns the action.
+    var onQuickAction: (JarvisQuickAction) -> Void = { _ in }
 
     @State private var healthSyncState: JarvisHealthSyncState?
     @State private var listExpanded = false
@@ -113,12 +115,12 @@ struct JarvisTodayScreen: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollIndicators(.hidden)
+        .accessibilityIdentifier("today.list")
         .jarvisPageHeader {
             JarvisHomeHeader(title: dateTitle, freshnessText: freshnessText, freshnessState: freshnessState,
                              language: language)
         }
         .environment(\.timeZone, calendar.timeZone)
-        .accessibilityIdentifier("today.list")
         .refreshable {
             async let pins: Void = model.refreshPinnedNotes(force: true)
             healthSyncState = await onSyncAppleHealth?()
@@ -366,16 +368,20 @@ struct JarvisTodayScreen: View {
                                          count: typeSize.isAccessibilitySize ? 1 : 2), spacing: theme.spacing.small) {
                     ForEach(model.pinnedNotePaths, id: \.self) { path in
                         let location = JarvisNoteTitle.location(path: path)
+                        let title = model.pinnedNoteTitles[path] ?? JarvisNoteTitle.fileTitle(path: path)
+                        let locationLabel = location.isEmpty ? strings.vaultRoot : location
                         Button {
                             pinError = nil
                             pinAction = .open(path)
                         } label: {
-                            JarvisPinnedNoteTile(title: model.pinnedNoteTitles[path] ?? JarvisNoteTitle.fileTitle(path: path),
-                                                 location: location.isEmpty ? strings.vaultRoot : location,
+                            JarvisPinnedNoteTile(title: title,
+                                                 location: locationLabel,
                                                  opening: pinAction?.path == path || deletingPin == path)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("\(title), \(locationLabel)")
+                        .accessibilityIdentifier("today.pin." + path)
                         .jarvisDashboardSurface()
                         .jarvisPinnedNoteMenu(copy: strings, onUnpin: {
                             pinError = nil
@@ -388,7 +394,6 @@ struct JarvisTodayScreen: View {
                             pinAction = .delete(path)
                         })
                         .disabled(deletingPin != nil || pinAction?.path == path)
-                        .accessibilityIdentifier("today.pin." + path)
                         // On the tile whose menu asked for it, so it opens there (build 188).
                         .confirmationDialog(strings[.deleteNoteTitle], isPresented: Binding(
                             get: { pendingPinDeletion?.path == path }, set: { if !$0 { pendingPinDeletion = nil } }
@@ -543,49 +548,55 @@ struct JarvisTodayScreen: View {
         }
     }
 
+    /// Dictate (the capture) is listening: it shows in the composer exactly as Chat's dictation does.
+    private var captureListening: Bool {
+        capture.phase == .dictating && captureDictation.isListening
+    }
+
     /// The Chat composer itself (`JarvisComposerBar`), the same component with the same lights: plus on the left,
     /// dictation and the voice or send ring on the right. Sending moves to Chat. A minimised call takes its place.
+    /// Dictate listens inside it too: the level dots replace the text row and the dictation button becomes its Stop.
+    /// Its answer line and the dictation error sit above it as the bar's notices, clear of the + (#2498).
     private var composer: some View {
-        VStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
-            JarvisDictateStatus(capture: capture, dictation: captureDictation, client: dictationClient,
-                                onOpenChat: onOpenChat)
-            if dictationFailed {
-                Text(chatCopy(.dictationUnavailable))
-                    .font(JarvisFont.font(size: 12))
-                    .foregroundStyle(design.palette.critical)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, theme.spacing.large)
-                    .accessibilityIdentifier("today.dictation.error")
-            }
-            JarvisComposerBar(
-                placeholder: chatCopy(.messagePlaceholder),
-                draft: $composerDraft,
-                isFocused: $composerFocused,
-                inputIdentifier: "today.input",
-                collapsesWhenUnfocused: true,
-                rimState: dictation.isListening ? .listening : (canSend ? .typing : .idle),
-                isRimAnimated: !fixtureMode,
-                waveformLevels: dictation.isListening ? dictation.levels : nil,
-                voice: voiceModel,
-                announcesVoiceStatus: sheet == nil,
-                onRestoreVoice: onRestoreVoice,
-                sends: sendCount,
-                onSubmit: sendDraft,
-                header: { EmptyView() },
-                leading: {
-                    JarvisComposerPlusMenu(
-                        title: chatCopy(.plusMenuLabel),
-                        hint: chatCopy(.plusMenuHint),
-                        identifier: "today.composer.plus",
-                        copy: chatCopy,
-                        screenShareDisabled: fixtureMode,
-                        videoDisabled: fixtureMode,
-                        attachDisabled: fixtureMode,
-                        cameraDisabled: fixtureMode && !usesCameraStub,
-                        onAction: handOffPlusAction
+        let listening = dictation.isListening || captureListening
+        return JarvisComposerBar(
+            placeholder: chatCopy(.messagePlaceholder),
+            draft: $composerDraft,
+            isFocused: $composerFocused,
+            inputIdentifier: "today.input",
+            collapsesWhenUnfocused: true,
+            rimState: listening ? .listening : (canSend ? .typing : .idle),
+            isRimAnimated: !fixtureMode,
+            waveformLevels: dictation.isListening ? dictation.levels
+                : (captureListening ? captureDictation.levels : nil),
+            voice: voiceModel,
+            announcesVoiceStatus: sheet == nil,
+            onRestoreVoice: onRestoreVoice,
+            sends: sendCount,
+            onSubmit: sendDraft,
+            header: { EmptyView() },
+            leading: {
+                JarvisComposerPlusMenu(
+                    title: chatCopy(.plusMenuLabel),
+                    hint: chatCopy(.plusMenuHint),
+                    identifier: "today.composer.plus",
+                    copy: chatCopy,
+                    screenShareDisabled: fixtureMode,
+                    videoDisabled: fixtureMode,
+                    attachDisabled: fixtureMode,
+                    cameraDisabled: fixtureMode && !usesCameraStub,
+                    onAction: handOffPlusAction
+                )
+            },
+            actions: {
+                if captureListening {
+                    JarvisComposerIconButton(
+                        title: "Stop and file",
+                        systemImage: "stop.circle.fill",
+                        identifier: "today.capture.stop",
+                        action: { capture.finish(dictation: captureDictation) }
                     )
-                },
-                actions: {
+                } else {
                     JarvisComposerIconButton(
                         title: chatCopy(dictation.buttonTitle),
                         systemImage: dictation.buttonImage,
@@ -593,26 +604,43 @@ struct JarvisTodayScreen: View {
                         isDisabled: fixtureMode || dictation.isTranscribing || capture.isBusy,
                         action: toggleDictation
                     )
-                    JarvisComposerTrailingButton(
-                        slot: canSend ? .send : .voice,
-                        title: chatCopy(canSend ? .sendMessage : .voiceMode),
-                        identifier: canSend ? "today.send" : "today.voice",
-                        action: {
-                            dictation.stop()
-                            if canSend { sendDraft() } else { onVoice() }
-                        }
-                    )
-                },
-                compactAccessory: {
-                    JarvisDictateButton(
-                        capture: capture,
-                        dictation: captureDictation,
-                        isDisabled: fixtureMode || dictation.isListening || dictation.isTranscribing,
-                        onStart: startCaptureNow
-                    )
                 }
-            )
-        }
+                JarvisComposerTrailingButton(
+                    slot: canSend ? .send : .voice,
+                    title: chatCopy(canSend ? .sendMessage : .voiceMode),
+                    identifier: canSend ? "today.send" : "today.voice",
+                    action: {
+                        dictation.stop()
+                        // As in Chat, Voice ends dictation; a capture not yet filed is dropped.
+                        capture.cancel(dictation: captureDictation)
+                        if canSend { sendDraft() } else { onVoice() }
+                    }
+                )
+            },
+            compactAccessory: {
+                JarvisDictateButton(
+                    capture: capture,
+                    dictation: captureDictation,
+                    isDisabled: fixtureMode || dictation.isListening || dictation.isTranscribing,
+                    onStart: startCaptureNow
+                )
+                // The + stands above Dictate without moving the composer row (#2523).
+                .overlay(alignment: .top) {
+                    JarvisQuickActionsButton(isDisabled: capture.isBusy, onAction: onQuickAction)
+                        .alignmentGuide(.top) { $0[.bottom] + JarvisChatScreenMetrics.chatComposerSpacing }
+                }
+            },
+            notices: {
+                JarvisDictateStatus(capture: capture, client: dictationClient, onOpenChat: onOpenChat)
+                if dictationFailed {
+                    Text(chatCopy(.dictationUnavailable))
+                        .font(JarvisFont.font(size: 12))
+                        .foregroundStyle(design.palette.critical)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("today.dictation.error")
+                }
+            }
+        )
         .overlay(alignment: .top) { flyingBubble }
     }
 
@@ -633,10 +661,29 @@ struct JarvisTodayScreen: View {
             )
         case .pinnedNote(let note):
             if let client = model.notesClient {
-                JarvisNoteEditorSheet(client: client, copy: JarvisNotesCopy(language: language), mode: .edit(note)) { _ in
-                    sheet = nil
-                    Task { await model.refreshPinnedNotes(force: true) }
-                }
+                JarvisNoteEditorSheet(
+                    client: client, copy: JarvisNotesCopy(language: language), mode: .edit(note),
+                    onSaved: { _ in
+                        sheet = nil
+                        Task {
+                            await model.refreshPinnedNotes(force: true)
+                            await model.refreshTasks()
+                        }
+                    },
+                    onDeleted: { _ in
+                        sheet = nil
+                        Task {
+                            await model.refreshPinnedNotes(force: true)
+                            await model.refreshTasks()
+                        }
+                    },
+                    onRelatedChanged: {
+                        Task {
+                            await model.refreshPinnedNotes(force: true)
+                            await model.refreshTasks()
+                        }
+                    }
+                )
             }
         }
     }

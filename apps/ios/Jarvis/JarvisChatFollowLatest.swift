@@ -23,6 +23,19 @@ struct JarvisChatFollowContent: Equatable {
     let errors: [String?]
 }
 
+/// Non-message layout changes (expanding/collapsing tool trees, chart data tables, Now bar, composer dock) that must
+/// keep the latest line clear when already pinned without creating a false unread badge when reading older messages.
+struct JarvisChatFollowLayout: Equatable {
+    let liveToolsExpanded: Bool
+    let expandedTools: Set<String>
+    let expandedBlockDataIDs: Set<String>
+    let selectedTimestampID: String?
+    let showsNowBar: Bool
+    let nowTitle: String
+    let pendingAttachmentCount: Int
+    let composerFocused: Bool
+}
+
 extension ChatFollowState.Phase {
     init(_ phase: ScrollPhase) {
         switch phase {
@@ -39,86 +52,185 @@ extension ChatFollowState.Phase {
 extension ChatFollowState.Viewport {
     init(_ geometry: ScrollGeometry) {
         self.init(
-            offset: Double(geometry.contentOffset.y),
-            top: -Double(geometry.contentInsets.top),
-            bottom: Double(geometry.contentSize.height + geometry.contentInsets.bottom - geometry.containerSize.height)
+            contentOffsetY: Double(geometry.contentOffset.y),
+            contentSizeHeight: Double(geometry.contentSize.height),
+            topInset: Double(geometry.contentInsets.top),
+            bottomInset: Double(geometry.contentInsets.bottom),
+            containerHeight: Double(geometry.containerSize.height),
+            visibleOriginY: Double(geometry.visibleRect.minY),
+            visibleHeight: Double(geometry.visibleRect.height)
         )
     }
 }
 
-/// Keep the transcript at the bottom after content or layout changes, except while the owner is reading history.
+/// Keep the transcript at the measured effective bottom after content or layout changes, except while the owner is
+/// reading history or inspecting a notification target.
 struct JarvisChatFollowLatest: ViewModifier {
+    static let bottomAnchorID = "chat.bottomAnchor"
+
     let proxy: ScrollViewProxy
     let contentState: JarvisChatFollowContent
+    var layoutState: JarvisChatFollowLayout?
     let sendRevision: Int
     /// Counts each time the keyboard opens, so the transcript scrolls to the latest message above it.
     var keyboardRevision = 0
     let jumpToLatestTitle: String
     var isEnabled = true
     var windowIsExpanded = false
-    var focusMessageID: String?
+    var focusRequest: JarvisChatFocusRequest?
+    var latestMessageID: String?
+    var prependAnchor: JarvisChatPrependAnchor?
     var followsCarPlayVoice = false
+    /// Type-erased page header attached directly to the transcript `ScrollView` so iOS 26's
+    /// `.safeAreaBar(edge: .top)` applies its resting top content inset and does not swallow
+    /// touches on top-of-transcript controls such as "Load earlier messages" (#91).
+    let header: AnyView
     @Environment(\.scenePhase) private var scenePhase
     @State private var follow = ChatFollowState()
     @State private var position = ScrollPosition()
+    @State private var latestViewport: ChatFollowState.Viewport?
+    @State private var alignmentTask: Task<Void, Never>?
+    @State private var prependTask: Task<Void, Never>?
+    @State private var focusTask: Task<Void, Never>?
+    @State private var alignmentRetries = 0
+    @State private var lastAlignedBottom: Double?
 
     func body(content: Content) -> some View {
         content
             .environment(\.chatSelectionChanged) { id, selected in
                 follow.selectionChanged(messageID: id, isSelected: selected)
-                if !selected { followBottom() }
+                if !selected {
+                    alignmentRetries = 0
+                    scheduleFollowBottom(materialize: false)
+                }
             }
             .scrollPosition($position)
-            .defaultScrollAnchor(isEnabled && focusMessageID == nil ? .bottom : nil, for: .initialOffset)
+            .defaultScrollAnchor(
+                isEnabled && (focusRequest == nil || focusRequest?.messageID == latestMessageID) ? .bottom : nil,
+                for: .initialOffset
+            )
             .onScrollPhaseChange { _, new in
-                if follow.scrollPhaseChanged(.init(new)) { followBottom() }
+                let phase = ChatFollowState.Phase(new)
+                if phase == .tracking || phase == .dragging {
+                    alignmentTask?.cancel()
+                    prependTask?.cancel()
+                    focusTask?.cancel()
+                    alignmentRetries = 0
+                }
+                if follow.scrollPhaseChanged(phase) {
+                    alignmentRetries = 0
+                    scheduleFollowBottom(materialize: false)
+                }
             }
             .onScrollGeometryChange(for: ChatFollowState.Viewport.self) { .init($0) } action: { old, new in
+                latestViewport = new
+                if new.distanceFromBottom <= ChatFollowState.followAlignmentTolerance
+                    || abs(new.bottom - (lastAlignedBottom ?? -.infinity)) > 0.5 {
+                    alignmentRetries = 0
+                }
                 var updated = follow
                 let needsScroll = updated.viewportChanged(from: old, to: new)
                 if updated != follow { follow = updated }
-                if needsScroll || (followsCarPlayVoice && old.bottom != new.bottom) { followBottom() }
+                let wantsCarPlayScroll = followsCarPlayVoice
+                    && new.distanceFromBottom > ChatFollowState.followAlignmentTolerance
+                if (needsScroll || wantsCarPlayScroll), alignmentRetries < 3 {
+                    alignmentRetries += 1
+                    lastAlignedBottom = new.bottom
+                    scheduleFollowBottom(materialize: false)
+                }
             }
+            .jarvisPageHeader(erased: header)
             .onChange(of: followsCarPlayVoice, initial: true) { _, active in
                 if active {
-                    follow.jumpedToLatest()
-                    followBottom()
+                    focusTask?.cancel()
+                    alignmentRetries = 0
+                }
+                if follow.carPlayVoiceChanged(
+                    isActive: active,
+                    isSceneActive: scenePhase == .active,
+                    isEnabled: isEnabled
+                ) == .followLatest {
+                    scheduleFollowBottom(materialize: true)
                 }
             }
-            .onChange(of: scenePhase) { _, _ in
-                followBottom()
+            .onChange(of: scenePhase) { _, phase in
+                alignmentRetries = 0
+                if phase != .active {
+                    alignmentTask?.cancel()
+                    prependTask?.cancel()
+                    focusTask?.cancel()
+                }
+                switch follow.scenePhaseChanged(
+                    isActive: phase == .active,
+                    isEnabled: isEnabled,
+                    followsCarPlayVoice: followsCarPlayVoice
+                ) {
+                case .none:
+                    break
+                case .followLatest:
+                    scheduleFollowBottom(materialize: latestViewport == nil)
+                case .scrollToOlder(let target):
+                    scheduleOlderFocus(target)
+                }
             }
             .onChange(of: contentState) { _, _ in
-                if follow.messageArrived() || followsCarPlayVoice { followBottom() }
+                alignmentRetries = 0
+                if follow.messageArrived() || followsCarPlayVoice {
+                    scheduleFollowBottom(materialize: true)
+                }
+            }
+            .onChange(of: layoutState) { _, _ in
+                alignmentRetries = 0
+                if follow.shouldFollow || followsCarPlayVoice {
+                    scheduleFollowBottom(materialize: false)
+                }
             }
             .onChange(of: sendRevision) { _, _ in
+                focusTask?.cancel()
+                alignmentRetries = 0
                 follow.messageSent()
-                followBottom()
+                scheduleFollowBottom(materialize: true)
             }
             .onChange(of: keyboardRevision) { _, _ in
+                focusTask?.cancel()
+                alignmentRetries = 0
                 follow.keyboardOpened()
-                followBottom()
+                scheduleFollowBottom(materialize: false)
             }
             .onChange(of: isEnabled) { _, enabled in
-                if enabled {
-                    follow = ChatFollowState()
-                    followBottom()
+                alignmentTask?.cancel()
+                prependTask?.cancel()
+                focusTask?.cancel()
+                alignmentRetries = 0
+                if follow.enabledChanged(
+                    isEnabled: enabled,
+                    isSceneActive: scenePhase == .active,
+                    followsCarPlayVoice: followsCarPlayVoice
+                ) == .followLatest {
+                    scheduleFollowBottom(materialize: true)
                 }
             }
-            .onChange(of: focusMessageID, initial: true) { _, focusMessageID in
-                if focusMessageID != nil && !followsCarPlayVoice {
-                    follow.notificationMessageOpened()
+            .onChange(of: focusRequest, initial: true) { _, request in
+                handleFocusRequest(request)
+            }
+            .onChange(of: prependAnchor) { _, anchor in
+                guard let anchor else { return }
+                alignmentTask?.cancel()
+                prependTask?.cancel()
+                focusTask?.cancel()
+                follow.olderMessagesPrepended()
+                scrollToPrependAnchor(anchor.messageID)
+                prependTask = Task { @MainActor in
+                    await Task.yield()
+                    guard !Task.isCancelled, follow.isEnabled, follow.isSceneActive, !follow.shouldFollow else { return }
+                    scrollToPrependAnchor(anchor.messageID)
                 }
             }
-            .task(id: focusMessageID) {
-                guard !followsCarPlayVoice, let focusMessageID else { return }
-                await Task.yield()
-                guard !Task.isCancelled, scenePhase == .active else { return }
-                var transaction = Transaction(animation: nil)
-                transaction.disablesAnimations = true
-                withTransaction(transaction) {
-                    proxy.scrollTo(focusMessageID, anchor: .center)
-                }
+            .onDisappear {
+                alignmentTask?.cancel()
+                prependTask?.cancel()
+                focusTask?.cancel()
+                follow.cancelOlderFocus()
             }
             .overlay(alignment: .bottomTrailing) {
                 if isEnabled && !followsCarPlayVoice && follow.shouldShowJumpToLatest {
@@ -127,8 +239,10 @@ struct JarvisChatFollowLatest: ViewModifier {
                         systemImage: "arrow.down",
                         identifier: "chat.jumpToLatest"
                     ) {
+                        focusTask?.cancel()
+                        alignmentRetries = 0
                         follow.jumpedToLatest()
-                        followBottom()
+                        scheduleFollowBottom(materialize: true)
                     }
                     .jarvisPadding(.trailing, .large)
                     .jarvisPadding(.bottom, .medium)
@@ -136,13 +250,100 @@ struct JarvisChatFollowLatest: ViewModifier {
             }
     }
 
-    private func followBottom() {
-        guard isEnabled, !windowIsExpanded, (followsCarPlayVoice || follow.shouldFollow), scenePhase == .active else { return }
+    private func handleFocusRequest(_ request: JarvisChatFocusRequest?) {
+        focusTask?.cancel()
+        if request != nil && isEnabled && !followsCarPlayVoice {
+            alignmentTask?.cancel()
+            prependTask?.cancel()
+        }
+        let target = request.map { ChatFollowState.FocusTarget(revision: $0.revision, messageID: $0.messageID) }
+        switch follow.requestFocus(
+            target,
+            latestMessageID: latestMessageID,
+            isSceneActive: scenePhase == .active,
+            isEnabled: isEnabled,
+            followsCarPlayVoice: followsCarPlayVoice
+        ) {
+        case .none:
+            break
+        case .followLatest:
+            alignmentRetries = 0
+            scheduleFollowBottom(materialize: true)
+        case .scrollToOlder(let olderTarget):
+            scheduleOlderFocus(olderTarget)
+        }
+    }
+
+    private func scheduleOlderFocus(_ target: ChatFollowState.FocusTarget) {
+        alignmentTask?.cancel()
+        prependTask?.cancel()
+        focusTask?.cancel()
+        // Run two layout passes so LazyVStack finishes measuring target row heights after cold mount
+        // or cross-page loads instead of settling at an estimated offset. Check live @State `follow`
+        // on every pass instead of captured modifier values so deactivation, disabling, supersession,
+        // manual scrolling, or CarPlay always stop a stale task immediately.
+        focusTask = Task { @MainActor in
+            for _ in 0..<2 {
+                await Task.yield()
+                guard !Task.isCancelled, follow.beginOlderFocusPass(for: target) else { return }
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    proxy.scrollTo(target.messageID, anchor: .center)
+                }
+            }
+            if !Task.isCancelled {
+                follow.finishOlderFocus(for: target)
+            }
+        }
+    }
+
+    private func scrollToPrependAnchor(_ messageID: String) {
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            // Target the actual edge, not an off-screen row the lazy stack may not have laid out yet.
-            position.scrollTo(edge: .bottom)
+            proxy.scrollTo(messageID, anchor: .top)
+        }
+    }
+
+    private func scheduleFollowBottom(materialize: Bool) {
+        guard canFollowBottom else { return }
+        applyFollowBottom(materialize: materialize)
+        // Yield once so LazyVStack and bottom safeAreaInset changes (Now bar, composer, keyboard, charts, images)
+        // finish laying out and report their measured effective bottom without any timer guessing.
+        alignmentTask?.cancel()
+        alignmentTask = Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled, canFollowBottom else { return }
+            if let viewport = latestViewport,
+               viewport.distanceFromBottom > ChatFollowState.followAlignmentTolerance {
+                applyFollowBottom(materialize: materialize)
+            } else if materialize {
+                applyFollowBottom(materialize: false)
+            }
+        }
+    }
+
+    private var canFollowBottom: Bool {
+        isEnabled && follow.isEnabled && !windowIsExpanded
+            && (followsCarPlayVoice || follow.shouldFollow)
+            && scenePhase == .active && follow.isSceneActive
+    }
+
+    private func applyFollowBottom(materialize: Bool) {
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            if materialize {
+                proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+            }
+            if let viewport = latestViewport {
+                // Target the measured effective bottom directly so repeated follow passes after inset or visual
+                // reflow never no-op the way repeated ScrollPosition.scrollTo(edge: .bottom) calls can.
+                position.scrollTo(y: CGFloat(viewport.bottom))
+            } else {
+                position.scrollTo(edge: .bottom)
+            }
         }
     }
 }

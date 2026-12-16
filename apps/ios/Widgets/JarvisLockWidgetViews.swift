@@ -148,12 +148,12 @@ struct JarvisLockFactoryWidgetView: View {
     }
 }
 
-/// Talk: the mark; a tap opens the app's voice page.
+/// Voice: the mark; a tap opens the app's voice page.
 struct JarvisLockTalkWidgetView: View {
     var body: some View {
         JarvisWidgetMark(size: 30)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(JarvisWidgetCopy.talk.text(language: .default))
+            .accessibilityLabel(JarvisWidgetTopic.voice.launcherText)
             .containerBackground(for: .widget) { AccessoryWidgetBackground() }
     }
 }
@@ -161,10 +161,10 @@ struct JarvisLockTalkWidgetView: View {
 /// Dictate: one glyph; a tap opens Home already listening for one capture.
 struct JarvisLockDictateWidgetView: View {
     var body: some View {
-        JarvisIcon(.waveformBadgePlus)
+        JarvisIcon(JarvisWidgetTopic.dictate.launcherIcon)
             .font(JarvisWidgetType.text(22, .semibold))
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(JarvisWidgetCopy.dictate.text(language: .default))
+            .accessibilityLabel(JarvisWidgetTopic.dictate.launcherText)
             .containerBackground(for: .widget) { AccessoryWidgetBackground() }
     }
 }
@@ -174,22 +174,23 @@ struct JarvisDictateControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "jarvis.control.dictate") {
             ControlWidgetButton(action: OpenJarvisPageIntent(.dictate)) {
-                Label(JarvisWidgetCopy.dictate.text(language: .default),
-                      systemImage: JarvisIconName.waveformBadgePlus.rawValue)
+                Label(JarvisWidgetTopic.dictate.launcherText,
+                      systemImage: JarvisWidgetTopic.dictate.launcherIcon.rawValue)
             }
         }
-        .displayName(LocalizedStringResource(stringLiteral: JarvisWidgetCopy.dictate.text(language: .default)))
+        .displayName(LocalizedStringResource(stringLiteral: JarvisWidgetTopic.dictate.launcherText))
     }
 }
 
-/// The Control Centre control that opens the voice page.
+/// The Control Centre control that opens the voice page. Its kind keeps the old "talk" name so a control already
+/// placed stays; it draws Voice and the composer's waveform.
 struct JarvisTalkControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "jarvis.control.talk") {
             ControlWidgetButton(action: OpenJarvisPageIntent(.voice)) {
-                Label(JarvisWidgetCopy.talk.text(language: .default), systemImage: "mic.fill")
+                Label(JarvisWidgetTopic.voice.launcherText, systemImage: JarvisWidgetTopic.voice.launcherIcon.rawValue)
             }
         }
-        .displayName(LocalizedStringResource(stringLiteral: JarvisWidgetCopy.talk.text(language: .default)))
+        .displayName(LocalizedStringResource(stringLiteral: JarvisWidgetTopic.voice.launcherText))
     }
 }

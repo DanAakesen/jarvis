@@ -327,7 +327,7 @@ struct JarvisNoteTagsSheet: View {
                     }
                 }
             } else {
-                JarvisProgressIndicator(controlSize: .small)
+                JarvisLoadingPlaceholder(shape: .rows(3), label: "Loading notes with this tag")
             }
         } else if let tags {
             if tags.tags.isEmpty {
@@ -344,7 +344,7 @@ struct JarvisNoteTagsSheet: View {
                 }
             }
         } else {
-            JarvisProgressIndicator(controlSize: .small)
+            JarvisLoadingPlaceholder(shape: .rows(4), label: "Loading tags")
         }
     }
 

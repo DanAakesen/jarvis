@@ -1328,7 +1328,7 @@ private struct FactoryPullRequestDetailSheet: View {
                     }
                     .scrollIndicators(.hidden)
                 } else {
-                    JarvisLoadingView(title: "Loading pull request details…", size: .area)
+                    JarvisLoadingPlaceholder(shape: .rows(3), label: "Loading pull request details", isInset: true)
                         .accessibilityIdentifier("factory.pullRequest.loading")
                 }
             }

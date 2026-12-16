@@ -14,7 +14,7 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
     case taskTodayOne, taskTodayMany, noTasksTodayAccent, noTasksTodayRest, latestNote, latestNotes, edited, emptyNotes
     case approvalOne, approvalMany, runOne, runMany, allQuiet
     case workoutsOfTarget, goalReached, toGo
-    case upNext, today, nothingPlanned, nothingMoreToday, now, talk, chat, dictate, dictateHint
+    case upNext, today, nothingPlanned, nothingMoreToday, now, talk, voice, chat, dictate, dictateHint
     case inMinutes, inHoursMinutes, inHours, tomorrow, moreThisWeek, needsYou, openApp
     case minutesShort, hoursShort, hoursMinutesShort, factoryCounts, tasksCaption, late, needsYouCount, then, healthPeriod, healthAt
     public func text(language: JarvisAppLanguage) -> String {
@@ -88,6 +88,7 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
         .nothingMoreToday: "Nothing more today",
         .now: "Now",
         .talk: "Talk",
+        .voice: "Voice",
         .chat: "Chat",
         .dictate: "Dictate",
         .dictateHint: "Say one thing. Jarvis files it.",

@@ -132,6 +132,10 @@ struct JarvisChatBlockView<Lead: View>: View {
         switch block.content {
         case .view(.map), .view(.htmlApp):
             content(fullScreen: false)
+        // Plain prose is an ordinary answer: shown in full, never cut off and never opened as a window.
+        case .view where block.isPlainProse:
+            content(fullScreen: false)
+                .fixedSize(horizontal: false, vertical: true)
         default:
             content(fullScreen: false)
                 .fixedSize(horizontal: false, vertical: true)
@@ -284,7 +288,7 @@ private struct ChatImageArtifact: View {
     }
 
     private var loading: some View {
-        JarvisLoadingView(title: JarvisWorkspaceLocalization.string(.loadingImage, language: language))
+        JarvisLoadingPlaceholder(shape: .block, label: JarvisWorkspaceLocalization.string(.loadingImage, language: language))
             .frame(maxWidth: .infinity, minHeight: JarvisChatBlockMetrics.emptyStateHeight)
     }
 

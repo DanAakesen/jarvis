@@ -65,6 +65,8 @@ struct JarvisNotesArea: View {
     let language: JarvisAppLanguage
     let onRetryConfiguration: () -> Void
     @Binding var selectedTab: JarvisNotesTab
+    /// A quick action from Home (#2523): New note and New task open what this page's own + opens.
+    var quickAction: Binding<JarvisQuickAction?> = .constant(nil)
 
     @State var selectedFolder = ""
     @State var searchText = ""
@@ -146,7 +148,21 @@ struct JarvisNotesArea: View {
                             .background { JarvisScreenBackground() }
                     }
                 }
-                .overlay(alignment: .bottom) { toastOverlay }
+                .overlay(alignment: .bottomLeading) {
+                    if showsNotesFloatingActions, !selectedFolder.isEmpty {
+                        notesFolderBackButton.jarvisTypeBoundary()
+                    }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if showsNotesFloatingActions {
+                        notesNewNoteOverlayButton.jarvisTypeBoundary()
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    if toast != nil {
+                        toastOverlay.jarvisTypeBoundary()
+                    }
+                }
                 .jarvisMotion(.base, value: toast?.id)
             },
             decorate: { page in
@@ -197,6 +213,10 @@ struct JarvisNotesArea: View {
                     .jarvisDockClearance()
             }
         }
+        .task(id: quickAction.wrappedValue) { takeQuickAction() }
+        .onDisappear {
+            if quickAction.wrappedValue == .newNote || quickAction.wrappedValue == .newTask { quickAction.wrappedValue = nil }
+        }
         // Asked from a swipe or a row menu: the choices open at the bottom edge of the page, within reach (build 188).
         .jarvisBottomChoice { anchor in
             anchor
@@ -235,11 +255,14 @@ struct JarvisNotesArea: View {
         if let client {
             switch presented {
             case let .newNote(folder, staged):
-                JarvisNoteEditorSheet(client: client, copy: copy, mode: .create(folder: folder, staged: staged)) { _ in
-                    sheet = nil
-                    successConfirmation = JarvisSuccessConfirmation(message: copy.saved)
-                    refreshVersion += 1
-                }
+                JarvisNoteEditorSheet(
+                    client: client, copy: copy, mode: .create(folder: folder, staged: staged),
+                    onSaved: { _ in
+                        sheet = nil
+                        successConfirmation = JarvisSuccessConfirmation(message: copy.saved)
+                        refreshVersion += 1
+                    }
+                )
             case .newTask:
                 JarvisTaskEditorSheet(client: client, copy: copy, scope: .work) {
                     sheet = nil
@@ -691,6 +714,19 @@ struct JarvisNotesArea: View {
             refreshVersion += 1
         }
         reloadDrafts()
+    }
+
+    func takeQuickAction() {
+        switch quickAction.wrappedValue {
+        case .newNote?:
+            quickAction.wrappedValue = nil
+            startNewNote()
+        case .newTask?:
+            quickAction.wrappedValue = nil
+            if client != nil { sheet = .newTask }
+        default:
+            break
+        }
     }
 
     func openDraft(_ record: JarvisDraftRecord) {

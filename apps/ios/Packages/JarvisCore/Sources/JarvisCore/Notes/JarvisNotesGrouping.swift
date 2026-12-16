@@ -55,6 +55,36 @@ public enum JarvisNotesGrouping {
         return path.isEmpty ? nil : path.split(separator: "/").joined(separator: " / ")
     }
 
+    /// The folder a note sits in, from its own path: "" for a note at the vault root.
+    public static func directory(of note: VaultNoteSummary) -> String {
+        note.path.split(separator: "/").dropLast().joined(separator: "/")
+    }
+
+    /// One level of the Notes list (build 191: folders below Pinned instead of the folder chips). `notes` are the notes
+    /// directly in `folder` ("" is the vault root), so root notes stay reachable; `folders` are its direct subfolders by
+    /// name, each with the number of notes in it and below it. Folders come from the vault's folder list and from where
+    /// notes sit, so one read failing does not hide a folder. Nothing is moved or written.
+    public static func level(
+        _ folder: String, notes: [VaultNoteSummary], directories: [String]
+    ) -> (folders: [JarvisNoteFolderTarget], notes: [VaultNoteSummary]) {
+        let depth = folder.isEmpty ? 0 : folder.split(separator: "/").count
+        let here = notes.filter { directory(of: $0) == folder }
+        var children = Set<String>()
+        for path in directories + notes.map(directory(of:)) {
+            guard folder.isEmpty || path.hasPrefix(folder + "/") else { continue }
+            let parts = path.split(separator: "/")
+            guard parts.count > depth else { continue }
+            children.insert(parts.prefix(depth + 1).joined(separator: "/"))
+        }
+        let folders = children.sorted { $0.localizedStandardCompare($1) == .orderedAscending }.map { path in
+            JarvisNoteFolderTarget(
+                path: path, name: path.split(separator: "/").last.map(String.init) ?? path, depth: depth,
+                count: notes.filter { let dir = directory(of: $0); return dir == path || dir.hasPrefix(path + "/") }.count
+            )
+        }
+        return (folders, here)
+    }
+
     /// Every folder a note can be moved into, subfolders included, in tree order. A folder's count covers the notes
     /// in it and in the folders below it.
     public static func moveTargets(notes: [VaultNoteSummary], directories: [String]) -> [JarvisNoteFolderTarget] {

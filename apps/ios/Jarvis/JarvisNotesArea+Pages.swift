@@ -135,8 +135,8 @@ extension JarvisNotesArea {
                     retry: loadRetryUnavailable ? nil : refreshCurrent
                 )
             } else {
-                JarvisLoadingView(title: copy.loading)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                JarvisLoadingPlaceholder(shape: .text(6), label: copy.loading, isInset: true)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
         }
     }
@@ -304,7 +304,9 @@ struct JarvisPinnedNoteTile: View {
                 JarvisIcon(opening ? .hourglass : .docText)
                 Spacer()
                 if showsPin { JarvisIcon(.pinFill).font(JarvisFont.font(.caption)) }
-            }.foregroundStyle(JarvisPalette.shared.primaryColor)
+            }
+            .foregroundStyle(JarvisPalette.shared.primaryColor)
+            .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(JarvisFont.font(.heading))

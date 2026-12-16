@@ -78,7 +78,7 @@ struct JarvisLockFactoryWidget: Widget {
 
 struct JarvisLockTalkWidget: Widget {
     var body: some WidgetConfiguration {
-        lockWidget(.lockTalk, name: .talk, families: [.accessoryCircular]) { _ in JarvisLockTalkWidgetView() }
+        lockWidget(.lockTalk, name: .voice, families: [.accessoryCircular]) { _ in JarvisLockTalkWidgetView() }
     }
 }
 
