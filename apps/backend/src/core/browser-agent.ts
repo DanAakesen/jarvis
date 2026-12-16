@@ -689,15 +689,21 @@ function createJevQuestions(
       `${role} named "${name}". Choose only an element that matches the requested action.`,
     ]),
   ]);
+  const hasRootPageScrollArea = scrollAreaElements.some(isRootPageScrollArea);
   const scrollChoices = scrollAreaElements.length > 0
     ? Object.fromEntries([
-      ['none', 'No specific scroll area chosen; scrolls the "Page" scroll area only if one is listed.'],
+      [
+        'none',
+        hasRootPageScrollArea
+          ? 'No listed scroll area matches the requested target, or the operation is not a scroll. Never choose none to scroll the listed "Page" scroll area.'
+          : 'No listed scroll area matches the requested target (including when the target panel is ambiguous), or the operation is not a scroll.',
+      ],
       ...scrollAreaElements.map(({ index, name, value }) => {
         const hint = scrollDirectionHint(value);
         const hintText = hint ? ` (${hint})` : '';
         const scope = isRootPageScrollArea({ role: 'scroll area', name })
-          ? 'Native page-only scroll target.'
-          : 'Inner scroll-only region.';
+          ? 'Native page-level scroll target; choose this directly for page scrolling or follow-ups unless a specific inner scroll area is requested.'
+          : 'Inner scroll-only region; choose only when the goal targets this specific panel or list.';
         return [
           `element_${index}`,
           `scroll area named "${name}"${hintText}. ${scope} Scroll only — never click, type, select, or wait on it.`,
@@ -715,6 +721,11 @@ function createJevQuestions(
     scrollAreaElements.some((element) => scrollDirectionAllowed(scrollDirectionHint(element.value), 'up'));
   const canScrollDownHint = scrollAreaElements.length === 0 ||
     scrollAreaElements.some((element) => scrollDirectionAllowed(scrollDirectionHint(element.value), 'down'));
+  const noDirectionBlockedNote = !lastScrollDirection
+    ? supportsContinuousScroll && scrollAreaElements.length > 0 && canScrollDownHint
+      ? ' Choose blocked for a directionless follow-up scroll (like "a little more" / "lidt mere") when no previous scroll direction exists on this page; do not choose blocked for natural forward continuous/slow reading when downward scroll is supported.'
+      : ' Choose blocked if Dan asked to scroll "a little more" / "lidt mere" without a direction and no previous scroll direction exists on this page.'
+    : '';
   const selectionChoices = Object.fromEntries([
     ['none', 'No quoted selection value is available.'],
     ...selectionValues.map((value, index) => [`selection_${index}`, `Select the exact user-provided value "${value}".`]),
@@ -749,12 +760,12 @@ function createJevQuestions(
           : 'Choose a quoted option in a matching observed control.',
         scroll_up: scrollAreaElements.length > 0
           ? canScrollUpHint
-            ? `Perform one ordinary single scroll step upward on a listed scroll area whose direction hint allows up ("more above" or "more above and below").${followUpUpNote}${supportsContinuousScroll ? ' Do not use for explicit continuous/slow reading.' : ''}`
+            ? `Perform one ordinary single scroll step upward on a listed scroll area whose direction hint allows up ("more above" or "more above and below").${followUpUpNote}${supportsContinuousScroll ? ' Do not use for continuous/slow reading.' : ''}`
             : `Perform one ordinary single scroll step upward. Note: every listed scroll area currently reports "more below" (already at top), so scrolling up cannot move.${followUpUpNote}`
           : `Perform one ordinary single scroll step upward on the page or a matching observed element.${followUpUpNote}`,
         scroll_down: scrollAreaElements.length > 0
           ? canScrollDownHint
-            ? `Perform one ordinary single scroll step downward on a listed scroll area whose direction hint allows down ("more below" or "more above and below").${followUpDownNote}${supportsContinuousScroll ? ' Do not use for explicit continuous/slow reading.' : ''}`
+            ? `Perform one ordinary single scroll step downward on a listed scroll area whose direction hint allows down ("more below" or "more above and below").${followUpDownNote}${supportsContinuousScroll ? ' Do not use for continuous/slow reading.' : ''}`
             : `Perform one ordinary single scroll step downward. Note: every listed scroll area currently reports "more above" (already at bottom), so scrolling down cannot move.${followUpDownNote}`
           : `Perform one ordinary single scroll step downward on the page or a matching observed element.${followUpDownNote}`,
         ...(supportsContinuousScroll ? {
@@ -765,14 +776,14 @@ function createJevQuestions(
             : 'Continuous scrolling upward requires a listed scroll area; none is listed on this page.',
           scroll_continuous_down: scrollAreaElements.length > 0
             ? canScrollDownHint
-              ? 'Start continuous slow scrolling downward on a listed scroll area for explicit continuous/slow reading (for example "scroll slowly down", "keep scrolling down", "scroll langsomt ned", "bliv ved med at scrolle ned"). Requires a listed scroll area.'
+              ? `Start continuous slow scrolling downward on a listed scroll area whose direction hint allows down ("more below" or "more above and below") when Dan asks for continuous or slow reading downward, or asks for natural forward continuous/slow reading without naming a direction while listed scroll-area evidence supports downward movement${!canScrollUpHint ? ' (every listed scroll area currently reports "more below")' : ''} and nothing asks to go upward. Requires a listed scroll area.`
               : 'Start continuous slow scrolling downward. Note: every listed scroll area currently reports "more above" (already at bottom), so scrolling down cannot move.'
             : 'Continuous scrolling downward requires a listed scroll area; none is listed on this page.',
           scroll_stop: 'Stop continuous scrolling on this shared internal browser tab (for example "stop", "stop scrolling", "stop med at scrolle"). Requires no scroll area or direction.',
         } : {}),
         wait: 'Wait briefly for a page change.',
         done: 'The requested goal appears complete (including when state.openedUrl already opened the requested page and no further page action was requested).',
-        blocked: `The goal is unsafe, ambiguous, or cannot be performed.${internalBrowser?.shared && !supportsContinuousScroll ? ' Choose blocked if Dan explicitly asked for continuous/slow scrolling or stopping continuous scroll, because this browser does not support continuous scrolling.' : ''}${!lastScrollDirection ? ' Choose blocked if Dan asked to scroll "a little more" / "lidt mere" without a direction and no previous scroll direction exists on this page.' : ''}`,
+        blocked: `The goal is unsafe, ambiguous, or cannot be performed.${internalBrowser?.shared && !supportsContinuousScroll ? ' Choose blocked if Dan explicitly asked for continuous/slow scrolling or stopping continuous scroll, because this browser does not support continuous scrolling.' : ''}${noDirectionBlockedNote}`,
       },
     },
     completes_goal: {
@@ -785,7 +796,9 @@ function createJevQuestions(
     target_scroll: {
       type: 'choice',
       instructions: scrollAreaElements.length > 0
-        ? 'Choose the matching observed scroll area (use "Page" for page-level scrolling, or a named inner scroll area for a panel/list), honoring its direction hint, or none.'
+        ? hasRootPageScrollArea
+          ? 'Choose the matching observed scroll area, honoring its direction hint: choose "Page" directly for page scrolling or follow-ups, choose a named inner scroll area only when targeting that specific panel/list, or choose none only when no listed scroll area matches or the operation is not a scroll.'
+          : 'Choose the matching named inner scroll area when the goal targets that specific panel/list, honoring its direction hint; choose none when no listed scroll area clearly matches or the operation is not a scroll.'
         : 'Choose a specific observed element to scroll, or none to scroll the page itself.',
       criteria: scrollChoices,
     },
