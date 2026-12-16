@@ -15,7 +15,7 @@ import type {
 } from '@jarvis/contracts';
 import { recordWorkMirrorEmailChange, validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
 import {
-  defaultRoleModels, fallbackModelCatalogue, isRoleModelSupported, modelsForRole, reasoningForModel,
+  defaultRoleModels, fallbackModelCatalogue, isRoleModelSupported, modelsForRole, reasoningForModel, transcriptionModels,
 } from './model-catalog.js';
 import { decisionProviders, defaultDecisionProvider, type DecisionProviderId } from './decision-provider.js';
 import { identityCompositionRevision, identityContract } from './identity-composition.js';
@@ -23,6 +23,24 @@ import { identityCompositionRevision, identityContract } from './identity-compos
 export interface RoleModelSettings {
   model: string;
   reasoningEffort: ReasoningEffort;
+}
+
+export interface RuntimeModelAssignments {
+  readonly voice?: string;
+  readonly transcription?: string;
+}
+
+export interface RuntimeRoleAssignmentInfo {
+  readonly configuredDeployment: string | null;
+  readonly activeDeployment: string | null;
+  readonly deployed: boolean;
+  readonly compatibleDeployments: readonly string[];
+  readonly readOnly: true;
+}
+
+export interface RuntimeRoleAssignmentsMetadata {
+  readonly voice: RuntimeRoleAssignmentInfo;
+  readonly transcription: RuntimeRoleAssignmentInfo;
 }
 
 
@@ -997,7 +1015,47 @@ export function validateSettingsPatch(
   return isSettingsPatch(patch, catalogue, current) ? patch : null;
 }
 
-export function settingsOptionsForCatalogue(catalogue: ModelCatalogue) {
+export function runtimeRoleAssignmentsForCatalogue(
+  catalogue: ModelCatalogue,
+  assignments?: RuntimeModelAssignments,
+): RuntimeRoleAssignmentsMetadata {
+  const configuredVoice = assignments?.voice?.trim() || null;
+  const configuredTranscription = assignments?.transcription?.trim() || null;
+  const liveArm = catalogue.source === 'arm';
+  const compatibleVoice = liveArm ? modelsForRole(catalogue, 'voice') : [];
+  const compatibleTranscription = liveArm ? transcriptionModels(catalogue) : [];
+  const activeVoice = liveArm && configuredVoice
+    ? catalogue.deployments.find((deployment) =>
+      deployment.name.toLowerCase() === configuredVoice.toLowerCase() &&
+      deployment.capabilities.includes('realtime'))?.name ?? null
+    : null;
+  const activeTranscription = liveArm && configuredTranscription
+    ? catalogue.deployments.find((deployment) =>
+      deployment.name.toLowerCase() === configuredTranscription.toLowerCase() &&
+      deployment.capabilities.includes('transcription'))?.name ?? null
+    : null;
+  return {
+    voice: {
+      configuredDeployment: configuredVoice,
+      activeDeployment: activeVoice,
+      deployed: activeVoice !== null,
+      compatibleDeployments: compatibleVoice,
+      readOnly: true,
+    },
+    transcription: {
+      configuredDeployment: configuredTranscription,
+      activeDeployment: activeTranscription,
+      deployed: activeTranscription !== null,
+      compatibleDeployments: compatibleTranscription,
+      readOnly: true,
+    },
+  };
+}
+
+export function settingsOptionsForCatalogue(
+  catalogue: ModelCatalogue,
+  assignments?: RuntimeModelAssignments,
+) {
   const roles = Object.fromEntries(modelRoles.map((role) => {
     const models = modelsForRole(catalogue, role);
     return [role, {
@@ -1009,6 +1067,7 @@ export function settingsOptionsForCatalogue(catalogue: ModelCatalogue) {
   return {
     ...settingsOptions,
     roles,
+    ...(assignments ? { runtimeRoles: runtimeRoleAssignmentsForCatalogue(catalogue, assignments) } : {}),
     jarvisModels: modelsForRole(catalogue, 'chat'),
     codexModels: modelsForRole(catalogue, 'codex'),
     codexReasoningEfforts: ['default', ...reasoningForModel(catalogue, 'codex', defaultRoleModels.codex)],
@@ -1044,6 +1103,44 @@ export async function buildAgentSettingsPayload(
     personality: { responseStyle: settings.personality.responseStyle },
     jarvisRepository: JARVIS_REPOSITORY,
     projects: await projectContext(app),
+  };
+}
+
+export function buildClientSettingsResponse(
+  settings: Settings,
+  catalogue: ModelCatalogue,
+  runtimeAssignments: RuntimeModelAssignments = {},
+) {
+  const options = settingsOptionsForCatalogue(catalogue, runtimeAssignments);
+  const activeTranscription = options.runtimeRoles?.transcription.activeDeployment ?? null;
+  const clientRoles: Record<string, unknown> = {
+    ...settings.roles,
+    ...(activeTranscription ? { transcription: { model: activeTranscription, reasoningEffort: 'none' } } : {}),
+    research: { model: 'retired', reasoningEffort: 'none' },
+  };
+  const clientRoleOptions: Record<string, unknown> = {
+    ...options.roles,
+    ...(activeTranscription ? {
+      transcription: {
+        models: [activeTranscription],
+        reasoningEffortsByModel: { [activeTranscription]: ['none'] },
+        readOnly: true,
+      },
+    } : {}),
+    research: { models: ['retired'], reasoningEffortsByModel: { retired: ['none'] } },
+  };
+  return {
+    settings: {
+      ...settings,
+      roles: clientRoles,
+      research: { depth: 'quick', maxSources: 50, timeoutSeconds: 305 },
+    },
+    options: {
+      ...options,
+      roles: clientRoleOptions,
+      researchDepths,
+      researchSettings: researchSettingsBounds,
+    },
   };
 }
 
@@ -1138,19 +1235,12 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
 
   // Older clients require every role before showing any model settings.
   // Keep the retired values on this HTTP boundary only, never in the store or PI tools.
+  // When live ARM confirms the effective configured transcription deployment, surface it here as a
+  // read-only active assignment (single active deployment option, never faked in fallback and never editable).
   async function clientSettings(settings: Settings, catalogue: ModelCatalogue) {
-    const options = settingsOptionsForCatalogue(catalogue);
+    const runtimeAssignments = app.runtimeModelAssignments?.() ?? {};
     return {
-      settings: {
-        ...settings,
-        roles: { ...settings.roles, research: { model: 'retired', reasoningEffort: 'none' } },
-        research: { depth: 'quick', maxSources: 50, timeoutSeconds: 305 },
-      },
-      options: {
-        ...options,
-        roles: { ...options.roles, research: { models: ['retired'], reasoningEffortsByModel: { retired: ['none'] } } },
-        researchDepths, researchSettings: researchSettingsBounds,
-      },
+      ...buildClientSettingsResponse(settings, catalogue, runtimeAssignments),
       credentials: await app.credentialStatusStore?.list() ?? [],
     };
   }

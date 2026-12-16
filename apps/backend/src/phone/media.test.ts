@@ -2,7 +2,7 @@ import type { AddressInfo } from 'node:net';
 import type { FastifyRequest } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
-import { GPT_VOICE_TRANSCRIPTION_MODEL } from '../voice/realtime-protocol.js';
+import { MAI_TRANSCRIBE_DEPLOYMENT } from '../voice/realtime-protocol.js';
 import { bridgePhoneMedia } from './media.js';
 
 interface StoredPhoneMessage {
@@ -52,16 +52,23 @@ describe('bridgePhoneMedia', () => {
     }
   });
 
-  async function startBridge(transcriptionModel = GPT_VOICE_TRANSCRIPTION_MODEL) {
+  async function startBridge(transcriptionModel = MAI_TRANSCRIBE_DEPLOYMENT) {
     const acs = await createSocketPair();
     const upstreamServer = new WebSocketServer({ host: '127.0.0.1', port: 0 });
     await new Promise<void>(resolve => upstreamServer.once('listening', resolve));
     const upstreamPort = (upstreamServer.address() as AddressInfo).port;
     const upstreamUrl = `ws://127.0.0.1:${upstreamPort}`;
 
+    const maiServer = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    await new Promise<void>(resolve => maiServer.once('listening', resolve));
+    const maiPort = (maiServer.address() as AddressInfo).port;
+    const maiUrl = `ws://127.0.0.1:${maiPort}`;
+
     const upstreamReceived: Array<Record<string, unknown>> = [];
+    const maiReceived: Array<Record<string, unknown>> = [];
     const acsReceived: Array<Record<string, unknown>> = [];
     const messages: StoredPhoneMessage[] = [];
+    const transcriptionUsage: Array<{ model: string; audioSeconds: number; eventId: string }> = [];
 
     acs.client.on('message', raw => {
       acsReceived.push(JSON.parse(raw.toString('utf8')) as Record<string, unknown>);
@@ -76,6 +83,20 @@ describe('bridgePhoneMedia', () => {
       });
     });
 
+    const maiPeerPromise = new Promise<WebSocket>(resolve => {
+      maiServer.once('connection', socket => {
+        socket.on('message', raw => {
+          const frame = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+          maiReceived.push(frame);
+          if (frame.type === 'session.update') {
+            socket.send(JSON.stringify({ type: 'session.updated', session: frame.session }));
+          }
+        });
+        socket.send(JSON.stringify({ type: 'session.created', session: { id: 'mai_phone_1' } }));
+        resolve(socket);
+      });
+    });
+
     const request = {
       log: { warn: vi.fn() },
       server: {
@@ -83,6 +104,11 @@ describe('bridgePhoneMedia', () => {
           addMessage: vi.fn(async (input: StoredPhoneMessage) => {
             messages.push(input);
             return { id: `msg_${messages.length}`, ...input };
+          }),
+        },
+        usageStore: {
+          recordAudioTranscriptionUsage: vi.fn(async (input: { model: string; audioSeconds: number; eventId: string }) => {
+            transcriptionUsage.push(input);
           }),
         },
       },
@@ -94,6 +120,7 @@ describe('bridgePhoneMedia', () => {
       request,
       getToken: async () => 'test-token',
       connect: () => new WebSocket(upstreamUrl),
+      connectTranscription: () => new WebSocket(maiUrl),
       transcriptionModel,
     });
 
@@ -103,32 +130,48 @@ describe('bridgePhoneMedia', () => {
       acs.peer.terminate();
       await new Promise<void>(resolve => acs.server.close(() => resolve()));
       await new Promise<void>(resolve => upstreamServer.close(() => resolve()));
+      await new Promise<void>(resolve => maiServer.close(() => resolve()));
     });
 
-    const upstreamPeer = await upstreamPeerPromise;
-    await waitFor(() => upstreamPeer.readyState === WebSocket.OPEN);
+    const [upstreamPeer, maiPeer] = await Promise.all([upstreamPeerPromise, maiPeerPromise]);
+    await waitFor(() => upstreamPeer.readyState === WebSocket.OPEN && maiPeer.readyState === WebSocket.OPEN);
 
-    return { acs, upstreamPeer, upstreamReceived, acsReceived, messages, stop };
+    return { acs, upstreamPeer, upstreamReceived, maiPeer, maiReceived, acsReceived, messages, transcriptionUsage, stop };
   }
 
-  it('configures GA input audio transcription with no language pin on session.created', async () => {
-    const { upstreamPeer, upstreamReceived } = await startBridge('gpt-4o-mini-transcribe');
+  it('omits GA OpenAI input transcription on Realtime and configures separate MAI-Transcribe-2-Streaming session', async () => {
+    const { upstreamPeer, upstreamReceived, maiReceived } = await startBridge(MAI_TRANSCRIBE_DEPLOYMENT);
 
     upstreamPeer.send(JSON.stringify({ type: 'session.created', session: { id: 'sess_1' } }));
     await waitFor(() => upstreamReceived.some(e => e.type === 'session.update'));
+    await waitFor(() => maiReceived.some(e => e.type === 'session.update'));
 
     const update = upstreamReceived.find(e => e.type === 'session.update');
     const session = update?.session as Record<string, unknown>;
     const audio = session?.audio as Record<string, unknown>;
     const input = audio?.input as Record<string, unknown>;
-    const transcription = input?.transcription as Record<string, unknown>;
-    expect(transcription).toEqual({ model: 'gpt-4o-mini-transcribe' });
-    expect(transcription.language).toBeUndefined();
+    expect(input).not.toHaveProperty('transcription');
     expect(session.tools).toEqual([]);
+
+    const maiUpdate = maiReceived.find(e => e.type === 'session.update');
+    expect(maiUpdate).toMatchObject({
+      type: 'session.update',
+      session: {
+        type: 'transcription',
+        audio: {
+          input: {
+            format: { type: 'audio/pcm', rate: 24000 },
+            transcription: { model: MAI_TRANSCRIBE_DEPLOYMENT, language: null },
+            turn_detection: null,
+            noise_reduction: null,
+          },
+        },
+      },
+    });
   });
 
-  it('deduplicates transcripts by item_id across >600ms pauses and flushes buffered output on close', async () => {
-    const { upstreamPeer, messages, stop } = await startBridge();
+  it('shares ACS PCM to MAI, commits explicitly on Realtime commit, deduplicates transcripts across pauses, flushes output, and meters streamed audio', async () => {
+    const { acs, upstreamPeer, maiPeer, maiReceived, messages, transcriptionUsage, stop } = await startBridge();
 
     upstreamPeer.send(JSON.stringify({ type: 'session.created', session: { id: 'sess_2' } }));
     upstreamPeer.send(JSON.stringify({
@@ -140,30 +183,46 @@ describe('bridgePhoneMedia', () => {
         },
       },
     }));
+    await waitFor(() => maiReceived.some(e => e.type === 'session.update'));
 
-    // Input deltas separated by >600ms for the same item_id must remain one row.
-    upstreamPeer.send(JSON.stringify({
+    // ACS sends AudioMetadata followed by 24 kHz mono PCM16 AudioData -> forwarded to both Realtime and MAI.
+    acs.client.send(JSON.stringify({
+      kind: 'AudioMetadata',
+      audioMetadata: { encoding: 'PCM', sampleRate: 24000, channels: 1 },
+    }));
+    const pcmChunk = Buffer.alloc(4800, 3).toString('base64');
+    acs.client.send(JSON.stringify({ kind: 'AudioData', audioData: { data: pcmChunk } }));
+    await waitFor(() => maiReceived.some(e => e.type === 'input_audio_buffer.append'));
+
+    // Realtime semantic_vad commits the turn -> MAI receives one explicit input_audio_buffer.commit.
+    upstreamPeer.send(JSON.stringify({ type: 'input_audio_buffer.committed', item_id: 'item_dan_1' }));
+    await waitFor(() => maiReceived.some(e => e.type === 'input_audio_buffer.commit'));
+
+    // MAI sends deltas + provisional intermediate + completion (independent MAI item_id) separated by pauses.
+    maiPeer.send(JSON.stringify({
       type: 'conversation.item.input_audio_transcription.delta',
-      item_id: 'item_dan_1',
       delta: 'Hej ',
     }));
+    maiPeer.send(JSON.stringify({
+      type: 'conversation.item.input_audio_transcription.intermediate',
+      delta: 'Jar',
+    }));
     await new Promise(resolve => setTimeout(resolve, 650));
-    upstreamPeer.send(JSON.stringify({
+    maiPeer.send(JSON.stringify({
       type: 'conversation.item.input_audio_transcription.delta',
-      item_id: 'item_dan_1',
       delta: 'Jarvis',
     }));
     expect(messages).toHaveLength(0);
 
-    upstreamPeer.send(JSON.stringify({
+    maiPeer.send(JSON.stringify({
       type: 'conversation.item.input_audio_transcription.completed',
-      item_id: 'item_dan_1',
+      item_id: 'mai_independent_phone_1',
       transcript: 'Hej Jarvis',
     }));
-    // Duplicate completion for the same item_id must be ignored.
-    upstreamPeer.send(JSON.stringify({
+    // Extra completed with no pending commit is ignored (no duplicate row).
+    maiPeer.send(JSON.stringify({
       type: 'conversation.item.input_audio_transcription.completed',
-      item_id: 'item_dan_1',
+      item_id: 'mai_independent_phone_1',
       transcript: 'Hej Jarvis',
     }));
 
@@ -182,9 +241,9 @@ describe('bridgePhoneMedia', () => {
     await new Promise(resolve => setTimeout(resolve, 40));
     expect(messages.filter(m => m.role === 'jarvis')).toHaveLength(0);
 
-    // Ending the session flushes the pending assistant transcript once.
+    // Ending the session flushes the pending assistant transcript once and meters streamed audio seconds.
     stop();
-    await waitFor(() => messages.length === 2);
+    await waitFor(() => messages.length === 2 && transcriptionUsage.length === 1);
 
     expect(messages).toEqual([
       {
@@ -201,6 +260,8 @@ describe('bridgePhoneMedia', () => {
         model: 'gpt-realtime-2.1',
       },
     ]);
+    expect(transcriptionUsage[0]).toMatchObject({ model: MAI_TRANSCRIBE_DEPLOYMENT });
+    expect(transcriptionUsage[0]!.audioSeconds).toBeCloseTo(0.1, 4);
   });
 
   it('sends ACS StopAudio and guarded single response.cancel on barge-in, tolerating response_cancel_not_active', async () => {

@@ -4,7 +4,7 @@ import { ConfigurationError } from './configuration-error.js';
 import { defaultWebSearchDailyCreditCap, defaultWebSearchMonthlyCreditCap } from './core/web-search.js';
 import { loadBackendLogsConfig, type BackendLogsConfig } from './operations/backend-logs.js';
 import { loadBackendLogProbeConfig, type BackendLogProbeConfig } from './operations/backend-log-authorization.js';
-import { GPT_REALTIME_DEPLOYMENT, GPT_VOICE_TRANSCRIPTION_MODEL, normalizeFoundryProjectEndpoint } from './voice/realtime-protocol.js';
+import { GPT_REALTIME_DEPLOYMENT, MAI_TRANSCRIBE_DEPLOYMENT, normalizeFoundryProjectEndpoint } from './voice/realtime-protocol.js';
 export { ConfigurationError } from './configuration-error.js';
 
 export interface BackendConfig {
@@ -162,7 +162,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     throw new ConfigurationError('FOUNDRY_PROJECT_ENDPOINT is required when JARVIS_VOICE_DEPLOYMENT_NAME is configured');
   }
   const voiceTranscriptionModel = env.JARVIS_VOICE_TRANSCRIPTION_MODEL?.trim() ||
-    (foundryVoiceDeploymentName ? GPT_VOICE_TRANSCRIPTION_MODEL : undefined);
+    (foundryVoiceDeploymentName ? MAI_TRANSCRIBE_DEPLOYMENT : undefined);
   if (voiceTranscriptionModel !== undefined &&
       !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(voiceTranscriptionModel)) {
     throw new ConfigurationError('JARVIS_VOICE_TRANSCRIPTION_MODEL must be a valid deployment name');

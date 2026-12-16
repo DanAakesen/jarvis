@@ -1,13 +1,15 @@
 {
   "deploymentName": "gpt-realtime-2.1",
+  "modelFormat": "OpenAI",
   "model": "gpt-realtime-2.1",
   "modelVersion": "2026-07-07",
   "sku": "GlobalStandard",
   "capacity": 10,
   "transcriptionDeployment": {
-    "deploymentName": "gpt-4o-mini-transcribe",
-    "model": "gpt-4o-mini-transcribe",
-    "modelVersion": "2025-12-15",
+    "deploymentName": "MAI-Transcribe-2-Streaming",
+    "modelFormat": "Microsoft",
+    "model": "MAI-Transcribe-2-Streaming",
+    "modelVersion": "2026-08-06",
     "sku": "GlobalStandard",
     "capacity": 10
   },

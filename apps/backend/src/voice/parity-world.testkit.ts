@@ -378,6 +378,21 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
   await new Promise<void>(resolve => upstream.once('listening', resolve));
   const upstreamUrl = `ws://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
 
+  const maiUpstream = new WebSocketServer({ port: 0 });
+  const maiSockets: WebSocket[] = [];
+  maiUpstream.on('connection', (socket) => {
+    maiSockets.push(socket);
+    socket.on('message', (data) => {
+      const event = JSON.parse(data.toString()) as Record<string, unknown>;
+      if (event.type === 'session.update') {
+        socket.send(JSON.stringify({ type: 'session.updated', session: event.session }));
+      }
+    });
+    socket.send(JSON.stringify({ type: 'session.created', session: { id: 'mai-parity-session' } }));
+  });
+  await new Promise<void>(resolve => maiUpstream.once('listening', resolve));
+  const maiUpstreamUrl = `ws://127.0.0.1:${(maiUpstream.address() as AddressInfo).port}`;
+
   const toolCallStore = { record: async (call: ToolCallRecord) => { store.toolCalls.push(call); } };
   const app = buildApp(config, logger, {
     approvalInterpreter: createApprovalInterpreter({ model: async () =>
@@ -392,7 +407,11 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
     awaitReplyNotificationApproval: async () => {},
     modules: [
       coreModule, createConversationModule(),
-      createVoiceRelayModule({ getToken: async () => 'token', connect: () => new WebSocket(upstreamUrl) }),
+      createVoiceRelayModule({
+        getToken: async () => 'token',
+        connect: () => new WebSocket(upstreamUrl),
+        connectTranscription: () => new WebSocket(maiUpstreamUrl),
+      }),
       { id: 'parity', tools: fixtureTools(), registerRoutes: async () => {} },
       ...daily.modules,
       createGoogleModule(google, { timeZone: 'Europe/Copenhagen', now: () => fixedNow }),
@@ -448,13 +467,20 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
 
   async function openVoice(): Promise<VoiceCall> {
     const before = upstreamSockets.length;
+    const beforeMai = maiSockets.length;
     const browser = new WebSocket(`ws://127.0.0.1:${port}/voice`, [VOICE_SUBPROTOCOL, 'jarvis.auth.aaa.bbb.ccc']);
     const received: Array<Record<string, unknown>> = [];
     browser.on('message', (data) => { received.push(JSON.parse(data.toString()) as Record<string, unknown>); });
     cleanups.push(async () => { browser.terminate(); });
-    await until(() => received.some(event => event.type === 'jarvis.session.ready') && upstreamSockets.length === before + 1, 'GPT-Realtime 2.1 relay readiness');
+    await until(
+      () => received.some(event => event.type === 'jarvis.session.ready') &&
+        upstreamSockets.length === before + 1 &&
+        maiSockets.length === beforeMai + 1,
+      'GPT-Realtime 2.1 + MAI relay readiness',
+    );
     browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
     const socket = upstreamSockets[before]!;
+    const maiSocket = maiSockets[beforeMai]!;
     const ready = received.find(event => event.type === 'jarvis.session.ready')!;
     const delegationIds: string[] = [];
     return {
@@ -480,18 +506,24 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
         if (sayOptions.delegate !== false) delegationIds.push(`${id}-d`);
         const words = text.split(/(?<= )/u);
         const size = Math.max(1, Math.ceil(words.length / 3));
-        const events: Array<Record<string, unknown>> = [
+        browser.send(JSON.stringify({
+          type: 'jarvis.voice.input_audio.append',
+          audio: Buffer.alloc(320, 7).toString('base64'),
+        }));
+        const realtimeEvents: Array<Record<string, unknown>> = [
           { type: 'input_audio_buffer.speech_started', event_id: `${id}-start`, item_id: itemId },
+          { type: 'input_audio_buffer.committed', event_id: `${id}-commit`, item_id: itemId },
         ];
+        const maiEvents: Array<Record<string, unknown>> = [];
         for (let index = 0; index * size < words.length; index += 1) {
-          events.push({
+          maiEvents.push({
             type: 'conversation.item.input_audio_transcription.delta',
             event_id: `${id}-in-${index}`,
             item_id: itemId,
             delta: words.slice(index * size, (index + 1) * size).join(''),
           });
         }
-        events.push({
+        maiEvents.push({
           type: 'conversation.item.input_audio_transcription.completed',
           event_id: `${id}-in-done`,
           item_id: itemId,
@@ -499,7 +531,7 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
         });
         // Without a tool call the words are only heard: GPT-Realtime 2.1 did not invoke `ask_jarvis`.
         if (sayOptions.delegate !== false) {
-          events.push({
+          realtimeEvents.push({
             type: 'response.done',
             event_id: `${id}-call`,
             response: {
@@ -514,16 +546,20 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
             },
           });
         }
-        for (const event of events) socket.send(JSON.stringify(event));
-        return { replay: () => { for (const event of events) socket.send(JSON.stringify(event)); } };
+        const dispatch = () => {
+          for (const event of realtimeEvents) socket.send(JSON.stringify(event));
+          for (const event of maiEvents) maiSocket.send(JSON.stringify(event));
+        };
+        dispatch();
+        return { replay: dispatch };
       },
       delegations: () => [...delegationIds],
       lastCommentaryAt: () => commentaryAt,
       async settle() {
         settles += 1;
         const eventId = `settle-${settles}`;
-        socket.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.delta', event_id: eventId, delta: ' ' }));
-        await until(() => received.some(event => event.type === 'jarvis.voice.input_transcript.delta' && event.eventId === eventId), 'the relay to take in what GPT-Realtime 2.1 sent');
+        maiSocket.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.delta', event_id: eventId, delta: ' ' }));
+        await until(() => received.some(event => event.type === 'jarvis.voice.input_transcript.delta' && event.eventId === eventId), 'the relay to take in what MAI sent');
       },
       async end() {
         if (browser.readyState !== WebSocket.OPEN) return;
@@ -546,8 +582,10 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
     async close() {
       for (const timer of speechTimers) clearTimeout(timer);
       for (const socket of upstreamSockets) socket.terminate();
+      for (const socket of maiSockets) socket.terminate();
       await app.close();
       upstream.close();
+      maiUpstream.close();
     },
   });
   cleanups.push(() => world.close());

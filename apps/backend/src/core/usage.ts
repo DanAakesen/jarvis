@@ -49,6 +49,12 @@ export interface FoundryModelUsage {
   imageReservation?: { sessionId: string; itemId: string };
 }
 
+export interface AudioTranscriptionUsage {
+  readonly model: string;
+  readonly audioSeconds: number;
+  readonly eventId: string;
+}
+
 export interface UsageStore {
   /** Total priced usage in [from, to), including active sandbox time in that interval. */
   totalCostDkk?(from: Date, to: Date): Promise<number>;
@@ -61,6 +67,7 @@ export interface UsageStore {
     toolCalls?: UsageToolCallCount[];
   }>;
   recordFoundryUsage?(usage: FoundryModelUsage): Promise<void>;
+  recordAudioTranscriptionUsage?(usage: AudioTranscriptionUsage): Promise<void>;
 }
 
 const periodDays: Record<Exclude<UsagePeriod, 'current_month' | 'last_month'>, number | null> = {
@@ -89,7 +96,7 @@ const roleCoverage: UsageRoleCoverage[] = [
     role: 'voice',
     usageStatus: 'measured',
     costStatus: 'estimated',
-    note: 'Foundry-reported GPT-Realtime 2.1 and gpt-4o-mini-transcribe tokens use verified Sweden Central Global modality/cached list rates when full breakdown is reported; turns without breakdown remain unverified.',
+    note: 'Foundry-reported GPT-Realtime 2.1 tokens use verified Sweden Central Global modality/cached list rates when full breakdown is reported; MAI-Transcribe-2-Streaming bills actual streamed audio at $0.54/audio hour introductory pricing through end of 2026.',
   },
   {
     role: 'vision',

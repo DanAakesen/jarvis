@@ -14,6 +14,7 @@ export const voiceEventTypes = new Set([
   'input_audio_buffer.speech_started', 'input_audio_buffer.speech_stopped', 'input_audio_buffer.committed',
   'conversation.item.created', 'conversation.item.done',
   'conversation.item.input_audio_transcription.delta',
+  'conversation.item.input_audio_transcription.intermediate',
   'conversation.item.input_audio_transcription.completed',
   'conversation.item.input_audio_transcription.failed',
   'response.created', 'response.done', 'response.cancelled',

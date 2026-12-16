@@ -33,9 +33,10 @@ import {
   extractCompletedResponseFunctionCalls,
   FOUNDRY_VOICE_SCOPE,
   GPT_REALTIME_DEPLOYMENT,
-  GPT_VOICE_TRANSCRIPTION_MODEL,
   hasAudiblePcm,
   isCompatibleRealtimeSessionFormat,
+  MAI_TRANSCRIBE_DEPLOYMENT,
+  MAI_TRANSCRIPTION_SCOPE,
   parseVoiceEvent,
   RealtimeUsageTracker,
   settleVoiceSessionCreation,
@@ -49,6 +50,10 @@ import {
   type VoiceFailureCloseCode,
   type VoiceTerminationEffect,
 } from './realtime-protocol.js';
+import {
+  createMaiTranscriptionClient,
+  type MaiTranscriptionClient,
+} from './mai-transcription.js';
 export { VOICE_SUBPROTOCOL } from '../websocket.js';
 
 const MAX_CLIENT_MESSAGE_BYTES = 1_048_576;
@@ -132,6 +137,7 @@ interface OutputGroup {
 export interface VoiceRelayOptions {
   readonly getToken: (scope: string, signal: AbortSignal) => Promise<string>;
   readonly connect?: VoiceConnectionFactory;
+  readonly connectTranscription?: VoiceConnectionFactory;
   readonly vision?: VoiceFrameCaptioner;
   readonly visionWatch?: Pick<VisionWatchService, 'registerVoice'>;
   readonly greetingContinuity?: OwnerGreetingContinuity;
@@ -140,7 +146,7 @@ export interface VoiceRelayOptions {
   readonly clock?: VoiceRelayClock;
   /** Optional local opt-in for P0 Windows Voice control timing v1 (#2581). Default false. */
   readonly windowsControlTimingEnabled?: boolean;
-  /** Optional GA Realtime input audio transcription model override (e.g. gpt-4o-transcribe). */
+  /** Optional MAI-Transcribe-2-Streaming deployment override. */
   readonly transcriptionModel?: string;
 }
 
@@ -225,6 +231,8 @@ function registerVoiceRoute(
   app: Parameters<BackendModule['registerRoutes']>[0],
   connect: VoiceConnectionFactory,
   getToken: VoiceRelayOptions['getToken'],
+  connectTranscription?: VoiceConnectionFactory,
+  getTranscriptionToken?: VoiceRelayOptions['getToken'],
   vision?: VoiceRelayOptions['vision'],
   visionWatch?: VoiceRelayOptions['visionWatch'],
   drainTimeoutMs = CLEAN_END_TIMEOUT_MS,
@@ -279,11 +287,14 @@ function registerVoiceRoute(
       }) ?? (() => {})
       : () => {};
     const effectiveTranscriptionModel = transcriptionModel === undefined
-      ? GPT_VOICE_TRANSCRIPTION_MODEL
+      ? MAI_TRANSCRIBE_DEPLOYMENT
       : (transcriptionModel.trim() || undefined);
     const limits = createSessionLimits();
     const activityId = randomUUID();
     let upstream: WebSocket | undefined;
+    let maiTranscription: MaiTranscriptionClient<InputGroup> | undefined;
+    let maiUsageSeq = 0;
+    const maiUsageTasks = new Set<Promise<void>>();
     let sessionCreated = false;
     let initialSessionUpdateSent = false;
     let providerReady = false;
@@ -517,7 +528,6 @@ function registerVoiceRoute(
         carPlay,
         windowsControlAvailable,
         ...(proactiveText ? { proactiveContext: proactiveText } : {}),
-        transcriptionModel: effectiveTranscriptionModel ?? null,
       };
       if (!initialSessionUpdateSent) {
         initialSessionUpdateSent = true;
@@ -967,20 +977,112 @@ function registerVoiceRoute(
       return boundGrantValid ? bound : stripGrant(bound);
     };
 
-    const resolveInputGroup = (providerItemId: unknown): InputGroup => {
-      const validItemId = typeof providerItemId === 'string' && VALID_ITEM_PATTERN.test(providerItemId)
-        ? providerItemId : undefined;
-      if (validItemId) {
-        const existing = inputByProviderItemId.get(validItemId);
-        if (existing) return existing;
-      }
-      if (currentInput && !currentInput.persisted && !currentInput.locked && !currentInput.transcriptionFinalized &&
-          (!validItemId || !currentInput.providerItemId || currentInput.providerItemId === validItemId)) {
-        if (validItemId && !currentInput.providerItemId) bindProviderItemId(currentInput, validItemId);
+    const wakeTranscriptionWaiters = (group: InputGroup) => {
+      const waiters = group.transcriptionWaiters.splice(0);
+      for (const wake of waiters) wake();
+    };
+
+    const recordMaiAudioUsage = () => {
+      if (!maiTranscription || !effectiveTranscriptionModel || !app.usageStore?.recordAudioTranscriptionUsage) return;
+      const audioSeconds = maiTranscription.takeUnmeteredAudioSeconds();
+      if (audioSeconds <= 0) return;
+      const seq = ++maiUsageSeq;
+      const recordUsage = app.usageStore.recordAudioTranscriptionUsage;
+      const task = sessionReady.then(async () => {
+        if (!sessionId) return;
+        await recordUsage({
+          model: effectiveTranscriptionModel,
+          audioSeconds,
+          eventId: `voice_mai:${sessionId}:${seq}`,
+        });
+      }).catch(() => {
+        log.warn({ language }, 'voice.mai_usage_recording_failed');
+      }).finally(() => {
+        maiUsageTasks.delete(task);
+      });
+      maiUsageTasks.add(task);
+    };
+
+    const resolveMaiActiveInput = (): InputGroup => {
+      if (currentInput && !currentInput.persisted && !currentInput.locked && !currentInput.transcriptionFinalized) {
         return currentInput;
       }
-      return newInputGroup(validItemId);
+      return newInputGroup();
     };
+
+    if (connectTranscription && effectiveTranscriptionModel) {
+      maiTranscription = createMaiTranscriptionClient<InputGroup>({
+        getToken: getTranscriptionToken ?? getToken,
+        connect: connectTranscription,
+        deploymentName: effectiveTranscriptionModel,
+        signal: controller.signal,
+        getActiveTurn: () => currentInput,
+        onDelta: ({ turn, delta, finalizedText, eventId }) => {
+          if (!termination.isActive || controller.signal.aborted) return;
+          const group = turn ?? resolveMaiActiveInput();
+          if (group.transcriptionFinalized || group.completedSent) return;
+          if (finalizedText.length > MAX_TRANSCRIPT_CHARACTERS) return;
+          group.text = finalizedText;
+          group.lastDeltaAt = clock.now();
+          windowsControlTiming.recordDelta(group.id, group.lastDeltaAt);
+          limits.touch();
+          sendClient({
+            type: 'jarvis.voice.input_transcript.delta',
+            itemId: group.id,
+            delta,
+            eventId: eventId ?? `${group.id}:${group.nextEventSequence++}`,
+          });
+        },
+        onIntermediate: ({ turn, intermediate, finalizedText, hypothesis, eventId }) => {
+          if (!termination.isActive || controller.signal.aborted) return;
+          const group = turn ?? resolveMaiActiveInput();
+          if (group.transcriptionFinalized || group.completedSent) return;
+          if (hypothesis.length > MAX_TRANSCRIPT_CHARACTERS) return;
+          group.lastDeltaAt = clock.now();
+          limits.touch();
+          sendClient({
+            type: 'jarvis.voice.input_transcript.intermediate',
+            itemId: group.id,
+            finalized: finalizedText,
+            intermediate,
+            transcript: hypothesis,
+            eventId: eventId ?? `${group.id}:${group.nextEventSequence++}`,
+          });
+        },
+        onCompleted: ({ turn: group, transcript }) => {
+          recordMaiAudioUsage();
+          if (group.transcriptionFinalized) return;
+          const trimmed = transcript.trim();
+          group.text = trimmed;
+          group.transcriptionFinalized = true;
+          group.lastDeltaAt = clock.now();
+          wakeTranscriptionWaiters(group);
+          if (!trimmed) return;
+          recordVoiceHistory('dan', group.id, trimmed);
+          limits.touch();
+          if (!termination.isActive || controller.signal.aborted) return;
+          void persistOwnerGroup(group, 'transcription_completed').catch((error: unknown) => {
+            if (controller.signal.aborted) return;
+            log.warn({ failure: safeFailure(error), language }, 'voice.direct_transcript_failed');
+            closeSession(1011, 'Voice turn could not be saved');
+          });
+        },
+        onFailed: ({ reason, pendingTurns }) => {
+          recordMaiAudioUsage();
+          log.warn({ failure: reason, deployment: effectiveTranscriptionModel, language }, 'voice.mai_transcription_failed');
+          for (const turn of pendingTurns) {
+            if (!turn.transcriptionFinalized) {
+              turn.transcriptionFinalized = true;
+              wakeTranscriptionWaiters(turn);
+            }
+          }
+          if (currentInput && !currentInput.transcriptionFinalized) {
+            currentInput.transcriptionFinalized = true;
+            wakeTranscriptionWaiters(currentInput);
+          }
+        },
+      });
+    }
 
     const receiveInputBufferCommitted = (event: Record<string, unknown>) => {
       const validItemId = typeof event.item_id === 'string' && VALID_ITEM_PATTERN.test(event.item_id)
@@ -998,70 +1100,12 @@ function registerVoiceRoute(
       group.committed = true;
       enqueueUnansweredInput(group);
       if (currentInput === group) currentInput = undefined;
+      const committedToMai = maiTranscription?.commitTurn(group) ?? false;
+      if (!committedToMai && !group.transcriptionFinalized) {
+        group.transcriptionFinalized = true;
+        wakeTranscriptionWaiters(group);
+      }
       limits.touch();
-    };
-
-    const receiveInputTranscriptionDelta = (event: Record<string, unknown>) => {
-      const delta = event.delta;
-      if (typeof delta !== 'string' || delta.length > MAX_TRANSCRIPT_CHARACTERS) {
-        closeSession(1008, 'Invalid voice transcript');
-        return;
-      }
-      const eventId = typeof event.event_id === 'string' && VALID_ITEM_PATTERN.test(event.event_id)
-        ? event.event_id : undefined;
-      const group = resolveInputGroup(event.item_id);
-      if (group.transcriptionFinalized || group.completedSent) return;
-      group.text += delta;
-      if (group.text.length > MAX_TRANSCRIPT_CHARACTERS) {
-        closeSession(1009, 'Voice transcript too large');
-        return;
-      }
-      group.lastDeltaAt = clock.now();
-      windowsControlTiming.recordDelta(group.id, group.lastDeltaAt);
-      limits.touch();
-      sendClient({
-        type: 'jarvis.voice.input_transcript.delta',
-        itemId: group.id,
-        delta,
-        eventId: eventId ?? `${group.id}:${group.nextEventSequence++}`,
-      });
-    };
-
-    const receiveInputTranscriptionCompleted = (event: Record<string, unknown>) => {
-      const transcript = event.transcript;
-      if (typeof transcript !== 'string' || transcript.length > MAX_TRANSCRIPT_CHARACTERS) {
-        closeSession(1008, 'Invalid voice transcript');
-        return;
-      }
-      const asrUsage = providerUsage.acceptTranscriptionCompleted(event);
-      if (asrUsage && sessionId && effectiveTranscriptionModel && app.usageStore?.recordFoundryUsage) {
-        void app.usageStore.recordFoundryUsage({
-          role: 'voice',
-          model: effectiveTranscriptionModel,
-          inputTokens: asrUsage.inputTokens,
-          outputTokens: asrUsage.outputTokens,
-          breakdown: asrUsage.breakdown,
-          eventId: `voice_asr:${sessionId}:${asrUsage.eventId}`,
-        }).catch(() => {
-          log.warn({ language }, 'voice.asr_usage_recording_failed');
-        });
-      }
-      const group = resolveInputGroup(event.item_id);
-      if (group.transcriptionFinalized) return;
-      const trimmed = transcript.trim();
-      group.text = trimmed;
-      group.transcriptionFinalized = true;
-      group.lastDeltaAt = clock.now();
-      const waiters = group.transcriptionWaiters.splice(0);
-      for (const wake of waiters) wake();
-      if (!trimmed) return;
-      recordVoiceHistory('dan', group.id, trimmed);
-      limits.touch();
-      void persistOwnerGroup(group, 'transcription_completed').catch((error: unknown) => {
-        if (controller.signal.aborted) return;
-        log.warn({ failure: safeFailure(error), language }, 'voice.direct_transcript_failed');
-        closeSession(1011, 'Voice turn could not be saved');
-      });
     };
 
     const sendFunctionCallOutputOnce = (
@@ -1477,7 +1521,12 @@ function registerVoiceRoute(
         }
         const itemId = typeof event.item_id === 'string' && VALID_ITEM_PATTERN.test(event.item_id)
           ? event.item_id : undefined;
-        newInputGroup(itemId);
+        if (currentInput && !currentInput.committed && !currentInput.providerItemId &&
+            !currentInput.transcriptionFinalized && !currentInput.boundToResponse) {
+          if (itemId) bindProviderItemId(currentInput, itemId);
+        } else {
+          newInputGroup(itemId);
+        }
         limits.touch();
         refreshActivity('speech_started');
         return;
@@ -1490,16 +1539,6 @@ function registerVoiceRoute(
 
       if (type === 'input_audio_buffer.committed') {
         receiveInputBufferCommitted(event);
-        return;
-      }
-
-      if (type === 'conversation.item.input_audio_transcription.delta') {
-        receiveInputTranscriptionDelta(event);
-        return;
-      }
-
-      if (type === 'conversation.item.input_audio_transcription.completed') {
-        receiveInputTranscriptionCompleted(event);
         return;
       }
 
@@ -1679,7 +1718,7 @@ function registerVoiceRoute(
           await persistOutput(activeOutput);
         }
         await sessionReady;
-        await Promise.allSettled([...toolTasks]);
+        await Promise.allSettled([...toolTasks, ...maiUsageTasks]);
         const open = currentInput;
         if (open && open.text.trim() && !open.persisted && !open.persistence) {
           await persistOwnerGroup(open, 'session_end');
@@ -1698,6 +1737,8 @@ function registerVoiceRoute(
     function beginTerminalTeardown(effect: Extract<VoiceTerminationEffect, { type: 'finalize' }>): void {
       if (terminalTeardownStarted) return;
       terminalTeardownStarted = true;
+      recordMaiAudioUsage();
+      maiTranscription?.close(effect.reason);
       clearTimeout(endTimer);
       endTimer = undefined;
       clearPendingAnnouncementWait();
@@ -1890,6 +1931,7 @@ function registerVoiceRoute(
         // If session.created already ran before first audio bound Windows/CarPlay (including after startup speech),
         // update mutable Realtime tools/instructions now without resending immutable voice/audio fields.
         if (firstAudio || carPlay !== previousCarPlay) syncRealtimeSessionConfig();
+        maiTranscription?.appendAudio(event.audio);
         const providerEvent = { type: 'input_audio_buffer.append', audio: event.audio };
         if (providerReady) sendUpstream(providerEvent);
         else queueProviderEvent(providerEvent, Buffer.byteLength(event.audio, 'base64'));
@@ -2045,10 +2087,20 @@ export function createVoiceRelayModule(options: VoiceRelayOptions): BackendModul
         app.log.warn({ failure: safeFailure(error) }, 'voice.credential_refresh_failed');
       });
       credentialCache.warm();
+      const transcriptionCredentialCache = options.connectTranscription
+        ? createVoiceCredentialCache(options.getToken, MAI_TRANSCRIPTION_SCOPE, (error) => {
+          app.log.warn({ failure: safeFailure(error) }, 'voice.mai_credential_refresh_failed');
+        })
+        : undefined;
+      transcriptionCredentialCache?.warm();
       registerVoiceRoute(
         app,
         options.connect,
         (_scope, signal) => credentialCache.get(signal),
+        options.connectTranscription,
+        transcriptionCredentialCache
+          ? (_scope, signal) => transcriptionCredentialCache.get(signal)
+          : undefined,
         options.vision,
         options.visionWatch,
         options.drainTimeoutMs,

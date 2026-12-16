@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { defaultRoleModels, fallbackModelCatalogue, modelsForRole, routineModel } from './model-catalog.js';
-import { readSettings, validateSettingsPatch } from './settings.js';
+import { defaultRoleModels, fallbackModelCatalogue, modelsForRole, routineModel, transcriptionModels } from './model-catalog.js';
+import { buildClientSettingsResponse, readSettings, validateSettingsPatch } from './settings.js';
 import {
   buildVaultExportApprovalPrompt, createApprovalInterpreter,
   type ApprovalModelPrompt, type ApprovalQuestion,
@@ -55,6 +55,96 @@ describe('model roles across providers', () => {
       expect(validateSettingsPatch({ roles: { [role]: { model: 'gpt-6.2-astra' } } }, catalogue)).toBeNull();
     }
     expect(chooseApprovalModel(catalogue, routineModel)?.model).toBe('gpt-6-luna');
+  });
+
+  it('never fakes a transcription deployment in fallback, surfaces active Transcription only when live in ARM, distinguishes compatible models, and rejects edits to roles.transcription', async () => {
+    expect(transcriptionModels(catalogue)).toEqual([]);
+    expect(catalogue.deployments.some((d) => d.capabilities.includes('transcription'))).toBe(false);
+
+    const stored = await readSettings(settings({}), catalogue);
+    const fallbackResponse = buildClientSettingsResponse(stored, catalogue, {
+      voice: 'gpt-realtime-2.1',
+      transcription: 'MAI-Transcribe-2-Streaming',
+    });
+    expect(fallbackResponse.settings.roles).not.toHaveProperty('transcription');
+    expect(fallbackResponse.options.roles).not.toHaveProperty('transcription');
+    expect(fallbackResponse.options.runtimeRoles?.transcription).toEqual({
+      configuredDeployment: 'MAI-Transcribe-2-Streaming',
+      activeDeployment: null,
+      deployed: false,
+      compatibleDeployments: [],
+      readOnly: true,
+    });
+
+    const armWithCompatibleOnly = {
+      source: 'arm' as const,
+      fetchedAt: '2026-08-10T00:00:00.000Z',
+      deployments: [
+        ...catalogue.deployments,
+        {
+          name: 'whisper-compat',
+          model: 'whisper',
+          version: '001',
+          sku: 'Standard',
+          capacity: 1,
+          capabilities: ['transcription' as const],
+          reasoningEfforts: ['none' as const],
+        },
+      ],
+    };
+    const compatOnlyResponse = buildClientSettingsResponse(stored, armWithCompatibleOnly, {
+      voice: 'gpt-realtime-2.1',
+      transcription: 'MAI-Transcribe-2-Streaming',
+    });
+    // Merely compatible deployment is NOT the active transcription assignment
+    expect(compatOnlyResponse.settings.roles).not.toHaveProperty('transcription');
+    expect(compatOnlyResponse.options.runtimeRoles?.transcription).toEqual({
+      configuredDeployment: 'MAI-Transcribe-2-Streaming',
+      activeDeployment: null,
+      deployed: false,
+      compatibleDeployments: ['whisper-compat'],
+      readOnly: true,
+    });
+
+    const armWithActive = {
+      source: 'arm' as const,
+      fetchedAt: '2026-08-10T00:00:00.000Z',
+      deployments: [
+        ...armWithCompatibleOnly.deployments,
+        {
+          name: 'MAI-Transcribe-2-Streaming',
+          model: 'MAI-Transcribe-2-Streaming',
+          version: '2026-08-06',
+          sku: 'GlobalStandard',
+          capacity: 10,
+          capabilities: ['transcription' as const],
+          reasoningEfforts: ['none' as const],
+        },
+      ],
+    };
+    const activeResponse = buildClientSettingsResponse(stored, armWithActive, {
+      voice: 'gpt-realtime-2.1',
+      transcription: 'MAI-Transcribe-2-Streaming',
+    });
+    expect(activeResponse.settings.roles.transcription).toEqual({
+      model: 'MAI-Transcribe-2-Streaming',
+      reasoningEffort: 'none',
+    });
+    expect(activeResponse.options.roles.transcription).toEqual({
+      models: ['MAI-Transcribe-2-Streaming'],
+      reasoningEffortsByModel: { 'MAI-Transcribe-2-Streaming': ['none'] },
+      readOnly: true,
+    });
+    expect(activeResponse.options.runtimeRoles?.transcription).toEqual({
+      configuredDeployment: 'MAI-Transcribe-2-Streaming',
+      activeDeployment: 'MAI-Transcribe-2-Streaming',
+      deployed: true,
+      compatibleDeployments: ['MAI-Transcribe-2-Streaming', 'whisper-compat'],
+      readOnly: true,
+    });
+
+    // Editing roles.transcription must be rejected (no ineffective editable role)
+    expect(validateSettingsPatch({ roles: { transcription: { model: 'whisper-compat' } } }, armWithActive)).toBeNull();
   });
 });
 

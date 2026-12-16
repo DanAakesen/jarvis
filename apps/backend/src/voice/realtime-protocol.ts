@@ -3,10 +3,11 @@ import WebSocket, { type RawData } from 'ws';
 import type { FoundryTokenModalityBreakdown } from '../core/usage.js';
 
 export const FOUNDRY_VOICE_SCOPE = 'https://ai.azure.com/.default';
+export const MAI_TRANSCRIPTION_SCOPE = 'https://cognitiveservices.azure.com/.default';
 export const GPT_REALTIME_DEPLOYMENT = 'gpt-realtime-2.1';
 export const GPT_REALTIME_MODEL_VERSION = '2026-07-07';
-export const GPT_VOICE_TRANSCRIPTION_MODEL = 'gpt-4o-mini-transcribe';
-export const GPT_VOICE_TRANSCRIPTION_MODEL_VERSION = '2025-12-15';
+export const MAI_TRANSCRIBE_DEPLOYMENT = 'MAI-Transcribe-2-Streaming';
+export const MAI_TRANSCRIBE_MODEL_VERSION = '2026-08-06';
 export const VOICE_SAMPLE_RATE = 24_000;
 export const VOICE_OUTPUT_VOICE = 'marin';
 export const VOICE_TRANSCRIPT_MAX_WAIT_MS = 3_000;
@@ -373,40 +374,8 @@ function parseRealtimeModalityBreakdown(
   };
 }
 
-function parseTranscriptionModalityBreakdown(
-  usageObj: Record<string, unknown>,
-  inputTokens: number,
-  outputTokens: number,
-): FoundryTokenModalityBreakdown {
-  let audioIn = 0;
-  let textIn = 0;
-  if (inputTokens > 0) {
-    const rawIn = usageObj.input_token_details;
-    if (typeof rawIn !== 'object' || rawIn === null || Array.isArray(rawIn)) {
-      return { incomplete: true };
-    }
-    const inDetails = rawIn as Record<string, unknown>;
-    if (inDetails.audio_tokens === undefined && inDetails.text_tokens === undefined) {
-      return { incomplete: true };
-    }
-    const parsedAudio = inDetails.audio_tokens === undefined ? 0 : nonNegativeTokenInt(inDetails.audio_tokens);
-    const parsedText = inDetails.text_tokens === undefined ? 0 : nonNegativeTokenInt(inDetails.text_tokens);
-    if (parsedAudio === undefined || parsedText === undefined || parsedAudio + parsedText !== inputTokens) {
-      return { incomplete: true };
-    }
-    audioIn = parsedAudio;
-    textIn = parsedText;
-  }
-  return {
-    audioInputTokens: audioIn,
-    textInputTokens: textIn,
-    textOutputTokens: outputTokens,
-  };
-}
-
 export class RealtimeUsageTracker {
   private readonly seenResponseIds = new Set<string>();
-  private readonly seenTranscriptionItemIds = new Set<string>();
   private totalInput = 0;
   private totalOutput = 0;
 
@@ -440,35 +409,6 @@ export class RealtimeUsageTracker {
       inputTokens,
       outputTokens,
       breakdown: parseRealtimeModalityBreakdown(usageObj, inputTokens, outputTokens),
-    };
-  }
-
-  acceptTranscriptionCompleted(event: Record<string, unknown>): RealtimeUsageRecord | undefined {
-    if (event.type !== 'conversation.item.input_audio_transcription.completed') return undefined;
-    const usage = event.usage;
-    if (typeof usage !== 'object' || usage === null || Array.isArray(usage)) return undefined;
-    const usageObj = usage as Record<string, unknown>;
-    if (usageObj.type !== undefined && usageObj.type !== 'tokens') return undefined;
-    const inputTokens = nonNegativeTokenInt(usageObj.input_tokens);
-    const outputTokens = nonNegativeTokenInt(usageObj.output_tokens);
-    if (inputTokens === undefined || outputTokens === undefined) return undefined;
-    if (inputTokens === 0 && outputTokens === 0) return undefined;
-    const rawId = typeof event.item_id === 'string' && event.item_id.trim()
-      ? event.item_id.trim()
-      : typeof event.event_id === 'string' && event.event_id.trim()
-        ? event.event_id.trim()
-        : undefined;
-    if (!rawId || this.seenTranscriptionItemIds.has(rawId)) return undefined;
-    if (this.seenTranscriptionItemIds.size >= 2_000) {
-      const oldest = this.seenTranscriptionItemIds.values().next().value;
-      if (oldest) this.seenTranscriptionItemIds.delete(oldest);
-    }
-    this.seenTranscriptionItemIds.add(rawId);
-    return {
-      eventId: rawId,
-      inputTokens,
-      outputTokens,
-      breakdown: parseTranscriptionModalityBreakdown(usageObj, inputTokens, outputTokens),
     };
   }
 
@@ -653,8 +593,6 @@ export interface RealtimeSessionConfigOptions {
   readonly carPlay?: boolean;
   readonly windowsControlAvailable?: boolean;
   readonly proactiveContext?: string;
-  /** Defaults to `GPT_VOICE_TRANSCRIPTION_MODEL` when omitted; pass `null` or `''` to omit transcription config. */
-  readonly transcriptionModel?: string | null;
   readonly phoneMode?: boolean;
 }
 
@@ -737,14 +675,12 @@ export function buildRealtimeTools(options: {
 /**
  * Builds the initial GA Azure OpenAI GPT-Realtime 2.1 `session.update` payload.
  * Sent ONCE right after `session.created`; carries immutable audio/voice fields
- * alongside initial instructions and tools. Never pins transcription language so
- * EN/DA bilingual transcription works natively across turns.
+ * alongside initial instructions and tools. Omits OpenAI input transcription
+ * completely — MAI-Transcribe-2-Streaming owns captions and Chat history via its
+ * separate transcription-only WebSocket while Realtime semantic VAD owns turns.
  */
 export function buildRealtimeSessionUpdate(options: RealtimeSessionConfigOptions): Record<string, unknown> {
   const tools = buildRealtimeTools(options);
-  const transcriptionModel = options.transcriptionModel === undefined
-    ? GPT_VOICE_TRANSCRIPTION_MODEL
-    : (options.transcriptionModel?.trim() || undefined);
   return {
     type: 'session.update',
     session: {
@@ -755,7 +691,6 @@ export function buildRealtimeSessionUpdate(options: RealtimeSessionConfigOptions
         input: {
           format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE },
           noise_reduction: { type: 'near_field' },
-          ...(transcriptionModel ? { transcription: { model: transcriptionModel } } : {}),
           turn_detection: {
             type: 'semantic_vad',
             eagerness: 'auto',
@@ -769,6 +704,35 @@ export function buildRealtimeSessionUpdate(options: RealtimeSessionConfigOptions
         },
       },
       ...(tools.length > 0 ? { tools, tool_choice: 'auto' } : { tools: [] }),
+    },
+  };
+}
+
+/**
+ * Builds the MAI-Transcribe-2-Streaming Realtime `session.update` payload sent once
+ * after `session.created` and before any `input_audio_buffer.append` frame.
+ * Language is left `null` for automatic EN/DA detection; turn detection and noise
+ * reduction are `null` because GPT-Realtime 2.1 semantic VAD owns turn boundaries.
+ */
+export function buildMaiTranscriptionSessionUpdate(
+  deploymentName = MAI_TRANSCRIBE_DEPLOYMENT,
+): Record<string, unknown> {
+  if (!DEPLOYMENT_NAME_PATTERN.test(deploymentName)) {
+    throw new TypeError('Invalid Foundry transcription deployment name');
+  }
+  return {
+    type: 'session.update',
+    event_id: 'configure-1',
+    session: {
+      type: 'transcription',
+      audio: {
+        input: {
+          format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE },
+          transcription: { model: deploymentName, language: null },
+          turn_detection: null,
+          noise_reduction: null,
+        },
+      },
     },
   };
 }
@@ -883,6 +847,37 @@ export function createFoundryRealtimeConnector(
   deploymentName = GPT_REALTIME_DEPLOYMENT,
 ): VoiceConnectionFactory {
   const endpoint = foundryRealtimeEndpoint(projectEndpoint, deploymentName);
+  return (token, signal) => new WebSocket(endpoint, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+    handshakeTimeout: CONNECTION_TIMEOUT_MS,
+    maxPayload: MAX_EVENT_BYTES,
+    signal,
+  });
+}
+
+/**
+ * Builds the MAI-Transcribe-2-Streaming transcription-only WebSocket URL
+ * (`wss://<resource>.services.ai.azure.com/mai/v1/realtime?intent=transcription`)
+ * from the configured Foundry project endpoint.
+ */
+export function foundryMaiTranscriptionEndpoint(projectEndpoint: string): string {
+  const endpoint = normalizeFoundryProjectEndpoint(projectEndpoint);
+  const source = new URL(endpoint);
+  const account = source.hostname.slice(0, -'.services.ai.azure.com'.length);
+  if (!account || account.includes('.')) {
+    throw new TypeError('Foundry project endpoint must identify an Azure AI account');
+  }
+  const url = new URL(`wss://${account}.services.ai.azure.com/mai/v1/realtime`);
+  url.searchParams.set('intent', 'transcription');
+  return url.href;
+}
+
+export function createFoundryMaiTranscriptionConnector(
+  projectEndpoint: string,
+): VoiceConnectionFactory {
+  const endpoint = foundryMaiTranscriptionEndpoint(projectEndpoint);
   return (token, signal) => new WebSocket(endpoint, {
     headers: {
       Authorization: `Bearer ${token}`,

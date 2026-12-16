@@ -159,7 +159,7 @@ class DefinitionTest(unittest.TestCase):
                 mock.patch.object(pi, "arm_request", fake_arm):
             result = pi.provision(args)
         voice_backend.assert_called_once_with(
-            "app", "rg", "sub", "gpt-realtime-2.1", True, "gpt-4o-mini-transcribe",
+            "app", "rg", "sub", "gpt-realtime-2.1", True, "MAI-Transcribe-2-Streaming",
         )
         # The Jarvis connection is written, and the two old harness connections (GitHub with the token, Azure) are removed.
         self.assertEqual([m for m, _ in arm], ["GET", "PUT", "DELETE", "DELETE"])
@@ -450,13 +450,13 @@ class VoiceDeploymentTest(unittest.TestCase):
 
         def fake_arm(method, account, name, group, subscription):
             calls.append((method, account, name, group, subscription))
-            if name == "gpt-4o-mini-transcribe":
+            if name == "MAI-Transcribe-2-Streaming":
                 return {
-                    "name": "gpt-4o-mini-transcribe",
+                    "name": "MAI-Transcribe-2-Streaming",
                     "sku": {"name": "GlobalStandard", "capacity": 10},
                     "properties": {
                         "provisioningState": "Succeeded",
-                        "model": {"format": "OpenAI", "name": "gpt-4o-mini-transcribe", "version": "2025-12-15"},
+                        "model": {"format": "Microsoft", "name": "MAI-Transcribe-2-Streaming", "version": "2026-08-06"},
                     },
                 }
             return self.active_deployment()
@@ -465,12 +465,12 @@ class VoiceDeploymentTest(unittest.TestCase):
             result = pi.verify_voice_readiness(self.spec, "acct", "rg", "sub")
         self.assertEqual(calls, [
             ("GET", "acct", "gpt-realtime-2.1", "rg", "sub"),
-            ("GET", "acct", "gpt-4o-mini-transcribe", "rg", "sub"),
+            ("GET", "acct", "MAI-Transcribe-2-Streaming", "rg", "sub"),
         ])
         self.assertEqual(result["deployment"], "gpt-realtime-2.1")
         self.assertEqual(result["modelVersion"], "2026-07-07")
-        self.assertEqual(result["transcriptionDeployment"], "gpt-4o-mini-transcribe")
-        self.assertEqual(result["transcriptionModelVersion"], "2025-12-15")
+        self.assertEqual(result["transcriptionDeployment"], "MAI-Transcribe-2-Streaming")
+        self.assertEqual(result["transcriptionModelVersion"], "2026-08-06")
         self.assertIs(result["startupGreeting"], True)
 
     def test_arm_deployment_request_refuses_non_get_methods(self):
@@ -494,6 +494,17 @@ class VoiceDeploymentTest(unittest.TestCase):
         wrong_sku = self.active_deployment(sku={"name": "Standard", "capacity": 10})
         with self.assertRaisesRegex(pi.Blocked, "voice_deployment_sku_mismatch"):
             pi.verify_voice_deployment(wrong_sku, self.spec)
+
+        wrong_format = {
+            "name": "MAI-Transcribe-2-Streaming",
+            "sku": {"name": "GlobalStandard", "capacity": 10},
+            "properties": {
+                "provisioningState": "Succeeded",
+                "model": {"format": "OpenAI", "name": "MAI-Transcribe-2-Streaming", "version": "2026-08-06"},
+            },
+        }
+        with self.assertRaisesRegex(pi.Blocked, "voice_deployment_model_mismatch"):
+            pi.verify_voice_deployment(wrong_format, self.spec["transcriptionDeployment"])
 
     def test_backend_startup_greeting_is_validated_strictly_boolean(self):
         base = json.loads((pi.PI / "voice-definition.json").read_text(encoding="utf-8"))
@@ -546,7 +557,7 @@ class VoiceDeploymentTest(unittest.TestCase):
         self.assertEqual(revision, "ca-jarvis--rev-9")
         self.assertEqual(len(updates), 1)
         self.assertIn("JARVIS_VOICE_DEPLOYMENT_NAME=gpt-realtime-2.1", updates[0])
-        self.assertIn("JARVIS_VOICE_TRANSCRIPTION_MODEL=gpt-4o-mini-transcribe", updates[0])
+        self.assertIn("JARVIS_VOICE_TRANSCRIPTION_MODEL=MAI-Transcribe-2-Streaming", updates[0])
         self.assertIn("JARVIS_VOICE_STARTUP_GREETING=true", updates[0])
         self.assertNotIn("--remove-env-vars", updates[0])
         self.assertNotIn("JARVIS_VOICE_AGENT_NAME", updates[0])
@@ -557,7 +568,7 @@ class VoiceDeploymentTest(unittest.TestCase):
         _revision, _commands, updates, wait = run(unrelated, True)
         self.assertEqual(len(updates), 1)
         self.assertIn("JARVIS_VOICE_DEPLOYMENT_NAME=gpt-realtime-2.1", updates[0])
-        self.assertIn("JARVIS_VOICE_TRANSCRIPTION_MODEL=gpt-4o-mini-transcribe", updates[0])
+        self.assertIn("JARVIS_VOICE_TRANSCRIPTION_MODEL=MAI-Transcribe-2-Streaming", updates[0])
         self.assertIn("JARVIS_VOICE_STARTUP_GREETING=true", updates[0])
         self.assertNotIn("--remove-env-vars", updates[0])
         wait.assert_called_once_with("app", "rg", "sub")
@@ -568,7 +579,7 @@ class VoiceDeploymentTest(unittest.TestCase):
                 [
                     *unrelated,
                     {"name": "JARVIS_VOICE_DEPLOYMENT_NAME", "value": "gpt-realtime-2.1"},
-                    {"name": "JARVIS_VOICE_TRANSCRIPTION_MODEL", "value": "gpt-4o-mini-transcribe"},
+                    {"name": "JARVIS_VOICE_TRANSCRIPTION_MODEL", "value": "MAI-Transcribe-2-Streaming"},
                     {"name": "JARVIS_VOICE_STARTUP_GREETING", "value": expected_value},
                 ],
                 greeting_flag,
@@ -582,7 +593,7 @@ class VoiceDeploymentTest(unittest.TestCase):
             [
                 *unrelated,
                 {"name": "JARVIS_VOICE_DEPLOYMENT_NAME", "value": "gpt-realtime-2.1"},
-                {"name": "JARVIS_VOICE_TRANSCRIPTION_MODEL", "value": "gpt-4o-mini-transcribe"},
+                {"name": "JARVIS_VOICE_TRANSCRIPTION_MODEL", "value": "MAI-Transcribe-2-Streaming"},
                 {"name": "JARVIS_VOICE_STARTUP_GREETING", "value": "true"},
             ],
             False,
@@ -590,7 +601,7 @@ class VoiceDeploymentTest(unittest.TestCase):
         self.assertEqual(revision, "ca-jarvis--rev-9")
         self.assertEqual(len(updates), 1)
         self.assertIn("JARVIS_VOICE_DEPLOYMENT_NAME=gpt-realtime-2.1", updates[0])
-        self.assertIn("JARVIS_VOICE_TRANSCRIPTION_MODEL=gpt-4o-mini-transcribe", updates[0])
+        self.assertIn("JARVIS_VOICE_TRANSCRIPTION_MODEL=MAI-Transcribe-2-Streaming", updates[0])
         self.assertIn("JARVIS_VOICE_STARTUP_GREETING=false", updates[0])
         self.assertNotIn("--remove-env-vars", updates[0])
         wait.assert_called_once_with("app", "rg", "sub")

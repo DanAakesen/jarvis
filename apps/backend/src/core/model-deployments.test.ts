@@ -1896,4 +1896,179 @@ describe('Model deployment create, update, approval, stale guard and async readb
     expect(patchCurrentBeyond5PostDrop.capacityQueries).toEqual(['2026-08-01', '2026-08-01']);
     expect(patchCurrentBeyond5PostDrop.state.writes).toHaveLength(0);
   });
+
+  it('surfaces active Transcription vs compatible models in Settings/deployment-options and protects effective Voice and Transcription deployments from delete before and after approval', async () => {
+    const state: FakeArmState = {
+      region: 'swedencentral',
+      modelsPages: [[
+        ...baseModels(),
+        {
+          format: 'Microsoft',
+          name: 'MAI-Transcribe-2-Streaming',
+          version: '2026-08-06',
+          isDefaultVersion: true,
+          lifecycleStatus: 'GenerallyAvailable',
+          capabilities: { transcription: 'true' },
+          skus: [{ name: 'GlobalStandard', capacity: { minimum: 1, maximum: 100, step: 1, default: 10 } }],
+        },
+        {
+          format: 'OpenAI',
+          name: 'whisper',
+          version: '001',
+          isDefaultVersion: true,
+          lifecycleStatus: 'GenerallyAvailable',
+          capabilities: { audioTranscription: 'true' },
+          skus: [{ name: 'Standard', capacity: { minimum: 1, maximum: 10, step: 1, default: 1 } }],
+        },
+      ]],
+      deployments: [
+        {
+          name: 'gpt-realtime-2.1',
+          etag: '"v1"',
+          sku: { name: 'GlobalStandard', capacity: 10 },
+          properties: {
+            provisioningState: 'Succeeded',
+            model: { format: 'OpenAI', name: 'gpt-realtime-2.1', version: '2026-07-07' },
+          },
+        },
+        {
+          name: 'MAI-Transcribe-2-Streaming',
+          etag: '"t1"',
+          sku: { name: 'GlobalStandard', capacity: 10 },
+          properties: {
+            provisioningState: 'Succeeded',
+            model: { format: 'Microsoft', name: 'MAI-Transcribe-2-Streaming', version: '2026-08-06' },
+          },
+        },
+        {
+          name: 'whisper-unused',
+          etag: '"w1"',
+          sku: { name: 'Standard', capacity: 1 },
+          properties: {
+            provisioningState: 'Succeeded',
+            model: { format: 'OpenAI', name: 'whisper', version: '001' },
+          },
+        },
+      ],
+      writes: [],
+      reads: [],
+    };
+    const fetcher = createFakeArmFetcher(state);
+    const client = createArmModelDeploymentClient({ resourceId, getToken: async () => 'token', fetcher });
+    const catalogue = createArmModelCatalogueReader({ resourceId, getToken: async () => 'token', fetcher });
+    let runtimeAssignments = {
+      voice: 'gpt-realtime-2.1',
+      transcription: 'MAI-Transcribe-2-Streaming',
+    };
+    const workflow = createModelDeploymentWorkflow({
+      catalogue,
+      settings: buildSettingsStore(),
+      client,
+      readRuntimeAssignments: () => runtimeAssignments,
+      confirm: async (_kind, _summary, action) => action(),
+      sleep: async () => {},
+    });
+
+    // 1. ARM catalogue infers ['transcription'] exclusively and passes @jarvis/contracts validation.
+    const cat = await catalogue.read({ fresh: true });
+    expect(cat.deployments.find((d) => d.name === 'MAI-Transcribe-2-Streaming')?.capabilities).toEqual(['transcription']);
+    expect(cat.deployments.find((d) => d.name === 'whisper-unused')?.capabilities).toEqual(['transcription']);
+
+    // 2. deployment-options marks active Voice + Transcription deployments inUse with activeRoles, while unused compatible whisper is not inUse.
+    const options = await workflow.readDeploymentOptions();
+    const existingByName = new Map(options.deployments.map((d) => [d.name, d]));
+    expect(existingByName.get('gpt-realtime-2.1')).toMatchObject({
+      capabilities: ['realtime'],
+      activeRoles: ['voice'],
+      inUse: true,
+    });
+    expect(existingByName.get('MAI-Transcribe-2-Streaming')).toMatchObject({
+      capabilities: ['transcription'],
+      activeRoles: ['transcription'],
+      inUse: true,
+    });
+    expect(existingByName.get('whisper-unused')).toMatchObject({
+      capabilities: ['transcription'],
+      activeRoles: [],
+      inUse: false,
+    });
+
+    // 3. Pre-approval delete protection blocks effective Voice and Transcription deployments (case-insensitive) with 409 conflict.
+    await expect(workflow.delete('gpt-realtime-2.1')).rejects.toMatchObject({ statusCode: 409, code: 'conflict' });
+    await expect(workflow.delete('mai-transcribe-2-streaming')).rejects.toMatchObject({ statusCode: 409, code: 'conflict' });
+    expect(state.writes.filter((w) => w.method === 'DELETE')).toHaveLength(0);
+
+    // 4. Post-approval delete protection blocks deletion if a deployment becomes the active Transcription assignment before approval finishes.
+    const postApprovalWorkflow = createModelDeploymentWorkflow({
+      catalogue,
+      settings: buildSettingsStore(),
+      client,
+      readRuntimeAssignments: () => runtimeAssignments,
+      confirm: async (_kind, _summary, action) => {
+        runtimeAssignments = {
+          voice: 'gpt-realtime-2.1',
+          transcription: 'whisper-unused',
+        };
+        return action();
+      },
+      sleep: async () => {},
+    });
+    await expect(postApprovalWorkflow.delete('whisper-unused')).rejects.toMatchObject({ statusCode: 409, code: 'conflict' });
+    expect(state.writes.filter((w) => w.method === 'DELETE')).toHaveLength(0);
+
+    // 5. Unused compatible transcription model CAN be deleted when not assigned.
+    runtimeAssignments = {
+      voice: 'gpt-realtime-2.1',
+      transcription: 'MAI-Transcribe-2-Streaming',
+    };
+    await workflow.delete('whisper-unused');
+    expect(state.writes.filter((w) => w.method === 'DELETE')).toHaveLength(1);
+
+    // 6. HTTP /settings exposes active read-only transcription + runtimeRoles, and PATCH /settings rejects roles.transcription.
+    const app = Fastify();
+    app.decorate('ownerObjectId', ownerObjectId);
+    app.decorate('modelCatalogue', catalogue);
+    app.decorate('settingsStore', buildSettingsStore());
+    app.decorate('runtimeModelAssignments', () => runtimeAssignments);
+    app.addHook('preHandler', async (req) => {
+      req.principal = { objectId: ownerObjectId, name: 'Owner', issuer: 'test', scopes: [] };
+    });
+    registerSettingsRoutes(app);
+
+    const getRes = await app.inject({ method: 'GET', url: '/settings' });
+    expect(getRes.statusCode).toBe(200);
+    const body = getRes.json() as {
+      settings: { roles: Record<string, { model: string; reasoningEffort: string }> };
+      options: {
+        roles: Record<string, { models: string[]; readOnly?: boolean }>;
+        runtimeRoles: {
+          voice: { activeDeployment: string | null; deployed: boolean; readOnly: boolean };
+          transcription: { activeDeployment: string | null; deployed: boolean; readOnly: boolean };
+        };
+      };
+    };
+    expect(body.settings.roles.transcription).toEqual({ model: 'MAI-Transcribe-2-Streaming', reasoningEffort: 'none' });
+    expect(body.options.roles.transcription).toMatchObject({
+      models: ['MAI-Transcribe-2-Streaming'],
+      readOnly: true,
+    });
+    expect(body.options.runtimeRoles.voice).toMatchObject({
+      activeDeployment: 'gpt-realtime-2.1',
+      deployed: true,
+      readOnly: true,
+    });
+    expect(body.options.runtimeRoles.transcription).toMatchObject({
+      activeDeployment: 'MAI-Transcribe-2-Streaming',
+      deployed: true,
+      readOnly: true,
+    });
+
+    const patchRes = await app.inject({
+      method: 'PATCH',
+      url: '/settings',
+      payload: { roles: { transcription: { model: 'whisper-unused' } } },
+    });
+    expect(patchRes.statusCode).toBe(400);
+    await app.close();
+  });
 });

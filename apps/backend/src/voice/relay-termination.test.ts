@@ -64,6 +64,23 @@ describe('GA GPT-Realtime 2.1 graceful termination and startup lifecycle', () =>
     });
     await new Promise<void>(resolve => upstream.once('listening', resolve));
     const upstreamUrl = `ws://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
+
+    const maiUpstream = new WebSocketServer({ port: 0 });
+    const maiSockets: WebSocket[] = [];
+    const maiEvents: Record<string, unknown>[] = [];
+    maiUpstream.on('connection', (socket) => {
+      maiSockets.push(socket);
+      socket.on('message', (data) => {
+        const event = JSON.parse(data.toString()) as Record<string, unknown>;
+        maiEvents.push(event);
+        if (event.type === 'session.update') {
+          socket.send(JSON.stringify({ type: 'session.updated', session: event.session }));
+        }
+      });
+      socket.send(JSON.stringify({ type: 'session.created', session: { id: 'mai-term-1' } }));
+    });
+    await new Promise<void>(resolve => maiUpstream.once('listening', resolve));
+    const maiUpstreamUrl = `ws://127.0.0.1:${(maiUpstream.address() as AddressInfo).port}`;
     const inputs: ConversationAgentInput[] = [];
     const logs: string[] = [];
     const startupRead = Promise.withResolvers<string>();
@@ -112,6 +129,7 @@ describe('GA GPT-Realtime 2.1 graceful termination and startup lifecycle', () =>
         modules: [createVoiceRelayModule({
           getToken: async () => 'token',
           connect: () => new WebSocket(upstreamUrl),
+          connectTranscription: () => new WebSocket(maiUpstreamUrl),
         })],
       },
     );
@@ -127,11 +145,13 @@ describe('GA GPT-Realtime 2.1 graceful termination and startup lifecycle', () =>
       browser.terminate();
       await app.close();
       for (const socket of sockets) socket.terminate();
+      for (const socket of maiSockets) socket.terminate();
       upstream.close();
+      maiUpstream.close();
     });
     await until(
       () => received.some(event => event.type === 'jarvis.session.ready') &&
-        reads >= 1 && sockets.length === 1,
+        reads >= 1 && sockets.length === 1 && maiSockets.length === 1,
       'voice ready and initial proactive read',
     );
     expect(logs.some(line => line.includes('"msg":"voice.proactive_context_unavailable"'))).toBe(false);
@@ -141,12 +161,19 @@ describe('GA GPT-Realtime 2.1 graceful termination and startup lifecycle', () =>
       600,
     );
     startupRead.resolve('Earlier suggestion.');
+    browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    browser.send(JSON.stringify({
+      type: 'jarvis.voice.input_audio.append',
+      audio: Buffer.alloc(320, 7).toString('base64'),
+    }));
+    await until(() => maiEvents.some(e => e.type === 'input_audio_buffer.append'), 'MAI received audio');
     sockets[0]!.send(JSON.stringify({
       type: 'input_audio_buffer.committed',
       event_id: 'commit-1',
       item_id: 'item-1',
     }));
-    sockets[0]!.send(JSON.stringify({
+    await until(() => maiEvents.some(e => e.type === 'input_audio_buffer.commit'), 'MAI received commit');
+    maiSockets[0]!.send(JSON.stringify({
       type: 'conversation.item.input_audio_transcription.completed',
       event_id: 'input-1',
       item_id: 'item-1',

@@ -1,6 +1,6 @@
-import type { ModelCatalogue, ModelDeployment } from '@jarvis/contracts';
+import type { ModelCapability, ModelCatalogue, ModelDeployment } from '@jarvis/contracts';
 import type { FastifyInstance } from 'fastify';
-import type { SettingsStore } from './settings.js';
+import type { RuntimeModelAssignments, SettingsStore } from './settings.js';
 import { isPiCall } from './pi-authority.js';
 import { readSettings } from './settings.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
@@ -107,6 +107,7 @@ export interface DeploymentOptionModel {
   readonly version: string;
   readonly format: string;
   readonly isDefaultVersion: boolean;
+  readonly capabilities?: readonly ModelCapability[];
   readonly skus: readonly DeploymentOptionSku[];
 }
 
@@ -119,6 +120,9 @@ export interface DeploymentOptionExisting {
   readonly provisioningState: string;
   readonly versionUpgradeOption?: DeploymentVersionUpgradeOption;
   readonly raiPolicyName?: string;
+  readonly capabilities?: readonly ModelCapability[];
+  readonly activeRoles?: readonly string[];
+  readonly inUse?: boolean;
   readonly editableFields: readonly EditableDeploymentField[];
 }
 
@@ -984,6 +988,7 @@ interface ModelDeploymentWorkflowOptions {
   readonly catalogue: ModelCatalogueReader;
   readonly settings: SettingsStore;
   readonly client: ModelDeploymentClient;
+  readonly readRuntimeAssignments?: () => RuntimeModelAssignments;
   readonly confirm: <T>(
     actionKind: 'model_deployment',
     summary: string,
@@ -1411,10 +1416,16 @@ function parseStoredRoleModelName(rawValue: unknown): string | undefined {
   }
 }
 
-async function readProtectedDeploymentNames(
+interface DeploymentUsageSnapshot {
+  readonly protectedNames: ReadonlySet<string>;
+  readonly activeRolesByName: ReadonlyMap<string, readonly string[]>;
+}
+
+async function readDeploymentUsage(
   settingsStore: SettingsStore,
   catalogue?: ModelCatalogue,
-): Promise<ReadonlySet<string>> {
+  runtimeAssignments?: RuntimeModelAssignments,
+): Promise<DeploymentUsageSnapshot> {
   let rawValues: Record<string, unknown>;
   try {
     rawValues = await settingsStore.read();
@@ -1427,17 +1438,45 @@ async function readProtectedDeploymentNames(
   };
   const effective = await readSettings(snapshotStore, catalogue ?? fallbackModelCatalogue());
   const protectedNames = new Set<string>([routineModel.toLowerCase()]);
+  const rolesByName = new Map<string, Set<string>>();
+  const recordActiveRole = (deploymentName: string, role: string) => {
+    const key = deploymentName.trim().toLowerCase();
+    if (!key) return;
+    protectedNames.add(key);
+    let set = rolesByName.get(key);
+    if (!set) {
+      set = new Set<string>();
+      rolesByName.set(key, set);
+    }
+    set.add(role);
+  };
   for (const role of foundryProtectedRoles) {
-    protectedNames.add(effective.roles[role].model.toLowerCase());
+    recordActiveRole(effective.roles[role].model, role);
     const storedModel = parseStoredRoleModelName(rawValues[`roles.${role}.model`]);
-    if (storedModel) protectedNames.add(storedModel.toLowerCase());
+    if (storedModel) recordActiveRole(storedModel, role);
   }
   const storedChatModel = parseStoredRoleModelName(rawValues['roles.chat.model']);
   if (!storedChatModel) {
     const legacyChatModel = parseStoredRoleModelName(rawValues['jarvis.model']);
-    if (legacyChatModel) protectedNames.add(legacyChatModel.toLowerCase());
+    if (legacyChatModel) recordActiveRole(legacyChatModel, 'chat');
   }
-  return protectedNames;
+  const effectiveVoice = runtimeAssignments?.voice?.trim();
+  if (effectiveVoice) recordActiveRole(effectiveVoice, 'voice');
+  const effectiveTranscription = runtimeAssignments?.transcription?.trim();
+  if (effectiveTranscription) recordActiveRole(effectiveTranscription, 'transcription');
+  const activeRolesByName = new Map<string, readonly string[]>();
+  for (const [key, roles] of rolesByName) {
+    activeRolesByName.set(key, [...roles]);
+  }
+  return { protectedNames, activeRolesByName };
+}
+
+async function readProtectedDeploymentNames(
+  settingsStore: SettingsStore,
+  catalogue?: ModelCatalogue,
+  runtimeAssignments?: RuntimeModelAssignments,
+): Promise<ReadonlySet<string>> {
+  return (await readDeploymentUsage(settingsStore, catalogue, runtimeAssignments)).protectedNames;
 }
 
 function requireUnusedDeploymentFromCatalogue(
@@ -1484,6 +1523,7 @@ export function createModelDeploymentWorkflow({
   catalogue,
   settings,
   client,
+  readRuntimeAssignments,
   confirm,
   onChanged,
   sleep = defaultSleep,
@@ -1777,23 +1817,36 @@ export function createModelDeploymentWorkflow({
         version: entry.version,
         format: entry.format,
         isDefaultVersion: entry.isDefaultVersion,
+        capabilities: inferCapabilities(entry.model, entry.capabilities),
         skus,
       };
     });
 
+    const usage = await readDeploymentUsage(settings, undefined, readRuntimeAssignments?.()).catch(() => undefined);
     const deployments: DeploymentOptionExisting[] = [...context.deployments]
       .sort((a, b) => a.name.localeCompare(b.name))
-      .map((deployment) => ({
-        name: deployment.name,
-        model: deployment.model,
-        version: deployment.version,
-        sku: deployment.sku,
-        capacity: deployment.capacity,
-        provisioningState: deployment.provisioningState,
-        ...(deployment.versionUpgradeOption ? { versionUpgradeOption: deployment.versionUpgradeOption } : {}),
-        ...(deployment.raiPolicyName ? { raiPolicyName: deployment.raiPolicyName } : {}),
-        editableFields: computeEditableFields(deployment, context.compatibleModels, context.contentFilters),
-      }));
+      .map((deployment) => {
+        const matchedModel = context.accountModels.find((entry) =>
+          entry.model.toLowerCase() === deployment.model.toLowerCase() &&
+          entry.version === deployment.version &&
+          (!deployment.format || entry.format.toLowerCase() === deployment.format.toLowerCase()));
+        const capabilities = inferCapabilities(deployment.model, matchedModel?.capabilities);
+        const key = deployment.name.toLowerCase();
+        const activeRoles = usage?.activeRolesByName.get(key) ?? [];
+        return {
+          name: deployment.name,
+          model: deployment.model,
+          version: deployment.version,
+          sku: deployment.sku,
+          capacity: deployment.capacity,
+          provisioningState: deployment.provisioningState,
+          ...(deployment.versionUpgradeOption ? { versionUpgradeOption: deployment.versionUpgradeOption } : {}),
+          ...(deployment.raiPolicyName ? { raiPolicyName: deployment.raiPolicyName } : {}),
+          capabilities,
+          ...(usage ? { activeRoles, inUse: usage.protectedNames.has(key) } : {}),
+          editableFields: computeEditableFields(deployment, context.compatibleModels, context.contentFilters),
+        };
+      });
 
     return {
       schemaVersion: 1,
@@ -2490,13 +2543,13 @@ export function createModelDeploymentWorkflow({
 
     if (!supportsAccountDiscovery) {
       const initialCatalogue = await catalogue.read();
-      const initialProtected = await readProtectedDeploymentNames(settings, initialCatalogue);
+      const initialProtected = await readProtectedDeploymentNames(settings, initialCatalogue, readRuntimeAssignments?.());
       const snapshot = requireUnusedDeploymentFromCatalogue(initialCatalogue, initialProtected, name);
       const summary = `Delete deployment ${snapshot.name} (model ${snapshot.model}, version ${snapshot.version}, SKU ${snapshot.sku}, capacity ${snapshot.capacity}).`;
       return start(snapshot.name, summary, signal, async () => {
         catalogue.invalidate?.();
         const currentCatalogue = await catalogue.read();
-        const currentProtected = await readProtectedDeploymentNames(settings, currentCatalogue);
+        const currentProtected = await readProtectedDeploymentNames(settings, currentCatalogue, readRuntimeAssignments?.());
         const liveCurrent = requireUnusedDeploymentFromCatalogue(currentCatalogue, currentProtected, snapshot.name);
         if (catalogueDeploymentDrifted(snapshot, liveCurrent)) {
           throw new ModelDeploymentError(
@@ -2516,7 +2569,7 @@ export function createModelDeploymentWorkflow({
     const initialDeployments = await client.listDeployments!(signal).catch(() => {
       throw new ModelDeploymentError(503, 'Live Foundry deployments are unavailable.', 'unavailable');
     });
-    const initialProtected = await readProtectedDeploymentNames(settings);
+    const initialProtected = await readProtectedDeploymentNames(settings, undefined, readRuntimeAssignments?.());
     const snapshot = requireUnusedDeploymentRecord(initialDeployments, initialProtected, name);
     const summary = `Delete deployment ${snapshot.name} (model ${snapshot.model}, version ${snapshot.version}, SKU ${snapshot.sku}, capacity ${snapshot.capacity}).`;
 
@@ -2524,7 +2577,7 @@ export function createModelDeploymentWorkflow({
       const currentDeployments = await client.listDeployments!(signal).catch(() => {
         throw new ModelDeploymentError(503, 'Live Foundry deployments are unavailable.', 'unavailable');
       });
-      const currentProtected = await readProtectedDeploymentNames(settings);
+      const currentProtected = await readProtectedDeploymentNames(settings, undefined, readRuntimeAssignments?.());
       const liveCurrent = requireUnusedDeploymentRecord(currentDeployments, currentProtected, snapshot.name);
       if (deploymentDrifted(snapshot, liveCurrent)) {
         throw new ModelDeploymentError(

@@ -2,6 +2,12 @@ import type { FoundryTokenModalityBreakdown } from './usage.js';
 
 export const DKK_PER_USD = 6.5785;
 
+// MAI-Transcribe-2-Streaming introductory audio-hour pricing through end of 2026 ($0.54 USD / audio hour).
+export const MAI_TRANSCRIBE_USD_PER_AUDIO_HOUR = 0.54;
+const audioTranscriptionRatesUsdPerHour = new Map<string, number>([
+  ['mai-transcribe-2-streaming', MAI_TRANSCRIBE_USD_PER_AUDIO_HOUR],
+]);
+
 // GPT-6.1 Terra: USD 1.00 input and 5.00 output per million tokens (Azure OpenAI list price,
 // Global short context, 15 November 2026). Cached-input discounts are ignored so the estimate
 // never undercounts.
@@ -33,11 +39,6 @@ const modalityRatesUsdPerMillionTokens = new Map<string, ModalityUsdRates>([
     cachedImageInput: 0.50,
     textOutput: 24,
     audioOutput: 64,
-  }],
-  ['gpt-4o-mini-transcribe', {
-    audioInput: 3,
-    textInput: 1.25,
-    textOutput: 5,
   }],
 ]);
 
@@ -126,4 +127,18 @@ export function highestFoundryTokenCosts(inputTokens: number, outputTokens: numb
     inputDkk: Math.max(...costs.map(({ inputDkk }) => inputDkk)),
     outputDkk: Math.max(...costs.map(({ outputDkk }) => outputDkk)),
   };
+}
+
+/**
+ * Estimates streamed audio transcription cost from actual PCM audio seconds sent to the model.
+ * MAI-Transcribe-2-Streaming uses the $0.54/audio hour introductory rate through end of 2026.
+ */
+export function audioTranscriptionCosts(model: string, audioSeconds: number) {
+  if (!Number.isFinite(audioSeconds) || audioSeconds <= 0) return null;
+  const usdPerHour = audioTranscriptionRatesUsdPerHour.get(model.toLowerCase());
+  if (usdPerHour === undefined) return null;
+  const audioMinutes = Number((audioSeconds / 60).toFixed(6));
+  const costUsd = roundCost((audioSeconds / 3600) * usdPerHour);
+  const costDkk = roundCost(costUsd * DKK_PER_USD);
+  return { audioMinutes, costUsd, costDkk };
 }

@@ -438,6 +438,24 @@ describe('/voice relay iPhone vision integration', () => {
       },
     };
 
+    const maiUpstream = new WebSocketServer({ port: 0 });
+    const maiSockets: WebSocket[] = [];
+    const maiEvents: Record<string, unknown>[] = [];
+    maiUpstream.on('connection', (socket) => {
+      maiSockets.push(socket);
+      liveSockets.push(socket);
+      socket.on('message', (data) => {
+        const event = JSON.parse(data.toString()) as Record<string, unknown>;
+        maiEvents.push(event);
+        if (event.type === 'session.update') {
+          socket.send(JSON.stringify({ type: 'session.updated', session: event.session }));
+        }
+      });
+      socket.send(JSON.stringify({ type: 'session.created', session: { id: 'mai-vision-1' } }));
+    });
+    await new Promise<void>(resolve => maiUpstream.once('listening', resolve));
+    const maiUpstreamUrl = `ws://127.0.0.1:${(maiUpstream.address() as AddressInfo).port}`;
+
     const app = buildApp(
       config,
       options.logs
@@ -452,6 +470,7 @@ describe('/voice relay iPhone vision integration', () => {
         modules: [createVoiceRelayModule({
           getToken: async () => 'token',
           connect: () => new WebSocket(upstreamUrl),
+          connectTranscription: () => new WebSocket(maiUpstreamUrl),
           drainTimeoutMs: 50,
           clock,
           ...(options.withVision ? {
@@ -479,7 +498,9 @@ describe('/voice relay iPhone vision integration', () => {
       browser.terminate();
       await app.close();
       for (const socket of upstreamSockets) socket.terminate();
+      for (const socket of maiSockets) socket.terminate();
       upstream.close();
+      maiUpstream.close();
     });
 
     const until = async (check: () => boolean, label: string) => {
@@ -493,8 +514,13 @@ describe('/voice relay iPhone vision integration', () => {
       throw new Error(`Timed out waiting for ${label}`);
     };
 
-    await until(() => received.some(event => event.type === 'jarvis.session.ready') && upstreamSockets.length === 1, 'ready');
-    return { browser, received, upstreamSockets, upstreamEvents, piInputs, until };
+    await until(
+      () => received.some(event => event.type === 'jarvis.session.ready') &&
+        upstreamSockets.length === 1 &&
+        maiSockets.length === 1,
+      'ready',
+    );
+    return { browser, received, upstreamSockets, maiSockets, upstreamEvents, maiEvents, piInputs, until };
   }
 
   it('delivers an iPhone photo and a live camera frame to PI on delegated turns and returns commentary', async () => {
@@ -517,10 +543,26 @@ describe('/voice relay iPhone vision integration', () => {
     );
 
     // Dan asks about the photo and GPT-Realtime calls ask_jarvis.
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    relay.browser.send(JSON.stringify({
+      type: 'jarvis.voice.input_audio.append',
+      audio: Buffer.alloc(320, 5).toString('base64'),
+    }));
+    await relay.until(
+      () => relay.maiEvents.some(e => e.type === 'input_audio_buffer.append'),
+      'MAI photo audio append',
+    );
     relay.upstreamSockets[0]!.send(JSON.stringify({
       type: 'input_audio_buffer.speech_started', event_id: 'photo-speech', item_id: 'item-photo-1',
     }));
     relay.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'input_audio_buffer.committed', event_id: 'photo-commit', item_id: 'item-photo-1',
+    }));
+    await relay.until(
+      () => relay.maiEvents.some(e => e.type === 'input_audio_buffer.commit'),
+      'MAI photo audio commit',
+    );
+    relay.maiSockets[0]!.send(JSON.stringify({
       type: 'conversation.item.input_audio_transcription.completed', event_id: 'photo-q', item_id: 'item-photo-1', transcript: 'What is in this photo?',
     }));
     relay.upstreamSockets[0]!.send(JSON.stringify({
@@ -552,11 +594,28 @@ describe('/voice relay iPhone vision integration', () => {
     });
 
     // 2. iPhone enables live camera and answers input_transcript.completed with a turn-scoped frame.
+    const appendsBeforeCam = relay.maiEvents.filter(e => e.type === 'input_audio_buffer.append').length;
+    const commitsBeforeCam = relay.maiEvents.filter(e => e.type === 'input_audio_buffer.commit').length;
     relay.browser.send(JSON.stringify({ type: 'jarvis.camera.state', on: true }));
+    relay.browser.send(JSON.stringify({
+      type: 'jarvis.voice.input_audio.append',
+      audio: Buffer.alloc(320, 6).toString('base64'),
+    }));
+    await relay.until(
+      () => relay.maiEvents.filter(e => e.type === 'input_audio_buffer.append').length > appendsBeforeCam,
+      'MAI camera audio append',
+    );
     relay.upstreamSockets[0]!.send(JSON.stringify({
       type: 'input_audio_buffer.speech_started', event_id: 'cam-speech', item_id: 'item-cam-1',
     }));
     relay.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'input_audio_buffer.committed', event_id: 'cam-commit', item_id: 'item-cam-1',
+    }));
+    await relay.until(
+      () => relay.maiEvents.filter(e => e.type === 'input_audio_buffer.commit').length > commitsBeforeCam,
+      'MAI camera audio commit',
+    );
+    relay.maiSockets[0]!.send(JSON.stringify({
       type: 'conversation.item.input_audio_transcription.completed', event_id: 'cam-q', item_id: 'item-cam-1', transcript: 'What am I holding?',
     }));
     relay.upstreamSockets[0]!.send(JSON.stringify({

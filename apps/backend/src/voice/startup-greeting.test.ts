@@ -180,6 +180,22 @@ async function openVoiceHarness(options: {
   await new Promise<void>((resolve) => upstream.once('listening', resolve));
   const upstreamUrl = `ws://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
 
+  const maiUpstream = new WebSocketServer({ port: 0 });
+  const maiSockets: WebSocket[] = [];
+  maiUpstream.on('connection', (socket) => {
+    maiSockets.push(socket);
+    liveSockets.push(socket);
+    socket.on('message', (data) => {
+      const event = JSON.parse(data.toString()) as Record<string, unknown>;
+      if (event.type === 'session.update') {
+        socket.send(JSON.stringify({ type: 'session.updated', session: event.session }));
+      }
+    });
+    socket.send(JSON.stringify({ type: 'session.created', session: { id: 'mai-greet-1' } }));
+  });
+  await new Promise<void>((resolve) => maiUpstream.once('listening', resolve));
+  const maiUpstreamUrl = `ws://127.0.0.1:${(maiUpstream.address() as AddressInfo).port}`;
+
   const receivedPiTurns: ConversationAgentInput[] = [];
   const piAgent: PiVoiceAgent = {
     async *stream(input) {
@@ -203,6 +219,7 @@ async function openVoiceHarness(options: {
         createVoiceRelayModule({
           getToken: async () => 'voice-token',
           connect: () => new WebSocket(upstreamUrl),
+          connectTranscription: () => new WebSocket(maiUpstreamUrl),
           drainTimeoutMs: 50,
           clock,
           greetingContinuity: options.continuity,
@@ -233,14 +250,18 @@ async function openVoiceHarness(options: {
     client.terminate();
     await app.close();
     for (const s of upstreamSockets) s.terminate();
+    for (const s of maiSockets) s.terminate();
     await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    await new Promise<void>((resolve) => maiUpstream.close(() => resolve()));
   });
 
   await waitForSocket(
-    () => clientEvents.some((e) => e.type === 'jarvis.session.ready') && upstreamSockets.length === 1,
+    () => clientEvents.some((e) => e.type === 'jarvis.session.ready') &&
+      upstreamSockets.length === 1 &&
+      maiSockets.length === 1,
     'voice ready',
   );
-  return { app, upstreamSockets, upstreamEvents, client, clientEvents, receivedPiTurns, store };
+  return { app, upstreamSockets, maiSockets, upstreamEvents, client, clientEvents, receivedPiTurns, store };
 }
 
 function announcementEvents(events: Record<string, unknown>[]): Record<string, unknown>[] {
@@ -355,12 +376,23 @@ describe('voice startup greeting and direct-speech continuity', () => {
 
     const harness = await openVoiceHarness({ continuity: hangingContinuity, startupGreetingEnabled: true });
     // Owner starts speaking immediately while non-abortable reads are pending.
+    harness.client.send(JSON.stringify({
+      type: 'jarvis.voice.input_audio.append',
+      audio: Buffer.alloc(320, 3).toString('base64'),
+    }));
+    await settle(liveSockets);
     harness.upstreamSockets[0]!.send(JSON.stringify({
       type: 'input_audio_buffer.speech_started',
       event_id: 'evt-speech-1',
       item_id: 'item-in-1',
     }));
     harness.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'input_audio_buffer.committed',
+      event_id: 'evt-commit-1',
+      item_id: 'item-in-1',
+    }));
+    await settle(liveSockets);
+    harness.maiSockets[0]!.send(JSON.stringify({
       type: 'conversation.item.input_audio_transcription.delta',
       event_id: 'evt-in-1',
       item_id: 'item-in-1',
@@ -390,12 +422,24 @@ describe('voice startup greeting and direct-speech continuity', () => {
     await settle(liveSockets);
 
     // Dan interrupts immediately (well before the 600ms quiet persistence flush) with an indirect reply.
+    harness.client.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    harness.client.send(JSON.stringify({
+      type: 'jarvis.voice.input_audio.append',
+      audio: Buffer.alloc(320, 4).toString('base64'),
+    }));
+    await settle(liveSockets);
     harness.upstreamSockets[0]!.send(JSON.stringify({
       type: 'input_audio_buffer.speech_started',
       event_id: 'evt-speech-2',
       item_id: 'item-in-2',
     }));
     harness.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'input_audio_buffer.committed',
+      event_id: 'evt-commit-2',
+      item_id: 'item-in-2',
+    }));
+    await settle(liveSockets);
+    harness.maiSockets[0]!.send(JSON.stringify({
       type: 'conversation.item.input_audio_transcription.completed',
       event_id: 'evt-in-2',
       item_id: 'item-in-2',

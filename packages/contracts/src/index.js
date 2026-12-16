@@ -210,7 +210,7 @@ export const modelRoles = Object.freeze([
 ]);
 export const reasoningEfforts = Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh']);
 export const modelCapabilities = Object.freeze([
-  'chat', 'responses', 'realtime', 'embeddings', 'image',
+  'chat', 'responses', 'realtime', 'transcription', 'embeddings', 'image',
 ]);
 export const clipboardTextMaxBytes = 20 * 1024;
 

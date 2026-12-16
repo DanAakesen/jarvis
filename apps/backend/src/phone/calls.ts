@@ -8,6 +8,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import websocket from 'ws';
 import type { BackendModule } from '../modules.js';
 import type { PhoneSessionStore } from '../database/phone-session-store.js';
+import type { VoiceConnectionFactory } from '../voice/realtime-protocol.js';
 import { bridgePhoneMedia } from './media.js';
 import { teamsUserObjectId, trustedPhoneCaller, type PhoneAllowlist } from './caller.js';
 
@@ -107,6 +108,7 @@ export interface PhoneCallModuleOptions {
   readonly getAllowlist: () => Promise<PhoneAllowlist>;
   readonly getToken: (scope: string, signal: AbortSignal) => Promise<string>;
   readonly connect: (token: string, signal: AbortSignal, agentSessionId?: string) => websocket;
+  readonly connectTranscription?: VoiceConnectionFactory;
   readonly transcriptionModel?: string;
 }
 
@@ -393,6 +395,7 @@ export function createPhoneCallModule(options: PhoneCallModuleOptions): PhoneCal
           request,
           getToken: options.getToken,
           connect: options.connect,
+          ...(options.connectTranscription ? { connectTranscription: options.connectTranscription } : {}),
           ...(options.transcriptionModel ? { transcriptionModel: options.transcriptionModel } : {}),
         });
         socket.once('close', (code) => {

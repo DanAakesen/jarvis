@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import Fastify, { type FastifyRequest } from 'fastify';
 import type { UsageEntry } from '@jarvis/contracts';
 import { getUsageTool, registerUsageRoutes } from './usage.js';
-import { foundryTokenCosts } from './usage-pricing.js';
+import { audioTranscriptionCosts, foundryTokenCosts } from './usage-pricing.js';
 
 const entry = (costUsd: number, costDkk: number): UsageEntry => ({
   taskId: null, taskTitle: null, projectId: null, projectName: null, agent: 'jarvis', source: 'jarvis_model',
@@ -86,15 +86,24 @@ describe('Voice modality pricing (Sweden Central Global)', () => {
     })).toBeNull();
   });
 
-  it('prices gpt-4o-mini-transcribe audio/text input and text output accurately', () => {
-    const priced = foundryTokenCosts('gpt-4o-mini-transcribe', 2_000_000, 1_000_000, {
-      audioInputTokens: 1_000_000, // $3.00
-      textInputTokens: 1_000_000,  // $1.25 -> total input $4.25
-      textOutputTokens: 1_000_000, // $5.00
-    });
-    expect(priced).not.toBeNull();
-    expect(priced!.inputUsd).toBeCloseTo(4.25, 6);
-    expect(priced!.outputUsd).toBeCloseTo(5.0, 6);
-    expect(foundryTokenCosts('gpt-4o-mini-transcribe', 100, 20)).toBeNull();
+  it('prices MAI-Transcribe-2-Streaming streamed audio at $0.54/audio hour in DKK and removes gpt-4o-mini-transcribe pricing', () => {
+    const oneHour = audioTranscriptionCosts('MAI-Transcribe-2-Streaming', 3600);
+    expect(oneHour).not.toBeNull();
+    expect(oneHour!.costUsd).toBeCloseTo(0.54, 6);
+    expect(oneHour!.costDkk).toBeCloseTo(0.54 * 6.5785, 6);
+
+    const tenMinutes = audioTranscriptionCosts('mai-transcribe-2-streaming', 600);
+    expect(tenMinutes).not.toBeNull();
+    expect(tenMinutes!.costUsd).toBeCloseTo(0.09, 6);
+    expect(tenMinutes!.costDkk).toBeCloseTo(0.09 * 6.5785, 6);
+
+    expect(audioTranscriptionCosts('MAI-Transcribe-2-Streaming', 0)).toBeNull();
+    expect(audioTranscriptionCosts('MAI-Transcribe-2-Streaming', -5)).toBeNull();
+    expect(audioTranscriptionCosts('unknown-asr-model', 600)).toBeNull();
+    expect(foundryTokenCosts('gpt-4o-mini-transcribe', 2_000_000, 1_000_000, {
+      audioInputTokens: 1_000_000,
+      textInputTokens: 1_000_000,
+      textOutputTokens: 1_000_000,
+    })).toBeNull();
   });
 });

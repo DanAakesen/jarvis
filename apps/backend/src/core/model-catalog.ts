@@ -18,10 +18,6 @@ const fallback: ModelDeployment[] = [
     capacity: 10, capabilities: ['realtime'], reasoningEfforts: ['none'],
   },
   {
-    name: 'gpt-4o-mini-transcribe', model: 'gpt-4o-mini-transcribe', version: '2025-12-15', sku: 'GlobalStandard',
-    capacity: 10, capabilities: [], reasoningEfforts: ['none'],
-  },
-  {
     name: 'text-embedding-3-small', model: 'text-embedding-3-small', version: '1', sku: 'GlobalStandard',
     capacity: 150, capabilities: ['embeddings'], reasoningEfforts: ['none'],
   },
@@ -91,8 +87,11 @@ function enabled(value: unknown): boolean {
 }
 
 export function inferCapabilities(model: string, raw: unknown): ModelCapability[] {
-  const capabilities = new Set<ModelCapability>();
   const key = model.toLowerCase();
+  if (/mai-transcribe|transcribe|whisper/u.test(key)) {
+    return ['transcription'];
+  }
+  const capabilities = new Set<ModelCapability>();
   if (/^gpt-[56](?:[.-]|$)/u.test(key)) {
     capabilities.add('chat');
     capabilities.add('responses');
@@ -109,6 +108,7 @@ export function inferCapabilities(model: string, raw: unknown): ModelCapability[
       if (['chat', 'chatcompletion', 'chatcompletions'].includes(normalized)) capabilities.add('chat');
       if (['responses', 'responsesapi', 'responseapi'].includes(normalized)) capabilities.add('responses');
       if (['realtime', 'realtimeapi', 'realtimespeech'].includes(normalized)) capabilities.add('realtime');
+      if (['transcription', 'audiotranscription', 'speechtotext'].includes(normalized)) capabilities.add('transcription');
       if (['embedding', 'embeddings'].includes(normalized)) capabilities.add('embeddings');
       if (['image', 'images', 'vision', 'visioninput'].includes(normalized)) capabilities.add('image');
     }
@@ -359,6 +359,13 @@ export function isRoleModelSupported(
 ): boolean {
   return modelsForRole(catalogue, role).includes(model) &&
     reasoningForModel(catalogue, role, model).includes(effort as ReasoningEffort);
+}
+
+export function transcriptionModels(catalogue: ModelCatalogue): string[] {
+  return catalogue.deployments
+    .filter((deployment) => deployment.capabilities.includes('transcription'))
+    .map((deployment) => deployment.name)
+    .sort();
 }
 
 export function fallbackModelCatalogue(): ModelCatalogue {

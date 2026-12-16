@@ -537,9 +537,9 @@ resource gptRealtime21Deployment 'Microsoft.CognitiveServices/accounts/deploymen
   }
 }
 
-resource gpt4oMiniTranscribeDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
+resource maiTranscribe2StreamingDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
   parent: foundryAccount
-  name: 'gpt-4o-mini-transcribe'
+  name: 'MAI-Transcribe-2-Streaming'
   dependsOn: [
     gptRealtime21Deployment
   ]
@@ -549,9 +549,9 @@ resource gpt4oMiniTranscribeDeployment 'Microsoft.CognitiveServices/accounts/dep
   }
   properties: {
     model: {
-      format: 'OpenAI'
-      name: 'gpt-4o-mini-transcribe'
-      version: '2025-12-15'
+      format: 'Microsoft'
+      name: 'MAI-Transcribe-2-Streaming'
+      version: '2026-08-06'
     }
   }
 }
@@ -560,7 +560,7 @@ resource memoryEmbeddingDeployment 'Microsoft.CognitiveServices/accounts/deploym
   parent: foundryAccount
   name: 'text-embedding-3-small'
   dependsOn: [
-    gpt4oMiniTranscribeDeployment
+    maiTranscribe2StreamingDeployment
   ]
   sku: {
     name: 'GlobalStandard'
@@ -1064,7 +1064,7 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
             }
             {
               name: 'JARVIS_VOICE_TRANSCRIPTION_MODEL'
-              value: gpt4oMiniTranscribeDeployment.name
+              value: maiTranscribe2StreamingDeployment.name
             }
             {
               name: 'JARVIS_VOICE_STARTUP_GREETING'

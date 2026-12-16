@@ -61,6 +61,7 @@ import {
 } from './voice/relay.js';
 import { createVoiceFrameCaptioner } from './voice/iphone-vision.js';
 import {
+  createFoundryMaiTranscriptionConnector,
   createFoundryRealtimeConnector,
   normalizeFoundryProjectEndpoint,
 } from './voice/realtime-protocol.js';
@@ -1306,7 +1307,10 @@ try {
       ...(ownerGreetingContinuity ? { greetingContinuity: ownerGreetingContinuity } : {}),
       startupGreetingEnabled: config.voiceStartupGreetingEnabled,
       ...(config.voiceControlTimingEnabled ? { windowsControlTimingEnabled: true } : {}),
-      ...(config.voiceTranscriptionModel ? { transcriptionModel: config.voiceTranscriptionModel } : {}),
+      ...(config.voiceTranscriptionModel ? {
+        transcriptionModel: config.voiceTranscriptionModel,
+        connectTranscription: createFoundryMaiTranscriptionConnector(config.foundryProjectEndpoint),
+      } : {}),
       getToken: async (scope, signal) => {
         const token = await credential.getToken(scope, { abortSignal: signal });
         if (!token) throw new Error('Voice identity unavailable');
@@ -1548,6 +1552,10 @@ try {
     ? createModelDeploymentWorkflow({
       catalogue: modelCatalogue,
       settings: settingsStore,
+      readRuntimeAssignments: () => ({
+        ...(config.foundryVoiceDeploymentName ? { voice: config.foundryVoiceDeploymentName } : {}),
+        ...(config.voiceTranscriptionModel ? { transcription: config.voiceTranscriptionModel } : {}),
+      }),
       client: createArmModelDeploymentClient({
         resourceId: config.foundryAccountResourceId,
         getToken: async (scope, signal) => {
@@ -1701,7 +1709,9 @@ try {
         const transcriptionDetails: Record<string, string | boolean> = {};
         let transcriptionMissing = false;
         if (transcriptionDeployment) {
-          const available = catalogue.deployments.some((item) => item.name === transcriptionDeployment);
+          const available = catalogue.deployments.some(
+            (item) => item.name === transcriptionDeployment && item.capabilities.includes('transcription'),
+          );
           transcriptionDetails.transcriptionDeployment = transcriptionDeployment;
           transcriptionDetails.transcriptionDeploymentAvailable = available;
           transcriptionMissing = !available;

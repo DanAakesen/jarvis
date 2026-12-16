@@ -137,6 +137,23 @@ async function startWindowsVoiceRelay(options: {
   });
   await new Promise<void>((resolve) => upstream.once('listening', resolve));
   const upstreamUrl = `ws://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
+
+  const maiUpstream = new WebSocketServer({ port: 0 });
+  const maiSockets: WebSocket[] = [];
+  maiUpstream.on('connection', (socket) => {
+    maiSockets.push(socket);
+    liveSockets.push(socket);
+    socket.on('message', (data) => {
+      const event = JSON.parse(data.toString()) as Record<string, unknown>;
+      if (event.type === 'session.update') {
+        socket.send(JSON.stringify({ type: 'session.updated', session: event.session }));
+      }
+    });
+    socket.send(JSON.stringify({ type: 'session.created', session: { id: 'mai-p0-session' } }));
+  });
+  await new Promise<void>((resolve) => maiUpstream.once('listening', resolve));
+  const maiUpstreamUrl = `ws://127.0.0.1:${(maiUpstream.address() as AddressInfo).port}`;
+
   const noopPi = createNoopPiAgent();
   const app = buildApp(
     config,
@@ -161,6 +178,7 @@ async function startWindowsVoiceRelay(options: {
         createVoiceRelayModule({
           getToken: async () => 'token',
           connect: () => new WebSocket(upstreamUrl),
+          connectTranscription: () => new WebSocket(maiUpstreamUrl),
           drainTimeoutMs: 50,
           clock,
           windowsControlTimingEnabled: options.windowsControlTimingEnabled ?? false,
@@ -183,10 +201,14 @@ async function startWindowsVoiceRelay(options: {
     client.terminate();
     await app.close();
     for (const socket of upstreamSockets) socket.terminate();
+    for (const socket of maiSockets) socket.terminate();
     upstream.close();
+    maiUpstream.close();
   });
   await until(
-    () => received.some((event) => event.type === 'jarvis.session.ready') && upstreamSockets.length === 1,
+    () => received.some((event) => event.type === 'jarvis.session.ready') &&
+      upstreamSockets.length === 1 &&
+      maiSockets.length === 1,
     'Windows voice relay readiness',
   );
   return {
@@ -195,6 +217,7 @@ async function startWindowsVoiceRelay(options: {
     received,
     upstreamEvents,
     upstream: upstreamSockets[0]!,
+    mai: maiSockets[0]!,
     broker: app.workspaceCommands,
     owner: config.auth.ownerObjectId,
     piTurns: noopPi.turns,
@@ -519,17 +542,18 @@ describe('P0 #2581 Windows Voice relay integration', () => {
 
     // Transcription deltas alone must NEVER trigger Decision or PI (zero transcript-driven reflex).
     harness.upstream.send(JSON.stringify({ type: 'input_audio_buffer.speech_started', event_id: 'sp-1', item_id: 'item-1' }));
-    harness.upstream.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.delta', event_id: 'itm-1', item_id: 'item-1', delta: 'Go to ' }));
+    harness.upstream.send(JSON.stringify({ type: 'input_audio_buffer.committed', event_id: 'cm-1', item_id: 'item-1' }));
+    harness.mai.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.delta', event_id: 'itm-1', item_id: 'item-1', delta: 'Go to ' }));
     await sleep(50);
-    harness.upstream.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.delta', event_id: 'itm-2', item_id: 'item-1', delta: 'the Calendar ' }));
+    harness.mai.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.delta', event_id: 'itm-2', item_id: 'item-1', delta: 'the Calendar ' }));
     await sleep(50);
-    harness.upstream.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.delta', event_id: 'itm-3', item_id: 'item-1', delta: 'page now.' }));
+    harness.mai.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.delta', event_id: 'itm-3', item_id: 'item-1', delta: 'page now.' }));
     await sleep(50);
     expect(classifyCalls).toBe(0);
     expect(harness.piTurns).toHaveLength(0);
 
     // Selected control_windows tool call runs a single validated Jev/Decision call and emits timing.
-    harness.upstream.send(JSON.stringify({
+    harness.mai.send(JSON.stringify({
       type: 'conversation.item.input_audio_transcription.completed',
       event_id: 'itm-done-1',
       item_id: 'item-1',
@@ -667,12 +691,17 @@ describe('P0 #2581 Windows Voice relay integration', () => {
         item_id: `item-neg-${index}`,
       }));
       harness.upstream.send(JSON.stringify({
+        type: 'input_audio_buffer.committed',
+        event_id: `cm-neg-${index}`,
+        item_id: `item-neg-${index}`,
+      }));
+      harness.mai.send(JSON.stringify({
         type: 'conversation.item.input_audio_transcription.delta',
         event_id: `neg-${index}`,
         item_id: `item-neg-${index}`,
         delta: 'Open Calendar',
       }));
-      harness.upstream.send(JSON.stringify({
+      harness.mai.send(JSON.stringify({
         type: 'conversation.item.input_audio_transcription.completed',
         event_id: `neg-done-${index}`,
         item_id: `item-neg-${index}`,
@@ -772,16 +801,23 @@ describe('P0 #2581 Windows Voice relay integration', () => {
     const timingEvents = () => harness.received.filter((e) => e.type === 'jarvis.voice.control_timing');
     const sendControlTurn = (index: number, deltas: string[]) => {
       const itemId = `item-o-${index}`;
+      harness.client.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append',
+        audio: LOUD_AUDIO,
+        windowsOrigin: { sessionId, surface: 'desktop' },
+        timingVersion,
+      }));
       harness.upstream.send(JSON.stringify({ type: 'input_audio_buffer.speech_started', event_id: `osp-${index}`, item_id: itemId }));
+      harness.upstream.send(JSON.stringify({ type: 'input_audio_buffer.committed', event_id: `ocm-${index}`, item_id: itemId }));
       deltas.forEach((delta, dIdx) => {
-        harness.upstream.send(JSON.stringify({
+        harness.mai.send(JSON.stringify({
           type: 'conversation.item.input_audio_transcription.delta',
           event_id: `o-${index}-${dIdx}`,
           item_id: itemId,
           delta,
         }));
       });
-      harness.upstream.send(JSON.stringify({
+      harness.mai.send(JSON.stringify({
         type: 'conversation.item.input_audio_transcription.completed',
         event_id: `o-done-${index}`,
         item_id: itemId,
@@ -954,13 +990,14 @@ describe('P0 #2581 Windows Voice relay integration', () => {
 
     // Transcription delta alone — even "Stop" while actively scrolling — must NOT trigger unselected Decision/pre-stop.
     harness.upstream.send(JSON.stringify({ type: 'input_audio_buffer.speech_started', event_id: 'sp-scroll', item_id: 'item-scroll' }));
-    harness.upstream.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.delta', event_id: 'itm-scroll', item_id: 'item-scroll', delta: 'Stop' }));
+    harness.upstream.send(JSON.stringify({ type: 'input_audio_buffer.committed', event_id: 'cm-scroll', item_id: 'item-scroll' }));
+    harness.mai.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.delta', event_id: 'itm-scroll', item_id: 'item-scroll', delta: 'Stop' }));
     await sleep(500);
     expect(classifyCalls).toBe(0);
     expect(browserActs).toHaveLength(0);
 
     // Explicit control_windows call executes one-shot validated scroll stop and emits completed timing.
-    harness.upstream.send(JSON.stringify({
+    harness.mai.send(JSON.stringify({
       type: 'conversation.item.input_audio_transcription.completed',
       event_id: 'itm-scroll-done',
       item_id: 'item-scroll',

@@ -93,14 +93,16 @@ def load_spec() -> dict:
 def load_voice_spec() -> dict:
     spec = json.loads((PI / "voice-definition.json").read_text(encoding="utf-8"))
     require(spec.get("deploymentName") == "gpt-realtime-2.1", "voice_deployment_name_invalid")
+    require(spec.get("modelFormat") == "OpenAI", "voice_model_format_invalid")
     require(spec.get("model") == "gpt-realtime-2.1", "voice_model_invalid")
     require(spec.get("modelVersion") == "2026-07-07", "voice_model_version_invalid")
     require(spec.get("sku") == "GlobalStandard" and spec.get("capacity") == 10, "voice_deployment_sku_invalid")
     transcription = spec.get("transcriptionDeployment")
     require(isinstance(transcription, dict), "voice_transcription_spec_invalid")
-    require(transcription.get("deploymentName") == "gpt-4o-mini-transcribe", "voice_transcription_deployment_invalid")
-    require(transcription.get("model") == "gpt-4o-mini-transcribe", "voice_transcription_model_invalid")
-    require(transcription.get("modelVersion") == "2025-12-15", "voice_transcription_version_invalid")
+    require(transcription.get("deploymentName") == "MAI-Transcribe-2-Streaming", "voice_transcription_deployment_invalid")
+    require(transcription.get("modelFormat") == "Microsoft", "voice_transcription_format_invalid")
+    require(transcription.get("model") == "MAI-Transcribe-2-Streaming", "voice_transcription_model_invalid")
+    require(transcription.get("modelVersion") == "2026-08-06", "voice_transcription_version_invalid")
     require(
         transcription.get("sku") == "GlobalStandard" and transcription.get("capacity") == 10,
         "voice_transcription_sku_invalid",
@@ -364,10 +366,10 @@ def configure_voice_backend(
     subscription: str,
     voice_deployment_name: str,
     startup_greeting: bool,
-    transcription_deployment_name: str = "gpt-4o-mini-transcribe",
+    transcription_deployment_name: str = "MAI-Transcribe-2-Streaming",
 ) -> str:
     require(voice_deployment_name == "gpt-realtime-2.1", "voice_deployment_name_invalid")
-    require(transcription_deployment_name == "gpt-4o-mini-transcribe", "voice_transcription_deployment_invalid")
+    require(transcription_deployment_name == "MAI-Transcribe-2-Streaming", "voice_transcription_deployment_invalid")
     require(type(startup_greeting) is bool, "voice_startup_greeting_invalid")
     env = json.loads(shell("az", "containerapp", "show", "--name", app, "--resource-group", group, "--subscription", subscription,
                            "--query", "properties.template.containers[0].env", "--only-show-errors", "--output", "json"))
@@ -556,8 +558,9 @@ def verify_voice_deployment(deployment: dict | None, spec: dict) -> None:
     model = properties.get("model") or {}
     sku = deployment.get("sku") or {}
     require(properties.get("provisioningState") == "Succeeded", "voice_deployment_not_active")
+    expected_format = spec.get("modelFormat", "OpenAI")
     require(
-        model.get("format") == "OpenAI"
+        model.get("format") == expected_format
         and model.get("name") == spec["model"]
         and model.get("version") == spec["modelVersion"],
         "voice_deployment_model_mismatch",
@@ -624,7 +627,7 @@ def verify_voice_readiness(
     group: str,
     subscription: str,
 ) -> dict:
-    """Verify that the GA GPT-Realtime 2.1 and gpt-4o-mini-transcribe deployments provisioned by infra/main.bicep are active.
+    """Verify that the GA GPT-Realtime 2.1 and MAI-Transcribe-2-Streaming deployments provisioned by infra/main.bicep are active.
 
     Never creates or deletes Azure deployments or legacy Foundry voice agents.
     """
