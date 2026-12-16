@@ -760,23 +760,23 @@ function createJevQuestions(
           : 'Choose a quoted option in a matching observed control.',
         scroll_up: scrollAreaElements.length > 0
           ? canScrollUpHint
-            ? `Perform one ordinary single bounded scroll step upward (a finite move or short follow-up, not ongoing hands-free motion) on a listed scroll area whose direction hint allows up ("more above" or "more above and below").${followUpUpNote}${supportsContinuousScroll ? ' Do not use for ongoing continuous motion to read along.' : ''}`
+            ? `Perform one single finite scroll step upward (a specified amount, ordinary single scroll, or short follow-up) on a listed scroll area whose direction hint allows up ("more above" or "more above and below").${followUpUpNote}${supportsContinuousScroll ? ' Not for slow or continuous scrolling to read along without a fixed distance.' : ''}`
             : `Perform one ordinary single scroll step upward. Note: every listed scroll area currently reports "more below" (already at top), so scrolling up cannot move.${followUpUpNote}`
           : `Perform one ordinary single scroll step upward on the page or a matching observed element.${followUpUpNote}`,
         scroll_down: scrollAreaElements.length > 0
           ? canScrollDownHint
-            ? `Perform one ordinary single bounded scroll step downward (a finite move or short follow-up, not ongoing hands-free motion) on a listed scroll area whose direction hint allows down ("more below" or "more above and below").${followUpDownNote}${supportsContinuousScroll ? ' Do not use for ongoing continuous motion to read along.' : ''}`
+            ? `Perform one single finite scroll step downward (a specified amount, ordinary single scroll, or short follow-up) on a listed scroll area whose direction hint allows down ("more below" or "more above and below").${followUpDownNote}${supportsContinuousScroll ? ' Not for slow or continuous scrolling to read along without a fixed distance.' : ''}`
             : `Perform one ordinary single scroll step downward. Note: every listed scroll area currently reports "more above" (already at bottom), so scrolling down cannot move.${followUpDownNote}`
           : `Perform one ordinary single scroll step downward on the page or a matching observed element.${followUpDownNote}`,
         ...(supportsContinuousScroll ? {
           scroll_continuous_up: scrollAreaElements.length > 0
             ? canScrollUpHint
-              ? 'Start ongoing continuous slow scrolling upward on a listed scroll area whose direction hint allows up ("more above" or "more above and below") when Dan asks for ongoing hands-free reading motion upward that keeps moving until stopped. Never choose this for a single bounded scroll step or finite distance. Requires a listed scroll area.'
+              ? 'Start continuous slow scrolling upward on a listed scroll area whose direction hint allows up ("more above" or "more above and below") when Dan asks for ongoing motion or slow scrolling for reading without a fixed distance (no explicit stop wording required). Never choose this for a specified amount, finite distance, or short follow-up. Requires a listed scroll area.'
               : 'Start continuous slow scrolling upward. Note: every listed scroll area currently reports "more below" (already at top), so scrolling up cannot move.'
             : 'Continuous scrolling upward requires a listed scroll area; none is listed on this page.',
           scroll_continuous_down: scrollAreaElements.length > 0
             ? canScrollDownHint
-              ? `Start ongoing continuous slow scrolling downward on a listed scroll area whose direction hint allows down ("more below" or "more above and below") when Dan asks for ongoing hands-free reading motion that keeps moving until stopped — either downward, or as natural forward reading without naming a direction while listed scroll-area evidence supports downward movement${!canScrollUpHint ? ' (every listed scroll area currently reports "more below")' : ''} and nothing asks to go upward. Never choose this for a single bounded scroll step or finite distance. Requires a listed scroll area.`
+              ? `Start continuous slow scrolling downward on a listed scroll area whose direction hint allows down ("more below" or "more above and below") when Dan asks for ongoing motion or slow scrolling for reading without a fixed distance (no explicit stop wording required) — either downward, or as natural forward reading without naming a direction while listed scroll-area evidence supports downward movement${!canScrollUpHint ? ' (every listed scroll area currently reports "more below")' : ''} and nothing asks to go upward. Never choose this for a specified amount, finite distance, or short follow-up. Requires a listed scroll area.`
               : 'Start continuous slow scrolling downward. Note: every listed scroll area currently reports "more above" (already at bottom), so scrolling down cannot move.'
             : 'Continuous scrolling downward requires a listed scroll area; none is listed on this page.',
           scroll_stop: 'Stop continuous scrolling on this shared internal browser tab (for example "stop", "stop scrolling", "stop med at scrolle"). Requires no scroll area or direction.',
