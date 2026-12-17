@@ -76,6 +76,15 @@ public struct JarvisInboxItem: Decodable, Equatable, Sendable, Identifiable {
         sha.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil
     }
 
+    public static func isClosedPath(_ path: String) -> Bool {
+        guard path.hasPrefix("Inbox/Closed/"), path.hasSuffix(".md"), path.count <= 180 else {
+            return false
+        }
+        let fileName = path.dropFirst("Inbox/Closed/".count)
+        let stem = fileName.dropLast(".md".count)
+        return !stem.isEmpty && !fileName.contains("/") && !fileName.hasPrefix(".") && !path.split(separator: "/").contains("..")
+    }
+
     public var isValid: Bool {
         Self.validID(id) &&
             path.hasPrefix("Inbox/") && path.hasSuffix(".md") && path.count <= 180 &&
@@ -1503,6 +1512,7 @@ public final class JarvisProactiveInboxModel {
     public var scope: JarvisInboxScope? = nil
     public private(set) var items: [JarvisInboxItem] = []
     public private(set) var loaded = false
+    public private(set) var isLoadingItems = false
     public private(set) var loadUnavailable = false
     public private(set) var loadError: String?
 
@@ -1523,11 +1533,25 @@ public final class JarvisProactiveInboxModel {
     @ObservationIgnored private let sleeper: Sleeper
 
     @ObservationIgnored private var listGeneration = 0
+    @ObservationIgnored private var hasLoadedScope = false
+    @ObservationIgnored private var loadedScope: JarvisInboxScope?
+    @ObservationIgnored private var nextMutationVersion = 0
+    @ObservationIgnored private var lastMutationForAll = 0
+    @ObservationIgnored private var lastMutationForScope: [JarvisInboxScope: Int] = [:]
     @ObservationIgnored private var detailEpoch = 0
     @ObservationIgnored private var detailGenerationByID: [String: Int] = [:]
+    @ObservationIgnored private var pendingCloseScope: JarvisInboxScope?
     @ObservationIgnored private var pendingCloseTask: Task<Void, Never>?
     @ObservationIgnored private var inFlightCloseTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var feedbackInFlightTokens: [String: UUID] = [:]
     @ObservationIgnored private var detailTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var recoveryTasks: [UUID: Task<Void, Never>] = [:]
+
+    private enum ListLoadOutcome {
+        case applied
+        case superseded
+        case failed
+    }
 
     public init(
         undoDuration: Duration = .seconds(5),
@@ -1602,38 +1626,86 @@ public final class JarvisProactiveInboxModel {
     }
 
     public func loadItems() async {
+        _ = await loadItemsCore()
+    }
+
+    private func loadItemsCore() async -> ListLoadOutcome {
         listGeneration += 1
         let generation = listGeneration
         let requestedScope = scope
+        let startMutationVersion = currentMutationVersion(for: requestedScope)
+        let scopeChanged = hasLoadedScope && loadedScope != requestedScope
+        hasLoadedScope = true
+        loadedScope = requestedScope
         loadError = nil
+        isLoadingItems = true
+        if scopeChanged {
+            expandedID = nil
+            items = []
+        }
         invalidateDetails()
+        defer {
+            if generation == listGeneration {
+                isLoadingItems = false
+            }
+        }
 
         do {
             let fetched = try await itemsLoader(requestedScope)
-            guard !Task.isCancelled, generation == listGeneration, scope == requestedScope else { return }
+            guard !Task.isCancelled, generation == listGeneration, scope == requestedScope else {
+                return .superseded
+            }
+            if startMutationVersion != currentMutationVersion(for: requestedScope) {
+                if generation == listGeneration {
+                    isLoadingItems = false
+                }
+                await restoreExpandedDetailIfNeeded()
+                return .superseded
+            }
+            invalidateDetails()
             items = fetched
             loaded = true
             loadUnavailable = false
+            if generation == listGeneration {
+                isLoadingItems = false
+            }
 
             if let expanded = expandedID {
                 if visibleOpenItems.contains(where: { $0.id == expanded }) {
-                    await fetchDetail(id: expanded)
+                    await fetchDetail(id: expanded, allowMismatchRefresh: false)
                 } else {
                     expandedID = nil
                 }
             }
+            return .applied
         } catch JarvisClientError.httpStatus(404) {
-            guard !Task.isCancelled, generation == listGeneration, scope == requestedScope else { return }
+            guard !Task.isCancelled, generation == listGeneration, scope == requestedScope else {
+                return .superseded
+            }
             invalidateDetails()
             expandedID = nil
             items = []
             loaded = true
             loadUnavailable = true
+            return .failed
         } catch {
-            guard !Task.isCancelled, generation == listGeneration, scope == requestedScope else { return }
+            guard !Task.isCancelled, generation == listGeneration, scope == requestedScope else {
+                return .superseded
+            }
+            if startMutationVersion != currentMutationVersion(for: requestedScope) {
+                if generation == listGeneration {
+                    isLoadingItems = false
+                }
+                await restoreExpandedDetailIfNeeded()
+                return .superseded
+            }
             invalidateDetails()
             loadError = "Unable to load Inbox items right now."
             loaded = true
+            if let expanded = expandedID {
+                detailErrors[expanded] = "Could not load full Inbox item."
+            }
+            return .failed
         }
     }
 
@@ -1655,6 +1727,10 @@ public final class JarvisProactiveInboxModel {
     }
 
     public func fetchDetail(id: String) async {
+        await fetchDetail(id: id, allowMismatchRefresh: true)
+    }
+
+    private func fetchDetail(id: String, allowMismatchRefresh: Bool) async {
         guard JarvisInboxItem.validID(id), !isBusy(id) else { return }
         let epoch = detailEpoch
         let gen = (detailGenerationByID[id] ?? 0) + 1
@@ -1676,8 +1752,46 @@ public final class JarvisProactiveInboxModel {
             guard !isBusy(id) else { return }
             guard fetched.id == id, expectedPath == nil || fetched.path == expectedPath else {
                 details[id] = nil
-                detailErrors[id] = "This Inbox item changed elsewhere. Refreshed."
-                await loadItems()
+                guard allowMismatchRefresh else {
+                    detailErrors[id] = "This Inbox item no longer matches the current Inbox list. Try reloading."
+                    return
+                }
+                // Detach from detailTasks before loadItems() so invalidateDetails() does not cancel recovery.
+                if epoch == detailEpoch, detailGenerationByID[id] == gen {
+                    loadingDetailIDs.remove(id)
+                    detailTasks[id] = nil
+                }
+                let startingScope = scope
+                let recoveryID = UUID()
+                let task = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    defer { self.recoveryTasks[recoveryID] = nil }
+                    guard self.scope == startingScope else { return }
+                    let outcome = await self.loadItemsCore()
+                    guard !Task.isCancelled, self.scope == startingScope else { return }
+                    switch outcome {
+                    case .superseded:
+                        return
+                    case .failed:
+                        if self.expandedID == id {
+                            self.detailErrors[id] = "This Inbox item changed elsewhere. Could not refresh right now."
+                        } else {
+                            self.actionError = "This Inbox item changed elsewhere. Could not refresh right now."
+                        }
+                    case .applied:
+                        if self.expandedID == id {
+                            if self.details[id] != nil {
+                                self.detailErrors[id] = "This Inbox item changed elsewhere. Refreshed."
+                            } else if self.detailErrors[id] == nil {
+                                self.detailErrors[id] = "This Inbox item no longer matches the current Inbox list. Try reloading."
+                            }
+                        } else {
+                            self.actionError = "This Inbox item changed elsewhere. Refreshed."
+                        }
+                    }
+                }
+                recoveryTasks[recoveryID] = task
+                await task.value
                 return
             }
             replaceSummary(fetched.summary)
@@ -1714,36 +1828,43 @@ public final class JarvisProactiveInboxModel {
             return false
         }
 
-        let epoch = detailEpoch
-        let gen = detailGenerationByID[detail.id] ?? 0
-        feedbackInFlightIDs.insert(detail.id)
+        let startingScope = scope
+        let feedbackToken = beginFeedbackMutation(for: detail.id)
         detailErrors[detail.id] = nil
         actionError = nil
-        defer { feedbackInFlightIDs.remove(detail.id) }
+        defer { endFeedbackMutation(for: detail.id, token: feedbackToken) }
 
         do {
             let update = try await feedbackSender(detail.id, rating, detail.sha)
+            endFeedbackMutation(for: detail.id, token: feedbackToken)
             guard update.item.id == detail.id, update.item.path == detail.path else {
+                guard scope == startingScope else { return false }
                 invalidateDetails()
-                actionError = "This Inbox item changed elsewhere. Refreshed."
-                await loadItems()
+                let outcome = await loadItemsCore()
+                applyConflictOrMismatchMessage(
+                    outcome: outcome,
+                    itemID: detail.id,
+                    refreshedDetailMessage: "This Inbox item changed elsewhere. Refreshed."
+                )
                 return false
             }
+            recordMutation(for: update.item.scope ?? detail.scope)
             replaceSummary(update.item)
             if update.item.closed {
                 details[detail.id] = nil
                 if expandedID == detail.id { expandedID = nil }
                 return true
             }
-            guard epoch == detailEpoch,
-                  (detailGenerationByID[detail.id] ?? 0) == gen,
-                  pendingClose?.id != detail.id,
-                  !inFlightCloseIDs.contains(detail.id) else {
+            guard pendingClose?.id != detail.id,
+                  !inFlightCloseIDs.contains(detail.id),
+                  items.first(where: { $0.id == detail.id })?.path == update.item.path else {
                 return true
             }
             if let updatedDetail = update.detail {
+                detailGenerationByID[detail.id, default: 0] += 1
                 details[detail.id] = updatedDetail
             } else if let newSha = update.sha {
+                detailGenerationByID[detail.id, default: 0] += 1
                 details[detail.id] = JarvisInboxItemDetail(
                     summary: update.item,
                     sha: newSha,
@@ -1751,30 +1872,36 @@ public final class JarvisProactiveInboxModel {
                 )
             } else {
                 details[detail.id] = nil
-                await fetchDetail(id: detail.id)
+                if expandedID == detail.id {
+                    await fetchDetail(id: detail.id, allowMismatchRefresh: true)
+                }
             }
             return true
         } catch JarvisNotesClientError.inboxConflict {
+            endFeedbackMutation(for: detail.id, token: feedbackToken)
             details[detail.id] = nil
             detailGenerationByID[detail.id, default: 0] += 1
-            await loadItems()
-            if expandedID == detail.id {
-                detailErrors[detail.id] = "This Inbox item changed elsewhere. Refreshed so you can try again."
-            } else {
-                actionError = "This Inbox item changed elsewhere. Refreshed."
-            }
+            guard scope == startingScope else { return false }
+            let outcome = await loadItemsCore()
+            applyConflictOrMismatchMessage(
+                outcome: outcome,
+                itemID: detail.id,
+                refreshedDetailMessage: "This Inbox item changed elsewhere. Refreshed so you can try again."
+            )
             return false
         } catch JarvisNotesClientError.inboxNotFound {
+            endFeedbackMutation(for: detail.id, token: feedbackToken)
             details[detail.id] = nil
             detailGenerationByID[detail.id, default: 0] += 1
-            if epoch == detailEpoch {
+            if expandedID == detail.id, items.contains(where: { $0.id == detail.id && $0.path == detail.path }) {
                 detailErrors[detail.id] = "Feedback is unavailable for this item on this server."
             }
             return false
         } catch {
+            endFeedbackMutation(for: detail.id, token: feedbackToken)
             details[detail.id] = nil
             detailGenerationByID[detail.id, default: 0] += 1
-            if epoch == detailEpoch {
+            if expandedID == detail.id, items.contains(where: { $0.id == detail.id && $0.path == detail.path }) {
                 detailErrors[detail.id] = "Could not save feedback."
             }
             return false
@@ -1786,7 +1913,7 @@ public final class JarvisProactiveInboxModel {
         guard canClose(item), let detail = details[item.id] else { return false }
         actionError = nil
         if let existing = pendingClose {
-            promotePendingToInFlight(existing)
+            promotePendingToInFlight(existing, itemScope: pendingCloseScope)
         }
         details[detail.id] = nil
         detailErrors[detail.id] = nil
@@ -1805,13 +1932,14 @@ public final class JarvisProactiveInboxModel {
             token: UUID()
         )
         pendingClose = pending
+        pendingCloseScope = detail.scope
         let duration = undoDuration
         let sleep = sleeper
         let token = pending.token
         pendingCloseTask = Task { @MainActor [weak self] in
             do { try await sleep(duration) } catch { return }
             guard !Task.isCancelled else { return }
-            await self?.commitPendingIfMatching(token: token)
+            self?.commitPendingIfMatching(token: token)
         }
         return true
     }
@@ -1820,69 +1948,160 @@ public final class JarvisProactiveInboxModel {
         pendingCloseTask?.cancel()
         pendingCloseTask = nil
         pendingClose = nil
+        pendingCloseScope = nil
         actionError = nil
     }
 
     public func flushPendingCloseNow() {
         guard let pending = pendingClose else { return }
-        promotePendingToInFlight(pending)
+        promotePendingToInFlight(pending, itemScope: pendingCloseScope)
     }
 
     public func settle() async {
-        while pendingCloseTask != nil || !inFlightCloseTasks.isEmpty || !detailTasks.isEmpty {
+        while pendingCloseTask != nil || !inFlightCloseTasks.isEmpty || !detailTasks.isEmpty || !recoveryTasks.isEmpty {
             if let task = pendingCloseTask { await task.value }
             for task in Array(inFlightCloseTasks.values) { await task.value }
             for task in Array(detailTasks.values) { await task.value }
+            for task in Array(recoveryTasks.values) { await task.value }
         }
     }
 
-    private func promotePendingToInFlight(_ pending: PendingClose) {
-        pendingCloseTask?.cancel()
+    private func promotePendingToInFlight(_ pending: PendingClose, itemScope: JarvisInboxScope?) {
+        let oldTask = pendingCloseTask
         pendingCloseTask = nil
-        inFlightCloseIDs.insert(pending.id)
         if pendingClose?.token == pending.token {
             pendingClose = nil
+            pendingCloseScope = nil
         }
-        inFlightCloseTasks[pending.id] = Task { @MainActor [weak self] in
-            await self?.executeClose(pending)
-        }
-    }
-
-    private func commitPendingIfMatching(token: UUID) async {
-        guard let pending = pendingClose, pending.token == token else { return }
-        pendingCloseTask = nil
+        oldTask?.cancel()
+        guard !inFlightCloseIDs.contains(pending.id) else { return }
         inFlightCloseIDs.insert(pending.id)
-        pendingClose = nil
-        await executeClose(pending)
+        inFlightCloseTasks[pending.id] = Task { @MainActor [weak self] in
+            await self?.executeClose(pending, itemScope: itemScope)
+        }
     }
 
-    private func executeClose(_ pending: PendingClose) async {
+    private func commitPendingIfMatching(token: UUID) {
+        guard let pending = pendingClose, pending.token == token else { return }
+        promotePendingToInFlight(pending, itemScope: pendingCloseScope)
+    }
+
+    private func executeClose(_ pending: PendingClose, itemScope: JarvisInboxScope?) async {
         defer {
             inFlightCloseIDs.remove(pending.id)
             inFlightCloseTasks[pending.id] = nil
         }
+        let affectsCurrentScope: () -> Bool = { [self] in
+            scope == nil || itemScope == nil || scope == itemScope
+        }
         do {
             let update = try await itemCloser(pending.id, pending.expectedSha)
-            guard update.item.id == pending.id, update.item.path == pending.path, update.item.closed else {
+            guard update.item.id == pending.id,
+                  update.item.closed,
+                  update.item.path != pending.path,
+                  JarvisInboxItem.isClosedPath(update.item.path) else {
+                guard affectsCurrentScope() else { return }
                 invalidateDetails()
-                actionError = "This Inbox item changed elsewhere. Refreshed."
-                await loadItems()
+                let outcome = await loadItemsCore()
+                if outcome == .applied {
+                    actionError = "This Inbox item changed elsewhere. Refreshed."
+                } else if outcome == .failed {
+                    actionError = "This Inbox item changed elsewhere. Could not refresh right now."
+                }
                 return
             }
+            recordMutation(for: update.item.scope ?? itemScope)
             replaceSummary(update.item)
             details[pending.id] = nil
         } catch JarvisNotesClientError.inboxConflict {
+            guard affectsCurrentScope() else { return }
             invalidateDetails()
-            actionError = "This Inbox item changed elsewhere. Refreshed."
-            await loadItems()
+            let outcome = await loadItemsCore()
+            if outcome == .applied {
+                actionError = "This Inbox item changed elsewhere. Refreshed."
+            } else if outcome == .failed {
+                actionError = "This Inbox item changed elsewhere. Could not refresh right now."
+            }
         } catch JarvisNotesClientError.inboxNotFound {
-            invalidateDetails()
+            guard affectsCurrentScope() else { return }
             actionError = "Closing Inbox items is unavailable on this server or the item was already removed."
-            await loadItems()
+            _ = await loadItemsCore()
         } catch {
-            invalidateDetails()
+            guard affectsCurrentScope() else { return }
             actionError = "Could not close \"\(pending.title)\"."
-            await loadItems()
+            _ = await loadItemsCore()
+        }
+    }
+
+    private func beginFeedbackMutation(for id: String) -> UUID {
+        let token = UUID()
+        feedbackInFlightTokens[id] = token
+        feedbackInFlightIDs.insert(id)
+        return token
+    }
+
+    private func endFeedbackMutation(for id: String, token: UUID) {
+        guard feedbackInFlightTokens[id] == token else { return }
+        feedbackInFlightTokens[id] = nil
+        feedbackInFlightIDs.remove(id)
+    }
+
+    private func recordMutation(for itemScope: JarvisInboxScope?) {
+        nextMutationVersion += 1
+        lastMutationForAll = nextMutationVersion
+        if let itemScope {
+            lastMutationForScope[itemScope] = nextMutationVersion
+        } else {
+            lastMutationForScope[.work] = nextMutationVersion
+            lastMutationForScope[.personal] = nextMutationVersion
+        }
+    }
+
+    private func currentMutationVersion(for requestedScope: JarvisInboxScope?) -> Int {
+        if let requestedScope {
+            return lastMutationForScope[requestedScope] ?? 0
+        }
+        return lastMutationForAll
+    }
+
+    private func restoreExpandedDetailIfNeeded() async {
+        guard let expanded = expandedID else { return }
+        guard visibleOpenItems.contains(where: { $0.id == expanded }) else {
+            expandedID = nil
+            return
+        }
+        guard details[expanded] == nil,
+              !loadingDetailIDs.contains(expanded),
+              !isBusy(expanded) else {
+            return
+        }
+        await fetchDetail(id: expanded, allowMismatchRefresh: false)
+    }
+
+    private func applyConflictOrMismatchMessage(
+        outcome: ListLoadOutcome,
+        itemID: String,
+        refreshedDetailMessage: String
+    ) {
+        switch outcome {
+        case .superseded:
+            return
+        case .failed:
+            if expandedID == itemID {
+                detailErrors[itemID] = "This Inbox item changed elsewhere. Could not refresh right now."
+            } else {
+                actionError = "This Inbox item changed elsewhere. Could not refresh right now."
+            }
+        case .applied:
+            if expandedID == itemID {
+                if details[itemID] != nil {
+                    detailErrors[itemID] = refreshedDetailMessage
+                } else if detailErrors[itemID] == nil {
+                    detailErrors[itemID] = "This Inbox item changed elsewhere. Could not refresh item details."
+                }
+            } else {
+                actionError = "This Inbox item changed elsewhere. Refreshed."
+            }
         }
     }
 

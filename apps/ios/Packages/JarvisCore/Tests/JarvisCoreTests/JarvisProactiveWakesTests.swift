@@ -733,11 +733,15 @@ final class JarvisProactiveWakesTests: XCTestCase {
         let detailCallsBeforeOpen = await recorder.detailCallCount
         XCTAssertEqual(detailCallsBeforeOpen, 0)
 
-        // Open item 2 with mismatched path -> rejected and cannot close.
+        // Open item 2 with mismatched path -> rejected, refreshes list once (no infinite loop), retains visible error.
         model.openDetail(for: item2)
         await model.settle()
         XCTAssertFalse(model.canClose(item2))
         XCTAssertFalse(model.stageClose(for: item2))
+        XCTAssertNil(model.details[item2.id])
+        XCTAssertNotNil(model.detailErrors[item2.id])
+        let detailCallsAfterMismatch = await recorder.detailCallCount
+        XCTAssertEqual(detailCallsAfterMismatch, 2) // initial mismatch + 1 post-refresh check, never infinite
 
         // Open item 1 -> exact shaA loaded and canClose becomes true.
         model.openDetail(for: item1)
@@ -756,8 +760,10 @@ final class JarvisProactiveWakesTests: XCTestCase {
         let closesAfterUndo = await recorder.closeCalls
         XCTAssertTrue(closesAfterUndo.isEmpty)
 
-        // Reopen fresh detail, stage close, hold close RPC: item stays hidden + noninteractive while in flight,
-        // duplicate close and feedback are rejected, and exact shaA is sent without refetching detail.
+        // Reopen fresh detail, stage close, let timer expire (commitPendingIfMatching), and hold close RPC:
+        // item stays hidden + noninteractive while in flight, duplicate close and feedback are rejected,
+        // settle() tracks the timer-promoted close until closeGate releases, and moved Inbox/Closed path
+        // succeeds with actionError == nil and no extra detail refetch.
         model.openDetail(for: item1)
         await model.settle()
         let detailCallsAfterOpen = await recorder.detailCallCount
@@ -772,14 +778,50 @@ final class JarvisProactiveWakesTests: XCTestCase {
         let feedbackWhileClosing = await recorder.feedbackCallCount
         XCTAssertEqual(feedbackWhileClosing, 0)
 
+        let settleDone = AsyncGate()
+        let settleTask = Task {
+            await model.settle()
+            await settleDone.enter()
+        }
+        await Task.yield()
+        let finishedBeforeRelease = await settleDone.entryCount
+        XCTAssertEqual(finishedBeforeRelease, 0) // settle() must wait for timer-triggered in-flight close
+
         await closeGate.release()
-        await model.settle()
+        await settleTask.value
+        XCTAssertNil(model.actionError)
+        XCTAssertEqual(model.items.first(where: { $0.id == item1.id })?.closed, true)
+        XCTAssertEqual(model.items.first(where: { $0.id == item1.id })?.path, "Inbox/Closed/2026-04-20 Item 1.md")
         let closeCalls = await recorder.closeCalls
         XCTAssertEqual(closeCalls.count, 1)
         XCTAssertEqual(closeCalls[0].id, item1.id)
         XCTAssertEqual(closeCalls[0].expectedSha, shaA)
         let detailCallsAfterClose = await recorder.detailCallCount
         XCTAssertEqual(detailCallsAfterClose, detailCallsAfterOpen) // never refetched to authorize close
+
+        // Numbered collision closed path (Inbox/Closed/... 2.md) also succeeds with actionError == nil.
+        await recorder.setOpenItems([item1])
+        await recorder.setDetail(id: item1.id, detail: detail1A)
+        await recorder.setCloseCopy(2)
+        await model.loadItems()
+        model.openDetail(for: item1)
+        await model.settle()
+        XCTAssertTrue(model.stageClose(for: item1))
+        await model.settle()
+        XCTAssertNil(model.actionError)
+        XCTAssertEqual(model.items.first(where: { $0.id == item1.id })?.path, "Inbox/Closed/2026-04-20 Item 1 2.md")
+
+        // Unmoved live path in a close receipt is still rejected as changed-elsewhere conflict.
+        await recorder.setCloseCopy(1)
+        await recorder.setOpenItems([item1])
+        await recorder.setDetail(id: item1.id, detail: detail1A)
+        await recorder.setNextCloseOverridePath(item1.path)
+        await model.loadItems()
+        model.openDetail(for: item1)
+        await model.settle()
+        XCTAssertTrue(model.stageClose(for: item1))
+        await model.settle()
+        XCTAssertNotNil(model.actionError)
 
         // Already-closed detail is rejected.
         await recorder.setOpenItems([item1])
@@ -803,6 +845,169 @@ final class JarvisProactiveWakesTests: XCTestCase {
         await staleDetailGate.release() // stale fetch #1 now returns detail1A after detail1B landed
         await model.settle()
         XCTAssertEqual(model.details[item1.id]?.sha, shaB)
+    }
+
+    @MainActor
+    func testProactiveInboxFeedbackRecoveryAndStaleListInterleavings() async {
+        let shaA = String(repeating: "a", count: 40)
+        let shaB = String(repeating: "b", count: 40)
+        let shaC = String(repeating: "c", count: 40)
+        let work1 = JarvisInboxItem(
+            id: "1111aaaa", path: "Inbox/2026-04-20 Work 1.md", title: "Work 1",
+            excerpt: "Excerpt 1", scope: .work, date: "2026-04-20", closed: false
+        )
+        let work2 = JarvisInboxItem(
+            id: "2222bbbb", path: "Inbox/2026-04-20 Work 2.md", title: "Work 2",
+            excerpt: "Excerpt 2", scope: .work, date: "2026-04-20", closed: false
+        )
+        let personal1 = JarvisInboxItem(
+            id: "3333cccc", path: "Inbox/2026-04-20 Personal 1.md", title: "Personal 1",
+            excerpt: "Personal excerpt", scope: .personal, date: "2026-04-20", closed: false
+        )
+        let detailWork1A = JarvisInboxItemDetail(summary: work1, sha: shaA, content: "Work 1 A")
+        let detailWork1B = JarvisInboxItemDetail(
+            summary: JarvisInboxItem(
+                id: work1.id, path: work1.path, title: work1.title, excerpt: work1.excerpt,
+                scope: .work, date: work1.date, closed: false, lastFeedback: .up,
+                lastFeedbackAt: "2026-04-20T10:00:00Z"
+            ),
+            sha: shaB, content: "Work 1 B"
+        )
+        let detailWork1C = JarvisInboxItemDetail(summary: work1, sha: shaC, content: "Work 1 C")
+        let detailWork2A = JarvisInboxItemDetail(summary: work2, sha: shaA, content: "Work 2 A")
+        let detailPersonal1 = JarvisInboxItemDetail(summary: personal1, sha: shaA, content: "Personal 1")
+
+        let recorder = InboxCallRecorder(
+            openItems: [work1, work2],
+            details: [work1.id: detailWork1A, work2.id: detailWork2A, personal1.id: detailPersonal1]
+        )
+        let model = JarvisProactiveInboxModel(
+            undoDuration: .milliseconds(10),
+            loadItems: { scope in try await recorder.fetchOpenItems(scope: scope) },
+            loadDetail: { id in try await recorder.fetchDetail(id: id) },
+            closeItem: { id, sha in try await recorder.close(id: id, expectedSha: sha) },
+            sendFeedback: { id, rating, sha in try await recorder.feedback(id: id, rating: rating, expectedSha: sha) },
+            sleep: { _ in }
+        )
+
+        // 1. Missing SHA on feedback success releases feedbackInFlightIDs before fetchDetail so fresh detail lands.
+        await model.loadItems()
+        model.openDetail(for: work1)
+        await model.settle()
+        await recorder.setDetail(id: work1.id, detail: detailWork1B)
+        await recorder.setNextFeedbackBehavior(.successMissingSha(detailWork1B.summary))
+        let missingShaOK = await model.sendFeedback(.up, for: work1)
+        XCTAssertTrue(missingShaOK)
+        XCTAssertFalse(model.feedbackInFlightIDs.contains(work1.id))
+        XCTAssertEqual(model.details[work1.id]?.sha, shaB)
+        XCTAssertNil(model.detailErrors[work1.id])
+
+        // 2. Feedback 409 conflict releases in-flight guard before recovery and lands fresh detail.
+        await recorder.setDetail(id: work1.id, detail: detailWork1C)
+        await recorder.setNextFeedbackBehavior(.conflict)
+        let conflictOK = await model.sendFeedback(.down, for: work1)
+        XCTAssertFalse(conflictOK)
+        XCTAssertFalse(model.feedbackInFlightIDs.contains(work1.id))
+        XCTAssertEqual(model.details[work1.id]?.sha, shaC)
+        XCTAssertEqual(model.detailErrors[work1.id], "This Inbox item changed elsewhere. Refreshed so you can try again.")
+
+        // 3. Feedback 409 conflict when refresh fails does NOT claim "Refreshed" and leaves Retry available.
+        await recorder.setNextFeedbackBehavior(.conflict)
+        await recorder.setNextListFailure(JarvisClientError.networkFailure)
+        _ = await model.sendFeedback(.up, for: work1)
+        XCTAssertNil(model.details[work1.id])
+        XCTAssertNotNil(model.detailErrors[work1.id])
+        XCTAssertFalse(model.detailErrors[work1.id]?.contains("Refreshed") ?? true)
+
+        // Retry after failed conflict refresh recovers fresh detail.
+        await model.fetchDetail(id: work1.id)
+        XCTAssertEqual(model.details[work1.id]?.sha, shaC)
+
+        // 4. Feedback path mismatch releases in-flight guard before recovery and loads the moved open item.
+        let work1Moved = JarvisInboxItem(
+            id: work1.id, path: "Inbox/2026-04-20 Work 1 Moved.md", title: work1.title,
+            excerpt: work1.excerpt, scope: .work, date: work1.date, closed: false
+        )
+        let detailWork1Moved = JarvisInboxItemDetail(summary: work1Moved, sha: shaA, content: "Moved body")
+        await recorder.setOpenItems([work1Moved, work2])
+        await recorder.setDetail(id: work1.id, detail: detailWork1Moved)
+        await recorder.setNextFeedbackBehavior(.pathMismatch(work1Moved))
+        let mismatchOK = await model.sendFeedback(.up, for: work1)
+        XCTAssertFalse(mismatchOK)
+        XCTAssertFalse(model.feedbackInFlightIDs.contains(work1.id))
+        XCTAssertEqual(model.details[work1.id]?.path, work1Moved.path)
+
+        // 5. Stale list response started before close cannot resurrect closed item or leave expanded card blank.
+        model.openDetail(for: work2)
+        await model.settle()
+        XCTAssertEqual(model.details[work1Moved.id]?.sha, shaA)
+        XCTAssertEqual(model.details[work2.id]?.sha, shaA)
+
+        let closeGate = AsyncGate()
+        await closeGate.hold()
+        await recorder.setNextCloseGate(closeGate)
+        XCTAssertTrue(model.stageClose(for: work1Moved))
+        await closeGate.waitForEntry(1)
+        XCTAssertEqual(model.expandedID, work2.id)
+
+        let staleCloseListGate = AsyncGate()
+        await staleCloseListGate.hold()
+        await recorder.setNextListHold(items: [work1Moved, work2], gate: staleCloseListGate)
+        let staleCloseListTask = Task { await model.loadItems() }
+        await staleCloseListGate.waitForEntry(1)
+
+        // Close finishes while stale list load is in flight.
+        await closeGate.release()
+        await model.settle()
+        XCTAssertNil(model.actionError)
+        XCTAssertEqual(model.visibleOpenItems.map(\.id), [work2.id])
+
+        // Stale list returns [work1Moved (open), work2] -> must NOT resurrect work1Moved and must NOT leave work2 blank.
+        await staleCloseListGate.release()
+        await staleCloseListTask.value
+        XCTAssertEqual(model.visibleOpenItems.map(\.id), [work2.id])
+        XCTAssertEqual(model.expandedID, work2.id)
+        XCTAssertEqual(model.details[work2.id]?.sha, shaA)
+
+        // 6. Stale list response started before feedback cannot overwrite rating or leave expanded card blank.
+        let staleFeedbackListGate = AsyncGate()
+        await staleFeedbackListGate.hold()
+        let feedbackGate = AsyncGate()
+        await feedbackGate.hold()
+        await recorder.setNextFeedbackGate(feedbackGate)
+        let feedbackTask = Task { await model.sendFeedback(.up, for: work2) }
+        await feedbackGate.waitForEntry(1)
+
+        await recorder.setNextListHold(items: [work2], gate: staleFeedbackListGate)
+        let staleFeedbackListTask = Task { await model.loadItems() }
+        await staleFeedbackListGate.waitForEntry(1)
+
+        await feedbackGate.release()
+        let feedbackSucceeded = await feedbackTask.value
+        XCTAssertTrue(feedbackSucceeded)
+        XCTAssertEqual(model.items.first(where: { $0.id == work2.id })?.lastFeedback, .up)
+
+        await staleFeedbackListGate.release()
+        await staleFeedbackListTask.value
+        XCTAssertEqual(model.items.first(where: { $0.id == work2.id })?.lastFeedback, .up)
+        XCTAssertEqual(model.details[work2.id]?.lastFeedback, .up)
+
+        // 7. Cross-scope stale list response cannot overwrite newly selected scope.
+        model.scope = .work
+        let staleScopeGate = AsyncGate()
+        await staleScopeGate.hold()
+        await recorder.setNextListHold(items: [work2], gate: staleScopeGate)
+        let staleWorkLoad = Task { await model.loadItems() }
+        await staleScopeGate.waitForEntry(1)
+
+        model.scope = .personal
+        await recorder.setOpenItems([personal1])
+        await model.loadItems()
+        XCTAssertEqual(model.visibleOpenItems.map(\.id), [personal1.id])
+
+        await staleScopeGate.release()
+        await staleWorkLoad.value
+        XCTAssertEqual(model.visibleOpenItems.map(\.id), [personal1.id])
     }
 
     private func makeConfig(
@@ -867,6 +1072,8 @@ private actor AsyncGate {
     private var entries = 0
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var entryWaiters: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+
+    var entryCount: Int { entries }
 
     func hold() { holding = true }
 
@@ -1001,9 +1208,22 @@ private actor InboxCallRecorder {
         let expectedSha: String
     }
 
+    enum FeedbackBehavior {
+        case successMissingSha(JarvisInboxItem)
+        case conflict
+        case pathMismatch(JarvisInboxItem)
+    }
+
     private var openItems: [JarvisInboxItem]
     private var details: [String: JarvisInboxItemDetail]
+    private var closeCopy = 1
+    private var nextCloseOverridePath: String?
+    private var nextCloseGate: AsyncGate?
     private var nextDetailHold: (detail: JarvisInboxItemDetail, gate: AsyncGate)?
+    private var nextListHold: (items: [JarvisInboxItem], gate: AsyncGate)?
+    private var nextListFailure: JarvisClientError?
+    private var nextFeedbackBehavior: FeedbackBehavior?
+    private var nextFeedbackGate: AsyncGate?
     private(set) var detailCallCount = 0
     private(set) var closeCalls: [CloseCall] = []
     private(set) var feedbackCallCount = 0
@@ -1015,12 +1235,31 @@ private actor InboxCallRecorder {
 
     func setOpenItems(_ items: [JarvisInboxItem]) { openItems = items }
     func setDetail(id: String, detail: JarvisInboxItemDetail) { details[id] = detail }
+    func setCloseCopy(_ copy: Int) { closeCopy = copy }
+    func setNextCloseOverridePath(_ path: String?) { nextCloseOverridePath = path }
+    func setNextCloseGate(_ gate: AsyncGate?) { nextCloseGate = gate }
     func setNextDetailHold(detail: JarvisInboxItemDetail, gate: AsyncGate) {
         nextDetailHold = (detail, gate)
     }
+    func setNextListHold(items: [JarvisInboxItem], gate: AsyncGate) {
+        nextListHold = (items, gate)
+    }
+    func setNextListFailure(_ error: JarvisClientError) { nextListFailure = error }
+    func setNextFeedbackBehavior(_ behavior: FeedbackBehavior?) { nextFeedbackBehavior = behavior }
+    func setNextFeedbackGate(_ gate: AsyncGate?) { nextFeedbackGate = gate }
 
-    func fetchOpenItems() async throws -> [JarvisInboxItem] {
-        openItems
+    func fetchOpenItems(scope: JarvisInboxScope? = nil) async throws -> [JarvisInboxItem] {
+        if let held = nextListHold {
+            nextListHold = nil
+            await held.gate.enter()
+            return held.items
+        }
+        if let failure = nextListFailure {
+            nextListFailure = nil
+            throw failure
+        }
+        guard let scope else { return openItems }
+        return openItems.filter { $0.scope == scope }
     }
 
     func fetchDetail(id: String) async throws -> JarvisInboxItemDetail {
@@ -1037,13 +1276,26 @@ private actor InboxCallRecorder {
     }
 
     func close(id: String, expectedSha: String) async throws -> JarvisInboxItemUpdate {
+        if let gate = nextCloseGate {
+            nextCloseGate = nil
+            await gate.enter()
+        }
         closeCalls.append(CloseCall(id: id, expectedSha: expectedSha))
         openItems.removeAll { $0.id == id }
         guard let current = details[id] else {
             throw JarvisNotesClientError.invalidResponse
         }
+        let targetPath: String
+        if let overridePath = nextCloseOverridePath {
+            nextCloseOverridePath = nil
+            targetPath = overridePath
+        } else {
+            let fileName = String(current.path.dropFirst("Inbox/".count))
+            let stem = String(fileName.dropLast(".md".count))
+            targetPath = "Inbox/Closed/\(stem)\(closeCopy > 1 ? " \(closeCopy)" : "").md"
+        }
         let closedSummary = JarvisInboxItem(
-            id: current.id, path: current.path, title: current.title, excerpt: current.excerpt,
+            id: current.id, path: targetPath, title: current.title, excerpt: current.excerpt,
             scope: current.scope, date: current.date, closed: true, createdAt: current.createdAt,
             lastNudgedAt: current.lastNudgedAt, lastFeedback: current.lastFeedback,
             lastFeedbackAt: current.lastFeedbackAt
@@ -1053,7 +1305,25 @@ private actor InboxCallRecorder {
     }
 
     func feedback(id: String, rating: JarvisInboxFeedback, expectedSha: String) async throws -> JarvisInboxItemUpdate {
+        if let gate = nextFeedbackGate {
+            nextFeedbackGate = nil
+            await gate.enter()
+        }
         feedbackCallCount += 1
+        if let behavior = nextFeedbackBehavior {
+            nextFeedbackBehavior = nil
+            switch behavior {
+            case .successMissingSha(let summary):
+                if let index = openItems.firstIndex(where: { $0.id == id }) {
+                    openItems[index] = summary
+                }
+                return JarvisInboxItemUpdate(item: summary, sha: nil, content: nil)
+            case .conflict:
+                throw JarvisNotesClientError.inboxConflict
+            case .pathMismatch(let mismatched):
+                return JarvisInboxItemUpdate(item: mismatched, sha: expectedSha, content: "Moved")
+            }
+        }
         guard let current = details[id] else {
             throw JarvisNotesClientError.invalidResponse
         }
@@ -1062,6 +1332,9 @@ private actor InboxCallRecorder {
             scope: current.scope, date: current.date, closed: current.closed, createdAt: current.createdAt,
             lastNudgedAt: current.lastNudgedAt, lastFeedback: rating, lastFeedbackAt: "2026-04-20T10:00:00Z"
         )
+        if let index = openItems.firstIndex(where: { $0.id == id }) {
+            openItems[index] = updatedSummary
+        }
         details[id] = JarvisInboxItemDetail(summary: updatedSummary, sha: expectedSha, content: current.content)
         return JarvisInboxItemUpdate(item: updatedSummary, sha: expectedSha, content: current.content)
     }

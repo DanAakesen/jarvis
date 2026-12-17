@@ -212,7 +212,7 @@ final class JarvisClientTransportTests: XCTestCase {
         let closeBody: [String: Any] = [
             "item": [
                 "id": "abcdef01",
-                "path": "Inbox/Follow up.md",
+                "path": "Inbox/Closed/Follow up.md",
                 "title": "Follow up",
                 "excerpt": "Short note",
                 "closed": true,
@@ -246,6 +246,7 @@ final class JarvisClientTransportTests: XCTestCase {
 
         let closed = try await notes.closeInboxItem(id: "abcdef01", expectedSha: sha2)
         XCTAssertTrue(closed.item.closed)
+        XCTAssertEqual(closed.item.path, "Inbox/Closed/Follow up.md")
 
         do {
             _ = try await notes.inboxItem(id: "abcdef01")

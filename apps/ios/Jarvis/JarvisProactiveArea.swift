@@ -1665,7 +1665,7 @@ private struct JarvisProactiveInboxSection: View {
     private func openInboxCard(_ item: JarvisInboxItem) -> some View {
         let palette = design.palette
         let detail = model.details[item.id]
-        let isLoadingDetail = model.loadingDetailIDs.contains(item.id)
+        let isLoadingDetail = model.loadingDetailIDs.contains(item.id) || model.isLoadingItems
         let detailError = model.detailErrors[item.id]
         let busy = model.isBusy(item.id)
         let canClose = model.canClose(item)
