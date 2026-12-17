@@ -592,6 +592,75 @@ it('preserves per-watch feed receipts and distinct standing references across tw
   expect(q2Detail).toContain('(standing reference: https://example.net/)');
 });
 
+it('keeps ranking payload within 6000 chars with room for questions and gates addressed public watches when news is disabled', async () => {
+  const t = setup();
+  const area = createPiArea({ vault: t.vault });
+  const now = () => t.clock.t;
+  const proactive = createMemoryProactiveStore('owner');
+  await proactive.settings.patch({ sources: { notes: true, news: true, mail: true } });
+  const settings = () => proactive.settings.read();
+  const picture = createPicture({
+    area,
+    now,
+    settings,
+    fetch: async () => '<html><body>No feed</body></html>',
+  });
+  const watches = createWatches({ area, now, store: t.store, picture });
+
+  // Unrelated private standing watch in PI/Watches/*.md.
+  await watches.create({
+    title: 'Private standing note check',
+    text: 'Check local project status weekly',
+    nextLook: new Date(now().getTime() + hours(1)),
+  }, signal);
+
+  const reviewRun: PiBrainRun = { ...t.run(), reviewWatches: true };
+  withWakeReadEvidence(reviewRun, 'vault_read', { path: 'p0.md', sha: 'sha-p0', content: 'P0 priorities' }, now());
+  const addressed = await picture.reconcile(
+    'Public site watch',
+    { why: 'Track public dates', change: 'Dates posted', inferred: false, refs: ['p0.md'], stop: 'Done', address: 'https://example.net' },
+    'None yet',
+    new Date(now().getTime() + hours(1)),
+    reviewRun,
+    signal,
+  );
+  const privateDerived = await picture.reconcile(
+    'Private note derived watch',
+    { why: 'Track private note', change: 'Note updated', inferred: false, refs: ['p0.md'], stop: 'Done' },
+    'None yet',
+    new Date(now().getTime() + hours(1)),
+    reviewRun,
+    signal,
+  );
+
+  // Oversized priorities string cannot crowd out questions inside the 6000-char ranking payload.
+  const ranked = await watches.ranking('x'.repeat(10_000), signal);
+  expect(ranked.text.length).toBeLessThanOrEqual(6_000);
+  const parsed = JSON.parse(ranked.text) as { priorities: string; questions: Array<{ question: string }> };
+  expect(parsed.questions.map(q => q.question)).toContain('Public site watch');
+  expect(parsed.questions.map(q => q.question)).toContain('Private note derived watch');
+
+  // Disabling news hides addressed public watches, removes search_web guidance, and preserves private watches.
+  await proactive.settings.patch({ sources: { news: false } });
+  t.advance(hours(1) + 60_000);
+  const wake = await watches.sections(now(), signal);
+  expect(wake.due).toContain('Private standing note check');
+  expect(wake.due).toContain(privateDerived.id);
+  expect(wake.due).not.toContain(addressed.id);
+  expect(wake.sections.join('\n')).not.toContain('Public site watch');
+  expect(wake.sections.join('\n')).not.toContain('search_web');
+  expect(wake.sections.join('\n')).toContain('Private note derived watch');
+  expect(wake.sections.join('\n')).toContain('Private standing note check');
+
+  // told() refuses to record lastTold when a supporting source (news for addressed watch) is disabled.
+  await picture.told({
+    ...t.run('disabled-news-told'),
+    sent: [{ messageId: 'm-1', title: 'Update', text: 'Update', eventRefs: [`watch:${addressed.id}`] }],
+  }, signal);
+  await proactive.settings.patch({ sources: { news: true } });
+  expect((await picture.active(signal)).find(f => f.id === addressed.id)?.lastTold).toBeUndefined();
+});
+
 vi.mock('node:https', async importOriginal => ({ ...await importOriginal<typeof import('node:https')>(), request: vi.fn() }));
 
 it('stops discovery at a redirected private address before trying any fallback paths', async () => {

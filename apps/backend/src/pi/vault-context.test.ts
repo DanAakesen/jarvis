@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { VaultGraphFile, VaultSearchHit } from '../database/memory-store.js';
-import { createVaultPiContext } from './vault-context.js';
+import { createPiArea } from './area.js';
+import { memoryVault } from './brain/brain.testkit.js';
+import { selectBriefingItems } from './greeting-continuity.js';
+import { createMemoryPiStore } from './store.js';
+import { createVaultPiContext, formatVaultPrioritiesForRanking, P0_MAX_CHARACTERS, P0_PATH_SEARCH_LIMIT, parseVaultPriorities } from './vault-context.js';
+import { createWatches } from './watch/store.js';
 
 const at = new Date('2026-12-06T12:00:00Z');
 
@@ -27,7 +32,7 @@ describe('shared PI Vault context', () => {
     const rendered = await context.read(signal);
     expect(mapFiles).toHaveBeenCalledOnce();
     expect(mapFiles).toHaveBeenLastCalledWith(80, signal);
-    expect(searchByPath).toHaveBeenCalledWith('p0.md', 4, signal);
+    expect(searchByPath).toHaveBeenCalledWith('p0.md', P0_PATH_SEARCH_LIMIT, signal);
     expect(searchByPath).toHaveBeenCalledWith('PI/Notes/Vault map.md', 1, expect.any(AbortSignal));
     expect(rendered.indexOf('Projects/Jarvis.md')).toBeLessThan(rendered.indexOf('Prioritize Jarvis'));
     expect(rendered).toContain('Repositories');
@@ -55,5 +60,50 @@ describe('shared PI Vault context', () => {
     }]);
     const context = createVaultPiContext({ mapFiles: vi.fn(async () => []), searchByPath });
     expect(await context.read(new AbortController().signal)).toBe('');
+  });
+
+  it('keeps late priorities reachable for greeting selection and priority scoring across >4 headings and >1500 chars', async () => {
+    const longOpening = `- Primary opening milestone with extensive notes: ${'detail '.repeat(140)}`;
+    const hits: VaultSearchHit[] = [
+      { path: 'p0.md', heading: 'Section 1', content: longOpening },
+      { path: 'p0.md', heading: 'Section 1', content: `- Additional opening sub-notes: ${'extra '.repeat(120)}` },
+      { path: 'p0.md', heading: 'Section 2', content: '- Second priority deliverable scheduled for Tuesday.\n- Keep budget review current.' },
+      { path: 'p0.md', heading: 'Section 3', content: '- Third priority coordination with infrastructure lead.' },
+      { path: 'p0.md', heading: 'Section 4', content: '- Fourth priority quarterly milestone check.' },
+      { path: 'p0.md', heading: 'Section 5', content: '- Fifth priority renew annual certification before Friday.' },
+      { path: 'p0.md', heading: 'Section 6', content: '- Late priority marker 6B: confirm autumn travel booking.' },
+      { path: 'p0.md', heading: 'Secret Section', content: 'My api_key=sk-secret1234567890 must never leak.' },
+    ];
+    expect(hits.reduce((sum, hit) => sum + hit.content.length, 0)).toBeGreaterThan(P0_MAX_CHARACTERS);
+
+    const searchByPath = vi.fn(async (path: string, limit: number) =>
+      path === 'p0.md' ? hits.slice(0, limit) : []);
+    const context = createVaultPiContext({ mapFiles: vi.fn(async () => []), searchByPath });
+    const signal = new AbortController().signal;
+
+    const rendered = await context.read(signal, { curatedMap: false });
+    expect(searchByPath).toHaveBeenCalledWith('p0.md', 20, signal);
+    const sections = parseVaultPriorities(rendered);
+    expect(sections.map(section => section.heading)).toEqual([
+      'Section 1', 'Section 2', 'Section 3', 'Section 4', 'Section 5', 'Section 6',
+    ]);
+    expect(sections.reduce((sum, section) => sum + section.content.length, 0)).toBeLessThanOrEqual(P0_MAX_CHARACTERS);
+    expect(rendered).not.toContain('sk-secret1234567890');
+
+    // Greeting priority extraction reaches the late heading despite the long opening section.
+    const greeting = selectBriefingItems({ situation: null, nowFeed: null, vaultContext: rendered, now: at });
+    expect(greeting.items.some(item => item.kind === 'priority' && item.text.includes('Late priority marker 6B'))).toBe(true);
+    expect(greeting.items.some(item => item.kind === 'priority' && item.text.includes('Fifth priority renew annual certification'))).toBe(true);
+
+    // Priority scoring formatter shares the same sanitized per-section bound and fits inside watches.ranking().
+    const rankingPriorities = formatVaultPrioritiesForRanking(hits);
+    expect(rankingPriorities.length).toBeLessThanOrEqual(P0_MAX_CHARACTERS);
+    expect(rankingPriorities).toContain('Late priority marker 6B');
+    expect(rankingPriorities).not.toContain('sk-secret1234567890');
+
+    const watches = createWatches({ area: createPiArea({ vault: memoryVault() }), store: createMemoryPiStore(() => at), now: () => at });
+    const ranked = await watches.ranking(rankingPriorities, signal);
+    expect(ranked.text.length).toBeLessThanOrEqual(6_000);
+    expect(ranked.text).toContain('Late priority marker 6B');
   });
 });

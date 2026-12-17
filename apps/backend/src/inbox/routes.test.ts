@@ -76,6 +76,15 @@ function memoryIndexStore(now: () => Date): InboxIndexStore & { rows: Map<string
     },
     async upsertMany(values, signal) { for (const value of values) await store.upsert(value, signal); },
     async remove(ids) { for (const id of ids) rows.delete(id); },
+    async removeIfUnchanged(itemId, match) {
+      const row = rows.get(itemId);
+      if (!row) return false;
+      if (row.path !== match.path || row.sha !== match.sha) return false;
+      if (row.lastNudgedAt !== null || row.lastNudgeItemId !== null) return false;
+      if (row.lastFeedback !== match.lastFeedback || row.lastFeedbackAt?.getTime() !== match.lastFeedbackAt.getTime()) return false;
+      rows.delete(itemId);
+      return true;
+    },
     async markNudged(itemId, at, _signal, nudgeItemId) {
       const row = rows.get(itemId);
       if (!row) return false;
@@ -869,5 +878,72 @@ describe('inbox owner inspect, close, and feedback routes', () => {
     });
     expect(closedRace.statusCode).toBe(409);
     expect(indexStore!.rows.has('baddcafe')).toBe(false);
+    // Trail was never mutated before the rollback.
+    expect(files.get('Inbox/Closed/2026-11-14 Legacy raced.md')).toBe(racedNote);
+    indexStore!.setFeedback = originalSetFeedback;
+
+    // SQL commit failure (409/503) leaves note trail untouched; retry writes the trail once with no duplicate.
+    const retryNote = '# Retry item\n\nBody\n\n<!-- jarvis-inbox:dead0001 -->\n';
+    const retryPath = 'Inbox/2026-11-05 Retry item.md';
+    files.set(retryPath, retryNote);
+    await indexStore!.upsert({ itemId: 'dead0001', path: retryPath, sha: blobSha(retryNote) }, new AbortController().signal);
+    indexStore!.setFeedback = async () => { throw new Error('sql unavailable'); };
+    const failedCommit = await app.inject({
+      method: 'POST', url: '/inbox/items/dead0001/feedback', headers,
+      payload: { rating: 'up', expectedSha: blobSha(retryNote) },
+    });
+    expect(failedCommit.statusCode).toBe(503);
+    expect(files.get(retryPath)).toBe(retryNote);
+
+    indexStore!.setFeedback = originalSetFeedback;
+    const retried = await app.inject({
+      method: 'POST', url: '/inbox/items/dead0001/feedback', headers,
+      payload: { rating: 'up', expectedSha: blobSha(retryNote) },
+    });
+    expect(retried.statusCode).toBe(200);
+    expect(files.get(retryPath)?.match(/thumbs up/gu)).toHaveLength(1);
+    expect(retried.json().item).not.toHaveProperty('createdAt');
+
+    // Concurrent note edit after SQL commit: best-effort trail honors expectedSha, never overwrites later edit, and returns 200.
+    const editedNote = '# Edit race\n\nOriginal\n\n<!-- jarvis-inbox:dead0002 -->\n';
+    const editedPath = 'Inbox/2026-11-06 Edit race.md';
+    files.set(editedPath, editedNote);
+    await indexStore!.upsert({ itemId: 'dead0002', path: editedPath, sha: blobSha(editedNote) }, new AbortController().signal);
+    const laterEdit = '# Edit race\n\nOwner edited while rating\n\n<!-- jarvis-inbox:dead0002 -->\n';
+    indexStore!.setFeedback = async (itemId, feedback, ts, signal, opts) => {
+      const saved = await originalSetFeedback(itemId, feedback, ts, signal, opts);
+      if (itemId === 'dead0002' && opts?.detachNudgeCard === true) files.set(editedPath, laterEdit);
+      return saved;
+    };
+    const editRaceRes = await app.inject({
+      method: 'POST', url: '/inbox/items/dead0002/feedback', headers,
+      payload: { rating: 'down', expectedSha: blobSha(editedNote) },
+    });
+    indexStore!.setFeedback = originalSetFeedback;
+    expect(editRaceRes.statusCode).toBe(200);
+    expect(files.get(editedPath)).toBe(laterEdit);
+    expect(editRaceRes.json().item).toMatchObject({ id: 'dead0002', lastFeedback: 'down', sha: blobSha(laterEdit) });
+
+    // createIfMissing liveness check: if another request updates the row before cleanup, guarded removeIfUnchanged preserves the newer row.
+    const guardedNote = '# Guarded cleanup\n\nBody\n\n<!-- jarvis-inbox:dead0003 -->\n';
+    const guardedPath = 'Inbox/2026-11-07 Guarded cleanup.md';
+    files.set(guardedPath, guardedNote);
+    indexStore!.setFeedback = async (itemId, feedback, ts, signal, opts) => {
+      const saved = await originalSetFeedback(itemId, feedback, ts, signal, opts);
+      if (itemId === 'dead0003') {
+        files.delete(guardedPath);
+        // Simulate a newer concurrent update winning the row before cleanup runs.
+        const current = indexStore!.rows.get('dead0003')!;
+        indexStore!.rows.set('dead0003', { ...current, lastFeedback: 'up', lastFeedbackAt: new Date(ts.getTime() + 1_000) });
+      }
+      return saved;
+    };
+    const guardedClose = await app.inject({
+      method: 'POST', url: '/inbox/items/dead0003/feedback', headers,
+      payload: { rating: 'down', expectedSha: blobSha(guardedNote) },
+    });
+    indexStore!.setFeedback = originalSetFeedback;
+    expect(guardedClose.statusCode).toBe(409);
+    expect(indexStore!.rows.get('dead0003')?.lastFeedback).toBe('up');
   });
 });

@@ -32,6 +32,7 @@ import type { PiProactiveEvidence } from '../store.js';
 import { shouldRedact } from '../../vault/index.js';
 import { MAX_WAKE_EVENTS } from './wake.js';
 import type { createXFindingDelivery } from '../../proactive/x-watch-delivery.js';
+import { picturePath } from '../watch/picture.js';
 
 const noteName = /^[^/\\:*?"<>|#%^[\]\p{Cc}\p{Cf}.][^/\\:*?"<>|#%^[\]\p{Cc}\p{Cf}]{0,95}$/u;
 
@@ -431,15 +432,27 @@ export function createBrainTools(options: {
         if (canonicalEvidence.length === 0) {
           return refuse('no_evidence', `A proactive message needs exact evidence: cite the waking event in eventIds, or a tuple copied from a read result. ${correctAndRetry}`);
         }
+        const extraWatchSources: SourceId[] = [];
         for (const event of brain.watchChanges ?? []) {
-          const cited = canonicalEvidence.some(e => e.origin === 'event' && e.ref === event.id);
-          if (!cited) continue;
+          const citedEntry = canonicalEvidence.find(e => e.origin === 'event' && e.ref === event.id);
+          if (!citedEntry) continue;
           const link = brain.readChanges?.get(event.id);
           if (!link || !text.includes(link)) return refuse('no_evidence', 'Read watch_list with eventIds first and include its exact source link.');
-          if (options.picture && !(await options.picture.active(signal)).some(f => f.id === event.detail.watchId))
-            return refuse('source_off_since', 'The watch has stopped.');
+          const watchId = typeof event.detail.watchId === 'string' ? event.detail.watchId : '';
+          if (!watchId || !options.picture) return refuse('source_off_since', 'The watch could not be verified.');
+          const check = await options.picture.verifyCitation(watchId, citedEntry.verifiedAt, signal, statusBySource);
+          if (!check.ok) return refuse(check.code === 'unavailable' ? 'source_off_since' : check.code, check.reason);
+          extraWatchSources.push(...check.sources);
         }
-        const declaredSources = [...new Set(canonicalEvidence.map(({ source }) => source as SourceId))];
+        for (const entry of canonicalEvidence) {
+          if (entry.origin !== 'event' || entry.identity !== picturePath || !entry.ref?.startsWith('watch:')) continue;
+          const watchId = entry.ref.slice('watch:'.length);
+          if (!options.picture) return refuse('source_off_since', 'The derived watch could not be verified.');
+          const check = await options.picture.verifyCitation(watchId, entry.verifiedAt, signal, statusBySource);
+          if (!check.ok) return refuse(check.code === 'unavailable' ? 'source_off_since' : check.code, check.reason);
+          extraWatchSources.push(...check.sources);
+        }
+        const declaredSources = [...new Set([...canonicalEvidence.map(({ source }) => source as SourceId), ...extraWatchSources])];
         if (canonicalEvidence.some(entry => entry.xDelivery === 'inbox_only')) {
           return refuse('x_inbox_only', 'The owner selected Inbox for this watched X post. Add the finding to its Inbox item.');
         }

@@ -38,7 +38,7 @@ async function query<T>(request: sql.Request, statement: string, signal: AbortSi
 }
 
 /** SQL reservations, nudge state and feedback keyed by the stable Inbox item ID. */
-export function createInboxIndexStore(pool: sql.ConnectionPool): InboxIndexStore {
+export function createInboxIndexStore(pool: sql.ConnectionPool): InboxIndexStore & Required<Pick<InboxIndexStore, 'removeIfUnchanged'>> {
   return {
     async all(signal) {
       const result = await query<Row>(databaseReadRequest(pool),
@@ -120,6 +120,23 @@ export function createInboxIndexStore(pool: sql.ConnectionPool): InboxIndexStore
       if (itemIds.length === 0) return;
       await query(pool.request().input('ids', sql.NVarChar(sql.MAX), JSON.stringify(itemIds)),
         `DELETE FROM dbo.inbox_items WHERE item_id IN (SELECT value FROM OPENJSON(@ids));`, signal);
+    },
+    async removeIfUnchanged(itemId, match, signal) {
+      const result = await query(pool.request()
+        .input('id', sql.VarChar(32), itemId)
+        .input('path', sql.NVarChar(260), match.path)
+        .input('sha', sql.Char(40), match.sha)
+        .input('feedback', sql.VarChar(4), match.lastFeedback)
+        .input('at', sql.DateTime2(7), match.lastFeedbackAt), `
+        DELETE FROM dbo.inbox_items WITH (UPDLOCK, HOLDLOCK)
+          WHERE item_id=@id
+            AND path=@path
+            AND sha=@sha
+            AND last_nudged_at IS NULL
+            AND last_nudge_item_id IS NULL
+            AND last_feedback=@feedback
+            AND last_feedback_at=@at;`, signal);
+      return result.rowsAffected[0] === 1;
     },
     async markNudged(itemId, at, signal, nudgeItemId) {
       const result = await query(pool.request()

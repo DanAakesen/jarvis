@@ -33,6 +33,13 @@ export interface InboxIndexRow {
   readonly createdAt: Date;
 }
 
+export interface GuardedRemoveMatch {
+  readonly path: string;
+  readonly sha: string;
+  readonly lastFeedback: InboxFeedback;
+  readonly lastFeedbackAt: Date;
+}
+
 export interface InboxIndexStore {
   all(signal: AbortSignal): Promise<InboxIndexRow[]>;
   get(itemId: string, signal: AbortSignal): Promise<InboxIndexRow | null>;
@@ -49,6 +56,8 @@ export interface InboxIndexStore {
     signal: AbortSignal,
   ): Promise<void>;
   remove(itemIds: readonly string[], signal: AbortSignal): Promise<void>;
+  /** Deletes a row only when it still matches the exact newly-created feedback snapshot, never deleting a newer row. */
+  removeIfUnchanged?(itemId: string, match: GuardedRemoveMatch, signal: AbortSignal): Promise<boolean>;
   markNudged(itemId: string, at: Date, signal: AbortSignal, nudgeItemId?: string): Promise<boolean>;
   setFeedback(
     itemId: string,
@@ -198,6 +207,9 @@ export function createInboxIndex(options: {
     rows: (signal: AbortSignal) => store.all(signal),
     /** Called after the store closes a note, so a closed item stops being tracked straight away. */
     forget: (itemId: string, signal: AbortSignal) => store.remove([itemId], signal),
+    /** Rolls back a newly-created feedback row only if no concurrent write changed it. */
+    forgetIfUnchanged: (itemId: string, match: GuardedRemoveMatch, signal: AbortSignal) =>
+      store.removeIfUnchanged ? store.removeIfUnchanged(itemId, match, signal) : Promise.resolve(false),
   };
 }
 

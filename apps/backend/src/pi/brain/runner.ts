@@ -1,5 +1,5 @@
 import { jobQueue } from './job.js';
-import { isWatchChange } from '../watch/picture.js';
+import { isWatchChange, picturePath, type WatchPicture } from '../watch/picture.js';
 import { randomUUID } from 'node:crypto';
 import type { XWatchlist } from '@jarvis/contracts';
 import {
@@ -203,7 +203,7 @@ interface WatchContext {
 export interface BrainOptions {
   readonly queue: EventQueueStore;
   readonly gateway: Pick<PiGateway, 'runBrain'>;
-  readonly proactive: Pick<ProactiveStore, 'settings' | 'spend' | 'runs' | 'items'>;
+  readonly proactive: Pick<ProactiveStore, 'settings' | 'spend' | 'runs' | 'items'> & Partial<Pick<ProactiveStore, 'sources'>>;
   readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns' | 'recentOutreach' | 'recordTurnDelivery'>>;
   readonly comms: BrainComms;
   readonly actionReceipts?: PiActionReceiptStore | undefined;
@@ -236,6 +236,7 @@ export interface BrainOptions {
   readonly logger?: { info?: (data: LogFields, message: string) => void; warn?: (data: LogFields, message: string) => void } | undefined;
   /** Sections a wake carries besides events, such as open watches that are due. */
   readonly extras?: {
+    readonly picture?: WatchPicture | undefined;
     /** When something besides the queue is due, so the wake is not missed. */
     nextDueAt(signal: AbortSignal): Promise<Date | null>;
     sections(now: Date, signal: AbortSignal): Promise<WatchContext>;
@@ -1453,11 +1454,33 @@ export function createBrain(options: BrainOptions) {
             notificationBody: safeProactiveNotificationBody(message.text) ?? 'Open Chat for details.' } : undefined;
         try {
           if (cited.length || citedWatchEvidence.length) {
-            const latest = await proactive.settings.read();
+            const [latest, sourceStatuses] = await Promise.all([
+              proactive.settings.read(),
+              proactive.sources ? proactive.sources.list() : Promise.resolve([]),
+            ]);
+            const statusBySource = new Map(sourceStatuses.map(status => [status.id, status]));
             if (latest.paused ||
                 cited.some(e => eventSourceSwitches(e).some(source => !latest.sources[source])) ||
                 citedWatchEvidence.some(e => !latest.sources[e.source as SourceId]))
               throw new Error('Supporting source disabled');
+            for (const e of cited) {
+              if (!isWatchChange(e)) continue;
+              const watchId = typeof e.detail.watchId === 'string' ? e.detail.watchId : '';
+              if (!watchId || !options.extras?.picture) throw new Error('Supporting watch unavailable');
+              const check = await options.extras.picture.verifyCitation(watchId, e.receivedAt.toISOString(), signal, statusBySource);
+              if (!check.ok) throw new Error(check.reason);
+            }
+            for (const entry of citedWatchEvidence) {
+              const invalidatedAt = statusBySource.get(entry.source as SourceId)?.invalidatedAt;
+              if (invalidatedAt && Date.parse(entry.verifiedAt) <= Date.parse(invalidatedAt)) {
+                throw new Error('Supporting source switched off since verification');
+              }
+              if (entry.identity !== picturePath || !entry.ref?.startsWith('watch:')) continue;
+              const watchId = entry.ref.slice('watch:'.length);
+              if (!options.extras?.picture) throw new Error('Supporting watch unavailable');
+              const check = await options.extras.picture.verifyCitation(watchId, entry.verifiedAt, signal, statusBySource);
+              if (!check.ok) throw new Error(check.reason);
+            }
           }
           if (withActions) {
             try {

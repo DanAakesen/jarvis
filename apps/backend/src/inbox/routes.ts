@@ -5,7 +5,7 @@ import {
 } from '../auth/inbox-capture-credential.js';
 import { createInboxCapture, MAX_RAW_CAPTURE_CHARACTERS, captureSources } from './capture.js';
 import type { InboxFeedback, InboxIndex } from './item-index.js';
-import { InboxError, appendTrail, type InboxScope } from './note.js';
+import { InboxError, appendTrail, trailDay, withoutIdComment, type InboxScope } from './note.js';
 import { itemSummary } from './module.js';
 import type { InboxItem, InboxStore } from './store.js';
 
@@ -289,26 +289,11 @@ export function createInboxRoutes(options: {
           return reply.code(409).send({ error: 'Newer feedback is already recorded for this inbox item.' });
         }
         const rating = body.rating;
-        const line = existing?.lastFeedback ? `changed the thumb to ${rating}` : `thumbs ${rating}`;
-        const updated = existing?.lastFeedback === rating
-          ? item
-          : await options.store.replace(
-            item.path,
-            appendTrail(item.content, line, at, item.id),
-            body.expectedSha,
-            signal,
-          );
         const createIfMissing = existing === null;
-        if (createIfMissing) {
-          const live = await options.store.read(updated.path, signal);
-          if (!live || live.closed || live.sha !== updated.sha) {
-            return reply.code(409).send({ error: 'The inbox item changed or was closed before feedback was saved. Read it again.' });
-          }
-        }
-        const saved = await options.index.setFeedback(updated.id, rating, at, signal, {
+        const saved = await options.index.setFeedback(item.id, rating, at, signal, {
           detachNudgeCard: true,
-          path: updated.path,
-          sha: updated.sha,
+          path: item.path,
+          sha: item.sha,
           expectedFeedback: existing?.lastFeedback ?? null,
           expectedFeedbackAt: existing?.lastFeedbackAt ?? null,
           createIfMissing,
@@ -316,21 +301,55 @@ export function createInboxRoutes(options: {
         if (!saved) {
           return reply.code(409).send({ error: 'The inbox item changed, was closed, or already has newer feedback. Read it again.' });
         }
+        const createdMatch = { path: item.path, sha: item.sha, lastFeedback: rating, lastFeedbackAt: at } as const;
         if (createIfMissing) {
-          const stillLive = await bestEffort(() => options.store.read(updated.path, signal), request);
-          if (stillLive !== undefined && (!stillLive || stillLive.closed)) {
-            await bestEffort(() => options.index!.forget(updated.id, signal), request);
+          let stillLive: InboxItem | null;
+          try {
+            stillLive = await options.store.read(item.path, signal);
+          } catch (error) {
+            await bestEffort(() => options.index!.forgetIfUnchanged(item.id, createdMatch, signal), request);
+            throw error;
+          }
+          if (!stillLive || stillLive.closed) {
+            await bestEffort(() => options.index!.forgetIfUnchanged(item.id, createdMatch, signal), request);
             return reply.code(409).send({ error: 'The inbox item was closed before feedback completed. Read it again.' });
           }
         }
-        const row = await bestEffort(() => options.index!.get(updated.id, signal), request);
+        // SQL feedback is now authoritative. Update the note trail best-effort using expectedSha so
+        // concurrent edits are never overwritten and transient vault failures never report false failure.
+        let finalItem: InboxItem = item;
+        if (existing?.lastFeedback !== rating) {
+          const line = existing?.lastFeedback ? `changed the thumb to ${rating}` : `thumbs ${rating}`;
+          const trailed = await bestEffort(async () => {
+            const nextContent = appendTrail(item.content, line, at, item.id);
+            const expectedLine = `- ${trailDay(at)}: ${line}`;
+            if (withoutIdComment(item.content).trimEnd().endsWith(`\n${expectedLine}`)) return item;
+            return options.store.replace(item.path, nextContent, body.expectedSha, signal);
+          }, request);
+          if (trailed) {
+            finalItem = trailed;
+            if (trailed.sha !== item.sha) {
+              await bestEffort(() => options.index!.setFeedback(trailed.id, rating, at, signal, {
+                path: trailed.path,
+                sha: trailed.sha,
+                expectedFeedback: rating,
+                expectedFeedbackAt: at,
+                createIfMissing: false,
+              }), request);
+            }
+          } else {
+            const latest = await bestEffort(() => options.store.read(item.path, signal), request);
+            if (latest && !latest.closed) finalItem = latest;
+          }
+        }
+        const row = await bestEffort(() => options.index!.get(finalItem.id, signal), request);
         const summaryRow = row ?? {
           createdAt: existing?.createdAt ?? null,
           lastNudgedAt: existing?.lastNudgedAt ?? null,
           lastFeedback: rating,
           lastFeedbackAt: at,
         };
-        return { item: { ...itemSummary(updated, summaryRow), sha: updated.sha, content: updated.content } };
+        return { item: { ...itemSummary(finalItem, summaryRow), sha: finalItem.sha, content: finalItem.content } };
       } catch (error) {
         return handleItemError(error, 'inbox_feedback', request, reply);
       }
