@@ -1298,7 +1298,9 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
   }, 15_000);
 
   it('records an arbitrary successful write object as unknown, a positive marker as changed, and binds the call to its text (#2611 R1)', async () => {
-    const write = counting('vault_task_create', { defaultEffect: 'action' }, run => (run === 1 ? { path: 'notes/a.md' } : { path: 'notes/a.md', changed: true }));
+    const write = counting('vault_task_create', { defaultEffect: 'action' }, run => (run === 1
+      ? { id: 'task_1', path: 'notes/a.md', text: 'Reviewed text' }
+      : { id: 'task_1', path: 'notes/a.md', text: 'Reviewed text', commit: 'abc123' }));
     const { registry, tool } = setup([], { tools: [write.tool] });
     const grant = open(registry);
     grant.discovered.add('vault_task_create');
@@ -1306,10 +1308,10 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     await tool('call_tool', call(grant.turn, 'vault_task_create', { text: 'Reviewed text', note: 'other' }), as('w-2'));
     const digest = createHash('sha256').update('Reviewed text').digest('hex');
     expect(grant.writeOutcomes).toMatchObject([
-      { tool: 'vault_task_create', outcome: 'ok', changed: false, outcomeUnknown: true, targetIds: ['notes/a.md'] },
-      { tool: 'vault_task_create', outcome: 'ok', changed: true },
+      { tool: 'vault_task_create', outcome: 'ok', changed: false, outcomeUnknown: true, targetIds: ['task_1'] },
+      { tool: 'vault_task_create', outcome: 'ok', changed: true, targetIds: ['task_1'] },
     ]);
-    // Only the argument the tool persists is digested; the same text in another argument (note) is not content.
+    // Only the text the tool reports as stored is digested; the same text in another argument (note) is not content.
     expect(grant.writeOutcomes.every(outcome => outcome.contentDigests?.text === digest && !('note' in (outcome.contentDigests ?? {})))).toBe(true);
   }, 15_000);
 

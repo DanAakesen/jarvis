@@ -83,12 +83,13 @@ function receiptMatchesDraftWrite(
   field: UiNavigationEditableField,
   targetRef: string | undefined,
   receipt: PiTurnWriteOutcome,
+  anyTarget = false,
 ): boolean {
   if (receipt.effect === 'read') return false;
   const binding = draftWriteBinding(field, receipt.tool);
   if (!binding) return false;
   if (binding.operations && (!receipt.operation || !binding.operations.includes(receipt.operation))) return false;
-  return matchesStagedTargetRef(targetRef, receipt.targetIds);
+  return anyTarget || matchesStagedTargetRef(targetRef, receipt.targetIds);
 }
 
 /** The reviewed text must be in an argument this tool persists for this field, not merely anywhere in the call. */
@@ -2043,6 +2044,10 @@ export class UiNavigationBroker {
       settlement = 'committed';
     } else if (matching.some((receipt) => receipt.outcomeUnknown === true || wrote(receipt))) {
       // A write to the target that does not carry the reviewed text, or whose result is unclear, is never a commit and never retried blindly.
+      settlement = 'uncertain';
+    } else if (receipts.some((receipt) => receiptMatchesDraftWrite(record.field, record.targetRef, receipt, true) &&
+      wrote(receipt) && bound(receipt))) {
+      // The reviewed text was stored, but the tool reports another record: the staged one is not shown to be saved.
       settlement = 'uncertain';
     } else if (!options.turnCompleted) {
       // An interrupted turn may have dispatched a write whose receipt is not recorded yet.

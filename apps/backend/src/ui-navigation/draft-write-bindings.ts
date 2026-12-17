@@ -34,24 +34,13 @@ export const DRAFT_WRITE_BINDINGS: Readonly<Record<UiNavigationEditableField, Re
   calendar_title: { calendar_create_event: bind(['subject']), calendar_update_event: bind(['title']) },
   calendar_location: { calendar_create_event: bind(['location']), calendar_update_event: bind(['location']) },
   calendar_notes: { calendar_create_event: bind(['description']), calendar_update_event: bind(['description']) },
-  reminder_title: { owner_reminders: bind(['task'], ['create', 'update']) },
+  // Only `create` stores the title (the named vault task's own text); update and snooze change the schedule alone.
+  reminder_title: { owner_reminders: bind(['task'], ['create']) },
   reminder_notes: {},
   outreach_feedback_note: {},
   factory_merge_rules: { update_project: bind(['merge_rules']) },
   reply_draft: { mail_update_draft: bind(['body']), mail_draft_reply: bind(['replyBody']) },
 };
-
-const CONTENT_ARGUMENTS_BY_TOOL: ReadonlyMap<string, readonly string[]> = (() => {
-  const byTool = new Map<string, Set<string>>();
-  for (const tools of Object.values(DRAFT_WRITE_BINDINGS)) {
-    for (const [tool, binding] of Object.entries(tools)) {
-      const keys = byTool.get(tool) ?? new Set<string>();
-      for (const key of binding.content) keys.add(key.split('#')[0]!);
-      byTool.set(tool, keys);
-    }
-  }
-  return new Map([...byTool].map(([tool, keys]) => [tool, [...keys]]));
-})();
 
 const MAX_DIGESTED_CHARACTERS = 65_536;
 
@@ -71,22 +60,96 @@ function contentVariants(key: string, value: string, into: Record<string, string
   if (body) into[`${key}#body`] = draftContentDigest(body);
 }
 
+interface PersistedWrite {
+  /** The one record the write changed. Undefined when the tool did not report it, which matches no staged target. */
+  readonly target?: unknown;
+  /** The text the tool stored, keyed by the content names of its binding. */
+  readonly content: Readonly<Record<string, unknown>>;
+}
+
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+  typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+
+function idText(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed.length > 0 && trimmed.length <= 256 ? trimmed : undefined;
+  }
+  return typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : undefined;
+}
+
 /**
- * Digests of the persisted-content arguments of a supported draft tool, keyed by argument name (with `#title` and `#body`
- * for the parts of a Markdown document); undefined for any tool that can persist no draft field.
+ * What each supported tool really persisted. `result` is the tool's own success payload, so the target is the record it
+ * says it changed and the text is what it says it stored; without one (a refused or failed call) only the requested
+ * target and text are known, which can describe an uncertain write but never a committed one. Arguments are used for a
+ * target or text only where the tool writes exactly that argument to exactly that place.
  */
-export function draftWriteContentDigests(
+const PERSISTED_WRITES: Readonly<Record<string, (args: Record<string, unknown>, result: Record<string, unknown> | undefined) => PersistedWrite>> = {
+  memory_remember: (a, r) => ({ target: r?.id, content: { content: a.content } }),
+  // A correction changes the memory it names in place; any other id, or a key that looks like one, is not that memory.
+  memory_correct: (a, r) => ({
+    target: r ? (idText(r.id) !== undefined && idText(r.id) === idText(a.memoryId) ? r.id : undefined) : a.memoryId,
+    content: { content: a.content },
+  }),
+  // The profile has no record id; each text counts only if the result lists its section as updated.
+  update_profile: (a, r) => {
+    const updated = Array.isArray(r?.updated) ? r.updated : undefined;
+    return { content: {
+      aboutMe: !r || updated?.includes('About me') ? a.aboutMe : undefined,
+      soul: !r || updated?.includes('Soul') ? a.soul : undefined,
+    } };
+  },
+  vault_write: (a, r) => ({ target: r ? r.path : a.path, content: { content: a.content, append: a.append } }),
+  vault_task_create: (a, r) => ({ target: r?.id, content: r ? { text: r.text, notes: r.notes } : { text: a.text, notes: a.notes } }),
+  // A schedule-only edit resends the existing text, so the stored text is the truth, not newText.
+  vault_task_edit: (a, r) => ({ target: r?.id, content: r ? { newText: r.text, notes: r.notes } : { newText: a.newText, notes: a.notes } }),
+  // An existing entry found again by its mail thread is returned without a write.
+  calendar_create_event: (a, r) => ({
+    target: r?.eventId,
+    content: r?.resumed === true ? {} : { subject: a.subject, location: a.location, description: a.description },
+  }),
+  // eventId in the result is the event actually patched: a series edit of one occurrence patches its master.
+  calendar_update_event: (a, r) => ({ target: r?.eventId, content: { title: a.title, location: a.location, description: a.description } }),
+  // Only creating stores a title, and it stores the named task's own text; update and snooze move the schedule.
+  owner_reminders: (_a, r) => {
+    const reminder = asRecord(r?.reminder);
+    return { target: reminder?.id, content: { task: reminder?.task } };
+  },
+  update_project: (a, r) => ({
+    target: r ? (idText(r.id) !== undefined && idText(r.id) === idText(a.projectId) ? r.id : undefined) : a.projectId,
+    content: { merge_rules: a.merge_rules },
+  }),
+  mail_update_draft: (a) => ({ target: a.draftId, content: { body: a.body } }),
+  mail_draft_reply: (a) => ({ target: a.messageId, content: { replyBody: a.replyBody } }),
+};
+
+export interface PersistedDraftWrite {
+  readonly targetIds?: readonly string[];
+  readonly contentDigests?: Readonly<Record<string, string>>;
+}
+
+/**
+ * The authoritative target and content digests of one call of a draft-capable tool (keyed by content name, with `#title`
+ * and `#body` for the parts of a Markdown document); undefined for any tool that can persist no draft field.
+ */
+export function persistedDraftWrite(
   tool: string,
   args: Record<string, unknown>,
-): Readonly<Record<string, string>> | undefined {
-  const keys = CONTENT_ARGUMENTS_BY_TOOL.get(tool);
-  if (!keys) return undefined;
+  outcome: 'ok' | 'refused' | 'error',
+  result?: unknown,
+): PersistedDraftWrite | undefined {
+  const extract = Object.hasOwn(PERSISTED_WRITES, tool) ? PERSISTED_WRITES[tool] : undefined;
+  if (!extract) return undefined;
+  const persisted = extract(args, outcome === 'ok' ? asRecord(result) ?? {} : undefined);
+  const target = idText(persisted.target);
   const digests: Record<string, string> = {};
-  for (const key of keys) {
-    const value = args[key];
+  for (const [key, value] of Object.entries(persisted.content)) {
     if (typeof value === 'string') contentVariants(key, value, digests);
   }
-  return Object.keys(digests).length > 0 ? digests : undefined;
+  return {
+    ...(target ? { targetIds: [target] } : {}),
+    ...(Object.keys(digests).length > 0 ? { contentDigests: digests } : {}),
+  };
 }
 
 export function draftWriteBinding(field: UiNavigationEditableField, tool: string): DraftWriteBinding | undefined {

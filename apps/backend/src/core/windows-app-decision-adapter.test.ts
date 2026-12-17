@@ -74,6 +74,11 @@ const OWNER_ID = '00000000-0000-4000-8000-000000000001';
 const CLIENT_ID = '11111111-1111-4111-8111-111111111111';
 const OWNER_ZONE = 'Europe/Copenhagen';
 
+/** The owner's calendar day for a stored health record; production resolves "today" in the owner zone, not UTC. */
+function ownerDateKey(at: Date = new Date()): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: OWNER_ZONE, year: 'numeric', month: '2-digit', day: '2-digit' }).format(at);
+}
+
 function makeHealthQueryPayload(
   items: readonly Record<string, unknown>[],
   options: {
@@ -3889,7 +3894,7 @@ describe('windows-app-decision-adapter', () => {
         description: 'Health query stub',
         inputSchema: { type: 'object', properties: {} },
         execute: async () =>
-          makeHealthQueryPayload([{ metric_date: new Date().toISOString().slice(0, 10), value: options.stepsToday ?? 8420 }]),
+          makeHealthQueryPayload([{ metric_date: ownerDateKey(), value: options.stepsToday ?? 8420 }]),
       };
 
       const browserAgent = createBrowserAgent(
@@ -11913,7 +11918,7 @@ describe('windows-app-decision-adapter', () => {
         moduleId: 'health',
         description: 'Health query',
         inputSchema: { type: 'object', properties: {} },
-        execute: async () => makeHealthQueryPayload([{ metric_date: new Date().toISOString().slice(0, 10), value: 7840 }]),
+        execute: async () => makeHealthQueryPayload([{ metric_date: ownerDateKey(), value: 7840 }]),
       };
       const piAuth = createPiAuth(chatConfig.auth.tenantId, 'Y'.repeat(43));
       const piBearer = `Bearer ${piAuth.dispatch.token}`;

@@ -24,7 +24,7 @@ import { jobFor, reconcileJob, type WakeJob } from './brain/job.js';
 import type { PiActionCertainty, PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { isBrainOnlyTool } from './brain/policy.js';
 import { safeActionConfirmation } from './brain/comms.js';
-import { draftWriteContentDigests } from '../ui-navigation/draft-write-bindings.js';
+import { persistedDraftWrite } from '../ui-navigation/draft-write-bindings.js';
 import { boundedConfirmation, classifyResultStatus, hasNoChangeFlag, receiptOutcome, unconfirmedOutcome } from './action-outcome.js';
 import { failedText, intentOf, isRecord, type ToolReceipt } from '../core/tool-receipt.js';
 
@@ -169,9 +169,20 @@ function classifyWriteOutcome(
   return positive ? { changed: true, outcomeUnknown: false } : { changed: false, outcomeUnknown: true };
 }
 
-/** Digests of only the arguments a draft-capable tool persists as content (see draft-write-bindings.ts). */
-export function argumentContentDigests(tool: string, args: Record<string, unknown>): Readonly<Record<string, string>> | undefined {
-  return draftWriteContentDigests(tool, args);
+/**
+ * The target and text of a write as the tool persisted it, for a tool that can save a draft field; any other tool keeps the
+ * ids found in its arguments and result.
+ */
+export function writeReceiptIdentity(
+  tool: string,
+  args: Record<string, unknown>,
+  outcome: 'ok' | 'refused' | 'error',
+  result?: unknown,
+): Pick<PiTurnWriteOutcome, 'targetIds' | 'contentDigests'> {
+  const persisted = persistedDraftWrite(tool, args, outcome, result);
+  if (persisted) return persisted;
+  const targetIds = extractTargetIds(args, result);
+  return targetIds ? { targetIds } : {};
 }
 
 const searchedFor = (where: string) => (args: Record<string, unknown>) =>
@@ -890,8 +901,7 @@ export function createPiMcpRoutes(options: {
         grant.results.push({ tool: tool.name, outcome: 'error' });
         const unknown = mayHaveRun && effect === 'action';
         const operation = extractToolOperation(input.arguments);
-        const targetIds = extractTargetIds(input.arguments);
-        const contentDigests = effect === 'read' ? undefined : argumentContentDigests(tool.name, input.arguments);
+        const identity = writeReceiptIdentity(tool.name, input.arguments, 'error');
         recordWriteOutcome(grant, {
           tool: tool.name,
           effect,
@@ -899,8 +909,7 @@ export function createPiMcpRoutes(options: {
           changed: false,
           ...(unknown ? { outcomeUnknown: true } : {}),
           ...(operation ? { operation } : {}),
-          ...(targetIds ? { targetIds } : {}),
-          ...(contentDigests ? { contentDigests } : {}),
+          ...identity,
         });
         return {
           outcome: 'error', isError: true, truncated: false, ...(unknown ? { outcomeUnknown: true } : {}),
@@ -980,8 +989,7 @@ export function createPiMcpRoutes(options: {
           grant.results.push({ tool: tool.name, outcome });
           const classified = classifyWriteOutcome(tool, effect, outcome, input.arguments, parsed.result, outcomeUnknown);
           const operation = extractToolOperation(input.arguments);
-          const targetIds = extractTargetIds(input.arguments, parsed.result);
-          const contentDigests = effect === 'read' ? undefined : argumentContentDigests(tool.name, input.arguments);
+          const identity = writeReceiptIdentity(tool.name, input.arguments, outcome, parsed.result);
           recordWriteOutcome(grant, {
             tool: tool.name,
             effect,
@@ -989,8 +997,8 @@ export function createPiMcpRoutes(options: {
             changed: classified.changed,
             ...(classified.outcomeUnknown ? { outcomeUnknown: true } : {}),
             ...(operation ? { operation } : {}),
-            ...(targetIds ? { targetIds } : {}),
-            ...(contentDigests ? { contentDigests } : {}),
+            ...(identity.targetIds ? { targetIds: identity.targetIds } : {}),
+            ...(identity.contentDigests ? { contentDigests: identity.contentDigests } : {}),
           });
           if (outcome === 'ok' && effect === 'action') grant.actions.count += 1;
           // A background wake reports a durable change even if the model later fails, but only on the tool's own positive signal:

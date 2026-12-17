@@ -26,6 +26,7 @@ import { ToolRefusal } from '../core/tool-registry.js';
 import { createLogger } from '../logging.js';
 import type { PiVoiceAgent } from '../voice/pi-voice.js';
 import type { PiTurnWriteOutcome } from '../pi/turns.js';
+import { writeReceiptIdentity } from '../pi/mcp.js';
 import {
   buildRealtimeSessionUpdate,
   VOICE_TOOL_ASK_JARVIS,
@@ -2478,6 +2479,103 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       expect(interrupted.broker.settlePiDraftSaveFromReceipts(interrupted.token, [], { turnCompleted: false })).toBe('uncertain');
       expect(interrupted.broker.preparePiDraftSave(OWNER_ID, interrupted.name, { turnId: 'again', bindingToken: interrupted.binding }))
         .toMatchObject({ status: 'duplicate_write_blocked' });
+    });
+
+    it('commits a draft save only when the tool reports the staged record and the stored text, from real tool result shapes (#2611 R1)', async () => {
+      const norm = (text: string) => createHash('sha256').update(text).digest('hex');
+      const stageField = async (field: 'priority_text' | 'calendar_title' | 'reminder_title' | 'task_title' | 'factory_merge_rules', targetRef: string, text: string) => {
+        const name = `sess-r1b-${randomUUID()}`;
+        const broker = new UiNavigationBroker({ now: () => 1_797_321_600_000 });
+        const frames: UiNavigationTransportEvent[] = [];
+        broker.registerStreamConnection(OWNER_ID, name, (ev) => { frames.push(ev); return true; });
+        const reg = broker.registerSession(OWNER_ID, name, makeCapability({ supportedEditableFields: [field] }));
+        if (!reg.ok) throw new Error(reg.reason);
+        const token = reg.session.bindingToken;
+        broker.publishContext(OWNER_ID, makeSnapshot({
+          sessionId: name, sequence: 1, editableFields: [field],
+          draftState: { field, targetRef, revision: 'draft_rev_0001', hasUnsavedEdits: true, canUndo: false, charCount: 12 },
+        }), token);
+        const pending = broker.dispatchCommand(OWNER_ID, {
+          sessionId: name, turnId: `${name}-stage`, action: 'fill_draft',
+          draft: { field, targetRef, text, mode: 'stage_only', preserveUnsavedEdits: true, undoable: true, expectedDraftRevision: 'draft_rev_0001' },
+        });
+        const cmd = (frames[0] as { kind: 'command'; command: UiNavigationCommand }).command;
+        broker.acknowledgeReceipt(OWNER_ID, {
+          version: 1, commandId: cmd.commandId, sessionId: name, deviceInstanceId: 'ios-device-01', outcome: 'applied',
+          draftStatus: 'draft_filled', draftRevision: 'draft_rev_0002', canUndo: true, receivedAt: '2026-12-15T08:00:02.000Z',
+        }, token);
+        await pending;
+        const prep = broker.preparePiDraftSave(OWNER_ID, name, { turnId: `${name}-save`, bindingToken: token });
+        if (prep.status !== 'ready_for_pi') throw new Error(prep.reason);
+        return { broker, name, commitToken: prep.commitToken };
+      };
+      /** The receipt the PI door records for a call: the real identity extraction plus the tool's own changed signal. */
+      const receipt = (tool: string, args: Record<string, unknown>, result: Record<string, unknown>, operation?: string): PiTurnWriteOutcome => ({
+        tool, effect: 'action', outcome: 'ok', changed: true, ...(operation ? { operation } : {}),
+        ...writeReceiptIdentity(tool, args, 'ok', result),
+      });
+      const settle = async (
+        field: Parameters<typeof stageField>[0], targetRef: string, text: string, written: PiTurnWriteOutcome,
+      ) => {
+        const { broker, name, commitToken } = await stageField(field, targetRef, text);
+        const outcome = broker.settlePiDraftSaveFromReceipts(commitToken, [written], { turnCompleted: true });
+        const staged = broker.getBoundSession(OWNER_ID, name)?.stagedDraft;
+        return { outcome, state: staged?.state, text: staged?.text };
+      };
+      const kept = (text: string) => ({ outcome: 'uncertain', state: 'staged', text });
+      const cleared = { outcome: 'committed', state: 'committed', text: '' };
+
+      // memory_correct changes memory 2, whose key is "1": the draft staged for memory 1 is not saved.
+      const correct = { category: 'preference', key: '1', revision: 4, changed: true };
+      expect(await settle('priority_text', '1', 'Fresh text',
+        receipt('memory_correct', { memoryId: '2', content: 'Fresh text' }, { id: 2, ...correct }))).toEqual(kept('Fresh text'));
+      expect(await settle('priority_text', '2', 'Fresh text',
+        receipt('memory_correct', { memoryId: '2', content: 'Fresh text' }, { id: 2, ...correct }))).toEqual(cleared);
+      // A result that names another memory than the one asked for is no save of either.
+      expect((await settle('priority_text', '1', 'Fresh text',
+        receipt('memory_correct', { memoryId: '1', content: 'Fresh text' }, { id: 2, ...correct }))).outcome).not.toBe('committed');
+
+      // A series edit of one weekly occurrence patches the master: the occurrence draft is not saved, the master's is.
+      const series = { status: 'completed', eventId: 'weekly_master', event: 'Standup', changes: ['title'] };
+      const seriesArgs = { eventId: 'weekly_master_20261221T090000Z', title: 'Daily standup', scope: 'series' };
+      expect(await settle('calendar_title', 'weekly_master_20261221T090000Z', 'Daily standup',
+        receipt('calendar_update_event', seriesArgs, series))).toEqual(kept('Daily standup'));
+      expect(await settle('calendar_title', 'weekly_master', 'Daily standup',
+        receipt('calendar_update_event', seriesArgs, series))).toEqual(cleared);
+      expect(await settle('calendar_title', 'weekly_master_20261221T090000Z', 'Daily standup',
+        receipt('calendar_update_event', { ...seriesArgs, scope: 'instance' }, { ...series, eventId: 'weekly_master_20261221T090000Z' }))).toEqual(cleared);
+
+      // A schedule-only reminder update stores no title, even when the named task differs only in capitalization.
+      const moved = { operation: 'update', updated: true, reminder: { id: 'rem_7', task: 'call mom', fireAt: '2026-12-20T08:00:00.000Z' } };
+      expect(await settle('reminder_title', 'rem_7', 'Call Mom',
+        receipt('owner_reminders', { operation: 'update', task: 'Call Mom', id: 'rem_7', fireAt: '2026-12-20T09:00:00' }, moved, 'update'))).toEqual({ outcome: 'not_saved', state: 'staged', text: 'Call Mom' });
+      expect((await settle('reminder_title', 'rem_7', 'Call Mom',
+        receipt('owner_reminders', { operation: 'snooze', task: 'Call Mom', id: 'rem_7', fireAt: '2026-12-20T09:00:00' }, { ...moved, operation: 'snooze' }, 'snooze'))).outcome).not.toBe('committed');
+      // Creating one stores the task's own text: it saves a title that matches it and not one that differs in case.
+      const created = (task: string) => ({ operation: 'create', created: true, reminder: { id: 'rem_7', task } });
+      expect(await settle('reminder_title', 'rem_7', 'Call Mom',
+        receipt('owner_reminders', { operation: 'create', task: 'call mom' }, created('Call Mom'), 'create'))).toEqual(cleared);
+      expect((await settle('reminder_title', 'rem_7', 'Call Mom',
+        receipt('owner_reminders', { operation: 'create', task: 'Call Mom' }, created('call mom'), 'create'))).outcome).not.toBe('committed');
+
+      // A task edit saves the title the task now carries, not the newText that was sent.
+      const edited = (text: string) => ({ id: 'task_5', path: 'Personal/tasks.md', text, commit: 'abc123' });
+      expect(await settle('task_title', 'task_5', 'Buy Milk',
+        receipt('vault_task_edit', { newText: 'Buy Milk', path: 'Personal/tasks.md' }, edited('Buy Milk')))).toEqual(cleared);
+      expect((await settle('task_title', 'task_5', 'Buy Milk',
+        receipt('vault_task_edit', { newText: 'Buy Milk', path: 'Personal/tasks.md' }, edited('buy milk')))).outcome).not.toBe('committed');
+
+      // A project update binds to the project it names, with the merge rules it was given.
+      expect(await settle('factory_merge_rules', '12', 'Squash only',
+        receipt('update_project', { projectId: '12', merge_rules: 'Squash only' }, { id: '12', name: 'Jarvis' }))).toEqual(cleared);
+      expect((await settle('factory_merge_rules', '12', 'Squash only',
+        receipt('update_project', { projectId: '13', merge_rules: 'Squash only' }, { id: '13', name: 'Other' }))).outcome).not.toBe('committed');
+
+      // Only the profile sections the result lists as updated carry their text; an entry found by its mail thread wrote none.
+      expect(writeReceiptIdentity('update_profile', { soul: 'S', aboutMe: 'A' }, 'ok', { updated: ['About me'] }).contentDigests)
+        .toEqual({ aboutMe: norm('A') });
+      expect(writeReceiptIdentity('calendar_create_event', { subject: 'S' }, 'ok', { status: 'completed', resumed: true, eventId: 'e1' }))
+        .toEqual({ targetIds: ['e1'] });
     });
 
     it('settles an old draft write only against its own session generation and staging, never a replacement staged at the same revision (#2611 R2)', async () => {
