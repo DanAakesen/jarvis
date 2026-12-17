@@ -2210,6 +2210,12 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       const failureLogs = (logs: string[]) => logs
         .map(line => JSON.parse(line) as Record<string, unknown>)
         .filter(record => record.msg === 'voice.mai_transcription_failed');
+      const summaryLogs = (logs: string[]) => logs
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+        .filter(record => record.msg === 'voice.mai_session_summary');
+      const waitLogs = (logs: string[]) => logs
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+        .filter(record => record.msg === 'voice.mai_wait_outcome');
 
       async function rejectingMaiServer(statusLine: string) {
         const server = createHttpServer();
@@ -2249,6 +2255,9 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         const notices = relay.upstreamEvents.filter(e => e.type === 'response.create');
         expect(notices).toHaveLength(1);
         expect(JSON.stringify(notices[0])).toContain("Speech recognition isn't available");
+        // Danish owners hear it in Danish, and no claim covers an earlier or in-flight command.
+        expect(JSON.stringify(notices[0])).toContain('Talegenkendelsen er ikke tilgængelig');
+        expect(JSON.stringify(notices[0])).not.toMatch(/nothing was changed|ingenting er ændret/i);
 
         // Dan's speech reaches Realtime, the model asks for ask_jarvis, and nothing runs without a real final.
         relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
@@ -2266,6 +2275,15 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         expect(writes.filter(w => w.role === 'dan')).toHaveLength(0);
         expect(relay.received.some(e => e.type === 'jarvis.session.failed')).toBe(false);
         expect(relay.received.some(e => e.type === 'jarvis.voice.input_transcript.completed')).toBe(false);
+
+        // The closing summary keeps the real startup position and zero dispatches, without content.
+        relay.browser.close();
+        await until(() => summaryLogs(logs).length === 1, 'MAI session summary');
+        expect(summaryLogs(logs)[0]).toMatchObject({
+          stage: 'connect', cause: 'mai_handshake_rejected', httpStatus: 404, attempts: 1,
+          groupsBound: 1, groupsFinalized: 0, dispatches: 0, language: 'en',
+        });
+        expect(JSON.stringify(summaryLogs(logs)[0])).not.toMatch(/Cancel my meeting|token|Bearer|Not Found|ws:/i);
       });
 
       it('does not dispatch when MAI is healthy but never delivers an owner final, even with a model paraphrase', async () => {
@@ -2292,14 +2310,25 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         });
         expect(piInputs).toHaveLength(0);
         expect(failureLogs(logs)).toHaveLength(0);
+
+        // A healthy socket with no final is still diagnosable, content-free, and counts no dispatch.
+        expect(waitLogs(logs)).toHaveLength(1);
+        expect(waitLogs(logs)[0]).toMatchObject({
+          stage: 'ready', waitOutcome: 'timeout', groupFinalized: false, groupFailed: false,
+          commitsSent: 1, finalsReceived: 0, groupsBound: 1, toolWaits: 1, dispatches: 0, language: 'en',
+        });
+        expect(waitLogs(logs)[0]!.waitMs).toBeGreaterThanOrEqual(1_000);
+        expect(JSON.stringify(waitLogs(logs)[0])).not.toMatch(/Delete everything|token|Bearer|ws:/i);
       });
 
       it('dispatches exactly once per owner final over the 24 kHz path and binds each tool call to its own turn', async () => {
         const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
         const piInputs: ConversationAgentInput[] = [];
+        const logs: string[] = [];
         const relay = await startRelay(
           storeFor('2611c', writes),
           { async *stream(input) { piInputs.push(input); yield `Done: ${input.text}`; } },
+          logs,
         );
         relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
 
@@ -2331,6 +2360,12 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         expect(writes.filter(w => w.role === 'dan').map(w => w.text))
           .toEqual(['Move my dentist to Friday', 'And remind me at five']);
         expect(JSON.stringify(piInputs)).not.toContain('paraphrase');
+
+        // Dispatches are counted at the real invocation, once per final, and a healthy wait emits no outcome warning.
+        relay.browser.close();
+        await until(() => summaryLogs(logs).length === 1, 'MAI session summary');
+        expect(summaryLogs(logs)[0]).toMatchObject({ groupsFinalized: 2, toolWaits: 2, dispatches: 2 });
+        expect(waitLogs(logs)).toHaveLength(0);
       });
     });
 

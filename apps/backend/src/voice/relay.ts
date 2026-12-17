@@ -71,6 +71,9 @@ const MAX_QUEUED_AUDIO_BYTES = 512_000;
 const MAX_TRANSCRIPT_CHARACTERS = 20_000;
 const MAX_TRANSCRIPTS_PER_SESSION = 1_000;
 const TOOL_TRANSCRIPT_WAIT_MS = 1_500;
+export const MAI_UNAVAILABLE_ANNOUNCEMENT =
+  "Speech recognition isn't available right now, so I can't act on new voice requests. " +
+  'Talegenkendelsen er ikke tilgængelig lige nu, så jeg kan ikke handle på nye stemmeanmodninger.';
 const OUTPUT_PERSIST_BOUND_MS = 3_000;
 const MAX_VOICE_HISTORY_ENTRIES = 8;
 const MAX_VOICE_HISTORY_CHARS = 2_000;
@@ -1198,16 +1201,39 @@ function registerVoiceRoute(
     let lastMaiWaitOutcome: MaiWaitOutcome | undefined;
     let maiUnavailableNoticeSent = false;
     let maiTranscriptionFailedOnce = false;
-    // Said once instead of listening silently; no voice request can run without Dan's actual transcript.
+    let maiLastFailure: { cause: string; httpStatus?: number; closeCode?: number } | undefined;
+    // Content-free sidecar position and counters: never a transcript, token, URL or provider message.
+    const maiDiagnosticFields = (): Record<string, unknown> => {
+      if (!maiTranscription) return {};
+      const d = maiTranscription.diagnostics();
+      return {
+        stage: d.stage,
+        attempts: d.attempts,
+        elapsedMs: d.elapsedMs,
+        sessionCreated: d.sessionCreated,
+        sessionUpdated: d.sessionUpdated,
+        audioSent: d.audioSent,
+        appendsSent: d.appendsSent,
+        appendsQueued: d.appendsQueued,
+        commitsSent: d.commitsSent,
+        commitAcks: d.commitAcks,
+        finalsReceived: d.finalsReceived,
+        finalsUnmatched: d.finalsUnmatched,
+        pendingCommits: d.pendingCommits,
+        ...maiCounters,
+        ...(maiLastFailure ?? {}),
+        ...(lastMaiWaitOutcome ? { waitOutcome: lastMaiWaitOutcome } : {}),
+        language,
+      };
+    };
+    // Said once instead of listening silently, in both session languages because the owner may be speaking Danish.
+    // No claim about earlier or in-flight commands: only this request is known to be blocked.
     const announceMaiUnavailable = (): boolean => {
       if (!maiTranscriptionFailedOnce || maiUnavailableNoticeSent) return false;
-      maiUnavailableNoticeSent = sendAnnouncement(
-        "Speech recognition isn't available right now, so I can't act on voice requests. Nothing was changed.",
-        'status',
-      );
+      maiUnavailableNoticeSent = sendAnnouncement(MAI_UNAVAILABLE_ANNOUNCEMENT, 'status');
       return maiUnavailableNoticeSent;
     };
-    const waitForFinalTranscription = (group: InputGroup, signal: AbortSignal): Promise<boolean> => {
+    const awaitFinalTranscription = (group: InputGroup, signal: AbortSignal): Promise<boolean> => {
       maiCounters.toolWaits += 1;
       if (group.transcriptionFailed) {
         lastMaiWaitOutcome = 'failed';
@@ -1251,6 +1277,20 @@ function registerVoiceRoute(
         group.transcriptionWaiters.push(done);
         signal.addEventListener('abort', done, { once: true });
       });
+    };
+    // A wait that ends without an owner final is diagnosable even when the socket never failed.
+    const waitForFinalTranscription = async (group: InputGroup, signal: AbortSignal): Promise<boolean> => {
+      const startedAt = clock.now();
+      const finalized = await awaitFinalTranscription(group, signal);
+      if (!finalized && lastMaiWaitOutcome && maiTranscription) {
+        log.warn({
+          ...maiDiagnosticFields(),
+          waitMs: Math.max(0, Math.round(clock.now() - startedAt)),
+          groupFinalized: group.transcriptionFinalized,
+          groupFailed: group.transcriptionFailed,
+        }, 'voice.mai_wait_outcome');
+      }
+      return finalized;
     };
 
     /**
@@ -1378,6 +1418,11 @@ function registerVoiceRoute(
         onFailed: ({ reason, pendingTurns, diagnostics }) => {
           recordMaiAudioUsage();
           maiCounters.groupsFailed += pendingTurns.filter((turn) => !turn.transcriptionFinalized).length;
+          maiLastFailure = {
+            cause: reason,
+            ...(diagnostics.httpStatus !== undefined ? { httpStatus: diagnostics.httpStatus } : {}),
+            ...(diagnostics.closeCode !== undefined ? { closeCode: diagnostics.closeCode } : {}),
+          };
           log.warn({
             stage: diagnostics.stage,
             cause: reason,
@@ -1591,7 +1636,6 @@ function registerVoiceRoute(
             });
           continue;
         }
-        maiCounters.dispatches += 1;
         const message = await persistOwnerGroup(ownerGroup, 'tool_call');
         if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
           return;
@@ -1611,6 +1655,7 @@ function registerVoiceRoute(
           emitToolState('started', call.callId);
           slot.dispatched = true;
           slot.effectSent = true;
+          maiCounters.dispatches += 1;
           try {
             const navResult = await executeUiNavigationToolRequest({
               app,
@@ -1670,6 +1715,7 @@ function registerVoiceRoute(
           emitToolState('started', call.callId);
           slot.dispatched = true;
           slot.effectSent = true;
+          maiCounters.dispatches += 1;
           try {
             const fastPath = await startWindowsVoiceFastPath(
               request,
@@ -1791,6 +1837,7 @@ function registerVoiceRoute(
           const voiceConversationContext = formatVoiceConversationContext(ownerGroup.id);
           slot.dispatched = true;
           slot.effectSent = true;
+          maiCounters.dispatches += 1;
           piRunStarted = true;
           piStartedGroupIds.add(ownerGroup.id);
           const result = await piTurns.run({
@@ -2317,6 +2364,8 @@ function registerVoiceRoute(
       if (terminalTeardownStarted) return;
       terminalTeardownStarted = true;
       recordMaiAudioUsage();
+      // The closing totals, so an early startup failure does not leave its all-zero counters as the only record.
+      if (maiTranscription) log.info(maiDiagnosticFields(), 'voice.mai_session_summary');
       maiTranscription?.close(effect.reason);
       clearTimeout(endTimer);
       endTimer = undefined;

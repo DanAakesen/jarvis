@@ -155,6 +155,7 @@ const events = new Set([
   'voice.delegation_received', 'voice.owner_group_persisted', 'voice.did_not_catch', 'voice.pi_turn_started',
   'voice.activity_published',
   'voice.mai_transcription_failed', 'phone.mai_transcription_failed', 'voice.mai_credential_refresh_failed',
+  'voice.mai_wait_outcome', 'voice.mai_session_summary',
   'credentials.codex_renewal', 'dispatcher.start_failed',
   'tool.invalid_arguments', 'tool.execution_failed', 'decision.provider_unavailable', 'approval.interpreted',
   'foundry.json_completion_failed',
@@ -1412,7 +1413,8 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     }
   }
   if (input.msg === 'voice.mai_transcription_failed' || input.msg === 'phone.mai_transcription_failed' ||
-      input.msg === 'voice.mai_credential_refresh_failed') {
+      input.msg === 'voice.mai_credential_refresh_failed' || input.msg === 'voice.mai_wait_outcome' ||
+      input.msg === 'voice.mai_session_summary') {
     // The speech sidecar's failure position and counters only: no transcript, token, URL or provider message.
     if (['token', 'connect', 'configure', 'ready', 'wait'].includes(String(input.stage))) fields.stage = input.stage;
     if (typeof input.cause === 'string' && (MAI_FAILURE_CAUSES as readonly string[]).includes(input.cause)) {
@@ -1428,14 +1430,14 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     for (const key of [
       'attempts', 'elapsedMs', 'appendsSent', 'appendsQueued', 'commitsSent', 'commitAcks', 'finalsReceived',
       'finalsUnmatched', 'pendingCommits', 'groupsBound', 'groupsCommitted', 'groupsFinalized', 'groupsFailed',
-      'toolWaits', 'dispatches',
+      'toolWaits', 'dispatches', 'waitMs',
     ]) {
       const value = input[key];
       if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 100_000_000) {
         fields[key] = value;
       }
     }
-    for (const key of ['sessionCreated', 'sessionUpdated', 'audioSent', 'retryable']) {
+    for (const key of ['sessionCreated', 'sessionUpdated', 'audioSent', 'retryable', 'groupFinalized', 'groupFailed']) {
       if (typeof input[key] === 'boolean') fields[key] = input[key];
     }
     if (input.language === 'da' || input.language === 'en') fields.language = input.language;

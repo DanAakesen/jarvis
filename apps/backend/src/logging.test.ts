@@ -1880,6 +1880,14 @@ describe('structured log export', () => {
       stage: 'Bearer abc', cause: 'provider said no', httpStatus: 99999, closeCode: 12, attempts: -1, waitOutcome: 'x', sessionCreated: 'yes',
     }, 'phone.mai_transcription_failed');
     logger.warn({ stage: 'token', cause: 'mai_token_unavailable', failure: 'AADSTS secret' }, 'voice.mai_credential_refresh_failed');
+    logger.warn({
+      stage: 'ready', waitOutcome: 'timeout', waitMs: 1500, groupFinalized: false, groupFailed: false, commitsSent: 1,
+      finalsReceived: 0, dispatches: 0, language: 'da', transcript: 'Slet alt', url: 'wss://secret.example/ws', token: 'token-secret',
+    }, 'voice.mai_wait_outcome');
+    logger.info({
+      stage: 'connect', cause: 'mai_handshake_rejected', httpStatus: 404, attempts: 1, dispatches: 0, groupFinalized: 'yes',
+      language: 'en', text: 'Delete my notes',
+    }, 'voice.mai_session_summary');
     expect(JSON.parse(records[0]!)).toMatchObject({ msg: 'conversation.reply_failed', failure: 'Chat agent unavailable (HTTP 400)' });
     expect(JSON.parse(records[1]!)).toMatchObject({ msg: 'voice.upstream_closed', closeCode: 1008, failure: 'Policy violation', language: 'da' });
     expect(JSON.parse(records[2]!)).toMatchObject({ msg: 'voice.upstream_error', httpStatus: 401, language: 'en' });
@@ -1905,6 +1913,18 @@ describe('structured log export', () => {
     }
     expect(JSON.parse(records[7]!)).toMatchObject({ msg: 'voice.mai_credential_refresh_failed', stage: 'token', cause: 'mai_token_unavailable' });
     expect(JSON.parse(records[7]!).failure).toBeUndefined();
+    expect(JSON.parse(records[8]!)).toMatchObject({
+      msg: 'voice.mai_wait_outcome', stage: 'ready', waitOutcome: 'timeout', waitMs: 1500, groupFinalized: false,
+      groupFailed: false, commitsSent: 1, finalsReceived: 0, dispatches: 0, language: 'da',
+    });
+    for (const dropped of ['transcript', 'url', 'token']) expect(JSON.parse(records[8]!)[dropped]).toBeUndefined();
+    expect(JSON.parse(records[9]!)).toMatchObject({
+      msg: 'voice.mai_session_summary', stage: 'connect', cause: 'mai_handshake_rejected', httpStatus: 404, dispatches: 0,
+    });
+    expect(JSON.parse(records[9]!).groupFinalized).toBeUndefined();
+    expect(JSON.parse(records[9]!).text).toBeUndefined();
+    expect(records.join('')).not.toContain('Slet alt');
+    expect(records.join('')).not.toContain('secret.example');
     expect(records.join('')).not.toContain('secret');
     expect(records.join('')).not.toContain('Bearer');
     expect(records.join('')).not.toContain('Delete my notes');
