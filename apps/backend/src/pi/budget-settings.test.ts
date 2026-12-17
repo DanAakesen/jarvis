@@ -7,6 +7,7 @@ import { createPiAuth } from '../auth/pi-credential.js';
 import { createPiBudgetSettings, PI_MONTHLY_CAP_STORAGE_KEY } from './budget-settings.js';
 import { createPiGateway } from './gateway.js';
 import { createPiRoutes } from './routes.js';
+import { conservativeUnverifiedPiCapDkk } from './pricing.js';
 import { createMemoryPiStore } from './store.js';
 import { createPiTurnRegistry } from './turns.js';
 import type { PiActivationService } from './activation.js';
@@ -393,12 +394,21 @@ describe('PI monthly budget settings and fail-closed enforcement', () => {
     };
     const ok = await get(createPiBudgetSettings({
       ...base,
-      spendSince: async (from) => { since.push(from); return { turns: 4, costDkk: 12.34567, unverifiedTurns: 1 }; },
+      spendSince: async (from) => {
+        since.push(from);
+        return { turns: 4, costDkk: 12.34567, unverifiedTurns: 1, unverifiedInputTokens: 2_000_000, unverifiedOutputTokens: 100_000 };
+      },
     }));
+    const reserve = conservativeUnverifiedPiCapDkk({ inputTokens: 2_000_000, outputTokens: 100_000 });
+    expect(reserve).toBeGreaterThan(0);
     expect(since).toEqual([new Date('2026-04-01T00:00:00.000Z')]);
     expect(ok).toMatchObject({
       effectiveCapDkk: 140,
-      spend: { period: '2026-04', timeZone: 'UTC', spentDkk: 12.3457, remainingDkk: 127.6543, turns: 4, unverifiedTurns: 1, verified: false },
+      spend: {
+        period: '2026-04', timeZone: 'UTC', spentDkk: 12.3457, turns: 4, unverifiedTurns: 1, verified: false,
+        conservativeReserveDkk: Math.round(reserve * 10_000) / 10_000,
+        remainingDkk: Math.round((140 - 12.34567 - reserve) * 10_000) / 10_000,
+      },
     });
     const failed = await get(createPiBudgetSettings({ ...base, spendSince: async () => { throw new Error('down'); } }));
     expect(failed).toMatchObject({ effectiveCapDkk: 140, spend: null });

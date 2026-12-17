@@ -69,6 +69,8 @@ export interface ProactiveRouteOptions {
   xStatus?: () => Pick<SourceStatus, 'state' | 'reason' | 'observedAt'>;
   /** Unique X posts read on the current UTC day against the owner's cap; `received` is null before the stream has counted. */
   xDailyPosts?: () => Promise<{ utcDay: string; received: number | null; cap: number }>;
+  /** Writes the owner's daily X post cap into the shared settings, where the stream and the Settings screen read it. */
+  writeXDailyPostCap?: (cap: number) => Promise<void>;
   /** Count of ordinary proactive outreach messages stored since the Copenhagen local day start. */
   outreachSentToday?: (dayStart: Date) => Promise<number>;
   /** Owner-requested task reminders for `/proactive/reminders` list and guarded cancel. */
@@ -229,6 +231,37 @@ async function parseSettingsPatch(
   };
 }
 
+function xDailyPostsView(usage: { utcDay: string; received: number | null; cap: number } | null) {
+  return usage
+    ? {
+      utcDay: usage.utcDay,
+      received: usage.received,
+      cap: usage.cap,
+      remaining: usage.received === null ? null : Math.max(0, usage.cap - usage.received),
+      resetPeriod: xDailyPostCapBounds.resetPeriod,
+      pausedByCap: usage.cap === 0 || (usage.received !== null && usage.received >= usage.cap),
+    }
+    : null;
+}
+
+/** The owner-facing cap with its bounds, usage and reset. Added to the settings answers; older clients ignore it. */
+async function xDailyPostCapSettings(options: ProactiveRouteOptions) {
+  const usage = await options.xDailyPosts?.().catch(() => null) ?? null;
+  return usage
+    ? { xDailyPostCap: usage.cap, xDailyPostCapBounds, xDailyPosts: xDailyPostsView(usage) }
+    : {};
+}
+
+function parseXDailyPostCapBody(value: unknown): { cap: number; expected: number } | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const body = value as Record<string, unknown>;
+  if (Object.keys(body).some((key) => key !== 'xDailyPostCap' && key !== 'expectedXDailyPostCap')) return undefined;
+  const { xDailyPostCap: cap, expectedXDailyPostCap: expected } = body;
+  const inBounds = (entry: unknown): entry is number => typeof entry === 'number' && Number.isInteger(entry) &&
+    entry >= xDailyPostCapBounds.minimum && entry <= xDailyPostCapBounds.maximum;
+  return inBounds(cap) && inBounds(expected) ? { cap, expected } : undefined;
+}
+
 function responsePriority(policy: PriorityPolicy) {
   return {
     text: policy.text,
@@ -241,7 +274,7 @@ function responsePriority(policy: PriorityPolicy) {
 
 /** The policy is its own body, so a failed settings check can never leave a half-applied change. */
 function parsePriorityBody(value: unknown): { patch: PriorityPolicyPatch; expectedVersion?: number } | undefined {
-  const patch = parsePriorityPolicyPatch(value, ['expectedVersion']);
+  const patch = parsePriorityPolicyPatch(value, ['expectedVersion'], true);
   if (!patch) return undefined;
   const body = value as Record<string, unknown>;
   if (!Object.hasOwn(body, 'expectedVersion')) return { patch };
@@ -421,16 +454,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
           dailyAllowanceDkk: today.dailyAllowanceDkk,
         },
         sources,
-        xDailyPosts: xDailyPosts
-          ? {
-            utcDay: xDailyPosts.utcDay,
-            received: xDailyPosts.received,
-            cap: xDailyPosts.cap,
-            remaining: xDailyPosts.received === null ? null : Math.max(0, xDailyPosts.cap - xDailyPosts.received),
-            resetPeriod: xDailyPostCapBounds.resetPeriod,
-            pausedByCap: xDailyPosts.cap === 0 || (xDailyPosts.received !== null && xDailyPosts.received >= xDailyPosts.cap),
-          }
-          : null,
+        xDailyPosts: xDailyPostsView(xDailyPosts),
         dailyLimits: (() => {
           const xWatchChecksUsed = typeof background?.slots?.xWatchPromptUsed === 'number'
             ? background.slots.xWatchPromptUsed
@@ -596,6 +620,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       return {
         ...responseSettings(await options.store.settings.read()),
         eventPriority: responsePriority(await options.store.priorities.current()),
+        ...await xDailyPostCapSettings(options),
       };
     });
 
@@ -639,6 +664,19 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
             eventPriority: responsePriority(await options.store.priorities.update(
               parsedPriority.patch, parsedPriority.expectedVersion, options.now())),
           };
+        }
+        const parsedCap = typeof raw === 'object' && raw !== null && Object.hasOwn(raw, 'xDailyPostCap')
+          ? parseXDailyPostCapBody(raw) : undefined;
+        if (typeof raw === 'object' && raw !== null && Object.hasOwn(raw, 'xDailyPostCap')) {
+          if (!parsedCap) return reply.code(400).send({ error: 'invalid_request' });
+          if (!options.writeXDailyPostCap || !options.xDailyPosts) return reply.code(503).send({ error: 'unavailable' });
+          const before = await options.xDailyPosts();
+          if (before.cap !== parsedCap.expected) {
+            return reply.code(409).send({ error: 'settings_changed', current: { xDailyPostCap: before.cap } });
+          }
+          // Consumption stays what the stream counted; a new cap only moves the line, so zero pauses without clearing the watches.
+          if (parsedCap.cap !== before.cap) await options.writeXDailyPostCap(parsedCap.cap);
+          return { ...(await xDailyPostCapSettings(options)) };
         }
         const parsed = await parseSettingsPatch(request.body, async (text) => {
           const explicit = explicitProactivePreferenceIntent(text);

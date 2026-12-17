@@ -124,6 +124,26 @@ describe('quiet diagnostics (Item 2)', () => {
     })).toMatchObject({ status: 'delivered', deliveryConfirmed: true });
   });
 
+  it('lets the ticker\'s real refusals and failures outrank an older delivery or digest', () => {
+    const delivered = { at: '2026-11-16T09:00:00.000Z', outcome: 'sent' as const };
+    const newer = (outcome: string) => ({ at: '2026-11-16T09:30:00.000Z', outcome });
+    for (const outcome of ['spaced', 'daily_budget', 'daily_cap', 'waiting']) {
+      expect(classifyBrainQuietDiagnostic({ ...baseBrain, lastOutreach: delivered, lastTick: newer(outcome) }))
+        .toMatchObject({ status: 'delayed', reason: 'delayed', deliveryConfirmed: false, deliveryEvidence: 'none' });
+    }
+    expect(classifyBrainQuietDiagnostic({
+      ...baseBrain, lastDigest: { at: '2026-11-10T07:00:00.000Z', outcome: 'digest sent outreach' }, lastTick: newer('failed'),
+    })).toMatchObject({ status: 'failed', deliveryConfirmed: false });
+    expect(classifyBrainQuietDiagnostic({ ...baseBrain, lastOutreach: delivered, lastTick: newer('budget_exhausted') }))
+      .toMatchObject({ status: 'blocked', reason: 'budget', deliveryConfirmed: false });
+    expect(classifyBrainQuietDiagnostic({ ...baseBrain, lastOutreach: delivered, lastTick: newer('daily_cap') }).summary)
+      .toMatch(/daily limit/);
+    // A refusal older than the delivery does not hide it.
+    expect(classifyBrainQuietDiagnostic({
+      ...baseBrain, lastOutreach: { at: '2026-11-16T09:40:00.000Z', outcome: 'sent' }, lastTick: newer('spaced'),
+    })).toMatchObject({ status: 'delivered', deliveryConfirmed: true });
+  });
+
   it('classifies wake-log entries and event explanations accurately', () => {
     const silentWake: WakeLogEntry = {
       at: '2026-11-16T08:00:00.000Z', trigger: 'scheduled',

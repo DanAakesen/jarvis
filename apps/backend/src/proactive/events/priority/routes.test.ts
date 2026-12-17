@@ -12,7 +12,7 @@ const OWNER = '11111111-1111-4111-8111-111111111111';
 // The first request loads the whole route graph, which is slow when many test files run at once.
 vi.setConfig({ testTimeout: 30_000 });
 
-async function build(caller: string = OWNER) {
+async function build(caller: string = OWNER, xCap?: { cap: number; received: number | null }) {
   const app = Fastify();
   app.decorateRequest('principal', null);
   app.addHook('onRequest', async (request) => {
@@ -24,6 +24,10 @@ async function build(caller: string = OWNER) {
     store, ownerObjectId: OWNER, todoWritesEnabled: false, alertsEnabled: true, pushEnabled: true,
     databaseAvailable: false, registerItemDetail: true, now: () => NOW, outreach: createMemoryOutreachStore(),
     explainEvents: (query) => explainEvents(queue, store.priorities, query, NOW),
+    ...(xCap ? {
+      xDailyPosts: async () => ({ utcDay: '2026-05-04', received: xCap.received, cap: xCap.cap }),
+      writeXDailyPostCap: async (cap: number) => { xCap.cap = cap; },
+    } : {}),
   });
   await app.ready();
   return { app, store, queue };
@@ -38,13 +42,16 @@ describe('priorities policy over the settings API', () => {
     const saved = await patch(app, { eventPriority: { text: 'Only deployments matter. Everything else matters little.', expectedVersion: 1 } });
     expect(saved.statusCode).toBe(200);
     expect(saved.json().eventPriority).toMatchObject({ version: 2, text: 'Only deployments matter. Everything else matters little.' });
-    const stale = await patch(app, { eventPriority: { floorScore: 20, expectedVersion: 1 } });
+    const stale = await patch(app, { eventPriority: { text: 'Only travel matters. Everything else matters little.', expectedVersion: 1 } });
     expect(stale.statusCode).toBe(409);
     expect(stale.json()).toEqual({ error: 'priority_policy_changed' });
     expect((await store.priorities.at(1))?.text).toContain('What matters to the owner');
 
     const numbers = await patch(app, { eventPriority: { floorScore: 30, halfLifeMinutes: 60, expectedVersion: 2 } });
-    expect(numbers.json().eventPriority).toMatchObject({ version: 3, floorScore: 30, halfLifeMinutes: 60, targetMinutes: 120 });
+    expect(numbers.statusCode).toBe(400);
+    expect((await store.priorities.current()).floorScore).toBe(10);
+    const detail = (await app.inject({ method: 'GET', url: '/proactive/settings' })).json().eventPriority;
+    expect(detail).toMatchObject({ version: 2, floorScore: 10, halfLifeMinutes: 360 });
     await app.close();
 
     const stranger = await build('99999999-9999-4999-8999-999999999999');
@@ -79,6 +86,40 @@ describe('priorities policy over the settings API', () => {
     });
     expect(staleRevision.statusCode).toBe(409);
     expect(staleRevision.json()).toEqual({ error: 'settings_changed' });
+    await app.close();
+  });
+});
+
+describe('the daily X post cap in the settings answers', () => {
+  it('reads and writes the shared cap with usage and reset, pauses at zero without clearing the count, and refuses a stale or invalid save', async () => {
+    const cap = { cap: 100, received: 40 };
+    const { app } = await build(OWNER, cap);
+    const read = (await app.inject({ method: 'GET', url: '/proactive/settings' })).json();
+    expect(read).toMatchObject({
+      xDailyPostCap: 100,
+      xDailyPostCapBounds: { minimum: 0, maximum: 1000, resetPeriod: 'utc_day' },
+      xDailyPosts: { received: 40, cap: 100, remaining: 60, resetPeriod: 'utc_day', pausedByCap: false },
+      guidance: '',
+    });
+
+    const lowered = await patch(app, { xDailyPostCap: 25, expectedXDailyPostCap: 100 });
+    expect(lowered.statusCode).toBe(200);
+    expect(lowered.json()).toMatchObject({ xDailyPostCap: 25, xDailyPosts: { received: 40, remaining: 0, pausedByCap: true } });
+    expect(cap.cap).toBe(25);
+
+    const stale = await patch(app, { xDailyPostCap: 0, expectedXDailyPostCap: 100 });
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json()).toEqual({ error: 'settings_changed', current: { xDailyPostCap: 25 } });
+    expect(cap.cap).toBe(25);
+
+    const paused = await patch(app, { xDailyPostCap: 0, expectedXDailyPostCap: 25 });
+    expect(paused.json()).toMatchObject({ xDailyPostCap: 0, xDailyPosts: { received: 40, pausedByCap: true } });
+
+    for (const bad of [
+      { xDailyPostCap: 1001, expectedXDailyPostCap: 0 }, { xDailyPostCap: 1.5, expectedXDailyPostCap: 0 },
+      { xDailyPostCap: 10 }, { xDailyPostCap: 10, expectedXDailyPostCap: 0, paused: true },
+    ]) expect((await patch(app, bad)).statusCode).toBe(400);
+    expect(cap.cap).toBe(0);
     await app.close();
   });
 });

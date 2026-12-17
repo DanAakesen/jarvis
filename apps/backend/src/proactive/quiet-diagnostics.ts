@@ -56,6 +56,26 @@ function timeOf(value: string | undefined | null): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+// The ticker's real outcomes (`brainTickOutcomes`) plus the older words an earlier ticker wrote. A newer tick with one of these
+// says why nothing is going out now, so an older delivery or digest no longer answers "why quiet?".
+const budgetTickOutcomes = new Set(['budget_exhausted', 'budget']);
+const delayedTickOutcomes = new Set(['spaced', 'daily_budget', 'daily_cap', 'waiting', 'quiet_hours', 'slots', 'busy']);
+const failedTickOutcomes = new Set(['failed', 'error']);
+const tickSupersedesDelivery = new Set(['off', 'paused', 'no_sources', 'policy_changed', ...budgetTickOutcomes, ...delayedTickOutcomes, ...failedTickOutcomes]);
+
+function delayedSummary(input: BrainQuietInput): string {
+  switch (input.lastTick?.outcome) {
+    case 'daily_budget': return 'Today\'s background wake allowance is used up; checks resume after the next reset.';
+    case 'daily_cap': return 'The daily limit on background turns was reached; checks resume after the next reset.';
+    case 'spaced': return 'The last background wake was too recent; the next check waits for the minimum gap.';
+    case 'quiet_hours': return 'Checks are waiting because it is quiet hours.';
+    default:
+      return input.slotsRemaining === 0
+        ? 'Daily background wake allowance is used up until the next reset.'
+        : 'Checks are waiting for the next scheduled wake window.';
+  }
+}
+
 export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuietDiagnostic {
   const bypassFields = input.lastUrgentSpacingBypass
     ? { lastUrgentSpacingBypass: input.lastUrgentSpacingBypass }
@@ -95,8 +115,7 @@ export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuiet
   const currentBlock = !input.available || input.paused || !input.enabled || input.budgetState === 'exhausted';
   const newerThanDelivery = (at: string | undefined) => timeOf(at) > deliveredAt;
   const supersededByNewerEvidence = currentBlock
-    || (input.lastTick !== null && newerThanDelivery(input.lastTick.at)
-      && ['off', 'paused', 'budget', 'error', 'slots'].includes(input.lastTick.outcome))
+    || (input.lastTick !== null && newerThanDelivery(input.lastTick.at) && tickSupersedesDelivery.has(input.lastTick.outcome))
     || (input.lastWake !== null && newerThanDelivery(input.lastWake.at))
     || (input.lastOutreach !== null && !outreachDelivered && newerThanDelivery(input.lastOutreach.at))
     || (input.lastDigest !== null && !digestDelivered && newerThanDelivery(input.lastDigest.at));
@@ -146,7 +165,7 @@ export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuiet
     };
   }
 
-  if (input.budgetState === 'exhausted' || input.lastTick?.outcome === 'budget' || input.lastWake?.outcome === 'budget_exhausted') {
+  if (input.budgetState === 'exhausted' || budgetTickOutcomes.has(input.lastTick?.outcome ?? '') || input.lastWake?.outcome === 'budget_exhausted') {
     return {
       status: 'blocked',
       reason: 'budget',
@@ -174,7 +193,7 @@ export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuiet
     };
   }
 
-  if (input.lastTick?.outcome === 'error' || (input.lastWake && input.lastWake.outcome !== 'ok')) {
+  if (failedTickOutcomes.has(input.lastTick?.outcome ?? '') || (input.lastWake && input.lastWake.outcome !== 'ok')) {
     return {
       status: 'failed',
       reason: failedSources.length > 0 ? 'failed_source' : 'failed_delivery',
@@ -189,13 +208,37 @@ export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuiet
     };
   }
 
-  if (input.lastTick?.outcome === 'slots' || input.slotsRemaining === 0 || input.slotsQuiet || input.lastTick?.outcome === 'waiting' || input.lastTick?.outcome === 'busy') {
+  if (delayedTickOutcomes.has(input.lastTick?.outcome ?? '') || input.slotsRemaining === 0 || input.slotsQuiet) {
     return {
       status: 'delayed',
       reason: 'delayed',
-      summary: input.slotsRemaining === 0
-        ? 'Daily background wake allowance is used up until the next reset.'
-        : 'Checks are waiting for the next scheduled wake window.',
+      summary: delayedSummary(input),
+      lastSuccessfulCheckAt,
+      deliveryConfirmed: false,
+      deliveryEvidence,
+      ...bypassFields,
+      sourceHealth,
+    };
+  }
+
+  if (input.lastTick?.outcome === 'no_sources') {
+    return {
+      status: 'quiet',
+      reason: 'missing_source',
+      summary: 'No source is switched on for background checks.',
+      lastSuccessfulCheckAt,
+      deliveryConfirmed: false,
+      deliveryEvidence,
+      ...bypassFields,
+      sourceHealth,
+    };
+  }
+
+  if (input.lastTick?.outcome === 'policy_changed') {
+    return {
+      status: 'quiet',
+      reason: 'filtered',
+      summary: 'The last check was dropped because the source policy changed while it ran.',
       lastSuccessfulCheckAt,
       deliveryConfirmed: false,
       deliveryEvidence,
@@ -243,7 +286,7 @@ export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuiet
     };
   }
 
-  if (input.lastTick?.outcome === 'idle') {
+  if (input.lastTick?.outcome === 'idle' || input.lastTick?.outcome === 'empty') {
     return {
       status: 'quiet',
       reason: 'no_new_evidence',

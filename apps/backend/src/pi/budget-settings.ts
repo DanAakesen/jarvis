@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { isPiBudgetUpdate, piBudgetBounds, type PiBudgetUpdate } from '@jarvis/contracts';
 import type { SettingsStore } from '../core/settings.js';
+import { conservativeUnverifiedPiCapDkk } from './pricing.js';
 
 export const PI_MONTHLY_CAP_STORAGE_KEY = 'pi.monthly_cap_dkk.v1';
 
@@ -36,6 +37,8 @@ export interface PiBudgetSpend {
   readonly period: string;
   readonly timeZone: 'UTC';
   readonly spentDkk: number;
+  /** Cap-accounting reserve for turns whose price could not be verified. Not verified spend; counted against `remainingDkk`. */
+  readonly conservativeReserveDkk: number;
   readonly remainingDkk: number;
   readonly turns: number;
   readonly unverifiedTurns: number;
@@ -128,7 +131,9 @@ export function createPiBudgetSettings(options: {
   readonly settingsStore: SettingsStore | null;
   readonly defaultCapDkk: number;
   readonly now?: () => Date;
-  readonly spendSince?: (since: Date, signal: AbortSignal) => Promise<{ turns: number; costDkk: number; unverifiedTurns?: number }>;
+  readonly spendSince?: (since: Date, signal: AbortSignal) => Promise<{
+    turns: number; costDkk: number; unverifiedTurns?: number; unverifiedInputTokens?: number; unverifiedOutputTokens?: number;
+  }>;
 }): PiBudgetSettings {
   const now = options.now ?? (() => new Date());
   const defaultCapDkk = options.defaultCapDkk;
@@ -164,11 +169,19 @@ export function createPiBudgetSettings(options: {
         try {
           const spent = await options.spendSince!(new Date(Date.UTC(current.getUTCFullYear(), current.getUTCMonth(), 1)), signal ?? AbortSignal.timeout(5_000));
           const unverifiedTurns = spent.unverifiedTurns ?? 0;
+          // Admission counts unverified turns at the highest verified rate (gateway capAccountedSpend), so the remaining amount does too.
+          const conservativeReserveDkk = unverifiedTurns > 0
+            ? conservativeUnverifiedPiCapDkk({
+              inputTokens: spent.unverifiedInputTokens ?? 0,
+              outputTokens: spent.unverifiedOutputTokens ?? 0,
+            })
+            : 0;
           return {
             period: current.toISOString().slice(0, 7),
             timeZone: 'UTC' as const,
             spentDkk: Math.round(spent.costDkk * 10_000) / 10_000,
-            remainingDkk: Math.round(Math.max(0, effectiveCapDkk - spent.costDkk) * 10_000) / 10_000,
+            conservativeReserveDkk: Math.round(conservativeReserveDkk * 10_000) / 10_000,
+            remainingDkk: Math.round(Math.max(0, effectiveCapDkk - spent.costDkk - conservativeReserveDkk) * 10_000) / 10_000,
             turns: spent.turns,
             unverifiedTurns,
             verified: unverifiedTurns === 0,
