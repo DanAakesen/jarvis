@@ -82,12 +82,12 @@ export function registerConversationSummaryRoutes(app: FastifyInstance): void {
           : Promise.resolve(null),
       ]);
       const latestMessage = latestHistory?.messages.at(-1) ?? null;
-      let state: 'empty' | 'current' | 'outdated' = 'empty';
-      let freshnessVerified = true;
+      let state: 'empty' | 'current' | 'outdated' | 'unverified' = 'empty';
+      // A failed or missing history lookup leaves freshness unknown, so a stored summary is never called current.
+      const freshnessVerified = latestHistory !== null;
       if (summary) {
         if (latestHistory === null) {
-          state = 'current';
-          freshnessVerified = false;
+          state = 'unverified';
         } else if (latestMessage && BigInt(latestMessage.id) > BigInt(summary.throughMessageId)) {
           state = 'outdated';
         } else {

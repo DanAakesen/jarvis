@@ -102,6 +102,28 @@ describe('quiet diagnostics (Item 2)', () => {
     });
   });
 
+  it('prefers newer pause, failure or silence evidence over an older delivery or digest', () => {
+    const delivered = { at: '2026-11-16T09:00:00.000Z', outcome: 'sent' as const };
+    expect(classifyBrainQuietDiagnostic({ ...baseBrain, paused: true, lastOutreach: delivered })).toMatchObject({
+      status: 'blocked', reason: 'paused', deliveryConfirmed: false, deliveryEvidence: 'none',
+    });
+    expect(classifyBrainQuietDiagnostic({
+      ...baseBrain,
+      lastDigest: { at: '2026-11-10T07:00:00.000Z', outcome: 'digest sent outreach' },
+      lastWake: { at: '2026-11-16T09:30:00.000Z', outcome: 'error' },
+    })).toMatchObject({ status: 'failed', deliveryConfirmed: false });
+    expect(classifyBrainQuietDiagnostic({
+      ...baseBrain,
+      lastDigest: { at: '2026-11-10T07:00:00.000Z', outcome: 'digest sent outreach' },
+      lastWake: { at: '2026-11-16T09:30:00.000Z', outcome: 'ok' },
+    })).toMatchObject({ status: 'quiet', reason: 'intentional_silence', deliveryConfirmed: false });
+    expect(classifyBrainQuietDiagnostic({
+      ...baseBrain,
+      lastOutreach: delivered,
+      lastTick: { at: '2026-11-16T09:10:00.000Z', outcome: 'idle' },
+    })).toMatchObject({ status: 'delivered', deliveryConfirmed: true });
+  });
+
   it('classifies wake-log entries and event explanations accurately', () => {
     const silentWake: WakeLogEntry = {
       at: '2026-11-16T08:00:00.000Z', trigger: 'scheduled',

@@ -32,9 +32,21 @@ export interface PiBudgetSnapshot {
   readonly independentOf: readonly ['pi_model', 'proactive_budget'];
 }
 
+export interface PiBudgetSpend {
+  readonly period: string;
+  readonly timeZone: 'UTC';
+  readonly spentDkk: number;
+  readonly remainingDkk: number;
+  readonly turns: number;
+  readonly unverifiedTurns: number;
+  readonly verified: boolean;
+}
+
 export interface PiBudgetSettings {
   read(signal?: AbortSignal): Promise<PiBudgetSnapshot>;
   update(patch: PiBudgetUpdate, signal?: AbortSignal): Promise<PiBudgetSnapshot>;
+  /** Month-to-date PI chat and voice spend, read only by the settings routes, never on the admission path. */
+  readSpend?(effectiveCapDkk: number, signal?: AbortSignal): Promise<PiBudgetSpend | null>;
 }
 
 interface StoredPiBudgetOverride {
@@ -116,6 +128,7 @@ export function createPiBudgetSettings(options: {
   readonly settingsStore: SettingsStore | null;
   readonly defaultCapDkk: number;
   readonly now?: () => Date;
+  readonly spendSince?: (since: Date, signal: AbortSignal) => Promise<{ turns: number; costDkk: number; unverifiedTurns?: number }>;
 }): PiBudgetSettings {
   const now = options.now ?? (() => new Date());
   const defaultCapDkk = options.defaultCapDkk;
@@ -144,6 +157,27 @@ export function createPiBudgetSettings(options: {
       const stored = await readStored(signal);
       return buildSnapshot(defaultCapDkk, stored.monthlyCapDkk, stored.updatedAt);
     },
+
+    ...(options.spendSince ? {
+      async readSpend(effectiveCapDkk: number, signal?: AbortSignal): Promise<PiBudgetSpend | null> {
+        const current = now();
+        try {
+          const spent = await options.spendSince!(new Date(Date.UTC(current.getUTCFullYear(), current.getUTCMonth(), 1)), signal ?? AbortSignal.timeout(5_000));
+          const unverifiedTurns = spent.unverifiedTurns ?? 0;
+          return {
+            period: current.toISOString().slice(0, 7),
+            timeZone: 'UTC' as const,
+            spentDkk: Math.round(spent.costDkk * 10_000) / 10_000,
+            remainingDkk: Math.round(Math.max(0, effectiveCapDkk - spent.costDkk) * 10_000) / 10_000,
+            turns: spent.turns,
+            unverifiedTurns,
+            verified: unverifiedTurns === 0,
+          };
+        } catch {
+          return null;
+        }
+      },
+    } : {}),
 
     async update(patch: PiBudgetUpdate, signal?: AbortSignal): Promise<PiBudgetSnapshot> {
       signal?.throwIfAborted();
@@ -190,6 +224,12 @@ function requireOwner(app: FastifyInstance, request: FastifyRequest, reply: Fast
   return true;
 }
 
+async function withSpend(service: PiBudgetSettings, snapshot: PiBudgetSnapshot) {
+  if (!service.readSpend) return snapshot;
+  // `spend` is null when the ledger cannot be read, so a failed read is never shown as zero spend.
+  return { ...snapshot, spend: await service.readSpend(snapshot.effectiveCapDkk, AbortSignal.timeout(5_000)) };
+}
+
 export function registerPiBudgetRoutes(app: FastifyInstance): void {
   const resolveService = (): PiBudgetSettings | null => app.piBudgetSettings ?? null;
 
@@ -201,7 +241,8 @@ export function registerPiBudgetRoutes(app: FastifyInstance): void {
       return reply.code(503).send({ error: 'PI monthly budget settings are unavailable.', code: 'pi_budget_unavailable' });
     }
     try {
-      return await service.read(AbortSignal.timeout(5_000));
+      const snapshot = await service.read(AbortSignal.timeout(5_000));
+      return await withSpend(service, snapshot);
     } catch (error) {
       if (error instanceof PiBudgetUnavailableError) {
         return reply.code(503).send({ error: 'PI monthly budget could not be read.', code: 'pi_budget_unavailable' });
@@ -221,7 +262,8 @@ export function registerPiBudgetRoutes(app: FastifyInstance): void {
       return reply.code(400).send({ error: 'invalid_request' });
     }
     try {
-      return await service.update(request.body, AbortSignal.timeout(5_000));
+      const snapshot = await service.update(request.body, AbortSignal.timeout(5_000));
+      return await withSpend(service, snapshot);
     } catch (error) {
       if (error instanceof PiBudgetConflictError) {
         return reply.code(409).send({ error: 'settings_changed', current: error.current });

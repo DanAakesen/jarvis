@@ -3,7 +3,7 @@ import { budgetState, effectiveProactiveBudget, type BudgetState } from '../../p
 import type { BackgroundOutreachDecision, DigestDecision, DigestOutcome } from '../../proactive/events/event-queue.js';
 import { classifyBrainQuietDiagnostic, type BrainQuietDiagnostic } from '../../proactive/quiet-diagnostics.js';
 import type { ProactiveStore } from '../../proactive/store.js';
-import { copenhagenDayStart, monthKey } from '../../proactive/time.js';
+import { copenhagenDateStart, copenhagenDayStart, monthKey } from '../../proactive/time.js';
 import { brainTurnKinds, type PiStore } from '../store.js';
 import type { PiBackgroundSlotStatus } from '../activation-slots.js';
 import { PI_WAKE_PREFLIGHT_DKK } from '../pricing.js';
@@ -91,7 +91,7 @@ export function createBrainControl(options: {
       options.store.readBrainSwitch(options.owner, signal),
       options.proactive.settings.read(),
       options.proactive.spend.monthTotal(monthKey(now)),
-      options.store.spendSince(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)), brainTurnKinds, signal),
+      options.store.spendSince(copenhagenDateStart(`${monthKey(now)}-01`), brainTurnKinds, signal),
       options.store.spendSince(dayStart, brainTurnKinds, signal),
       options.store.lastTurn(brainTurnKinds, signal),
       options.store.messagesSince(dayStart, signal, options.owner),

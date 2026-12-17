@@ -145,6 +145,7 @@ import { createVaultPiContext, formatVaultPrioritiesForRanking, readVaultPathHit
 import { hasCredentialMarker, memoryContainsCredential } from './core/memory-policy.js';
 import { buildPiContext, buildPiEnvironment, buildPiOwnerContext, readFusedRecallContext } from './pi/context.js';
 import { createPiGateway } from './pi/gateway.js';
+import { chatTurnKinds } from './pi/store.js';
 import { createPiBudgetSettings } from './pi/budget-settings.js';
 import { createPiSettingsService, handlePiFoundryActivation } from './pi/settings.js';
 import { createPiRoutes } from './pi/routes.js';
@@ -735,6 +736,7 @@ try {
   const piBudgetSettings = createPiBudgetSettings({
     settingsStore: settingsStore ?? null,
     defaultCapDkk: config.pi?.monthlyCapDkk ?? 100,
+    ...(piStore ? { spendSince: (since: Date, signal: AbortSignal) => piStore.spendSince(since, chatTurnKinds, signal) } : {}),
   });
   const foundryAgentBusy = new Set<string>();
   const piSettings = config.pi && config.foundryProjectEndpoint && credential

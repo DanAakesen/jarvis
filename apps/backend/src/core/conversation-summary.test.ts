@@ -78,6 +78,22 @@ function makeSummary(throughMessageId: string): ConversationSummary {
   };
 }
 
+describe('GET /conversation/summary freshness lookup failure', () => {
+  it('never calls a stored summary current when the latest message could not be read', async () => {
+    const summaryStore: ConversationSummaryStore = {
+      latest: vi.fn(async () => makeSummary('10')),
+      usedSince: vi.fn(async () => 0),
+      create: vi.fn(),
+    };
+    const { app, getHistory } = makeApp({ summaryStore, latestMessage: null });
+    getHistory.mockRejectedValueOnce(new Error('history down'));
+    await app.ready();
+    const response = await app.inject({ method: 'GET', url: '/conversation/summary', headers: OWNER_HEADERS });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ state: 'unverified', freshnessVerified: false, latestMessageId: null });
+  });
+});
+
 describe('GET /conversation/summary (Item 6 read-only memory summary)', () => {
   it('distinguishes empty, current, outdated, and unavailable states, enforces 403/no-store, and never triggers generation', async () => {
     const createSummary = vi.fn();

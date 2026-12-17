@@ -376,6 +376,34 @@ describe('PI monthly budget settings and fail-closed enforcement', () => {
     expect(await right.read()).toEqual(winner);
   });
 
+  it('adds month-to-date spend, period and the effective cap to the route, and shows null when the ledger cannot be read', async () => {
+    const settingsStore = createMemorySettingsStore();
+    const now = () => new Date('2026-04-20T10:00:00.000Z');
+    const since: Date[] = [];
+    const base = { settingsStore, defaultCapDkk: 140, now };
+    const owner = async () => ({ objectId: OWNER_ID, displayName: 'Dan', tenantId: 't' });
+    const get = async (piBudgetSettings: ReturnType<typeof createPiBudgetSettings>) => {
+      const app = buildApp(testConfig(140), undefined, { settingsStore, piBudgetSettings, auth: owner });
+      await app.ready();
+      try {
+        return (await app.inject({ method: 'GET', url: '/settings/pi-budget', headers: { authorization: OWNER_TOKEN } })).json();
+      } finally {
+        await app.close();
+      }
+    };
+    const ok = await get(createPiBudgetSettings({
+      ...base,
+      spendSince: async (from) => { since.push(from); return { turns: 4, costDkk: 12.34567, unverifiedTurns: 1 }; },
+    }));
+    expect(since).toEqual([new Date('2026-04-01T00:00:00.000Z')]);
+    expect(ok).toMatchObject({
+      effectiveCapDkk: 140,
+      spend: { period: '2026-04', timeZone: 'UTC', spentDkk: 12.3457, remainingDkk: 127.6543, turns: 4, unverifiedTurns: 1, verified: false },
+    });
+    const failed = await get(createPiBudgetSettings({ ...base, spendSince: async () => { throw new Error('down'); } }));
+    expect(failed).toMatchObject({ effectiveCapDkk: 140, spend: null });
+  });
+
   it('refuses a missing revision at the route and an update when the store cannot compare-and-set', async () => {
     const settingsStore = createMemorySettingsStore();
     const piBudgetSettings = createPiBudgetSettings({ settingsStore, defaultCapDkk: 140 });

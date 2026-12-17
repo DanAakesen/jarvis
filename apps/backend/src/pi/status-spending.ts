@@ -1,6 +1,6 @@
 import type { UsageEntry, UsageStore } from '../core/usage.js';
 import type { ProactiveStore } from '../proactive/store.js';
-import { monthKey } from '../proactive/time.js';
+import { copenhagenDateStart, monthKey } from '../proactive/time.js';
 import { brainTurnKinds, type PiStore } from './store.js';
 
 export type SpendSurfaceBasis =
@@ -12,6 +12,11 @@ export type SpendSurfaceBasis =
 
 export interface PiStatusSpending {
   readonly period: string;
+  readonly periods: {
+    readonly pi: { readonly key: string; readonly timeZone: 'UTC' };
+    readonly usage: { readonly key: string; readonly timeZone: 'UTC' };
+    readonly proactive: { readonly key: string; readonly timeZone: 'Europe/Copenhagen' };
+  };
   readonly currency: 'DKK';
   readonly effectiveCapDkk: number;
   readonly defaultCapDkk: number;
@@ -115,18 +120,22 @@ export async function buildPiStatusSpending(
   signal: AbortSignal,
 ): Promise<PiStatusSpending> {
   const now = deps.now ? deps.now() : new Date();
-  const period = monthKey(now);
+  // PI chat turns, the usage ledger and the PI cap run on UTC months; the Proactive spend ledger is keyed by
+  // the Copenhagen month. Each surface reads its own boundary, and the response names both periods.
+  const proactivePeriod = monthKey(now);
+  const period = now.toISOString().slice(0, 7);
   const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+  const proactiveMonthStart = copenhagenDateStart(`${proactivePeriod}-01`);
 
   const [proactiveResult, brainResult, usageResult] = await Promise.all([
     deps.proactive
       ? Promise.all([
-          deps.proactive.spend.monthTotal(period),
-          deps.proactive.spend.monthTotalOfKind(period, 'scoring'),
+          deps.proactive.spend.monthTotal(proactivePeriod),
+          deps.proactive.spend.monthTotalOfKind(proactivePeriod, 'scoring'),
         ]).then(([total, scoring]) => ({ ok: true as const, total, scoring })).catch(() => ({ ok: false as const }))
       : Promise.resolve({ ok: false as const }),
     deps.piStore
-      ? deps.piStore.spendSince(monthStart, brainTurnKinds, signal).then((spend) => ({ ok: true as const, spend })).catch(() => ({ ok: false as const }))
+      ? deps.piStore.spendSince(proactiveMonthStart, brainTurnKinds, signal).then((spend) => ({ ok: true as const, spend })).catch(() => ({ ok: false as const }))
       : Promise.resolve({ ok: false as const }),
     deps.usageStore
       ? deps.usageStore.list(monthStart, now, 'month', now).then((report) => ({ ok: true as const, entries: report.entries })).catch(() => ({ ok: false as const }))
@@ -134,7 +143,8 @@ export async function buildPiStatusSpending(
   ]);
 
   const brainUnverifiedTurns = brainResult.ok ? (brainResult.spend.unverifiedTurns ?? 0) : 0;
-  const proactiveVerified = proactiveResult.ok && brainUnverifiedTurns === 0;
+  // A failed or missing brain-turn read leaves the wake count unknown, so the surface can never be verified.
+  const proactiveVerified = proactiveResult.ok && brainResult.ok && brainUnverifiedTurns === 0;
   const proactiveSurface = proactiveResult.ok
     ? {
         spentDkk: roundDkk(proactiveResult.total),
@@ -146,7 +156,9 @@ export async function buildPiStatusSpending(
         basis: (proactiveVerified ? 'proactive_spend_ledger_estimated_list_price' : 'partial_unverified') as SpendSurfaceBasis,
         note: proactiveVerified
           ? 'Background PI wakes and event-priority scoring tracked against the Proactive monthly budget.'
-          : `${brainUnverifiedTurns} Background PI wake ${brainUnverifiedTurns === 1 ? 'turn is' : 'turns are'} missing verified DKK pricing.`,
+          : !brainResult.ok
+            ? 'Background PI wake turns could not be read, so the wake count and turn cost are not verified.'
+            : `${brainUnverifiedTurns} Background PI wake ${brainUnverifiedTurns === 1 ? 'turn is' : 'turns are'} missing verified DKK pricing.`,
       }
     : {
         spentDkk: null,
@@ -193,6 +205,11 @@ export async function buildPiStatusSpending(
 
   return {
     period,
+    periods: {
+      pi: { key: period, timeZone: 'UTC' },
+      usage: { key: period, timeZone: 'UTC' },
+      proactive: { key: proactivePeriod, timeZone: 'Europe/Copenhagen' },
+    },
     currency: 'DKK',
     effectiveCapDkk: roundDkk(input.effectiveCapDkk),
     defaultCapDkk: roundDkk(input.defaultCapDkk),

@@ -75,6 +75,11 @@ describe('GET /pi/status', () => {
       },
       spending: {
         period: '2026-11',
+        periods: {
+          pi: { key: '2026-11', timeZone: 'UTC' },
+          usage: { key: '2026-11', timeZone: 'UTC' },
+          proactive: { key: '2026-11', timeZone: 'Europe/Copenhagen' },
+        },
         currency: 'DKK',
         effectiveCapDkk: 250,
         defaultCapDkk: 250,

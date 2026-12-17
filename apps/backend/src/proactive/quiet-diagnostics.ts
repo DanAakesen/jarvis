@@ -51,6 +51,11 @@ export interface BrainQuietInput {
   readonly sources?: readonly SourceStatus[];
 }
 
+function timeOf(value: string | undefined | null): number {
+  const parsed = value ? Date.parse(value) : Number.NaN;
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
 export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuietDiagnostic {
   const bypassFields = input.lastUrgentSpacingBypass
     ? { lastUrgentSpacingBypass: input.lastUrgentSpacingBypass }
@@ -79,9 +84,23 @@ export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuiet
 
   // Delivery is confirmed ONLY when a real owner-visible message was persisted in chat
   // (never from push-provider acceptance or a completed background check alone).
+  // A delivery only answers "why quiet?" while nothing newer says otherwise: a later pause, failure,
+  // budget stop, held notice or silent check outranks an older successful message or digest.
   const outreachDelivered = input.lastOutreach?.outcome === 'sent';
   const digestDelivered = input.lastDigest?.outcome === 'digest sent outreach';
-  const deliveryConfirmed = outreachDelivered || digestDelivered;
+  const deliveredAt = Math.max(
+    outreachDelivered ? timeOf(input.lastOutreach?.at) : 0,
+    digestDelivered ? timeOf(input.lastDigest?.at) : 0,
+  );
+  const currentBlock = !input.available || input.paused || !input.enabled || input.budgetState === 'exhausted';
+  const newerThanDelivery = (at: string | undefined) => timeOf(at) > deliveredAt;
+  const supersededByNewerEvidence = currentBlock
+    || (input.lastTick !== null && newerThanDelivery(input.lastTick.at)
+      && ['off', 'paused', 'budget', 'error', 'slots'].includes(input.lastTick.outcome))
+    || (input.lastWake !== null && newerThanDelivery(input.lastWake.at))
+    || (input.lastOutreach !== null && !outreachDelivered && newerThanDelivery(input.lastOutreach.at))
+    || (input.lastDigest !== null && !digestDelivered && newerThanDelivery(input.lastDigest.at));
+  const deliveryConfirmed = (outreachDelivered || digestDelivered) && !supersededByNewerEvidence;
   const deliveryEvidence = deliveryConfirmed ? 'chat_message' as const : 'none' as const;
 
   if (deliveryConfirmed) {
