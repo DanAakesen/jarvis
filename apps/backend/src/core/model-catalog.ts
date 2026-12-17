@@ -544,6 +544,48 @@ export function isRoleModelSupported(
   return reasoningForModel(catalogue, role, model).includes(effort as ReasoningEffort);
 }
 
+export interface PiModelOptions {
+  readonly models: string[];
+  readonly reasoningEffortsByModel: Record<string, string[]>;
+  /** Lowercased underlying ARM model id keyed by lowercased deployment name, across all live ARM deployments. */
+  readonly underlyingModelByDeployment: Readonly<Record<string, string>>;
+}
+
+/**
+ * Discover live Foundry deployments and reasoning efforts eligible for `jarvis-pi`.
+ * Requires live ARM provider metadata (`source === 'arm'`) and the OpenAI Responses capability
+ * used by Foundry's `microsoft_copilot_preview` prompt agent endpoint. Open to all otherwise
+ * eligible Responses deployments irrespective of the static token price list; excludes non-Responses,
+ * realtime, embedding, transcription, decision, retired, and CLI-only models.
+ */
+export function piModelOptions(catalogue: ModelCatalogue): PiModelOptions | null {
+  if (catalogue.source !== 'arm') return null;
+  const underlyingModelByDeployment: Record<string, string> = {};
+  for (const deployment of catalogue.deployments) {
+    const deploymentKey = deployment.name.trim().toLowerCase();
+    const underlying = deployment.model.trim().toLowerCase();
+    if (deploymentKey && underlying) {
+      underlyingModelByDeployment[deploymentKey] = underlying;
+    }
+  }
+  const eligible = catalogue.deployments
+    .filter((deployment) =>
+      !isTranscriptionDeployment(deployment) &&
+      !isDecisionDeployment(deployment) &&
+      !retiredAzureModels.has(deployment.model.toLowerCase()) &&
+      deployment.model.toLowerCase() !== advancedCodingModel &&
+      deployment.capabilities.includes('responses') &&
+      !deployment.capabilities.includes('realtime') &&
+      !deployment.capabilities.includes('embeddings') &&
+      deployment.reasoningEfforts.length > 0)
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const models = eligible.map((deployment) => deployment.name);
+  const reasoningEffortsByModel = Object.fromEntries(
+    eligible.map((deployment) => [deployment.name, [...deployment.reasoningEfforts]]),
+  );
+  return { models, reasoningEffortsByModel, underlyingModelByDeployment };
+}
+
 export function transcriptionModels(catalogue: ModelCatalogue): string[] {
   return catalogue.deployments
     .filter((deployment) => isTranscriptionDeployment(deployment))

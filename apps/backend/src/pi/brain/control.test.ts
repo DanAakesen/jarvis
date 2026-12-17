@@ -19,7 +19,7 @@ const apps: ReturnType<typeof buildApp>[] = [];
 afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close())); });
 
 function setup(options: { watchesReadable?: boolean; wired?: boolean; lastTick?: { at: Date; outcome: BrainTickOutcome }; nextDueAt?: Date;
-  lastOutreach?: { at: Date; outcome: 'sent' | 'quiet' | 'held'; reason?: string } } = {}) {
+  lastOutreach?: { at: Date; outcome: 'sent' | 'quiet' | 'held'; reason?: string }; wakePreflightDkk?: () => number | null } = {}) {
   const now = () => new Date('2026-11-16T10:00:00Z');
   const piStore = createMemoryPiStore(now);
   const proactive = createMemoryProactiveStore(config.auth.ownerObjectId);
@@ -27,6 +27,7 @@ function setup(options: { watchesReadable?: boolean; wired?: boolean; lastTick?:
   const control = createBrainControl({
     owner: config.auth.ownerObjectId, store: piStore, proactive, now,
     watchesReadable: async () => options.watchesReadable ?? true,
+    ...(options.wakePreflightDkk ? { wakePreflightDkk: options.wakePreflightDkk } : {}),
     situation: {
       async read() {
         return {
@@ -133,6 +134,19 @@ describe('the brain test switch', () => {
   it('says plainly when the brain is not wired on this backend', async () => {
     const { call } = setup({ wired: false });
     expect((await call('GET', ownerToken)).json()).toMatchObject({ available: false, enabled: false });
+  });
+
+  it('keeps /pi/brain wire-compatible with finite preflightWorstCaseDkk and explicit pricingStatus=unverified without any 1001 sentinel', async () => {
+    const { call } = setup({ wakePreflightDkk: () => null });
+    const response = await call('GET', ownerToken);
+    expect(response.statusCode).toBe(200);
+    const body = response.json();
+    expect(typeof body.cost.preflightWorstCaseDkk).toBe('number');
+    expect(Number.isFinite(body.cost.preflightWorstCaseDkk)).toBe(true);
+    expect(body.cost.preflightWorstCaseDkk).toBeGreaterThan(0);
+    expect(body.cost.preflightWorstCaseDkk).toBeLessThan(100);
+    expect(body.cost.pricingStatus).toBe('unverified');
+    expect(JSON.stringify(body)).not.toContain('1001');
   });
 });
 

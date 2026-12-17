@@ -73,6 +73,7 @@ function setup(options: {
   /** A scorer builds the real priority service over the same queue and ledger; `priority` replaces it. */
   scorer?: PriorityScorer;
   priority?: BrainOptions['priority'];
+  activePricingModel?: () => string | null;
 } = {}) {
   const clock = { t: new Date(options.start ?? '2026-11-16T10:00:00Z') };
   const now = () => clock.t;
@@ -89,10 +90,13 @@ function setup(options: {
     conversations: conversations.store, ownerObjectId: owner, pushEnabled: options.pushEnabled,
     push: (message) => pushes.push(message), announce: () => {}, now,
   });
-  const gateway = scriptedGateway(options.decide ?? (async ({ body }) => ({
-    text: JSON.stringify({ ...(body.includes('For this 07:00 morning check-in') ? { message: 'Good morning.' } : {}),
-      quiet: Object.fromEntries([...body.matchAll(/^- ([\da-f-]{36}) \|/gmu)].map(m => [m[1], 'no_action'])) }),
-  })));
+  const gateway = Object.assign(
+    scriptedGateway(options.decide ?? (async ({ body }) => ({
+      text: JSON.stringify({ ...(body.includes('For this 07:00 morning check-in') ? { message: 'Good morning.' } : {}),
+        quiet: Object.fromEntries([...body.matchAll(/^- ([\da-f-]{36}) \|/gmu)].map(m => [m[1], 'no_action'])) }),
+    }))),
+    options.activePricingModel ? { activePricingModel: options.activePricingModel } : {},
+  );
   const brain = createBrain({
     queue, gateway, proactive, piStore, comms, actionReceipts: options.receipts,
     decisionLog: createDecisionLog({ area: createPiArea({ vault }) }), owner, timeZone: 'Europe/Copenhagen', now,
@@ -2253,6 +2257,30 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     await t.enqueue(event(1));
     expect((await t.tick()).outcome).toBe('paused');
     expect(t.gateway.wakes).toEqual([]);
+  });
+
+  it('uses model-aware wake preflight and fails cleanly instead of undercounting when active PI pricing is unverified', async () => {
+    // Budget of 0.35 DKK fits gpt-6-luna preflight (~0.079 DKK) but must hold for gpt-6.1-terra (~0.804 DKK).
+    const luna = setup({ budgetDkk: 0.35, activePricingModel: () => 'gpt-6-luna' });
+    await luna.enqueue(event(1));
+    expect((await luna.tick()).outcome).toBe('done');
+    expect(luna.gateway.wakes).toHaveLength(1);
+
+    const terra = setup({ budgetDkk: 0.35, activePricingModel: () => 'gpt-6.1-terra' });
+    await terra.enqueue(event(1));
+    expect((await terra.tick()).outcome).toBe('budget_exhausted');
+    expect(terra.gateway.wakes).toEqual([]);
+
+    // Unverified pricing fails cleanly without calling the gateway or sending a false monthly-budget notice.
+    const logs = captureLogs();
+    const unpriced = setup({ budgetDkk: 100, activePricingModel: () => null, logger: logs.logger });
+    await unpriced.enqueue(event(1));
+    expect((await unpriced.tick()).outcome).toBe('failed');
+    expect(unpriced.gateway.wakes).toEqual([]);
+    expect(unpriced.pushes).toEqual([]);
+    expect(logs.named('pi.brain')).toContainEqual({
+      level: 'warn', message: 'pi.brain', data: { reason: 'unverified_model_pricing' },
+    });
   });
 
   it('settles events from a disabled source before the PI wake sees their facts', async () => {

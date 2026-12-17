@@ -48,7 +48,7 @@ export interface ProactiveRouteOptions {
   registerItemDetail: boolean;
   now: () => Date;
   run?: (claim: { run: RunSummary; generation: number }, signal?: AbortSignal) => Promise<void>;
-  worstCaseDkk?: () => number | Promise<number>;
+  worstCaseDkk?: () => number | null | Promise<number | null>;
   /** Present when the event-driven path is on. */
   outreach?: OutreachStore;
   /** Why queued events were late or dropped, from their stored scores. Present when the event queue is. */
@@ -344,7 +344,12 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
           return reply.code(409).send({ error: 'no_sources' });
         }
         const spent = await options.store.spend.monthTotal(monthKey(now));
-        const worstCase = await (options.worstCaseDkk?.() ?? estimateCost('unknown', 100_000, 8_000).estimatedDkk);
+        const worstCase = options.worstCaseDkk
+          ? await options.worstCaseDkk()
+          : estimateCost('unknown', 100_000, 8_000).estimatedDkk;
+        if (worstCase === null) {
+          return reply.code(503).send({ error: 'pricing_unavailable' });
+        }
         const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
         if (budgetLimit === 0 || !canRunWithinBudget(budgetLimit, spent, worstCase)) {
           return reply.code(409).send({ error: 'budget_exhausted' });

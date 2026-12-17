@@ -464,6 +464,21 @@ export interface ModelCatalogue {
   codexReason?: string;
 }
 export function isModelCatalogue(value: unknown): value is ModelCatalogue;
+export interface PiSettings {
+  model: string;
+  reasoningEffort: string;
+  version: string;
+  models: string[];
+  reasoningEffortsByModel: Record<string, string[]>;
+}
+export interface PiSettingsUpdate {
+  model: string;
+  reasoningEffort: string;
+  expectedVersion: string;
+}
+export const piSettingsUpdateSchema: Readonly<Record<string, unknown>>;
+export function isPiSettings(value: unknown): value is PiSettings;
+export function isPiSettingsUpdate(value: unknown): value is PiSettingsUpdate;
 export const generatedViewRenderers: readonly [
   'table', 'list', 'detail', 'text', 'timeline', 'chart', 'task-card', 'status', 'image', 'html-app',
   'knowledge-graph', 'code', 'map',
