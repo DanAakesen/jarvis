@@ -115,7 +115,8 @@ describe('voice settings contracts', () => {
     assert.equal(isVoiceSettingsResponse({ ...valid, scope: 'shared' }), true);
     assert.equal(isVoiceSettingsResponse({ ...valid, scope: 'iphone' }), true);
     assert.equal(isVoiceSettingsResponse({ ...valid, scope: 'watch' }), false);
-    const { scope: _missingScope, ...withoutScope } = valid;
+    const withoutScope = { ...valid };
+    delete withoutScope.scope;
     assert.equal(isVoiceSettingsResponse(withoutScope), false);
     assert.equal(isVoiceSettingsResponse({ ...valid, extra: true }), false);
     assert.equal(isVoiceSettingsResponse({ ...valid, appliesTo: 'immediate' }), false);

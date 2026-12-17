@@ -753,6 +753,7 @@ describe('real SQL Server migration contract', () => {
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0131_pi_event_priority.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0134_pi_event_wake_score.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0142_proactive_wake_log.sql', import.meta.url), 'utf8'));
+      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0145_proactive_schedule.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0146_proactive_daily_limits.sql', import.meta.url), 'utf8'));
       const signal = new AbortController().signal;
       const store = createPiStore(pool);
@@ -1068,19 +1069,38 @@ describe('real SQL Server migration contract', () => {
           worstCaseDkk: 0.01,
         })).resolves.toMatchObject({ allowed: false, reason: 'policy_changed' });
 
-        // Independent SQL daily limits, reservation-time X-watch wake cap, and atomic urgent spacing bypass dedupe (0146).
+        // Proactive schedule persistence (0145), independent SQL daily limits, reservation-time X-watch wake cap,
+        // and atomic urgent spacing bypass dedupe (0146).
         const limitsOwner = randomUUID();
         const limitsStore = createProactiveStore(pool, limitsOwner);
         const limitsQueue = createProactiveEventStore(pool, limitsOwner);
         const limitsAt = new Date('2026-11-15T10:00:00.000Z');
         const limitsDayStart = new Date('2026-11-14T23:00:00.000Z');
+        const customSchedule = {
+          briefingTimes: { morning: '08:15', evening: '19:30' },
+          digestTimes: ['11:00', '16:00'],
+        };
         const updatedLimits = await limitsStore.settings.patch({
           monthlyBudgetDkk: 50,
-          backgroundTurnsPerDay: 20,
+          backgroundTurnsPerDay: 12,
           dailyOutreachLimit: 0,
           dailyXWatchChecksLimit: 0,
+          schedule: customSchedule,
         });
-        expect(updatedLimits).toMatchObject({ dailyOutreachLimit: 0, dailyXWatchChecksLimit: 0 });
+        expect(updatedLimits).toMatchObject({
+          dailyOutreachLimit: 0,
+          dailyXWatchChecksLimit: 0,
+          schedule: customSchedule,
+        });
+        expect(await limitsStore.settings.read()).toMatchObject({
+          dailyOutreachLimit: 0,
+          dailyXWatchChecksLimit: 0,
+          schedule: customSchedule,
+        });
+        const morningClaim = await limitsStore.runs.claim({ trigger: 'scheduled', slot: '2026-11-15#morn', now: limitsAt });
+        expect(morningClaim?.run.slot).toBe('2026-11-15#morn');
+        expect(await limitsStore.runs.finish(morningClaim!.run.id, morningClaim!.generation, 'done', null, 0, limitsAt)).toBe(true);
+        expect(await limitsStore.runs.claim({ trigger: 'scheduled', slot: '2026-11-15T07:00', now: limitsAt })).toBeNull();
         const limitsRev = proactiveSettingsRevision(updatedLimits);
         // dailyXWatchChecksLimit=0 blocks X-triggered wakes while ordinary wakes remain allowed.
         await expect(limitsQueue.reserveBatch({
@@ -1091,7 +1111,7 @@ describe('real SQL Server migration contract', () => {
           xWatchPromptWake: true,
           allowQuiet: true,
           minimumGapMs: 10 * 60_000,
-          fallbackAllowed: 20,
+          fallbackAllowed: 12,
           expectedPolicyRevision: limitsRev,
           worstCaseDkk: 0.2,
         })).resolves.toMatchObject({ allowed: false, reason: 'daily_budget' });
@@ -1102,7 +1122,7 @@ describe('real SQL Server migration contract', () => {
           activationType: 'event',
           allowQuiet: true,
           minimumGapMs: 10 * 60_000,
-          fallbackAllowed: 20,
+          fallbackAllowed: 12,
           expectedPolicyRevision: limitsRev,
           worstCaseDkk: 0.2,
         })).resolves.toMatchObject({ allowed: true });
@@ -1118,7 +1138,7 @@ describe('real SQL Server migration contract', () => {
             activationType: 'event',
             allowQuiet: true,
             minimumGapMs: 10 * 60_000,
-            fallbackAllowed: 20,
+            fallbackAllowed: 12,
             expectedPolicyRevision: limitsRev,
             worstCaseDkk: 0.2,
             urgentSpacingBypass: { key: bypassKey, reason: 'imminent_owner_event' },
@@ -1130,7 +1150,7 @@ describe('real SQL Server migration contract', () => {
             activationType: 'event',
             allowQuiet: true,
             minimumGapMs: 10 * 60_000,
-            fallbackAllowed: 20,
+            fallbackAllowed: 12,
             expectedPolicyRevision: limitsRev,
             worstCaseDkk: 0.2,
             urgentSpacingBypass: { key: bypassKey, reason: 'imminent_owner_event' },
@@ -1139,7 +1159,7 @@ describe('real SQL Server migration contract', () => {
         expect(urgentRace.filter((r) => r.allowed)).toHaveLength(1);
         expect(urgentRace.filter((r) => r.urgentSpacingBypassed === 'imminent_owner_event')).toHaveLength(1);
         expect(urgentRace.filter((r) => !r.allowed && r.reason === 'spaced')).toHaveLength(1);
-        expect(await limitsQueue.lastUrgentSpacingBypass()).toMatchObject({ reason: 'imminent_owner_event' });
+        expect(await limitsQueue.lastUrgentSpacingBypass!()).toMatchObject({ reason: 'imminent_owner_event' });
 
         // Concurrent X-watch prompt wakes when dailyXWatchChecksLimit=1: reservation-time atomic cap admits at most 1.
         const xEnabledRev = proactiveSettingsRevision(await limitsStore.settings.patch({ dailyXWatchChecksLimit: 1 }));
@@ -1153,7 +1173,7 @@ describe('real SQL Server migration contract', () => {
             xWatchPromptWake: true,
             allowQuiet: true,
             minimumGapMs: 0,
-            fallbackAllowed: 20,
+            fallbackAllowed: 12,
             expectedPolicyRevision: xEnabledRev,
             worstCaseDkk: 0.2,
           }),
@@ -1165,14 +1185,14 @@ describe('real SQL Server migration contract', () => {
             xWatchPromptWake: true,
             allowQuiet: true,
             minimumGapMs: 0,
-            fallbackAllowed: 20,
+            fallbackAllowed: 12,
             expectedPolicyRevision: xEnabledRev,
             worstCaseDkk: 0.2,
           }),
         ]);
         expect(xRace.filter((r) => r.allowed)).toHaveLength(1);
         expect(xRace.filter((r) => !r.allowed && r.reason === 'daily_budget')).toHaveLength(1);
-        expect(await limitsQueue.countPromptXWatchWakesSince(limitsDayStart)).toBe(1);
+        expect(await limitsQueue.xWatchPromptBatchesSince(limitsDayStart)).toBe(1);
 
         await budgetStore.settings.patch({ sources: { mail: false } });
         await budgetStore.settings.patch({ sources: { mail: true } });
@@ -2086,7 +2106,7 @@ describe('real SQL Server migration contract', () => {
         await pool.request().batch(
           'DELETE FROM dbo.proactive_events; DELETE FROM dbo.proactive_event_batches; ' +
           'DELETE FROM dbo.pi_message; DELETE FROM dbo.pi_turn; DELETE FROM dbo.proactive_spend; ' +
-          'DELETE FROM dbo.proactive_source_status; DELETE FROM dbo.proactive_settings;',
+          'DELETE FROM dbo.proactive_runs; DELETE FROM dbo.proactive_source_status; DELETE FROM dbo.proactive_settings;',
         );
         const rollback = async (name: string, script: string) => {
           try { await pool.request().batch(script); }
@@ -2094,6 +2114,7 @@ describe('real SQL Server migration contract', () => {
         };
         await pool.request().batch('DELETE FROM dbo.pi_situation_ref_authority;');
         await rollback('0146', await readFile(new URL('../../../../db/migrations/down/0146_proactive_daily_limits.sql', import.meta.url), 'utf8'));
+        await rollback('0145', await readFile(new URL('../../../../db/migrations/down/0145_proactive_schedule.sql', import.meta.url), 'utf8'));
         await rollback('0142', await readFile(new URL('../../../../db/migrations/down/0142_proactive_wake_log.sql', import.meta.url), 'utf8'));
         await rollback('0134', await readFile(new URL('../../../../db/migrations/down/0134_pi_event_wake_score.sql', import.meta.url), 'utf8'));
         await rollback('0131', priorityDown);
