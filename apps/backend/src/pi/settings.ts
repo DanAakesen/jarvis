@@ -12,14 +12,18 @@ import { readFoundryObject } from '../core/managed-target-reader.js';
 import { piModelOptions, type ModelCatalogueReader, type PiModelOptions } from '../core/model-catalog.js';
 import { normalizeFoundryProjectEndpoint } from '../voice/realtime-protocol.js';
 import { PI_MODEL, PI_PREVIEW_HEADER, PI_REASONING_EFFORT } from './definition.js';
+import { hasVerifiedPiPricing } from './pricing.js';
 
 type Fields = Record<string, unknown>;
 const fields = (value: unknown): Fields =>
   typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Fields : {};
 
-const requestTimeoutMs = 30_000;
+// Kept below the Windows desktop 25 s HTTP client timeout with margin for ingress and response encoding.
+export const PI_SETTINGS_TOTAL_TIMEOUT_MS = 22_000;
+export const PI_SETTINGS_POLL_TIMEOUT_MS = 15_000;
 const defaultPollIntervalMs = 500;
-const defaultPollTimeoutMs = 20_000;
+const defaultStartupSyncMaxAttempts = 4;
+const defaultStartupSyncBaseDelayMs = 2_000;
 const terminalUnreadyStatuses = new Set(['failed', 'deleted', 'cancelled', 'canceled']);
 
 export type PiSettingsErrorStatus = 400 | 409 | 503;
@@ -38,24 +42,39 @@ export class PiSettingsError extends Error {
 
 export interface PiActiveSelection {
   readonly model: string;
+  readonly underlyingModel: string | null;
+  readonly effort: string;
+  readonly version: string | null;
+}
+
+export interface PiActiveSelectionObservation {
+  readonly model: string;
+  readonly underlyingModel?: string | null;
   readonly effort: string;
   readonly version: string | null;
 }
 
 export interface PiLiveServingState {
   readonly model: string;
+  readonly underlyingModel: string | null;
   readonly effort: string;
   readonly version: string;
   readonly pinned: boolean;
 }
 
+export interface PiSettingsReadOptions {
+  readonly fresh?: boolean;
+  readonly signal?: AbortSignal;
+}
+
 export interface PiSettingsService {
-  read(signal?: AbortSignal): Promise<PiSettings>;
+  read(signalOrOptions?: AbortSignal | PiSettingsReadOptions): Promise<PiSettings>;
   update(input: PiSettingsUpdate, signal?: AbortSignal): Promise<PiSettings>;
   readLiveServing(signal?: AbortSignal): Promise<PiLiveServingState>;
   activeSelection(): PiActiveSelection;
-  observeActiveSelection(selection: PiActiveSelection): void;
-  syncFromFoundry(signal?: AbortSignal): Promise<void>;
+  observeActiveSelection(selection: PiActiveSelectionObservation): void;
+  syncFromFoundry(signal?: AbortSignal): Promise<boolean>;
+  syncFromFoundryWithRetry(signal?: AbortSignal): Promise<boolean>;
 }
 
 export interface PiSettingsServiceOptions {
@@ -65,8 +84,11 @@ export interface PiSettingsServiceOptions {
   readonly modelCatalogue: ModelCatalogueReader;
   readonly busy?: Set<string>;
   readonly fetch?: typeof fetch;
+  readonly totalTimeoutMs?: number;
   readonly pollIntervalMs?: number;
   readonly pollTimeoutMs?: number;
+  readonly startupSyncMaxAttempts?: number;
+  readonly startupSyncBaseDelayMs?: number;
   readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   readonly onChanged?: () => void;
   readonly log?: (event: string, fields: Record<string, unknown>) => void;
@@ -86,11 +108,34 @@ function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
       signal.removeEventListener('abort', onAbort);
       resolve();
     }, ms);
+    timer.unref();
     const onAbort = () => {
       clearTimeout(timer);
       reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'));
     };
     signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function awaitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
   });
 }
 
@@ -126,23 +171,52 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
   }
   const fetcher = options.fetch ?? fetch;
   const busy = options.busy ?? new Set<string>();
+  const totalTimeoutMs = options.totalTimeoutMs ?? PI_SETTINGS_TOTAL_TIMEOUT_MS;
   const pollIntervalMs = options.pollIntervalMs ?? defaultPollIntervalMs;
-  const pollTimeoutMs = options.pollTimeoutMs ?? defaultPollTimeoutMs;
+  const pollTimeoutMs = Math.min(options.pollTimeoutMs ?? PI_SETTINGS_POLL_TIMEOUT_MS, totalTimeoutMs);
+  const startupSyncMaxAttempts = Math.max(1, options.startupSyncMaxAttempts ?? defaultStartupSyncMaxAttempts);
+  const startupSyncBaseDelayMs = Math.max(0, options.startupSyncBaseDelayMs ?? defaultStartupSyncBaseDelayMs);
   const sleep = options.sleep ?? defaultSleep;
   const basePath = `/agents/${encodeURIComponent(agentName)}`;
   const versionsPath = `${basePath}/versions`;
 
-  let active: PiActiveSelection = { model: PI_MODEL, effort: PI_REASONING_EFFORT, version: null };
+  let active: PiActiveSelection = {
+    model: PI_MODEL,
+    underlyingModel: PI_MODEL,
+    effort: PI_REASONING_EFFORT,
+    version: null,
+  };
+  let lastUnderlyingModels: Readonly<Record<string, string>> = {};
+  let startupSynced = false;
 
-  function observeActiveSelection(selection: PiActiveSelection): void {
+  function resolveUnderlyingModel(
+    deploymentName: string,
+    map: Readonly<Record<string, string>> = lastUnderlyingModels,
+  ): string | null {
+    const key = deploymentName.trim().toLowerCase();
+    if (!key) return null;
+    const mapped = map[key];
+    if (mapped) return mapped;
+    return hasVerifiedPiPricing(key) ? key : null;
+  }
+
+  function observeActiveSelection(selection: PiActiveSelectionObservation): void {
     const model = selection.model.trim();
     const effort = selection.effort.trim();
     if (!model || !effort) return;
-    active = { model, effort, version: selection.version };
+    const underlyingModel = selection.underlyingModel !== undefined
+      ? (typeof selection.underlyingModel === 'string' && selection.underlyingModel.trim()
+        ? selection.underlyingModel.trim().toLowerCase()
+        : null)
+      : resolveUnderlyingModel(model);
+    active = { model, underlyingModel, effort, version: selection.version };
+    if (selection.version !== null && underlyingModel !== null) {
+      startupSynced = true;
+    }
   }
 
   function boundSignal(callerSignal?: AbortSignal): AbortSignal {
-    const timeout = AbortSignal.timeout(requestTimeoutMs);
+    const timeout = AbortSignal.timeout(totalTimeoutMs);
     return callerSignal ? AbortSignal.any([callerSignal, timeout]) : timeout;
   }
 
@@ -165,6 +239,7 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
     signal: AbortSignal,
     method: 'GET' | 'POST' | 'PATCH' = 'GET',
     body?: Fields,
+    requestOptions?: { readonly invalidSelectionOnClientError?: boolean },
   ): Promise<Fields> {
     const url = new URL(endpoint + path);
     url.searchParams.set('api-version', 'v1');
@@ -189,7 +264,18 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
-      throw new PiSettingsError(503, 'unavailable', `Foundry returned HTTP ${response.status}.`);
+      if (requestOptions?.invalidSelectionOnClientError && (response.status === 400 || response.status === 422)) {
+        throw new PiSettingsError(
+          400,
+          'invalid_selection',
+          'Foundry rejected the requested PI model or reasoning effort.',
+        );
+      }
+      throw new PiSettingsError(
+        503,
+        'unavailable',
+        `Foundry returned HTTP ${response.status}; refresh PI settings to verify the active version.`,
+      );
     }
     try {
       return await readFoundryObject(response, signal);
@@ -235,23 +321,24 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
       if (item.draft === true || terminalUnreadyStatuses.has(status)) {
         throw new PiSettingsError(503, 'unavailable', `Created PI version ${key} is not activatable (${status || 'draft'}).`);
       }
-      if (Date.now() >= deadline) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
         throw new PiSettingsError(503, 'unavailable', `Created PI version ${key} did not become active before timeout.`);
       }
       try {
-        await sleep(pollIntervalMs, signal);
+        await sleep(Math.min(pollIntervalMs, remainingMs), signal);
       } catch {
         throw new PiSettingsError(503, 'unavailable', `Interrupted while waiting for PI version ${key} to become active.`);
       }
     }
   }
 
-  async function readLiveOptions(fresh: boolean): Promise<PiModelOptions> {
+  async function readLiveOptions(fresh: boolean, signal: AbortSignal): Promise<PiModelOptions> {
     let catalogue;
     try {
-      catalogue = await options.modelCatalogue.read({ fresh });
+      catalogue = await awaitWithSignal(options.modelCatalogue.read({ fresh }), signal);
       if (!fresh && catalogue.source !== 'arm') {
-        catalogue = await options.modelCatalogue.read({ fresh: true });
+        catalogue = await awaitWithSignal(options.modelCatalogue.read({ fresh: true }), signal);
       }
     } catch {
       throw new PiSettingsError(503, 'unavailable', 'Live Foundry model deployments are unavailable.');
@@ -260,10 +347,15 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
     if (!discovered) {
       throw new PiSettingsError(503, 'unavailable', 'Live Foundry model deployments are unavailable.');
     }
+    lastUnderlyingModels = discovered.underlyingModelByDeployment;
     return discovered;
   }
 
-  async function readLiveServingWithToken(token: string, signal: AbortSignal): Promise<PiLiveServingState> {
+  async function readLiveServingWithToken(
+    token: string,
+    signal: AbortSignal,
+    underlyingModels?: Readonly<Record<string, string>>,
+  ): Promise<PiLiveServingState> {
     const state = readFoundrySelection(await request(token, basePath, signal));
     if (!state.servingVersion) {
       throw new PiSettingsError(503, 'unavailable', 'PI uses split or unknown serving traffic in Foundry.');
@@ -275,9 +367,16 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
     }
     readProtectedBlockStrict(definition.instructions);
     const selection = readDefinitionSelection(definition);
-    observeActiveSelection({ model: selection.model, effort: selection.effort, version: state.servingVersion });
+    const underlyingModel = resolveUnderlyingModel(selection.model, underlyingModels ?? lastUnderlyingModels);
+    observeActiveSelection({
+      model: selection.model,
+      underlyingModel,
+      effort: selection.effort,
+      version: state.servingVersion,
+    });
     return {
       model: selection.model,
+      underlyingModel,
       effort: selection.effort,
       version: state.servingVersion,
       pinned: state.pinned,
@@ -290,13 +389,16 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
     return readLiveServingWithToken(token, signal);
   }
 
-  async function read(callerSignal?: AbortSignal): Promise<PiSettings> {
+  async function read(signalOrOptions?: AbortSignal | PiSettingsReadOptions): Promise<PiSettings> {
+    const isSignal = signalOrOptions instanceof AbortSignal;
+    const fresh = isSignal ? false : Boolean(signalOrOptions?.fresh);
+    const callerSignal = isSignal ? signalOrOptions : signalOrOptions?.signal;
     const signal = boundSignal(callerSignal);
     const [token, discovered] = await Promise.all([
       acquireToken(signal),
-      readLiveOptions(false),
+      readLiveOptions(fresh, signal),
     ]);
-    const serving = await readLiveServingWithToken(token, signal);
+    const serving = await readLiveServingWithToken(token, signal, discovered.underlyingModelByDeployment);
     return {
       model: serving.model,
       reasoningEffort: serving.effort,
@@ -315,7 +417,7 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
       const signal = boundSignal(callerSignal);
       const [token, discovered] = await Promise.all([
         acquireToken(signal),
-        readLiveOptions(true),
+        readLiveOptions(true, signal),
       ]);
       const state = readFoundrySelection(await request(token, basePath, signal));
       if (!state.servingVersion) {
@@ -323,6 +425,13 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
       }
       if (state.servingVersion !== input.expectedVersion) {
         throw new PiSettingsError(409, 'conflict', 'PI serving version changed. Refresh and try again.');
+      }
+      if (discovered.unpricedModels.includes(input.model)) {
+        throw new PiSettingsError(
+          400,
+          'invalid_selection',
+          'The requested deployment is not supported for PI because its underlying model does not have verified pricing rates.',
+        );
       }
       const supportedEfforts = discovered.reasoningEffortsByModel[input.model];
       if (!discovered.models.includes(input.model) || !supportedEfforts?.includes(input.reasoningEffort)) {
@@ -340,6 +449,7 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
       }
       const protectedContract = readProtectedBlockStrict(definition.instructions);
       const current = readDefinitionSelection(definition);
+      const description = typeof source.description === 'string' ? source.description : undefined;
 
       if (current.model === input.model && current.effort === input.reasoningEffort) {
         if (!isFoundryVersionReadyForPin(source)) {
@@ -352,7 +462,12 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
           }
           await pinVersion(token, state.servingVersion, signal);
         }
-        observeActiveSelection({ model: current.model, effort: current.effort, version: state.servingVersion });
+        observeActiveSelection({
+          model: current.model,
+          underlyingModel: resolveUnderlyingModel(current.model, discovered.underlyingModelByDeployment),
+          effort: current.effort,
+          version: state.servingVersion,
+        });
         return {
           model: current.model,
           reasoningEffort: current.effort,
@@ -387,11 +502,18 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
       }
 
       const metadata = Object.keys(fields(source.metadata)).length > 0 ? fields(source.metadata) : undefined;
-      const created = await request(token, versionsPath, signal, 'POST', {
-        definition: nextDefinition,
-        ...(metadata ? { metadata } : {}),
-        ...(typeof source.description === 'string' ? { description: source.description } : {}),
-      });
+      const created = await request(
+        token,
+        versionsPath,
+        signal,
+        'POST',
+        {
+          definition: nextDefinition,
+          ...(metadata ? { metadata } : {}),
+          ...(description !== undefined ? { description } : {}),
+        },
+        { invalidSelectionOnClientError: true },
+      );
       const createdId = parseFoundryVersionId(created.version);
       if (!createdId) {
         throw new PiSettingsError(503, 'unavailable', 'Foundry created a PI version without a readable version id.');
@@ -403,6 +525,9 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
       }
       if (metadata && !isDeepStrictEqual(fields(readyItem.metadata), metadata)) {
         throw new PiSettingsError(503, 'unavailable', 'Created PI version did not preserve agent metadata.');
+      }
+      if (description !== undefined && readyItem.description !== description) {
+        throw new PiSettingsError(503, 'unavailable', 'Created PI version did not preserve agent description.');
       }
 
       const prePin = readFoundrySelection(await request(token, basePath, signal));
@@ -426,13 +551,15 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
       if (
         verifiedSelection.model !== input.model ||
         verifiedSelection.effort !== input.reasoningEffort ||
-        readProtectedBlockStrict(verifiedDefinition.instructions) !== protectedContract
+        readProtectedBlockStrict(verifiedDefinition.instructions) !== protectedContract ||
+        (description !== undefined && verifiedVersion.description !== description)
       ) {
         throw new PiSettingsError(503, 'unavailable', 'Verified PI serving version did not match the requested settings.');
       }
 
       observeActiveSelection({
         model: verifiedSelection.model,
+        underlyingModel: resolveUnderlyingModel(verifiedSelection.model, discovered.underlyingModelByDeployment),
         effort: verifiedSelection.effort,
         version: createdId,
       });
@@ -456,21 +583,47 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
     }
   }
 
-  async function syncFromFoundry(callerSignal?: AbortSignal): Promise<void> {
+  async function syncFromFoundry(callerSignal?: AbortSignal): Promise<boolean> {
     try {
-      const serving = await readLiveServing(callerSignal);
+      const signal = boundSignal(callerSignal);
+      const [token, discovered] = await Promise.all([
+        acquireToken(signal),
+        readLiveOptions(false, signal).catch(() => null),
+      ]);
+      const serving = await readLiveServingWithToken(token, signal, discovered?.underlyingModelByDeployment);
+      const armResolved = discovered !== null || serving.underlyingModel !== null;
+      if (armResolved) {
+        startupSynced = true;
+      }
       options.log?.('pi.settings_synced', {
         agent: agentName,
         version: serving.version,
         model: serving.model,
         reasoningEffort: serving.effort,
       });
+      return armResolved;
     } catch (error) {
       options.log?.('pi.settings_sync_failed', {
         agent: agentName,
         reason: error instanceof PiSettingsError ? error.code : 'unexpected',
       });
+      return false;
     }
+  }
+
+  async function syncFromFoundryWithRetry(callerSignal?: AbortSignal): Promise<boolean> {
+    for (let attempt = 1; attempt <= startupSyncMaxAttempts; attempt += 1) {
+      if (callerSignal?.aborted || startupSynced) return startupSynced;
+      if (await syncFromFoundry(callerSignal)) return true;
+      if (attempt >= startupSyncMaxAttempts || callerSignal?.aborted || startupSynced) return startupSynced;
+      const delayMs = startupSyncBaseDelayMs * (2 ** (attempt - 1));
+      try {
+        await sleep(delayMs, callerSignal ?? new AbortController().signal);
+      } catch {
+        return startupSynced;
+      }
+    }
+    return startupSynced;
   }
 
   return {
@@ -480,5 +633,44 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
     activeSelection: () => active,
     observeActiveSelection,
     syncFromFoundry,
+    syncFromFoundryWithRetry,
   };
+}
+
+export interface FoundryAgentActivationNotice {
+  readonly agent: string;
+  readonly version: string;
+  readonly model?: string;
+  readonly reasoningEffort?: string;
+}
+
+/**
+ * Keeps runtime PI selection and subscribed clients synchronized when `manage_foundry_agent`
+ * activates a version of `jarvis-pi` (including partial activation callbacks missing model or effort).
+ */
+export function handlePiFoundryActivation(
+  piSettings: PiSettingsService,
+  piAgentName: string | undefined,
+  activated: FoundryAgentActivationNotice,
+  onSettingsChanged?: () => void,
+): Promise<boolean> | undefined {
+  if (!piAgentName || activated.agent !== piAgentName) return undefined;
+  const current = piSettings.activeSelection();
+  if (activated.model || activated.reasoningEffort) {
+    piSettings.observeActiveSelection({
+      model: activated.model ?? current.model,
+      effort: activated.reasoningEffort ?? current.effort,
+      version: activated.version,
+    });
+  }
+  if (activated.model && activated.reasoningEffort) {
+    onSettingsChanged?.();
+    if (piSettings.activeSelection().underlyingModel === null) {
+      return piSettings.syncFromFoundry(AbortSignal.timeout(15_000));
+    }
+    return undefined;
+  }
+  return piSettings.syncFromFoundry(AbortSignal.timeout(15_000)).finally(() => {
+    onSettingsChanged?.();
+  });
 }

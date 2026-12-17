@@ -1341,7 +1341,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       return reply.code(503).send({ error: 'PI settings are unavailable.' });
     }
     try {
-      const payload = await app.piSettings.read();
+      const payload = await app.piSettings.read({ fresh: wantsFreshModelCatalogue(request) });
       if (!isPiSettings(payload)) {
         return reply.code(503).send({ error: 'PI settings are unavailable.' });
       }

@@ -478,6 +478,8 @@ export interface RehearsalRunnerOptions extends Omit<RehearsalOptions, 'recorded
   readonly load: (query: RehearsalRequest) => Promise<RecordedEvent[]>;
   /** True while the real brain is in a tick or a scheduled run. */
   readonly brainBusy?: () => boolean;
+  /** Model-aware preflight worst-case cost for a rehearsed wake. */
+  readonly wakePreflightDkk?: () => number;
 }
 
 /**
@@ -520,7 +522,8 @@ export function createRehearsalRunner(options: RehearsalRunnerOptions) {
     const at = request.at ?? new Date(Math.max(...recorded.map(({ event }) => event.receivedAt.getTime())) + 1_000);
     const [settings, policy] = await Promise.all([options.proactive.settings.read(), options.policies.current()]);
     const batches = Math.ceil(Math.min(recorded.length, MAX_SCORED_PER_SCREEN) / SCORE_BATCH_SIZE);
-    const worstCaseDkk = batches * scorerWorstCaseDkk(SCORE_BATCH_SIZE, policy.text) + (request.wake ? PI_WAKE_PREFLIGHT_DKK : 0);
+    const wakePreflightDkk = options.wakePreflightDkk?.() ?? PI_WAKE_PREFLIGHT_DKK;
+    const worstCaseDkk = batches * scorerWorstCaseDkk(SCORE_BATCH_SIZE, policy.text) + (request.wake ? wakePreflightDkk : 0);
     const limitDkk = effectiveProactiveBudget(settings.monthlyBudgetDkk);
     const spentDkk = await options.proactive.spend.monthTotal(monthKey(new Date()));
     if (limitDkk <= 0 || !canRunWithinBudget(limitDkk, spentDkk, worstCaseDkk)) {

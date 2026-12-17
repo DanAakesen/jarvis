@@ -96,6 +96,8 @@ async function runSmokePart(kit: PiGateway['smokeKit'], conversationId: string, 
   const listed = new Map<string, { tools: number; failed: boolean; reason?: string }>();
 
   async function measure(text: string, config: { abortAfterFirstText?: boolean; voice?: boolean; environment?: boolean; conversation?: string } = {}): Promise<Measured & { abortToCloseMs: number }> {
+    const activeModel = kit.activeModel?.() ?? PI_MODEL;
+    const pricingModel = kit.activePricingModel?.() ?? activeModel;
     const controller = new AbortController();
     const turnSignal = AbortSignal.any([signal, controller.signal]);
     const grant = kit.openGrant(turnSignal);
@@ -137,8 +139,7 @@ async function runSmokePart(kit: PiGateway['smokeKit'], conversationId: string, 
     }
     const closedMs = abortedAt === null ? 0 : Math.round(performance.now() - abortedAt);
     const totalMs = Math.round(performance.now() - started);
-    const activeModel = kit.activeModel?.() ?? PI_MODEL;
-    const costDkk = kit.cost(usage, activeModel);
+    const costDkk = kit.cost(usage, pricingModel);
     await kit.recordSmoke({
       kind: 'smoke', messageId: null, model: activeModel, inputTokens: usage.inputTokens, cachedTokens: usage.cachedTokens,
       outputTokens: usage.outputTokens, costDkk, firstTextMs, totalMs, outcome: abortedAt === null ? 'ok' : 'cancelled',

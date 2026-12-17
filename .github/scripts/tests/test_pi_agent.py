@@ -254,8 +254,12 @@ class MainAgentInstructionsTest(unittest.TestCase):
                 if method == "POST" and path == "/agents/jarvis-pi/versions":
                     posted.append(body)
                     versions["9"] = {"status": "active", "definition": body["definition"], "metadata": body["metadata"]}
+                    if "description" in body:
+                        versions["9"]["description"] = body["description"]
                     if live["agent"] is None or not live["agent"].get("agent_endpoint"):
                         live["agent"] = {"versions": {"latest": {"version": 9}}}
+                    else:
+                        live["agent"] = {**live["agent"], "versions": {"latest": {"version": 9}}}
                     return {"version": 9}
                 if method == "POST" and path.startswith("/skills/"):
                     return {"version": 2}
@@ -312,13 +316,110 @@ class MainAgentInstructionsTest(unittest.TestCase):
         stale = [dict(skill, sha256="0" * 64) for skill in self.skills]
         previous = self.version(model="gpt-6.2-sol", skills=stale, fingerprint=pi.fingerprint(self.spec, self.url, stale))
         previous["definition"]["reasoning"] = {"effort": "high"}
+        previous["metadata"] = {**previous["metadata"], "owner_tag": "preserve-me"}
+        previous["description"] = "Personal intelligence agent"
         result, calls, posted = self.run_provision(self.pinned("4"), {"4": previous})
         self.assertEqual((result["version"], result["created"]), ("9", True))
         self.assertEqual(len(posted), 1)
         self.assertEqual(posted[0]["definition"]["instructions"], self.live)
         self.assertEqual(posted[0]["definition"]["model"], "gpt-6.2-sol")
         self.assertEqual(posted[0]["definition"]["reasoning"], {"effort": "high"})
+        self.assertEqual(posted[0]["metadata"], {
+            "owner_tag": "preserve-me",
+            pi.FINGERPRINT_KEY: pi.fingerprint(self.spec, self.url, self.skills),
+        })
+        self.assertEqual(posted[0]["description"], "Personal intelligence agent")
         self.assertEqual(calls[-1], ("PATCH", "/agents/jarvis-pi"))
+
+    def test_at_latest_rule_resolves_latest_safely_and_pins_on_unchanged_or_drift(self):
+        at_latest_agent = {
+            "versions": {"latest": {"version": "5"}},
+            "agent_endpoint": {
+                "version_selector": {
+                    "version_selection_rules": [
+                        {"type": "FixedRatio", "agent_version": "@latest", "traffic_percentage": 100},
+                    ],
+                },
+            },
+        }
+        result, calls, posted = self.run_provision(at_latest_agent, {"5": self.version()})
+        self.assertEqual((result["version"], result["created"]), ("5", False))
+        self.assertEqual(posted, [])
+        self.assertIn(("PATCH", "/agents/jarvis-pi"), calls)
+
+        stale = self.stale_skills()
+        stale["description"] = "Keep through @latest drift"
+        stale["metadata"]["custom"] = "ok"
+        drift_result, drift_calls, drift_posted = self.run_provision(at_latest_agent, {"5": stale})
+        self.assertEqual((drift_result["version"], drift_result["created"]), ("9", True))
+        self.assertEqual(len(drift_posted), 1)
+        self.assertEqual(drift_posted[0]["description"], "Keep through @latest drift")
+        self.assertEqual(drift_posted[0]["metadata"]["custom"], "ok")
+        self.assertEqual(drift_calls[-1], ("PATCH", "/agents/jarvis-pi"))
+
+    def test_ambiguous_split_non_100_or_unknown_routing_fails_closed(self):
+        invalid_agents = [
+            # Split traffic across two versions
+            {
+                "versions": {"latest": {"version": "2"}},
+                "agent_endpoint": {
+                    "version_selector": {
+                        "version_selection_rules": [
+                            {"type": "FixedRatio", "agent_version": "1", "traffic_percentage": 50},
+                            {"type": "FixedRatio", "agent_version": "2", "traffic_percentage": 50},
+                        ],
+                    },
+                },
+            },
+            # Single rule with <100% traffic
+            {
+                "versions": {"latest": {"version": "2"}},
+                "agent_endpoint": {
+                    "version_selector": {
+                        "version_selection_rules": [
+                            {"type": "FixedRatio", "agent_version": "2", "traffic_percentage": 80},
+                        ],
+                    },
+                },
+            },
+            # Non-FixedRatio routing rule type
+            {
+                "versions": {"latest": {"version": "2"}},
+                "agent_endpoint": {
+                    "version_selector": {
+                        "version_selection_rules": [
+                            {"type": "HeaderMatch", "agent_version": "2", "traffic_percentage": 100},
+                        ],
+                    },
+                },
+            },
+            # Unknown field inside version_selector
+            {
+                "versions": {"latest": {"version": "2"}},
+                "agent_endpoint": {
+                    "version_selector": {
+                        "version_selection_rules": [
+                            {"type": "FixedRatio", "agent_version": "2", "traffic_percentage": 100},
+                        ],
+                        "fallback_version": "1",
+                    },
+                },
+            },
+            # Boolean traffic_percentage
+            {
+                "versions": {"latest": {"version": "2"}},
+                "agent_endpoint": {
+                    "version_selector": {
+                        "version_selection_rules": [
+                            {"type": "FixedRatio", "agent_version": "2", "traffic_percentage": True},
+                        ],
+                    },
+                },
+            },
+        ]
+        for bad_agent in invalid_agents:
+            with self.subTest(bad_agent=bad_agent), self.assertRaisesRegex(pi.Blocked, "agent_version_unknown"):
+                self.run_provision(bad_agent, {"1": self.version(), "2": self.version()})
 
     def test_an_existing_agent_with_unreadable_model_or_reasoning_fails_closed(self):
         bad_model = self.stale_skills()

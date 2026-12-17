@@ -1,4 +1,4 @@
-import { foundryTokenCosts, highestFoundryTokenCosts } from '../core/usage-pricing.js';
+import { foundryTokenCosts, hasVerifiedFoundryTokenRate } from '../core/usage-pricing.js';
 import { PI_MODEL } from './definition.js';
 
 export interface PiUsage {
@@ -13,8 +13,33 @@ const piAzureRates = { cacheRead: 0.34, cacheWrite: 8.39, input: 6.7, output: 33
 /** One harness call measured about 18,008 input tokens. Use this estimate when a started call reports no usage. */
 export const ESTIMATED_PROMPT_TOKENS = 18_000;
 
-export function piCostDkk({ inputTokens, cachedTokens, outputTokens }: PiUsage, model: string = PI_MODEL): number {
+/** The existing proactive reservation: a long prompt (no cache hits) and a long answer. */
+export const PI_WAKE_PREFLIGHT_USAGE: PiUsage = { inputTokens: 90_000, cachedTokens: 0, outputTokens: 6_000 };
+
+/**
+ * Preflight cost returned when the active PI underlying ARM model lacks verified pricing rates.
+ * Exceeds the proactive hard cap (1,000 DKK) so budget gates fail closed rather than undercounting.
+ */
+export const UNVERIFIED_PI_WAKE_PREFLIGHT_DKK = 1_001;
+
+export function hasVerifiedPiPricing(model: string | null | undefined): boolean {
+  if (typeof model !== 'string') return false;
   const normalized = model.trim().toLowerCase();
+  if (!normalized) return false;
+  return normalized === PI_MODEL || hasVerifiedFoundryTokenRate(normalized);
+}
+
+/**
+ * Returns verified DKK cost for an underlying ARM model, or `null` when the model has no verified
+ * pricing rate. Never falls back to Terra or guesses a rate for unknown models or deployment aliases.
+ */
+export function verifiedPiCostDkk(
+  { inputTokens, cachedTokens, outputTokens }: PiUsage,
+  model: string | null | undefined = PI_MODEL,
+): number | null {
+  if (typeof model !== 'string') return null;
+  const normalized = model.trim().toLowerCase();
+  if (!normalized) return null;
   if (normalized === PI_MODEL) {
     const cacheReads = Math.min(inputTokens, cachedTokens);
     // Foundry reports cache reads but not writes. Estimate all remaining input at the uncached rate;
@@ -23,12 +48,26 @@ export function piCostDkk({ inputTokens, cachedTokens, outputTokens }: PiUsage, 
     return Number(((cacheReads * piAzureRates.cacheRead + uncached * piAzureRates.input +
       outputTokens * piAzureRates.output) / 1_000_000).toFixed(6));
   }
-  // Other Foundry deployments use verified list rates when known, ignoring unverified cached-input discounts
-  // so spend is never undercounted; unknown models fall back to the highest known rate so the monthly cap holds.
-  const known = foundryTokenCosts(normalized, inputTokens, outputTokens) ??
-    highestFoundryTokenCosts(inputTokens, outputTokens);
+  const known = foundryTokenCosts(normalized, inputTokens, outputTokens);
+  if (!known) return null;
   return Number((known.inputDkk + known.outputDkk).toFixed(6));
 }
 
-/** The existing proactive reservation: a long prompt (no cache hits) and a long answer. */
-export const PI_WAKE_PREFLIGHT_DKK = piCostDkk({ inputTokens: 90_000, cachedTokens: 0, outputTokens: 6_000 });
+export function piCostDkk(usage: PiUsage, model: string = PI_MODEL): number {
+  const verified = verifiedPiCostDkk(usage, model);
+  if (verified === null) {
+    throw new Error(`No verified PI pricing rate for model: ${model}`);
+  }
+  return verified;
+}
+
+export function verifiedPiWakePreflightDkk(model: string | null | undefined = PI_MODEL): number | null {
+  return verifiedPiCostDkk(PI_WAKE_PREFLIGHT_USAGE, model);
+}
+
+export function piWakePreflightDkk(model: string | null | undefined = PI_MODEL): number {
+  return verifiedPiWakePreflightDkk(model) ?? UNVERIFIED_PI_WAKE_PREFLIGHT_DKK;
+}
+
+/** Default proactive wake reservation for `gpt-6.1-terra`. */
+export const PI_WAKE_PREFLIGHT_DKK = piCostDkk(PI_WAKE_PREFLIGHT_USAGE, PI_MODEL);

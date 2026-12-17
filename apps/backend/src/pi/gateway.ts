@@ -9,7 +9,7 @@ import { PI_MCP_SERVER_LABEL, PI_MODEL, PI_PREVIEW_HEADER, PI_REASONING_EFFORT }
 import { answerClientTool, argumentKeyNames, type ClientToolOutcome } from './client-tools.js';
 import { PiGatewayError } from './errors.js';
 import { isBrainFailureDetail, type BrainGatewayStage } from './brain/outcomes.js';
-import { ESTIMATED_PROMPT_TOKENS, piCostDkk, type PiUsage } from './pricing.js';
+import { ESTIMATED_PROMPT_TOKENS, hasVerifiedPiPricing, piCostDkk, verifiedPiCostDkk, type PiUsage } from './pricing.js';
 import { windowsPresentation } from '../core/windows-origin.js';
 import { carPlayVoiceNote, chatSteeringNote, formatTurn, formatWarmup, personalContextNote, voiceChannelNote } from './prompt.js';
 import { rateLimitCodes, rateLimitDetails } from './rate-limit.js';
@@ -51,7 +51,7 @@ export interface PiWarmResult {
   readonly state: 'warm' | 'cold';
   readonly alreadyWarm: boolean;
   readonly ms: number;
-  readonly skipped?: 'budget_exhausted' | 'paused_after_failures' | 'recent_failure';
+  readonly skipped?: 'budget_exhausted' | 'paused_after_failures' | 'recent_failure' | 'unverified_pricing';
 }
 
 export interface PiTurnTotals { readonly turns: number; readonly costDkk: number }
@@ -138,7 +138,11 @@ export interface PiGatewayOptions {
   /** Shared owner-scoped Chat/Voice greeting briefing and cross-surface conversational continuity. */
   readonly greetingContinuity?: Pick<OwnerGreetingContinuity, 'readLocalState' | 'buildPiTurnNotes' | 'recordPiReply'>;
   /** Synchronous reader for the active PI model and reasoning effort; never performs per-turn provider I/O. */
-  readonly activeSelection?: () => { readonly model: string; readonly effort: string };
+  readonly activeSelection?: () => {
+    readonly model: string;
+    readonly underlyingModel?: string | null;
+    readonly effort: string;
+  };
 }
 
 export interface PiBrainRunResult {
@@ -216,6 +220,7 @@ export interface PiGateway extends ConversationAgent {
   warm(signal: AbortSignal): Promise<PiWarmResult>;
   status(signal: AbortSignal): Promise<PiStatus>;
   activeModel?(): string;
+  activePricingModel?(): string | null;
   setCapabilityNote?(read: () => PiCapabilityNote): void;
   /** Low-level streaming used by the deploy smoke; it never touches the owner's conversation. */
   readonly smokeKit: {
@@ -227,6 +232,7 @@ export interface PiGateway extends ConversationAgent {
     format(turn: string, text: string, channel?: 'voice' | 'environment'): string;
     cost(usage: PiUsage, model?: string): number;
     activeModel?(): string;
+    activePricingModel?(): string | null;
     now(): Date;
   };
 }
@@ -1239,13 +1245,32 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     return 'read';
   }
 
-  const activeSelection = () => options.activeSelection?.() ?? { model: PI_MODEL, effort: PI_REASONING_EFFORT };
+  const activeSelection = (): { readonly model: string; readonly underlyingModel: string | null; readonly effort: string } => {
+    const current = options.activeSelection?.();
+    if (!current) return { model: PI_MODEL, underlyingModel: PI_MODEL, effort: PI_REASONING_EFFORT };
+    const underlyingModel = current.underlyingModel !== undefined
+      ? (typeof current.underlyingModel === 'string' && current.underlyingModel.trim()
+        ? current.underlyingModel.trim().toLowerCase()
+        : null)
+      : (hasVerifiedPiPricing(current.model) ? current.model.trim().toLowerCase() : null);
+    return { model: current.model, underlyingModel, effort: current.effort };
+  };
 
-  async function record(turn: PiTurnRecord, usage: PiUsage | undefined, eventId: string): Promise<void> {
+  async function record(
+    turn: PiTurnRecord,
+    usage: PiUsage | undefined,
+    eventId: string,
+    pricingModel: string | null,
+  ): Promise<void> {
     const signal = AbortSignal.timeout(10_000);
     await options.store.recordTurn(turn, signal).catch(() => log('pi.turn_record_failed', { kind: turn.kind }));
     if (usage && (usage.inputTokens > 0 || usage.outputTokens > 0)) {
-      await options.recordUsage?.({ model: turn.model, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, eventId })
+      await options.recordUsage?.({
+        model: pricingModel ?? turn.model,
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        eventId,
+      })
         .catch(() => log('pi.usage_record_failed', { kind: turn.kind }));
     }
   }
@@ -1276,6 +1301,10 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
   }
 
   async function warmOnce(started: number, signal: AbortSignal): Promise<PiWarmResult> {
+    const turnSelection = activeSelection();
+    if (!hasVerifiedPiPricing(turnSelection.underlyingModel)) {
+      return { state: 'cold', alreadyWarm: false, ms: Math.round(performance.now() - started), skipped: 'unverified_pricing' };
+    }
     const spent = await options.store.spendSince(monthStart(now()), chatTurnKinds, signal);
     if (spent.costDkk >= options.monthlyCapDkk) return { state: 'cold', alreadyWarm: false, ms: 0, skipped: 'budget_exhausted' };
     const paused = await warmPause(signal);
@@ -1313,13 +1342,13 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         throw error;
       } finally {
         lastTurnEnd = { outcome, at: performance.now() };
-        const active = activeSelection();
         const billed = usage ?? (modelStarted ? { inputTokens: ESTIMATED_PROMPT_TOKENS, cachedTokens: 0, outputTokens: 1 } : undefined);
+        const billedCostDkk = billed ? (verifiedPiCostDkk(billed, turnSelection.underlyingModel) ?? 0) : 0;
         await record({
-          kind: 'warm', messageId: null, model: active.model, inputTokens: billed?.inputTokens ?? 0, cachedTokens: billed?.cachedTokens ?? 0,
-          outputTokens: billed?.outputTokens ?? 0, costDkk: billed ? piCostDkk(billed, active.model) : 0, firstTextMs,
+          kind: 'warm', messageId: null, model: turnSelection.model, inputTokens: billed?.inputTokens ?? 0, cachedTokens: billed?.cachedTokens ?? 0,
+          outputTokens: billed?.outputTokens ?? 0, costDkk: billedCostDkk, firstTextMs,
           totalMs: Math.round(performance.now() - started), outcome,
-        }, billed, `pi:warm:${now().getTime()}`);
+        }, billed, `pi:warm:${now().getTime()}`, turnSelection.underlyingModel);
       }
     }
     return { state: 'warm', alreadyWarm: false, ms: Math.round(performance.now() - started) };
@@ -1392,9 +1421,14 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
 
     let releaseTurn: (() => void) | undefined;
     let budget: Awaited<ReturnType<typeof assertBudget>>;
+    let turnSelection: ReturnType<typeof activeSelection>;
     try {
       releaseTurn = await claimTurn(deadline);
       deadline.throwIfAborted();
+      turnSelection = activeSelection();
+      if (!hasVerifiedPiPricing(turnSelection.underlyingModel)) {
+        throw new PiGatewayError('pi_unavailable', 'unreachable', { detail: 'unverified_model_pricing' });
+      }
       budget = await assertBudget(deadline);
     } catch (error) {
       stopWatchingDeadline();
@@ -1609,10 +1643,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         ? options.activations.failed(grant, now(), AbortSignal.timeout(10_000))
           .catch(() => log('pi.situation_stale_failed', { activationId: grant?.activation?.id ?? '' }))
         : null;
-      const active = activeSelection();
-      const billedCostDkk = billed ? piCostDkk(billed, active.model) : 0;
+      const billedCostDkk = billed ? (verifiedPiCostDkk(billed, turnSelection.underlyingModel) ?? 0) : 0;
       await record({
-        kind: 'chat', messageId: /^[1-9]\d{0,18}$/u.test(input.messageId) ? input.messageId : null, model: active.model,
+        kind: 'chat', messageId: /^[1-9]\d{0,18}$/u.test(input.messageId) ? input.messageId : null, model: turnSelection.model,
         inputTokens: billed?.inputTokens ?? 0, cachedTokens: billed?.cachedTokens ?? 0, outputTokens: billed?.outputTokens ?? 0,
         costDkk: billedCostDkk, firstTextMs, totalMs, outcome,
         ...(grant?.activation ? {
@@ -1630,7 +1663,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
               : grant.actions.count > 0 ? 'action' : 'silence'
             : 'failed',
         } : {}),
-      }, billed, `pi:${input.messageId}:${now().getTime()}`);
+      }, billed, `pi:${input.messageId}:${now().getTime()}`, turnSelection.underlyingModel);
       await failedActivation;
       const azureCalls = { attempts: grant?.azure.attempts ?? 0, ok: 0, refused: grant?.azure.undiscoveredRefusals ?? 0, error: 0 };
       for (const result of grant?.results ?? []) {
@@ -1638,7 +1671,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       }
       log('pi.turn', {
         ...(input.requestId ? { reqId: input.requestId } : {}),
-        channel: input.channel ?? 'chat', configuredModel: active.model, configuredEffort: active.effort, outcome, firstTextMs, totalMs, ...(billed ?? {}),
+        channel: input.channel ?? 'chat', configuredModel: turnSelection.model, configuredEffort: turnSelection.effort, outcome, firstTextMs, totalMs, ...(billed ?? {}),
         estimated: usage === undefined && billed !== undefined, costDkk: billedCostDkk,
         activationId: grant?.activation?.id ?? null,
         rounds, clientItems, nativeCalls,
@@ -1668,6 +1701,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
 
   async function brainWake(input: BrainWakeInput, signal: AbortSignal, rehearsal: PiRehearsalLog | undefined): Promise<PiBrainRunResult> {
     const started = performance.now();
+    const turnSelection = activeSelection();
     const timeoutMs = options.brainTimeoutMs ?? 240_000;
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     const run: PiBrainRun = {
@@ -1702,6 +1736,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const snapshotRequests = () => { if (grant) requests = { ...grant.requests }; };
     deadline.addEventListener('abort', snapshotRequests, { once: true });
     try {
+      if (!hasVerifiedPiPricing(turnSelection.underlyingModel)) {
+        throw new PiGatewayError('pi_unavailable', 'unreachable', { detail: 'unverified_model_pricing' });
+      }
       conversationId = await createConversation(deadline, input.runId);
       trace.stage = 'context';
       const context = await options.context(deadline);
@@ -1758,11 +1795,10 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         .catch(() => log('pi.situation_stale_failed', { activationId: grant?.activation?.id ?? '' }));
     }
     // As for chat: a wake that reached the model without a usage report is charged at an estimate, so the stop cannot be dodged.
-    const active = activeSelection();
     const billed = usage ?? spend.estimate();
-    const costDkk = billed ? piCostDkk(billed, active.model) : 0;
+    const costDkk = billed ? (verifiedPiCostDkk(billed, turnSelection.underlyingModel) ?? 0) : 0;
     if (!rehearsal) await record({
-      kind: 'brain', messageId: null, model: active.model, inputTokens: billed?.inputTokens ?? 0, cachedTokens: billed?.cachedTokens ?? 0,
+      kind: 'brain', messageId: null, model: turnSelection.model, inputTokens: billed?.inputTokens ?? 0, cachedTokens: billed?.cachedTokens ?? 0,
       outputTokens: billed?.outputTokens ?? 0, costDkk, firstTextMs, totalMs, outcome,
       ...(grant?.activation ? {
         activationId: grant.activation.id,
@@ -1779,9 +1815,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
             : grant.actions.count > 0 ? 'action' : 'silence'
           : 'failed',
       } : {}),
-    }, billed, `pi:brain:${input.runId}`);
+    }, billed, `pi:brain:${input.runId}`, turnSelection.underlyingModel);
     const fields = {
-      configuredModel: active.model, configuredEffort: active.effort,
+      configuredModel: turnSelection.model, configuredEffort: turnSelection.effort,
       stage: trace.stage, round: trace.round, attempt: trace.attempt, headersReceived: trace.headersReceived,
       ...(trace.firstEventMs !== null ? { firstEventMs: trace.firstEventMs } : {}),
       sawModelActivity: trace.sawModelActivity || (requests?.count ?? 0) > 0,
@@ -1846,6 +1882,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
   return {
     stream, warm, status, runBrain, rehearseBrain,
     activeModel: () => activeSelection().model,
+    activePricingModel: () => activeSelection().underlyingModel,
     setCapabilityNote(read) { capabilityNote = read; },
     smokeKit: {
       async withConversation(signal, run) {
@@ -1863,6 +1900,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       }),
       cost: piCostDkk,
       activeModel: () => activeSelection().model,
+      activePricingModel: () => activeSelection().underlyingModel,
       now,
     },
   };

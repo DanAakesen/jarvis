@@ -1,5 +1,6 @@
 import { modelCapabilities, reasoningEfforts } from '@jarvis/contracts';
 import type { ModelCapability, ModelCatalogue, ModelDeployment, ModelRole, ReasoningEffort } from '@jarvis/contracts';
+import { hasVerifiedPiPricing } from '../pi/pricing.js';
 import type { CodexCatalogueReader, CodexCatalogueReadResult } from './codex-model-catalog.js';
 
 const armScope = 'https://management.azure.com/.default';
@@ -547,17 +548,30 @@ export function isRoleModelSupported(
 export interface PiModelOptions {
   readonly models: string[];
   readonly reasoningEffortsByModel: Record<string, string[]>;
+  /** Lowercased underlying ARM model id keyed by lowercased deployment name, across all live ARM deployments. */
+  readonly underlyingModelByDeployment: Readonly<Record<string, string>>;
+  /** Responses-capable deployments excluded because their underlying ARM model lacks verified pricing rates. */
+  readonly unpricedModels: readonly string[];
 }
 
 /**
  * Discover live Foundry deployments and reasoning efforts eligible for `jarvis-pi`.
- * Requires live ARM provider metadata (`source === 'arm'`) and the OpenAI Responses capability
- * used by Foundry's `microsoft_copilot_preview` prompt agent endpoint. Excludes non-Responses
- * chat-only, realtime, embedding, transcription, decision, retired, and CLI-only models.
+ * Requires live ARM provider metadata (`source === 'arm'`), the OpenAI Responses capability
+ * used by Foundry's `microsoft_copilot_preview` prompt agent endpoint, and verified pricing rates
+ * for the underlying ARM model. Excludes non-Responses, realtime, embedding, transcription,
+ * decision, retired, CLI-only, and unpriced models.
  */
 export function piModelOptions(catalogue: ModelCatalogue): PiModelOptions | null {
   if (catalogue.source !== 'arm') return null;
-  const deployments = catalogue.deployments
+  const underlyingModelByDeployment: Record<string, string> = {};
+  for (const deployment of catalogue.deployments) {
+    const deploymentKey = deployment.name.trim().toLowerCase();
+    const underlying = deployment.model.trim().toLowerCase();
+    if (deploymentKey && underlying) {
+      underlyingModelByDeployment[deploymentKey] = underlying;
+    }
+  }
+  const eligible = catalogue.deployments
     .filter((deployment) =>
       !isTranscriptionDeployment(deployment) &&
       !isDecisionDeployment(deployment) &&
@@ -568,11 +582,15 @@ export function piModelOptions(catalogue: ModelCatalogue): PiModelOptions | null
       !deployment.capabilities.includes('embeddings') &&
       deployment.reasoningEfforts.length > 0)
     .sort((a, b) => a.name.localeCompare(b.name));
-  const models = deployments.map((deployment) => deployment.name);
+  const supported = eligible.filter((deployment) => hasVerifiedPiPricing(deployment.model));
+  const unpricedModels = eligible
+    .filter((deployment) => !hasVerifiedPiPricing(deployment.model))
+    .map((deployment) => deployment.name);
+  const models = supported.map((deployment) => deployment.name);
   const reasoningEffortsByModel = Object.fromEntries(
-    deployments.map((deployment) => [deployment.name, [...deployment.reasoningEfforts]]),
+    supported.map((deployment) => [deployment.name, [...deployment.reasoningEfforts]]),
   );
-  return { models, reasoningEffortsByModel };
+  return { models, reasoningEffortsByModel, underlyingModelByDeployment, unpricedModels };
 }
 
 export function transcriptionModels(catalogue: ModelCatalogue): string[] {

@@ -1427,6 +1427,7 @@ function parseStoredRoleModelName(rawValue: unknown): string | undefined {
 interface DeploymentUsageSnapshot {
   readonly protectedNames: ReadonlySet<string>;
   readonly activeRolesByName: ReadonlyMap<string, readonly string[]>;
+  readonly piRoleUnavailable: boolean;
 }
 
 async function readDeploymentUsage(
@@ -1435,6 +1436,7 @@ async function readDeploymentUsage(
   runtimeAssignments?: RuntimeModelAssignments,
   readActivePiModel?: (signal?: AbortSignal) => Promise<string | null>,
   signal?: AbortSignal,
+  failClosedOnPiError = true,
 ): Promise<DeploymentUsageSnapshot> {
   let rawValues: Record<string, unknown>;
   try {
@@ -1480,12 +1482,16 @@ async function readDeploymentUsage(
   const effectiveDecision = runtimeAssignments?.decision?.trim() ||
     (effective.decisions.provider === 'microsoft' ? microsoftDecisionDeployment : undefined);
   if (effectiveDecision) recordActiveRole(effectiveDecision, 'decision');
+  let piRoleUnavailable = false;
   if (readActivePiModel) {
-    let activePiModel: string | null;
+    let activePiModel: string | null = null;
     try {
       activePiModel = await readActivePiModel(signal);
     } catch {
-      throw new ModelDeploymentError(503, 'Live PI model selection is unavailable.', 'unavailable');
+      if (failClosedOnPiError) {
+        throw new ModelDeploymentError(503, 'Live PI model selection is unavailable.', 'unavailable');
+      }
+      piRoleUnavailable = true;
     }
     if (typeof activePiModel === 'string' && activePiModel.trim()) {
       recordActiveRole(activePiModel, 'pi');
@@ -1495,7 +1501,7 @@ async function readDeploymentUsage(
   for (const [key, roles] of rolesByName) {
     activeRolesByName.set(key, [...roles]);
   }
-  return { protectedNames, activeRolesByName };
+  return { protectedNames, activeRolesByName, piRoleUnavailable };
 }
 
 async function readProtectedDeploymentNames(
@@ -1858,6 +1864,7 @@ export function createModelDeploymentWorkflow({
       readRuntimeAssignments?.(),
       readActivePiModel,
       signal,
+      false,
     ).catch(() => undefined);
     const deployments: DeploymentOptionExisting[] = [...context.deployments]
       .sort((a, b) => a.name.localeCompare(b.name))
@@ -1873,6 +1880,12 @@ export function createModelDeploymentWorkflow({
         );
         const key = deployment.name.toLowerCase();
         const activeRoles = usage?.activeRolesByName.get(key) ?? [];
+        const isKnownProtected = usage ? usage.protectedNames.has(key) : false;
+        const usageFields = !usage
+          ? {}
+          : isKnownProtected || !usage.piRoleUnavailable
+            ? { activeRoles, inUse: isKnownProtected }
+            : {};
         return {
           name: deployment.name,
           model: deployment.model,
@@ -1883,7 +1896,7 @@ export function createModelDeploymentWorkflow({
           ...(deployment.versionUpgradeOption ? { versionUpgradeOption: deployment.versionUpgradeOption } : {}),
           ...(deployment.raiPolicyName ? { raiPolicyName: deployment.raiPolicyName } : {}),
           capabilities,
-          ...(usage ? { activeRoles, inUse: usage.protectedNames.has(key) } : {}),
+          ...usageFields,
           editableFields: computeEditableFields(deployment, context.compatibleModels, context.contentFilters),
         };
       });

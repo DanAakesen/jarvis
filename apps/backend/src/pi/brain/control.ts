@@ -66,6 +66,7 @@ export function createBrainControl(options: {
   readonly proactive: Pick<ProactiveStore, 'settings' | 'spend'>;
   readonly now: () => Date;
   readonly situation: PiSituationService;
+  readonly wakePreflightDkk?: () => number;
   readonly watchesReadable?: (signal: AbortSignal) => Promise<boolean>;
   readonly lastReflection?: () => Promise<ProfileReflectionStatus | null>;
   /** Present once the brain is wired; its wake is called when the owner turns the switch on. */
@@ -141,7 +142,7 @@ export function createBrainControl(options: {
         coldSweepMinDkk: 0.14,
         coldSweepMaxDkk: 0.28,
         representativeToolTurnDkk: 0.17,
-        preflightWorstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
+        preflightWorstCaseDkk: options.wakePreflightDkk?.() ?? PI_WAKE_PREFLIGHT_DKK,
         estimatedDayMinDkk: Number((slots.allowed * 0.14).toFixed(2)),
         estimatedDayMaxDkk: Number((slots.allowed * 0.28).toFixed(2)),
         estimatedThirtyDayMinDkk: Number((slots.allowed * 0.14 * 30).toFixed(2)),

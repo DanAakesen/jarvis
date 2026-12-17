@@ -2381,8 +2381,8 @@ describe('Model deployment create, update, approval, stale guard and async readb
       fetcher,
     });
     const settingsStore = buildSettingsStore({
-      'models.roles.chat.model': 'gpt-6.1-terra',
-      'models.roles.chat.reasoning': 'low',
+      'roles.chat.model': '"gpt-6.1-terra"',
+      'roles.chat.reasoning': '"low"',
     });
 
     let livePiModel: string | null = 'gpt-6.2-sol';
@@ -2432,8 +2432,11 @@ describe('Model deployment create, update, approval, stale guard and async readb
     await expect(unreadableWorkflow.delete('gpt-6.2-sol')).rejects.toMatchObject({ statusCode: 503, code: 'unavailable' });
     expect(state.writes.filter((w) => w.method === 'DELETE')).toHaveLength(0);
 
-    // Options view degrades gracefully when live PI state is unreadable (omits inUse/activeRoles rather than claiming unused).
+    // Options view isolates PI outage: known non-PI active roles stay intact while non-protected deployments omit inUse/activeRoles rather than claiming unused.
     const degradedOptions = await unreadableWorkflow.readDeploymentOptions({ fresh: true });
+    const terraOption = degradedOptions.deployments.find((d) => d.name === 'gpt-6.1-terra');
+    expect(terraOption?.inUse).toBe(true);
+    expect(terraOption?.activeRoles).toContain('chat');
     const solOption = degradedOptions.deployments.find((d) => d.name === 'gpt-6.2-sol');
     expect(solOption?.activeRoles).toBeUndefined();
     expect(solOption?.inUse).toBeUndefined();

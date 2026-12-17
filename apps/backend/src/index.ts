@@ -145,7 +145,7 @@ import { createVaultPiContext, formatVaultPrioritiesForRanking, P0_PATH_SEARCH_L
 import { hasCredentialMarker, memoryContainsCredential } from './core/memory-policy.js';
 import { buildPiContext, buildPiEnvironment, buildPiOwnerContext, readFusedRecallContext } from './pi/context.js';
 import { createPiGateway } from './pi/gateway.js';
-import { createPiSettingsService } from './pi/settings.js';
+import { createPiSettingsService, handlePiFoundryActivation } from './pi/settings.js';
 import { createPiRoutes } from './pi/routes.js';
 import { azureToolPrefix, createRemoteMcpBridge, githubToolPrefix } from './pi/remote-mcp.js';
 import { PI_GITHUB_MCP_URL } from './pi/definition.js';
@@ -159,7 +159,7 @@ import { createBrain, type Brain, type BrainOptions } from './pi/brain/runner.js
 import { createProfileReflectionJob, reflectionResponseSchema } from './pi/brain/reflection.js';
 import { reflectionFailureReasons } from './pi/brain/outcomes.js';
 import { createManagedVaultMapStore } from './pi/managed-vault-map.js';
-import { PI_WAKE_PREFLIGHT_DKK } from './pi/pricing.js';
+import { PI_WAKE_PREFLIGHT_DKK, piWakePreflightDkk } from './pi/pricing.js';
 import { createDailyCostReport } from './proactive/daily-cost.js';
 import { createXStreamStore } from './database/x-stream-store.js';
 import { createTiboResetStream } from './proactive/tibo-reset-stream.js';
@@ -1442,12 +1442,15 @@ try {
     ...(taskStore ? { taskStore } : {}),
     ...(memoryStore ? { memoryStore } : {}),
   });
+  const currentPiWakePreflightDkk = () =>
+    piWakePreflightDkk(piGateway?.activePricingModel?.() ?? piGateway?.activeModel?.());
   const brainControl = piGateway && piStore && brainComms && proactiveStore && piSituationService
     ? createBrainControl({
       owner: config.auth.ownerObjectId,
       store: piStore,
       proactive: proactiveStore,
       situation: piSituationService,
+      wakePreflightDkk: currentPiWakePreflightDkk,
       ...(picture ? { watchesReadable: picture.readable } : {}),
       ...(reflectionCursor ? { lastReflection: reflectionCursor.lastReview } : {}),
       now: () => new Date(),
@@ -1982,13 +1985,12 @@ try {
       busy: foundryAgentBusy,
       ...(piSettings ? {
         onActivate: (activated) => {
-          if (activated.agent === config.pi?.agentName && activated.model && activated.reasoningEffort) {
-            piSettings.observeActiveSelection({
-              model: activated.model,
-              effort: activated.reasoningEffort,
-              version: activated.version,
-            });
-          }
+          void handlePiFoundryActivation(
+            piSettings,
+            config.pi?.agentName,
+            activated,
+            () => nowEventHub.publish({ type: 'settings_changed' }),
+          );
         },
       } : {}),
       getToken: async (scope, signal) => {
@@ -2379,8 +2381,12 @@ try {
     app.addHook('onClose', async () => { await Promise.all([stopStream(), delivery.stop()]); liveXContext.clear(); });
   }
   if (piSettings) {
+    const startupPiSync = new AbortController();
     app.addHook('onReady', async () => {
-      void piSettings.syncFromFoundry(AbortSignal.timeout(15_000));
+      void piSettings.syncFromFoundryWithRetry(startupPiSync.signal);
+    });
+    app.addHook('onClose', async () => {
+      startupPiSync.abort();
     });
   }
   const billingSubscription = process.env['JARVIS_BILLING_SUBSCRIPTION'];
@@ -2439,6 +2445,7 @@ try {
       owner: config.auth.ownerObjectId, timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
       // The live X text is peeked, never taken: a rehearsal must not change what the real review of that post records.
       scorer: priorityScorer, wake: piGateway.rehearseBrain,
+      wakePreflightDkk: currentPiWakePreflightDkk,
       context: { ...brainContext, takeLiveSourceContext: liveXContext.peek, ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}) },
       brainBusy: () => heldBrain?.busy ?? false,
     })
@@ -2477,6 +2484,7 @@ try {
     ...(usageStore ? { usageStore } : {}),
     ...(taskStore ? { taskStore } : {}),
     ...(conversationStore ? { conversationStore } : {}),
+    piWakePreflightDkk: currentPiWakePreflightDkk,
     registerVaultPushHandler: (handler: () => void) => { triggerTaskReminderPlanning = handler; },
     eventsEnabled: config.proactiveEventsEnabled,
     ...(alertActivityStore ? { nowCardFeed: alertActivityStore } : {}),
