@@ -15,7 +15,7 @@ import type {
 } from '@jarvis/contracts';
 import { recordWorkMirrorEmailChange, validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
 import {
-  defaultRoleModels, fallbackModelCatalogue, isRoleModelSupported, modelsForRole, reasoningForModel, taskOnlyModelsForAgent,
+  defaultRoleModels, fallbackModelCatalogue, isRoleModelSupported, modelsForRole, readCatalogueWithCodex, reasoningForModel, taskOnlyModelsForAgent,
 } from './model-catalog.js';
 import { decisionProviders, defaultDecisionProvider, type DecisionProviderId } from './decision-provider.js';
 import { identityCompositionRevision, identityContract } from './identity-composition.js';
@@ -1145,9 +1145,14 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     const catalogue = wantsFreshModelCatalogue(request)
       ? await app.modelCatalogue.read({ fresh: true })
       : await app.modelCatalogue.read();
-    if (!isModelCatalogue(catalogue)) throw new Error('Foundry model catalogue was invalid');
+    const payload: ModelCatalogue = {
+      source: catalogue.source,
+      deployments: catalogue.deployments,
+      ...(catalogue.reason !== undefined ? { reason: catalogue.reason } : {}),
+    };
+    if (!isModelCatalogue(payload)) throw new Error('Foundry model catalogue was invalid');
     reply.header('Cache-Control', 'private, no-cache');
-    return catalogue;
+    return payload;
   });
 
   app.get('/settings/x-usage', async (request, reply) => {
@@ -1205,9 +1210,11 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       return reply.code(403).send({ error: 'Forbidden' });
     }
     if (!app.settingsStore) return reply.code(503).send({ error: 'Settings unavailable' });
-    const catalogue = wantsFreshModelCatalogue(request)
-      ? await app.modelCatalogue.read({ fresh: true })
-      : await app.modelCatalogue.read();
+    const catalogue = await readCatalogueWithCodex(
+      app.modelCatalogue,
+      app.codexModelCatalogue,
+      wantsFreshModelCatalogue(request) ? { fresh: true } : undefined,
+    );
     return clientSettings(await readSettings(app.settingsStore, catalogue), catalogue);
   });
 
@@ -1403,7 +1410,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     }
     if (!app.settingsStore) return reply.code(503).send({ error: 'Settings unavailable' });
     const body = request.body as { settings?: unknown; initializeAppearance?: LegacyAppearance; expectedXWatches?: XWatch[] };
-    const catalogue = await app.modelCatalogue.read();
+    const catalogue = await readCatalogueWithCodex(app.modelCatalogue, app.codexModelCatalogue);
     const current = await readSettings(app.settingsStore, catalogue);
     const input = body.settings;
     if (isObject(input)) {

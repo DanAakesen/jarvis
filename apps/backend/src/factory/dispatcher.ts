@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { advancedCodingModel, reasoningForModel, type ModelCatalogueReader } from '../core/model-catalog.js';
+import type { CodexCatalogueReader } from '../core/codex-model-catalog.js';
 import { defaultSettings, type SettingsStore } from '../core/settings.js';
 import type { GitHubDeliveryResult, TaskCompletionGate } from '../github/delivery.js';
 import {
@@ -79,6 +80,7 @@ export interface DispatcherOptions {
   onReconciliation?: (decision: TaskReconciliationDecision) => void;
   onStartFailure?: (failure: { taskId: string; reason: string }) => void;
   modelCatalogue?: ModelCatalogueReader;
+  codexModelCatalogue?: CodexCatalogueReader;
   recoveryStore?: TaskRecoveryStore;
   workspaceFor?: (task: TaskRecord) => Promise<TaskWorkspace | null>;
   verifyDelivery?: (
@@ -185,6 +187,7 @@ export class TaskDispatcher implements TaskController {
   private readonly onReconciliation: (decision: TaskReconciliationDecision) => void;
   private readonly onStartFailure: NonNullable<DispatcherOptions['onStartFailure']>;
   private readonly modelCatalogue: ModelCatalogueReader | undefined;
+  private readonly codexModelCatalogue: CodexCatalogueReader | undefined;
   private readonly recoveryStore: TaskRecoveryStore | undefined;
   private readonly workspaceFor: DispatcherOptions['workspaceFor'];
   private readonly verifyDelivery: DispatcherOptions['verifyDelivery'];
@@ -218,6 +221,7 @@ export class TaskDispatcher implements TaskController {
     this.onReconciliation = options.onReconciliation ?? (() => {});
     this.onStartFailure = options.onStartFailure ?? (() => {});
     this.modelCatalogue = options.modelCatalogue;
+    this.codexModelCatalogue = options.codexModelCatalogue;
     this.recoveryStore = options.recoveryStore;
     this.workspaceFor = options.workspaceFor;
     this.verifyDelivery = options.verifyDelivery;
@@ -923,8 +927,14 @@ export class TaskDispatcher implements TaskController {
     );
     let codexReasoning = rawCodexReasoning;
     if (task.agent === 'codex' && task.reasoningOverride === null && codexReasoning !== 'default') {
-      const catalogue = this.modelCatalogue ? await this.modelCatalogue.read().catch(() => undefined) : undefined;
-      const supported = catalogue ? reasoningForModel(catalogue, 'codex', model) : [];
+      let supported: readonly string[] = [];
+      if (this.codexModelCatalogue) {
+        const result = await this.codexModelCatalogue.read().catch(() => undefined);
+        supported = result?.codex?.models.find((entry) => entry.id === model)?.reasoningEfforts ?? [];
+      } else if (this.modelCatalogue) {
+        const catalogue = await this.modelCatalogue.read().catch(() => undefined);
+        supported = catalogue ? reasoningForModel(catalogue, 'codex', model) : [];
+      }
       if (supported.length > 0) {
         if (!supported.includes(codexReasoning)) codexReasoning = 'default';
       } else if (codexReasoning === 'none' || codexReasoning === 'minimal') {

@@ -101,4 +101,48 @@ describe('codex discovered model and reasoning delivery', () => {
       expect(sent).not.toHaveProperty('reasoning');
     }
   });
+
+  it('reads isolated codexModelCatalogue only for Codex non-default reasoning and never for Copilot', async () => {
+    const codexRead = vi.fn(async () => ({ codex: discoveredCatalogue.codex! }));
+    const runWithCodexReader = async (
+      stored: Record<string, string>,
+      task: { agent: 'codex' | 'copilot'; modelOverride: string | null; reasoningOverride: string | null },
+    ) => {
+      const store = {
+        claimNext: vi.fn().mockResolvedValueOnce({ kind: 'claimed', task: {
+          ...task, taskId: '1', request: 'Repair the tests',
+          sandboxSize: '1x2', tech: 'node', repository: 'example/project', defaultBranch: 'main', branch: 'fix',
+        } }).mockResolvedValue({ kind: 'idle', nextAttemptAt: null }),
+        recordStarted: vi.fn().mockResolvedValue('sandbox'),
+      } as unknown as DispatcherStore;
+      const startTask = vi.fn().mockResolvedValue({ sessionId: 'session', invocationId: 'invocation' });
+      const dispatcher = new TaskDispatcher(
+        store,
+        { transition: vi.fn().mockResolvedValue({ kind: 'ok' }) } as unknown as TaskStore,
+        { read: async () => stored } as SettingsStore,
+        () => ({ startTask, steer: vi.fn(), pause: vi.fn(), resume: vi.fn(), cancel: vi.fn(), deleteSession: vi.fn(), status: vi.fn() }),
+        { setCompletionHandler: vi.fn(), track: vi.fn() } as unknown as SandboxHeartbeat,
+        { subscribe: () => () => {} } as unknown as TaskEventHub,
+        { codexModelCatalogue: { read: codexRead } },
+      );
+      dispatcher.start();
+      await dispatcher.stop();
+      return startTask;
+    };
+
+    await runWithCodexReader(
+      { 'roles.copilot.model': '"gpt-6.2-sol"', 'roles.copilot.reasoning_effort': '"high"' },
+      { agent: 'copilot', modelOverride: null, reasoningOverride: null },
+    );
+    expect(codexRead).not.toHaveBeenCalled();
+
+    const startCodex = await runWithCodexReader(
+      { 'roles.codex.model': '"gpt-9-future"', 'roles.codex.reasoning_effort': '"ultra"' },
+      { agent: 'codex', modelOverride: null, reasoningOverride: null },
+    );
+    expect(codexRead).toHaveBeenCalledTimes(1);
+    expect(startCodex).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ agent: 'codex', model: 'gpt-9-future', reasoning: 'ultra' }),
+    );
+  });
 });

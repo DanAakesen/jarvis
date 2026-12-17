@@ -369,10 +369,8 @@ export function isCodexModelCatalogue(value) {
 export function isModelCatalogue(value) {
   if (!isObject(value) || !['arm', 'fallback'].includes(value.source) ||
       !Array.isArray(value.deployments) || value.deployments.length > 1_000 ||
-      Object.keys(value).some((key) => !['source', 'deployments', 'reason', 'codex', 'codexReason'].includes(key)) ||
-      (value.reason !== undefined && !boundedText(value.reason, 500)) ||
-      (value.codex !== undefined && !isCodexModelCatalogue(value.codex)) ||
-      (value.codexReason !== undefined && !boundedText(value.codexReason, 500))) return false;
+      Object.keys(value).some((key) => !['source', 'deployments', 'reason'].includes(key)) ||
+      (value.reason !== undefined && !boundedText(value.reason, 500))) return false;
   const names = new Set();
   return value.deployments.every((deployment) => {
     if (!isObject(deployment) ||

@@ -25,6 +25,9 @@ CODEX_MODELS_BLOB = "codex-models.json"
 CODEX_MODELS_MAX_BYTES = 128 * 1024
 CODEX_MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 CODEX_REASONING_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+STORAGE_ACCOUNT_PATTERN = re.compile(r"^[a-z0-9]{3,24}$")
+BLOB_PUBLISH_RETRY_SECONDS = 180
+BLOB_PUBLISH_RETRY_INTERVAL_SECONDS = 15
 TIERS = {"1x2": ("1", "2Gi"), "2x4": ("2", "4Gi")}
 DEFAULT_DISK_LOW_THRESHOLD_BYTES = 1024**3
 
@@ -221,11 +224,42 @@ def publish_codex_models(
     digest: str,
 ) -> None:
     storage_account = outputs["storageAccountName"]["value"]
-    storage_scope = (
+    if not isinstance(storage_account, str) or not STORAGE_ACCOUNT_PATTERN.fullmatch(storage_account):
+        raise ValueError("Invalid storage account name")
+    # Ensure the private container exists via ARM so first publication succeeds regardless of
+    # whether Deploy (infra/main.bicep) or Runner deploy runs first.
+    try:
+        az(
+            subscription,
+            "storage",
+            "container-rm",
+            "create",
+            "--resource-group",
+            "rg-jarvis",
+            "--storage-account",
+            storage_account,
+            "--name",
+            RUNNER_METADATA_CONTAINER,
+            "--public-access",
+            "off",
+        )
+    except RuntimeError as exc:
+        raise RuntimeError(
+            f"Failed to ensure private {RUNNER_METADATA_CONTAINER} container before publishing "
+            f"{CODEX_MODELS_BLOB}; re-run Runner deploy to recover."
+        ) from exc
+    container_scope = (
         f"/subscriptions/{subscription}/resourceGroups/rg-jarvis/providers/"
-        f"Microsoft.Storage/storageAccounts/{storage_account}"
+        f"Microsoft.Storage/storageAccounts/{storage_account}/blobServices/default/"
+        f"containers/{RUNNER_METADATA_CONTAINER}"
     )
-    grant(subscription, principal, BLOB_DATA_CONTRIBUTOR_ROLE, storage_scope)
+    try:
+        grant(subscription, principal, BLOB_DATA_CONTRIBUTOR_ROLE, container_scope)
+    except RuntimeError as exc:
+        raise RuntimeError(
+            f"Failed to grant container-scoped Blob Data Contributor on {RUNNER_METADATA_CONTAINER}; "
+            "re-run Runner deploy to recover."
+        ) from exc
     published = {
         **catalogue,
         "publishedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -235,26 +269,37 @@ def publish_codex_models(
         handle.write(json.dumps(published, indent=2) + "\n")
         temp_path = Path(handle.name)
     try:
-        az(
-            subscription,
-            "storage",
-            "blob",
-            "upload",
-            "--account-name",
-            storage_account,
-            "--container-name",
-            RUNNER_METADATA_CONTAINER,
-            "--name",
-            CODEX_MODELS_BLOB,
-            "--file",
-            str(temp_path),
-            "--content-type",
-            "application/json",
-            "--overwrite",
-            "true",
-            "--auth-mode",
-            "login",
-        )
+        deadline = time.monotonic() + BLOB_PUBLISH_RETRY_SECONDS
+        while True:
+            try:
+                az(
+                    subscription,
+                    "storage",
+                    "blob",
+                    "upload",
+                    "--account-name",
+                    storage_account,
+                    "--container-name",
+                    RUNNER_METADATA_CONTAINER,
+                    "--name",
+                    CODEX_MODELS_BLOB,
+                    "--file",
+                    str(temp_path),
+                    "--content-type",
+                    "application/json",
+                    "--overwrite",
+                    "true",
+                    "--auth-mode",
+                    "login",
+                )
+                break
+            except RuntimeError as exc:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"Failed to publish {RUNNER_METADATA_CONTAINER}/{CODEX_MODELS_BLOB} "
+                        "after container-scoped RBAC grant; re-run Runner deploy to recover."
+                    ) from exc
+                time.sleep(BLOB_PUBLISH_RETRY_INTERVAL_SECONDS)
     finally:
         temp_path.unlink(missing_ok=True)
 

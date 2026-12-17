@@ -298,10 +298,12 @@ Invocations version, grants each dedicated agent identity secret-specific read
 access and write access only to `codex-login`, then probes both providers from
 a session it deletes in `finally` — verifying that every deployed runner variant
 reports the exact `codex_models_digest` of the extracted catalogue. Only after all
-four runner variants pass their probes does `deploy.py` publish the verified
-`codex-models.json` to the private `runner-metadata` blob container in the Jarvis
-Storage account (preventing mixed-version rollouts from advertising unselectable
-Codex models or efforts). Existing resources, credentials, and task
+four runner variants pass their probes does `deploy.py` ensure the private
+`runner-metadata` container via ARM (`--public-access off`, so first publication
+succeeds regardless of whether Deploy or Runner deploy runs first), grant
+container-scoped `Storage Blob Data Contributor` on `runner-metadata` only, and
+publish the verified `codex-models.json` blob (preventing mixed-version rollouts
+from advertising unselectable Codex models or efforts). Existing resources, credentials, and task
 sessions are not deleted. The deployment evidence artifact records each variant
 only after its identity probe passes; partial deployment is visible if a later
 variant fails. New versions apply to new sessions, not existing running tasks.

@@ -4,6 +4,7 @@ import {
   publishSettingsChanged, readSettings, settingsFieldsForCatalogue, settingsOptionsForCatalogue, settingsPatchRefusal,
   validateSettingsPatch, type SettingsPatch,
 } from './settings.js';
+import { readCatalogueWithCodex } from './model-catalog.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { isRecord, receiptName, type ToolReceipt } from './tool-receipt.js';
 import { hasCredentialMarker } from './memory-policy.js';
@@ -29,6 +30,11 @@ const updateSettingsSchema = {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function touchesCodexSettings(value: unknown): boolean {
+  if (!isObject(value)) return false;
+  return Object.hasOwn(value, 'codex') || (isObject(value.roles) && Object.hasOwn(value.roles, 'codex'));
 }
 
 function confirmationSummary(patch: SettingsPatch): string | null {
@@ -64,7 +70,9 @@ export async function applySettingsPatch(
   }
   const store = request.server.settingsStore;
   if (!store) throw new ToolRefusal('Settings are unavailable.');
-  const catalogue = await request.server.modelCatalogue.read();
+  const catalogue = touchesCodexSettings(value)
+    ? await readCatalogueWithCodex(request.server.modelCatalogue, request.server.codexModelCatalogue)
+    : await request.server.modelCatalogue.read();
   const current = await readSettings(store, catalogue);
   const patch = validateSettingsPatch(value, catalogue, current);
   if (!patch) throw new ToolRefusal(settingsPatchRefusal(value, catalogue, current));
@@ -183,7 +191,9 @@ export const getSettingsTool: JarvisTool = {
     const area = isObject(input) ? input.area : undefined;
     if (area === 'location') return readDeviceLocation(store ?? undefined, new Date(), signal);
     if (!store) throw new ToolRefusal('Settings are unavailable.');
-    const catalogue = await request.server.modelCatalogue.read();
+    const catalogue = area === undefined || area === 'roles'
+      ? await readCatalogueWithCodex(request.server.modelCatalogue, request.server.codexModelCatalogue)
+      : await request.server.modelCatalogue.read();
     const settings = await readSettings(store, catalogue);
     const options = settingsOptionsForCatalogue(catalogue, settings);
     const fields = settingsFieldsForCatalogue(catalogue, settings);

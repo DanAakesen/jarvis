@@ -1,6 +1,6 @@
 import { modelCapabilities, reasoningEfforts } from '@jarvis/contracts';
 import type { ModelCapability, ModelCatalogue, ModelDeployment, ModelRole, ReasoningEffort } from '@jarvis/contracts';
-import type { CodexCatalogueReader } from './codex-model-catalog.js';
+import type { CodexCatalogueReader, CodexCatalogueReadResult } from './codex-model-catalog.js';
 
 const armScope = 'https://management.azure.com/.default';
 export const armApiVersion = '2025-06-01';
@@ -273,23 +273,34 @@ export function createArmModelCatalogueReader({
   };
 }
 
+export async function readCatalogueWithCodex(
+  base: ModelCatalogueReader,
+  codex?: CodexCatalogueReader | null,
+  options?: { fresh?: boolean },
+): Promise<ModelCatalogue> {
+  const [armCatalogue, codexResult] = await Promise.all([
+    base.read(options),
+    codex
+      ? codex.read(options).catch((): CodexCatalogueReadResult => ({
+          reason: 'Published Codex runner model catalogue is unavailable.',
+        }))
+      : Promise.resolve(undefined),
+  ]);
+  if (!codexResult) return armCatalogue;
+  return {
+    ...armCatalogue,
+    ...(codexResult.codex ? { codex: codexResult.codex } : {}),
+    ...(codexResult.reason ? { codexReason: codexResult.reason } : {}),
+  };
+}
+
 export function composeModelCatalogueReader(
   base: ModelCatalogueReader,
   codex?: CodexCatalogueReader,
 ): ModelCatalogueReader {
   if (!codex) return base;
   return {
-    async read(options) {
-      const [armCatalogue, codexResult] = await Promise.all([
-        base.read(options),
-        codex.read(options),
-      ]);
-      return {
-        ...armCatalogue,
-        ...(codexResult.codex ? { codex: codexResult.codex } : {}),
-        ...(codexResult.reason ? { codexReason: codexResult.reason } : {}),
-      };
-    },
+    read: (options) => readCatalogueWithCodex(base, codex, options),
     invalidate() {
       base.invalidate?.();
       codex.invalidate?.();

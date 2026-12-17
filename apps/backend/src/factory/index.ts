@@ -8,6 +8,7 @@ import {
   advancedCodingModel,
   defaultRoleModels,
   fallbackModelCatalogue,
+  readCatalogueWithCodex,
   taskModelOptionsForAgent,
   taskReasoningOptionsForAgent,
   type FactoryAgent,
@@ -282,7 +283,11 @@ export const factoryModule: BackendModule = {
           if (!project) return reply.code(404).send({ error: 'Active project not found' });
           effectiveAgent = project.default_agent;
         }
-        const catalogue = app.modelCatalogue ? await app.modelCatalogue.read() : fallbackModelCatalogue();
+        const catalogue = app.modelCatalogue
+          ? effectiveAgent === 'codex'
+            ? await readCatalogueWithCodex(app.modelCatalogue, app.codexModelCatalogue)
+            : await app.modelCatalogue.read()
+          : fallbackModelCatalogue();
         const allowedModels = taskModelOptionsForAgent(catalogue, effectiveAgent);
         if (input.modelOverride !== undefined && !allowedModels.includes(input.modelOverride)) {
           return reply.code(400).send({

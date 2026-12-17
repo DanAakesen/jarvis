@@ -66,7 +66,7 @@ import {
 } from './voice/live-protocol.js';
 import { createArmContainerAppScaler } from './operations/container-app-scale.js';
 import {
-  composeModelCatalogueReader, createArmModelCatalogueReader, fallbackModelCatalogue, routineModel,
+  createArmModelCatalogueReader, fallbackModelCatalogue, routineModel,
   type ModelCatalogueReader,
 } from './core/model-catalog.js';
 import {
@@ -612,7 +612,7 @@ try {
     ...(codexModelsBlob ? { blob: codexModelsBlob } : {}),
     ...(codexModelsLocalPath ? { localFilePath: codexModelsLocalPath } : {}),
   });
-  const modelCatalogue: ModelCatalogueReader = composeModelCatalogueReader(armModelCatalogue, codexModelCatalogue);
+  const modelCatalogue: ModelCatalogueReader = armModelCatalogue;
   const embeddingModel = async (options?: { fresh?: boolean }) => settingsStore
     ? (await readSettings(settingsStore, await modelCatalogue.read(options))).roles.embedding.model
     : config.foundryMemoryEmbeddingDeploymentName ?? 'text-embedding-3-small';
@@ -1103,7 +1103,7 @@ try {
         onError: (error) => logger.warn(safeErrorFields(error), 'dispatcher.operation_failed'),
         onReconciliation: (decision) => logger.info(decision, 'task_reconciliation.decision'),
         onStartFailure: (failure) => logger.warn(failure, 'dispatcher.start_failed'),
-        modelCatalogue,
+        codexModelCatalogue,
         recoveryStore: createTaskRecoveryStore(database.pool, eventHub),
         workspaceFor: async (task) => {
           if (!task.branch) return null;
@@ -1848,6 +1848,7 @@ try {
       },
     }) } : {}),
     modelCatalogue,
+    codexModelCatalogue,
     ...(config.foundryProjectEndpoint && credential ? { foundryAgentAdmin: createFoundryAgentAdmin({
       projectEndpoint: config.foundryProjectEndpoint,
       managedAgents: [config.pi?.agentName, config.foundryVoiceAgentName].filter((name): name is string => Boolean(name)),

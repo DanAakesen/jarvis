@@ -44,6 +44,7 @@ import { registerHealthCapabilityRoutes } from './health/health-upload/capabilit
 import type { SqlHealthCapabilities } from './health/health-upload/sql-capabilities.js';
 import type { SettingsStore } from './core/settings.js';
 import { fallbackModelCatalogue, type ModelCatalogueReader } from './core/model-catalog.js';
+import type { CodexCatalogueReader } from './core/codex-model-catalog.js';
 import type { NowFeedEventHub, NowFeedStore, NowFeedUpdate } from './core/now.js';
 import type { CredentialStatusStore } from './credentials/credential-status.js';
 import { SystemHealthDiagnostics } from './core/system-health.js';
@@ -137,6 +138,7 @@ export interface BuildAppOptions {
   readonly eventHub?: TaskEventHub;
   readonly settingsStore?: SettingsStore;
   readonly modelCatalogue?: ModelCatalogueReader;
+  readonly codexModelCatalogue?: CodexCatalogueReader;
   readonly foundryAgentAdmin?: FoundryAgentAdmin | null;
   readonly modelDeploymentWorkflow?: ModelDeploymentWorkflow | null;
   readonly credentialStatusStore?: CredentialStatusStore;
@@ -208,6 +210,7 @@ declare module 'fastify' {
     eventHub: TaskEventHub;
     settingsStore: SettingsStore | null;
     modelCatalogue: ModelCatalogueReader;
+    codexModelCatalogue: CodexCatalogueReader | null;
     foundryAgentAdmin: FoundryAgentAdmin | null;
     modelDeploymentWorkflow: ModelDeploymentWorkflow | null;
     credentialStatusStore: CredentialStatusStore | null;
@@ -429,6 +432,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.addHook('onClose', async () => { workspaceCommands.dispose(); });
   app.decorate('settingsStore', options.settingsStore ?? null);
   app.decorate('modelCatalogue', options.modelCatalogue ?? { read: async () => fallbackModelCatalogue() });
+  app.decorate('codexModelCatalogue', options.codexModelCatalogue ?? null);
   app.decorate('foundryAgentAdmin', options.foundryAgentAdmin ?? null);
   app.decorate('modelDeploymentWorkflow', options.modelDeploymentWorkflow ?? null);
   app.decorate('credentialStatusStore', options.credentialStatusStore ?? null);

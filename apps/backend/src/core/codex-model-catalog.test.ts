@@ -2,9 +2,13 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
+import Fastify from 'fastify';
+import { isModelCatalogue, type CodexModelCatalogue } from '@jarvis/contracts';
 import { describe, expect, it, vi } from 'vitest';
-import { createCodexCatalogueReader } from './codex-model-catalog.js';
+import { createCodexCatalogueReader, type CodexCatalogueReader } from './codex-model-catalog.js';
 import { composeModelCatalogueReader, fallbackModelCatalogue } from './model-catalog.js';
+import { buildAgentSettingsPayload, flattenSettings, registerSettingsRoutes, type SettingsStore } from './settings.js';
+import { applySettingsPatch, getSettingsTool } from './settings-tools.js';
 
 function blobOf(payload: string) {
   return {
@@ -99,6 +103,153 @@ describe('createCodexCatalogueReader', () => {
       expect(result.codexReason).toBeUndefined();
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Codex catalogue HTTP contract and ordinary-path isolation', () => {
+  const ownerObjectId = '00000000-0000-0000-0000-000000000001';
+
+  function createMemorySettingsStore(initial: Record<string, string> = {}): SettingsStore {
+    const data: Record<string, string> = { ...initial };
+    return {
+      read: async () => ({ ...data }),
+      write: async (patch) => {
+        for (const [key, value] of Object.entries(flattenSettings(patch))) {
+          data[key] = JSON.stringify(value);
+        }
+      },
+    };
+  }
+
+  function createSettingsApp(codexModelCatalogue: CodexCatalogueReader | null, initialSettings: Record<string, string> = {}) {
+    const app = Fastify();
+    const baseRead = vi.fn(async () => fallbackModelCatalogue());
+    app.decorate('ownerObjectId', ownerObjectId);
+    app.decorate('modelCatalogue', { read: baseRead });
+    app.decorate('codexModelCatalogue', codexModelCatalogue);
+    app.decorate('settingsStore', createMemorySettingsStore(initialSettings));
+    app.decorate('credentialStatusStore', null);
+    app.decorate('renewCodexCredential', null);
+    app.decorate('projectStore', null);
+    app.decorate('jarvisTools', { get: () => undefined, list: () => [] } as never);
+    app.decorate('backendLogsConfigured', false);
+    app.decorate('nowEventHub', { publish: vi.fn() } as never);
+    app.addHook('preHandler', async (req) => {
+      req.principal = { objectId: ownerObjectId, name: 'Dan', issuer: 'test', scopes: [] };
+    });
+    registerSettingsRoutes(app);
+    return { app, baseRead };
+  }
+
+  it('keeps GET /models strictly legacy (source/deployments/reason only) with or without metadata and ?fresh=1, without reading runner metadata', async () => {
+    const codexRead = vi.fn(async () => ({ codex: sampleCatalogue as CodexModelCatalogue }));
+    const { app, baseRead } = createSettingsApp({ read: codexRead });
+    try {
+      for (const url of ['/models', '/models?fresh=1']) {
+        const response = await app.inject({ method: 'GET', url });
+        expect(response.statusCode).toBe(200);
+        const body = response.json() as Record<string, unknown>;
+        expect(isModelCatalogue(body)).toBe(true);
+        expect(Object.keys(body).every((k) => ['source', 'deployments', 'reason'].includes(k))).toBe(true);
+        expect(body).not.toHaveProperty('codex');
+        expect(body).not.toHaveProperty('codexReason');
+      }
+      expect(baseRead).toHaveBeenNthCalledWith(1);
+      expect(baseRead).toHaveBeenNthCalledWith(2, { fresh: true });
+      // Ordinary /models requests never trigger runner metadata blob reads.
+      expect(codexRead).not.toHaveBeenCalled();
+
+      // GET /settings exposes additive Codex options and forwards ?fresh=1.
+      const settingsRes = await app.inject({ method: 'GET', url: '/settings?fresh=1' });
+      expect(settingsRes.statusCode).toBe(200);
+      expect(codexRead).toHaveBeenCalledTimes(1);
+      expect(codexRead).toHaveBeenCalledWith({ fresh: true });
+      const settingsBody = settingsRes.json() as {
+        options: { codexModels: string[]; roles: { codex: { models: string[] } } };
+      };
+      expect(settingsBody.options.codexModels).toEqual(['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-9-future']);
+      expect(settingsBody.options.roles.codex.models).toEqual(['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-9-future']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('never reads runner metadata on ordinary Chat/PI agent settings or non-Codex settings tool paths', async () => {
+    const codexRead = vi.fn(async () => ({ codex: sampleCatalogue as CodexModelCatalogue }));
+    const { app } = createSettingsApp(
+      { read: codexRead },
+      { 'roles.codex.model': '"gpt-6.3-astra"', 'roles.codex.reasoning_effort': '"xhigh"' },
+    );
+    try {
+      const agentSettings = await buildAgentSettingsPayload(app);
+      expect(agentSettings.roles.codex).toEqual({ model: 'gpt-6.3-astra', reasoningEffort: 'xhigh' });
+      expect(codexRead).not.toHaveBeenCalled();
+
+      const fakeRequest = { server: app, jarvisPi: 'turn' } as never;
+      const calendarSettings = await getSettingsTool.execute({ area: 'calendar' }, fakeRequest, new AbortController().signal);
+      expect(calendarSettings).toHaveProperty('settings.calendar');
+      expect(codexRead).not.toHaveBeenCalled();
+
+      const updated = await applySettingsPatch(fakeRequest, { calendar: { eventAlerts: false } }, new AbortController().signal);
+      expect(updated.calendar.eventAlerts).toBe(false);
+      expect(updated.roles.codex).toEqual({ model: 'gpt-6.3-astra', reasoningEffort: 'xhigh' });
+      expect(codexRead).not.toHaveBeenCalled();
+
+      // Reading roles area DOES read runner metadata for Codex choices.
+      const rolesSettings = await getSettingsTool.execute({ area: 'roles' }, fakeRequest, new AbortController().signal);
+      expect(rolesSettings).toHaveProperty('options.codexModels', ['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-9-future']);
+      expect(codexRead).toHaveBeenCalledTimes(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('preserves saved Codex assignment and keeps unrelated settings working when runner metadata read fails', async () => {
+    const failingCodexRead = vi.fn(async () => { throw new Error('blob timeout'); });
+    const { app } = createSettingsApp(
+      { read: failingCodexRead },
+      { 'roles.codex.model': '"gpt-6.3-astra"', 'roles.codex.reasoning_effort': '"xhigh"' },
+    );
+    try {
+      const getRes = await app.inject({ method: 'GET', url: '/settings' });
+      expect(getRes.statusCode).toBe(200);
+      const getBody = getRes.json() as {
+        settings: { roles: { codex: { model: string; reasoningEffort: string } }; codex: { model: string; reasoning: string } };
+        options: { codexModels: string[]; roles: { codex: { models: string[] } } };
+      };
+      expect(getBody.settings.roles.codex).toEqual({ model: 'gpt-6.3-astra', reasoningEffort: 'xhigh' });
+      expect(getBody.settings.codex).toEqual({ model: 'gpt-6.3-astra', reasoning: 'xhigh' });
+      expect(getBody.options.codexModels).toEqual([]);
+      expect(getBody.options.roles.codex.models).toEqual([]);
+
+      // Unrelated PATCH succeeds and preserves saved Codex assignment.
+      const unrelatedPatch = await app.inject({
+        method: 'PATCH',
+        url: '/settings',
+        payload: { settings: { calendar: { eventAlerts: false } } },
+      });
+      expect(unrelatedPatch.statusCode).toBe(200);
+      const patchedBody = unrelatedPatch.json() as {
+        settings: { calendar: { eventAlerts: boolean }; roles: { codex: { model: string; reasoningEffort: string } } };
+      };
+      expect(patchedBody.settings.calendar.eventAlerts).toBe(false);
+      expect(patchedBody.settings.roles.codex).toEqual({ model: 'gpt-6.3-astra', reasoningEffort: 'xhigh' });
+
+      // Attempting to change Codex role while runner metadata is unavailable fails closed without losing saved role.
+      const codexPatch = await app.inject({
+        method: 'PATCH',
+        url: '/settings',
+        payload: { settings: { roles: { codex: { model: 'gpt-6.2-sol' } } } },
+      });
+      expect(codexPatch.statusCode).toBe(400);
+
+      const afterRes = await app.inject({ method: 'GET', url: '/settings' });
+      expect(afterRes.statusCode).toBe(200);
+      expect((afterRes.json() as { settings: { roles: { codex: unknown } } }).settings.roles.codex)
+        .toEqual({ model: 'gpt-6.3-astra', reasoningEffort: 'xhigh' });
+    } finally {
+      await app.close();
     }
   });
 });

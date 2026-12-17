@@ -102,20 +102,45 @@ def test_deploy_load_codex_models_and_mixed_version_digest_gate(monkeypatch, tmp
     )
     assert any(call.args[0] == "DELETE" for call in matching.request.call_args_list)
 
-    # Publish stamps publishedAt and sha256-prefixed runnerDigest without mutating model list.
+    # Publish ensures private container via ARM, grants container-scoped RBAC only, retries upload
+    # across RBAC propagation, and stamps publishedAt and sha256-prefixed runnerDigest.
+    expected_container_scope = (
+        "/subscriptions/sub-1/resourceGroups/rg-jarvis/providers/"
+        "Microsoft.Storage/storageAccounts/stjarvistest/blobServices/default/containers/runner-metadata"
+    )
+    calls = []
     uploaded = {}
+    upload_attempts = 0
 
     def fake_az(subscription, *args):
+        nonlocal upload_attempts
+        calls.append(args)
+        if args[:3] == ("storage", "container-rm", "create"):
+            assert "--public-access" in args and args[args.index("--public-access") + 1] == "off"
+            assert "--name" in args and args[args.index("--name") + 1] == "runner-metadata"
+            assert "--storage-account" in args and args[args.index("--storage-account") + 1] == "stjarvistest"
+            assert "--resource-group" in args and args[args.index("--resource-group") + 1] == "rg-jarvis"
+            return {"name": "runner-metadata", "publicAccess": "None"}
         if args[:3] == ("role", "assignment", "list"):
-            return [{"principalId": "principal-1", "roleDefinitionId": f"/x/{deploy.BLOB_DATA_CONTRIBUTOR_ROLE}",
-                     "scope": "/subscriptions/sub-1/resourceGroups/rg-jarvis/providers/Microsoft.Storage/storageAccounts/stjarvistest"}]
+            scope = args[args.index("--scope") + 1]
+            assert scope == expected_container_scope
+            return []
+        if args[:3] == ("role", "assignment", "create"):
+            scope = args[args.index("--scope") + 1]
+            assert scope == expected_container_scope
+            assert args[args.index("--role") + 1] == deploy.BLOB_DATA_CONTRIBUTOR_ROLE
+            return {}
         if args[:3] == ("storage", "blob", "upload"):
+            upload_attempts += 1
+            if upload_attempts == 1:
+                raise RuntimeError("Azure CLI storage command failed")
             file_idx = args.index("--file") + 1
             uploaded["payload"] = json.loads(Path(args[file_idx]).read_text(encoding="utf-8"))
             return {}
         raise AssertionError(f"Unexpected az args: {args}")
 
     monkeypatch.setattr(deploy, "az", fake_az)
+    monkeypatch.setattr(deploy.time, "sleep", lambda _s: None)
     deploy.publish_codex_models(
         "sub-1",
         {"storageAccountName": {"value": "stjarvistest"}},
@@ -123,6 +148,52 @@ def test_deploy_load_codex_models_and_mixed_version_digest_gate(monkeypatch, tmp
         parsed,
         digest,
     )
+    assert calls[0][:3] == ("storage", "container-rm", "create")
+    assert calls[1][:3] == ("role", "assignment", "list")
+    assert calls[2][:3] == ("role", "assignment", "create")
+    assert upload_attempts == 2
     assert uploaded["payload"]["runnerDigest"] == f"sha256:{digest}"
     assert uploaded["payload"]["publishedAt"]
     assert [m["id"] for m in uploaded["payload"]["models"]] == ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-9-future"]
+
+
+def test_deploy_publish_codex_models_surfaces_clear_recoverable_error(monkeypatch, tmp_path):
+    catalogue_file = tmp_path / "codex-models.json"
+    catalogue_file.write_bytes(json.dumps(SAMPLE_CATALOGUE).encode("utf-8"))
+    parsed, digest = deploy.load_codex_models(catalogue_file)
+
+    def fail_container(_sub, *args):
+        if args[:3] == ("storage", "container-rm", "create"):
+            raise RuntimeError("Azure CLI storage command failed")
+        raise AssertionError(f"Unexpected az args: {args}")
+
+    monkeypatch.setattr(deploy, "az", fail_container)
+    with pytest.raises(RuntimeError, match="re-run Runner deploy to recover"):
+        deploy.publish_codex_models(
+            "sub-1",
+            {"storageAccountName": {"value": "stjarvistest"}},
+            "principal-1",
+            parsed,
+            digest,
+        )
+
+    def fail_upload(_sub, *args):
+        if args[:3] == ("storage", "container-rm", "create"):
+            return {"name": "runner-metadata", "publicAccess": "None"}
+        if args[:3] == ("role", "assignment", "list"):
+            return [{"principalId": "principal-1", "roleDefinitionId": f"/x/{deploy.BLOB_DATA_CONTRIBUTOR_ROLE}",
+                     "scope": "/subscriptions/sub-1/resourceGroups/rg-jarvis/providers/Microsoft.Storage/storageAccounts/stjarvistest/blobServices/default/containers/runner-metadata"}]
+        if args[:3] == ("storage", "blob", "upload"):
+            raise RuntimeError("Azure CLI storage command failed")
+        raise AssertionError(f"Unexpected az args: {args}")
+
+    monkeypatch.setattr(deploy, "az", fail_upload)
+    monkeypatch.setattr(deploy, "BLOB_PUBLISH_RETRY_SECONDS", 0)
+    with pytest.raises(RuntimeError, match="re-run Runner deploy to recover"):
+        deploy.publish_codex_models(
+            "sub-1",
+            {"storageAccountName": {"value": "stjarvistest"}},
+            "principal-1",
+            parsed,
+            digest,
+        )
