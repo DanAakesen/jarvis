@@ -405,4 +405,128 @@ describe('bridgePhoneMedia', () => {
       },
     ]);
   });
+
+  it('drops failed-commit partials and stalled committed turns on hangup while preserving completed turns, metering, and never-committed flush', async () => {
+    // Part 1: positive control (real completed turn) + failed commit with partial words + stalled committed turn without MAI error
+    const first = await startBridge();
+    first.upstreamPeer.send(JSON.stringify({ type: 'session.created', session: { id: 'sess_hangup_1' } }));
+    first.upstreamPeer.send(JSON.stringify({
+      type: 'session.updated',
+      session: {
+        audio: {
+          input: { format: { type: 'audio/pcm', rate: 24000 } },
+          output: { format: { type: 'audio/pcm', rate: 24000 } },
+        },
+      },
+    }));
+    await waitFor(() => first.maiReceived.some(e => e.type === 'session.update'));
+
+    first.acs.client.send(JSON.stringify({
+      kind: 'AudioMetadata',
+      audioMetadata: { encoding: 'PCM', sampleRate: 24000, channels: 1 },
+    }));
+
+    // Turn 1 (positive control): pre-commit delta starts with synthetic ID, migrates to real item_id, and completes.
+    first.acs.client.send(JSON.stringify({ kind: 'AudioData', audioData: { data: Buffer.alloc(4800, 1).toString('base64') } }));
+    await waitFor(() => first.maiReceived.filter(e => e.type === 'input_audio_buffer.append').length === 1);
+    first.maiPeer.send(JSON.stringify({
+      type: 'conversation.item.input_audio_transcription.delta',
+      item_id: 'mai_pos_1',
+      content_index: 0,
+      delta: 'Real turn',
+    }));
+    await new Promise(resolve => setTimeout(resolve, 25));
+    first.upstreamPeer.send(JSON.stringify({ type: 'input_audio_buffer.committed', item_id: 'item_pos_1' }));
+    await waitFor(() => first.maiReceived.filter(e => e.type === 'input_audio_buffer.commit').length === 1);
+    first.maiPeer.send(JSON.stringify({ type: 'input_audio_buffer.committed' }));
+    first.maiPeer.send(JSON.stringify({
+      type: 'conversation.item.input_audio_transcription.completed',
+      transcript: 'Real turn completed.',
+    }));
+    await waitFor(() => first.messages.length === 1 && first.transcriptionUsage.length === 1);
+
+    // Turn 2 (failed commit with partial words): speech_started + partial delta without new audio -> commitTurn returns false.
+    first.upstreamPeer.send(JSON.stringify({ type: 'input_audio_buffer.speech_started' }));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    first.maiPeer.send(JSON.stringify({
+      type: 'conversation.item.input_audio_transcription.delta',
+      delta: 'Partial before failed commit',
+    }));
+    await new Promise(resolve => setTimeout(resolve, 25));
+    first.upstreamPeer.send(JSON.stringify({ type: 'input_audio_buffer.committed', item_id: 'item_failed_commit_2' }));
+    await new Promise(resolve => setTimeout(resolve, 35));
+    expect(first.maiReceived.filter(e => e.type === 'input_audio_buffer.commit')).toHaveLength(1);
+
+    // Turn 3 (stalled committed partial hangup): audio + partial delta + successful commit, no MAI completed and no MAI error frame.
+    first.upstreamPeer.send(JSON.stringify({ type: 'input_audio_buffer.speech_started' }));
+    first.acs.client.send(JSON.stringify({ kind: 'AudioData', audioData: { data: Buffer.alloc(4800, 2).toString('base64') } }));
+    await waitFor(() => first.maiReceived.filter(e => e.type === 'input_audio_buffer.append').length === 2);
+    first.maiPeer.send(JSON.stringify({
+      type: 'conversation.item.input_audio_transcription.delta',
+      item_id: 'mai_stalled_3',
+      content_index: 0,
+      delta: 'Committed partial waiting on MAI',
+    }));
+    await new Promise(resolve => setTimeout(resolve, 25));
+    first.upstreamPeer.send(JSON.stringify({ type: 'input_audio_buffer.committed', item_id: 'item_stalled_3' }));
+    await waitFor(() => first.maiReceived.filter(e => e.type === 'input_audio_buffer.commit').length === 2);
+
+    // Hangup while Turn 3 is still waiting on MAI completed (no error frame) and after Turn 2 failed commit.
+    first.stop();
+    await waitFor(() => first.transcriptionUsage.length === 2);
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    expect(first.messages).toEqual([
+      {
+        sessionId: 'phone-session-1',
+        role: 'dan',
+        text: 'Real turn completed.',
+        model: null,
+        sourceItemId: 'item_pos_1',
+      },
+    ]);
+    const totalMeteredSeconds = first.transcriptionUsage.reduce((sum, entry) => sum + entry.audioSeconds, 0);
+    expect(totalMeteredSeconds).toBeCloseTo(0.2, 4);
+
+    // Part 2: never-committed non-failed partial turn still flushes on hangup.
+    const second = await startBridge();
+    second.upstreamPeer.send(JSON.stringify({ type: 'session.created', session: { id: 'sess_hangup_2' } }));
+    second.upstreamPeer.send(JSON.stringify({
+      type: 'session.updated',
+      session: {
+        audio: {
+          input: { format: { type: 'audio/pcm', rate: 24000 } },
+          output: { format: { type: 'audio/pcm', rate: 24000 } },
+        },
+      },
+    }));
+    await waitFor(() => second.maiReceived.some(e => e.type === 'session.update'));
+
+    second.acs.client.send(JSON.stringify({
+      kind: 'AudioMetadata',
+      audioMetadata: { encoding: 'PCM', sampleRate: 24000, channels: 1 },
+    }));
+    second.acs.client.send(JSON.stringify({ kind: 'AudioData', audioData: { data: Buffer.alloc(4800, 3).toString('base64') } }));
+    await waitFor(() => second.maiReceived.some(e => e.type === 'input_audio_buffer.append'));
+    second.maiPeer.send(JSON.stringify({
+      type: 'conversation.item.input_audio_transcription.delta',
+      item_id: 'mai_uncommitted_1',
+      content_index: 0,
+      delta: 'Never committed before hangup',
+    }));
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    second.stop();
+    await waitFor(() => second.messages.length === 1 && second.transcriptionUsage.length === 1);
+    expect(second.messages).toEqual([
+      {
+        sessionId: 'phone-session-1',
+        role: 'dan',
+        text: 'Never committed before hangup',
+        model: null,
+        sourceItemId: 'phone_input_phone-session-1_1',
+      },
+    ]);
+    expect(second.transcriptionUsage[0]!.audioSeconds).toBeCloseTo(0.1, 4);
+  });
 });

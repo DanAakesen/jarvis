@@ -174,7 +174,7 @@ export function bridgePhoneMedia({
   const flushOpenInputTurns = () => {
     for (const turn of [...openInputTurns]) {
       openInputTurns.delete(turn);
-      if (!turn.failed) saveTranscript('dan', turn.itemId, turn.text);
+      if (!turn.failed && !turn.committed) saveTranscript('dan', turn.itemId, turn.text);
     }
     activeInputTurn = undefined;
   };
@@ -351,7 +351,10 @@ export function bridgePhoneMedia({
           turn.committed = true;
           if (activeInputTurn === turn) activeInputTurn = undefined;
           const committedToMai = maiTranscription?.commitTurn(turn) ?? false;
-          if (!committedToMai && !turn.text.trim()) openInputTurns.delete(turn);
+          if (!committedToMai) {
+            turn.failed = true;
+            openInputTurns.delete(turn);
+          }
           return;
         }
         if (event.type === 'response.output_audio_transcript.delta' && typeof event.delta === 'string') {
