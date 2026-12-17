@@ -492,6 +492,37 @@ describe('createPiSettingsService', () => {
       expectedVersion: '4',
     })).rejects.toMatchObject({ statusCode: 503, code: 'unavailable' });
   });
+
+  it('logs fixed safe reason codes when syncFromFoundry fails instead of raw error messages', async () => {
+    const events: Array<{ event: string; fields: Record<string, unknown> }> = [];
+    const unavailableService = createPiSettingsService({
+      projectEndpoint: FOUNDRY_PROJECT_ENDPOINT,
+      agentName: 'jarvis-pi',
+      getToken: async () => 'token-1',
+      modelCatalogue: makeCatalogueService(armCatalogue()),
+      fetch: async () => new Response('sensitive provider error body', { status: 503 }),
+      sleep: async () => {},
+      log: (event, fields) => { events.push({ event, fields }); },
+    });
+    await unavailableService.syncFromFoundry();
+
+    const unexpectedService = createPiSettingsService({
+      projectEndpoint: FOUNDRY_PROJECT_ENDPOINT,
+      agentName: 'jarvis-pi',
+      getToken: async () => { throw new Error('private credential details'); },
+      modelCatalogue: makeCatalogueService(armCatalogue()),
+      fetch: async () => new Response('', { status: 200 }),
+      sleep: async () => {},
+      log: (event, fields) => { events.push({ event, fields }); },
+    });
+    await unexpectedService.syncFromFoundry();
+
+    expect(events).toEqual([
+      { event: 'pi.settings_sync_failed', fields: { agent: 'jarvis-pi', reason: 'unavailable' } },
+      { event: 'pi.settings_sync_failed', fields: { agent: 'jarvis-pi', reason: 'unavailable' } },
+    ]);
+    expect(JSON.stringify(events)).not.toMatch(/sensitive|private/u);
+  });
 });
 
 describe('HTTP /settings/pi contract, auth, and wire compatibility', () => {

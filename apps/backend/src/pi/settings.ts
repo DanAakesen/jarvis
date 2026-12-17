@@ -23,6 +23,7 @@ const defaultPollTimeoutMs = 20_000;
 const terminalUnreadyStatuses = new Set(['failed', 'deleted', 'cancelled', 'canceled']);
 
 export type PiSettingsErrorStatus = 400 | 409 | 503;
+export const piSettingsSyncFailureReasons = ['invalid_selection', 'conflict', 'unavailable', 'unexpected'] as const;
 
 export class PiSettingsError extends Error {
   constructor(
@@ -467,7 +468,7 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
     } catch (error) {
       options.log?.('pi.settings_sync_failed', {
         agent: agentName,
-        reason: error instanceof Error ? error.message : 'unknown',
+        reason: error instanceof PiSettingsError ? error.code : 'unexpected',
       });
     }
   }
