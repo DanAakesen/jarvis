@@ -133,6 +133,7 @@ export function createBrainControl(options: {
       lastSuccessfulWakeAt,
       lastOutreach,
       lastDigest,
+      lastUrgentSpacingBypass: slots.lastUrgentSpacingBypass ?? null,
       situation,
       sources: sourceStatuses,
     });

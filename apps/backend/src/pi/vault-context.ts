@@ -1,5 +1,5 @@
 import type { VaultGraphFile, VaultIndexStore, VaultSearchHit } from '../database/memory-store.js';
-import { hasCredentialMarker } from '../core/memory-policy.js';
+import { hasCredentialMarker, ownerNoteHasCredential } from '../core/memory-policy.js';
 import { indexedManagedVaultMap, MANAGED_VAULT_MAP_PATH } from './managed-vault-map.js';
 import { isOperationalDocumentPath } from '../database/operational-paths.js';
 
@@ -42,6 +42,7 @@ function compactSectionContent(raw: string): string {
   return stripControls(raw)
     .split(/\r?\n/u)
     .map((line) => {
+      if (ownerNoteHasCredential(line)) return '';
       const indent = /^(?:\t|\s{2,})/u.test(line) ? '  ' : '';
       const body = line.trim().replace(/\s+/gu, ' ');
       return body ? `${indent}${body}` : '';
@@ -67,25 +68,64 @@ export interface SelectVaultPriorityOptions {
   readonly pageSize?: number | undefined;
 }
 
+export interface VaultPriorityPage {
+  readonly sections: readonly VaultPrioritySection[];
+  readonly totalSections: number;
+  readonly page: number;
+  readonly pageCount: number;
+  readonly truncated: boolean;
+}
+
 /**
- * Selects sanitized p0.md sections with fair water-filling per-section character budgets so a long
- * opening section or many headings cannot crowd out later priorities under the shared character cap.
- * Optional bounded paging supports overflow rotation across many sections without reciting a whole note.
+ * Splits raw p0.md markdown into section hits compatible with `selectVaultPrioritySections` and
+ * `formatVaultPrioritiesForRanking`, so background reviews and direct file reads share the exact
+ * same bounded, section-balanced priority reader as SQL-indexed Chat, Voice, and watch ranking.
  */
-export function selectVaultPrioritySections(
+export function parseMarkdownToVaultPriorityHits(markdown: string): VaultSearchHit[] {
+  const lines = stripControls(markdown).split(/\r?\n/u);
+  const hits: VaultSearchHit[] = [];
+  let heading = 'P0';
+  let body: string[] = [];
+
+  const flush = () => {
+    const content = body.join('\n').trim();
+    if (!content) return;
+    hits.push({ path: 'p0.md', heading, content });
+  };
+
+  for (const rawLine of lines) {
+    const match = /^#{1,6}\s+(.+?)\s*#*$/u.exec(rawLine.trim());
+    if (match) {
+      flush();
+      heading = match[1]!.trim() || 'P0';
+      body = [];
+      continue;
+    }
+    body.push(rawLine);
+  }
+  flush();
+  return hits;
+}
+
+/**
+ * Selects sanitized p0.md sections with fair water-filling per-section character budgets and
+ * overflow paging metadata so a long opening section or many headings cannot crowd out later
+ * priorities under the shared character cap without reciting a whole note.
+ */
+export function selectVaultPriorityPage(
   hits: readonly VaultSearchHit[],
   maxCharacters = P0_MAX_CHARACTERS,
   options?: SelectVaultPriorityOptions,
-): VaultPrioritySection[] {
+): VaultPriorityPage {
   const byKey = new Map<string, { heading: string; parts: string[] }>();
   const ordered: { heading: string; parts: string[] }[] = [];
 
   for (const hit of hits) {
     if (hit.path !== 'p0.md') continue;
-    if (hasCredentialMarker(`${hit.path}\n${hit.heading}\n${hit.content}`)) continue;
+    if (hasCredentialMarker(hit.path) || ownerNoteHasCredential(hit.heading)) continue;
     const heading = stripControls(hit.heading).trim().replace(/\s+/gu, ' ').slice(0, P0_MAX_HEADING_CHARACTERS);
     const content = compactSectionContent(hit.content);
-    if (!heading && !content) continue;
+    if (!content) continue;
     const key = heading.toLowerCase();
     const existing = byKey.get(key);
     if (existing) {
@@ -100,7 +140,9 @@ export function selectVaultPrioritySections(
   const allSections = ordered
     .map((entry) => ({ heading: entry.heading, content: entry.parts.join('\n') }))
     .filter((entry) => entry.heading.length > 0 || entry.content.length > 0);
-  if (allSections.length === 0 || maxCharacters <= 0) return [];
+  if (allSections.length === 0 || maxCharacters <= 0) {
+    return { sections: [], totalSections: 0, page: 0, pageCount: 1, truncated: false };
+  }
 
   const pageSize = options?.pageSize !== undefined && options.pageSize > 0
     ? Math.floor(options.pageSize)
@@ -111,9 +153,12 @@ export function selectVaultPrioritySections(
     : 0;
   const start = rawPage * pageSize;
   const sections = allSections.slice(start, start + pageSize);
-  if (sections.length === 0) return [];
+  if (sections.length === 0) {
+    return { sections: [], totalSections: allSections.length, page: rawPage, pageCount, truncated: pageCount > 1 };
+  }
 
-  const needs = sections.map((entry) => Math.min(entry.content.length, P0_MAX_SECTION_CHARACTERS));
+  const perSectionCap = sections.length === 1 ? maxCharacters : P0_MAX_SECTION_CHARACTERS;
+  const needs = sections.map((entry) => Math.min(entry.content.length, perSectionCap));
   const budgets = new Array<number>(sections.length).fill(0);
   const pending = new Set<number>(sections.map((_, index) => index));
   let remaining = maxCharacters;
@@ -151,13 +196,34 @@ export function selectVaultPrioritySections(
   }
 
   const result: VaultPrioritySection[] = [];
+  let anySectionTruncated = false;
   for (let index = 0; index < sections.length; index += 1) {
     const section = sections[index]!;
     const content = truncateSectionContent(section.content, budgets[index]!);
+    if (content.length < section.content.length) anySectionTruncated = true;
     if (!section.heading && !content) continue;
     result.push({ heading: section.heading, content });
   }
-  return result;
+  return {
+    sections: result,
+    totalSections: allSections.length,
+    page: rawPage,
+    pageCount,
+    truncated: pageCount > 1 || anySectionTruncated,
+  };
+}
+
+/**
+ * Selects sanitized p0.md sections with fair water-filling per-section character budgets so a long
+ * opening section or many headings cannot crowd out later priorities under the shared character cap.
+ * Optional bounded paging supports overflow rotation across many sections without reciting a whole note.
+ */
+export function selectVaultPrioritySections(
+  hits: readonly VaultSearchHit[],
+  maxCharacters = P0_MAX_CHARACTERS,
+  options?: SelectVaultPriorityOptions,
+): VaultPrioritySection[] {
+  return [...selectVaultPriorityPage(hits, maxCharacters, options).sections];
 }
 
 /**
@@ -225,7 +291,7 @@ export function parseVaultPriorities(vaultContext: string | undefined): readonly
         ? (entry as { content: string }).content.trim()
         : '';
       if (!heading && !content) continue;
-      if (hasCredentialMarker(heading) || hasCredentialMarker(content)) continue;
+      if (ownerNoteHasCredential(heading) || ownerNoteHasCredential(content)) continue;
       sections.push({ heading, content });
     }
     return sections;

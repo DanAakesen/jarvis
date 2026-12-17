@@ -6,6 +6,8 @@ IF EXISTS (
   THROW 51146, 'Cannot revert 0146_proactive_daily_limits while custom daily limits are stored.', 1;
 
 DROP INDEX UQ_proactive_event_batches_owner_urgent_bypass_key ON dbo.proactive_event_batches;
+ALTER TABLE dbo.proactive_event_batches DROP CONSTRAINT DF_proactive_event_batches_x_watch_prompt_wake;
+ALTER TABLE dbo.proactive_event_batches DROP COLUMN x_watch_prompt_wake;
 ALTER TABLE dbo.proactive_event_batches DROP CONSTRAINT CK_proactive_event_batches_urgent_bypass_reason;
 ALTER TABLE dbo.proactive_event_batches DROP COLUMN urgent_bypass_reason;
 ALTER TABLE dbo.proactive_event_batches DROP COLUMN urgent_bypass_key;

@@ -131,4 +131,25 @@ describe('quiet diagnostics (Item 2)', () => {
       state: 'waiting', outcome: 'background_outreach:held:delivery_error:timeout', nextStep: 'wake', why: 'Waiting.',
     })).toEqual({ quietReason: 'failed_delivery', deliveryConfirmed: false });
   });
+
+  it('surfaces lastUrgentSpacingBypass reason and timestamp in brain diagnostics', () => {
+    const withoutBypass = classifyBrainQuietDiagnostic({
+      ...baseBrain,
+      lastWake: { at: '2026-11-16T09:00:00.000Z', outcome: 'ok' },
+    });
+    expect(withoutBypass.lastUrgentSpacingBypass).toBeUndefined();
+
+    const withBypass = classifyBrainQuietDiagnostic({
+      ...baseBrain,
+      lastWake: { at: '2026-11-16T09:05:00.000Z', outcome: 'ok' },
+      lastUrgentSpacingBypass: {
+        at: '2026-11-16T09:05:00.000Z',
+        reason: 'imminent_owner_event',
+      },
+    });
+    expect(withBypass.lastUrgentSpacingBypass).toEqual({
+      at: '2026-11-16T09:05:00.000Z',
+      reason: 'imminent_owner_event',
+    });
+  });
 });

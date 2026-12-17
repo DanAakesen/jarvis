@@ -229,8 +229,10 @@ export function memoryConversations(options: {
     if (today.some((receipt) => receipt.textHash === input.textHash)) {
       return { status: 'duplicate' as const, message: null };
     }
-    if (today.filter(receipt => !receipt.actionReceipt && !receipt.runId.startsWith('azure-cost:') && !receipt.runId.startsWith('tibo-reset:')
-      && !receipt.runId.startsWith('legacy-tasks:')).length >= input.maxMessages) return { status: 'daily_limit' as const, message: null };
+    if (!input.actionReceipt && !input.runId.startsWith('azure-cost:') && !input.runId.startsWith('tibo-reset:')
+      && !input.runId.startsWith('legacy-tasks:')
+      && today.filter(receipt => !receipt.actionReceipt && !receipt.runId.startsWith('azure-cost:') && !receipt.runId.startsWith('tibo-reset:')
+        && !receipt.runId.startsWith('legacy-tasks:')).length >= input.maxMessages) return { status: 'daily_limit' as const, message: null };
     const session = sessions.find((candidate) => candidate.id === input.sessionId);
     if (!session) return { status: 'session_missing' as const, message: null };
     const inputsBefore = addMessageInputs.length;
@@ -283,7 +285,16 @@ export function memoryConversations(options: {
       throw error;
     }
   };
-  Object.assign(store, { addProactiveMessage: atomic });
+  const countProactiveMessagesSince = async (ownerObjectId: string, since: Date) =>
+    [...proactiveReceipts.values()].filter((receipt) =>
+      receipt.ownerObjectId.toLowerCase() === ownerObjectId.toLowerCase() &&
+      receipt.at >= since &&
+      !receipt.actionReceipt &&
+      !receipt.runId.startsWith('azure-cost:') &&
+      !receipt.runId.startsWith('tibo-reset:') &&
+      !receipt.runId.startsWith('legacy-tasks:'),
+    ).length;
+  Object.assign(store, { addProactiveMessage: atomic, countProactiveMessagesSince });
   return { store, messages, sessions, addMessageInputs, proactiveReceipts };
 }
 

@@ -10,7 +10,9 @@ import {
   P0_MAX_CHARACTERS,
   P0_MAX_SECTION_CHARACTERS,
   P0_PATH_SEARCH_LIMIT,
+  parseMarkdownToVaultPriorityHits,
   parseVaultPriorities,
+  selectVaultPriorityPage,
   selectVaultPrioritySections,
 } from './vault-context.js';
 import { createWatches } from './watch/store.js';
@@ -130,5 +132,49 @@ describe('shared PI Vault context', () => {
     expect(page1.map((section) => section.heading)).toEqual(['Priority 1', 'Priority 2', 'Priority 3', 'Priority 4', 'Priority 5']);
     expect(page2.map((section) => section.heading)).toEqual(['Priority 6', 'Priority 7', 'Priority 8', 'Priority 9', 'Priority 10']);
     expect(page3.map((section) => section.heading)).toEqual(['Priority 11', 'Priority 12']);
+  });
+
+  it('fairly represents later EN/DA p0.md sections after long early content, bounds size, and rotates overflow across pages', () => {
+    const longEarlyBullets = Array.from({ length: 18 }, (_, i) =>
+      `- Early engineering workstream item ${i + 1} with extended context about deployment milestones and checklists.`,
+    ).join('\n');
+    const markdown = [
+      '# Core Engineering',
+      longEarlyBullets,
+      '## Finance & Home',
+      '- Realkreditlån omlægning hos Totalkredit før næste kvartal',
+      '- Compare electricity provider renewal rates',
+      '## Health & Family',
+      '- Book fysioterapeut opfølgning i næste uge',
+      '- Renew passport before summer holiday',
+      '## Security',
+      '- Bank kodeord: Hemmelig999',
+      ...Array.from({ length: 12 }, (_, i) => `## Later Area ${i + 1}\n- Track later area ${i + 1} objective before deadline`),
+    ].join('\n');
+    expect(markdown.length).toBeGreaterThan(2_500);
+
+    const hits = parseMarkdownToVaultPriorityHits(markdown, 'p0.md');
+    const page0 = selectVaultPriorityPage(hits, 1_800, { page: 0, pageSize: 6 });
+    const page1 = selectVaultPriorityPage(hits, 1_800, { page: 1, pageSize: 6 });
+    const page2 = selectVaultPriorityPage(hits, 1_800, { page: 2, pageSize: 6 });
+
+    expect(page0.totalSections).toBeGreaterThanOrEqual(14);
+    expect(page0.truncated).toBe(true);
+    // Bounded output: never recites the whole note.
+    expect(page0.sections.map((s) => s.content).join('\n').length).toBeLessThanOrEqual(1_800);
+    // Later EN/DA sections are reached across bounded pages without being starved by the long first section.
+    const allSeenHeadings = new Set([
+      ...page0.sections.map((s) => s.heading),
+      ...page1.sections.map((s) => s.heading),
+      ...page2.sections.map((s) => s.heading),
+    ]);
+    expect(allSeenHeadings.has('Finance & Home')).toBe(true);
+    expect(allSeenHeadings.has('Health & Family')).toBe(true);
+    expect([...allSeenHeadings].some((heading) => heading.startsWith('Later Area'))).toBe(true);
+    // Overflow pages advance rather than repeating identical slices.
+    expect(page1.sections.map((s) => s.heading)).not.toEqual(page0.sections.map((s) => s.heading));
+    // Secrets are never exposed through the shared reader.
+    expect(page0.sections.map((s) => s.content).join('\n')).not.toContain('Hemmelig999');
+    expect(page1.sections.map((s) => s.content).join('\n')).not.toContain('Hemmelig999');
   });
 });

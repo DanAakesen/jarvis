@@ -24,26 +24,73 @@ export interface UrgentSpacingBypassEvaluation {
   readonly key: string;
   readonly reason: UrgentSpacingBypassReason;
   readonly eventId: string;
+  readonly consolidatedEventIds: readonly string[];
   readonly source: string;
   readonly kind: string;
+}
+
+export interface UrgentSpacingBypassOptions {
+  /** Event/item identities currently snoozed by Dan (honoured so snoozed topics never bypass spacing). */
+  readonly snoozedIdentities?: ReadonlySet<string>;
+}
+
+function isSnoozedEvent(event: QueuedEvent, nowMs: number, snoozedIdentities?: ReadonlySet<string>): boolean {
+  if (event.notBeforeAt && event.notBeforeAt.getTime() > nowMs) return true;
+  if (event.detail?.snoozed === true) return true;
+  if (typeof event.detail?.snoozeUntil === 'string') {
+    const snoozeUntilMs = Date.parse(event.detail.snoozeUntil);
+    if (Number.isFinite(snoozeUntilMs) && snoozeUntilMs > nowMs) return true;
+  }
+  if (snoozedIdentities && snoozedIdentities.size > 0) {
+    if (event.identity && snoozedIdentities.has(event.identity)) return true;
+    if (event.signals?.group && snoozedIdentities.has(event.signals.group)) return true;
+  }
+  return false;
+}
+
+function urgentBypassKeyFor(event: QueuedEvent): string {
+  const normalizedGroup = event.signals?.group?.trim().toLowerCase();
+  if (normalizedGroup) {
+    return `urgent:group:${createHash('sha256').update(normalizedGroup).digest('hex').slice(0, 48)}`;
+  }
+  const subjectScope = event.identity ?? event.dedupeKey;
+  return `urgent:${createHash('sha256').update(`${event.source}\0${subjectScope}`).digest('hex').slice(0, 48)}`;
 }
 
 /**
  * Evaluates whether a waking batch contains a server-verified urgent development that may bypass the normal 10-minute wake
  * spacing rule at most once. Strictly inspects structured event metadata (source, kind, timestamps, owner-direct, structured
- * priority/signals) — never untrusted message/post text.
+ * priority/signals) — never untrusted message/post text — honours pause, source switches and snoozes, and consolidates
+ * related events for the same development onto one atomic bypass key.
  */
 export function evaluateUrgentSpacingBypass(
   events: readonly QueuedEvent[],
   now: Date,
   settings: ProactiveSettings,
+  options?: UrgentSpacingBypassOptions,
 ): UrgentSpacingBypassEvaluation | null {
+  if (settings.paused) return null;
   const nowMs = now.getTime();
-  let criticalCandidate: UrgentSpacingBypassEvaluation | null = null;
+  let imminentCandidate: {
+    key: string;
+    eventId: string;
+    consolidatedEventIds: string[];
+    source: string;
+    kind: string;
+  } | null = null;
+  let criticalCandidate: {
+    key: string;
+    eventId: string;
+    consolidatedEventIds: string[];
+    source: string;
+    kind: string;
+  } | null = null;
+
   for (const event of events) {
     if (contextOnlyReason(event)) continue;
     if (isDigestChange(event)) continue;
     if (eventSourceSwitches(event).some((source) => !settings.sources[source])) continue;
+    if (isSnoozedEvent(event, nowMs, options?.snoozedIdentities)) continue;
     const occurredLag = nowMs - event.occurredAt.getTime();
     const receivedAge = nowMs - event.receivedAt.getTime();
     if (occurredLag > URGENT_BYPASS_MAX_OCCURRED_LAG_MS || occurredLag < -5 * 60_000) continue;
@@ -52,40 +99,61 @@ export function evaluateUrgentSpacingBypass(
     if (!ownerDirect) continue;
     const subjectAtMs = event.signals?.subjectAt?.getTime();
     const validSubjectAt = subjectAtMs !== undefined && Number.isFinite(subjectAtMs);
-    const subjectScope = event.signals?.group ?? event.identity ?? event.dedupeKey;
-    const buildKey = () =>
-      `urgent:${createHash('sha256').update(`${event.source}\0${event.kind}\0${subjectScope}`).digest('hex').slice(0, 48)}`;
+    const key = urgentBypassKeyFor(event);
     const imminentOwnerEvent = validSubjectAt &&
       subjectAtMs >= nowMs &&
       subjectAtMs - nowMs <= URGENT_BYPASS_IMMINENT_HORIZON_MS &&
       (event.source === 'calendar' || event.source === 'reminder' ||
         event.signals?.importance === 'high' || event.signals?.importance === 'critical');
     if (imminentOwnerEvent) {
-      return {
-        key: buildKey(),
-        reason: 'imminent_owner_event',
-        eventId: event.id,
-        source: event.source,
-        kind: event.kind,
-      };
+      if (!imminentCandidate) {
+        imminentCandidate = {
+          key,
+          eventId: event.id,
+          consolidatedEventIds: [event.id],
+          source: event.source,
+          kind: event.kind,
+        };
+      } else if (imminentCandidate.key === key) {
+        imminentCandidate.consolidatedEventIds.push(event.id);
+      }
+      continue;
     }
-    const criticalTimeSensitive = event.signals?.importance === 'critical' && (
+    const subjectWithinWindow = !validSubjectAt ||
+      (subjectAtMs >= nowMs - 15 * 60_000 && subjectAtMs <= nowMs + 2 * 60 * 60_000);
+    const criticalTimeSensitive = event.signals?.importance === 'critical' && subjectWithinWindow && (
       event.priority?.reasons.includes('time_critical') === true ||
       event.kind === 'clash' ||
       /(?:alert|reminder|cancel|delay|urgent)/iu.test(event.kind) ||
-      (validSubjectAt && subjectAtMs >= nowMs - 15 * 60_000 && subjectAtMs <= nowMs + 2 * 60 * 60_000)
+      validSubjectAt
     );
-    if (criticalTimeSensitive && !criticalCandidate) {
-      criticalCandidate = {
-        key: buildKey(),
-        reason: 'critical_time_sensitive_development',
-        eventId: event.id,
-        source: event.source,
-        kind: event.kind,
-      };
+    if (criticalTimeSensitive) {
+      if (!criticalCandidate) {
+        criticalCandidate = {
+          key,
+          eventId: event.id,
+          consolidatedEventIds: [event.id],
+          source: event.source,
+          kind: event.kind,
+        };
+      } else if (criticalCandidate.key === key) {
+        criticalCandidate.consolidatedEventIds.push(event.id);
+      }
     }
   }
-  return criticalCandidate;
+  if (imminentCandidate) {
+    return {
+      ...imminentCandidate,
+      reason: 'imminent_owner_event',
+    };
+  }
+  if (criticalCandidate) {
+    return {
+      ...criticalCandidate,
+      reason: 'critical_time_sensitive_development',
+    };
+  }
+  return null;
 }
 
 export interface PiBackgroundSlotStatus {

@@ -183,4 +183,44 @@ describe('GET /pi/watches (Item 1)', () => {
     expect(res.statusCode).toBe(200);
     expect(res.json().pictureUnavailable).toBe(true);
   });
+
+  it('queries p0.md with the expanded shared path search limit (40) so late sections are represented in watch ranking', async () => {
+    const searchLimits: Array<{ query: string; limit: number }> = [];
+    const proactive = createMemoryProactiveStore(config.auth.ownerObjectId);
+    const app = buildApp(config, undefined, {
+      modules: [{ id: 'pi', tools: [], registerRoutes: createPiRoutes({
+        registry: createPiTurnRegistry(),
+        auth: createPiAuth(config.auth.tenantId, 'A'.repeat(43)),
+        monthlyCapDkk: 250,
+        proactive,
+        vaultIndex: {
+          async searchByPath(query, limit) {
+            searchLimits.push({ query, limit });
+            const earlyHits = Array.from({ length: 8 }, (_, idx) => ({
+              path: 'p0.md',
+              heading: `Early Section ${idx + 1}`,
+              content: `## Early Section ${idx + 1}\n${'- Long early bullet with detailed notes '.repeat(12)}`,
+            }));
+            return [
+              ...earlyHits,
+              {
+                path: 'p0.md',
+                heading: 'Section 9 — Late Family Priority',
+                content: '## Section 9 — Late Family Priority\n- Book dentist appointment for Jonas',
+              },
+            ];
+          },
+        },
+      }) }],
+      auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+    });
+    apps.push(app);
+    const res = await app.inject({ method: 'GET', url: '/pi/watches', headers: { authorization: bearer(ownerToken) } });
+    expect(res.statusCode).toBe(200);
+    expect(searchLimits).toEqual([{ query: 'p0.md', limit: 40 }]);
+    expect(res.json().priorities).toContainEqual(expect.objectContaining({
+      section: 'Section 9 — Late Family Priority',
+      text: 'Book dentist appointment for Jonas',
+    }));
+  });
 });

@@ -614,10 +614,17 @@ describe('scheduler event tick', () => {
         },
       });
 
+      const expectedBounds = {
+        resetTimeZone: 'Europe/Copenhagen',
+        dailyOutreachLimit: { minimum: 0, maximum: 24, defaultValue: 8 },
+        dailyXWatchChecksLimit: { minimum: 0, maximum: 24, defaultValue: 6 },
+      };
       const status = await app.inject({ method: 'GET', url: '/proactive/status' });
       expect(status.statusCode).toBe(200);
       expect(status.json().dailyLimits).toEqual({
         resetTimeZone: 'Europe/Copenhagen',
+        resetAt: '2026-11-15T23:00:00.000Z',
+        bounds: expectedBounds,
         outreach: { used: 3, limit: 8, remaining: 5, disabledByLimit: false },
         xWatchChecks: { used: 2, limit: 6, remaining: 4, disabledByLimit: false },
       });
@@ -665,6 +672,8 @@ describe('scheduler event tick', () => {
       const statusAfter = await app.inject({ method: 'GET', url: '/proactive/status' });
       expect(statusAfter.json().dailyLimits).toEqual({
         resetTimeZone: 'Europe/Copenhagen',
+        resetAt: '2026-11-15T23:00:00.000Z',
+        bounds: expectedBounds,
         outreach: { used: 3, limit: 0, remaining: 0, disabledByLimit: true },
         xWatchChecks: { used: 2, limit: 12, remaining: 10, disabledByLimit: false },
       });
@@ -685,9 +694,152 @@ describe('scheduler event tick', () => {
       const statusFlipped = await app.inject({ method: 'GET', url: '/proactive/status' });
       expect(statusFlipped.json().dailyLimits).toEqual({
         resetTimeZone: 'Europe/Copenhagen',
+        resetAt: '2026-11-15T23:00:00.000Z',
+        bounds: expectedBounds,
         outreach: { used: 1, limit: 24, remaining: 23, disabledByLimit: false },
         xWatchChecks: { used: 0, limit: 0, remaining: 0, disabledByLimit: true },
       });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('serves dedicated versioned GET/PATCH /proactive/limits with revision checks, bounds, usage preservation, and strict installed /proactive/settings compatibility', async () => {
+    const app = Fastify();
+    app.decorateRequest('principal', null);
+    app.addHook('onRequest', async (request) => {
+      (request as unknown as { principal: unknown }).principal = { objectId: OWNER };
+    });
+    const store = createMemoryProactiveStore(OWNER);
+    let outreachUsed = 4;
+    let xChecksUsed = 2;
+    registerProactiveRoutes(app as never, {
+      store,
+      ownerObjectId: OWNER,
+      todoWritesEnabled: false,
+      alertsEnabled: true,
+      pushEnabled: true,
+      databaseAvailable: false,
+      now: () => NOW,
+      outreachSentToday: async () => outreachUsed,
+      background: {
+        read: async () => ({
+          enabled: true,
+          slots: {
+            used: 4,
+            allowed: 20,
+            remaining: 16,
+            xWatchPromptUsed: xChecksUsed,
+            xWatchPromptAllowed: (await store.settings.read()).dailyXWatchChecksLimit,
+            lastAt: null,
+            lastActivationType: null,
+            nextAllowedAt: null,
+            quiet: false,
+            day: null,
+            queue: { pending: 0, leased: 0, retrying: 0 },
+          },
+        }),
+      } as never,
+    });
+    await app.ready();
+    try {
+      // Existing installed Windows client strict shape on /proactive/settings remains valid.
+      const legacySettings = await app.inject({ method: 'GET', url: '/proactive/settings' });
+      expect(legacySettings.statusCode).toBe(200);
+      const s = legacySettings.json();
+      expect(Boolean(s?.revision && Array.isArray(s.sources) && Array.isArray(s.categories) && Array.isArray(s.newsFeeds))).toBe(true);
+
+      // Legacy PATCH /proactive/settings modifying daily limits MUST require expectedRevision (400 when omitted).
+      const missingRevLegacy = await app.inject({
+        method: 'PATCH',
+        url: '/proactive/settings',
+        payload: { dailyOutreachLimit: 5 },
+      });
+      expect(missingRevLegacy.statusCode).toBe(400);
+
+      // Dedicated versioned GET /proactive/limits returns defaults 8 & 6, bounds, usage, and Copenhagen resetAt.
+      const initial = await app.inject({ method: 'GET', url: '/proactive/limits' });
+      expect(initial.statusCode).toBe(200);
+      expect(initial.headers['cache-control']).toBe('private, no-store');
+      const initialBody = initial.json();
+      expect(initialBody).toEqual({
+        version: 1,
+        revision: expect.stringMatching(/^[0-9a-f]{64}$/u),
+        dailyOutreachLimit: 8,
+        dailyXWatchChecksLimit: 6,
+        bounds: {
+          resetTimeZone: 'Europe/Copenhagen',
+          dailyOutreachLimit: { minimum: 0, maximum: 24, defaultValue: 8 },
+          dailyXWatchChecksLimit: { minimum: 0, maximum: 24, defaultValue: 6 },
+        },
+        resetTimeZone: 'Europe/Copenhagen',
+        resetAt: '2026-11-15T23:00:00.000Z',
+        usage: {
+          outreach: { used: 4, limit: 8, remaining: 4, disabledByLimit: false },
+          xWatchChecks: { used: 2, limit: 6, remaining: 4, disabledByLimit: false },
+        },
+      });
+
+      // Missing expectedRevision returns 400; stale expectedRevision returns 409 with current limits snapshot.
+      const missingRev = await app.inject({
+        method: 'PATCH',
+        url: '/proactive/limits',
+        payload: { dailyOutreachLimit: 0 },
+      });
+      expect(missingRev.statusCode).toBe(400);
+
+      const staleRev = await app.inject({
+        method: 'PATCH',
+        url: '/proactive/limits',
+        payload: { dailyOutreachLimit: 0, expectedRevision: '0'.repeat(64) },
+      });
+      expect(staleRev.statusCode).toBe(409);
+      expect(staleRev.json().current.revision).toBe(initialBody.revision);
+
+      // Rejects out-of-range, non-integer, and unknown fields with 400.
+      for (const badPayload of [
+        { dailyOutreachLimit: -1, expectedRevision: initialBody.revision },
+        { dailyOutreachLimit: 25, expectedRevision: initialBody.revision },
+        { dailyXWatchChecksLimit: 2.5, expectedRevision: initialBody.revision },
+        { dailyOutreachLimit: 5, extraField: true, expectedRevision: initialBody.revision },
+      ]) {
+        const res = await app.inject({ method: 'PATCH', url: '/proactive/limits', payload: badPayload });
+        expect(res.statusCode).toBe(400);
+      }
+
+      // Disabling only ordinary outreach (0) preserves existing usage (4) and keeps X checks (6) active.
+      const disabledOutreach = await app.inject({
+        method: 'PATCH',
+        url: '/proactive/limits',
+        payload: { dailyOutreachLimit: 0, expectedRevision: initialBody.revision },
+      });
+      expect(disabledOutreach.statusCode).toBe(200);
+      const disabledBody = disabledOutreach.json();
+      expect(disabledBody.revision).not.toBe(initialBody.revision);
+      expect(disabledBody.dailyOutreachLimit).toBe(0);
+      expect(disabledBody.dailyXWatchChecksLimit).toBe(6);
+      expect(disabledBody.usage).toEqual({
+        outreach: { used: 4, limit: 0, remaining: 0, disabledByLimit: true },
+        xWatchChecks: { used: 2, limit: 6, remaining: 4, disabledByLimit: false },
+      });
+
+      // Re-raising outreach limit still preserves today's accumulated usage (4), while 0 disables only X checks.
+      const raised = await app.inject({
+        method: 'PATCH',
+        url: '/proactive/limits',
+        payload: { dailyOutreachLimit: 10, dailyXWatchChecksLimit: 0, expectedRevision: disabledBody.revision },
+      });
+      expect(raised.statusCode).toBe(200);
+      expect(raised.json().usage).toEqual({
+        outreach: { used: 4, limit: 10, remaining: 6, disabledByLimit: false },
+        xWatchChecks: { used: 2, limit: 0, remaining: 0, disabledByLimit: true },
+      });
+      outreachUsed = 5;
+      xChecksUsed = 2;
+      const readback = await app.inject({ method: 'GET', url: '/proactive/limits' });
+      expect(readback.statusCode).toBe(200);
+      expect(readback.json().usage.outreach).toEqual({ used: 5, limit: 10, remaining: 5, disabledByLimit: false });
+      expect(readback.json().usage.xWatchChecks).toEqual({ used: 2, limit: 0, remaining: 0, disabledByLimit: true });
     } finally {
       await app.close();
     }

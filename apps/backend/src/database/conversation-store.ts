@@ -654,7 +654,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           await transaction.commit();
           return { status: 'duplicate', message: null };
         }
-        if (Number(counts?.sent_today ?? 0) >= input.maxMessages) {
+        if (!input.actionReceipt && Number(counts?.sent_today ?? 0) >= input.maxMessages) {
           input.signal?.throwIfAborted();
           await transaction.commit();
           return { status: 'daily_limit', message: null };

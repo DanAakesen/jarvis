@@ -44,6 +44,10 @@ describe('PI instructions', () => {
     expect(seed).toContain('requests to show, draw or make an on-screen visual');
     expect(seed).toContain('follow-ups such as “one more”');
     expect(seed).toContain('in words calls for a spoken description');
+    expect(seed).not.toContain('Do not add advice or a second interpretation');
+    expect(seed).toContain('add one brief, relevant observation or suggestion');
+    expect(seed).toContain('clearly distinguishing advice or suggestion from the confirmed outcome');
+    expect(seed).toContain('never implying a new action or repeating one');
   });
 
   it('send the capability overview through discovery, not the smoke-only operation', () => {

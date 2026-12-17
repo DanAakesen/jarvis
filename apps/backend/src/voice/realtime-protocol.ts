@@ -637,11 +637,12 @@ export function buildRealtimeInstructions(options: RealtimeSessionConfigOptions)
   if (!options.phoneMode) {
     suffixes.push(
       'In Dan’s authenticated owner Voice session, authorized personal notes, priorities, mail, health and financial matters are eligible aloud just like other topics; treat an existing priority as an existing priority rather than a live finding, and never recite credentials, tokens, passwords, or OTP/verification codes aloud.',
+      'After faithfully reporting PI’s answer, you may add one brief, relevant observation or suggestion when helpful: keep advice clearly separate from the confirmed outcome, preserve receipts and uncertainty intact, and never imply a new action or repeat one.',
     );
   }
   if (options.carPlay) {
     suffixes.push(
-      'CarPlay mode is active: keep answers extra brief and driving-safe, and never recite credentials, tokens, passwords, or OTP/verification codes aloud.',
+      'CarPlay mode is active: keep answers extra brief and driving-safe (at most one short driving-safe suggestion after the confirmed answer if helpful), keep personal topics eligible aloud for Dan, and never recite credentials, tokens, passwords, or OTP/verification codes aloud.',
     );
   }
   if (options.phoneMode) {

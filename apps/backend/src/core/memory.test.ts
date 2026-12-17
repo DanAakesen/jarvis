@@ -275,6 +275,60 @@ describe('Personal Memory', () => {
     expect(approvalInterpreter).not.toHaveBeenCalled();
   });
 
+  it('respects explicit automaticCapture and captureHealthAndFinance toggles in Danish and never infers consent for secrets', async () => {
+    const daSources = new Map([
+      ['61', 'Min sundhed og medicin plan indeholder fysioterapi tirsdag.'],
+      ['62', 'Jeg vil sætte fast beløb ind på min bankkonto til ferie.'],
+      ['63', 'Husk min adgangskode er sommer-2026.'],
+      ['64', 'Husk mit kodeord til mailen er vinter-99.'],
+      ['65', 'Husk min bekræftelseskode 882190.'],
+    ]);
+
+    // automaticCapture=false blocks automatic capture in Danish.
+    const disabledFixture = memoryStore(daSources);
+    const disabledModule = createMemoryModule({
+      store: disabledFixture.store,
+      captureSettings: async () => ({ automaticCapture: false, captureHealthAndFinance: true }),
+    });
+    await expect(tool(disabledModule, 'memory_remember').execute({
+      category: 'sundhed', key: 'fys.tirsdag', content: daSources.get('61'), sourceIntent: 'automatic',
+    }, ownerRequest('61'), AbortSignal.timeout(1_000))).rejects.toBeInstanceOf(ToolRefusal);
+
+    // automaticCapture=true + captureHealthAndFinance=false blocks Danish health/finance automatic capture.
+    const noSensitiveFixture = memoryStore(daSources);
+    const noSensitiveModule = createMemoryModule({
+      store: noSensitiveFixture.store,
+      captureSettings: async () => ({ automaticCapture: true, captureHealthAndFinance: false }),
+    });
+    await expect(tool(noSensitiveModule, 'memory_remember').execute({
+      category: 'sundhed', key: 'fys.tirsdag', content: daSources.get('61'), sourceIntent: 'automatic',
+    }, ownerRequest('61'), AbortSignal.timeout(1_000))).rejects.toBeInstanceOf(ToolRefusal);
+    await expect(tool(noSensitiveModule, 'memory_remember').execute({
+      category: 'okonomi', key: 'ferie.opsparing', content: daSources.get('62'), sourceIntent: 'automatic',
+    }, ownerRequest('62'), AbortSignal.timeout(1_000))).rejects.toBeInstanceOf(ToolRefusal);
+
+    // automaticCapture=true + captureHealthAndFinance=true allows Danish health/finance facts,
+    // while ALWAYS refusing Danish secrets/OTP even with explicit "Husk..." request.
+    const optInFixture = memoryStore(daSources);
+    const optInModule = createMemoryModule({
+      store: optInFixture.store,
+      captureSettings: async () => ({ automaticCapture: true, captureHealthAndFinance: true }),
+    });
+    await expect(tool(optInModule, 'memory_remember').execute({
+      category: 'sundhed', key: 'fys.tirsdag', content: daSources.get('61'), sourceIntent: 'automatic',
+    }, ownerRequest('61'), AbortSignal.timeout(1_000))).resolves.toMatchObject({ changed: true });
+    await expect(tool(optInModule, 'memory_remember').execute({
+      category: 'okonomi', key: 'ferie.opsparing', content: daSources.get('62'), sourceIntent: 'automatic',
+    }, ownerRequest('62'), AbortSignal.timeout(1_000))).resolves.toMatchObject({ changed: true });
+
+    for (const [id, key] of [['63', 'mail.login'], ['64', 'mail.secret'], ['65', 'mail.code']] as const) {
+      await expect(tool(optInModule, 'memory_remember').execute({
+        category: 'preference', key, content: daSources.get(id), sourceIntent: 'explicit',
+      }, ownerRequest(id), AbortSignal.timeout(1_000))).rejects.toThrow(/Secrets/u);
+    }
+    expect(optInFixture.records.size).toBe(2);
+  });
+
   it('checks category, key, source and content for secrets before embedding remember or correct', async () => {
     const embed = vi.fn(async () => Array.from({ length: 1536 }, () => 0));
     const fixture = memoryStore(new Map([

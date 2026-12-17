@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { voiceCapabilityInstructions } from '../core/capability-instructions.js';
+import { carPlayVoiceNote, voiceChannelNote } from '../pi/prompt.js';
 import {
   buildMaiTranscriptionSessionUpdate,
   buildRealtimeInstructions,
@@ -586,5 +588,28 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
       async () => undefined,
     );
     expect(attempts).toEqual([1, 2, 3]);
+  });
+
+  it('applies personal-topic eligibility, CarPlay brevity, distinct post-answer observations, and secret refusal across Voice runtime prompts', () => {
+    const standard = buildRealtimeInstructions({ language: 'en' });
+    expect(standard).toContain('authorized personal notes, priorities, mail, health and financial matters are eligible aloud');
+    expect(standard).toContain('never recite credentials, tokens, passwords, or OTP/verification codes aloud');
+    expect(standard).toContain('add one brief, relevant observation or suggestion when helpful');
+    expect(standard).toContain('never imply a new action or repeat one');
+
+    const carPlay = buildRealtimeInstructions({ language: 'da', carPlay: true });
+    expect(carPlay).toContain('authorized personal notes, priorities, mail, health and financial matters are eligible aloud');
+    expect(carPlay).toContain('CarPlay');
+    expect(carPlay).toContain('driving');
+
+    const cap = voiceCapabilityInstructions({ automaticCapture: true, captureHealthAndFinance: false });
+    expect(cap).toContain('authorized personal notes, priorities, mail, health and financial context are eligible aloud');
+    expect(cap).not.toContain('Do not repeat sensitive memory content');
+    expect(cap).toContain('Never save or recite secrets, credentials, tokens, passwords, or OTP/verification codes aloud');
+
+    expect(voiceChannelNote).toContain('Authorized owner notes, priorities, mail, health and financial matters are eligible aloud');
+    expect(voiceChannelNote).toContain('observation or suggestion');
+    expect(carPlayVoiceNote).toContain('CarPlay');
+    expect(carPlayVoiceNote).toContain('Authorized owner notes, priorities, mail, health and financial matters are eligible aloud');
   });
 });

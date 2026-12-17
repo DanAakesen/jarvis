@@ -64,7 +64,7 @@ export interface EventPathOptions {
 
 export interface EventPath {
   sink: ProactiveEventSink;
-  /** Only the old pipeline records outreach. */
+  /** Persists proactive outreach records and feedback ratings for /proactive/outreach. */
   outreach?: OutreachStore | undefined;
   tick(signal: AbortSignal): Promise<unknown>;
   start(): Promise<void>;

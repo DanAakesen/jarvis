@@ -12,7 +12,9 @@ ALTER TABLE dbo.proactive_event_batches
     CONSTRAINT CK_proactive_event_batches_urgent_bypass_reason CHECK (
       urgent_bypass_reason IS NULL OR
       urgent_bypass_reason IN (N'imminent_owner_event', N'critical_time_sensitive_development')
-    );
+    ),
+  x_watch_prompt_wake bit NOT NULL
+    CONSTRAINT DF_proactive_event_batches_x_watch_prompt_wake DEFAULT (0);
 
 EXEC(N'CREATE UNIQUE INDEX UQ_proactive_event_batches_owner_urgent_bypass_key
   ON dbo.proactive_event_batches (owner_object_id, urgent_bypass_key)

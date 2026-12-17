@@ -1,4 +1,4 @@
-import type { JarvisQuietReason } from '@jarvis/contracts';
+import type { JarvisQuietReason, UrgentSpacingBypassReason } from '@jarvis/contracts';
 import type { DecisionExplanation } from './events/priority/explain.js';
 import type { SourceStatus } from './types.js';
 import type { WakeLogEntry } from './wake-log.js';
@@ -10,6 +10,7 @@ export interface BrainQuietDiagnostic {
   readonly lastSuccessfulCheckAt: string | null;
   readonly deliveryConfirmed: boolean;
   readonly deliveryEvidence: 'chat_message' | 'none';
+  readonly lastUrgentSpacingBypass?: { readonly at: string; readonly reason: UrgentSpacingBypassReason };
   readonly sourceHealth: {
     readonly missing: readonly string[];
     readonly stale: readonly string[];
@@ -41,6 +42,7 @@ export interface BrainQuietInput {
   readonly lastSuccessfulWakeAt: string | null;
   readonly lastOutreach: { readonly at: string; readonly outcome: 'sent' | 'quiet' | 'held'; readonly reason?: string } | null;
   readonly lastDigest: { readonly at: string; readonly outcome: string } | null;
+  readonly lastUrgentSpacingBypass?: { readonly at: string; readonly reason: UrgentSpacingBypassReason } | null;
   readonly situation: {
     readonly missingSources: readonly string[];
     readonly staleSources: readonly string[];
@@ -50,6 +52,9 @@ export interface BrainQuietInput {
 }
 
 export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuietDiagnostic {
+  const bypassFields = input.lastUrgentSpacingBypass
+    ? { lastUrgentSpacingBypass: input.lastUrgentSpacingBypass }
+    : {};
   const failedSources = (input.sources ?? [])
     .filter((source) => source.enabled && source.state === 'unavailable' && Boolean(source.reason && !/not_configured|missing|disconnect/i.test(source.reason)))
     .map((source) => source.id)
@@ -89,6 +94,7 @@ export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuiet
       lastSuccessfulCheckAt,
       deliveryConfirmed: true,
       deliveryEvidence,
+      ...bypassFields,
       sourceHealth,
     };
   }
@@ -101,6 +107,7 @@ export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuiet
       lastSuccessfulCheckAt,
       deliveryConfirmed: false,
       deliveryEvidence,
+      ...bypassFields,
       sourceHealth,
     };
   }
@@ -115,6 +122,7 @@ export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuiet
       lastSuccessfulCheckAt,
       deliveryConfirmed: false,
       deliveryEvidence,
+      ...bypassFields,
       sourceHealth,
     };
   }
@@ -127,6 +135,7 @@ export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuiet
       lastSuccessfulCheckAt,
       deliveryConfirmed: false,
       deliveryEvidence,
+      ...bypassFields,
       sourceHealth,
     };
   }
@@ -141,6 +150,7 @@ export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuiet
       lastSuccessfulCheckAt,
       deliveryConfirmed: false,
       deliveryEvidence,
+      ...bypassFields,
       sourceHealth,
     };
   }
@@ -155,6 +165,7 @@ export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuiet
       lastSuccessfulCheckAt,
       deliveryConfirmed: false,
       deliveryEvidence,
+      ...bypassFields,
       sourceHealth,
     };
   }
@@ -169,6 +180,7 @@ export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuiet
       lastSuccessfulCheckAt,
       deliveryConfirmed: false,
       deliveryEvidence,
+      ...bypassFields,
       sourceHealth,
     };
   }
@@ -181,6 +193,7 @@ export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuiet
       lastSuccessfulCheckAt,
       deliveryConfirmed: false,
       deliveryEvidence,
+      ...bypassFields,
       sourceHealth,
     };
   }
@@ -193,6 +206,7 @@ export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuiet
       lastSuccessfulCheckAt,
       deliveryConfirmed: false,
       deliveryEvidence,
+      ...bypassFields,
       sourceHealth,
     };
   }
@@ -205,6 +219,7 @@ export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuiet
       lastSuccessfulCheckAt,
       deliveryConfirmed: false,
       deliveryEvidence,
+      ...bypassFields,
       sourceHealth,
     };
   }
@@ -217,6 +232,7 @@ export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuiet
       lastSuccessfulCheckAt,
       deliveryConfirmed: false,
       deliveryEvidence,
+      ...bypassFields,
       sourceHealth,
     };
   }
@@ -229,6 +245,7 @@ export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuiet
       lastSuccessfulCheckAt,
       deliveryConfirmed: false,
       deliveryEvidence,
+      ...bypassFields,
       sourceHealth,
     };
   }
@@ -240,6 +257,7 @@ export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuiet
     lastSuccessfulCheckAt,
     deliveryConfirmed: false,
     deliveryEvidence,
+    ...bypassFields,
     sourceHealth,
   };
 }

@@ -24,9 +24,15 @@ const LOCAL_READ_TIMEOUT_MS = 1_500;
 const MAX_SPOKEN_CHARS = 180;
 const MAX_CARPLAY_CHARS = 130;
 const MAX_NOTE_MESSAGE_CHARS = 260;
+const MAX_INTERACTIVE_CANDIDATES = 8;
 
 export type BriefingKind = 'agenda' | 'work' | 'development' | 'priority';
 export type GreetingFreshness = 'fresh' | 'stale' | 'missing';
+
+export interface GreetingEvidenceRef {
+  readonly identity: string;
+  readonly materialHash?: string | null;
+}
 
 export interface GreetingBriefingItem {
   readonly id: string;
@@ -36,6 +42,7 @@ export interface GreetingBriefingItem {
   readonly aloudSafe: boolean;
   readonly fingerprint: string;
   readonly observedAt?: string | null;
+  readonly evidenceRefs?: readonly GreetingEvidenceRef[];
 }
 
 export interface VoiceStartupGreetingPlan {
@@ -76,15 +83,20 @@ export interface OwnerGreetingContinuity {
     readonly language: ConversationLanguage;
     readonly sessionId?: string | undefined;
     readonly carPlay?: boolean | undefined;
+    readonly allowSilence?: boolean | undefined;
     readonly signal: AbortSignal;
   }): Promise<VoiceStartupGreetingPlan>;
   readLocalState(signal: AbortSignal): Promise<PiContinuityLocalState>;
   buildPiTurnNotes(input: PiTurnContinuityInput): PiTurnContinuityResult;
-  recordDirectVoiceSpeech(sessionId: string, text: string, options?: { readonly isGreeting?: boolean }): void;
+  recordDirectVoiceSpeech(sessionId: string, text: string, options?: {
+    readonly isGreeting?: boolean;
+    readonly evidenceRefs?: readonly GreetingEvidenceRef[];
+  }): void;
   recordPiReply(input: {
     readonly channel: 'chat' | 'voice';
     readonly sessionId?: string | undefined;
     readonly text: string;
+    readonly evidenceRefs?: readonly GreetingEvidenceRef[];
   }): void;
 }
 
@@ -167,11 +179,22 @@ const STATE_MARKER_PATTERNS: readonly (readonly [RegExp, string])[] = [
   [/\b(?:paid|settled|betalt)\b/iu, 'state:paid'],
   [/\b(?:shipped|delivered|released|afsendt|leveret|udgivet)\b/iu, 'state:shipped'],
   [/\b(?:urgent|critical|haster|kritisk)\b/iu, 'state:urgent'],
+  [/\b(?:decided|decision|besluttet|beslutning)\b/iu, 'decision:decided'],
+  [/\b(?:agreed|aftalt|enige)\b/iu, 'decision:agreed'],
+  [/\b(?:chosen|selected|valgt)\b/iu, 'decision:chosen'],
+  [/\b(?:switched|changed\s+to|skiftet|ændret\s+til)\b/iu, 'decision:switched'],
+  [/\b(?:next\s+step|næste\s+skridt|action\s+required|handling\s+kræves)\b/iu, 'next:action'],
+  [/\b(?:reply\s+needed|needs\s+reply|awaiting\s+reply|svar\s+mangler|skal\s+svare|afventer\s+svar)\b/iu, 'next:reply'],
+  [/\b(?:sign|signature|underskriv|underskrift)\b/iu, 'next:sign'],
+  [/\b(?:pay|payment\s+due|betal|forfalden|forfalder)\b/iu, 'next:pay'],
+  [/\b(?:book|booking\s+needed|bestil|reserver)\b/iu, 'next:book'],
+  [/\b(?:closed|completed|done|lukket|afsluttet|færdig)\b/iu, 'state:closed'],
+  [/\b(?:reopened|genåbnet)\b/iu, 'state:reopened'],
 ];
 
 /**
  * Extracts concrete substance markers (times, dates/weekdays, amounts, status/decision shifts,
- * and reference IDs) so repeat suppression distinguishes rewording from meaningful new facts.
+ * next steps, and reference IDs) so repeat suppression distinguishes rewording from meaningful new facts.
  */
 export function extractSubstanceMarkers(text: string): ReadonlySet<string> {
   const clean = sanitizePlainText(text).normalize('NFKC');
@@ -219,15 +242,68 @@ export function extractSubstanceMarkers(text: string): ReadonlySet<string> {
 interface RecentMentionSignature {
   readonly tokens: ReadonlySet<string>;
   readonly substance: ReadonlySet<string>;
+  readonly evidenceByIdentity: ReadonlyMap<string, string | null>;
+}
+
+function evidenceMapFrom(refs: readonly GreetingEvidenceRef[] | undefined): ReadonlyMap<string, string | null> {
+  const map = new Map<string, string | null>();
+  for (const ref of refs ?? []) {
+    const identity = ref.identity.trim();
+    if (!identity) continue;
+    map.set(identity, ref.materialHash ?? null);
+  }
+  return map;
+}
+
+function hasNewSubstanceMarker(
+  candidateSubstance: ReadonlySet<string>,
+  priorSubstance: ReadonlySet<string>,
+): boolean {
+  for (const marker of candidateSubstance) {
+    if (!priorSubstance.has(marker)) return true;
+  }
+  return false;
 }
 
 function overlapsRecentMentions(
-  item: Pick<GreetingBriefingItem, 'text' | 'fingerprint' | 'source'>,
+  item: Pick<GreetingBriefingItem, 'text' | 'fingerprint' | 'source' | 'evidenceRefs'>,
   recentMentions: readonly RecentMentionSignature[],
 ): boolean {
   const tokens = distinctiveTokens(item.text);
-  if (tokens.length === 0) return false;
   const candidateSubstance = extractSubstanceMarkers(item.text);
+  const itemEvidence = item.evidenceRefs ?? [];
+
+  // 1. Linked-evidence check first: same linked evidence with unchanged materialHash and no new substance
+  //    is a rewording or sync alone (suppress); changed materialHash reopens even with identical keywords.
+  if (itemEvidence.length > 0) {
+    let matchedEvidence = false;
+    let evidenceMaterialChanged = false;
+    for (const mention of recentMentions) {
+      if (mention.evidenceByIdentity.size === 0) continue;
+      let sharedAny = false;
+      let anyHashChanged = false;
+      for (const ref of itemEvidence) {
+        if (!mention.evidenceByIdentity.has(ref.identity)) continue;
+        sharedAny = true;
+        const priorHash = mention.evidenceByIdentity.get(ref.identity) ?? null;
+        const nextHash = ref.materialHash ?? null;
+        if (priorHash && nextHash && priorHash !== nextHash) {
+          anyHashChanged = true;
+        }
+      }
+      if (!sharedAny) continue;
+      matchedEvidence = true;
+      if (anyHashChanged || hasNewSubstanceMarker(candidateSubstance, mention.substance)) {
+        evidenceMaterialChanged = true;
+      } else {
+        return true;
+      }
+    }
+    if (matchedEvidence && evidenceMaterialChanged) return false;
+  }
+
+  // 2. Substance-based lexical check against what Dan actually heard or read across Chat and Voice.
+  if (tokens.length === 0) return false;
   const baseThreshold = tokens.length === 1 ? 1 : Math.max(2, Math.ceil(tokens.length * 0.5));
   const threshold = item.source === 'vault_p0' ? Math.min(3, baseThreshold) : baseThreshold;
   for (const mention of recentMentions) {
@@ -237,18 +313,48 @@ function overlapsRecentMentions(
       if (hits >= threshold) break;
     }
     if (hits < threshold) continue;
-    // Substance-based repeat suppression: a concrete new time, date, amount, reference, or decision/status
-    // marker absent from the overlapping mention reopens the topic instead of suppressing it as a repeat.
-    let hasNewSubstance = false;
-    for (const marker of candidateSubstance) {
-      if (!mention.substance.has(marker)) {
-        hasNewSubstance = true;
-        break;
-      }
-    }
-    if (!hasNewSubstance) return true;
+    if (!hasNewSubstanceMarker(candidateSubstance, mention.substance)) return true;
   }
   return false;
+}
+
+const MAX_CANDIDATES_PER_SOURCE = 3;
+
+/**
+ * Selects up to `limit` briefing candidates for interactive PI using round-robin across distinct sources
+ * (capped per source) so PI receives candidates from every available source before making its own judgement
+ * without one verbose source crowding out others.
+ */
+export function selectMultiSourceCandidates(
+  items: readonly GreetingBriefingItem[],
+  limit = MAX_INTERACTIVE_CANDIDATES,
+  maxPerSource = MAX_CANDIDATES_PER_SOURCE,
+): GreetingBriefingItem[] {
+  if (limit <= 0 || maxPerSource <= 0 || items.length === 0) return [];
+  const bySource = new Map<string, GreetingBriefingItem[]>();
+  const sourceOrder: string[] = [];
+  for (const item of items) {
+    let bucket = bySource.get(item.source);
+    if (!bucket) {
+      bucket = [];
+      bySource.set(item.source, bucket);
+      sourceOrder.push(item.source);
+    }
+    if (bucket.length < maxPerSource) bucket.push(item);
+  }
+  const selected: GreetingBriefingItem[] = [];
+  for (let round = 0; selected.length < limit; round += 1) {
+    let added = false;
+    for (const source of sourceOrder) {
+      if (selected.length >= limit) break;
+      const entry = bySource.get(source)?.[round];
+      if (!entry) continue;
+      selected.push(entry);
+      added = true;
+    }
+    if (!added) break;
+  }
+  return selected;
 }
 
 function parseTimestampMs(iso: string | null | undefined): number | null {
@@ -426,6 +532,12 @@ export function selectBriefingItems(input: {
 
   const view = input.situation;
   const state = view?.state;
+  const evidenceRefsFor = (refIds: readonly string[], refsById: ReadonlyMap<string, PiSituationRef>): GreetingEvidenceRef[] => (
+    refIds
+      .map((refId) => refsById.get(refId))
+      .filter((ref): ref is PiSituationRef => Boolean(ref))
+      .map((ref) => ({ identity: ref.identity, materialHash: ref.materialHash ?? null }))
+  );
   if (view && state) {
     const disabledSet = new Set(view.disabledSources);
     const allowedFreshSet = new Set(view.freshSources.filter((source) => !disabledSet.has(source)));
@@ -446,6 +558,7 @@ export function selectBriefingItems(input: {
           text: followUp.dueAt ? `${followUp.text} (${followUp.dueAt})` : followUp.text,
           aloudSafe: isAloudSafeText(followUp.text),
           observedAt: followUp.dueAt,
+          evidenceRefs: evidenceRefsFor(followUp.refIds, refsById),
         });
       } else if (
         allowedFreshSet.size > 0 &&
@@ -500,6 +613,7 @@ export function selectBriefingItems(input: {
           text: fact.text,
           aloudSafe: isAloudSafeText(fact.text),
           observedAt: fact.observedAt,
+          evidenceRefs: evidenceRefsFor(fact.refIds, refsById),
         },
         observedMs: parseTimestampMs(fact.observedAt) ?? Number.NEGATIVE_INFINITY,
         index,
@@ -520,6 +634,7 @@ export function selectBriefingItems(input: {
           text: state.summary,
           aloudSafe: isAloudSafeText(state.summary),
           observedAt: view.asOf,
+          evidenceRefs: evidenceRefsFor(state.summaryRefIds, refsById),
         });
       } else if (refCheck.hasExpiredOrStale) {
         hasStaleItems = true;
@@ -545,6 +660,7 @@ export function selectBriefingItems(input: {
         aloudSafe: isAloudSafeText(text),
         observedAt: task.startedAt,
         observedMs: parseTimestampMs(task.startedAt) ?? 0,
+        evidenceRefs: [{ identity: `now:running:${task.id}`, materialHash: `${task.activity}|${task.title}` }],
       });
     }
     for (const activity of input.nowFeed.items.slice(0, 3)) {
@@ -561,6 +677,7 @@ export function selectBriefingItems(input: {
         aloudSafe: isAloudSafeText(activity.title),
         observedAt: activity.at,
         observedMs: parseTimestampMs(activity.at) ?? 0,
+        evidenceRefs: [{ identity: `now:item:${activity.id}`, materialHash: activity.title }],
       });
     }
     // Neutral recency ordering across Now feed items (no fixed category priority).
@@ -573,6 +690,7 @@ export function selectBriefingItems(input: {
         text: entry.text,
         aloudSafe: entry.aloudSafe,
         observedAt: entry.observedAt ?? null,
+        ...(entry.evidenceRefs ? { evidenceRefs: entry.evidenceRefs } : {}),
       });
     }
   }
@@ -660,9 +778,11 @@ export function buildVoiceStartupGreeting(input: {
   readonly items: readonly GreetingBriefingItem[];
   readonly freshness: GreetingFreshness;
   readonly recentlyGreetedOnOtherSurface?: boolean | undefined;
+  readonly allowSilence?: boolean | undefined;
 }): { readonly text: string; readonly spokenItems: readonly GreetingBriefingItem[] } {
   const hello = salutation(input.language, input.now, input.timeZone);
   if (input.recentlyGreetedOnOtherSurface) {
+    if (input.allowSilence) return { text: '', spokenItems: [] };
     return {
       text: input.language === 'da' ? 'Hej Dan.' : 'Hi Dan.',
       spokenItems: [],
@@ -670,6 +790,7 @@ export function buildVoiceStartupGreeting(input: {
   }
   const lead = input.items.find((item) => item.aloudSafe);
   if (!lead) {
+    if (input.allowSilence) return { text: '', spokenItems: [] };
     if (input.carPlay) return { text: `${hello}.`, spokenItems: [] };
     return {
       text: input.language === 'da'
@@ -707,6 +828,7 @@ interface SurfaceMention {
   readonly text: string;
   readonly tokens: ReadonlySet<string>;
   readonly substance: ReadonlySet<string>;
+  readonly evidenceByIdentity: ReadonlyMap<string, string | null>;
 }
 
 interface GreetingRecord {
@@ -757,12 +879,27 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
     }
   };
 
-  const pushMention = (channel: 'chat' | 'voice', text: string, sessionId?: string, atMs = now().getTime()) => {
+  const pushMention = (
+    channel: 'chat' | 'voice',
+    text: string,
+    sessionId?: string,
+    atMs = now().getTime(),
+    evidenceRefs?: readonly GreetingEvidenceRef[],
+  ) => {
     const clean = sanitizePlainText(text);
     if (!clean || hasCredentialMarker(clean)) return;
     const tokens = new Set(distinctiveTokens(clean));
     const substance = extractSubstanceMarkers(clean);
-    mentions.push({ at: atMs, channel, sessionId, text: clean.slice(0, MAX_NOTE_MESSAGE_CHARS), tokens, substance });
+    const evidenceByIdentity = evidenceMapFrom(evidenceRefs);
+    mentions.push({
+      at: atMs,
+      channel,
+      sessionId,
+      text: clean.slice(0, MAX_NOTE_MESSAGE_CHARS),
+      tokens,
+      substance,
+      evidenceByIdentity,
+    });
     while (mentions.length > MAX_SURFACE_MENTIONS) mentions.shift();
   };
 
@@ -773,13 +910,21 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
   ): RecentMentionSignature[] => {
     const signatures: RecentMentionSignature[] = mentions
       .filter((entry) => nowMs - entry.at <= maxAgeMs)
-      .map((entry) => ({ tokens: entry.tokens, substance: entry.substance }));
+      .map((entry) => ({
+        tokens: entry.tokens,
+        substance: entry.substance,
+        evidenceByIdentity: entry.evidenceByIdentity,
+      }));
     for (const message of history) {
       if (message.role !== 'jarvis') continue;
       if (nowMs - message.at.getTime() > maxAgeMs) continue;
       const tokens = new Set(distinctiveTokens(message.text));
       if (tokens.size > 0) {
-        signatures.push({ tokens, substance: extractSubstanceMarkers(message.text) });
+        signatures.push({
+          tokens,
+          substance: extractSubstanceMarkers(message.text),
+          evidenceByIdentity: new Map(),
+        });
       }
     }
     return signatures;
@@ -900,13 +1045,20 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
       if (lines.length > 1) notes.push(lines.join('\n'));
     }
 
-    // 2. Shared owner-scoped greeting & fresh briefing context — only on session openings, never bloating ordinary turns.
+    // 2. Shared owner-scoped greeting & fresh briefing context — only on session openings or when a new live highlight arrived after a reply in the last 5 minutes.
     const { items, freshness } = selectBriefingItems({
       situation: input.situation,
       nowFeed: local.nowFeed,
       vaultContext: input.vaultContext,
       now: currentNow,
     });
+
+    const recentMentions = recentMentionsFrom(local.history, nowMs, DEDUP_WINDOW_MS);
+    const priorityRecentMentions = recentMentionsFrom(local.history, nowMs, PRIORITY_RECENT_COVERAGE_MS);
+    const freshUnmentioned = items.filter((item) => !overlapsRecentMentions(
+      item,
+      item.source === 'vault_p0' ? priorityRecentMentions : recentMentions,
+    ));
 
     const hasRecentJarvisInCurrentSession = Boolean(
       latestJarvis &&
@@ -918,17 +1070,11 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
     const isOpeningTurn = !hasRecentJarvisInCurrentSession;
 
     if (isOpeningTurn) {
-      const recentMentions = recentMentionsFrom(local.history, nowMs, DEDUP_WINDOW_MS);
-      const priorityRecentMentions = recentMentionsFrom(local.history, nowMs, PRIORITY_RECENT_COVERAGE_MS);
-      const freshUnmentioned = items.filter((item) => !overlapsRecentMentions(
-        item,
-        item.source === 'vault_p0' ? priorityRecentMentions : recentMentions,
-      ));
       const suppressedByRecentCoverage = items.length > 0 && freshUnmentioned.length === 0;
-      const displayItems = (input.channel === 'voice'
+      const channelEligible = input.channel === 'voice'
         ? freshUnmentioned.filter((item) => item.aloudSafe)
-        : freshUnmentioned
-      ).slice(0, 3);
+        : freshUnmentioned;
+      const displayItems = selectMultiSourceCandidates(channelEligible, MAX_INTERACTIVE_CANDIDATES);
       const recentGreetingRecord = lastGreeting && nowMs - lastGreeting.at <= DEDUP_WINDOW_MS
         ? lastGreeting
         : null;
@@ -944,7 +1090,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         if (displayItems.length > 0) {
           const hasOnlyP0 = displayItems.every((item) => item.source === 'vault_p0');
           const hasAnyP0 = displayItems.some((item) => item.source === 'vault_p0');
-          lines.push(`- Highlights (live freshness: ${freshness}):`);
+          lines.push(`- Highlights across available sources (live freshness: ${freshness}; use PI judgement across timely evidence and standing priorities with no fixed category order):`);
           for (const item of displayItems) {
             const tag = item.source === 'vault_p0' ? 'existing_priority/vault_p0' : `${item.kind}/${item.source}`;
             lines.push(`  - [${tag}] ${JSON.stringify(item.text)}`);
@@ -955,16 +1101,16 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
           if (hasOnlyP0 && freshness !== 'fresh') {
             lines.push('- Note: live situational feeds are unavailable or stale; do not invent calendar, mail or live updates. You may reference one uncovered existing Vault priority above only if it suggests a worthwhile next step.');
           }
-          lines.push('- If Dan is just greeting: reply briefly in his language (English or Danish), prefer meaningful new evidence or an uncovered existing priority with a worthwhile next step (at most one highlight above, or keep it brief and neutral with no filler if none merits opening), and never fabricate urgency.');
+          lines.push('- If Dan is just greeting: reply briefly in his language (English or Danish), prefer meaningful new evidence or an uncovered existing priority with a worthwhile next step (at most one highlight above, or stay brief/silent with no filler if nothing useful qualifies), and never fabricate urgency.');
         } else if (suppressedByRecentCoverage) {
-          lines.push('- Fresh highlights were already covered recently across Chat/Voice; if Dan is just greeting, keep it brief and neutral with no filler without repeating them.');
+          lines.push('- Fresh highlights were already covered recently across Chat/Voice; if Dan is just greeting, keep it brief and neutral (or silent where nothing useful qualifies) with no filler without repeating them.');
         } else if (freshness !== 'fresh') {
           const stale = input.situation?.staleSources.length ? `stale: ${input.situation.staleSources.join(', ')}` : '';
           const missing = input.situation?.missingSources.length ? `missing: ${input.situation.missingSources.join(', ')}` : '';
           const detail = [stale, missing].filter(Boolean).join('; ') || 'unavailable';
           lines.push(`- Freshness: no fresh situational highlights (${detail}). If Dan is just greeting, give a brief neutral greeting in his language (e.g. ready when he is) without inventing facts, citing stale items, or pushing the agenda back on Dan.`);
         } else {
-          lines.push('- Fresh highlights were already covered recently across Chat/Voice; if Dan is just greeting, keep it brief and neutral with no filler without repeating them.');
+          lines.push('- Fresh highlights were already covered recently across Chat/Voice; if Dan is just greeting, keep it brief and neutral (or silent where nothing useful qualifies) with no filler without repeating them.');
         }
         if (input.channel === 'voice') {
           lines.push(input.carPlay
@@ -1013,8 +1159,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         .reverse()
         .find((message) => message.role === 'jarvis' && nowMs - message.at.getTime() <= RECENT_GREETING_QUIET_MS);
       // Do not silence new or substantively changed highlights merely because Jarvis replied within
-      // the last 5 minutes. Only use the ultra-brief greeting when there is nothing new to mention
-      // or the exact same voice session already delivered a greeting with no new highlights.
+      // the last 5 minutes. Only use the ultra-brief greeting (or silence) when nothing useful qualifies.
       const recentlyGreetedWithoutNewHighlights = aloudUnmentioned.length === 0 && Boolean(
         (lastGreeting && nowMs - lastGreeting.at <= RECENT_GREETING_QUIET_MS) ||
         recentJarvisInHistory,
@@ -1028,6 +1173,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         items: aloudUnmentioned,
         freshness,
         recentlyGreetedOnOtherSurface: recentlyGreetedWithoutNewHighlights,
+        allowSilence: input.allowSilence,
       });
       const carPlayBuilt = buildVoiceStartupGreeting({
         language: input.language,
@@ -1037,6 +1183,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         items: aloudUnmentioned,
         freshness,
         recentlyGreetedOnOtherSurface: recentlyGreetedWithoutNewHighlights,
+        allowSilence: input.allowSilence,
       });
       const activeBuilt = input.carPlay ? carPlayBuilt : defaultBuilt;
       const fingerprints = activeBuilt.spokenItems.map((item) => item.fingerprint).filter(Boolean);
@@ -1054,17 +1201,21 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
           const renderedAt = now().getTime();
           const sid = deliveredSessionId ?? input.sessionId;
           const renderedTokens = new Set(distinctiveTokens(clean));
+          const confirmedItems = activeBuilt.spokenItems.filter((item) =>
+            item.fingerprint.split(' ').some((token) => renderedTokens.has(token)),
+          );
           const confirmedFingerprints = [
-            ...fingerprints.filter((fp) => fp.split(' ').some((token) => renderedTokens.has(token))),
+            ...confirmedItems.map((item) => item.fingerprint),
             fingerprintOf(clean),
           ].filter(Boolean);
+          const confirmedEvidenceRefs = confirmedItems.flatMap((item) => item.evidenceRefs ?? []);
           lastGreeting = {
             at: renderedAt,
             channel: 'voice',
             sessionId: sid,
             fingerprints: [...new Set(confirmedFingerprints)],
           };
-          pushMention('voice', clean, sid, renderedAt);
+          pushMention('voice', clean, sid, renderedAt, confirmedEvidenceRefs);
           if (sid) {
             recentDirectVoice = { at: renderedAt, sessionId: sid, text: clean };
           }
@@ -1081,7 +1232,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
       const at = now().getTime();
       prune(at);
       recentDirectVoice = { at, sessionId, text: clean };
-      pushMention('voice', clean, sessionId, at);
+      pushMention('voice', clean, sessionId, at, speechOptions?.evidenceRefs);
       if (speechOptions?.isGreeting) {
         lastGreeting = {
           at,
@@ -1097,7 +1248,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
       if (!clean || hasCredentialMarker(clean)) return;
       const at = now().getTime();
       prune(at);
-      pushMention(input.channel, clean, input.sessionId, at);
+      pushMention(input.channel, clean, input.sessionId, at, input.evidenceRefs);
       if (recentDirectVoice && at >= recentDirectVoice.at) {
         recentDirectVoice = null;
       }

@@ -5,6 +5,7 @@ import type { SourceStatus } from '../proactive/types.js';
 import type { PiStore } from './store.js';
 import type { Basis, WatchPicture } from './watch/picture.js';
 import type { WatchView } from './watch/store.js';
+import { P0_PATH_SEARCH_LIMIT } from './vault-context.js';
 
 export type WatchCostBasis = 'estimated_shared_wake';
 
@@ -299,7 +300,7 @@ export async function readPiWatchesSnapshot(deps: PiWatchesDeps, signal: AbortSi
   let parsedPriorities: ParsedPriorityItem[] = [];
   if (notesSourceEnabled && deps.vaultIndex?.searchByPath) {
     try {
-      const hits = await deps.vaultIndex.searchByPath('p0.md', 20, signal);
+      const hits = await deps.vaultIndex.searchByPath('p0.md', P0_PATH_SEARCH_LIMIT, signal);
       parsedPriorities = parseP0Priorities(hits);
     } catch {
       parsedPriorities = [];

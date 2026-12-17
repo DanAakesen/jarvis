@@ -9,6 +9,7 @@ import {
   createOwnerGreetingContinuity,
   isAloudSafeText,
   selectBriefingItems,
+  selectMultiSourceCandidates,
 } from './greeting-continuity.js';
 
 const NOW = new Date('2026-04-15T07:30:00Z');
@@ -610,7 +611,7 @@ describe('owner shared greeting and continuity', () => {
     expect(balancedNote).toContain('garden shed permit');
     expect(balancedNote).not.toContain('heat pump night tariff');
 
-    // High-priority live items still occupy the 3-item cap without a forced standing-priority slot.
+    // Interactive PI receives candidates from all available sources (live calendar/X and standing p0.md) before selection.
     const threeLiveSituation = makeSituation({
       state: {
         summary: 'Busy morning',
@@ -640,7 +641,7 @@ describe('owner shared greeting and continuity', () => {
     expect(liveCapNote).toContain('Quarterly architecture review');
     expect(liveCapNote).toContain('Dentist appointment');
     expect(liveCapNote).toContain('Major runtime security patch');
-    expect(liveCapNote).not.toContain('solar inverter firmware');
+    expect(liveCapNote).toContain('solar inverter firmware');
 
     // Dedup cap of 3 tokens applies only to vault_p0 summaries, preserving the 50% threshold for live agenda/work items.
     const partialOverlapHistory: ConversationHistoryMessage[] = [
@@ -1206,5 +1207,148 @@ describe('owner shared greeting and continuity', () => {
     expect(blockedVoiceStartup.text).not.toContain('mortgage');
     expect(blockedVoiceStartup.text).not.toContain('blood pressure');
     expect(blockedVoiceStartup.text).not.toContain('Unverified private');
+  });
+
+  it('gives interactive PI candidates across all sources, suppresses by linked evidence/materialHash, reopens on EN/DA decisions & next steps, and allows Voice silence', async () => {
+    // 1. Multi-source candidate selection preserves items across every available source before PI selection.
+    const candidates = selectMultiSourceCandidates([
+      { id: 'c1', kind: 'calendar', source: 'calendar', text: 'Board sync at 10:00', observedAt: '2026-04-15T07:25:00Z' },
+      { id: 'c2', kind: 'calendar', source: 'calendar', text: 'Dentist at 14:00', observedAt: '2026-04-15T07:24:00Z' },
+      { id: 'c3', kind: 'calendar', source: 'calendar', text: 'School pickup at 16:00', observedAt: '2026-04-15T07:23:00Z' },
+      { id: 'c4', kind: 'calendar', source: 'calendar', text: 'Dinner at 19:00', observedAt: '2026-04-15T07:22:00Z' },
+      { id: 'm1', kind: 'mail', source: 'mail', text: 'Contractor sent revised offer', observedAt: '2026-04-15T07:20:00Z' },
+      { id: 'x1', kind: 'development', source: 'x', text: 'Watched account announced SDK update', observedAt: '2026-04-15T07:15:00Z' },
+      { id: 'n1', kind: 'development', source: 'now:alert', text: 'Deploy finished cleanly', observedAt: '2026-04-15T07:10:00Z' },
+      { id: 'p1', kind: 'existing_priority', source: 'vault_p0', text: 'Refinance mortgage rate lock', observedAt: '2026-04-15T07:05:00Z' },
+    ]);
+    expect(new Set(candidates.map((item) => item.source))).toEqual(
+      new Set(['calendar', 'mail', 'x', 'now:alert', 'vault_p0']),
+    );
+    expect(candidates.filter((item) => item.source === 'calendar')).toHaveLength(3);
+
+    // 2. Linked evidence (identity + materialHash) suppresses reworded repeats and reopens when materialHash changes.
+    const makeLinkedSituation = (materialHash: string, text: string) => makeSituation({
+      state: {
+        summary: '',
+        summaryRefIds: [],
+        refs: [{
+          id: 'ref-inv',
+          source: 'mail',
+          identity: 'mail:invoice-42',
+          label: 'Supplier invoice',
+          observedAt: '2026-04-15T07:20:00Z',
+          expiresAt: '2026-04-16T07:20:00Z',
+          materialHash,
+        }],
+        facts: [{
+          id: 'fact-inv',
+          source: 'mail',
+          refIds: ['ref-inv'],
+          text,
+          observedAt: '2026-04-15T07:20:00Z',
+          expiresAt: '2026-04-16T07:20:00Z',
+          stale: false,
+        }],
+        followUps: [],
+      },
+    });
+    let activeSituation = makeLinkedSituation('hash-v1', 'Supplier invoice arrived for review.');
+    const continuity = createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen',
+      now: () => NOW,
+      situation: { read: async () => activeSituation },
+    });
+    const firstSpoken = await continuity.prepareVoiceStartupGreeting({
+      sessionId: 'voice-ev-1',
+      language: 'en',
+      signal: new AbortController().signal,
+    });
+    expect(firstSpoken.spokenItemCount).toBe(1);
+    expect(firstSpoken.text).toContain('Supplier invoice');
+    // Only what Dan actually heard suppresses subsequent repeats.
+    firstSpoken.confirmRendered('voice-ev-1', firstSpoken.text);
+
+    // Same linked identity + same materialHash even if reworded -> suppressed, and allowSilence returns empty string.
+    activeSituation = makeLinkedSituation('hash-v1', 'Reminder from sync: check supplier invoice details.');
+    const suppressedSilent = await continuity.prepareVoiceStartupGreeting({
+      sessionId: 'voice-ev-2',
+      language: 'en',
+      allowSilence: true,
+      signal: new AbortController().signal,
+    });
+    expect(suppressedSilent.spokenItemCount).toBe(0);
+    expect(suppressedSilent.text).toBe('');
+
+    // Same linked identity with NEW materialHash (materially changed evidence) -> reopens immediately.
+    activeSituation = makeLinkedSituation('hash-v2', 'Supplier invoice updated with new payment notice.');
+    const reopenedByHash = await continuity.prepareVoiceStartupGreeting({
+      sessionId: 'voice-ev-3',
+      language: 'en',
+      allowSilence: true,
+      signal: new AbortController().signal,
+    });
+    expect(reopenedByHash.spokenItemCount).toBe(1);
+    expect(reopenedByHash.text).toContain('Supplier invoice updated');
+
+    // 3. EN & DA decision / next-step substance reopens topics with identical keywords, while a sync/rewording alone stays suppressed.
+    const enDecisionHistory = [
+      makeHistoryMessage({
+        id: 'm-dec-en',
+        role: 'jarvis',
+        text: 'Roofing contractor quote is waiting for review.',
+        at: new Date(NOW.getTime() - 30 * 60_000),
+      }),
+    ];
+    const enReworded = makeSituation({
+      state: {
+        summary: '',
+        summaryRefIds: [],
+        refs: [{ id: 'r1', source: 'mail', identity: 'mail:roof', label: 'Roofing', observedAt: '2026-04-15T07:20:00Z', expiresAt: '2026-04-16T07:20:00Z' }],
+        facts: [{ id: 'f1', source: 'mail', refIds: ['r1'], text: 'Synced: roofing contractor quote still waiting for review.', observedAt: '2026-04-15T07:20:00Z', expiresAt: '2026-04-16T07:20:00Z', stale: false }],
+        followUps: [],
+      },
+    });
+    const enNextStep = makeSituation({
+      state: {
+        summary: '',
+        summaryRefIds: [],
+        refs: [{ id: 'r1', source: 'mail', identity: 'mail:roof', label: 'Roofing', observedAt: '2026-04-15T07:25:00Z', expiresAt: '2026-04-16T07:25:00Z' }],
+        facts: [{ id: 'f1', source: 'mail', refIds: ['r1'], text: 'Roofing contractor quote approved — next step: sign contract.', observedAt: '2026-04-15T07:25:00Z', expiresAt: '2026-04-16T07:25:00Z', stale: false }],
+        followUps: [],
+      },
+    });
+    const enTurnReworded = continuity.buildPiTurnNotes({
+      channel: 'chat', sessionId: 'c-en-1', messageId: 'm1',
+      situation: enReworded, localState: { nowFeed: null, history: enDecisionHistory },
+    });
+    expect(enTurnReworded.notes.join('\n')).not.toContain('roofing contractor quote still waiting');
+    const enTurnDecision = continuity.buildPiTurnNotes({
+      channel: 'chat', sessionId: 'c-en-2', messageId: 'm2',
+      situation: enNextStep, localState: { nowFeed: null, history: enDecisionHistory },
+    });
+    expect(enTurnDecision.notes.join('\n')).toContain('next step: sign contract');
+
+    const daDecisionHistory = [
+      makeHistoryMessage({
+        id: 'm-dec-da',
+        role: 'jarvis',
+        text: 'Realkreditlån omlægning hos Totalkredit afventer gennemgang.',
+        at: new Date(NOW.getTime() - 30 * 60_000),
+      }),
+    ];
+    const daNextStep = makeSituation({
+      state: {
+        summary: '',
+        summaryRefIds: [],
+        refs: [{ id: 'r-da', source: 'mail', identity: 'mail:da-loan', label: 'Totalkredit', observedAt: '2026-04-15T07:25:00Z', expiresAt: '2026-04-16T07:25:00Z' }],
+        facts: [{ id: 'f-da', source: 'mail', refIds: ['r-da'], text: 'Realkreditlån omlægning hos Totalkredit godkendt — næste skridt: bekræft aftalen.', observedAt: '2026-04-15T07:25:00Z', expiresAt: '2026-04-16T07:25:00Z', stale: false }],
+        followUps: [],
+      },
+    });
+    const daTurnDecision = continuity.buildPiTurnNotes({
+      channel: 'chat', sessionId: 'c-da-1', messageId: 'm-da',
+      situation: daNextStep, localState: { nowFeed: null, history: daDecisionHistory },
+    });
+    expect(daTurnDecision.notes.join('\n')).toContain('næste skridt: bekræft aftalen');
   });
 });

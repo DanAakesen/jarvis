@@ -1001,14 +1001,19 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
                 FROM dbo.proactive_event_batches AS b WITH (UPDLOCK, HOLDLOCK)
                 WHERE b.owner_object_id = @owner
                   AND b.created_at >= @dayStart
-                  AND b.activation_type = 'event'
-                  AND EXISTS (
-                    SELECT 1 FROM dbo.proactive_events
-                      WHERE owner_object_id = @owner AND processed_at >= @dayStart AND batch_id = b.id AND ${PROMPT_X_WATCH_EVENT_SQL_PREDICATE}
-                  )
-                  AND NOT EXISTS (
-                    SELECT 1 FROM dbo.proactive_events
-                      WHERE owner_object_id = @owner AND processed_at >= @dayStart AND batch_id = b.id AND ${OWNER_EVENT_SQL_PREDICATE}
+                  AND (
+                    b.x_watch_prompt_wake = 1
+                    OR (
+                      b.activation_type = 'event'
+                      AND EXISTS (
+                        SELECT 1 FROM dbo.proactive_events
+                          WHERE owner_object_id = @owner AND processed_at >= @dayStart AND batch_id = b.id AND ${PROMPT_X_WATCH_EVENT_SQL_PREDICATE}
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1 FROM dbo.proactive_events
+                          WHERE owner_object_id = @owner AND processed_at >= @dayStart AND batch_id = b.id AND ${OWNER_EVENT_SQL_PREDICATE}
+                      )
+                    )
                   )
             ) ELSE 0 END;
             DECLARE @lastAt datetime2(7);
@@ -1094,12 +1099,13 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
               INSERT dbo.proactive_event_batches (
                 id, owner_object_id, created_at, event_count, activation_type,
                 policy_revision, month_key, reserved_dkk, digest_window,
-                urgent_bypass_key, urgent_bypass_reason
+                urgent_bypass_key, urgent_bypass_reason, x_watch_prompt_wake
               ) VALUES (
                 @id, @owner, @at, @count, @activationType,
                 @policyRevision, @monthKey, @worstCase, @digestWindow,
                 CASE WHEN @applyUrgentBypass = 1 THEN @urgentBypassKey ELSE NULL END,
-                CASE WHEN @applyUrgentBypass = 1 THEN @urgentBypassReason ELSE NULL END
+                CASE WHEN @applyUrgentBypass = 1 THEN @urgentBypassReason ELSE NULL END,
+                @xWatchPromptWake
               );
               SET @used += 1;
               SET @lastAt = @at;
@@ -1146,14 +1152,19 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           FROM dbo.proactive_event_batches AS b
           WHERE b.owner_object_id = @owner
             AND b.created_at >= @since
-            AND b.activation_type = 'event'
-            AND EXISTS (
-              SELECT 1 FROM dbo.proactive_events
-                WHERE owner_object_id = @owner AND processed_at >= @since AND batch_id = b.id AND ${PROMPT_X_WATCH_EVENT_SQL_PREDICATE}
-            )
-            AND NOT EXISTS (
-              SELECT 1 FROM dbo.proactive_events
-                WHERE owner_object_id = @owner AND processed_at >= @since AND batch_id = b.id AND ${OWNER_EVENT_SQL_PREDICATE}
+            AND (
+              b.x_watch_prompt_wake = 1
+              OR (
+                b.activation_type = 'event'
+                AND EXISTS (
+                  SELECT 1 FROM dbo.proactive_events
+                    WHERE owner_object_id = @owner AND processed_at >= @since AND batch_id = b.id AND ${PROMPT_X_WATCH_EVENT_SQL_PREDICATE}
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM dbo.proactive_events
+                    WHERE owner_object_id = @owner AND processed_at >= @since AND batch_id = b.id AND ${OWNER_EVENT_SQL_PREDICATE}
+                )
+              )
             );`);
       return recordset[0]?.count ?? 0;
     },

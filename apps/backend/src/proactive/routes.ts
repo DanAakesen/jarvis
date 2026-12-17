@@ -13,7 +13,9 @@ import { errorClassName } from '../logging.js';
 import {
   PROACTIVE_HARD_CAP_DKK, budgetState, canRunWithinBudget, dayBudget, effectiveProactiveBudget, estimateCost,
 } from './budget.js';
-import { copenhagenDayStart, effectiveProactiveSchedule, monthKey, nextSlotAfter } from './time.js';
+import {
+  copenhagenDayStart, effectiveProactiveSchedule, monthKey, nextCopenhagenDayStart, nextSlotAfter,
+} from './time.js';
 import { nextDigestAt } from './events/digest.js';
 import { classifyWakeQuietDiagnostic } from './quiet-diagnostics.js';
 import { itemFeedback, itemIdPattern as uuidPattern, outreachFeedback } from './feedback.js';
@@ -132,7 +134,8 @@ async function parseSettingsPatch(
   if (Object.hasOwn(body, 'dailyOutreachLimit')) {
     if (!Number.isInteger(body.dailyOutreachLimit) ||
         (body.dailyOutreachLimit as number) < proactiveDailyLimitBounds.dailyOutreachLimit.minimum ||
-        (body.dailyOutreachLimit as number) > proactiveDailyLimitBounds.dailyOutreachLimit.maximum) {
+        (body.dailyOutreachLimit as number) > proactiveDailyLimitBounds.dailyOutreachLimit.maximum ||
+        typeof body.expectedRevision !== 'string') {
       return undefined;
     }
     patch.dailyOutreachLimit = body.dailyOutreachLimit as number;
@@ -140,7 +143,8 @@ async function parseSettingsPatch(
   if (Object.hasOwn(body, 'dailyXWatchChecksLimit')) {
     if (!Number.isInteger(body.dailyXWatchChecksLimit) ||
         (body.dailyXWatchChecksLimit as number) < proactiveDailyLimitBounds.dailyXWatchChecksLimit.minimum ||
-        (body.dailyXWatchChecksLimit as number) > proactiveDailyLimitBounds.dailyXWatchChecksLimit.maximum) {
+        (body.dailyXWatchChecksLimit as number) > proactiveDailyLimitBounds.dailyXWatchChecksLimit.maximum ||
+        typeof body.expectedRevision !== 'string') {
       return undefined;
     }
     patch.dailyXWatchChecksLimit = body.dailyXWatchChecksLimit as number;
@@ -244,6 +248,64 @@ function parsePriorityBody(value: unknown): { patch: PriorityPolicyPatch; expect
   const expected = body.expectedVersion;
   if (typeof expected !== 'number' || !Number.isInteger(expected) || expected < 1) return undefined;
   return { patch, expectedVersion: expected };
+}
+
+function parseDailyLimitsPatch(
+  value: unknown,
+): { patch: Pick<ProactiveSettingsPatch, 'dailyOutreachLimit' | 'dailyXWatchChecksLimit'>; expectedRevision: string } | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const body = value as Record<string, unknown>;
+  if (Object.keys(body).some((key) =>
+    key !== 'dailyOutreachLimit' && key !== 'dailyXWatchChecksLimit' && key !== 'expectedRevision')) {
+    return undefined;
+  }
+  if (typeof body.expectedRevision !== 'string' || !/^[a-f0-9]{64}$/u.test(body.expectedRevision)) {
+    return undefined;
+  }
+  const patch: Pick<ProactiveSettingsPatch, 'dailyOutreachLimit' | 'dailyXWatchChecksLimit'> = {};
+  if (Object.hasOwn(body, 'dailyOutreachLimit')) {
+    if (!Number.isInteger(body.dailyOutreachLimit) ||
+        (body.dailyOutreachLimit as number) < proactiveDailyLimitBounds.dailyOutreachLimit.minimum ||
+        (body.dailyOutreachLimit as number) > proactiveDailyLimitBounds.dailyOutreachLimit.maximum) {
+      return undefined;
+    }
+    patch.dailyOutreachLimit = body.dailyOutreachLimit as number;
+  }
+  if (Object.hasOwn(body, 'dailyXWatchChecksLimit')) {
+    if (!Number.isInteger(body.dailyXWatchChecksLimit) ||
+        (body.dailyXWatchChecksLimit as number) < proactiveDailyLimitBounds.dailyXWatchChecksLimit.minimum ||
+        (body.dailyXWatchChecksLimit as number) > proactiveDailyLimitBounds.dailyXWatchChecksLimit.maximum) {
+      return undefined;
+    }
+    patch.dailyXWatchChecksLimit = body.dailyXWatchChecksLimit as number;
+  }
+  if (patch.dailyOutreachLimit === undefined && patch.dailyXWatchChecksLimit === undefined) {
+    return undefined;
+  }
+  return { patch, expectedRevision: body.expectedRevision };
+}
+
+function buildDailyLimitsUsage(
+  settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
+  outreachSentToday: number | null,
+  xWatchChecksUsed: number | null,
+) {
+  const outreachLimit = effectiveDailyOutreachLimit(settings);
+  const xWatchChecksLimit = effectiveDailyXWatchChecksLimit(settings);
+  return {
+    outreach: {
+      used: outreachSentToday,
+      limit: outreachLimit,
+      remaining: outreachSentToday === null ? null : Math.max(0, outreachLimit - outreachSentToday),
+      disabledByLimit: outreachLimit === 0,
+    },
+    xWatchChecks: {
+      used: xWatchChecksUsed,
+      limit: xWatchChecksLimit,
+      remaining: xWatchChecksUsed === null ? null : Math.max(0, xWatchChecksLimit - xWatchChecksUsed),
+      disabledByLimit: xWatchChecksLimit === 0,
+    },
+  };
 }
 
 function responseSettings(settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>) {
@@ -370,25 +432,14 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
           }
           : null,
         dailyLimits: (() => {
-          const outreachLimit = effectiveDailyOutreachLimit(settings);
-          const xWatchChecksLimit = effectiveDailyXWatchChecksLimit(settings);
           const xWatchChecksUsed = typeof background?.slots?.xWatchPromptUsed === 'number'
             ? background.slots.xWatchPromptUsed
             : null;
           return {
             resetTimeZone: proactiveDailyLimitBounds.resetTimeZone,
-            outreach: {
-              used: outreachSentToday,
-              limit: outreachLimit,
-              remaining: outreachSentToday === null ? null : Math.max(0, outreachLimit - outreachSentToday),
-              disabledByLimit: outreachLimit === 0,
-            },
-            xWatchChecks: {
-              used: xWatchChecksUsed,
-              limit: xWatchChecksLimit,
-              remaining: xWatchChecksUsed === null ? null : Math.max(0, xWatchChecksLimit - xWatchChecksUsed),
-              disabledByLimit: xWatchChecksLimit === 0,
-            },
+            resetAt: nextCopenhagenDayStart(now).toISOString(),
+            bounds: proactiveDailyLimitBounds,
+            ...buildDailyLimitsUsage(settings, outreachSentToday, xWatchChecksUsed),
           };
         })(),
         capabilities: {
@@ -483,6 +534,54 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         return reply;
       } finally {
         release();
+      }
+    });
+
+    async function readLimitsSnapshot() {
+      const now = options.now();
+      const dayStart = copenhagenDayStart(now);
+      const [settings, background, outreachSentToday] = await Promise.all([
+        options.store.settings.read(),
+        options.background?.read(AbortSignal.timeout(10_000)) ?? Promise.resolve(null),
+        options.outreachSentToday?.(dayStart).catch(() => null) ?? Promise.resolve(null),
+      ]);
+      const xWatchChecksUsed = typeof background?.slots?.xWatchPromptUsed === 'number'
+        ? background.slots.xWatchPromptUsed
+        : null;
+      return {
+        version: 1 as const,
+        revision: proactiveSettingsRevision(settings),
+        resetTimeZone: proactiveDailyLimitBounds.resetTimeZone,
+        resetAt: nextCopenhagenDayStart(now).toISOString(),
+        dailyOutreachLimit: effectiveDailyOutreachLimit(settings),
+        dailyXWatchChecksLimit: effectiveDailyXWatchChecksLimit(settings),
+        bounds: proactiveDailyLimitBounds,
+        usage: buildDailyLimitsUsage(settings, outreachSentToday, xWatchChecksUsed),
+      };
+    }
+
+    app.get('/proactive/limits', async (request, reply) => {
+      reply.header('Cache-Control', 'private, no-store');
+      if (!owner(request, reply)) return;
+      return readLimitsSnapshot();
+    });
+
+    app.patch('/proactive/limits', async (request, reply) => {
+      reply.header('Cache-Control', 'private, no-store');
+      if (!owner(request, reply)) return;
+      const parsed = parseDailyLimitsPatch(request.body);
+      if (!parsed) return reply.code(400).send({ error: 'invalid_request' });
+      try {
+        await options.store.settings.patch(parsed.patch, parsed.expectedRevision);
+        return readLimitsSnapshot();
+      } catch (error) {
+        if (error instanceof ProactiveSettingsConflictError) {
+          return reply.code(409).send({
+            error: 'settings_changed',
+            current: await readLimitsSnapshot(),
+          });
+        }
+        throw error;
       }
     });
 
