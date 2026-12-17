@@ -211,7 +211,7 @@ export function createSourceChangePoller(options: {
         });
       }
       for (const fact of facts) {
-        const event = digestFact(source.id, fact, now, baseline);
+        const event = digestFact(source.id, fact, now, baseline, settings.schedule);
         if (digestSeen.get(event.dedupeKey) === event.material) continue;
         await options.sink.enqueue(event);
         digestSeen.set(event.dedupeKey, event.material);

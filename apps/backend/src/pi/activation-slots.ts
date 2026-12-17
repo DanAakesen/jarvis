@@ -3,7 +3,8 @@ import type { EventQueueStore } from '../proactive/events/event-queue.js';
 import { dayBudget, effectiveProactiveBudget } from '../proactive/budget.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
 import type { ProactiveStore } from '../proactive/store.js';
-import { copenhagenDayStart, monthKey, nextSlotAfter } from '../proactive/time.js';
+import { copenhagenDayStart, isMorningSlotKey, monthKey, nextSlotAfter } from '../proactive/time.js';
+import type { ProactiveSchedule } from '../proactive/types.js';
 
 export const MIN_WAKE_GAP_MS = 10 * 60_000;
 /** Daily allowance of X-forced prompt wakes per local day so live watch posts wake promptly without starving other work. */
@@ -38,12 +39,13 @@ export interface PiBackgroundSlotStatus {
 export function canForceXWatchPromptWake(
   status: Pick<PiBackgroundSlotStatus, 'remaining' | 'xWatchPromptUsed'>,
   at: Date,
+  schedule?: ProactiveSchedule,
 ): boolean {
   if ((status.xWatchPromptUsed ?? 0) >= MAX_X_WATCH_PROMPT_WAKES_PER_DAY) return false;
   if (status.remaining <= X_WATCH_PROMPT_WAKE_TURN_RESERVE) return false;
-  const nextSlot = nextSlotAfter(at);
-  // Keep a 2x wake-gap margin so a tick starting just before the window cannot reserve inside the 10m gap and space out 07:00.
-  if (nextSlot.key.endsWith('T07:00') && nextSlot.at.getTime() - at.getTime() <= MIN_WAKE_GAP_MS * 2) return false;
+  const nextSlot = nextSlotAfter(at, schedule);
+  // Keep a 2x wake-gap margin so a tick starting just before the window cannot reserve inside the 10m gap and space out the morning briefing.
+  if (isMorningSlotKey(nextSlot.key) && nextSlot.at.getTime() - at.getTime() <= MIN_WAKE_GAP_MS * 2) return false;
   return true;
 }
 

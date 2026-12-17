@@ -219,7 +219,7 @@ export function createPiStore(pool: sql.ConnectionPool): PiStore {
           ON run.id = TRY_CONVERT(uniqueidentifier, receipt.run_id) AND run.owner_object_id = receipt.owner_object_id
         WHERE receipt.owner_object_id = @owner AND receipt.message_text IS NOT NULL
           AND receipt.at BETWEEN DATEADD(day, -7, @before) AND @before
-          AND RIGHT(run.slot_key, 6) = N'T07:00'
+          AND (RIGHT(run.slot_key, 6) = N'T07:00' OR RIGHT(run.slot_key, 5) = N'#morn')
         ORDER BY receipt.at DESC, receipt.id DESC;`, signal);
       return result.recordset.map(row => row.text);
     },

@@ -1,5 +1,6 @@
 import { MAX_EVENT_ATTEMPTS } from '../rules.js';
 import { nextSlotAfter } from '../../time.js';
+import type { ProactiveSchedule } from '../../types.js';
 import { compareEventsForClaim, isOwnerEvent, isPromptXWatchEvent, type QueuedEvent } from '../types.js';
 import type { PriorityPolicySettings } from './policy.js';
 import { buildScoreInput, effectiveScore, fallbackScore, pastForMinutes, signatureOf } from './scoring.js';
@@ -52,6 +53,8 @@ export interface PlanOptions {
   readonly allowWait?: boolean | undefined;
   /** True while the bounded daily X-forced prompt wake allowance and daily turn reserve allow waking PI for a live X watch post. */
   readonly allowXWatchPromptWake?: boolean | undefined;
+  /** Owner's proactive schedule for computing the first scheduled look deadline. */
+  readonly schedule?: ProactiveSchedule | undefined;
 }
 
 /** Decayed score first. Equal scores, and events with no signals at the fallback base, keep the claim order: owner class, then arrival. */
@@ -90,8 +93,8 @@ function concernsOwner(event: CloseCandidate): boolean {
  * Until when an event that waits is safe from losing its place to decay alone: the first scheduled look after it arrived, and
  * the target's length after that. Its own score below the floor still closes it at once.
  */
-function lookDeadline(event: CloseCandidate, policy: Pick<PlanPolicy, 'targetMinutes'>): Date {
-  return new Date(nextSlotAfter(event.receivedAt).at.getTime() + policy.targetMinutes * MINUTE_MS);
+function lookDeadline(event: CloseCandidate, policy: Pick<PlanPolicy, 'targetMinutes'>, schedule?: ProactiveSchedule): Date {
+  return new Date(nextSlotAfter(event.receivedAt, schedule).at.getTime() + policy.targetMinutes * MINUTE_MS);
 }
 
 /**
@@ -106,6 +109,7 @@ export function closeBlock(
   policy: Pick<PlanPolicy, 'floorScore' | 'pastCloseMinutes' | 'targetMinutes'>,
   now: Date,
   unsaved: ReadonlySet<string> = new Set(),
+  schedule?: ProactiveSchedule,
 ): CloseBlock | undefined {
   if (event.priorityProtected === true || isPromptXWatchEvent(event) || (event.kind === 'watch.changed' && event.attempts > 0)) return 'protected';
   if (event.priority?.method !== 'model' || unsaved.has(event.id)) return 'no_model_score';
@@ -113,7 +117,7 @@ export function closeBlock(
   const subjectAt = event.signals?.subjectAt;
   if (subjectAt && subjectAt.getTime() <= now.getTime() && pastForMinutes(event, now) < policy.pastCloseMinutes) return 'recent_past';
   if (concernsOwner(event)) return 'owner_or_important';
-  return event.priority.score >= policy.floorScore && now.getTime() < lookDeadline(event, policy).getTime()
+  return event.priority.score >= policy.floorScore && now.getTime() < lookDeadline(event, policy, schedule).getTime()
     ? 'awaiting_look' : undefined;
 }
 
@@ -152,9 +156,10 @@ function shouldClose(
   policy: PlanPolicy,
   now: Date,
   unsaved: ReadonlySet<string>,
+  schedule?: ProactiveSchedule,
 ): boolean {
   // An event given back with a held message (#2263) waits for its next try; neither the floor nor decay closes it in between.
-  return effective < policy.floorScore && !event.heldOutreach && event.kind !== 'action.resume' && closeBlock(event, policy, now, unsaved) === undefined;
+  return effective < policy.floorScore && !event.heldOutreach && event.kind !== 'action.resume' && closeBlock(event, policy, now, unsaved, schedule) === undefined;
 }
 
 /**
@@ -177,7 +182,7 @@ export function planQueue(events: readonly QueuedEvent[], policy: PlanPolicy, no
   const closed: QueueClosure[] = [];
   const survivors: QueuedEvent[] = [];
   for (const event of scored) {
-    if (allowClose && shouldClose(event, effective.get(event.id)!, policy, now, unsaved)) closed.push({ id: event.id, outcome: PRIORITY_FLOOR_OUTCOME });
+    if (allowClose && shouldClose(event, effective.get(event.id)!, policy, now, unsaved, options.schedule)) closed.push({ id: event.id, outcome: PRIORITY_FLOOR_OUTCOME });
     else survivors.push(event);
   }
 

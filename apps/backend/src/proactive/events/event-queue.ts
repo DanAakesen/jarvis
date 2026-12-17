@@ -6,6 +6,7 @@ import {
 } from './types.js';
 import { dayBudget } from '../budget.js';
 import { monthKey } from '../time.js';
+import { digestWindowAliases } from './digest.js';
 import { withSafeContent } from './content.js';
 import { normalizeSignals } from './priority/signals.js';
 import { decayFactor } from './priority/scoring.js';
@@ -692,7 +693,9 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
         };
       }
       if (input.continuationObservedDkk !== undefined) return denied('budget_exhausted');
-      if (input.digestWindow && digestWindows.has(input.digestWindow)) return denied('digest_reserved');
+      if (input.digestWindow && digestWindowAliases(input.digestWindow).some((key) => digestWindows.has(key))) {
+        return denied('digest_reserved');
+      }
       if (used >= input.fallbackAllowed) return denied('daily_cap');
       if (last && at.getTime() - last.at.getTime() < input.minimumGapMs) return denied('spaced');
       if (input.backgroundOnly && input.fallbackBudgetDkk !== undefined && input.fallbackDayTotals &&

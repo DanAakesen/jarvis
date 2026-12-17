@@ -80,6 +80,11 @@ export interface SourceResult {
   observedAt: string;
 }
 
+export interface ProactiveSchedule {
+  briefingTimes: { morning: string; evening: string };
+  digestTimes: string[];
+}
+
 export interface ProactiveSettings {
   paused: boolean;
   monthlyBudgetDkk: number;
@@ -95,6 +100,7 @@ export interface ProactiveSettings {
   suggestionScope: SuggestionScopePreference;
   newsFeeds: string[];
   brainInstructions?: string;
+  schedule?: ProactiveSchedule;
 }
 
 export interface SourceContext {

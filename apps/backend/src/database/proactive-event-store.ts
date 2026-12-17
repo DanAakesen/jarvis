@@ -15,6 +15,7 @@ import {
   compareEventsForClaim, EVENT_CLAIM_ORDER_SQL, OWNER_EVENT_SQL_PREDICATE, PROMPT_X_WATCH_EVENT_SQL_PREDICATE,
   type QueuedEvent,
 } from '../proactive/events/types.js';
+import { digestWindowAliases } from '../proactive/events/digest.js';
 import { MAX_HALF_LIVES } from '../proactive/events/priority/scoring.js';
 import {
   priorityReasonCodes,
@@ -357,7 +358,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         activeRequest = new sql.Request(transaction).input('owner', sql.UniqueIdentifier, owner);
         const settingsRow = await activeRequest.query<ProactiveSettingsRow>(`
           SELECT paused, monthly_budget_dkk, background_turns_per_day, sources_json,
-            categories_json, suggestion_scope, news_feeds_json, brain_instructions
+            categories_json, suggestion_scope, news_feeds_json, brain_instructions, schedule_json
           FROM dbo.proactive_settings WITH (UPDLOCK, HOLDLOCK)
           WHERE owner_object_id = @owner;`);
         const settings = settingsRow.recordset[0]
@@ -933,7 +934,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         const policyRow = await new sql.Request(transaction)
           .input('owner', sql.UniqueIdentifier, owner)
           .query<ProactiveSettingsRow>(`SELECT paused, monthly_budget_dkk, background_turns_per_day,
-              sources_json, categories_json, suggestion_scope, news_feeds_json, brain_instructions
+              sources_json, categories_json, suggestion_scope, news_feeds_json, brain_instructions, schedule_json
             FROM dbo.proactive_settings WITH (UPDLOCK, HOLDLOCK)
             WHERE owner_object_id = @owner;`);
         const settings = policyRow.recordset[0]
@@ -968,6 +969,9 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('worstCase', sql.Decimal(9, 4), input.worstCaseDkk)
           .input('monthKey', sql.Char(7), monthKey(sampled.at))
           .input('digestWindow', sql.NVarChar(16), input.digestWindow ?? null)
+          .input('digestWindowAlt', sql.NVarChar(16), input.digestWindow
+            ? digestWindowAliases(input.digestWindow).find((alias) => alias !== input.digestWindow) ?? null
+            : null)
           .input('continuation', sql.Bit, input.continuationObservedDkk !== undefined)
           .input('observedDkk', sql.Decimal(9, 4), input.continuationObservedDkk ?? 0)
           .query<{
@@ -1051,7 +1055,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
               SET @reason = NULL;
             END
             ELSE IF @digestWindow IS NOT NULL AND EXISTS (SELECT 1 FROM dbo.proactive_event_batches
-                WHERE owner_object_id = @owner AND digest_window = @digestWindow)
+                WHERE owner_object_id = @owner AND (digest_window = @digestWindow OR (@digestWindowAlt IS NOT NULL AND digest_window = @digestWindowAlt)))
               SET @reason = 'digest_reserved';
             ELSE IF @continuation = 1
               SET @reason = 'policy_changed';

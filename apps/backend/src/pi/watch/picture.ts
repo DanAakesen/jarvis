@@ -183,8 +183,9 @@ export function createPicture(options: {
       const s = await settings();
       if (s.paused || !s.sources.notes || (address && !s.sources.news) || basis.some(b => !s.sources[b.source]))
         return refused('A supporting source is disabled.');
+      return s;
     };
-    await allowed();
+    const activeSettings = await allowed();
     let feed = previous?.feed;
     if (address && (!feed || address !== previous?.address)) {
       const found = await discoverWatchFeed(address, fetcher, signal, now());
@@ -192,7 +193,7 @@ export function createPicture(options: {
       feed = 'failure' in found ? undefined : { url: found.feedUrl, baseline: at, seen: markers(found.items), verified: at };
     }
     // Keep an uncovered question on the ordinary review clock even when discovery found nothing.
-    if (address && !feed && !next) next = nextSlotAfter(now()).at;
+    if (address && !feed && !next) next = nextSlotAfter(now(), activeSettings.schedule).at;
     await allowed();
     const id = previous?.id ?? randomUUID();
     let saved: Focus | undefined;

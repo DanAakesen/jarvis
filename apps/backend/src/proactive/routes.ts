@@ -1,4 +1,7 @@
-import { backgroundTurnAllowance } from '@jarvis/contracts';
+import {
+  backgroundTurnAllowance, isProactiveBriefingTimes, isProactiveDigestTimes, proactiveScheduleDefaults,
+  xDailyPostCapBounds,
+} from '@jarvis/contracts';
 import { defaultBrainInstructions, maxBrainInstructionLength } from './brain-instructions.js';
 import type {
   FastifyBaseLogger, FastifyInstance, FastifyPluginAsync, FastifyReply, FastifyRequest,
@@ -10,7 +13,8 @@ import { errorClassName } from '../logging.js';
 import {
   PROACTIVE_HARD_CAP_DKK, budgetState, canRunWithinBudget, dayBudget, effectiveProactiveBudget, estimateCost,
 } from './budget.js';
-import { copenhagenDayStart, monthKey, nextSlotAfter } from './time.js';
+import { copenhagenDayStart, effectiveProactiveSchedule, monthKey, nextSlotAfter } from './time.js';
+import { nextDigestAt } from './events/digest.js';
 import { classifyWakeQuietDiagnostic } from './quiet-diagnostics.js';
 import { itemFeedback, itemIdPattern as uuidPattern, outreachFeedback } from './feedback.js';
 import type { OutreachStore } from './events/outreach-store.js';
@@ -96,7 +100,7 @@ async function parseSettingsPatch(
   }
   if (Object.keys(body).some((key) =>
     !['paused', 'monthlyBudgetDkk', 'backgroundTurnsPerDay', 'sources', 'repositoryEvents', 'categories', 'suggestionScope', 'newsFeeds', 'brainInstructions',
-      'expectedRevision'].includes(key))) {
+      'schedule', 'expectedRevision'].includes(key))) {
     return undefined;
   }
   if (Object.hasOwn(body, 'expectedRevision') &&
@@ -169,6 +173,32 @@ async function parseSettingsPatch(
         !body.brainInstructions.trim() || body.brainInstructions.length > maxBrainInstructionLength) return undefined;
     patch.brainInstructions = body.brainInstructions;
   }
+  if (Object.hasOwn(body, 'schedule')) {
+    if (typeof body.schedule !== 'object' || body.schedule === null || Array.isArray(body.schedule)) return undefined;
+    const rawSchedule = body.schedule as Record<string, unknown>;
+    const scheduleKeys = Object.keys(rawSchedule);
+    if (scheduleKeys.length === 0 || scheduleKeys.some((key) => !['timeZone', 'briefingTimes', 'digestTimes'].includes(key))) {
+      return undefined;
+    }
+    if (Object.hasOwn(rawSchedule, 'timeZone') && rawSchedule.timeZone !== 'Europe/Copenhagen') return undefined;
+    const schedulePatch: NonNullable<ProactiveSettingsPatch['schedule']> = {};
+    let hasScheduleField = false;
+    if (Object.hasOwn(rawSchedule, 'briefingTimes')) {
+      if (!isProactiveBriefingTimes(rawSchedule.briefingTimes)) return undefined;
+      schedulePatch.briefingTimes = {
+        morning: rawSchedule.briefingTimes.morning,
+        evening: rawSchedule.briefingTimes.evening,
+      };
+      hasScheduleField = true;
+    }
+    if (Object.hasOwn(rawSchedule, 'digestTimes')) {
+      if (!isProactiveDigestTimes(rawSchedule.digestTimes)) return undefined;
+      schedulePatch.digestTimes = [...rawSchedule.digestTimes];
+      hasScheduleField = true;
+    }
+    if (!hasScheduleField) return undefined;
+    patch.schedule = schedulePatch;
+  }
   return {
     patch,
     ...(typeof body.expectedRevision === 'string' ? { expectedRevision: body.expectedRevision } : {}),
@@ -207,6 +237,10 @@ function responseSettings(settings: Awaited<ReturnType<ProactiveStore['settings'
     categories: findingCategories.map((id) => ({ id, enabled: settings.categories[id] })),
     suggestionScope: settings.suggestionScope,
     newsFeeds: settings.newsFeeds,
+    schedule: {
+      timeZone: proactiveScheduleDefaults.timeZone,
+      ...effectiveProactiveSchedule(settings.schedule),
+    },
     // Older iPhone builds require this key to decode settings. About me lives in /settings.
     guidance: '',
     brainInstructions: settings.brainInstructions ?? defaultBrainInstructions,
@@ -240,6 +274,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
     }
 
     app.get('/proactive/status', async (request, reply) => {
+      reply.header('Cache-Control', 'private, no-store');
       if (!owner(request, reply)) return;
       const now = options.now();
       const [settings, lastRun, estimatedSpendDkk, scoringSpendDkk, day, storedStatuses, background, liveLocation, xDailyPosts] = await Promise.all([
@@ -280,7 +315,12 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       return {
         paused: settings.paused,
         quietNow: false,
-        nextSlotAt: settings.paused ? null : nextSlotAfter(now).at.toISOString(),
+        schedule: {
+          timeZone: proactiveScheduleDefaults.timeZone,
+          ...effectiveProactiveSchedule(settings.schedule),
+        },
+        nextSlotAt: settings.paused ? null : nextSlotAfter(now, settings.schedule).at.toISOString(),
+        nextDigestAt: settings.paused ? null : nextDigestAt(now, settings.schedule).toISOString(),
         lastRun: lastRun && { ...lastRun, reason: withoutRefusalCode(lastRun.reason) },
         budget: {
           month: monthKey(now),
@@ -294,7 +334,16 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
           dailyAllowanceDkk: today.dailyAllowanceDkk,
         },
         sources,
-        xDailyPosts,
+        xDailyPosts: xDailyPosts
+          ? {
+            utcDay: xDailyPosts.utcDay,
+            received: xDailyPosts.received,
+            cap: xDailyPosts.cap,
+            remaining: xDailyPosts.received === null ? null : Math.max(0, xDailyPosts.cap - xDailyPosts.received),
+            resetPeriod: xDailyPostCapBounds.resetPeriod,
+            pausedByCap: xDailyPosts.cap === 0 || (xDailyPosts.received !== null && xDailyPosts.received >= xDailyPosts.cap),
+          }
+          : null,
         capabilities: {
           todoWrites: options.todoWritesEnabled,
           alerts: options.alertsEnabled && options.pushEnabled,
@@ -531,6 +580,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
     if (options.outreach) {
       const outreach = options.outreach;
       app.get('/proactive/outreach', async (request, reply) => {
+        reply.header('Cache-Control', 'private, no-store');
         if (!owner(request, reply)) return;
         const query = request.query as Record<string, unknown>;
         const value = query.limit ?? '20';
@@ -542,11 +592,16 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       });
 
       app.post<{ Params: { id: string } }>('/proactive/outreach/:id/feedback', async (request, reply) => {
+        reply.header('Cache-Control', 'private, no-store');
         if (!owner(request, reply)) return;
         if (!uuidPattern.test(request.params.id)) return reply.code(404).send({ error: 'not_found' });
         const feedback = outreachFeedback(request.body);
         if (!feedback) return reply.code(400).send({ error: 'invalid_request' });
-        const record = await outreach.rate(request.params.id.toLowerCase(), feedback.rating, feedback.note);
+        const id = request.params.id.toLowerCase();
+        const existing = await outreach.get(id);
+        if (!existing) return reply.code(404).send({ error: 'not_found' });
+        if (existing.rating === feedback.rating && existing.ratingNote === feedback.note) return existing;
+        const record = await outreach.rate(id, feedback.rating, feedback.note);
         if (!record) return reply.code(404).send({ error: 'not_found' });
         if (record.itemId) {
           await options.store.items.applyFeedback(record.itemId, feedback.rating === 'up' ? 'useful' : 'wrong')

@@ -66,4 +66,58 @@ describe('proactive composition: the brain is the only scheduled path', () => {
     expect(JSON.stringify(warn.mock.calls)).not.toContain('private');
     await app.close();
   });
+
+  it('mounts /proactive/outreach under the PI brain path and reports live xDailyPosts cap, remaining, and pausedByCap', async () => {
+    const app = Fastify();
+    app.decorateRequest('principal', null);
+    app.addHook('onRequest', async (request) => { (request as unknown as { principal: unknown }).principal = { objectId: OWNER }; });
+    const store = createMemoryProactiveStore(OWNER);
+    let xCap = 200;
+    const settingsStore = {
+      read: async () => ({ 'global.x_daily_post_cap': xCap }),
+      write: async () => undefined,
+    };
+    registerProactive(app as never, {
+      enabled: true,
+      ownerObjectId: OWNER,
+      store,
+      settingsStore: settingsStore as never,
+      xDailyPosts: () => null,
+      xReadsOnDay: async () => 37,
+      now: () => SLOT_TIME,
+      brain: () => brainWith(async (claim) => { await store.runs.finish(claim.run.id, claim.generation, 'done', null, 0, SLOT_TIME); }),
+    });
+    await app.ready();
+    try {
+      const outreach = await app.inject({ method: 'GET', url: '/proactive/outreach' });
+      expect(outreach.statusCode).toBe(200);
+      expect(outreach.headers['cache-control']).toBe('private, no-store');
+      expect(outreach.json()).toEqual({ outreach: [] });
+
+      const status = await app.inject({ method: 'GET', url: '/proactive/status' });
+      expect(status.statusCode).toBe(200);
+      expect(status.json().xDailyPosts).toEqual({
+        utcDay: '2026-11-16',
+        received: 37,
+        cap: 200,
+        remaining: 163,
+        resetPeriod: 'utc_day',
+        pausedByCap: false,
+      });
+
+      // Lowering cap to 0 pauses reading without resetting today's persistent received count.
+      xCap = 0;
+      const paused = await app.inject({ method: 'GET', url: '/proactive/status' });
+      expect(paused.json().xDailyPosts).toEqual({
+        utcDay: '2026-11-16',
+        received: 37,
+        cap: 0,
+        remaining: 0,
+        resetPeriod: 'utc_day',
+        pausedByCap: true,
+      });
+    } finally {
+      await app.close();
+    }
+  });
 });

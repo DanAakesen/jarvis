@@ -1,36 +1,78 @@
 import { createHash } from 'node:crypto';
-import { dayKey, localDateTimeInstant, localTimeLabel, shiftDate } from '../time.js';
-import type { SourceFact, SourceId } from '../types.js';
+import {
+  dayKey,
+  effectiveProactiveSchedule,
+  resolveCopenhagenLocalInstant,
+  shiftDate,
+} from '../time.js';
+import type { ProactiveSchedule, SourceFact, SourceId } from '../types.js';
 import type { VaultIndexChange } from '../../vault/index.js';
 import { hasCredentialMarker } from '../../core/memory-policy.js';
 import type { ProactiveEventInput } from './types.js';
 import { contentField, EVENT_CONTENT_KEY, eventContent } from './content.js';
 
-const windows = ['10:00', '14:00', '20:00'] as const;
+const defaultWindows = ['10:00', '14:00', '20:00'] as const;
 
-export function nextDigestAt(now: Date): Date {
+function digestWindowKey(day: string, index: number, time: string): string {
+  const defaultTime = defaultWindows[index];
+  if (defaultTime && time === defaultTime) return `${day}T${time}`;
+  return `${day}#d${index + 1}`;
+}
+
+export function digestWindowAliases(windowKey: string): string[] {
+  const legacy = /^(\d{4}-\d{2}-\d{2})T(10:00|14:00|20:00)$/u.exec(windowKey);
+  if (legacy) {
+    const index = defaultWindows.indexOf(legacy[2] as typeof defaultWindows[number]);
+    return index >= 0 ? [windowKey, `${legacy[1]}#d${index + 1}`] : [windowKey];
+  }
+  const custom = /^(\d{4}-\d{2}-\d{2})#d([1-6])$/u.exec(windowKey);
+  if (custom) {
+    const index = Number(custom[2]) - 1;
+    const defaultTime = defaultWindows[index];
+    return defaultTime ? [windowKey, `${custom[1]}T${defaultTime}`] : [windowKey];
+  }
+  return [windowKey];
+}
+
+export function nextDigestAt(now: Date, schedule?: ProactiveSchedule): Date {
+  const times = effectiveProactiveSchedule(schedule).digestTimes;
   const day = dayKey(now);
-  const next = windows.find(window => window > localTimeLabel(now));
-  return next ? localDateTimeInstant(day, next) : localDateTimeInstant(shiftDate(day, 1), windows[0]);
+  for (const time of times) {
+    const instant = resolveCopenhagenLocalInstant(day, time);
+    if (instant.getTime() > now.getTime()) return instant;
+  }
+  return resolveCopenhagenLocalInstant(shiftDate(day, 1), times[0]!);
 }
 
-export function digestWindow(now: Date): string | null {
-  const time = localTimeLabel(now);
-  const current = windows.filter(window => window <= time).at(-1);
-  return current ? `${dayKey(now)}T${current}` : null;
+export function digestWindow(now: Date, schedule?: ProactiveSchedule): string | null {
+  const times = effectiveProactiveSchedule(schedule).digestTimes;
+  const day = dayKey(now);
+  let matched: { key: string; at: number } | null = null;
+  for (let index = 0; index < times.length; index += 1) {
+    const time = times[index]!;
+    const at = resolveCopenhagenLocalInstant(day, time).getTime();
+    if (at <= now.getTime()) matched = { key: digestWindowKey(day, index, time), at };
+  }
+  return matched?.key ?? null;
 }
 
-export function digestChange(event: ProactiveEventInput, now: Date): ProactiveEventInput {
+export function digestChange(event: ProactiveEventInput, now: Date, schedule?: ProactiveSchedule): ProactiveEventInput {
   return {
     ...event,
     detail: { ...event.detail, digest: true },
-    notBeforeAt: nextDigestAt(now),
+    notBeforeAt: nextDigestAt(now, schedule),
     // Keep retries and repeated observations stable across collection windows.
     material: event.material ?? { source: event.source, kind: event.kind, summary: event.summary, detail: event.detail },
   };
 }
 
-export function digestFact(source: SourceId, fact: SourceFact, now: Date, baseline: boolean): ProactiveEventInput {
+export function digestFact(
+  source: SourceId,
+  fact: SourceFact,
+  now: Date,
+  baseline: boolean,
+  schedule?: ProactiveSchedule,
+): ProactiveEventInput {
   const identity = createHash('sha256').update(fact.identity ?? fact.ref).digest('hex');
   const material = { ref: fact.ref, label: fact.label, text: fact.text, dueAt: fact.dueAt ?? null };
   const subjectMs = Date.parse(fact.startsAt ?? fact.dueAt ?? '');
@@ -47,7 +89,7 @@ export function digestFact(source: SourceId, fact: SourceFact, now: Date, baseli
       ...(Number.isFinite(subjectMs) ? { subjectAt: new Date(subjectMs) } : {}),
       ...(fact.highPriority ? { importance: 'high' as const } : {}),
     },
-  }, now);
+  }, now, schedule);
 }
 
 export function vaultChangeEvent(change: VaultIndexChange, now: Date): ProactiveEventInput {

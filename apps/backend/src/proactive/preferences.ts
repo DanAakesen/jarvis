@@ -1,6 +1,7 @@
 import { defaultBrainInstructions } from './brain-instructions.js';
 import { createHash } from 'node:crypto';
 import { safeDecision, type ApprovalDecider } from '../core/approval-interpreter.js';
+import { isDefaultProactiveSchedule } from './time.js';
 import {
   findingCategories, sourceIds, type FindingCategory, type ProactiveSettings, type SuggestionScopePreference,
 } from './types.js';
@@ -58,6 +59,8 @@ export function proactiveSettingsRevision(settings: ProactiveSettings): string {
     suggestionScope: settings.suggestionScope,
     newsFeeds: settings.newsFeeds,
     brainInstructions: settings.brainInstructions ?? defaultBrainInstructions,
+    // Only when customized, so owners on default briefing/digest times keep the same revision hash.
+    ...(!isDefaultProactiveSchedule(settings.schedule) ? { schedule: settings.schedule } : {}),
   };
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }

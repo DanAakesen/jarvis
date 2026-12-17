@@ -2426,6 +2426,7 @@ try {
     xSource, watchedNotes,
     ...(xStatus ? { xStatus } : {}),
     ...(xDailyPosts ? { xDailyPosts } : {}),
+    ...(xPosts ? { xReadsOnDay: (day: string) => xPosts.readsOnDay(day) } : {}),
     ...(piSituationService ? { situation: piSituationService } : {}),
     ...(brainControl ? { background: brainControl } : {}),
     ...(inboxNudgeHook ? { reviewInbox: inboxNudgeHook } : {}),

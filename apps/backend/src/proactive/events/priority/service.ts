@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { canRunWithinBudget, estimateCost } from '../../budget.js';
 import { monthKey } from '../../time.js';
 import type { ProactiveSpendStore } from '../../store.js';
+import type { ProactiveSchedule } from '../../types.js';
 import type { EventQueueStore } from '../event-queue.js';
 import type { QueuedEvent } from '../types.js';
 import { reviewExhausted } from '../rules.js';
@@ -60,6 +61,8 @@ export interface ScreenInput {
   readonly turnsAvailable: () => Promise<boolean>;
   /** True while the bounded daily X-forced prompt wake allowance and daily turn reserve allow waking PI for a live X watch post. */
   readonly allowXWatchPromptWake?: boolean | undefined;
+  /** Owner's proactive schedule for computing the first scheduled look deadline. */
+  readonly schedule?: ProactiveSchedule | undefined;
 }
 
 export interface ScreenResult {
@@ -328,6 +331,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
       const allowXWatchPromptWake = input.allowXWatchPromptWake === true;
       let plan: QueuePlan = planQueue(plannable, policy, now, {
         allowClose: !scored.unavailable, allowWait, allowXWatchPromptWake, unsaved: scored.unsaved,
+        ...(input.schedule ? { schedule: input.schedule } : {}),
       });
       let held = 0;
       if (stored && plan.closed.length + plan.collapsed.length > 0) {
@@ -337,6 +341,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
           held = plan.closed.length + plan.collapsed.length;
           plan = planQueue(plannable, policy, now, {
             allowClose: false, allowWait, allowXWatchPromptWake, unsaved: scored.unsaved,
+            ...(input.schedule ? { schedule: input.schedule } : {}),
           });
         }
       }

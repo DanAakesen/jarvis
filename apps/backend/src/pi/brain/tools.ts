@@ -25,6 +25,7 @@ import {
   proactiveEvidenceSourcesAllowed,
 } from '../../proactive/policy.js';
 import { supportsWeatherMessage } from '../../proactive/sources/daily-weather.js';
+import { isMorningSlotKey } from '../../proactive/time.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import { isCorrectableHold, outreachRefusalReason, type OutreachRefusalCode } from '../../proactive/events/event-queue.js';
 import { PiSituationError, type PiSituationService } from '../situation.js';
@@ -216,8 +217,8 @@ export function createBrainTools(options: {
     },
     execute: async (input, request, signal) => {
       const grant = wake(registry, request);
-      if (grant.activation?.slotKey?.endsWith('T07:00')) {
-        throw new ToolRefusal('The 07:00 morning check-in is delivered from your final answer; do not call message_dan for this slot.');
+      if (isMorningSlotKey(grant.activation?.slotKey)) {
+        throw new ToolRefusal('The morning check-in is delivered from your final answer; do not call message_dan for this slot.');
       }
       const brain = grant.brain!;
       // The hold describes the latest call: a retry that succeeds must leave nothing held.

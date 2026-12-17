@@ -18,11 +18,12 @@ interface OutreachRow {
   pushed_at: Date | string | null;
   rating: OutreachRecord['rating'];
   rating_note: string | null;
+  rated_at: Date | string | null;
   created_at: Date | string;
 }
 
 const columns = `id, tier, title, body, why, category, event_ids_json, batch_id, item_id, delivery_json,
-  pushed_at, rating, rating_note, created_at`;
+  pushed_at, rating, rating_note, rated_at, created_at`;
 
 function iso(value: Date | string): string {
   return (value instanceof Date ? value : new Date(value)).toISOString();
@@ -38,7 +39,7 @@ function mapRow(row: OutreachRow): OutreachRecord {
     eventIds: json<string[]>(row.event_ids_json, []), batchId: row.batch_id.toLowerCase(),
     itemId: row.item_id?.toLowerCase() ?? null, delivery: json<ChannelOutcome[]>(row.delivery_json, []),
     pushedAt: row.pushed_at ? iso(row.pushed_at) : null, rating: row.rating, ratingNote: row.rating_note,
-    createdAt: iso(row.created_at),
+    ratedAt: row.rated_at ? iso(row.rated_at) : null, createdAt: iso(row.created_at),
   };
 }
 
@@ -99,7 +100,15 @@ export function createProactiveOutreachStore(pool: sql.ConnectionPool, ownerObje
         .input('id', sql.UniqueIdentifier, id)
         .input('rating', sql.NVarChar(8), rating)
         .input('note', sql.NVarChar(400), note)
-        .query<OutreachRow>(`UPDATE dbo.proactive_outreach SET rating = @rating, rating_note = @note, rated_at = SYSUTCDATETIME()
+        .query<OutreachRow>(`UPDATE dbo.proactive_outreach
+          SET
+            rated_at = CASE
+              WHEN rating = @rating AND ((rating_note IS NULL AND @note IS NULL) OR rating_note = @note)
+              THEN COALESCE(rated_at, SYSUTCDATETIME())
+              ELSE SYSUTCDATETIME()
+            END,
+            rating = @rating,
+            rating_note = @note
           OUTPUT ${columns.split(',').map((column) => `inserted.${column.trim()}`).join(', ')}
           WHERE owner_object_id = @owner AND id = @id;`);
       return recordset[0] ? mapRow(recordset[0]) : undefined;

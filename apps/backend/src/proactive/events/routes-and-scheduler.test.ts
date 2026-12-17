@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { createProactiveScheduler } from '../scheduler.js';
 import { registerProactiveRoutes, type ProactiveRouteOptions } from '../routes.js';
 import { createMemoryProactiveStore } from '../store.js';
+import { resolveCopenhagenLocalInstant } from '../time.js';
+import { createMemoryEventQueueStore } from './event-queue.js';
 import { wakeFacts, wakeLogEntry } from '../wake-log.js';
 import { createMemoryOutreachStore } from './outreach-store.js';
 import { createEventPath } from './wiring.js';
@@ -210,7 +212,13 @@ describe('outreach thumbs', () => {
     const { app, store, outreach, item, record } = await build();
     const response = await app.inject({ method: 'POST', url: `/proactive/outreach/${record.id}/feedback`, payload: { rating: 'down', note: 'too noisy' } });
     expect(response.statusCode).toBe(200);
+    expect(response.headers['cache-control']).toBe('private, no-store');
     expect(response.json()).toMatchObject({ rating: 'down', ratingNote: 'too noisy' });
+    expect(typeof response.json().ratedAt).toBe('string');
+    const firstRatedAt = response.json().ratedAt;
+    const duplicate = await app.inject({ method: 'POST', url: `/proactive/outreach/${record.id}/feedback`, payload: { rating: 'down', note: 'too noisy' } });
+    expect(duplicate.statusCode).toBe(200);
+    expect(duplicate.json().ratedAt).toBe(firstRatedAt);
     expect((await outreach.get(record.id))?.rating).toBe('down');
     expect((await store.items.get(item.id, false))?.feedback).toBe('wrong');
     await app.close();
@@ -227,7 +235,8 @@ describe('outreach thumbs', () => {
   it('lists recent outreach for the owner', async () => {
     const { app, record } = await build();
     const response = await app.inject({ method: 'GET', url: '/proactive/outreach?limit=5' });
-    expect(response.json().outreach).toMatchObject([{ id: record.id, tier: 'medium', rating: null }]);
+    expect(response.headers['cache-control']).toBe('private, no-store');
+    expect(response.json().outreach).toMatchObject([{ id: record.id, tier: 'medium', rating: null, ratedAt: null }]);
     await app.close();
   });
 
@@ -335,6 +344,142 @@ describe('proactive PI policy', () => {
     store.settings.subscribePreferencesChanged(changed);
     await store.settings.patch({ backgroundTurnsPerDay: 5 });
     expect(changed).toHaveBeenCalledTimes(1);
+  });
+
+  it('validates and persists proactive briefing and digest schedule, updates status nextSlotAt/nextDigestAt, and handles DST safely', async () => {
+    const { app } = await build();
+    try {
+      const initial = await app.inject({ method: 'GET', url: '/proactive/settings' });
+      expect(initial.headers['cache-control']).toBe('private, no-store');
+      expect(initial.json().schedule).toEqual({
+        timeZone: 'Europe/Copenhagen',
+        briefingTimes: { morning: '07:00', evening: '18:00' },
+        digestTimes: ['10:00', '14:00', '20:00'],
+      });
+
+      const invalidPayloads = [
+        { schedule: {} },
+        { schedule: { timeZone: 'America/New_York', briefingTimes: { morning: '07:00', evening: '18:00' } } },
+        { schedule: { briefingTimes: { morning: '18:00', evening: '07:00' } } },
+        { schedule: { briefingTimes: { morning: '08:00', evening: '08:00' } } },
+        { schedule: { digestTimes: [] } },
+        { schedule: { digestTimes: ['14:00', '10:00'] } },
+        { schedule: { digestTimes: ['08:00', '10:00', '12:00', '14:00', '16:00', '18:00', '20:00'] } },
+      ];
+      for (const payload of invalidPayloads) {
+        const rejected = await app.inject({
+          method: 'PATCH', url: '/proactive/settings',
+          payload: { ...payload, expectedRevision: initial.json().revision },
+        });
+        expect(rejected.statusCode).toBe(400);
+      }
+
+      const morningUpdated = await app.inject({
+        method: 'PATCH', url: '/proactive/settings',
+        payload: {
+          schedule: { briefingTimes: { morning: '08:30', evening: '19:15' } },
+          expectedRevision: initial.json().revision,
+        },
+      });
+      expect(morningUpdated.statusCode).toBe(200);
+      expect(morningUpdated.json().schedule).toEqual({
+        timeZone: 'Europe/Copenhagen',
+        briefingTimes: { morning: '08:30', evening: '19:15' },
+        digestTimes: ['10:00', '14:00', '20:00'],
+      });
+
+      const stale = await app.inject({
+        method: 'PATCH', url: '/proactive/settings',
+        payload: {
+          schedule: { digestTimes: ['09:30', '16:30'] },
+          expectedRevision: initial.json().revision,
+        },
+      });
+      expect(stale.statusCode).toBe(409);
+
+      const digestUpdated = await app.inject({
+        method: 'PATCH', url: '/proactive/settings',
+        payload: {
+          schedule: { digestTimes: ['09:30', '16:30'] },
+          expectedRevision: morningUpdated.json().revision,
+        },
+      });
+      expect(digestUpdated.statusCode).toBe(200);
+      expect(digestUpdated.json().schedule).toEqual({
+        timeZone: 'Europe/Copenhagen',
+        briefingTimes: { morning: '08:30', evening: '19:15' },
+        digestTimes: ['09:30', '16:30'],
+      });
+
+      const status = await app.inject({ method: 'GET', url: '/proactive/status' });
+      expect(status.headers['cache-control']).toBe('private, no-store');
+      expect(status.json()).toMatchObject({
+        quietNow: false,
+        schedule: {
+          timeZone: 'Europe/Copenhagen',
+          briefingTimes: { morning: '08:30', evening: '19:15' },
+          digestTimes: ['09:30', '16:30'],
+        },
+        // NOW is 2026-11-15T01:00:00Z (02:00 CET): next briefing is 08:30 CET (07:30Z), next digest is 09:30 CET (08:30Z).
+        nextSlotAt: '2026-11-15T07:30:00.000Z',
+        nextDigestAt: '2026-11-15T08:30:00.000Z',
+      });
+
+      // DST spring-forward non-existent local time (2026-03-29 02:30 in Copenhagen) advances cleanly to 03:00 CEST (01:00Z).
+      const springGap = resolveCopenhagenLocalInstant('2026-03-29', '02:30');
+      expect(Number.isNaN(springGap.getTime())).toBe(false);
+      expect(springGap.toISOString()).toBe('2026-03-29T01:00:00.000Z');
+      // DST fall-back ambiguous local time (2026-10-25 02:30 in Copenhagen) picks the earlier instant deterministically (00:30Z).
+      const fallOverlap = resolveCopenhagenLocalInstant('2026-10-25', '02:30');
+      expect(Number.isNaN(fallOverlap.getTime())).toBe(false);
+      expect(fallOverlap.toISOString()).toBe('2026-10-25T00:30:00.000Z');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('deduplicates same-day morning sweeps and digest windows when schedule times change mid-day', async () => {
+    const store = createMemoryProactiveStore(OWNER);
+    // Morning already ran under default 07:00 key.
+    await store.runs.claim({ trigger: 'scheduled', slot: '2026-11-15T07:00', now: new Date('2026-11-15T06:00:00.000Z') });
+    // Owner shifts morning time to 08:30; at 08:35 Copenhagen (07:35Z) it must NOT claim a duplicate morning run.
+    await store.settings.patch({ schedule: { briefingTimes: { morning: '08:30', evening: '18:00' } } });
+    const run = vi.fn(async () => undefined);
+    const scheduler = createProactiveScheduler({ store, now: () => new Date('2026-11-15T07:35:00.000Z'), run });
+    await scheduler.tick();
+    expect(run).not.toHaveBeenCalled();
+    await scheduler.stop();
+
+    // Digest window alias deduplication: T10:00 reserved blocks #d1 on the same day.
+    const queue = createMemoryEventQueueStore();
+    const dayStart = new Date('2026-11-14T23:00:00.000Z');
+    const first = await queue.reserveBatch({
+      batchId: 'batch-1',
+      sampleTime: () => ({ at: new Date('2026-11-15T09:00:00.000Z'), dayStart, quiet: false }),
+      eventCount: 1,
+      activationType: 'scheduled',
+      allowQuiet: true,
+      minimumGapMs: 0,
+      expectedPolicyRevision: 'rev-1',
+      worstCaseDkk: 0,
+      digestWindow: '2026-11-15T10:00',
+      fallbackAllowed: 10,
+    });
+    expect(first.allowed).toBe(true);
+    const second = await queue.reserveBatch({
+      batchId: 'batch-2',
+      sampleTime: () => ({ at: new Date('2026-11-15T09:30:00.000Z'), dayStart, quiet: false }),
+      eventCount: 1,
+      activationType: 'scheduled',
+      allowQuiet: true,
+      minimumGapMs: 0,
+      expectedPolicyRevision: 'rev-1',
+      worstCaseDkk: 0,
+      digestWindow: '2026-11-15#d1',
+      fallbackAllowed: 10,
+    });
+    expect(second.allowed).toBe(false);
+    expect(second.reason).toBe('digest_reserved');
   });
 });
 

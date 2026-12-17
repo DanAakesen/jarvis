@@ -53,6 +53,8 @@ export interface ProactiveCompositionOptions extends ContextDependencies {
   xStatus?: NonNullable<ProactiveRouteOptions['xStatus']>;
   /** The stream's own count of today's posts against the cap, once it has counted. */
   xDailyPosts?: () => { utcDay: string; received: number; cap: number } | null;
+  /** Persistent read count for a UTC day when the live stream has not cached today's counter (e.g. cap=0 or fresh start). */
+  xReadsOnDay?: (utcDay: string) => Promise<number>;
   modelCatalogue?: ModelCatalogueReader;
   getCredentialToken?: (scope: string, signal?: AbortSignal) => Promise<string | undefined>;
   foundryProjectEndpoint?: string;
@@ -249,8 +251,17 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     ...(options.background ? { background: options.background } : {}),
     ...(options.xStatus ? { xStatus: options.xStatus } : {}),
     ...(options.settingsStore ? {
-      xDailyPosts: async () => options.xDailyPosts?.() ??
-        { utcDay: now().toISOString().slice(0, 10), received: null, cap: (await readSettings(options.settingsStore!)).global.xDailyPostCap },
+      xDailyPosts: async () => {
+        const utcDay = now().toISOString().slice(0, 10);
+        const cap = (await readSettings(options.settingsStore!)).global.xDailyPostCap;
+        const live = options.xDailyPosts?.();
+        const received = live && live.utcDay === utcDay
+          ? live.received
+          : options.xReadsOnDay
+            ? await options.xReadsOnDay(utcDay).catch(() => null)
+            : null;
+        return { utcDay, received, cap };
+      },
     } : {}),
     ...(options.settingsStore ? {
       locationStatus: async () => {

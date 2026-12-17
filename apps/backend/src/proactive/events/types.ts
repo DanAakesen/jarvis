@@ -230,6 +230,7 @@ export interface OutreachRecord extends OutreachDecision {
   pushedAt: string | null;
   rating: OutreachRating | null;
   ratingNote: string | null;
+  ratedAt?: string | null;
   createdAt: string;
 }
 
