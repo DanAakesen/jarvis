@@ -202,31 +202,42 @@ describe('bridgePhoneMedia', () => {
     upstreamPeer.send(JSON.stringify({ type: 'input_audio_buffer.committed', item_id: 'item_dan_1' }));
     await waitFor(() => maiReceived.some(e => e.type === 'input_audio_buffer.commit'));
 
-    // MAI sends deltas + provisional intermediate + completion (independent MAI item_id) separated by pauses.
+    // MAI sends documented item_id/content_index deltas + intermediate (including empty clear) + id-less committed/completed.
     maiPeer.send(JSON.stringify({
       type: 'conversation.item.input_audio_transcription.delta',
-      delta: 'Hej ',
+      item_id: 'item_1',
+      content_index: 0,
+      delta: 'Hej',
     }));
     maiPeer.send(JSON.stringify({
       type: 'conversation.item.input_audio_transcription.intermediate',
-      delta: 'Jar',
+      item_id: 'item_1',
+      content_index: 0,
+      intermediate: ' Jar',
+    }));
+    maiPeer.send(JSON.stringify({
+      type: 'conversation.item.input_audio_transcription.intermediate',
+      item_id: 'item_1',
+      content_index: 0,
+      intermediate: '',
     }));
     await new Promise(resolve => setTimeout(resolve, 650));
     maiPeer.send(JSON.stringify({
       type: 'conversation.item.input_audio_transcription.delta',
-      delta: 'Jarvis',
+      item_id: 'item_1',
+      content_index: 0,
+      delta: ' Jarvis',
     }));
     expect(messages).toHaveLength(0);
 
+    maiPeer.send(JSON.stringify({ type: 'input_audio_buffer.committed' }));
     maiPeer.send(JSON.stringify({
       type: 'conversation.item.input_audio_transcription.completed',
-      item_id: 'mai_independent_phone_1',
       transcript: 'Hej Jarvis',
     }));
     // Extra completed with no pending commit is ignored (no duplicate row).
     maiPeer.send(JSON.stringify({
       type: 'conversation.item.input_audio_transcription.completed',
-      item_id: 'mai_independent_phone_1',
       transcript: 'Hej Jarvis',
     }));
 

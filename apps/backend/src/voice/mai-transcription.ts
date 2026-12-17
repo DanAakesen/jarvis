@@ -410,11 +410,13 @@ export function createMaiTranscriptionClient<Turn>({
     }
 
     if (type === 'conversation.item.input_audio_transcription.intermediate') {
-      const intermediate = typeof event.delta === 'string'
-        ? event.delta
-        : typeof event.transcript === 'string'
-          ? event.transcript
-          : undefined;
+      const intermediate = typeof event.intermediate === 'string'
+        ? event.intermediate
+        : typeof event.delta === 'string'
+          ? event.delta
+          : typeof event.transcript === 'string'
+            ? event.transcript
+            : undefined;
       if (intermediate === undefined) {
         fail('mai_invalid_intermediate');
         return;
@@ -458,11 +460,10 @@ export function createMaiTranscriptionClient<Turn>({
         }
       } else {
         if (pendingCommits.length === 0) return;
-        matchIndex = pendingCommits.findIndex((entry) => entry.buffer.maiItemId === undefined);
-        if (matchIndex < 0 && pendingCommits.length === 1 && pendingCommits[0]!.committed) {
-          matchIndex = 0;
-        }
-        if (matchIndex < 0) return;
+        // MAI streaming emits item_id on delta/intermediate frames while input_audio_buffer.committed
+        // and completed may omit item_id in strict FIFO commit order.
+        matchIndex = pendingCommits.findIndex((entry) => entry.committed);
+        if (matchIndex < 0) matchIndex = 0;
       }
 
       const [matched] = pendingCommits.splice(matchIndex, 1);

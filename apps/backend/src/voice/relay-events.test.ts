@@ -1799,13 +1799,15 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       }));
       await until(() => relay.maiEvents.some(e => e.type === 'input_audio_buffer.append'), 'audio streamed to MAI');
 
-      relay.sendMai({ type: 'conversation.item.input_audio_transcription.delta', delta: 'Jeg ' });
-      relay.sendMai({ type: 'conversation.item.input_audio_transcription.intermediate', delta: 'tænk' });
-      relay.sendMai({ type: 'conversation.item.input_audio_transcription.intermediate', delta: 'tænker på' });
-      relay.sendMai({ type: 'conversation.item.input_audio_transcription.delta', delta: 'tænker på ' });
-      relay.sendMai({ type: 'conversation.item.input_audio_transcription.delta', delta: 'kaffe.' });
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.delta', item_id: 'item_1', content_index: 0, delta: 'Jeg' });
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.intermediate', item_id: 'item_1', content_index: 0, intermediate: ' tænk' });
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.intermediate', item_id: 'item_1', content_index: 0, intermediate: ' tænker på' });
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.intermediate', item_id: 'item_1', content_index: 0, intermediate: '' });
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.delta', item_id: 'item_1', content_index: 0, delta: ' tænker på' });
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.delta', item_id: 'item_1', content_index: 0, delta: ' kaffe.' });
 
       await relay.commitTurn('rt_inter_1');
+      relay.sendMai({ type: 'input_audio_buffer.committed' });
       relay.sendMai({
         type: 'conversation.item.input_audio_transcription.completed',
         transcript: 'Jeg tænker på kaffe.',
@@ -1815,19 +1817,77 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       const deltas = relay.received
         .filter(e => e.type === 'jarvis.voice.input_transcript.delta')
         .map(e => e.delta);
-      expect(deltas).toEqual(['Jeg ', 'tænker på ', 'kaffe.']);
+      expect(deltas).toEqual(['Jeg', ' tænker på', ' kaffe.']);
       expect(deltas.join('')).toBe('Jeg tænker på kaffe.');
 
       const intermediates = relay.received
         .filter(e => e.type === 'jarvis.voice.input_transcript.intermediate')
         .map(e => ({ finalized: e.finalized, intermediate: e.intermediate, transcript: e.transcript }));
       expect(intermediates).toEqual([
-        { finalized: 'Jeg ', intermediate: 'tænk', transcript: 'Jeg tænk' },
-        { finalized: 'Jeg ', intermediate: 'tænker på', transcript: 'Jeg tænker på' },
+        { finalized: 'Jeg', intermediate: ' tænk', transcript: 'Jeg tænk' },
+        { finalized: 'Jeg', intermediate: ' tænker på', transcript: 'Jeg tænker på' },
+        { finalized: 'Jeg', intermediate: '', transcript: 'Jeg' },
       ]);
 
       expect(writes).toHaveLength(1);
       expect(writes[0]?.text).toBe('Jeg tænker på kaffe.');
+    });
+
+    it('waits when response.done requests ask_jarvis before MAI completes, then dispatches exactly one PI call with true owner words on timely completion', async () => {
+      const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+      const piInputs: ConversationAgentInput[] = [];
+      const relay = await startRelay(
+        storeFor('761b', writes),
+        {
+          async *stream(input) {
+            piInputs.push(input);
+            yield 'You have two meetings after lunch.';
+          },
+        },
+      );
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'rt_race_1' });
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append',
+        audio: Buffer.alloc(480, 7).toString('base64'),
+      }));
+      await until(() => relay.maiEvents.some(e => e.type === 'input_audio_buffer.append'), 'audio streamed to MAI');
+
+      // Documented MAI streaming frames arrive before commit, but completed has NOT arrived yet.
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.delta', item_id: 'item_race_1', content_index: 0, delta: 'What is' });
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.intermediate', item_id: 'item_race_1', content_index: 0, intermediate: ' on my' });
+      await relay.commitTurn('rt_race_1');
+
+      // Realtime response.done requests ask_jarvis BEFORE MAI completed arrives -> no PI call or output yet.
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_race_1' } });
+      relay.sendUpstream(completedToolResponse(
+        'call_race_1',
+        VOICE_TOOL_ASK_JARVIS,
+        { request: 'Paraphrased calendar request from Realtime' },
+        'resp_race_1',
+      ));
+      await settle(liveSockets);
+      expect(piInputs).toHaveLength(0);
+      expect(functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_race_1')).toBe(false);
+      expect(writes).toHaveLength(0);
+
+      // Timely id-less MAI committed + completed arrives -> exactly one PI call with true owner words.
+      relay.sendMai({ type: 'input_audio_buffer.committed' });
+      relay.sendMai({
+        type: 'conversation.item.input_audio_transcription.completed',
+        transcript: 'What is on my afternoon calendar?',
+      });
+      await until(
+        () => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_race_1'),
+        'delayed-final ask_jarvis completed after timely MAI transcript',
+      );
+      await settle(liveSockets);
+
+      expect(piInputs).toHaveLength(1);
+      expect(piInputs[0]?.text).toBe('What is on my afternoon calendar?');
+      expect(writes.filter(w => w.role === 'dan')).toHaveLength(1);
+      expect(writes[0]?.text).toBe('What is on my afternoon calendar?');
     });
 
     it('contains MAI provider errors without breaking direct GPT-Realtime speech and meters streamed MAI audio separately', async () => {

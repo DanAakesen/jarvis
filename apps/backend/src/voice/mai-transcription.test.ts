@@ -141,33 +141,34 @@ describe('createMaiTranscriptionClient', () => {
     client.appendAudio(pcmBase64(24000));
     client.commitTurn(turn2);
 
-    // MAI sends id-less committed + finalized deltas + provisional intermediate replacements + completed with independent item_id
+    // MAI sends documented item_id/content_index deltas + intermediate replacements (including leading spaces and empty clear)
+    // followed by id-less input_audio_buffer.committed + id-less completed (Quickstart steps 4-5).
     socket.receive({ type: 'input_audio_buffer.committed' });
-    socket.receive({ type: 'conversation.item.input_audio_transcription.delta', delta: 'Check ' });
-    socket.receive({ type: 'conversation.item.input_audio_transcription.intermediate', delta: 'my cal' });
-    socket.receive({ type: 'conversation.item.input_audio_transcription.intermediate', delta: 'my calendar' });
-    socket.receive({ type: 'conversation.item.input_audio_transcription.delta', delta: 'my calendar ' });
-    socket.receive({ type: 'conversation.item.input_audio_transcription.intermediate', delta: 'tomo' });
+    socket.receive({ type: 'conversation.item.input_audio_transcription.delta', item_id: 'item_1', content_index: 0, delta: 'Check' });
+    socket.receive({ type: 'conversation.item.input_audio_transcription.intermediate', item_id: 'item_1', content_index: 0, intermediate: ' my cal' });
+    socket.receive({ type: 'conversation.item.input_audio_transcription.intermediate', item_id: 'item_1', content_index: 0, intermediate: ' my calendar' });
+    socket.receive({ type: 'conversation.item.input_audio_transcription.intermediate', item_id: 'item_1', content_index: 0, intermediate: '' });
+    socket.receive({ type: 'conversation.item.input_audio_transcription.delta', item_id: 'item_1', content_index: 0, delta: ' my calendar' });
+    socket.receive({ type: 'conversation.item.input_audio_transcription.intermediate', item_id: 'item_1', content_index: 0, intermediate: ' tomo' });
     socket.receive({
       type: 'conversation.item.input_audio_transcription.completed',
-      item_id: 'mai_independent_id_1',
       transcript: 'Check my calendar tomorrow',
     });
 
-    // Turn 2 completes with its own independent item_id (delayed across barge-in)
-    socket.receive({ type: 'input_audio_buffer.committed', item_id: 'mai_independent_id_2' });
+    // Turn 2 completes with id-less committed + id-less completed (delayed across barge-in)
+    socket.receive({ type: 'input_audio_buffer.committed' });
     socket.receive({
       type: 'conversation.item.input_audio_transcription.completed',
-      item_id: 'mai_independent_id_2',
       transcript: 'Actually cancel that',
     });
 
     expect(updates).toEqual([
-      { kind: 'delta', turn: 'owner-turn-1', delta: 'Check ', finalized: 'Check ' },
-      { kind: 'intermediate', turn: 'owner-turn-1', finalized: 'Check ', intermediate: 'my cal', hypothesis: 'Check my cal' },
-      { kind: 'intermediate', turn: 'owner-turn-1', finalized: 'Check ', intermediate: 'my calendar', hypothesis: 'Check my calendar' },
-      { kind: 'delta', turn: 'owner-turn-1', delta: 'my calendar ', finalized: 'Check my calendar ' },
-      { kind: 'intermediate', turn: 'owner-turn-1', finalized: 'Check my calendar ', intermediate: 'tomo', hypothesis: 'Check my calendar tomo' },
+      { kind: 'delta', turn: 'owner-turn-1', delta: 'Check', finalized: 'Check' },
+      { kind: 'intermediate', turn: 'owner-turn-1', finalized: 'Check', intermediate: ' my cal', hypothesis: 'Check my cal' },
+      { kind: 'intermediate', turn: 'owner-turn-1', finalized: 'Check', intermediate: ' my calendar', hypothesis: 'Check my calendar' },
+      { kind: 'intermediate', turn: 'owner-turn-1', finalized: 'Check', intermediate: '', hypothesis: 'Check' },
+      { kind: 'delta', turn: 'owner-turn-1', delta: ' my calendar', finalized: 'Check my calendar' },
+      { kind: 'intermediate', turn: 'owner-turn-1', finalized: 'Check my calendar', intermediate: ' tomo', hypothesis: 'Check my calendar tomo' },
       { kind: 'completed', turn: 'owner-turn-1', transcript: 'Check my calendar tomorrow' },
       { kind: 'completed', turn: 'owner-turn-2', transcript: 'Actually cancel that' },
     ]);
@@ -293,24 +294,23 @@ describe('createMaiTranscriptionClient', () => {
 
     // Turn 1 streams pre-commit delta and commits, then lags while Turn 2 starts streaming pre-commit.
     client.appendAudio(pcmBase64(4800));
-    socket.receive({ type: 'conversation.item.input_audio_transcription.delta', item_id: 'mai_1', delta: 'First ' });
+    socket.receive({ type: 'conversation.item.input_audio_transcription.delta', item_id: 'mai_1', content_index: 0, delta: 'First' });
     expect(client.commitTurn('turn-1')).toBe(true);
-    socket.receive({ type: 'input_audio_buffer.committed', item_id: 'mai_1' });
+    socket.receive({ type: 'input_audio_buffer.committed' });
 
     activeTurn = 'turn-2';
     client.appendAudio(pcmBase64(4800));
-    socket.receive({ type: 'conversation.item.input_audio_transcription.delta', item_id: 'mai_2', delta: 'Second ' });
-    socket.receive({ type: 'conversation.item.input_audio_transcription.intermediate', item_id: 'mai_2', delta: 'turn' });
+    socket.receive({ type: 'conversation.item.input_audio_transcription.delta', item_id: 'mai_2', content_index: 0, delta: 'Second' });
+    socket.receive({ type: 'conversation.item.input_audio_transcription.intermediate', item_id: 'mai_2', content_index: 0, intermediate: ' turn' });
 
-    // Late delta + completion for Turn 1 must stay isolated to Turn 1 without polluting Turn 2.
-    socket.receive({ type: 'conversation.item.input_audio_transcription.delta', item_id: 'mai_1', delta: 'utterance.' });
+    // Late delta + id-less completion for Turn 1 must stay isolated to Turn 1 without polluting Turn 2.
+    socket.receive({ type: 'conversation.item.input_audio_transcription.delta', item_id: 'mai_1', content_index: 0, delta: ' utterance.' });
     socket.receive({
       type: 'conversation.item.input_audio_transcription.completed',
-      item_id: 'mai_1',
       transcript: 'First utterance.',
     });
     // Duplicate/late echo for already-completed mai_1 and unknown item_id must be ignored.
-    socket.receive({ type: 'conversation.item.input_audio_transcription.delta', item_id: 'mai_1', delta: 'echo' });
+    socket.receive({ type: 'conversation.item.input_audio_transcription.delta', item_id: 'mai_1', content_index: 0, delta: ' echo' });
     socket.receive({
       type: 'conversation.item.input_audio_transcription.completed',
       item_id: 'mai_1',
@@ -322,12 +322,11 @@ describe('createMaiTranscriptionClient', () => {
       transcript: 'Stale frame',
     });
 
-    // Turn 2 commits and completes with only Turn 2's words.
+    // Turn 2 commits and completes with only Turn 2's words (id-less committed + completed).
     expect(client.commitTurn('turn-2')).toBe(true);
-    socket.receive({ type: 'input_audio_buffer.committed', item_id: 'mai_2' });
+    socket.receive({ type: 'input_audio_buffer.committed' });
     socket.receive({
       type: 'conversation.item.input_audio_transcription.completed',
-      item_id: 'mai_2',
       transcript: 'Second turn.',
     });
 
@@ -335,8 +334,8 @@ describe('createMaiTranscriptionClient', () => {
       { turn: 'turn-1', transcript: 'First utterance.' },
       { turn: 'turn-2', transcript: 'Second turn.' },
     ]);
-    expect(deltas.find(d => d.turn === 'turn-1' && d.delta === 'utterance.')?.finalizedText).toBe('First utterance.');
-    expect(deltas.find(d => d.turn === 'turn-2' && d.delta === 'Second ')?.finalizedText).toBe('Second ');
+    expect(deltas.find(d => d.turn === 'turn-1' && d.delta === ' utterance.')?.finalizedText).toBe('First utterance.');
+    expect(deltas.find(d => d.turn === 'turn-2' && d.delta === 'Second')?.finalizedText).toBe('Second');
     expect(intermediates).toEqual([{ turn: 'turn-2', hypothesis: 'Second turn' }]);
 
     // Pre-commit barge-in: switching activeTurn from turn-3a to turn-3b before commit resets pre-commit buffer.
