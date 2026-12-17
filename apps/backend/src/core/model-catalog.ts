@@ -544,6 +544,37 @@ export function isRoleModelSupported(
   return reasoningForModel(catalogue, role, model).includes(effort as ReasoningEffort);
 }
 
+export interface PiModelOptions {
+  readonly models: string[];
+  readonly reasoningEffortsByModel: Record<string, string[]>;
+}
+
+/**
+ * Discover live Foundry deployments and reasoning efforts eligible for `jarvis-pi`.
+ * Requires live ARM provider metadata (`source === 'arm'`) and the OpenAI Responses capability
+ * used by Foundry's `microsoft_copilot_preview` prompt agent endpoint. Excludes non-Responses
+ * chat-only, realtime, embedding, transcription, decision, retired, and CLI-only models.
+ */
+export function piModelOptions(catalogue: ModelCatalogue): PiModelOptions | null {
+  if (catalogue.source !== 'arm') return null;
+  const deployments = catalogue.deployments
+    .filter((deployment) =>
+      !isTranscriptionDeployment(deployment) &&
+      !isDecisionDeployment(deployment) &&
+      !retiredAzureModels.has(deployment.model.toLowerCase()) &&
+      deployment.model.toLowerCase() !== advancedCodingModel &&
+      deployment.capabilities.includes('responses') &&
+      !deployment.capabilities.includes('realtime') &&
+      !deployment.capabilities.includes('embeddings') &&
+      deployment.reasoningEfforts.length > 0)
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const models = deployments.map((deployment) => deployment.name);
+  const reasoningEffortsByModel = Object.fromEntries(
+    deployments.map((deployment) => [deployment.name, [...deployment.reasoningEfforts]]),
+  );
+  return { models, reasoningEffortsByModel };
+}
+
 export function transcriptionModels(catalogue: ModelCatalogue): string[] {
   return catalogue.deployments
     .filter((deployment) => isTranscriptionDeployment(deployment))

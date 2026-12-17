@@ -1,4 +1,4 @@
-import { PI_MCP_SERVER_LABEL } from './definition.js';
+import { PI_MCP_SERVER_LABEL, PI_MODEL } from './definition.js';
 import { azureToolPrefix, githubToolPrefix, type RemoteMcpBridge } from './remote-mcp.js';
 import type { PiEvent, PiGateway } from './gateway.js';
 import type { PiUsage } from './pricing.js';
@@ -137,9 +137,10 @@ async function runSmokePart(kit: PiGateway['smokeKit'], conversationId: string, 
     }
     const closedMs = abortedAt === null ? 0 : Math.round(performance.now() - abortedAt);
     const totalMs = Math.round(performance.now() - started);
-    const costDkk = kit.cost(usage);
+    const activeModel = kit.activeModel?.() ?? PI_MODEL;
+    const costDkk = kit.cost(usage, activeModel);
     await kit.recordSmoke({
-      kind: 'smoke', messageId: null, model: 'gpt-6.1-terra', inputTokens: usage.inputTokens, cachedTokens: usage.cachedTokens,
+      kind: 'smoke', messageId: null, model: activeModel, inputTokens: usage.inputTokens, cachedTokens: usage.cachedTokens,
       outputTokens: usage.outputTokens, costDkk, firstTextMs, totalMs, outcome: abortedAt === null ? 'ok' : 'cancelled',
     }, AbortSignal.timeout(10_000)).catch(() => undefined);
     return { firstTextMs, lastTextMs, totalMs, deltas, toolCalls, toolResults, reachCalls, characters: output.length, text: output.slice(0, 200), usage, costDkk,

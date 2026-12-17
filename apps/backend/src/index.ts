@@ -145,6 +145,7 @@ import { createVaultPiContext, formatVaultPrioritiesForRanking, P0_PATH_SEARCH_L
 import { hasCredentialMarker, memoryContainsCredential } from './core/memory-policy.js';
 import { buildPiContext, buildPiEnvironment, buildPiOwnerContext, readFusedRecallContext } from './pi/context.js';
 import { createPiGateway } from './pi/gateway.js';
+import { createPiSettingsService } from './pi/settings.js';
 import { createPiRoutes } from './pi/routes.js';
 import { azureToolPrefix, createRemoteMcpBridge, githubToolPrefix } from './pi/remote-mcp.js';
 import { PI_GITHUB_MCP_URL } from './pi/definition.js';
@@ -729,12 +730,31 @@ try {
         });
       }
     : undefined;
+  const foundryAgentBusy = new Set<string>();
+  const piSettings = config.pi && config.foundryProjectEndpoint && credential
+    ? createPiSettingsService({
+      projectEndpoint: config.foundryProjectEndpoint,
+      agentName: config.pi.agentName,
+      getToken: async (scope, signal) => {
+        const token = await credential.getToken(scope, { abortSignal: signal });
+        if (!token) throw new Error('PI identity unavailable');
+        return token.token;
+      },
+      modelCatalogue,
+      busy: foundryAgentBusy,
+      onChanged: () => {
+        nowEventHub.publish({ type: 'settings_changed' });
+      },
+      log: (event, fields) => logger.info({ msg: event, ...fields }, event),
+    })
+    : undefined;
   const piGateway = config.pi && config.foundryProjectEndpoint && credential && piStore && settingsStore && piActivations
     ? createPiGateway({
       environment: piEnvironment,
       projectEndpoint: config.foundryProjectEndpoint, agentName: config.pi.agentName, owner: config.auth.ownerObjectId,
       monthlyCapDkk: config.pi.monthlyCapDkk, timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
       store: piStore, registry: piRegistry, activations: piActivations,
+      ...(piSettings ? { activeSelection: () => piSettings.activeSelection() } : {}),
       getToken: async (scope, signal) => {
         const token = await credential.getToken(scope, { abortSignal: signal });
         if (!token) throw new Error('PI identity unavailable');
@@ -1585,6 +1605,9 @@ try {
         ...(config.voiceTranscriptionModel ? { transcription: config.voiceTranscriptionModel } : {}),
         ...(microsoftDecisionConfigured ? { decision: effectiveDecisionDeployment, decisionProviderConfigured: true } : {}),
       }),
+      ...(piSettings ? {
+        readActivePiModel: async (signal?: AbortSignal) => (await piSettings.readLiveServing(signal)).model,
+      } : {}),
       client: createArmModelDeploymentClient({
         resourceId: config.foundryAccountResourceId,
         getToken: async (scope, signal) => {
@@ -1956,12 +1979,25 @@ try {
     ...(config.foundryProjectEndpoint && credential ? { foundryAgentAdmin: createFoundryAgentAdmin({
       projectEndpoint: config.foundryProjectEndpoint,
       managedAgents: [config.pi?.agentName].filter((name): name is string => Boolean(name)),
+      busy: foundryAgentBusy,
+      ...(piSettings ? {
+        onActivate: (activated) => {
+          if (activated.agent === config.pi?.agentName && activated.model && activated.reasoningEffort) {
+            piSettings.observeActiveSelection({
+              model: activated.model,
+              effort: activated.reasoningEffort,
+              version: activated.version,
+            });
+          }
+        },
+      } : {}),
       getToken: async (scope, signal) => {
         const token = await credential.getToken(scope, { abortSignal: signal });
         if (!token) throw new Error('Foundry identity unavailable');
         return token.token;
       },
     }) } : {}),
+    ...(piSettings ? { piSettings } : {}),
     ...(modelDeploymentWorkflow ? { modelDeploymentWorkflow } : {}),
     ...(approvalInterpreter ? { approvalInterpreter } : {}),
     ...(decisionsAvailable ? { reflexClassifier } : {}),
@@ -2341,6 +2377,11 @@ try {
       if (xStatus) stream.start();
     });
     app.addHook('onClose', async () => { await Promise.all([stopStream(), delivery.stop()]); liveXContext.clear(); });
+  }
+  if (piSettings) {
+    app.addHook('onReady', async () => {
+      void piSettings.syncFromFoundry(AbortSignal.timeout(15_000));
+    });
   }
   const billingSubscription = process.env['JARVIS_BILLING_SUBSCRIPTION'];
   const billingGroup = process.env['JARVIS_BILLING_RESOURCE_GROUP'];

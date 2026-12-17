@@ -991,6 +991,7 @@ interface ModelDeploymentWorkflowOptions {
   readonly settings: SettingsStore;
   readonly client: ModelDeploymentClient;
   readonly readRuntimeAssignments?: () => RuntimeModelAssignments;
+  readonly readActivePiModel?: (signal?: AbortSignal) => Promise<string | null>;
   readonly confirm: <T>(
     actionKind: 'model_deployment',
     summary: string,
@@ -1432,6 +1433,8 @@ async function readDeploymentUsage(
   settingsStore: SettingsStore,
   catalogue?: ModelCatalogue,
   runtimeAssignments?: RuntimeModelAssignments,
+  readActivePiModel?: (signal?: AbortSignal) => Promise<string | null>,
+  signal?: AbortSignal,
 ): Promise<DeploymentUsageSnapshot> {
   let rawValues: Record<string, unknown>;
   try {
@@ -1477,6 +1480,17 @@ async function readDeploymentUsage(
   const effectiveDecision = runtimeAssignments?.decision?.trim() ||
     (effective.decisions.provider === 'microsoft' ? microsoftDecisionDeployment : undefined);
   if (effectiveDecision) recordActiveRole(effectiveDecision, 'decision');
+  if (readActivePiModel) {
+    let activePiModel: string | null;
+    try {
+      activePiModel = await readActivePiModel(signal);
+    } catch {
+      throw new ModelDeploymentError(503, 'Live PI model selection is unavailable.', 'unavailable');
+    }
+    if (typeof activePiModel === 'string' && activePiModel.trim()) {
+      recordActiveRole(activePiModel, 'pi');
+    }
+  }
   const activeRolesByName = new Map<string, readonly string[]>();
   for (const [key, roles] of rolesByName) {
     activeRolesByName.set(key, [...roles]);
@@ -1488,8 +1502,10 @@ async function readProtectedDeploymentNames(
   settingsStore: SettingsStore,
   catalogue?: ModelCatalogue,
   runtimeAssignments?: RuntimeModelAssignments,
+  readActivePiModel?: (signal?: AbortSignal) => Promise<string | null>,
+  signal?: AbortSignal,
 ): Promise<ReadonlySet<string>> {
-  return (await readDeploymentUsage(settingsStore, catalogue, runtimeAssignments)).protectedNames;
+  return (await readDeploymentUsage(settingsStore, catalogue, runtimeAssignments, readActivePiModel, signal)).protectedNames;
 }
 
 function requireUnusedDeploymentFromCatalogue(
@@ -1537,6 +1553,7 @@ export function createModelDeploymentWorkflow({
   settings,
   client,
   readRuntimeAssignments,
+  readActivePiModel,
   confirm,
   onChanged,
   sleep = defaultSleep,
@@ -1835,7 +1852,13 @@ export function createModelDeploymentWorkflow({
       };
     });
 
-    const usage = await readDeploymentUsage(settings, undefined, readRuntimeAssignments?.()).catch(() => undefined);
+    const usage = await readDeploymentUsage(
+      settings,
+      undefined,
+      readRuntimeAssignments?.(),
+      readActivePiModel,
+      signal,
+    ).catch(() => undefined);
     const deployments: DeploymentOptionExisting[] = [...context.deployments]
       .sort((a, b) => a.name.localeCompare(b.name))
       .map((deployment) => {
@@ -2560,13 +2583,25 @@ export function createModelDeploymentWorkflow({
 
     if (!supportsAccountDiscovery) {
       const initialCatalogue = await catalogue.read();
-      const initialProtected = await readProtectedDeploymentNames(settings, initialCatalogue, readRuntimeAssignments?.());
+      const initialProtected = await readProtectedDeploymentNames(
+        settings,
+        initialCatalogue,
+        readRuntimeAssignments?.(),
+        readActivePiModel,
+        signal,
+      );
       const snapshot = requireUnusedDeploymentFromCatalogue(initialCatalogue, initialProtected, name);
       const summary = `Delete deployment ${snapshot.name} (model ${snapshot.model}, version ${snapshot.version}, SKU ${snapshot.sku}, capacity ${snapshot.capacity}).`;
       return start(snapshot.name, summary, signal, async () => {
         catalogue.invalidate?.();
         const currentCatalogue = await catalogue.read();
-        const currentProtected = await readProtectedDeploymentNames(settings, currentCatalogue, readRuntimeAssignments?.());
+        const currentProtected = await readProtectedDeploymentNames(
+          settings,
+          currentCatalogue,
+          readRuntimeAssignments?.(),
+          readActivePiModel,
+          signal,
+        );
         const liveCurrent = requireUnusedDeploymentFromCatalogue(currentCatalogue, currentProtected, snapshot.name);
         if (catalogueDeploymentDrifted(snapshot, liveCurrent)) {
           throw new ModelDeploymentError(
@@ -2586,7 +2621,13 @@ export function createModelDeploymentWorkflow({
     const initialDeployments = await client.listDeployments!(signal).catch(() => {
       throw new ModelDeploymentError(503, 'Live Foundry deployments are unavailable.', 'unavailable');
     });
-    const initialProtected = await readProtectedDeploymentNames(settings, undefined, readRuntimeAssignments?.());
+    const initialProtected = await readProtectedDeploymentNames(
+      settings,
+      undefined,
+      readRuntimeAssignments?.(),
+      readActivePiModel,
+      signal,
+    );
     const snapshot = requireUnusedDeploymentRecord(initialDeployments, initialProtected, name);
     const summary = `Delete deployment ${snapshot.name} (model ${snapshot.model}, version ${snapshot.version}, SKU ${snapshot.sku}, capacity ${snapshot.capacity}).`;
 
@@ -2594,7 +2635,13 @@ export function createModelDeploymentWorkflow({
       const currentDeployments = await client.listDeployments!(signal).catch(() => {
         throw new ModelDeploymentError(503, 'Live Foundry deployments are unavailable.', 'unavailable');
       });
-      const currentProtected = await readProtectedDeploymentNames(settings, undefined, readRuntimeAssignments?.());
+      const currentProtected = await readProtectedDeploymentNames(
+        settings,
+        undefined,
+        readRuntimeAssignments?.(),
+        readActivePiModel,
+        signal,
+      );
       const liveCurrent = requireUnusedDeploymentRecord(currentDeployments, currentProtected, snapshot.name);
       if (deploymentDrifted(snapshot, liveCurrent)) {
         throw new ModelDeploymentError(

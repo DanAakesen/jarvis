@@ -6,13 +6,14 @@ import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from 
 import { capabilityIndex } from './capability-index.js';
 import {
   appearanceBuiltInThemeAccents, appearanceBuiltInThemeIds, appearanceClearableKeys, appearanceDefaults, appearanceFieldRegistry, appearanceFieldSchemas, appearanceOrbPresets,
-  calendarSettingsSchema, homeLocationSettingsSchema, isAppearanceFieldValue, isCodexReasoningEffort, isModelCatalogue, isValidAppearanceThemeId, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
+  calendarSettingsSchema, homeLocationSettingsSchema, isAppearanceFieldValue, isCodexReasoningEffort, isModelCatalogue, isPiSettings, isPiSettingsUpdate, isValidAppearanceThemeId, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
   memorySettingsBounds, memorySettingsSchema,
   timeoutSettingsBounds, timeoutSettingsSchema,
 } from '@jarvis/contracts';
 import type {
   AppearancePreferences, CalendarSettings, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, TimeoutSettings,
 } from '@jarvis/contracts';
+import { PiSettingsError } from '../pi/settings.js';
 import { recordWorkMirrorEmailChange, validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
 import {
   defaultRoleModels, fallbackModelCatalogue, isCompatibleVoiceDeployment, isDecisionDeployment, isRoleModelSupported,
@@ -1329,6 +1330,55 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     if (!app.settingsStore?.readXUsage) return reply.code(503).send({ error: 'Usage unavailable' });
     const month = new Date().toISOString().slice(0, 7);
     return { month, watches: await app.settingsStore.readXUsage(month) };
+  });
+
+  app.get('/settings/pi', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    if (!app.piSettings) {
+      return reply.code(503).send({ error: 'PI settings are unavailable.' });
+    }
+    try {
+      const payload = await app.piSettings.read();
+      if (!isPiSettings(payload)) {
+        return reply.code(503).send({ error: 'PI settings are unavailable.' });
+      }
+      return payload;
+    } catch (error) {
+      if (error instanceof PiSettingsError) {
+        return reply.code(error.statusCode).send({ error: error.message });
+      }
+      request.log.warn('pi.settings_read_failed');
+      return reply.code(503).send({ error: 'PI settings are unavailable.' });
+    }
+  });
+
+  app.patch('/settings/pi', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    if (!app.piSettings) {
+      return reply.code(503).send({ error: 'PI settings are unavailable.' });
+    }
+    if (!isPiSettingsUpdate(request.body)) {
+      return reply.code(400).send({ error: 'Provide model, reasoningEffort, and expectedVersion.' });
+    }
+    try {
+      const payload = await app.piSettings.update(request.body);
+      if (!isPiSettings(payload)) {
+        return reply.code(503).send({ error: 'PI settings verification failed.' });
+      }
+      return payload;
+    } catch (error) {
+      if (error instanceof PiSettingsError) {
+        return reply.code(error.statusCode).send({ error: error.message });
+      }
+      request.log.warn('pi.settings_update_failed');
+      return reply.code(503).send({ error: 'PI settings update failed.' });
+    }
   });
 
   app.get('/settings/appearance', async (request, reply) => {

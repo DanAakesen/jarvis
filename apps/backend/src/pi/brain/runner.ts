@@ -202,7 +202,7 @@ interface WatchContext {
 
 export interface BrainOptions {
   readonly queue: EventQueueStore;
-  readonly gateway: Pick<PiGateway, 'runBrain'>;
+  readonly gateway: Pick<PiGateway, 'runBrain'> & Partial<Pick<PiGateway, 'activeModel'>>;
   readonly proactive: Pick<ProactiveStore, 'settings' | 'spend' | 'runs' | 'items'> & Partial<Pick<ProactiveStore, 'sources'>>;
   readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns' | 'recentOutreach' | 'recordTurnDelivery'>>;
   readonly comms: BrainComms;
@@ -721,7 +721,7 @@ export function createBrain(options: BrainOptions) {
         ...input,
         policyRevision: proactiveSettingsRevision(settings),
         worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
-        continuationObservedDkk: piCostDkk(observed),
+        continuationObservedDkk: piCostDkk(observed, options.gateway.activeModel?.()),
       });
       if (!topUp.allowed) {
         log('info', { reason: topUp.reason ?? 'continuation_budget_exhausted', continuation: true });

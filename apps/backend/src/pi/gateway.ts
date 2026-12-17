@@ -137,6 +137,8 @@ export interface PiGatewayOptions {
   readonly capabilityNote?: () => PiCapabilityNote;
   /** Shared owner-scoped Chat/Voice greeting briefing and cross-surface conversational continuity. */
   readonly greetingContinuity?: Pick<OwnerGreetingContinuity, 'readLocalState' | 'buildPiTurnNotes' | 'recordPiReply'>;
+  /** Synchronous reader for the active PI model and reasoning effort; never performs per-turn provider I/O. */
+  readonly activeSelection?: () => { readonly model: string; readonly effort: string };
 }
 
 export interface PiBrainRunResult {
@@ -213,6 +215,7 @@ export interface PiGateway extends ConversationAgent {
   /** Never spends when over the cap or after failures: it then returns `skipped` instead of calling the model. */
   warm(signal: AbortSignal): Promise<PiWarmResult>;
   status(signal: AbortSignal): Promise<PiStatus>;
+  activeModel?(): string;
   setCapabilityNote?(read: () => PiCapabilityNote): void;
   /** Low-level streaming used by the deploy smoke; it never touches the owner's conversation. */
   readonly smokeKit: {
@@ -222,7 +225,8 @@ export interface PiGateway extends ConversationAgent {
     closeGrant(turn: string): void;
     recordSmoke(turn: PiTurnRecord, signal: AbortSignal): Promise<void>;
     format(turn: string, text: string, channel?: 'voice' | 'environment'): string;
-    cost(usage: PiUsage): number;
+    cost(usage: PiUsage, model?: string): number;
+    activeModel?(): string;
     now(): Date;
   };
 }
@@ -1235,11 +1239,13 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     return 'read';
   }
 
+  const activeSelection = () => options.activeSelection?.() ?? { model: PI_MODEL, effort: PI_REASONING_EFFORT };
+
   async function record(turn: PiTurnRecord, usage: PiUsage | undefined, eventId: string): Promise<void> {
     const signal = AbortSignal.timeout(10_000);
     await options.store.recordTurn(turn, signal).catch(() => log('pi.turn_record_failed', { kind: turn.kind }));
     if (usage && (usage.inputTokens > 0 || usage.outputTokens > 0)) {
-      await options.recordUsage?.({ model: PI_MODEL, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, eventId })
+      await options.recordUsage?.({ model: turn.model, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, eventId })
         .catch(() => log('pi.usage_record_failed', { kind: turn.kind }));
     }
   }
@@ -1307,10 +1313,11 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         throw error;
       } finally {
         lastTurnEnd = { outcome, at: performance.now() };
+        const active = activeSelection();
         const billed = usage ?? (modelStarted ? { inputTokens: ESTIMATED_PROMPT_TOKENS, cachedTokens: 0, outputTokens: 1 } : undefined);
         await record({
-          kind: 'warm', messageId: null, model: PI_MODEL, inputTokens: billed?.inputTokens ?? 0, cachedTokens: billed?.cachedTokens ?? 0,
-          outputTokens: billed?.outputTokens ?? 0, costDkk: billed ? piCostDkk(billed) : 0, firstTextMs,
+          kind: 'warm', messageId: null, model: active.model, inputTokens: billed?.inputTokens ?? 0, cachedTokens: billed?.cachedTokens ?? 0,
+          outputTokens: billed?.outputTokens ?? 0, costDkk: billed ? piCostDkk(billed, active.model) : 0, firstTextMs,
           totalMs: Math.round(performance.now() - started), outcome,
         }, billed, `pi:warm:${now().getTime()}`);
       }
@@ -1602,10 +1609,12 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         ? options.activations.failed(grant, now(), AbortSignal.timeout(10_000))
           .catch(() => log('pi.situation_stale_failed', { activationId: grant?.activation?.id ?? '' }))
         : null;
+      const active = activeSelection();
+      const billedCostDkk = billed ? piCostDkk(billed, active.model) : 0;
       await record({
-        kind: 'chat', messageId: /^[1-9]\d{0,18}$/u.test(input.messageId) ? input.messageId : null, model: PI_MODEL,
+        kind: 'chat', messageId: /^[1-9]\d{0,18}$/u.test(input.messageId) ? input.messageId : null, model: active.model,
         inputTokens: billed?.inputTokens ?? 0, cachedTokens: billed?.cachedTokens ?? 0, outputTokens: billed?.outputTokens ?? 0,
-        costDkk: billed ? piCostDkk(billed) : 0, firstTextMs, totalMs, outcome,
+        costDkk: billedCostDkk, firstTextMs, totalMs, outcome,
         ...(grant?.activation ? {
           activationId: grant.activation.id,
           activationType: grant.activation.type,
@@ -1629,8 +1638,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       }
       log('pi.turn', {
         ...(input.requestId ? { reqId: input.requestId } : {}),
-        channel: input.channel ?? 'chat', configuredModel: PI_MODEL, outcome, firstTextMs, totalMs, ...(billed ?? {}),
-        estimated: usage === undefined && billed !== undefined, costDkk: billed ? piCostDkk(billed) : 0,
+        channel: input.channel ?? 'chat', configuredModel: active.model, configuredEffort: active.effort, outcome, firstTextMs, totalMs, ...(billed ?? {}),
+        estimated: usage === undefined && billed !== undefined, costDkk: billedCostDkk,
         activationId: grant?.activation?.id ?? null,
         rounds, clientItems, nativeCalls,
         ...(contextAttachmentEvaluated ? { contextAttached, contextResent, ...(conversationPrefix ? { sessionPrefix: conversationPrefix } : {}) } : {}),
@@ -1749,10 +1758,11 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         .catch(() => log('pi.situation_stale_failed', { activationId: grant?.activation?.id ?? '' }));
     }
     // As for chat: a wake that reached the model without a usage report is charged at an estimate, so the stop cannot be dodged.
+    const active = activeSelection();
     const billed = usage ?? spend.estimate();
-    const costDkk = billed ? piCostDkk(billed) : 0;
+    const costDkk = billed ? piCostDkk(billed, active.model) : 0;
     if (!rehearsal) await record({
-      kind: 'brain', messageId: null, model: PI_MODEL, inputTokens: billed?.inputTokens ?? 0, cachedTokens: billed?.cachedTokens ?? 0,
+      kind: 'brain', messageId: null, model: active.model, inputTokens: billed?.inputTokens ?? 0, cachedTokens: billed?.cachedTokens ?? 0,
       outputTokens: billed?.outputTokens ?? 0, costDkk, firstTextMs, totalMs, outcome,
       ...(grant?.activation ? {
         activationId: grant.activation.id,
@@ -1771,6 +1781,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       } : {}),
     }, billed, `pi:brain:${input.runId}`);
     const fields = {
+      configuredModel: active.model, configuredEffort: active.effort,
       stage: trace.stage, round: trace.round, attempt: trace.attempt, headersReceived: trace.headersReceived,
       ...(trace.firstEventMs !== null ? { firstEventMs: trace.firstEventMs } : {}),
       sawModelActivity: trace.sawModelActivity || (requests?.count ?? 0) > 0,
@@ -1815,9 +1826,10 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       const row = byKind[allTurnKinds.indexOf(kind)]!;
       return { turns: row.turns, costDkk: Number(row.costDkk.toFixed(4)) };
     };
+    const active = activeSelection();
     return {
       enabled: !exhausted, reason: exhausted ? 'budget_exhausted' : null,
-      agent: { name: options.agentName, model: PI_MODEL, effort: PI_REASONING_EFFORT },
+      agent: { name: options.agentName, model: active.model, effort: active.effort },
       month: {
         spentDkk: Number(spent.costDkk.toFixed(4)), capDkk: options.monthlyCapDkk, turns: spent.turns,
         remainingDkk: Number(Math.max(0, options.monthlyCapDkk - spent.costDkk).toFixed(4)),
@@ -1833,6 +1845,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
 
   return {
     stream, warm, status, runBrain, rehearseBrain,
+    activeModel: () => activeSelection().model,
     setCapabilityNote(read) { capabilityNote = read; },
     smokeKit: {
       async withConversation(signal, run) {
@@ -1849,6 +1862,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         ...(channel === 'voice' ? { notes: [voiceChannelNote] } : channel === 'environment' && options.environment ? { notes: [options.environment] } : {}),
       }),
       cost: piCostDkk,
+      activeModel: () => activeSelection().model,
       now,
     },
   };
