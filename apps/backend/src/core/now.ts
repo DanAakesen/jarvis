@@ -337,7 +337,29 @@ data: ${JSON.stringify(frame.data)}
 `);
         return true;
       }) : undefined;
-    closeWorkspace = () => { detachBrowser?.(); detachPc?.(); workspaceConnection.close(); };
+    // Optional contextual Jarvis UI navigation SSE transport for negotiated iPhone/Windows clients.
+    const uiNavSessionHeader = typeof request.headers['x-jarvis-ui-session'] === 'string'
+      ? request.headers['x-jarvis-ui-session'].trim()
+      : '';
+    const uiNavDeviceHeader = typeof request.headers['x-jarvis-ui-device'] === 'string'
+      ? request.headers['x-jarvis-ui-device'].trim()
+      : '';
+    const detachUiNavigation = uiNavSessionHeader && uiNavDeviceHeader
+      ? app.uiNavigation.attachTransport(principal.objectId, uiNavSessionHeader, uiNavDeviceHeader, (frame) => {
+        if (closed || response.destroyed || response.writableEnded || response.writableLength > 512 * 1024) return false;
+        const sseEvent = frame.kind === 'command'
+          ? { event: 'ui-navigation-command' as const, data: frame.command }
+          : { event: 'ui-navigation-cancel' as const, data: frame.cancel };
+        if (!isNowSseEvent(sseEvent, viewValidation)) return false;
+        return writeSseEvent(response, sseEvent);
+      })
+      : undefined;
+    closeWorkspace = () => {
+      detachUiNavigation?.();
+      detachBrowser?.();
+      detachPc?.();
+      workspaceConnection.close();
+    };
     const trustedBlobHost = viewValidation.trustedBlobHost;
     const ready: Extract<NowSseEvent, { event: 'workspace-ready' }>['data'] = {
       sessionId: workspaceConnection.sessionId,

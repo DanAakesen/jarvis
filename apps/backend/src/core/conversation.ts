@@ -752,7 +752,11 @@ return {
         app.chatBlocks.discard(sessionId);
         const sharedScreenMessages = new Set<string>();
         const windowsMessages = new Set<string>();
+        const uiNavigationMessages = new Set<string>();
         const nativeResultMessages = new Set<string>([userMessage.id]);
+        const uiNavigationSessionHeader = typeof request.headers['x-jarvis-ui-session'] === 'string'
+          ? request.headers['x-jarvis-ui-session'].trim()
+          : '';
         try {
           // Chat goes straight to PI with zero blanket Decision pre-classification; PI explicitly calls control_windows on
           // authenticated Windows turns when a Windows app or shared-browser control action is needed.
@@ -843,6 +847,11 @@ return {
                 if (turnWindowsOrigin && piRequested) {
                   bindWindowsTurn(turnMessageId, turnWindowsOrigin, request);
                   windowsMessages.add(turnMessageId);
+                }
+                if (uiNavigationSessionHeader && piRequested && request.principal) {
+                  if (app.uiNavigation.bindChatTurn(request.principal.objectId, turnMessageId, uiNavigationSessionHeader)) {
+                    uiNavigationMessages.add(turnMessageId);
+                  }
                 }
                 if (piRequested && request.sharedScreenContext) {
                   // The PI agent calls its tools in requests of their own; they find the shared page by this message.
@@ -1114,6 +1123,9 @@ return {
           for (const id of nativeResultMessages) app.nativeResults?.discardTurn(app.ownerObjectId, id);
           for (const id of sharedScreenMessages) forgetSharedScreen(id);
           for (const id of windowsMessages) releaseWindowsTurn(id);
+          if (request.principal) {
+            for (const id of uiNavigationMessages) app.uiNavigation.unbindChatTurn(request.principal.objectId, id);
+          }
           if (activeTurns.get(sessionId) === activeTurn) activeTurns.delete(sessionId);
           if (!activityFinished) publishActivity(controller.signal.aborted ? 'interrupted' : 'ended');
         }

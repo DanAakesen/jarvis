@@ -156,6 +156,9 @@ export const coreGroup: GroupFactory = (context) => {
     control_windows: [
       { label: 'refuse unbound non-Windows turn fail-closed', arguments: { request: 'Open settings' }, expect: 'refused' },
     ],
+    navigate_jarvis_ui: [
+      { label: 'refuse unbound non-negotiated UI turn fail-closed', arguments: { request: 'Open Health' }, expect: 'refused' },
+    ],
     workspace_command: [
       { label: 'navigate to a settings section', arguments: { commandId: 'nav-settings', operation: 'navigate', page: 'settings', section: 'appearance' } },
       { label: 'navigate to the home page', arguments: { commandId: 'nav-home', operation: 'navigate', page: 'home' } },

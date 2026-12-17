@@ -119,6 +119,22 @@ export const controlWindowsTool: RegisteredTool = {
       throw new DOMException('Aborted', 'AbortError');
     }
 
+    const turnClaim = request.server.uiNavigation.claimTurnExecution(
+      request.server.ownerObjectId,
+      messageId,
+      'control_windows',
+    );
+    if (!turnClaim.allowed) {
+      return {
+        ok: false,
+        status: 'refused',
+        reason: `turn_already_owned_by_${turnClaim.existingOwner}`,
+        dispatched: false,
+        alreadyExecuted: true,
+        message: `Not run: this turn already executed via ${turnClaim.existingOwner}. Nothing new was changed.`,
+      };
+    }
+
     const { action, outcome, replayed } = await runWindowsChatControl(
       ownerRequest,
       classifier,

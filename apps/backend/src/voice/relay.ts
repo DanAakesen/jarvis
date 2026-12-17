@@ -23,9 +23,10 @@ import {
   toRealtimeVoiceSettings,
   type ResolvedVoiceSettings,
 } from './settings.js';
-import { isVoiceSettingsScope } from '@jarvis/contracts';
+import { isVoiceSettingsScope, uiNavigationCancelReasons, type UiNavigationCancelReason } from '@jarvis/contracts';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import type { OwnerGreetingContinuity } from '../pi/greeting-continuity.js';
+import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
 import {
   rememberFastPathAnswer,
   startWindowsVoiceFastPath,
@@ -52,6 +53,7 @@ import {
   VOICE_SAMPLE_RATE,
   VOICE_TOOL_ASK_JARVIS,
   VOICE_TOOL_CONTROL_WINDOWS,
+  VOICE_TOOL_NAVIGATE_JARVIS_UI,
   VoiceTerminationStateMachine,
   type CompletedResponseFunctionCallEntry,
   type VoiceConnectionFactory,
@@ -325,6 +327,8 @@ function registerVoiceRoute(
       : (transcriptionModel.trim() || undefined);
     const limits = createSessionLimits();
     const activityId = randomUUID();
+    const uiNavSessionId = activityId;
+    const ownerObjectId = request.principal.objectId;
     let upstream: WebSocket | undefined;
     let maiTranscription: MaiTranscriptionClient<InputGroup> | undefined;
     let maiUsageSeq = 0;
@@ -550,17 +554,19 @@ function registerVoiceRoute(
     const syncRealtimeSessionConfig = (force = false): void => {
       if (!sessionCreated || controller.signal.aborted || !termination.isActive) return;
       const windowsControlAvailable = Boolean(windowsOrigin);
+      const uiNavigationAvailable = app.uiNavigation.hasBoundSession(ownerObjectId, uiNavSessionId);
       const proactiveText = latestProactiveContext?.trim();
       const proactiveRevision = proactiveText
         ? createHash('sha256').update(proactiveText).digest('hex').slice(0, 16)
         : 'none';
-      const key = `${carPlay ? 'carplay' : 'std'}:${windowsControlAvailable ? 'win' : 'nowin'}:${proactiveRevision}`;
+      const key = `${carPlay ? 'carplay' : 'std'}:${windowsControlAvailable ? 'win' : 'nowin'}:${uiNavigationAvailable ? 'uinav' : 'nouinav'}:${proactiveRevision}`;
       if (!force && key === lastSessionConfigKey) return;
       lastSessionConfigKey = key;
       const options = {
         language,
         carPlay,
         windowsControlAvailable,
+        uiNavigationAvailable,
         voiceSettings: toRealtimeVoiceSettings(resolvedVoiceSettings.effective),
         ...(proactiveText ? { proactiveContext: proactiveText } : {}),
       };
@@ -570,6 +576,85 @@ function registerVoiceRoute(
       } else {
         sendUpstreamRaw(buildRealtimeSessionMutableUpdate(options));
       }
+    };
+
+    const receiveUiNavigationClientEvent = (event: Record<string, unknown>): boolean => {
+      if (event.type === 'jarvis.ui_navigation.capability') {
+        const result = app.uiNavigation.registerSession(ownerObjectId, uiNavSessionId, event.capability, (frame) => {
+          if (browser.readyState !== WebSocket.OPEN || controller.signal.aborted || !termination.isActive) return false;
+          if (frame.kind === 'command') {
+            sendClient({ type: 'jarvis.ui_navigation.command', command: frame.command });
+          } else {
+            sendClient({ type: 'jarvis.ui_navigation.cancel', cancel: frame.cancel });
+          }
+          return true;
+        });
+        if (!result.ok) {
+          sendClient({ type: 'jarvis.ui_navigation.error', reason: result.reason });
+          return true;
+        }
+        sendClient({
+          type: 'jarvis.ui_navigation.ready',
+          sessionId: uiNavSessionId,
+          deviceInstanceId: result.session.deviceInstanceId,
+          version: result.session.capability.version,
+        });
+        syncRealtimeSessionConfig();
+        return true;
+      }
+      if (event.type === 'jarvis.ui_navigation.context') {
+        const raw = event.context;
+        if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+          sendClient({ type: 'jarvis.ui_navigation.error', reason: 'invalid_context_snapshot' });
+          return true;
+        }
+        const candidate = raw as Record<string, unknown>;
+        if (candidate.sessionId !== undefined && candidate.sessionId !== uiNavSessionId) {
+          sendClient({ type: 'jarvis.ui_navigation.error', reason: 'session_mismatch' });
+          return true;
+        }
+        const result = app.uiNavigation.publishContext(ownerObjectId, { ...candidate, sessionId: uiNavSessionId });
+        if (!result.ok) {
+          sendClient({ type: 'jarvis.ui_navigation.error', reason: result.reason });
+          return true;
+        }
+        sendClient({
+          type: 'jarvis.ui_navigation.context.ack',
+          sessionId: uiNavSessionId,
+          revision: result.snapshot.revision,
+          sequence: result.snapshot.sequence,
+          expiresAt: new Date(result.snapshot.expiresAtMs).toISOString(),
+        });
+        return true;
+      }
+      if (event.type === 'jarvis.ui_navigation.receipt') {
+        const raw = event.receipt;
+        if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+          sendClient({ type: 'jarvis.ui_navigation.error', reason: 'invalid_receipt' });
+          return true;
+        }
+        const candidate = raw as Record<string, unknown>;
+        if (candidate.sessionId !== undefined && candidate.sessionId !== uiNavSessionId) {
+          sendClient({ type: 'jarvis.ui_navigation.error', reason: 'session_mismatch' });
+          return true;
+        }
+        const ack = app.uiNavigation.acknowledgeReceipt(ownerObjectId, { ...candidate, sessionId: uiNavSessionId });
+        if (!ack.ok) {
+          sendClient({ type: 'jarvis.ui_navigation.error', reason: ack.reason });
+        }
+        return true;
+      }
+      if (event.type === 'jarvis.ui_navigation.cancel') {
+        const rawReason = event.reason;
+        const reason: UiNavigationCancelReason = typeof rawReason === 'string' &&
+          (uiNavigationCancelReasons as readonly string[]).includes(rawReason)
+          ? rawReason as UiNavigationCancelReason
+          : 'manual_navigation';
+        const turnId = typeof event.turnId === 'string' && event.turnId.trim() ? event.turnId.trim() : undefined;
+        app.uiNavigation.cancelPendingForSession(ownerObjectId, uiNavSessionId, reason, turnId);
+        return true;
+      }
+      return false;
     };
 
     const enqueueResponseCreate = (send: () => void): void => {
@@ -1231,10 +1316,15 @@ function registerVoiceRoute(
       const primaryCallId = batch.slots[0]!.entry.callId;
       const validSlots = batch.slots.filter(slot => slot.entry.valid);
       const windowsSlots = validSlots.filter(slot => slot.entry.name === VOICE_TOOL_CONTROL_WINDOWS);
+      const uiNavSlots = validSlots.filter(slot => slot.entry.name === VOICE_TOOL_NAVIGATE_JARVIS_UI);
       const piSlots = validSlots.filter(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS);
 
-      // Refuse mixed or multiple desktop-mutation batches safely without executing any action.
-      if (windowsSlots.length > 1 || (windowsSlots.length >= 1 && piSlots.length >= 1)) {
+      // Enforce one execution owner per turn across Windows control, Jarvis UI navigation, and PI.
+      const mixedOrMultipleControl = windowsSlots.length > 1 ||
+        uiNavSlots.length > 1 ||
+        (windowsSlots.length >= 1 && (piSlots.length >= 1 || uiNavSlots.length >= 1)) ||
+        (uiNavSlots.length >= 1 && piSlots.length >= 1);
+      if (mixedOrMultipleControl) {
         for (const slot of batch.slots) {
           sendFunctionCallOutputOnce(slot, {
             ok: false,
@@ -1264,7 +1354,11 @@ function registerVoiceRoute(
           });
           continue;
         }
-        if (call.name !== VOICE_TOOL_CONTROL_WINDOWS && call.name !== VOICE_TOOL_ASK_JARVIS) {
+        if (
+          call.name !== VOICE_TOOL_CONTROL_WINDOWS &&
+          call.name !== VOICE_TOOL_ASK_JARVIS &&
+          call.name !== VOICE_TOOL_NAVIGATE_JARVIS_UI
+        ) {
           sendFunctionCallOutputOnce(slot, {
             ok: false,
             error: `Unsupported voice tool: ${call.name}`,
@@ -1291,7 +1385,53 @@ function registerVoiceRoute(
           return;
         }
 
+        if (call.name === VOICE_TOOL_NAVIGATE_JARVIS_UI) {
+          if (!app.uiNavigation.hasBoundSession(owner, uiNavSessionId)) {
+            sendFunctionCallOutputOnce(slot, {
+              ok: false,
+              outcome: 'unsupported',
+              saved: false,
+              message: 'Contextual UI navigation is not enabled on this Jarvis client session. Nothing was changed.',
+            });
+            continue;
+          }
+          emitToolState('started', call.callId);
+          slot.dispatched = true;
+          slot.effectSent = true;
+          try {
+            const navResult = await executeUiNavigationToolRequest({
+              app,
+              ownerId: owner,
+              sessionId: uiNavSessionId,
+              turnId: ownerGroup.id,
+              rawInput: { request: actualSpeech },
+              signal,
+              decisionProvider: app.uiNavigationDecisionProvider,
+            });
+            if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
+              return;
+            }
+            sendFunctionCallOutputOnce(slot, {
+              ...navResult,
+              ...(navResult.outcome === 'unverified' ? { outcomeUnknown: true, doNotRetry: true } : {}),
+            });
+          } finally {
+            app.uiNavigation.clearPinnedSnapshot(owner, ownerGroup.id);
+            emitToolState('finished', call.callId);
+          }
+          continue;
+        }
+
         if (call.name === VOICE_TOOL_CONTROL_WINDOWS) {
+          const claim = app.uiNavigation.claimTurnExecution(owner, ownerGroup.id, 'control_windows');
+          if (!claim.allowed) {
+            sendFunctionCallOutputOnce(slot, {
+              ok: false,
+              status: 'refused_ambiguous',
+              message: `Skipped Windows control because this turn is already owned by ${claim.existingOwner}.`,
+            });
+            continue;
+          }
           if (!dispatchOrigin) {
             log.info({ callId: call.callId, outcome: 'unbound_surface', language }, 'voice.control_windows_denied');
             sendFunctionCallOutputOnce(slot, {
@@ -1366,6 +1506,15 @@ function registerVoiceRoute(
         }
 
         // VOICE_TOOL_ASK_JARVIS — direct PI path (zero Jev) using Dan's actual spoken words plus bounded preceding Voice context.
+        const piClaim = app.uiNavigation.claimTurnExecution(owner, ownerGroup.id, 'ask_jarvis');
+        if (!piClaim.allowed) {
+          sendFunctionCallOutputOnce(slot, {
+            ok: false,
+            status: 'refused_ambiguous',
+            message: `Skipped ask_jarvis because this turn is already owned by ${piClaim.existingOwner}.`,
+          });
+          continue;
+        }
         const startedAt = clock.now();
         const proactivePromise = refreshProactiveContext();
         void proactivePromise.catch(() => {});
@@ -1605,6 +1754,14 @@ function registerVoiceRoute(
         } else {
           newInputGroup(itemId);
         }
+        if (app.uiNavigation.hasBoundSession(ownerObjectId, uiNavSessionId)) {
+          if (allowInterrupt) {
+            app.uiNavigation.cancelPendingForSession(ownerObjectId, uiNavSessionId, 'barge_in');
+          }
+          if (currentInput) {
+            app.uiNavigation.pinUtteranceSnapshot(ownerObjectId, uiNavSessionId, currentInput.id);
+          }
+        }
         limits.touch();
         refreshActivity('speech_started');
         return;
@@ -1826,6 +1983,7 @@ function registerVoiceRoute(
       pendingToolResumeOwner = undefined;
       activeToolBatch?.controller.abort();
       activeToolBatch = undefined;
+      app.uiNavigation.unregisterSession(ownerObjectId, uiNavSessionId, 'disconnected');
       piTurns.cancel();
       finishRunningTools();
       startupGreeting.cancelPendingSend();
@@ -2028,6 +2186,7 @@ function registerVoiceRoute(
         receiveWindowsContext(event);
         return;
       }
+      if (receiveUiNavigationClientEvent(event)) return;
       if (windowsVision.receive(event)) return;
       if (!windowsOrigin && iphoneVision?.receive(event)) return;
       if (event.type === 'jarvis.camera.state' && event.on === true ||

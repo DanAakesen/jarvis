@@ -64,6 +64,8 @@ import type { GitHubIssueClient } from './github/issues.js';
 import { recordIssueTaskProgress } from './factory/issues.js';
 import { WorkspaceCommandBroker } from './core/workspace-commands.js';
 import { WindowsAppDecisionTurnLedger } from './core/windows-app-decision-adapter.js';
+import { UiNavigationBroker } from './ui-navigation/index.js';
+import type { DecisionResolver } from './core/decision-provider.js';
 import type { AppleMapsServer } from './core/apple-maps-server.js';
 import type { WorkspaceHtmlArtifactStore } from './database/workspace-html-artifact-store.js';
 import type { ConversationAttachmentStore } from './database/conversation-attachment-store.js';
@@ -175,6 +177,10 @@ export interface BuildAppOptions {
   readonly workspaceCommands?: WorkspaceCommandBroker;
   /** Shared per-app turn ledger for once-only Windows v2 fast-path dispatch across Chat and Voice (#2563). */
   readonly windowsAppTurnLedger?: WindowsAppDecisionTurnLedger;
+  /** Contextual Jarvis UI navigation broker for iPhone and Windows sessions (#2611). */
+  readonly uiNavigation?: UiNavigationBroker;
+  /** Optional single-attempt Decision provider for ambiguous UI navigation disambiguation (#2611). */
+  readonly uiNavigationDecisionProvider?: DecisionResolver;
   /** Canonical IANA time zone for owner-relative date resolution (defaults to config.googleTimeZone ?? 'Europe/Copenhagen'). */
   readonly ownerTimeZone?: string;
   /** Shared PI monthly budget settings resolver/editor for `/settings/pi-budget` and PI admission/status. */
@@ -253,6 +259,8 @@ declare module 'fastify' {
     reconcileFactoryDelivery: (mapping: GithubWebhookMapping) => Promise<void>;
     workspaceCommands: WorkspaceCommandBroker;
     windowsAppTurnLedger: WindowsAppDecisionTurnLedger;
+    uiNavigation: UiNavigationBroker;
+    uiNavigationDecisionProvider: DecisionResolver | undefined;
     ownerTimeZone: string;
     appleMapsServer: AppleMapsServer | null;
     workspaceHtmlArtifacts: NonNullable<BuildAppOptions['workspaceHtmlArtifacts']> | null;
@@ -438,6 +446,9 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorate('workspaceCommands', workspaceCommands);
   // Each Windows internal-browser frame is logged by fixed kind and outcome only (#2553).
   workspaceCommands.windowsBrowser.log ??= app.log;
+  const uiNavigation = options.uiNavigation ?? new UiNavigationBroker({ logger: app.log });
+  app.decorate('uiNavigation', uiNavigation);
+  app.decorate('uiNavigationDecisionProvider', options.uiNavigationDecisionProvider);
   app.decorate('appleMapsServer', options.appleMapsServer ?? null);
   app.decorate('workspaceHtmlArtifacts', options.workspaceHtmlArtifacts ?? null);
   app.addHook('onClose', async () => { workspaceCommands.dispose(); });

@@ -2,7 +2,13 @@ import { Writable } from 'node:stream';
 import pino from 'pino';
 import type { Contracts } from 'applicationinsights';
 import type { BackendConfig } from './config.js';
-import { systemSmokeCheckIds, urgentSpacingBypassReasons } from '@jarvis/contracts';
+import {
+  systemSmokeCheckIds,
+  uiNavigationCommands,
+  uiNavigationPlatforms,
+  uiNavigationReceiptOutcomes,
+  urgentSpacingBypassReasons,
+} from '@jarvis/contracts';
 import { safeSmokeReason } from './system-status.js';
 import { sanitizeManagedProviderCause } from './managed-provider-cause.js';
 import { voiceStages, voiceTimeoutStages, voiceEventTypes } from './voice/diagnostics.js';
@@ -123,7 +129,7 @@ const events = new Set([
   'vault.title_backfill',
   'inbox.write', 'inbox.tool', 'inbox.index_unavailable', 'inbox.triage', 'inbox.nudge',
   'pc_act.step', 'browser_do.verification_failed', 'browser_do.opened_unverified', 'browser_do.open_receipt',
-  'browser_do.fast_open', 'reflex.decision', 'windows_browser.operation', 'voice.windows_context',
+  'browser_do.fast_open', 'reflex.decision', 'windows_browser.operation', 'ui_navigation.command', 'voice.windows_context',
   'voice.control_timing',
   'voice.proactive_context_unavailable', 'voice.credential_refresh_failed',
   'vision.watch', 'visual.path', 'health.meal_estimate',
@@ -339,6 +345,16 @@ function safeBoardDuration(value: unknown): value is number {
 }
 
 function safeFields(input: Record<string, unknown>, historical = false): Record<string, unknown> {
+  // One contextual Jarvis UI navigation command (#2611): closed platform, action, outcome, decision flag, and elapsed ms only.
+  if (input.msg === 'ui_navigation.command') {
+    const fields: Record<string, unknown> = {};
+    if ((uiNavigationPlatforms as readonly string[]).includes(String(input.platform))) fields.platform = input.platform;
+    if ((uiNavigationCommands as readonly string[]).includes(String(input.action))) fields.action = input.action;
+    if ((uiNavigationReceiptOutcomes as readonly string[]).includes(String(input.outcome))) fields.outcome = input.outcome;
+    if (typeof input.decisionCalled === 'boolean') fields.decisionCalled = input.decisionCalled;
+    if (Number.isSafeInteger(input.ms) && Number(input.ms) >= 0 && Number(input.ms) <= 600_000) fields.ms = input.ms;
+    return fields;
+  }
   // One Windows internal-browser frame (#2553): its fixed kind, how it ended and how long it took, so a receipt that never
   // came (timeout) is told apart from a refusal; never its tab, address, grant or page.
   if (input.msg === 'windows_browser.operation') {

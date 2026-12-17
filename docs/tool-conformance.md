@@ -21,16 +21,16 @@ and when this file no longer matches the registry.
 
 | What | Count |
 | --- | ---: |
-| Registered tools | 174 |
-| Visible to chat and voice | 160 |
+| Registered tools | 175 |
+| Visible to chat and voice | 161 |
 | Visible only in an activation turn (situation tools) | 4 |
 | Visible only to a background wake | 4 |
 | Legacy confirmation endpoints (HTTP only, not advertised) | 6 |
-| Static contract ok | 174 |
-| Discoverable, top 3 | 168 |
+| Static contract ok | 175 |
+| Discoverable, top 3 | 169 |
 | Discoverable, listed (callable by name) | 0 |
 | Callable: ok | 165 |
-| Callable: refusal | 1 |
+| Callable: refusal | 2 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
 | Callable: not advertised (legacy) | 6 |
@@ -53,8 +53,8 @@ and when this file no longer matches the registry.
 | 11 | `health_saved_food` | 489 | 489 | 686 |
 | 12 | `health_nutrition_history` | 447 | 447 | 686 |
 | 13 | `message_dan` | 444 | 444 | 880 |
-| 14 | `health_query` | 391 | 391 | 1182 |
-| 15 | `calendar_create_events` | 349 | 349 | 447 |
+| 14 | `navigate_jarvis_ui` | 409 | 409 | 526 |
+| 15 | `health_query` | 391 | 391 | 1182 |
 
 Schemas above the ceiling, each with a ratchet (they may not grow):
 
@@ -167,6 +167,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `memory_remember` | notes | chat and voice | action | ok | "remember that I prefer my coffee black" (en, #1) | ok (3 calls) | 85 |  |
 | `memory_search` | notes | chat and voice | read | ok | "what do you remember about my sister" (en, #2) | ok (2 calls) | 35 |  |
 | `message_dan` | pi | background wake | action | ok | "The server attaches the source link and routes it to the selected Inb…" (derived, #1) | ok | 444 |  |
+| `navigate_jarvis_ui` | core | chat and voice | action | ok | "navigate Jarvis UI and open the second visible item" (en, #1) | refusal | 409 | "Jarvis UI navigation is only available on an authenticated bound foreground Jarvis app se…" |
 | `owner_reminders` | notes | chat and voice | unclassified | ok | "remind me in 20 minutes to call mum" (en, #1) | ok (6 calls, 1 typed refusals or failures proven) | 1305 |  |
 | `pause_task` | factory | chat and voice | action | ok | "pause task 5" (en, #1) | ok | 39 |  |
 | `pc_act` | pc | chat and voice | action | ok | "click the Run button in VS Code" (en, #2) | ok (2 calls) | 35 |  |
@@ -219,7 +220,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `stop_watching_for` | pc | chat and voice | action | ok | "stop looking through the camera" (en, #1) | ok (2 calls) | 29 |  |
 | `update_html_view` | workspace | chat and voice | action | ok | "Edit a saved HTML visual after reading it with read_html_view" (derived, #2) | ok | 149 |  |
 | `update_profile` | core | chat and voice | action | ok | "Update Jarvis Soul and/or Dan About me during an interactive Dan turn" (derived, #1) | ok (2 calls) | 67 |  |
-| `update_project` | factory | chat and voice | action | ok | "Update the name, description, or defaults of an active Software Facto…" (derived, #1) | ok (2 calls) | 270 |  |
+| `update_project` | factory | chat and voice | action | ok | "Update the name, description, or defaults of an active Software Facto…" (derived, #1) | ok (2 calls) | 265 |  |
 | `update_settings` | core | chat and voice | action | ok | "change my settings" (en, #2) | ok (4 calls) | 33 |  |
 | `vault_delete` | notes | chat and voice | action | ok | "delete my old shopping note" (en, #1) | ok | 34 |  |
 | `vault_read` | notes | chat and voice | unclassified | ok | "read my garden plan note" (en, #1) | ok | 34 |  |

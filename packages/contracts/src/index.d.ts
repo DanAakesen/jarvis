@@ -1734,9 +1734,9 @@ export type UiNavigationPlatform = 'ios' | 'windows';
 export const uiNavigationPlatforms: readonly UiNavigationPlatform[];
 export type UiNavigationRoute =
   | 'home' | 'chat' | 'voice' | 'agenda' | 'calendar' | 'notes' | 'tasks' | 'health' | 'inbox' | 'factory' | 'status'
-  | 'settings' | 'settings.voice' | 'settings.calendar' | 'settings.proactive' | 'settings.priority'
-  | 'settings.pi_budget' | 'settings.briefings' | 'settings.x_allowance' | 'settings.factory'
-  | 'pi.watches' | 'pi.spending' | 'pi.quiet' | 'memory.summary' | 'reminders' | 'usage.azure' | 'usage.github' | 'outreach';
+  | 'settings' | 'settings/voice' | 'settings/calendar' | 'settings/proactive' | 'settings/priority'
+  | 'settings/pi-budget' | 'settings/briefings' | 'settings/x-allowance' | 'settings/factory'
+  | 'pi/watches' | 'pi/spending' | 'pi/quiet' | 'memory/summary' | 'reminders' | 'usage/azure' | 'usage/github' | 'outreach';
 export const uiNavigationRoutes: readonly UiNavigationRoute[];
 export type UiNavigationCommandAction =
   | 'navigate' | 'back' | 'select_item' | 'open_item' | 'filter' | 'set_range' | 'sort' | 'set_view' | 'fill_draft';
