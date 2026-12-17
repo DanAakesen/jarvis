@@ -13,6 +13,7 @@ import {
 import { safeSmokeReason } from './system-status.js';
 import { sanitizeManagedProviderCause } from './managed-provider-cause.js';
 import { voiceStages, voiceTimeoutStages, voiceEventTypes } from './voice/diagnostics.js';
+import { MAI_FAILURE_CAUSES } from './voice/mai-transcription.js';
 import { WINDOWS_VOICE_CONTROL_TIMING_OUTCOMES } from './voice/windows-control-timing.js';
 import { brainGatewayStages, brainLogReasons, brainTickOutcomes, isBrainFailureDetail, reflectionFailureReasons, vaultMapOutcomes, wakeRefusals } from './pi/brain/outcomes.js';
 import { safeRateLimitMessages } from './pi/rate-limit.js';
@@ -153,6 +154,7 @@ const events = new Set([
   'voice.tool_budget_probe',
   'voice.delegation_received', 'voice.owner_group_persisted', 'voice.did_not_catch', 'voice.pi_turn_started',
   'voice.activity_published',
+  'voice.mai_transcription_failed', 'phone.mai_transcription_failed', 'voice.mai_credential_refresh_failed',
   'credentials.codex_renewal', 'dispatcher.start_failed',
   'tool.invalid_arguments', 'tool.execution_failed', 'decision.provider_unavailable', 'approval.interpreted',
   'foundry.json_completion_failed',
@@ -1408,6 +1410,35 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (typeof input.decision === 'string' && reconciliationDecisions.has(input.decision)) {
       fields.decision = input.decision;
     }
+  }
+  if (input.msg === 'voice.mai_transcription_failed' || input.msg === 'phone.mai_transcription_failed' ||
+      input.msg === 'voice.mai_credential_refresh_failed') {
+    // The speech sidecar's failure position and counters only: no transcript, token, URL or provider message.
+    if (['token', 'connect', 'configure', 'ready', 'wait'].includes(String(input.stage))) fields.stage = input.stage;
+    if (typeof input.cause === 'string' && (MAI_FAILURE_CAUSES as readonly string[]).includes(input.cause)) {
+      fields.cause = input.cause;
+    }
+    if (['finalized', 'failed', 'timeout', 'unavailable', 'aborted'].includes(String(input.waitOutcome))) {
+      fields.waitOutcome = input.waitOutcome;
+    }
+    if (typeof input.httpStatus === 'number' && Number.isInteger(input.httpStatus) &&
+        input.httpStatus >= 100 && input.httpStatus <= 599) fields.httpStatus = input.httpStatus;
+    if (typeof input.closeCode === 'number' && Number.isInteger(input.closeCode) &&
+        input.closeCode >= 1000 && input.closeCode <= 4999) fields.closeCode = input.closeCode;
+    for (const key of [
+      'attempts', 'elapsedMs', 'appendsSent', 'appendsQueued', 'commitsSent', 'commitAcks', 'finalsReceived',
+      'finalsUnmatched', 'pendingCommits', 'groupsBound', 'groupsCommitted', 'groupsFinalized', 'groupsFailed',
+      'toolWaits', 'dispatches',
+    ]) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 100_000_000) {
+        fields[key] = value;
+      }
+    }
+    for (const key of ['sessionCreated', 'sessionUpdated', 'audioSent', 'retryable']) {
+      if (typeof input[key] === 'boolean') fields[key] = input[key];
+    }
+    if (input.language === 'da' || input.language === 'en') fields.language = input.language;
   }
   if (input.msg === 'voice.upstream_closed' && typeof input.events === 'string' &&
       /^[a-z_.,]{0,400}$/.test(input.events)) {

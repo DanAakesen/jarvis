@@ -1193,13 +1193,42 @@ function registerVoiceRoute(
       }
     };
 
+    type MaiWaitOutcome = 'finalized' | 'failed' | 'timeout' | 'unavailable' | 'aborted';
+    const maiCounters = { groupsBound: 0, groupsCommitted: 0, groupsFinalized: 0, groupsFailed: 0, toolWaits: 0, dispatches: 0 };
+    let lastMaiWaitOutcome: MaiWaitOutcome | undefined;
+    let maiUnavailableNoticeSent = false;
+    let maiTranscriptionFailedOnce = false;
+    // Said once instead of listening silently; no voice request can run without Dan's actual transcript.
+    const announceMaiUnavailable = (): boolean => {
+      if (!maiTranscriptionFailedOnce || maiUnavailableNoticeSent) return false;
+      maiUnavailableNoticeSent = sendAnnouncement(
+        "Speech recognition isn't available right now, so I can't act on voice requests. Nothing was changed.",
+        'status',
+      );
+      return maiUnavailableNoticeSent;
+    };
     const waitForFinalTranscription = (group: InputGroup, signal: AbortSignal): Promise<boolean> => {
-      if (group.transcriptionFailed) return Promise.resolve(false);
-      if (group.transcriptionFinalized) return Promise.resolve(Boolean(group.text.trim()));
-      if (maiTranscription && !maiTranscription.isAvailable()) return Promise.resolve(false);
-      if (signal.aborted) return Promise.resolve(false);
+      maiCounters.toolWaits += 1;
+      if (group.transcriptionFailed) {
+        lastMaiWaitOutcome = 'failed';
+        return Promise.resolve(false);
+      }
+      if (group.transcriptionFinalized) {
+        const finalized = Boolean(group.text.trim());
+        lastMaiWaitOutcome = finalized ? 'finalized' : 'failed';
+        return Promise.resolve(finalized);
+      }
+      if (maiTranscription && !maiTranscription.isAvailable()) {
+        lastMaiWaitOutcome = 'unavailable';
+        return Promise.resolve(false);
+      }
+      if (signal.aborted) {
+        lastMaiWaitOutcome = 'aborted';
+        return Promise.resolve(false);
+      }
       return new Promise<boolean>((resolve) => {
         let settled = false;
+        let timedOut = false;
         const done = () => {
           if (settled) return;
           settled = true;
@@ -1207,9 +1236,17 @@ function registerVoiceRoute(
           signal.removeEventListener('abort', done);
           const idx = group.transcriptionWaiters.indexOf(done);
           if (idx >= 0) group.transcriptionWaiters.splice(idx, 1);
-          resolve(group.transcriptionFinalized && !group.transcriptionFailed && Boolean(group.text.trim()));
+          const finalized = group.transcriptionFinalized && !group.transcriptionFailed && Boolean(group.text.trim());
+          lastMaiWaitOutcome = finalized ? 'finalized'
+            : group.transcriptionFailed ? 'failed'
+              : timedOut ? 'timeout'
+                : signal.aborted ? 'aborted' : 'failed';
+          resolve(finalized);
         };
-        const timer = clock.setTimeout(done, TOOL_TRANSCRIPT_WAIT_MS);
+        const timer = clock.setTimeout(() => {
+          timedOut = true;
+          done();
+        }, TOOL_TRANSCRIPT_WAIT_MS);
         timer.unref();
         group.transcriptionWaiters.push(done);
         signal.addEventListener('abort', done, { once: true });
@@ -1325,6 +1362,7 @@ function registerVoiceRoute(
           const trimmed = transcript.trim();
           group.text = trimmed;
           group.transcriptionFinalized = true;
+          if (trimmed) maiCounters.groupsFinalized += 1;
           group.lastDeltaAt = clock.now();
           wakeTranscriptionWaiters(group);
           if (!trimmed) return;
@@ -1337,9 +1375,31 @@ function registerVoiceRoute(
             closeSession(1011, 'Voice turn could not be saved');
           });
         },
-        onFailed: ({ reason, pendingTurns }) => {
+        onFailed: ({ reason, pendingTurns, diagnostics }) => {
           recordMaiAudioUsage();
-          log.warn({ failure: reason, deployment: effectiveTranscriptionModel, language }, 'voice.mai_transcription_failed');
+          maiCounters.groupsFailed += pendingTurns.filter((turn) => !turn.transcriptionFinalized).length;
+          log.warn({
+            stage: diagnostics.stage,
+            cause: reason,
+            ...(diagnostics.httpStatus !== undefined ? { httpStatus: diagnostics.httpStatus } : {}),
+            ...(diagnostics.closeCode !== undefined ? { closeCode: diagnostics.closeCode } : {}),
+            attempts: diagnostics.attempts,
+            elapsedMs: diagnostics.elapsedMs,
+            sessionCreated: diagnostics.sessionCreated,
+            sessionUpdated: diagnostics.sessionUpdated,
+            audioSent: diagnostics.audioSent,
+            retryable: diagnostics.retryable,
+            appendsSent: diagnostics.appendsSent,
+            appendsQueued: diagnostics.appendsQueued,
+            commitsSent: diagnostics.commitsSent,
+            commitAcks: diagnostics.commitAcks,
+            finalsReceived: diagnostics.finalsReceived,
+            finalsUnmatched: diagnostics.finalsUnmatched,
+            pendingCommits: diagnostics.pendingCommits,
+            ...maiCounters,
+            ...(lastMaiWaitOutcome ? { waitOutcome: lastMaiWaitOutcome } : {}),
+            language,
+          }, 'voice.mai_transcription_failed');
           for (const turn of pendingTurns) {
             if (!turn.transcriptionFinalized) {
               turn.transcriptionFailed = true;
@@ -1350,6 +1410,9 @@ function registerVoiceRoute(
             currentInput.transcriptionFailed = true;
             wakeTranscriptionWaiters(currentInput);
           }
+          // Say it once instead of listening silently; no voice request can run without Dan's actual transcript.
+          maiTranscriptionFailedOnce = true;
+          announceMaiUnavailable();
         },
       });
     }
@@ -1368,9 +1431,11 @@ function registerVoiceRoute(
         group = newInputGroup(validItemId);
       }
       group.committed = true;
+      maiCounters.groupsBound += 1;
       enqueueUnansweredInput(group);
       if (currentInput === group) currentInput = undefined;
       const committedToMai = maiTranscription?.commitTurn(group) ?? false;
+      if (committedToMai) maiCounters.groupsCommitted += 1;
       if (!committedToMai && !group.transcriptionFinalized) {
         group.transcriptionFailed = true;
         wakeTranscriptionWaiters(group);
@@ -1509,13 +1574,24 @@ function registerVoiceRoute(
         }
         const actualSpeech = hasFinalSpeech ? ownerGroup.text.trim() : '';
         if (!actualSpeech) {
-          sendFunctionCallOutputOnce(slot, {
-            ok: false,
-            status: 'transcription_unavailable',
-            message: 'I did not capture your spoken words clearly enough to run that. Please say it again.',
-          });
+          const recognitionDown = ownerGroup.transcriptionFailed || maiTranscription?.isAvailable() === false;
+          sendFunctionCallOutputOnce(slot, recognitionDown
+            ? {
+              ok: false,
+              status: 'transcription_unavailable',
+              unavailable: true,
+              doNotRetry: true,
+              actionTaken: false,
+              message: 'Speech recognition is unavailable, so nothing was done. Tell Dan plainly that you could not act on his request. Do not say it was done.',
+            }
+            : {
+              ok: false,
+              status: 'transcription_unavailable',
+              message: 'I did not capture your spoken words clearly enough to run that. Please say it again.',
+            });
           continue;
         }
+        maiCounters.dispatches += 1;
         const message = await persistOwnerGroup(ownerGroup, 'tool_call');
         if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
           return;
@@ -1913,7 +1989,10 @@ function registerVoiceRoute(
             );
           }
           const flushedStatus = statusAnnouncer?.flush() ?? false;
-          if (flushedStatus || statusAnnouncer?.hasPending()) {
+          if (maiTranscriptionFailedOnce && !maiUnavailableNoticeSent && !flushedStatus) {
+            startupGreeting.cancel();
+            announceMaiUnavailable();
+          } else if (flushedStatus || statusAnnouncer?.hasPending()) {
             startupGreeting.cancel();
           } else {
             startupGreeting.onSessionStarted(sessionId);
@@ -2598,8 +2677,9 @@ export function createVoiceRelayModule(options: VoiceRelayOptions): BackendModul
       });
       credentialCache.warm();
       const transcriptionCredentialCache = options.connectTranscription
-        ? createVoiceCredentialCache(options.getToken, MAI_TRANSCRIPTION_SCOPE, (error) => {
-          app.log.warn({ failure: safeFailure(error) }, 'voice.mai_credential_refresh_failed');
+        ? createVoiceCredentialCache(options.getToken, MAI_TRANSCRIPTION_SCOPE, () => {
+          // The provider's error text is never logged; the position and cause are enough to find the failing hop.
+          app.log.warn({ stage: 'token', cause: 'mai_token_unavailable' }, 'voice.mai_credential_refresh_failed');
         })
         : undefined;
       transcriptionCredentialCache?.warm();

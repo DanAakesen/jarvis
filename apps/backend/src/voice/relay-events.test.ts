@@ -1,3 +1,4 @@
+import { createServer as createHttpServer } from 'node:http';
 import { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -2203,6 +2204,134 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         'jarvis:Morning Dan.',
         'jarvis:Could you repeat that?',
       ]);
+    });
+
+    describe('MAI sidecar startup failures and final-only dispatch (#2611)', () => {
+      const failureLogs = (logs: string[]) => logs
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+        .filter(record => record.msg === 'voice.mai_transcription_failed');
+
+      async function rejectingMaiServer(statusLine: string) {
+        const server = createHttpServer();
+        server.on('upgrade', (_request, socket) => {
+          socket.end(`HTTP/1.1 ${statusLine}\r\nContent-Length: 0\r\n\r\n`);
+        });
+        await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+        cleanups.push(() => new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }));
+        return `ws://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      }
+
+      it('reports a safe numeric handshake failure, says so once, and never dispatches or claims action when MAI is down before any audio', async () => {
+        const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+        const piInputs: ConversationAgentInput[] = [];
+        const logs: string[] = [];
+        const rejectingUrl = await rejectingMaiServer('404 Not Found');
+        const relay = await startRelay(
+          storeFor('2611a', writes),
+          { async *stream(input) { piInputs.push(input); yield 'must not run'; } },
+          logs,
+          { connectTranscription: () => new WebSocket(rejectingUrl) },
+        );
+
+        await until(() => failureLogs(logs).length === 1, 'registered MAI failure log');
+        const [failure] = failureLogs(logs);
+        expect(failure).toMatchObject({
+          stage: 'connect', cause: 'mai_handshake_rejected', httpStatus: 404, attempts: 1,
+          sessionCreated: false, sessionUpdated: false, audioSent: false, appendsSent: 0, commitsSent: 0,
+        });
+        expect(JSON.stringify(failure)).not.toMatch(/token|Bearer|Not Found/i);
+
+        // The notice is spoken exactly once, in the Realtime session that stays alive.
+        await until(
+          () => relay.upstreamEvents.some(e => e.type === 'response.create'),
+          'one-time unavailability notice',
+        );
+        const notices = relay.upstreamEvents.filter(e => e.type === 'response.create');
+        expect(notices).toHaveLength(1);
+        expect(JSON.stringify(notices[0])).toContain("Speech recognition isn't available");
+
+        // Dan's speech reaches Realtime, the model asks for ask_jarvis, and nothing runs without a real final.
+        relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+        relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'rt_down_1' });
+        relay.sendUpstream({ type: 'input_audio_buffer.committed', item_id: 'rt_down_1' });
+        relay.sendUpstream(completedToolResponse('call_down_1', VOICE_TOOL_ASK_JARVIS, { request: 'Cancel my meeting' }));
+        await until(
+          () => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_down_1'),
+          'truthful unavailable tool output',
+        );
+        expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_down_1')?.payload).toMatchObject({
+          ok: false, status: 'transcription_unavailable', unavailable: true, doNotRetry: true, actionTaken: false,
+        });
+        expect(piInputs).toHaveLength(0);
+        expect(writes.filter(w => w.role === 'dan')).toHaveLength(0);
+        expect(relay.received.some(e => e.type === 'jarvis.session.failed')).toBe(false);
+        expect(relay.received.some(e => e.type === 'jarvis.voice.input_transcript.completed')).toBe(false);
+      });
+
+      it('does not dispatch when MAI is healthy but never delivers an owner final, even with a model paraphrase', async () => {
+        const piInputs: ConversationAgentInput[] = [];
+        const logs: string[] = [];
+        const relay = await startRelay(
+          storeFor('2611b'),
+          { async *stream(input) { piInputs.push(input); yield 'must not run'; } },
+          logs,
+        );
+        relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+        relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'rt_nofinal_1' });
+        await relay.commitTurn('rt_nofinal_1');
+        relay.sendMai({ type: 'input_audio_buffer.committed' });
+        // A partial delta is never an owner final.
+        relay.sendMai({ type: 'conversation.item.input_audio_transcription.delta', delta: 'Delete everything' });
+        relay.sendUpstream(completedToolResponse('call_nofinal_1', VOICE_TOOL_ASK_JARVIS, { request: 'Delete everything' }));
+        await until(
+          () => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_nofinal_1'),
+          'timed-out tool output',
+        );
+        expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_nofinal_1')?.payload).toMatchObject({
+          ok: false, status: 'transcription_unavailable',
+        });
+        expect(piInputs).toHaveLength(0);
+        expect(failureLogs(logs)).toHaveLength(0);
+      });
+
+      it('dispatches exactly once per owner final over the 24 kHz path and binds each tool call to its own turn', async () => {
+        const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+        const piInputs: ConversationAgentInput[] = [];
+        const relay = await startRelay(
+          storeFor('2611c', writes),
+          { async *stream(input) { piInputs.push(input); yield `Done: ${input.text}`; } },
+        );
+        relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+
+        const halfSecond24k = Buffer.alloc(24_000, 3).toString('base64');
+        relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'rt_ok_1' });
+        await relay.commitTurn('rt_ok_1', halfSecond24k);
+        expect(relay.maiEvents.find(e => e.type === 'input_audio_buffer.append')).toMatchObject({ audio: halfSecond24k });
+        relay.sendMai({ type: 'input_audio_buffer.committed' });
+        relay.sendMai({
+          type: 'conversation.item.input_audio_transcription.completed',
+          transcript: 'Move my dentist to Friday',
+        });
+        relay.sendUpstream({ type: 'response.created', response: { id: 'resp_ok_1' } });
+        relay.sendUpstream(completedToolResponse('call_ok_1', VOICE_TOOL_ASK_JARVIS, { request: 'paraphrase one' }, 'resp_ok_1'));
+        await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_ok_1'), 'first dispatch output');
+
+        relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'rt_ok_2' });
+        await relay.commitTurn('rt_ok_2', halfSecond24k);
+        relay.sendMai({ type: 'input_audio_buffer.committed' });
+        relay.sendMai({
+          type: 'conversation.item.input_audio_transcription.completed',
+          transcript: 'And remind me at five',
+        });
+        relay.sendUpstream({ type: 'response.created', response: { id: 'resp_ok_2' } });
+        relay.sendUpstream(completedToolResponse('call_ok_2', VOICE_TOOL_ASK_JARVIS, { request: 'paraphrase two' }, 'resp_ok_2'));
+        await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_ok_2'), 'second dispatch output');
+
+        expect(piInputs.map(input => input.text)).toEqual(['Move my dentist to Friday', 'And remind me at five']);
+        expect(writes.filter(w => w.role === 'dan').map(w => w.text))
+          .toEqual(['Move my dentist to Friday', 'And remind me at five']);
+        expect(JSON.stringify(piInputs)).not.toContain('paraphrase');
+      });
     });
 
     it('reports explicit uncertainEffect/doNotRetry on Voice control_windows post-dispatch failure instead of returning empty', async () => {
