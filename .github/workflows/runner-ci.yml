@@ -21,8 +21,17 @@ jobs:
         run: |
           docker run --rm jarvis-runner:local sh -ec 'test "$(id -u)" != 0; python --version; node --version; npm --version; gh version; copilot --version; codex --version; codex-acp --version; pwsh --version'
           docker run --rm jarvis-runner-dotnet:local dotnet --version
-      - name: Verify the packaged Codex ACP model and reasoning selections offline
-        run: docker run --rm --network none -i -w /opt/cli jarvis-runner:local node --input-type=module < runner/tools/check-codex-acp.mjs
+      - name: Run Codex model discovery unit tests
+        run: docker run --rm --network none -v "$PWD/runner/tools:/src:ro" jarvis-runner:local node --test /src/discover-codex-models.test.mjs
+      - name: Verify the packaged Codex catalogue and every advertised model/effort offline on both images
+        run: |
+          docker run --rm --network none jarvis-runner:local test -s /opt/cli/codex-models.json
+          docker run --rm --network none jarvis-runner-dotnet:local test -s /opt/cli/codex-models.json
+          docker run --rm --network none jarvis-runner:local cat /opt/cli/codex-models.json > "$RUNNER_TEMP/base-codex-models.json"
+          docker run --rm --network none jarvis-runner-dotnet:local cat /opt/cli/codex-models.json > "$RUNNER_TEMP/dotnet-codex-models.json"
+          cmp -s "$RUNNER_TEMP/base-codex-models.json" "$RUNNER_TEMP/dotnet-codex-models.json"
+          docker run --rm --network none -i -w /opt/cli jarvis-runner:local node --input-type=module < runner/tools/check-codex-acp.mjs
+          docker run --rm --network none -i -w /opt/cli jarvis-runner-dotnet:local node --input-type=module < runner/tools/check-codex-acp.mjs
       - name: Serve the invocation API from the image
         run: |
           docker run --detach --name runner-smoke --publish 8088:8088 jarvis-runner:local

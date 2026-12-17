@@ -1,4 +1,4 @@
-import { modelRoles, reasoningEfforts } from '@jarvis/contracts';
+import { isCodexReasoningEffort, modelRoles, reasoningEfforts, type ModelRole } from '@jarvis/contracts';
 import {
   CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS,
 } from './capability-instructions.js';
@@ -35,9 +35,12 @@ function safeText(value: unknown, maximum: number): value is string {
     !hasControlCharacters(value, true);
 }
 
-function validRoleSettings(value: unknown): boolean {
+function validRoleSettings(role: ModelRole, value: unknown): boolean {
   if (!isRecord(value) || Object.keys(value).length !== 2 ||
       typeof value.model !== 'string' || !value.model.trim() || value.model.length > 128) return false;
+  if (role === 'codex') {
+    return value.reasoningEffort === 'default' || isCodexReasoningEffort(value.reasoningEffort);
+  }
   return reasoningEfforts.includes(value.reasoningEffort as typeof reasoningEfforts[number]);
 }
 
@@ -45,7 +48,7 @@ function validAgentSettings(value: unknown): boolean {
   if (!isRecord(value)) return false;
   const roles = value.roles;
   if (!isRecord(roles) || Object.keys(roles).length !== modelRoles.length ||
-      modelRoles.some((role) => !validRoleSettings(roles[role]))) return false;
+      modelRoles.some((role) => !validRoleSettings(role, roles[role]))) return false;
 
   const chat = roles.chat;
   if (!isRecord(chat)) return false;

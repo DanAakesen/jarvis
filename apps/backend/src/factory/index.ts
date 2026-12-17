@@ -4,6 +4,15 @@ import type { BackendModule } from '../modules.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { about } from '../core/tool-receipt.js';
 import { readSettings } from '../core/settings.js';
+import {
+  advancedCodingModel,
+  defaultRoleModels,
+  fallbackModelCatalogue,
+  readCatalogueWithCodex,
+  taskModelOptionsForAgent,
+  taskReasoningOptionsForAgent,
+  type FactoryAgent,
+} from '../core/model-catalog.js';
 import { workspaceContext } from '../core/workspace-context.js';
 import { sseHeaders } from '../core/now.js';
 import { registerSseShutdown, writeSseEvent } from '../core/sse.js';
@@ -271,6 +280,66 @@ export const factoryModule: BackendModule = {
         input.projectId, input.title, input.request, input.agent ?? null,
         input.modelOverride ?? null, input.reasoningOverride ?? null, input.priority ?? null,
       ])).digest('hex');
+      const replyExistingSubmission = (existing: {
+        fingerprint: string;
+        statusCode: number | null;
+        response: unknown;
+      }) => {
+        if (existing.fingerprint !== fingerprint) {
+          return reply.code(409).send({ error: 'This submission ID was already used for a different task' });
+        }
+        if (existing.statusCode !== null) return reply.code(existing.statusCode).send(existing.response);
+        return reply.code(409).send({
+          error: 'Task creation is pending or its outcome is uncertain. Check the repository before submitting a new task; retry this submission to check its result.',
+        });
+      };
+      if (store.readCreation) {
+        let existing;
+        try {
+          existing = await store.readCreation(submissionId);
+        } catch {
+          request.log.warn('factory.task_submission_read_failed');
+          return reply.code(503).send({ error: 'Task submission storage is unavailable. No GitHub write was attempted.' });
+        }
+        if (existing) return replyExistingSubmission(existing);
+      }
+      if (input.modelOverride !== undefined || input.reasoningOverride !== undefined) {
+        let effectiveAgent: FactoryAgent | undefined = input.agent;
+        if (!effectiveAgent) {
+          const project = (await app.projectStore.list()).find(({ id, active }) => id === input.projectId && active);
+          if (!project) return reply.code(404).send({ error: 'Active project not found' });
+          effectiveAgent = project.default_agent;
+        }
+        const catalogue = app.modelCatalogue
+          ? effectiveAgent === 'codex'
+            ? await readCatalogueWithCodex(app.modelCatalogue, app.codexModelCatalogue)
+            : await app.modelCatalogue.read()
+          : fallbackModelCatalogue();
+        const allowedModels = taskModelOptionsForAgent(catalogue, effectiveAgent);
+        if (input.modelOverride !== undefined && !allowedModels.includes(input.modelOverride)) {
+          return reply.code(400).send({
+            error: `Unsupported ${effectiveAgent} model. Valid models: ${allowedModels.join(', ')}.`,
+          });
+        }
+        let defaultCodex: string | undefined;
+        if (effectiveAgent === 'codex' && (input.modelOverride === undefined || input.modelOverride === 'default')) {
+          const configured = app.settingsStore
+            ? (await readSettings(app.settingsStore, catalogue)).roles.codex.model
+            : defaultRoleModels.codex;
+          defaultCodex = configured === advancedCodingModel ? defaultRoleModels.codex : configured;
+        }
+        const allowedReasoning = taskReasoningOptionsForAgent(
+          catalogue,
+          effectiveAgent,
+          input.modelOverride ?? 'default',
+          defaultCodex,
+        );
+        if (input.reasoningOverride !== undefined && !allowedReasoning.includes(input.reasoningOverride)) {
+          return reply.code(400).send({
+            error: `Unsupported ${effectiveAgent} reasoning. Valid ${effectiveAgent} reasoning levels: ${allowedReasoning.join(', ')}.`,
+          });
+        }
+      }
       let claim;
       try {
         claim = await store.claimCreation(submissionId, fingerprint);
@@ -278,15 +347,7 @@ export const factoryModule: BackendModule = {
         request.log.warn('factory.task_submission_claim_failed');
         return reply.code(503).send({ error: 'Task submission storage is unavailable. No GitHub write was attempted.' });
       }
-      if (claim.kind === 'existing') {
-        if (claim.fingerprint !== fingerprint) {
-          return reply.code(409).send({ error: 'This submission ID was already used for a different task' });
-        }
-        if (claim.statusCode !== null) return reply.code(claim.statusCode).send(claim.response);
-        return reply.code(409).send({
-          error: 'Task creation is pending or its outcome is uncertain. Check the repository before submitting a new task; retry this submission to check its result.',
-        });
-      }
+      if (claim.kind === 'existing') return replyExistingSubmission(claim);
       let statusCode: number;
       let response: Record<string, unknown>;
       try {

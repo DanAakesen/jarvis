@@ -74,6 +74,9 @@ import {
   routineModel,
   type ModelCatalogueReader,
 } from './core/model-catalog.js';
+import {
+  createCodexCatalogueReader, FOUNDRY_CODEX_MODELS_BLOB, RUNNER_METADATA_CONTAINER, SANDBOX_CODEX_MODELS_BLOB,
+} from './core/codex-model-catalog.js';
 import { createFoundryAgentAdmin } from './core/foundry-agents.js';
 import { createArmModelDeploymentClient, createModelDeploymentWorkflow } from './core/model-deployments.js';
 import { createSleepModule } from './operations/sleep.js';
@@ -593,7 +596,7 @@ try {
       .finally(() => { webhookSecretRequest = undefined; });
     return webhookSecretRequest;
   };
-  const modelCatalogue: ModelCatalogueReader = config.foundryAccountResourceId && credential
+  const armModelCatalogue: ModelCatalogueReader = config.foundryAccountResourceId && credential
     ? createArmModelCatalogueReader({
       resourceId: config.foundryAccountResourceId,
       getToken: async (scope, signal) => {
@@ -603,6 +606,20 @@ try {
       },
     })
     : { read: async () => fallbackModelCatalogue() };
+  const codexModelsBlobName = process.env['JARVIS_FACTORY_SANDBOX_ENABLED'] === 'true'
+    ? SANDBOX_CODEX_MODELS_BLOB
+    : FOUNDRY_CODEX_MODELS_BLOB;
+  const codexModelsBlob = archiveStorageAccount && credential
+    ? new BlobServiceClient(`https://${archiveStorageAccount}.blob.core.windows.net`, credential, {
+      retryOptions: { maxTries: 1, tryTimeoutInMs: 5_000 },
+    }).getContainerClient(RUNNER_METADATA_CONTAINER).getBlobClient(codexModelsBlobName)
+    : undefined;
+  const codexModelsLocalPath = process.env['JARVIS_CODEX_MODELS_PATH'];
+  const codexModelCatalogue = createCodexCatalogueReader({
+    ...(codexModelsBlob ? { blob: codexModelsBlob } : {}),
+    ...(codexModelsLocalPath ? { localFilePath: codexModelsLocalPath } : {}),
+  });
+  const modelCatalogue: ModelCatalogueReader = armModelCatalogue;
   const embeddingModel = async (options?: { fresh?: boolean }) => settingsStore
     ? (await readSettings(settingsStore, await modelCatalogue.read(options))).roles.embedding.model
     : config.foundryMemoryEmbeddingDeploymentName ?? 'text-embedding-3-small';
@@ -1094,6 +1111,7 @@ try {
         onError: (error) => logger.warn(safeErrorFields(error), 'dispatcher.operation_failed'),
         onReconciliation: (decision) => logger.info(decision, 'task_reconciliation.decision'),
         onStartFailure: (failure) => logger.warn(failure, 'dispatcher.start_failed'),
+        codexModelCatalogue,
         recoveryStore: createTaskRecoveryStore(database.pool, eventHub),
         workspaceFor: async (task) => {
           if (!task.branch) return null;
@@ -1928,6 +1946,7 @@ try {
       },
     }) } : {}),
     modelCatalogue,
+    codexModelCatalogue,
     runtimeModelAssignments: () => ({
       ...(config.foundryVoiceDeploymentName ? { voice: config.foundryVoiceDeploymentName } : {}),
       ...(config.voiceTranscriptionModel ? { transcription: config.voiceTranscriptionModel } : {}),

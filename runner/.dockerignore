@@ -6,6 +6,7 @@
 !tools/
 !tools/package.json
 !tools/package-lock.json
+!tools/discover-codex-models.mjs
 
 !worker.py
 !worker_storage.py

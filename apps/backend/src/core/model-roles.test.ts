@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import { isModelCatalogue } from '@jarvis/contracts';
+import { isModelCatalogue, type ModelCatalogue } from '@jarvis/contracts';
 import {
+  codexTaskModels,
   decisionModels,
   defaultRoleModels,
   fallbackModelCatalogue,
@@ -8,10 +9,16 @@ import {
   inferDiscoveryCapabilities,
   isTranscriptionDeployment,
   modelsForRole,
+  reasoningForModel,
   routineModel,
   transcriptionModels,
 } from './model-catalog.js';
-import { buildClientSettingsResponse, readSettings, validateSettingsPatch } from './settings.js';
+import {
+  buildClientSettingsResponse,
+  readSettings,
+  settingsOptionsForCatalogue,
+  validateSettingsPatch,
+} from './settings.js';
 import { createDecisionResolver, microsoftDecisionDeployment, microsoftDecisionModel } from './decision-provider.js';
 import {
   buildVaultExportApprovalPrompt, createApprovalInterpreter,
@@ -24,33 +31,142 @@ import {
 
 describe('model roles across providers', () => {
   const catalogue = fallbackModelCatalogue();
+  const discoveredCodex: ModelCatalogue['codex'] = {
+    source: 'runner',
+    codexCliVersion: '0.177.3',
+    codexAcpVersion: '2.12.1',
+    models: [
+      { id: 'gpt-6.2-sol', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'], defaultReasoningEffort: 'medium' },
+      { id: 'gpt-6.2-astra', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'], defaultReasoningEffort: 'medium' },
+      { id: 'gpt-6.3-astra', reasoningEfforts: ['medium', 'high', 'xhigh'], defaultReasoningEffort: 'high' },
+      { id: 'gpt-9-future', reasoningEfforts: ['medium', 'ultra'], defaultReasoningEffort: 'ultra' },
+    ],
+  };
+  const catalogueWithCodex: ModelCatalogue = { ...catalogue, codex: discoveredCodex };
   const empty = { ...catalogue, deployments: [] };
   const settings = (values: Record<string, string>) => ({ read: async () => values, write: async () => {} });
 
-  it('keeps the Azure and subscription defaults even when ARM has no deployments', async () => {
+  it('keeps the Azure and subscription defaults even when ARM and runner metadata are absent', async () => {
     const { roles, codex } = await readSettings(settings({}), empty);
     expect(roles.chat.model).toBe('gpt-6.1-terra');
     expect(roles.vision.model).toBe('gpt-6.1-terra');
     expect(roles.image.model).toBe('gpt-6-luna');
     expect(codex.model).toBe(roles.codex.model);
+    expect(codex.reasoning).toBe('default');
+    expect(roles.codex.reasoningEffort).toBe('default');
     expect(roles.copilot.model).toBe('gpt-6.2-sol');
     expect(validateSettingsPatch({ roles: { copilot: { model: 'default' } } })?.roles?.copilot?.model).toBe('gpt-6.2-sol');
     expect(validateSettingsPatch({ copilot: { model: 'default' } })?.copilot?.model).toBe('gpt-6.2-sol');
     expect(validateSettingsPatch({ copilot: { model: 'claude-opus-5.5' } })?.roles?.copilot?.model).toBe('claude-opus-5.5');
-    expect(validateSettingsPatch({ codex: { model: 'default' } })?.codex?.model).toBe('gpt-6.2-sol');
-    expect(validateSettingsPatch({ roles: { codex: { model: 'default' } } })?.roles?.codex?.model).toBe('gpt-6.2-sol');
+    // Without discovered runner metadata, Codex offers no static fallback list and rejects writes.
+    expect(modelsForRole(empty, 'codex')).toEqual([]);
+    expect(codexTaskModels(empty)).toEqual([]);
+    expect(validateSettingsPatch({ codex: { model: 'default' } }, empty)).toBeNull();
+    expect(validateSettingsPatch({ roles: { codex: { model: 'default' } } }, empty)).toBeNull();
     expect(roles.codex.model).toBe('gpt-6.2-sol');
     expect(modelsForRole(empty, 'image')).toContain('gpt-6-luna');
     expect(modelsForRole(empty, 'vision')).toEqual([]);
     expect(chooseApprovalModel(empty, routineModel)).toBeUndefined();
   });
 
-  it('preserves an owner selection through a catalogue outage and still validates writes', async () => {
+  it('preserves saved Codex and ARM role assignments through a catalogue outage while normalizing legacy none', async () => {
     expect((await readSettings(settings({ 'roles.chat.model': '"custom-deployment"' }), empty)).roles.chat.model)
       .toBe('custom-deployment');
     expect((await readSettings(settings({ 'jarvis.model': '"custom-deployment"' }), empty)).jarvis.model)
       .toBe('custom-deployment');
     expect(validateSettingsPatch({ roles: { chat: { model: 'custom-deployment' } } }, empty)).toBeNull();
+
+    const preserved = await readSettings(settings({
+      'roles.codex.model': '"gpt-6.3-astra"',
+      'roles.codex.reasoning_effort': '"xhigh"',
+    }), empty);
+    expect(preserved.roles.codex).toEqual({ model: 'gpt-6.3-astra', reasoningEffort: 'xhigh' });
+    expect(preserved.codex).toEqual({ model: 'gpt-6.3-astra', reasoning: 'xhigh' });
+
+    const legacyNone = await readSettings(settings({
+      'roles.codex.model': '"gpt-6.2-sol"',
+      'roles.codex.reasoning_effort': '"none"',
+    }), empty);
+    expect(legacyNone.roles.codex).toEqual({ model: 'gpt-6.2-sol', reasoningEffort: 'default' });
+    expect(legacyNone.codex).toEqual({ model: 'gpt-6.2-sol', reasoning: 'default' });
+  });
+
+  it('uses discovered runner Codex models and per-model efforts without hardcoding while keeping 6.2 Astra explicit-only', async () => {
+    expect(modelsForRole(catalogueWithCodex, 'codex')).toEqual(['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-9-future']);
+    expect(codexTaskModels(catalogueWithCodex)).toEqual(['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra', 'gpt-9-future']);
+    expect(reasoningForModel(catalogueWithCodex, 'codex', 'gpt-9-future')).toEqual(['medium', 'ultra']);
+
+    expect(validateSettingsPatch({ codex: { model: 'default' } }, catalogueWithCodex)?.codex?.model).toBe('gpt-6.2-sol');
+    expect(validateSettingsPatch({ roles: { codex: { model: 'default' } } }, catalogueWithCodex)?.roles?.codex?.model).toBe('gpt-6.2-sol');
+    expect(validateSettingsPatch({ roles: { codex: { model: 'gpt-6.3-astra', reasoningEffort: 'high' } } }, catalogueWithCodex)?.roles?.codex)
+      .toEqual({ model: 'gpt-6.3-astra', reasoningEffort: 'high' });
+    expect(validateSettingsPatch({ roles: { codex: { model: 'gpt-9-future', reasoningEffort: 'ultra' } } }, catalogueWithCodex)?.roles?.codex)
+      .toEqual({ model: 'gpt-9-future', reasoningEffort: 'ultra' });
+
+    // Unsupported efforts (including none/minimal when not advertised) and explicit-only 6.2 Astra are rejected for global settings.
+    expect(validateSettingsPatch({ roles: { codex: { model: 'gpt-6.2-sol', reasoningEffort: 'none' } } }, catalogueWithCodex)).toBeNull();
+    expect(validateSettingsPatch({ roles: { codex: { model: 'gpt-6.2-sol', reasoningEffort: 'minimal' } } }, catalogueWithCodex)).toBeNull();
+    expect(validateSettingsPatch({ roles: { codex: { model: 'gpt-9-future', reasoningEffort: 'high' } } }, catalogueWithCodex)).toBeNull();
+    expect(validateSettingsPatch({ roles: { codex: { model: 'gpt-6.2-astra' } } }, catalogueWithCodex)).toBeNull();
+
+    const current = await readSettings(settings({
+      'roles.codex.model': '"gpt-9-future"',
+      'roles.codex.reasoning_effort': '"ultra"',
+    }), catalogueWithCodex);
+    const options = settingsOptionsForCatalogue(catalogueWithCodex, undefined, current);
+    expect(options.codexModels).toEqual(['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-9-future']);
+    expect(options.codexReasoningEfforts).toEqual(['default', 'medium', 'ultra']);
+    expect(options.roles.codex.reasoningEffortsByModel).toEqual({
+      'gpt-6.2-sol': ['default', 'low', 'medium', 'high', 'xhigh'],
+      'gpt-6.3-astra': ['default', 'medium', 'high', 'xhigh'],
+      'gpt-9-future': ['default', 'medium', 'ultra'],
+    });
+    expect(options.taskOnlyModels).toEqual({
+      codex: {
+        models: ['gpt-6.2-astra'],
+        reasoningEffortsByModel: {
+          'gpt-6.2-astra': ['default', 'low', 'medium', 'high', 'xhigh'],
+        },
+      },
+      copilot: {
+        models: ['gpt-6.2-astra'],
+        reasoningEffortsByModel: {
+          'gpt-6.2-astra': ['none', 'low', 'medium', 'high'],
+        },
+      },
+    });
+    for (const agent of ['codex', 'copilot'] as const) {
+      expect(options.taskOnlyModels[agent].models).not.toContain('default');
+      for (const model of options.taskOnlyModels[agent].models) {
+        expect(options.roles[agent].models).not.toContain(model);
+        expect(validateSettingsPatch({ roles: { [agent]: { model } } }, catalogueWithCodex)).toBeNull();
+      }
+    }
+    const withoutCodexAstra: ModelCatalogue = {
+      ...catalogue,
+      codex: {
+        ...discoveredCodex,
+        models: discoveredCodex.models.filter((entry) => entry.id !== 'gpt-6.2-astra'),
+      },
+    };
+    expect(settingsOptionsForCatalogue(withoutCodexAstra).taskOnlyModels.codex).toEqual({
+      models: [],
+      reasoningEffortsByModel: {},
+    });
+    expect(settingsOptionsForCatalogue(empty).taskOnlyModels).toEqual({
+      codex: { models: [], reasoningEffortsByModel: {} },
+      copilot: {
+        models: ['gpt-6.2-astra'],
+        reasoningEffortsByModel: {
+          'gpt-6.2-astra': ['none', 'low', 'medium', 'high'],
+        },
+      },
+    });
+    // Non-Codex roles are unaffected by runner Codex discovery.
+    expect(modelsForRole(catalogueWithCodex, 'image')).toEqual(modelsForRole(catalogue, 'image'));
+    expect(modelsForRole(catalogueWithCodex, 'copilot')).toEqual(modelsForRole(catalogue, 'copilot'));
+    expect(modelsForRole(catalogueWithCodex, 'chat')).toEqual(modelsForRole(catalogue, 'chat'));
+    expect(modelsForRole(catalogueWithCodex, 'voice')).toEqual(modelsForRole(catalogue, 'voice'));
   });
 
   it('uses a supported effort when an older preference follows a role to Terra', async () => {
@@ -59,14 +175,14 @@ describe('model roles across providers', () => {
   });
 
   it('offers a priced Terra for vision and excludes retired models and task-only Astra from defaults', () => {
-    expect(modelsForRole(catalogue, 'vision')).toContain(defaultRoleModels.vision);
+    expect(modelsForRole(catalogueWithCodex, 'vision')).toContain(defaultRoleModels.vision);
     for (const role of ['image', 'codex', 'copilot'] as const) {
-      const options = modelsForRole(catalogue, role);
+      const options = modelsForRole(catalogueWithCodex, role);
       expect(options).not.toContain('gpt-6.2-astra');
       expect(options).not.toContain('gpt-6.1-sol');
-      expect(validateSettingsPatch({ roles: { [role]: { model: 'gpt-6.2-astra' } } }, catalogue)).toBeNull();
+      expect(validateSettingsPatch({ roles: { [role]: { model: 'gpt-6.2-astra' } } }, catalogueWithCodex)).toBeNull();
     }
-    expect(chooseApprovalModel(catalogue, routineModel)?.model).toBe('gpt-6-luna');
+    expect(chooseApprovalModel(catalogueWithCodex, routineModel)?.model).toBe('gpt-6-luna');
   });
 
   it('never fakes a transcription deployment in fallback, surfaces active Transcription only when live in ARM, distinguishes compatible models, preserves legacy GET /models catalogue compatibility, and rejects edits to roles.transcription', async () => {
