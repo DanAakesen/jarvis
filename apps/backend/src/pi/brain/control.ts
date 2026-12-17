@@ -1,6 +1,7 @@
 import type { ProfileReflectionStatus } from '../../database/profile-reflection-store.js';
 import { budgetState, effectiveProactiveBudget, type BudgetState } from '../../proactive/budget.js';
 import type { BackgroundOutreachDecision, DigestDecision, DigestOutcome } from '../../proactive/events/event-queue.js';
+import { classifyBrainQuietDiagnostic, type BrainQuietDiagnostic } from '../../proactive/quiet-diagnostics.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import { copenhagenDayStart, monthKey } from '../../proactive/time.js';
 import { brainTurnKinds, type PiStore } from '../store.js';
@@ -53,6 +54,7 @@ export interface BrainStatus {
     readonly estimatedThirtyDayMinDkk: number;
     readonly estimatedThirtyDayMaxDkk: number;
   };
+  readonly quietDiagnostic: BrainQuietDiagnostic;
 }
 
 export interface BrainControl {
@@ -62,8 +64,8 @@ export interface BrainControl {
 
 export function createBrainControl(options: {
   readonly owner: string;
-  readonly store: Pick<PiStore, 'readBrainSwitch' | 'writeBrainSwitch' | 'spendSince' | 'lastTurn' | 'messagesSince'>;
-  readonly proactive: Pick<ProactiveStore, 'settings' | 'spend'>;
+  readonly store: Pick<PiStore, 'readBrainSwitch' | 'writeBrainSwitch' | 'spendSince' | 'lastTurn' | 'messagesSince'> & Partial<Pick<PiStore, 'recentTurns'>>;
+  readonly proactive: Pick<ProactiveStore, 'settings' | 'spend'> & Partial<Pick<ProactiveStore, 'sources'>>;
   readonly now: () => Date;
   readonly situation: PiSituationService;
   readonly watchesReadable?: (signal: AbortSignal) => Promise<boolean>;
@@ -83,7 +85,7 @@ export function createBrainControl(options: {
     const now = options.now();
     const brain = options.brain();
     const dayStart = copenhagenDayStart(now);
-    const [state, settings, spent, month, ledgerToday, last, today, situation, currentSlots, digest, outreach, reflection, readable] = await Promise.all([
+    const [state, settings, spent, month, ledgerToday, last, today, situation, currentSlots, digest, outreach, reflection, readable, sourceStatuses, recentTurns] = await Promise.all([
       options.store.readBrainSwitch(options.owner, signal),
       options.proactive.settings.read(),
       options.proactive.spend.monthTotal(monthKey(now)),
@@ -97,6 +99,8 @@ export function createBrainControl(options: {
       brain?.lastOutreach?.() ?? Promise.resolve(null),
       options.lastReflection?.().catch(() => null) ?? Promise.resolve(null),
       options.watchesReadable?.(signal),
+      options.proactive.sources?.list().catch(() => []) ?? Promise.resolve([]),
+      options.store.recentTurns?.(20, brainTurnKinds, signal).catch(() => []) ?? Promise.resolve([]),
     ]);
     const slots = currentSlots ?? {
       used: 0, allowed: settings.backgroundTurnsPerDay, remaining: settings.backgroundTurnsPerDay,
@@ -104,26 +108,50 @@ export function createBrainControl(options: {
       queue: { pending: 0, leased: 0, retrying: 0 },
     };
     const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
+    const currentBudgetState = budgetState(budgetLimit, spent);
+    const lastWake = last ? {
+      at: last.at.toISOString(), totalMs: last.totalMs, inputTokens: last.inputTokens, cachedTokens: last.cachedTokens,
+      outputTokens: last.outputTokens, costDkk: last.costDkk, outcome: last.outcome,
+    } : null;
+    const lastTick = brain?.lastTick ? { at: brain.lastTick.at.toISOString(), outcome: brain.lastTick.outcome } : null;
+    const lastDigest = digest ? { ...digest, at: digest.at.toISOString() } : null;
+    const lastOutreach = outreach && (!last || outreach.at >= last.at)
+      ? { ...outreach, at: outreach.at.toISOString() } : null;
+    const lastSuccessfulBrainTurn = recentTurns.find((turn) => brainTurnKinds.includes(turn.kind) && turn.outcome === 'ok');
+    const lastSuccessfulWakeAt = lastWake?.outcome === 'ok'
+      ? lastWake.at
+      : lastSuccessfulBrainTurn?.at.toISOString() ?? null;
+    const quietDiagnostic = classifyBrainQuietDiagnostic({
+      available: brain !== undefined,
+      enabled: state.enabled,
+      paused: settings.paused,
+      budgetState: currentBudgetState,
+      slotsRemaining: slots.remaining,
+      slotsQuiet: slots.quiet,
+      lastTick,
+      lastWake,
+      lastSuccessfulWakeAt,
+      lastOutreach,
+      lastDigest,
+      situation,
+      sources: sourceStatuses,
+    });
     return {
       available: brain !== undefined, enabled: state.enabled, updatedAt: state.updatedAt?.toISOString() ?? null, paused: settings.paused,
       budget: {
         limitDkk: budgetLimit,
         spentDkk: Number(spent.toFixed(4)),
-        state: budgetState(budgetLimit, spent),
+        state: currentBudgetState,
       },
       month: { wakes: month.turns, costDkk: Number(month.costDkk.toFixed(4)) },
       today: {
         messages: today.count, usedTurns: slots.used, allowedTurns: slots.allowed,
         wakes: ledgerToday.turns, costDkk: Number(ledgerToday.costDkk.toFixed(4)),
       },
-      lastWake: last ? {
-        at: last.at.toISOString(), totalMs: last.totalMs, inputTokens: last.inputTokens, cachedTokens: last.cachedTokens,
-        outputTokens: last.outputTokens, costDkk: last.costDkk, outcome: last.outcome,
-      } : null,
-      lastTick: brain?.lastTick ? { at: brain.lastTick.at.toISOString(), outcome: brain.lastTick.outcome } : null,
-      lastDigest: digest ? { ...digest, at: digest.at.toISOString() } : null,
-      lastOutreach: outreach && (!last || outreach.at >= last.at)
-        ? { ...outreach, at: outreach.at.toISOString() } : null,
+      lastWake,
+      lastTick,
+      lastDigest,
+      lastOutreach,
       lastReflection: reflection ? { ...reflection, at: reflection.at.toISOString() } : null,
       nextDueAt: brain?.nextDueAt?.toISOString() ?? null,
       logPending: brain?.pendingLogs ?? 0,
@@ -147,6 +175,7 @@ export function createBrainControl(options: {
         estimatedThirtyDayMinDkk: Number((slots.allowed * 0.14 * 30).toFixed(2)),
         estimatedThirtyDayMaxDkk: Math.min(budgetLimit, Number((slots.allowed * 0.28 * 30).toFixed(2))),
       },
+      quietDiagnostic,
     };
   }
   return {

@@ -1470,6 +1470,13 @@ try {
       gateway: piGateway, registry: piRegistry, auth: piAuth, monthlyCapDkk: config.pi?.monthlyCapDkk ?? 100, brain: brainControl,
       situation: piSituationService,
       actionReceipts: piActionReceipts,
+      picture,
+      watches,
+      proactive: proactiveStore,
+      piStore,
+      vaultIndex: vaultIndexStore,
+      usageStore,
+      now: () => new Date(),
       bridges: [
         ...(config.pi?.githubToken ? [createRemoteMcpBridge({
           url: PI_GITHUB_MCP_URL, prefix: githubToolPrefix, label: 'GitHub', token: async () => config.pi!.githubToken!,

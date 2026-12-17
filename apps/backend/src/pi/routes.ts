@@ -1,17 +1,25 @@
 import type { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { piMcpPath, type PiAuth } from '../auth/pi-credential.js';
 import { failureCopy } from '@jarvis/contracts';
+import type { UsageStore } from '../core/usage.js';
+import type { VaultIndexStore } from '../database/memory-store.js';
+import type { ProactiveStore } from '../proactive/store.js';
 import { PiGatewayError } from './errors.js';
 import { noTurnAttribution, type PiGateway, type PiStatus } from './gateway.js';
 import { createPiMcpRoutes } from './mcp.js';
 import type { RemoteMcpBridge } from './remote-mcp.js';
 import { piSmokeParts, runPiSmoke, type PiSmokePart } from './smoke.js';
+import { buildPiStatusSpending } from './status-spending.js';
+import type { PiStore } from './store.js';
 import type { PiTurnRegistry } from './turns.js';
 import type { BrainControl } from './brain/control.js';
 import { PI_MODEL, PI_REASONING_EFFORT } from './definition.js';
 import type { PiSituationService } from './situation.js';
 import { piCapabilityNote } from './capabilities.js';
 import type { PiActionReceiptStore } from '../database/pi-action-receipts.js';
+import type { WatchPicture } from './watch/picture.js';
+import type { WatchView } from './watch/store.js';
+import { readPiWatchesSnapshot } from './watches-status.js';
 
 export interface PiModuleOptions {
   /** Absent until the Deploy workflow has provisioned the agent and given the backend its name and MCP secret. */
@@ -25,6 +33,13 @@ export interface PiModuleOptions {
   readonly bridges?: readonly RemoteMcpBridge[] | undefined;
   readonly situation?: PiSituationService | undefined;
   readonly actionReceipts?: Pick<PiActionReceiptStore, 'record' | 'settle' | 'discard' | 'touch'> | undefined;
+  readonly picture?: Pick<WatchPicture, 'inspect'> | undefined;
+  readonly watches?: { list(signal: AbortSignal): Promise<readonly WatchView[]> } | undefined;
+  readonly proactive?: Pick<ProactiveStore, 'settings' | 'sources' | 'spend'> | undefined;
+  readonly piStore?: Pick<PiStore, 'watchActivity' | 'spendSince'> | undefined;
+  readonly vaultIndex?: Partial<Pick<VaultIndexStore, 'searchByPath'>> | undefined;
+  readonly usageStore?: Pick<UsageStore, 'list'> | undefined;
+  readonly now?: (() => Date) | undefined;
 }
 
 const isOwner = (app: FastifyInstance, objectId: string | undefined) => objectId?.toLowerCase() === app.ownerObjectId.toLowerCase();
@@ -33,27 +48,73 @@ const errorBody = (error: unknown) => error instanceof PiGatewayError
   ? { error: error.userMessage, code: error.code, ...(error.detail ? { detail: error.detail } : {}) }
   : { error: failureCopy.unreachable.chat, code: 'pi_unavailable' };
 
-/** The PI surface: status/warm-up, Proactive enablement, the MCP door and manual deploy-only smoke. */
+/** The PI surface: status/warm-up, Proactive enablement, watches, the MCP door and manual deploy-only smoke. */
 export function createPiRoutes(options: PiModuleOptions): FastifyPluginAsync {
   return async (app) => {
     app.get('/pi/status', async (request, reply) => {
-      reply.header('Cache-Control', 'no-store');
+      reply.header('Cache-Control', 'private, no-store');
       if (!isOwner(app, request.principal?.objectId)) return reply.code(403).send({ error: 'Forbidden' });
+      const signal = AbortSignal.timeout(10_000);
       if (!options.gateway) {
         const unconfigured: PiStatus = {
           enabled: false, reason: 'not_configured', agent: { name: null, model: PI_MODEL, effort: PI_REASONING_EFFORT },
           month: { spentDkk: 0, capDkk: options.monthlyCapDkk, remainingDkk: options.monthlyCapDkk, turns: 0 }, warm: { state: 'cold', warmedAt: null }, lastTurn: null,
           turns: noTurnAttribution,
         };
-        return unconfigured;
+        const spending = await buildPiStatusSpending(
+          {
+            piSpentDkk: unconfigured.month.spentDkk,
+            piTurns: unconfigured.month.turns,
+            effectiveCapDkk: unconfigured.month.capDkk,
+            defaultCapDkk: options.monthlyCapDkk,
+            piConfigured: false,
+          },
+          { proactive: options.proactive, piStore: options.piStore, usageStore: options.usageStore, now: options.now },
+          signal,
+        );
+        return { ...unconfigured, spending };
       }
-      try { return await options.gateway.status(AbortSignal.timeout(10_000)); } catch {
+      try {
+        const status = await options.gateway.status(signal);
+        const spending = await buildPiStatusSpending(
+          {
+            piSpentDkk: status.month.spentDkk,
+            piTurns: status.month.turns,
+            effectiveCapDkk: status.month.capDkk,
+            defaultCapDkk: options.monthlyCapDkk,
+            piConfigured: true,
+          },
+          { proactive: options.proactive, piStore: options.piStore, usageStore: options.usageStore, now: options.now },
+          signal,
+        );
+        return { ...status, spending };
+      } catch {
         return reply.code(503).send({ error: 'PI status could not be read.', code: 'pi_unavailable' });
       }
     });
 
+    app.get('/pi/watches', async (request, reply) => {
+      reply.header('Cache-Control', 'private, no-store');
+      if (!isOwner(app, request.principal?.objectId)) return reply.code(403).send({ error: 'Forbidden' });
+      try {
+        return await readPiWatchesSnapshot(
+          {
+            picture: options.picture,
+            watches: options.watches,
+            proactive: options.proactive,
+            piStore: options.piStore,
+            vaultIndex: options.vaultIndex,
+            now: options.now,
+          },
+          AbortSignal.timeout(10_000),
+        );
+      } catch {
+        return reply.code(503).send({ error: 'PI watches could not be read.', code: 'pi_unavailable' });
+      }
+    });
+
     app.post('/pi/warm', { schema: { body: { type: ['object', 'null'], additionalProperties: false } } }, async (request, reply) => {
-      reply.header('Cache-Control', 'no-store');
+      reply.header('Cache-Control', 'private, no-store');
       if (!isOwner(app, request.principal?.objectId)) return reply.code(403).send({ error: 'Forbidden' });
       if (!options.gateway) {
         return reply.code(503).send({ error: failureCopy.not_set_up.chat, code: 'pi_not_configured' });
@@ -66,7 +127,7 @@ export function createPiRoutes(options: PiModuleOptions): FastifyPluginAsync {
     });
 
     app.get('/pi/brain', async (request, reply) => {
-      reply.header('Cache-Control', 'no-store');
+      reply.header('Cache-Control', 'private, no-store');
       if (!isOwner(app, request.principal?.objectId)) return reply.code(403).send({ error: 'Forbidden' });
       if (!options.brain || !options.gateway) return reply.code(503).send({ error: 'The PI brain is not set up on this backend yet.', code: 'pi_not_configured' });
       try { return await options.brain.read(AbortSignal.timeout(10_000)); } catch {
@@ -77,7 +138,7 @@ export function createPiRoutes(options: PiModuleOptions): FastifyPluginAsync {
     app.put<{ Body: { enabled: boolean } }>('/pi/brain', {
       schema: { body: { type: 'object', additionalProperties: false, required: ['enabled'], properties: { enabled: { type: 'boolean' } } } },
     }, async (request, reply) => {
-      reply.header('Cache-Control', 'no-store');
+      reply.header('Cache-Control', 'private, no-store');
       if (!isOwner(app, request.principal?.objectId)) return reply.code(403).send({ error: 'Forbidden' });
       if (!options.brain || !options.gateway) return reply.code(503).send({ error: 'The PI brain is not set up on this backend yet.', code: 'pi_not_configured' });
       try { return await options.brain.write(request.body.enabled, AbortSignal.timeout(10_000)); } catch {

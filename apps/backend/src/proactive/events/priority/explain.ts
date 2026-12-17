@@ -1,3 +1,5 @@
+import type { JarvisQuietReason } from '@jarvis/contracts';
+import { classifyEventExplainQuietDiagnostic } from '../../quiet-diagnostics.js';
 import { nextSlotAfter } from '../../time.js';
 import { closeBlock, wakeDecision, type CloseBlock, type CloseCandidate } from './plan.js';
 import type { PriorityPolicy, PriorityPolicyStore } from './policy.js';
@@ -43,6 +45,8 @@ export interface DecisionExplanation {
   /** For an event that waits: the latest moment a full wake or scheduled look takes it, by its own deadline or the next look. */
   readonly waitUntil: string | null;
   readonly why: string;
+  readonly quietReason: JarvisQuietReason | null;
+  readonly deliveryConfirmed: boolean;
 }
 
 function stateOf(record: EventPriorityRecord): DecisionState {
@@ -137,6 +141,8 @@ export async function explainEvents(
     const step: NextStep | null = state !== 'waiting' || !current || !candidate ? null
       : below && !block ? 'close' : decision!.decision;
     const waitUntil = step !== 'wait' ? null : decision?.forcedAt ?? nextSlotAfter(now).at;
+    const why = sentence(state, record, { effective, block, below, step, waitUntil, forced: decision?.forcedAt !== undefined });
+    const diagnostic = classifyEventExplainQuietDiagnostic({ state, outcome: record.outcome, nextStep: step, why });
     explanations.push({
       id: record.id, source: record.source, kind: record.kind, receivedAt: record.receivedAt.toISOString(),
       state, outcome: record.outcome,
@@ -153,7 +159,9 @@ export async function explainEvents(
       wakeScore: current?.wakeScore ?? null,
       nextStep: step,
       waitUntil: waitUntil?.toISOString() ?? null,
-      why: sentence(state, record, { effective, block, below, step, waitUntil, forced: decision?.forcedAt !== undefined }),
+      why,
+      quietReason: diagnostic.quietReason,
+      deliveryConfirmed: diagnostic.deliveryConfirmed,
     });
   }
   return explanations;

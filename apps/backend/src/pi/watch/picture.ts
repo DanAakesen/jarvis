@@ -279,6 +279,16 @@ export function createPicture(options: {
   return {
     active, verified, reconcile, poll, stop, revise,
     readable: (signal: AbortSignal) => read(signal).then(() => true, () => false),
+    async inspect(signal: AbortSignal) {
+      const p = await read(signal).catch(() => { signal.throwIfAborted(); return null; });
+      if (!p) return { open: [] as ReturnType<typeof view>[], closed: [] as Picture['closed'], unavailable: true };
+      const { sources } = await settings();
+      return {
+        open: p.open.filter(f => enabled(f, sources)).map(view),
+        closed: sources.notes ? p.closed : [],
+        unavailable: false,
+      };
+    },
     async list(signal: AbortSignal) {
       const p = await read(signal).catch(() => { signal.throwIfAborted(); return null; });
       if (!p) return { derived: [], stopped: [], unavailable: true };

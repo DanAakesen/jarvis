@@ -11,6 +11,7 @@ import {
   PROACTIVE_HARD_CAP_DKK, budgetState, canRunWithinBudget, dayBudget, effectiveProactiveBudget, estimateCost,
 } from './budget.js';
 import { copenhagenDayStart, monthKey, nextSlotAfter } from './time.js';
+import { classifyWakeQuietDiagnostic } from './quiet-diagnostics.js';
 import { itemFeedback, itemIdPattern as uuidPattern, outreachFeedback } from './feedback.js';
 import type { OutreachStore } from './events/outreach-store.js';
 import { withoutRefusalCode } from './events/event-queue.js';
@@ -307,7 +308,8 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         return reply.code(400).send({ error: 'invalid_request' });
       }
       try {
-        return { wakes: await options.store.recentWakes(Number(limit)) };
+        const wakes = await options.store.recentWakes(Number(limit));
+        return { wakes: wakes.map((wake) => ({ ...wake, ...classifyWakeQuietDiagnostic(wake) })) };
       } catch {
         return reply.code(503).send({ error: 'wake_log_unavailable' });
       }
@@ -394,6 +396,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
 
     app.get('/proactive/events/explain', async (request, reply) => {
       if (!owner(request, reply)) return;
+      reply.header('Cache-Control', 'private, no-store');
       if (!options.explainEvents) return reply.code(404).send({ error: 'not_found' });
       const query = request.query as Record<string, unknown>;
       const limitValue = query.limit ?? '20';

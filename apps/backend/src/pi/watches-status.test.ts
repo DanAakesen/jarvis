@@ -1,0 +1,186 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { buildApp } from '../app.js';
+import { createPiAuth } from '../auth/pi-credential.js';
+import { loadConfig } from '../config.js';
+import type { VaultSearchHit } from '../database/memory-store.js';
+import { createMemoryProactiveStore } from '../proactive/store.js';
+import { createPiRoutes } from './routes.js';
+import { createMemoryPiStore } from './store.js';
+import { createPiTurnRegistry } from './turns.js';
+import type { WatchPicture } from './watch/picture.js';
+import type { WatchView } from './watch/store.js';
+import { parseP0Priorities } from './watches-status.js';
+
+const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
+const ownerToken = 'owner.token.fixture';
+const otherToken = 'other.token.fixture';
+const bearer = (value: string) => `${['Bear', 'er'].join('')} ${value}`;
+const apps: ReturnType<typeof buildApp>[] = [];
+afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close())); });
+
+describe('GET /pi/watches (Item 1)', () => {
+  it('parses all p0.md chunks without truncating later sections after long earlier content', () => {
+    const longFiller = '- Alpha milestone detail '.repeat(120);
+    const hits: VaultSearchHit[] = [
+      {
+        path: 'p0.md', heading: 'Top Priorities',
+        content: `# Top Priorities\n${longFiller}\n- Track container registry release schedule`,
+      },
+      {
+        path: 'p0.md', heading: 'Later Section Beyond 1500 Chars',
+        content: '## Home & Travel\n- Verify winter tire booking before November\n- Renew passport before spring trip',
+      },
+    ];
+    const items = parseP0Priorities(hits);
+    expect(items.some((item) => item.text.includes('container registry release schedule'))).toBe(true);
+    expect(items.some((item) => item.section === 'Home & Travel' && item.text.includes('winter tire booking'))).toBe(true);
+    expect(items.some((item) => item.section === 'Home & Travel' && item.text.includes('Renew passport'))).toBe(true);
+  });
+
+  it('returns active derived, standing, stopped watches, full p0 coverage, costs, and enforces owner-only + disabled source privacy', async () => {
+    const now = () => new Date('2026-11-16T10:00:00Z');
+    const piStore = createMemoryPiStore(now);
+    const proactive = createMemoryProactiveStore(config.auth.ownerObjectId);
+    const signal = new AbortController().signal;
+    await piStore.recordLook('w-derived-1', 'run-1', now(), signal);
+    await piStore.allocateRunCost('run-1', 0.4, signal);
+
+    const picture: Pick<WatchPicture, 'inspect'> = {
+      async inspect() {
+        return {
+          open: [{
+            id: 'w-derived-1',
+            title: 'Container registry release schedule',
+            why: 'Matches p0 container registry priority',
+            change: 'New release published',
+            stop: 'After v2 ships',
+            inferred: false,
+            basis: [{ source: 'notes', identity: 'p0.md', version: 'v1', verifiedAt: '2026-11-16T08:00:00.000Z' }],
+            next: '2026-11-16T18:00:00.000Z',
+            result: 'No release yet',
+            checked: '2026-11-16T09:00:00.000Z',
+            coverage: 'no automatic public reader',
+          }],
+          closed: [{
+            id: 'w-stopped-1',
+            title: 'Old summer bike repair',
+            anchors: [],
+            at: '2026-11-01T10:00:00.000Z',
+            owner: 'owner-msg-1',
+            reason: 'Owner asked to stop watching',
+          }],
+          unavailable: false,
+        };
+      },
+    };
+    const standingWatches: WatchView[] = [{
+      name: 'w-standing-1',
+      title: 'Passport renewal appointment availability',
+      excerpt: 'Check appointment slot availability',
+      nextLook: '2026-11-16T12:00:00.000Z',
+      lastLook: '2026-11-15T12:00:00.000Z',
+      looksToday: 2,
+      costTodayDkk: 0.12,
+      costMonthDkk: 1.5,
+    }];
+    const vaultIndex = {
+      async searchByPath(): Promise<VaultSearchHit[]> {
+        return [
+          {
+            path: 'p0.md', heading: 'Engineering',
+            content: '- Container registry release schedule',
+          },
+          {
+            path: 'p0.md', heading: 'Personal',
+            content: '- Passport renewal appointment availability\n- Uncovered winter tire booking reminder',
+          },
+        ];
+      },
+    };
+
+    const app = buildApp(config, undefined, {
+      modules: [{ id: 'pi', tools: [], registerRoutes: createPiRoutes({
+        registry: createPiTurnRegistry(),
+        auth: createPiAuth(config.auth.tenantId, 'A'.repeat(43)),
+        monthlyCapDkk: 250,
+        picture,
+        watches: { async list() { return standingWatches; } },
+        proactive,
+        piStore,
+        vaultIndex,
+        now,
+      }) }],
+      auth: async (token) => {
+        if (token === otherToken) return { objectId: '99999999-9999-4999-8999-999999999999', tenantId: config.auth.tenantId, displayName: 'Other' };
+        if (token !== ownerToken) throw new Error('rejected');
+        return { objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' };
+      },
+    });
+    apps.push(app);
+
+    const forbidden = await app.inject({ method: 'GET', url: '/pi/watches', headers: { authorization: bearer(otherToken) } });
+    expect(forbidden.statusCode).toBe(403);
+
+    const response = await app.inject({ method: 'GET', url: '/pi/watches', headers: { authorization: bearer(ownerToken) } });
+    expect(response.statusCode).toBe(200);
+    expect(response.headers['cache-control']).toBe('private, no-store');
+    const body = response.json();
+    expect(body).toMatchObject({
+      paused: false,
+      notesSourceEnabled: true,
+      pictureUnavailable: false,
+      costBasis: 'estimated_shared_wake',
+      totals: {
+        activeCount: 2,
+        derivedCount: 1,
+        standingCount: 1,
+        stoppedCount: 1,
+        uncoveredPriorityCount: 1,
+        looksToday: 3,
+      },
+    });
+    expect(body.derived[0]).toMatchObject({
+      id: 'w-derived-1',
+      looksToday: 1,
+      costTodayDkk: 0.4,
+      costMonthDkk: 0.4,
+      costBasis: 'estimated_shared_wake',
+    });
+    expect(body.stopped[0]).toMatchObject({
+      id: 'w-stopped-1',
+      byOwner: true,
+    });
+    expect(body.uncoveredPriorities).toEqual([
+      { section: 'Personal', text: 'Uncovered winter tire booking reminder' },
+    ]);
+
+    // When notes source is disabled, private note-derived watches & p0 priorities are suppressed.
+    await proactive.settings.patch({ sources: { notes: false } });
+    const redacted = await app.inject({ method: 'GET', url: '/pi/watches', headers: { authorization: bearer(ownerToken) } });
+    expect(redacted.statusCode).toBe(200);
+    expect(redacted.json()).toMatchObject({
+      notesSourceEnabled: false,
+      derived: [],
+      stopped: [],
+      priorities: [],
+      uncoveredPriorities: [],
+    });
+    expect(redacted.json().disabledSources).toContain('notes');
+  });
+
+  it('surfaces pictureUnavailable honestly when the watch picture cannot be verified', async () => {
+    const app = buildApp(config, undefined, {
+      modules: [{ id: 'pi', tools: [], registerRoutes: createPiRoutes({
+        registry: createPiTurnRegistry(),
+        auth: createPiAuth(config.auth.tenantId, 'A'.repeat(43)),
+        monthlyCapDkk: 250,
+        picture: { async inspect() { return { open: [], closed: [], unavailable: true }; } },
+      }) }],
+      auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+    });
+    apps.push(app);
+    const res = await app.inject({ method: 'GET', url: '/pi/watches', headers: { authorization: bearer(ownerToken) } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().pictureUnavailable).toBe(true);
+  });
+});

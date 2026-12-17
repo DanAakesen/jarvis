@@ -1,0 +1,337 @@
+import type { JarvisQuietReason } from '@jarvis/contracts';
+import type { DecisionExplanation } from './events/priority/explain.js';
+import type { SourceStatus } from './types.js';
+import type { WakeLogEntry } from './wake-log.js';
+
+export interface BrainQuietDiagnostic {
+  readonly status: 'delivered' | 'quiet' | 'delayed' | 'blocked' | 'failed' | 'unknown';
+  readonly reason: JarvisQuietReason | null;
+  readonly summary: string;
+  readonly lastSuccessfulCheckAt: string | null;
+  readonly deliveryConfirmed: boolean;
+  readonly deliveryEvidence: 'chat_message' | 'none';
+  readonly sourceHealth: {
+    readonly missing: readonly string[];
+    readonly stale: readonly string[];
+    readonly failed: readonly string[];
+    readonly disabled: readonly string[];
+  };
+}
+
+export interface WakeQuietDiagnostic {
+  readonly quietReason: JarvisQuietReason | null;
+  readonly deliveryConfirmed: boolean;
+  readonly lastSuccessfulCheckAt: string | null;
+}
+
+export interface EventExplainQuietDiagnostic {
+  readonly quietReason: JarvisQuietReason | null;
+  readonly deliveryConfirmed: boolean;
+}
+
+export interface BrainQuietInput {
+  readonly available: boolean;
+  readonly enabled: boolean;
+  readonly paused: boolean;
+  readonly budgetState: 'ok' | 'warn' | 'exhausted';
+  readonly slotsRemaining: number;
+  readonly slotsQuiet: boolean;
+  readonly lastTick: { readonly at: string; readonly outcome: string } | null;
+  readonly lastWake: { readonly at: string; readonly outcome: string } | null;
+  readonly lastSuccessfulWakeAt: string | null;
+  readonly lastOutreach: { readonly at: string; readonly outcome: 'sent' | 'quiet' | 'held'; readonly reason?: string } | null;
+  readonly lastDigest: { readonly at: string; readonly outcome: string } | null;
+  readonly situation: {
+    readonly missingSources: readonly string[];
+    readonly staleSources: readonly string[];
+    readonly disabledSources: readonly string[];
+  };
+  readonly sources?: readonly SourceStatus[];
+}
+
+export function classifyBrainQuietDiagnostic(input: BrainQuietInput): BrainQuietDiagnostic {
+  const failedSources = (input.sources ?? [])
+    .filter((source) => source.enabled && source.state === 'unavailable' && Boolean(source.reason && !/not_configured|missing|disconnect/i.test(source.reason)))
+    .map((source) => source.id)
+    .sort();
+  const staleFromStore = (input.sources ?? [])
+    .filter((source) => source.enabled && source.state === 'stale')
+    .map((source) => source.id);
+  const missingFromStore = (input.sources ?? [])
+    .filter((source) => source.enabled && source.state === 'unavailable' && (!source.reason || /not_configured|missing|disconnect/i.test(source.reason)))
+    .map((source) => source.id);
+  const disabledFromStore = (input.sources ?? [])
+    .filter((source) => !source.enabled || source.state === 'disabled')
+    .map((source) => source.id);
+
+  const missing = [...new Set([...input.situation.missingSources, ...missingFromStore])].sort();
+  const stale = [...new Set([...input.situation.staleSources, ...staleFromStore])].sort();
+  const disabled = [...new Set([...input.situation.disabledSources, ...disabledFromStore])].sort();
+  const sourceHealth = { missing, stale, failed: failedSources, disabled };
+
+  const lastSuccessfulCheckAt = input.lastSuccessfulWakeAt
+    ?? (input.lastWake?.outcome === 'ok' ? input.lastWake.at : null);
+
+  // Delivery is confirmed ONLY when a real owner-visible message was persisted in chat
+  // (never from push-provider acceptance or a completed background check alone).
+  const outreachDelivered = input.lastOutreach?.outcome === 'sent';
+  const digestDelivered = input.lastDigest?.outcome === 'digest sent outreach';
+  const deliveryConfirmed = outreachDelivered || digestDelivered;
+  const deliveryEvidence = deliveryConfirmed ? 'chat_message' as const : 'none' as const;
+
+  if (deliveryConfirmed) {
+    return {
+      status: 'delivered',
+      reason: null,
+      summary: outreachDelivered
+        ? 'Jarvis sent a message to chat on its latest wake.'
+        : 'Jarvis delivered a scheduled digest message to chat.',
+      lastSuccessfulCheckAt,
+      deliveryConfirmed: true,
+      deliveryEvidence,
+      sourceHealth,
+    };
+  }
+
+  if (!input.available) {
+    return {
+      status: 'blocked',
+      reason: 'unknown',
+      summary: 'Background PI is not wired on this backend.',
+      lastSuccessfulCheckAt,
+      deliveryConfirmed: false,
+      deliveryEvidence,
+      sourceHealth,
+    };
+  }
+
+  if (input.paused || !input.enabled || input.lastTick?.outcome === 'off' || input.lastTick?.outcome === 'paused') {
+    return {
+      status: 'blocked',
+      reason: 'paused',
+      summary: input.paused
+        ? 'Proactive monitoring is paused.'
+        : 'Background PI is currently switched off.',
+      lastSuccessfulCheckAt,
+      deliveryConfirmed: false,
+      deliveryEvidence,
+      sourceHealth,
+    };
+  }
+
+  if (input.budgetState === 'exhausted' || input.lastTick?.outcome === 'budget' || input.lastWake?.outcome === 'budget_exhausted') {
+    return {
+      status: 'blocked',
+      reason: 'budget',
+      summary: 'Jarvis stayed quiet because the monthly proactive or PI budget ceiling was reached.',
+      lastSuccessfulCheckAt,
+      deliveryConfirmed: false,
+      deliveryEvidence,
+      sourceHealth,
+    };
+  }
+
+  if (input.lastOutreach?.outcome === 'held') {
+    const heldReason = input.lastOutreach.reason?.toLowerCase() ?? '';
+    const isDeliveryFailure = heldReason.includes('deliver') || heldReason.includes('push') || heldReason.includes('write') || heldReason.includes('failed');
+    return {
+      status: isDeliveryFailure ? 'failed' : 'quiet',
+      reason: isDeliveryFailure ? 'failed_delivery' : 'filtered',
+      summary: input.lastOutreach.reason ?? 'A candidate update was held before delivery.',
+      lastSuccessfulCheckAt,
+      deliveryConfirmed: false,
+      deliveryEvidence,
+      sourceHealth,
+    };
+  }
+
+  if (input.lastTick?.outcome === 'error' || (input.lastWake && input.lastWake.outcome !== 'ok')) {
+    return {
+      status: 'failed',
+      reason: failedSources.length > 0 ? 'failed_source' : 'failed_delivery',
+      summary: failedSources.length > 0
+        ? `A recent check failed with unhealthy sources: ${failedSources.join(', ')}.`
+        : 'The latest background check did not complete cleanly.',
+      lastSuccessfulCheckAt,
+      deliveryConfirmed: false,
+      deliveryEvidence,
+      sourceHealth,
+    };
+  }
+
+  if (input.lastTick?.outcome === 'slots' || input.slotsRemaining === 0 || input.slotsQuiet || input.lastTick?.outcome === 'waiting' || input.lastTick?.outcome === 'busy') {
+    return {
+      status: 'delayed',
+      reason: 'delayed',
+      summary: input.slotsRemaining === 0
+        ? 'Daily background wake allowance is used up until the next reset.'
+        : 'Checks are waiting for the next scheduled wake window.',
+      lastSuccessfulCheckAt,
+      deliveryConfirmed: false,
+      deliveryEvidence,
+      sourceHealth,
+    };
+  }
+
+  if (failedSources.length > 0) {
+    return {
+      status: 'failed',
+      reason: 'failed_source',
+      summary: `One or more sources reported errors: ${failedSources.join(', ')}.`,
+      lastSuccessfulCheckAt,
+      deliveryConfirmed: false,
+      deliveryEvidence,
+      sourceHealth,
+    };
+  }
+
+  if (missing.length > 0) {
+    return {
+      status: 'quiet',
+      reason: 'missing_source',
+      summary: `Expected sources are disconnected or missing: ${missing.join(', ')}.`,
+      lastSuccessfulCheckAt,
+      deliveryConfirmed: false,
+      deliveryEvidence,
+      sourceHealth,
+    };
+  }
+
+  if (stale.length > 0) {
+    return {
+      status: 'quiet',
+      reason: 'stale_source',
+      summary: `One or more sources are stale: ${stale.join(', ')}.`,
+      lastSuccessfulCheckAt,
+      deliveryConfirmed: false,
+      deliveryEvidence,
+      sourceHealth,
+    };
+  }
+
+  if (input.lastTick?.outcome === 'idle') {
+    return {
+      status: 'quiet',
+      reason: 'no_new_evidence',
+      summary: 'Jarvis checked and found no new events or changes since the previous check.',
+      lastSuccessfulCheckAt,
+      deliveryConfirmed: false,
+      deliveryEvidence,
+      sourceHealth,
+    };
+  }
+
+  if (input.lastOutreach?.outcome === 'quiet' || input.lastDigest?.outcome === 'digest chose silence' || input.lastWake?.outcome === 'ok') {
+    return {
+      status: 'quiet',
+      reason: 'intentional_silence',
+      summary: 'Jarvis completed its check and decided nothing warranted interrupting you.',
+      lastSuccessfulCheckAt,
+      deliveryConfirmed: false,
+      deliveryEvidence,
+      sourceHealth,
+    };
+  }
+
+  return {
+    status: 'unknown',
+    reason: 'unknown',
+    summary: 'No completed background check is recorded yet.',
+    lastSuccessfulCheckAt,
+    deliveryConfirmed: false,
+    deliveryEvidence,
+    sourceHealth,
+  };
+}
+
+export function classifyWakeQuietDiagnostic(entry: WakeLogEntry): WakeQuietDiagnostic {
+  const codes = new Set(entry.outcomes.map((outcome) => outcome.code));
+  const deliveryConfirmed = entry.messages.length > 0 || codes.has('sent') || codes.has('asked');
+  const failed = codes.has('failed') || codes.has('running') || codes.has('unknown');
+  const lastSuccessfulCheckAt = failed ? null : entry.at;
+
+  if (deliveryConfirmed) {
+    return { quietReason: null, deliveryConfirmed: true, lastSuccessfulCheckAt };
+  }
+  if (codes.has('exhausted')) {
+    return { quietReason: 'budget', deliveryConfirmed: false, lastSuccessfulCheckAt };
+  }
+  if (codes.has('failed') || codes.has('write_failed')) {
+    return { quietReason: 'failed_delivery', deliveryConfirmed: false, lastSuccessfulCheckAt: null };
+  }
+  if (codes.has('held')) {
+    return { quietReason: 'filtered', deliveryConfirmed: false, lastSuccessfulCheckAt };
+  }
+  if (codes.has('quiet') || codes.has('profile') || codes.has('calendar') || codes.has('task')) {
+    const unchanged = entry.outcomes.some((outcome) => outcome.code === 'quiet' && outcome.reason === 'unchanged');
+    return {
+      quietReason: unchanged ? 'no_new_evidence' : 'intentional_silence',
+      deliveryConfirmed: false,
+      lastSuccessfulCheckAt,
+    };
+  }
+  return {
+    quietReason: failed ? 'unknown' : 'intentional_silence',
+    deliveryConfirmed: false,
+    lastSuccessfulCheckAt,
+  };
+}
+
+export function classifyEventExplainQuietDiagnostic(
+  explanation: Pick<DecisionExplanation, 'state' | 'outcome' | 'nextStep' | 'why'>,
+): EventExplainQuietDiagnostic {
+  const outcome = explanation.outcome ?? '';
+
+  if (explanation.state === 'handled') {
+    if (outcome === 'background_outreach:sent' || outcome === 'digest sent outreach') {
+      return { quietReason: null, deliveryConfirmed: true };
+    }
+    if (outcome.startsWith('held_notice_sent:delivery_error')) {
+      return { quietReason: 'failed_delivery', deliveryConfirmed: false };
+    }
+    if (outcome.startsWith('held_notice_sent:')) {
+      return { quietReason: null, deliveryConfirmed: true };
+    }
+    if (outcome.startsWith('background_outreach:held:delivery_error')) {
+      return { quietReason: 'failed_delivery', deliveryConfirmed: false };
+    }
+    if (outcome.startsWith('background_outreach:held:') || outcome === 'digest outreach held' || outcome.startsWith('quiet_after_hold:')) {
+      if (outcome.includes('budget')) return { quietReason: 'budget', deliveryConfirmed: false };
+      if (outcome.includes('pause')) return { quietReason: 'paused', deliveryConfirmed: false };
+      return { quietReason: 'filtered', deliveryConfirmed: false };
+    }
+    if (outcome === 'background_outreach:quiet:unchanged') {
+      return { quietReason: 'no_new_evidence', deliveryConfirmed: false };
+    }
+    if (outcome.startsWith('background_outreach:quiet') || outcome.startsWith('digest chose silence')) {
+      return { quietReason: 'intentional_silence', deliveryConfirmed: false };
+    }
+    return { quietReason: 'intentional_silence', deliveryConfirmed: false };
+  }
+
+  if (explanation.state === 'closed_below_floor' || explanation.state === 'collapsed') {
+    return { quietReason: 'filtered', deliveryConfirmed: false };
+  }
+
+  if (explanation.state === 'waiting') {
+    if (outcome.startsWith('background_outreach:held:delivery_error')) {
+      return { quietReason: 'failed_delivery', deliveryConfirmed: false };
+    }
+    if (outcome.startsWith('background_outreach:held:')) {
+      if (outcome.includes('budget')) return { quietReason: 'budget', deliveryConfirmed: false };
+      if (outcome.includes('pause')) return { quietReason: 'paused', deliveryConfirmed: false };
+      return { quietReason: 'filtered', deliveryConfirmed: false };
+    }
+    return { quietReason: 'delayed', deliveryConfirmed: false };
+  }
+
+  const lowered = `${outcome} ${explanation.why}`.toLowerCase();
+  if (lowered.includes('budget')) return { quietReason: 'budget', deliveryConfirmed: false };
+  if (lowered.includes('pause')) return { quietReason: 'paused', deliveryConfirmed: false };
+  if (lowered.includes('stale')) return { quietReason: 'stale_source', deliveryConfirmed: false };
+  if (lowered.includes('missing') || lowered.includes('disconnect')) return { quietReason: 'missing_source', deliveryConfirmed: false };
+  if (lowered.includes('delivery')) return { quietReason: 'failed_delivery', deliveryConfirmed: false };
+  if (lowered.includes('error') || lowered.includes('fail')) return { quietReason: 'failed_source', deliveryConfirmed: false };
+  if (lowered.includes('unchanged') || lowered.includes('no new')) return { quietReason: 'no_new_evidence', deliveryConfirmed: false };
+  return { quietReason: 'unknown', deliveryConfirmed: false };
+}
