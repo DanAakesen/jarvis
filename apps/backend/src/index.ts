@@ -141,7 +141,7 @@ import { createPiAuth } from './auth/pi-credential.js';
 import { createPiStore } from './database/pi-store.js';
 import { createPiActionReceiptStore } from './database/pi-action-receipts.js';
 import { createPiSituationStore } from './database/pi-situation-store.js';
-import { createVaultPiContext, formatVaultPrioritiesForRanking, readVaultPathHits } from './pi/vault-context.js';
+import { createVaultPiContext, formatVaultPrioritiesForRanking, gateVaultReadOnNotesSource, readVaultPathHits } from './pi/vault-context.js';
 import { hasCredentialMarker, memoryContainsCredential } from './core/memory-policy.js';
 import { buildPiContext, buildPiEnvironment, buildPiOwnerContext, readFusedRecallContext } from './pi/context.js';
 import { createPiGateway } from './pi/gateway.js';
@@ -708,12 +708,16 @@ try {
   const piActivations = piSituationService
     ? createPiActivationService({ registry: piRegistry, situation: piSituationService })
     : undefined;
+  // The Notes setting is read live before any Vault read, so a disabled source never reaches retrieval, ranking or a cached copy.
+  const readVaultContextWhenNotesEnabled = vaultPiContext && proactiveStore
+    ? gateVaultReadOnNotesSource(vaultPiContext.read, async () => (await proactiveStore.settings.read()).sources.notes)
+    : vaultPiContext?.read;
   const ownerGreetingContinuity = piSituationService || conversationStore || nowFeedStore
     ? createOwnerGreetingContinuity({
       timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
       ...(piSituationService ? { situation: piSituationService } : {}),
       ...(nowFeedStore ? { nowFeed: nowFeedStore } : {}),
-      ...(vaultPiContext ? { vaultPriorities: (signal) => vaultPiContext.read(signal, { curatedMap: false }) } : {}),
+      ...(readVaultContextWhenNotesEnabled ? { vaultPriorities: (signal) => readVaultContextWhenNotesEnabled(signal, { curatedMap: false }) } : {}),
       ...(conversationStore ? { conversationStore } : {}),
     })
     : undefined;
@@ -775,7 +779,7 @@ try {
         piEnvironment,
       ),
       ...(piRecall ? { memoryContext: piRecall } : {}),
-      ...(vaultPiContext ? { vaultContext: vaultPiContext.read } : {}),
+      ...(readVaultContextWhenNotesEnabled ? { vaultContext: readVaultContextWhenNotesEnabled } : {}),
       ...(ownerGreetingContinuity ? { greetingContinuity: ownerGreetingContinuity } : {}),
       recordUsage: usageStore?.recordFoundryUsage
         ? (usage) => usageStore.recordFoundryUsage!({ role: 'chat', ...usage }) : undefined,

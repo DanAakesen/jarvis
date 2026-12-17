@@ -1,9 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../config.js';
 import type { ConversationHistoryMessage } from '../core/conversation-store.js';
 import type { NowFeedSnapshot } from '../core/now.js';
 import type { PiSituationView } from './situation.js';
-import { createVaultPiContext } from './vault-context.js';
+import { createVaultPiContext, gateVaultReadOnNotesSource } from './vault-context.js';
 import {
   buildVoiceStartupGreeting,
   createOwnerGreetingContinuity,
@@ -1263,6 +1263,69 @@ describe('owner shared greeting and continuity', () => {
     expect(blockedVoiceStartup.text).not.toContain('mortgage');
     expect(blockedVoiceStartup.text).not.toContain('blood pressure');
     expect(blockedVoiceStartup.text).not.toContain('Unverified private');
+  });
+
+  it('never reads, ranks or speaks Vault priorities while Notes is disabled, even from a stale cache, and lets PI signals rather than category decide between a priority and a newsletter (#2611 R5)', async () => {
+    const enP0 = '- Refinance mortgage rate lock with Nordea before next quarter';
+    const daP0 = '- Tjek realkreditlån omlægning hos Totalkredit før fristen';
+    const vaultOf = async (content: string) => createVaultPiContext({
+      mapFiles: async () => [{ path: 'p0.md', blobSha: 'sha-p0-r5', title: 'P0', updatedAt: NOW }],
+      searchByPath: async (path) => path === 'p0.md' ? [{ path: 'p0.md', heading: 'P0', content }] : [],
+    }).read(new AbortController().signal);
+    const enVault = await vaultOf(enP0);
+    const daVault = await vaultOf(daP0);
+    const notesOff = makeSituation({ disabledSources: ['notes'], freshSources: ['calendar', 'mail'] });
+    const notesOn = makeSituation({ freshSources: ['calendar', 'mail', 'notes'] });
+
+    // Stale cached Vault text is still handed in, but the disabled Notes source blocks every spoken and written path.
+    for (const [language, vaultContext, needle] of [['en', enVault, 'mortgage'], ['da', daVault, 'realkredit']] as const) {
+      expect(selectBriefingItems({ situation: notesOff, nowFeed: null, vaultContext, now: NOW }).items
+        .some((item) => item.kind === 'priority')).toBe(false);
+      const continuity = createOwnerGreetingContinuity({
+        timeZone: 'Europe/Copenhagen',
+        now: () => NOW,
+        situation: { read: async () => notesOff },
+        vaultPriorities: async () => vaultContext,
+      });
+      const startup = await continuity.prepareVoiceStartupGreeting({ sessionId: `r5-${language}`, language, signal: new AbortController().signal });
+      expect(`${startup.text} ${startup.carPlayText}`.toLowerCase()).not.toContain(needle);
+      const hi = continuity.buildPiTurnNotes({
+        channel: 'voice', sessionId: `r5-hi-${language}`, messageId: `m-${language}`, situation: notesOff, vaultContext,
+      });
+      expect(hi.notes.join('\n').toLowerCase()).not.toContain(needle);
+    }
+
+    // The live Notes gate returns nothing and never reaches retrieval while disabled or unreadable, and reads when enabled.
+    const read = vi.fn(async () => enVault);
+    const signal = new AbortController().signal;
+    expect(await gateVaultReadOnNotesSource(read, async () => false)(signal)).toBe('');
+    expect(await gateVaultReadOnNotesSource(read, async () => { throw new Error('settings down'); })(signal)).toBe('');
+    expect(read).not.toHaveBeenCalled();
+    expect(await gateVaultReadOnNotesSource(read, async () => true)(signal)).toContain('mortgage');
+
+    // With Notes enabled, a priority beats a newsletter only when PI's own signals favour it, and loses when they favour the newsletter.
+    const withNewsletter = (summary: string) => makeSituation({
+      ...notesOn,
+      state: {
+        ...notesOn.state,
+        summary,
+        facts: [{
+          id: 'mail-news', source: 'mail', refIds: ['ref-mail-1'], text: 'Weekly newsletter with seasonal travel deals',
+          observedAt: '2026-04-15T07:25:00Z', expiresAt: '2026-04-16T07:10:00Z', stale: false,
+        }],
+        followUps: [],
+      },
+    });
+    const favoursPriority = selectBriefingItems({
+      situation: withNewsletter('Realkredit omlægning hos Totalkredit er næste skridt'),
+      nowFeed: null, vaultContext: daVault, recentOwnerTexts: ['Husk realkredit omlægning'], now: NOW,
+    });
+    expect(favoursPriority.items[0]?.kind).toBe('priority');
+    const favoursNewsletter = selectBriefingItems({
+      situation: withNewsletter('Weekly newsletter seasonal travel deals'),
+      nowFeed: null, vaultContext: enVault, recentOwnerTexts: ['Read the weekly newsletter travel deals'], now: NOW,
+    });
+    expect(favoursNewsletter.items[0]?.kind).not.toBe('priority');
   });
 
   it('gives interactive PI candidates across all sources, suppresses by linked evidence/materialHash, reopens on EN/DA decisions & next steps, and allows Voice silence', async () => {

@@ -330,6 +330,21 @@ export async function readVaultPathHits(
   return hits;
 }
 
+/**
+ * Wraps a Vault context reader so the Notes source is checked live before retrieval. A disabled or unreadable setting
+ * returns nothing and never touches the index or any cached copy (fail closed).
+ */
+export function gateVaultReadOnNotesSource<Options>(
+  read: (signal: AbortSignal, options?: Options) => Promise<string>,
+  notesEnabled: () => Promise<boolean>,
+): (signal: AbortSignal, options?: Options) => Promise<string> {
+  return async (signal, options) => {
+    const enabled = await notesEnabled().catch(() => false);
+    signal.throwIfAborted();
+    return enabled ? read(signal, options) : '';
+  };
+}
+
 export function createVaultPiContext(index: Required<Pick<VaultIndexStore, 'searchByPath' | 'mapFiles'>>) {
   let map = '';
   let mapRefreshAt = 0;

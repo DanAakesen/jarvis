@@ -685,7 +685,7 @@ function rankItemsByPiRelevance(
   const scoreItem = (item: GreetingBriefingItem): number => {
     const tokens = distinctiveTokens(item.text);
     if (item.source === 'vault_p0') {
-      return tokenOverlapCount(tokens, situationTokens);
+      return tokenOverlapCount(tokens, situationTokens) + tokenOverlapCount(tokens, ownerTokens);
     }
     let score = tokenOverlapCount(tokens, priorityTokens) * 2 + tokenOverlapCount(tokens, ownerTokens);
     if (item.source === 'follow_up' && item.observedAt) {
@@ -697,18 +697,21 @@ function rankItemsByPiRelevance(
     return score;
   };
 
-  const live = items
-    .map((item, index) => ({ item, index, score: scoreItem(item) }))
-    .filter(({ item }) => item.source !== 'vault_p0')
-    .sort((left, right) => right.score - left.score || left.index - right.index)
+  // One ranking across every item, scored from PI's own signals. Nothing orders by source or category: on a tie, items
+  // keep their order within their own source (p0.md keeps its section balance), then a stable fingerprint decides between
+  // sources, so neither live feeds nor standing priorities win by default.
+  const seenPerSource = new Map<string, number>();
+  const ranked = items.map((item, index) => {
+    const rankInSource = seenPerSource.get(item.source) ?? 0;
+    seenPerSource.set(item.source, rankInSource + 1);
+    return { item, index, rankInSource, score: scoreItem(item) };
+  });
+  return ranked
+    .sort((left, right) => right.score - left.score
+      || left.rankInSource - right.rankInSource
+      || (left.item.fingerprint < right.item.fingerprint ? -1 : left.item.fingerprint > right.item.fingerprint ? 1 : 0)
+      || left.index - right.index)
     .map(({ item }) => item);
-  const standing = items
-    .map((item, index) => ({ item, index, score: scoreItem(item) }))
-    .filter(({ item }) => item.source === 'vault_p0')
-    .sort((left, right) => right.score - left.score || left.index - right.index)
-    .map(({ item }) => item);
-
-  return [...live, ...standing];
 }
 
 export function selectBriefingItems(input: {
@@ -898,7 +901,7 @@ export function selectBriefingItems(input: {
     }
   }
 
-  const priorities = extractPrioritySummaries(input.vaultContext);
+  const priorities = view?.disabledSources.includes('notes') ? [] : extractPrioritySummaries(input.vaultContext);
   for (let index = 0; index < priorities.length; index += 1) {
     const priorityText = priorities[index]!;
     push({
