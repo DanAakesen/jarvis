@@ -21,16 +21,16 @@ and when this file no longer matches the registry.
 
 | What | Count |
 | --- | ---: |
-| Registered tools | 173 |
-| Visible to chat and voice | 159 |
+| Registered tools | 174 |
+| Visible to chat and voice | 160 |
 | Visible only in an activation turn (situation tools) | 4 |
 | Visible only to a background wake | 4 |
 | Legacy confirmation endpoints (HTTP only, not advertised) | 6 |
-| Static contract ok | 173 |
-| Discoverable, top 3 | 167 |
+| Static contract ok | 174 |
+| Discoverable, top 3 | 168 |
 | Discoverable, listed (callable by name) | 0 |
 | Callable: ok | 165 |
-| Callable: refusal | 0 |
+| Callable: refusal | 1 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
 | Callable: not advertised (legacy) | 6 |
@@ -99,6 +99,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `codex_prompt` | pc | chat and voice | action | ok | "Open the installed Codex desktop app, enter the exact non-sensitive p…" (derived, #1) | ok | 36 |  |
 | `confirm_create_issue` | factory | HTTP only (legacy) | action | ok | n/a | not advertised | 39 | kept for cached clients; the door refuses it |
 | `confirm_project_archive` | factory | HTTP only (legacy) | action | ok | n/a | not advertised | 39 | kept for cached clients; the door refuses it |
+| `control_windows` | core | chat and voice | action | ok | "control Jarvis on Windows" (en, #1) | refusal | 66 | "Windows control is only available on an authenticated connected Windows session. Nothing …" |
 | `conversation_search` | core | chat and voice | unclassified | ok | "what did we talk about yesterday" (en, #1) | ok (2 calls) | 92 |  |
 | `create_html_view` | workspace | chat and voice | action | ok | "make an interactive html page" (en, #1) | ok | 122 |  |
 | `create_issue` | factory | chat and voice | action | ok | "create an issue for the login bug in jarvis" (en, #1) | ok (3 calls) | 302 |  |

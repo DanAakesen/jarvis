@@ -34,18 +34,20 @@ For cross-device composer reads, saves and send revisions, see [Shared Chat draf
   `jarvis.session.failed` carries `retryable` and `closeCode`; clients reconnect
   only when `retryable` is true. If saving the ended session fails, the relay sends
   a retryable failure and closes the WebSocket with code 1011.
-- The active Foundry voice agent supplies the voice and instructions.
+- The backend relay connects to GA Azure OpenAI Realtime (`gpt-realtime-2.1`, `marin`, native English/Danish, `semantic_vad`) using bundled static rules (`agents/pi/voice-instructions.md`) with dynamic per-surface/context suffixes, and runs a separate `MAI-Transcribe-2-Streaming` WebSocket for captions and Chat history transcription.
 - Audio: base64 PCM16 little-endian, mono, 24 kHz inside JSON messages. There is no Opus.
 - The microphone is open (no push to talk). The relay owns turn boundaries;
   a partial transcript or short backchannel is not a command to stop playback or tool work.
 - Client sends: `jarvis.voice.input_audio.append {audio}`, `jarvis.microphone.active`, `jarvis.microphone.muted`, `jarvis.session.end`, `jarvis.camera.state`, `jarvis.voice.playback.completed {responseId, audible}`, `jarvis.screen.context`, and `jarvis.screen.context.unavailable`; Windows may also send [`jarvis.voice.windows.context`](#windows-voice-context-updates).
 - Server sends `jarvis.session.ready` with a numeric session ID, `jarvis.voice.activity`,
-  `jarvis.voice.input_transcript.delta` / `.completed`, `jarvis.voice.output_transcript.delta`,
+  `jarvis.voice.input_transcript.delta` / `.intermediate` / `.completed`, `jarvis.voice.output_transcript.delta`,
   and `jarvis.voice.response.started`, `jarvis.voice.audio.delta`, and
   `jarvis.voice.response.completed` / `.cancelled` keyed by `responseId`.
-  GPT-Live upstream sends `session.input_transcript.delta`, `session.delegation.created`,
-  `session.output_transcript.delta` and `session.output_audio.delta`; this route does not
-  send Realtime `speech_started` / `speech_stopped` or `response.done`.
+  Upstream, GA Azure OpenAI Realtime (`gpt-realtime-2.1`) handles conversation audio, `semantic_vad`
+  turn boundaries, and server-validated named tool calls (`ask_jarvis`, plus bound-Windows-only
+  `control_windows`), while `MAI-Transcribe-2-Streaming` receives the same 24 kHz PCM16 stream with
+  one explicit `input_audio_buffer.commit` per Realtime turn; this route does not forward raw
+  upstream Realtime or MAI protocol events (`speech_started`, `response.done`, etc.).
 - Tool activity, for the orb's acting state. While PI runs a tool on a delegated turn the relay sends
   `{"type":"jarvis.voice.tool.started","toolCallId":"tool_<32 hex>","running":1}` and later exactly one
   `{"type":"jarvis.voice.tool.finished","toolCallId":"<the same id>","running":0}`. `running` is how many
@@ -69,11 +71,11 @@ For cross-device composer reads, saves and send revisions, see [Shared Chat draf
   or is cancelled, then reflects relay Thinking or Listening. A played buffer
   also confirms all preceding buffers on the same player. The Watch retries a lost
   playback acknowledgement with the same request ID while that call is active. After
-  delegated work hands a reply to GPT-Live for speech, the relay remains at
+  delegated `ask_jarvis` work hands a reply to GPT-Realtime 2.1 for speech, the relay remains at
   Thinking until audio starts or the wait expires. Chat refreshes stored rows
   on the existing `now` SSE message.
 - Reconnect: exponential backoff, up to 8 attempts, at most 10 seconds apart.
-- GPT-Live is audio-only; visual context never reaches the audio provider. When backend vision is configured, the relay accepts iPhone `jarvis.camera.state` (`on: true`/`false`) and `jarvis.screen.context` (photo handles and turn-scoped live camera handles uploaded via `POST /screen/frames` with `mode: "handle"`, or pre-captioned screen descriptions), captions handles via `ScreenVisionService` under the same owner auth, rate, daily frame and vision budget limits as Windows Voice, acknowledges with `jarvis.visual_context { visualPath: "caption" }`, and passes text-only visual context to PI on the delegated turn. When backend vision is unconfigured, the relay replies `jarvis.screen.context.unavailable { reason: "not_supported" }`.
+- GPT-Realtime 2.1 is audio-only; visual context never reaches the audio provider. When backend vision is configured, the relay accepts iPhone `jarvis.camera.state` (`on: true`/`false`) and `jarvis.screen.context` (photo handles and turn-scoped live camera handles uploaded via `POST /screen/frames` with `mode: "handle"`, or pre-captioned screen descriptions), captions handles via `ScreenVisionService` under the same owner auth, rate, daily frame and vision budget limits as Windows Voice, acknowledges with `jarvis.visual_context { visualPath: "caption" }`, and passes text-only visual context to PI on the delegated turn. When backend vision is unconfigured, the relay replies `jarvis.screen.context.unavailable { reason: "not_supported" }`.
 - Sources: [native Voice client](../../apps/ios/Packages/JarvisCore/Sources/JarvisCore/Voice), [backend Voice](../../apps/backend/src/voice).
 
 ## 4. Generated views
@@ -293,10 +295,10 @@ Read graph notes through `/notes/note`, not Personal Memory. Screen endpoints ar
 
 | Screen action | Existing route and verified contract |
 |---|---|
-| Load or save General and Models settings | `GET /settings` returns `settings`, `options` and `credentials`; `PATCH /settings` accepts `{settings: partialSettings}` and returns the fresh response. Appearance includes display mode, accents, surface tints, shared finish and `card-glow` with optional `card-glow-color`. `settings.calendar` holds `workMirrorEmail` (string, empty disables mirroring) and `workMirrorPrivate` (boolean, default `true`, marks mirrored invites `visibility: "private"` when no visibility is explicitly set). `settings.calendar.eventAlerts` (boolean, default `false`) switches [event alerts](#calendar) on; no screen shows it yet. |
+| Load or save General and Models settings | `GET /settings` returns `settings`, `options` and `credentials`; `PATCH /settings` accepts `{settings: partialSettings}` and returns the fresh response. `settings.roles.voice` and `options.roles.voice` expose the configured compatible `gpt-realtime-2.1` deployment; active read-only `MAI-Transcribe-2-Streaming` is surfaced separately via `options.runtimeRoles.transcription` (and read-only `roles.transcription` only when live in ARM, never editable). `settings.decisions.provider` and `options.decisionProviders` (`['jev', 'microsoft']`) stay stable alongside additive `options.decisionProviderModels` (`available` true only from live ARM). Appearance includes display mode, accents, surface tints, shared finish and `card-glow` with optional `card-glow-color`. `settings.calendar` holds `workMirrorEmail` (string, empty disables mirroring) and `workMirrorPrivate` (boolean, default `true`, marks mirrored invites `visibility: "private"` when no visibility is explicitly set). `settings.calendar.eventAlerts` (boolean, default `false`) switches [event alerts](#calendar) on; no screen shows it yet. |
 | Edit People and topics on X from Proactive | Read `settings.xWatchlist.watches`. Each entry has a stable `id`, an optional `handle` (null for a topic), required `interest`, `delivery` (`inbox` or `push`) and `enabled`. PATCH `{settings:{xWatchlist:{watches:[...]}},expectedXWatches:[...previous entries]}`. On 409, reload before reconciling edits. Chat and Voice additions use the same list. Both delivery choices save to the Jarvis inbox. Push also requests a phone notification. |
 | Read estimated X usage | `GET /settings/x-usage` returns the current UTC `month` (YYYY-MM) and `watches` containing `id`, `postReads` and `estimatedUsd`. A successful response with an absent entry means zero recorded reads for it. Each post costs an estimated $0.005; a post matching multiple entries splits its cost equally. |
-| Load models and deployments | `GET /models` returns the catalogue and deployment data. `POST /models/deployments` creates a deployment; `DELETE /models/deployments/:name` removes one. |
+| Load models and deployments | `GET /models` returns the legacy-compatible catalogue (`capabilities` strictly within `chat`, `responses`, `realtime`, `embeddings`, `image`, using `[]` for transcription-only and decision deployments so installed apps pass `isModelCatalogue`). Owner-only `GET /models/deployment-options` returns account models and deployments with richer `transcription` and `decision` discovery capabilities and `activeRoles`/`inUse` metadata. `POST /models/deployments` creates a deployment; `PATCH /models/deployments/:name` updates one; `DELETE /models/deployments/:name` removes an unused one. |
 | Renew a credential | `POST /settings/credentials/:name/renew` is owner-only and supports `codex-login`; it returns `{credential}`. |
 | Edit training/nutrition targets | `GET` and `PATCH /health/training-targets` or `/health/nutrition-targets`. A patch is a top-level object of changed values; `null` clears a target. |
 | Read Health upload credential state | `GET /api/health/upload-credential` returns state and optional expiry. Minting through `POST` requires an Entra owner token, not an owner-session token; it is separate from native HealthKit sync. |

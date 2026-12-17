@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { FastifyRequest } from 'fastify';
 import { ToolRefusal } from './tool-registry.js';
 
 export type WindowsSurface = 'widget' | 'desktop' | 'browser';
@@ -34,8 +35,9 @@ export const windowsOriginSchema = {
   required: ['sessionId', 'surface'], additionalProperties: false,
 } as const;
 
-// Separate PI tool requests inherit only the origin bound by the authenticated turn handler.
+// Separate PI tool requests inherit only the origin (and live owner Chat request) bound by the authenticated turn handler.
 const turns = new Map<string, WindowsTurnOrigin>();
+const turnOwnerRequests = new Map<string, FastifyRequest>();
 // Turns that fell back to PI for safe conversation only (unclassified pre-dispatch failure or close noncommand):
 // PI may answer conversationally, but Windows app, browser, and PC action tools are refused server-side for that turn.
 const blockedActionTurns = new Map<string, { readonly ownerId: string; readonly reason: string }>();
@@ -44,6 +46,7 @@ export const windowsActionsBlockedRefusalMessage =
 export const weatherReportBlockedRefusalMessage =
   'Windows app, browser, and PC actions are disabled on this turn because fast command classification did not confirm a safe command. Use weather with report: false for a read-only forecast, answer conversationally, or ask Dan to clarify.';
 const blockedWindowsActionTools = new Set([
+  'control_windows',
   'workspace_command',
   'workspaces_open',
   'folio_open',
@@ -86,22 +89,34 @@ export function windowsActionsBlockedToolRefusal(
   }
   return undefined;
 }
-export function bindWindowsTurn(messageId: string, origin: WindowsTurnOrigin) {
+export function bindWindowsTurn(messageId: string, origin: WindowsTurnOrigin, ownerRequest?: FastifyRequest) {
   blockedActionTurns.delete(messageId);
   turns.set(messageId, origin);
+  if (ownerRequest) {
+    turnOwnerRequests.set(messageId, ownerRequest);
+  } else {
+    turnOwnerRequests.delete(messageId);
+  }
 }
 export function blockWindowsActionsForTurn(messageId: string, ownerId: string, reason: string) {
   turns.delete(messageId);
+  turnOwnerRequests.delete(messageId);
   blockedActionTurns.set(messageId, { ownerId, reason });
 }
 export function releaseWindowsTurn(messageId: string) {
   turns.delete(messageId);
+  turnOwnerRequests.delete(messageId);
   blockedActionTurns.delete(messageId);
 }
 export function windowsOriginForMessage(ownerId: string, messageId: string) {
   if (blockedActionTurns.has(messageId)) return undefined;
   const origin = turns.get(messageId);
   return origin?.ownerId === ownerId ? origin : undefined;
+}
+export function windowsOwnerRequestForMessage(ownerId: string, messageId: string): FastifyRequest | undefined {
+  if (blockedActionTurns.has(messageId)) return undefined;
+  const origin = turns.get(messageId);
+  return origin?.ownerId === ownerId ? turnOwnerRequests.get(messageId) : undefined;
 }
 export function isWindowsActionsBlockedForMessage(ownerId: string, messageId: string): string | undefined {
   const entry = blockedActionTurns.get(messageId);
@@ -141,7 +156,12 @@ export function windowsPresentation(surface: WindowsSurface, tabShared = false):
         'By default, web navigation ("go to", "open", "show me") and reading tasks use the internal browser via browser_do (omitting surface or using surface "panel"); on an unshared internal browser tab, pass url to navigate it, or ask Dan to share the tab before reading what is already on it. ' +
         'Do not start a search-and-type, button/form-entry, key-input or signed-in task in an unshared internal browser tab only to fail after navigation: tell Dan what the internal browser needs and ask whether to share the tab or use the external browser (Chrome) instead of switching silently. ' +
         'Use the external browser (Chrome) (browser_do with surface "chrome" or pc_open) ONLY when Dan explicitly asks for it ("in Chrome", "in my browser", "external"). Act instead of saying a control is missing; pc_ tools handle other PC apps, files, media and windows. Keep the originating tab even if focus changes.';
+  const windowsControlGuidance =
+    'For explicit Windows app controls (Home v2 controls such as enable/disable/recent/resume/show-data, app navigation, or fast shared internal browser controls like scroll/stop/open), ' +
+    'discover control_windows via find_tools and then invoke it once via call_tool with Dan’s resolved request; it validates against the live Windows snapshot, executes once with receipts, and returns the exact outcome so you never repeat or redo the action. ' +
+    'Do not call control_windows without discovering it first, and do not use it for ordinary conversation, mail, calendar, Vault, search, or non-Windows tasks. ';
   return '[Current surface: ' + location + '. The owner has one ongoing Chat. Present results on this Windows client. ' +
     (surface === 'widget' ? 'Keep the reply concise; use desktop Chat for a larger visual. ' : 'Use the right Chat pane for visual results. ') +
+    windowsControlGuidance +
     browserGuidance + ']';
 }

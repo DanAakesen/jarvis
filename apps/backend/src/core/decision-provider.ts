@@ -2,7 +2,7 @@ import { jevFailureFromStatus, type JevFailure } from './jev.js';
 
 /**
  * One place that decides where "decisions" (reflex classification, browser steps and PC
- * actions) are scored. Jev (Typesafe) and Microsoft-Decision-1 (Foundry) accept the same request
+ * actions) are scored. Jev (Typesafe) and Microsoft-Decision-1.1 (Foundry) accept the same request
  * (`model`, `state`, typed `questions`) and return `answers`, so a call site only needs a target:
  * an endpoint, the `model` value and a bearer token.
  */
@@ -13,7 +13,9 @@ export type DecisionProviderId = typeof decisionProviders[number];
 export const defaultDecisionProvider: DecisionProviderId = 'jev';
 export const jevDecisionEndpoint = 'https://api.typesafe.ai/v1/systemone';
 export const jevDecisionModel = 'jev-latest';
-export const microsoftDecisionDeployment = 'decision-1';
+export const microsoftDecisionModel = 'Microsoft-Decision-1.1';
+export const microsoftDecisionVersion = '1';
+export const microsoftDecisionDeployment = 'decision-1.1';
 export const microsoftDecisionPath = '/providers/microsoft/v1/systemone';
 export const microsoftDecisionScope = 'https://cognitiveservices.azure.com/.default';
 

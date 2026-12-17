@@ -82,11 +82,17 @@ interface WindowBinding {
   readonly payload: NativeResultPayload;
 }
 
+interface VoiceCalendarViewRecord {
+  readonly viewId: string;
+  readonly titles: readonly string[];
+}
+
 interface TurnEntry {
   at: number;
   readonly windowBindings: Map<string, WindowBinding>;
   readonly readOnlyCalendarKeys: Set<string>;
   readonly candidates: StoredCandidate[];
+  voiceCalendarView?: VoiceCalendarViewRecord;
 }
 
 export interface NativeResultTurnContext {
@@ -405,6 +411,57 @@ function buildFallbackBlock(spec: FallbackBlockSpec, now: Date): ChatBlock {
   };
 }
 
+function normalizeAgendaLabel(value: string): string {
+  return value.normalize('NFKC').trim().toLowerCase()
+    .replace(/^[-–—:·•|\s]+|[-–—:·•|\s]+$/gu, '')
+    .replace(/\s+/gu, ' ');
+}
+
+function matchesArchivedAgendaTitle(candidate: string, archivedTitles: readonly string[]): boolean {
+  const normalized = normalizeAgendaLabel(candidate);
+  if (!normalized) return false;
+  for (const archived of archivedTitles) {
+    if (normalized === archived) return true;
+    if (archived.length >= 3 && normalized.includes(archived)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Extracts normalized calendar event titles from a calendar read tool result or fallback view for Voice deduplication. */
+export function extractCalendarResultTitles(
+  result: unknown,
+  fallbackView?: GeneratedView,
+): string[] | undefined {
+  const titles: string[] = [];
+  const push = (raw: unknown) => {
+    if (typeof raw !== 'string') return;
+    const normalized = normalizeAgendaLabel(raw);
+    if (normalized && !titles.includes(normalized)) titles.push(normalized);
+  };
+  if (fallbackView?.renderer === 'list') {
+    for (const item of fallbackView.data.items) push(item.title);
+  }
+  if (titles.length === 0 && isObject(result)) {
+    if (Array.isArray(result.events)) {
+      for (const item of result.events) {
+        if (isObject(item)) push(item.subject ?? item.title);
+      }
+      return titles;
+    }
+    if (isObject(result.event)) {
+      push(result.event.subject ?? result.event.title);
+      return titles;
+    }
+    if (result.event === null) {
+      return [];
+    }
+  }
+  if (titles.length > 0) return titles;
+  return undefined;
+}
+
 /**
  * Ownership- and turn-scoped store for server-derived `nativeResults` (#2588).
  * Every entry comes strictly from verified backend tool executions in the same `(ownerId, turnId)`.
@@ -664,6 +721,73 @@ export class NativeResultBuffer {
       return undefined;
     }
     return binding.payload;
+  }
+
+  /**
+   * Records the server-owned Calendar view archived for a Voice turn (`google-${turnId}`) so a duplicate
+   * model-authored list/table for the same returned event subjects in the same turn can be suppressed without collapsing distinct views.
+   */
+  recordVoiceCalendarView(
+    ownerId: string,
+    turnId: string,
+    viewId: string,
+    titles: readonly string[],
+    now = Date.now(),
+  ): void {
+    if (!ownerId || !turnId || !viewId) return;
+    const entry = this.getOrCreate(ownerId, turnId, now);
+    const normalizedTitles = titles
+      .map((title) => normalizeAgendaLabel(title))
+      .filter((title, index, list) => title.length > 0 && list.indexOf(title) === index);
+    entry.voiceCalendarView = {
+      viewId,
+      titles: normalizedTitles,
+    };
+  }
+
+  /**
+   * Returns the server-owned Voice Calendar `viewId` if `view` targets or duplicates the same returned calendar events
+   * already presented and archived in this exact Voice turn; otherwise returns `undefined` so distinct results are preserved.
+   */
+  findDuplicateVoiceCalendarView(
+    ownerId: string,
+    turnId: string,
+    viewId: string,
+    view: GeneratedView,
+    now = Date.now(),
+  ): string | undefined {
+    this.prune(now);
+    const archived = this.turns.get(this.key(ownerId, turnId))?.voiceCalendarView;
+    if (!archived) return undefined;
+    // Never let a model-authored workspace_command overwrite the server-owned native Calendar window in the same turn.
+    if (archived.viewId === viewId) return archived.viewId;
+    if (archived.titles.length === 0) return undefined;
+    if (view.renderer === 'list') {
+      const items = view.data.items;
+      if (items.length === 0 || items.length > archived.titles.length + 2) return undefined;
+      let matched = 0;
+      for (const item of items) {
+        const titleMatched = matchesArchivedAgendaTitle(item.title, archived.titles);
+        const detailMatched = !titleMatched &&
+          typeof item.description === 'string' &&
+          matchesArchivedAgendaTitle(item.description, archived.titles);
+        if (titleMatched || detailMatched) matched += 1;
+      }
+      return matched > 0 && matched * 2 >= items.length ? archived.viewId : undefined;
+    }
+    if (view.renderer === 'table') {
+      const rows = view.data.rows;
+      if (rows.length === 0 || rows.length > archived.titles.length + 2) return undefined;
+      let matched = 0;
+      for (const row of rows) {
+        const rowMatched = row.some(
+          (cell) => typeof cell === 'string' && matchesArchivedAgendaTitle(cell, archived.titles),
+        );
+        if (rowMatched) matched += 1;
+      }
+      return matched > 0 && matched * 2 >= rows.length ? archived.viewId : undefined;
+    }
+    return undefined;
   }
 
   /**

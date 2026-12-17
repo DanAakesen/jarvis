@@ -129,7 +129,7 @@ export function createUsageFake(): UsageStore {
   const entries = (): UsageEntry[] => [
     entry(minutesAgo(5), { quantity: 18_400, costUsd: 0.046, costDkk: 0.32, role: 'chat', model: 'gpt-6.1-terra' }),
     entry(minutesAgo(5), { metric: 'output_tokens', quantity: 2_100, costUsd: 0.025, costDkk: 0.17, role: 'chat', model: 'gpt-6.1-terra' }),
-    entry(daysAgo(2), { source: 'voice', metric: 'minutes', quantity: 4.5, costUsd: 0.18, costDkk: 1.25, role: 'voice', model: 'gpt-live-1' }),
+    entry(daysAgo(2), { source: 'voice', metric: 'minutes', quantity: 4.5, costUsd: 0.18, costDkk: 1.25, role: 'voice', model: 'gpt-realtime-2.1' }),
     entry(daysAgo(9), { quantity: 96_000, costUsd: 0.012, costDkk: 0.08, costStatus: 'unverified', role: 'embeddings', model: 'text-embedding-3-small' }),
     entry(daysAgo(60), { quantity: 41_000, costUsd: 0.1, costDkk: 0.7, role: 'chat', model: 'gpt-6-luna' }),
   ];

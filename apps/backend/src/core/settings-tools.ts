@@ -195,7 +195,7 @@ export const getSettingsTool: JarvisTool = {
       ? await readCatalogueWithCodex(request.server.modelCatalogue, request.server.codexModelCatalogue)
       : await request.server.modelCatalogue.read();
     const settings = await readSettings(store, catalogue);
-    const options = settingsOptionsForCatalogue(catalogue, settings);
+    const options = settingsOptionsForCatalogue(catalogue, request.server.runtimeModelAssignments?.(), settings);
     const fields = settingsFieldsForCatalogue(catalogue, settings);
     const optionKeys = {
       roles: ['roles', 'reasoningEfforts', 'jarvisModels', 'codexModels', 'codexReasoningEfforts', 'copilotModels', 'copilotReasoningEfforts', 'taskOnlyModels'],
@@ -208,7 +208,7 @@ export const getSettingsTool: JarvisTool = {
       identity: [],
       aboutMe: [],
       homeBrief: [],
-      decisions: ['decisionProviders'],
+      decisions: ['decisionProviders', 'decisionProviderModels'],
     } as const;
     if (area === undefined) return { settings, options, fields };
     if (typeof area !== 'string' || !Object.hasOwn(optionKeys, area)) {

@@ -118,7 +118,7 @@ export interface WindowsVoiceControlTimingTracker {
   readonly negotiate: (rawTimingVersion: unknown, isWindowsOrigin: boolean) => boolean;
   /** True only when backend opt-in AND Windows `timingVersion: 1` negotiation both succeeded. */
   readonly canEmitClientEvent: () => boolean;
-  /** Records a `session.input_transcript.delta` for `itemId` on the server monotonic clock and returns its 1-based revision. */
+  /** Records a `conversation.item.input_audio_transcription.delta` for `itemId` on the server monotonic clock and returns its 1-based revision. */
   readonly recordDelta: (itemId: string, at: number) => number;
   /** Returns the latest 1-based delta revision recorded for `itemId` (0 if none). */
   readonly latestRevision: (itemId: string) => number;

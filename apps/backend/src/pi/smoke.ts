@@ -47,7 +47,7 @@ export interface PiSmokeCoreReport extends PiSmokePartReport {
   readonly cancel: { readonly abortToCloseMs: number; readonly partialCharacters: number; readonly followUpOk: boolean };
 }
 
-/** The PI leg of a voice turn: the same agent and conversation with the voice channel note. Native GPT-Live audio time is not in it. */
+/** The PI leg of a voice turn: the same agent and conversation with the voice channel note. Native GPT-Realtime audio time is not in it. */
 export interface PiSmokeVoiceReport extends PiSmokePartReport {
   readonly part: 'voice';
   readonly voice: { readonly plain: Measured; readonly tools: Measured };

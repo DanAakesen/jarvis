@@ -54,7 +54,7 @@ describe('structured log export', () => {
       stages: [{ stage: 'proactive_context_loaded', elapsedMs: 5, instructions: 'private' },
         { stage: 'upstream_open', elapsedMs: 10, instructions: 'private' },
         { stage: 'private', elapsedMs: 20 }, { stage: 'session_updated', elapsedMs: -1 }],
-      events: ['session.started', 'private', 'session.started', 'error'],
+      events: ['session.created', 'private', 'session.created', 'error'],
       largestTools: [{ name: 'list_projects', bytes: 300, parameters: 'private' },
         { name: 'private tool content', bytes: 20 }, { name: 'invalid', bytes: Infinity }],
       transcript: 'private', instructions: 'private', arguments: 'private', payload: 'private',
@@ -63,7 +63,7 @@ describe('structured log export', () => {
       language: 'en', closedBy: 'relay', closeCode: 4010, durationMs: 15_000,
       toolCount: 2, totalBytes: 4096,
       stages: [{ stage: 'proactive_context_loaded', elapsedMs: 5 }, { stage: 'upstream_open', elapsedMs: 10 }],
-      events: ['session.started', 'error'], largestTools: [{ name: 'list_projects', bytes: 300 }],
+      events: ['session.created', 'error'], largestTools: [{ name: 'list_projects', bytes: 300 }],
     };
     expect(JSON.parse(records[0]!)).toMatchObject({ msg: 'voice.session_summary', ...expected });
     expect(sink.trackTrace).toHaveBeenCalledWith(expect.objectContaining({
@@ -353,6 +353,11 @@ describe('structured log export', () => {
     const sensitive = { tabId: 'web-private', url: 'https://private.example/secret', grant: 'secret-grant', title: 'Private Page' };
     logger.info({ kind: 'open', outcome: 'timeout', ms: 10_023, ...sensitive }, 'windows_browser.operation');
     logger.info({ kind: 'inspect', outcome: 'tab_limit', ms: 12, ...sensitive }, 'windows_browser.operation');
+    logger.info({ kind: 'open', outcome: 'load_failed', ms: 6_698, ...sensitive }, 'windows_browser.operation');
+    logger.info({ kind: 'open', outcome: 'expired', ms: 9_990, ...sensitive }, 'windows_browser.operation');
+    logger.info({ kind: 'open', outcome: 'superseded', ms: 420, ...sensitive }, 'windows_browser.operation');
+    logger.info({ kind: 'open', outcome: 'client_cancelled', ms: 310, ...sensitive }, 'windows_browser.operation');
+    logger.info({ kind: 'open', outcome: 'cancelled', ms: 205, ...sensitive }, 'windows_browser.operation');
     logger.info({ kind: 'private', outcome: 'private', ms: -1, ...sensitive }, 'windows_browser.operation');
     logger.info({ outcome: 'refused', language: 'da', windowsTabGrant: 'secret-grant', ...sensitive }, 'voice.windows_context');
     logger.info({ outcome: 'private', ...sensitive }, 'voice.windows_context');
@@ -360,6 +365,11 @@ describe('structured log export', () => {
     expect(records.map((r) => JSON.parse(r))).toEqual([
       { ...base, msg: 'windows_browser.operation', kind: 'open', outcome: 'timeout', ms: 10_023 },
       { ...base, msg: 'windows_browser.operation', kind: 'inspect', outcome: 'tab_limit', ms: 12 },
+      { ...base, msg: 'windows_browser.operation', kind: 'open', outcome: 'load_failed', ms: 6_698 },
+      { ...base, msg: 'windows_browser.operation', kind: 'open', outcome: 'expired', ms: 9_990 },
+      { ...base, msg: 'windows_browser.operation', kind: 'open', outcome: 'superseded', ms: 420 },
+      { ...base, msg: 'windows_browser.operation', kind: 'open', outcome: 'client_cancelled', ms: 310 },
+      { ...base, msg: 'windows_browser.operation', kind: 'open', outcome: 'cancelled', ms: 205 },
       { ...base, msg: 'windows_browser.operation' },
       { ...base, msg: 'voice.windows_context', outcome: 'refused', language: 'da' },
       { ...base, msg: 'voice.windows_context' },

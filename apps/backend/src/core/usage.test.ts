@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import Fastify, { type FastifyRequest } from 'fastify';
 import type { UsageEntry } from '@jarvis/contracts';
 import { getUsageTool, registerUsageRoutes } from './usage.js';
+import { audioTranscriptionCosts, foundryTokenCosts } from './usage-pricing.js';
 
 const entry = (costUsd: number, costDkk: number): UsageEntry => ({
   taskId: null, taskTitle: null, projectId: null, projectName: null, agent: 'jarvis', source: 'jarvis_model',
@@ -54,5 +55,55 @@ describe('GET /usage calendar reports', () => {
       vi.useRealTimers();
       await app.close();
     }
+  });
+});
+
+describe('Voice modality pricing (Sweden Central Global)', () => {
+  it('prices gpt-realtime-2.1 input/output/cached modalities accurately and refuses unverified missing breakdowns', () => {
+    const priced = foundryTokenCosts('gpt-realtime-2.1', 3_000_000, 2_000_000, {
+      textInputTokens: 1_000_000,       // $4.00
+      cachedTextInputTokens: 500_000,   // $0.20
+      audioInputTokens: 500_000,        // $16.00
+      cachedAudioInputTokens: 500_000,  // $0.20
+      imageInputTokens: 300_000,        // $1.50
+      cachedImageInputTokens: 200_000,  // $0.10 -> total input $22.00
+      textOutputTokens: 1_000_000,      // $24.00
+      audioOutputTokens: 1_000_000,     // $64.00 -> total output $88.00
+    });
+    expect(priced).not.toBeNull();
+    expect(priced!.inputUsd).toBeCloseTo(22.0, 6);
+    expect(priced!.outputUsd).toBeCloseTo(88.0, 6);
+    expect(priced!.inputDkk).toBeCloseTo(22.0 * 6.5785, 6);
+    expect(priced!.outputDkk).toBeCloseTo(88.0 * 6.5785, 6);
+
+    // Missing or incomplete breakdown stays unverified (null) rather than guessing or false-zeroing.
+    expect(foundryTokenCosts('gpt-realtime-2.1', 120, 45)).toBeNull();
+    expect(foundryTokenCosts('gpt-realtime-2.1', 120, 45, { incomplete: true })).toBeNull();
+    // Mismatched totals also fail closed to unverified.
+    expect(foundryTokenCosts('gpt-realtime-2.1', 120, 45, {
+      textInputTokens: 100,
+      audioOutputTokens: 45,
+    })).toBeNull();
+  });
+
+  it('prices MAI-Transcribe-2-Streaming streamed audio at $0.54/audio hour in DKK and removes gpt-4o-mini-transcribe pricing', () => {
+    const oneHour = audioTranscriptionCosts('MAI-Transcribe-2-Streaming', 3600);
+    expect(oneHour).not.toBeNull();
+    expect(oneHour!.costUsd).toBeCloseTo(0.54, 6);
+    expect(oneHour!.costDkk).toBeCloseTo(0.54 * 6.5785, 6);
+
+    const tenMinutes = audioTranscriptionCosts('mai-transcribe-2-streaming', 600);
+    expect(tenMinutes).not.toBeNull();
+    expect(tenMinutes!.costUsd).toBeCloseTo(0.09, 6);
+    expect(tenMinutes!.costDkk).toBeCloseTo(0.09 * 6.5785, 6);
+
+    expect(audioTranscriptionCosts('MAI-Transcribe-2-Streaming', 0)).toBeNull();
+    expect(audioTranscriptionCosts('MAI-Transcribe-2-Streaming', -5)).toBeNull();
+    expect(audioTranscriptionCosts('unknown-asr-model', 600)).toBeNull();
+    expect(foundryTokenCosts('gpt-4o-mini-transcribe', 2_000_000, 1_000_000, {
+      audioInputTokens: 1_000_000,
+      textInputTokens: 1_000_000,
+      textOutputTokens: 1_000_000,
+    })).toBeNull();
   });
 });
