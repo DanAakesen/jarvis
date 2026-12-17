@@ -129,18 +129,55 @@ export function createInboxIndexStore(pool: sql.ConnectionPool): InboxIndexStore
       return result.rowsAffected[0] === 1;
     },
     async setFeedback(itemId, feedback, at, signal, options) {
-      const result = await query(pool.request()
+      const checkExpectedFeedback = options?.expectedFeedback !== undefined;
+      const checkExpectedFeedbackAt = options?.expectedFeedbackAt !== undefined;
+      const checkExpectedNudgeItemId = options?.expectedNudgeItemId !== undefined;
+      const createIfMissing = options?.createIfMissing === true && Boolean(options.path) && Boolean(options.sha);
+      const result = await query<{ updated: number }>(pool.request()
         .input('id', sql.VarChar(32), itemId)
         .input('feedback', sql.VarChar(4), feedback)
         .input('at', sql.DateTime2(7), at)
-        .input('detach', sql.Bit, options?.detachNudgeCard === true),
-      `UPDATE dbo.inbox_items
-        SET last_feedback=@feedback,
-          last_feedback_at=@at,
-          last_nudge_item_id=CASE WHEN @detach=1 THEN NULL ELSE last_nudge_item_id END,
-          updated_at=SYSUTCDATETIME()
-        WHERE item_id=@id AND (last_feedback_at IS NULL OR last_feedback_at <= @at);`, signal);
-      return result.rowsAffected[0] === 1;
+        .input('detach', sql.Bit, options?.detachNudgeCard === true)
+        .input('path', sql.NVarChar(260), options?.path ?? null)
+        .input('sha', sql.Char(40), options?.sha ?? null)
+        .input('checkExpectedFeedback', sql.Bit, checkExpectedFeedback)
+        .input('expectedFeedback', sql.VarChar(4), options?.expectedFeedback ?? null)
+        .input('checkExpectedFeedbackAt', sql.Bit, checkExpectedFeedbackAt)
+        .input('expectedFeedbackAt', sql.DateTime2(7), options?.expectedFeedbackAt ?? null)
+        .input('checkExpectedNudgeItemId', sql.Bit, checkExpectedNudgeItemId)
+        .input('expectedNudgeItemId', sql.UniqueIdentifier, options?.expectedNudgeItemId ?? null)
+        .input('createIfMissing', sql.Bit, createIfMissing), `
+        SET XACT_ABORT ON;
+        BEGIN TRY
+          BEGIN TRANSACTION;
+          UPDATE dbo.inbox_items WITH (UPDLOCK, HOLDLOCK)
+            SET last_feedback=@feedback,
+              last_feedback_at=@at,
+              path=COALESCE(@path, path),
+              sha=COALESCE(@sha, sha),
+              last_nudge_item_id=CASE WHEN @detach=1 THEN NULL ELSE last_nudge_item_id END,
+              updated_at=SYSUTCDATETIME()
+            WHERE item_id=@id
+              AND (last_feedback_at IS NULL OR last_feedback_at <= @at)
+              AND (@checkExpectedFeedback = 0 OR (@expectedFeedback IS NULL AND last_feedback IS NULL) OR last_feedback = @expectedFeedback)
+              AND (@checkExpectedFeedbackAt = 0 OR (@expectedFeedbackAt IS NULL AND last_feedback_at IS NULL) OR last_feedback_at = @expectedFeedbackAt)
+              AND (@checkExpectedNudgeItemId = 0 OR last_nudge_item_id = @expectedNudgeItemId);
+          DECLARE @updated int = @@ROWCOUNT;
+          IF @updated = 0 AND @createIfMissing = 1
+            AND NOT EXISTS (SELECT 1 FROM dbo.inbox_items WITH (UPDLOCK, HOLDLOCK) WHERE item_id=@id)
+          BEGIN
+            INSERT dbo.inbox_items (item_id, path, sha, last_feedback, last_feedback_at)
+              VALUES (@id, @path, @sha, @feedback, @at);
+            SET @updated = 1;
+          END;
+          SELECT @updated AS updated;
+          COMMIT TRANSACTION;
+        END TRY
+        BEGIN CATCH
+          IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+          THROW;
+        END CATCH;`, signal);
+      return result.recordset[0]?.updated === 1;
     },
   };
 }

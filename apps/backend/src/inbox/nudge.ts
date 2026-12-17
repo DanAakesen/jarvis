@@ -57,7 +57,11 @@ export function createInboxNudgePass(options: {
         try {
           const found = await options.reactions.thumb(row.lastNudgeItemId, signal);
           if (found && found !== row.lastFeedback) {
-            const updated = await options.index.setFeedback(row.itemId, found, at, signal);
+            const updated = await options.index.setFeedback(row.itemId, found, at, signal, {
+              expectedNudgeItemId: row.lastNudgeItemId,
+              expectedFeedback: row.lastFeedback,
+              expectedFeedbackAt: row.lastFeedbackAt,
+            });
             if (updated) {
               thumb = found;
               if (row.path) await trail(row.path, row.lastFeedback ? `changed the thumb to ${found} on the nudge` : `thumbs ${found} on the nudge`, signal);

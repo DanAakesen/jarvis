@@ -84,9 +84,30 @@ function memoryIndexStore(now: () => Date): InboxIndexStore & { rows: Map<string
     },
     async setFeedback(itemId, feedback, at, _signal, options) {
       const row = rows.get(itemId);
-      if (!row || (row.lastFeedbackAt !== null && row.lastFeedbackAt > at)) return false;
+      if (!row) {
+        if (options?.createIfMissing && options.path && options.sha) {
+          rows.set(itemId, {
+            itemId,
+            path: options.path,
+            sha: options.sha,
+            lastNudgedAt: null,
+            lastNudgeItemId: null,
+            lastFeedback: feedback,
+            lastFeedbackAt: at,
+            createdAt: now(),
+          });
+          return true;
+        }
+        return false;
+      }
+      if (row.lastFeedbackAt !== null && row.lastFeedbackAt > at) return false;
+      if (options?.expectedFeedback !== undefined && row.lastFeedback !== options.expectedFeedback) return false;
+      if (options?.expectedFeedbackAt !== undefined && (row.lastFeedbackAt?.getTime() ?? null) !== (options.expectedFeedbackAt?.getTime() ?? null)) return false;
+      if (options?.expectedNudgeItemId !== undefined && row.lastNudgeItemId !== options.expectedNudgeItemId) return false;
       rows.set(itemId, {
         ...row,
+        path: options?.path ?? row.path,
+        sha: options?.sha ?? row.sha,
         lastFeedback: feedback,
         lastFeedbackAt: at,
         lastNudgeItemId: options?.detachNudgeCard ? null : row.lastNudgeItemId,
@@ -589,5 +610,151 @@ describe('inbox owner inspect, close, and feedback routes', () => {
     });
     expect(older.statusCode).toBe(409);
     expect(indexStore!.rows.get('abcd1234')?.lastFeedback).toBe('down');
+  });
+
+  it('does not re-create a stale live index row when a parallel close happens during feedback', async () => {
+    const at = new Date('2026-11-14T21:41:00.000Z');
+    const { app, files, indexStore } = fixture({ now: () => at });
+    const content = '# Race item\n\nBody\n\n<!-- jarvis-inbox:deadbeef -->\n';
+    files.set('Inbox/2026-11-14 Race item.md', content);
+    const sha = blobSha(content);
+    indexStore!.rows.set('deadbeef', {
+      itemId: 'deadbeef',
+      path: 'Inbox/2026-11-14 Race item.md',
+      sha,
+      createdAt: new Date('2026-11-14T18:00:00.000Z'),
+      lastNudgedAt: null,
+      lastNudgeItemId: null,
+      lastFeedback: null,
+      lastFeedbackAt: null,
+    });
+
+    // Simulate a parallel close deleting the index row right after index.get() reads it.
+    const originalGet = indexStore!.get.bind(indexStore!);
+    let simulated = false;
+    indexStore!.get = async (itemId, signal) => {
+      const row = await originalGet(itemId, signal);
+      if (!simulated && itemId === 'deadbeef') {
+        simulated = true;
+        indexStore!.rows.delete('deadbeef');
+      }
+      return row;
+    };
+
+    const raced = await app.inject({
+      method: 'POST', url: '/inbox/items/deadbeef/feedback', headers,
+      payload: { rating: 'up', expectedSha: sha },
+    });
+    expect(raced.statusCode).toBe(409);
+    expect(indexStore!.rows.has('deadbeef')).toBe(false);
+  });
+
+  it('refuses stale concurrent feedback without hiding a newer rating and tolerates post-commit read failure', async () => {
+    const at = new Date('2026-11-14T21:41:00.000Z');
+    const { app, files, indexStore } = fixture({ now: () => at });
+    const content = '# Concurrent rating\n\nBody\n\n<!-- jarvis-inbox:cafebabe -->\n';
+    files.set('Inbox/2026-11-14 Concurrent rating.md', content);
+    const sha = blobSha(content);
+    indexStore!.rows.set('cafebabe', {
+      itemId: 'cafebabe',
+      path: 'Inbox/2026-11-14 Concurrent rating.md',
+      sha,
+      createdAt: new Date('2026-11-14T18:00:00.000Z'),
+      lastNudgedAt: new Date('2026-11-14T19:00:00.000Z'),
+      lastNudgeItemId: 'bbbbbbbb-0000-4000-8000-000000000002',
+      lastFeedback: 'up',
+      lastFeedbackAt: new Date('2026-11-14T20:00:00.000Z'),
+    });
+
+    // Simulate another request recording 'down' at the exact same timestamp right after index.get().
+    const originalGet = indexStore!.get.bind(indexStore!);
+    let racedOnce = false;
+    indexStore!.get = async (itemId, signal) => {
+      const row = await originalGet(itemId, signal);
+      if (!racedOnce && itemId === 'cafebabe') {
+        racedOnce = true;
+        indexStore!.rows.set('cafebabe', {
+          ...row!,
+          lastFeedback: 'down',
+          lastFeedbackAt: at,
+          lastNudgeItemId: null,
+        });
+      }
+      return row;
+    };
+
+    const stale = await app.inject({
+      method: 'POST', url: '/inbox/items/cafebabe/feedback', headers,
+      payload: { rating: 'up', expectedSha: sha },
+    });
+    expect(stale.statusCode).toBe(409);
+    expect(indexStore!.rows.get('cafebabe')?.lastFeedback).toBe('down');
+    expect(indexStore!.rows.get('cafebabe')?.lastFeedbackAt).toEqual(at);
+
+    // Pre-write index read failure fails closed with 503 without mutating Vault or SQL.
+    indexStore!.get = async () => { throw new Error('sql down'); };
+    const preFailure = await app.inject({
+      method: 'POST', url: '/inbox/items/cafebabe/feedback', headers,
+      payload: { rating: 'up', expectedSha: sha },
+    });
+    expect(preFailure.statusCode).toBe(503);
+    expect(indexStore!.rows.get('cafebabe')?.lastFeedback).toBe('down');
+
+    // Post-commit index read failure still returns the committed metadata rather than 503 or dropping timestamps.
+    let getCalls = 0;
+    indexStore!.get = async (itemId, signal) => {
+      getCalls += 1;
+      if (getCalls === 2) throw new Error('transient read error');
+      return originalGet(itemId, signal);
+    };
+    const postFailure = await app.inject({
+      method: 'POST', url: '/inbox/items/cafebabe/feedback', headers,
+      payload: { rating: 'up', expectedSha: sha },
+    });
+    expect(postFailure.statusCode).toBe(200);
+    expect(postFailure.json().item).toMatchObject({
+      id: 'cafebabe',
+      createdAt: '2026-11-14T18:00:00.000Z',
+      lastNudgedAt: '2026-11-14T19:00:00.000Z',
+      lastFeedback: 'up',
+      lastFeedbackAt: '2026-11-14T21:41:00.000Z',
+    });
+  });
+
+  it('indexes an unindexed live item on feedback, but refuses without inserting if closed concurrently', async () => {
+    const at = new Date('2026-11-14T21:41:00.000Z');
+    const { app, files, indexStore } = fixture({ now: () => at });
+    const liveNote = '# Legacy live\n\nBody\n\n<!-- jarvis-inbox:feedface -->\n';
+    files.set('Inbox/2026-11-14 Legacy live.md', liveNote);
+    const liveSha = blobSha(liveNote);
+
+    const ok = await app.inject({
+      method: 'POST', url: '/inbox/items/feedface/feedback', headers,
+      payload: { rating: 'up', expectedSha: liveSha },
+    });
+    expect(ok.statusCode).toBe(200);
+    expect(indexStore!.rows.get('feedface')).toMatchObject({ lastFeedback: 'up', lastFeedbackAt: at });
+
+    // If an unindexed note is closed in Vault between write and index insert, it must not leave a stale live index row.
+    const racedNote = '# Legacy raced\n\nBody\n\n<!-- jarvis-inbox:baddcafe -->\n';
+    const racedPath = 'Inbox/2026-11-14 Legacy raced.md';
+    files.set(racedPath, racedNote);
+    const racedSha = blobSha(racedNote);
+    const originalSetFeedback = indexStore!.setFeedback.bind(indexStore!);
+    indexStore!.setFeedback = async (itemId, feedback, ts, signal, opts) => {
+      const saved = await originalSetFeedback(itemId, feedback, ts, signal, opts);
+      if (itemId === 'baddcafe') {
+        files.delete(racedPath);
+        files.set('Inbox/Closed/2026-11-14 Legacy raced.md', racedNote);
+      }
+      return saved;
+    };
+
+    const closedRace = await app.inject({
+      method: 'POST', url: '/inbox/items/baddcafe/feedback', headers,
+      payload: { rating: 'down', expectedSha: racedSha },
+    });
+    expect(closedRace.statusCode).toBe(409);
+    expect(indexStore!.rows.has('baddcafe')).toBe(false);
   });
 });

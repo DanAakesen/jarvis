@@ -4,7 +4,7 @@ import {
   type InboxCaptureCredentials,
 } from '../auth/inbox-capture-credential.js';
 import { createInboxCapture, MAX_RAW_CAPTURE_CHARACTERS, captureSources } from './capture.js';
-import type { InboxFeedback, InboxIndex } from './item-index.js';
+import type { InboxFeedback, InboxIndex, InboxIndexRow } from './item-index.js';
 import { InboxError, appendTrail, type InboxScope } from './note.js';
 import { itemSummary } from './module.js';
 import type { InboxItem, InboxStore } from './store.js';
@@ -298,11 +298,43 @@ export function createInboxRoutes(options: {
             body.expectedSha,
             signal,
           );
-        await options.index.complete(updated.id, updated.path, updated.sha, signal);
-        const saved = await options.index.setFeedback(updated.id, rating, at, signal, { detachNudgeCard: true });
-        if (!saved) return reply.code(409).send({ error: 'Newer feedback is already recorded for this inbox item.' });
-        const row = await options.index.get(updated.id, signal);
-        return { item: { ...itemSummary(updated, row ?? undefined), sha: updated.sha, content: updated.content } };
+        const createIfMissing = existing === null;
+        if (createIfMissing) {
+          const live = await options.store.read(updated.path, signal);
+          if (!live || live.closed || live.sha !== updated.sha) {
+            return reply.code(409).send({ error: 'The inbox item changed or was closed before feedback was saved. Read it again.' });
+          }
+        }
+        const saved = await options.index.setFeedback(updated.id, rating, at, signal, {
+          detachNudgeCard: true,
+          path: updated.path,
+          sha: updated.sha,
+          expectedFeedback: existing?.lastFeedback ?? null,
+          expectedFeedbackAt: existing?.lastFeedbackAt ?? null,
+          createIfMissing,
+        });
+        if (!saved) {
+          return reply.code(409).send({ error: 'The inbox item changed, was closed, or already has newer feedback. Read it again.' });
+        }
+        if (createIfMissing) {
+          const stillLive = await bestEffort(() => options.store.read(updated.path, signal), request);
+          if (stillLive !== undefined && (!stillLive || stillLive.closed)) {
+            await bestEffort(() => options.index!.forget(updated.id, signal), request);
+            return reply.code(409).send({ error: 'The inbox item was closed before feedback completed. Read it again.' });
+          }
+        }
+        const row = await bestEffort(() => options.index!.get(updated.id, signal), request);
+        const summaryRow: InboxIndexRow = row ?? {
+          itemId: updated.id,
+          path: updated.path,
+          sha: updated.sha,
+          createdAt: existing?.createdAt ?? at,
+          lastNudgedAt: existing?.lastNudgedAt ?? null,
+          lastNudgeItemId: null,
+          lastFeedback: rating,
+          lastFeedbackAt: at,
+        };
+        return { item: { ...itemSummary(updated, summaryRow), sha: updated.sha, content: updated.content } };
       } catch (error) {
         return handleItemError(error, 'inbox_feedback', request, reply);
       }

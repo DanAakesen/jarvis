@@ -12,7 +12,7 @@ import { AUDIT_DAY_KEY, WEEKLY_WEEK_KEY, type InboxOpsStore, type InboxSpendKind
 
 /** A review reads at most about 14 000 tokens and writes at most 4 096; priced at the highest known rate until measured. */
 const worstCaseTokens = { input: 14_000, output: 4_096 } as const;
-/** The design's inbox ceiling, inside the shared 100 DKK a month. Counted per replica. */
+/** The design's inbox daily ceiling, inside the shared monthly proactive budget. Counted per replica. */
 export const INBOX_DAILY_CEILING_DKK = 1;
 
 /** Delivers a nudge as a proactive item (the card) and, for medium and high, as an insight push through the existing alert hook. */

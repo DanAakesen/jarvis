@@ -52,9 +52,28 @@ function memoryIndexStore(): InboxIndexStore & { rows: Map<string, InboxIndexRow
     },
     async setFeedback(itemId, feedback, at, _signal, options) {
       const row = rows.get(itemId);
-      if (!row || (row.lastFeedbackAt !== null && row.lastFeedbackAt > at)) return false;
+      if (!row) {
+        if (options?.createIfMissing && options.path && options.sha) {
+          rows.set(itemId, {
+            ...base,
+            itemId,
+            path: options.path,
+            sha: options.sha,
+            lastFeedback: feedback,
+            lastFeedbackAt: at,
+          });
+          return true;
+        }
+        return false;
+      }
+      if (row.lastFeedbackAt !== null && row.lastFeedbackAt > at) return false;
+      if (options?.expectedFeedback !== undefined && row.lastFeedback !== options.expectedFeedback) return false;
+      if (options?.expectedFeedbackAt !== undefined && (row.lastFeedbackAt?.getTime() ?? null) !== (options.expectedFeedbackAt?.getTime() ?? null)) return false;
+      if (options?.expectedNudgeItemId !== undefined && row.lastNudgeItemId !== options.expectedNudgeItemId) return false;
       rows.set(itemId, {
         ...row,
+        path: options?.path ?? row.path,
+        sha: options?.sha ?? row.sha,
         lastFeedback: feedback,
         lastFeedbackAt: at,
         lastNudgeItemId: options?.detachNudgeCard ? null : row.lastNudgeItemId,
@@ -283,6 +302,42 @@ describe('inbox nudge pass', () => {
     };
     expect(sent.recentReactions).toMatchObject([{ reaction: 'down', title: 'Padel night' }]);
     expect(sent.inbox.find((item) => item.id === '11111111')?.lastReaction).toBe('down');
+  });
+
+  it('does not overwrite direct Inbox feedback that races in while syncReactions reads a stale nudge card thumb', async () => {
+    const memory = memoryVault({ 'Inbox/2026-11-01 Padel night.md': note('Padel night', '11111111') });
+    const store = createInboxStore({ vault: memory.vault, now: () => now });
+    const indexStore = memoryIndexStore();
+    const index = createInboxIndex({ store: indexStore, inbox: store, now: () => now });
+    await index.sync(signal);
+    indexStore.rows.set('11111111', {
+      ...indexStore.rows.get('11111111')!,
+      lastNudgedAt: new Date('2026-11-10T06:00:00Z'),
+      lastNudgeItemId: 'bbbbbbbb-0000-4000-8000-000000000002',
+    });
+
+    const pass = createInboxNudgePass({
+      store,
+      index,
+      model: async () => JSON.stringify({ nudge: null, rewrites: [] }),
+      delivery: { deliver: async () => null },
+      reactions: {
+        async thumb() {
+          // Owner concurrently rates 'down' via Inbox, detaching the nudge card before syncReactions writes 'up'.
+          await indexStore.setFeedback('11111111', 'down', now, signal, { detachNudgeCard: true });
+          return 'up';
+        },
+      },
+      now: () => now,
+    });
+
+    await pass.run(signal);
+    expect(indexStore.rows.get('11111111')).toMatchObject({
+      lastFeedback: 'down',
+      lastFeedbackAt: now,
+      lastNudgeItemId: null,
+    });
+    expect(memory.files.get('Inbox/2026-11-01 Padel night.md')).not.toContain('thumbs up on the nudge');
   });
 });
 

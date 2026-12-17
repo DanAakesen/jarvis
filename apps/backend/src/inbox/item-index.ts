@@ -4,6 +4,21 @@ import type { InboxStore } from './store.js';
 
 export type InboxFeedback = 'up' | 'down';
 
+export interface SetFeedbackOptions {
+  /** Detach any earlier nudge card reference while preserving lastNudgedAt so stale card thumbs cannot overwrite direct Inbox ratings. */
+  readonly detachNudgeCard?: boolean;
+  /** Atomically refresh the stored location when the feedback update succeeds. */
+  readonly path?: string;
+  readonly sha?: string;
+  /** Optimistic concurrency guards against concurrent feedback writes. */
+  readonly expectedFeedback?: InboxFeedback | null;
+  readonly expectedFeedbackAt?: Date | null;
+  /** Require the stored nudge card id to match (used when syncing nudge card reactions). */
+  readonly expectedNudgeItemId?: string;
+  /** Insert a new row only when no row exists yet (never re-inserting over an existing row). Requires path and sha. */
+  readonly createIfMissing?: boolean;
+}
+
 /** Follow-up state and the last confirmed location of an Inbox item. SQL stores the item body separately. */
 export interface InboxIndexRow {
   readonly itemId: string;
@@ -40,7 +55,7 @@ export interface InboxIndexStore {
     feedback: InboxFeedback,
     at: Date,
     signal: AbortSignal,
-    options?: { readonly detachNudgeCard?: boolean },
+    options?: SetFeedbackOptions,
   ): Promise<boolean>;
 }
 
@@ -177,7 +192,7 @@ export function createInboxIndex(options: {
       feedback: InboxFeedback,
       at: Date,
       signal: AbortSignal,
-      feedbackOptions?: { readonly detachNudgeCard?: boolean },
+      feedbackOptions?: SetFeedbackOptions,
     ) => store.setFeedback(itemId, feedback, at, signal, feedbackOptions),
     /** Rows for live items, for building the digest. */
     rows: (signal: AbortSignal) => store.all(signal),
