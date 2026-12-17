@@ -65,6 +65,8 @@ export interface OwnerReminderSchedule {
   leaseUntil: Date | null;
   createdAt: Date;
   updatedAt: Date;
+  /** Exact SQL revision of `updatedAt` and `fireAt`, present when read by `get`; feed it back in an `OwnerReminderGuard`. */
+  revision?: string;
 }
 
 export interface NewOwnerReminder {
@@ -81,8 +83,11 @@ export interface NewOwnerReminder {
 export type OwnerReminderUpdate = Partial<Pick<OwnerReminderSchedule,
   'fireAt' | 'localTime' | 'anchorDate' | 'cadence' | 'untilTaskDone' | 'taskTitle'>>;
 
-/** The schedule version a change was based on; SQL stores round-trip it through millisecond precision. */
-export interface OwnerReminderGuard { readonly updatedAt: Date; readonly fireAt: Date }
+/**
+ * The schedule version a change was based on. SQL stores compare the exact `revision` they returned on read, because a
+ * JavaScript Date cannot carry the column's 100 ns precision; a guard without it never matches in SQL.
+ */
+export interface OwnerReminderGuard { readonly updatedAt: Date; readonly fireAt: Date; readonly revision?: string }
 
 export interface OwnerReminderDeliverySummary {
   evidenceAvailable: boolean;

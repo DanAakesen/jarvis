@@ -2244,6 +2244,40 @@ describe('work calendar mirror', () => {
     expect(writes(google.calls)).toHaveLength(1);
   });
 
+  it('stops a stale backfill worker after an address edit and never sends it a retroactive invitation or overwrites the newer marker', async () => {
+    const nextEmail = 'other@example.com';
+    const { store, raw, internal } = makeSettings(mirrorEmail, true);
+    const google = scriptedGoogle({
+      events: [event('late', 'Late', '10:00', '11:00', { etag: '"l"', organizer: { self: true } })],
+    });
+    let edited = false;
+    const racing: GoogleApiClient = {
+      async request(api, path, opts) {
+        if (!edited && (opts.method ?? 'GET') === 'GET') {
+          edited = true;
+          raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify(nextEmail);
+          await recordWorkMirrorEmailChange(store, mirrorEmail, nextEmail, now());
+        }
+        return google.client.request(api, path, opts);
+      },
+    };
+    const markerAfterEdit = () => internal.get(WORK_MIRROR_BACKFILL_KEY);
+    const stale = await runWorkCalendarMirrorBackfill({
+      google: racing, settingsStore: store, timeZone: 'UTC', now, signal: AbortSignal.timeout(2000), patchDelayMs: 0,
+    });
+    expect(stale).toMatchObject({ status: 'partial', reason: 'aborted', mirrored: 0 });
+    expect(writes(google.calls).filter((call) => call.sendUpdates === 'all' && JSON.stringify(call.body).includes(mirrorEmail))).toHaveLength(0);
+    // The edit's marker survives: it names the new address and is still pending.
+    expect(markerAfterEdit()).toContain('"status":"pending"');
+    expect(markerAfterEdit()).toContain(mirrorEmailHash(nextEmail));
+
+    const current = await runWorkCalendarMirrorBackfill({
+      google: google.client, settingsStore: store, timeZone: 'UTC', now, signal: AbortSignal.timeout(2000), patchDelayMs: 0,
+    });
+    expect(current).toMatchObject({ status: 'completed', mirrored: 1 });
+    expect(writes(google.calls).every((call) => JSON.stringify(call.body).includes(nextEmail))).toBe(true);
+  });
+
   it('keeps cap-truncated backfill and cleanup unfinished until the next pass completes the rest', async () => {
     const { store, raw, internal } = makeSettings(mirrorEmail, true);
     const items: Json[] = [

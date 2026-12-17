@@ -289,7 +289,11 @@ export function createOwnerReminderHandlers(options: {
       }
 
       const recurring = schedule.cadence !== null;
-      const guard = { updatedAt: schedule.updatedAt, fireAt: schedule.fireAt };
+      const guard = {
+        updatedAt: schedule.updatedAt,
+        fireAt: schedule.fireAt,
+        ...(schedule.revision ? { revision: schedule.revision } : {}),
+      };
       if (!recurring) {
         if (body.scope === 'series') {
           reply.code(400).send({ error: 'not_recurring' });

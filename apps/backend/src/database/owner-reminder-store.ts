@@ -167,13 +167,14 @@ function mapClaimedDelivery(row: OwnerReminderDeliveryDatabaseRow): ClaimedOwner
   };
 }
 
-const guardCondition = `AND (@guardUpdatedAt IS NULL OR (
-  updated_at >= DATEADD(millisecond, -1, @guardUpdatedAt) AND updated_at <= DATEADD(millisecond, 1, @guardUpdatedAt)
-  AND fire_at >= DATEADD(millisecond, -1, @guardFireAt) AND fire_at <= DATEADD(millisecond, 1, @guardFireAt)))`;
+const revisionExpression = `CONVERT(varchar(27), updated_at, 121) + N'|' + CONVERT(varchar(27), fire_at, 121)`;
+
+// Exact 100 ns comparison against the revision text `get` returned; a guard without one never matches.
+const guardCondition = `AND (@guardActive = 0 OR ${revisionExpression} = @guardRevision)`;
 
 const bindGuard = (request: sql.Request, guard?: OwnerReminderGuard) => request
-  .input('guardUpdatedAt', sql.DateTime2(7), guard?.updatedAt ?? null)
-  .input('guardFireAt', sql.DateTime2(7), guard?.fireAt ?? null);
+  .input('guardActive', sql.Bit, guard ? 1 : 0)
+  .input('guardRevision', sql.VarChar(64), guard?.revision ?? '');
 
 const cancelPendingDeliveries = `
   -- Every descendant points directly to its series, even after another snooze.
@@ -313,9 +314,10 @@ export function createOwnerReminderStore(
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner)
         .input('id', sql.UniqueIdentifier, id)
-        .query<OwnerReminderDatabaseRow>(`SELECT ${columns} FROM dbo.owner_reminder_schedules
+        .query<OwnerReminderDatabaseRow & { revision: string }>(`SELECT ${columns}, ${revisionExpression} AS revision
+          FROM dbo.owner_reminder_schedules
           WHERE owner_object_id = @owner AND id = @id;`);
-      return recordset[0] ? mapRow(recordset[0]) : null;
+      return recordset[0] ? { ...mapRow(recordset[0]), revision: recordset[0].revision } : null;
     },
     async updateScheduled(id, update, guard) {
       const entries = Object.entries(update) as [keyof OwnerReminderUpdate, OwnerReminderUpdate[keyof OwnerReminderUpdate]][];

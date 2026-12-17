@@ -608,6 +608,24 @@ describe('durable owner reminder outbox', () => {
       attemptCount: 0,
     });
   });
+  it('applies a reviewed change only to the exact stored revision, with no timestamp tolerance (#2611 R6)', async () => {
+    const owner = randomUUID();
+    const store = createOwnerReminderStore(pool, owner);
+    const fireAt = new Date('2026-11-23T10:00:00.000Z');
+    const { schedule } = await store.create({
+      idempotencyKey: 'a'.repeat(64), taskIdentity: 'b'.repeat(64), taskTitle: 'Call the hotel', fireAt,
+      localTime: '11:00', anchorDate: null, cadence: null, untilTaskDone: false,
+    }, new Date(fireAt.getTime() - 300_000));
+    const reviewed = (await store.get(schedule.id))!;
+    expect(reviewed.revision).toMatch(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{7}\|/u);
+    // A guard that carries no exact revision, or one a single tick away, is refused and changes nothing.
+    await expect(store.cancel(schedule.id, { updatedAt: reviewed.updatedAt, fireAt: reviewed.fireAt })).resolves.toBe(false);
+    const driftedRevision = reviewed.revision!.replace(/(\d)\|/u, (_, digit: string) => `${(Number(digit) + 1) % 10}|`);
+    await expect(store.cancel(schedule.id, { updatedAt: reviewed.updatedAt, fireAt: reviewed.fireAt, revision: driftedRevision })).resolves.toBe(false);
+    expect((await store.get(schedule.id))!.state).toBe('scheduled');
+    await expect(store.cancel(schedule.id, { updatedAt: reviewed.updatedAt, fireAt: reviewed.fireAt, revision: reviewed.revision! })).resolves.toBe(true);
+  });
+
   it('lists active reminders soonest first, then the newest terminal reminders within the limit', async () => {
     const owner = randomUUID();
     const store = createOwnerReminderStore(pool, owner);
