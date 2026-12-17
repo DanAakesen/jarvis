@@ -19,7 +19,7 @@ import { createMemoryPiStore } from '../store.js';
 import { createPiTurnRegistry, type PiBrainRun } from '../turns.js';
 import { memoryActionReceipts, memoryConversations, memoryVault } from './brain.testkit.js';
 import { createBrainComms } from './comms.js';
-import { formatRehearsal, holdWhileRehearsing, parseRehearsalRequest, rehearse } from './rehearsal.js';
+import { createRehearsalRunner, formatRehearsal, holdWhileRehearsing, parseRehearsalRequest, rehearse } from './rehearsal.js';
 import { isLocalRequest } from './rehearsal-server.js';
 import { createBrainTools } from './tools.js';
 
@@ -339,6 +339,43 @@ describe('PI rehearsal', () => {
     expect(isLocalRequest(request('10.0.0.9'))).toBe(false);
     expect(isLocalRequest(request('127.0.0.1', { 'x-forwarded-for': '203.0.113.9' }))).toBe(false);
   }, 10_000);
+
+  it('refuses a waking rehearsal when verified PI pricing is unavailable, while still allowing a non-wake rehearsal', async () => {
+    const live = createMemoryEventQueueStore();
+    const proactive = createMemoryProactiveStore(owner);
+    const piStore = createMemoryPiStore(() => at);
+    await piStore.writeBrainSwitch(owner, true, at, AbortSignal.timeout(1_000));
+    await live.enqueue({
+      source: 'factory', kind: 'deploy.failed', dedupeKey: 'rehearsal:pricing:1',
+      summary: 'Deploy failed on staging.', occurredAt: minutes(-5),
+    }, minutes(-5));
+    const recorded = (await live.peekDue(at, 10)).map((event) => ({ event, processedAt: null, outcome: null }));
+    const slots = createPiBackgroundSlotService({ queue: live, proactive, now: () => at });
+    let wakeCalls = 0;
+    const runner = createRehearsalRunner({
+      owner, timeZone: 'Europe/Copenhagen', proactive, piStore, scorer: createFakeScorer(),
+      policies: createMemoryPriorityPolicyStore(),
+      slotStatus: () => slots.status(),
+      outcomeStats: (since) => live.outcomeStats(since),
+      load: async () => recorded,
+      wakePreflightDkk: () => null,
+      wake: async () => {
+        wakeCalls += 1;
+        throw new Error('should not wake when pricing is unavailable');
+      },
+    });
+
+    const wakeResult = await runner.run({ ids: [recorded[0]!.event.id], wake: true });
+    expect(wakeResult).toEqual({
+      status: 'refused',
+      text: 'Refused: verified pricing for the active PI model is unavailable.\n',
+    });
+    expect(wakeCalls).toBe(0);
+
+    const dryRunResult = await runner.run({ ids: [recorded[0]!.event.id], wake: false });
+    expect(dryRunResult.status).toBe('done');
+    expect(wakeCalls).toBe(0);
+  });
 });
 
 const deployEvidence = {

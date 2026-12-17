@@ -99,17 +99,22 @@ function modalityTokenCosts(
   };
 }
 
+export function hasVerifiedFoundryTokenRate(model: string): boolean {
+  return ratesDkkPerMillionTokens.has(model.trim().toLowerCase());
+}
+
 export function foundryTokenCosts(
   model: string,
   inputTokens: number,
   outputTokens: number,
   breakdown?: FoundryTokenModalityBreakdown,
 ) {
-  const modalityRates = modalityRatesUsdPerMillionTokens.get(model);
+  const normalized = model.trim().toLowerCase();
+  const modalityRates = modalityRatesUsdPerMillionTokens.get(normalized);
   if (modalityRates) {
     return modalityTokenCosts(modalityRates, inputTokens, outputTokens, breakdown);
   }
-  const rates = ratesDkkPerMillionTokens.get(model);
+  const rates = ratesDkkPerMillionTokens.get(normalized);
   if (!rates) return null;
   const inputDkk = roundCost(inputTokens * rates.input / 1_000_000);
   const outputDkk = roundCost(outputTokens * rates.output / 1_000_000);

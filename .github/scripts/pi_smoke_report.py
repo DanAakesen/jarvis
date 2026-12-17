@@ -64,15 +64,22 @@ def render(report: dict) -> str:
     for label, turn in turns:
         usage = turn["usage"]
         first = f"{turn['firstTextMs']} ms" if turn["firstTextMs"] is not None else "none"
+        cost_text = f"{turn['costDkk']:.4f}" if isinstance(turn.get("costDkk"), (int, float)) else "unverified"
         lines.append(f"| {label} | {first} | {turn['totalMs']} ms | {turn.get('deltas', 0)} | {usage['inputTokens']} | "
-                     f"{usage['cachedTokens']} | {usage['outputTokens']} | {turn['costDkk']:.4f} |")
+                     f"{usage['cachedTokens']} | {usage['outputTokens']} | {cost_text} |")
     cancel = report["cancel"]
     results = ", ".join(r["tool"] + "=" + r["outcome"] for r in report["tools"].get("toolResults", []))
+    total_cost = report.get("totalCostDkk")
+    cost_summary = (
+        f"Smoke cost: {total_cost:.4f} DKK (list price, cached discount ignored)."
+        if isinstance(total_cost, (int, float)) and report.get("costStatus") != "unverified"
+        else "Smoke cost: unverified (pricing unavailable for active model)."
+    )
     lines += ["", f"Cancellation: stream closed {cancel['abortToCloseMs']} ms after the abort, "
                   f"{cancel['partialCharacters']} characters had arrived, follow-up turn {'worked' if cancel['followUpOk'] else 'FAILED'}.",
               f"Tool turn: {report['tools']['toolCalls']} MCP tool call(s), server-recorded results: "
                   f"{results or 'none'}, reply: {report['tools']['text']!r}",
-              f"Smoke cost: {report['totalCostDkk']:.4f} DKK (list price, cached discount ignored).", ""]
+              cost_summary, ""]
     listed = report.get("listed", [])
     servers = ", ".join(f"{item['server'] or 'unknown'}: {('FAILED to list' + (' (' + item['reason'] + ')' if item.get('reason') else '')) if item['failed'] else str(item['tools']) + ' tools'}" for item in listed)
     lines += [f"Remote servers whose tools were listed: {servers or 'none reported'}.", ""]
@@ -134,7 +141,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"::error::The PI smoke ({part}) did not return a report.", file=sys.stderr)
             return 1
         report["checks"].update(answer.pop("checks", {}))
-        report["totalCostDkk"] = round(report["totalCostDkk"] + answer.pop("totalCostDkk", 0), 4)
+        part_cost = answer.pop("totalCostDkk", 0)
+        part_status = answer.pop("costStatus", None)
+        if part_cost is None or part_status == "unverified" or report.get("totalCostDkk") is None:
+            report["totalCostDkk"] = None
+            report["costStatus"] = "unverified"
+        else:
+            report["totalCostDkk"] = round(report["totalCostDkk"] + part_cost, 4)
         report.update(answer)
     rendered = render(report)
     args.summary.write_text(rendered, encoding="utf-8")

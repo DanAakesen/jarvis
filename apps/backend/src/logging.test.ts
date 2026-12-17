@@ -766,6 +766,103 @@ describe('structured log export', () => {
     },
   );
 
+  it('exports only allowlisted fields for PI settings events and strips private diagnostics', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    const reqId = '11111111-1111-4111-8111-111111111111';
+
+    logger.info({
+      agent: 'jarvis-pi', previousVersion: '4', version: '5', model: 'gpt-5.4-mini', reasoningEffort: 'medium',
+      instructions: 'private instructions', token: 'private-token', providerResponse: { secret: 'private-body' },
+    }, 'pi.settings_updated');
+    expect(JSON.parse(records[0]!)).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.settings_updated',
+      agent: 'jarvis-pi', previousVersion: '4', version: '5', model: 'gpt-5.4-mini', reasoningEffort: 'medium',
+    });
+    expect(sink.trackTrace).toHaveBeenLastCalledWith(expect.objectContaining({
+      message: 'pi.settings_updated',
+      properties: {
+        service: 'jarvis-backend', agent: 'jarvis-pi', previousVersion: '4', version: '5',
+        model: 'gpt-5.4-mini', reasoningEffort: 'medium',
+      },
+    }));
+    expect(safeHistoricalLogFields({
+      msg: 'pi.settings_updated', agent: 'jarvis-pi', previousVersion: '4', version: '5',
+      model: 'gpt-5.4-mini', reasoningEffort: 'medium', instructions: 'private',
+    })).toEqual({ model: 'gpt-5.4-mini', reasoningEffort: 'medium' });
+
+    logger.info({
+      agent: 'jarvis-pi', version: '5', model: 'gpt-5.4-mini', reasoningEffort: 'low',
+      previousVersion: '4', instructions: 'private instructions',
+    }, 'pi.settings_synced');
+    expect(JSON.parse(records[1]!)).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.settings_synced',
+      agent: 'jarvis-pi', version: '5', model: 'gpt-5.4-mini', reasoningEffort: 'low',
+    });
+
+    logger.info({
+      agent: 'jarvis-pi', reason: 'unavailable', err: new Error('private-error'), endpoint: 'https://private.example',
+    }, 'pi.settings_sync_failed');
+    expect(JSON.parse(records[2]!)).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.settings_sync_failed',
+      agent: 'jarvis-pi', reason: 'unavailable',
+    });
+    expect(safeHistoricalLogFields({
+      msg: 'pi.settings_sync_failed', agent: 'jarvis-pi', reason: 'unavailable', message: 'private',
+    })).toEqual({ reason: 'unavailable' });
+
+    logger.info({
+      agent: 'private agent', previousVersion: 'bad version', version: 'bad/version',
+      model: 'private model', reasoningEffort: 'private',
+    }, 'pi.settings_updated');
+    expect(JSON.parse(records[3]!)).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.settings_updated',
+    });
+
+    logger.info({
+      agent: 'jarvis-pi', reason: 'private upstream error text',
+    }, 'pi.settings_sync_failed');
+    expect(JSON.parse(records[4]!)).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.settings_sync_failed',
+      agent: 'jarvis-pi',
+    });
+
+    for (const [index, event] of (['pi.settings_read_failed', 'pi.settings_update_failed'] as const).entries()) {
+      logger.warn({
+        reqId, kind: 'http', statusCode: 503,
+        err: new Error('private-failure'), body: 'private-body', authorization: 'Bearer private',
+      }, event);
+      expect(JSON.parse(records[5 + index]!)).toEqual({
+        level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: event,
+        reqId, kind: 'http', statusCode: 503,
+      });
+      expect(sink.trackTrace).toHaveBeenLastCalledWith(expect.objectContaining({
+        message: event,
+        properties: { service: 'jarvis-backend', reqId, kind: 'http', statusCode: 503 },
+      }));
+    }
+
+    logger.info({
+      channel: 'chat', outcome: 'ok', configuredModel: 'gpt-6.2-sol', configuredEffort: 'medium',
+      instructions: 'private',
+    }, 'pi.turn');
+    expect(JSON.parse(records[7]!)).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.turn',
+      channel: 'chat', outcome: 'ok', configuredModel: 'gpt-6.2-sol', configuredEffort: 'medium',
+    });
+    logger.info({
+      channel: 'chat', outcome: 'ok', configuredModel: 'private model', configuredEffort: 'private',
+    }, 'pi.turn');
+    expect(JSON.parse(records[8]!)).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.turn',
+      channel: 'chat', outcome: 'ok',
+    });
+
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
+  });
+
   it('registers every pi.* and proactive.* event the backend emits, so none is exported as a bare backend.event', () => {
     const root = new URL('.', import.meta.url);
     const literal = /['"`]((?:pi|proactive)\.[a-z][a-z0-9_]*)['"`]/gu;
@@ -1923,5 +2020,48 @@ describe('structured log export', () => {
     expect(records.join('')).not.toContain('clientClockMs');
     expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');
     expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('clientClockMs');
+  });
+
+  it('allowlists configuredModel and configuredEffort on pi.brain_run and costStatus on pi.turn while dropping unsafe values', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+
+    logger.info({
+      outcome: 'ok', configuredModel: 'gpt-6.2-sol', configuredEffort: 'high',
+      prompt: 'private wake prompt', text: 'private wake reply',
+    }, 'pi.brain_run');
+    logger.info({
+      outcome: 'ok', configuredModel: 'bad model with spaces', configuredEffort: 'turbo',
+      prompt: 'private wake prompt',
+    }, 'pi.brain_run');
+    logger.info({
+      channel: 'chat', outcome: 'ok', configuredModel: 'gpt-6-custom', configuredEffort: 'medium',
+      costStatus: 'unverified', prompt: 'private chat prompt',
+    }, 'pi.turn');
+    logger.info({
+      channel: 'chat', outcome: 'ok', costStatus: 'verified',
+    }, 'pi.turn');
+    logger.info({
+      channel: 'chat', outcome: 'ok', costStatus: 'guessed',
+    }, 'pi.turn');
+
+    const [brainValid, brainInvalid, turnUnverified, turnVerified, turnInvalid] = records.map((record) => JSON.parse(record));
+    expect(brainValid).toMatchObject({
+      msg: 'pi.brain_run', outcome: 'ok', configuredModel: 'gpt-6.2-sol', configuredEffort: 'high',
+    });
+    expect(brainInvalid).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.brain_run', outcome: 'ok',
+    });
+    expect(turnUnverified).toMatchObject({
+      msg: 'pi.turn', channel: 'chat', outcome: 'ok', configuredModel: 'gpt-6-custom', configuredEffort: 'medium',
+      costStatus: 'unverified',
+    });
+    expect(turnVerified).toMatchObject({ msg: 'pi.turn', channel: 'chat', outcome: 'ok', costStatus: 'verified' });
+    expect(turnInvalid).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.turn', channel: 'chat', outcome: 'ok',
+    });
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
   });
 });

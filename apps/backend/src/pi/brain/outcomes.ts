@@ -13,7 +13,7 @@ export type BrainGatewayStage = (typeof brainGatewayStages)[number];
 const brainFailureDetails = new Set([
   'token_unavailable', 'connect_timeout', 'connect_failed', 'no_conversation', 'no_stream', 'stream_broke',
   'stream_ended_without_completed', 'background_budget_reservation', 'client_call_without_id', 'too_many_client_calls',
-  'client_tool_round_limit', 'brain_deadline', 'brain_wake_failed', 'server_error', 'temporarily_unavailable',
+  'client_tool_round_limit', 'brain_deadline', 'brain_wake_failed', 'unverified_model_pricing', 'server_error', 'temporarily_unavailable',
   'timeout', 'rate_limit', 'rate_limit_exceeded', 'too_many_requests', 'content_filter', 'other',
 ]);
 export const isBrainFailureDetail = (value: unknown): value is string =>
@@ -42,6 +42,7 @@ export const brainLogReasons = [
   'done', 'scheduled_done', 'failed', 'cancelled', 'timeout',
   'pi_not_configured', 'pi_budget_exhausted', 'pi_unavailable', 'pi_timeout', 'pi_failed', 'pi_unsupported',
   'background_off', 'paused', 'no_sources', 'daily_cap', 'daily_budget', 'budget_exhausted', 'quiet_hours', 'policy_changed', 'spaced',
+  'unverified_model_pricing',
   'satisfied_by_active_activation', 'situation_sources_unavailable',
   'digest_reserved', 'inbox_review_failed', 'decision_log_pending', 'budget_notice_failed', 'watches_unavailable', 'spend_record_failed', 'turn_delivery_record_failed', 'watch_cost_not_recorded', 'feedback_unavailable',
   'morning_message_missing', 'morning_delivery_failed', 'priority_unavailable',

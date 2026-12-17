@@ -6,10 +6,11 @@ that carries the instructions, the Jarvis MCP server (by connection) and the ski
 that version, and gives the backend the agent name and the MCP secret. It is idempotent: when nothing changed it creates nothing.
 It invokes no model and prints no definition, because the definition carries the MCP credential.
 
-Foundry owns the instructions text of `jarvis-pi`. agents/pi/instructions.md only seeds version 1 when the agent does not
-exist. Afterwards this script never compares, verifies or restores the text; when a code-owned part (skills, MCP, tools,
-settings) needs a new version, the new version carries forward the text of the version that serves traffic (the pinned
-version, otherwise the latest).
+Foundry owns the instructions text, active model deployment and reasoning effort of `jarvis-pi`. `agents/pi/instructions.md`
+and `agents/pi/definition.json`'s `model`/`reasoningEffort` only seed version 1 when the agent does not exist. Afterwards this
+script never restores or overwrites those live values; when a code-owned part (skills, MCP, tools, harness settings) needs a
+new version, the new version carries forward the live instructions, model and reasoning effort of the version that serves
+traffic (the pinned version, otherwise the latest).
 
 Voice runs directly on the GA Azure OpenAI GPT-Realtime 2.1 deployment (`gpt-realtime-2.1`, model version `2026-07-07`)
 provisioned by `infra/main.bicep`. This script verifies that deployment is active and configures the backend voice
@@ -58,6 +59,8 @@ GITHUB_TOKEN_PATTERN = re.compile(r"github_pat_[A-Za-z0-9_]{50,255}")
 UUID_PATTERN = re.compile(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 VOICE_AUDIO_FORMAT = {"type": "audio/pcm", "rate": 24000}
 DEPLOYMENTS_API = "2024-10-01"
+VALID_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh"})
+LIVE_OWNED_SPEC_KEYS = frozenset({"model", "reasoningEffort"})
 
 
 class Blocked(Exception):
@@ -156,10 +159,19 @@ def apply_experiment(spec: dict, skills: list[dict], experiment: str) -> tuple[d
     return spec, skills
 
 
-def build_definition(spec: dict, instructions: str, server_url: str, skills: list[dict]) -> dict:
+def build_definition(
+    spec: dict,
+    instructions: str,
+    server_url: str,
+    skills: list[dict],
+    *,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+) -> dict:
     return {
         "kind": "prompt", "harness": {"type": "microsoft_copilot_preview"},
-        "model": spec["model"], "reasoning": {"effort": spec["reasoningEffort"]},
+        "model": spec["model"] if model is None else model,
+        "reasoning": {"effort": spec["reasoningEffort"] if reasoning_effort is None else reasoning_effort},
         "instructions": instructions,
         "tools": [
             # One default also covers new or renamed capabilities without sending obsolete names.
@@ -175,12 +187,14 @@ def build_definition(spec: dict, instructions: str, server_url: str, skills: lis
 
 
 def fingerprint(spec: dict, server_url: str, skills: list[dict]) -> str:
-    """Everything code owns that makes a new agent version necessary, hashed. The instructions are Foundry's, never part of it.
+    """Everything code owns that makes a new agent version necessary, hashed.
 
+    Foundry owns the live instructions, model and reasoning effort after version 1, so none of them trigger a re-provision.
     Skill versions are not part of it either; their content is.
     """
+    code_spec = {key: value for key, value in spec.items() if key not in LIVE_OWNED_SPEC_KEYS}
     return sha256(canonical({
-        "spec": spec, "server_url": server_url,
+        "spec": code_spec, "server_url": server_url,
         "skills": [[skill["name"], skill["sha256"]] for skill in skills],
     }))
 
@@ -536,12 +550,20 @@ def builtins_match(tools: list[dict]) -> bool:
     return not any(config.get("enabled") for config in toolsets[0].get("configs") or [])
 
 
-def verify(readback: dict, spec: dict) -> None:
-    """Fail on drift in what code owns. The instructions text is never read."""
+def verify(
+    readback: dict,
+    spec: dict,
+    *,
+    expected_model: str | None = None,
+    expected_reasoning_effort: str | None = None,
+) -> None:
+    """Fail on drift in what code owns and confirm carried-forward model/reasoning settings match."""
     definition = readback.get("definition") or {}
     require(definition.get("harness") == {"type": "microsoft_copilot_preview"}, "readback_harness_mismatch")
-    require(definition.get("model") == spec["model"], "readback_model_mismatch")
-    require((definition.get("reasoning") or {}).get("effort") == spec["reasoningEffort"], "readback_reasoning_mismatch")
+    target_model = spec["model"] if expected_model is None else expected_model
+    target_effort = spec["reasoningEffort"] if expected_reasoning_effort is None else expected_reasoning_effort
+    require(definition.get("model") == target_model, "readback_model_mismatch")
+    require((definition.get("reasoning") or {}).get("effort") == target_effort, "readback_reasoning_mismatch")
     tools = definition.get("tools") or []
     require(builtins_match(tools), "readback_builtins_mismatch")
     mcp = {tool.get("server_label"): tool for tool in tools if tool.get("type") == "mcp"}
@@ -571,9 +593,13 @@ def verify_voice_deployment(deployment: dict | None, spec: dict) -> None:
     )
 
 
+_UNSET = object()
+
+
 def effective_version(azure: Az, name: str, features: str | None, unknown_code: str) -> tuple[str, bool] | None:
-    """The version that serves traffic and whether a pin rule selects it: the pinned one if a pin rule exists, otherwise the
-    latest. None when the agent is absent."""
+    """The version that serves traffic and whether a pin rule selects it: a single 100% FixedRatio pin rule selects a
+    specific version (or @latest resolved from versions.latest as unpinned), and empty/absent routing selects latest.
+    Ambiguous, split, non-100%, or unknown routing shapes fail closed. None when the agent is absent."""
     options = {} if features is None else {"features": features}
     try:
         agent = azure.rest("GET", f"/agents/{name}", **options)
@@ -581,18 +607,43 @@ def effective_version(azure: Az, name: str, features: str | None, unknown_code: 
         if ":not_found" in str(error):
             return None
         raise
-    rules = ((agent.get("agent_endpoint") or {}).get("version_selector") or {}).get("version_selection_rules") or []
+    require(isinstance(agent, dict), unknown_code)
+    agent_endpoint = agent.get("agent_endpoint")
+    require(agent_endpoint is None or isinstance(agent_endpoint, dict), unknown_code)
+    version_selector = agent_endpoint.get("version_selector") if isinstance(agent_endpoint, dict) else None
+    require(version_selector is None or isinstance(version_selector, dict), unknown_code)
+    if isinstance(version_selector, dict):
+        require(set(version_selector).issubset({"version_selection_rules"}), unknown_code)
+    rules = version_selector.get("version_selection_rules") if isinstance(version_selector, dict) else None
+    require(rules is None or isinstance(rules, list), unknown_code)
+
+    def resolve_latest() -> str:
+        versions_obj = agent.get("versions")
+        require(isinstance(versions_obj, dict), unknown_code)
+        latest = versions_obj.get("latest")
+        resolved = as_version(latest.get("version") if isinstance(latest, dict) else latest)
+        require(
+            isinstance(resolved, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", resolved) is not None,
+            unknown_code,
+        )
+        return resolved
+
     if rules:
-        pinned = rules[0].get("agent_version") if isinstance(rules[0], dict) else None
-        version = as_version(pinned)
-    else:
-        latest = (agent.get("versions") or {}).get("latest")
-        version = as_version(latest.get("version") if isinstance(latest, dict) else latest)
-    require(
-        isinstance(version, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", version) is not None,
-        unknown_code,
-    )
-    return version, bool(rules)
+        require(len(rules) == 1 and isinstance(rules[0], dict), unknown_code)
+        rule = rules[0]
+        require(rule.get("type") == "FixedRatio", unknown_code)
+        pct = rule.get("traffic_percentage")
+        require(not isinstance(pct, bool) and isinstance(pct, (int, float)) and pct == 100, unknown_code)
+        target = as_version(rule.get("agent_version"))
+        if target == "@latest":
+            return resolve_latest(), False
+        require(
+            isinstance(target, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", target) is not None,
+            unknown_code,
+        )
+        return target, True
+
+    return resolve_latest(), False
 
 
 def effective_state(azure: Az, name: str) -> dict | None:
@@ -605,20 +656,55 @@ def effective_state(azure: Az, name: str) -> dict | None:
     definition = readback.get("definition") or {}
     skills = {item["name"]: item["version"] for item in definition.get("skills") or []
               if isinstance(item, dict) and "name" in item and "version" in item}
-    return {"version": version, "pinned": pinned, "readback": readback, "metadata": readback.get("metadata") or {},
-            "skills": skills, "status": readback.get("status"), "instructions": definition.get("instructions")}
+    reasoning = definition.get("reasoning") if isinstance(definition.get("reasoning"), dict) else {}
+    raw_metadata = readback.get("metadata")
+    metadata = dict(raw_metadata) if isinstance(raw_metadata, dict) else {}
+    raw_description = readback.get("description")
+    description = raw_description if isinstance(raw_description, str) else None
+    return {
+        "version": version,
+        "pinned": pinned,
+        "readback": readback,
+        "metadata": metadata,
+        "description": description,
+        "skills": skills,
+        "status": readback.get("status"),
+        "instructions": definition.get("instructions"),
+        "model": definition.get("model"),
+        "reasoning_effort": reasoning.get("effort"),
+    }
 
 
-def require_effective(azure: Az, name: str, version: str | None, instructions: str | None) -> None:
+def require_effective(
+    azure: Az,
+    name: str,
+    version: str | None,
+    instructions: str | None,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+    *,
+    description: object = _UNSET,
+    metadata: object = _UNSET,
+) -> None:
     """Fail unless the serving version is still the one this run read (None: the agent still does not exist).
 
-    Dan can save a portal edit while Deploy runs; publishing or pinning from a stale read would put the old text live.
+    Dan can save a portal edit or change PI's model/reasoning via /settings/pi while Deploy runs;
+    publishing or pinning from a stale read would put the old live settings back.
     """
     now = effective_state(azure, name)
     if version is None:
         require(now is None, "agent_changed_during_deploy")
     else:
-        require(now is not None and now["version"] == version and now["instructions"] == instructions, "agent_changed_during_deploy")
+        require(
+            now is not None
+            and now["version"] == version
+            and now["instructions"] == instructions
+            and (model is None or now["model"] == model)
+            and (reasoning_effort is None or now["reasoning_effort"] == reasoning_effort)
+            and (description is _UNSET or now["description"] == description)
+            and (metadata is _UNSET or now["metadata"] == metadata),
+            "agent_changed_during_deploy",
+        )
 
 
 def verify_voice_readiness(
@@ -686,32 +772,85 @@ def provision(args: argparse.Namespace) -> dict:
         if not state["pinned"]:
             # An unpinned version serves as the latest, and an earlier run can have died between the POST and the pin.
             # Verify it and pin it, so a version is never left serving without having been checked.
-            verify(state["readback"], spec)
-            require_effective(foundry, name, version, state["instructions"])
+            live_model = state["model"]
+            live_effort = state["reasoning_effort"]
+            require(
+                isinstance(live_model, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", live_model) is not None,
+                "agent_model_unreadable",
+            )
+            require(live_effort in VALID_REASONING_EFFORTS, "agent_reasoning_unreadable")
+            verify(
+                state["readback"],
+                spec,
+                expected_model=live_model,
+                expected_reasoning_effort=live_effort,
+            )
+            require_effective(foundry, name, version, state["instructions"], live_model, live_effort)
             pin(foundry, name, version)
     else:
         if state is None:
             instructions = instructions_text()
+            model = spec["model"]
+            reasoning_effort = spec["reasoningEffort"]
         else:
-            # Foundry owns the text: carry forward what serves traffic now, never the repo seed.
+            # Foundry owns the live instructions, model and reasoning effort: carry forward what serves traffic now.
             instructions = state["instructions"]
             require(isinstance(instructions, str), "agent_instructions_unreadable")
-        definition = build_definition(spec, instructions, server_url, skills)
-        metadata = {FINGERPRINT_KEY: wanted}
-        require_effective(foundry, name, state["version"] if state else None, state["instructions"] if state else None)
+            model = state["model"]
+            require(
+                isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", model) is not None,
+                "agent_model_unreadable",
+            )
+            reasoning_effort = state["reasoning_effort"]
+            require(reasoning_effort in VALID_REASONING_EFFORTS, "agent_reasoning_unreadable")
+        definition = build_definition(
+            spec,
+            instructions,
+            server_url,
+            skills,
+            model=model,
+            reasoning_effort=reasoning_effort,
+        )
+        metadata = {**(state["metadata"] if state else {}), FINGERPRINT_KEY: wanted}
+        description = state["description"] if state else None
+        require_effective(
+            foundry,
+            name,
+            state["version"] if state else None,
+            state["instructions"] if state else None,
+            state["model"] if state else None,
+            state["reasoning_effort"] if state else None,
+            description=state["description"] if state else _UNSET,
+            metadata=state["metadata"] if state else _UNSET,
+        )
+        payload = {"metadata": metadata, "definition": definition}
+        if description is not None:
+            payload["description"] = description
         # Versions-first: this creates the agent when it does not exist yet, so there is no separate POST /agents.
-        version = as_version(foundry.rest("POST", f"/agents/{name}/versions", {
-            "metadata": metadata, "definition": definition,
-        }).get("version"))
+        version = as_version(foundry.rest("POST", f"/agents/{name}/versions", payload).get("version"))
         require(
             isinstance(version, str)
             and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", version) is not None,
             "agent_version_unknown",
         )
-        verify(wait_active(foundry, name, version), spec)
+        verify(
+            wait_active(foundry, name, version),
+            spec,
+            expected_model=model,
+            expected_reasoning_effort=reasoning_effort,
+        )
         # Without a pin rule the new version is now the latest; with one, the pinned version must be the one carried forward.
         serving = state["version"] if state and state["pinned"] else version
-        require_effective(foundry, name, serving, instructions)
+        require_effective(
+            foundry,
+            name,
+            serving,
+            instructions,
+            model,
+            reasoning_effort,
+            description=description,
+            metadata=state["metadata"] if state and state["pinned"] else _UNSET,
+        )
         pin(foundry, name, version)
         created = True
     voice = verify_voice_readiness(

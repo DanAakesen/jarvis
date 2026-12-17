@@ -145,6 +145,7 @@ import { createVaultPiContext, formatVaultPrioritiesForRanking, P0_PATH_SEARCH_L
 import { hasCredentialMarker, memoryContainsCredential } from './core/memory-policy.js';
 import { buildPiContext, buildPiEnvironment, buildPiOwnerContext, readFusedRecallContext } from './pi/context.js';
 import { createPiGateway } from './pi/gateway.js';
+import { createPiSettingsService, handlePiFoundryActivation } from './pi/settings.js';
 import { createPiRoutes } from './pi/routes.js';
 import { azureToolPrefix, createRemoteMcpBridge, githubToolPrefix } from './pi/remote-mcp.js';
 import { PI_GITHUB_MCP_URL } from './pi/definition.js';
@@ -158,7 +159,7 @@ import { createBrain, type Brain, type BrainOptions } from './pi/brain/runner.js
 import { createProfileReflectionJob, reflectionResponseSchema } from './pi/brain/reflection.js';
 import { reflectionFailureReasons } from './pi/brain/outcomes.js';
 import { createManagedVaultMapStore } from './pi/managed-vault-map.js';
-import { PI_WAKE_PREFLIGHT_DKK } from './pi/pricing.js';
+import { PI_WAKE_PREFLIGHT_DKK, verifiedPiWakePreflightDkk } from './pi/pricing.js';
 import { createDailyCostReport } from './proactive/daily-cost.js';
 import { createXStreamStore } from './database/x-stream-store.js';
 import { createTiboResetStream } from './proactive/tibo-reset-stream.js';
@@ -729,12 +730,31 @@ try {
         });
       }
     : undefined;
+  const foundryAgentBusy = new Set<string>();
+  const piSettings = config.pi && config.foundryProjectEndpoint && credential
+    ? createPiSettingsService({
+      projectEndpoint: config.foundryProjectEndpoint,
+      agentName: config.pi.agentName,
+      getToken: async (scope, signal) => {
+        const token = await credential.getToken(scope, { abortSignal: signal });
+        if (!token) throw new Error('PI identity unavailable');
+        return token.token;
+      },
+      modelCatalogue,
+      busy: foundryAgentBusy,
+      onChanged: () => {
+        nowEventHub.publish({ type: 'settings_changed', scope: 'models' });
+      },
+      log: (event, fields) => logger.info({ msg: event, ...fields }, event),
+    })
+    : undefined;
   const piGateway = config.pi && config.foundryProjectEndpoint && credential && piStore && settingsStore && piActivations
     ? createPiGateway({
       environment: piEnvironment,
       projectEndpoint: config.foundryProjectEndpoint, agentName: config.pi.agentName, owner: config.auth.ownerObjectId,
       monthlyCapDkk: config.pi.monthlyCapDkk, timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
       store: piStore, registry: piRegistry, activations: piActivations,
+      ...(piSettings ? { activeSelection: () => piSettings.activeSelection() } : {}),
       getToken: async (scope, signal) => {
         const token = await credential.getToken(scope, { abortSignal: signal });
         if (!token) throw new Error('PI identity unavailable');
@@ -1422,12 +1442,16 @@ try {
     ...(taskStore ? { taskStore } : {}),
     ...(memoryStore ? { memoryStore } : {}),
   });
+  const currentPiWakePreflightDkk = () => verifiedPiWakePreflightDkk(
+    piGateway?.activePricingModel ? piGateway.activePricingModel() : piGateway?.activeModel?.(),
+  );
   const brainControl = piGateway && piStore && brainComms && proactiveStore && piSituationService
     ? createBrainControl({
       owner: config.auth.ownerObjectId,
       store: piStore,
       proactive: proactiveStore,
       situation: piSituationService,
+      wakePreflightDkk: currentPiWakePreflightDkk,
       ...(picture ? { watchesReadable: picture.readable } : {}),
       ...(reflectionCursor ? { lastReflection: reflectionCursor.lastReview } : {}),
       now: () => new Date(),
@@ -1585,6 +1609,9 @@ try {
         ...(config.voiceTranscriptionModel ? { transcription: config.voiceTranscriptionModel } : {}),
         ...(microsoftDecisionConfigured ? { decision: effectiveDecisionDeployment, decisionProviderConfigured: true } : {}),
       }),
+      ...(piSettings ? {
+        readActivePiModel: async (signal?: AbortSignal) => (await piSettings.readLiveServing(signal)).model,
+      } : {}),
       client: createArmModelDeploymentClient({
         resourceId: config.foundryAccountResourceId,
         getToken: async (scope, signal) => {
@@ -1956,12 +1983,24 @@ try {
     ...(config.foundryProjectEndpoint && credential ? { foundryAgentAdmin: createFoundryAgentAdmin({
       projectEndpoint: config.foundryProjectEndpoint,
       managedAgents: [config.pi?.agentName].filter((name): name is string => Boolean(name)),
+      busy: foundryAgentBusy,
+      ...(piSettings ? {
+        onActivate: (activated) => {
+          void handlePiFoundryActivation(
+            piSettings,
+            config.pi?.agentName,
+            activated,
+            () => nowEventHub.publish({ type: 'settings_changed', scope: 'models' }),
+          );
+        },
+      } : {}),
       getToken: async (scope, signal) => {
         const token = await credential.getToken(scope, { abortSignal: signal });
         if (!token) throw new Error('Foundry identity unavailable');
         return token.token;
       },
     }) } : {}),
+    ...(piSettings ? { piSettings } : {}),
     ...(modelDeploymentWorkflow ? { modelDeploymentWorkflow } : {}),
     ...(approvalInterpreter ? { approvalInterpreter } : {}),
     ...(decisionsAvailable ? { reflexClassifier } : {}),
@@ -2342,6 +2381,15 @@ try {
     });
     app.addHook('onClose', async () => { await Promise.all([stopStream(), delivery.stop()]); liveXContext.clear(); });
   }
+  if (piSettings) {
+    const startupPiSync = new AbortController();
+    app.addHook('onReady', async () => {
+      void piSettings.syncFromFoundryWithRetry(startupPiSync.signal);
+    });
+    app.addHook('onClose', async () => {
+      startupPiSync.abort();
+    });
+  }
   const billingSubscription = process.env['JARVIS_BILLING_SUBSCRIPTION'];
   const billingGroup = process.env['JARVIS_BILLING_RESOURCE_GROUP'];
   if (credential && chatDelivery && config.proactiveEnabled && billingSubscription && billingGroup) {
@@ -2398,6 +2446,7 @@ try {
       owner: config.auth.ownerObjectId, timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
       // The live X text is peeked, never taken: a rehearsal must not change what the real review of that post records.
       scorer: priorityScorer, wake: piGateway.rehearseBrain,
+      wakePreflightDkk: currentPiWakePreflightDkk,
       context: { ...brainContext, takeLiveSourceContext: liveXContext.peek, ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}) },
       brainBusy: () => heldBrain?.busy ?? false,
     })
@@ -2436,6 +2485,7 @@ try {
     ...(usageStore ? { usageStore } : {}),
     ...(taskStore ? { taskStore } : {}),
     ...(conversationStore ? { conversationStore } : {}),
+    piWakePreflightDkk: currentPiWakePreflightDkk,
     registerVaultPushHandler: (handler: () => void) => { triggerTaskReminderPlanning = handler; },
     eventsEnabled: config.proactiveEventsEnabled,
     ...(alertActivityStore ? { nowCardFeed: alertActivityStore } : {}),
