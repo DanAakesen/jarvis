@@ -48,6 +48,7 @@ beforeAll(async () => {
   await pool.request().batch('CREATE TABLE dbo.proactive_spend (id uniqueidentifier NOT NULL PRIMARY KEY);');
   await pool.request().batch(await readFile(new URL('../../../../db/migrations/0131_pi_event_priority.sql', import.meta.url), 'utf8'));
   await pool.request().batch(await readFile(new URL('../../../../db/migrations/0134_pi_event_wake_score.sql', import.meta.url), 'utf8'));
+  await pool.request().batch(await readFile(new URL('../../../../db/migrations/0147_outreach_message_link.sql', import.meta.url), 'utf8'));
 });
 it('admits one forecast per owner and local day across independent concurrent claimants', async () => {
   const clients = Array.from({ length: 6 }, () => createDailyWeatherStore(pool, owner));
@@ -398,6 +399,45 @@ describe('proactive outreach ledger on SQL Server', () => {
 
   it('rejects a tier outside low, medium and high', async () => {
     await expect(outreach.create({ decision: { ...decision, tier: 'urgent' as never }, batchId: randomUUID(), itemId: null }, now)).rejects.toThrow();
+  });
+
+  it('keeps rows written before 0147 readable, and rolls 0147 back to the old shape without cutting a stored message (#2611)', async () => {
+    await pool.request().query('DELETE dbo.proactive_outreach');
+    const insert = (id: string, body: string, withMessage: boolean) => pool.request()
+      .input('id', sql.UniqueIdentifier, id).input('owner', sql.UniqueIdentifier, owner)
+      .input('body', sql.NVarChar(1500), body).input('batch', sql.UniqueIdentifier, randomUUID())
+      .query(`INSERT dbo.proactive_outreach (id, owner_object_id, tier, title, body, why, category, event_ids_json, batch_id${withMessage ? ', message_id' : ''})
+        VALUES (@id, @owner, N'low', N'Synthetic', @body, N'why', N'status', N'[]', @batch${withMessage ? ', 4242' : ''});`);
+    const oldId = randomUUID();
+    const wideId = randomUUID();
+    const wide = 'W'.repeat(1500);
+    // A row from before the link (the old writer names no message_id) and a whole 1500 character message with its link.
+    await insert(oldId, 'Old row.', false);
+    await insert(wideId, wide, true);
+    expect(await outreach.get(oldId)).toMatchObject({ body: 'Old row.', messageId: null });
+    expect(await outreach.get(wideId)).toMatchObject({ body: wide, messageId: '4242' });
+
+    const down = await readFile(new URL('../../../../db/migrations/down/0147_outreach_message_link.sql', import.meta.url), 'utf8');
+    await pool.request().batch(down);
+    const shape = async () => (await pool.request().query<{ link: number; wide: number; indexes: number }>(`SELECT
+      (SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'dbo.proactive_outreach') AND name = N'message_id') AS link,
+      (SELECT max_length FROM sys.columns WHERE object_id = OBJECT_ID(N'dbo.proactive_outreach') AND name = N'body') AS wide,
+      (SELECT COUNT(*) FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.proactive_outreach') AND name = N'IX_proactive_outreach_message') AS indexes;`)).recordset[0];
+    // The link and its index are gone; the wider body stays so an older revision never cuts or fails on a stored message.
+    expect(await shape()).toEqual({ link: 0, wide: 3000, indexes: 0 });
+    const body = (id: string) => pool.request().input('id', sql.UniqueIdentifier, id)
+      .query<{ body: string }>('SELECT body FROM dbo.proactive_outreach WHERE id = @id;').then(({ recordset }) => recordset[0]?.body);
+    expect(await body(wideId)).toBe(wide);
+    await pool.request().input('id', sql.UniqueIdentifier, randomUUID()).input('owner', sql.UniqueIdentifier, owner)
+      .input('batch', sql.UniqueIdentifier, randomUUID())
+      .query(`INSERT dbo.proactive_outreach (id, owner_object_id, tier, title, body, why, category, event_ids_json, batch_id)
+        VALUES (@id, @owner, N'low', N'Older writer', N'Fits 400.', N'why', N'status', N'[]', @batch);`);
+
+    // Applying it again restores the link; every existing row keeps a null message id.
+    await pool.request().batch(await readFile(new URL('../../../../db/migrations/0147_outreach_message_link.sql', import.meta.url), 'utf8'));
+    expect(await shape()).toEqual({ link: 1, wide: 3000, indexes: 1 });
+    expect(await outreach.get(wideId)).toMatchObject({ body: wide, messageId: null });
+    expect(await outreach.get(oldId)).toMatchObject({ messageId: null });
   });
 
   it('refuses rollback while outreach exists and drops both tables once it does not', async () => {

@@ -310,6 +310,26 @@ export function createOwnerReminderStore(
             fire_at DESC;`);
       return recordset.map(mapRow);
     },
+    async listSnoozed(now) {
+      const { recordset } = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner)
+        .input('now', sql.DateTime2, now)
+        .query<{ id: string; task_identity: string }>(`SELECT id, task_identity FROM dbo.owner_reminder_schedules
+          WHERE owner_object_id = @owner AND kind = N'task' AND snooze_target IS NOT NULL
+            AND state IN (N'scheduled', N'sending', N'retrying') AND fire_at > @now;`);
+      return recordset.map((row) => ({ id: row.id.toLowerCase(), taskIdentity: row.task_identity }));
+    },
+    async listForItems(itemIds) {
+      const ids = [...new Set(itemIds.map((id) => id.toLowerCase()))];
+      if (ids.length === 0) return [];
+      const { recordset } = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner)
+        .input('items', sql.NVarChar(sql.MAX), JSON.stringify(ids))
+        .query<{ id: string; task_identity: string }>(`SELECT id, task_identity FROM dbo.owner_reminder_schedules
+          WHERE owner_object_id = @owner AND kind = N'task'
+            AND item_id IN (SELECT TRY_CONVERT(uniqueidentifier, value) FROM OPENJSON(@items));`);
+      return recordset.map((row) => ({ id: row.id.toLowerCase(), taskIdentity: row.task_identity }));
+    },
     async get(id) {
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner)

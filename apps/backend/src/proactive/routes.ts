@@ -9,6 +9,7 @@ import type {
 } from 'fastify';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { approvalDeciderFor } from '../core/approval-interpreter.js';
+import type { XDailyPostCapWrite } from '../core/settings.js';
 import { errorClassName } from '../logging.js';
 import {
   PROACTIVE_HARD_CAP_DKK, budgetState, canRunWithinBudget, dayBudget, effectiveProactiveBudget, estimateCost,
@@ -70,7 +71,7 @@ export interface ProactiveRouteOptions {
   /** Unique X posts read on the current UTC day against the owner's cap; `received` is null before the stream has counted. */
   xDailyPosts?: () => Promise<{ utcDay: string; received: number | null; cap: number }>;
   /** Writes the owner's daily X post cap into the shared settings, where the stream and the Settings screen read it. */
-  writeXDailyPostCap?: (cap: number) => Promise<void>;
+  writeXDailyPostCap?: (cap: number, expected: number) => Promise<XDailyPostCapWrite>;
   /** Count of ordinary proactive outreach messages stored since the Copenhagen local day start. */
   outreachSentToday?: (dayStart: Date) => Promise<number>;
   /** Owner-requested task reminders for `/proactive/reminders` list and guarded cancel. */
@@ -670,12 +671,11 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         if (typeof raw === 'object' && raw !== null && Object.hasOwn(raw, 'xDailyPostCap')) {
           if (!parsedCap) return reply.code(400).send({ error: 'invalid_request' });
           if (!options.writeXDailyPostCap || !options.xDailyPosts) return reply.code(503).send({ error: 'unavailable' });
-          const before = await options.xDailyPosts();
-          if (before.cap !== parsedCap.expected) {
-            return reply.code(409).send({ error: 'settings_changed', current: { xDailyPostCap: before.cap } });
+          // The compare and the write are one store transaction; consumption stays what the stream counted, so zero pauses without clearing the watches.
+          const saved = await options.writeXDailyPostCap(parsedCap.cap, parsedCap.expected);
+          if (!saved.ok) {
+            return reply.code(409).send({ error: 'settings_changed', current: { xDailyPostCap: saved.current } });
           }
-          // Consumption stays what the stream counted; a new cap only moves the line, so zero pauses without clearing the watches.
-          if (parsedCap.cap !== before.cap) await options.writeXDailyPostCap(parsedCap.cap);
           return { ...(await xDailyPostCapSettings(options)) };
         }
         const parsed = await parseSettingsPatch(request.body, async (text) => {

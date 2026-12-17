@@ -176,6 +176,38 @@ export function publishSettingsChanged(app: Pick<FastifyInstance, 'nowEventHub'>
   app.nowEventHub.publish({ type: 'settings_changed' });
 }
 
+export type XDailyPostCapWrite =
+  | { readonly ok: true; readonly changed: boolean }
+  | { readonly ok: false; readonly current: number };
+
+/**
+ * Saves the shared X post cap only while it still equals `expected` (an absent or unreadable row counts as the
+ * default). The stored raw value is compared inside the store transaction, so a competing save cannot be
+ * overwritten. A writer that stored the same logical value in the meantime is not a conflict. Nothing is written
+ * when the value is unchanged, and the caller publishes `settings_changed` only when `changed` is true.
+ */
+export async function compareAndWriteXDailyPostCap(
+  store: SettingsStore,
+  expected: number,
+  cap: number,
+): Promise<XDailyPostCapWrite> {
+  const key = settingKeys.global.xDailyPostCap;
+  for (let attempt = 0; ; attempt += 1) {
+    const raw = (await store.read())[key];
+    const current = mergeSettings(parseStoredValues({ [key]: raw })).global.xDailyPostCap;
+    if (current !== expected) return { ok: false, current };
+    if (cap === current) return { ok: true, changed: false };
+    try {
+      await store.write({}, undefined, undefined, undefined, [{
+        key, value: JSON.stringify(cap), expected: raw === undefined ? null : String(raw),
+      }]);
+      return { ok: true, changed: true };
+    } catch (error) {
+      if (!(error instanceof InternalSettingConflict) || attempt >= 4) throw error;
+    }
+  }
+}
+
 export const builtInModeInstructions: Readonly<Record<'present' | 'away' | 'on_the_move', string>> = Object.freeze({
   present: 'I give normal, richer answers and may point Dan to windows and reports. I summarise queued work on return. I fetch needed content with my tools; I may offer manual sharing, never insist.',
   away: 'I carry out Dan\'s requests with my tools without another approval, including while he is away. I queue only work that genuinely requires his screen and explain what is needed.',

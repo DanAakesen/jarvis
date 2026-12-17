@@ -90,7 +90,7 @@ describe('durable owner reminder outbox', () => {
       expect(await store.finishClaim(schedule.id, claim!.claimToken!, {
         state: 'scheduled', itemId, lastFireAt: at, lastDelivery: 'provider_accepted', fireAt: next,
       })).toBe(true);
-      return { id: id!, next };
+      return { id: id!, next, itemId };
     }
     return { store, actions, first, deliver, schedule };
   }
@@ -126,6 +126,23 @@ describe('durable owner reminder outbox', () => {
     expect(await store.list(20)).toHaveLength(2);
     expect(await store.cancel(schedule.id)).toBe(true);
     expect((await store.list(20)).map(row => row.state)).toEqual(['cancelled', 'cancelled']);
+  });
+
+  it('looks up every running snooze and the reminder behind a finding without a page limit (#2611)', async () => {
+    const { store, actions, first, deliver, schedule } = await repeatingReminder();
+    const current = await deliver(first);
+    const later = await deliver(current.next);
+    const fireAt = new Date(current.next.getTime() + 3_600_000);
+    expect(await actions.claim(later.id, 'moved', fireAt)).toEqual({ fireAt });
+    const snoozed = (await store.list(20)).find(row => row.snoozeTarget);
+    expect(snoozed).toBeDefined();
+    expect(await store.listSnoozed(current.next)).toEqual([{ id: snoozed!.id, taskIdentity: 'b'.repeat(64) }]);
+    expect(await store.listSnoozed(fireAt)).toEqual([]);
+    expect(await store.listForItems([later.itemId, randomUUID()])).toEqual([{ id: schedule.id, taskIdentity: 'b'.repeat(64) }]);
+    expect(await store.listForItems([])).toEqual([]);
+    expect(await createOwnerReminderStore(pool, randomUUID()).listForItems([later.itemId])).toEqual([]);
+    expect(await store.cancel(snoozed!.id)).toBe(true);
+    expect(await store.listSnoozed(current.next)).toEqual([]);
   });
 
   it('restarts automatic reminder batches with durable per-occurrence device receipts and stable APNs collapse IDs', async () => {

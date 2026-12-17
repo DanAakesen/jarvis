@@ -16,6 +16,7 @@ import { createPiStore } from './pi-store.js';
 import { createNotesPreferencesStore } from './notes-preferences-store.js';
 import { createXPostStore } from './x-post-store.js';
 import { createSettingsStore } from './settings-store.js';
+import { compareAndWriteXDailyPostCap } from '../core/settings.js';
 import { createNotesFolderOrderStore } from './notes-folder-order-store.js';
 import { createPiSituationStore } from './pi-situation-store.js';
 import { parsePiSituationState } from '../pi/situation.js';
@@ -266,6 +267,32 @@ describe('real SQL Server migration contract', () => {
       await app.close();
       await batchFile('down/' + xReads);
       await batchFile('down/' + core);
+    }
+  });
+
+  it('commits only one of two competing shared X post cap saves, keeps zero, and treats an absent row as the default', async () => {
+    const migrations = new URL('../../../../db/migrations/', import.meta.url);
+    const core = '0001_core_tables.sql';
+    await pool.request().batch(await readFile(new URL(core, migrations), 'utf8'));
+    try {
+      const store = createSettingsStore(pool);
+      const stored = async () => (await pool.request().query<{ value: string }>(
+        `SELECT value FROM dbo.settings WHERE scope=N'global' AND [key]=N'global.x_daily_post_cap'`)).recordset[0]?.value;
+      expect(await stored()).toBeUndefined();
+      const results = await Promise.all([compareAndWriteXDailyPostCap(store, 100, 0), compareAndWriteXDailyPostCap(store, 100, 60)]);
+      expect(results.filter(result => result.ok)).toEqual([{ ok: true, changed: true }]);
+      const winner = Number(await stored());
+      expect([0, 60]).toContain(winner);
+      expect(results.find(result => !result.ok)).toEqual({ ok: false, current: winner });
+      // A legacy plain write still overwrites without a compare.
+      await store.write({ global: { xDailyPostCap: 0 } });
+      expect(await stored()).toBe('0');
+      expect(await compareAndWriteXDailyPostCap(store, 0, 0)).toEqual({ ok: true, changed: false });
+      expect(await compareAndWriteXDailyPostCap(store, 100, 5)).toEqual({ ok: false, current: 0 });
+      expect(await compareAndWriteXDailyPostCap(store, 0, 7)).toEqual({ ok: true, changed: true });
+      expect(await stored()).toBe('7');
+    } finally {
+      await pool.request().batch(await readFile(new URL('down/' + core, migrations), 'utf8'));
     }
   });
 

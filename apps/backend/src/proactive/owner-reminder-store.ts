@@ -197,6 +197,10 @@ export interface CalendarEventAlertStore {
 export interface OwnerReminderStore {
   create(candidate: NewOwnerReminder, now: Date): Promise<{ schedule: OwnerReminderSchedule; created: boolean }>;
   list(limit: number): Promise<OwnerReminderSchedule[]>;
+  /** Every task reminder that is still waiting for a snooze Dan set, whatever the page size of `list`. Identity only, no text. */
+  listSnoozed(now: Date): Promise<Array<{ id: string; taskIdentity: string }>>;
+  /** Task reminders created for these findings (the real durable link from a finding to its reminder), whatever their state. */
+  listForItems(itemIds: readonly string[]): Promise<Array<{ id: string; taskIdentity: string }>>;
   get(id: string): Promise<OwnerReminderSchedule | null>;
   /** `guard.updatedAt` makes the change apply only to the exact revision the owner saw, checked in the same transaction. */
   updateScheduled(id: string, update: OwnerReminderUpdate, guard?: OwnerReminderGuard): Promise<boolean>;
@@ -431,6 +435,18 @@ export function createMemoryOwnerReminderStore(options: {
         })
         .slice(0, limit)
         .map(copy);
+    },
+    async listSnoozed(now) {
+      return [...schedules.values()]
+        .filter((schedule) => (schedule.kind ?? 'task') === 'task' && schedule.snoozeTarget &&
+          ['scheduled', 'sending', 'retrying'].includes(schedule.state) && schedule.fireAt.getTime() > now.getTime())
+        .map(({ id, taskIdentity }) => ({ id, taskIdentity }));
+    },
+    async listForItems(itemIds) {
+      const wanted = new Set(itemIds.map((id) => id.toLowerCase()));
+      return [...schedules.values()]
+        .filter((schedule) => (schedule.kind ?? 'task') === 'task' && schedule.itemId !== null && wanted.has(schedule.itemId.toLowerCase()))
+        .map(({ id, taskIdentity }) => ({ id, taskIdentity }));
     },
     async get(id) {
       const schedule = schedules.get(id);

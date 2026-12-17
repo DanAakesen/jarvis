@@ -34,7 +34,7 @@ import type { BrainControl } from '../pi/brain/control.js';
 import type { FindingsStoredContext } from './types.js';
 import { PI_WAKE_PREFLIGHT_DKK } from '../pi/pricing.js';
 import { createProactiveAlertHook } from './alerts.js';
-import { publishSettingsChanged, readSettings } from '../core/settings.js';
+import { compareAndWriteXDailyPostCap, publishSettingsChanged, readSettings } from '../core/settings.js';
 import type { PiSituationService } from '../pi/situation.js';
 
 const uuidPattern = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu;
@@ -260,9 +260,10 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     ...(options.xStatus ? { xStatus: options.xStatus } : {}),
     ...(options.outreachSentToday ? { outreachSentToday: options.outreachSentToday } : {}),
     ...(options.settingsStore ? {
-      writeXDailyPostCap: async (cap: number) => {
-        await options.settingsStore!.write({ global: { xDailyPostCap: cap } });
-        publishSettingsChanged(app);
+      writeXDailyPostCap: async (cap: number, expected: number) => {
+        const saved = await compareAndWriteXDailyPostCap(options.settingsStore!, expected, cap);
+        if (saved.ok && saved.changed) publishSettingsChanged(app);
+        return saved;
       },
       xDailyPosts: async () => {
         const utcDay = now().toISOString().slice(0, 10);

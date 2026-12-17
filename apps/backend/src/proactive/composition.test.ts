@@ -1,5 +1,6 @@
 import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
+import { InternalSettingConflict } from '../core/settings.js';
 import { registerProactive } from './composition.js';
 import { createMemoryProactiveStore } from './store.js';
 import type { EventConsumer } from './events/wiring.js';
@@ -141,7 +142,13 @@ describe('proactive composition: the brain is the only scheduled path', () => {
       store,
       settingsStore: {
         read: async () => ({ 'global.x_daily_post_cap': stored }),
-        write: async (patch: { global?: { xDailyPostCap?: number } }) => { writes.push(patch); stored = patch.global!.xDailyPostCap!; },
+        write: async (_patch: unknown, _a: unknown, _b: unknown, _c: unknown, internalWrites: { key: string; value: string; expected?: string | null }[] = []) => {
+          writes.push(internalWrites);
+          for (const write of internalWrites) {
+            if (write.expected !== undefined && write.expected !== String(stored)) throw new InternalSettingConflict(write.key);
+            stored = Number(write.value);
+          }
+        },
       } as never,
       xDailyPosts: () => ({ utcDay: '2026-11-16', received, cap: stored }),
       now: () => SLOT_TIME,
@@ -156,7 +163,7 @@ describe('proactive composition: the brain is the only scheduled path', () => {
 
       const patched = await app.inject({ method: 'PATCH', url: '/proactive/settings', payload: { xDailyPostCap: 40, expectedXDailyPostCap: 100 } });
       expect(patched.statusCode).toBe(200);
-      expect(writes).toEqual([{ global: { xDailyPostCap: 40 } }]);
+      expect(writes).toEqual([[{ key: 'global.x_daily_post_cap', value: '40', expected: '100' }]]);
       // The same setting and the same counter now show on every endpoint, and the counter was not reset by the change.
       for (const view of [patched.json().xDailyPosts, (await viaSettings()).xDailyPosts, await viaStatus()]) {
         expect(view).toMatchObject({ received: 40, cap: 40, remaining: 0, pausedByCap: true });
@@ -168,6 +175,48 @@ describe('proactive composition: the brain is the only scheduled path', () => {
       const stale = await app.inject({ method: 'PATCH', url: '/proactive/settings', payload: { xDailyPostCap: 0, expectedXDailyPostCap: 100 } });
       expect(stale.statusCode).toBe(409);
       expect(writes).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('lets only one of two competing X cap saves win, leaves usage alone and publishes once (#2611)', async () => {
+    const app = Fastify();
+    app.decorateRequest('principal', null);
+    const publish = vi.fn();
+    app.decorate('nowEventHub', { publish } as never);
+    app.addHook('onRequest', async (request) => { (request as unknown as { principal: unknown }).principal = { objectId: OWNER }; });
+    const store = createMemoryProactiveStore(OWNER);
+    let stored: string | undefined; // The row is absent, so the cap is the default of 100.
+    registerProactive(app as never, {
+      enabled: true, ownerObjectId: OWNER, store,
+      settingsStore: {
+        read: async () => (stored === undefined ? {} : { 'global.x_daily_post_cap': stored }),
+        write: async (_patch: unknown, _a: unknown, _b: unknown, _c: unknown, internalWrites: { key: string; value: string; expected?: string | null }[] = []) => {
+          for (const write of internalWrites) {
+            if (write.expected !== undefined && (write.expected ?? undefined) !== stored) throw new InternalSettingConflict(write.key);
+            stored = write.value;
+          }
+        },
+      } as never,
+      xDailyPosts: () => ({ utcDay: '2026-11-16', received: 40, cap: Number(stored ?? 100) }),
+      now: () => SLOT_TIME,
+      brain: () => brainWith(async (claim) => { await store.runs.finish(claim.run.id, claim.generation, 'done', null, 0, SLOT_TIME); }),
+    });
+    await app.ready();
+    try {
+      const save = (xDailyPostCap: number) => app.inject({
+        method: 'PATCH', url: '/proactive/settings', payload: { xDailyPostCap, expectedXDailyPostCap: 100 },
+      });
+      const [first, second] = await Promise.all([save(0), save(60)]);
+      expect([first.statusCode, second.statusCode].sort()).toEqual([200, 409]);
+      const loser = first.statusCode === 409 ? first : second;
+      const winner = first.statusCode === 200 ? first : second;
+      const winningCap = Number(stored);
+      expect(winner.json()).toMatchObject({ xDailyPostCap: winningCap, xDailyPosts: { received: 40, cap: winningCap } });
+      expect(loser.json()).toEqual({ error: 'settings_changed', current: { xDailyPostCap: winningCap } });
+      expect(publish).toHaveBeenCalledTimes(1);
+      expect(publish).toHaveBeenCalledWith({ type: 'settings_changed' });
     } finally {
       await app.close();
     }

@@ -26,7 +26,12 @@ async function build(caller: string = OWNER, xCap?: { cap: number; received: num
     explainEvents: (query) => explainEvents(queue, store.priorities, query, NOW),
     ...(xCap ? {
       xDailyPosts: async () => ({ utcDay: '2026-05-04', received: xCap.received, cap: xCap.cap }),
-      writeXDailyPostCap: async (cap: number) => { xCap.cap = cap; },
+      writeXDailyPostCap: async (cap: number, expected: number) => {
+        if (xCap.cap !== expected) return { ok: false as const, current: xCap.cap };
+        const changed = cap !== xCap.cap;
+        xCap.cap = cap;
+        return { ok: true as const, changed };
+      },
     } : {}),
   });
   await app.ready();

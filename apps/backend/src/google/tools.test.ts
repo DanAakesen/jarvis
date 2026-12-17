@@ -2278,6 +2278,30 @@ describe('work calendar mirror', () => {
     expect(writes(google.calls).every((call) => JSON.stringify(call.body).includes(nextEmail))).toBe(true);
   });
 
+  it('checks the saved address before every invitation: an edit during the pause stops the next one, and only the already-sent one stays', async () => {
+    const nextEmail = 'other@example.com';
+    const { store, raw, internal } = makeSettings(mirrorEmail, true);
+    const google = scriptedGoogle({
+      events: [
+        event('one', 'One', '10:00', '11:00', { etag: '"1"', organizer: { self: true } }),
+        event('two', 'Two', '11:00', '12:00', { etag: '"2"', organizer: { self: true } }),
+      ],
+    });
+    const result = await runWorkCalendarMirrorBackfill({
+      google: google.client, settingsStore: store, timeZone: 'UTC', now, signal: AbortSignal.timeout(2000), patchDelayMs: 1,
+      sleep: async () => {
+        raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify(nextEmail);
+        await recordWorkMirrorEmailChange(store, mirrorEmail, nextEmail, now());
+      },
+    });
+    expect(result).toMatchObject({ status: 'partial', reason: 'aborted', mirrored: 1 });
+    // The invitation sent before the edit cannot be recalled; the second one is never dispatched to the old address.
+    const invitations = writes(google.calls).filter((call) => call.sendUpdates === 'all');
+    expect(invitations).toHaveLength(1);
+    expect(JSON.stringify(invitations[0]!.body)).toContain(mirrorEmail);
+    expect(internal.get(WORK_MIRROR_BACKFILL_KEY)).toContain(mirrorEmailHash(nextEmail));
+  });
+
   it('keeps cap-truncated backfill and cleanup unfinished until the next pass completes the rest', async () => {
     const { store, raw, internal } = makeSettings(mirrorEmail, true);
     const items: Json[] = [

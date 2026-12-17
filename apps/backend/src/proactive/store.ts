@@ -114,6 +114,8 @@ export interface ProactiveItemsStore {
   list(state: 'new' | 'seen' | 'open' | 'earlier' | 'all' | 'fewer' | 'asked_in_chat', limit: number, now: Date): Promise<Item[]>;
   get(id: string, markLoaded?: boolean): Promise<Item | undefined>;
   getMany(ids: readonly string[]): Promise<Pick<Item, 'id' | 'state'>[]>;
+  /** Every finding whose snooze is still running, regardless of any list page size. Ids only. */
+  snoozedIds(now: Date): Promise<string[]>;
   applyFeedback(id: string, action: FeedbackAction, snoozeUntil?: string, expected?: FeedbackGuard): Promise<Item | undefined>;
   upsertFinding(input: FindingInput, guard?: FindingWriteGuard): Promise<Item>;
   markTodoAdded(itemIds: readonly string[]): Promise<void>;
@@ -315,6 +317,11 @@ export function createMemoryProactiveStore(
           const item = items.get(id.toLowerCase());
           return item && itemAllowed(settings, item) ? [{ id: item.id, state: item.state }] : [];
         });
+      },
+      async snoozedIds(now) {
+        return [...items.values()]
+          .filter((item) => item.state === 'snoozed' && item.snoozedUntil !== null && Date.parse(item.snoozedUntil) > now.getTime())
+          .map((item) => item.id);
       },
       async applyFeedback(id, action, snoozeUntil, expected) {
         const key = id.toLowerCase();

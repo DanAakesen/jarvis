@@ -478,6 +478,14 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           WHERE owner_object_id = @owner AND id IN (${parameters.join(', ')}) ${policy};`);
         return recordset.map((row) => ({ id: row.id.toLowerCase(), state: row.state }));
       },
+      async snoozedIds(now) {
+        const { recordset } = await databaseReadRequest(pool)
+          .input('owner', sql.UniqueIdentifier, owner)
+          .input('now', sql.DateTime2, now)
+          .query<{ id: string }>(`SELECT id FROM dbo.proactive_items
+            WHERE owner_object_id = @owner AND state = N'snoozed' AND snoozed_until > @now;`);
+        return recordset.map((row) => row.id.toLowerCase());
+      },
       async applyFeedback(id, action: FeedbackAction, snoozeUntil, expected) {
         const settings = await readSettings();
         const request = pool.request()
