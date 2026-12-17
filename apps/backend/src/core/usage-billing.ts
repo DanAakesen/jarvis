@@ -73,6 +73,11 @@ declare module 'fastify' {
 
 export function registerUsageBillingRoutes(app: FastifyInstance) {
   const notSetUp = { status: 'not_connected', reason: 'Billing is not set up on this server.', checkedAt: '' } as const;
+  const isAllowedOwner = (objectId: string | undefined): boolean => {
+    const ownerObjectId = (app as { ownerObjectId?: unknown }).ownerObjectId;
+    if (typeof ownerObjectId !== 'string' || ownerObjectId.length === 0) return true;
+    return typeof objectId === 'string' && objectId.toLowerCase() === ownerObjectId.toLowerCase();
+  };
   app.get<{ Querystring: { period?: AzureUsagePeriod; groupBy?: AzureCostGrouping } }>('/usage/azure', {
     schema: {
       querystring: {
@@ -85,8 +90,9 @@ export function registerUsageBillingRoutes(app: FastifyInstance) {
       },
     },
   }, async (request, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
     if (!request.principal) return reply.code(401).send({ error: 'Unauthorized' });
-    reply.header('Cache-Control', 'no-store');
+    if (!isAllowedOwner(request.principal.objectId)) return reply.code(403).send({ error: 'Forbidden' });
     const period = request.query.period ?? '30d';
     const groupBy = request.query.groupBy ?? 'service';
     if (app.usageBilling) return app.usageBilling.azure(period, groupBy);
@@ -98,8 +104,9 @@ export function registerUsageBillingRoutes(app: FastifyInstance) {
   });
 
   app.get('/usage/github', async (request, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
     if (!request.principal) return reply.code(401).send({ error: 'Unauthorized' });
-    reply.header('Cache-Control', 'no-store');
+    if (!isAllowedOwner(request.principal.objectId)) return reply.code(403).send({ error: 'Forbidden' });
     return app.usageBilling ? app.usageBilling.github() : { ...notSetUp, checkedAt: new Date().toISOString() };
   });
 }

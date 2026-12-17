@@ -9,6 +9,7 @@ import { declaredEffectOf, effectOf, isCurrentAssistantTool, ToolFailure, ToolRe
 import { registerSettingsRoutes } from './settings.js';
 import { registerSettingsLocationRoutes } from './settings-location.js';
 import { registerVoiceSettingsRoutes } from '../voice/settings.js';
+import { registerPiBudgetRoutes } from '../pi/budget-settings.js';
 import { setThemeTool } from './theme.js';
 import { registerNowRoutes } from './now.js';
 import { getUsageTool, registerUsageRoutes } from './usage.js';
@@ -117,6 +118,7 @@ export const coreModule: BackendModule = {
     await registerSettingsRoutes(app);
     registerSettingsLocationRoutes(app);
     registerVoiceSettingsRoutes(app, { runtimeStartupGreetingDefault: app.voiceStartupGreetingDefault });
+    registerPiBudgetRoutes(app);
     registerModelDeploymentRoutes(app);
     registerNowRoutes(app);
     await registerUsageRoutes(app);

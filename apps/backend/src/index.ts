@@ -145,6 +145,7 @@ import { createVaultPiContext, formatVaultPrioritiesForRanking, P0_PATH_SEARCH_L
 import { hasCredentialMarker, memoryContainsCredential } from './core/memory-policy.js';
 import { buildPiContext, buildPiEnvironment, buildPiOwnerContext, readFusedRecallContext } from './pi/context.js';
 import { createPiGateway } from './pi/gateway.js';
+import { createPiBudgetSettings } from './pi/budget-settings.js';
 import { createPiRoutes } from './pi/routes.js';
 import { azureToolPrefix, createRemoteMcpBridge, githubToolPrefix } from './pi/remote-mcp.js';
 import { PI_GITHUB_MCP_URL } from './pi/definition.js';
@@ -729,11 +730,17 @@ try {
         });
       }
     : undefined;
+  const piBudgetSettings = createPiBudgetSettings({
+    settingsStore: settingsStore ?? null,
+    defaultCapDkk: config.pi?.monthlyCapDkk ?? 100,
+  });
   const piGateway = config.pi && config.foundryProjectEndpoint && credential && piStore && settingsStore && piActivations
     ? createPiGateway({
       environment: piEnvironment,
       projectEndpoint: config.foundryProjectEndpoint, agentName: config.pi.agentName, owner: config.auth.ownerObjectId,
-      monthlyCapDkk: config.pi.monthlyCapDkk, timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
+      monthlyCapDkk: config.pi.monthlyCapDkk,
+      resolveMonthlyCapDkk: (signal) => piBudgetSettings.read(signal),
+      timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
       store: piStore, registry: piRegistry, activations: piActivations,
       getToken: async (scope, signal) => {
         const token = await credential.getToken(scope, { abortSignal: signal });
@@ -1467,7 +1474,7 @@ try {
       ...(storageQueueClient ? createStorageQueueTools(storageQueueClient) : []),
     ],
     registerRoutes: createPiRoutes({
-      gateway: piGateway, registry: piRegistry, auth: piAuth, monthlyCapDkk: config.pi?.monthlyCapDkk ?? 100, brain: brainControl,
+      gateway: piGateway, registry: piRegistry, auth: piAuth, monthlyCapDkk: config.pi?.monthlyCapDkk ?? 100, budgetSettings: piBudgetSettings, brain: brainControl,
       situation: piSituationService,
       actionReceipts: piActionReceipts,
       picture,
@@ -1914,6 +1921,7 @@ try {
   });
   const app = buildApp(config, logger, {
     piAuth,
+    piBudgetSettings,
     ...(appleMapsServer ? { appleMapsServer } : {}),
     ...(piGateway ? { piAgent: piGateway } : {}),
     ...(database ? { watchCredentials: new WatchCredentials(createWatchCredentialStore(database.pool), config.auth.ownerObjectId) } : {}),

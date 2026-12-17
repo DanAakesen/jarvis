@@ -102,6 +102,7 @@ export async function buildPiStatusSpending(
     readonly piTurns: number;
     readonly effectiveCapDkk: number;
     readonly defaultCapDkk: number;
+    readonly capOverridden?: boolean;
     readonly piConfigured: boolean;
   },
   deps: PiStatusSpendingDeps,
@@ -167,7 +168,7 @@ export async function buildPiStatusSpending(
     currency: 'DKK',
     effectiveCapDkk: roundDkk(input.effectiveCapDkk),
     defaultCapDkk: roundDkk(input.defaultCapDkk),
-    capOverridden: Math.abs(input.effectiveCapDkk - input.defaultCapDkk) > 1e-6,
+    capOverridden: input.capOverridden ?? Math.abs(input.effectiveCapDkk - input.defaultCapDkk) > 1e-6,
     surfaces: {
       pi: {
         spentDkk: roundDkk(input.piSpentDkk),

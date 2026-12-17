@@ -87,23 +87,123 @@ describe('Usage billing cache', () => {
 });
 
 describe('Usage billing routes', () => {
-  it('answers not connected for both parts when billing is not set up, and only to the owner', async () => {
+  it('answers not connected for both parts when billing is not set up, sets private no-store, and enforces owner access', async () => {
     const app = Fastify();
     app.decorate('usageBilling', null);
+    app.decorate('ownerObjectId', '11111111-1111-4111-8111-111111111111');
     app.decorateRequest('principal', null);
     app.addHook('onRequest', async request => {
-      if (request.headers.authorization) (request as { principal: unknown }).principal = { kind: 'owner' };
+      if (request.headers.authorization === 'Bearer owner') {
+        (request as { principal: unknown }).principal = { objectId: '11111111-1111-4111-8111-111111111111' };
+      } else if (request.headers.authorization === 'Bearer other') {
+        (request as { principal: unknown }).principal = { objectId: '22222222-2222-4222-8222-222222222222' };
+      }
     });
     registerUsageBillingRoutes(app);
     try {
-      expect((await app.inject({ url: '/usage/github' })).statusCode).toBe(401);
-      const azure = await app.inject({ url: '/usage/azure?period=current_month&groupBy=meter', headers: { authorization: 'Bearer x' } });
+      const unauth = await app.inject({ url: '/usage/github' });
+      expect(unauth.statusCode).toBe(401);
+      expect(unauth.headers['cache-control']).toBe('private, no-store');
+
+      const forbiddenAzure = await app.inject({ url: '/usage/azure', headers: { authorization: 'Bearer other' } });
+      expect(forbiddenAzure.statusCode).toBe(403);
+      expect(forbiddenAzure.headers['cache-control']).toBe('private, no-store');
+
+      const forbiddenGithub = await app.inject({ url: '/usage/github', headers: { authorization: 'Bearer other' } });
+      expect(forbiddenGithub.statusCode).toBe(403);
+      expect(forbiddenGithub.headers['cache-control']).toBe('private, no-store');
+
+      const azure = await app.inject({ url: '/usage/azure?period=current_month&groupBy=meter', headers: { authorization: 'Bearer owner' } });
+      expect(azure.statusCode).toBe(200);
+      expect(azure.headers['cache-control']).toBe('private, no-store');
       expect(azure.json()).toMatchObject({
         period: 'current_month', groupBy: 'meter', bill: { status: 'not_connected' }, budget: { status: 'not_connected' },
       });
-      expect((await app.inject({ url: '/usage/azure?period=all', headers: { authorization: 'Bearer x' } })).statusCode).toBe(400);
+
+      const github = await app.inject({ url: '/usage/github', headers: { authorization: 'Bearer owner' } });
+      expect(github.statusCode).toBe(200);
+      expect(github.headers['cache-control']).toBe('private, no-store');
+      expect(github.json()).toMatchObject({
+        status: 'not_connected',
+      });
+
+      expect((await app.inject({ url: '/usage/azure?period=all', headers: { authorization: 'Bearer owner' } })).statusCode).toBe(400);
     } finally {
       await app.close();
+    }
+  });
+
+  it('serves GitHub USD billing periods with freshness metadata and does not poll remote billing unless requested', async () => {
+    const bill = vi.fn<AzureCostReader['bill']>().mockResolvedValue({
+      currency: 'DKK',
+      total: 123.45,
+      from: '2026-04-01',
+      to: '2026-04-20',
+      groups: [{ name: 'Container Apps', total: 123.45 }],
+      daily: [{ date: '2026-04-20', total: 12.34 }],
+    } as unknown as Awaited<ReturnType<AzureCostReader['bill']>>);
+    const budget = vi.fn<AzureCostReader['budget']>().mockResolvedValue({
+      currency: 'DKK',
+      amount: 500,
+      spent: 123.45,
+      forecast: 200,
+      name: 'monthly-azure',
+      period: { from: '2026-04-01', to: '2026-04-30' },
+    } as unknown as Awaited<ReturnType<AzureCostReader['budget']>>);
+    const githubUsage = vi.fn<GitHubBillingReader['usage']>().mockResolvedValue({
+      currency: 'USD',
+      grossTotal: 19.5,
+      discountTotal: 19.5,
+      netTotal: 0,
+      from: '2026-04-01',
+      to: '2026-04-20',
+      products: [{ name: 'Actions', gross: 19.5, discount: 19.5, net: 0 }],
+    } as unknown as Awaited<ReturnType<GitHubBillingReader['usage']>>);
+
+    const usage = createUsageBilling({
+      azure: { bill, budget },
+      github: { usage: githubUsage },
+      timeZone: 'Europe/Copenhagen',
+      now: () => new Date('2026-04-20T10:00:00.000Z'),
+    });
+    const app = Fastify();
+    app.decorate('usageBilling', usage);
+    app.decorate('ownerObjectId', '11111111-1111-4111-8111-111111111111');
+    app.decorateRequest('principal', null);
+    app.addHook('onRequest', async request => {
+      if (request.headers.authorization === 'Bearer owner') {
+        (request as { principal: unknown }).principal = { objectId: '11111111-1111-4111-8111-111111111111' };
+      }
+    });
+    registerUsageBillingRoutes(app);
+    try {
+      // Nothing is polled on boot or idle before an explicit usage route request
+      expect(bill).not.toHaveBeenCalled();
+      expect(budget).not.toHaveBeenCalled();
+      expect(githubUsage).not.toHaveBeenCalled();
+
+      const ghRes = await app.inject({ url: '/usage/github', headers: { authorization: 'Bearer owner' } });
+      expect(ghRes.statusCode).toBe(200);
+      expect(ghRes.json()).toMatchObject({
+        status: 'ok',
+        currency: 'USD',
+        fetchedAt: '2026-04-20T10:00:00.000Z',
+        stale: false,
+      });
+      expect(githubUsage).toHaveBeenCalledTimes(1);
+      expect(bill).not.toHaveBeenCalled();
+
+      const azRes = await app.inject({ url: '/usage/azure?period=30d&groupBy=resource', headers: { authorization: 'Bearer owner' } });
+      expect(azRes.statusCode).toBe(200);
+      expect(azRes.json()).toMatchObject({
+        period: '30d',
+        groupBy: 'resource',
+        bill: { status: 'ok', currency: 'DKK', fetchedAt: '2026-04-20T10:00:00.000Z', stale: false },
+        budget: { status: 'ok', currency: 'DKK', fetchedAt: '2026-04-20T10:00:00.000Z', stale: false },
+      });
+    } finally {
+      await app.close();
+      await usage.close();
     }
   });
 });

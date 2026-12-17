@@ -55,7 +55,7 @@ function addCalendarDays(value: string, days: number): string {
   return new Date(Date.UTC(year!, month! - 1, day! + days)).toISOString().slice(0, 10);
 }
 
-function nextOwnerOccurrence(schedule: OwnerReminderSchedule, now: Date): Date | null {
+export function nextOwnerOccurrence(schedule: OwnerReminderSchedule, now: Date): Date | null {
   if (!schedule.cadence || !schedule.anchorDate) return null;
   const intervalDays = schedule.cadence === 'daily' ? 1 : 7;
   for (let occurrence = 1; occurrence <= 3_660; occurrence += 1) {

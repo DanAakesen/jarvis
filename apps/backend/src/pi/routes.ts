@@ -20,6 +20,7 @@ import type { PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import type { WatchPicture } from './watch/picture.js';
 import type { WatchView } from './watch/store.js';
 import { readPiWatchesSnapshot } from './watches-status.js';
+import type { PiBudgetSettings } from './budget-settings.js';
 
 export interface PiModuleOptions {
   /** Absent until the Deploy workflow has provisioned the agent and given the backend its name and MCP secret. */
@@ -27,6 +28,7 @@ export interface PiModuleOptions {
   readonly registry: PiTurnRegistry;
   readonly auth: PiAuth;
   readonly monthlyCapDkk: number;
+  readonly budgetSettings?: PiBudgetSettings | undefined;
   /** The owner's Background PI switch and status; absent when the brain is not wired on this backend. */
   readonly brain?: BrainControl | undefined;
   /** GitHub's and Azure's tools, reached through the Jarvis MCP door. Each is present only when it is configured. */
@@ -56,32 +58,48 @@ export function createPiRoutes(options: PiModuleOptions): FastifyPluginAsync {
       if (!isOwner(app, request.principal?.objectId)) return reply.code(403).send({ error: 'Forbidden' });
       const signal = AbortSignal.timeout(10_000);
       if (!options.gateway) {
-        const unconfigured: PiStatus = {
-          enabled: false, reason: 'not_configured', agent: { name: null, model: PI_MODEL, effort: PI_REASONING_EFFORT },
-          month: { spentDkk: 0, capDkk: options.monthlyCapDkk, remainingDkk: options.monthlyCapDkk, turns: 0 }, warm: { state: 'cold', warmedAt: null }, lastTurn: null,
-          turns: noTurnAttribution,
-        };
-        const spending = await buildPiStatusSpending(
-          {
-            piSpentDkk: unconfigured.month.spentDkk,
-            piTurns: unconfigured.month.turns,
-            effectiveCapDkk: unconfigured.month.capDkk,
-            defaultCapDkk: options.monthlyCapDkk,
-            piConfigured: false,
-          },
-          { proactive: options.proactive, piStore: options.piStore, usageStore: options.usageStore, now: options.now },
-          signal,
-        );
-        return { ...unconfigured, spending };
+        try {
+          const cap = options.budgetSettings
+            ? await options.budgetSettings.read(signal)
+            : { effectiveCapDkk: options.monthlyCapDkk, defaultCapDkk: options.monthlyCapDkk, overridden: false };
+          const unconfigured: PiStatus = {
+            enabled: false, reason: 'not_configured', agent: { name: null, model: PI_MODEL, effort: PI_REASONING_EFFORT },
+            month: { spentDkk: 0, capDkk: cap.effectiveCapDkk, remainingDkk: cap.effectiveCapDkk, turns: 0 }, warm: { state: 'cold', warmedAt: null }, lastTurn: null,
+            turns: noTurnAttribution,
+          };
+          const spending = await buildPiStatusSpending(
+            {
+              piSpentDkk: unconfigured.month.spentDkk,
+              piTurns: unconfigured.month.turns,
+              effectiveCapDkk: cap.effectiveCapDkk,
+              defaultCapDkk: cap.defaultCapDkk,
+              capOverridden: cap.overridden,
+              piConfigured: false,
+            },
+            { proactive: options.proactive, piStore: options.piStore, usageStore: options.usageStore, now: options.now },
+            signal,
+          );
+          return { ...unconfigured, spending };
+        } catch {
+          return reply.code(503).send({ error: 'PI status could not be read.', code: 'pi_unavailable' });
+        }
       }
       try {
-        const status = await options.gateway.status(signal);
+        const [status, cap] = await Promise.all([
+          options.gateway.status(signal),
+          options.budgetSettings
+            ? options.budgetSettings.read(signal)
+            : Promise.resolve(undefined),
+        ]);
+        const effectiveCapDkk = cap?.effectiveCapDkk ?? status.month.capDkk;
+        const defaultCapDkk = cap?.defaultCapDkk ?? options.monthlyCapDkk;
         const spending = await buildPiStatusSpending(
           {
             piSpentDkk: status.month.spentDkk,
             piTurns: status.month.turns,
-            effectiveCapDkk: status.month.capDkk,
-            defaultCapDkk: options.monthlyCapDkk,
+            effectiveCapDkk,
+            defaultCapDkk,
+            ...(cap ? { capOverridden: cap.overridden } : {}),
             piConfigured: true,
           },
           { proactive: options.proactive, piStore: options.piStore, usageStore: options.usageStore, now: options.now },

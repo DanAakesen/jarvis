@@ -43,6 +43,7 @@ import { HealthProcessingWorker } from './health/health/worker.js';
 import type { SqlHealthProcessor } from './health/health/processor.js';
 import { registerHealthCapabilityRoutes } from './health/health-upload/capability-routes.js';
 import type { SqlHealthCapabilities } from './health/health-upload/sql-capabilities.js';
+import { createPiBudgetSettings, type PiBudgetSettings } from './pi/budget-settings.js';
 import type { RuntimeModelAssignments, SettingsStore } from './core/settings.js';
 import { fallbackModelCatalogue, type ModelCatalogueReader } from './core/model-catalog.js';
 import type { CodexCatalogueReader } from './core/codex-model-catalog.js';
@@ -176,6 +177,10 @@ export interface BuildAppOptions {
   readonly windowsAppTurnLedger?: WindowsAppDecisionTurnLedger;
   /** Canonical IANA time zone for owner-relative date resolution (defaults to config.googleTimeZone ?? 'Europe/Copenhagen'). */
   readonly ownerTimeZone?: string;
+  /** Shared PI monthly budget settings resolver/editor for `/settings/pi-budget` and PI admission/status. */
+  readonly piBudgetSettings?: PiBudgetSettings;
+  /** Deployed PI monthly cap in DKK used when `piBudgetSettings` is not supplied directly. */
+  readonly piDefaultMonthlyCapDkk?: number;
   /** Apple Maps Server API; production supplies it only when the APPLE_MAPS_* settings are present. */
   readonly appleMapsServer?: AppleMapsServer;
   readonly workspaceHtmlArtifacts?: Pick<WorkspaceHtmlArtifactStore, 'read'> & Partial<Pick<WorkspaceHtmlArtifactStore, 'readVersion'>>;
@@ -212,6 +217,7 @@ declare module 'fastify' {
     taskController: TaskController | null;
     eventHub: TaskEventHub;
     settingsStore: SettingsStore | null;
+    piBudgetSettings: PiBudgetSettings | null;
     modelCatalogue: ModelCatalogueReader;
     codexModelCatalogue: CodexCatalogueReader | null;
     runtimeModelAssignments: () => RuntimeModelAssignments;
@@ -436,6 +442,12 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorate('workspaceHtmlArtifacts', options.workspaceHtmlArtifacts ?? null);
   app.addHook('onClose', async () => { workspaceCommands.dispose(); });
   app.decorate('settingsStore', options.settingsStore ?? null);
+  app.decorate('piBudgetSettings', options.piBudgetSettings ?? (options.settingsStore
+    ? createPiBudgetSettings({
+      settingsStore: options.settingsStore,
+      defaultCapDkk: options.piDefaultMonthlyCapDkk ?? config.pi?.monthlyCapDkk ?? 100,
+    })
+    : null));
   app.decorate('modelCatalogue', options.modelCatalogue ?? { read: async () => fallbackModelCatalogue() });
   app.decorate('codexModelCatalogue', options.codexModelCatalogue ?? null);
   const foundryConfigured = Boolean(config.foundryEndpoints || config.foundryProjectEndpoint);

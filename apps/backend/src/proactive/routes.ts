@@ -14,6 +14,8 @@ import { copenhagenDayStart, monthKey, nextSlotAfter } from './time.js';
 import { classifyWakeQuietDiagnostic } from './quiet-diagnostics.js';
 import { itemFeedback, itemIdPattern as uuidPattern, outreachFeedback } from './feedback.js';
 import type { OutreachStore } from './events/outreach-store.js';
+import type { OwnerReminderStore } from './owner-reminder-store.js';
+import { createOwnerReminderHandlers } from './owner-reminders-http.js';
 import { withoutRefusalCode } from './events/event-queue.js';
 import {
   findingCategories, sourceIds, type Item, type RunSummary, type SourceId, type SourceStatus,
@@ -60,6 +62,8 @@ export interface ProactiveRouteOptions {
   xStatus?: () => Pick<SourceStatus, 'state' | 'reason' | 'observedAt'>;
   /** Unique X posts read on the current UTC day against the owner's cap; `received` is null before the stream has counted. */
   xDailyPosts?: () => Promise<{ utcDay: string; received: number | null; cap: number }>;
+  /** Owner-requested task reminders for `/proactive/reminders` list and guarded cancel. */
+  ownerReminders?: OwnerReminderStore;
 }
 
 function validUrl(value: unknown): value is string {
@@ -513,6 +517,16 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       }
       return item;
     });
+
+    const reminderHandlers = createOwnerReminderHandlers({
+      ...(options.ownerReminders ? { store: options.ownerReminders } : {}),
+      now: options.now,
+      uuidPattern,
+      checkOwner: owner,
+    });
+    app.get('/proactive/reminders', async (request, reply) => reminderHandlers.list(request, reply));
+    app.post<{ Params: { id: string } }>('/proactive/reminders/:id/cancel', async (request, reply) =>
+      reminderHandlers.cancel(request, reply));
 
     if (options.outreach) {
       const outreach = options.outreach;
