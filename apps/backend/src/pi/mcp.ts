@@ -638,6 +638,20 @@ export function createPiMcpRoutes(options: {
         } catch { /* Logging cannot change what a call returns. */ }
       }
     };
+    const hasBoundUiNavigationSession = (turnGrant: PiTurnGrant): boolean => {
+      if (turnGrant.brain || turnGrant.smoke === true) return false;
+      const messageId = turnGrant.messageId.trim();
+      if (!messageId) return false;
+      if (turnGrant.ownerObjectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) return false;
+      const boundSessionId =
+        app.uiNavigation.getChatTurnBinding(turnGrant.ownerObjectId, messageId) ??
+        app.uiNavigation.getChatTurnBinding(app.ownerObjectId, messageId);
+      if (!boundSessionId) return false;
+      return Boolean(
+        app.uiNavigation.getBoundSession(turnGrant.ownerObjectId, boundSessionId) ??
+        app.uiNavigation.getBoundSession(app.ownerObjectId, boundSessionId),
+      );
+    };
     server.registerTool('find_tools', {
       title: 'Find Jarvis tools',
       description: 'Look up Jarvis tools using English or Danish keywords (azure resource, github issue, calendar, kalender, note, vejr), then use call_tool. Use this for weather, calendar_list_events and owner_reminders too. Exact names rank first; compact otherMatches can also be called by name. GitHub and Azure tools load only when named (github, repo, issue, azure, resource) and may need a second search. Use Dan’s PC tools (pc_, browser_do) when he asks to use his PC, open a site or work on a page; on Windows desktop Chat turns browser_do uses the internal browser by default and Chrome only when asked. ' + turnWhere,
@@ -660,7 +674,9 @@ export function createPiMcpRoutes(options: {
       const turnSignal = AbortSignal.any([signal, grant.signal, ctx.mcpReq.signal]);
       const named = providersNamedBy(input.query);
       const selected = bridges.filter((bridge) => (named as ReadonlySet<string>).has(bridge.prefix));
+      const uiNavigationBound = hasBoundUiNavigationSession(grant);
       const visible = (name: string) => {
+        if (name === 'navigate_jarvis_ui' && !uiNavigationBound) return false;
         const local = grant.brain
           ? isWakeTool(name)
           : isCurrentAssistantTool(name) || isSituationActivationTool(name);
@@ -757,7 +773,7 @@ export function createPiMcpRoutes(options: {
         return callRemote(bridge, input.name, input.arguments, door, AbortSignal.any([signal, grant.signal, ctx.mcpReq.signal]));
       }
       const tool = app.jarvisTools.get(input.name);
-      const visible = tool && (grant.brain
+      const visible = tool && (tool.name !== 'navigate_jarvis_ui' || hasBoundUiNavigationSession(grant)) && (grant.brain
         ? isWakeTool(tool.name)
         : isCurrentAssistantTool(tool.name) || isSituationActivationTool(tool.name));
       if (!tool || !visible || (tool.name !== 'search_web' && !grant.discovered.has(tool.name))) {

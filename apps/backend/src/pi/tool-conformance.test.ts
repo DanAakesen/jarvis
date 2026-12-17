@@ -8,6 +8,7 @@ import { isBrainOnlyTool } from './brain/policy.js';
 import { shapeSchema } from './mcp.js';
 import { allGroups, buildConformanceWorld } from './conformance/world.testkit.js';
 import { coreGroup } from './conformance/groups/core.testkit.js';
+import { conformanceUiNavSessionId } from './conformance/groups/core-stubs.testkit.js';
 import { hours } from './conformance/groups/notes-cases.testkit.js';
 import { notesGroup } from './conformance/groups/notes.testkit.js';
 import { piClock } from './conformance/groups/pi-situation.testkit.js';
@@ -297,18 +298,23 @@ describe('static: the harness contract', () => {
 
 const searches = new Map<string, Promise<{ readonly top: readonly string[]; readonly listed: readonly string[] }>>();
 const chatTurn: ConformanceTurn = world.client.openTurn();
+const uiNavTurn: ConformanceTurn = world.client.openTurn({
+  messageId: '4201',
+  uiNavigationSessionId: conformanceUiNavSessionId,
+});
 const wakeTurn: ConformanceTurn = world.client.openTurn({ wake: true });
-afterAll(() => { chatTurn.close(); wakeTurn.close(); });
+afterAll(() => { chatTurn.close(); uiNavTurn.close(); wakeTurn.close(); });
 
 /**
  * What find_tools returns for a query: `top` are the 3 tools it describes in full, `listed` adds the five compact otherMatches
  * entries, which can be called by exact name too.
  */
-async function search(query: string, kind: 'chat' | 'wake' = 'chat') {
+async function search(query: string, kind: 'chat' | 'ui_navigation' | 'wake' = 'chat') {
   const key = `${kind}:${query}`;
   let found = searches.get(key);
   if (!found) {
-    found = world.client.find(kind === 'wake' ? wakeTurn : chatTurn, query).then((answer) => ({
+    const turn = kind === 'wake' ? wakeTurn : kind === 'ui_navigation' ? uiNavTurn : chatTurn;
+    found = world.client.find(turn, query).then((answer) => ({
       top: answer.tools.map((tool) => tool.name),
       listed: [...answer.tools, ...answer.otherMatches].map((tool) => tool.name),
     }));
@@ -316,7 +322,7 @@ async function search(query: string, kind: 'chat' | 'wake' = 'chat') {
   }
   return found;
 }
-const topThree = async (query: string, kind: 'chat' | 'wake' = 'chat') => (await search(query, kind)).top;
+const topThree = async (query: string, kind: 'chat' | 'ui_navigation' | 'wake' = 'chat') => (await search(query, kind)).top;
 
 const stopWords = new Set(['the', 'and', 'for', 'with', 'from', 'that', 'this', 'when', 'what', 'into', 'only', 'does', 'not', 'are', 'was', 'his', 'her', 'its', 'one', 'any', 'all', 'use', 'used', 'using', 'dan', 'dans', 'tool', 'tools']);
 const wordsOf = (text: string) => text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((word) => word.length >= 4 && !stopWords.has(word));
@@ -343,9 +349,10 @@ const curated = phraseTable.flatMap((row) => [
 ]);
 /** The first phrase of the table (English before Danish) that puts the tool in the top 3. Searched here, so the report does not depend on test order. */
 async function curatedHitFor(name: string): Promise<{ phrase: string; language: string; rank: number } | undefined> {
+  const kind = name === 'navigate_jarvis_ui' ? 'ui_navigation' : visibilityOf(name) === 'wake' ? 'wake' : 'chat';
   for (const entry of curated) {
     if (!entry.tools.includes(name)) continue;
-    const rank = (await topThree(entry.phrase)).indexOf(name) + 1;
+    const rank = (await topThree(entry.phrase, kind)).indexOf(name) + 1;
     if (rank > 0) return { phrase: entry.phrase, language: entry.language, rank };
   }
   return undefined;
@@ -353,14 +360,15 @@ async function curatedHitFor(name: string): Promise<{ phrase: string; language: 
 
 describe('discoverable: Dan’s words find the right tool in the top 3 of the first search', () => {
   it.each(curated.map((entry) => [`${entry.intent} (${entry.language}): ${entry.phrase}`, entry] as const))('%s', async (_title, entry) => {
-    const top = await topThree(entry.phrase);
+    const kind = entry.tools.every((tool) => tool === 'navigate_jarvis_ui') ? 'ui_navigation' : 'chat';
+    const top = await topThree(entry.phrase, kind);
     const rank = top.findIndex((name) => entry.tools.includes(name));
     expect(rank, `top 3 for "${entry.phrase}": ${top.join(', ')}; expected one of ${entry.tools.join(', ')}`).toBeGreaterThanOrEqual(0);
   });
 
   it.each(names.filter((name) => visibilityOf(name) !== 'legacy'))('every tool is found by a phrase of its own: %s', async (name) => {
     const tool = world.app.jarvisTools.get(name)!;
-    const kind = visibilityOf(name) === 'wake' ? 'wake' : 'chat';
+    const kind = name === 'navigate_jarvis_ui' ? 'ui_navigation' : visibilityOf(name) === 'wake' ? 'wake' : 'chat';
     const curatedHit = await curatedHitFor(name);
     if (curatedHit) { reportFor(name).discover = { ...curatedHit, source: 'curated' }; return; }
     // The first derived query that puts the tool in the top 3 wins; failing that, the best listed rank (callable by exact name).
@@ -383,6 +391,15 @@ describe('discoverable: Dan’s words find the right tool in the top 3 of the fi
     for (const name of legacy) {
       const answer = await world.client.find(chatTurn, name.replace(/_/gu, ' '));
       expect([...answer.tools, ...answer.otherMatches].map((entry) => entry.name)).not.toContain(name);
+    }
+  });
+
+  it('never offers navigate_jarvis_ui to an unbound chat turn or a background wake turn', async () => {
+    for (const turn of [chatTurn, wakeTurn]) {
+      for (const query of ['navigate_jarvis_ui', 'navigate Jarvis UI and open the second visible item']) {
+        const answer = await world.client.find(turn, query);
+        expect([...answer.tools, ...answer.otherMatches].map((entry) => entry.name)).not.toContain('navigate_jarvis_ui');
+      }
     }
   });
 });

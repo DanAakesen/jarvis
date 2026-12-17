@@ -29,8 +29,8 @@ and when this file no longer matches the registry.
 | Static contract ok | 175 |
 | Discoverable, top 3 | 169 |
 | Discoverable, listed (callable by name) | 0 |
-| Callable: ok | 165 |
-| Callable: refusal | 2 |
+| Callable: ok | 166 |
+| Callable: refusal | 1 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
 | Callable: not advertised (legacy) | 6 |
@@ -167,7 +167,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `memory_remember` | notes | chat and voice | action | ok | "remember that I prefer my coffee black" (en, #1) | ok (3 calls) | 85 |  |
 | `memory_search` | notes | chat and voice | read | ok | "what do you remember about my sister" (en, #2) | ok (2 calls) | 35 |  |
 | `message_dan` | pi | background wake | action | ok | "The server attaches the source link and routes it to the selected Inb…" (derived, #1) | ok | 444 |  |
-| `navigate_jarvis_ui` | core | chat and voice | action | ok | "navigate Jarvis UI and open the second visible item" (en, #1) | refusal | 600 | "Jarvis UI navigation is only available on an authenticated bound foreground Jarvis app se…" |
+| `navigate_jarvis_ui` | core | chat and voice | action | ok | "navigate Jarvis UI and open the second visible item" (en, #1) | ok | 600 |  |
 | `owner_reminders` | notes | chat and voice | unclassified | ok | "remind me in 20 minutes to call mum" (en, #1) | ok (6 calls, 1 typed refusals or failures proven) | 1305 |  |
 | `pause_task` | factory | chat and voice | action | ok | "pause task 5" (en, #1) | ok | 39 |  |
 | `pc_act` | pc | chat and voice | action | ok | "click the Run button in VS Code" (en, #2) | ok (2 calls) | 35 |  |

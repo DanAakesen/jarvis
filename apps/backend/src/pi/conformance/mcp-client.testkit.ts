@@ -33,8 +33,13 @@ export interface CallResult {
 export interface ConformanceTurn { readonly grant: PiTurnGrant; close(): void }
 
 export interface McpClient {
-  /** A chat or voice turn, or (`wake`) a background brain wake that also sees the wake-only tools. */
-  openTurn(options?: { readonly wake?: boolean; readonly activation?: PiTurnGrant['activation'] }): ConformanceTurn;
+  /** A chat or voice turn, a bound UI navigation turn, or (`wake`) a background brain wake that also sees the wake-only tools. */
+  openTurn(options?: {
+    readonly wake?: boolean;
+    readonly activation?: PiTurnGrant['activation'];
+    readonly messageId?: string;
+    readonly uiNavigationSessionId?: string;
+  }): ConformanceTurn;
   find(turn: ConformanceTurn, query: string): Promise<FindResult>;
   call(turn: ConformanceTurn, name: string, args: Json, timeoutMs?: number, callId?: string): Promise<CallResult>;
   /** The full tools/list definitions, as the harness reads them. */
@@ -112,13 +117,20 @@ export function createMcpClient(options: {
   return {
     openTurn(turnOptions = {}) {
       const controller = new AbortController();
+      const messageId = turnOptions.messageId ?? options.messageId();
+      if (turnOptions.uiNavigationSessionId) {
+        if (!app.uiNavigation.bindChatTurn(owner, messageId, turnOptions.uiNavigationSessionId)) {
+          throw new Error(`Failed to bind conformance UI navigation session ${turnOptions.uiNavigationSessionId} to message ${messageId}`);
+        }
+      }
       const grant = registry.open({
-        ownerObjectId: owner, sessionId: options.sessionId, messageId: options.messageId(), signal: controller.signal,
+        ownerObjectId: owner, sessionId: options.sessionId, messageId, signal: controller.signal,
         ...(turnOptions.wake ? { brain: { runId: 'conformance-wake', sent: [], wrote: [], looked: [] } } : {}),
         ...(turnOptions.activation ? { activation: turnOptions.activation } : {}),
       });
       return { grant, close() {
         registry.close(grant.turn);
+        if (turnOptions.uiNavigationSessionId) app.uiNavigation.unbindChatTurn(owner, messageId);
         // The real chat consumes the reply blocks when its turn ends. The tool-door fixture has no reply writer.
         app.chatBlocks.discard(options.sessionId);
         controller.abort();

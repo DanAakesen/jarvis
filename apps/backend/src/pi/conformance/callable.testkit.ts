@@ -6,6 +6,7 @@ import type { ConformanceTurn } from './mcp-client.testkit.js';
 import { defaultOwnerMessage, type ConformanceWorld } from './world.testkit.js';
 import type { ConformanceGroup, ToolCase } from './types.testkit.js';
 import { isCurrentAssistantTool, isSituationActivationTool, isWakeTool } from '../../core/tool-registry.js';
+import { conformanceUiNavSessionId } from './groups/core-stubs.testkit.js';
 
 export type CallableStatus =
   /** At least one call answered ok; `typed` counts the calls that proved a typed, plain-English refusal or failure. */
@@ -45,7 +46,10 @@ function errorLine(error: unknown): string {
   return String(error).slice(0, 300);
 }
 
-export function turnKindFor(name: string): 'chat' | 'wake' | 'activation' {
+export type ConformanceTurnKind = 'chat' | 'ui_navigation' | 'wake' | 'activation';
+
+export function turnKindFor(name: string): ConformanceTurnKind {
+  if (name === 'navigate_jarvis_ui') return 'ui_navigation';
   if (isSituationActivationTool(name)) return 'activation';
   return isCurrentAssistantTool(name) ? 'chat' : 'wake';
 }
@@ -55,8 +59,16 @@ const activation = {
   policyRevision: 'conformance', staleSources: 0, disabledSources: [] as string[],
 };
 
-export function openTurn(world: ConformanceWorld, kind: 'chat' | 'wake' | 'activation'): ConformanceTurn {
-  return world.client.openTurn(kind === 'wake' ? { wake: true } : kind === 'activation' ? { activation } : {});
+export function openTurn(world: ConformanceWorld, kind: ConformanceTurnKind): ConformanceTurn {
+  return world.client.openTurn(
+    kind === 'wake'
+      ? { wake: true }
+      : kind === 'activation'
+        ? { activation }
+        : kind === 'ui_navigation'
+          ? { uiNavigationSessionId: conformanceUiNavSessionId }
+          : {},
+  );
 }
 
 /** Every call is its own Dan message (ids start high so they never collide with a store's seeded rows). */
@@ -75,7 +87,7 @@ export interface ExecutedCase {
  * failure text, a call the model could not make because the search did not return the tool.
  */
 export async function executeCase(
-  world: ConformanceWorld, tool: RegisteredTool, turnKind: 'chat' | 'wake' | 'activation', testCase: Pick<ToolCase, 'label' | 'arguments' | 'ownerMessage' | 'sameMessageAsPrevious'>,
+  world: ConformanceWorld, tool: RegisteredTool, turnKind: ConformanceTurnKind, testCase: Pick<ToolCase, 'label' | 'arguments' | 'ownerMessage' | 'sameMessageAsPrevious'>,
 ): Promise<ExecutedCase> {
   if (testCase.sameMessageAsPrevious !== true) { messageCounter += 1; lastMessageId = String(messageCounter); }
   world.context.ownerMessage.id = lastMessageId;
