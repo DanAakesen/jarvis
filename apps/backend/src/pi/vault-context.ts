@@ -1,11 +1,15 @@
-import type { VaultGraphFile, VaultIndexStore, VaultSearchHit } from '../database/memory-store.js';
+import {
+  MAX_VAULT_PATH_SEARCH_LIMIT,
+  type VaultGraphFile, type VaultIndexStore, type VaultSearchHit,
+} from '../database/memory-store.js';
 import { hasCredentialMarker, ownerNoteHasCredential } from '../core/memory-policy.js';
 import { indexedManagedVaultMap, MANAGED_VAULT_MAP_PATH } from './managed-vault-map.js';
 import { isOperationalDocumentPath } from '../database/operational-paths.js';
 
 const MAP_MAX_FILES = 80;
 const MAP_MAX_CHARACTERS = 3_000;
-export const P0_PATH_SEARCH_LIMIT = 40;
+export const P0_PATH_SEARCH_LIMIT = MAX_VAULT_PATH_SEARCH_LIMIT;
+export const P0_PATH_SEARCH_MAX_PAGES = 3;
 export const P0_MAX_CHARACTERS = 4_000;
 const P0_MAX_HEADING_CHARACTERS = 100;
 export const P0_MAX_SECTION_CHARACTERS = 900;
@@ -300,6 +304,32 @@ export function parseVaultPriorities(vaultContext: string | undefined): readonly
   }
 }
 
+export async function readVaultPathHits(
+  index: Partial<Pick<VaultIndexStore, 'searchByPath'>> | null | undefined,
+  path: string,
+  signal: AbortSignal,
+  options?: { readonly pageSize?: number; readonly maxPages?: number },
+): Promise<VaultSearchHit[]> {
+  if (!index?.searchByPath) return [];
+  const pageSize = Math.max(1, Math.min(options?.pageSize ?? P0_PATH_SEARCH_LIMIT, MAX_VAULT_PATH_SEARCH_LIMIT));
+  const maxPages = Math.max(1, Math.min(options?.maxPages ?? P0_PATH_SEARCH_MAX_PAGES, 10));
+  const hits: VaultSearchHit[] = [];
+  let previousPageSignature = '';
+  for (let page = 0; page < maxPages; page += 1) {
+    signal.throwIfAborted();
+    const batch = page === 0
+      ? await index.searchByPath(path, pageSize, signal)
+      : await index.searchByPath(path, pageSize, signal, page * pageSize);
+    if (batch.length === 0) break;
+    const signature = batch.map((hit) => `${hit.heading}\0${hit.content}`).join('\x01');
+    if (page > 0 && signature === previousPageSignature) break;
+    previousPageSignature = signature;
+    hits.push(...batch);
+    if (batch.length < pageSize) break;
+  }
+  return hits;
+}
+
 export function createVaultPiContext(index: Required<Pick<VaultIndexStore, 'searchByPath' | 'mapFiles'>>) {
   let map = '';
   let mapRefreshAt = 0;
@@ -331,7 +361,7 @@ export function createVaultPiContext(index: Required<Pick<VaultIndexStore, 'sear
     const mapSignal = AbortSignal.any([signal, AbortSignal.timeout(1_000)]);
     const [mapResult, prioritiesResult] = await Promise.allSettled([
       curatedMap ? index.searchByPath(MANAGED_VAULT_MAP_PATH, 1, mapSignal) : [],
-      priorities ? index.searchByPath('p0.md', P0_PATH_SEARCH_LIMIT, signal) : [],
+      priorities ? readVaultPathHits(index, 'p0.md', signal) : [],
     ]);
     if (signal.aborted) throw new DOMException('Vault context read aborted', 'AbortError');
     if (mapResult.status === 'fulfilled') managedMap = indexedManagedVaultMap(mapResult.value);

@@ -141,7 +141,7 @@ import { createPiAuth } from './auth/pi-credential.js';
 import { createPiStore } from './database/pi-store.js';
 import { createPiActionReceiptStore } from './database/pi-action-receipts.js';
 import { createPiSituationStore } from './database/pi-situation-store.js';
-import { createVaultPiContext, formatVaultPrioritiesForRanking, P0_PATH_SEARCH_LIMIT } from './pi/vault-context.js';
+import { createVaultPiContext, formatVaultPrioritiesForRanking, readVaultPathHits } from './pi/vault-context.js';
 import { hasCredentialMarker, memoryContainsCredential } from './core/memory-policy.js';
 import { buildPiContext, buildPiEnvironment, buildPiOwnerContext, readFusedRecallContext } from './pi/context.js';
 import { createPiGateway } from './pi/gateway.js';
@@ -175,7 +175,7 @@ import { createRehearsalRunner, holdWhileRehearsing, type BrainContextReaders } 
 import { sqlRehearsalSources, startRehearsalListener } from './pi/brain/rehearsal-server.js';
 import { createDecisionLog } from './pi/brain/decision-log.js';
 import { createPicture } from './pi/watch/picture.js';
-import { createWatches } from './pi/watch/store.js';
+import { createWatches, MAX_RANKING_PRIORITIES } from './pi/watch/store.js';
 import { createWatchTools } from './pi/watch/tools.js';
 import { createStorageQueueTools } from './pi/storage-queue-tools.js';
 import { createInboxStatusRoute } from './inbox/status.js';
@@ -2537,8 +2537,8 @@ try {
             context: async signal => {
               const settings = await proactiveStore.settings.read();
               if (!settings.sources.notes || !watches) return { text: '', related: () => [] };
-              const hits = await vaultIndexStore?.searchByPath?.('p0.md', P0_PATH_SEARCH_LIMIT, signal);
-              const priorities = hits ? formatVaultPrioritiesForRanking(hits) : '';
+              const hits = await readVaultPathHits(vaultIndexStore, 'p0.md', signal);
+              const priorities = hits.length > 0 ? formatVaultPrioritiesForRanking(hits, MAX_RANKING_PRIORITIES) : '';
               return watches.ranking(priorities, signal);
             },
             transientContent: event => event.source === 'x' && typeof event.detail.postId === 'string'

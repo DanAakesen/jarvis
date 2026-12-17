@@ -22,6 +22,7 @@ import { parsePiSituationState } from '../pi/situation.js';
 import { sourceIds } from '../proactive/types.js';
 import { createInboxCaptureCredentialStore, InboxCaptureCredentialLimit, InboxCaptureCredentials } from '../auth/inbox-capture-credential.js';
 import { createMemoryStore, createVaultIndexStore } from './memory-store.js';
+import { readVaultPathHits } from '../pi/vault-context.js';
 import { createMemoryProactiveStore, defaultProactiveSettings } from '../proactive/store.js';
 import { createSourceChangePoller } from '../proactive/events/scheduled-producers.js';
 import { createPiActivationService } from '../pi/activation.js';
@@ -394,6 +395,18 @@ describe('real SQL Server migration contract', () => {
       await store.replaceFile(legacyPath, sha, 'Old title', repaired, [], signal, { onlyIfCurrent: true });
       expect(await store.graphFiles(signal, [legacyPath])).toMatchObject([{ path: legacyPath, title: 'Newer title', blobSha: newSha }]);
       expect(await store.searchByTerms(['Newer'], 5, signal)).toMatchObject([{ path: legacyPath }]);
+
+      const p0Chunks = Array.from({ length: 85 }, (_, index) => ({
+        ...repaired[0]!, index, heading: `Section ${index}`, content: `Priority ${index}`,
+      }));
+      await store.replaceFile('p0.md', sha, 'p0', p0Chunks, [], signal);
+      const firstPath = await store.searchByPath!('p0.md', 40, signal);
+      expect(firstPath.map(({ heading }) => heading)).toEqual(p0Chunks.slice(0, 40).map(({ heading }) => heading));
+      expect((await store.searchByPath!('p0.md', 40, signal, 80)).map(({ heading }) => heading))
+        .toEqual(p0Chunks.slice(80).map(({ heading }) => heading));
+      await expect(store.searchByPath!('p0.md', 41, signal)).rejects.toThrow(RangeError);
+      expect((await readVaultPathHits(store, 'p0.md', signal)).map(({ heading }) => heading))
+        .toEqual(p0Chunks.map(({ heading }) => heading));
 
       const linkSource = 'Work/Links.md';
       await store.replaceFile(linkSource, sha, 'Links', [], ['Work/Beta/a.md', 'Work/Betamax/a.md', 'Work/Beta/b.md'], signal);
@@ -2100,6 +2113,43 @@ describe('real SQL Server migration contract', () => {
             FROM dbo.pi_situation_outbox
             WHERE owner_object_id = @owner AND applied_at IS NULL;`))
           .recordset[0]?.pending).toBe(0);
+
+        // Non-default daily limits (including 0) are part of the policy revision that both situation writers re-read.
+        const limitedOwner = randomUUID();
+        const limitedProactive = createProactiveStore(pool, limitedOwner);
+        const defaultPolicy = proactiveSettingsRevision(await limitedProactive.settings.read());
+        const outreachOnlyPolicy = proactiveSettingsRevision(
+          await limitedProactive.settings.patch({ dailyOutreachLimit: 0 }),
+        );
+        const limitedPolicy = proactiveSettingsRevision(
+          await limitedProactive.settings.patch({ dailyXWatchChecksLimit: 7 }),
+        );
+        expect(new Set([defaultPolicy, outreachOnlyPolicy, limitedPolicy]).size).toBe(3);
+        const limitedBlank = await situations.initialize(limitedOwner, situation, at, signal);
+        const limitedCommit = (policyRevision: string) => situations.commit({
+          owner: limitedOwner,
+          expectedRevision: limitedBlank.revision,
+          expectedHash: limitedBlank.hash,
+          state: situation,
+          activation: { ...activation, id: randomUUID() },
+          policyRevision,
+          followUpActions: [],
+          authoritativeRefs: [],
+          observations: [],
+        }, signal);
+        await expect(limitedCommit(defaultPolicy)).rejects.toMatchObject({ code: 'conflict' });
+        await expect(limitedCommit(outreachOnlyPolicy)).rejects.toMatchObject({ code: 'conflict' });
+        const limitedStored = await limitedCommit(limitedPolicy);
+        expect(limitedStored.revision).toBe(limitedBlank.revision + 1);
+
+        const limitedLookup = { ...firstLookup, id: 'calendar:limited', identity: 'calendar-event:limited' };
+        await expect(situations.recordLookupAuthority(limitedOwner, limitedLookup, defaultPolicy, signal))
+          .rejects.toMatchObject({ code: 'conflict' });
+        await expect(situations.recordLookupAuthority(limitedOwner, limitedLookup, outreachOnlyPolicy, signal))
+          .rejects.toMatchObject({ code: 'conflict' });
+        await situations.recordLookupAuthority(limitedOwner, limitedLookup, limitedPolicy, signal);
+        expect((await situations.read(limitedOwner, signal))?.authoritativeRefs)
+          .toEqual([expect.objectContaining({ id: limitedLookup.id })]);
       } finally {
         await pool.request().batch('DELETE FROM dbo.pi_situation_outbox;');
         await pool.request().batch('DELETE FROM dbo.pi_situational_state;');

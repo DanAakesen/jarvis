@@ -60,6 +60,9 @@ describe('GET /pi/watches (Item 1)', () => {
             result: 'No release yet',
             checked: '2026-11-16T09:00:00.000Z',
             coverage: 'no automatic public reader',
+            lastTold: {
+              at: '2026-11-16T09:30:00.000Z', event: 'watch:w-derived-1', message: 'msg-123', link: 'p0.md', kind: 'standing',
+            },
           }],
           closed: [{
             id: 'w-stopped-1',
@@ -145,7 +148,9 @@ describe('GET /pi/watches (Item 1)', () => {
       costTodayDkk: 0.4,
       costMonthDkk: 0.4,
       costBasis: 'estimated_shared_wake',
+      lastTold: { at: '2026-11-16T09:30:00.000Z', kind: 'standing', messageId: 'msg-123', link: 'p0.md' },
     });
+    expect(body.priorityCoverageStatus).toBe('verified');
     expect(body.stopped[0]).toMatchObject({
       id: 'w-stopped-1',
       byOwner: true,
@@ -222,5 +227,43 @@ describe('GET /pi/watches (Item 1)', () => {
       section: 'Section 9 — Late Family Priority',
       text: 'Book dentist appointment for Jonas',
     }));
+  });
+
+  it('pages p0.md within the SQL limit and reports unknown coverage instead of uncovered when watch evidence is unavailable', async () => {
+    const calls: Array<{ limit: number; offset: number | undefined }> = [];
+    const all = Array.from({ length: 45 }, (_, idx) => ({
+      path: 'p0.md', heading: `Section ${idx}`, content: `## Section ${idx}\n- Priority number ${idx} alpha`,
+    }));
+    const app = buildApp(config, undefined, {
+      modules: [{ id: 'pi', tools: [], registerRoutes: createPiRoutes({
+        registry: createPiTurnRegistry(),
+        auth: createPiAuth(config.auth.tenantId, 'A'.repeat(43)),
+        monthlyCapDkk: 250,
+        proactive: createMemoryProactiveStore(config.auth.ownerObjectId),
+        picture: { async inspect() { return { open: [], closed: [], unavailable: false }; } },
+        watches: { async list() { throw new Error('standing watches unreadable'); } },
+        vaultIndex: {
+          async searchByPath(_query, limit, _signal, offset = 0) {
+            calls.push({ limit, offset });
+            if (limit > 40) throw new RangeError('Vault path search bounds are invalid');
+            return all.slice(offset, offset + limit);
+          },
+        },
+      }) }],
+      auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+    });
+    apps.push(app);
+    const res = await app.inject({ method: 'GET', url: '/pi/watches', headers: { authorization: bearer(ownerToken) } });
+    expect(res.statusCode).toBe(200);
+    expect(calls).toEqual([{ limit: 40, offset: 0 }, { limit: 40, offset: 40 }]);
+    const body = res.json();
+    expect(body.standingUnavailable).toBe(true);
+    expect(body.priorityCoverageStatus).toBe('unknown');
+    expect(body.priorities).toHaveLength(45);
+    expect(body.priorities.every((item: { coverageStatus: string; covered: boolean | null }) =>
+      item.coverageStatus === 'unknown' && item.covered === null)).toBe(true);
+    expect(body.uncoveredPriorities).toEqual([]);
+    expect(body.unknownPriorities).toHaveLength(45);
+    expect(body.totals).toMatchObject({ uncoveredPriorityCount: null, unknownPriorityCount: 45 });
   });
 });

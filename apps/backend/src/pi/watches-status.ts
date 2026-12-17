@@ -5,9 +5,16 @@ import type { SourceStatus } from '../proactive/types.js';
 import type { PiStore } from './store.js';
 import type { Basis, WatchPicture } from './watch/picture.js';
 import type { WatchView } from './watch/store.js';
-import { P0_PATH_SEARCH_LIMIT } from './vault-context.js';
+import { readVaultPathHits } from './vault-context.js';
 
 export type WatchCostBasis = 'estimated_shared_wake';
+
+export interface PiWatchLastTold {
+  readonly at: string;
+  readonly kind: 'finding' | 'standing';
+  readonly messageId: string;
+  readonly link: string | null;
+}
 
 export interface PiDerivedWatchItem {
   readonly id: string;
@@ -21,6 +28,7 @@ export interface PiDerivedWatchItem {
   readonly nextCheckAt: string | null;
   readonly coverage: { readonly url: string; readonly verified: string; readonly gap?: string | undefined } | string;
   readonly basis: readonly { readonly source: Basis['source']; readonly identity: string; readonly verifiedAt: string }[];
+  readonly lastTold: PiWatchLastTold | null;
   readonly looksToday: number;
   readonly costTodayDkk: number;
   readonly costMonthDkk: number;
@@ -47,10 +55,13 @@ export interface PiStoppedWatchItem {
   readonly byOwner: boolean;
 }
 
+export type PiPriorityCoverageStatus = 'covered' | 'uncovered' | 'unknown';
+
 export interface PiPriorityCoverageItem {
   readonly section: string;
   readonly text: string;
-  readonly covered: boolean;
+  readonly covered: boolean | null;
+  readonly coverageStatus: PiPriorityCoverageStatus;
   readonly matchedWatchIds: readonly string[];
 }
 
@@ -61,19 +72,24 @@ export interface PiWatchesResponse {
   readonly newsSourceEnabled: boolean;
   readonly disabledSources: readonly string[];
   readonly pictureUnavailable: boolean;
+  readonly standingUnavailable: boolean;
+  readonly prioritiesUnavailable: boolean;
+  readonly priorityCoverageStatus: 'verified' | 'unknown' | 'disabled';
   readonly costBasis: WatchCostBasis;
   readonly derived: readonly PiDerivedWatchItem[];
   readonly standing: readonly PiStandingWatchItem[];
   readonly stopped: readonly PiStoppedWatchItem[];
   readonly priorities: readonly PiPriorityCoverageItem[];
   readonly uncoveredPriorities: readonly { readonly section: string; readonly text: string }[];
+  readonly unknownPriorities: readonly { readonly section: string; readonly text: string }[];
   readonly sources: readonly SourceStatus[];
   readonly totals: {
     readonly activeCount: number;
     readonly derivedCount: number;
     readonly standingCount: number;
     readonly stoppedCount: number;
-    readonly uncoveredPriorityCount: number;
+    readonly uncoveredPriorityCount: number | null;
+    readonly unknownPriorityCount: number;
     readonly looksToday: number;
     readonly costTodayDkk: number;
     readonly costMonthDkk: number;
@@ -222,13 +238,17 @@ function matchPriorityToWatches(
 
 export async function readPiWatchesSnapshot(deps: PiWatchesDeps, signal: AbortSignal): Promise<PiWatchesResponse> {
   const now = deps.now ? deps.now() : new Date();
-  const [settings, sourceStatuses, pictureData, standingRaw] = await Promise.all([
+  const [settings, sourceStatuses, pictureData, standingResult] = await Promise.all([
     deps.proactive ? deps.proactive.settings.read().catch(() => null) : Promise.resolve(null),
     deps.proactive ? deps.proactive.sources.list().catch(() => [] as SourceStatus[]) : Promise.resolve([] as SourceStatus[]),
     deps.picture
       ? deps.picture.inspect(signal).catch(() => ({ open: [], closed: [], unavailable: true }))
-      : Promise.resolve({ open: [], closed: [], unavailable: false }),
-    deps.watches ? deps.watches.list(signal).catch(() => [] as readonly WatchView[]) : Promise.resolve([] as readonly WatchView[]),
+      : Promise.resolve({ open: [], closed: [], unavailable: true }),
+    deps.watches
+      ? deps.watches.list(signal)
+        .then((items) => ({ items, unavailable: false }))
+        .catch(() => ({ items: [] as readonly WatchView[], unavailable: true }))
+      : Promise.resolve({ items: [] as readonly WatchView[], unavailable: true }),
   ]);
 
   const paused = settings?.paused ?? false;
@@ -271,13 +291,21 @@ export async function readPiWatchesSnapshot(deps: PiWatchesDeps, signal: AbortSi
       identity: sanitizeText(ref.identity, 200),
       verifiedAt: ref.verifiedAt,
     })),
+    lastTold: item.lastTold
+      ? {
+          at: item.lastTold.at,
+          kind: item.lastTold.kind ?? 'finding',
+          messageId: sanitizeText(item.lastTold.message, 120),
+          link: item.lastTold.link ? sanitizeText(item.lastTold.link, 300) : null,
+        }
+      : null,
     looksToday: derivedToday.get(item.id)?.looks ?? 0,
     costTodayDkk: roundDkk(derivedToday.get(item.id)?.costDkk ?? 0),
     costMonthDkk: roundDkk(derivedMonth.get(item.id)?.costDkk ?? 0),
     costBasis: 'estimated_shared_wake',
   }));
 
-  const standing: PiStandingWatchItem[] = standingRaw.map((item) => ({
+  const standing: PiStandingWatchItem[] = standingResult.items.map((item) => ({
     name: item.name,
     title: sanitizeText(item.title, 160),
     excerpt: sanitizeText(item.excerpt, 240),
@@ -298,26 +326,63 @@ export async function readPiWatchesSnapshot(deps: PiWatchesDeps, signal: AbortSi
   }));
 
   let parsedPriorities: ParsedPriorityItem[] = [];
-  if (notesSourceEnabled && deps.vaultIndex?.searchByPath) {
-    try {
-      const hits = await deps.vaultIndex.searchByPath('p0.md', P0_PATH_SEARCH_LIMIT, signal);
-      parsedPriorities = parseP0Priorities(hits);
-    } catch {
-      parsedPriorities = [];
+  let prioritiesUnavailable = false;
+  if (notesSourceEnabled) {
+    if (!deps.vaultIndex?.searchByPath) {
+      prioritiesUnavailable = true;
+    } else {
+      try {
+        const hits = await readVaultPathHits(deps.vaultIndex, 'p0.md', signal);
+        parsedPriorities = parseP0Priorities(hits);
+      } catch {
+        parsedPriorities = [];
+        prioritiesUnavailable = true;
+      }
     }
   }
 
+  const pictureUnavailable = pictureData.unavailable;
+  const standingUnavailable = standingResult.unavailable;
+  const watchEvidenceIncomplete = pictureUnavailable || standingUnavailable;
+  const priorityCoverageStatus: PiWatchesResponse['priorityCoverageStatus'] = !notesSourceEnabled
+    ? 'disabled'
+    : prioritiesUnavailable || watchEvidenceIncomplete
+      ? 'unknown'
+      : 'verified';
+
   const priorities: PiPriorityCoverageItem[] = parsedPriorities.map((item) => {
     const matchedWatchIds = matchPriorityToWatches(item, derived, standing);
+    if (matchedWatchIds.length > 0) {
+      return {
+        section: item.section,
+        text: item.text,
+        covered: true,
+        coverageStatus: 'covered',
+        matchedWatchIds,
+      };
+    }
+    if (watchEvidenceIncomplete) {
+      return {
+        section: item.section,
+        text: item.text,
+        covered: null,
+        coverageStatus: 'unknown',
+        matchedWatchIds,
+      };
+    }
     return {
       section: item.section,
       text: item.text,
-      covered: matchedWatchIds.length > 0,
+      covered: false,
+      coverageStatus: 'uncovered',
       matchedWatchIds,
     };
   });
   const uncoveredPriorities = priorities
-    .filter((item) => !item.covered)
+    .filter((item) => item.coverageStatus === 'uncovered')
+    .map(({ section, text }) => ({ section, text }));
+  const unknownPriorities = priorities
+    .filter((item) => item.coverageStatus === 'unknown')
     .map(({ section, text }) => ({ section, text }));
 
   const looksToday = derived.reduce((sum, item) => sum + item.looksToday, 0)
@@ -337,20 +402,29 @@ export async function readPiWatchesSnapshot(deps: PiWatchesDeps, signal: AbortSi
     notesSourceEnabled,
     newsSourceEnabled,
     disabledSources,
-    pictureUnavailable: pictureData.unavailable,
+    pictureUnavailable,
+    standingUnavailable,
+    prioritiesUnavailable,
+    priorityCoverageStatus,
     costBasis: 'estimated_shared_wake',
     derived,
     standing,
     stopped,
     priorities,
     uncoveredPriorities,
+    unknownPriorities,
     sources: sourceStatuses,
     totals: {
       activeCount: derived.length + standing.length,
       derivedCount: derived.length,
       standingCount: standing.length,
       stoppedCount: stopped.length,
-      uncoveredPriorityCount: uncoveredPriorities.length,
+      uncoveredPriorityCount: priorityCoverageStatus === 'verified'
+        ? uncoveredPriorities.length
+        : priorityCoverageStatus === 'disabled'
+          ? 0
+          : null,
+      unknownPriorityCount: unknownPriorities.length,
       looksToday,
       costTodayDkk,
       costMonthDkk,

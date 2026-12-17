@@ -7,6 +7,7 @@ import { createVaultPiContext } from './vault-context.js';
 import {
   buildVoiceStartupGreeting,
   createOwnerGreetingContinuity,
+  extractSubstanceMarkers,
   isAloudSafeText,
   selectBriefingItems,
   selectMultiSourceCandidates,
@@ -938,6 +939,61 @@ describe('owner shared greeting and continuity', () => {
     });
     expect(quietVoice.spokenItemCount).toBe(0);
     expect(quietVoice.text).toBe('Hi Dan.');
+  });
+
+  it('treats changed percentages, Danish dotted times and English month dates as new substance', () => {
+    const markers = (text: string) => [...extractSubstanceMarkers(text)];
+    expect(markers('Rate moved to 4.1%')).toContain('amount:4.1%');
+    expect(markers('Renten er 3,5 procent')).toContain('amount:3.5%');
+    expect(markers('Renten er 3,5 procent')).not.toEqual(markers('Renten er 4,1 procent'));
+    expect(markers('Mødet er flyttet til kl. 9.30')).toContain('time:09:30');
+    expect(markers('Mødet er flyttet til kl. 14.30')).toContain('time:14:30');
+    expect(markers('Invoice of 12.50 kr')).toEqual(['amount:12.5dkk']);
+    expect(markers('Flight on March 3')).toContain('date:03-03');
+    expect(markers('Flight on 3 March 2027')).toEqual(expect.arrayContaining(['date:03-03', 'date:2027-03-03']));
+    expect(markers('Flight on March 4')).not.toContain('date:03-03');
+  });
+
+  it('keeps unmentioned PI items flowing within a session after a recent reply, suppresses covered ones, and ranks by PI relevance without a fixed category order', () => {
+    const continuity = createOwnerGreetingContinuity({ timeZone: 'Europe/Copenhagen', now: () => NOW });
+    const situation = makeSituation({
+      state: {
+        summary: '', summaryRefIds: [],
+        refs: [
+          { id: 'ref-a', source: 'mail', identity: 'mail:a', label: 'Mail', observedAt: '2026-04-15T07:26:00Z', expiresAt: '2026-04-16T07:00:00Z' },
+          { id: 'ref-b', source: 'calendar', identity: 'cal:b', label: 'Calendar', observedAt: '2026-04-15T07:27:00Z', expiresAt: '2026-04-16T07:00:00Z' },
+        ],
+        facts: [
+          { id: 'fact-rate', source: 'mail', refIds: ['ref-a'], text: 'Mortgage rate offer fixed at 4.1% from Nordea', observedAt: '2026-04-15T07:26:00Z', expiresAt: '2026-04-16T07:00:00Z', stale: false },
+          { id: 'fact-cal', source: 'calendar', refIds: ['ref-b'], text: 'Dentist appointment moved to kl. 9.30', observedAt: '2026-04-15T07:27:00Z', expiresAt: '2026-04-16T07:00:00Z', stale: false },
+        ],
+        followUps: [],
+      },
+    });
+    const recentReply = (text: string) => [makeHistoryMessage({
+      id: 'm-recent', role: 'jarvis', text, at: new Date(NOW.getTime() - 3 * 60_000),
+    })];
+    const build = (history: ConversationHistoryMessage[]) => continuity.buildPiTurnNotes({
+      channel: 'chat', sessionId: 'chat-1', messageId: 'm-next', situation, localState: { nowFeed: null, history },
+    }).notes.find((note) => note.includes('[Shared greeting & fresh briefing context'));
+
+    const ranked = selectBriefingItems({
+      situation, nowFeed: null, now: NOW,
+      recentOwnerTexts: ['What did Nordea say about the mortgage rate?'],
+    });
+    expect(ranked.items[0]?.id).toBe('fact:fact-rate');
+
+    // Jarvis replied 3 minutes ago in this session: a still-unmentioned item is still available to PI.
+    const midSession = build(recentReply('Done, I updated the shopping list.'));
+    expect(midSession).toContain('4.1%');
+    expect(midSession).toContain('kl. 9.30');
+
+    // Covered items stay quiet; a changed percentage is new substance.
+    expect(build(recentReply('Nordea fixed your mortgage rate offer at 4.1%. The dentist appointment moved to kl. 9.30.')))
+      .toBeUndefined();
+    const changed = build(recentReply('Nordea offered a mortgage rate of 3.5%. The dentist appointment moved to kl. 9.30.'));
+    expect(changed).toContain('4.1%');
+    expect(changed).not.toContain('kl. 9.30');
   });
 
   it('speaks synthetic EN/DA private P0 (mortgage/realkredit) and mail/health/finance items aloud without blanket privacy suppression while framing P0 as an existing priority and blocking disabled/stale sources and credentials (#2611)', async () => {

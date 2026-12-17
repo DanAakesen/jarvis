@@ -12,6 +12,7 @@ import {
   P0_PATH_SEARCH_LIMIT,
   parseMarkdownToVaultPriorityHits,
   parseVaultPriorities,
+  readVaultPathHits,
   selectVaultPriorityPage,
   selectVaultPrioritySections,
 } from './vault-context.js';
@@ -132,6 +133,23 @@ describe('shared PI Vault context', () => {
     expect(page1.map((section) => section.heading)).toEqual(['Priority 1', 'Priority 2', 'Priority 3', 'Priority 4', 'Priority 5']);
     expect(page2.map((section) => section.heading)).toEqual(['Priority 6', 'Priority 7', 'Priority 8', 'Priority 9', 'Priority 10']);
     expect(page3.map((section) => section.heading)).toEqual(['Priority 11', 'Priority 12']);
+  });
+
+  it('reads every p0.md chunk through bounded store pages and never requests more than the SQL limit', async () => {
+    const all: VaultSearchHit[] = Array.from({ length: 85 }, (_, index) => ({
+      path: 'p0.md', heading: `Section ${index}`, content: `- Priority ${index}`,
+    }));
+    const calls: Array<[number, number | undefined]> = [];
+    const searchByPath = vi.fn(async (_path: string, limit: number, _signal: AbortSignal, offset?: number) => {
+      calls.push([limit, offset]);
+      if (limit > 40) throw new RangeError('Vault path search bounds are invalid');
+      return all.slice(offset ?? 0, (offset ?? 0) + limit);
+    });
+    const signal = new AbortController().signal;
+    expect((await readVaultPathHits({ searchByPath }, 'p0.md', signal)).map(hit => hit.heading))
+      .toEqual(all.map(hit => hit.heading));
+    expect(calls).toEqual([[40, undefined], [40, 40], [40, 80]]);
+    expect(await readVaultPathHits({}, 'p0.md', signal)).toEqual([]);
   });
 
   it('fairly represents later EN/DA p0.md sections after long early content, bounds size, and rotates overflow across pages', () => {
