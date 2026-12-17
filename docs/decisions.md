@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-17 · Choose the model and reasoning on the serving PI agent ([#2610](https://github.com/DanAakesen/jarvis/pull/2610))
+
+Foundry owns the model and reasoning effort for `jarvis-pi` after bootstrap. The owner can read the active assignment and eligible deployments through `GET /settings/pi`. A save checks the version, preserves instructions and tools, pins the new version and verifies it. Later releases preserve that choice. Delayed reads cannot replace a newer selection or allow deletion of the serving deployment. Ordinary Chat and Voice turns use the cached assignment.
+
+When pricing is unknown, interactive turns remain available within the cap. Record tokens as unverified and reserve budget separately from actual spend. Pause automatic wakes and warm-ups until pricing is available.
+
 ### 2026-12-17 · Discover Codex choices from the packaged runner ([#2605](https://github.com/DanAakesen/jarvis/pull/2605))
 
 Settings, Factory task creation and dispatch use the model IDs and reasoning levels supported by the packaged Codex CLI and its adapter. Azure deployment names do not establish Codex eligibility. Keep task-only choices separate and preserve saved assignments during catalogue outages. Ordinary Chat and Voice requests skip runner metadata.
