@@ -992,43 +992,55 @@ describe('createPiSettingsService', () => {
     const stopped = await abortingService.syncFromFoundryWithRetry(closeAc.signal);
     expect(stopped).toBe(false);
     expect(abortDelays).toEqual([1_000, 2_000, 4_000, 30_000, 60_000]);
-
-    // Stale in-flight sync response must not overwrite a newer verified assignment (epoch guard).
-    let releaseStaleSync!: () => void;
-    const staleSyncGate = new Promise<void>((resolve) => { releaseStaleSync = resolve; });
-    const { state: raceState, fetchImpl: raceFetch } = createFakeFoundry({ pinnedVersion: '4' });
-    let firstGetPaused = false;
-    const raceService = createPiSettingsService({
-      projectEndpoint: FOUNDRY_PROJECT_ENDPOINT,
-      agentName: 'jarvis-pi',
-      getToken: async () => 'token-1',
-      modelCatalogue: makeCatalogueService(armCatalogue()),
-      fetch: async (input, init) => {
-        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-        const method = (init?.method ?? 'GET').toUpperCase();
-        if (!firstGetPaused && method === 'GET' && url.includes('/versions/4')) {
-          firstGetPaused = true;
-          const res = await raceFetch(input, init);
-          await staleSyncGate;
-          return res;
-        }
-        return raceFetch(input, init);
-      },
-      sleep: async () => {},
-    });
-    const slowSync = raceService.syncFromFoundry();
-    await Promise.resolve();
-    await raceService.update({ model: 'pi-luna-alias', reasoningEffort: 'high', expectedVersion: '4' });
-    expect(raceState.pinnedVersion).toBe('5');
-    releaseStaleSync();
-    await slowSync;
-    expect(raceService.activeSelection()).toEqual({
-      model: 'pi-luna-alias',
-      underlyingModel: 'gpt-6-luna',
-      effort: 'high',
-      version: '5',
-    });
   });
+
+  it.each(['syncFromFoundry', 'read', 'readLiveServing'] as const)(
+    'prevents a delayed %s from overwriting a newer verified PI selection',
+    async (operation) => {
+      let markReadStarted!: () => void;
+      const readStarted = new Promise<void>((resolve) => { markReadStarted = resolve; });
+      let releaseStaleSync!: () => void;
+      const staleSyncGate = new Promise<void>((resolve) => { releaseStaleSync = resolve; });
+      const { state: raceState, fetchImpl: raceFetch } = createFakeFoundry({ pinnedVersion: '4' });
+      let firstGetPaused = false;
+      const oldCatalogue = armCatalogue({
+        deployments: armCatalogue().deployments.filter((d) => d.name !== 'pi-luna-alias'),
+      });
+      const raceService = createPiSettingsService({
+        projectEndpoint: FOUNDRY_PROJECT_ENDPOINT,
+        agentName: 'jarvis-pi',
+        getToken: async () => 'token-1',
+        modelCatalogue: makeCatalogueService(async (options) => options?.fresh ? armCatalogue() : oldCatalogue),
+        fetch: async (input, init) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          const method = (init?.method ?? 'GET').toUpperCase();
+          if (!firstGetPaused && method === 'GET' && url.includes('/versions/4')) {
+            firstGetPaused = true;
+            const res = await raceFetch(input, init);
+            markReadStarted();
+            await staleSyncGate;
+            return res;
+          }
+          return raceFetch(input, init);
+        },
+        sleep: async () => {},
+      });
+      const slowRead = raceService[operation]();
+      await readStarted;
+      await raceService.update({ model: 'pi-luna-alias', reasoningEffort: 'high', expectedVersion: '4' });
+      expect(raceState.pinnedVersion).toBe('5');
+      releaseStaleSync();
+      if (operation === 'syncFromFoundry') await slowRead;
+      else await expect(slowRead).rejects.toMatchObject({ statusCode: 503, code: 'unavailable' });
+      expect(raceService.activeSelection()).toEqual({
+        model: 'pi-luna-alias',
+        underlyingModel: 'gpt-6-luna',
+        effort: 'high',
+        version: '5',
+      });
+      expect((await raceService.readLiveServing()).underlyingModel).toBe('gpt-6-luna');
+    },
+  );
 
   it('syncs partial manage_foundry_agent onActivate callbacks without reusing stale effort, invalidates on failed resync, and always emits settings_changed for jarvis-pi', async () => {
     const { fetchImpl } = createFakeFoundry({

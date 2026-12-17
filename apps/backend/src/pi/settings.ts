@@ -385,8 +385,8 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
   async function readLiveServingWithToken(
     token: string,
     signal: AbortSignal,
-    underlyingModels?: Readonly<Record<string, string>>,
-    guardEpoch?: number,
+    underlyingModels: Readonly<Record<string, string>> | undefined,
+    guardEpoch: number,
   ): Promise<PiLiveServingState & { readonly applied: boolean }> {
     const state = readFoundrySelection(await request(token, basePath, signal));
     if (!state.servingVersion) {
@@ -400,7 +400,7 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
     readProtectedBlockStrict(definition.instructions);
     const selection = readDefinitionSelection(definition);
     const underlyingModel = resolveUnderlyingModel(selection.model, underlyingModels ?? lastUnderlyingModels);
-    const applied = guardEpoch === undefined || guardEpoch === selectionEpoch;
+    const applied = guardEpoch === selectionEpoch;
     if (applied) {
       if (underlyingModels) {
         lastUnderlyingModels = underlyingModels;
@@ -422,13 +422,24 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
     };
   }
 
+  function requireCurrentRead(serving: PiLiveServingState & { readonly applied: boolean }): void {
+    // Returning an obsolete version could leave the newly active deployment unprotected.
+    if (!serving.applied && serving.version !== active.version) {
+      throw new PiSettingsError(503, 'unavailable', 'PI changed during the read. Refresh and try again.');
+    }
+  }
+
   async function readLiveServing(callerSignal?: AbortSignal): Promise<PiLiveServingState> {
+    const startEpoch = selectionEpoch;
     const signal = boundSignal(callerSignal);
     const token = await acquireToken(signal);
-    return readLiveServingWithToken(token, signal);
+    const serving = await readLiveServingWithToken(token, signal, undefined, startEpoch);
+    requireCurrentRead(serving);
+    return serving;
   }
 
   async function read(signalOrOptions?: AbortSignal | PiSettingsReadOptions): Promise<PiSettings> {
+    const startEpoch = selectionEpoch;
     const isSignal = signalOrOptions instanceof AbortSignal;
     const fresh = isSignal ? false : Boolean(signalOrOptions?.fresh);
     const callerSignal = isSignal ? signalOrOptions : signalOrOptions?.signal;
@@ -437,8 +448,8 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
       acquireToken(signal),
       readLiveOptions(fresh, signal),
     ]);
-    lastUnderlyingModels = discovered.underlyingModelByDeployment;
-    const serving = await readLiveServingWithToken(token, signal, discovered.underlyingModelByDeployment);
+    const serving = await readLiveServingWithToken(token, signal, discovered.underlyingModelByDeployment, startEpoch);
+    requireCurrentRead(serving);
     return {
       model: serving.model,
       reasoningEffort: serving.effort,
@@ -459,7 +470,6 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
         acquireToken(signal),
         readLiveOptions(true, signal),
       ]);
-      lastUnderlyingModels = discovered.underlyingModelByDeployment;
       const state = readFoundrySelection(await request(token, basePath, signal));
       if (!state.servingVersion) {
         throw new PiSettingsError(409, 'conflict', 'PI uses split or unknown serving traffic. Refresh before changing it.');
@@ -496,6 +506,7 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
           }
           await pinVersion(token, state.servingVersion, signal);
         }
+        lastUnderlyingModels = discovered.underlyingModelByDeployment;
         observeActiveSelection({
           model: current.model,
           underlyingModel: resolveUnderlyingModel(current.model, discovered.underlyingModelByDeployment),
@@ -591,6 +602,7 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
         throw new PiSettingsError(503, 'unavailable', 'Verified PI serving version did not match the requested settings.');
       }
 
+      lastUnderlyingModels = discovered.underlyingModelByDeployment;
       observeActiveSelection({
         model: verifiedSelection.model,
         underlyingModel: resolveUnderlyingModel(verifiedSelection.model, discovered.underlyingModelByDeployment),
