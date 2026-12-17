@@ -444,13 +444,18 @@ final class JarvisSettingsSaveModelTests: XCTestCase {
         ])
 
         let server = FakeSettingsServer(baseSettings)
-        let model = JarvisSettingsSaveModel(save: { try await server.save($0) }, sleep: { _ in })
+        let model = JarvisSettingsSaveModel(
+            save: { try await server.save($0) },
+            sleep: { duration in
+                if duration >= .seconds(1) { try await Task.sleep(for: .seconds(3_600)) }
+            }
+        )
         _ = model.receive(JarvisSettingsResponse(settings: baseSettings, options: editableOptions, credentials: []))
 
         // Save an editable voice change so undoSteps captures roles.voice.model.
         model.set("roles.voice.model", .string("gpt-realtime-1.5"))
         await model.settle()
-        XCTAssertNotNil(model.undoSteps?["roles.voice.model"])
+        XCTAssertEqual(model.undoSteps?["roles.voice.model"], .string("gpt-realtime-2.1"))
 
         // Stage a deferred edit on roles.voice.model while editable.
         model.set("roles.voice.model", .string("gpt-realtime-2.1"), timing: .staged)

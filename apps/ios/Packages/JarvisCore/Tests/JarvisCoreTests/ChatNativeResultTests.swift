@@ -233,7 +233,9 @@ final class ChatNativeResultTests: XCTestCase {
     }
 
     func testContractParityRejectsArtifactVersionC1ControlsOversizedIdsUppercaseIdsDuplicatesAndLongTraining() throws {
-        // 1. artifactVersion targets on view and voice-window are rejected.
+        let hexBlock = "33333333-3333-4333-a333-33333333333f"
+        let extraKeyBlock = "44444444-4444-4444-b444-44444444444e"
+        // 1. artifactVersion targets on view and voice-window, uppercase UUIDs, and unknown keys are rejected.
         let json = """
         {
           "id": "m-parity",
@@ -278,13 +280,14 @@ final class ChatNativeResultTests: XCTestCase {
                 }
               }
             },
-            \(listViewBlockJSON(id: blockC, type: "view", title: "Plain C"))
+            \(listViewBlockJSON(id: hexBlock, type: "view", title: "Plain Hex")),
+            \(listViewBlockJSON(id: extraKeyBlock, type: "view", title: "Plain Extra"))
           ],
           "nativeResults": [
             { "version": 1, "blockId": "\(blockA)", "kind": "cost", "source": "usage", "period": "7d" },
             { "version": 1, "blockId": "\(blockB)", "kind": "cost", "source": "usage", "period": "7d" },
-            { "version": 1, "blockId": "\(blockC.uppercased())", "kind": "cost", "source": "usage", "period": "7d" },
-            { "version": 1, "blockId": "\(blockC)", "kind": "cost", "source": "usage", "period": "7d", "extra": true }
+            { "version": 1, "blockId": "\(hexBlock.uppercased())", "kind": "cost", "source": "usage", "period": "7d" },
+            { "version": 1, "blockId": "\(extraKeyBlock)", "kind": "cost", "source": "usage", "period": "7d", "extra": true }
           ]
         }
         """
@@ -292,11 +295,14 @@ final class ChatNativeResultTests: XCTestCase {
         XCTAssertFalse(ChatNativeResult.isEligibleTargetBlock(message.blocks[0]))
         XCTAssertFalse(ChatNativeResult.isEligibleTargetBlock(message.blocks[1]))
         XCTAssertTrue(ChatNativeResult.isEligibleTargetBlock(message.blocks[2]))
+        XCTAssertTrue(ChatNativeResult.isEligibleTargetBlock(message.blocks[3]))
         XCTAssertTrue(message.nativeResults.isEmpty)
 
-        // 2. Exact lowercase UUID v4 only.
+        // 2. Exact lowercase UUID v4 only (hex letters and variant nibble must be lowercase).
         let cost = try XCTUnwrap(ChatNativeResult.CostLink(source: .usage, period: .today))
-        XCTAssertNil(ChatNativeResult(blockId: blockA.uppercased(), payload: .cost(cost)))
+        XCTAssertNotNil(ChatNativeResult(blockId: hexBlock, payload: .cost(cost)))
+        XCTAssertNil(ChatNativeResult(blockId: hexBlock.uppercased(), payload: .cost(cost)))
+        XCTAssertNil(ChatNativeResult(blockId: "11111111-1111-4111-A111-111111111111", payload: .cost(cost)))
         XCTAssertNil(ChatNativeResult(blockId: "11111111-1111-1111-8111-111111111111", payload: .cost(cost)))
 
         // 3. eventId up to 1024, calendarId up to 512, reject C0 and C1 control characters.

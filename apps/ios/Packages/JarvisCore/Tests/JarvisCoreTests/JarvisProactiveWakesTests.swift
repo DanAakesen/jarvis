@@ -681,7 +681,7 @@ final class JarvisProactiveWakesTests: XCTestCase {
         let shaA = String(repeating: "a", count: 40)
         let shaB = String(repeating: "b", count: 40)
         let item1 = JarvisInboxItem(
-            id: "11111111", path: "Inbox/item-1.md", title: "First item", excerpt: "Summary",
+            id: "11111111", path: "Inbox/2026-04-20 Item 1.md", title: "First item", excerpt: "Summary",
             closed: false, createdAt: "2026-04-20T08:00:00Z"
         )
         let item2 = JarvisInboxItem(
