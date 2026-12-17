@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-17 · Give later priorities room in PI briefings and keep Inbox actions reversible ([#2606](https://github.com/DanAakesen/jarvis/pull/2606))
+
+Share the existing priority excerpt across headings so a long opening section cannot crowd out later topics. Suppress recent mentions across Chat and Voice. Give PI due questions even without a feed, distinguish standing interests from new findings and recheck their sources before delivery. Keep private notes out of spoken greetings.
+
+Remove blanket overnight suppression while preserving pause, snooze, source preferences, reminders, scheduled windows and budget limits. Expose a monthly ceiling of 1,000 DKK and retain the 100 DKK default and saved values. Keep Inbox notes separate from Findings. Check the reviewed note revision for ratings and reversible close. Record ratings in SQL before appending note history. Show the filename date when available and omit unknown capture times.
+
 ### 2026-12-17 · Let PI handle Chat and let Realtime choose Voice tools ([#2601](https://github.com/DanAakesen/jarvis/pull/2601))
 
 Sending every request through Decision could turn an ordinary calendar question into a request for clarification. Chat now goes directly to PI with the conversation context. GPT-Realtime 2.1 handles Danish and English speech in one session, answers general questions directly and calls `ask_jarvis` for personal information and actions. MAI-Transcribe-2-Streaming supplies captions and the owner's words for history and tools. A failed or incomplete transcription cannot authorize a tool call.
