@@ -8,7 +8,7 @@ import type { AlertLedgerStore } from './alert-ledger.js';
 import type { SystemPushOutcome, SystemPushRequest } from './push-delivery.js';
 import type { ProactiveReminderStore, ReminderRow } from './reminder-store.js';
 import type { ProactiveStore } from './store.js';
-import { dayKey, isQuietHour, localDateTimeInstant, localTimeLabel } from './time.js';
+import { dayKey, localDateTimeInstant, localTimeLabel } from './time.js';
 import type { FindingInput } from './store.js';
 import type { SuggestionScope } from './types.js';
 import { findingAllowed, proactiveSourceAllowed } from './policy.js';
@@ -23,8 +23,6 @@ const tickIntervalMs = 30_000;
 const retryDelayMs = 5 * 60_000;
 const verifyTimeoutMs = 20_000;
 const maxDueRows = 20;
-// Planning bounds the queue at 100. Scan it so automatic rows cannot hide explicit ones at night.
-const maxPendingRows = 100;
 const maxHealthReminders = 8;
 const ownerClaimLeaseMs = 2 * 60_000;
 const eventCheckRetryMs = 60_000;
@@ -203,8 +201,7 @@ export function createReminderTicker(options: {
   async function processDue(now: Date, signal: AbortSignal): Promise<void> {
     await processOwnerDue(now, controller.signal);
     if (signal.aborted) return;
-    const quiet = isQuietHour(now);
-    const due = await options.reminders.listDue(now, quiet ? maxPendingRows : maxDueRows);
+    const due = await options.reminders.listDue(now, maxDueRows);
     if (due.length === 0) return;
 
     const remaining: ReminderRow[] = [];
@@ -217,7 +214,7 @@ export function createReminderTicker(options: {
 
     const settings = await options.store.settings.read();
     if (settings.paused) {
-      if (!quiet) await Promise.all(remaining.map((row) => update(row, { state: 'suppressed', reason: 'paused' })));
+      await Promise.all(remaining.map((row) => update(row, { state: 'suppressed', reason: 'paused' })));
       return;
     }
     if (!proactiveSourceAllowed(settings, 'todos') || !settings.categories.todo) return;
@@ -253,8 +250,7 @@ export function createReminderTicker(options: {
         });
       }
     } catch {
-      // Automatic rows remain untouched at night when current provenance cannot be read.
-      if (signal.aborted || quiet) return;
+      if (signal.aborted) return;
       const verifiedAt = options.now();
       for (const row of remaining) {
         const verifyAttempts = Math.min(255, row.verifyAttempts + 1);
@@ -276,7 +272,7 @@ export function createReminderTicker(options: {
         const verified = verifiedKeys.get(row.reminderKey);
         if (verified === undefined) {
           await update(row, { state: 'cancelled', reason: 'todo_changed' });
-        } else if ((!quiet || verified.ownerRequested) && (settings.suggestionScope === 'all' || verified.scope === settings.suggestionScope)) {
+        } else if (settings.suggestionScope === 'all' || verified.scope === settings.suggestionScope) {
           sendable.push(row);
           verifiedScopes.set(row.reminderKey, verified.scope);
         }

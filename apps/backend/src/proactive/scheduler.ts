@@ -1,6 +1,6 @@
 import { errorClassName } from '../logging.js';
 import type { ProactiveStore } from './store.js';
-import { isQuietHour, latestSlotAtOrBefore } from './time.js';
+import { latestSlotAtOrBefore } from './time.js';
 import type { RunSummary } from './types.js';
 
 /** Where the scheduler failed: what `proactive.failed` says besides `internal_error`. */
@@ -37,10 +37,6 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions) {
   async function evaluate() {
     if (stopped || !options.run) return;
     const now = options.now();
-    if (isQuietHour(now)) {
-      active?.controller.abort('quiet_hours');
-      return;
-    }
     if (active) return;
     const slot = latestSlotAtOrBefore(now);
     if (handledSlots.has(slot.key)) return;
@@ -68,12 +64,11 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions) {
     }
     const controller = new AbortController();
     if (stopped) controller.abort('interrupted_by_restart');
-    else if (isQuietHour(options.now())) controller.abort('quiet_hours');
     const task = Promise.resolve().then(async () => {
       try {
         if (controller.signal.aborted) {
           await options.store.runs.finish(claim.run.id, claim.generation, 'cancelled',
-            controller.signal.reason === 'quiet_hours' ? 'quiet_hours' : 'interrupted_by_restart', 0, options.now());
+            'interrupted_by_restart', 0, options.now());
         } else await options.run!(claim, controller.signal);
       } catch (error) {
         const aborted = controller.signal.aborted;

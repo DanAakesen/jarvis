@@ -82,6 +82,11 @@ describe('the brain test switch', () => {
       lastWake: { inputTokens: 12000, cachedTokens: 9000, outputTokens: 100, costDkk: 0.12, outcome: 'ok' },
       slots: { queue: { pending: 0, leased: 0, retrying: 0 } },
     });
+    await proactive.settings.patch({ monthlyBudgetDkk: 500, backgroundTurnsPerDay: 30 });
+    const raised = (await call('GET', ownerToken)).json();
+    expect(raised.budget).toMatchObject({ limitDkk: 500, spentDkk: 82, state: 'ok' });
+    expect(raised.cost.estimatedThirtyDayMaxDkk).toBeGreaterThan(100);
+    expect(raised.cost.estimatedThirtyDayMaxDkk).toBeLessThanOrEqual(500);
   });
 
   it('tells a switched-off brain from an idle one: the last pass of the ticker and when it looks again', async () => {

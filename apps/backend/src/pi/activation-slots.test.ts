@@ -60,21 +60,22 @@ describe('combined PI background slots', () => {
     })).resolves.toMatchObject({ allowed: false, reason: 'daily_cap' });
   });
 
-  it('allows an overnight event wake while a scheduled run is held by quiet hours', async () => {
+  it('admits both overnight scheduled and event wakes with quiet=false while enforcing daily caps', async () => {
     const now = new Date('2026-11-19T00:30:00.000Z');
     const queue = createMemoryEventQueueStore();
     const proactive = createMemoryProactiveStore(owner);
     await proactive.settings.patch({ backgroundTurnsPerDay: 1 });
     const slots = createPiBackgroundSlotService({ queue, proactive, now: () => now });
+    await expect(slots.status()).resolves.toMatchObject({ quiet: false, nextAllowedAt: null });
     await expect(slots.reserve({
       runId: '00000000-0000-4000-8000-000000000007', eventCount: 0,
       activationType: 'scheduled',
-    })).resolves.toMatchObject({ allowed: false, reason: 'quiet_hours' });
+    })).resolves.toMatchObject({ allowed: true });
     await expect(slots.reserve({
       runId: '00000000-0000-4000-8000-000000000008', eventCount: 1,
       activationType: 'event', allowQuiet: true,
-    })).resolves.toMatchObject({ allowed: true });
-    await expect(slots.status()).resolves.toMatchObject({ used: 1, allowed: 1, remaining: 0 });
+    })).resolves.toMatchObject({ allowed: false, reason: 'daily_cap' });
+    await expect(slots.status()).resolves.toMatchObject({ used: 1, allowed: 1, remaining: 0, quiet: false });
   });
 
   it('keeps persisted spacing across Copenhagen midnight after restart', async () => {
@@ -119,13 +120,22 @@ describe('combined PI background slots', () => {
     expect(await slots.status()).toMatchObject({ used: 1, remaining: 0 });
   });
 
-  it('samples time and quiet hours after the reservation lock is acquired', async () => {
+  it('samples time after the reservation lock is acquired', async () => {
     let now = new Date('2026-11-19T09:00:00.000Z');
     const queue = createMemoryEventQueueStore();
     const reserve = queue.reserveBatch.bind(queue);
+    const seen: Date[] = [];
     queue.reserveBatch = async (input) => {
-      now = new Date('2026-11-19T00:30:00.000Z');
-      return reserve(input);
+      if (seen.length === 1) now = new Date('2026-11-19T09:05:00.000Z');
+      const result = await reserve({
+        ...input,
+        sampleTime: () => {
+          const sampled = input.sampleTime();
+          seen.push(sampled.at);
+          return sampled;
+        },
+      });
+      return result;
     };
     const proactive = createMemoryProactiveStore(owner);
     const slots = createPiBackgroundSlotService({ queue, proactive, now: () => now });
@@ -133,7 +143,16 @@ describe('combined PI background slots', () => {
       runId: '00000000-0000-4000-8000-000000000013',
       eventCount: 0,
       activationType: 'scheduled',
-    })).resolves.toMatchObject({ allowed: false, reason: 'quiet_hours' });
+    })).resolves.toMatchObject({ allowed: true });
+    await expect(slots.reserve({
+      runId: '00000000-0000-4000-8000-000000000014',
+      eventCount: 0,
+      activationType: 'scheduled',
+    })).resolves.toMatchObject({ allowed: false, reason: 'spaced' });
+    expect(seen.map((at) => at.toISOString())).toEqual([
+      '2026-11-19T09:00:00.000Z',
+      '2026-11-19T09:05:00.000Z',
+    ]);
   });
 
   it('tops up the same reserved batch to the observed cumulative cost plus one response and keeps one daily turn', async () => {

@@ -4,6 +4,21 @@ import type { InboxStore } from './store.js';
 
 export type InboxFeedback = 'up' | 'down';
 
+export interface SetFeedbackOptions {
+  /** Detach any earlier nudge card reference while preserving lastNudgedAt so stale card thumbs cannot overwrite direct Inbox ratings. */
+  readonly detachNudgeCard?: boolean;
+  /** Atomically refresh the stored location when the feedback update succeeds. */
+  readonly path?: string;
+  readonly sha?: string;
+  /** Optimistic concurrency guards against concurrent feedback writes. */
+  readonly expectedFeedback?: InboxFeedback | null;
+  readonly expectedFeedbackAt?: Date | null;
+  /** Require the stored nudge card id to match (used when syncing nudge card reactions). */
+  readonly expectedNudgeItemId?: string;
+  /** Insert a new row only when no row exists yet (never re-inserting over an existing row). Requires path and sha. */
+  readonly createIfMissing?: boolean;
+}
+
 /** Follow-up state and the last confirmed location of an Inbox item. SQL stores the item body separately. */
 export interface InboxIndexRow {
   readonly itemId: string;
@@ -16,6 +31,13 @@ export interface InboxIndexRow {
   readonly lastFeedback: InboxFeedback | null;
   readonly lastFeedbackAt: Date | null;
   readonly createdAt: Date;
+}
+
+export interface GuardedRemoveMatch {
+  readonly path: string;
+  readonly sha: string;
+  readonly lastFeedback: InboxFeedback;
+  readonly lastFeedbackAt: Date;
 }
 
 export interface InboxIndexStore {
@@ -34,8 +56,16 @@ export interface InboxIndexStore {
     signal: AbortSignal,
   ): Promise<void>;
   remove(itemIds: readonly string[], signal: AbortSignal): Promise<void>;
+  /** Deletes a row only when it still matches the exact newly-created feedback snapshot, never deleting a newer row. */
+  removeIfUnchanged?(itemId: string, match: GuardedRemoveMatch, signal: AbortSignal): Promise<boolean>;
   markNudged(itemId: string, at: Date, signal: AbortSignal, nudgeItemId?: string): Promise<boolean>;
-  setFeedback(itemId: string, feedback: InboxFeedback, at: Date, signal: AbortSignal): Promise<boolean>;
+  setFeedback(
+    itemId: string,
+    feedback: InboxFeedback,
+    at: Date,
+    signal: AbortSignal,
+    options?: SetFeedbackOptions,
+  ): Promise<boolean>;
 }
 
 export interface InboxSyncResult {
@@ -166,12 +196,20 @@ export function createInboxIndex(options: {
       store.upsert({ itemId, path, sha }, signal),
     /** Called by the nudge pass when a nudge for the item was sent. */
     markNudged: (itemId: string, at: Date, signal: AbortSignal, nudgeItemId?: string) => store.markNudged(itemId, at, signal, nudgeItemId),
-    setFeedback: (itemId: string, feedback: InboxFeedback, at: Date, signal: AbortSignal) =>
-      store.setFeedback(itemId, feedback, at, signal),
+    setFeedback: (
+      itemId: string,
+      feedback: InboxFeedback,
+      at: Date,
+      signal: AbortSignal,
+      feedbackOptions?: SetFeedbackOptions,
+    ) => store.setFeedback(itemId, feedback, at, signal, feedbackOptions),
     /** Rows for live items, for building the digest. */
     rows: (signal: AbortSignal) => store.all(signal),
     /** Called after the store closes a note, so a closed item stops being tracked straight away. */
     forget: (itemId: string, signal: AbortSignal) => store.remove([itemId], signal),
+    /** Rolls back a newly-created feedback row only if no concurrent write changed it. */
+    forgetIfUnchanged: (itemId: string, match: GuardedRemoveMatch, signal: AbortSignal) =>
+      store.removeIfUnchanged ? store.removeIfUnchanged(itemId, match, signal) : Promise.resolve(false),
   };
 }
 

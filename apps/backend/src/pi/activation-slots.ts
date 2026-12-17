@@ -3,7 +3,7 @@ import type { EventQueueStore } from '../proactive/events/event-queue.js';
 import { dayBudget, effectiveProactiveBudget } from '../proactive/budget.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
 import type { ProactiveStore } from '../proactive/store.js';
-import { copenhagenDayStart, isQuietHour, monthKey, nextSlotAfter } from '../proactive/time.js';
+import { copenhagenDayStart, monthKey, nextSlotAfter } from '../proactive/time.js';
 
 export const MIN_WAKE_GAP_MS = 10 * 60_000;
 /** Daily allowance of X-forced prompt wakes per local day so live watch posts wake promptly without starving other work. */
@@ -93,11 +93,9 @@ export function createPiBackgroundSlotService(options: {
       options.queue.recovery(at),
       options.proactive.spend?.dayTotals(monthKey(at), day).catch(() => null) ?? null,
     ]);
-    const quiet = isQuietHour(at);
+    const quiet = false;
     const lastAt = last?.at ?? null;
-    const gapReady = lastAt ? new Date(lastAt.getTime() + MIN_WAKE_GAP_MS) : at;
-    const quietReady = quiet || isQuietHour(gapReady) ? nextSlotAfter(quiet ? at : gapReady).at : at;
-    const nextAllowed = new Date(Math.max(gapReady.getTime(), quietReady.getTime()));
+    const nextAllowed = lastAt ? new Date(lastAt.getTime() + MIN_WAKE_GAP_MS) : at;
     const allowed = Math.min(backgroundTurnAllowance.maximum, settings.backgroundTurnsPerDay);
     return {
       used,
@@ -141,7 +139,7 @@ export function createPiBackgroundSlotService(options: {
           return {
             at: sampledAt,
             dayStart: copenhagenDayStart(sampledAt),
-            quiet: isQuietHour(sampledAt),
+            quiet: false,
           };
         },
         eventCount: input.eventCount,

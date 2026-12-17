@@ -84,11 +84,6 @@ export function localTimeLabel(date: Date): string {
   return `${value.hour}:${value.minute}`;
 }
 
-export function isQuietHour(date: Date): boolean {
-  const time = localTimeLabel(date);
-  return time >= '22:00' || time < '07:00';
-}
-
 export function slotKey(date: Date, time: SlotTime): string {
   if (time !== '07:00' && time !== '18:00') throw new RangeError('Invalid proactive slot');
   return `${localDate(date)}T${time}`;

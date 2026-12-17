@@ -1,5 +1,5 @@
 import { jobQueue } from './job.js';
-import { isWatchChange } from '../watch/picture.js';
+import { isWatchChange, picturePath, type WatchPicture } from '../watch/picture.js';
 import { randomUUID } from 'node:crypto';
 import type { XWatchlist } from '@jarvis/contracts';
 import {
@@ -20,9 +20,9 @@ import {
 import type { ProactiveStore } from '../../proactive/store.js';
 import { wakeFacts } from '../../proactive/wake-log.js';
 import {
-  dayKey, isQuietHour, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
+  dayKey, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
 } from '../../proactive/time.js';
-import { sourceIds, type FindingsStoredContext } from '../../proactive/types.js';
+import { sourceIds, type FindingsStoredContext, type SourceId } from '../../proactive/types.js';
 import { proactiveSettingsRevision } from '../../proactive/preferences.js';
 import { PI_WAKE_PREFLIGHT_DKK, piCostDkk, type PiUsage } from '../pricing.js';
 import type { PiBrainRun } from '../turns.js';
@@ -203,7 +203,7 @@ interface WatchContext {
 export interface BrainOptions {
   readonly queue: EventQueueStore;
   readonly gateway: Pick<PiGateway, 'runBrain'>;
-  readonly proactive: Pick<ProactiveStore, 'settings' | 'spend' | 'runs' | 'items'>;
+  readonly proactive: Pick<ProactiveStore, 'settings' | 'spend' | 'runs' | 'items'> & Partial<Pick<ProactiveStore, 'sources'>>;
   readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns' | 'recentOutreach' | 'recordTurnDelivery'>>;
   readonly comms: BrainComms;
   readonly actionReceipts?: PiActionReceiptStore | undefined;
@@ -236,6 +236,7 @@ export interface BrainOptions {
   readonly logger?: { info?: (data: LogFields, message: string) => void; warn?: (data: LogFields, message: string) => void } | undefined;
   /** Sections a wake carries besides events, such as open watches that are due. */
   readonly extras?: {
+    readonly picture?: WatchPicture | undefined;
     /** When something besides the queue is due, so the wake is not missed. */
     nextDueAt(signal: AbortSignal): Promise<Date | null>;
     sections(now: Date, signal: AbortSignal): Promise<WatchContext>;
@@ -288,7 +289,7 @@ export function createBrain(options: BrainOptions) {
   let scheduledActive = false;
   let reflectionRetryAfter = 0;
   const reflectionDue = (at: Date) => Boolean(options.runReflection) &&
-    at.getTime() >= reflectionRetryAfter && localTimeLabel(at) >= '21:00' && !isQuietHour(at);
+    at.getTime() >= reflectionRetryAfter && localTimeLabel(at) >= '21:00';
   const slots = options.slots ?? createPiBackgroundSlotService({ queue, proactive: options.proactive, now });
   const pendingLogs: DecisionRecord[] = [];
   const notified = new Set<string>();
@@ -1138,7 +1139,7 @@ export function createBrain(options: BrainOptions) {
     if (claimed.length === MAX_WAKE_EVENTS) wake(current);
     const survivors: QueuedEvent[] = [];
     const heldDigestIds: string[] = [];
-    const currentDigestWindow = isQuietHour(current) ? null : digestWindow(current);
+    const currentDigestWindow = digestWindow(current);
     const settled: { id: string; outcome: string; reopenable?: boolean }[] = [];
     for (const event of await finishExpiredClaims(claimed, settings, current)) {
       const contextOnly = contextOnlyReason(event);
@@ -1155,18 +1156,6 @@ export function createBrain(options: BrainOptions) {
     if (heldDigestIds.length > 0) {
       const retryAt = nextDigestAt(current);
       await queue.retryLater(heldDigestIds, retryAt, 'deferred');
-      wake(retryAt);
-    }
-    const deferredFollowUps = isQuietHour(current) && !extraNow
-      ? survivors.filter((event) => event.source === 'followup' || event.kind === 'action.resume')
-      : [];
-    if (deferredFollowUps.length > 0) {
-      const retryAt = nextSlotAfter(current).at;
-      await queue.retryLater(deferredFollowUps.map(({ id }) => id), retryAt, 'deferred');
-      for (const event of deferredFollowUps) {
-        const index = survivors.findIndex(({ id }) => id === event.id);
-        if (index >= 0) survivors.splice(index, 1);
-      }
       wake(retryAt);
     }
     if (settled.length > 0) await queue.settle(settled, current);
@@ -1453,17 +1442,45 @@ export function createBrain(options: BrainOptions) {
           const link = outcome.run.readChanges?.get(e.id);
           return link && baseText.includes(link);
         });
-        const baseMessage = { ...message, text: baseText, ...(cited.length ? { evidence: activationEvidence(cited) } : {}) };
+        const citedWatchEvidence = (extra.evidence ?? []).filter(entry =>
+          entry.origin === 'event' && entry.ref !== null && named.has(entry.ref),
+        );
+        const morningEvidence = [...activationEvidence(cited), ...citedWatchEvidence];
+        const baseMessage = { ...message, text: baseText, ...(morningEvidence.length ? { evidence: morningEvidence } : {}) };
         const told = actions.length ? `${baseText}\n\n${actionReceiptText(actions)}` : '';
         const withActions = told && Array.from(told).length <= MAX_BRAIN_MESSAGE_CHARACTERS
           // The lock screen keeps the check-in's own words; what was changed stays in Chat (as with message_dan).
           ? { ...baseMessage, text: told, checkInText: baseText, actionIds: actions.map(action => action.id),
             notificationBody: safeProactiveNotificationBody(message.text) ?? 'Open Chat for details.' } : undefined;
         try {
-          if (cited.length) {
-            const latest = await proactive.settings.read();
-            if (latest.paused || cited.some(e => eventSourceSwitches(e).some(source => !latest.sources[source])))
+          if (cited.length || citedWatchEvidence.length) {
+            const [latest, sourceStatuses] = await Promise.all([
+              proactive.settings.read(),
+              proactive.sources ? proactive.sources.list() : Promise.resolve([]),
+            ]);
+            const statusBySource = new Map(sourceStatuses.map(status => [status.id, status]));
+            if (latest.paused ||
+                cited.some(e => eventSourceSwitches(e).some(source => !latest.sources[source])) ||
+                citedWatchEvidence.some(e => !latest.sources[e.source as SourceId]))
               throw new Error('Supporting source disabled');
+            for (const e of cited) {
+              if (!isWatchChange(e)) continue;
+              const watchId = typeof e.detail.watchId === 'string' ? e.detail.watchId : '';
+              if (!watchId || !options.extras?.picture) throw new Error('Supporting watch unavailable');
+              const check = await options.extras.picture.verifyCitation(watchId, e.receivedAt.toISOString(), signal, statusBySource);
+              if (!check.ok) throw new Error(check.reason);
+            }
+            for (const entry of citedWatchEvidence) {
+              const invalidatedAt = statusBySource.get(entry.source as SourceId)?.invalidatedAt;
+              if (invalidatedAt && Date.parse(entry.verifiedAt) <= Date.parse(invalidatedAt)) {
+                throw new Error('Supporting source switched off since verification');
+              }
+              if (entry.identity !== picturePath || !entry.ref?.startsWith('watch:')) continue;
+              const watchId = entry.ref.slice('watch:'.length);
+              if (!options.extras?.picture) throw new Error('Supporting watch unavailable');
+              const check = await options.extras.picture.verifyCitation(watchId, entry.verifiedAt, signal, statusBySource);
+              if (!check.ok) throw new Error(check.reason);
+            }
           }
           if (withActions) {
             try {
@@ -1474,7 +1491,7 @@ export function createBrain(options: BrainOptions) {
               // The combined write committed but its reply was lost. Its receipts and evidence went with it.
               if (retry.delivery === 'existing' && !outcome.run.sent.some(sent => sent.messageId === retry.messageId)) {
                 outcome.run.sent.push({ messageId: retry.messageId, text: told, title: message.notificationTitle ?? null,
-                  actionIds: withActions.actionIds, eventRefs: cited.map(event => event.id) });
+                  actionIds: withActions.actionIds, eventRefs: morningEvidence.flatMap(entry => entry.ref ? [entry.ref] : []) });
               }
             }
           } else {

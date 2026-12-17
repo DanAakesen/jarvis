@@ -4,7 +4,7 @@ import { hasCredentialMarker } from '../../core/memory-policy.js';
 import { eventContent, contentText } from '../../proactive/events/content.js';
 import { eventSourceSwitches, type ProactiveEventSink, type QueuedEvent } from '../../proactive/events/types.js';
 import { nextSlotAfter } from '../../proactive/time.js';
-import { sourceIds, type ProactiveSettings } from '../../proactive/types.js';
+import { sourceIds, type ProactiveSettings, type SourceId } from '../../proactive/types.js';
 import { validateFeedUrl } from '../../proactive/sources/news-url.js';
 import {
   discoveryAddress, discoverWatchFeed, fetchWatchFeed, readWatchFeed, titleKey, watchItemKey,
@@ -35,7 +35,10 @@ const itemSchema = derivation.omit({ refs: true }).extend({
     url: line(2048), baseline: z.iso.datetime(), seen: z.array(z.string()).max(120),
     verified: z.iso.datetime(), gap: z.string().optional(),
   }).optional(),
-  lastTold: z.object({ at: z.string(), event: z.string(), message: z.string(), link: z.string() }).optional(),
+  lastTold: z.object({
+    at: z.string(), event: z.string(), message: z.string(), link: z.string(),
+    kind: z.enum(['finding', 'standing']).optional(),
+  }).optional(),
 });
 export type Focus = z.infer<typeof itemSchema>;
 // The write-tool schema stays strict. Disk records may have additive fields from a newer revision.
@@ -48,7 +51,12 @@ type Picture = z.infer<typeof document>;
 type Switches = ProactiveSettings['sources'];
 const normal = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
 const hash = (s: string) => createHash('sha256').update(s).digest('hex');
-const enabled = (entry: Focus, sources: Switches) => sources.notes && entry.basis.every(b => sources[b.source]);
+const enabled = (entry: Focus, sources: Switches) =>
+  sources.notes && (!entry.address || sources.news) && entry.basis.every(b => sources[b.source]);
+
+export function derivedWatchSources(entry: Pick<Focus, 'address' | 'basis'>): SourceId[] {
+  return [...new Set<SourceId>(['notes', ...(entry.address ? ['news' as const] : []), ...entry.basis.map(b => b.source)])];
+}
 const anchors = (basis: Basis[]) => basis.filter(b => b.identity !== 'p0.md').map(b => hash(b.source + ':' + b.identity));
 const revision = (basis: Basis[]) => hash(JSON.stringify(basis
   .filter(b => basis.length === 1 || b.identity !== 'p0.md')
@@ -290,13 +298,99 @@ export function createPicture(options: {
         return { id, link, content: event.detail.content, watch: view(f), untrusted: true };
       });
     },
+    async allowsPublicSearch(): Promise<boolean> {
+      const s = await settings();
+      return !s.paused && s.sources.news;
+    },
+    async verifyCitation(
+      watchId: string,
+      verifiedAt: string | undefined,
+      signal: AbortSignal,
+      statusBySource?: ReadonlyMap<SourceId, { readonly invalidatedAt?: string | null }>,
+    ): Promise<
+      | { readonly ok: true; readonly focus: Focus; readonly sources: readonly SourceId[] }
+      | { readonly ok: false; readonly code: 'policy_off' | 'source_off_since' | 'unavailable'; readonly reason: string }
+    > {
+      const s = await settings();
+      if (s.paused) {
+        return { ok: false, code: 'policy_off', reason: 'Proactive mode is paused. Nothing was sent.' };
+      }
+      let p: Picture;
+      try {
+        p = await read(signal);
+      } catch {
+        signal.throwIfAborted();
+        return { ok: false, code: 'unavailable', reason: 'The current watches could not be verified. Nothing was sent.' };
+      }
+      const f = p.open.find(entry => entry.id === watchId);
+      if (!f) {
+        return { ok: false, code: 'source_off_since', reason: 'The watch has stopped.' };
+      }
+      const required = derivedWatchSources(f);
+      const disabled = required.find(source => !s.sources[source]);
+      if (disabled) {
+        return {
+          ok: false,
+          code: 'policy_off',
+          reason: `The current Proactive settings turn off ${disabled}, which supports this watch. Nothing was sent.`,
+        };
+      }
+      if (statusBySource) {
+        const verifiedMs = verifiedAt ? Date.parse(verifiedAt) : Number.NaN;
+        for (const source of required) {
+          const invalidatedAt = statusBySource.get(source)?.invalidatedAt;
+          if (invalidatedAt && Number.isFinite(verifiedMs) && verifiedMs <= Date.parse(invalidatedAt)) {
+            return {
+              ok: false,
+              code: 'source_off_since',
+              reason: `The ${source} source supporting this watch was switched off since verification. Nothing was sent.`,
+            };
+          }
+        }
+        for (const b of f.basis) {
+          const invalidatedAt = statusBySource.get(b.source)?.invalidatedAt;
+          if (invalidatedAt && Date.parse(b.verifiedAt) <= Date.parse(invalidatedAt)) {
+            return {
+              ok: false,
+              code: 'source_off_since',
+              reason: `The ${b.source} evidence supporting this watch was verified before that source was last switched off. Nothing was sent.`,
+            };
+          }
+        }
+      }
+      return { ok: true, focus: f, sources: required };
+    },
     async told(run: PiBrainRun, signal: AbortSignal) {
-      if (!run.readChanges?.size) return;
+      const hasDerivedWatchCitation = run.sent.some(message =>
+        message.eventRefs?.some(event => event.startsWith('watch:')),
+      );
+      if (!run.readChanges?.size && !hasDerivedWatchCitation) return;
+      const s = await settings();
+      if (s.paused || !s.sources.notes) return;
+      const standingReference = (entry: Focus): string =>
+        (entry.address ? discoveryAddress(entry.address)?.href : undefined) ?? picturePath;
       await mutate(signal, p => {
-        for (const message of run.sent) for (const event of message.eventRefs ?? []) {
-          const link = run.readChanges?.get(event);
-          const f = p.open.find(f => f.id === run.watchChanges?.find(e => e.id === event)?.detail.watchId);
-          if (f && link) f.lastTold = { at: now().toISOString(), message: message.messageId, event, link };
+        const at = now().toISOString();
+        for (const message of run.sent) {
+          const refs = message.eventRefs ?? [];
+          const recordedFindings = new Set<string>();
+          for (const event of refs) {
+            const feedLink = run.readChanges?.get(event);
+            if (!feedLink || !s.sources.news) continue;
+            const f = p.open.find(entry => entry.id === run.watchChanges?.find(e => e.id === event)?.detail.watchId);
+            if (!f || !enabled(f, s.sources)) continue;
+            f.lastTold = { at, message: message.messageId, event, link: feedLink, kind: 'finding' };
+            recordedFindings.add(f.id);
+          }
+          for (const event of refs) {
+            if (!event.startsWith('watch:')) continue;
+            const watchId = event.slice('watch:'.length);
+            if (recordedFindings.has(watchId)) continue;
+            const f = p.open.find(entry => entry.id === watchId);
+            if (f && enabled(f, s.sources)) {
+              f.lastTold = { at, message: message.messageId, event, link: standingReference(f), kind: 'standing' };
+            }
+          }
         }
       });
     },

@@ -600,8 +600,47 @@ describe('real SQL Server migration contract', () => {
         expect((await store.get('bbbbbbbb', signal))?.lastNudgedAt).toEqual(at);
         expect(await store.markNudged('aaaaaaaa', at, signal, 'ABCDEF01-0000-4000-8000-000000000001')).toBe(true);
         expect((await store.get('aaaaaaaa', signal))?.lastNudgeItemId).toBe('abcdef01-0000-4000-8000-000000000001');
-        expect(await store.setFeedback('aaaaaaaa', 'down', at, signal)).toBe(true);
+        // Stale nudge-item expectation fails without mutating feedback or nudge binding.
+        expect(await store.setFeedback('aaaaaaaa', 'down', at, signal, {
+          expectedNudgeItemId: '00000000-0000-4000-8000-000000000000', detachNudgeCard: true,
+        })).toBe(false);
+        expect((await store.get('aaaaaaaa', signal))?.lastFeedback).toBeNull();
+        // Matching nudge-item expectation commits feedback and detaches the card atomically.
+        expect(await store.setFeedback('aaaaaaaa', 'down', at, signal, {
+          expectedNudgeItemId: 'abcdef01-0000-4000-8000-000000000001', detachNudgeCard: true,
+        })).toBe(true);
+        expect((await store.get('aaaaaaaa', signal))?.lastNudgeItemId).toBeNull();
+        // Older feedback timestamp and mismatched optimistic feedback guard are rejected.
+        expect(await store.setFeedback('aaaaaaaa', 'up', new Date(at.getTime() - 1_000), signal)).toBe(false);
+        expect(await store.setFeedback('aaaaaaaa', 'up', new Date(at.getTime() + 1_000), signal, {
+          expectedFeedback: 'up', expectedFeedbackAt: at,
+        })).toBe(false);
+        // Missing row without createIfMissing fails; createIfMissing inserts, and removeIfUnchanged only deletes an unchanged row.
         expect(await store.setFeedback('cccccccc', 'up', at, signal)).toBe(false);
+        const createdPath = 'Inbox/2026-11-01 Created.md';
+        const createdSha = '9'.repeat(40);
+        expect(await store.setFeedback('cccccccc', 'up', at, signal, {
+          createIfMissing: true, path: createdPath, sha: createdSha,
+        })).toBe(true);
+        expect(await store.removeIfUnchanged('cccccccc', {
+          path: createdPath, sha: createdSha, lastFeedback: 'down', lastFeedbackAt: at,
+        }, signal)).toBe(false);
+        expect(await store.removeIfUnchanged('cccccccc', {
+          path: createdPath, sha: createdSha, lastFeedback: 'up', lastFeedbackAt: at,
+        }, signal)).toBe(true);
+        expect(await store.get('cccccccc', signal)).toBeNull();
+        // Re-create then advance the row; guarded cleanup must not delete the newer row.
+        expect(await store.setFeedback('cccccccc', 'up', at, signal, {
+          createIfMissing: true, path: createdPath, sha: createdSha,
+        })).toBe(true);
+        const newerAt = new Date(at.getTime() + 1_000);
+        expect(await store.setFeedback('cccccccc', 'down', newerAt, signal, {
+          expectedFeedback: 'up', expectedFeedbackAt: at,
+        })).toBe(true);
+        expect(await store.removeIfUnchanged('cccccccc', {
+          path: createdPath, sha: createdSha, lastFeedback: 'up', lastFeedbackAt: at,
+        }, signal)).toBe(false);
+        expect((await store.get('cccccccc', signal))?.lastFeedback).toBe('down');
         await store.upsert({ itemId: 'aaaaaaaa', path: 'Inbox/renamed.md', sha: 'c'.repeat(40) }, signal);
         expect(await store.get('aaaaaaaa', signal)).toMatchObject({
           path: 'Inbox/renamed.md', sha: 'c'.repeat(40), lastNudgedAt: at, lastFeedback: 'down', lastFeedbackAt: at,

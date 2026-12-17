@@ -103,12 +103,13 @@ export function createBrainControl(options: {
       lastAt: null, lastActivationType: null, nextAllowedAt: null, quiet: false, day: null,
       queue: { pending: 0, leased: 0, retrying: 0 },
     };
+    const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
     return {
       available: brain !== undefined, enabled: state.enabled, updatedAt: state.updatedAt?.toISOString() ?? null, paused: settings.paused,
       budget: {
-        limitDkk: effectiveProactiveBudget(settings.monthlyBudgetDkk),
+        limitDkk: budgetLimit,
         spentDkk: Number(spent.toFixed(4)),
-        state: budgetState(effectiveProactiveBudget(settings.monthlyBudgetDkk), spent),
+        state: budgetState(budgetLimit, spent),
       },
       month: { wakes: month.turns, costDkk: Number(month.costDkk.toFixed(4)) },
       today: {
@@ -144,7 +145,7 @@ export function createBrainControl(options: {
         estimatedDayMinDkk: Number((slots.allowed * 0.14).toFixed(2)),
         estimatedDayMaxDkk: Number((slots.allowed * 0.28).toFixed(2)),
         estimatedThirtyDayMinDkk: Number((slots.allowed * 0.14 * 30).toFixed(2)),
-        estimatedThirtyDayMaxDkk: Math.min(100, Number((slots.allowed * 0.28 * 30).toFixed(2))),
+        estimatedThirtyDayMaxDkk: Math.min(budgetLimit, Number((slots.allowed * 0.28 * 30).toFixed(2))),
       },
     };
   }

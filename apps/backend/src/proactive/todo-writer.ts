@@ -17,7 +17,7 @@ import {
 } from './todo-lines.js';
 import type { ProactiveStore } from './store.js';
 import type { ProactiveTodoReceiptStore, TodoReceiptInput, TodoReceiptSummary } from './todo-store.js';
-import { dayKey, isQuietHour } from './time.js';
+import { dayKey } from './time.js';
 import { MAX_VAULT_FILE_BYTES } from './todo-file.js';
 import { classifySuggestionScope, findingAllowed, proactiveSourceAllowed } from './policy.js';
 
@@ -156,10 +156,6 @@ export function createProactiveTodoWriter(options: ProactiveTodoWriterOptions) {
         log(context, 'run_aborted', candidates.map(({ itemId }) => itemId), 0, startedAt);
         return;
       }
-      if (context.trigger !== 'manual' && isQuietHour(now())) {
-        log(context, 'quiet_hours', candidates.map(({ itemId }) => itemId), 0, startedAt);
-        return;
-      }
 
       let currentDay = dayKey(now());
       stage = 'receipts';
@@ -239,9 +235,8 @@ export function createProactiveTodoWriter(options: ProactiveTodoWriterOptions) {
         });
       }
       if (prepared.length === 0) return;
-      if (context.signal.aborted || (context.trigger !== 'manual' && isQuietHour(now()))) {
-        log(context, context.signal.aborted ? 'run_aborted' : 'quiet_hours',
-          candidates.map(({ itemId }) => itemId), 0, startedAt);
+      if (context.signal.aborted) {
+        log(context, 'run_aborted', candidates.map(({ itemId }) => itemId), 0, startedAt);
         return;
       }
 
@@ -321,9 +316,8 @@ export function createProactiveTodoWriter(options: ProactiveTodoWriterOptions) {
         if (add.length === 0) continue;
 
         for (let attempt = 0; attempt < 3; attempt += 1) {
-          if (context.signal.aborted || (context.trigger !== 'manual' && isQuietHour(now()))) {
-            log(context, context.signal.aborted ? 'run_aborted' : 'quiet_hours',
-              add.map(({ itemId }) => itemId), 0, startedAt);
+          if (context.signal.aborted) {
+            log(context, 'run_aborted', add.map(({ itemId }) => itemId), 0, startedAt);
             return;
           }
           const latestSettings = await options.store.settings.read();
@@ -367,8 +361,8 @@ export function createProactiveTodoWriter(options: ProactiveTodoWriterOptions) {
             log(context, 'todo_file_too_large', add.map(({ itemId }) => itemId), add.length, startedAt);
             return;
           }
-          if (context.signal.aborted || (context.trigger !== 'manual' && isQuietHour(now()))) {
-            log(context, context.signal.aborted ? 'run_aborted' : 'quiet_hours', undefined, 0, startedAt);
+          if (context.signal.aborted) {
+            log(context, 'run_aborted', undefined, 0, startedAt);
             return;
           }
           try {

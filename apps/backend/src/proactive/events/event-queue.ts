@@ -654,7 +654,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       const existing = batchIds.get(input.batchId);
       const last = batches.at(-1) ?? null;
       const sampled = input.sampleTime();
-      const { at, dayStart, quiet } = sampled;
+      const { at, dayStart } = sampled;
       const used = batches.filter(({ at: createdAt }) => createdAt >= dayStart).length;
       const denied = (reason: NonNullable<EventBatchReserveResult['reason']>): EventBatchReserveResult => ({
         allowed: false,
@@ -693,7 +693,6 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       }
       if (input.continuationObservedDkk !== undefined) return denied('budget_exhausted');
       if (input.digestWindow && digestWindows.has(input.digestWindow)) return denied('digest_reserved');
-      if (quiet && !input.allowQuiet) return denied('quiet_hours');
       if (used >= input.fallbackAllowed) return denied('daily_cap');
       if (last && at.getTime() - last.at.getTime() < input.minimumGapMs) return denied('spaced');
       if (input.backgroundOnly && input.fallbackBudgetDkk !== undefined && input.fallbackDayTotals &&

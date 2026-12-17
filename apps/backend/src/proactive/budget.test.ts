@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { foundryTokenCosts, highestFoundryTokenCosts } from '../core/usage-pricing.js';
-import { budgetState, canRunWithinBudget, effectiveProactiveBudget, estimateCost } from './budget.js';
+import {
+  PROACTIVE_HARD_CAP_DKK, budgetState, canRunWithinBudget, effectiveProactiveBudget, estimateCost,
+} from './budget.js';
 
 describe('proactive budget meter', () => {
   it('prices GPT-6.1 Terra at USD 1 input and USD 5 output per million tokens', () => {
@@ -26,10 +28,16 @@ describe('proactive budget meter', () => {
     expect(unknown.estimatedDkk).toBeGreaterThanOrEqual(estimateCost('gpt-6.1-terra', 1_000_000, 1_000_000).estimatedDkk);
   });
 
-  it('keeps the hard monthly stop', () => {
-    expect(effectiveProactiveBudget(500)).toBe(100);
+  it('keeps the hard monthly stop at 1000 DKK while honoring budgets in 0..1000', () => {
+    expect(PROACTIVE_HARD_CAP_DKK).toBe(1000);
+    expect(effectiveProactiveBudget(1500)).toBe(1000);
+    expect(effectiveProactiveBudget(500)).toBe(500);
+    expect(effectiveProactiveBudget(-5)).toBe(0);
+    expect(effectiveProactiveBudget(100)).toBe(100);
     expect(canRunWithinBudget(100, 99.5, 0.4)).toBe(true);
     expect(canRunWithinBudget(100, 99.5, 0.6)).toBe(false);
+    expect(canRunWithinBudget(500, 499.5, 0.4)).toBe(true);
+    expect(canRunWithinBudget(500, 499.5, 0.6)).toBe(false);
     expect(canRunWithinBudget(0, 0, 0.01)).toBe(false);
     expect(budgetState(100, 100)).toBe('exhausted');
     expect(budgetState(100, 80)).toBe('warn');

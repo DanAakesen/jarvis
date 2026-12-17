@@ -21,6 +21,14 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-17 · Let PI handle Chat and let Realtime choose Voice tools ([#2601](https://github.com/DanAakesen/jarvis/pull/2601))
+
+Sending every request through Decision could turn an ordinary calendar question into a request for clarification. Chat now goes directly to PI with the conversation context. GPT-Realtime 2.1 handles Danish and English speech in one session, answers general questions directly and calls `ask_jarvis` for personal information and actions. MAI-Transcribe-2-Streaming supplies captions and the owner's words for history and tools. A failed or incomplete transcription cannot authorize a tool call.
+
+PI and Realtime can select `control_windows` on an authenticated desktop. Decision validates the selected control. Steering an active scroll retains a separate stop check. This replaces speculative routing during speech. Preserve the original receipt on replay and never retry an uncertain effect automatically.
+
+Keep Jev as the default decision provider, target Decision 1.1 for Microsoft and preserve saved choices. Show the active Voice and Transcription deployments separately in Settings. Provision the models before switching the backend and retain the prior resources for rollback. [CI](https://github.com/DanAakesen/jarvis/actions/runs/49962900726) qualified the tree merged at `2cca71099`. Live speech and desktop effects still need device confirmation.
+
 ### 2026-12-16 · Bind Windows actions to the requesting session ([#2598](https://github.com/DanAakesen/jarvis/pull/2598))
 
 Chat and Voice use the same Windows v2 routing rules. Bind each control to the owner, active session and current snapshot. Dispatch a confirmed command once. If routing is unavailable, PI can continue the conversation with Windows actions disabled. Ask for separate requests when a browser command combines uncertain steps. Report only the movement observed, and never repeat a click or scroll to resolve an uncertain result.

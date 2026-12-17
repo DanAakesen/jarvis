@@ -954,8 +954,6 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('dayStart', sql.DateTime2, sampled.dayStart)
           .input('count', sql.Int, input.eventCount)
           .input('activationType', sql.VarChar(10), input.activationType)
-          .input('allowQuiet', sql.Bit, input.allowQuiet)
-          .input('quiet', sql.Bit, sampled.quiet)
           .input('minimumGapMs', sql.Int, input.minimumGapMs)
           .input('fallbackAllowed', sql.Int, input.fallbackAllowed)
           .input('allowedTurns', sql.Int, allowedTurns)
@@ -1059,8 +1057,6 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
               SET @reason = 'policy_changed';
             ELSE IF @paused = 1
               SET @reason = 'paused';
-            ELSE IF @quiet = 1 AND @allowQuiet = 0
-              SET @reason = 'quiet_hours';
             ELSE IF @used >= @allowedTurns
               SET @reason = 'daily_cap';
             ELSE IF @lastAt IS NOT NULL

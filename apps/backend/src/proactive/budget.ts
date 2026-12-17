@@ -2,10 +2,10 @@ import { foundryTokenCosts, highestFoundryTokenCosts } from '../core/usage-prici
 import { daysLeftInMonth } from './time.js';
 
 export type BudgetState = 'ok' | 'warn' | 'exhausted';
-export const PROACTIVE_HARD_CAP_DKK = 100;
+export const PROACTIVE_HARD_CAP_DKK = 1000;
 
 export function effectiveProactiveBudget(monthlyLimitDkk: number): number {
-  return Math.min(PROACTIVE_HARD_CAP_DKK, monthlyLimitDkk);
+  return Math.max(0, Math.min(PROACTIVE_HARD_CAP_DKK, monthlyLimitDkk));
 }
 
 export function estimateCost(model: string, inputTokens: number, outputTokens: number): {
