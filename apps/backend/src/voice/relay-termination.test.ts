@@ -179,6 +179,7 @@ describe('GA GPT-Realtime 2.1 graceful termination and startup lifecycle', () =>
       item_id: 'item-1',
       transcript: 'Do that',
     }));
+    sockets[0]!.send(JSON.stringify({ type: 'response.created', response: { id: 'resp-do-that' } }));
     sockets[0]!.send(JSON.stringify({
       type: 'response.done',
       event_id: 'call-1',

@@ -565,6 +565,7 @@ describe('/voice relay iPhone vision integration', () => {
     relay.maiSockets[0]!.send(JSON.stringify({
       type: 'conversation.item.input_audio_transcription.completed', event_id: 'photo-q', item_id: 'item-photo-1', transcript: 'What is in this photo?',
     }));
+    relay.upstreamSockets[0]!.send(JSON.stringify({ type: 'response.created', response: { id: 'resp-photo-1' } }));
     relay.upstreamSockets[0]!.send(JSON.stringify({
       type: 'response.done',
       event_id: 'photo-del',
@@ -618,6 +619,7 @@ describe('/voice relay iPhone vision integration', () => {
     relay.maiSockets[0]!.send(JSON.stringify({
       type: 'conversation.item.input_audio_transcription.completed', event_id: 'cam-q', item_id: 'item-cam-1', transcript: 'What am I holding?',
     }));
+    relay.upstreamSockets[0]!.send(JSON.stringify({ type: 'response.created', response: { id: 'resp-cam-1' } }));
     relay.upstreamSockets[0]!.send(JSON.stringify({
       type: 'response.done',
       event_id: 'cam-del',

@@ -212,6 +212,28 @@ export async function executeUiNavigationToolRequest(
       };
     }
 
+    const reportedRoute = firstResult.activeRoute;
+    // Navigate has an exact requested screen; Back and open report theirs, and a Back that reported nothing must at least have moved.
+    const expectedDestination = resolved.first.action === 'navigate' ? resolved.first.route : reportedRoute;
+    const destinationWrong = expectedDestination
+      ? freshAfterNav.activeRoute !== expectedDestination || (reportedRoute !== undefined && reportedRoute !== expectedDestination)
+      : resolved.first.action === 'back' && freshAfterNav.activeRoute === liveSnapshot.activeRoute;
+    if (destinationWrong) {
+      return {
+        ok: false,
+        outcome: 'stale',
+        action: resolved.first.action,
+        ...(resolved.first.route ? { route: resolved.first.route } : {}),
+        activeRoute: freshAfterNav.activeRoute,
+        nextRevision: freshAfterNav.revision,
+        saved: false,
+        reason: 'unexpected_destination_after_navigation',
+        decisionCalled: resolved.decisionCalled,
+        message: `The app is showing ${freshAfterNav.activeRoute} instead of the screen that was requested, so the follow-up was not applied. Nothing else was changed.`,
+      };
+    }
+    const expectedFollowUp = { route: freshAfterNav.activeRoute, revision: freshAfterNav.revision };
+
     if (resolved.followUpAction) {
       const followAction = resolved.followUpAction;
       if (
@@ -238,6 +260,7 @@ export async function executeUiNavigationToolRequest(
           stepKey: 'step_1',
           ...(options.bindingToken ? { bindingToken: options.bindingToken } : {}),
           skipPinnedRevisionCheck: true,
+          expectedFollowUp,
           action: followAction.action,
           ...(followAction.filter ? { filter: followAction.filter } : {}),
           ...(followAction.range ? { range: followAction.range } : {}),
@@ -269,6 +292,7 @@ export async function executeUiNavigationToolRequest(
           stepKey: 'step_1',
           ...(options.bindingToken ? { bindingToken: options.bindingToken } : {}),
           skipPinnedRevisionCheck: true,
+          expectedFollowUp,
           action: secondResolved.action,
           ...(secondResolved.route ? { route: secondResolved.route } : {}),
           ...(secondResolved.targetRef ? { targetRef: secondResolved.targetRef } : {}),
@@ -409,7 +433,8 @@ function resolveTurnBinding(
   const headers = request?.headers ?? {};
   const messageHeader = headers['x-jarvis-message-id'];
   const messageId = typeof messageHeader === 'string' && messageHeader.trim() ? messageHeader.trim() : undefined;
-  if (messageId) {
+  // A message ID alone is a bearer of nothing: only the verified PI dispatch of that turn may resolve its binding by it.
+  if (messageId && request.jarvisPi === 'turn') {
     const ownerCandidates = [request.principal?.objectId, request.server.ownerObjectId].filter(
       (candidate): candidate is string => typeof candidate === 'string' && candidate.trim().length > 0,
     );

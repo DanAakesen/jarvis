@@ -4,6 +4,7 @@ import Fastify, { type FastifyRequest } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { isNowSseEvent, type JarvisActivityEvent, type WorkspaceSnapshot } from '@jarvis/contracts';
 import { createEventHub } from './event-hub.js';
+import { UiNavigationBroker } from '../ui-navigation/index.js';
 import { registerNowRoutes, type NowFeedUpdate } from './now.js';
 import { registerWorkspaceCommandRoutes, WorkspaceCommandBroker } from './workspace-commands.js';
 import { createTrustedCalendarAvailability } from './workspace-control-v2.js';
@@ -112,6 +113,7 @@ describe('GET /now/events workspace-ready handshake (#2563)', () => {
     app = Fastify();
     app.decorate('ownerObjectId', owner);
     app.decorate('workspaceCommands', broker);
+    app.decorate('uiNavigation', new UiNavigationBroker({ logger: app.log }));
     app.decorate('nowEventHub', nowEventHub);
     app.decorate('jarvisActivityHub', createEventHub<JarvisActivityEvent>());
     app.decorate('shutdownConnections', new Set<() => void>());

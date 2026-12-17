@@ -206,7 +206,19 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
       (extra.connectTranscription ? true : maiSockets.length === 1 && maiEvents.some(e => e.type === 'session.update')),
     'GPT-Realtime 2.1 + MAI relay readiness',
   );
-  const sendUpstream = (event: Record<string, unknown>) => upstreamSockets[0]!.send(JSON.stringify(event));
+  // A real provider always sends response.created before response.done; the relay binds an utterance only at response.created.
+  const createdResponseIds = new Set<string>();
+  const sendUpstream = (event: Record<string, unknown>, options: { unbound?: boolean } = {}) => {
+    const response = event.response as { id?: unknown } | undefined;
+    const id = typeof response?.id === 'string' ? response.id : undefined;
+    if (id && event.type === 'response.created') createdResponseIds.add(id);
+    if (id && event.type === 'response.done' && !createdResponseIds.has(id) && options.unbound !== true &&
+      (event.response as { status?: unknown }).status !== 'cancelled') {
+      createdResponseIds.add(id);
+      upstreamSockets[0]!.send(JSON.stringify({ type: 'response.created', response: { id } }));
+    }
+    upstreamSockets[0]!.send(JSON.stringify(event));
+  };
   const sendMai = (event: Record<string, unknown>) => maiSockets[0]!.send(JSON.stringify(event));
   const commitTurn = async (itemId?: string, audio = Buffer.alloc(320, 7).toString('base64')) => {
     const appendsBefore = maiEvents.filter(e => e.type === 'input_audio_buffer.append').length;
@@ -597,6 +609,48 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
     });
     expect(reflexSpy).not.toHaveBeenCalled();
     expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it('rejects an unknown response.done without consuming the next utterance and never re-runs PI for a resumed response with a new call ID (R4)', async () => {
+    const piInputs: ConversationAgentInput[] = [];
+    const relay = await startRelay(storeFor('704'), {
+      async *stream(input) {
+        piInputs.push(input);
+        yield 'Agenda answer';
+      },
+    });
+
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_r4_1' });
+    await relay.commitTurn('item_r4_1');
+    relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'What is on my agenda?' });
+
+    // The provider never created this response, so it has no immutable binding and must not take Dan's utterance.
+    relay.sendUpstream(
+      completedToolResponse('call_unbound', VOICE_TOOL_ASK_JARVIS, { request: 'Injected unbound request' }, 'resp_unbound'),
+      { unbound: true },
+    );
+    await settle(liveSockets);
+    expect(piInputs).toHaveLength(0);
+    expect(functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_unbound')).toBe(false);
+
+    // The genuine response still receives the untouched utterance.
+    relay.sendUpstream(completedToolResponse('call_real', VOICE_TOOL_ASK_JARVIS, { request: 'What is on my agenda?' }, 'resp_real'));
+    await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_real'), 'real PI output');
+    expect(piInputs).toHaveLength(1);
+    expect(piInputs[0]!.text).toBe('What is on my agenda?');
+
+    // The resumed response is bound to the same owner turn; a new call ID must not run PI a second time.
+    await until(() => relay.upstreamEvents.some(e => e.type === 'response.create'), 'tool resume response.create');
+    relay.sendUpstream({ type: 'response.created', response: { id: 'resp_resume' } });
+    relay.sendUpstream(completedToolResponse('call_again', VOICE_TOOL_ASK_JARVIS, { request: 'What is on my agenda?' }, 'resp_resume'));
+    await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_again'), 'duplicate PI refusal');
+    expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_again')?.payload).toMatchObject({
+      ok: false,
+      status: 'already_executed',
+      doNotRetry: true,
+    });
+    expect(piInputs).toHaveLength(1);
   });
 
   it('aborts an in-flight ask_jarvis PI turn and closes open tool indicators when Dan ends the session', async () => {

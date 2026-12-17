@@ -424,6 +424,8 @@ function registerVoiceRoute(
     const toolTasks = new Set<Promise<void>>();
     const seenProviderEventIds = new Set<string>();
     const handledToolCalls = new Set<string>();
+    // One spoken utterance runs PI at most once, even when a resumed response brings a new call ID.
+    const piStartedGroupIds = new Set<string>();
     const settledToolCallIds = new Set<string>();
     let persistedOutputGroups = 0;
     let persistenceFailed = false;
@@ -1653,9 +1655,19 @@ function registerVoiceRoute(
           });
           continue;
         }
+        if (piStartedGroupIds.has(ownerGroup.id)) {
+          sendFunctionCallOutputOnce(slot, {
+            ok: false,
+            status: 'already_executed',
+            doNotRetry: true,
+            message: 'Jarvis already handled that spoken request. Do not run it again; report the earlier result or ask Dan to repeat.',
+          });
+          continue;
+        }
         let uiNavigationContext: string | undefined;
         let draftCommitToken: string | undefined;
         let draftCommitSettled = false;
+        let piRunStarted = false;
         const activeUiSession = getActiveUiNavSession();
         if (activeUiSession) {
           if (app.uiNavigation.shouldGateDraftSave(owner, uiNavSessionId, actualSpeech)) {
@@ -1703,6 +1715,8 @@ function registerVoiceRoute(
           const voiceConversationContext = formatVoiceConversationContext(ownerGroup.id);
           slot.dispatched = true;
           slot.effectSent = true;
+          piRunStarted = true;
+          piStartedGroupIds.add(ownerGroup.id);
           const result = await piTurns.run({
             ...(visualContext ? { visualContext } : {}),
             text: actualSpeech,
@@ -1739,7 +1753,8 @@ function registerVoiceRoute(
           });
         } finally {
           if (draftCommitToken && !draftCommitSettled) {
-            app.uiNavigation.settlePiDraftSave(draftCommitToken, 'failed_before_write');
+            // Once PI has started, a write may have been dispatched, so an interrupted turn stays uncertain and is never retried blindly.
+            app.uiNavigation.settlePiDraftSave(draftCommitToken, piRunStarted ? 'uncertain' : 'failed_before_write');
           }
           app.uiNavigation.clearPinnedSnapshot(owner, ownerGroup.id);
         }
@@ -1753,8 +1768,14 @@ function registerVoiceRoute(
       if (extracted.status !== 'completed' || extracted.calls.length === 0) return;
 
       // Reject cancelled, stale-epoch, or announcement responses BEFORE consuming queues or dispatching tools.
+      // Only a response the relay itself bound at response.created may execute. An unknown or unbound completion is rejected
+      // BEFORE any queue is consumed, so it can never take the next spoken utterance.
       const existingBinding = extracted.responseId ? responseBindings.get(extracted.responseId) : undefined;
-      if (existingBinding && (existingBinding.cancelled || existingBinding.epoch !== bargeInEpoch || existingBinding.kind === 'announcement')) {
+      if (!existingBinding) {
+        log.warn({ responseId: extracted.responseId, language }, 'voice.unbound_response_tool_calls_rejected');
+        return;
+      }
+      if (existingBinding.cancelled || existingBinding.epoch !== bargeInEpoch || existingBinding.kind === 'announcement') {
         log.info({
           responseId: extracted.responseId,
           bindingEpoch: existingBinding.epoch,
@@ -1774,24 +1795,9 @@ function registerVoiceRoute(
       }
       for (const call of freshCalls) handledToolCalls.add(call.callId);
 
-      const responseId = extracted.responseId ?? `resp_${randomUUID().replaceAll('-', '')}`;
-      let owner: InputGroup | undefined;
-      let batchEpoch = bargeInEpoch;
-      if (existingBinding) {
-        owner = existingBinding.owner;
-        batchEpoch = existingBinding.epoch;
-      } else {
-        owner = shiftNextUnansweredInput(bargeInEpoch);
-        if (extracted.responseId) {
-          recordResponseBinding({
-            responseId: extracted.responseId,
-            ...(owner ? { owner } : {}),
-            epoch: bargeInEpoch,
-            kind: 'owner_turn',
-            cancelled: false,
-          });
-        }
-      }
+      const responseId = extracted.responseId!;
+      const owner = existingBinding.owner;
+      const batchEpoch = existingBinding.epoch;
       if (!owner) {
         for (const call of freshCalls) {
           const orphanSlot: PendingToolCallSlot = { entry: call, dispatched: false, effectSent: false, settled: false };

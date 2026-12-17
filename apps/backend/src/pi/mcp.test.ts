@@ -961,6 +961,21 @@ describe('PI MCP server', () => {
       result: { ok: true, outcome: 'applied', action: 'navigate', route: 'health', saved: false },
     });
 
+    // The same owner on another session cannot borrow that turn's binding by quoting its message ID outside a verified PI dispatch.
+    const borrowed = await app.inject({
+      method: 'POST', url: '/tools/navigate_jarvis_ui', payload: { request: 'Open Reminders' },
+      headers: { authorization: bearer(ownerToken), 'x-jarvis-message-id': '910' },
+    });
+    expect(JSON.parse(borrowed.body)).toMatchObject({ outcome: 'refused' });
+    const borrowedWithOtherSession = await app.inject({
+      method: 'POST', url: '/tools/navigate_jarvis_ui', payload: { request: 'Open Reminders' },
+      headers: {
+        authorization: bearer(ownerToken), 'x-jarvis-message-id': '910',
+        'x-jarvis-ui-session': 'sess-other', 'x-jarvis-ui-device': iosDeviceId, 'x-jarvis-ui-binding': iosBindingToken,
+      },
+    });
+    expect(JSON.parse(borrowedWithOtherSession.body)).toMatchObject({ outcome: 'refused' });
+
     // Disconnecting the live stream revokes both discovery and call authority immediately even without explicit unbind.
     detachIosStream();
     expect(await listedNames(iosTurn.turn)).not.toContain('navigate_jarvis_ui');
@@ -1280,6 +1295,21 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(writeAnswer.body).toMatchObject({ outcome: 'ok' });
     expect(grant.actions.count).toBe(1);
     expect(grant.receipts).toHaveLength(1);
+  }, 15_000);
+
+  it('records an arbitrary successful write object as unknown, a positive marker as changed, and binds the call to its text (#2611 R1)', async () => {
+    const write = counting('vault_write', { defaultEffect: 'action' }, run => (run === 1 ? { path: 'notes/a.md' } : { path: 'notes/a.md', changed: true }));
+    const { registry, tool } = setup([], { tools: [write.tool] });
+    const grant = open(registry);
+    grant.discovered.add('vault_write');
+    await tool('call_tool', call(grant.turn, 'vault_write', { text: 'Reviewed text', note: 'one' }), as('w-1'));
+    await tool('call_tool', call(grant.turn, 'vault_write', { text: 'Reviewed text', note: 'two' }), as('w-2'));
+    const digest = createHash('sha256').update('Reviewed text').digest('hex');
+    expect(grant.writeOutcomes).toMatchObject([
+      { tool: 'vault_write', outcome: 'ok', changed: false, outcomeUnknown: true, targetIds: ['notes/a.md'] },
+      { tool: 'vault_write', outcome: 'ok', changed: true },
+    ]);
+    expect(grant.writeOutcomes.every(outcome => outcome.contentDigests?.includes(digest))).toBe(true);
   }, 15_000);
 
   it('reconciles a wake retry with an earlier unconfirmed write-ahead receipt so it is neither lost nor doubled', async () => {

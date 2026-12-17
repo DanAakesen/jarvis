@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { draftContentDigest, normalizeDraftContent } from './draft-digest.js';
 import type { Logger } from 'pino';
 import {
   isUiNavigationBindingToken,
@@ -86,26 +87,18 @@ const ALLOWED_DRAFT_WRITE_TOOLS_BY_FIELD: Readonly<Record<UiNavigationEditableFi
   reminder_notes: new Set(['owner_reminders']),
   outreach_feedback_note: new Set(['proactive_item_feedback', 'proactive_message_feedback']),
   factory_merge_rules: new Set(['update_project']),
-  reply_draft: new Set(['mail_draft_reply', 'mail_update_draft', 'mail_send']),
+  reply_draft: new Set(['mail_draft_reply', 'mail_update_draft']),
 };
 
-const OWNER_REMINDERS_WRITE_OPS = new Set(['create', 'add', 'update', 'edit', 'set']);
+/** Operations of a multi-operation write tool that persist or change content; anything else (delete, send, complete) never saves a draft. */
+const DRAFT_WRITE_OPERATIONS = new Set(['create', 'add', 'update', 'edit', 'set', 'write', 'save', 'append', 'replace', 'draft']);
 
+/** Exact canonical match only: a missing id, another namespace or a shared suffix never stands for the staged target. */
 function matchesStagedTargetRef(stagedTargetRef: string | undefined, receiptTargetIds: readonly string[] | undefined): boolean {
   if (!stagedTargetRef) return true;
-  if (!receiptTargetIds || receiptTargetIds.length === 0) return true;
-  const expectedFull = stagedTargetRef.trim().toLowerCase();
-  const colonIdx = expectedFull.indexOf(':');
-  const expectedSuffix = colonIdx >= 0 && colonIdx + 1 < expectedFull.length
-    ? expectedFull.slice(colonIdx + 1)
-    : undefined;
-  return receiptTargetIds.some((candidate) => {
-    const normalized = candidate.trim().toLowerCase();
-    if (!normalized) return false;
-    if (normalized === expectedFull) return true;
-    if (expectedSuffix && (normalized === expectedSuffix || normalized.endsWith(`:${expectedSuffix}`))) return true;
-    return false;
-  });
+  const expected = stagedTargetRef.trim();
+  if (!expected || !receiptTargetIds) return false;
+  return receiptTargetIds.some(candidate => candidate.trim() === expected);
 }
 
 function receiptMatchesDraftWrite(
@@ -117,8 +110,9 @@ function receiptMatchesDraftWrite(
   const allowedTools = ALLOWED_DRAFT_WRITE_TOOLS_BY_FIELD[field];
   if (!allowedTools.has(receipt.tool)) return false;
   if (receipt.tool === 'owner_reminders') {
-    if (!receipt.operation || !OWNER_REMINDERS_WRITE_OPS.has(receipt.operation)) return false;
+    if (!receipt.operation) return false;
   }
+  if (receipt.operation && !DRAFT_WRITE_OPERATIONS.has(receipt.operation)) return false;
   return matchesStagedTargetRef(targetRef, receipt.targetIds);
 }
 
@@ -218,6 +212,8 @@ export interface UiNavigationDispatchInput {
   readonly bindingToken?: string;
   /** Allows step 2 of a compound command to run against fresh post-navigation context instead of step 1's pinned revision. */
   readonly skipPinnedRevisionCheck?: boolean;
+  /** With skipPinnedRevisionCheck: the exact screen and snapshot revision the follow-up step was resolved against. */
+  readonly expectedFollowUp?: { readonly route: UiNavigationRoute; readonly revision: string };
   readonly action: UiNavigationAction;
   readonly route?: UiNavigationRoute;
   readonly targetRef?: string;
@@ -419,6 +415,8 @@ interface DraftCommitRecord {
   readonly field: UiNavigationEditableField;
   readonly targetRef?: string;
   readonly draftRevision: string;
+  /** SHA-256 of the normalized reviewed text; only a write carrying exactly this text can commit. */
+  readonly contentBinding: string;
   state: 'in_flight' | 'committed' | 'uncertain';
   updatedAtMs: number;
 }
@@ -1198,6 +1196,21 @@ export class UiNavigationBroker {
           message: 'The screen changed after you started speaking, so nothing was selected or changed.',
         });
       }
+    }
+
+    if (input.expectedFollowUp &&
+        (liveSnapshot.activeRoute !== input.expectedFollowUp.route || liveSnapshot.revision !== input.expectedFollowUp.revision)) {
+      return this.logAndReturn(session.platform, input.action, decisionCalled, startedAtMs, {
+        ok: false,
+        outcome: 'stale',
+        action: input.action,
+        activeRoute: liveSnapshot.activeRoute,
+        nextRevision: liveSnapshot.revision,
+        saved: false,
+        reason: 'view_changed_before_follow_up',
+        decisionCalled,
+        message: 'The screen changed before the follow-up step, so nothing was changed.',
+      });
     }
 
     // Validate allowed commands on the active view (navigate/back may still be explicitly allowed by capability
@@ -1980,6 +1993,7 @@ export class UiNavigationBroker {
       field: staged.field,
       ...(staged.targetRef ? { targetRef: staged.targetRef } : {}),
       draftRevision: staged.draftRevision,
+      contentBinding: draftContentDigest(normalizeDraftContent(staged.text)),
       state: 'in_flight',
       updatedAtMs: this.now(),
     });
@@ -2032,15 +2046,19 @@ export class UiNavigationBroker {
     const record = this.draftCommits.get(commitToken);
     if (!record) return 'not_saved';
     const matching = receipts.filter((receipt) => receiptMatchesDraftWrite(record.field, record.targetRef, receipt));
+    const wrote = (receipt: PiTurnWriteOutcome): boolean => receipt.outcome === 'ok' && receipt.changed === true;
+    const bound = (receipt: PiTurnWriteOutcome): boolean => receipt.contentDigests?.includes(record.contentBinding) === true;
     let settlement: UiNavigationDraftCommitSettlement;
-    if (matching.some((receipt) => receipt.outcome === 'ok' && receipt.changed === true)) {
+    if (matching.some((receipt) => wrote(receipt) && bound(receipt))) {
       settlement = 'committed';
-    } else if (matching.some((receipt) => receipt.outcomeUnknown === true)) {
+    } else if (matching.some((receipt) => receipt.outcomeUnknown === true || wrote(receipt))) {
+      // A write to the target that does not carry the reviewed text, or whose result is unclear, is never a commit and never retried blindly.
+      settlement = 'uncertain';
+    } else if (!options.turnCompleted) {
+      // An interrupted turn may have dispatched a write whose receipt is not recorded yet.
       settlement = 'uncertain';
     } else if (matching.some((receipt) => receipt.outcome === 'error')) {
       settlement = 'failed_before_write';
-    } else if (!options.turnCompleted && matching.length > 0) {
-      settlement = 'uncertain';
     } else {
       settlement = 'not_saved';
     }
@@ -2059,7 +2077,7 @@ export class UiNavigationBroker {
       record.state = 'committed';
       record.updatedAtMs = this.now();
       const session = this.sessions.get(sessionKey(record.ownerId, record.sessionId));
-      if (session?.stagedDraft && session.stagedDraft.state === 'staged') {
+      if (session?.stagedDraft && session.stagedDraft.state === 'staged' && session.stagedDraft.draftRevision === record.draftRevision) {
         session.stagedDraft.text = '';
         session.stagedDraft.state = 'committed';
         session.stagedDraft.canUndo = false;

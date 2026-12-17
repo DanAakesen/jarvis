@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
 import type { FastifyRequest } from 'fastify';
@@ -24,12 +25,14 @@ import type { DecisionResolver } from '../core/decision-provider.js';
 import { ToolRefusal } from '../core/tool-registry.js';
 import { createLogger } from '../logging.js';
 import type { PiVoiceAgent } from '../voice/pi-voice.js';
+import type { PiTurnWriteOutcome } from '../pi/turns.js';
 import {
   buildRealtimeSessionUpdate,
   VOICE_TOOL_ASK_JARVIS,
   VOICE_TOOL_NAVIGATE_JARVIS_UI,
 } from '../voice/realtime-protocol.js';
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL } from '../voice/relay.js';
+import { withProviderResponseCreated } from '../voice/provider-response-created.testkit.js';
 import {
   UiNavigationBroker,
   sanitizeUntrustedUiHint,
@@ -39,6 +42,7 @@ import { resolveUiNavigationIntent } from './resolver.js';
 import { executeUiNavigationToolRequest, navigateJarvisUiTool } from './tool.js';
 
 const OWNER_ID = '33333333-3333-4333-8333-333333333333';
+const sha256Hex = (text: string): string => createHash('sha256').update(text).digest('hex');
 const OTHER_USER_ID = '44444444-4444-4444-8444-444444444444';
 const OWNER_JWT = 'hdr.ownerpayload.sig';
 const OTHER_JWT = 'hdr.otherpayload.sig';
@@ -1207,7 +1211,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       }));
       await new Promise<void>((resolve) => upstreamServer.once('listening', resolve));
       upstreamServer.on('connection', (ws) => {
-        upstreamSocket = ws;
+        upstreamSocket = withProviderResponseCreated(ws);
         ws.on('message', (data) => {
           const parsed = JSON.parse(String(data)) as Record<string, unknown>;
           upstreamMessages.push(parsed);
@@ -1683,7 +1687,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       }));
       await new Promise<void>((resolve) => upstreamServer.once('listening', resolve));
       upstreamServer.on('connection', (ws) => {
-        upstreamSocket = ws;
+        upstreamSocket = withProviderResponseCreated(ws);
         ws.on('message', (data) => {
           const parsed = JSON.parse(String(data)) as Record<string, unknown>;
           upstreamMessages.push(parsed);
@@ -1746,6 +1750,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
             outcome: 'ok',
             changed: true,
             targetIds: ['rem_101'],
+            contentDigests: [sha256Hex('Prepare slides before noon')],
           }]);
           yield 'Saved your reminder change.';
         },
@@ -2085,6 +2090,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
             outcome: 'ok',
             changed: true,
             targetIds: ['rem_101'],
+            contentDigests: [sha256Hex('Renew passport this week')],
           }]);
           yield 'Saved through PI.';
         },
@@ -2375,6 +2381,89 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       });
     });
 
+    it('commits a draft save only on an exact-target, allowlisted-operation, content-bound write receipt and keeps interrupted or unbound writes uncertain (#2611 R1)', async () => {
+      const REVIEWED = 'Reviewed priority text';
+      const digest = (text: string) => createHash('sha256').update(text.replace(/\r\n?/gu, '\n').trim()).digest('hex');
+      const stage = async (name: string, field: 'priority_text' | 'reply_draft' = 'priority_text') => {
+        const broker = new UiNavigationBroker({ now: () => 1_797_321_600_000 });
+        const frames: UiNavigationTransportEvent[] = [];
+        broker.registerStreamConnection(OWNER_ID, name, (ev) => { frames.push(ev); return true; });
+        const reg = broker.registerSession(OWNER_ID, name, makeCapability({
+          supportedEditableFields: ['priority_text', 'reply_draft'],
+        }));
+        if (!reg.ok) throw new Error(reg.reason);
+        const token = reg.session.bindingToken;
+        broker.publishContext(OWNER_ID, makeSnapshot({
+          sessionId: name,
+          sequence: 1,
+          editableFields: [field],
+          draftState: { field, targetRef: 'rem_101', revision: 'draft_rev_0001', hasUnsavedEdits: true, canUndo: false, charCount: 12 },
+        }), token);
+        const pending = broker.dispatchCommand(OWNER_ID, {
+          sessionId: name,
+          turnId: `${name}-stage`,
+          action: 'fill_draft',
+          draft: {
+            field,
+            targetRef: 'rem_101',
+            text: REVIEWED,
+            mode: 'stage_only',
+            preserveUnsavedEdits: true,
+            undoable: true,
+            expectedDraftRevision: 'draft_rev_0001',
+          },
+        });
+        const cmd = (frames[0] as { kind: 'command'; command: UiNavigationCommand }).command;
+        broker.acknowledgeReceipt(OWNER_ID, {
+          version: 1,
+          commandId: cmd.commandId,
+          sessionId: name,
+          deviceInstanceId: 'ios-device-01',
+          outcome: 'applied',
+          draftStatus: 'draft_filled',
+          draftRevision: 'draft_rev_0002',
+          canUndo: true,
+          receivedAt: '2026-12-15T08:00:02.000Z',
+        }, token);
+        await pending;
+        const prep = broker.preparePiDraftSave(OWNER_ID, name, { turnId: `${name}-save`, bindingToken: token });
+        if (prep.status !== 'ready_for_pi') throw new Error(prep.reason);
+        return { broker, token: prep.commitToken, binding: token, name };
+      };
+      const exact = {
+        tool: 'memory_remember',
+        effect: 'action' as const,
+        outcome: 'ok' as const,
+        changed: true,
+        targetIds: ['rem_101'],
+        contentDigests: [digest(REVIEWED)],
+      };
+      const settle = async (receipts: readonly PiTurnWriteOutcome[], turnCompleted = true, field?: 'reply_draft') => {
+        const { broker, token, name } = await stage(`sess-r1-${randomUUID()}`, field);
+        const outcome = broker.settlePiDraftSaveFromReceipts(token, receipts, { turnCompleted });
+        return { outcome, state: broker.getBoundSession(OWNER_ID, name)?.stagedDraft?.state };
+      };
+
+      expect(await settle([exact])).toEqual({ outcome: 'committed', state: 'committed' });
+      expect((await settle([{ ...exact, contentDigests: [digest(`${REVIEWED}\r\n`)] }])).outcome).toBe('committed');
+
+      // Missing target, another namespace with the same suffix, and an unrelated operation never commit.
+      expect((await settle([{ ...exact, targetIds: undefined }])).outcome).not.toBe('committed');
+      expect((await settle([{ ...exact, targetIds: ['mail:rem_101'] }])).outcome).not.toBe('committed');
+      expect((await settle([{ ...exact, tool: 'owner_reminders', operation: 'delete' }])).outcome).not.toBe('committed');
+      // A write to the exact target with other text, or without a content binding, is uncertain rather than saved or retryable.
+      expect((await settle([{ ...exact, contentDigests: [digest('Something else')] }])).outcome).toBe('uncertain');
+      expect((await settle([{ ...exact, contentDigests: undefined }])).outcome).toBe('uncertain');
+      // mail_send has no authority to save a reply draft.
+      expect((await settle([{ ...exact, tool: 'mail_send' }], true, 'reply_draft')).outcome).not.toBe('committed');
+      expect((await settle([{ ...exact, tool: 'mail_update_draft' }], true, 'reply_draft')).outcome).toBe('committed');
+      // An interrupted turn with no receipt yet stays uncertain and blocks a blind retry.
+      const interrupted = await stage(`sess-r1-${randomUUID()}`);
+      expect(interrupted.broker.settlePiDraftSaveFromReceipts(interrupted.token, [], { turnCompleted: false })).toBe('uncertain');
+      expect(interrupted.broker.preparePiDraftSave(OWNER_ID, interrupted.name, { turnId: 'again', bindingToken: interrupted.binding }))
+        .toMatchObject({ status: 'duplicate_write_blocked' });
+    });
+
     it('enforces single-flight before awaits, rejects changed replay, revokes on replacement/teardown, and invalidates stale refs after navigation (Finding 2)', async () => {
       const broker = new UiNavigationBroker({ now: () => 1_797_321_600_000, defaultCommandTimeoutMs: 5_000 });
       const frames1: UiNavigationTransportEvent[] = [];
@@ -2596,6 +2685,61 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       });
       expect(decisionFetch).toHaveBeenCalledTimes(1);
       expect(ambigRes).toMatchObject({ ok: true, outcome: 'applied', action: 'open_item', targetRef: 'rem_202', decisionCalled: true, saved: false });
+    });
+
+    it('does not apply a follow-up range to the wrong screen when Spending is acknowledged but Agenda publishes (R3)', async () => {
+      const app = buildApp(baseConfig, createLogger({ logLevel: 'silent' }), { modules: [coreModule] });
+      cleanups.push(() => app.close());
+      const commands: UiNavigationCommand[] = [];
+      let seq = 1;
+      let token = '';
+      app.uiNavigation.registerStreamConnection(OWNER_ID, 'sess-r3', (ev) => {
+        if (ev.kind !== 'command') return true;
+        commands.push(ev.command);
+        queueMicrotask(() => {
+          app.uiNavigation.acknowledgeReceipt(OWNER_ID, {
+            version: 1,
+            commandId: ev.command.commandId,
+            sessionId: 'sess-r3',
+            deviceInstanceId: 'ios-r3-01',
+            outcome: 'applied',
+            ...(ev.command.route ? { appliedRoute: ev.command.route } : {}),
+            receivedAt: new Date().toISOString(),
+          }, token);
+          // The client acknowledged Spending, but the snapshot that arrives first is still Agenda.
+          seq += 1;
+          app.uiNavigation.publishContext(OWNER_ID, makeSnapshot({
+            sessionId: 'sess-r3', deviceInstanceId: 'ios-r3-01', sequence: seq, activeRoute: 'agenda',
+            allowedCommands: ['navigate', 'back', 'set_range'], rowRefs: [], capturedAt: new Date().toISOString(),
+          }), token);
+        });
+        return true;
+      });
+      const reg = app.uiNavigation.registerSession(OWNER_ID, 'sess-r3', makeCapability({ deviceInstanceId: 'ios-r3-01' }));
+      if (!reg.ok) throw new Error(reg.reason);
+      token = reg.session.bindingToken;
+      app.uiNavigation.publishContext(OWNER_ID, makeSnapshot({
+        sessionId: 'sess-r3', deviceInstanceId: 'ios-r3-01', sequence: seq, activeRoute: 'agenda',
+        allowedCommands: ['navigate', 'back', 'set_range'], capturedAt: new Date().toISOString(),
+      }), token);
+
+      const result = await executeUiNavigationToolRequest({
+        app, ownerId: OWNER_ID, sessionId: 'sess-r3', turnId: 'turn-r3', deviceInstanceId: 'ios-r3-01', bindingToken: token,
+        rawInput: { request: 'Show my spending this month' },
+      });
+      expect(result).toMatchObject({ ok: false, outcome: 'stale', reason: 'unexpected_destination_after_navigation', activeRoute: 'agenda', saved: false });
+      expect(commands.map((command) => command.action)).toEqual(['navigate']);
+
+      // A follow-up pinned to the screen and revision it was resolved against is refused once either changed.
+      const live = app.uiNavigation.getFreshSnapshot(OWNER_ID, 'sess-r3');
+      if (!live) throw new Error('missing snapshot');
+      const refused = await app.uiNavigation.dispatchCommand(OWNER_ID, {
+        sessionId: 'sess-r3', turnId: 'turn-r3-b', stepKey: 'step_1', bindingToken: token, skipPinnedRevisionCheck: true,
+        expectedFollowUp: { route: 'pi/spending', revision: live.revision },
+        action: 'set_range', range: 'this_month', decisionCalled: false,
+      });
+      expect(refused).toMatchObject({ ok: false, outcome: 'stale', reason: 'view_changed_before_follow_up' });
+      expect(commands).toHaveLength(1);
     });
   });
 });

@@ -24,6 +24,7 @@ import { jobFor, reconcileJob, type WakeJob } from './brain/job.js';
 import type { PiActionCertainty, PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { isBrainOnlyTool } from './brain/policy.js';
 import { safeActionConfirmation } from './brain/comms.js';
+import { draftContentDigest, normalizeDraftContent } from '../ui-navigation/draft-digest.js';
 import { boundedConfirmation, classifyResultStatus, hasNoChangeFlag, receiptOutcome, unconfirmedOutcome } from './action-outcome.js';
 import { failedText, intentOf, isRecord, type ToolReceipt } from '../core/tool-receipt.js';
 
@@ -162,7 +163,28 @@ function classifyWriteOutcome(
   ) {
     return { changed: false, outcomeUnknown: false };
   }
-  return { changed: true, outcomeUnknown: false };
+  // Only the tool's own positive signal counts as a change; any other successful object may or may not have written.
+  const positive = result.changed === true || result.updated === true || result.saved === true || result.created === true ||
+    (typeof result.commit === 'string' && result.commit.length > 0) || category === 'done_with_proof';
+  return positive ? { changed: true, outcomeUnknown: false } : { changed: false, outcomeUnknown: true };
+}
+
+/** SHA-256 of every string argument, so a receipt can be tied to the exact reviewed text without keeping the text. */
+export function argumentContentDigests(args: Record<string, unknown>): readonly string[] | undefined {
+  const digests = new Set<string>();
+  const visit = (value: unknown, depth: number): void => {
+    if (digests.size >= 24) return;
+    if (typeof value === 'string') {
+      const normalized = normalizeDraftContent(value);
+      if (normalized.length > 0 && normalized.length <= 65_536) digests.add(draftContentDigest(normalized));
+    } else if (depth < 3 && Array.isArray(value)) {
+      for (const item of value.slice(0, 12)) visit(item, depth + 1);
+    } else if (depth < 3 && isRecord(value)) {
+      for (const item of Object.values(value).slice(0, 24)) visit(item, depth + 1);
+    }
+  };
+  visit(args, 0);
+  return digests.size > 0 ? [...digests] : undefined;
 }
 
 const searchedFor = (where: string) => (args: Record<string, unknown>) =>
@@ -882,6 +904,7 @@ export function createPiMcpRoutes(options: {
         const unknown = mayHaveRun && effect === 'action';
         const operation = extractToolOperation(input.arguments);
         const targetIds = extractTargetIds(input.arguments);
+        const contentDigests = effect === 'read' ? undefined : argumentContentDigests(input.arguments);
         recordWriteOutcome(grant, {
           tool: tool.name,
           effect,
@@ -890,6 +913,7 @@ export function createPiMcpRoutes(options: {
           ...(unknown ? { outcomeUnknown: true } : {}),
           ...(operation ? { operation } : {}),
           ...(targetIds ? { targetIds } : {}),
+          ...(contentDigests ? { contentDigests } : {}),
         });
         return {
           outcome: 'error', isError: true, truncated: false, ...(unknown ? { outcomeUnknown: true } : {}),
@@ -970,6 +994,7 @@ export function createPiMcpRoutes(options: {
           const classified = classifyWriteOutcome(tool, effect, outcome, input.arguments, parsed.result, outcomeUnknown);
           const operation = extractToolOperation(input.arguments);
           const targetIds = extractTargetIds(input.arguments, parsed.result);
+          const contentDigests = effect === 'read' ? undefined : argumentContentDigests(input.arguments);
           recordWriteOutcome(grant, {
             tool: tool.name,
             effect,
@@ -978,6 +1003,7 @@ export function createPiMcpRoutes(options: {
             ...(classified.outcomeUnknown ? { outcomeUnknown: true } : {}),
             ...(operation ? { operation } : {}),
             ...(targetIds ? { targetIds } : {}),
+            ...(contentDigests ? { contentDigests } : {}),
           });
           if (outcome === 'ok' && effect === 'action') grant.actions.count += 1;
           // A background wake reports a durable change even if the model later fails, but only on the tool's own positive signal:

@@ -448,6 +448,7 @@ describe('voice startup greeting and direct-speech continuity', () => {
       item_id: 'item-in-2',
       transcript: 'You tell me',
     }));
+    harness.upstreamSockets[0]!.send(JSON.stringify({ type: 'response.created', response: { id: 'resp-call-1' } }));
     harness.upstreamSockets[0]!.send(JSON.stringify({
       type: 'response.done',
       event_id: 'evt-call-1',
