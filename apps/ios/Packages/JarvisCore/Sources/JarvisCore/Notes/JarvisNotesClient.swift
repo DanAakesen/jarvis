@@ -76,13 +76,33 @@ public struct JarvisInboxItem: Decodable, Equatable, Sendable, Identifiable {
         sha.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil
     }
 
-    public static func isClosedPath(_ path: String) -> Bool {
-        guard path.hasPrefix("Inbox/Closed/"), path.hasSuffix(".md"), path.count <= 180 else {
+    public static func isClosedPath(_ path: String, forLivePath livePath: String) -> Bool {
+        guard livePath.hasPrefix("Inbox/"), livePath.hasSuffix(".md"), livePath.count <= 180,
+              path.hasPrefix("Inbox/Closed/"), path.hasSuffix(".md"), path.count <= 180 else {
             return false
         }
-        let fileName = path.dropFirst("Inbox/Closed/".count)
-        let stem = fileName.dropLast(".md".count)
-        return !stem.isEmpty && !fileName.contains("/") && !fileName.hasPrefix(".") && !path.split(separator: "/").contains("..")
+        let liveFile = livePath.dropFirst("Inbox/".count)
+        let closedFile = path.dropFirst("Inbox/Closed/".count)
+        guard !liveFile.contains("/"), !liveFile.hasPrefix("."),
+              !closedFile.contains("/"), !closedFile.hasPrefix(".") else {
+            return false
+        }
+        let liveStem = liveFile.dropLast(".md".count)
+        let closedStem = closedFile.dropLast(".md".count)
+        guard !liveStem.isEmpty, !closedStem.isEmpty else { return false }
+        if closedStem == liveStem {
+            return true
+        }
+        guard closedStem.hasPrefix(liveStem) else { return false }
+        let suffix = closedStem.dropFirst(liveStem.count)
+        guard suffix.first == " " else { return false }
+        let digits = suffix.dropFirst()
+        guard !digits.isEmpty, digits.first != "0",
+              digits.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let copy = Int(digits), copy >= 2 else {
+            return false
+        }
+        return true
     }
 
     public var isValid: Bool {
@@ -1509,7 +1529,19 @@ public final class JarvisProactiveInboxModel {
     public typealias FeedbackSender = @Sendable (String, JarvisInboxFeedback, String) async throws -> JarvisInboxItemUpdate
     public typealias Sleeper = @Sendable (Duration) async throws -> Void
 
-    public var scope: JarvisInboxScope? = nil
+    public var scope: JarvisInboxScope? = nil {
+        didSet {
+            guard scope != oldValue else { return }
+            listGeneration += 1
+            expandedID = nil
+            items = []
+            loaded = false
+            isLoadingItems = false
+            loadUnavailable = false
+            loadError = nil
+            invalidateDetails()
+        }
+    }
     public private(set) var items: [JarvisInboxItem] = []
     public private(set) var loaded = false
     public private(set) var isLoadingItems = false
@@ -1533,8 +1565,6 @@ public final class JarvisProactiveInboxModel {
     @ObservationIgnored private let sleeper: Sleeper
 
     @ObservationIgnored private var listGeneration = 0
-    @ObservationIgnored private var hasLoadedScope = false
-    @ObservationIgnored private var loadedScope: JarvisInboxScope?
     @ObservationIgnored private var nextMutationVersion = 0
     @ObservationIgnored private var lastMutationForAll = 0
     @ObservationIgnored private var lastMutationForScope: [JarvisInboxScope: Int] = [:]
@@ -1633,16 +1663,8 @@ public final class JarvisProactiveInboxModel {
         listGeneration += 1
         let generation = listGeneration
         let requestedScope = scope
-        let startMutationVersion = currentMutationVersion(for: requestedScope)
-        let scopeChanged = hasLoadedScope && loadedScope != requestedScope
-        hasLoadedScope = true
-        loadedScope = requestedScope
         loadError = nil
         isLoadingItems = true
-        if scopeChanged {
-            expandedID = nil
-            items = []
-        }
         invalidateDetails()
         defer {
             if generation == listGeneration {
@@ -1650,63 +1672,81 @@ public final class JarvisProactiveInboxModel {
             }
         }
 
-        do {
-            let fetched = try await itemsLoader(requestedScope)
-            guard !Task.isCancelled, generation == listGeneration, scope == requestedScope else {
-                return .superseded
-            }
-            if startMutationVersion != currentMutationVersion(for: requestedScope) {
+        // Recover an unpopulated scope with at most one fresh list read if a concurrent mutation supersedes attempt 0.
+        for attempt in 0..<2 {
+            let startMutationVersion = currentMutationVersion(for: requestedScope)
+            do {
+                let fetched = try await itemsLoader(requestedScope)
+                guard !Task.isCancelled, generation == listGeneration, scope == requestedScope else {
+                    return .superseded
+                }
+                if startMutationVersion != currentMutationVersion(for: requestedScope) {
+                    if !loaded {
+                        if attempt == 0 {
+                            continue
+                        }
+                        loadError = "Unable to load Inbox items right now."
+                        return .failed
+                    }
+                    if generation == listGeneration {
+                        isLoadingItems = false
+                    }
+                    await restoreExpandedDetailIfNeeded()
+                    return .superseded
+                }
+                invalidateDetails()
+                items = fetched
+                loaded = true
+                loadUnavailable = false
                 if generation == listGeneration {
                     isLoadingItems = false
                 }
-                await restoreExpandedDetailIfNeeded()
-                return .superseded
-            }
-            invalidateDetails()
-            items = fetched
-            loaded = true
-            loadUnavailable = false
-            if generation == listGeneration {
-                isLoadingItems = false
-            }
 
-            if let expanded = expandedID {
-                if visibleOpenItems.contains(where: { $0.id == expanded }) {
-                    await fetchDetail(id: expanded, allowMismatchRefresh: false)
-                } else {
-                    expandedID = nil
+                if let expanded = expandedID {
+                    if visibleOpenItems.contains(where: { $0.id == expanded }) {
+                        await fetchDetail(id: expanded, allowMismatchRefresh: false)
+                    } else {
+                        expandedID = nil
+                    }
                 }
-            }
-            return .applied
-        } catch JarvisClientError.httpStatus(404) {
-            guard !Task.isCancelled, generation == listGeneration, scope == requestedScope else {
-                return .superseded
-            }
-            invalidateDetails()
-            expandedID = nil
-            items = []
-            loaded = true
-            loadUnavailable = true
-            return .failed
-        } catch {
-            guard !Task.isCancelled, generation == listGeneration, scope == requestedScope else {
-                return .superseded
-            }
-            if startMutationVersion != currentMutationVersion(for: requestedScope) {
-                if generation == listGeneration {
-                    isLoadingItems = false
+                return .applied
+            } catch JarvisClientError.httpStatus(404) {
+                guard !Task.isCancelled, generation == listGeneration, scope == requestedScope else {
+                    return .superseded
                 }
-                await restoreExpandedDetailIfNeeded()
-                return .superseded
+                invalidateDetails()
+                expandedID = nil
+                items = []
+                loaded = true
+                loadUnavailable = true
+                return .failed
+            } catch {
+                guard !Task.isCancelled, generation == listGeneration, scope == requestedScope else {
+                    return .superseded
+                }
+                if startMutationVersion != currentMutationVersion(for: requestedScope) {
+                    if !loaded {
+                        if attempt == 0 {
+                            continue
+                        }
+                        loadError = "Unable to load Inbox items right now."
+                        return .failed
+                    }
+                    if generation == listGeneration {
+                        isLoadingItems = false
+                    }
+                    await restoreExpandedDetailIfNeeded()
+                    return .superseded
+                }
+                invalidateDetails()
+                loadError = "Unable to load Inbox items right now."
+                if loaded, let expanded = expandedID {
+                    detailErrors[expanded] = "Could not load full Inbox item."
+                }
+                return .failed
             }
-            invalidateDetails()
-            loadError = "Unable to load Inbox items right now."
-            loaded = true
-            if let expanded = expandedID {
-                detailErrors[expanded] = "Could not load full Inbox item."
-            }
-            return .failed
         }
+        return .failed
     }
 
     public func openDetail(for item: JarvisInboxItem) {
@@ -1998,8 +2038,8 @@ public final class JarvisProactiveInboxModel {
             let update = try await itemCloser(pending.id, pending.expectedSha)
             guard update.item.id == pending.id,
                   update.item.closed,
-                  update.item.path != pending.path,
-                  JarvisInboxItem.isClosedPath(update.item.path) else {
+                  JarvisInboxItem.isClosedPath(update.item.path, forLivePath: pending.path) else {
+                recordMutation(for: update.item.scope ?? itemScope)
                 guard affectsCurrentScope() else { return }
                 invalidateDetails()
                 let outcome = await loadItemsCore()

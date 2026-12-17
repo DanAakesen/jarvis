@@ -811,17 +811,30 @@ final class JarvisProactiveWakesTests: XCTestCase {
         XCTAssertNil(model.actionError)
         XCTAssertEqual(model.items.first(where: { $0.id == item1.id })?.path, "Inbox/Closed/2026-04-20 Item 1 2.md")
 
-        // Unmoved live path in a close receipt is still rejected as changed-elsewhere conflict.
+        // Receipt consistency: bind closed filename to reviewed Inbox/<stem>.md (plus " <n>" for n >= 2).
+        XCTAssertTrue(JarvisInboxItem.isClosedPath("Inbox/Closed/2026-04-20 Item 1.md", forLivePath: item1.path))
+        XCTAssertTrue(JarvisInboxItem.isClosedPath("Inbox/Closed/2026-04-20 Item 1 2.md", forLivePath: item1.path))
+        XCTAssertTrue(JarvisInboxItem.isClosedPath("Inbox/Closed/2026-04-20 Item 1 12.md", forLivePath: item1.path))
+        XCTAssertFalse(JarvisInboxItem.isClosedPath("Inbox/Closed/2026-04-20 Item 1 1.md", forLivePath: item1.path))
+        XCTAssertFalse(JarvisInboxItem.isClosedPath("Inbox/Closed/2026-04-20 Item 1 02.md", forLivePath: item1.path))
+        XCTAssertFalse(JarvisInboxItem.isClosedPath("Inbox/Closed/Other Note.md", forLivePath: item1.path))
+        XCTAssertFalse(JarvisInboxItem.isClosedPath(item1.path, forLivePath: item1.path))
+
+        // Unexpected closed filename with same ID reconciles via list without sending a second close.
+        let closesBeforeUnexpected = (await recorder.closeCalls).count
         await recorder.setCloseCopy(1)
         await recorder.setOpenItems([item1])
         await recorder.setDetail(id: item1.id, detail: detail1A)
-        await recorder.setNextCloseOverridePath(item1.path)
+        await recorder.setNextCloseOverridePath("Inbox/Closed/Other Note.md")
         await model.loadItems()
         model.openDetail(for: item1)
         await model.settle()
         XCTAssertTrue(model.stageClose(for: item1))
         await model.settle()
         XCTAssertNotNil(model.actionError)
+        XCTAssertTrue(model.visibleOpenItems.isEmpty)
+        let closesAfterUnexpected = (await recorder.closeCalls).count
+        XCTAssertEqual(closesAfterUnexpected, closesBeforeUnexpected + 1)
 
         // Already-closed detail is rejected.
         await recorder.setOpenItems([item1])
@@ -1008,6 +1021,106 @@ final class JarvisProactiveWakesTests: XCTestCase {
         await staleScopeGate.release()
         await staleWorkLoad.value
         XCTAssertEqual(model.visibleOpenItems.map(\.id), [personal1.id])
+
+        // 8. Scope switch Work -> All superseded by in-flight close recovers with 1 fresh read (no false empty, no resend).
+        await recorder.setOpenItems([work1, work2, personal1])
+        await recorder.setDetail(id: work1.id, detail: detailWork1A)
+        await recorder.setDetail(id: work2.id, detail: detailWork2A)
+        model.scope = .work
+        await model.loadItems()
+        model.openDetail(for: work1)
+        await model.settle()
+
+        let closesBeforeScopeSwitch = (await recorder.closeCalls).count
+        let switchCloseGate = AsyncGate()
+        await switchCloseGate.hold()
+        await recorder.setNextCloseGate(switchCloseGate)
+        XCTAssertTrue(model.stageClose(for: work1))
+        await switchCloseGate.waitForEntry(1)
+
+        model.scope = nil // Work -> All resets populated state immediately
+        XCTAssertFalse(model.loaded)
+        XCTAssertTrue(model.items.isEmpty)
+
+        let staleAllGate = AsyncGate()
+        await staleAllGate.hold()
+        await recorder.setNextListHold(items: [work1, work2, personal1], gate: staleAllGate)
+        let allLoadTask = Task { await model.loadItems() }
+        await staleAllGate.waitForEntry(1)
+
+        await switchCloseGate.release()
+        await model.settle() // close commits while All load is in flight
+
+        await staleAllGate.release() // stale All response discarded -> single fresh recovery read succeeds
+        await allLoadTask.value
+        XCTAssertTrue(model.loaded)
+        XCTAssertNil(model.loadError)
+        XCTAssertEqual(model.visibleOpenItems.map(\.id), [work2.id, personal1.id])
+        let closesAfterScopeSwitch = (await recorder.closeCalls).count
+        XCTAssertEqual(closesAfterScopeSwitch, closesBeforeScopeSwitch + 1)
+
+        // 9. Scope switch All -> Work with repeated supersession stops after 1 recovery read and shows visible retry.
+        await recorder.setOpenItems([work1, work2, personal1])
+        await recorder.setDetail(id: work1.id, detail: detailWork1A)
+        await recorder.setDetail(id: work2.id, detail: detailWork2A)
+        await model.loadItems()
+        model.openDetail(for: work1)
+        await model.settle()
+        model.openDetail(for: work2)
+        await model.settle()
+
+        let closesBeforeRepeat = (await recorder.closeCalls).count
+        let feedbackBeforeRepeat = await recorder.feedbackCallCount
+        let repeatCloseGate = AsyncGate()
+        await repeatCloseGate.hold()
+        await recorder.setNextCloseGate(repeatCloseGate)
+        XCTAssertTrue(model.stageClose(for: work1))
+        await repeatCloseGate.waitForEntry(1)
+
+        let repeatFeedbackGate = AsyncGate()
+        await repeatFeedbackGate.hold()
+        await recorder.setNextFeedbackGate(repeatFeedbackGate)
+        let repeatFeedbackTask = Task { await model.sendFeedback(.down, for: work2) }
+        await repeatFeedbackGate.waitForEntry(1)
+
+        model.scope = .work // All -> Work resets populated state
+        XCTAssertFalse(model.loaded)
+
+        let listCallsBeforeRepeat = await recorder.listCallCount
+        let attempt0Gate = AsyncGate()
+        let attempt1Gate = AsyncGate()
+        await attempt0Gate.hold()
+        await attempt1Gate.hold()
+        await recorder.setNextListHold(items: [work1, work2], gate: attempt0Gate)
+        await recorder.setNextListHold(items: [work2], gate: attempt1Gate)
+        let repeatWorkLoad = Task { await model.loadItems() }
+        await attempt0Gate.waitForEntry(1)
+
+        await repeatCloseGate.release()
+        await model.settle()
+        await attempt0Gate.release() // attempt 0 superseded by close -> enters attempt 1
+        await attempt1Gate.waitForEntry(1)
+
+        await repeatFeedbackGate.release()
+        _ = await repeatFeedbackTask.value
+        await attempt1Gate.release() // attempt 1 superseded by feedback -> stops with visible retry, no 3rd call
+        await repeatWorkLoad.value
+
+        XCTAssertFalse(model.loaded)
+        XCTAssertNotNil(model.loadError)
+        XCTAssertTrue(model.visibleOpenItems.isEmpty)
+        let listCallsAfterRepeat = await recorder.listCallCount
+        XCTAssertEqual(listCallsAfterRepeat, listCallsBeforeRepeat + 2)
+        let closesAfterRepeat = (await recorder.closeCalls).count
+        let feedbackAfterRepeat = await recorder.feedbackCallCount
+        XCTAssertEqual(closesAfterRepeat, closesBeforeRepeat + 1)
+        XCTAssertEqual(feedbackAfterRepeat, feedbackBeforeRepeat + 1)
+
+        // Manual retry populates Work cleanly.
+        await model.loadItems()
+        XCTAssertTrue(model.loaded)
+        XCTAssertNil(model.loadError)
+        XCTAssertEqual(model.visibleOpenItems.map(\.id), [work2.id])
     }
 
     private func makeConfig(
@@ -1220,10 +1333,11 @@ private actor InboxCallRecorder {
     private var nextCloseOverridePath: String?
     private var nextCloseGate: AsyncGate?
     private var nextDetailHold: (detail: JarvisInboxItemDetail, gate: AsyncGate)?
-    private var nextListHold: (items: [JarvisInboxItem], gate: AsyncGate)?
+    private var listHolds: [(items: [JarvisInboxItem], gate: AsyncGate)] = []
     private var nextListFailure: JarvisClientError?
     private var nextFeedbackBehavior: FeedbackBehavior?
     private var nextFeedbackGate: AsyncGate?
+    private(set) var listCallCount = 0
     private(set) var detailCallCount = 0
     private(set) var closeCalls: [CloseCall] = []
     private(set) var feedbackCallCount = 0
@@ -1242,15 +1356,16 @@ private actor InboxCallRecorder {
         nextDetailHold = (detail, gate)
     }
     func setNextListHold(items: [JarvisInboxItem], gate: AsyncGate) {
-        nextListHold = (items, gate)
+        listHolds.append((items, gate))
     }
     func setNextListFailure(_ error: JarvisClientError) { nextListFailure = error }
     func setNextFeedbackBehavior(_ behavior: FeedbackBehavior?) { nextFeedbackBehavior = behavior }
     func setNextFeedbackGate(_ gate: AsyncGate?) { nextFeedbackGate = gate }
 
     func fetchOpenItems(scope: JarvisInboxScope? = nil) async throws -> [JarvisInboxItem] {
-        if let held = nextListHold {
-            nextListHold = nil
+        listCallCount += 1
+        if !listHolds.isEmpty {
+            let held = listHolds.removeFirst()
             await held.gate.enter()
             return held.items
         }
