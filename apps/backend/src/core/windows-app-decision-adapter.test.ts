@@ -4369,7 +4369,7 @@ describe('windows-app-decision-adapter', () => {
       });
       expect(refusedRes.replyText.length).toBeGreaterThan(0);
 
-      // 3. Decision HTTP 429 on eligible v2 turn -> single attempt ONLY (zero silent 429 retry), 0 dispatches, safe-conversation not_executed result.
+      // 3. Decision HTTP 429 on eligible v2 turn -> single attempt ONLY (zero silent 429 retry), 0 dispatches, safe-conversation refused result.
       const rateLimitedPipe = createIntegratedWindowsPipeline({
         onDecision: () => new Response('rate limited', { status: 429, headers: { 'retry-after': '0' } }),
       });
@@ -4380,7 +4380,7 @@ describe('windows-app-decision-adapter', () => {
       expect(rateLimitedPipe.controlResults[0]).toMatchObject({
         tool: 'control_windows',
         outcome: 'ok',
-        result: expect.objectContaining({ ok: false, status: 'not_executed', dispatched: false }),
+        result: expect.objectContaining({ ok: false, status: 'refused', dispatched: false, reason: expect.any(String) }),
       });
     });
 
@@ -10837,7 +10837,7 @@ describe('windows-app-decision-adapter', () => {
         expect(piInputs).toHaveLength(4);
         expect(chatBody).toContain('PI follow-up analysis.');
 
-        // E. Microsoft multi-host HTTP 404 on eligible v2 turn -> EXACTLY 1 HTTP attempt (no host fallback loop), 0 dispatches, safe-conversation not_executed result.
+        // E. Microsoft multi-host HTTP 404 on eligible v2 turn -> EXACTLY 1 HTTP attempt (no host fallback loop), 0 dispatches, safe-conversation refused result.
         nextDecisionHandler = () => new Response('not found', { status: 404 });
         const err404Body = await sendChat('Turn on Dark mode');
         expect(decisionFetchCalls).toBe(4);
@@ -10846,11 +10846,11 @@ describe('windows-app-decision-adapter', () => {
         expect(controlToolResults.at(-1)).toMatchObject({
           tool: 'control_windows',
           outcome: 'ok',
-          result: expect.objectContaining({ ok: false, status: 'not_executed', dispatched: false }),
+          result: expect.objectContaining({ ok: false, status: 'refused', dispatched: false, reason: expect.any(String) }),
         });
         expect(err404Body).toContain('PI follow-up analysis.');
 
-        // F. Malformed base question answer (invalid target choice) on eligible v2 turn -> 1 attempt, 0 dispatches, safe-conversation not_executed result.
+        // F. Malformed base question answer (invalid target choice) on eligible v2 turn -> 1 attempt, 0 dispatches, safe-conversation refused result.
         nextDecisionHandler = (body) =>
           new Response(
             JSON.stringify({
@@ -10868,7 +10868,7 @@ describe('windows-app-decision-adapter', () => {
         expect(controlToolResults.at(-1)).toMatchObject({
           tool: 'control_windows',
           outcome: 'ok',
-          result: expect.objectContaining({ ok: false, status: 'not_executed', dispatched: false }),
+          result: expect.objectContaining({ ok: false, status: 'refused', dispatched: false, reason: expect.any(String) }),
         });
         expect(malformedBody).toContain('PI follow-up analysis.');
       } finally {
@@ -12302,7 +12302,7 @@ describe('windows-app-decision-adapter', () => {
       };
 
       try {
-        // 2b. Foundry multi-host 404 on eligible v2 turn -> EXACTLY 1 transport POST, 0 dispatches, safe-conversation not_executed result.
+        // 2b. Foundry multi-host 404 on eligible v2 turn -> EXACTLY 1 transport POST, 0 dispatches, safe-conversation refused result.
         transportPosts = 0;
         let captured404Body: ReflexDecisionRequestShape | undefined;
         nextResponse = (_url, body) => {
@@ -12316,12 +12316,12 @@ describe('windows-app-decision-adapter', () => {
         expect(controlResults.at(-1)).toMatchObject({
           tool: 'control_windows',
           outcome: 'ok',
-          result: expect.objectContaining({ ok: false, status: 'not_executed', dispatched: false }),
+          result: expect.objectContaining({ ok: false, status: 'refused', dispatched: false, reason: expect.any(String) }),
         });
         expect(sentCommands).toHaveLength(0);
         expect(body404).toContain('PI ordinary reply.');
 
-        // 2c. HTTP 429 on v2 turn -> EXACTLY 1 transport POST, 0 dispatches, safe-conversation not_executed result.
+        // 2c. HTTP 429 on v2 turn -> EXACTLY 1 transport POST, 0 dispatches, safe-conversation refused result.
         transportPosts = 0;
         nextResponse = () => new Response('rate limited', { status: 429, headers: { 'retry-after': '0' } });
         const body429 = await sendTurn('Enable Dark mode', v2Conn);
@@ -12330,11 +12330,11 @@ describe('windows-app-decision-adapter', () => {
         expect(controlResults.at(-1)).toMatchObject({
           tool: 'control_windows',
           outcome: 'ok',
-          result: expect.objectContaining({ ok: false, status: 'not_executed', dispatched: false }),
+          result: expect.objectContaining({ ok: false, status: 'refused', dispatched: false, reason: expect.any(String) }),
         });
         expect(body429).toContain('PI ordinary reply.');
 
-        // 2d. Bad JSON on v2 turn -> EXACTLY 1 transport POST, 0 dispatches, safe-conversation not_executed result.
+        // 2d. Bad JSON on v2 turn -> EXACTLY 1 transport POST, 0 dispatches, safe-conversation refused result.
         transportPosts = 0;
         nextResponse = () => new Response('{not valid json', { status: 200, headers: { 'content-type': 'application/json' } });
         const bodyBadJson = await sendTurn('Enable Dark mode', v2Conn);
@@ -12343,12 +12343,12 @@ describe('windows-app-decision-adapter', () => {
         expect(controlResults.at(-1)).toMatchObject({
           tool: 'control_windows',
           outcome: 'ok',
-          result: expect.objectContaining({ ok: false, status: 'not_executed', dispatched: false }),
+          result: expect.objectContaining({ ok: false, status: 'refused', dispatched: false, reason: expect.any(String) }),
         });
         expect(bodyBadJson).toContain('PI ordinary reply.');
 
         // 2e. Degraded v2 (connected v2 client with invalid v2 controlContext -> degraded win_app_route) with malformed base answer ->
-        //     1 POST, 0 dispatches, safe-conversation not_executed result; assertions run outside fetcher so reflex catch{} cannot swallow them.
+        //     1 POST, 0 dispatches, safe-conversation refused result; assertions run outside fetcher so reflex catch{} cannot swallow them.
         const degradedClientId = '33333333-3333-4333-8333-333333333333';
         const degradedConn = app.workspaceCommands.connect(owner, () => true, false, degradedClientId);
         const invalidV2Snap: WorkspaceSnapshot = {
@@ -12385,7 +12385,7 @@ describe('windows-app-decision-adapter', () => {
           expect(controlResults.at(-1)).toMatchObject({
             tool: 'control_windows',
             outcome: 'ok',
-            result: expect.objectContaining({ ok: false, status: 'not_executed', dispatched: false }),
+            result: expect.objectContaining({ ok: false, status: 'refused', dispatched: false, reason: expect.any(String) }),
           });
           expect(bodyDegradedBad).toContain('PI ordinary reply.');
         } finally {
@@ -15221,7 +15221,7 @@ describe('windows-app-decision-adapter', () => {
           expect(controlResults.at(-1), label).toMatchObject({
             tool: 'control_windows',
             outcome: 'ok',
-            result: expect.objectContaining({ ok: false, status: 'not_executed', dispatched: false }),
+            result: expect.objectContaining({ ok: false, status: 'refused', dispatched: false, reason: expect.any(String) }),
           });
           expect(body, label).toContain('Safe conversation answer.');
         }

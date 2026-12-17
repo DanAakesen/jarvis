@@ -561,8 +561,13 @@ export interface ReflexActionReplay {
   readonly note: string;
 }
 
-interface StoredChatReflexReplay extends ReflexActionReplay {
+export interface StoredChatReflexReplay extends ReflexActionReplay {
   readonly argumentsFingerprint: string;
+  readonly terminalStatus?: WindowsCommandTerminalStatus;
+  readonly reply?: string;
+  readonly safeConversationOnly?: true;
+  readonly safeConversationReason?: string;
+  readonly requestFingerprint?: string;
 }
 
 interface ChatReflexFlight {
@@ -574,6 +579,12 @@ interface ChatReflexFlight {
 
 const chatReflexFlights = new Map<string, ChatReflexFlight>();
 const chatReflexFlightTtlMs = 120_000;
+
+function fingerprintRequestText(text: string): string {
+  return createHash('sha256')
+    .update(text.trim().replace(/\s+/gu, ' ').toLowerCase())
+    .digest('hex');
+}
 
 function fingerprintArguments(value: unknown): string {
   const normalize = (item: unknown): string => {
@@ -598,9 +609,13 @@ export function reflexActionSignature(target: ReflexTarget): string {
   return `${target.tool.name}:${fingerprintArguments(replayArguments(target.tool.name, target.arguments))}`;
 }
 
-export function registerChatReflex(messageId: string): (result: ReflexActionResult | null) => void {
+export function registerChatReflex(
+  messageId: string,
+  requestText?: string,
+): (result: ReflexActionResult | null) => void {
   let resolve!: (result: StoredChatReflexReplay | null) => void;
   const result = new Promise<StoredChatReflexReplay | null>((complete) => { resolve = complete; });
+  const requestFingerprint = requestText === undefined ? undefined : fingerprintRequestText(requestText);
   const entry: ChatReflexFlight = {
     result,
     resolve,
@@ -623,6 +638,11 @@ export function registerChatReflex(messageId: string): (result: ReflexActionResu
       outcome: action.outcome,
       note: action.note,
       argumentsFingerprint: fingerprintArguments(replayArguments(action.tool, action.arguments)),
+      terminalStatus: deriveActionTerminalStatus(action),
+      ...(action.reply !== undefined ? { reply: action.reply } : {}),
+      ...(action.safeConversationOnly ? { safeConversationOnly: true as const } : {}),
+      ...(action.safeConversationReason !== undefined ? { safeConversationReason: action.safeConversationReason } : {}),
+      ...(requestFingerprint !== undefined ? { requestFingerprint } : {}),
     } : null);
   };
 }
@@ -3920,12 +3940,12 @@ export interface WindowsFastPathOutcome {
 
 function deriveActionTerminalStatus(action: ReflexActionResult): WindowsCommandTerminalStatus {
   if (action.terminalStatus) return action.terminalStatus;
-  if (action.outcome === 'ok') return 'completed';
-  if (action.outcome === 'refused') return 'refused';
-  if (action.result && typeof action.result === 'object' &&
-      (action.result as Record<string, unknown>).outcomeUnknown === true) {
+  const resultRecord = record(action.result);
+  if (resultRecord?.status === 'unverified' || resultRecord?.outcomeUnknown === true) {
     return 'unverified';
   }
+  if (action.outcome === 'ok') return 'completed';
+  if (action.outcome === 'refused') return 'refused';
   return 'failed';
 }
 
@@ -3977,7 +3997,7 @@ export function startWindowsVoiceFastPath(
   signal: AbortSignal,
   options: WindowsVoiceFastPathOptions = {},
 ): Promise<WindowsFastPathOutcome> {
-  const finish = registerChatReflex(messageId);
+  const finish = registerChatReflex(messageId, text);
   const shared = sharedVoiceTab(origin);
   const turnRequest = shared
     ? Object.assign(Object.create(request) as FastifyRequest, { requireSharedScreenContext: true, sharedScreenContext: shared })
@@ -3996,6 +4016,11 @@ export function startWindowsVoiceFastPath(
   return run.then(windowsFastPathOutcome, () => ({}));
 }
 
+export interface WindowsChatControlReplay {
+  readonly replay: StoredChatReflexReplay;
+  readonly sameRequest: boolean;
+}
+
 /**
  * The Chat side of Windows control, invoked only when PI explicitly selects the `control_windows` tool on an
  * authenticated bound Windows turn. Shares the exact same validated Decision, stale/grant, ledger, and receipt
@@ -4011,16 +4036,18 @@ export async function runWindowsChatControl(
 ): Promise<{
   readonly action: ReflexActionResult | null;
   readonly outcome: WindowsFastPathOutcome;
-  readonly replayed?: StoredChatReflexReplay;
+  readonly replayed?: WindowsChatControlReplay;
 }> {
   const existing = chatReflexFlights.get(messageId);
   if (existing) {
     const settled = await existing.result;
     if (settled) {
-      return { action: null, outcome: {}, replayed: settled };
+      const sameRequest = settled.requestFingerprint !== undefined &&
+        settled.requestFingerprint === fingerprintRequestText(text);
+      return { action: null, outcome: {}, replayed: { replay: settled, sameRequest } };
     }
   }
-  const finish = registerChatReflex(messageId);
+  const finish = registerChatReflex(messageId, text);
   const run = windowsTurn.run(origin, () => runReflexTurn(request, classifier, text, messageId, signal, {
     source: 'chat',
     budgetMs: windowsReflexBudgetMs,

@@ -3150,13 +3150,16 @@ describe('the real Windows Chat turn for a web destination', () => {
     expect(nonCommand.piInputs[0]?.fastPathNote).toBeUndefined();
     expect(nonCommand.messages.at(-1)?.text).toBe('PI answered.');
     expect(nonCommand.logs.find(({ msg }) => msg === 'reflex.decision')).toBeUndefined();
-    // If PI calls control_windows on a request Decision marks wholeRequest false, control_windows executes nothing and returns no_action.
+    // If PI calls control_windows on a request Decision marks wholeRequest false, control_windows executes nothing and returns not_attempted.
     const declined = await windowsChat('Open YouTube and summarize the top videos', { shared: false, wholeRequest: false, callControlWindows: true });
     expect(declined.order).toEqual(['pi', 'decision']);
     expect(declined.frames).toEqual([]);
     expect(declined.piInputs).toHaveLength(1);
     expect(declined.controlResults).toEqual([
-      expect.objectContaining({ outcome: 'ok', result: expect.objectContaining({ ok: false, status: 'no_action', dispatched: false }) }),
+      expect.objectContaining({
+        outcome: 'ok',
+        result: expect.objectContaining({ ok: false, status: 'not_attempted', reason: 'no_matching_action', dispatched: false }),
+      }),
     ]);
     expect(declined.logs.find(({ msg }) => msg === 'reflex.decision')).toMatchObject({ executed: false, reason: 'partial_request' });
   });
@@ -3196,22 +3199,27 @@ describe('the real Windows Chat turn for a web destination', () => {
     expect(chat.piInputs).toHaveLength(2);
     expect(chat.workspaceCommandsSent).toHaveLength(2);
 
-    // 3. Terminal no-exec statuses (missing, ambiguous, unsupported, confirmation-required -> refused, low-confidence -> ambiguous) -> 0 dispatches.
+    // 3. Terminal no-exec statuses (missing -> not_found, ambiguous -> needs_clarification, unsupported, confirmation-required -> refused, low-confidence -> needs_clarification) -> 0 dispatches.
     const beforeFrames = chat.frames.length;
     const beforeWorkspace = chat.workspaceCommandsSent.length;
-    const noExecChecks: Array<[string, Parameters<ReflexClassifier['classify']>[1] extends infer T ? (targets: T) => ReturnType<ReflexClassifier['classify']> : never, string]> = [
-      ['missing', async () => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true, target: null, terminalCommand: 'missing' }), 'missing'],
-      ['ambiguous', async () => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true, target: null, terminalCommand: 'ambiguous' }), 'ambiguous'],
-      ['unsupported', async () => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true, target: null, terminalCommand: 'unsupported' }), 'unsupported'],
-      ['confirmation-refused', async (targets) => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: true, wholeRequest: true, target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null }), 'refused'],
-      ['low-confidence-ambiguous', async (targets) => ({ addressed: true, intent: 'action', confidence: 0.5, needsConfirmation: false, wholeRequest: true, target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null }), 'ambiguous'],
+    const noExecChecks: Array<[string, Parameters<ReflexClassifier['classify']>[1] extends infer T ? (targets: T) => ReturnType<ReflexClassifier['classify']> : never, string, string | undefined]> = [
+      ['missing', async () => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true, target: null, terminalCommand: 'missing' }), 'not_found', 'missing'],
+      ['ambiguous', async () => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true, target: null, terminalCommand: 'ambiguous' }), 'needs_clarification', 'ambiguous'],
+      ['unsupported', async () => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true, target: null, terminalCommand: 'unsupported' }), 'unsupported', undefined],
+      ['confirmation-refused', async (targets) => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: true, wholeRequest: true, target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null }), 'refused', undefined],
+      ['low-confidence-ambiguous', async (targets) => ({ addressed: true, intent: 'action', confidence: 0.5, needsConfirmation: false, wholeRequest: true, target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null }), 'needs_clarification', 'ambiguous'],
     ];
-    for (const [label, fn, expectedStatus] of noExecChecks) {
+    for (const [label, fn, expectedStatus, expectedReason] of noExecChecks) {
       scripted = fn;
       await chat.turn(`Terminal ${label}`);
       expect(chat.controlResults.at(-1), label).toMatchObject({
         outcome: 'ok',
-        result: expect.objectContaining({ ok: false, status: expectedStatus, dispatched: false }),
+        result: expect.objectContaining({
+          ok: false,
+          status: expectedStatus,
+          ...(expectedReason ? { reason: expectedReason } : {}),
+          dispatched: false,
+        }),
       });
     }
     expect(chat.frames).toHaveLength(beforeFrames);

@@ -81,6 +81,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       },
     ) => AsyncGenerator<string>;
     readonly extraTools?: readonly RegisteredTool[];
+    readonly onBrowserFrame?: (frame: Record<string, unknown>) => unknown;
+    readonly onBrowserDecide?: () => Promise<Record<string, unknown>>;
   }) {
     const owner = baseConfig.auth.ownerObjectId;
     const piAuth = createPiAuth(baseConfig.auth.tenantId, 'C'.repeat(43));
@@ -124,7 +126,13 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     );
 
     const browserAgent = createBrowserAgent(
-      { decide: vi.fn(async () => ({ operation: 'done' as const, confidence: 1 })) },
+      {
+        decide: vi.fn(async () => (
+          options.onBrowserDecide
+            ? (await options.onBrowserDecide()) as { operation: 'done'; confidence: number }
+            : { operation: 'done' as const, confidence: 1 }
+        )),
+      },
       { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) },
     );
 
@@ -191,7 +199,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     }, false, lease);
     app.workspaceCommands.windowsBrowser.connect(owner, conn.sessionId, (frame) => {
       if (frame.kind !== 'cancel') {
-        browserDispatches.push(frame as unknown as Record<string, unknown>);
+        const recordFrame = frame as unknown as Record<string, unknown>;
+        browserDispatches.push(recordFrame);
         setImmediate(() =>
           app.workspaceCommands.windowsBrowser.receipt(
             owner,
@@ -199,17 +208,19 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
             frame.id,
             frame.tabId,
             true,
-            frame.kind === 'open'
-              ? { tabId: frame.tabId }
-              : frame.kind === 'act'
-                ? { acted: true, action: frame.input.action }
-                : {
-                    tabId: frame.tabId,
-                    snapshotId: randomUUID(),
-                    title: 'YouTube',
-                    url: 'https://www.youtube.com/',
-                    elements: [{ index: 0, role: 'link', name: 'Home', value: '' }],
-                  },
+            options.onBrowserFrame
+              ? options.onBrowserFrame(recordFrame)
+              : frame.kind === 'open'
+                ? { tabId: frame.tabId }
+                : frame.kind === 'act'
+                  ? { acted: true, action: frame.input.action }
+                  : {
+                      tabId: frame.tabId,
+                      snapshotId: randomUUID(),
+                      title: 'YouTube',
+                      url: 'https://www.youtube.com/',
+                      elements: [{ index: 0, role: 'link', name: 'Home', value: '' }],
+                    },
           ),
         );
       }
@@ -592,5 +603,211 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     // Each turn saw the prior conversation turns in history (1, 3, 5, 7 messages including the new owner turn).
     expect(seenHistoryCounts).toEqual([1, 3, 5, 7]);
     expect(h.piInputs).toHaveLength(4);
+  });
+
+  it('preserves unverified status, reply, and uncertainty on webOpenTerminal and browserSharedTerminal replay and refuses unrelated second requests on the same messageId', async () => {
+    // 1. webOpenTerminal returns unverified (outcome: 'ok' after acknowledged open landing on sign-in page).
+    const webOpenCalls: Array<Record<string, unknown>> = [];
+    const webHarness = createHarness({
+      onDecision: (body) => {
+        const ytChoice = Object.keys(body.questions?.target?.criteria ?? {}).find((k) => k.toLowerCase().includes('youtube'))
+          ?? 'open_web_youtube';
+        return new Response(
+          JSON.stringify(makeDecisionResponse(body, { target: choice(ytChoice, 0.99) })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+      onBrowserFrame: (frame) => (
+        frame.kind === 'open'
+          ? { tabId: frame.tabId }
+          : {
+              tabId: frame.tabId,
+              snapshotId: randomUUID(),
+              title: 'Sign in - Google Accounts',
+              url: 'https://accounts.google.com/ServiceLogin',
+              elements: [{ index: 0, role: 'textbox', name: 'Email or phone', value: '' }],
+            }
+      ),
+      async *piStream(input, { callTool }) {
+        const first = await callTool('control_windows', { request: input.text });
+        const browserCountAfterFirst = webHarness.browserDispatches.length;
+        const workspaceCountAfterFirst = webHarness.workspaceDispatches.length;
+        const sameRetry = await callTool('control_windows', { request: `  ${input.text.toLowerCase()}  ` });
+        const unrelatedSecond = await callTool('control_windows', { request: 'Open Notes' });
+        expect(webHarness.browserDispatches).toHaveLength(browserCountAfterFirst);
+        expect(webHarness.workspaceDispatches).toHaveLength(workspaceCountAfterFirst);
+        webOpenCalls.push(first.body, sameRetry.body, unrelatedSecond.body);
+        yield 'Checked.';
+      },
+    });
+    webHarness.publishV2Snapshot();
+
+    const webRes = await webHarness.sendChat('Open YouTube', { windows: true, sharedTab: true });
+    expect(webRes.statusCode).toBe(200);
+    expect(webHarness.getDecisionCalls()).toBe(1);
+    expect(webHarness.browserDispatches.filter((d) => d.kind === 'open')).toHaveLength(1);
+    expect(webHarness.workspaceDispatches.filter((d) => d.operation === 'navigate')).toHaveLength(0);
+    expect(webOpenCalls[0]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      confirmation: 'Opened YouTube, showing a sign-in page.',
+      result: expect.objectContaining({
+        ok: false,
+        status: 'unverified',
+        outcomeUnknown: true,
+        dispatched: true,
+        message: 'Opened YouTube, showing a sign-in page.',
+      }),
+    });
+    // Same-request replay must preserve unverified status, reply, result, and uncertainty without redispatching.
+    expect(webOpenCalls[1]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      confirmation: 'Opened YouTube, showing a sign-in page.',
+      result: expect.objectContaining({
+        ok: false,
+        status: 'unverified',
+        outcomeUnknown: true,
+        dispatched: false,
+        alreadyExecuted: true,
+        replayed: true,
+        message: 'Opened YouTube, showing a sign-in page.',
+        result: expect.objectContaining({ status: 'unverified', navigated: true, interstitial: 'login' }),
+      }),
+    });
+    // Unrelated second request on the same messageId must be refused, never converted to success.
+    expect(webOpenCalls[2]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      result: expect.objectContaining({
+        ok: false,
+        status: 'refused',
+        reason: 'different_request_same_turn',
+        dispatched: false,
+        alreadyExecuted: true,
+        replayed: false,
+        previousStatus: 'unverified',
+      }),
+    });
+    expect((webOpenCalls[2]!.result as Record<string, unknown>).outcomeUnknown).toBeUndefined();
+    // Exactly one inner browser open receipt recorded (no duplicate receipt on replay).
+    expect(webHarness.auditRows.filter((r) => r.tool === 'browser_do')).toHaveLength(1);
+
+    // 2. browserSharedTerminal returns unverified (outcome: 'ok' after acknowledged scroll without scroll telemetry).
+    const sharedCalls: Array<Record<string, unknown>> = [];
+    let decideStep = 0;
+    const sharedHarness = createHarness({
+      onDecision: (body) =>
+        new Response(
+          JSON.stringify(makeDecisionResponse(body, { target: choice('browser_shared_page', 0.99) })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      onBrowserDecide: async () => {
+        decideStep += 1;
+        return decideStep === 1
+          ? { operation: 'scroll_down', confidence: 0.96, completesGoal: true }
+          : { operation: 'done', confidence: 0.99 };
+      },
+      onBrowserFrame: (frame) => (
+        frame.kind === 'act'
+          ? { acted: true, action: 'scroll' }
+          : {
+              tabId: frame.tabId,
+              snapshotId: randomUUID(),
+              title: 'DR Nyheder',
+              url: 'https://www.dr.dk/',
+              elements: [{ index: 0, role: 'link', name: 'Forside', value: '' }],
+            }
+      ),
+      async *piStream(input, { callTool }) {
+        const first = await callTool('control_windows', { request: input.text });
+        const actCountAfterFirst = sharedHarness.browserDispatches.filter((d) => d.kind === 'act').length;
+        const sameRetry = await callTool('control_windows', { request: input.text });
+        expect(sharedHarness.browserDispatches.filter((d) => d.kind === 'act')).toHaveLength(actCountAfterFirst);
+        sharedCalls.push(first.body, sameRetry.body);
+        yield 'Scrolled.';
+      },
+    });
+    sharedHarness.publishV2Snapshot({ controlContext: undefined });
+
+    const sharedRes = await sharedHarness.sendChat('Scroll down', { windows: true, sharedTab: true });
+    expect(sharedRes.statusCode).toBe(200);
+    expect(sharedHarness.getDecisionCalls()).toBe(1);
+    expect(sharedHarness.browserDispatches.filter((d) => d.kind === 'act')).toHaveLength(1);
+    expect(sharedCalls[0]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      confirmation: 'Sent scroll down.',
+      result: expect.objectContaining({
+        ok: false,
+        status: 'unverified',
+        outcomeUnknown: true,
+        dispatched: true,
+        message: 'Sent scroll down.',
+      }),
+    });
+    expect(sharedCalls[1]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      confirmation: 'Sent scroll down.',
+      result: expect.objectContaining({
+        ok: false,
+        status: 'unverified',
+        outcomeUnknown: true,
+        dispatched: false,
+        alreadyExecuted: true,
+        replayed: true,
+        message: 'Sent scroll down.',
+        result: expect.objectContaining({ status: 'unverified', actionOutcome: 'scroll_down_unverified', acted: true }),
+      }),
+    });
+    expect(sharedHarness.auditRows.filter((r) => r.tool === 'browser_do')).toHaveLength(1);
+
+    // 3. Even after a completed action on messageId, an unrelated second request is refused rather than returning success.
+    const completedCalls: Array<Record<string, unknown>> = [];
+    const completedHarness = createHarness({
+      onDecision: (body) =>
+        new Response(
+          JSON.stringify(
+            makeDecisionResponse(body, {
+              target: choice('main_agent', 0.99),
+              win_app_route: choice('control', 0.99),
+              win_app_control_target: choice('t_0', 0.99),
+              win_app_control_action: choice('enable', 0.99),
+            }),
+          ),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      async *piStream(input, { callTool }) {
+        const first = await callTool('control_windows', { request: input.text });
+        const unrelated = await callTool('control_windows', { request: 'Open Calendar' });
+        completedCalls.push(first.body, unrelated.body);
+        yield 'Done.';
+      },
+    });
+    completedHarness.publishV2Snapshot();
+
+    const completedRes = await completedHarness.sendChat('Turn on Focus mode', { windows: true, sharedTab: false });
+    expect(completedRes.statusCode).toBe(200);
+    expect(completedHarness.getDecisionCalls()).toBe(1);
+    expect(completedHarness.workspaceDispatches).toHaveLength(1);
+    expect(completedCalls[0]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      result: expect.objectContaining({ ok: true, status: 'completed', dispatched: true }),
+    });
+    expect(completedCalls[1]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      result: expect.objectContaining({
+        ok: false,
+        status: 'refused',
+        reason: 'different_request_same_turn',
+        dispatched: false,
+        alreadyExecuted: true,
+        replayed: false,
+        previousStatus: 'completed',
+      }),
+    });
   });
 });
