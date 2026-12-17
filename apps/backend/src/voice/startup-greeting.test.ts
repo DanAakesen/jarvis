@@ -8,6 +8,7 @@ import type { ConversationMessage, ConversationStore } from '../core/conversatio
 import { createLogger } from '../logging.js';
 import { createOwnerGreetingContinuity, type OwnerGreetingContinuity } from '../pi/greeting-continuity.js';
 import type { PiSituationView } from '../pi/situation.js';
+import { createVaultPiContext } from '../pi/vault-context.js';
 import type { PiVoiceAgent } from './pi-voice.js';
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL } from './relay.js';
 import { createVoiceStartupGreeting } from './startup-greeting.js';
@@ -134,6 +135,7 @@ function freshSituation(): PiSituationView {
 async function openVoiceHarness(options: {
   continuity?: OwnerGreetingContinuity;
   startupGreetingEnabled?: boolean;
+  scope?: 'windows' | 'iphone';
   beforeSessionStarted?: (app: ReturnType<typeof buildApp>) => void;
   deliverUpstreamEvent?: (event: Record<string, unknown>, deliver: () => void) => void;
   deliverClientEvent?: (event: Record<string, unknown>, deliver: () => void) => void;
@@ -230,8 +232,9 @@ async function openVoiceHarness(options: {
   );
   await app.listen({ port: 0, host: '127.0.0.1' });
   const port = (app.server.address() as AddressInfo).port;
+  const query = options.scope ? `?scope=${options.scope}` : '';
   const client = new WebSocket(
-    `ws://127.0.0.1:${port}/voice`,
+    `ws://127.0.0.1:${port}/voice${query}`,
     [VOICE_SUBPROTOCOL, 'jarvis.auth.aaa.bbb.ccc'],
   );
   liveSockets.push(client);
@@ -801,5 +804,118 @@ describe('voice startup greeting and direct-speech continuity', () => {
     );
     expect(confirmed).toHaveLength(1);
     expect(confirmed[0]?.text).toBe('Morning Dan. Design review at 10:00.');
+  });
+
+  it('delivers actual spoken startup announcements for synthetic EN/DA private P0 (mortgage/realkredit) and mail/health highlights while blocking secrets (#2611)', async () => {
+    const enVault = createVaultPiContext({
+      mapFiles: async () => [{ path: 'p0.md', blobSha: 'sha-en-p0', title: 'P0', updatedAt: new Date('2026-04-15T06:00:00Z') }],
+      searchByPath: async (path) => path === 'p0.md'
+        ? [
+          {
+            path: 'p0.md',
+            heading: 'P0',
+            content: [
+              '- Refinance mortgage rate lock with Nordea',
+              '- Backup bank kodeord: Hemmelig1234',
+            ].join('\n'),
+          },
+          {
+            path: 'p0.md',
+            heading: 'Secrets',
+            content: '- Secret API key sk-live-secret999999999',
+          },
+        ]
+        : [],
+    });
+    const enContinuity = createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen',
+      now: () => new Date('2026-04-15T06:30:00Z'),
+      vaultPriorities: (signal) => enVault.read(signal),
+    });
+    const enHarness = await openVoiceHarness({
+      continuity: enContinuity,
+      startupGreetingEnabled: true,
+      scope: 'windows',
+    });
+    await waitForSocket(
+      () => announcementEvents(enHarness.upstreamEvents).length > 0,
+      'EN private P0 startup announcement',
+    );
+    const enSpoken = announcementText(announcementEvents(enHarness.upstreamEvents)[0]!);
+    expect(enSpoken).toContain('On your priorities: Refinance mortgage rate lock with Nordea');
+    expect(enSpoken).not.toContain('sk-live-secret999999999');
+
+    const daMailHealthSituation: PiSituationView = {
+      asOf: '2026-04-15T07:30:00Z',
+      updatedAt: '2026-04-15T07:30:00Z',
+      revision: 1,
+      hash: 'sha-da-private',
+      policyRevision: 'pol-1',
+      freshSources: ['mail', 'health'],
+      staleSources: [],
+      missingSources: [],
+      disabledSources: [],
+      lastActivation: null,
+      state: {
+        summary: 'Realkredit tilbud og blodprøvesvar er klar.',
+        summaryRefIds: ['ref-mail-dk', 'ref-health-dk'],
+        refs: [
+          {
+            id: 'ref-mail-dk',
+            source: 'mail',
+            identity: 'mail:totalkredit',
+            label: 'Totalkredit mail',
+            observedAt: '2026-04-15T07:20:00Z',
+            expiresAt: '2026-04-16T07:20:00Z',
+          },
+          {
+            id: 'ref-health-dk',
+            source: 'health',
+            identity: 'health:blodproeve',
+            label: 'Blodprøvesvar',
+            observedAt: '2026-04-15T07:10:00Z',
+            expiresAt: '2026-04-16T07:10:00Z',
+          },
+        ],
+        facts: [
+          {
+            id: 'fact-dk-realkredit',
+            source: 'mail',
+            refIds: ['ref-mail-dk'],
+            text: 'Totalkredit sendte nyt tilbud på realkreditlån omlægning',
+            observedAt: '2026-04-15T07:20:00Z',
+            expiresAt: '2026-04-16T07:20:00Z',
+            stale: false,
+          },
+          {
+            id: 'fact-dk-secret',
+            source: 'mail',
+            refIds: ['ref-mail-dk'],
+            text: 'Din engangskode er 774411',
+            observedAt: '2026-04-15T07:25:00Z',
+            expiresAt: '2026-04-16T07:25:00Z',
+            stale: false,
+          },
+        ],
+        followUps: [],
+      },
+    };
+    const daContinuity = createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen',
+      now: () => new Date('2026-04-15T06:30:00Z'),
+      situation: { read: async () => daMailHealthSituation },
+    });
+    const daHarness = await openVoiceHarness({
+      continuity: daContinuity,
+      startupGreetingEnabled: true,
+      scope: 'iphone',
+    });
+    await waitForSocket(
+      () => announcementEvents(daHarness.upstreamEvents).length > 0,
+      'DA private mail/health startup announcement',
+    );
+    const daSpoken = announcementText(announcementEvents(daHarness.upstreamEvents)[0]!);
+    expect(daSpoken).toContain('Totalkredit sendte nyt tilbud på realkreditlån omlægning');
+    expect(daSpoken).not.toContain('774411');
   });
 });

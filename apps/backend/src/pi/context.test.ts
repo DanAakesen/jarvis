@@ -109,6 +109,16 @@ describe('the trusted PI owner context', () => {
     expect(withCustomPresent).not.toContain('Away-only standing text');
     expect(withCustomPresent).not.toContain('Driving-only standing text');
   });
+
+  it('allows authorized personal notes, P0 priorities, mail, health and financial matters aloud in owner Voice sessions while keeping credential redaction and CarPlay brevity', () => {
+    const context = buildPiContext(defaultSettings);
+    expect(context).not.toContain('never read sensitive mail, health, financial or private details aloud');
+    expect(context).toContain('authenticated owner Voice sessions (Windows and iPhone)');
+    expect(context).toContain('authorized personal notes, Vault priorities (p0.md), mail, health and financial matters are eligible aloud');
+    expect(context).toContain('keep CarPlay replies extra brief and driving-safe');
+    expect(context).toContain('existing p0.md priority as an existing priority rather than a live finding');
+    expect(context).toContain('never recite independent credentials (tokens, passwords, passcodes, API keys, OTP or verification codes) aloud');
+  });
 });
 
 

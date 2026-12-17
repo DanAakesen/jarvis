@@ -113,6 +113,31 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
     expect(buildRealtimeTools({ windowsControlAvailable: true, phoneMode: true })).toEqual([]);
   });
 
+  it('allows authorized owner private topics aloud across Windows, iPhone, CarPlay, and proactive follow-ups while keeping CarPlay brevity and credential redaction (#2611)', () => {
+    const windowsInstructions = buildRealtimeInstructions({
+      language: 'en',
+      windowsControlAvailable: true,
+      carPlay: false,
+      proactiveContext: 'Totalkredit sent a new realkredit refinancing offer and clinic blood test results are in.',
+    });
+    expect(windowsInstructions).toContain('authorized personal notes, priorities, mail, health and financial matters are eligible aloud');
+    expect(windowsInstructions).toContain('existing priority rather than a live finding');
+    expect(windowsInstructions).toContain('never recite credentials, tokens, passwords, or OTP/verification codes aloud');
+    expect(windowsInstructions).toContain('Totalkredit sent a new realkredit refinancing offer');
+    expect(windowsInstructions).not.toContain('sensitive identifiers');
+
+    const iphoneCarPlayInstructions = buildRealtimeInstructions({
+      language: 'da',
+      windowsControlAvailable: false,
+      carPlay: true,
+      proactiveContext: 'Blodprøvesvar fra lægen er klar.',
+    });
+    expect(iphoneCarPlayInstructions).toContain('CarPlay mode is active: keep answers extra brief and driving-safe');
+    expect(iphoneCarPlayInstructions).toContain('keep replies extra brief and driving-safe');
+    expect(iphoneCarPlayInstructions).toContain('authorized owner notes, priorities, mail, health and financial matters are eligible aloud');
+    expect(iphoneCarPlayInstructions).not.toContain('sensitive identifiers');
+  });
+
   it('scopes navigate_jarvis_ui Realtime instructions and tool schema by negotiated fill_draft, undo_draft, and allowlisted editable fields', () => {
     const navOnlyInstructions = buildRealtimeInstructions({
       language: 'en',

@@ -1387,7 +1387,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     }
     if (input.proactiveContext) {
       const voiceGuidance = channel === 'voice'
-        ? ` On Voice${carPlay ? '/CarPlay' : ''}, use this context to resolve and act on Dan’s reply${carPlay ? ', keeping the spoken reply brief for driving' : ''}; never speak credentials, tokens or passwords aloud.`
+        ? ` On Voice${carPlay ? '/CarPlay' : ''}, authorized owner notes, priorities, mail, health and financial matters are eligible aloud; use this context to resolve and act on Dan’s reply${carPlay ? ', keeping the spoken reply brief for driving' : ''}, and never speak credentials, tokens, passwords or OTP codes aloud.`
         : '';
       notes.push(`[Jarvis recently told Dan this, and he may be replying to it.${voiceGuidance}]\n${input.proactiveContext}`);
     }

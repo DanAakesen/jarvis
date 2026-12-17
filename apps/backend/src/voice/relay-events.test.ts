@@ -1678,7 +1678,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       void releaseFirst;
     });
 
-    it('syncs late proactive context via mutable session.update without audio/voice, deduplicates unchanged revisions, and preserves Voice privacy framing', async () => {
+    it('syncs late proactive context via mutable session.update without audio/voice, deduplicates unchanged revisions, and preserves owner Voice eligibility and credential-safety framing', async () => {
       let currentProactive: string | undefined;
       const listeners = new Set<() => Promise<void>>();
       const relay = await startRelay(
@@ -1700,15 +1700,16 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       const initialUpdate = sessionUpdates(relay.upstreamEvents)[0];
       expect(initialUpdate?.session.audio).toBeDefined();
 
-      // Late proactive context arrives after connection -> mutable session.update carries instructions with privacy framing, NO audio field
+      // Late proactive context arrives after connection -> mutable session.update carries instructions with owner eligibility + credential safety, NO audio field
       const beforeCount = sessionUpdates(relay.upstreamEvents).length;
-      currentProactive = 'Flight SK123 delayed by 20 minutes.';
+      currentProactive = 'Flight SK123 delayed by 20 minutes and Totalkredit realkredit rate quote arrived.';
       await Promise.all([...listeners].map(listener => listener()));
       await until(() => sessionUpdates(relay.upstreamEvents).length > beforeCount, 'late proactive mutable update');
       const lateUpdate = sessionUpdates(relay.upstreamEvents).at(-1);
       expect(lateUpdate?.session.audio).toBeUndefined();
-      expect(lateUpdate?.session.instructions).toContain('Flight SK123 delayed by 20 minutes.');
-      expect(lateUpdate?.session.instructions).toContain('without reciting credentials, secrets, or sensitive identifiers aloud');
+      expect(lateUpdate?.session.instructions).toContain('Flight SK123 delayed by 20 minutes and Totalkredit realkredit rate quote arrived.');
+      expect(lateUpdate?.session.instructions).toContain('authorized owner notes, priorities, mail, health and financial matters are eligible aloud');
+      expect(lateUpdate?.session.instructions).toContain('without reciting credentials, tokens, passwords, or OTP/verification codes aloud');
 
       // Re-firing with the exact same proactive context does NOT send a duplicate session.update
       const countAfterFirst = sessionUpdates(relay.upstreamEvents).length;
@@ -1722,7 +1723,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       await until(() => sessionUpdates(relay.upstreamEvents).length > countAfterFirst, 'cleared proactive mutable update');
       const clearedUpdate = sessionUpdates(relay.upstreamEvents).at(-1);
       expect(clearedUpdate?.session.audio).toBeUndefined();
-      expect(clearedUpdate?.session.instructions).not.toContain('Flight SK123 delayed by 20 minutes.');
+      expect(clearedUpdate?.session.instructions).not.toContain('Flight SK123 delayed by 20 minutes');
     });
   });
 
