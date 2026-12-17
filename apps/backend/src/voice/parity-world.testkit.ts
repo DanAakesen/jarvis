@@ -378,14 +378,75 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
   await new Promise<void>(resolve => upstream.once('listening', resolve));
   const upstreamUrl = `ws://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
 
+  interface PendingUtterance {
+    readonly trimmedText: string;
+    readonly sendAudio: () => void;
+    readonly sendSpeechBoundary: () => void;
+    readonly sendMai: () => void;
+    readonly sendToolCall?: () => void;
+  }
+  interface MaiSocketState {
+    sessionUpdated: boolean;
+    inFlight: {
+      stage: 'awaiting_append' | 'awaiting_commit' | 'awaiting_transcript_completed';
+      readonly utterance: PendingUtterance;
+    } | undefined;
+    readonly queued: PendingUtterance[];
+  }
   const maiUpstream = new WebSocketServer({ port: 0 });
   const maiSockets: WebSocket[] = [];
+  const maiStateBySocket = new WeakMap<WebSocket, MaiSocketState>();
+  const startNextUtterance = (state: MaiSocketState) => {
+    if (state.inFlight || state.queued.length === 0) return;
+    const utterance = state.queued.shift()!;
+    state.inFlight = { stage: 'awaiting_append', utterance };
+    utterance.sendAudio();
+  };
+  const completeTranscriptWait = (state: MaiSocketState) => {
+    if (state.inFlight?.stage !== 'awaiting_transcript_completed') return;
+    const { utterance } = state.inFlight;
+    state.inFlight = undefined;
+    utterance.sendToolCall?.();
+    startNextUtterance(state);
+  };
   maiUpstream.on('connection', (socket) => {
     maiSockets.push(socket);
+    const state: MaiSocketState = { sessionUpdated: false, inFlight: undefined, queued: [] };
+    maiStateBySocket.set(socket, state);
+    socket.on('close', () => {
+      state.inFlight = undefined;
+      state.queued.length = 0;
+    });
     socket.on('message', (data) => {
       const event = JSON.parse(data.toString()) as Record<string, unknown>;
       if (event.type === 'session.update') {
         socket.send(JSON.stringify({ type: 'session.updated', session: event.session }));
+        state.sessionUpdated = true;
+      } else if (event.type === 'input_audio_buffer.append') {
+        // On the real wire, GPT-Realtime cannot commit speech before the relay has received and forwarded audio to MAI.
+        if (state.inFlight?.stage === 'awaiting_append') {
+          state.inFlight.stage = 'awaiting_commit';
+          state.inFlight.utterance.sendSpeechBoundary();
+        }
+      } else if (event.type === 'input_audio_buffer.commit') {
+        // With turn_detection: null, MAI only emits committed + transcript completion after receiving input_audio_buffer.commit.
+        if (state.inFlight?.stage === 'awaiting_commit') {
+          const { utterance } = state.inFlight;
+          const waitForCompletion = Boolean(utterance.sendToolCall && utterance.trimmedText);
+          if (waitForCompletion) {
+            state.inFlight.stage = 'awaiting_transcript_completed';
+          } else {
+            state.inFlight = undefined;
+          }
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: 'input_audio_buffer.committed' }));
+            utterance.sendMai();
+          }
+          if (!waitForCompletion) {
+            utterance.sendToolCall?.();
+            startNextUtterance(state);
+          }
+        }
       }
     });
     socket.send(JSON.stringify({ type: 'session.created', session: { id: 'mai-parity-session' } }));
@@ -475,12 +536,25 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
     await until(
       () => received.some(event => event.type === 'jarvis.session.ready') &&
         upstreamSockets.length === before + 1 &&
-        maiSockets.length === beforeMai + 1,
+        maiSockets.length === beforeMai + 1 &&
+        maiStateBySocket.get(maiSockets[beforeMai]!)?.sessionUpdated === true,
       'GPT-Realtime 2.1 + MAI relay readiness',
     );
     browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
     const socket = upstreamSockets[before]!;
     const maiSocket = maiSockets[beforeMai]!;
+    const maiState = maiStateBySocket.get(maiSocket)!;
+    browser.on('message', (data) => {
+      if (maiState.inFlight?.stage !== 'awaiting_transcript_completed') return;
+      const event = JSON.parse(data.toString()) as Record<string, unknown>;
+      if (event.type === 'jarvis.voice.input_transcript.completed' && event.transcript === maiState.inFlight.utterance.trimmedText) {
+        completeTranscriptWait(maiState);
+      }
+    });
+    browser.on('close', () => {
+      maiState.inFlight = undefined;
+      maiState.queued.length = 0;
+    });
     const ready = received.find(event => event.type === 'jarvis.session.ready')!;
     const delegationIds: string[] = [];
     return {
@@ -506,11 +580,8 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
         if (sayOptions.delegate !== false) delegationIds.push(`${id}-d`);
         const words = text.split(/(?<= )/u);
         const size = Math.max(1, Math.ceil(words.length / 3));
-        browser.send(JSON.stringify({
-          type: 'jarvis.voice.input_audio.append',
-          audio: Buffer.alloc(320, 7).toString('base64'),
-        }));
-        const realtimeEvents: Array<Record<string, unknown>> = [
+        const audio = Buffer.alloc(320, 7).toString('base64');
+        const speechBoundaryEvents: Array<Record<string, unknown>> = [
           { type: 'input_audio_buffer.speech_started', event_id: `${id}-start`, item_id: itemId },
           { type: 'input_audio_buffer.committed', event_id: `${id}-commit`, item_id: itemId },
         ];
@@ -530,28 +601,54 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
           transcript: text,
         });
         // Without a tool call the words are only heard: GPT-Realtime 2.1 did not invoke `ask_jarvis`.
-        if (sayOptions.delegate !== false) {
-          realtimeEvents.push({
-            type: 'response.done',
-            event_id: `${id}-call`,
-            response: {
-              id: `${id}-resp`,
-              status: 'completed',
-              output: [{
-                type: 'function_call',
-                call_id: `${id}-d`,
-                name: 'ask_jarvis',
-                arguments: JSON.stringify({ request: text }),
-              }],
-            },
-          });
-        }
-        const dispatch = () => {
-          for (const event of realtimeEvents) socket.send(JSON.stringify(event));
+        const toolCallEvent: Record<string, unknown> | undefined = sayOptions.delegate === false
+          ? undefined
+          : {
+              type: 'response.done',
+              event_id: `${id}-call`,
+              response: {
+                id: `${id}-resp`,
+                status: 'completed',
+                output: [{
+                  type: 'function_call',
+                  call_id: `${id}-d`,
+                  name: 'ask_jarvis',
+                  arguments: JSON.stringify({ request: text }),
+                }],
+              },
+            };
+        const sendSpeechBoundary = () => {
+          if (socket.readyState !== WebSocket.OPEN) return;
+          for (const event of speechBoundaryEvents) socket.send(JSON.stringify(event));
+        };
+        const sendToolCall = toolCallEvent
+          ? () => {
+              if (socket.readyState !== WebSocket.OPEN) return;
+              socket.send(JSON.stringify(toolCallEvent));
+            }
+          : undefined;
+        const sendMai = () => {
+          if (maiSocket.readyState !== WebSocket.OPEN) return;
           for (const event of maiEvents) maiSocket.send(JSON.stringify(event));
         };
-        dispatch();
-        return { replay: dispatch };
+        maiState.queued.push({
+          trimmedText: text.trim(),
+          sendAudio: () => {
+            if (browser.readyState !== WebSocket.OPEN) return;
+            browser.send(JSON.stringify({ type: 'jarvis.voice.input_audio.append', audio }));
+          },
+          sendSpeechBoundary,
+          sendMai,
+          ...(sendToolCall ? { sendToolCall } : {}),
+        });
+        startNextUtterance(maiState);
+        return {
+          replay() {
+            sendSpeechBoundary();
+            sendToolCall?.();
+            sendMai();
+          },
+        };
       },
       delegations: () => [...delegationIds],
       lastCommentaryAt: () => commentaryAt,
