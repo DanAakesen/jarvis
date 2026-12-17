@@ -438,10 +438,30 @@ export interface ModelDeployment {
   capabilities: ModelCapability[];
   reasoningEfforts: ReasoningEffort[];
 }
+export interface CodexModelOption {
+  id: string;
+  name?: string;
+  defaultReasoningEffort?: string;
+  reasoningEfforts: string[];
+}
+export interface CodexModelCatalogue {
+  source: 'runner';
+  codexCliVersion: string;
+  codexAcpVersion?: string;
+  generatedAt?: string;
+  publishedAt?: string;
+  runnerDigest?: string;
+  models: CodexModelOption[];
+}
+export function isCodexModelId(value: unknown): value is string;
+export function isCodexReasoningEffort(value: unknown): value is string;
+export function isCodexModelCatalogue(value: unknown): value is CodexModelCatalogue;
 export interface ModelCatalogue {
   source: 'arm' | 'fallback';
   deployments: ModelDeployment[];
   reason?: string;
+  codex?: CodexModelCatalogue;
+  codexReason?: string;
 }
 export function isModelCatalogue(value: unknown): value is ModelCatalogue;
 export const generatedViewRenderers: readonly [

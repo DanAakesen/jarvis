@@ -13,6 +13,9 @@ import { safeError, workerInspection } from './diagnostics.mjs';
 const [configurationPath, evidencePath] = process.argv.slice(2);
 const config = JSON.parse(await readFile(configurationPath, 'utf8'));
 if (!/^stjfqa[0-9]+$/u.test(config.storage)) throw new Error('Temporary qualification storage required');
+if (!/^[a-f0-9]{64}$/u.test(config.codexModelsDigest ?? '')) {
+  throw new Error('Qualified worker Codex model catalogue digest required');
+}
 const credential = new AzureCliCredential();
 const storage = new BlobServiceClient(`https://${config.storage}.blob.core.windows.net`, credential);
 const client = new SandboxGroupClient(credential, endpointForRegion('swedencentral'), config.subscription,
@@ -105,11 +108,15 @@ try {
       if (result.status !== 'ok' || ![result.disk_total_bytes, result.disk_free_bytes].every(Number.isSafeInteger) || result.disk_total_bytes < 128 * 1024 ** 3 || result.disk_free_bytes < 128 * 1024 ** 3 || result.credentialsAccessible !== true) {
         throw new Error('Worker disk/credential probe failed');
       }
+      if (result.codex_models_digest !== config.codexModelsDigest) {
+        throw new Error('Worker Codex model catalogue digest mismatch');
+      }
       record.workspaceBytes = result.disk_total_bytes;
       record.freeBytes = result.disk_free_bytes;
       return true;
     }, 90, 'worker probe');
   }));
+  evidence.codexModelsDigest = config.codexModelsDigest;
   evidence.workerProbePassed = true;
   stage = 'overlapping-execution';
   const boxes = await Promise.all(evidence.sessions.map((s) => sandboxFor(s.session)));

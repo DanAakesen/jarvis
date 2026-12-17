@@ -58,11 +58,21 @@ const liveDeployments: readonly ModelDeployment[] = [
   },
 ];
 
-/** The live Foundry catalogue (source `arm`), which the deployment tool changes. */
+/** The live Foundry + runner Codex catalogue fixture, which the deployment tool changes. */
 export function createModelCatalogueFake(): ModelCatalogueReader {
   const deployments: ModelDeployment[] = structuredClone([...liveDeployments]);
+  const codex = {
+    source: 'runner' as const,
+    codexCliVersion: '0.177.3',
+    codexAcpVersion: '2.12.1',
+    models: [
+      { id: 'gpt-6.2-sol', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'], defaultReasoningEffort: 'medium' },
+      { id: 'gpt-6.2-astra', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'], defaultReasoningEffort: 'medium' },
+      { id: 'gpt-6.3-astra', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'], defaultReasoningEffort: 'medium' },
+    ],
+  };
   return {
-    read: async () => ({ source: 'arm', deployments: structuredClone(deployments) }),
+    read: async () => ({ source: 'arm', deployments: structuredClone(deployments), codex: structuredClone(codex) }),
     invalidate() {},
     // The deployment client below reads and writes this list.
     deployments,

@@ -881,3 +881,288 @@ describe('Factory task issueLabels enrichment', () => {
   });
 });
 
+describe('POST /factory/tasks modelOverride and reasoningOverride validation', () => {
+  async function createSubmitApp(options: {
+    codexModels?: Array<{ id: string; reasoningEfforts: string[]; defaultReasoningEffort?: string }>;
+    projectDefaultAgent?: 'codex' | 'copilot';
+    configuredCodexModel?: string;
+    projectActive?: boolean;
+  } = {}) {
+    const app = Fastify();
+    const state = {
+      codexModels: options.codexModels,
+      projectActive: options.projectActive ?? true,
+    };
+    const submissions = new Map<string, { fingerprint: string; statusCode: number | null; response: unknown }>();
+    const readCreation = vi.fn(async (submissionId: string) => {
+      const existing = submissions.get(submissionId);
+      if (!existing) return null;
+      return {
+        kind: 'existing' as const,
+        fingerprint: existing.fingerprint,
+        statusCode: existing.statusCode,
+        response: existing.response,
+      };
+    });
+    const claimCreation = vi.fn(async (submissionId: string, fingerprint: string) => {
+      const existing = submissions.get(submissionId);
+      if (!existing) {
+        submissions.set(submissionId, { fingerprint, statusCode: null, response: null });
+        return { kind: 'claimed' as const };
+      }
+      return {
+        kind: 'existing' as const,
+        fingerprint: existing.fingerprint,
+        statusCode: existing.statusCode,
+        response: existing.response,
+      };
+    });
+    const completeCreation = vi.fn(async (submissionId: string, statusCode: number, response: unknown) => {
+      const existing = submissions.get(submissionId);
+      if (existing) {
+        existing.statusCode = statusCode;
+        existing.response = response;
+      }
+    });
+    const createTask = vi.fn(async (input: Record<string, unknown>) => ({
+      id: '90',
+      projectId: input.projectId,
+      issueNumber: 55,
+      title: input.title,
+      request: input.request,
+      state: 'Ready',
+      agent: input.agent ?? options.projectDefaultAgent ?? 'codex',
+      modelOverride: input.modelOverride ?? null,
+      reasoningOverride: input.reasoningOverride ?? null,
+    }));
+    const createIssue = vi.fn(async () => ({ number: 55, url: 'https://github.com/acme/app/issues/55' }));
+
+    Object.assign(app, {
+      taskStore: {
+        readCreation,
+        claimCreation,
+        completeCreation,
+        create: createTask,
+      },
+      projectStore: {
+        list: vi.fn(async () => [{
+          id: '2',
+          name: 'App',
+          repo: 'acme/app',
+          default_branch: 'main',
+          default_agent: options.projectDefaultAgent ?? 'codex',
+          active: state.projectActive,
+        }]),
+      },
+      githubIssueClient: { createIssue },
+      settingsStore: {
+        read: async () => (options.configuredCodexModel
+          ? { 'roles.codex.model': JSON.stringify(options.configuredCodexModel) }
+          : {}),
+        write: async () => {},
+      },
+      codexModelCatalogue: {
+        read: async () => (state.codexModels
+          ? {
+            codex: {
+              source: 'runner' as const,
+              codexCliVersion: '0.177.3',
+              models: state.codexModels,
+            },
+          }
+          : { codexReason: 'unavailable' }),
+      },
+      modelCatalogue: {
+        read: async () => ({
+          source: 'fallback' as const,
+          deployments: [],
+        }),
+      },
+    });
+    await factoryModule.registerRoutes!(app);
+    await app.ready();
+    return { app, state, readCreation, claimCreation, completeCreation, createTask, createIssue };
+  }
+
+  const basePayload = {
+    projectId: '2',
+    submissionId: '11111111-1111-4111-8111-111111111111',
+    title: 'Add model validation',
+    request: 'Validate Factory model overrides on task creation.',
+  };
+
+  it('accepts discovered Codex models, explicit task-only 6.2 Astra, future models/efforts, and Copilot explicit overrides', async () => {
+    const { app, createTask, createIssue } = await createSubmitApp({
+      codexModels: [
+        { id: 'gpt-6.2-sol', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'], defaultReasoningEffort: 'medium' },
+        { id: 'gpt-6.2-astra', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'], defaultReasoningEffort: 'medium' },
+        { id: 'gpt-9-future', reasoningEfforts: ['medium', 'ultra'], defaultReasoningEffort: 'ultra' },
+      ],
+      configuredCodexModel: 'gpt-9-future',
+    });
+
+    try {
+      const astra = await app.inject({
+        method: 'POST',
+        url: '/factory/tasks',
+        payload: { ...basePayload, agent: 'codex', modelOverride: 'gpt-6.2-astra', reasoningOverride: 'high' },
+      });
+      expect(astra.statusCode).toBe(201);
+      expect(createTask).toHaveBeenLastCalledWith(expect.objectContaining({
+        agent: 'codex',
+        modelOverride: 'gpt-6.2-astra',
+        reasoningOverride: 'high',
+      }));
+
+      const future = await app.inject({
+        method: 'POST',
+        url: '/factory/tasks',
+        payload: {
+          ...basePayload,
+          submissionId: '22222222-2222-4222-8222-222222222222',
+          agent: 'codex',
+          modelOverride: 'gpt-9-future',
+          reasoningOverride: 'ultra',
+        },
+      });
+      expect(future.statusCode).toBe(201);
+
+      // Omitted agent + omitted modelOverride resolves project default agent and configured Codex model's efforts.
+      const implicitDefault = await app.inject({
+        method: 'POST',
+        url: '/factory/tasks',
+        payload: {
+          ...basePayload,
+          submissionId: '33333333-3333-4333-8333-333333333333',
+          reasoningOverride: 'ultra',
+        },
+      });
+      expect(implicitDefault.statusCode).toBe(201);
+
+      const copilotAstra = await app.inject({
+        method: 'POST',
+        url: '/factory/tasks',
+        payload: {
+          ...basePayload,
+          submissionId: '44444444-4444-4444-8444-444444444444',
+          agent: 'copilot',
+          modelOverride: 'gpt-6.2-astra',
+          reasoningOverride: 'high',
+        },
+      });
+      expect(copilotAstra.statusCode).toBe(201);
+      expect(createIssue).toHaveBeenCalledTimes(4);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('rejects unadvertised models, unsupported efforts, and missing Codex catalogue before claiming or writing GitHub', async () => {
+    const { app, claimCreation, createIssue } = await createSubmitApp({
+      codexModels: [
+        { id: 'gpt-6.2-sol', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'], defaultReasoningEffort: 'medium' },
+        { id: 'gpt-9-future', reasoningEfforts: ['medium', 'ultra'], defaultReasoningEffort: 'ultra' },
+      ],
+    });
+
+    try {
+      const unadvertised = await app.inject({
+        method: 'POST',
+        url: '/factory/tasks',
+        payload: { ...basePayload, agent: 'codex', modelOverride: 'gpt-6.3-astra' },
+      });
+      expect(unadvertised.statusCode).toBe(400);
+      expect(unadvertised.json().error).toContain('Unsupported codex model');
+
+      const unsupportedNone = await app.inject({
+        method: 'POST',
+        url: '/factory/tasks',
+        payload: { ...basePayload, agent: 'codex', modelOverride: 'gpt-6.2-sol', reasoningOverride: 'none' },
+      });
+      expect(unsupportedNone.statusCode).toBe(400);
+
+      const unsupportedMinimal = await app.inject({
+        method: 'POST',
+        url: '/factory/tasks',
+        payload: { ...basePayload, agent: 'codex', modelOverride: 'gpt-6.2-sol', reasoningOverride: 'minimal' },
+      });
+      expect(unsupportedMinimal.statusCode).toBe(400);
+
+      const unsupportedPerModel = await app.inject({
+        method: 'POST',
+        url: '/factory/tasks',
+        payload: { ...basePayload, agent: 'codex', modelOverride: 'gpt-9-future', reasoningOverride: 'low' },
+      });
+      expect(unsupportedPerModel.statusCode).toBe(400);
+
+      const badCopilotEffort = await app.inject({
+        method: 'POST',
+        url: '/factory/tasks',
+        payload: { ...basePayload, agent: 'copilot', modelOverride: 'gpt-6.2-astra', reasoningOverride: 'xhigh' },
+      });
+      expect(badCopilotEffort.statusCode).toBe(400);
+
+      expect(claimCreation).not.toHaveBeenCalled();
+      expect(createIssue).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+
+    const noCodex = await createSubmitApp();
+    try {
+      const missingCatalogue = await noCodex.app.inject({
+        method: 'POST',
+        url: '/factory/tasks',
+        payload: { ...basePayload, agent: 'codex', modelOverride: 'gpt-6.2-sol' },
+      });
+      expect(missingCatalogue.statusCode).toBe(400);
+      expect(noCodex.claimCreation).not.toHaveBeenCalled();
+      expect(noCodex.createIssue).not.toHaveBeenCalled();
+    } finally {
+      await noCodex.app.close();
+    }
+  });
+
+  it('replays identical submissions even after Codex outage or project deactivation and returns 409 on fingerprint mismatch', async () => {
+    const { app, state, claimCreation, createIssue } = await createSubmitApp({
+      codexModels: [
+        { id: 'gpt-6.2-sol', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'], defaultReasoningEffort: 'medium' },
+      ],
+    });
+    const payload = {
+      ...basePayload,
+      submissionId: '55555555-5555-4555-8555-555555555555',
+      agent: 'codex' as const,
+      modelOverride: 'gpt-6.2-sol',
+      reasoningOverride: 'high',
+    };
+    try {
+      const first = await app.inject({ method: 'POST', url: '/factory/tasks', payload });
+      expect(first.statusCode).toBe(201);
+      expect(claimCreation).toHaveBeenCalledTimes(1);
+      expect(createIssue).toHaveBeenCalledTimes(1);
+
+      // Simulate runner metadata outage and project deactivation before client retry.
+      state.codexModels = undefined;
+      state.projectActive = false;
+
+      const replay = await app.inject({ method: 'POST', url: '/factory/tasks', payload });
+      expect(replay.statusCode).toBe(201);
+      expect(replay.json()).toEqual(first.json());
+      expect(claimCreation).toHaveBeenCalledTimes(1);
+      expect(createIssue).toHaveBeenCalledTimes(1);
+
+      // Same submissionId with altered payload returns 409 even during outage.
+      const conflict = await app.inject({
+        method: 'POST',
+        url: '/factory/tasks',
+        payload: { ...payload, modelOverride: 'gpt-9-other' },
+      });
+      expect(conflict.statusCode).toBe(409);
+      expect(claimCreation).toHaveBeenCalledTimes(1);
+      expect(createIssue).toHaveBeenCalledTimes(1);
+    } finally {
+      await app.close();
+    }
+  });
+});

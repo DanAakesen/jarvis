@@ -29,17 +29,23 @@ live in `tools/package.json` and `tools/package-lock.json`.
 | Python | 3.12.14 |
 | Node | 22.23.3 |
 | Copilot CLI | 1.0.91 |
-| Codex CLI | 0.172.0 |
-| Codex ACP adapter | 2.12.1 (embedded Codex 0.172.0) |
+| Codex CLI | 0.177.3 (official GitHub release `rust-v0.177.3` npm tarballs) |
+| Codex ACP adapter | 2.12.1 (overridden to Codex 0.177.3) |
 | GitHub CLI | 2.98.0 |
 | PowerShell | 7 (Microsoft Debian package) |
 | .NET SDK (separate image) | 8.0.419 |
 
 The aggregate `CI` workflow runs runner lint and tests in its Python job and calls
 `runner-ci.yml` for both image builds, packaged CLI checks, and an
-HTTP smoke request against the container's OpenAPI route. The offline ACP check
-opens a session with the packaged adapter and verifies both Factory models and
-high reasoning. Run it against any built runner image from the repository root:
+HTTP smoke request against the container's OpenAPI route. During the image build,
+`runner/tools/discover-codex-models.mjs` runs `codex debug models --bundled`
+offline, filters to visible API-supported models (`visibility === "list"` and
+`supported_in_api === true`), intersects them with the offline `@agentclientprotocol/codex-acp`
+session configuration options (`session/new` + `session/set_config_option`), and writes
+the verified catalogue to `/opt/cli/codex-models.json`. The offline ACP check
+verifies `/opt/cli/codex-models.json` against the packaged adapter (`codex-acp`) for
+every advertised model and reasoning effort. Run it against any built runner image
+from the repository root:
 
 ```sh
 docker run --rm --network none -i -w /opt/cli "$RUNNER_IMAGE" node --input-type=module < runner/tools/check-codex-acp.mjs
@@ -71,8 +77,9 @@ values, or general task results. Pause uses ACP cancellation; a later turn
 reloads the persisted ACP session.
 The backend passes the effective model and reasoning selected from the task
 override or settings default; `default` or an omitted value leaves the provider
-setting unchanged. Codex `none` is passed as an explicit effort, while Copilot
-`none` omits the CLI flag. The dispatcher owns settings resolution. Copilot
+setting unchanged. Copilot `none` omits the CLI flag, while Codex passes only
+reasoning efforts advertised by the active runner catalogue. The dispatcher owns
+settings resolution. Copilot
 receives `--model` and `--reasoning-effort` when specified. Codex uses ACP
 config options `model` and `reasoning_effort`; the runner validates supported
 reasoning values and persists the choices with session metadata so
@@ -284,11 +291,19 @@ workflow and on manual dispatch, with the bootstrap OIDC identity. It queues und
 `jarvis-production-deploy`, the concurrency group that `deploy.yml`
 (infrastructure and backend) also uses. It builds both images with `docker build`
 on the GitHub runner (`runner/Dockerfile`, then `runner/Dockerfile.dotnet` on top of
-that base image) and pushes them to ACR. `runner/scripts/deploy.py` then checks
+that base image), extracts `/opt/cli/codex-models.json` from the built base image,
+and pushes both images to ACR. `runner/scripts/deploy.py` then checks
 their manifests, deploys immutable digest references, selects the active
 Invocations version, grants each dedicated agent identity secret-specific read
 access and write access only to `codex-login`, then probes both providers from
-a session it deletes in `finally`. Existing resources, credentials, and task
+a session it deletes in `finally` — verifying that every deployed runner variant
+reports the exact `codex_models_digest` of the extracted catalogue. Only after all
+four runner variants pass their probes does `deploy.py` ensure the private
+`runner-metadata` container via ARM (`--public-access off`, so first publication
+succeeds regardless of whether Deploy or Runner deploy runs first), grant
+container-scoped `Storage Blob Data Contributor` on `runner-metadata` only, and
+publish the verified `codex-models.json` blob via the shared `runner/scripts/codex_models.py` helper (preventing mixed-version rollouts
+from advertising unselectable Codex models or efforts; the inactive managed Factory sandbox workflow `.github/workflows/factory-runtime.yml` uses the same helper to verify `codex_models_digest` across all five workers during qualification and publish `sandbox-codex-models.json` strictly before activation when `activate: true` is selected). Existing resources, credentials, and task
 sessions are not deleted. The deployment evidence artifact records each variant
 only after its identity probe passes; partial deployment is visible if a later
 variant fails. New versions apply to new sessions, not existing running tasks.

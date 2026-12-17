@@ -478,6 +478,22 @@ export function createTaskStore(
         .query<TaskRow>(`SELECT ${taskColumns} FROM dbo.tasks WHERE issue_delivery_id = @deliveryId;`);
       return recordset[0] ? toTask(recordset[0]) : null;
     },
+    async readCreation(submissionId) {
+      try {
+        const { recordset } = await databaseReadRequest(pool)
+          .input('submissionId', sql.UniqueIdentifier, submissionId)
+          .query<{ fingerprint: string; statusCode: number | null; response: string | null }>(
+            `SELECT fingerprint, status_code AS statusCode, response
+             FROM dbo.factory_task_submissions
+             WHERE submission_id = @submissionId;`);
+        const existing = recordset[0];
+        return existing
+          ? { kind: 'existing', ...existing, response: parsePayload(existing.response) }
+          : null;
+      } catch {
+        throw new Error('Task submission storage unavailable');
+      }
+    },
     async claimCreation(submissionId, fingerprint) {
       const transaction = new sql.Transaction(pool);
       await transaction.begin();

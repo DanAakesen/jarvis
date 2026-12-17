@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { advancedCodingModel } from '../core/model-catalog.js';
+import { advancedCodingModel, reasoningForModel, type ModelCatalogueReader } from '../core/model-catalog.js';
+import type { CodexCatalogueReader } from '../core/codex-model-catalog.js';
 import { defaultSettings, type SettingsStore } from '../core/settings.js';
 import type { GitHubDeliveryResult, TaskCompletionGate } from '../github/delivery.js';
 import {
@@ -78,6 +79,8 @@ export interface DispatcherOptions {
   onError?: (error: unknown) => void;
   onReconciliation?: (decision: TaskReconciliationDecision) => void;
   onStartFailure?: (failure: { taskId: string; reason: string }) => void;
+  modelCatalogue?: ModelCatalogueReader;
+  codexModelCatalogue?: CodexCatalogueReader;
   recoveryStore?: TaskRecoveryStore;
   workspaceFor?: (task: TaskRecord) => Promise<TaskWorkspace | null>;
   verifyDelivery?: (
@@ -183,6 +186,8 @@ export class TaskDispatcher implements TaskController {
   private readonly onError: (error: unknown) => void;
   private readonly onReconciliation: (decision: TaskReconciliationDecision) => void;
   private readonly onStartFailure: NonNullable<DispatcherOptions['onStartFailure']>;
+  private readonly modelCatalogue: ModelCatalogueReader | undefined;
+  private readonly codexModelCatalogue: CodexCatalogueReader | undefined;
   private readonly recoveryStore: TaskRecoveryStore | undefined;
   private readonly workspaceFor: DispatcherOptions['workspaceFor'];
   private readonly verifyDelivery: DispatcherOptions['verifyDelivery'];
@@ -215,6 +220,8 @@ export class TaskDispatcher implements TaskController {
     this.onError = options.onError ?? (() => {});
     this.onReconciliation = options.onReconciliation ?? (() => {});
     this.onStartFailure = options.onStartFailure ?? (() => {});
+    this.modelCatalogue = options.modelCatalogue;
+    this.codexModelCatalogue = options.codexModelCatalogue;
     this.recoveryStore = options.recoveryStore;
     this.workspaceFor = options.workspaceFor;
     this.verifyDelivery = options.verifyDelivery;
@@ -913,11 +920,27 @@ export class TaskDispatcher implements TaskController {
     const model = task.modelOverride && task.modelOverride !== 'default'
       ? task.modelOverride
       : jobDefaultModel;
-    const codexReasoning = configuredValue(
+    const rawCodexReasoning = configuredValue(
       stored['roles.codex.reasoning_effort'],
       configuredValue(stored['codex.reasoning_effort'], defaultSettings.codex.reasoning, maxSettingsReasoningLength),
       maxSettingsReasoningLength,
     );
+    let codexReasoning = rawCodexReasoning;
+    if (task.agent === 'codex' && task.reasoningOverride === null && codexReasoning !== 'default') {
+      let supported: readonly string[] = [];
+      if (this.codexModelCatalogue) {
+        const result = await this.codexModelCatalogue.read().catch(() => undefined);
+        supported = result?.codex?.models.find((entry) => entry.id === model)?.reasoningEfforts ?? [];
+      } else if (this.modelCatalogue) {
+        const catalogue = await this.modelCatalogue.read().catch(() => undefined);
+        supported = catalogue ? reasoningForModel(catalogue, 'codex', model) : [];
+      }
+      if (supported.length > 0) {
+        if (!supported.includes(codexReasoning)) codexReasoning = 'default';
+      } else if (codexReasoning === 'none' || codexReasoning === 'minimal') {
+        codexReasoning = 'default';
+      }
+    }
     const copilotReasoning = configuredValue(
       stored['roles.copilot.reasoning_effort'],
       'none',
