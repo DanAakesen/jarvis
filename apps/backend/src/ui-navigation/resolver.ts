@@ -1,9 +1,11 @@
 import {
+  isUiNavigationEditableField,
   uiNavigationCommands,
   uiNavigationLimits,
   uiNavigationRoutes,
   type UiNavigationCapability,
   type UiNavigationCommandAction as UiNavigationAction,
+  type UiNavigationEditableField,
   type UiNavigationRoute,
   type UiNavigationRowRef,
 } from '@jarvis/contracts';
@@ -25,7 +27,13 @@ export interface UiNavigationResolveInput {
   readonly view?: string;
   readonly draft?: {
     readonly field?: string;
+    readonly targetRef?: string;
     readonly text: string;
+    readonly expectedDraftRevision?: string;
+  };
+  readonly draftUndo?: {
+    readonly field?: string;
+    readonly targetRef?: string;
     readonly expectedDraftRevision?: string;
   };
 }
@@ -41,11 +49,18 @@ export interface UiNavigationResolvedCommand {
   readonly sort?: string;
   readonly view?: string;
   readonly draft?: {
-    readonly field: string;
+    readonly field: UiNavigationEditableField;
+    readonly targetRef?: string;
     readonly text: string;
     readonly mode: 'stage_only';
     readonly preserveUnsavedEdits: true;
+    readonly undoable: true;
     readonly expectedDraftRevision?: string;
+  };
+  readonly draftUndo?: {
+    readonly field: UiNavigationEditableField;
+    readonly targetRef?: string;
+    readonly expectedDraftRevision: string;
   };
   readonly decisionCalled: boolean;
 }
@@ -138,6 +153,12 @@ const DATA_QUESTION_PATTERN =
 
 const BACK_PATTERN = /\b(go\s+back|back|previous\s+screen|tilbage|gå\s+tilbage|forrige\s+side)\b/iu;
 
+const UNDO_DRAFT_PATTERN =
+  /\b(undo(?:\s+(?:that|this|the|my))?\s+draft|revert(?:\s+(?:that|this|the|my))?\s+draft|fortryd(?:\s+(?:det|dette|mit))?\s+(?:udkast|udkastet))\b/iu;
+
+const DRAFT_INTENT_GUARD_PATTERN =
+  /\b(?:draft|udkast|udkastet)\b/iu;
+
 const RANGE_PATTERNS: readonly { readonly range: string; readonly pattern: RegExp }[] = [
   { range: '7d', pattern: /\b(last\s+7\s+days|past\s+7\s+days|sidste\s+7\s+dage|7d)\b/iu },
   { range: '30d', pattern: /\b(last\s+30\s+days|past\s+30\s+days|sidste\s+30\s+dage|30d)\b/iu },
@@ -167,7 +188,23 @@ const FILTER_EXTRACT_PATTERN =
   /\b(?:filter(?:\s+(?:by|for|on|to))?|filtrer(?:\s+(?:efter|på|til))?)\s+["']?([^"'.,;!?]{1,120})["']?/iu;
 
 const DRAFT_EXTRACT_PATTERN =
-  /\b(?:fill(?:\s+in)?(?:\s+the)?\s+(?:draft|note|title|body|reply|field)|stage(?:\s+a)?\s+draft|draft\s+(?:saying|with)|skriv\s+udkast(?:\s+med)?|udfyld\s+(?:udkast|titel|felt)(?:\s+med)?)(?:\s*[:,-]\s*|\s+(?:with|saying|med)\s+|\s+)(.+)$/iu;
+  /\b(?:fill(?:\s+in)?(?:\s+the)?\s+(?:[\w-]+\s+)?(?:draft|note|notes|title|body|reply|priority|location|field)|stage(?:\s+a)?\s+draft|draft\s+(?:saying|with)|skriv\s+udkast(?:\s+med)?|udfyld\s+(?:[\w-]+\s+)?(?:udkast|titel|noter|brødtekst|prioritet|felt)(?:\s+med)?)(?:\s*[:,-]\s*|\s+(?:with|saying|med)\s+|\s+)(.+)$/iu;
+
+const DRAFT_FIELD_HINT_PATTERNS: readonly { readonly field: UiNavigationEditableField; readonly pattern: RegExp }[] = [
+  { field: 'priority_text', pattern: /\b(priority|p0|prioritet)\b/iu },
+  { field: 'note_title', pattern: /\b(note\s+title|notetitel|titel)\b/iu },
+  { field: 'note_body', pattern: /\b(note\s+body|brødtekst|body)\b/iu },
+  { field: 'task_title', pattern: /\b(task\s+title|opgavetitel)\b/iu },
+  { field: 'task_notes', pattern: /\b(task\s+notes?|opgavenoter?)\b/iu },
+  { field: 'calendar_title', pattern: /\b(event\s+title|calendar\s+title|kalendertitel)\b/iu },
+  { field: 'calendar_location', pattern: /\b(location|sted|lokation)\b/iu },
+  { field: 'calendar_notes', pattern: /\b(calendar\s+notes?|event\s+notes?|kalendernoter?)\b/iu },
+  { field: 'reminder_title', pattern: /\b(reminder\s+title|påmindelsestitel)\b/iu },
+  { field: 'reminder_notes', pattern: /\b(reminder\s+notes?|påmindelsesnoter?)\b/iu },
+  { field: 'outreach_feedback_note', pattern: /\b(feedback|outreach)\b/iu },
+  { field: 'factory_merge_rules', pattern: /\b(merge\s+rules?|fletteregler)\b/iu },
+  { field: 'reply_draft', pattern: /\b(reply|svar)\b/iu },
+];
 
 function isKnownRoute(value: string): value is UiNavigationRoute {
   return (uiNavigationRoutes as readonly string[]).includes(value);
@@ -338,13 +375,19 @@ export async function resolveUiNavigationIntent(
       return { kind: 'command', action: 'set_view', view, decisionCalled: false };
     }
     if (input.action === 'fill_draft') {
-      return resolveStructuredDraft(input.draft, snapshot);
+      return resolveStructuredDraft(input.draft, capability, snapshot);
+    }
+    if (input.action === 'undo_draft') {
+      return resolveUndoDraft(input.draftUndo, capability, snapshot);
     }
   }
 
-  // 2. Stage-only draft field supplied without explicit action (0 Decision calls — NEVER send draft text to Decision).
+  // 2. Structured draft or undo payloads supplied without explicit action (0 Decision calls — NEVER send draft text to Decision).
   if (input.draft) {
-    return resolveStructuredDraft(input.draft, snapshot);
+    return resolveStructuredDraft(input.draft, capability, snapshot);
+  }
+  if (input.draftUndo) {
+    return resolveUndoDraft(input.draftUndo, capability, snapshot);
   }
 
   const requestText = input.request?.trim() ?? '';
@@ -352,19 +395,28 @@ export async function resolveUiNavigationIntent(
     return { kind: 'ambiguous', reason: 'empty_request', decisionCalled: false };
   }
 
-  // 3. Stage-only draft extraction from natural language (0 Decision calls — NEVER send draft text to Decision).
-  const draftMatch = DRAFT_EXTRACT_PATTERN.exec(requestText);
-  if (draftMatch?.[1]) {
-    if (PERSISTENT_MUTATION_PATTERN.test(requestText)) {
-      return { kind: 'defer_to_pi', reason: 'persistent_write_must_use_pi', decisionCalled: false };
-    }
-    return resolveStructuredDraft({ text: draftMatch[1].trim() }, snapshot);
+  // 3. Explicit local draft undo (0 Decision calls).
+  if (UNDO_DRAFT_PATTERN.test(requestText)) {
+    return resolveUndoDraft(undefined, capability, snapshot);
   }
 
-  // 4. Data questions and persistent writes defer immediately to PI with 0 Decision calls.
+  // 4. Persistent writes ("save that", "save the draft", "gem det", "submit", "send", "delete") ALWAYS defer to PI with 0 Decision calls.
   if (PERSISTENT_MUTATION_PATTERN.test(requestText)) {
     return { kind: 'defer_to_pi', reason: 'persistent_write_must_use_pi', decisionCalled: false };
   }
+
+  // 5. Stage-only draft extraction from natural language (0 Decision calls — NEVER send draft text to Decision).
+  const draftMatch = DRAFT_EXTRACT_PATTERN.exec(requestText);
+  if (draftMatch?.[1]) {
+    return resolveStructuredDraft({ text: draftMatch[1].trim() }, capability, snapshot, requestText);
+  }
+
+  // 6. Hard privacy guard: never send any draft-related utterance to Decision even when ambiguous.
+  if (DRAFT_INTENT_GUARD_PATTERN.test(requestText)) {
+    return { kind: 'ambiguous', reason: 'draft_request_ambiguous', decisionCalled: false };
+  }
+
+  // 7. Data questions defer immediately to PI with 0 Decision calls.
   if (DATA_QUESTION_PATTERN.test(requestText) && !/\b(show|open|go to|vis|åbn|gå til)\b/iu.test(requestText)) {
     return { kind: 'defer_to_pi', reason: 'data_question_must_use_pi', decisionCalled: false };
   }
@@ -557,23 +609,56 @@ export async function resolveUiNavigationIntent(
 }
 
 function resolveStructuredDraft(
-  draft: { readonly field?: string; readonly text: string; readonly expectedDraftRevision?: string } | undefined,
+  draft: {
+    readonly field?: string;
+    readonly targetRef?: string;
+    readonly text: string;
+    readonly expectedDraftRevision?: string;
+  } | undefined,
+  capability: UiNavigationCapability,
   snapshot: UiNavigationStoredSnapshot,
+  requestText?: string,
 ): UiNavigationResolution {
+  if (!capability.supportedCommands.includes('fill_draft') || !capability.supportedEditableFields?.length) {
+    return { kind: 'unsupported', reason: 'fill_draft_not_supported', decisionCalled: false };
+  }
+  if (!snapshot.allowedCommands.includes('fill_draft')) {
+    return { kind: 'unsupported', reason: 'fill_draft_not_allowed_on_view', decisionCalled: false };
+  }
   if (!draft || typeof draft.text !== 'string' || draft.text.trim().length === 0) {
     return { kind: 'ambiguous', reason: 'empty_draft_text', decisionCalled: false };
   }
   if (draft.text.length > uiNavigationLimits.maxDraftChars) {
     return { kind: 'unsupported', reason: 'draft_too_long', decisionCalled: false };
   }
-  const editable = snapshot.editableFields ?? [];
+
+  const supportedSet = new Set<UiNavigationEditableField>(capability.supportedEditableFields);
+  const editable = (snapshot.editableFields ?? []).filter(
+    (candidate): candidate is UiNavigationEditableField =>
+      isUiNavigationEditableField(candidate) && supportedSet.has(candidate),
+  );
   if (editable.length === 0) {
     return { kind: 'unsupported', reason: 'no_editable_fields_on_view', decisionCalled: false };
   }
-  let field = draft.field?.trim();
-  if (!field) {
-    if (editable.length === 1) {
-      field = editable[0]!;
+
+  const requestedField = draft.field?.trim();
+  let field: UiNavigationEditableField | undefined;
+  if (requestedField) {
+    if (!isUiNavigationEditableField(requestedField) || !supportedSet.has(requestedField) || !editable.includes(requestedField)) {
+      return { kind: 'unsupported', reason: 'field_not_editable', decisionCalled: false };
+    }
+    field = requestedField;
+  } else if (editable.length === 1) {
+    field = editable[0]!;
+  } else {
+    // Try deterministic EN/DA field hint matching against the allowlisted editable fields (0 Decision calls).
+    const hinted = requestText
+      ? DRAFT_FIELD_HINT_PATTERNS
+          .filter((entry) => editable.includes(entry.field) && entry.pattern.test(requestText))
+          .map((entry) => entry.field)
+      : [];
+    if (hinted.length === 1) {
+      field = hinted[0]!;
     } else if (snapshot.draftState && editable.includes(snapshot.draftState.field)) {
       field = snapshot.draftState.field;
     } else {
@@ -585,20 +670,69 @@ function resolveStructuredDraft(
       };
     }
   }
-  if (!editable.includes(field)) {
-    return { kind: 'unsupported', reason: 'field_not_editable', decisionCalled: false };
-  }
+
+  const targetRef = draft.targetRef?.trim() ||
+    (snapshot.draftState?.field === field ? snapshot.draftState.targetRef : undefined) ||
+    snapshot.activeSelection?.ref;
+
   const expectedDraftRevision = draft.expectedDraftRevision ??
     (snapshot.draftState?.field === field ? snapshot.draftState.revision : undefined);
+
   return {
     kind: 'command',
     action: 'fill_draft',
     draft: {
       field,
+      ...(targetRef ? { targetRef } : {}),
       text: draft.text,
       mode: 'stage_only',
       preserveUnsavedEdits: true,
+      undoable: true,
       ...(expectedDraftRevision ? { expectedDraftRevision } : {}),
+    },
+    decisionCalled: false,
+  };
+}
+
+function resolveUndoDraft(
+  draftUndo: {
+    readonly field?: string;
+    readonly targetRef?: string;
+    readonly expectedDraftRevision?: string;
+  } | undefined,
+  capability: UiNavigationCapability,
+  snapshot: UiNavigationStoredSnapshot,
+): UiNavigationResolution {
+  if (!capability.supportedCommands.includes('undo_draft') || !capability.supportedEditableFields?.length) {
+    return { kind: 'unsupported', reason: 'undo_draft_not_supported', decisionCalled: false };
+  }
+  if (!snapshot.allowedCommands.includes('undo_draft')) {
+    return { kind: 'unsupported', reason: 'undo_draft_not_allowed_on_view', decisionCalled: false };
+  }
+  const activeDraft = snapshot.draftState;
+  if (!activeDraft) {
+    return { kind: 'ambiguous', reason: 'no_active_draft_to_undo', decisionCalled: false };
+  }
+  if (activeDraft.canUndo === false) {
+    return { kind: 'unsupported', reason: 'draft_undo_unavailable', decisionCalled: false };
+  }
+  const supportedSet = new Set<UiNavigationEditableField>(capability.supportedEditableFields);
+  const requestedField = draftUndo?.field?.trim();
+  const field: UiNavigationEditableField | undefined = requestedField
+    ? (isUiNavigationEditableField(requestedField) ? requestedField : undefined)
+    : activeDraft.field;
+  if (!field || !supportedSet.has(field) || field !== activeDraft.field) {
+    return { kind: 'unsupported', reason: 'draft_undo_field_mismatch', decisionCalled: false };
+  }
+  const targetRef = draftUndo?.targetRef?.trim() || activeDraft.targetRef || snapshot.activeSelection?.ref;
+  const expectedDraftRevision = draftUndo?.expectedDraftRevision?.trim() || activeDraft.revision;
+  return {
+    kind: 'command',
+    action: 'undo_draft',
+    draftUndo: {
+      field,
+      ...(targetRef ? { targetRef } : {}),
+      expectedDraftRevision,
     },
     decisionCalled: false,
   };

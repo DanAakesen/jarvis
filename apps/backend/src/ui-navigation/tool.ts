@@ -1,8 +1,10 @@
 import {
   uiNavigationCommands,
+  uiNavigationEditableFields,
   uiNavigationLimits,
   uiNavigationRoutes,
   type UiNavigationCommandAction as UiNavigationAction,
+  type UiNavigationDraftStatus,
   type UiNavigationRoute,
 } from '@jarvis/contracts';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -38,7 +40,9 @@ export interface UiNavigationToolResult {
   readonly targetRef?: string;
   readonly activeRoute?: UiNavigationRoute;
   readonly nextRevision?: string;
-  readonly draftStatus?: 'draft_filled' | 'unchanged';
+  readonly draftStatus?: UiNavigationDraftStatus;
+  readonly draftRevision?: string;
+  readonly canUndo?: boolean;
   readonly saved: false;
   readonly reason?: string;
   readonly candidates?: readonly string[];
@@ -163,6 +167,7 @@ export async function executeUiNavigationToolRequest(
       ...(resolved.sort ? { sort: resolved.sort } : {}),
       ...(resolved.view ? { view: resolved.view } : {}),
       ...(resolved.draft ? { draft: resolved.draft } : {}),
+      ...(resolved.draftUndo ? { draftUndo: resolved.draftUndo } : {}),
       decisionCalled: resolved.decisionCalled,
     },
     signal,
@@ -172,6 +177,7 @@ export async function executeUiNavigationToolRequest(
 function parseResolveInput(raw: unknown): UiNavigationResolveInput {
   if (!isObject(raw)) return {};
   const draftRaw = isObject(raw.draft) ? raw.draft : undefined;
+  const draftUndoRaw = isObject(raw.draftUndo) ? raw.draftUndo : undefined;
   return {
     ...(typeof raw.request === 'string' ? { request: raw.request } : {}),
     ...(typeof raw.action === 'string' && (uiNavigationCommands as readonly string[]).includes(raw.action)
@@ -190,9 +196,21 @@ function parseResolveInput(raw: unknown): UiNavigationResolveInput {
       ? {
           draft: {
             ...(typeof draftRaw.field === 'string' ? { field: draftRaw.field } : {}),
+            ...(typeof draftRaw.targetRef === 'string' ? { targetRef: draftRaw.targetRef } : {}),
             text: draftRaw.text,
             ...(typeof draftRaw.expectedDraftRevision === 'string'
               ? { expectedDraftRevision: draftRaw.expectedDraftRevision }
+              : {}),
+          },
+        }
+      : {}),
+    ...(draftUndoRaw
+      ? {
+          draftUndo: {
+            ...(typeof draftUndoRaw.field === 'string' ? { field: draftUndoRaw.field } : {}),
+            ...(typeof draftUndoRaw.targetRef === 'string' ? { targetRef: draftUndoRaw.targetRef } : {}),
+            ...(typeof draftUndoRaw.expectedDraftRevision === 'string'
+              ? { expectedDraftRevision: draftUndoRaw.expectedDraftRevision }
               : {}),
           },
         }
@@ -234,10 +252,11 @@ export const navigateJarvisUiTool: RegisteredTool = {
   name: 'navigate_jarvis_ui',
   moduleId: 'core',
   description:
-    'Navigate, go back, filter, sort, change range/view, select/open a visible item, or stage a local non-submitted draft ' +
-    'inside Dan’s bound foreground Jarvis iPhone or Windows app. Presentation-only: never saves, submits, sends, deletes, ' +
-    'or controls other iPhone apps. Use ordinary Jarvis tools for data answers and real actions. ' +
-    'Naviger i Jarvis-appen (åbn side, tilbage, filtrer, vælg element, udfyld udkast).',
+    'Navigate, go back, filter, sort, change range/view, select/open a visible item, stage a local undoable non-submitted draft ' +
+    'in a supported editable field, or undo a staged local draft inside Dan’s bound foreground Jarvis iPhone or Windows app. ' +
+    'Presentation and local-preview only: never saves, submits, sends, deletes, overwrites unsaved edits, or controls other iPhone apps. ' +
+    'Acknowledge filled drafts only as staged locally (not saved). Route "save that" and all persistent changes through PI tools. ' +
+    'Naviger i Jarvis-appen (åbn side, tilbage, filtrer, vælg element, udfyld eller fortryd udkast).',
   inputSchema: {
     type: 'object',
     properties: {
@@ -245,7 +264,7 @@ export const navigateJarvisUiTool: RegisteredTool = {
         type: 'string',
         minLength: 1,
         maxLength: 500,
-        description: 'Natural-language UI navigation or selection request in English or Danish.',
+        description: 'Natural-language UI navigation, selection, filtering, or local draft staging/undo request in English or Danish.',
       },
       action: {
         type: 'string',
@@ -292,11 +311,21 @@ export const navigateJarvisUiTool: RegisteredTool = {
       draft: {
         type: 'object',
         properties: {
-          field: { type: 'string', minLength: 1, maxLength: uiNavigationLimits.maxTokenChars },
+          field: { type: 'string', enum: [...uiNavigationEditableFields] },
+          targetRef: { type: 'string', minLength: 1, maxLength: uiNavigationLimits.maxTokenChars },
           text: { type: 'string', minLength: 1, maxLength: uiNavigationLimits.maxDraftChars },
           expectedDraftRevision: { type: 'string', minLength: 1, maxLength: uiNavigationLimits.maxTokenChars },
         },
         required: ['text'],
+        additionalProperties: false,
+      },
+      draftUndo: {
+        type: 'object',
+        properties: {
+          field: { type: 'string', enum: [...uiNavigationEditableFields] },
+          targetRef: { type: 'string', minLength: 1, maxLength: uiNavigationLimits.maxTokenChars },
+          expectedDraftRevision: { type: 'string', minLength: 1, maxLength: uiNavigationLimits.maxTokenChars },
+        },
         additionalProperties: false,
       },
     },

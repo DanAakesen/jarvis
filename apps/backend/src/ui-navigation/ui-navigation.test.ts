@@ -15,12 +15,18 @@ import {
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { coreModule } from '../core/index.js';
+import { createConversationModule } from '../core/conversation.js';
+import type { ConversationAgent, ConversationAgentInput } from '../core/chat-agent.js';
 import type { ConversationStore } from '../core/conversation-store.js';
 import type { DecisionResolver } from '../core/decision-provider.js';
 import { ToolRefusal } from '../core/tool-registry.js';
 import { createLogger } from '../logging.js';
 import type { PiVoiceAgent } from '../voice/pi-voice.js';
-import { buildRealtimeSessionUpdate, VOICE_TOOL_NAVIGATE_JARVIS_UI } from '../voice/realtime-protocol.js';
+import {
+  buildRealtimeSessionUpdate,
+  VOICE_TOOL_ASK_JARVIS,
+  VOICE_TOOL_NAVIGATE_JARVIS_UI,
+} from '../voice/realtime-protocol.js';
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL } from '../voice/relay.js';
 import {
   UiNavigationBroker,
@@ -51,8 +57,9 @@ function makeCapability(overrides: Partial<UiNavigationCapability> = {}): UiNavi
       'settings', 'settings/voice', 'settings/pi-budget', 'settings/briefings',
     ],
     supportedCommands: [
-      'navigate', 'back', 'select_item', 'open_item', 'filter', 'set_range', 'sort', 'set_view', 'fill_draft',
+      'navigate', 'back', 'select_item', 'open_item', 'filter', 'set_range', 'sort', 'set_view', 'fill_draft', 'undo_draft',
     ],
+    supportedEditableFields: ['priority_text', 'note_body', 'reminder_title', 'calendar_notes'],
     ...overrides,
   };
 }
@@ -64,7 +71,9 @@ function makeSnapshot(overrides: Record<string, unknown> = {}) {
     deviceInstanceId: 'ios-device-01',
     sequence: 1,
     activeRoute: 'reminders',
-    allowedCommands: ['navigate', 'back', 'select_item', 'open_item', 'filter', 'set_range', 'sort', 'set_view', 'fill_draft'],
+    allowedCommands: [
+      'navigate', 'back', 'select_item', 'open_item', 'filter', 'set_range', 'sort', 'set_view', 'fill_draft', 'undo_draft',
+    ],
     rowRefs: [
       { ref: 'rem_101', ordinal: 1, hint: 'Morning review', kind: 'reminder' },
       { ref: 'rem_102', ordinal: 2, hint: 'Evening check-in', kind: 'reminder' },
@@ -75,6 +84,7 @@ function makeSnapshot(overrides: Record<string, unknown> = {}) {
       field: 'priority_text',
       revision: 'draft_rev_0001',
       hasUnsavedEdits: true,
+      canUndo: false,
       charCount: 18,
     },
     capturedAt: '2026-12-15T08:00:00.000Z',
@@ -212,7 +222,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       });
       expect(dupRows.statusCode).toBe(400);
 
-      // Status reflects bound session.
+      // Status reflects bound session including non-text draft metadata.
       const statusRes = await app.inject({
         method: 'GET',
         url: '/ui-navigation/status?sessionId=session-nav-001',
@@ -226,7 +236,65 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
         sequence: 1,
         revision: ctxBody.revision,
         rowCount: 3,
+        supportedEditableFields: ['priority_text', 'note_body', 'reminder_title', 'calendar_notes'],
+        draftState: {
+          field: 'priority_text',
+          revision: 'draft_rev_0001',
+          hasUnsavedEdits: true,
+          canUndo: false,
+          charCount: 18,
+        },
       });
+
+      // Capability advertising fill_draft WITHOUT supportedEditableFields is rejected (400).
+      const missingAllowlist = await app.inject({
+        method: 'POST',
+        url: '/ui-navigation/capabilities',
+        headers,
+        payload: {
+          sessionId: 'session-invalid-cap-1',
+          capability: {
+            version: 1,
+            platform: 'ios',
+            deviceInstanceId: 'ios-device-bad',
+            supportedRoutes: ['reminders'],
+            supportedCommands: ['navigate', 'fill_draft'],
+          },
+        },
+      });
+      expect(missingAllowlist.statusCode).toBe(400);
+
+      // Capability advertising an unknown non-allowlisted editable field is rejected (400).
+      const unknownFieldCap = await app.inject({
+        method: 'POST',
+        url: '/ui-navigation/capabilities',
+        headers,
+        payload: {
+          sessionId: 'session-invalid-cap-2',
+          capability: makeCapability({
+            supportedEditableFields: ['secret_admin_field' as never],
+          }),
+        },
+      });
+      expect(unknownFieldCap.statusCode).toBe(400);
+
+      // Capability advertising undo_draft without fill_draft is rejected (400).
+      const undoWithoutFill = await app.inject({
+        method: 'POST',
+        url: '/ui-navigation/capabilities',
+        headers,
+        payload: {
+          sessionId: 'session-invalid-cap-3',
+          capability: {
+            version: 1,
+            platform: 'ios',
+            deviceInstanceId: 'ios-device-bad-2',
+            supportedRoutes: ['reminders'],
+            supportedCommands: ['navigate', 'undo_draft'],
+          },
+        },
+      });
+      expect(undoWithoutFill.statusCode).toBe(400);
     });
 
     it('isolates two foreground devices (iPhone and Windows) and rejects cross-device receipts and cancels', async () => {
@@ -377,6 +445,8 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
         'how many reminders do I have?',
         'delete the second reminder',
         'save this setting now',
+        'save that',
+        'gem det',
         'send the email to Alex',
         'slet den anden påmindelse',
       ];
@@ -389,11 +459,20 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       expect(disambiguator).not.toHaveBeenCalled();
     });
 
-    it('stages fill_draft safely (never submits, never sends draft text to Decision, preserves unsaved edits)', async () => {
-      const { broker, capability, snapshot } = setupBrokerSnapshot();
+    it('stages fill_draft safely (allowlist, undoable, never submits, zero Decision calls, preserves unsaved edits, supports undo_draft)', async () => {
+      const { broker, capability, snapshot } = setupBrokerSnapshot({
+        draftState: {
+          field: 'priority_text',
+          targetRef: 'rem_101',
+          revision: 'draft_rev_0001',
+          hasUnsavedEdits: true,
+          canUndo: false,
+          charCount: 18,
+        },
+      });
       const disambiguator = vi.fn();
 
-      // Natural language draft staging -> 0 Decision calls, populates expectedDraftRevision from snapshot.
+      // Natural language draft staging -> 0 Decision calls, undoable: true, populates expectedDraftRevision + targetRef from snapshot.
       const resolved = await resolveUiNavigationIntent(
         { request: 'fill the draft with Prioritise urgent travel changes' },
         capability,
@@ -407,14 +486,16 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
         decisionCalled: false,
         draft: {
           field: 'priority_text',
+          targetRef: 'rem_101',
           text: 'Prioritise urgent travel changes',
           mode: 'stage_only',
           preserveUnsavedEdits: true,
+          undoable: true,
           expectedDraftRevision: 'draft_rev_0001',
         },
       });
 
-      // Non-editable field is refused without touching Decision.
+      // Non-allowlisted field is refused without touching Decision.
       const nonEditable = await resolveUiNavigationIntent(
         { action: 'fill_draft', draft: { field: 'secret_admin_field', text: 'nope' } },
         capability,
@@ -422,6 +503,15 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
         { disambiguator },
       );
       expect(nonEditable).toMatchObject({ kind: 'unsupported', reason: 'field_not_editable', decisionCalled: false });
+
+      // Valid allowlist field NOT advertised on current screen is refused without touching Decision.
+      const notOnScreen = await resolveUiNavigationIntent(
+        { action: 'fill_draft', draft: { field: 'note_body', text: 'nope' } },
+        capability,
+        snapshot,
+        { disambiguator },
+      );
+      expect(notOnScreen).toMatchObject({ kind: 'unsupported', reason: 'field_not_editable', decisionCalled: false });
 
       // Broker refuses draft dispatch if unsaved edits exist and draft revision mismatches or is omitted.
       const sent: UiNavigationTransportEvent[] = [];
@@ -433,9 +523,11 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
         action: 'fill_draft',
         draft: {
           field: 'priority_text',
+          targetRef: 'rem_101',
           text: 'Overwrite?',
           mode: 'stage_only',
           preserveUnsavedEdits: true,
+          undoable: true,
           expectedDraftRevision: 'draft_rev_9999',
         },
       });
@@ -448,15 +540,40 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       });
       expect(sent).toHaveLength(0);
 
+      const targetMismatch = await broker.dispatchCommand(OWNER_ID, {
+        sessionId: 'session-nav-001',
+        turnId: 'turn-draft-target-mismatch',
+        action: 'fill_draft',
+        draft: {
+          field: 'priority_text',
+          targetRef: 'rem_999',
+          text: 'Wrong row?',
+          mode: 'stage_only',
+          preserveUnsavedEdits: true,
+          undoable: true,
+          expectedDraftRevision: 'draft_rev_0001',
+        },
+      });
+      expect(targetMismatch).toMatchObject({
+        ok: false,
+        outcome: 'stale',
+        draftStatus: 'unchanged',
+        saved: false,
+        reason: 'draft_target_mismatch',
+      });
+      expect(sent).toHaveLength(0);
+
       const omittedRev = await broker.dispatchCommand(OWNER_ID, {
         sessionId: 'session-nav-001',
         turnId: 'turn-draft-omitted',
         action: 'fill_draft',
         draft: {
           field: 'priority_text',
+          targetRef: 'rem_101',
           text: 'Overwrite without rev?',
           mode: 'stage_only',
           preserveUnsavedEdits: true,
+          undoable: true,
         },
       });
       expect(omittedRev).toMatchObject({
@@ -467,21 +584,24 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
         reason: 'draft_revision_conflict',
       });
 
-      // Valid draft dispatch reports draft_filled and saved: false (never claims submitted/saved).
+      // Valid draft dispatch reports draft_filled, draftRevision, canUndo, and saved: false (never claims saved).
       const pending = broker.dispatchCommand(OWNER_ID, {
         sessionId: 'session-nav-001',
         turnId: 'turn-draft-ok',
         action: 'fill_draft',
         draft: {
           field: 'priority_text',
-          text: 'Staged text',
+          targetRef: 'rem_101',
+          text: 'Sensitive staged preview text',
           mode: 'stage_only',
           preserveUnsavedEdits: true,
+          undoable: true,
           expectedDraftRevision: 'draft_rev_0001',
         },
       });
       expect(sent).toHaveLength(1);
       const cmd = (sent[0] as { kind: 'command'; command: UiNavigationCommand }).command;
+      expect(cmd.draft?.undoable).toBe(true);
       broker.acknowledgeReceipt(OWNER_ID, {
         version: 1,
         commandId: cmd.commandId,
@@ -489,6 +609,8 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
         deviceInstanceId: 'ios-device-01',
         outcome: 'applied',
         draftStatus: 'draft_filled',
+        draftRevision: 'draft_rev_0002',
+        canUndo: true,
         receivedAt: '2026-12-15T08:00:02.000Z',
       });
       const okRes = await pending;
@@ -496,9 +618,98 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
         ok: true,
         outcome: 'applied',
         draftStatus: 'draft_filled',
+        draftRevision: 'draft_rev_0002',
+        canUndo: true,
         saved: false,
       });
-      expect(okRes.message).toMatch(/not saved|review/iu);
+      expect(okRes.message).toMatch(/staged locally.*not saved|not saved/iu);
+      // Passive PI UI context note NEVER exposes raw draft text.
+      const passiveNote = broker.buildPiUiContextNote(OWNER_ID, 'session-nav-001') ?? '';
+      expect(passiveNote).toContain('draft_rev_0002');
+      expect(passiveNote).not.toContain('Sensitive staged preview text');
+
+      // Undo resolves in EN and DA with 0 Decision calls and uses the updated snapshot revision.
+      const updatedSnap = broker.getBoundSession(OWNER_ID, 'session-nav-001')!.snapshot!;
+      const undoEn = await resolveUiNavigationIntent({ request: 'undo that draft' }, capability, updatedSnap, { disambiguator });
+      expect(undoEn).toMatchObject({
+        kind: 'command',
+        action: 'undo_draft',
+        decisionCalled: false,
+        draftUndo: {
+          field: 'priority_text',
+          targetRef: 'rem_101',
+          expectedDraftRevision: 'draft_rev_0002',
+        },
+      });
+      const undoDa = await resolveUiNavigationIntent({ request: 'fortryd udkastet' }, capability, updatedSnap, { disambiguator });
+      expect(undoDa).toMatchObject({
+        kind: 'command',
+        action: 'undo_draft',
+        decisionCalled: false,
+        draftUndo: {
+          field: 'priority_text',
+          targetRef: 'rem_101',
+          expectedDraftRevision: 'draft_rev_0002',
+        },
+      });
+      expect(disambiguator).not.toHaveBeenCalled();
+
+      // Stale undo revision is rejected before dispatching.
+      const staleUndo = await broker.dispatchCommand(OWNER_ID, {
+        sessionId: 'session-nav-001',
+        turnId: 'turn-undo-stale',
+        action: 'undo_draft',
+        draftUndo: {
+          field: 'priority_text',
+          targetRef: 'rem_101',
+          expectedDraftRevision: 'draft_rev_0001',
+        },
+      });
+      expect(staleUndo).toMatchObject({
+        ok: false,
+        outcome: 'stale',
+        draftStatus: 'unchanged',
+        saved: false,
+        reason: 'draft_revision_conflict',
+      });
+
+      // Valid undo_draft dispatches, acknowledges draft_undone with saved: false, and wipes staged text.
+      const undoPending = broker.dispatchCommand(OWNER_ID, {
+        sessionId: 'session-nav-001',
+        turnId: 'turn-undo-ok',
+        action: 'undo_draft',
+        draftUndo: {
+          field: 'priority_text',
+          targetRef: 'rem_101',
+          expectedDraftRevision: 'draft_rev_0002',
+        },
+      });
+      expect(sent).toHaveLength(2);
+      const undoCmd = (sent[1] as { kind: 'command'; command: UiNavigationCommand }).command;
+      expect(undoCmd.action).toBe('undo_draft');
+      broker.acknowledgeReceipt(OWNER_ID, {
+        version: 1,
+        commandId: undoCmd.commandId,
+        sessionId: 'session-nav-001',
+        deviceInstanceId: 'ios-device-01',
+        outcome: 'applied',
+        draftStatus: 'draft_undone',
+        draftRevision: 'draft_rev_0001',
+        canUndo: false,
+        receivedAt: '2026-12-15T08:00:03.000Z',
+      });
+      const undoRes = await undoPending;
+      expect(undoRes).toMatchObject({
+        ok: true,
+        outcome: 'applied',
+        draftStatus: 'draft_undone',
+        draftRevision: 'draft_rev_0001',
+        canUndo: false,
+        saved: false,
+      });
+      expect(undoRes.message).toMatch(/reverted|nothing was saved/iu);
+      expect(broker.getBoundSession(OWNER_ID, 'session-nav-001')?.stagedDraft?.state).toBe('undone');
+      expect(broker.getBoundSession(OWNER_ID, 'session-nav-001')?.stagedDraft?.text).toBe('');
     });
 
     it('invokes bounded single-attempt Decision ONLY on 2+ tied candidates and refuses invalid IDs or failures without retry', async () => {
@@ -1208,6 +1419,732 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       client.close();
       await waitFor(() => !app.uiNavigation.hasBoundSession(OWNER_ID, readyFrame.sessionId), 'session cleanup on close');
       expect(uiNavigationFixtures.capability.version).toBe(1);
+    });
+  });
+
+  describe('Confirmed iPhone Voice & Chat "save that" via PI (checked target/revision, no repeated writes)', () => {
+    it('gates draft saves by target/revision/state, prevents repeated/uncertain writes, allows retry after non-write pause, and never interferes with ordinary non-draft "save that"', async () => {
+      let nowMs = 1_797_321_600_000;
+      const broker = new UiNavigationBroker({ now: () => nowMs });
+      expect(broker.registerSession(OWNER_ID, 'sess-save-1', makeCapability()).ok).toBe(true);
+
+      // 1. Ordinary non-draft session -> "save that" does NOT trigger UI draft save gate.
+      expect(broker.publishContext(OWNER_ID, makeSnapshot({
+        sessionId: 'sess-save-1',
+        sequence: 1,
+        draftState: null,
+      })).ok).toBe(true);
+      expect(broker.shouldGateDraftSave(OWNER_ID, 'sess-save-1', 'save that', false)).toBe(false);
+      expect(broker.shouldGateDraftSave(OWNER_ID, 'sess-save-1', 'gem det', false)).toBe(false);
+      // Explicit "save the draft" or explicit draft header DOES trigger the gate and fails closed when no draft exists.
+      expect(broker.shouldGateDraftSave(OWNER_ID, 'sess-save-1', 'save the draft', false)).toBe(true);
+      expect(broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', { turnId: 'turn-no-draft' })).toMatchObject({
+        status: 'no_staged_draft',
+        reason: 'no_staged_draft',
+      });
+
+      // 2. Stage a draft on reminders/rem_101/priority_text -> receipt advances revision to draft_rev_0002.
+      const frames: UiNavigationTransportEvent[] = [];
+      broker.attachTransport(OWNER_ID, 'sess-save-1', 'ios-device-01', (ev) => frames.push(ev));
+      expect(broker.publishContext(OWNER_ID, makeSnapshot({
+        sessionId: 'sess-save-1',
+        sequence: 2,
+        draftState: {
+          field: 'priority_text',
+          targetRef: 'rem_101',
+          revision: 'draft_rev_0001',
+          hasUnsavedEdits: true,
+          canUndo: false,
+          charCount: 10,
+        },
+      })).ok).toBe(true);
+
+      const stagePromise = broker.dispatchCommand(OWNER_ID, {
+        sessionId: 'sess-save-1',
+        turnId: 'turn-stage-1',
+        action: 'fill_draft',
+        draft: {
+          field: 'priority_text',
+          targetRef: 'rem_101',
+          text: 'Call dentist at 14:00',
+          mode: 'stage_only',
+          preserveUnsavedEdits: true,
+          undoable: true,
+          expectedDraftRevision: 'draft_rev_0001',
+        },
+      });
+      const stageCmd = (frames[0] as { kind: 'command'; command: UiNavigationCommand }).command;
+      broker.acknowledgeReceipt(OWNER_ID, {
+        version: 1,
+        commandId: stageCmd.commandId,
+        sessionId: 'sess-save-1',
+        deviceInstanceId: 'ios-device-01',
+        outcome: 'applied',
+        draftStatus: 'draft_filled',
+        draftRevision: 'draft_rev_0002',
+        canUndo: true,
+        receivedAt: '2026-12-15T08:00:02.000Z',
+      });
+      expect(await stagePromise).toMatchObject({ ok: true, draftRevision: 'draft_rev_0002', saved: false });
+
+      // Now "save that" and "gem det" both engage the UI draft save gate.
+      expect(broker.shouldGateDraftSave(OWNER_ID, 'sess-save-1', 'save that', false)).toBe(true);
+      expect(broker.shouldGateDraftSave(OWNER_ID, 'sess-save-1', 'gem det', false)).toBe(true);
+
+      // Wrong expected targetRef or revision fails closed without acquiring commit token.
+      expect(broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', {
+        turnId: 'turn-bad-target',
+        expectedRef: { route: 'reminders', field: 'priority_text', targetRef: 'rem_999', draftRevision: 'draft_rev_0002' },
+      })).toMatchObject({ status: 'target_mismatch', reason: 'expected_target_mismatch' });
+      expect(broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', {
+        turnId: 'turn-bad-rev',
+        expectedRef: { route: 'reminders', field: 'priority_text', targetRef: 'rem_101', draftRevision: 'draft_rev_0001' },
+      })).toMatchObject({ status: 'stale_revision', reason: 'expected_draft_revision_mismatch' });
+
+      // 3. Verified prepare -> PI pauses for approval without running write tools -> settles 'not_saved' -> retry allowed.
+      const prepPause = broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', {
+        turnId: 'turn-save-pause',
+        expectedRef: { route: 'reminders', field: 'priority_text', targetRef: 'rem_101', draftRevision: 'draft_rev_0002' },
+      });
+      expect(prepPause.status).toBe('ready_for_pi');
+      if (prepPause.status !== 'ready_for_pi') throw new Error('expected ready_for_pi');
+      expect(prepPause.piContextNote).toContain('<reviewed_draft_text>');
+      expect(prepPause.piContextNote).toContain('Call dentist at 14:00');
+      expect(prepPause.piContextNote).toContain('draft_rev_0002');
+      // While in-flight, a concurrent second "save that" is blocked.
+      expect(broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', { turnId: 'turn-save-concurrent' })).toMatchObject({
+        status: 'duplicate_write_blocked',
+        reason: 'save_already_in_flight',
+      });
+      broker.settlePiDraftSave(prepPause.commitToken, 'not_saved');
+
+      // 4. Retry after approval pause succeeds and commits when PI invokes a tool -> duplicate write blocked, text wiped.
+      const prepCommit = broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', { turnId: 'turn-save-commit' });
+      expect(prepCommit.status).toBe('ready_for_pi');
+      if (prepCommit.status !== 'ready_for_pi') throw new Error('expected ready_for_pi');
+      broker.settlePiDraftSave(prepCommit.commitToken, 'committed');
+      expect(broker.getBoundSession(OWNER_ID, 'sess-save-1')?.stagedDraft?.state).toBe('committed');
+      expect(broker.getBoundSession(OWNER_ID, 'sess-save-1')?.stagedDraft?.text).toBe('');
+      expect(broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', { turnId: 'turn-save-dup' })).toMatchObject({
+        status: 'duplicate_write_blocked',
+        reason: 'draft_revision_already_saved',
+      });
+
+      // 5. Re-staging a NEW revision produces a fresh commitToken; error AFTER tool activity marks 'uncertain' and blocks blind retry.
+      const stage2Promise = broker.dispatchCommand(OWNER_ID, {
+        sessionId: 'sess-save-1',
+        turnId: 'turn-stage-2',
+        action: 'fill_draft',
+        draft: {
+          field: 'priority_text',
+          targetRef: 'rem_101',
+          text: 'Updated second preview',
+          mode: 'stage_only',
+          preserveUnsavedEdits: true,
+          undoable: true,
+          expectedDraftRevision: 'draft_rev_0002',
+        },
+      });
+      const stage2Cmd = (frames[1] as { kind: 'command'; command: UiNavigationCommand }).command;
+      broker.acknowledgeReceipt(OWNER_ID, {
+        version: 1,
+        commandId: stage2Cmd.commandId,
+        sessionId: 'sess-save-1',
+        deviceInstanceId: 'ios-device-01',
+        outcome: 'applied',
+        draftStatus: 'draft_filled',
+        draftRevision: 'draft_rev_0003',
+        canUndo: true,
+        receivedAt: '2026-12-15T08:00:04.000Z',
+      });
+      await stage2Promise;
+
+      const prepUncertain = broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', { turnId: 'turn-save-uncertain' });
+      expect(prepUncertain.status).toBe('ready_for_pi');
+      if (prepUncertain.status !== 'ready_for_pi') throw new Error('expected ready_for_pi');
+      broker.settlePiDraftSave(prepUncertain.commitToken, 'uncertain');
+      expect(broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', { turnId: 'turn-save-uncertain-retry' })).toMatchObject({
+        status: 'duplicate_write_blocked',
+        reason: 'previous_commit_outcome_uncertain',
+      });
+
+      // 6. Stale view snapshot (>120s TTL) fails closed.
+      const stage3Promise = broker.dispatchCommand(OWNER_ID, {
+        sessionId: 'sess-save-1',
+        turnId: 'turn-stage-3',
+        action: 'fill_draft',
+        draft: {
+          field: 'priority_text',
+          targetRef: 'rem_101',
+          text: 'Third preview',
+          mode: 'stage_only',
+          preserveUnsavedEdits: true,
+          undoable: true,
+          expectedDraftRevision: 'draft_rev_0003',
+        },
+      });
+      const stage3Cmd = (frames[2] as { kind: 'command'; command: UiNavigationCommand }).command;
+      broker.acknowledgeReceipt(OWNER_ID, {
+        version: 1,
+        commandId: stage3Cmd.commandId,
+        sessionId: 'sess-save-1',
+        deviceInstanceId: 'ios-device-01',
+        outcome: 'applied',
+        draftStatus: 'draft_filled',
+        draftRevision: 'draft_rev_0004',
+        canUndo: true,
+        receivedAt: '2026-12-15T08:00:05.000Z',
+      });
+      await stage3Promise;
+      nowMs += 130_000;
+      expect(broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', { turnId: 'turn-save-stale' })).toMatchObject({
+        status: 'stale_revision',
+        reason: 'snapshot_expired_or_missing',
+      });
+    });
+
+    it('routes iPhone Voice fill_draft -> checked PI "save that" -> duplicate block -> undo_draft -> post-undo refusal end-to-end', async () => {
+      const upstreamMessages: Record<string, unknown>[] = [];
+      let upstreamSocket: WebSocket | undefined;
+      const upstreamServer = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+      cleanups.push(() => new Promise<void>((resolve) => {
+        upstreamSocket?.terminate();
+        upstreamServer.close(() => resolve());
+      }));
+      await new Promise<void>((resolve) => upstreamServer.once('listening', resolve));
+      upstreamServer.on('connection', (ws) => {
+        upstreamSocket = ws;
+        ws.on('message', (data) => {
+          const parsed = JSON.parse(String(data)) as Record<string, unknown>;
+          upstreamMessages.push(parsed);
+          if (parsed.type === 'session.update') {
+            ws.send(JSON.stringify({ type: 'session.updated', session: parsed.session }));
+          }
+        });
+        ws.send(JSON.stringify({ type: 'session.created', session: { id: 'rt-ios', type: 'realtime' } }));
+      });
+      const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+
+      let maiSocket: WebSocket | undefined;
+      const maiMessages: Record<string, unknown>[] = [];
+      const maiServer = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+      cleanups.push(() => new Promise<void>((resolve) => {
+        maiSocket?.terminate();
+        maiServer.close(() => resolve());
+      }));
+      await new Promise<void>((resolve) => maiServer.once('listening', resolve));
+      maiServer.on('connection', (ws) => {
+        maiSocket = ws;
+        ws.on('message', (data) => {
+          const parsed = JSON.parse(String(data)) as Record<string, unknown>;
+          maiMessages.push(parsed);
+          if (parsed.type === 'session.update') {
+            ws.send(JSON.stringify({ type: 'session.updated', session: parsed.session }));
+          }
+        });
+        ws.send(JSON.stringify({ type: 'session.created', session: { id: 'mai-ios', type: 'transcription' } }));
+      });
+      const maiPort = (maiServer.address() as AddressInfo).port;
+
+      let msgId = 1;
+      const conversationStore: ConversationStore = {
+        createSession: async () => ({ id: '100', channel: 'voice', language: 'en', startedAt: new Date(), endedAt: null }),
+        endSession: async () => true,
+        addMessage: async (input: { sessionId: string; role: string; text: string; sourceItemId?: string }) => ({
+          id: String(msgId++),
+          sessionId: input.sessionId,
+          role: input.role,
+          text: input.text,
+          createdAt: new Date(),
+          ...(input.sourceItemId ? { sourceItemId: input.sourceItemId } : {}),
+        }),
+        getSession: async () => null,
+        listRecentMessages: async () => [],
+        updateMessage: async () => false,
+        deleteSession: async () => false,
+      } as unknown as ConversationStore;
+
+      const piAskCalls: Array<{ text: string; uiNavigationContext?: string }> = [];
+      const piVoice: PiVoiceAgent = {
+        async *stream(input) {
+          piAskCalls.push({ text: input.text, uiNavigationContext: input.uiNavigationContext });
+          input.onToolActivity?.({ state: 'started', id: 'tc-save-1' });
+          input.onToolActivity?.({ state: 'finished', id: 'tc-save-1' });
+          yield 'Saved your reminder change.';
+        },
+      };
+
+      const app = buildApp(baseConfig, createLogger({ logLevel: 'silent' }), {
+        conversationStore,
+        piAgent: piVoice as unknown as ConversationAgent,
+        modules: [
+          coreModule,
+          createVoiceRelayModule({
+            getToken: async () => 'test-token',
+            connect: () => new WebSocket(`ws://127.0.0.1:${upstreamPort}`),
+            connectTranscription: () => new WebSocket(`ws://127.0.0.1:${maiPort}`),
+            drainTimeoutMs: 50,
+          }),
+        ],
+        auth: async () => ({
+          objectId: OWNER_ID,
+          tenantId: baseConfig.auth.tenantId,
+          displayName: 'Owner',
+        }),
+      });
+      cleanups.push(() => app.close());
+      await app.listen({ host: '127.0.0.1', port: 0 });
+      const appPort = (app.server.address() as AddressInfo).port;
+
+      const clientFrames: Record<string, unknown>[] = [];
+      const client = new WebSocket(`ws://127.0.0.1:${appPort}/voice`, [VOICE_SUBPROTOCOL, `jarvis.auth.${OWNER_JWT}`]);
+      cleanups.push(async () => client.terminate());
+      client.on('message', (data) => {
+        clientFrames.push(JSON.parse(String(data)) as Record<string, unknown>);
+      });
+
+      const waitFor = async (predicate: () => boolean, label: string) => {
+        for (let i = 0; i < 200; i += 1) {
+          if (predicate()) return;
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        throw new Error(`Timed out waiting for ${label}`);
+      };
+
+      await waitFor(
+        () => Boolean(upstreamSocket) && Boolean(maiSocket) &&
+          clientFrames.some((f) => f.type === 'jarvis.session.ready') &&
+          maiMessages.some((m) => m.type === 'session.update'),
+        'voice ready',
+      );
+      client.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+
+      const commitTurn = async (itemId: string, transcript: string) => {
+        const appendsBefore = maiMessages.filter((m) => m.type === 'input_audio_buffer.append').length;
+        const commitsBefore = maiMessages.filter((m) => m.type === 'input_audio_buffer.commit').length;
+        upstreamSocket!.send(JSON.stringify({ type: 'input_audio_buffer.speech_started', item_id: itemId }));
+        client.send(JSON.stringify({ type: 'jarvis.voice.input_audio.append', audio: Buffer.alloc(320, 7).toString('base64') }));
+        await waitFor(() => maiMessages.filter((m) => m.type === 'input_audio_buffer.append').length > appendsBefore, `append ${itemId}`);
+        upstreamSocket!.send(JSON.stringify({ type: 'input_audio_buffer.committed', item_id: itemId }));
+        await waitFor(() => maiMessages.filter((m) => m.type === 'input_audio_buffer.commit').length > commitsBefore, `commit ${itemId}`);
+        maiSocket!.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.completed', transcript }));
+      };
+
+      // 1. Negotiate iPhone capability with fill_draft + undo_draft + allowlisted fields.
+      const updatesBefore = upstreamMessages.filter((m) => m.type === 'session.update').length;
+      client.send(JSON.stringify({
+        type: 'jarvis.ui_navigation.capability',
+        capability: makeCapability({
+          platform: 'ios',
+          deviceInstanceId: 'ios-voice-01',
+          supportedEditableFields: ['priority_text'],
+        }),
+      }));
+      await waitFor(
+        () => clientFrames.some((f) => f.type === 'jarvis.ui_navigation.ready') &&
+          upstreamMessages.filter((m) => m.type === 'session.update').length > updatesBefore,
+        'ios ui_navigation.ready',
+      );
+      const readyFrame = clientFrames.find((f) => f.type === 'jarvis.ui_navigation.ready') as {
+        sessionId: string;
+        supportedEditableFields?: string[];
+      };
+      expect(readyFrame.supportedEditableFields).toEqual(['priority_text']);
+
+      // Publish snapshot on reminders with editable priority_text and targetRef rem_101.
+      client.send(JSON.stringify({
+        type: 'jarvis.ui_navigation.context',
+        context: makeSnapshot({
+          sessionId: readyFrame.sessionId,
+          deviceInstanceId: 'ios-voice-01',
+          sequence: 1,
+          draftState: {
+            field: 'priority_text',
+            targetRef: 'rem_101',
+            revision: 'draft_rev_0001',
+            hasUnsavedEdits: true,
+            canUndo: false,
+            charCount: 12,
+          },
+        }),
+      }));
+      await waitFor(() => clientFrames.some((f) => f.type === 'jarvis.ui_navigation.context.ack'), 'context.ack');
+
+      // 2. Owner speaks fill-draft -> staged locally with undoable: true, saved: false.
+      await commitTurn('item-fill-1', 'fill the draft with Prepare slides before noon');
+      upstreamSocket!.send(JSON.stringify({
+        type: 'response.done',
+        response: {
+          id: 'resp-fill-1',
+          status: 'completed',
+          output: [{
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call-fill-1',
+            name: VOICE_TOOL_NAVIGATE_JARVIS_UI,
+            arguments: JSON.stringify({ request: 'fill the draft with Prepare slides before noon' }),
+          }],
+        },
+      }));
+      await waitFor(() => clientFrames.some((f) => f.type === 'jarvis.ui_navigation.command'), 'fill_draft command');
+      const fillCmd = (clientFrames.find((f) => f.type === 'jarvis.ui_navigation.command') as { command: UiNavigationCommand }).command;
+      expect(fillCmd).toMatchObject({
+        action: 'fill_draft',
+        draft: {
+          field: 'priority_text',
+          targetRef: 'rem_101',
+          text: 'Prepare slides before noon',
+          mode: 'stage_only',
+          undoable: true,
+          expectedDraftRevision: 'draft_rev_0001',
+        },
+      });
+      client.send(JSON.stringify({
+        type: 'jarvis.ui_navigation.receipt',
+        receipt: {
+          version: 1,
+          commandId: fillCmd.commandId,
+          sessionId: readyFrame.sessionId,
+          deviceInstanceId: 'ios-voice-01',
+          outcome: 'applied',
+          draftStatus: 'draft_filled',
+          draftRevision: 'draft_rev_0002',
+          canUndo: true,
+          receivedAt: '2026-12-15T08:00:02.000Z',
+        },
+      }));
+      await waitFor(
+        () => upstreamMessages.some((m) => m.type === 'conversation.item.create' &&
+          (m.item as { call_id?: string } | undefined)?.call_id === 'call-fill-1'),
+        'fill_draft tool output',
+      );
+      const fillOut = upstreamMessages.find((m) => m.type === 'conversation.item.create' &&
+        (m.item as { call_id?: string } | undefined)?.call_id === 'call-fill-1') as { item: { output: string } };
+      expect(JSON.parse(fillOut.item.output)).toMatchObject({
+        ok: true,
+        draftStatus: 'draft_filled',
+        draftRevision: 'draft_rev_0002',
+        canUndo: true,
+        saved: false,
+      });
+
+      // 3. Owner says "save that" -> Realtime calls ask_jarvis -> PI receives verified reviewed_draft_text and commits once.
+      await commitTurn('item-save-1', 'save that');
+      upstreamSocket!.send(JSON.stringify({
+        type: 'response.done',
+        response: {
+          id: 'resp-save-1',
+          status: 'completed',
+          output: [{
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call-save-1',
+            name: VOICE_TOOL_ASK_JARVIS,
+            arguments: JSON.stringify({ request: 'save that' }),
+          }],
+        },
+      }));
+      await waitFor(
+        () => upstreamMessages.some((m) => m.type === 'conversation.item.create' &&
+          (m.item as { call_id?: string } | undefined)?.call_id === 'call-save-1'),
+        'save-1 output',
+      );
+      expect(piAskCalls).toHaveLength(1);
+      expect(piAskCalls[0]!.uiNavigationContext).toContain('<reviewed_draft_text>');
+      expect(piAskCalls[0]!.uiNavigationContext).toContain('Prepare slides before noon');
+      expect(piAskCalls[0]!.uiNavigationContext).toContain('draft_rev_0002');
+
+      // 4. Owner repeats "save that" -> blocked before calling PI (no repeated write).
+      await commitTurn('item-save-dup', 'save that');
+      upstreamSocket!.send(JSON.stringify({
+        type: 'response.done',
+        response: {
+          id: 'resp-save-dup',
+          status: 'completed',
+          output: [{
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call-save-dup',
+            name: VOICE_TOOL_ASK_JARVIS,
+            arguments: JSON.stringify({ request: 'save that' }),
+          }],
+        },
+      }));
+      await waitFor(
+        () => upstreamMessages.some((m) => m.type === 'conversation.item.create' &&
+          (m.item as { call_id?: string } | undefined)?.call_id === 'call-save-dup'),
+        'save-dup output',
+      );
+      expect(piAskCalls).toHaveLength(1); // PI was NOT called a second time!
+      const dupOut = upstreamMessages.find((m) => m.type === 'conversation.item.create' &&
+        (m.item as { call_id?: string } | undefined)?.call_id === 'call-save-dup') as { item: { output: string } };
+      expect(JSON.parse(dupOut.item.output)).toMatchObject({
+        ok: false,
+        outcome: 'duplicate_write_blocked',
+        saved: false,
+        doNotRetry: true,
+      });
+
+      // 5. Stage a new draft, undo it locally, then verify "save that" refuses without calling PI.
+      await commitTurn('item-fill-2', 'fill the draft with Reverted preview');
+      upstreamSocket!.send(JSON.stringify({
+        type: 'response.done',
+        response: {
+          id: 'resp-fill-2',
+          status: 'completed',
+          output: [{
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call-fill-2',
+            name: VOICE_TOOL_NAVIGATE_JARVIS_UI,
+            arguments: JSON.stringify({ request: 'fill the draft with Reverted preview' }),
+          }],
+        },
+      }));
+      await waitFor(() => clientFrames.filter((f) => f.type === 'jarvis.ui_navigation.command').length >= 2, 'fill-2 command');
+      const fill2Cmd = (clientFrames.filter((f) => f.type === 'jarvis.ui_navigation.command')[1] as { command: UiNavigationCommand }).command;
+      client.send(JSON.stringify({
+        type: 'jarvis.ui_navigation.receipt',
+        receipt: {
+          version: 1,
+          commandId: fill2Cmd.commandId,
+          sessionId: readyFrame.sessionId,
+          deviceInstanceId: 'ios-voice-01',
+          outcome: 'applied',
+          draftStatus: 'draft_filled',
+          draftRevision: 'draft_rev_0003',
+          canUndo: true,
+          receivedAt: '2026-12-15T08:00:04.000Z',
+        },
+      }));
+      await waitFor(
+        () => upstreamMessages.some((m) => m.type === 'conversation.item.create' &&
+          (m.item as { call_id?: string } | undefined)?.call_id === 'call-fill-2'),
+        'fill-2 tool output',
+      );
+
+      await commitTurn('item-undo-1', 'undo that draft');
+      upstreamSocket!.send(JSON.stringify({
+        type: 'response.done',
+        response: {
+          id: 'resp-undo-1',
+          status: 'completed',
+          output: [{
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call-undo-1',
+            name: VOICE_TOOL_NAVIGATE_JARVIS_UI,
+            arguments: JSON.stringify({ request: 'undo that draft' }),
+          }],
+        },
+      }));
+      await waitFor(() => clientFrames.filter((f) => f.type === 'jarvis.ui_navigation.command').length >= 3, 'undo command');
+      const undoCmd = (clientFrames.filter((f) => f.type === 'jarvis.ui_navigation.command')[2] as { command: UiNavigationCommand }).command;
+      expect(undoCmd.action).toBe('undo_draft');
+      client.send(JSON.stringify({
+        type: 'jarvis.ui_navigation.receipt',
+        receipt: {
+          version: 1,
+          commandId: undoCmd.commandId,
+          sessionId: readyFrame.sessionId,
+          deviceInstanceId: 'ios-voice-01',
+          outcome: 'applied',
+          draftStatus: 'draft_undone',
+          draftRevision: 'draft_rev_0002',
+          canUndo: false,
+          receivedAt: '2026-12-15T08:00:05.000Z',
+        },
+      }));
+      await waitFor(
+        () => upstreamMessages.some((m) => m.type === 'conversation.item.create' &&
+          (m.item as { call_id?: string } | undefined)?.call_id === 'call-undo-1'),
+        'undo tool output',
+      );
+
+      await commitTurn('item-save-after-undo', 'save that');
+      upstreamSocket!.send(JSON.stringify({
+        type: 'response.done',
+        response: {
+          id: 'resp-save-undo',
+          status: 'completed',
+          output: [{
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call-save-undo',
+            name: VOICE_TOOL_ASK_JARVIS,
+            arguments: JSON.stringify({ request: 'save that' }),
+          }],
+        },
+      }));
+      await waitFor(
+        () => upstreamMessages.some((m) => m.type === 'conversation.item.create' &&
+          (m.item as { call_id?: string } | undefined)?.call_id === 'call-save-undo'),
+        'save-after-undo output',
+      );
+      expect(piAskCalls).toHaveLength(1); // Still NOT called!
+      const afterUndoOut = upstreamMessages.find((m) => m.type === 'conversation.item.create' &&
+        (m.item as { call_id?: string } | undefined)?.call_id === 'call-save-undo') as { item: { output: string } };
+      expect(JSON.parse(afterUndoOut.item.output)).toMatchObject({
+        ok: false,
+        outcome: 'no_staged_draft',
+        reason: 'draft_was_undone',
+        saved: false,
+      });
+
+      client.close();
+      await waitFor(() => !app.uiNavigation.hasBoundSession(OWNER_ID, readyFrame.sessionId), 'ios voice cleanup');
+    });
+
+    it('gates Chat /conversation/sessions/:sessionId/turns "save that" against checked target/revision without affecting ordinary non-draft Chat turns', async () => {
+      const chatAgentCalls: ConversationAgentInput[] = [];
+      const agent: ConversationAgent = {
+        async *stream(input) {
+          chatAgentCalls.push(input);
+          input.onToolActivity?.({ state: 'started', id: 'chat-tc-1' });
+          input.onToolActivity?.({ state: 'finished', id: 'chat-tc-1' });
+          yield 'Saved through PI.';
+        },
+      };
+      let nextMsgId = 1;
+      const conversationStore: ConversationStore = {
+        createSession: async () => ({ id: '55', channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+        endSession: async () => true,
+        addMessage: async (input: { sessionId: string; role: string; text: string }) => ({
+          id: String(nextMsgId++),
+          sessionId: input.sessionId,
+          role: input.role,
+          text: input.text,
+          model: null,
+          at: new Date(),
+        }),
+        getSession: async () => ({ id: '55', channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+        getMessageSessionId: async () => '55',
+        getHistory: async () => ({ messages: [], nextCursor: null }),
+        getDanMessagesAfter: async () => [],
+        getDanMessageIdBySourceItemId: async () => null,
+        readRecentUserMessages: async () => [],
+        listRecentMessages: async () => [],
+        updateMessage: async () => false,
+        deleteSession: async () => false,
+      } as unknown as ConversationStore;
+
+      const app = buildApp(baseConfig, createLogger({ logLevel: 'silent' }), {
+        conversationStore,
+        piAgent: agent,
+        modules: [coreModule, createConversationModule()],
+        auth: async () => ({
+          objectId: OWNER_ID,
+          tenantId: baseConfig.auth.tenantId,
+          displayName: 'Owner',
+        }),
+      });
+      cleanups.push(() => app.close());
+      const headers = { authorization: `Bearer ${OWNER_JWT}` };
+
+      // 1. Ordinary non-draft Chat "save that" passes straight through to PI untouched.
+      const ordinaryRes = await app.inject({
+        method: 'POST',
+        url: '/conversation/sessions/55/turns',
+        headers,
+        payload: { text: 'save that' },
+      });
+      expect(ordinaryRes.statusCode).toBe(200);
+      expect(chatAgentCalls).toHaveLength(1);
+      expect(chatAgentCalls[0]!.uiNavigationContext).toBeUndefined();
+
+      // 2. Bind Chat UI session and stage a draft.
+      expect(app.uiNavigation.registerSession(OWNER_ID, 'chat-ui-1', makeCapability()).ok).toBe(true);
+      expect(app.uiNavigation.publishContext(OWNER_ID, makeSnapshot({
+        sessionId: 'chat-ui-1',
+        sequence: 1,
+        draftState: {
+          field: 'priority_text',
+          targetRef: 'rem_101',
+          revision: 'draft_rev_0001',
+          hasUnsavedEdits: true,
+          canUndo: false,
+          charCount: 10,
+        },
+      })).ok).toBe(true);
+      const sent: UiNavigationTransportEvent[] = [];
+      app.uiNavigation.attachTransport(OWNER_ID, 'chat-ui-1', 'ios-device-01', (ev) => sent.push(ev));
+      const stagePromise = app.uiNavigation.dispatchCommand(OWNER_ID, {
+        sessionId: 'chat-ui-1',
+        turnId: 'chat-stage-1',
+        action: 'fill_draft',
+        draft: {
+          field: 'priority_text',
+          targetRef: 'rem_101',
+          text: 'Renew passport this week',
+          mode: 'stage_only',
+          preserveUnsavedEdits: true,
+          undoable: true,
+          expectedDraftRevision: 'draft_rev_0001',
+        },
+      });
+      const stageCmd = (sent[0] as { kind: 'command'; command: UiNavigationCommand }).command;
+      app.uiNavigation.acknowledgeReceipt(OWNER_ID, {
+        version: 1,
+        commandId: stageCmd.commandId,
+        sessionId: 'chat-ui-1',
+        deviceInstanceId: 'ios-device-01',
+        outcome: 'applied',
+        draftStatus: 'draft_filled',
+        draftRevision: 'draft_rev_0002',
+        canUndo: true,
+        receivedAt: '2026-12-15T08:00:02.000Z',
+      });
+      await stagePromise;
+
+      // 3. Stale revision header is refused cleanly without invoking PI.
+      const staleRes = await app.inject({
+        method: 'POST',
+        url: '/conversation/sessions/55/turns',
+        headers: {
+          ...headers,
+          'x-jarvis-ui-session': 'chat-ui-1',
+          'x-jarvis-ui-draft-revision': 'draft_rev_0001',
+          'x-jarvis-ui-target-ref': 'rem_101',
+        },
+        payload: { text: 'save that' },
+      });
+      expect(staleRes.statusCode).toBe(200);
+      expect(staleRes.body).toMatch(/draft revision|nothing was saved/iu);
+      expect(chatAgentCalls).toHaveLength(1);
+
+      // 4. Matching revision header passes verified <reviewed_draft_text> to PI and commits once.
+      const saveRes = await app.inject({
+        method: 'POST',
+        url: '/conversation/sessions/55/turns',
+        headers: {
+          ...headers,
+          'x-jarvis-ui-session': 'chat-ui-1',
+          'x-jarvis-ui-draft-revision': 'draft_rev_0002',
+          'x-jarvis-ui-target-ref': 'rem_101',
+        },
+        payload: { text: 'save that' },
+      });
+      expect(saveRes.statusCode).toBe(200);
+      expect(saveRes.body).toContain('Saved through PI.');
+      expect(chatAgentCalls).toHaveLength(2);
+      expect(chatAgentCalls[1]!.uiNavigationContext).toContain('<reviewed_draft_text>');
+      expect(chatAgentCalls[1]!.uiNavigationContext).toContain('Renew passport this week');
+
+      // 5. Repeating "save that" on the committed revision is refused without invoking PI again.
+      const dupRes = await app.inject({
+        method: 'POST',
+        url: '/conversation/sessions/55/turns',
+        headers: {
+          ...headers,
+          'x-jarvis-ui-session': 'chat-ui-1',
+          'x-jarvis-ui-draft-revision': 'draft_rev_0002',
+          'x-jarvis-ui-target-ref': 'rem_101',
+        },
+        payload: { text: 'save that' },
+      });
+      expect(dupRes.statusCode).toBe(200);
+      expect(dupRes.body).toMatch(/already saved|nothing was written again/iu);
+      expect(chatAgentCalls).toHaveLength(2);
     });
   });
 });

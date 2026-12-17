@@ -62,6 +62,37 @@ export const uiNavigationCommands = Object.freeze([
   'sort',
   'set_view',
   'fill_draft',
+  'undo_draft',
+]);
+
+export const uiNavigationEditableFields = Object.freeze([
+  'priority_text',
+  'note_title',
+  'note_body',
+  'task_title',
+  'task_notes',
+  'calendar_title',
+  'calendar_location',
+  'calendar_notes',
+  'reminder_title',
+  'reminder_notes',
+  'outreach_feedback_note',
+  'factory_merge_rules',
+  'reply_draft',
+]);
+
+export const uiNavigationDraftStatuses = Object.freeze([
+  'draft_filled',
+  'draft_undone',
+  'unchanged',
+]);
+
+export const uiNavigationDraftSaveOutcomes = Object.freeze([
+  'ready_for_pi',
+  'stale_revision',
+  'target_mismatch',
+  'duplicate_write_blocked',
+  'no_staged_draft',
 ]);
 
 export const uiNavigationReceiptOutcomes = Object.freeze([
@@ -94,10 +125,13 @@ export const uiNavigationLimits = Object.freeze({
 const tokenPattern = /^[A-Za-z0-9._:-]{1,64}$/u;
 const uuidOrTokenPattern = /^[A-Za-z0-9_-]{1,128}$/u;
 const revisionPattern = /^[A-Za-z0-9_-]{8,128}$/u;
-const fieldPattern = /^[A-Za-z][A-Za-z0-9._-]{0,63}$/u;
 
 function isToken(value) {
   return typeof value === 'string' && tokenPattern.test(value);
+}
+
+export function isUiNavigationEditableField(value) {
+  return typeof value === 'string' && uiNavigationEditableFields.includes(value);
 }
 
 function isUniqueSubset(value, allowed, minLength = 1) {
@@ -113,14 +147,30 @@ function isUniqueSubset(value, allowed, minLength = 1) {
 export function isUiNavigationCapability(value) {
   if (!isObject(value)) return false;
   const keys = Object.keys(value);
-  if (keys.some((key) => !['version', 'platform', 'deviceInstanceId', 'supportedRoutes', 'supportedCommands'].includes(key))) {
+  if (keys.some((key) => ![
+    'version', 'platform', 'deviceInstanceId', 'supportedRoutes', 'supportedCommands', 'supportedEditableFields',
+  ].includes(key))) {
     return false;
   }
-  return value.version === uiNavigationProtocolVersion &&
-    typeof value.platform === 'string' && uiNavigationPlatforms.includes(value.platform) &&
-    isToken(value.deviceInstanceId) &&
-    isUniqueSubset(value.supportedRoutes, uiNavigationRoutes, 1) &&
-    isUniqueSubset(value.supportedCommands, uiNavigationCommands, 1);
+  if (
+    value.version !== uiNavigationProtocolVersion ||
+    typeof value.platform !== 'string' || !uiNavigationPlatforms.includes(value.platform) ||
+    !isToken(value.deviceInstanceId) ||
+    !isUniqueSubset(value.supportedRoutes, uiNavigationRoutes, 1) ||
+    !isUniqueSubset(value.supportedCommands, uiNavigationCommands, 1)
+  ) {
+    return false;
+  }
+  const supportsFillDraft = value.supportedCommands.includes('fill_draft');
+  const supportsUndoDraft = value.supportedCommands.includes('undo_draft');
+  if (supportsUndoDraft && !supportsFillDraft) return false;
+  if (supportsFillDraft) {
+    if (!Object.hasOwn(value, 'supportedEditableFields')) return false;
+    if (!isUniqueSubset(value.supportedEditableFields, uiNavigationEditableFields, 1)) return false;
+  } else if (Object.hasOwn(value, 'supportedEditableFields')) {
+    return false;
+  }
+  return true;
 }
 
 function isUiNavigationRowRef(value) {
@@ -138,9 +188,13 @@ function isUiNavigationRowRef(value) {
 function isUiNavigationDraftState(value) {
   if (!isObject(value)) return false;
   const keys = Object.keys(value);
-  if (keys.some((key) => !['field', 'revision', 'hasUnsavedEdits', 'charCount'].includes(key))) return false;
-  return typeof value.field === 'string' && fieldPattern.test(value.field) &&
-    typeof value.revision === 'string' && revisionPattern.test(value.revision) &&
+  if (keys.some((key) => !['field', 'targetRef', 'revision', 'hasUnsavedEdits', 'canUndo', 'charCount'].includes(key))) {
+    return false;
+  }
+  if (!isUiNavigationEditableField(value.field)) return false;
+  if (Object.hasOwn(value, 'targetRef') && !isToken(value.targetRef)) return false;
+  if (Object.hasOwn(value, 'canUndo') && typeof value.canUndo !== 'boolean') return false;
+  return typeof value.revision === 'string' && revisionPattern.test(value.revision) &&
     typeof value.hasUnsavedEdits === 'boolean' &&
     Number.isInteger(value.charCount) && value.charCount >= 0 && value.charCount <= uiNavigationLimits.maxDraftChars;
 }
@@ -172,7 +226,7 @@ export function isUiNavigationContextSnapshot(value) {
     const selKeys = Object.keys(value.activeSelection);
     if (selKeys.some((key) => key !== 'ref' && key !== 'hint')) return false;
     if (!isToken(value.activeSelection.ref)) return false;
-    if (Object.hasOwn(value.activeSelection, 'hint') &&
+    if (Object.hasOwn(value, 'activeSelection') && Object.hasOwn(value.activeSelection, 'hint') &&
         (typeof value.activeSelection.hint !== 'string' ||
          value.activeSelection.hint.length < 1 ||
          value.activeSelection.hint.length > uiNavigationLimits.maxHintChars ||
@@ -182,7 +236,7 @@ export function isUiNavigationContextSnapshot(value) {
     if (!Array.isArray(value.editableFields) || value.editableFields.length > uiNavigationLimits.maxDraftFields) return false;
     const fields = new Set();
     for (const field of value.editableFields) {
-      if (typeof field !== 'string' || !fieldPattern.test(field) || fields.has(field)) return false;
+      if (!isUiNavigationEditableField(field) || fields.has(field)) return false;
       fields.add(field);
     }
   }
@@ -240,16 +294,31 @@ export function isUiNavigationCommand(value) {
       if (extraKeys.length !== 1 || extraKeys[0] !== 'draft' || !isObject(value.draft)) return false;
       const draft = value.draft;
       const draftKeys = Object.keys(draft);
-      if (draftKeys.some((key) => !['field', 'text', 'mode', 'preserveUnsavedEdits', 'expectedDraftRevision'].includes(key))) {
+      if (draftKeys.some((key) => ![
+        'field', 'targetRef', 'text', 'mode', 'preserveUnsavedEdits', 'undoable', 'expectedDraftRevision',
+      ].includes(key))) {
         return false;
       }
-      return typeof draft.field === 'string' && fieldPattern.test(draft.field) &&
-        typeof draft.text === 'string' && draft.text.length >= 1 &&
+      if (!isUiNavigationEditableField(draft.field)) return false;
+      if (Object.hasOwn(draft, 'targetRef') && !isToken(draft.targetRef)) return false;
+      return typeof draft.text === 'string' && draft.text.length >= 1 &&
         draft.text.length <= uiNavigationLimits.maxDraftChars && !hasControlChars(draft.text, true) &&
         draft.mode === 'stage_only' &&
         draft.preserveUnsavedEdits === true &&
+        draft.undoable === true &&
         (!Object.hasOwn(draft, 'expectedDraftRevision') ||
           (typeof draft.expectedDraftRevision === 'string' && revisionPattern.test(draft.expectedDraftRevision)));
+    }
+    case 'undo_draft': {
+      if (extraKeys.length !== 1 || extraKeys[0] !== 'draftUndo' || !isObject(value.draftUndo)) return false;
+      const draftUndo = value.draftUndo;
+      const undoKeys = Object.keys(draftUndo);
+      if (undoKeys.some((key) => !['field', 'targetRef', 'expectedDraftRevision'].includes(key))) {
+        return false;
+      }
+      if (!isUiNavigationEditableField(draftUndo.field)) return false;
+      if (Object.hasOwn(draftUndo, 'targetRef') && !isToken(draftUndo.targetRef)) return false;
+      return typeof draftUndo.expectedDraftRevision === 'string' && revisionPattern.test(draftUndo.expectedDraftRevision);
     }
     default:
       return false;
@@ -273,7 +342,7 @@ export function isUiNavigationReceipt(value) {
   if (!isObject(value)) return false;
   const allowedKeys = [
     'version', 'commandId', 'sessionId', 'deviceInstanceId', 'outcome',
-    'nextRevision', 'appliedRoute', 'draftStatus', 'reason', 'receivedAt',
+    'nextRevision', 'appliedRoute', 'draftStatus', 'draftRevision', 'canUndo', 'reason', 'receivedAt',
   ];
   if (Object.keys(value).some((key) => !allowedKeys.includes(key))) return false;
   if (value.version !== uiNavigationProtocolVersion) return false;
@@ -287,13 +356,37 @@ export function isUiNavigationReceipt(value) {
   if (Object.hasOwn(value, 'appliedRoute') && (typeof value.appliedRoute !== 'string' || !uiNavigationRoutes.includes(value.appliedRoute))) {
     return false;
   }
-  if (Object.hasOwn(value, 'draftStatus') && value.draftStatus !== 'draft_filled' && value.draftStatus !== 'unchanged') {
+  if (Object.hasOwn(value, 'draftStatus') &&
+      (typeof value.draftStatus !== 'string' || !uiNavigationDraftStatuses.includes(value.draftStatus))) {
+    return false;
+  }
+  if (Object.hasOwn(value, 'draftRevision') && (typeof value.draftRevision !== 'string' || !revisionPattern.test(value.draftRevision))) {
+    return false;
+  }
+  if (Object.hasOwn(value, 'canUndo') && typeof value.canUndo !== 'boolean') {
     return false;
   }
   if (Object.hasOwn(value, 'reason') && (typeof value.reason !== 'string' || value.reason.length > 200 || hasControlChars(value.reason))) {
     return false;
   }
   return validIsoDateTime(value.receivedAt);
+}
+
+export function isUiNavigationReviewedDraftRef(value) {
+  if (!isObject(value)) return false;
+  const allowedKeys = [
+    'version', 'sessionId', 'deviceInstanceId', 'route', 'field', 'targetRef', 'viewRevision', 'draftRevision',
+  ];
+  if (Object.keys(value).some((key) => !allowedKeys.includes(key))) return false;
+  if (value.version !== uiNavigationProtocolVersion) return false;
+  if (typeof value.sessionId !== 'string' || !uuidOrTokenPattern.test(value.sessionId)) return false;
+  if (!isToken(value.deviceInstanceId)) return false;
+  if (typeof value.route !== 'string' || !uiNavigationRoutes.includes(value.route)) return false;
+  if (!isUiNavigationEditableField(value.field)) return false;
+  if (Object.hasOwn(value, 'targetRef') && !isToken(value.targetRef)) return false;
+  if (typeof value.viewRevision !== 'string' || !revisionPattern.test(value.viewRevision)) return false;
+  if (typeof value.draftRevision !== 'string' || !revisionPattern.test(value.draftRevision)) return false;
+  return true;
 }
 
 /** Typed fixtures for later iPhone and Windows screen design and client integration tests. */
@@ -303,12 +396,13 @@ export const uiNavigationFixtures = Object.freeze({
     platform: 'ios',
     deviceInstanceId: 'ios-device-01',
     supportedRoutes: Object.freeze([
-      'home', 'agenda', 'reminders', 'pi/watches', 'pi/spending', 'pi/quiet',
-      'settings', 'settings/voice', 'settings/pi-budget', 'settings/briefings',
+      'home', 'agenda', 'reminders', 'notes', 'pi/watches', 'pi/spending', 'pi/quiet',
+      'settings', 'settings/voice', 'settings/priority', 'settings/pi-budget', 'settings/briefings',
     ]),
     supportedCommands: Object.freeze([
-      'navigate', 'back', 'select_item', 'open_item', 'filter', 'set_range', 'sort', 'set_view', 'fill_draft',
+      'navigate', 'back', 'select_item', 'open_item', 'filter', 'set_range', 'sort', 'set_view', 'fill_draft', 'undo_draft',
     ]),
+    supportedEditableFields: Object.freeze(['priority_text', 'note_title', 'note_body', 'reminder_notes']),
   }),
   contextSnapshot: Object.freeze({
     version: 1,
@@ -316,7 +410,7 @@ export const uiNavigationFixtures = Object.freeze({
     deviceInstanceId: 'ios-device-01',
     sequence: 4,
     activeRoute: 'reminders',
-    allowedCommands: Object.freeze(['navigate', 'back', 'select_item', 'open_item', 'filter', 'fill_draft']),
+    allowedCommands: Object.freeze(['navigate', 'back', 'select_item', 'open_item', 'filter', 'fill_draft', 'undo_draft']),
     rowRefs: Object.freeze([
       Object.freeze({ ref: 'rem_101', ordinal: 1, hint: 'Morning review', kind: 'reminder' }),
       Object.freeze({ ref: 'rem_102', ordinal: 2, hint: 'Evening check-in', kind: 'reminder' }),
@@ -325,8 +419,10 @@ export const uiNavigationFixtures = Object.freeze({
     editableFields: Object.freeze(['priority_text']),
     draftState: Object.freeze({
       field: 'priority_text',
+      targetRef: 'rem_101',
       revision: 'draft_rev_0001',
       hasUnsavedEdits: true,
+      canUndo: true,
       charCount: 28,
     }),
     activeRange: '7d',
@@ -376,12 +472,39 @@ export const uiNavigationFixtures = Object.freeze({
     action: 'fill_draft',
     draft: Object.freeze({
       field: 'priority_text',
+      targetRef: 'rem_101',
       text: 'Prioritise urgent travel changes over general newsletters.',
       mode: 'stage_only',
       preserveUnsavedEdits: true,
+      undoable: true,
       expectedDraftRevision: 'draft_rev_0001',
     }),
     expiresAt: 1797321630000,
+  }),
+  undoDraftCommand: Object.freeze({
+    version: 1,
+    commandId: 'cmd_undo_005',
+    turnId: 'turn_005',
+    sessionId: 'session-nav-001',
+    deviceInstanceId: 'ios-device-01',
+    revision: 'nav_rev_0006',
+    action: 'undo_draft',
+    draftUndo: Object.freeze({
+      field: 'priority_text',
+      targetRef: 'rem_101',
+      expectedDraftRevision: 'draft_rev_0002',
+    }),
+    expiresAt: 1797321630000,
+  }),
+  reviewedDraftSaveRef: Object.freeze({
+    version: 1,
+    sessionId: 'session-nav-001',
+    deviceInstanceId: 'ios-device-01',
+    route: 'reminders',
+    field: 'priority_text',
+    targetRef: 'rem_101',
+    viewRevision: 'nav_rev_0006',
+    draftRevision: 'draft_rev_0002',
   }),
   cancelFrame: Object.freeze({
     version: 1,
@@ -409,7 +532,21 @@ export const uiNavigationFixtures = Object.freeze({
       outcome: 'applied',
       nextRevision: 'nav_rev_0006',
       draftStatus: 'draft_filled',
+      draftRevision: 'draft_rev_0002',
+      canUndo: true,
       receivedAt: '2026-12-15T08:00:02.000Z',
+    }),
+    draftUndone: Object.freeze({
+      version: 1,
+      commandId: 'cmd_undo_005',
+      sessionId: 'session-nav-001',
+      deviceInstanceId: 'ios-device-01',
+      outcome: 'applied',
+      nextRevision: 'nav_rev_0007',
+      draftStatus: 'draft_undone',
+      draftRevision: 'draft_rev_0001',
+      canUndo: false,
+      receivedAt: '2026-12-15T08:00:02.500Z',
     }),
     stale: Object.freeze({
       version: 1,

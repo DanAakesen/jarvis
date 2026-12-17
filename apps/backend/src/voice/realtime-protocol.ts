@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import type {
+  UiNavigationEditableField,
   VoiceNoiseReduction,
   VoiceSupportedVoice,
   VoiceTurnDetectionEagerness,
@@ -611,11 +612,18 @@ export interface RealtimeVoiceSettings {
   readonly interruptResponse: boolean;
 }
 
+export interface RealtimeUiNavigationCapabilities {
+  readonly supportsFillDraft: boolean;
+  readonly supportsUndoDraft: boolean;
+  readonly supportedEditableFields?: readonly UiNavigationEditableField[];
+}
+
 export interface RealtimeSessionConfigOptions {
   readonly language: 'en' | 'da';
   readonly carPlay?: boolean;
   readonly windowsControlAvailable?: boolean;
   readonly uiNavigationAvailable?: boolean;
+  readonly uiNavigationCapabilities?: RealtimeUiNavigationCapabilities;
   readonly proactiveContext?: string;
   readonly phoneMode?: boolean;
   readonly voiceSettings?: RealtimeVoiceSettings;
@@ -645,8 +653,14 @@ export function buildRealtimeInstructions(options: RealtimeSessionConfigOptions)
     );
   }
   if (!options.phoneMode && options.uiNavigationAvailable) {
+    const editableFields = options.uiNavigationCapabilities?.supportedEditableFields ?? [];
+    const canFillDraft = Boolean(options.uiNavigationCapabilities?.supportsFillDraft && editableFields.length > 0);
+    const canUndoDraft = Boolean(canFillDraft && options.uiNavigationCapabilities?.supportsUndoDraft);
+    const draftClause = canFillDraft
+      ? `, stage-only local draft filling for allowlisted editable fields (${editableFields.join(', ')})${canUndoDraft ? ', and explicit local draft undo' : ''}`
+      : '';
     suffixes.push(
-      `This Jarvis client supports contextual in-app navigation via ${VOICE_TOOL_NAVIGATE_JARVIS_UI} (open screen, go back, open/select visible item, filter, date range, sort, view mode, or stage-only local draft text). Use ${VOICE_TOOL_NAVIGATE_JARVIS_UI} only for Jarvis UI navigation or non-submitted local draft staging; use ${VOICE_TOOL_ASK_JARVIS} for data questions, calendar/mail/note writes, or real actions. Never claim a draft was saved or sent, and never retry an unverified navigation command automatically.`,
+      `This Jarvis client supports contextual in-app UI control via ${VOICE_TOOL_NAVIGATE_JARVIS_UI} (open screen, go back, open/select visible item, filter, date range, sort, view mode${draftClause}). Use ${VOICE_TOOL_NAVIGATE_JARVIS_UI} only for Jarvis UI navigation, selection, filtering, or non-submitted local draft staging/undo. After filling a draft, acknowledge ONLY local staging (for example: "Draft filled, staged locally, not saved") — never claim a draft was saved, submitted, or sent. Route "save that" / "gem det" and every persistent write, data question, or external action to ${VOICE_TOOL_ASK_JARVIS} (PI), and never retry an unverified navigation or draft command automatically.`,
     );
   }
   if (options.proactiveContext?.trim()) {
@@ -661,6 +675,7 @@ export function buildRealtimeInstructions(options: RealtimeSessionConfigOptions)
 export function buildRealtimeTools(options: {
   readonly windowsControlAvailable?: boolean;
   readonly uiNavigationAvailable?: boolean;
+  readonly uiNavigationCapabilities?: RealtimeUiNavigationCapabilities;
   readonly phoneMode?: boolean;
 }): Record<string, unknown>[] {
   if (options.phoneMode) return [];
@@ -668,7 +683,7 @@ export function buildRealtimeTools(options: {
     {
       type: 'function',
       name: VOICE_TOOL_ASK_JARVIS,
-      description: 'Ask Jarvis (PI) for Dan’s personal or current data and actions: agenda, calendar, mail, notes, tasks, health, weather, web search, Factory/GitHub, camera/screen inspection, or on-screen visuals.',
+      description: 'Ask Jarvis (PI) for Dan’s personal or current data and persistent actions: agenda, calendar, mail, notes, tasks, saving a reviewed local draft ("save that"), health, weather, web search, Factory/GitHub, camera/screen inspection, or on-screen visuals.',
       parameters: {
         type: 'object',
         properties: {
@@ -701,16 +716,22 @@ export function buildRealtimeTools(options: {
     });
   }
   if (options.uiNavigationAvailable) {
+    const editableFields = options.uiNavigationCapabilities?.supportedEditableFields ?? [];
+    const canFillDraft = Boolean(options.uiNavigationCapabilities?.supportsFillDraft && editableFields.length > 0);
+    const canUndoDraft = Boolean(canFillDraft && options.uiNavigationCapabilities?.supportsUndoDraft);
+    const draftHint = canFillDraft
+      ? `, or stage-only local draft fill (${editableFields.join(', ')})${canUndoDraft ? '/undo' : ''} without saving`
+      : '';
     tools.push({
       type: 'function',
       name: VOICE_TOOL_NAVIGATE_JARVIS_UI,
-      description: 'Navigate or update Jarvis’s own foreground app screen (open screen, back, open/select visible item, filter, date range, sort, view mode, or stage-only non-submitted local draft text). Never use for data questions, persistent writes, or real actions.',
+      description: `Navigate or update Jarvis’s own foreground app screen (open screen, back, open/select visible item, filter, date range, sort, view mode${draftHint}). Never use for data questions, "save that", persistent writes, or real actions.`,
       parameters: {
         type: 'object',
         properties: {
           request: {
             type: 'string',
-            description: 'Exact in-app Jarvis UI navigation, filter, selection, or local draft staging request Dan spoke.',
+            description: 'Exact in-app Jarvis UI navigation, filter, selection, or local draft staging/undo request Dan spoke.',
           },
         },
         required: ['request'],

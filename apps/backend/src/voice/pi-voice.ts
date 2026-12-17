@@ -30,6 +30,8 @@ export interface PiVoiceTurn {
   readonly windowsActionsBlocked?: { readonly ownerId: string; readonly reason: string };
   /** The originating Windows screen and its visible controls when the turn started (see WorkspaceCommandBroker.windowsScreen). */
   readonly windowsScreen?: string;
+  /** Foreground Jarvis UI screen context or a verified reviewed local draft save request for PI. */
+  readonly uiNavigationContext?: string;
   /**
    * The settled Windows Decision fast path for this message: a finished reply is spoken as the whole answer and PI never
    * starts; a note tells PI what was already done.
@@ -82,6 +84,8 @@ export interface PiVoiceTurnResult {
   readonly outcome: PiVoiceTurnLog['outcome'];
   readonly reply?: string;
   readonly acknowledged: boolean;
+  /** True when PI executed at least one tool call during this turn (used to distinguish saved vs unapplied/uncertain draft commits). */
+  readonly hadToolActivity?: boolean;
 }
 
 export interface PiVoiceTurns {
@@ -118,6 +122,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     // Gateway id to the id Dan's app sees, for the calls of this turn that have started and not finished.
     const openTools = new Map<string, string>();
     let toolsClosed = false;
+    let hadToolActivity = false;
     const finishTools = () => {
       toolsClosed = true;
       for (const toolCallId of openTools.values()) options.tool?.({ state: 'finished', toolCallId });
@@ -125,6 +130,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     };
     const onToolActivity = (activity: PiToolActivity) => {
       if (activity.state === 'started') {
+        hadToolActivity = true;
         if (toolsClosed || signal.aborted || openTools.has(activity.id)) return;
         const toolCallId = `tool_${randomUUID().replaceAll('-', '')}`;
         openTools.set(activity.id, toolCallId);
@@ -160,10 +166,11 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
           ...(turn.windowsOrigin?.grant ? { windowsVoiceTabShared: true } : {}),
           ...(turn.windowsOrigin ? { windowsSurface: turn.windowsOrigin.surface } : {}),
           ...(turn.windowsOrigin && turn.windowsScreen ? { windowsScreen: turn.windowsScreen } : {}),
+          ...(turn.uiNavigationContext ? { uiNavigationContext: turn.uiNavigationContext } : {}),
           ...(fastPathNote ? { fastPathNote } : {}),
           ...(turn.proactiveContext ? { proactiveContext: turn.proactiveContext } : {}),
           ...(turn.voiceConversationContext ? { voiceConversationContext: turn.voiceConversationContext } : {}),
-          ...(options.tool ? { onToolActivity } : {}),
+          ...(options.tool || turn.uiNavigationContext ? { onToolActivity } : {}),
           onTurnDeadline(text) {
             if (timeoutSpoken || options.signal.aborted || controller.signal.aborted) return;
             timeoutSpoken = true;
@@ -220,6 +227,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       outcome,
       ...(reply !== undefined ? { reply } : {}),
       acknowledged,
+      hadToolActivity,
     };
   }
 

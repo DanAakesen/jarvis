@@ -6,7 +6,9 @@ import {
   isUiNavigationCapability,
   isUiNavigationCommand,
   isUiNavigationContextSnapshot,
+  isUiNavigationEditableField,
   isUiNavigationReceipt,
+  isUiNavigationReviewedDraftRef,
   nowSseEventNames,
   uiNavigationFixtures,
 } from './index.js';
@@ -18,13 +20,71 @@ test('contextual UI navigation fixtures validate against every runtime contract 
   assert.equal(isUiNavigationCommand(uiNavigationFixtures.ordinalOpenCommand), true);
   assert.equal(isUiNavigationCommand(uiNavigationFixtures.filterCommand), true);
   assert.equal(isUiNavigationCommand(uiNavigationFixtures.fillDraftCommand), true);
+  assert.equal(isUiNavigationCommand(uiNavigationFixtures.undoDraftCommand), true);
+  assert.equal(isUiNavigationReviewedDraftRef(uiNavigationFixtures.reviewedDraftSaveRef), true);
   assert.equal(isUiNavigationCancelFrame(uiNavigationFixtures.cancelFrame), true);
   for (const receipt of Object.values(uiNavigationFixtures.receipts)) {
     assert.equal(isUiNavigationReceipt(receipt), true);
   }
 });
 
-test('contextual UI navigation rejects auto-submitting drafts, duplicate row refs, and unknown routes', () => {
+test('contextual UI navigation enforces editable-field allowlist, undoable stage-only drafts, and strict boundaries', () => {
+  assert.equal(isUiNavigationEditableField('priority_text'), true);
+  assert.equal(isUiNavigationEditableField('secret_api_key'), false);
+
+  // fill_draft advertised without supportedEditableFields must fail.
+  assert.equal(isUiNavigationCapability({
+    version: 1,
+    platform: 'ios',
+    deviceInstanceId: 'ios-device-01',
+    supportedRoutes: ['home'],
+    supportedCommands: ['navigate', 'fill_draft'],
+  }), false);
+
+  // undo_draft advertised without fill_draft must fail.
+  assert.equal(isUiNavigationCapability({
+    version: 1,
+    platform: 'ios',
+    deviceInstanceId: 'ios-device-01',
+    supportedRoutes: ['home'],
+    supportedCommands: ['navigate', 'undo_draft'],
+  }), false);
+
+  // supportedEditableFields advertised without fill_draft must fail.
+  assert.equal(isUiNavigationCapability({
+    version: 1,
+    platform: 'ios',
+    deviceInstanceId: 'ios-device-01',
+    supportedRoutes: ['home'],
+    supportedCommands: ['navigate'],
+    supportedEditableFields: ['priority_text'],
+  }), false);
+
+  // Non-allowlisted editable field rejected in capability, snapshot, fill_draft, undo_draft, and save ref.
+  assert.equal(isUiNavigationCapability({
+    ...uiNavigationFixtures.capability,
+    supportedEditableFields: ['priority_text', 'arbitrary_field'],
+  }), false);
+  assert.equal(isUiNavigationContextSnapshot({
+    ...uiNavigationFixtures.contextSnapshot,
+    editableFields: ['arbitrary_field'],
+  }), false);
+  assert.equal(isUiNavigationCommand({
+    ...uiNavigationFixtures.fillDraftCommand,
+    draft: { ...uiNavigationFixtures.fillDraftCommand.draft, field: 'arbitrary_field' },
+  }), false);
+  assert.equal(isUiNavigationReviewedDraftRef({
+    ...uiNavigationFixtures.reviewedDraftSaveRef,
+    field: 'arbitrary_field',
+  }), false);
+
+  // Raw draft text is forbidden inside context snapshots.
+  assert.equal(isUiNavigationContextSnapshot({
+    ...uiNavigationFixtures.contextSnapshot,
+    draftState: { ...uiNavigationFixtures.contextSnapshot.draftState, text: 'secret draft body' },
+  }), false);
+
+  // Auto-save/submit/overwrite/non-undoable drafts are forbidden.
   assert.equal(isUiNavigationCommand({
     ...uiNavigationFixtures.navigateCommand,
     route: 'settings.secret',
@@ -37,6 +97,21 @@ test('contextual UI navigation rejects auto-submitting drafts, duplicate row ref
     ...uiNavigationFixtures.fillDraftCommand,
     draft: { ...uiNavigationFixtures.fillDraftCommand.draft, preserveUnsavedEdits: false },
   }), false);
+  assert.equal(isUiNavigationCommand({
+    ...uiNavigationFixtures.fillDraftCommand,
+    draft: { ...uiNavigationFixtures.fillDraftCommand.draft, undoable: false },
+  }), false);
+  assert.equal(isUiNavigationCommand({
+    ...uiNavigationFixtures.fillDraftCommand,
+    draft: { ...uiNavigationFixtures.fillDraftCommand.draft, autoSave: true },
+  }), false);
+
+  // Receipt must never claim saved: true.
+  assert.equal(isUiNavigationReceipt({
+    ...uiNavigationFixtures.receipts.draftFilled,
+    saved: true,
+  }), false);
+
   assert.equal(isUiNavigationContextSnapshot({
     ...uiNavigationFixtures.contextSnapshot,
     rowRefs: [

@@ -22,6 +22,7 @@ import {
   VOICE_SAMPLE_RATE,
   VOICE_TOOL_ASK_JARVIS,
   VOICE_TOOL_CONTROL_WINDOWS,
+  VOICE_TOOL_NAVIGATE_JARVIS_UI,
   VoiceTerminationStateMachine,
   type VoiceTerminationEvent,
 } from './realtime-protocol.js';
@@ -110,6 +111,69 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
       VOICE_TOOL_CONTROL_WINDOWS,
     ]);
     expect(buildRealtimeTools({ windowsControlAvailable: true, phoneMode: true })).toEqual([]);
+  });
+
+  it('scopes navigate_jarvis_ui Realtime instructions and tool schema by negotiated fill_draft, undo_draft, and allowlisted editable fields', () => {
+    const navOnlyInstructions = buildRealtimeInstructions({
+      language: 'en',
+      uiNavigationAvailable: true,
+      uiNavigationCapabilities: {
+        supportsFillDraft: false,
+        supportsUndoDraft: false,
+        supportedEditableFields: [],
+      },
+    });
+    expect(navOnlyInstructions).toContain(VOICE_TOOL_NAVIGATE_JARVIS_UI);
+    expect(navOnlyInstructions).not.toContain('stage-only local draft filling');
+    expect(navOnlyInstructions).not.toContain('explicit local draft undo');
+
+    const navOnlyTools = buildRealtimeTools({
+      uiNavigationAvailable: true,
+      uiNavigationCapabilities: {
+        supportsFillDraft: false,
+        supportsUndoDraft: false,
+        supportedEditableFields: [],
+      },
+    });
+    const navOnlyTool = navOnlyTools.find((t) => t.name === VOICE_TOOL_NAVIGATE_JARVIS_UI) as {
+      description: string;
+      parameters: { required?: string[]; properties: { request?: { type?: string } } };
+    };
+    expect(navOnlyTool.description).not.toContain('stage-only local draft fill');
+    expect(navOnlyTool.description).toContain('Never use for data questions, "save that", persistent writes, or real actions.');
+    expect(navOnlyTool.parameters.required).toEqual(['request']);
+
+    const draftInstructions = buildRealtimeInstructions({
+      language: 'en',
+      uiNavigationAvailable: true,
+      uiNavigationCapabilities: {
+        supportsFillDraft: true,
+        supportsUndoDraft: true,
+        supportedEditableFields: ['priority_text', 'note_body'],
+      },
+    });
+    expect(draftInstructions).toContain('stage-only local draft filling for allowlisted editable fields (priority_text, note_body)');
+    expect(draftInstructions).toContain('explicit local draft undo');
+    expect(draftInstructions).toContain('staged locally, not saved');
+    expect(draftInstructions).toContain('save that');
+    expect(draftInstructions).toContain(VOICE_TOOL_ASK_JARVIS);
+
+    const draftTools = buildRealtimeTools({
+      uiNavigationAvailable: true,
+      uiNavigationCapabilities: {
+        supportsFillDraft: true,
+        supportsUndoDraft: true,
+        supportedEditableFields: ['priority_text', 'note_body'],
+      },
+    });
+    const draftTool = draftTools.find((t) => t.name === VOICE_TOOL_NAVIGATE_JARVIS_UI) as {
+      description: string;
+      parameters: { required?: string[]; properties: { request?: { type?: string } } };
+    };
+    expect(draftTool.description).toContain('stage-only local draft fill (priority_text, note_body)/undo without saving');
+    expect(draftTool.description).toContain('Never use for data questions, "save that", persistent writes, or real actions.');
+    const askTool = draftTools.find((t) => t.name === VOICE_TOOL_ASK_JARVIS) as { description: string };
+    expect(askTool.description).toContain('saving a reviewed local draft ("save that")');
   });
 
   it('builds spoken announcement response.create without manufacturing owner instructions', () => {

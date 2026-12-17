@@ -554,12 +554,25 @@ function registerVoiceRoute(
     const syncRealtimeSessionConfig = (force = false): void => {
       if (!sessionCreated || controller.signal.aborted || !termination.isActive) return;
       const windowsControlAvailable = Boolean(windowsOrigin);
-      const uiNavigationAvailable = app.uiNavigation.hasBoundSession(ownerObjectId, uiNavSessionId);
+      const boundUiSession = app.uiNavigation.getBoundSession(ownerObjectId, uiNavSessionId);
+      const uiNavigationAvailable = Boolean(boundUiSession);
+      const uiNavigationCapabilities = boundUiSession
+        ? {
+            supportsFillDraft: boundUiSession.capability.supportedCommands.includes('fill_draft'),
+            supportsUndoDraft: boundUiSession.capability.supportedCommands.includes('undo_draft'),
+            ...(boundUiSession.capability.supportedEditableFields
+              ? { supportedEditableFields: boundUiSession.capability.supportedEditableFields }
+              : {}),
+          }
+        : undefined;
+      const uiCapKey = uiNavigationCapabilities
+        ? `${uiNavigationCapabilities.supportsFillDraft ? (uiNavigationCapabilities.supportedEditableFields ?? []).join(',') : 'nav'}:${uiNavigationCapabilities.supportsUndoDraft ? 'undo' : 'noundo'}`
+        : 'nouinav';
       const proactiveText = latestProactiveContext?.trim();
       const proactiveRevision = proactiveText
         ? createHash('sha256').update(proactiveText).digest('hex').slice(0, 16)
         : 'none';
-      const key = `${carPlay ? 'carplay' : 'std'}:${windowsControlAvailable ? 'win' : 'nowin'}:${uiNavigationAvailable ? 'uinav' : 'nouinav'}:${proactiveRevision}`;
+      const key = `${carPlay ? 'carplay' : 'std'}:${windowsControlAvailable ? 'win' : 'nowin'}:${uiCapKey}:${proactiveRevision}`;
       if (!force && key === lastSessionConfigKey) return;
       lastSessionConfigKey = key;
       const options = {
@@ -567,6 +580,7 @@ function registerVoiceRoute(
         carPlay,
         windowsControlAvailable,
         uiNavigationAvailable,
+        ...(uiNavigationCapabilities ? { uiNavigationCapabilities } : {}),
         voiceSettings: toRealtimeVoiceSettings(resolvedVoiceSettings.effective),
         ...(proactiveText ? { proactiveContext: proactiveText } : {}),
       };
@@ -598,6 +612,9 @@ function registerVoiceRoute(
           sessionId: uiNavSessionId,
           deviceInstanceId: result.session.deviceInstanceId,
           version: result.session.capability.version,
+          ...(result.session.capability.supportedEditableFields
+            ? { supportedEditableFields: result.session.capability.supportedEditableFields }
+            : {}),
         });
         syncRealtimeSessionConfig();
         return true;
@@ -1515,49 +1532,91 @@ function registerVoiceRoute(
           });
           continue;
         }
-        const startedAt = clock.now();
-        const proactivePromise = refreshProactiveContext();
-        void proactivePromise.catch(() => {});
-        const captureSignal = AbortSignal.any([signal, controller.signal]);
-        const iphoneCapture = !dispatchOrigin && iphoneVision
-          ? await iphoneVision.capture(ownerGroup.id, actualSpeech, captureSignal)
-          : undefined;
-        const windowsCapture = dispatchOrigin
-          ? await windowsVision.capture(sendClient, captureSignal, actualSpeech)
-          : undefined;
-        const visualContext = dispatchOrigin ? windowsCapture : iphoneCapture?.context;
-        const turnProactiveContext = await proactivePromise;
-        if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
-          return;
+        let uiNavigationContext: string | undefined;
+        let draftCommitToken: string | undefined;
+        let draftCommitSettled = false;
+        if (app.uiNavigation.hasBoundSession(owner, uiNavSessionId)) {
+          if (app.uiNavigation.shouldGateDraftSave(owner, uiNavSessionId, actualSpeech)) {
+            const prepared = app.uiNavigation.preparePiDraftSave(owner, uiNavSessionId, {
+              turnId: ownerGroup.id,
+            });
+            if (prepared.status !== 'ready_for_pi') {
+              app.uiNavigation.clearPinnedSnapshot(owner, ownerGroup.id);
+              sendFunctionCallOutputOnce(slot, {
+                ok: false,
+                outcome: prepared.status,
+                saved: false,
+                reason: prepared.reason,
+                message: prepared.message,
+                ...(prepared.status === 'duplicate_write_blocked' ? { doNotRetry: true } : {}),
+              });
+              continue;
+            }
+            draftCommitToken = prepared.commitToken;
+            uiNavigationContext = prepared.piContextNote;
+          } else {
+            uiNavigationContext = app.uiNavigation.buildPiUiContextNote(owner, uiNavSessionId);
+          }
         }
-        iphoneCapture?.commit();
-        const earlierAnswer = takeFastPathAnswer(owner, 'voice', message.sessionId);
-        const screenNote = dispatchOrigin ? app.workspaceCommands.windowsScreen(dispatchOrigin) : undefined;
-        const voiceConversationContext = formatVoiceConversationContext(ownerGroup.id);
-        slot.dispatched = true;
-        slot.effectSent = true;
-        const result = await piTurns.run({
-          ...(visualContext ? { visualContext } : {}),
-          text: actualSpeech,
-          messageId: message.id,
-          sessionId: message.sessionId,
-          delegationId: call.callId,
-          ...(ownerGroup.carPlay ? { voiceSurface: 'carplay' as const } : {}),
-          ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin } : {}),
-          ...(screenNote ? { windowsScreen: screenNote } : {}),
-          ...(earlierAnswer ? { fastPath: { note: earlierAnswer } } : {}),
-          ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
-          ...(voiceConversationContext ? { voiceConversationContext } : {}),
-          startedAt,
-        });
-        if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
-          return;
+        try {
+          const startedAt = clock.now();
+          const proactivePromise = refreshProactiveContext();
+          void proactivePromise.catch(() => {});
+          const captureSignal = AbortSignal.any([signal, controller.signal]);
+          const iphoneCapture = !dispatchOrigin && iphoneVision
+            ? await iphoneVision.capture(ownerGroup.id, actualSpeech, captureSignal)
+            : undefined;
+          const windowsCapture = dispatchOrigin
+            ? await windowsVision.capture(sendClient, captureSignal, actualSpeech)
+            : undefined;
+          const visualContext = dispatchOrigin ? windowsCapture : iphoneCapture?.context;
+          const turnProactiveContext = await proactivePromise;
+          if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
+            return;
+          }
+          iphoneCapture?.commit();
+          const earlierAnswer = takeFastPathAnswer(owner, 'voice', message.sessionId);
+          const screenNote = dispatchOrigin ? app.workspaceCommands.windowsScreen(dispatchOrigin) : undefined;
+          const voiceConversationContext = formatVoiceConversationContext(ownerGroup.id);
+          slot.dispatched = true;
+          slot.effectSent = true;
+          const result = await piTurns.run({
+            ...(visualContext ? { visualContext } : {}),
+            text: actualSpeech,
+            messageId: message.id,
+            sessionId: message.sessionId,
+            delegationId: call.callId,
+            ...(ownerGroup.carPlay ? { voiceSurface: 'carplay' as const } : {}),
+            ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin } : {}),
+            ...(screenNote ? { windowsScreen: screenNote } : {}),
+            ...(uiNavigationContext ? { uiNavigationContext } : {}),
+            ...(earlierAnswer ? { fastPath: { note: earlierAnswer } } : {}),
+            ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
+            ...(voiceConversationContext ? { voiceConversationContext } : {}),
+            startedAt,
+          });
+          if (draftCommitToken) {
+            draftCommitSettled = true;
+            if (result.outcome === 'ok') {
+              app.uiNavigation.settlePiDraftSave(draftCommitToken, result.hadToolActivity ? 'committed' : 'not_saved');
+            } else {
+              app.uiNavigation.settlePiDraftSave(draftCommitToken, result.hadToolActivity ? 'uncertain' : 'failed_before_write');
+            }
+          }
+          if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
+            return;
+          }
+          sendFunctionCallOutputOnce(slot, {
+            ok: result.outcome === 'ok',
+            outcome: result.outcome,
+            answer: result.reply,
+          });
+        } finally {
+          if (draftCommitToken && !draftCommitSettled) {
+            app.uiNavigation.settlePiDraftSave(draftCommitToken, 'failed_before_write');
+          }
+          app.uiNavigation.clearPinnedSnapshot(owner, ownerGroup.id);
         }
-        sendFunctionCallOutputOnce(slot, {
-          ok: result.outcome === 'ok',
-          outcome: result.outcome,
-          answer: result.reply,
-        });
       }
 
       scheduleSingleToolResume(batch, primaryCallId);

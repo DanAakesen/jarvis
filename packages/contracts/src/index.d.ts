@@ -1739,8 +1739,28 @@ export type UiNavigationRoute =
   | 'pi/watches' | 'pi/spending' | 'pi/quiet' | 'memory/summary' | 'reminders' | 'usage/azure' | 'usage/github' | 'outreach';
 export const uiNavigationRoutes: readonly UiNavigationRoute[];
 export type UiNavigationCommandAction =
-  | 'navigate' | 'back' | 'select_item' | 'open_item' | 'filter' | 'set_range' | 'sort' | 'set_view' | 'fill_draft';
+  | 'navigate' | 'back' | 'select_item' | 'open_item' | 'filter' | 'set_range' | 'sort' | 'set_view' | 'fill_draft' | 'undo_draft';
 export const uiNavigationCommands: readonly UiNavigationCommandAction[];
+export type UiNavigationEditableField =
+  | 'priority_text'
+  | 'note_title'
+  | 'note_body'
+  | 'task_title'
+  | 'task_notes'
+  | 'calendar_title'
+  | 'calendar_location'
+  | 'calendar_notes'
+  | 'reminder_title'
+  | 'reminder_notes'
+  | 'outreach_feedback_note'
+  | 'factory_merge_rules'
+  | 'reply_draft';
+export const uiNavigationEditableFields: readonly UiNavigationEditableField[];
+export type UiNavigationDraftStatus = 'draft_filled' | 'draft_undone' | 'unchanged';
+export const uiNavigationDraftStatuses: readonly UiNavigationDraftStatus[];
+export type UiNavigationDraftSaveOutcome =
+  | 'ready_for_pi' | 'stale_revision' | 'target_mismatch' | 'duplicate_write_blocked' | 'no_staged_draft';
+export const uiNavigationDraftSaveOutcomes: readonly UiNavigationDraftSaveOutcome[];
 export type UiNavigationReceiptOutcome = 'applied' | 'stale' | 'ambiguous' | 'unsupported' | 'cancelled' | 'unverified';
 export const uiNavigationReceiptOutcomes: readonly UiNavigationReceiptOutcome[];
 export type UiNavigationCancelReason = 'barge_in' | 'manual_navigation' | 'superseded' | 'expired' | 'disconnected';
@@ -1760,6 +1780,8 @@ export interface UiNavigationCapability {
   deviceInstanceId: string;
   supportedRoutes: readonly UiNavigationRoute[];
   supportedCommands: readonly UiNavigationCommandAction[];
+  /** Required non-empty allowlist when `fill_draft` is advertised; forbidden otherwise. */
+  supportedEditableFields?: readonly UiNavigationEditableField[];
 }
 export interface UiNavigationRowRef {
   ref: string;
@@ -1768,9 +1790,11 @@ export interface UiNavigationRowRef {
   kind?: string;
 }
 export interface UiNavigationDraftState {
-  field: string;
+  field: UiNavigationEditableField;
+  targetRef?: string;
   revision: string;
   hasUnsavedEdits: boolean;
+  canUndo?: boolean;
   charCount: number;
 }
 export interface UiNavigationContextSnapshot {
@@ -1782,7 +1806,7 @@ export interface UiNavigationContextSnapshot {
   allowedCommands: readonly UiNavigationCommandAction[];
   rowRefs: readonly UiNavigationRowRef[];
   activeSelection?: { ref: string; hint?: string } | null;
-  editableFields?: readonly string[];
+  editableFields?: readonly UiNavigationEditableField[];
   draftState?: UiNavigationDraftState | null;
   activeFilters?: readonly string[];
   activeRange?: string | null;
@@ -1791,11 +1815,18 @@ export interface UiNavigationContextSnapshot {
   capturedAt: string;
 }
 export interface UiNavigationDraftPayload {
-  field: string;
+  field: UiNavigationEditableField;
+  targetRef?: string;
   text: string;
   mode: 'stage_only';
   preserveUnsavedEdits: true;
+  undoable: true;
   expectedDraftRevision?: string;
+}
+export interface UiNavigationUndoDraftPayload {
+  field: UiNavigationEditableField;
+  targetRef?: string;
+  expectedDraftRevision: string;
 }
 interface UiNavigationCommandBase {
   version: 1;
@@ -1814,7 +1845,8 @@ export type UiNavigationCommand =
   | (UiNavigationCommandBase & { action: 'set_range'; range: string })
   | (UiNavigationCommandBase & { action: 'sort'; sort: string })
   | (UiNavigationCommandBase & { action: 'set_view'; view: string })
-  | (UiNavigationCommandBase & { action: 'fill_draft'; draft: UiNavigationDraftPayload });
+  | (UiNavigationCommandBase & { action: 'fill_draft'; draft: UiNavigationDraftPayload })
+  | (UiNavigationCommandBase & { action: 'undo_draft'; draftUndo: UiNavigationUndoDraftPayload });
 export interface UiNavigationCancelFrame {
   version: 1;
   commandId: string;
@@ -1830,15 +1862,29 @@ export interface UiNavigationReceipt {
   outcome: UiNavigationReceiptOutcome;
   nextRevision?: string;
   appliedRoute?: UiNavigationRoute;
-  draftStatus?: 'draft_filled' | 'unchanged';
+  draftStatus?: UiNavigationDraftStatus;
+  draftRevision?: string;
+  canUndo?: boolean;
   reason?: string;
   receivedAt: string;
 }
+export interface UiNavigationReviewedDraftRef {
+  version: 1;
+  sessionId: string;
+  deviceInstanceId: string;
+  route: UiNavigationRoute;
+  field: UiNavigationEditableField;
+  targetRef?: string;
+  viewRevision: string;
+  draftRevision: string;
+}
+export function isUiNavigationEditableField(value: unknown): value is UiNavigationEditableField;
 export function isUiNavigationCapability(value: unknown): value is UiNavigationCapability;
 export function isUiNavigationContextSnapshot(value: unknown): value is UiNavigationContextSnapshot;
 export function isUiNavigationCommand(value: unknown): value is UiNavigationCommand;
 export function isUiNavigationCancelFrame(value: unknown): value is UiNavigationCancelFrame;
 export function isUiNavigationReceipt(value: unknown): value is UiNavigationReceipt;
+export function isUiNavigationReviewedDraftRef(value: unknown): value is UiNavigationReviewedDraftRef;
 export const uiNavigationFixtures: Readonly<{
   capability: Readonly<UiNavigationCapability>;
   contextSnapshot: Readonly<UiNavigationContextSnapshot>;
@@ -1846,10 +1892,13 @@ export const uiNavigationFixtures: Readonly<{
   ordinalOpenCommand: Readonly<Extract<UiNavigationCommand, { action: 'open_item' }>>;
   filterCommand: Readonly<Extract<UiNavigationCommand, { action: 'filter' }>>;
   fillDraftCommand: Readonly<Extract<UiNavigationCommand, { action: 'fill_draft' }>>;
+  undoDraftCommand: Readonly<Extract<UiNavigationCommand, { action: 'undo_draft' }>>;
+  reviewedDraftSaveRef: Readonly<UiNavigationReviewedDraftRef>;
   cancelFrame: Readonly<UiNavigationCancelFrame>;
   receipts: Readonly<{
     applied: Readonly<UiNavigationReceipt>;
     draftFilled: Readonly<UiNavigationReceipt>;
+    draftUndone: Readonly<UiNavigationReceipt>;
     stale: Readonly<UiNavigationReceipt>;
     ambiguous: Readonly<UiNavigationReceipt>;
     unsupported: Readonly<UiNavigationReceipt>;

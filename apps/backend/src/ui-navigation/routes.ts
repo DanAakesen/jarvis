@@ -44,6 +44,9 @@ export function registerUiNavigationRoutes(app: FastifyInstance): void {
       platform: result.session.platform,
       supportedRoutes: result.session.capability.supportedRoutes,
       supportedCommands: result.session.capability.supportedCommands,
+      ...(result.session.capability.supportedEditableFields
+        ? { supportedEditableFields: result.session.capability.supportedEditableFields }
+        : {}),
     });
   });
 
@@ -77,7 +80,11 @@ export function registerUiNavigationRoutes(app: FastifyInstance): void {
       commandId: result.commandId,
       outcome: result.outcome,
       deduplicated: result.deduplicated,
+      saved: false,
       ...(result.revision ? { revision: result.revision } : {}),
+      ...(result.draftStatus ? { draftStatus: result.draftStatus } : {}),
+      ...(result.draftRevision ? { draftRevision: result.draftRevision } : {}),
+      ...(result.canUndo !== undefined ? { canUndo: result.canUndo } : {}),
     });
   });
 
@@ -125,6 +132,7 @@ export function registerUiNavigationRoutes(app: FastifyInstance): void {
       return reply.code(200).send({ version: uiNavigationProtocolVersion, bound: false });
     }
     const fresh = app.uiNavigation.getFreshSnapshot(app.ownerObjectId, sessionId);
+    const staged = bound.stagedDraft;
     return reply.code(200).send({
       version: uiNavigationProtocolVersion,
       bound: true,
@@ -132,6 +140,9 @@ export function registerUiNavigationRoutes(app: FastifyInstance): void {
       connected: Boolean(bound.transport),
       supportedCommands: bound.capability.supportedCommands,
       supportedRoutes: bound.capability.supportedRoutes,
+      ...(bound.capability.supportedEditableFields
+        ? { supportedEditableFields: bound.capability.supportedEditableFields }
+        : {}),
       ...(fresh
         ? {
             activeRoute: fresh.activeRoute,
@@ -139,8 +150,22 @@ export function registerUiNavigationRoutes(app: FastifyInstance): void {
             revision: fresh.revision,
             expiresAt: fresh.expiresAt,
             rowCount: fresh.rowRefs.length,
+            ...(fresh.editableFields ? { editableFields: fresh.editableFields } : {}),
+            ...(fresh.draftState ? { draftState: fresh.draftState } : {}),
           }
         : { snapshotFresh: false }),
+      ...(staged
+        ? {
+            stagedDraft: {
+              state: staged.state,
+              route: staged.route,
+              field: staged.field,
+              ...(staged.targetRef ? { targetRef: staged.targetRef } : {}),
+              draftRevision: staged.draftRevision,
+              canUndo: staged.canUndo,
+            },
+          }
+        : {}),
     });
   });
 }
