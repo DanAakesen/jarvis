@@ -12,7 +12,8 @@ import {
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { AuthenticationDenied, type TokenVerifier } from '../auth/verify.js';
-import type { OwnerSessionService } from '../auth/session/service.js';
+import { InMemoryOwnerSessionStore } from '../auth/session/memory-store.js';
+import { OwnerSessionService } from '../auth/session/service.js';
 import { ownerSessionTokenPrefix } from '../auth/session/token.js';
 import { coreModule } from '../core/index.js';
 import type { ConversationMessage, ConversationStore } from '../core/conversation-store.js';
@@ -749,3 +750,278 @@ describe('Voice relay startup settings and interruption enforcement', () => {
     expect(GPT_REALTIME_DEPLOYMENT).toBe('gpt-realtime-2.1');
   });
 });
+
+describe('installed Windows 810ebbac4 HTTP + bare /voice WS contract', () => {
+  /** Exact field checks matching signed Windows 810ebbac4 isVoiceSettings validator. */
+  function expectWindowsVoiceSettingsContract(value: unknown, expectedScope: 'shared' | 'windows' | 'iphone'): void {
+    expect(isVoiceSettingsResponse(value)).toBe(true);
+    const body = value as Record<string, unknown>;
+    expect(body).not.toHaveProperty('effective');
+    expect(body).not.toHaveProperty('runtime');
+    expect(body.scope).toBe(expectedScope);
+    expect(body.revision).toMatch(/^[a-f0-9]{64}$/);
+    expect(body.appliesTo).toBe('next_session');
+    expect(typeof body.voice).toBe('string');
+    expect(typeof body.turnDetectionEagerness).toBe('string');
+    expect(typeof body.startupGreetingEnabled).toBe('boolean');
+    expect(typeof body.noiseReduction).toBe('string');
+    expect(typeof body.interruptResponse).toBe('boolean');
+    expect(typeof body.speed).toBe('number');
+
+    const options = body.options as Record<string, unknown>;
+    expect(Array.isArray(options.voices)).toBe(true);
+    expect((options.voices as unknown[]).every((entry) => typeof entry === 'string')).toBe(true);
+    expect(options.turnDetectionEagerness).toEqual([...voiceTurnDetectionEagernessOptions]);
+    expect(options.noiseReduction).toEqual([...voiceNoiseReductionOptions]);
+    expect(options.speed).toEqual(voiceSpeedOptions);
+    expect(options.interruptResponse).toBe(true);
+  }
+
+  let app: ReturnType<typeof buildApp> | null = null;
+  let upstreamServer: WebSocketServer | null = null;
+
+  afterEach(async () => {
+    if (app) {
+      await app.close();
+      app = null;
+    }
+    if (upstreamServer) {
+      const server = upstreamServer;
+      upstreamServer = null;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('satisfies Windows flat GET/PATCH/409/readback contract and resolves bare /voice WS scope from POST /auth/session deviceLabel', async () => {
+    const kv = new Map<string, string>();
+    const settingsStore: SettingsStore = {
+      readInternal: async (key) => kv.get(key),
+      writeInternal: async (key, value) => {
+        kv.set(key, value);
+      },
+    };
+    const ownerSessions = new OwnerSessionService({
+      store: new InMemoryOwnerSessionStore(),
+      ownerObjectId: ownerId,
+      tenantId,
+    });
+    const entraAuth: TokenVerifier = async (token) => {
+      if (token === 'owner.entra.token') return { objectId: ownerId, tenantId, displayName: 'Dan' };
+      throw new AuthenticationDenied('invalid');
+    };
+    const upstreamUpdates: Array<Record<string, unknown>> = [];
+    upstreamServer = new WebSocketServer({ port: 0 });
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    upstreamServer.on('connection', (socket) => {
+      socket.send(JSON.stringify({ type: 'session.created', session: { id: 'sess_win_contract' } }));
+      socket.on('message', (raw) => {
+        const message = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (message.type === 'session.update') {
+          upstreamUpdates.push(message);
+          const session = message.session as { audio: { output: { voice: string } } };
+          socket.send(JSON.stringify({
+            type: 'session.updated',
+            session: {
+              type: 'realtime',
+              output_modalities: ['audio'],
+              audio: {
+                input: { format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE } },
+                output: {
+                  format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE },
+                  voice: session.audio.output.voice,
+                },
+              },
+            },
+          }));
+        }
+      });
+    });
+
+    let seq = 0;
+    const conversationStore: ConversationStore = {
+      createSession: async () => ({
+        id: `win-contract-session-${++seq}`,
+        channel: 'voice',
+        language: 'en',
+        startedAt: new Date(),
+        endedAt: null,
+      }),
+      endSession: async () => true,
+      addMessage: async (input) => ({ id: `win-contract-msg-${++seq}`, ...input, at: new Date() }),
+    };
+
+    const sink = new Writable({ write(_chunk, _encoding, cb) { cb(); } });
+    app = buildApp(config, createLogger(config, sink), {
+      auth: entraAuth,
+      ownerSessions,
+      settingsStore,
+      conversationStore,
+      piAgent: { sendTurn: async () => ({ text: 'ok' }) },
+      modules: [
+        coreModule,
+        createVoiceRelayModule({
+          connect: () => new WebSocket(`ws://127.0.0.1:${upstreamPort}`),
+          getToken: async () => 'fake-token',
+          startupGreetingEnabled: false,
+        }),
+      ],
+    });
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    const port = (app.server.address() as AddressInfo).port;
+
+    const winSessionRes = await app.inject({
+      method: 'POST',
+      url: '/auth/session',
+      headers: { authorization: 'Bearer owner.entra.token' },
+      payload: { deviceLabel: 'Jarvis Windows' },
+    });
+    expect(winSessionRes.statusCode).toBe(201);
+    const winToken = (winSessionRes.json() as { token: string }).token;
+
+    const iosSessionRes = await app.inject({
+      method: 'POST',
+      url: '/auth/session',
+      headers: { authorization: 'Bearer owner.entra.token' },
+      payload: { deviceLabel: 'iPhone' },
+    });
+    expect(iosSessionRes.statusCode).toBe(201);
+    const iosToken = (iosSessionRes.json() as { token: string }).token;
+
+    // Consistent flat shape across shared, windows, and iphone scopes.
+    for (const scope of ['shared', 'windows', 'iphone'] as const) {
+      const res = await app.inject({
+        method: 'GET',
+        url: `/settings/voice?scope=${scope}`,
+        headers: { authorization: `Bearer ${winToken}` },
+      });
+      expect(res.statusCode).toBe(200);
+      expectWindowsVoiceSettingsContract(res.json(), scope);
+    }
+
+    // Default Windows GET returns cedar without auto-writing.
+    const initialGet = await app.inject({
+      method: 'GET',
+      url: '/settings/voice?scope=windows',
+      headers: { authorization: `Bearer ${winToken}` },
+    });
+    expect(initialGet.statusCode).toBe(200);
+    const initial = initialGet.json() as { revision: string; voice: string };
+    expectWindowsVoiceSettingsContract(initial, 'windows');
+    expect(initial.voice).toBe(WINDOWS_DEFAULT_VOICE);
+    expect(kv.size).toBe(0);
+
+    const openBareVoiceSocket = (token: string) => new Promise<Record<string, unknown>>((resolve, reject) => {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${port}/voice`,
+        [VOICE_SUBPROTOCOL, `jarvis.auth.${token}`],
+        { headers: { 'User-Agent': 'undici' } },
+      );
+      const timer = setTimeout(() => {
+        ws.close();
+        reject(new Error('Timed out waiting for jarvis.session.ready'));
+      }, 5000);
+      ws.on('error', (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      ws.on('message', (raw) => {
+        const event = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (event.type === 'jarvis.session.ready') {
+          clearTimeout(timer);
+          ws.close();
+          resolve(event);
+        }
+      });
+    });
+
+    // Bare /voice with neutral UA and no query/custom headers resolves Windows default cedar via POST /auth/session deviceLabel.
+    const readyDefault = await openBareVoiceSocket(winToken);
+    expect(readyDefault.voiceScope).toBe('windows');
+    expect((readyDefault.voiceSettings as { voice: string }).voice).toBe('cedar');
+
+    // Query-only PATCH /settings/voice?scope=windows with NO body.scope.
+    const patchBody = {
+      expectedRevision: initial.revision,
+      voice: 'echo',
+      speed: 1.15,
+      turnDetectionEagerness: 'low',
+      noiseReduction: 'far_field',
+      interruptResponse: false,
+      startupGreetingEnabled: true,
+    };
+    const patchRes = await app.inject({
+      method: 'PATCH',
+      url: '/settings/voice?scope=windows',
+      headers: { authorization: `Bearer ${winToken}` },
+      payload: patchBody,
+    });
+    expect(patchRes.statusCode).toBe(200);
+    const receipt = patchRes.json() as Record<string, unknown>;
+    expectWindowsVoiceSettingsContract(receipt, 'windows');
+    expect(receipt.voice).toBe('echo');
+    expect(receipt.speed).toBe(1.15);
+    expect(receipt.turnDetectionEagerness).toBe('low');
+    expect(receipt.noiseReduction).toBe('far_field');
+    expect(receipt.interruptResponse).toBe(false);
+    expect(receipt.startupGreetingEnabled).toBe(true);
+    expect(receipt.revision).not.toBe(initial.revision);
+
+    // 409 conflict carries the exact flat Windows current payload.
+    const conflictRes = await app.inject({
+      method: 'PATCH',
+      url: '/settings/voice?scope=windows',
+      headers: { authorization: `Bearer ${winToken}` },
+      payload: { expectedRevision: initial.revision, voice: 'ash' },
+    });
+    expect(conflictRes.statusCode).toBe(409);
+    const conflict = conflictRes.json() as { error: string; message: string; current: Record<string, unknown> };
+    expect(conflict.error).toBe('voice_settings_changed');
+    expectWindowsVoiceSettingsContract(conflict.current, 'windows');
+    expect(conflict.current.revision).toBe(receipt.revision);
+    expect(conflict.current.voice).toBe('echo');
+
+    // Fresh readback matches saved receipt.
+    const freshGet = await app.inject({
+      method: 'GET',
+      url: '/settings/voice?scope=windows',
+      headers: {
+        authorization: `Bearer ${winToken}`,
+        'cache-control': 'no-cache',
+      },
+    });
+    expect(freshGet.statusCode).toBe(200);
+    expectWindowsVoiceSettingsContract(freshGet.json(), 'windows');
+    expect(freshGet.json()).toEqual(receipt);
+
+    // Next bare /voice session receives the saved Windows overrides while iPhone stays isolated on marin.
+    const readyUpdatedWin = await openBareVoiceSocket(winToken);
+    expect(readyUpdatedWin.voiceScope).toBe('windows');
+    expect(readyUpdatedWin.voiceSettings).toMatchObject({
+      voice: 'echo',
+      speed: 1.15,
+      turnDetectionEagerness: 'low',
+      noiseReduction: 'far_field',
+      interruptResponse: false,
+      startupGreetingEnabled: true,
+    });
+    const latestWinUpdate = upstreamUpdates.at(-1) as {
+      session: {
+        audio: {
+          input: { noise_reduction: { type: string }; turn_detection: { eagerness: string; interrupt_response: boolean } };
+          output: { voice: string; speed: number };
+        };
+      };
+    };
+    expect(latestWinUpdate.session.audio.output).toMatchObject({ voice: 'echo', speed: 1.15 });
+    expect(latestWinUpdate.session.audio.input.noise_reduction).toEqual({ type: 'far_field' });
+    expect(latestWinUpdate.session.audio.input.turn_detection).toMatchObject({
+      eagerness: 'low',
+      interrupt_response: false,
+    });
+
+    const readyIos = await openBareVoiceSocket(iosToken);
+    expect(readyIos.voiceScope).toBe('iphone');
+    expect((readyIos.voiceSettings as { voice: string }).voice).toBe('marin');
+  });
+});
+
