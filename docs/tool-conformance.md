@@ -190,7 +190,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `pr_reviews` | factory | chat and voice | unclassified | ok | "Read bounded pull request review threads and comments, including reso…" (derived, #2) | ok | 89 |  |
 | `proactive_item_feedback` | notes | chat and voice | action | ok | "that finding was not useful" (en, #1) | ok (3 calls) | 106 |  |
 | `proactive_message_feedback` | pi | chat and voice | action | ok | "that message was useful" (en, #1) | ok | 52 |  |
-| `proactive_preferences` | notes | chat and voice | unclassified | ok | "Read current proactive preferences or capability-backed help, or chan…" (derived, #1) | ok (9 calls) | 340 |  |
+| `proactive_preferences` | notes | chat and voice | unclassified | ok | "Read current proactive preferences or capability-backed help, or chan…" (derived, #1) | ok (9 calls) | 191 |  |
 | `proactive_recent_items` | notes | chat and voice | read | ok | "that finding was not useful" (en, #3) | ok (2 calls) | 49 |  |
 | `proactive_x_watch` | core | chat and voice | unclassified | ok | "Find the company on X and follow their product launches" (en, #1) | ok (3 calls) | 148 |  |
 | `read_backend_logs` | core | chat and voice | read | ok | "why did you fail yesterday" (en, #1) | ok (2 calls) | 205 |  |
