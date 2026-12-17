@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -27,35 +27,28 @@ assert.ok(catalogue.models.length > 0, 'Expected at least one discovered usable 
 console.log(`Discovered ${catalogue.models.length} usable Codex models from CLI ${catalogue.codexCliVersion} / ACP ${catalogue.codexAcpVersion}`);
 
 const bundledCataloguePath = resolve(toolsDir, 'codex-models.json');
-let hasBundledCatalogue = false;
-try {
-  await access(bundledCataloguePath);
-  hasBundledCatalogue = true;
-} catch {
-  hasBundledCatalogue = false;
-}
-if (hasBundledCatalogue) {
-  const existing = JSON.parse(await readFile(bundledCataloguePath, 'utf8'));
-  assert.deepEqual(existing.models, catalogue.models,
-    'Built-in codex-models.json does not match live CLI/ACP discovery');
-  assert.equal(existing.codexCliVersion, catalogue.codexCliVersion,
-    'Built-in codex-models.json CLI version mismatch');
-  console.log('Verified built-in codex-models.json matches live discovery');
-}
+const existing = JSON.parse(await readFile(bundledCataloguePath, 'utf8'));
+assert.deepEqual(existing.models, catalogue.models,
+  'Built-in codex-models.json does not match live CLI/ACP discovery');
+assert.equal(existing.codexCliVersion, catalogue.codexCliVersion,
+  'Built-in codex-models.json CLI version mismatch');
+assert.equal(existing.codexAcpVersion, catalogue.codexAcpVersion,
+  'Built-in codex-models.json ACP version mismatch');
+console.log('Verified built-in codex-models.json matches live discovery');
 
 const home = await mkdtemp(join(tmpdir(), 'jarvis-acp-check-'));
 try {
   await withOfflineAcpSession({ toolsDir, home }, async ({ sessionId, request, requestRaw }) => {
+    const set = (configId, value) => request('session/set_config_option', { sessionId, configId, value });
     for (const model of catalogue.models) {
-      const set = (configId, value) => request('session/set_config_option', { sessionId, configId, value });
       await set('model', model.id);
-      const effortToTest = model.reasoningEfforts.includes('high')
-        ? 'high'
-        : model.defaultReasoningEffort ?? model.reasoningEfforts[0];
-      const { configOptions } = await set('reasoning_effort', effortToTest);
-      assert.equal(extractConfigCurrentValue(configOptions, 'model'), model.id);
-      assert.equal(extractConfigCurrentValue(configOptions, 'reasoning_effort'), effortToTest);
-      console.log(`ACP confirmed ${model.id} with ${effortToTest} reasoning (${model.reasoningEfforts.join(', ')})`);
+      assert.ok(model.reasoningEfforts.length > 0, `Expected reasoning efforts for ${model.id}`);
+      for (const effort of model.reasoningEfforts) {
+        const { configOptions } = await set('reasoning_effort', effort);
+        assert.equal(extractConfigCurrentValue(configOptions, 'model'), model.id);
+        assert.equal(extractConfigCurrentValue(configOptions, 'reasoning_effort'), effort);
+      }
+      console.log(`ACP confirmed ${model.id} with all advertised efforts (${model.reasoningEfforts.join(', ')})`);
     }
 
     const unsupportedModel = await requestRaw('session/set_config_option', {

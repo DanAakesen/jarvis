@@ -147,8 +147,13 @@ export function createCodexCatalogueReader({
         try {
           const result = await load();
           if (generation === cacheGeneration) {
-            cached = result;
-            cachedAt = now();
+            if (result.codex) {
+              cached = result;
+              cachedAt = now();
+            } else {
+              cached = undefined;
+              cachedAt = 0;
+            }
           }
           return result;
         } finally {

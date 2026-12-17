@@ -9,6 +9,7 @@ import pytest
 import app
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import codex_models  # noqa: E402
 import deploy  # noqa: E402
 
 
@@ -128,7 +129,7 @@ def test_deploy_load_codex_models_and_mixed_version_digest_gate(monkeypatch, tmp
         if args[:3] == ("role", "assignment", "create"):
             scope = args[args.index("--scope") + 1]
             assert scope == expected_container_scope
-            assert args[args.index("--role") + 1] == deploy.BLOB_DATA_CONTRIBUTOR_ROLE
+            assert args[args.index("--role") + 1] == codex_models.BLOB_DATA_CONTRIBUTOR_ROLE
             return {}
         if args[:3] == ("storage", "blob", "upload"):
             upload_attempts += 1
@@ -181,7 +182,7 @@ def test_deploy_publish_codex_models_surfaces_clear_recoverable_error(monkeypatc
         if args[:3] == ("storage", "container-rm", "create"):
             return {"name": "runner-metadata", "publicAccess": "None"}
         if args[:3] == ("role", "assignment", "list"):
-            return [{"principalId": "principal-1", "roleDefinitionId": f"/x/{deploy.BLOB_DATA_CONTRIBUTOR_ROLE}",
+            return [{"principalId": "principal-1", "roleDefinitionId": f"/x/{codex_models.BLOB_DATA_CONTRIBUTOR_ROLE}",
                      "scope": "/subscriptions/sub-1/resourceGroups/rg-jarvis/providers/Microsoft.Storage/storageAccounts/stjarvistest/blobServices/default/containers/runner-metadata"}]
         if args[:3] == ("storage", "blob", "upload"):
             raise RuntimeError("Azure CLI storage command failed")
@@ -197,3 +198,184 @@ def test_deploy_publish_codex_models_surfaces_clear_recoverable_error(monkeypatc
             parsed,
             digest,
         )
+
+
+def test_worker_probe_reports_codex_models_digest_and_fails_closed(monkeypatch, tmp_path):
+    import asyncio
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    import worker  # noqa: E402
+
+    catalogue_file = tmp_path / "codex-models.json"
+    raw_bytes = json.dumps(SAMPLE_CATALOGUE).encode("utf-8")
+    catalogue_file.write_bytes(raw_bytes)
+    monkeypatch.setenv("JARVIS_CODEX_MODELS_PATH", str(catalogue_file))
+    monkeypatch.setattr(worker.runner, "_disk_snapshot", lambda: {"disk_total_bytes": 128 * 1024**3})
+
+    async def fake_creds(_agent, include_github_token=False):
+        return {}
+
+    monkeypatch.setattr(worker.runner, "_credentials_for", fake_creds)
+
+    class MemoryMailbox:
+        def __init__(self):
+            self.data = {}
+
+        def get(self, key):
+            return self.data.get(key)
+
+        def put(self, key, value, create=False):
+            self.data[key] = value
+
+        def delete(self, key):
+            self.data.pop(key, None)
+
+    mailbox = MemoryMailbox()
+    w = worker.Worker(mailbox, instance_id="test-worker")
+    session_id = "sbx128-00000000-0000-4000-8000-000000000001"
+    inv_ok = "sbx128-00000000-0000-4000-8000-000000000002"
+    inv_fail = "sbx128-00000000-0000-4000-8000-000000000003"
+    cmd = {"operation": "probe", "invocationId": inv_ok, "sessionId": session_id}
+    asyncio.run(w.process(f"commands/{inv_ok}.json", cmd))
+    probed = mailbox.data[f"responses/{inv_ok}.json"]
+    assert probed["status"] == "ok"
+    assert probed["codex_models_digest"] == hashlib.sha256(raw_bytes).hexdigest()
+    assert probed["codex_cli_version"] == "0.177.3"
+
+    # Missing catalogue fails closed so qualification cannot pass without baked metadata.
+    monkeypatch.setenv("JARVIS_CODEX_MODELS_PATH", str(tmp_path / "missing.json"))
+    cmd_fail = {"operation": "probe", "invocationId": inv_fail, "sessionId": session_id}
+    asyncio.run(w.process(f"commands/{inv_fail}.json", cmd_fail))
+    assert mailbox.data[f"responses/{inv_fail}.json"]["status"] == "failed"
+
+
+def test_sandbox_cutover_verifies_digest_and_publishes_before_activation(monkeypatch, tmp_path):
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    sys.path.insert(0, str(repo_root / "scripts" / "factory-sandboxes"))
+    sys.path.insert(0, str(repo_root / ".github" / "scripts"))
+    import cutover  # noqa: E402
+    import reuse_factory_image  # noqa: E402
+
+    catalogue_file = tmp_path / "sandbox-codex-models.json"
+    raw_bytes = json.dumps(SAMPLE_CATALOGUE).encode("utf-8")
+    catalogue_file.write_bytes(raw_bytes)
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+
+    # Reuse verifier requires matching codexModelsDigest and rejects mismatched digests.
+    run_meta = {
+        "path": ".github/workflows/factory-runtime.yml",
+        "head_branch": "main",
+        "event": "workflow_dispatch",
+        "status": "completed",
+        "head_sha": "a" * 40,
+    }
+    reuse_cfg = {
+        "source": "a" * 40,
+        "subscription": "sub-1",
+        "imageId": "11111111-1111-4111-8111-111111111111",
+        "image": f"acr.example.io/jarvis-runner-dotnet@sha256:{'b' * 64}",
+        "codexModelsDigest": digest,
+    }
+    validated = reuse_factory_image.validate(
+        run_meta, reuse_cfg, "c" * 40, "c" * 40, "sub-1", "acr.example.io", digest
+    )
+    assert validated["codexModelsDigest"] == digest
+    with pytest.raises(ValueError, match="mismatch"):
+        reuse_factory_image.validate(
+            run_meta, reuse_cfg, "c" * 40, "c" * 40, "sub-1", "acr.example.io", "0" * 64
+        )
+
+    # Cutover verifies config/evidence/catalogue digest and publishes sandbox-codex-models.json
+    # strictly BEFORE activating JARVIS_FACTORY_SANDBOX_ENABLED=true.
+    (tmp_path / "infra").mkdir()
+    (tmp_path / "infra" / "bootstrap.output.json").write_text(
+        json.dumps({"deploy": {"servicePrincipalId": "principal-1"}}), encoding="utf-8"
+    )
+    (tmp_path / "infra.json").write_text(json.dumps({
+        "backendAppName": {"value": "jarvis-backend"},
+        "storageAccountName": {"value": "stjarvistest"},
+    }), encoding="utf-8")
+    (tmp_path / "pool-config.json").write_text(json.dumps({
+        "source": "a" * 40,
+        "subscription": "sub-1",
+        "imageId": "11111111-1111-4111-8111-111111111111",
+        "identityClientId": "22222222-2222-4222-8222-222222222222",
+        "backendUrl": "https://jarvis.example.test",
+        "codexModelsDigest": digest,
+    }), encoding="utf-8")
+    monkeypatch.setenv("GITHUB_SHA", "a" * 40)
+    (tmp_path / "pool-canary.json").write_text(json.dumps({
+        "passed": True,
+        "cleanupPassed": True,
+        "overlappingWorkers": 5,
+        "sessions": [1, 2, 3, 4, 5],
+        "codexModelsDigest": digest,
+    }), encoding="utf-8")
+
+    order = []
+    activated_env = []
+    monkeypatch.chdir(tmp_path) if hasattr(monkeypatch, "chdir") else None
+    old_cwd = Path.cwd()
+
+    def fake_publish(sub, outputs, principal, catalogue, cat_digest, **kwargs):
+        assert sub == "sub-1"
+        assert outputs["storageAccountName"]["value"] == "stjarvistest"
+        assert principal == "principal-1"
+        assert cat_digest == digest
+        assert kwargs["blob_name"] == "sandbox-codex-models.json"
+        order.append("publish")
+
+    def fake_az(*args):
+        if args[:2] == ("deployment", "group"):
+            return {
+                "backendAppName": {"value": "jarvis-backend"},
+                "storageAccountName": {"value": "stjarvistest"},
+            }
+        if args[:2] == ("containerapp", "show"):
+            return {
+                "properties": {
+                    "latestRevisionName": "rev-2",
+                    "latestReadyRevisionName": "rev-2",
+                    "template": {
+                        "containers": [{
+                            "image": "acr.example.io/jarvis-backend@sha256:1",
+                            "env": activated_env,
+                        }],
+                    },
+                },
+            }
+        if args[:2] == ("containerapp", "update"):
+            order.append("activate")
+            for item in args[args.index("--set-env-vars") + 1:]:
+                k, v = item.split("=", 1)
+                activated_env.append({"name": k, "value": v})
+            return {}
+        raise AssertionError(f"Unexpected az args: {args}")
+
+    monkeypatch.setattr(cutover, "publish_codex_models", fake_publish)
+    monkeypatch.setattr(cutover, "az", fake_az)
+    monkeypatch.setattr(cutover, "api", lambda _p: {"workflow_runs": [{"status": "completed", "conclusion": "success"}]})
+    monkeypatch.setattr(cutover, "artifact", lambda _r, _u, _f: {})
+    monkeypatch.setattr(cutover, "validate_previous", lambda _r, _rel: None)
+    monkeypatch.setattr(cutover, "accepted_backend", lambda _rel, _src: {"version": {"image": "acr.example.io/jarvis-backend@sha256:1"}})
+
+    import os
+    os.chdir(tmp_path)
+    try:
+        evidence, _outputs = cutover.cutover(tmp_path)
+        assert evidence["cutoverPassed"] is True
+        assert order == ["publish", "activate"]
+
+        # Digest mismatch between evidence and catalogue aborts before publish or activation.
+        (tmp_path / "pool-canary.json").write_text(json.dumps({
+            "passed": True,
+            "cleanupPassed": True,
+            "overlappingWorkers": 5,
+            "sessions": [1, 2, 3, 4, 5],
+            "codexModelsDigest": "f" * 64,
+        }), encoding="utf-8")
+        order.clear()
+        with pytest.raises(RuntimeError, match="digest"):
+            cutover.cutover(tmp_path)
+        assert order == []
+    finally:
+        os.chdir(old_cwd)

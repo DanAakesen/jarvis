@@ -196,12 +196,35 @@ describe('Codex catalogue HTTP contract and ordinary-path isolation', () => {
       expect(updated.roles.codex).toEqual({ model: 'gpt-6.3-astra', reasoningEffort: 'xhigh' });
       expect(codexRead).not.toHaveBeenCalled();
 
-      // Reading roles area DOES read runner metadata for Codex choices.
+      // Reading roles area DOES read runner metadata for Codex choices and exposes taskOnlyModels.
       const rolesSettings = await getSettingsTool.execute({ area: 'roles' }, fakeRequest, new AbortController().signal);
       expect(rolesSettings).toHaveProperty('options.codexModels', ['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-9-future']);
+      expect(rolesSettings).toHaveProperty('options.taskOnlyModels');
       expect(codexRead).toHaveBeenCalledTimes(1);
     } finally {
       await app.close();
+    }
+  });
+
+  it('does not cache failed or missing runner metadata reads for 5 minutes so recovery is immediate', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'codex-models-recovery-'));
+    try {
+      const filePath = join(dir, 'codex-models.json');
+      let now = 1_000_000;
+      const reader = createCodexCatalogueReader({ localFilePath: filePath, now: () => now });
+
+      const missing = await reader.read();
+      expect(missing.codex).toBeUndefined();
+      expect(missing.reason).toContain('unavailable');
+
+      // Blob appears 1 second later; without negative caching, the very next read recovers immediately.
+      now += 1_000;
+      await writeFile(filePath, JSON.stringify(sampleCatalogue), 'utf8');
+      const recovered = await reader.read();
+      expect(recovered.codex?.models.map((m) => m.id)).toEqual(['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-9-future']);
+      expect(recovered.reason).toBeUndefined();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 

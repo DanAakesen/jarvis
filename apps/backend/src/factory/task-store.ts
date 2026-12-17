@@ -165,6 +165,10 @@ export interface TaskStore {
   rememberIssueOrigin?(repository: string, issueNumber: number, messageId: string): Promise<void>;
   getIssueOrigin?(repository: string, issueNumber: number): Promise<string | null>;
   findByIssueDelivery?(deliveryId: string): Promise<TaskRecord | null>;
+  readCreation?(submissionId: string): Promise<
+    | { kind: 'existing'; fingerprint: string; statusCode: number | null; response: unknown }
+    | null
+  >;
   claimCreation?(submissionId: string, fingerprint: string): Promise<
     | { kind: 'claimed' }
     | { kind: 'existing'; fingerprint: string; statusCode: number | null; response: unknown }

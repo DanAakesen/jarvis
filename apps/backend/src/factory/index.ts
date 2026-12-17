@@ -276,10 +276,37 @@ export const factoryModule: BackendModule = {
         return reply.code(400).send({ error: 'Task title or request is invalid or contains a secret' });
       }
       const { submissionId, ...input } = request.body;
+      const fingerprint = createHash('sha256').update(JSON.stringify([
+        input.projectId, input.title, input.request, input.agent ?? null,
+        input.modelOverride ?? null, input.reasoningOverride ?? null, input.priority ?? null,
+      ])).digest('hex');
+      const replyExistingSubmission = (existing: {
+        fingerprint: string;
+        statusCode: number | null;
+        response: unknown;
+      }) => {
+        if (existing.fingerprint !== fingerprint) {
+          return reply.code(409).send({ error: 'This submission ID was already used for a different task' });
+        }
+        if (existing.statusCode !== null) return reply.code(existing.statusCode).send(existing.response);
+        return reply.code(409).send({
+          error: 'Task creation is pending or its outcome is uncertain. Check the repository before submitting a new task; retry this submission to check its result.',
+        });
+      };
+      if (store.readCreation) {
+        let existing;
+        try {
+          existing = await store.readCreation(submissionId);
+        } catch {
+          request.log.warn('factory.task_submission_read_failed');
+          return reply.code(503).send({ error: 'Task submission storage is unavailable. No GitHub write was attempted.' });
+        }
+        if (existing) return replyExistingSubmission(existing);
+      }
       if (input.modelOverride !== undefined || input.reasoningOverride !== undefined) {
         let effectiveAgent: FactoryAgent | undefined = input.agent;
         if (!effectiveAgent) {
-          const project = (await app.projectStore.list()).find(({ id }) => id === input.projectId);
+          const project = (await app.projectStore.list()).find(({ id, active }) => id === input.projectId && active);
           if (!project) return reply.code(404).send({ error: 'Active project not found' });
           effectiveAgent = project.default_agent;
         }
@@ -313,10 +340,6 @@ export const factoryModule: BackendModule = {
           });
         }
       }
-      const fingerprint = createHash('sha256').update(JSON.stringify([
-        input.projectId, input.title, input.request, input.agent ?? null,
-        input.modelOverride ?? null, input.reasoningOverride ?? null, input.priority ?? null,
-      ])).digest('hex');
       let claim;
       try {
         claim = await store.claimCreation(submissionId, fingerprint);
@@ -324,15 +347,7 @@ export const factoryModule: BackendModule = {
         request.log.warn('factory.task_submission_claim_failed');
         return reply.code(503).send({ error: 'Task submission storage is unavailable. No GitHub write was attempted.' });
       }
-      if (claim.kind === 'existing') {
-        if (claim.fingerprint !== fingerprint) {
-          return reply.code(409).send({ error: 'This submission ID was already used for a different task' });
-        }
-        if (claim.statusCode !== null) return reply.code(claim.statusCode).send(claim.response);
-        return reply.code(409).send({
-          error: 'Task creation is pending or its outcome is uncertain. Check the repository before submitting a new task; retry this submission to check its result.',
-        });
-      }
+      if (claim.kind === 'existing') return replyExistingSubmission(claim);
       let statusCode: number;
       let response: Record<string, unknown>;
       try {

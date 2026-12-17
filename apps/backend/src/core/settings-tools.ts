@@ -198,7 +198,7 @@ export const getSettingsTool: JarvisTool = {
     const options = settingsOptionsForCatalogue(catalogue, settings);
     const fields = settingsFieldsForCatalogue(catalogue, settings);
     const optionKeys = {
-      roles: ['roles', 'reasoningEfforts', 'jarvisModels', 'codexModels', 'codexReasoningEfforts', 'copilotModels', 'copilotReasoningEfforts'],
+      roles: ['roles', 'reasoningEfforts', 'jarvisModels', 'codexModels', 'codexReasoningEfforts', 'copilotModels', 'copilotReasoningEfforts', 'taskOnlyModels'],
       voice: [],
       memory: ['memorySettings'],
       calendar: [],

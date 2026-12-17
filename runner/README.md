@@ -302,8 +302,8 @@ four runner variants pass their probes does `deploy.py` ensure the private
 `runner-metadata` container via ARM (`--public-access off`, so first publication
 succeeds regardless of whether Deploy or Runner deploy runs first), grant
 container-scoped `Storage Blob Data Contributor` on `runner-metadata` only, and
-publish the verified `codex-models.json` blob (preventing mixed-version rollouts
-from advertising unselectable Codex models or efforts). Existing resources, credentials, and task
+publish the verified `codex-models.json` blob via the shared `runner/scripts/codex_models.py` helper (preventing mixed-version rollouts
+from advertising unselectable Codex models or efforts; the inactive managed Factory sandbox workflow `.github/workflows/factory-runtime.yml` uses the same helper to verify `codex_models_digest` across all five workers during qualification and publish `sandbox-codex-models.json` strictly before activation when `activate: true` is selected). Existing resources, credentials, and task
 sessions are not deleted. The deployment evidence artifact records each variant
 only after its identity probe passes; partial deployment is visible if a later
 variant fails. New versions apply to new sessions, not existing running tasks.
