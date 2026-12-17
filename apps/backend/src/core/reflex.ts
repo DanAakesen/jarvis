@@ -3996,6 +3996,48 @@ export function startWindowsVoiceFastPath(
   return run.then(windowsFastPathOutcome, () => ({}));
 }
 
+/**
+ * The Chat side of Windows control, invoked only when PI explicitly selects the `control_windows` tool on an
+ * authenticated bound Windows turn. Shares the exact same validated Decision, stale/grant, ledger, and receipt
+ * execution core as Voice without blanket pre-classification on ordinary Chat turns.
+ */
+export async function runWindowsChatControl(
+  request: FastifyRequest,
+  classifier: ReflexClassifier,
+  text: string,
+  messageId: string,
+  origin: WindowsTurnOrigin,
+  signal: AbortSignal,
+): Promise<{
+  readonly action: ReflexActionResult | null;
+  readonly outcome: WindowsFastPathOutcome;
+  readonly replayed?: StoredChatReflexReplay;
+}> {
+  const existing = chatReflexFlights.get(messageId);
+  if (existing) {
+    const settled = await existing.result;
+    if (settled) {
+      return { action: null, outcome: {}, replayed: settled };
+    }
+  }
+  const finish = registerChatReflex(messageId);
+  const run = windowsTurn.run(origin, () => runReflexTurn(request, classifier, text, messageId, signal, {
+    source: 'chat',
+    budgetMs: windowsReflexBudgetMs,
+    rawText: text,
+    turnId: messageId,
+    turnLedger: request.server.windowsAppTurnLedger,
+  }));
+  try {
+    const action = await run;
+    finish(action);
+    return { action, outcome: windowsFastPathOutcome(action) };
+  } catch (error) {
+    finish(null);
+    throw error;
+  }
+}
+
 /** On Windows the turn waits for the fast path, which then also covers the Decision provider's own 1.2 s timeout. */
 export const windowsReflexBudgetMs = 1_500;
 

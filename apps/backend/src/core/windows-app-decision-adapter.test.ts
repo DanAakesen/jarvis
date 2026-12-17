@@ -18,6 +18,7 @@ import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js'
 import { createConversationModule } from './conversation.js';
 import type { ConversationStore } from './conversation-store.js';
 import { coreModule } from './index.js';
+import { createPiAuth } from '../auth/pi-credential.js';
 import {
   createDecisionResolver,
   createSingleAttemptDecisionSender,
@@ -3789,6 +3790,7 @@ describe('windows-app-decision-adapter', () => {
     const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
     const apps: Array<ReturnType<typeof buildApp>> = [];
     let sessionSeq = 900;
+    let messageSeq = 300_000;
 
     afterEach(async () => {
       await Promise.all(apps.splice(0).map((app) => app.close()));
@@ -3800,24 +3802,29 @@ describe('windows-app-decision-adapter', () => {
       readonly onDecision: (req: ReflexDecisionRequestShape, attempt: number) => Response | Promise<Response>;
       readonly workspaceAck?: (command: WorkspaceCommand) => { applied: boolean; reason?: string; outcome?: 'refused' | 'error' };
       readonly stepsToday?: number;
+      readonly callControlWindows?: boolean;
     }
 
     function createIntegratedWindowsPipeline(options: IntegratedOptions) {
       const owner = config.auth.ownerObjectId;
+      const piAuth = createPiAuth(config.auth.tenantId, 'W'.repeat(43));
+      const piBearer = `Bearer ${piAuth.dispatch.token}`;
       const decisionRequests: ReflexDecisionRequestShape[] = [];
       const workspaceCommandsSent: WorkspaceCommand[] = [];
       const browserOpens: Array<Record<string, unknown>> = [];
       const auditRows: Array<Record<string, unknown>> = [];
       const logs: Array<Record<string, unknown>> = [];
       const piInputs: ConversationAgentInput[] = [];
+      const controlResults: Array<Record<string, unknown>> = [];
       const messages: Array<{ id: string; sessionId: string; role: string; text: string; replyToTurnId?: string }> = [];
       let decisionCalls = 0;
+      let invokeControlForNextTurn = options.callControlWindows ?? true;
 
       const store = {
         getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
         addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null; replyToTurnId?: string }) => {
           const message = {
-            id: String(messages.length + 1),
+            id: String(++messageSeq),
             sessionId: input.sessionId,
             role: input.role,
             text: input.text,
@@ -3828,13 +3835,38 @@ describe('windows-app-decision-adapter', () => {
           messages.push(message);
           return message;
         },
+        getHistory: async () => ({ messages }),
         getDanMessagesAfter: async () => [],
         readRecentUserMessages: async () => [],
       } as unknown as ConversationStore;
 
+      const appBox: { current?: ReturnType<typeof buildApp> } = {};
       const piAgent: ConversationAgent = {
         async *stream(input) {
           piInputs.push(input);
+          if (invokeControlForNextTurn) {
+            const toolRes = await appBox.current!.inject({
+              method: 'POST',
+              url: '/tools/control_windows',
+              headers: {
+                authorization: piBearer,
+                'x-jarvis-pi': 'turn',
+                'x-jarvis-message-id': input.messageId,
+                'content-type': 'application/json',
+              },
+              payload: { request: input.text },
+            });
+            const body = toolRes.json() as Record<string, unknown>;
+            controlResults.push(body);
+            const resultObj = (body.result && typeof body.result === 'object' ? body.result : {}) as Record<string, unknown>;
+            const msg = typeof resultObj.message === 'string'
+              ? resultObj.message
+              : typeof body.error === 'string'
+                ? body.error
+                : 'PI analysis reply.';
+            yield msg;
+            return;
+          }
           yield 'PI analysis reply.';
         },
       };
@@ -3876,18 +3908,20 @@ describe('windows-app-decision-adapter', () => {
 
       const app = buildApp(config, logger, {
         modules: [
+          coreModule,
           createConversationModule(),
           createBrowserAgentModule(browserAgent),
-          { id: 'workspace-v2-test', tools: [workspaceCommandTool], registerRoutes: async () => {} },
           { id: 'health', tools: [healthQueryTool], registerRoutes: async () => {} },
         ],
         auth: async () => ({ objectId: owner, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+        piAuth,
         conversationStore: store,
         piAgent,
         reflexClassifier,
         ownerTimeZone: OWNER_ZONE,
         toolCallStore: { record: async (row: Record<string, unknown>) => { auditRows.push(row); } } as unknown as ToolCallStore,
       });
+      appBox.current = app;
       apps.push(app);
 
       const broker = app.workspaceCommands;
@@ -4011,7 +4045,8 @@ describe('windows-app-decision-adapter', () => {
       const sessionId = String(++sessionSeq);
       const headers = { authorization: 'Bearer a.b.c', 'content-type': 'application/json' };
 
-      const chatTurn = async (text: string) => {
+      const chatTurn = async (text: string, opts?: { invokeControl?: boolean }) => {
+        invokeControlForNextTurn = opts?.invokeControl ?? (options.callControlWindows ?? true);
         const res = await app.inject({
           method: 'POST',
           url: `/conversation/sessions/${sessionId}/turns`,
@@ -4060,13 +4095,14 @@ describe('windows-app-decision-adapter', () => {
         auditRows,
         logs,
         piInputs,
+        controlResults,
         chatTurn,
         voiceOrigin,
         makeVoiceRequest,
       };
     }
 
-    it('Chat entrypoint: runs ONE Decision request for v2 control (deduplicating v1 controls), preserves privacy & timing, and skips PI', async () => {
+    it('Chat entrypoint: runs ONE Decision request for v2 control via explicit PI control_windows (deduplicating v1 controls) and preserves privacy & timing', async () => {
       const secretLine = 'SECRET-NOTE-LINE-99';
       const pipe = createIntegratedWindowsPipeline({
         onDecision: (req) =>
@@ -4091,7 +4127,7 @@ describe('windows-app-decision-adapter', () => {
 
       expect(res.statusCode).toBe(200);
       expect(pipe.getDecisionCalls()).toBe(1);
-      expect(pipe.piInputs).toHaveLength(0);
+      expect(pipe.piInputs).toHaveLength(1);
       expect(pipe.workspaceCommandsSent).toHaveLength(1);
       expect(pipe.workspaceCommandsSent[0]).toMatchObject({
         operation: 'control',
@@ -4119,15 +4155,13 @@ describe('windows-app-decision-adapter', () => {
       }));
       expect(JSON.stringify(pipe.logs)).not.toContain(secretLine);
 
-      // Timing logs preserved across reflex_targets, jev, reflex_action, and chat.fast_path_turn.
-      expect(pipe.logs.some((entry) => entry.msg === 'chat.latency' && entry.phase === 'reflex_targets')).toBe(true);
-      expect(pipe.logs.some((entry) => entry.msg === 'chat.latency' && entry.phase === 'jev')).toBe(true);
-      expect(pipe.logs.some((entry) => entry.msg === 'chat.latency' && entry.phase === 'reflex_action')).toBe(true);
-      expect(pipe.logs.some((entry) => entry.msg === 'chat.fast_path_turn' && entry.terminalStatus === 'completed')).toBe(true);
+      // Timing logs preserved on reflex.decision and chat.latency.
+      expect(pipe.logs.some((entry) => entry.msg === 'reflex.decision' && entry.terminalStatus === 'completed')).toBe(true);
+      expect(pipe.logs.some((entry) => entry.msg === 'chat.latency' && entry.phase === 'turn_complete')).toBe(true);
     });
 
-    it('Chat entrypoint: handles standalone show-data (intent=question) without PI and hands off explicit separatePiAnalysisRequested to PI with fastPathNote', async () => {
-      // 1. Standalone factual data question (intent='question') -> 1 Decision, 1 show-data dispatch, 0 PI calls.
+    it('Chat entrypoint: handles standalone show-data and separatePiAnalysisRequested via explicit PI control_windows with factual tool receipt', async () => {
+      // 1. Standalone factual data question via control_windows -> 1 Decision, 1 show-data dispatch, factual receipt returned to PI.
       const standalone = createIntegratedWindowsPipeline({
         stepsToday: 8420,
         onDecision: (req) =>
@@ -4157,11 +4191,11 @@ describe('windows-app-decision-adapter', () => {
         topic: 'steps',
         period: 'today',
       });
-      expect(standalone.piInputs).toHaveLength(0);
+      expect(standalone.piInputs).toHaveLength(1);
       expect(standaloneRes.replyText).toContain('8,420');
 
       // 2. Mixed request with explicit separate PI analysis (aligned whole_request=0.96, win_app_pi_analysis=0.95):
-      // executes show-data ONCE and hands factual receipt to PI via fastPathNote without rejecting as partial_request.
+      // executes show-data ONCE and returns the factual receipt directly in the control_windows tool result for PI to narrate.
       const mixed = createIntegratedWindowsPipeline({
         stepsToday: 6150,
         onDecision: (req) =>
@@ -4192,35 +4226,34 @@ describe('windows-app-decision-adapter', () => {
         period: 'today',
       });
       expect(mixed.piInputs).toHaveLength(1);
-      expect(mixed.piInputs[0]?.fastPathNote).toContain('Windows v2 show-data (steps) applied');
-      expect(mixed.piInputs[0]?.fastPathNote).toContain('6,150');
-      expect(mixedRes.replyText).toContain('PI analysis reply.');
+      expect(mixed.controlResults).toContainEqual(expect.objectContaining({
+        tool: 'control_windows',
+        outcome: 'ok',
+        result: expect.objectContaining({
+          ok: true,
+          dispatched: true,
+          note: expect.stringContaining('Windows v2 show-data (steps) applied'),
+        }),
+      }));
+      expect(JSON.stringify(mixed.controlResults[0])).toContain('6,150');
     });
 
-    it('Chat entrypoint: preserves normal conversation, #2553 web open fall-through from the SAME Decision response, and #2553 PI visible-only boundary', async () => {
-      // 1. Normal conversation -> 1 Decision, 0 workspace/browser dispatches, 1 PI call.
+    it('Chat entrypoint: routes normal conversation directly to PI (0 Decision calls), preserves #2553 web open via control_windows, and keeps #2553 PI visible-only boundary', async () => {
+      // 1. Normal conversation -> 0 Decision calls, 0 workspace/browser dispatches, 1 PI call.
       const chatPipe = createIntegratedWindowsPipeline({
-        onDecision: (req) =>
-          new Response(
-            JSON.stringify(
-              makeNativeDecisionResponse(req, {
-                intent: choice('question', 0.99),
-                target: choice('main_agent', 0.99),
-                whole_request: noul(0.05),
-                win_app_route: choice('noncommand', 0.99),
-              }),
-            ),
-            { status: 200, headers: { 'content-type': 'application/json' } },
-          ),
+        callControlWindows: false,
+        onDecision: () => {
+          throw new Error('Decision must not run on ordinary Chat');
+        },
       });
-      const convoRes = await chatPipe.chatTurn('What is the capital of Denmark?');
+      const convoRes = await chatPipe.chatTurn('What is the capital of Denmark?', { invokeControl: false });
       expect(convoRes.statusCode).toBe(200);
-      expect(chatPipe.getDecisionCalls()).toBe(1);
+      expect(chatPipe.getDecisionCalls()).toBe(0);
       expect(chatPipe.workspaceCommandsSent).toHaveLength(0);
       expect(chatPipe.browserOpens).toHaveLength(0);
       expect(chatPipe.piInputs).toHaveLength(1);
 
-      // 2. #2553 internal browser open on negotiated v2 client -> v2 returns noncommand, base target open_web_youtube runs from the SAME single Decision call.
+      // 2. #2553 internal browser open on negotiated v2 client via control_windows -> v2 returns noncommand, base target open_web_youtube runs from the SAME single Decision call.
       const webPipe = createIntegratedWindowsPipeline({
         onDecision: (req) =>
           new Response(
@@ -4239,7 +4272,7 @@ describe('windows-app-decision-adapter', () => {
       expect(webRes.statusCode).toBe(200);
       expect(webPipe.getDecisionCalls()).toBe(1);
       expect(webPipe.browserOpens).toHaveLength(1);
-      expect(webPipe.piInputs).toHaveLength(0);
+      expect(webPipe.piInputs).toHaveLength(1);
       expect(webRes.replyText).toBe('Opened YouTube.');
 
       // 3. #2553 PI workspace_command boundary: allows visible open/select, refuses recent/resume, rejects forged v2 show-data/append.
@@ -4279,8 +4312,8 @@ describe('windows-app-decision-adapter', () => {
       ).rejects.toThrow();
     });
 
-    it('Chat entrypoint: returns terminal errors for v2 app failures with zero PI fallback and zero 429 retry', async () => {
-      // 1. Unsupported v2 command -> 1 Decision, 0 dispatches, 0 PI calls, terminal reply.
+    it('Chat entrypoint: returns terminal statuses from control_windows for v2 app failures with zero retries and blocks further Windows actions on 429', async () => {
+      // 1. Unsupported v2 command -> 1 Decision, 0 dispatches, terminal refused tool result.
       const unsupportedPipe = createIntegratedWindowsPipeline({
         onDecision: (req) =>
           new Response(
@@ -4299,10 +4332,14 @@ describe('windows-app-decision-adapter', () => {
       expect(unsupRes.statusCode).toBe(200);
       expect(unsupportedPipe.getDecisionCalls()).toBe(1);
       expect(unsupportedPipe.workspaceCommandsSent).toHaveLength(0);
-      expect(unsupportedPipe.piInputs).toHaveLength(0);
+      expect(unsupportedPipe.controlResults[0]).toMatchObject({
+        tool: 'control_windows',
+        outcome: 'ok',
+        result: expect.objectContaining({ ok: false, status: 'unsupported', dispatched: false }),
+      });
       expect(unsupRes.replyText.toLowerCase()).toContain('not supported');
 
-      // 2. Client refusal on negotiated df73dd0ae v2 -> 1 Decision, 1 dispatch, 0 retries, 0 PI calls.
+      // 2. Client refusal on negotiated df73dd0ae v2 -> 1 Decision, 1 dispatch, 0 retries, terminal refused status.
       const refusedPipe = createIntegratedWindowsPipeline({
         workspaceAck: () => ({ applied: false, outcome: 'refused', reason: 'Draft revision changed' }),
         onDecision: (req) =>
@@ -4325,10 +4362,14 @@ describe('windows-app-decision-adapter', () => {
       expect(refusedRes.statusCode).toBe(200);
       expect(refusedPipe.getDecisionCalls()).toBe(1);
       expect(refusedPipe.workspaceCommandsSent).toHaveLength(1);
-      expect(refusedPipe.piInputs).toHaveLength(0);
+      expect(refusedPipe.controlResults[0]).toMatchObject({
+        tool: 'control_windows',
+        outcome: 'ok',
+        result: expect.objectContaining({ ok: false, status: 'refused' }),
+      });
       expect(refusedRes.replyText.length).toBeGreaterThan(0);
 
-      // 3. Decision HTTP 429 on eligible v2 turn -> single attempt ONLY (zero silent 429 retry), 0 dispatches, safe-conversation PI handoff (Windows actions blocked).
+      // 3. Decision HTTP 429 on eligible v2 turn -> single attempt ONLY (zero silent 429 retry), 0 dispatches, safe-conversation not_executed result.
       const rateLimitedPipe = createIntegratedWindowsPipeline({
         onDecision: () => new Response('rate limited', { status: 429, headers: { 'retry-after': '0' } }),
       });
@@ -4336,8 +4377,11 @@ describe('windows-app-decision-adapter', () => {
       expect(rateLimitedRes.statusCode).toBe(200);
       expect(rateLimitedPipe.getDecisionCalls()).toBe(1);
       expect(rateLimitedPipe.workspaceCommandsSent).toHaveLength(0);
-      expect(rateLimitedPipe.piInputs).toHaveLength(1);
-      expect(rateLimitedPipe.piInputs[0]?.windowsSurface).toBeUndefined();
+      expect(rateLimitedPipe.controlResults[0]).toMatchObject({
+        tool: 'control_windows',
+        outcome: 'ok',
+        result: expect.objectContaining({ ok: false, status: 'not_executed', dispatched: false }),
+      });
     });
 
     it('Voice entrypoint (startWindowsVoiceFastPath): enforces single dispatch across partial -> final, replay dedup, concurrent coalescing, and new turnId', async () => {
@@ -4464,7 +4508,7 @@ describe('windows-app-decision-adapter', () => {
       const legacyRes = await legacyPipe.chatTurn('Switch to Calendar');
       expect(legacyRes.statusCode).toBe(200);
       expect(legacyPipe.getDecisionCalls()).toBe(1);
-      expect(legacyPipe.piInputs).toHaveLength(0);
+      expect(legacyPipe.piInputs).toHaveLength(1);
       expect(legacyPipe.workspaceCommandsSent).toHaveLength(1);
       expect(legacyPipe.workspaceCommandsSent[0]).toMatchObject({
         operation: 'control',
@@ -10555,7 +10599,7 @@ describe('windows-app-decision-adapter', () => {
         getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
         addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null; replyToTurnId?: string }) => {
           const message = {
-            id: String(messages.length + 1),
+            id: String(400_000 + messages.length + 1),
             sessionId: input.sessionId,
             role: input.role,
             text: input.text,
@@ -10566,6 +10610,7 @@ describe('windows-app-decision-adapter', () => {
           messages.push(message);
           return message;
         },
+        getHistory: async () => ({ messages }),
         getDanMessagesAfter: async () => [],
         readRecentUserMessages: async () => [],
       } as unknown as ConversationStore;
@@ -10589,32 +10634,56 @@ describe('windows-app-decision-adapter', () => {
 
       let duplicatePiReplayObserved: unknown;
       let duplicatePcMediaReplayObserved: unknown;
+      let invokeControl = true;
+      const controlToolResults: Array<Record<string, unknown>> = [];
+      const piAuth = createPiAuth(chatConfig.auth.tenantId, 'X'.repeat(43));
+      const piBearer = `Bearer ${piAuth.dispatch.token}`;
+      const appBox: { current?: ReturnType<typeof buildApp> } = {};
       const app = buildApp(chatConfig, createLogger({ ...chatConfig, logLevel: 'silent' } as unknown as typeof chatConfig), {
         modules: [
+          coreModule,
           createConversationModule(),
           createBrowserAgentModule(browserAgent),
-          { id: 'workspace-v2-real', tools: [workspaceCommandTool], registerRoutes: async () => {} },
           { id: 'pc', tools: [pcMediaTool], registerRoutes: async () => {} },
         ],
         auth: async () => ({ objectId: owner, tenantId: chatConfig.auth.tenantId, displayName: 'Owner' }),
+        piAuth,
         conversationStore: store,
         piAgent: {
           async *stream(input) {
             piInputs.push(input);
-            if (input.fastPathNote?.includes('pc_media')) {
-              duplicatePcMediaReplayObserved = await findChatReflexReplay(
-                input.messageId,
-                'pc_media',
-                { action: 'play_pause' },
-              );
-            }
-            if (input.fastPathNote?.includes('Windows v2 control')) {
-              // Simulate PI attempting a duplicate workspace_command on the same messageId after v2 already applied it.
-              duplicatePiReplayObserved = await findChatReflexReplay(
-                input.messageId,
-                'workspace_command',
-                { operation: 'control', ref: 'sw_dark', action: 'enable' },
-              );
+            if (invokeControl) {
+              const controlRes = await appBox.current!.inject({
+                method: 'POST',
+                url: '/tools/control_windows',
+                headers: {
+                  authorization: piBearer,
+                  'x-jarvis-pi': 'turn',
+                  'x-jarvis-message-id': input.messageId,
+                  'content-type': 'application/json',
+                },
+                payload: { request: input.text },
+              });
+              const controlBody = controlRes.json() as Record<string, unknown>;
+              controlToolResults.push(controlBody);
+              const resultObj = (controlBody.result && typeof controlBody.result === 'object'
+                ? controlBody.result
+                : {}) as Record<string, unknown>;
+              if (typeof resultObj.note === 'string' && resultObj.note.includes('pc_media')) {
+                duplicatePcMediaReplayObserved = await findChatReflexReplay(
+                  input.messageId,
+                  'pc_media',
+                  { action: 'play_pause' },
+                );
+              }
+              if (typeof resultObj.note === 'string' && resultObj.note.includes('Windows v2 control')) {
+                // Simulate PI attempting a duplicate workspace_command on the same messageId after v2 already applied it.
+                duplicatePiReplayObserved = await findChatReflexReplay(
+                  input.messageId,
+                  'workspace_command',
+                  { operation: 'control', ref: 'sw_dark', action: 'enable' },
+                );
+              }
             }
             yield 'PI follow-up analysis.';
           },
@@ -10623,6 +10692,7 @@ describe('windows-app-decision-adapter', () => {
         ownerTimeZone: OWNER_ZONE,
         toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
       });
+      appBox.current = app;
       try {
         const lease = randomUUID();
         const connection = app.workspaceCommands.connect(
@@ -10652,7 +10722,8 @@ describe('windows-app-decision-adapter', () => {
         );
         app.workspaceCommands.updateSnapshot(owner, connection.sessionId, makeRichV2Snapshot({ revision: 'rev-chat-real' }), lease);
 
-        const sendChat = async (text: string) => {
+        const sendChat = async (text: string, opts?: { callControl?: boolean }) => {
+          invokeControl = opts?.callControl ?? true;
           const res = await app.inject({
             method: 'POST',
             url: '/conversation/sessions/999/turns',
@@ -10692,7 +10763,7 @@ describe('windows-app-decision-adapter', () => {
           throw new Error(`No base target matched in questions: ${Object.keys(body.questions).join(', ')}`);
         };
 
-        // A. v1 navigation (win_app_route = noncommand, base target = navigate) -> 1 Decision, 1 navigate command, 0 PI calls.
+        // A. v1 navigation via explicit PI control_windows (win_app_route = noncommand, base target = navigate) -> 1 Decision, 1 navigate command.
         nextDecisionHandler = (body) =>
           new Response(
             JSON.stringify(makeNativeDecisionResponse(body, {
@@ -10708,9 +10779,9 @@ describe('windows-app-decision-adapter', () => {
         expect(decisionFetchCalls).toBe(1);
         expect(workspaceCommandsSent).toHaveLength(1);
         expect(workspaceCommandsSent[0]).toMatchObject({ operation: 'navigate', page: 'daily' });
-        expect(piInputs).toHaveLength(0);
+        expect(piInputs).toHaveLength(1);
 
-        // B. Safe PC tool (pc_media) preserved after v2 legacy control dedup -> 1 Decision, 1 pc_media execution, PI only narrates via fastPathNote with replay guard blocking duplicate execution.
+        // B. Safe PC tool (pc_media) preserved after v2 legacy control dedup -> 1 Decision, 1 pc_media execution, replay guard blocks duplicate execution.
         nextDecisionHandler = (body) =>
           new Response(
             JSON.stringify(makeNativeDecisionResponse(body, {
@@ -10726,14 +10797,13 @@ describe('windows-app-decision-adapter', () => {
         expect(decisionFetchCalls).toBe(2);
         expect(pcMediaCalls).toHaveLength(1);
         expect(pcMediaCalls[0]).toMatchObject({ action: 'play_pause' });
-        expect(piInputs).toHaveLength(1);
-        expect(piInputs[0]?.fastPathNote).toContain('pc_media');
+        expect(piInputs).toHaveLength(2);
         expect(duplicatePcMediaReplayObserved).toMatchObject({
           tool: 'pc_media',
           outcome: 'ok',
         });
 
-        // C. v2 control + separatePiAnalysisRequested=true -> 1 control dispatch, PI runs ONCE with fastPathNote, and findChatReflexReplay blocks duplicate workspace_command on same messageId.
+        // C. v2 control + separatePiAnalysisRequested=true -> 1 control dispatch, PI gets receipt via control_windows, and findChatReflexReplay blocks duplicate workspace_command on same messageId.
         nextDecisionHandler = (body) =>
           new Response(
             JSON.stringify(makeNativeDecisionResponse(body, {
@@ -10752,8 +10822,7 @@ describe('windows-app-decision-adapter', () => {
         expect(decisionFetchCalls).toBe(3);
         expect(workspaceCommandsSent).toHaveLength(2);
         expect(workspaceCommandsSent[1]).toMatchObject({ operation: 'control', ref: 'sw_dark', action: 'enable' });
-        expect(piInputs).toHaveLength(2);
-        expect(piInputs[1]?.fastPathNote).toContain('Windows v2 control');
+        expect(piInputs).toHaveLength(3);
         expect(duplicatePiReplayObserved).toMatchObject({
           tool: 'workspace_command',
           outcome: 'refused',
@@ -10761,34 +10830,27 @@ describe('windows-app-decision-adapter', () => {
         });
         expect(mixedBody).toContain('PI follow-up analysis.');
 
-        // D. Ordinary conversation (win_app_route=noncommand, target=main_agent) -> reaches PI normally with 0 new workspace commands.
-        nextDecisionHandler = (body) =>
-          new Response(
-            JSON.stringify(makeNativeDecisionResponse(body, {
-              addressed: noul(0.99),
-              intent: choice('question', 0.98),
-              target: choice('main_agent', 0.99),
-              whole_request: noul(0.99),
-              win_app_route: choice('noncommand', 0.99),
-            })),
-            { status: 200, headers: { 'content-type': 'application/json' } },
-          );
-        const chatBody = await sendChat('What is the capital of Denmark?');
-        expect(decisionFetchCalls).toBe(4);
-        expect(workspaceCommandsSent).toHaveLength(2);
-        expect(piInputs).toHaveLength(3);
-        expect(chatBody).toContain('PI follow-up analysis.');
-
-        // E. Microsoft multi-host HTTP 404 on eligible v2 turn -> EXACTLY 1 HTTP attempt (no host fallback loop), 0 dispatches, safe-conversation PI handoff (Windows actions blocked).
-        nextDecisionHandler = () => new Response('not found', { status: 404 });
-        const err404Body = await sendChat('Turn on Dark mode');
-        expect(decisionFetchCalls).toBe(5);
+        // D. Ordinary conversation goes directly to PI with 0 Decision calls and 0 new workspace commands.
+        const chatBody = await sendChat('What is the capital of Denmark?', { callControl: false });
+        expect(decisionFetchCalls).toBe(3);
         expect(workspaceCommandsSent).toHaveLength(2);
         expect(piInputs).toHaveLength(4);
-        expect(piInputs.at(-1)?.windowsSurface).toBeUndefined();
+        expect(chatBody).toContain('PI follow-up analysis.');
+
+        // E. Microsoft multi-host HTTP 404 on eligible v2 turn -> EXACTLY 1 HTTP attempt (no host fallback loop), 0 dispatches, safe-conversation not_executed result.
+        nextDecisionHandler = () => new Response('not found', { status: 404 });
+        const err404Body = await sendChat('Turn on Dark mode');
+        expect(decisionFetchCalls).toBe(4);
+        expect(workspaceCommandsSent).toHaveLength(2);
+        expect(piInputs).toHaveLength(5);
+        expect(controlToolResults.at(-1)).toMatchObject({
+          tool: 'control_windows',
+          outcome: 'ok',
+          result: expect.objectContaining({ ok: false, status: 'not_executed', dispatched: false }),
+        });
         expect(err404Body).toContain('PI follow-up analysis.');
 
-        // F. Malformed base question answer (invalid target choice) on eligible v2 turn -> 1 attempt, 0 dispatches, safe-conversation PI handoff (Windows actions blocked).
+        // F. Malformed base question answer (invalid target choice) on eligible v2 turn -> 1 attempt, 0 dispatches, safe-conversation not_executed result.
         nextDecisionHandler = (body) =>
           new Response(
             JSON.stringify({
@@ -10800,10 +10862,14 @@ describe('windows-app-decision-adapter', () => {
             { status: 200, headers: { 'content-type': 'application/json' } },
           );
         const malformedBody = await sendChat('Turn on Dark mode');
-        expect(decisionFetchCalls).toBe(6);
+        expect(decisionFetchCalls).toBe(5);
         expect(workspaceCommandsSent).toHaveLength(2);
-        expect(piInputs).toHaveLength(5);
-        expect(piInputs.at(-1)?.windowsSurface).toBeUndefined();
+        expect(piInputs).toHaveLength(6);
+        expect(controlToolResults.at(-1)).toMatchObject({
+          tool: 'control_windows',
+          outcome: 'ok',
+          result: expect.objectContaining({ ok: false, status: 'not_executed', dispatched: false }),
+        });
         expect(malformedBody).toContain('PI follow-up analysis.');
       } finally {
         await app.close();
@@ -11821,7 +11887,7 @@ describe('windows-app-decision-adapter', () => {
         getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
         addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null; replyToTurnId?: string }) => {
           const msg = {
-            id: String(messages.length + 1),
+            id: String(500_000 + messages.length + 1),
             sessionId: input.sessionId,
             role: input.role,
             text: input.text,
@@ -11832,6 +11898,7 @@ describe('windows-app-decision-adapter', () => {
           messages.push(msg);
           return msg;
         },
+        getHistory: async () => ({ messages }),
         getDanMessagesAfter: async () => [],
         readRecentUserMessages: async () => [],
       } as unknown as ConversationStore;
@@ -11848,26 +11915,50 @@ describe('windows-app-decision-adapter', () => {
         inputSchema: { type: 'object', properties: {} },
         execute: async () => makeHealthQueryPayload([{ metric_date: new Date().toISOString().slice(0, 10), value: 7840 }]),
       };
+      const piAuth = createPiAuth(chatConfig.auth.tenantId, 'Y'.repeat(43));
+      const piBearer = `Bearer ${piAuth.dispatch.token}`;
+      const controlResults: Array<Record<string, unknown>> = [];
+      const appBox: { current?: ReturnType<typeof buildApp> } = {};
       const chatAgent: ConversationAgent = {
         async *stream(input) {
           piInputs.push(input);
+          const controlRes = await appBox.current!.inject({
+            method: 'POST',
+            url: '/tools/control_windows',
+            headers: {
+              authorization: piBearer,
+              'x-jarvis-pi': 'turn',
+              'x-jarvis-message-id': input.messageId,
+              'content-type': 'application/json',
+            },
+            payload: { request: input.text },
+          });
+          const body = controlRes.json() as Record<string, unknown>;
+          controlResults.push(body);
+          const resultObj = (body.result && typeof body.result === 'object' ? body.result : {}) as Record<string, unknown>;
+          if (typeof resultObj.message === 'string') {
+            yield `${resultObj.message} PI follow-up advice.`;
+            return;
+          }
           yield 'PI follow-up advice.';
         },
       };
 
       const app = buildApp(chatConfig, createLogger({ ...chatConfig, logLevel: 'silent' } as unknown as typeof chatConfig), {
         modules: [
+          coreModule,
           createConversationModule(),
-          { id: 'workspace', tools: [workspaceCommandTool], registerRoutes: async () => {} },
           { id: 'health', tools: [healthTool], registerRoutes: async () => {} },
         ],
         auth: async () => ({ objectId: owner, tenantId: chatConfig.auth.tenantId, displayName: 'Owner' }),
+        piAuth,
         conversationStore: store,
         piAgent: chatAgent,
         reflexClassifier: classifier,
         ownerTimeZone: OWNER_ZONE,
         toolCallStore,
       });
+      appBox.current = app;
 
       const conn = app.workspaceCommands.connect(
         owner,
@@ -11905,7 +11996,7 @@ describe('windows-app-decision-adapter', () => {
 
       try {
         // 1a. "Don't save my note, just advise me" — even if model sets win_app_pi_analysis=0.96 with whole_request=0.08,
-        //     separatePiAnalysisRequested NEVER bypasses whole_request (0 dispatches, 0 PI, 1 Decision request).
+        //     separatePiAnalysisRequested NEVER bypasses whole_request (0 dispatches, 1 Decision request, refused tool receipt).
         nextDecisionHandler = (body) => {
           const wholeQ = body.questions.whole_request as { instructions: string };
           expect(wholeQ.instructions).toContain('negates the action');
@@ -11930,7 +12021,7 @@ describe('windows-app-decision-adapter', () => {
         const negatedBody = await sendChat("Don't save my note, just advise me");
         expect(capturedRequests).toHaveLength(1);
         expect(workspaceCommandsSent).toHaveLength(0);
-        expect(piInputs).toHaveLength(0);
+        expect(piInputs).toHaveLength(1);
         expect(negatedBody).toContain('nothing was changed');
 
         // 1b. Append + email + analysis — whole_request=0.10 + win_app_pi_analysis=0.96 MUST NOT bypass whole_request.
@@ -11954,10 +12045,10 @@ describe('windows-app-decision-adapter', () => {
         const compoundBody = await sendChat('Append "Q4 ready" to draft, email Alex, and advise on next steps');
         expect(capturedRequests).toHaveLength(2);
         expect(workspaceCommandsSent).toHaveLength(0);
-        expect(piInputs).toHaveLength(0);
+        expect(piInputs).toHaveLength(2);
         expect(compoundBody).toContain('nothing was changed');
 
-        // 1c. Standalone factual steps question — whole_request=0.97, 1 Decision request, 1 show-data dispatch, 0 PI.
+        // 1c. Standalone factual steps question — whole_request=0.97, 1 Decision request, 1 show-data dispatch.
         nextDecisionHandler = (body) =>
           new Response(
             JSON.stringify(
@@ -11979,10 +12070,10 @@ describe('windows-app-decision-adapter', () => {
         expect(capturedRequests).toHaveLength(3);
         expect(workspaceCommandsSent).toHaveLength(1);
         expect(workspaceCommandsSent[0]).toMatchObject({ operation: 'show-data', topic: 'steps', period: 'today' });
-        expect(piInputs).toHaveLength(0);
+        expect(piInputs).toHaveLength(3);
         expect(stepsBody).toContain('7,840');
 
-        // 1d. Normal append — whole_request=0.98, 1 Decision request, 1 control dispatch, 0 PI.
+        // 1d. Normal append — whole_request=0.98, 1 Decision request, 1 control dispatch.
         nextDecisionHandler = (body) =>
           new Response(
             JSON.stringify(
@@ -12004,9 +12095,9 @@ describe('windows-app-decision-adapter', () => {
         expect(capturedRequests).toHaveLength(4);
         expect(workspaceCommandsSent).toHaveLength(2);
         expect(workspaceCommandsSent[1]).toMatchObject({ operation: 'control', ref: 'draft_1', action: 'append', text: 'Call Alex' });
-        expect(piInputs).toHaveLength(0);
+        expect(piInputs).toHaveLength(4);
 
-        // 1e. Permitted data + explicitly requested separate analysis — whole_request=0.97 + win_app_pi_analysis=0.96 -> 1 dispatch + 1 PI with fastPathNote.
+        // 1e. Permitted data + explicitly requested separate analysis — whole_request=0.97 + win_app_pi_analysis=0.96 -> 1 dispatch + factual receipt returned to PI.
         nextDecisionHandler = (body) =>
           new Response(
             JSON.stringify(
@@ -12027,8 +12118,8 @@ describe('windows-app-decision-adapter', () => {
         const dataAndAdviceBody = await sendChat('Show my steps today and advise how to hit my goal');
         expect(capturedRequests).toHaveLength(5);
         expect(workspaceCommandsSent).toHaveLength(3);
-        expect(piInputs).toHaveLength(1);
-        expect(piInputs[0]?.fastPathNote).toContain('7,840');
+        expect(piInputs).toHaveLength(5);
+        expect(JSON.stringify(controlResults.at(-1))).toContain('7,840');
         expect(dataAndAdviceBody).toContain('PI follow-up advice.');
         expect(recordedAudit.length).toBeGreaterThanOrEqual(3);
       } finally {
@@ -12102,7 +12193,7 @@ describe('windows-app-decision-adapter', () => {
         getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
         addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null; replyToTurnId?: string }) => {
           const msg = {
-            id: String(messages.length + 1),
+            id: String(600_000 + messages.length + 1),
             sessionId: input.sessionId,
             role: input.role,
             text: input.text,
@@ -12113,27 +12204,49 @@ describe('windows-app-decision-adapter', () => {
           messages.push(msg);
           return msg;
         },
+        getHistory: async () => ({ messages }),
         getDanMessagesAfter: async () => [],
         readRecentUserMessages: async () => [],
       } as unknown as ConversationStore;
+      const piAuth = createPiAuth(chatConfig.auth.tenantId, 'Z'.repeat(43));
+      const piBearer = `Bearer ${piAuth.dispatch.token}`;
+      const controlResults: Array<Record<string, unknown>> = [];
+      let invokeControl = true;
+      const appBox: { current?: ReturnType<typeof buildApp> } = {};
       const chatAgent: ConversationAgent = {
         async *stream(input) {
           piInputs.push(input);
+          if (invokeControl) {
+            const controlRes = await appBox.current!.inject({
+              method: 'POST',
+              url: '/tools/control_windows',
+              headers: {
+                authorization: piBearer,
+                'x-jarvis-pi': 'turn',
+                'x-jarvis-message-id': input.messageId,
+                'content-type': 'application/json',
+              },
+              payload: { request: input.text },
+            });
+            controlResults.push(controlRes.json() as Record<string, unknown>);
+          }
           yield 'PI ordinary reply.';
         },
       };
       const app = buildApp(chatConfig, createLogger({ ...chatConfig, logLevel: 'silent' } as unknown as typeof chatConfig), {
         modules: [
+          coreModule,
           createConversationModule(),
-          { id: 'workspace', tools: [workspaceCommandTool], registerRoutes: async () => {} },
         ],
         auth: async () => ({ objectId: owner, tenantId: chatConfig.auth.tenantId, displayName: 'Owner' }),
+        piAuth,
         conversationStore: store,
         piAgent: chatAgent,
         reflexClassifier: classifier,
         ownerTimeZone: OWNER_ZONE,
         toolCallStore: { record: vi.fn(async () => undefined) } as unknown as ToolCallStore,
       });
+      appBox.current = app;
       const v2Conn = app.workspaceCommands.connect(
         owner,
         (event, data) => {
@@ -12170,7 +12283,8 @@ describe('windows-app-decision-adapter', () => {
       );
       app.workspaceCommands.updateSnapshot(owner, v1Conn.sessionId, makeV1Snapshot(), v1ClientId);
 
-      const sendTurn = async (text: string, conn: { sessionId: string }) => {
+      const sendTurn = async (text: string, conn: { sessionId: string }, opts?: { callControl?: boolean }) => {
+        invokeControl = opts?.callControl ?? true;
         const res = await app.inject({
           method: 'POST',
           url: '/conversation/sessions/102/turns',
@@ -12188,7 +12302,7 @@ describe('windows-app-decision-adapter', () => {
       };
 
       try {
-        // 2b. Foundry multi-host 404 on eligible v2 turn -> EXACTLY 1 transport POST, 0 dispatches, safe-conversation PI handoff (Windows actions blocked).
+        // 2b. Foundry multi-host 404 on eligible v2 turn -> EXACTLY 1 transport POST, 0 dispatches, safe-conversation not_executed result.
         transportPosts = 0;
         let captured404Body: ReflexDecisionRequestShape | undefined;
         nextResponse = (_url, body) => {
@@ -12199,30 +12313,42 @@ describe('windows-app-decision-adapter', () => {
         expect(transportPosts).toBe(1);
         expect(Object.hasOwn(captured404Body?.questions ?? {}, 'win_app_control_action')).toBe(true);
         expect(piInputs).toHaveLength(1);
-        expect(piInputs.at(-1)?.windowsSurface).toBeUndefined();
+        expect(controlResults.at(-1)).toMatchObject({
+          tool: 'control_windows',
+          outcome: 'ok',
+          result: expect.objectContaining({ ok: false, status: 'not_executed', dispatched: false }),
+        });
         expect(sentCommands).toHaveLength(0);
         expect(body404).toContain('PI ordinary reply.');
 
-        // 2c. HTTP 429 on v2 turn -> EXACTLY 1 transport POST, 0 dispatches, safe-conversation PI handoff.
+        // 2c. HTTP 429 on v2 turn -> EXACTLY 1 transport POST, 0 dispatches, safe-conversation not_executed result.
         transportPosts = 0;
         nextResponse = () => new Response('rate limited', { status: 429, headers: { 'retry-after': '0' } });
         const body429 = await sendTurn('Enable Dark mode', v2Conn);
         expect(transportPosts).toBe(1);
         expect(piInputs).toHaveLength(2);
-        expect(piInputs.at(-1)?.windowsSurface).toBeUndefined();
+        expect(controlResults.at(-1)).toMatchObject({
+          tool: 'control_windows',
+          outcome: 'ok',
+          result: expect.objectContaining({ ok: false, status: 'not_executed', dispatched: false }),
+        });
         expect(body429).toContain('PI ordinary reply.');
 
-        // 2d. Bad JSON on v2 turn -> EXACTLY 1 transport POST, 0 dispatches, safe-conversation PI handoff.
+        // 2d. Bad JSON on v2 turn -> EXACTLY 1 transport POST, 0 dispatches, safe-conversation not_executed result.
         transportPosts = 0;
         nextResponse = () => new Response('{not valid json', { status: 200, headers: { 'content-type': 'application/json' } });
         const bodyBadJson = await sendTurn('Enable Dark mode', v2Conn);
         expect(transportPosts).toBe(1);
         expect(piInputs).toHaveLength(3);
-        expect(piInputs.at(-1)?.windowsSurface).toBeUndefined();
+        expect(controlResults.at(-1)).toMatchObject({
+          tool: 'control_windows',
+          outcome: 'ok',
+          result: expect.objectContaining({ ok: false, status: 'not_executed', dispatched: false }),
+        });
         expect(bodyBadJson).toContain('PI ordinary reply.');
 
         // 2e. Degraded v2 (connected v2 client with invalid v2 controlContext -> degraded win_app_route) with malformed base answer ->
-        //     1 POST, 0 dispatches, safe-conversation PI handoff; assertions run outside fetcher so reflex catch{} cannot swallow them.
+        //     1 POST, 0 dispatches, safe-conversation not_executed result; assertions run outside fetcher so reflex catch{} cannot swallow them.
         const degradedClientId = '33333333-3333-4333-8333-333333333333';
         const degradedConn = app.workspaceCommands.connect(owner, () => true, false, degradedClientId);
         const invalidV2Snap: WorkspaceSnapshot = {
@@ -12256,7 +12382,11 @@ describe('windows-app-decision-adapter', () => {
           expect(Object.hasOwn(capturedDegradedBody?.questions ?? {}, 'win_app_route')).toBe(true);
           expect(Object.hasOwn(capturedDegradedBody?.questions ?? {}, 'win_app_control_action')).toBe(false);
           expect(piInputs).toHaveLength(4);
-          expect(piInputs.at(-1)?.windowsSurface).toBeUndefined();
+          expect(controlResults.at(-1)).toMatchObject({
+            tool: 'control_windows',
+            outcome: 'ok',
+            result: expect.objectContaining({ ok: false, status: 'not_executed', dispatched: false }),
+          });
           expect(bodyDegradedBad).toContain('PI ordinary reply.');
         } finally {
           degradedConn.close();
@@ -12293,30 +12423,17 @@ describe('windows-app-decision-adapter', () => {
         expect(budgetRes?.safeConversationReason).toBe('decision_timeout');
         expect(budgetRes?.reply).toBeUndefined();
 
-        // 2g. Positively classified ordinary conversation on v2 -> reaches PI cleanly (1 POST, 1 PI input, 0 dispatches).
+        // 2g. Ordinary conversation on v2 -> goes straight to PI with 0 Decision POSTs and 0 dispatches.
         transportPosts = 0;
-        nextResponse = (_url, body) =>
-          new Response(
-            JSON.stringify(
-              makeNativeDecisionResponse(body, {
-                addressed: noul(0.99),
-                intent: choice('question', 0.98),
-                target: choice('main_agent', 0.99),
-                whole_request: noul(0.99),
-                win_app_route: choice('noncommand', 0.99),
-              }),
-            ),
-            { status: 200, headers: { 'content-type': 'application/json' } },
-          );
-        const bodyChat = await sendTurn('What is the capital of Denmark?', v2Conn);
-        expect(transportPosts).toBe(1);
+        const bodyChat = await sendTurn('What is the capital of Denmark?', v2Conn, { callControl: false });
+        expect(transportPosts).toBe(0);
         expect(piInputs).toHaveLength(5);
         expect(bodyChat).toContain('PI ordinary reply.');
 
-        // 2h. Legacy v1 client preserves normal fallback to PI on Decision 404 failure (1 POST, PI runs).
+        // 2h. Legacy v1 client calling control_windows on Decision 404 failure (1 POST, no_action returned cleanly to PI).
         transportPosts = 0;
         nextResponse = () => new Response('not found', { status: 404 });
-        const bodyV1 = await sendTurn('Tell me a joke', v1Conn);
+        const bodyV1 = await sendTurn('Switch to Calendar', v1Conn);
         expect(transportPosts).toBe(1);
         expect(piInputs).toHaveLength(6);
         expect(bodyV1).toContain('PI ordinary reply.');
@@ -14878,15 +14995,16 @@ describe('windows-app-decision-adapter', () => {
           auditRows.push(row);
         }),
       };
-      const messages: Array<{ id: string; role: string; text: string }> = [];
+      const messages: Array<{ id: string; sessionId: string; role: string; text: string }> = [];
       const conversationStore = {
         getSession: async () => ({ id: '701', channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+        getHistory: async () => ({ messages }),
         listRecentMessages: async () => [],
         getDanMessagesAfter: async () => [],
         readRecentUserMessages: async () => [],
-        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => {
-          const id = String(7000 + messages.length + 1);
-          messages.push({ id, role: input.role, text: input.text });
+        addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null }) => {
+          const id = String(700_000 + messages.length + 1);
+          messages.push({ id, sessionId: input.sessionId, role: input.role, text: input.text });
           return { id, sessionId: input.sessionId, role: input.role, text: input.text, model: input.model, at: new Date() };
         },
       } as unknown as ConversationStore;
@@ -14944,13 +15062,32 @@ describe('windows-app-decision-adapter', () => {
       );
 
       let probeToolsDuringPi = false;
+      const piAuth = createPiAuth(chatConfig.auth.tenantId, 'Q'.repeat(43));
+      const piBearer = `Bearer ${piAuth.dispatch.token}`;
+      const controlResults: Array<Record<string, unknown>> = [];
       const piInputs: ConversationAgentInput[] = [];
       const appHolder: { app?: ReturnType<typeof buildApp> } = {};
       const piAgent: ConversationAgent = {
         async *stream(input) {
           piInputs.push(input);
+          if (appHolder.app) {
+            const controlRes = await appHolder.app.inject({
+              method: 'POST',
+              url: '/tools/control_windows',
+              headers: {
+                authorization: piBearer,
+                'x-jarvis-pi': 'turn',
+                'x-jarvis-message-id': input.messageId,
+                'content-type': 'application/json',
+              },
+              payload: { request: input.text },
+            });
+            expect(controlRes.statusCode).toBe(200);
+            controlResults.push(controlRes.json() as Record<string, unknown>);
+          }
           if (probeToolsDuringPi && appHolder.app) {
             const blockedCalls: Array<[string, Record<string, unknown>]> = [
+              ['control_windows', { request: 'Open settings' }],
               ['workspace_command', { commandId: randomUUID(), operation: 'navigate', page: 'settings' }],
               ['workspaces_open', { page: 'settings' }],
               ['browser_do', { goal: 'Open example.org' }],
@@ -14961,7 +15098,11 @@ describe('windows-app-decision-adapter', () => {
               const toolRes = await appHolder.app.inject({
                 method: 'POST',
                 url: `/tools/${toolName}`,
-                headers: { authorization: 'Bearer a.b.c', 'x-jarvis-message-id': input.messageId },
+                headers: {
+                  authorization: piBearer,
+                  'x-jarvis-pi': 'turn',
+                  'x-jarvis-message-id': input.messageId,
+                },
                 payload,
               });
               expect(toolRes.statusCode, toolName).toBe(200);
@@ -14974,7 +15115,11 @@ describe('windows-app-decision-adapter', () => {
             const safeToolRes = await appHolder.app.inject({
               method: 'POST',
               url: '/tools/weather',
-              headers: { authorization: 'Bearer a.b.c', 'x-jarvis-message-id': input.messageId },
+              headers: {
+                authorization: piBearer,
+                'x-jarvis-pi': 'turn',
+                'x-jarvis-message-id': input.messageId,
+              },
               payload: { city: 'Copenhagen', report: false },
             });
             expect(safeToolRes.statusCode).toBe(200);
@@ -14986,6 +15131,7 @@ describe('windows-app-decision-adapter', () => {
 
       const app = buildApp(chatConfig, createLogger({ ...chatConfig, logLevel: 'silent' } as unknown as typeof chatConfig), {
         auth: async () => ({ objectId: owner, tenantId: chatConfig.auth.tenantId, displayName: 'Dan' }),
+        piAuth,
         conversationStore,
         toolCallStore,
         piAgent,
@@ -15072,8 +15218,11 @@ describe('windows-app-decision-adapter', () => {
           const body = await sendChat(prompt);
           expect(decisionCalls - callsBefore, label).toBe(expectedDecisionDelta);
           expect(piInputs.length - piBefore, label).toBe(1);
-          expect(piInputs.at(-1)?.windowsSurface, label).toBeUndefined();
-          expect(piInputs.at(-1)?.windowsTabShared, label).toBeUndefined();
+          expect(controlResults.at(-1), label).toMatchObject({
+            tool: 'control_windows',
+            outcome: 'ok',
+            result: expect.objectContaining({ ok: false, status: 'not_executed', dispatched: false }),
+          });
           expect(body, label).toContain('Safe conversation answer.');
         }
         expect(sentCommands).toHaveLength(0);
@@ -15128,8 +15277,7 @@ describe('windows-app-decision-adapter', () => {
         });
         expect(targetTimeoutRes?.reply).toBeUndefined();
 
-        // 3. Recognised command failures (ambiguous, unsupported, refused/mixed) NEVER hand off to PI.
-        const piBeforeRecognised = piInputs.length;
+        // 3. Recognised command failures (ambiguous, unsupported, refused/mixed) return explicit terminal status from control_windows with 0 dispatches.
         nextDecision = (body) =>
           new Response(
             JSON.stringify(
@@ -15143,9 +15291,12 @@ describe('windows-app-decision-adapter', () => {
             ),
             { status: 200, headers: { 'content-type': 'application/json' } },
           );
-        const unsupportedBody = await sendChat('Export database to CSV');
-        expect(piInputs).toHaveLength(piBeforeRecognised);
-        expect(unsupportedBody).not.toContain('Safe conversation answer.');
+        await sendChat('Export database to CSV');
+        expect(controlResults.at(-1)).toMatchObject({
+          tool: 'control_windows',
+          outcome: 'ok',
+          result: expect.objectContaining({ ok: false, status: 'unsupported', dispatched: false }),
+        });
         expect(sentCommands).toHaveLength(0);
       } finally {
         conn.close();

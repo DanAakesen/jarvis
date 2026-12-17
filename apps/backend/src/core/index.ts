@@ -22,7 +22,8 @@ import { getStatusSummaryTool } from './status.js';
 import { getSystemHealthTool } from './system-health.js';
 import { generatedViewValidationOptions } from './generated-view-validation.js';
 import { appleMapsTool } from './apple-maps.js';
-import { registerWorkspaceCommandRoutes, workspaceCommandTool } from './workspace-commands.js';
+import { workspaceCommandTool, registerWorkspaceCommandRoutes } from './workspace-commands.js';
+import { controlWindowsTool } from './windows-control-tool.js';
 import { readWindowTool } from './read-window.js';
 import { cancelJobTool, getJobTool, listJobsTool, registerJobRoutes } from './jobs.js';
 import { findChatReflexReplay } from './reflex.js';
@@ -68,12 +69,25 @@ function smokeToolAllowed(toolName: string, input: unknown): boolean {
   return toolName === 'list_jobs';
 }
 
-// Keep deletable memory content out of the durable generic tool-call audit.
+// Keep deletable memory content and free-text Windows control requests out of the durable generic tool-call audit.
 function auditToolArguments(toolName: string, value: unknown): unknown {
-  return toolName.startsWith('memory_') ? {} : value;
+  if (toolName.startsWith('memory_')) return {};
+  if (toolName === 'control_windows') return { redacted: true };
+  return value;
 }
 
 function auditToolResult(toolName: string, outcome: ToolCallOutcome, result: unknown): unknown {
+  if (toolName === 'control_windows') {
+    if (!isObject(result)) return { redacted: true };
+    return {
+      redacted: true,
+      ...(typeof result.ok === 'boolean' ? { ok: result.ok } : {}),
+      ...(typeof result.status === 'string' ? { status: result.status } : {}),
+      ...(typeof result.tool === 'string' ? { tool: result.tool } : {}),
+      ...(typeof result.dispatched === 'boolean' ? { dispatched: result.dispatched } : {}),
+      ...(result.alreadyExecuted === true ? { alreadyExecuted: true } : {}),
+    };
+  }
   if (toolName === 'image_generation') {
     const artifactId = isObject(result) && typeof result.artifactId === 'string' &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(result.artifactId)
@@ -97,7 +111,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 export const coreModule: BackendModule = {
   id: 'core',
-  tools: [setThemeTool, getCurrentLocationTool, getSettingsTool, updateSettingsTool, updateProfileTool, proactiveXWatchTool, renewCredentialTool, setJarvisModelTool, manageModelDeploymentTool, manageFoundryAgentTool, getStatusSummaryTool, getSystemHealthTool, workspaceCommandTool, appleMapsTool, readWindowTool, listJobsTool, getJobTool, cancelJobTool, getUsageTool],
+  tools: [setThemeTool, getCurrentLocationTool, getSettingsTool, updateSettingsTool, updateProfileTool, proactiveXWatchTool, renewCredentialTool, setJarvisModelTool, manageModelDeploymentTool, manageFoundryAgentTool, getStatusSummaryTool, getSystemHealthTool, workspaceCommandTool, controlWindowsTool, appleMapsTool, readWindowTool, listJobsTool, getJobTool, cancelJobTool, getUsageTool],
   registerRoutes: async (app) => {
     await registerSettingsRoutes(app);
     registerSettingsLocationRoutes(app);

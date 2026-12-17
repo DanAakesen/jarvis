@@ -1031,6 +1031,177 @@ describe('P0 #2581 Windows Voice relay integration', () => {
     });
   });
 
+  it('enforces exact Voice provider counts across Realtime direct answer, ask_jarvis, bound control_windows, and unbound control_windows', async () => {
+    let decisionCalls = 0;
+    const workspaceDispatches: WorkspaceCommand[] = [];
+    const reflexClassifier: ReflexClassifier = {
+      classify: async (_text, targets) => {
+        decisionCalls += 1;
+        const nav = targets.find((t: ReflexTarget) => t.choice.startsWith('workspace_'));
+        if (!nav) return null;
+        return {
+          addressed: true,
+          intent: 'action',
+          target: nav,
+          confidence: 0.96,
+          needsConfirmation: false,
+          wholeRequest: true,
+        };
+      },
+    };
+    const harness = await startWindowsVoiceRelay({
+      reflexClassifier,
+      windowsControlTimingEnabled: true,
+    });
+
+    const emitCorrelatedTranscript = (id: string, transcript: string, windowsOrigin?: { sessionId: string; surface: 'desktop' }) => {
+      harness.client.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append',
+        audio: LOUD_AUDIO,
+        ...(windowsOrigin ? { windowsOrigin } : {}),
+      }));
+      harness.upstream.send(JSON.stringify({
+        type: 'input_audio_buffer.speech_started',
+        event_id: `sp-${id}`,
+        item_id: `item-${id}`,
+      }));
+      harness.upstream.send(JSON.stringify({
+        type: 'input_audio_buffer.committed',
+        event_id: `cm-${id}`,
+        item_id: `item-${id}`,
+      }));
+      harness.mai.send(JSON.stringify({
+        type: 'conversation.item.input_audio_transcription.delta',
+        event_id: `dl-${id}`,
+        item_id: `item-${id}`,
+        delta: transcript,
+      }));
+      harness.mai.send(JSON.stringify({
+        type: 'conversation.item.input_audio_transcription.completed',
+        event_id: `dn-${id}`,
+        item_id: `item-${id}`,
+        transcript,
+      }));
+    };
+
+    harness.client.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    harness.client.send(JSON.stringify({ type: 'jarvis.voice.input_audio.append', audio: LOUD_AUDIO }));
+    await until(() => harness.upstreamEvents.some((e) => e.type === 'input_audio_buffer.append'), 'initial audio');
+
+    // 1. Unbound (non-Windows) control_windows fails closed -> Decision=0, PI=0, dispatches=0.
+    emitCorrelatedTranscript('unbound', 'Open Calendar');
+    harness.upstream.send(JSON.stringify({
+      type: 'response.done',
+      event_id: 'ev-unbound',
+      response: {
+        id: 'resp-unbound',
+        status: 'completed',
+        output: [{
+          type: 'function_call',
+          status: 'completed',
+          call_id: 'call-unbound',
+          name: 'control_windows',
+          arguments: JSON.stringify({ request: 'Open Calendar' }),
+        }],
+      },
+    }));
+    await until(
+      () => harness.upstreamEvents.some((e) => e.type === 'conversation.item.create' &&
+        (e.item as Record<string, unknown> | undefined)?.call_id === 'call-unbound'),
+      'unbound control_windows refusal output',
+    );
+    const unboundOutput = harness.upstreamEvents.find((e) =>
+      e.type === 'conversation.item.create' &&
+      (e.item as Record<string, unknown> | undefined)?.call_id === 'call-unbound',
+    )?.item as { output?: string } | undefined;
+    expect(JSON.parse(unboundOutput?.output ?? '{}')).toMatchObject({ ok: false, status: 'unavailable' });
+    expect(decisionCalls).toBe(0);
+    expect(harness.piTurns).toHaveLength(0);
+    expect(workspaceDispatches).toHaveLength(0);
+
+    // Bind an authenticated Windows session for the remaining three paths.
+    const broker = harness.app.workspaceCommands;
+    const { sessionId } = registerDesktopSession(broker, config.auth.ownerObjectId, {
+      onCommand: (cmd) => {
+        workspaceDispatches.push(cmd);
+        setImmediate(() => broker.acknowledge(config.auth.ownerObjectId, sessionId, cmd.commandId, true));
+      },
+    });
+    const boundOrigin = { sessionId, surface: 'desktop' as const };
+
+    // 2. Realtime direct answer (spoken output, no tool call) -> Decision=0, PI=0, dispatches=0.
+    emitCorrelatedTranscript('direct', 'Good morning Jarvis', boundOrigin);
+    harness.upstream.send(JSON.stringify({
+      type: 'response.done',
+      event_id: 'ev-direct',
+      response: {
+        id: 'resp-direct',
+        status: 'completed',
+        output: [{
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'audio', transcript: 'Good morning Dan.' }],
+        }],
+      },
+    }));
+    await sleep(40);
+    expect(decisionCalls).toBe(0);
+    expect(harness.piTurns).toHaveLength(0);
+    expect(workspaceDispatches).toHaveLength(0);
+
+    // 3. ask_jarvis goes straight to PI -> Decision=0, PI=1, dispatches=0.
+    emitCorrelatedTranscript('ask', 'Hvad har jeg i kalenderen i morgen?', boundOrigin);
+    harness.upstream.send(JSON.stringify({
+      type: 'response.done',
+      event_id: 'ev-ask',
+      response: {
+        id: 'resp-ask',
+        status: 'completed',
+        output: [{
+          type: 'function_call',
+          status: 'completed',
+          call_id: 'call-ask',
+          name: 'ask_jarvis',
+          arguments: JSON.stringify({ request: 'Hvad har jeg i kalenderen i morgen?' }),
+        }],
+      },
+    }));
+    await until(
+      () => harness.upstreamEvents.some((e) => e.type === 'conversation.item.create' &&
+        (e.item as Record<string, unknown> | undefined)?.call_id === 'call-ask'),
+      'ask_jarvis tool output',
+    );
+    expect(decisionCalls).toBe(0);
+    expect(harness.piTurns).toHaveLength(1);
+    expect(workspaceDispatches).toHaveLength(0);
+
+    // 4. control_windows on bound Windows session -> Decision=1, PI still 1 (+0), dispatches=1.
+    emitCorrelatedTranscript('bound', 'Go to Calendar', boundOrigin);
+    harness.upstream.send(JSON.stringify({
+      type: 'response.done',
+      event_id: 'ev-bound',
+      response: {
+        id: 'resp-bound',
+        status: 'completed',
+        output: [{
+          type: 'function_call',
+          status: 'completed',
+          call_id: 'call-bound',
+          name: 'control_windows',
+          arguments: JSON.stringify({ request: 'Go to Calendar' }),
+        }],
+      },
+    }));
+    await until(
+      () => harness.upstreamEvents.some((e) => e.type === 'conversation.item.create' &&
+        (e.item as Record<string, unknown> | undefined)?.call_id === 'call-bound'),
+      'bound control_windows tool output',
+    );
+    expect(decisionCalls).toBe(1);
+    expect(harness.piTurns).toHaveLength(1);
+    expect(workspaceDispatches).toHaveLength(1);
+  });
+
   it('defaults JARVIS_VOICE_CONTROL_TIMING_ENABLED to true, supports explicit false rollback, and validates boolean strings', () => {
     const defaults = loadConfig({});
     expect(defaults.voiceControlTimingEnabled).toBe(true);
