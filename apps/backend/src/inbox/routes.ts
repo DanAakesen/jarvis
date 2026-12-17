@@ -4,7 +4,7 @@ import {
   type InboxCaptureCredentials,
 } from '../auth/inbox-capture-credential.js';
 import { createInboxCapture, MAX_RAW_CAPTURE_CHARACTERS, captureSources } from './capture.js';
-import type { InboxFeedback, InboxIndex, InboxIndexRow } from './item-index.js';
+import type { InboxFeedback, InboxIndex } from './item-index.js';
 import { InboxError, appendTrail, type InboxScope } from './note.js';
 import { itemSummary } from './module.js';
 import type { InboxItem, InboxStore } from './store.js';
@@ -324,13 +324,9 @@ export function createInboxRoutes(options: {
           }
         }
         const row = await bestEffort(() => options.index!.get(updated.id, signal), request);
-        const summaryRow: InboxIndexRow = row ?? {
-          itemId: updated.id,
-          path: updated.path,
-          sha: updated.sha,
-          createdAt: existing?.createdAt ?? at,
+        const summaryRow = row ?? {
+          createdAt: existing?.createdAt ?? null,
           lastNudgedAt: existing?.lastNudgedAt ?? null,
-          lastNudgeItemId: null,
           lastFeedback: rating,
           lastFeedbackAt: at,
         };

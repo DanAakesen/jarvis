@@ -11,7 +11,7 @@ import type { BackendModule } from '../modules.js';
 import type { InboxIndex } from './item-index.js';
 import { MAX_NUDGE_STYLE_CHARACTERS, NUDGE_STYLE_KEY, type InboxOpsStore } from './ops.js';
 import {
-  InboxError, MAX_INBOX_NOTE_BYTES, MAX_INBOX_QUOTE_BYTES, MAX_INBOX_TITLE_LENGTH, captureItemId, isInboxId,
+  InboxError, MAX_INBOX_NOTE_BYTES, MAX_INBOX_QUOTE_BYTES, MAX_INBOX_TITLE_LENGTH, captureItemId, inboxDate, isInboxId,
   isLiveInboxPath, noteId, type InboxScope,
 } from './note.js';
 import type { InboxItem, InboxStore } from './store.js';
@@ -89,6 +89,21 @@ function verbatim(source: string, requested: string | undefined): string {
   return `${clipped}…`;
 }
 
+function trustedCreatedAt(
+  item: InboxItem,
+  row?: {
+    readonly createdAt?: Date | null;
+    readonly lastNudgedAt: Date | null;
+    readonly lastFeedbackAt?: Date | null;
+  },
+): Date | undefined {
+  if (!row?.createdAt || item.closed || item.date === undefined) return undefined;
+  if (inboxDate(row.createdAt) !== item.date) return undefined;
+  if (row.lastNudgedAt && row.createdAt.getTime() > row.lastNudgedAt.getTime()) return undefined;
+  if (row.lastFeedbackAt && row.createdAt.getTime() >= row.lastFeedbackAt.getTime()) return undefined;
+  return row.createdAt;
+}
+
 export function itemSummary(
   item: InboxItem,
   row?: {
@@ -98,6 +113,7 @@ export function itemSummary(
     readonly lastFeedbackAt?: Date | null;
   },
 ) {
+  const createdAt = trustedCreatedAt(item, row);
   return {
     id: item.id,
     title: item.title,
@@ -106,7 +122,7 @@ export function itemSummary(
     path: item.path,
     excerpt: item.excerpt,
     ...(item.scope ? { scope: item.scope } : {}),
-    ...(row?.createdAt ? { createdAt: row.createdAt.toISOString() } : {}),
+    ...(createdAt ? { createdAt: createdAt.toISOString() } : {}),
     ...(row?.lastNudgedAt ? { lastNudgedAt: row.lastNudgedAt.toISOString() } : {}),
     ...(row?.lastFeedback ? { lastFeedback: row.lastFeedback } : {}),
     ...(row?.lastFeedbackAt ? { lastFeedbackAt: row.lastFeedbackAt.toISOString() } : {}),

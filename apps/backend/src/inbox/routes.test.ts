@@ -147,6 +147,7 @@ function fixture(options: {
   owner?: boolean;
   triageTimeoutMs?: number;
   withIndex?: boolean;
+  captureIndex?: boolean;
   now?: () => Date;
 } = {}) {
   const clock = options.now ?? (() => new Date('2026-11-14T21:41:00Z'));
@@ -157,6 +158,7 @@ function fixture(options: {
   const creds = credentialStore();
   const capture = createInboxCapture({
     store,
+    ...(options.captureIndex && index ? { index } : {}),
     ...(options.model ? { model: async (prompt, signal) => options.model!(prompt, signal) } : {}),
     ...(options.triageTimeoutMs === undefined ? {} : { triageTimeoutMs: options.triageTimeoutMs }),
     now: clock,
@@ -721,9 +723,86 @@ describe('inbox owner inspect, close, and feedback routes', () => {
     });
   });
 
-  it('indexes an unindexed live item on feedback, but refuses without inserting if closed concurrently', async () => {
-    const at = new Date('2026-11-14T21:41:00.000Z');
-    const { app, files, indexStore } = fixture({ now: () => at });
+  it('indexes an unindexed live item on feedback, keeps date/unknown instead of index time, and refuses if closed concurrently', async () => {
+    let at = new Date('2026-11-14T21:41:00.000Z');
+    const { app, post, creds, files, indexStore } = fixture({ now: () => at, captureIndex: true });
+    const { credential } = await creds.credentials.issue('Shortcut');
+
+    // Older unindexed note: feedback creates the index row with SYSUTCDATETIME(), but API must preserve filename date and omit createdAt.
+    const olderNote = '# Legacy older\n\nBody\n\n<!-- jarvis-inbox:feed0001 -->\n';
+    files.set('Inbox/2026-11-01 Legacy older.md', olderNote);
+    const olderRated = await app.inject({
+      method: 'POST', url: '/inbox/items/feed0001/feedback', headers,
+      payload: { rating: 'up', expectedSha: blobSha(olderNote) },
+    });
+    expect(olderRated.statusCode).toBe(200);
+    expect(olderRated.json().item).toMatchObject({
+      id: 'feed0001', date: '2026-11-01', lastFeedback: 'up', lastFeedbackAt: '2026-11-14T21:41:00.000Z',
+    });
+    expect(olderRated.json().item).not.toHaveProperty('createdAt');
+    expect(indexStore!.rows.get('feed0001')).toMatchObject({ createdAt: at, lastFeedback: 'up', lastFeedbackAt: at });
+
+    const olderDetail = await app.inject({ method: 'GET', url: '/inbox/items/feed0001', headers });
+    expect(olderDetail.statusCode).toBe(200);
+    expect(olderDetail.json().item).toMatchObject({ id: 'feed0001', date: '2026-11-01', lastFeedback: 'up' });
+    expect(olderDetail.json().item).not.toHaveProperty('createdAt');
+
+    const olderList = await app.inject({ method: 'GET', url: '/inbox/items', headers });
+    const listedOlder = (olderList.json().items as Array<Record<string, unknown>>).find((entry) => entry.id === 'feed0001');
+    expect(listedOlder).toMatchObject({ id: 'feed0001', date: '2026-11-01', lastFeedback: 'up' });
+    expect(listedOlder).not.toHaveProperty('createdAt');
+
+    // Re-rating later still keeps filename date and omits createdAt.
+    at = new Date('2026-11-15T09:00:00.000Z');
+    const olderRerated = await app.inject({
+      method: 'POST', url: '/inbox/items/feed0001/feedback', headers,
+      payload: { rating: 'down', expectedSha: olderRated.json().item.sha },
+    });
+    expect(olderRerated.statusCode).toBe(200);
+    expect(olderRerated.json().item).toMatchObject({
+      id: 'feed0001', date: '2026-11-01', lastFeedback: 'down', lastFeedbackAt: '2026-11-15T09:00:00.000Z',
+    });
+    expect(olderRerated.json().item).not.toHaveProperty('createdAt');
+
+    // Partial-read fallback after rating an unindexed older note must not invent createdAt from the feedback timestamp.
+    at = new Date('2026-11-14T21:41:00.000Z');
+    const fallbackNote = '# Legacy fallback\n\nBody\n\n<!-- jarvis-inbox:feed0002 -->\n';
+    files.set('Inbox/2026-10-20 Legacy fallback.md', fallbackNote);
+    const baseGet = indexStore!.get.bind(indexStore!);
+    let fallbackGets = 0;
+    indexStore!.get = async (itemId, signal) => {
+      if (itemId === 'feed0002') {
+        fallbackGets += 1;
+        if (fallbackGets === 2) throw new Error('transient read failure');
+      }
+      return baseGet(itemId, signal);
+    };
+    const fallbackRes = await app.inject({
+      method: 'POST', url: '/inbox/items/feed0002/feedback', headers,
+      payload: { rating: 'up', expectedSha: blobSha(fallbackNote) },
+    });
+    indexStore!.get = baseGet;
+    expect(fallbackRes.statusCode).toBe(200);
+    expect(fallbackRes.json().item).toMatchObject({
+      id: 'feed0002', date: '2026-10-20', lastFeedback: 'up', lastFeedbackAt: '2026-11-14T21:41:00.000Z',
+    });
+    expect(fallbackRes.json().item).not.toHaveProperty('createdAt');
+
+    // Undated unindexed note stays unknown (neither date nor createdAt) after feedback, detail, and list reload.
+    const undatedNote = '# Undated legacy\n\nBody\n\n<!-- jarvis-inbox:feed0003 -->\n';
+    files.set('Inbox/Undated legacy.md', undatedNote);
+    const undatedRes = await app.inject({
+      method: 'POST', url: '/inbox/items/feed0003/feedback', headers,
+      payload: { rating: 'down', expectedSha: blobSha(undatedNote) },
+    });
+    expect(undatedRes.statusCode).toBe(200);
+    expect(undatedRes.json().item).not.toHaveProperty('createdAt');
+    expect(undatedRes.json().item).not.toHaveProperty('date');
+    const undatedDetail = await app.inject({ method: 'GET', url: '/inbox/items/feed0003', headers });
+    expect(undatedDetail.json().item).not.toHaveProperty('createdAt');
+    expect(undatedDetail.json().item).not.toHaveProperty('date');
+
+    // Same-day unindexed note also omits createdAt on first feedback while keeping its filename date.
     const liveNote = '# Legacy live\n\nBody\n\n<!-- jarvis-inbox:feedface -->\n';
     files.set('Inbox/2026-11-14 Legacy live.md', liveNote);
     const liveSha = blobSha(liveNote);
@@ -733,7 +812,41 @@ describe('inbox owner inspect, close, and feedback routes', () => {
       payload: { rating: 'up', expectedSha: liveSha },
     });
     expect(ok.statusCode).toBe(200);
+    expect(ok.json().item).toMatchObject({ id: 'feedface', date: '2026-11-14', lastFeedback: 'up' });
+    expect(ok.json().item).not.toHaveProperty('createdAt');
     expect(indexStore!.rows.get('feedface')).toMatchObject({ lastFeedback: 'up', lastFeedbackAt: at });
+
+    // Genuine new capture preserves its real createdAt across list, detail, feedback, and reload.
+    at = new Date('2026-11-14T18:00:00.000Z');
+    const captured = await post('/inbox/capture', {
+      captureId: '22222222-2222-4222-8222-222222222222',
+      text: 'Fresh capture thought',
+    }, bearer(credential));
+    expect(captured.statusCode).toBe(200);
+    const capturedId = (captured.json().saved as Array<{ id: string }>)[0]!.id;
+    const capturedDetail = await app.inject({ method: 'GET', url: `/inbox/items/${capturedId}`, headers });
+    expect(capturedDetail.statusCode).toBe(200);
+    expect(capturedDetail.json().item).toMatchObject({
+      id: capturedId, date: '2026-11-14', createdAt: '2026-11-14T18:00:00.000Z',
+    });
+
+    at = new Date('2026-11-14T21:41:00.000Z');
+    const capturedRated = await app.inject({
+      method: 'POST', url: `/inbox/items/${capturedId}/feedback`, headers,
+      payload: { rating: 'up', expectedSha: capturedDetail.json().item.sha },
+    });
+    expect(capturedRated.statusCode).toBe(200);
+    expect(capturedRated.json().item).toMatchObject({
+      id: capturedId,
+      date: '2026-11-14',
+      createdAt: '2026-11-14T18:00:00.000Z',
+      lastFeedback: 'up',
+      lastFeedbackAt: '2026-11-14T21:41:00.000Z',
+    });
+    const reloaded = await app.inject({ method: 'GET', url: '/inbox/items', headers });
+    expect((reloaded.json().items as Array<Record<string, unknown>>).find((entry) => entry.id === capturedId)).toMatchObject({
+      id: capturedId, date: '2026-11-14', createdAt: '2026-11-14T18:00:00.000Z', lastFeedback: 'up',
+    });
 
     // If an unindexed note is closed in Vault between write and index insert, it must not leave a stale live index row.
     const racedNote = '# Legacy raced\n\nBody\n\n<!-- jarvis-inbox:baddcafe -->\n';
