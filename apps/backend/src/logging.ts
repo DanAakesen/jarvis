@@ -174,7 +174,7 @@ export function safeHistoricalLogFields(input: Record<string, unknown>): Record<
     'sessionStartType', 'part', 'provider', 'intent', 'confidence', 'command', 'action',
     'errorCode', 'errorType', 'param', 'state', 'rung', 'toolBudgetRung', 'probe', 'folder', 'fallbackReason',
     'event', 'code', 'server', 'tool', 'azureCatalogue', 'providerMessage',
-    'errorClass', 'surface', 'model', 'reasoningEffort', 'configuredModel', 'configuredEffort', 'trigger', 'activationType', 'activationSource', 'activationId', 'classes', 'notification', 'holdCode', 'refusalCodes',
+    'errorClass', 'surface', 'model', 'reasoningEffort', 'configuredModel', 'configuredEffort', 'costStatus', 'trigger', 'activationType', 'activationSource', 'activationId', 'classes', 'notification', 'holdCode', 'refusalCodes',
   ]);
   return Object.fromEntries(Object.entries(safeFields(input, true)).filter(([key, value]) =>
     typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) ||
@@ -887,6 +887,13 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       if (typeof input.activationSource === 'string' && /^[a-z][a-z0-9_.-]{0,63}$/u.test(input.activationSource)) {
         fields.activationSource = input.activationSource;
       }
+      if (typeof input.configuredModel === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(input.configuredModel)) {
+        fields.configuredModel = input.configuredModel;
+      }
+      if (typeof input.configuredEffort === 'string' &&
+          (reasoningEfforts as readonly string[]).includes(input.configuredEffort)) {
+        fields.configuredEffort = input.configuredEffort;
+      }
     }
     return fields;
   }
@@ -1267,6 +1274,9 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       if (typeof input.configuredEffort === 'string' &&
           (reasoningEfforts as readonly string[]).includes(input.configuredEffort)) {
         fields.configuredEffort = input.configuredEffort;
+      }
+      if (input.costStatus === 'verified' || input.costStatus === 'unverified') {
+        fields.costStatus = input.costStatus;
       }
     }
     if (typeof input.azureCatalogue === 'string' && piAzureCatalogueStates.has(input.azureCatalogue)) fields.azureCatalogue = input.azureCatalogue;

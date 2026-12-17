@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import Fastify, { type FastifyRequest } from 'fastify';
+import sql from 'mssql';
 import type { UsageEntry } from '@jarvis/contracts';
+import { createUsageStore } from '../database/usage-store.js';
 import { getUsageTool, registerUsageRoutes } from './usage.js';
 import { audioTranscriptionCosts, foundryTokenCosts } from './usage-pricing.js';
 
@@ -105,5 +107,43 @@ describe('Voice modality pricing (Sweden Central Global)', () => {
       textInputTokens: 1_000_000,
       textOutputTokens: 1_000_000,
     })).toBeNull();
+  });
+
+  it('persists cost_status=unverified with null costs when pricingUnverified is true even if the deployment name matches a priced model', async () => {
+    const inputs = new Map<string, unknown>();
+    const fakeRequest = {
+      input(name: string, _type: unknown, value: unknown) {
+        inputs.set(name, value);
+        return fakeRequest;
+      },
+      query: vi.fn(async () => ({ recordset: [] })),
+    };
+    const beginSpy = vi.spyOn(sql.Transaction.prototype, 'begin').mockResolvedValue(undefined as never);
+    const requestSpy = vi.spyOn(sql.Transaction.prototype, 'request').mockReturnValue(fakeRequest as never);
+    const commitSpy = vi.spyOn(sql.Transaction.prototype, 'commit').mockResolvedValue(undefined as never);
+    try {
+      const store = createUsageStore({} as sql.ConnectionPool);
+      await store.recordFoundryUsage!({
+        role: 'chat',
+        model: 'gpt-6-luna',
+        inputTokens: 12_000,
+        outputTokens: 300,
+        eventId: 'pi:turn:unverified-1',
+        pricingUnverified: true,
+      });
+      expect(fakeRequest.query).toHaveBeenCalledOnce();
+      expect(inputs.get('model')).toBe('gpt-6-luna');
+      expect(inputs.get('inputTokens')).toBe(12_000);
+      expect(inputs.get('outputTokens')).toBe(300);
+      expect(inputs.get('costStatus')).toBe('unverified');
+      expect(inputs.get('inputDkk')).toBeNull();
+      expect(inputs.get('outputDkk')).toBeNull();
+      expect(inputs.get('inputUsd')).toBeNull();
+      expect(inputs.get('outputUsd')).toBeNull();
+    } finally {
+      beginSpy.mockRestore();
+      requestSpy.mockRestore();
+      commitSpy.mockRestore();
+    }
   });
 });

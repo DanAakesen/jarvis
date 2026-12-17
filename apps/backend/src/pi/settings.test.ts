@@ -2,6 +2,9 @@ import { describe, expect, it } from 'vitest';
 import Fastify from 'fastify';
 import { isPiSettings, isPiSettingsUpdate } from '@jarvis/contracts';
 import type { ModelCatalogue } from '@jarvis/contracts';
+import { buildApp } from '../app.js';
+import { loadConfig } from '../config.js';
+import { coreModule } from '../core/index.js';
 import type { ModelCatalogueService } from '../core/model-catalog.js';
 import { piModelOptions } from '../core/model-catalog.js';
 import { registerSettingsRoutes, type SettingsStore } from '../core/settings.js';
@@ -12,10 +15,9 @@ import { createMemoryPiStore } from './store.js';
 import { createPiTurnRegistry } from './turns.js';
 import {
   PI_WAKE_PREFLIGHT_DKK,
-  UNVERIFIED_PI_WAKE_PREFLIGHT_DKK,
+  conservativeUnverifiedPiCapDkk,
   hasVerifiedPiPricing,
   piCostDkk,
-  piWakePreflightDkk,
   verifiedPiCostDkk,
   verifiedPiWakePreflightDkk,
 } from './pricing.js';
@@ -326,12 +328,13 @@ function makeCatalogueService(
 }
 
 describe('PI model discovery and pricing', () => {
-  it('discovers only verified-rate live ARM Responses deployments, normalizes alias ARM models, tracks unpriced models, and rejects fallback catalogues', () => {
+  it('discovers all eligible live ARM Responses deployments regardless of the static price list, normalizes alias ARM models, and rejects fallback catalogues', () => {
     const discovered = piModelOptions(armCatalogue());
-    expect(discovered?.models).toEqual(['gpt-6-luna', 'gpt-6.1-terra', 'pi-luna-alias']);
+    expect(discovered?.models).toEqual(['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol', 'pi-luna-alias']);
     expect(discovered?.reasoningEffortsByModel).toEqual({
       'gpt-6-luna': ['low', 'medium', 'high'],
       'gpt-6.1-terra': ['none', 'low', 'medium', 'high', 'xhigh'],
+      'gpt-6.2-sol': ['low', 'medium', 'high'],
       'pi-luna-alias': ['low', 'medium', 'high'],
     });
     expect(discovered?.underlyingModelByDeployment).toMatchObject({
@@ -340,12 +343,11 @@ describe('PI model discovery and pricing', () => {
       'pi-luna-alias': 'gpt-6-luna',
       'gpt-6.2-sol': 'gpt-6.2-sol',
     });
-    expect(discovered?.unpricedModels).toEqual(['gpt-6.2-sol']);
 
     expect(piModelOptions(armCatalogue({ source: 'fallback' }))).toBeNull();
   });
 
-  it('normalizes model casing, uses only verified rates, and refuses silent Terra fallback for unknown models or unresolved aliases', () => {
+  it('normalizes model casing, uses only verified rates, exposes conservative unverified cap reserve, and never returns a sentinel or Terra fallback for unknowns', () => {
     const usage = { inputTokens: 10_000, cachedTokens: 4_000, outputTokens: 1_000 };
     const terraDefault = piCostDkk(usage);
     const terraUpper = verifiedPiCostDkk(usage, 'GPT-6.1-TERRA');
@@ -369,20 +371,23 @@ describe('PI model discovery and pricing', () => {
     expect(verifiedPiCostDkk(usage, 'pi-luna-alias')).toBeNull();
     expect(() => piCostDkk(usage, 'gpt-6.2-sol')).toThrow(/No verified PI pricing/u);
 
-    // Model-aware wake preflight scales with verified rates and fails closed above hard cap for unknowns.
+    // Conservative cap reserve is strictly positive for nonzero token usage and at least as large as Terra.
+    expect(conservativeUnverifiedPiCapDkk(usage)).toBeGreaterThanOrEqual(terraDefault);
+    expect(conservativeUnverifiedPiCapDkk({ inputTokens: 0, cachedTokens: 0, outputTokens: 0 })).toBe(0);
+
+    // Model-aware wake preflight scales with verified rates and returns null (never a 1001 sentinel) for unknowns.
     const terraPreflight = verifiedPiWakePreflightDkk('GPT-6.1-TERRA');
     const lunaPreflight = verifiedPiWakePreflightDkk('gpt-6-luna');
     expect(terraPreflight).toBe(PI_WAKE_PREFLIGHT_DKK);
     expect(lunaPreflight).not.toBeNull();
     expect(lunaPreflight!).toBeLessThan(PI_WAKE_PREFLIGHT_DKK);
     expect(verifiedPiWakePreflightDkk('gpt-6.2-sol')).toBeNull();
-    expect(piWakePreflightDkk('gpt-6.2-sol')).toBe(UNVERIFIED_PI_WAKE_PREFLIGHT_DKK);
-    expect(piWakePreflightDkk(null)).toBe(UNVERIFIED_PI_WAKE_PREFLIGHT_DKK);
+    expect(verifiedPiWakePreflightDkk(null)).toBeNull();
   });
 });
 
 describe('createPiSettingsService', () => {
-  it('reads live serving state, verifies real KEEP start/end block and description, tracks alias underlying ARM model, and updates synchronous active selection', async () => {
+  it('does not seed verified Terra billing before initial confirmed sync, verifies real KEEP start/end block and description, and tracks alias underlying ARM model', async () => {
     const { fetchImpl } = createFakeFoundry({
       pinnedVersion: '4',
       versions: {
@@ -404,9 +409,10 @@ describe('createPiSettingsService', () => {
       sleep: async () => {},
     });
 
+    // Before confirmed sync, version: null MUST keep underlyingModel: null (never seed verified Terra billing).
     expect(service.activeSelection()).toEqual({
       model: PI_MODEL,
-      underlyingModel: PI_MODEL,
+      underlyingModel: null,
       effort: PI_REASONING_EFFORT,
       version: null,
     });
@@ -416,10 +422,11 @@ describe('createPiSettingsService', () => {
       model: 'pi-luna-alias',
       reasoningEffort: 'medium',
       version: '4',
-      models: ['gpt-6-luna', 'gpt-6.1-terra', 'pi-luna-alias'],
+      models: ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol', 'pi-luna-alias'],
       reasoningEffortsByModel: {
         'gpt-6-luna': ['low', 'medium', 'high'],
         'gpt-6.1-terra': ['none', 'low', 'medium', 'high', 'xhigh'],
+        'gpt-6.2-sol': ['low', 'medium', 'high'],
         'pi-luna-alias': ['low', 'medium', 'high'],
       },
     });
@@ -431,7 +438,7 @@ describe('createPiSettingsService', () => {
     });
   });
 
-  it('retains honest active state when Foundry is pinned to an unpriced deployment and rejects selecting unpriced deployments with a clear reason', async () => {
+  it('keeps dynamic selection open to unpriced eligible Responses deployments and never matches an unresolved alias name as verified pricing', async () => {
     const { fetchImpl } = createFakeFoundry({
       pinnedVersion: '4',
       versions: {
@@ -455,7 +462,8 @@ describe('createPiSettingsService', () => {
 
     const live = await service.read();
     expect(live.model).toBe('gpt-6.2-sol');
-    expect(live.models).not.toContain('gpt-6.2-sol');
+    expect(live.models).toContain('gpt-6.2-sol');
+    expect(live.reasoningEffortsByModel['gpt-6.2-sol']).toEqual(['low', 'medium', 'high']);
     expect(service.activeSelection()).toEqual({
       model: 'gpt-6.2-sol',
       underlyingModel: 'gpt-6.2-sol',
@@ -464,14 +472,46 @@ describe('createPiSettingsService', () => {
     });
     expect(hasVerifiedPiPricing(service.activeSelection().underlyingModel)).toBe(false);
 
-    await expect(service.update({
+    // Owner can switch to and adjust reasoning on an unpriced eligible Responses deployment.
+    const updated = await service.update({
       model: 'gpt-6.2-sol',
       reasoningEffort: 'high',
       expectedVersion: '4',
-    })).rejects.toMatchObject({
-      statusCode: 400,
-      code: 'invalid_selection',
-      message: expect.stringMatching(/verified pricing/iu),
+    });
+    expect(updated.model).toBe('gpt-6.2-sol');
+    expect(updated.reasoningEffort).toBe('high');
+    expect(updated.version).toBe('5');
+
+    // An unresolved alias whose deployment name matches a priced model name MUST NOT be treated as verified pricing.
+    const aliasNameMatchingPriced = createFakeFoundry({
+      pinnedVersion: '9',
+      versions: {
+        '9': makeVersion('9', {
+          definition: {
+            ...makeVersion('9').definition,
+            model: 'gpt-6-luna',
+            reasoning: { effort: 'low' },
+          },
+        }),
+      },
+    });
+    const catalogueWithoutLuna = armCatalogue({
+      deployments: armCatalogue().deployments.filter((d) => d.name !== 'gpt-6-luna'),
+    });
+    const unresolvedService = createPiSettingsService({
+      projectEndpoint: FOUNDRY_PROJECT_ENDPOINT,
+      agentName: 'jarvis-pi',
+      getToken: async () => 'token-1',
+      modelCatalogue: makeCatalogueService(catalogueWithoutLuna),
+      fetch: aliasNameMatchingPriced.fetchImpl,
+      sleep: async () => {},
+    });
+    await unresolvedService.read();
+    expect(unresolvedService.activeSelection()).toEqual({
+      model: 'gpt-6-luna',
+      underlyingModel: null,
+      effort: 'low',
+      version: '9',
     });
   });
 
@@ -502,10 +542,11 @@ describe('createPiSettingsService', () => {
       model: 'pi-luna-alias',
       reasoningEffort: 'high',
       version: '5',
-      models: ['gpt-6-luna', 'gpt-6.1-terra', 'pi-luna-alias'],
+      models: ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol', 'pi-luna-alias'],
       reasoningEffortsByModel: {
         'gpt-6-luna': ['low', 'medium', 'high'],
         'gpt-6.1-terra': ['none', 'low', 'medium', 'high', 'xhigh'],
+        'gpt-6.2-sol': ['low', 'medium', 'high'],
         'pi-luna-alias': ['low', 'medium', 'high'],
       },
     });
@@ -774,7 +815,7 @@ describe('createPiSettingsService', () => {
     expect(state.pinnedVersion).toBe('4');
     expect(service.activeSelection()).toEqual({
       model: PI_MODEL,
-      underlyingModel: PI_MODEL,
+      underlyingModel: null,
       effort: PI_REASONING_EFFORT,
       version: null,
     });
@@ -879,9 +920,117 @@ describe('createPiSettingsService', () => {
     ac.abort();
     const aborted = await failingService.syncFromFoundryWithRetry(ac.signal);
     expect(aborted).toBe(false);
+
+    // Continued bounded recovery after 4 initial attempts recovers when Foundry/ARM comes back or alias appears, and aborts cleanly on close.
+    const recoveryDelays: number[] = [];
+    let recoveryAttempts = 0;
+    const { fetchImpl: aliasFoundryFetch } = createFakeFoundry({
+      pinnedVersion: '4',
+      versions: {
+        '4': makeVersion('4', {
+          definition: { ...makeVersion('4').definition, model: 'pi-luna-alias', reasoning: { effort: 'high' } },
+        }),
+      },
+    });
+    const recoveringService = createPiSettingsService({
+      projectEndpoint: FOUNDRY_PROJECT_ENDPOINT,
+      agentName: 'jarvis-pi',
+      getToken: async () => 'token-1',
+      modelCatalogue: makeCatalogueService(async () => {
+        // First 5 attempts omit pi-luna-alias from ARM; 6th attempt resolves it.
+        if (recoveryAttempts < 6) {
+          return armCatalogue({
+            deployments: armCatalogue().deployments.filter((d) => d.name !== 'pi-luna-alias'),
+          });
+        }
+        return armCatalogue();
+      }),
+      fetch: async (input, init) => {
+        recoveryAttempts += 1;
+        // First 4 attempts fail Foundry with 503; 5th succeeds Foundry but alias missing from ARM; 6th succeeds fully.
+        if (recoveryAttempts <= 4) return new Response('unavailable', { status: 503 });
+        return aliasFoundryFetch(input, init);
+      },
+      startupSyncMaxAttempts: 4,
+      startupSyncBaseDelayMs: 1_000,
+      startupSyncRecoveryBaseDelayMs: 30_000,
+      startupSyncRecoveryMaxDelayMs: 60_000,
+      startupSyncMaxRecoveryAttempts: 5,
+      sleep: async (ms) => { recoveryDelays.push(ms); },
+    });
+    const recovered = await recoveringService.syncFromFoundryWithRetry(new AbortController().signal);
+    expect(recovered).toBe(true);
+    expect(recoveryDelays).toEqual([1_000, 2_000, 4_000, 30_000, 60_000]);
+    expect(recoveringService.activeSelection()).toEqual({
+      model: 'pi-luna-alias',
+      underlyingModel: 'gpt-6-luna',
+      effort: 'high',
+      version: '4',
+    });
+
+    // Recovery stops immediately when callerSignal aborts during backoff sleep (simulating server onClose).
+    const closeAc = new AbortController();
+    const abortDelays: number[] = [];
+    const abortingService = createPiSettingsService({
+      projectEndpoint: FOUNDRY_PROJECT_ENDPOINT,
+      agentName: 'jarvis-pi',
+      getToken: async () => 'token-1',
+      modelCatalogue: makeCatalogueService(armCatalogue()),
+      fetch: async () => new Response('down', { status: 503 }),
+      startupSyncMaxAttempts: 4,
+      startupSyncBaseDelayMs: 1_000,
+      startupSyncRecoveryBaseDelayMs: 30_000,
+      startupSyncRecoveryMaxDelayMs: 120_000,
+      sleep: async (ms, signal) => {
+        abortDelays.push(ms);
+        if (abortDelays.length === 5) {
+          closeAc.abort();
+          signal.throwIfAborted();
+        }
+      },
+    });
+    const stopped = await abortingService.syncFromFoundryWithRetry(closeAc.signal);
+    expect(stopped).toBe(false);
+    expect(abortDelays).toEqual([1_000, 2_000, 4_000, 30_000, 60_000]);
+
+    // Stale in-flight sync response must not overwrite a newer verified assignment (epoch guard).
+    let releaseStaleSync!: () => void;
+    const staleSyncGate = new Promise<void>((resolve) => { releaseStaleSync = resolve; });
+    const { state: raceState, fetchImpl: raceFetch } = createFakeFoundry({ pinnedVersion: '4' });
+    let firstGetPaused = false;
+    const raceService = createPiSettingsService({
+      projectEndpoint: FOUNDRY_PROJECT_ENDPOINT,
+      agentName: 'jarvis-pi',
+      getToken: async () => 'token-1',
+      modelCatalogue: makeCatalogueService(armCatalogue()),
+      fetch: async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (!firstGetPaused && method === 'GET' && url.includes('/versions/4')) {
+          firstGetPaused = true;
+          const res = await raceFetch(input, init);
+          await staleSyncGate;
+          return res;
+        }
+        return raceFetch(input, init);
+      },
+      sleep: async () => {},
+    });
+    const slowSync = raceService.syncFromFoundry();
+    await Promise.resolve();
+    await raceService.update({ model: 'pi-luna-alias', reasoningEffort: 'high', expectedVersion: '4' });
+    expect(raceState.pinnedVersion).toBe('5');
+    releaseStaleSync();
+    await slowSync;
+    expect(raceService.activeSelection()).toEqual({
+      model: 'pi-luna-alias',
+      underlyingModel: 'gpt-6-luna',
+      effort: 'high',
+      version: '5',
+    });
   });
 
-  it('syncs partial manage_foundry_agent onActivate callbacks and always emits settings_changed for jarvis-pi', async () => {
+  it('syncs partial manage_foundry_agent onActivate callbacks without reusing stale effort, invalidates on failed resync, and always emits settings_changed for jarvis-pi', async () => {
     const { fetchImpl } = createFakeFoundry({
       pinnedVersion: '7',
       versions: {
@@ -894,12 +1043,16 @@ describe('createPiSettingsService', () => {
         }),
       },
     });
+    let failFoundry = false;
     const service = createPiSettingsService({
       projectEndpoint: FOUNDRY_PROJECT_ENDPOINT,
       agentName: 'jarvis-pi',
       getToken: async () => 'token-1',
       modelCatalogue: makeCatalogueService(armCatalogue()),
-      fetch: fetchImpl,
+      fetch: async (input, init) => {
+        if (failFoundry) return new Response('down', { status: 503 });
+        return fetchImpl(input, init);
+      },
       sleep: async () => {},
     });
 
@@ -941,6 +1094,22 @@ describe('createPiSettingsService', () => {
       underlyingModel: 'gpt-6.1-terra',
       effort: 'medium',
       version: '8',
+    });
+
+    // Partial callback when Foundry resync fails MUST NOT reuse stale effort/pricing as synced: clears verified pricing and emits settings_changed.
+    failFoundry = true;
+    await handlePiFoundryActivation(
+      service,
+      'jarvis-pi',
+      { agent: 'jarvis-pi', model: 'pi-luna-alias', version: '9' },
+      () => { emitted += 1; },
+    );
+    expect(emitted).toBe(3);
+    expect(service.activeSelection()).toEqual({
+      model: 'pi-luna-alias',
+      underlyingModel: null,
+      effort: PI_REASONING_EFFORT,
+      version: null,
     });
   });
 });
@@ -993,10 +1162,11 @@ describe('HTTP /settings/pi contract, auth, fresh catalogue, and wire compatibil
       model: 'gpt-6.1-terra',
       reasoningEffort: 'low',
       version: '4',
-      models: ['gpt-6-luna', 'gpt-6.1-terra', 'pi-luna-alias'],
+      models: ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol', 'pi-luna-alias'],
       reasoningEffortsByModel: {
         'gpt-6-luna': ['low', 'medium', 'high'],
         'gpt-6.1-terra': ['none', 'low', 'medium', 'high', 'xhigh'],
+        'gpt-6.2-sol': ['low', 'medium', 'high'],
         'pi-luna-alias': ['low', 'medium', 'high'],
       },
     });
@@ -1073,6 +1243,114 @@ describe('HTTP /settings/pi contract, auth, fresh catalogue, and wire compatibil
     expect(res.statusCode).toBe(503);
     expect(res.headers['cache-control']).toBe('no-store');
     await app.close();
+  });
+
+  it('delivers scoped settings_changed events over real /now/events SSE for both PI settings updates and manage_foundry_agent activations with no sensitive data', async () => {
+    const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
+    const app = buildApp(config, undefined, {
+      modules: [coreModule],
+      auth: async () => ({
+        objectId: config.auth.ownerObjectId,
+        tenantId: config.auth.tenantId,
+        displayName: 'Owner',
+      }),
+    });
+    const { fetchImpl } = createFakeFoundry({ pinnedVersion: '4' });
+    const piSettings = createPiSettingsService({
+      projectEndpoint: FOUNDRY_PROJECT_ENDPOINT,
+      agentName: 'jarvis-pi',
+      getToken: async () => 'secret-bearer-token-xyz',
+      modelCatalogue: makeCatalogueService(armCatalogue()),
+      fetch: fetchImpl,
+      sleep: async () => {},
+      onChanged: () => {
+        app.nowEventHub.publish({ type: 'settings_changed', scope: 'models' });
+      },
+    });
+    app.piSettings = piSettings;
+
+    const ac = new AbortController();
+    const frames: Array<{ event: string; data: string }> = [];
+    let readLoop: Promise<void> = Promise.resolve();
+    try {
+      const address = await app.listen({ port: 0, host: '127.0.0.1' });
+      const response = await fetch(`${address}/now/events`, {
+        headers: { authorization: 'Bearer owner.test.token' },
+        signal: ac.signal,
+      });
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      readLoop = (async () => {
+        try {
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            for (;;) {
+              const split = buffer.indexOf('\n\n');
+              if (split === -1) break;
+              const raw = buffer.slice(0, split);
+              buffer = buffer.slice(split + 2);
+              const eventLine = raw.split('\n').find((line) => line.startsWith('event: '));
+              const dataLine = raw.split('\n').find((line) => line.startsWith('data: '));
+              if (eventLine && dataLine) {
+                frames.push({ event: eventLine.slice(7), data: dataLine.slice(6) });
+              }
+            }
+          }
+        } catch {
+          // Closed via AbortController.
+        }
+      })();
+      const waitForFrames = async (count: number) => {
+        const deadline = Date.now() + 2_000;
+        while (frames.length < count) {
+          if (Date.now() > deadline) {
+            throw new Error(`Timed out waiting for ${count} SSE frames (got ${frames.length})`);
+          }
+          await new Promise((resolve) => setTimeout(resolve, 15));
+        }
+      };
+
+      await waitForFrames(1);
+      expect(frames[0]?.event).toBe('workspace-ready');
+
+      // Unscoped settings_changed is dropped by /now/events; refresh proves stream ordering.
+      app.nowEventHub.publish({ type: 'settings_changed' });
+      app.nowEventHub.publish({ type: 'refresh' });
+      await waitForFrames(2);
+      expect(frames[1]).toEqual({ event: 'now', data: '{}' });
+
+      // 1) PATCH /settings/pi triggers piSettings.onChanged -> scoped SSE frame.
+      const patchRes = await app.inject({
+        method: 'PATCH',
+        url: '/settings/pi',
+        headers: { authorization: 'Bearer owner.test.token' },
+        payload: { model: 'gpt-6-luna', reasoningEffort: 'high', expectedVersion: '4' },
+      });
+      expect(patchRes.statusCode).toBe(200);
+      await waitForFrames(3);
+      expect(frames[2]).toEqual({ event: 'settings_changed', data: '{}' });
+
+      // 2) handlePiFoundryActivation triggers scoped SSE frame.
+      await handlePiFoundryActivation(
+        piSettings,
+        'jarvis-pi',
+        { agent: 'jarvis-pi', model: 'pi-luna-alias', version: '5' },
+        () => app.nowEventHub.publish({ type: 'settings_changed', scope: 'models' }),
+      );
+      await waitForFrames(4);
+      expect(frames[3]).toEqual({ event: 'settings_changed', data: '{}' });
+
+      const serialized = JSON.stringify(frames.slice(1));
+      expect(serialized).not.toMatch(/secret|bearer|token|gpt-6|pi-luna|jarvis-pi/iu);
+    } finally {
+      ac.abort();
+      await readLoop;
+      await app.close();
+    }
   });
 });
 
@@ -1203,46 +1481,140 @@ describe('PiGateway active selection, alias billing, turn-start snapshot, and un
     expect(state.requests.length).toBe(foundryRequestsAfterSwitch);
   });
 
-  it('refuses streaming and skips warm turns when the active PI model lacks verified pricing', async () => {
+  it('keeps interactive Chat and Voice available when pricing is unverified, meters actual tokens honestly without Terra fallback, enforces conservative cap reserve, and still blocks autonomous warm turns', async () => {
     const store = createMemoryPiStore(() => new Date('2026-11-15T16:00:00Z'));
     const registry = createPiTurnRegistry();
     const owner = '11111111-1111-4111-8111-111111111111';
+    const recordedUsage: Array<{ model: string; inputTokens: number; outputTokens: number; pricingUnverified?: boolean }> = [];
+    const logs: Array<[string, Record<string, unknown>]> = [];
     let fetchCalls = 0;
+
+    // Seed one verified turn (1.25 DKK) so we prove known verified spend is preserved separately from unverified turns.
+    await store.recordTurn({
+      kind: 'chat',
+      messageId: 'seed-verified',
+      model: 'gpt-6-luna',
+      inputTokens: 1000,
+      cachedTokens: 0,
+      outputTokens: 200,
+      costDkk: 1.25,
+      costStatus: 'verified',
+      firstTextMs: 50,
+      totalMs: 100,
+      outcome: 'ok',
+    }, new AbortController().signal);
+
+    // 100k input + 10k output tokens -> conservative reserve (~0.99 DKK) + 1.25 DKK verified > 2 DKK cap!
+    const largeUsageSse = [
+      sseFrame({ type: 'response.output_text.delta', delta: 'Still here' }),
+      sseFrame({
+        type: 'response.completed',
+        response: {
+          status: 'completed',
+          usage: { input_tokens: 100_000, input_tokens_details: { cached_tokens: 0 }, output_tokens: 10_000 },
+        },
+      }),
+    ].join('');
 
     const gateway = createPiGateway({
       projectEndpoint: FOUNDRY_PROJECT_ENDPOINT,
       agentName: 'jarvis-pi',
       owner,
-      monthlyCapDkk: 50,
+      monthlyCapDkk: 2,
       timeZone: 'Europe/Copenhagen',
       store,
       registry,
       activations: makeActivations(registry),
       getToken: async () => 'token-1',
       context: async () => 'CONTEXT',
-      activeSelection: () => ({ model: 'gpt-6.2-sol', underlyingModel: null, effort: 'medium', version: '4' }),
-      fetcher: async () => {
+      // Active deployment alias name intentionally matches a priced model, while underlyingModel is null (unresolved alias).
+      activeSelection: () => ({ model: 'gpt-6-luna', underlyingModel: null, effort: 'medium', version: '4' }),
+      fetcher: async (input) => {
         fetchCalls += 1;
-        return new Response('', { status: 200 });
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes('/conversations')) {
+          return new Response(JSON.stringify({ id: 'conv-1' }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(largeUsageSse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
       },
+      recordUsage: async (entry) => {
+        recordedUsage.push({
+          model: entry.model,
+          inputTokens: entry.inputTokens,
+          outputTokens: entry.outputTokens,
+          pricingUnverified: entry.pricingUnverified,
+        });
+      },
+      log: (event, fields) => { logs.push([event, fields]); },
       now: () => new Date('2026-11-15T16:00:00Z'),
       streamRetryDelayMs: 0,
     });
 
     expect(gateway.activePricingModel?.()).toBeNull();
+
+    // Autonomous warm-up MUST still skip unpriced background spend.
     const warm = await gateway.warm(new AbortController().signal);
     expect(warm).toMatchObject({ state: 'cold', alreadyWarm: false, skipped: 'unverified_pricing' });
+    expect(fetchCalls).toBe(0);
 
-    const runStream = async () => {
+    // Interactive Chat/Voice stream MUST succeed with zero extra ARM/metadata calls.
+    const chunks: unknown[] = [];
+    for await (const chunk of gateway.stream(
+      { messageId: 'msg-unverified', sessionId: 'sess-1', text: 'hello', channel: 'voice' },
+      'Bearer x',
+      new AbortController().signal,
+    )) {
+      chunks.push(chunk);
+    }
+    expect(chunks).toEqual(['Still here']);
+    // Only conversation creation + single response stream (zero extra metadata lookups).
+    expect(fetchCalls).toBe(2);
+
+    // Actual tokens recorded with explicit pricingUnverified: true so usage store never bills deployment name as verified/estimated.
+    expect(recordedUsage).toEqual([{
+      model: 'gpt-6-luna',
+      inputTokens: 100_000,
+      outputTokens: 10_000,
+      pricingUnverified: true,
+    }]);
+
+    // PI turn log marks costStatus: 'unverified' and never emits a fake costDkk: 0 or Terra cost.
+    const turnLog = logs.find(([event]) => event === 'pi.turn')?.[1];
+    expect(turnLog).toMatchObject({
+      channel: 'voice',
+      outcome: 'ok',
+      costStatus: 'unverified',
+      inputTokens: 100_000,
+      outputTokens: 10_000,
+    });
+    expect(turnLog?.costDkk).toBeUndefined();
+
+    // Status preserves known verified spend (1.25 DKK) separately from conservative reserve, marks unverified explicitly.
+    const status = await gateway.status(new AbortController().signal);
+    expect(status.agent).toMatchObject({ model: 'gpt-6-luna', effort: 'medium', pricingStatus: 'unverified' });
+    expect(status.month.spentDkk).toBe(1.25);
+    expect(status.month.costStatus).toBe('unverified');
+    expect(status.month.unverifiedTurns).toBe(1);
+    expect(status.month.conservativeCapReserveDkk).toBeGreaterThan(0.75);
+    expect(status.month.remainingDkk).toBe(0);
+    expect(status.lastTurn).toMatchObject({
+      costDkk: null,
+      costStatus: 'unverified',
+      inputTokens: 100_000,
+      outputTokens: 10_000,
+    });
+
+    // Separate conservative cap reserve protects the monthly cap against subsequent runaway spend.
+    const nextTurn = async () => {
       for await (const chunk of gateway.stream(
-        { messageId: 'msg-2', sessionId: 'sess-1', text: 'hi' },
+        { messageId: 'msg-capped', sessionId: 'sess-1', text: 'another' },
         'Bearer x',
         new AbortController().signal,
       )) {
         expect(chunk).toBeUndefined();
       }
     };
-    await expect(runStream()).rejects.toMatchObject({ code: 'pi_unavailable', detail: 'unverified_model_pricing' });
-    expect(fetchCalls).toBe(0);
+    await expect(nextTurn()).rejects.toMatchObject({ code: 'pi_budget_exhausted' });
+    expect(fetchCalls).toBe(2);
   });
 });

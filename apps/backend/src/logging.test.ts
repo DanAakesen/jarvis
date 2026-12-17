@@ -2021,4 +2021,47 @@ describe('structured log export', () => {
     expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');
     expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('clientClockMs');
   });
+
+  it('allowlists configuredModel and configuredEffort on pi.brain_run and costStatus on pi.turn while dropping unsafe values', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+
+    logger.info({
+      outcome: 'ok', configuredModel: 'gpt-6.2-sol', configuredEffort: 'high',
+      prompt: 'private wake prompt', text: 'private wake reply',
+    }, 'pi.brain_run');
+    logger.info({
+      outcome: 'ok', configuredModel: 'bad model with spaces', configuredEffort: 'turbo',
+      prompt: 'private wake prompt',
+    }, 'pi.brain_run');
+    logger.info({
+      channel: 'chat', outcome: 'ok', configuredModel: 'gpt-6-custom', configuredEffort: 'medium',
+      costStatus: 'unverified', prompt: 'private chat prompt',
+    }, 'pi.turn');
+    logger.info({
+      channel: 'chat', outcome: 'ok', costStatus: 'verified',
+    }, 'pi.turn');
+    logger.info({
+      channel: 'chat', outcome: 'ok', costStatus: 'guessed',
+    }, 'pi.turn');
+
+    const [brainValid, brainInvalid, turnUnverified, turnVerified, turnInvalid] = records.map((record) => JSON.parse(record));
+    expect(brainValid).toMatchObject({
+      msg: 'pi.brain_run', outcome: 'ok', configuredModel: 'gpt-6.2-sol', configuredEffort: 'high',
+    });
+    expect(brainInvalid).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.brain_run', outcome: 'ok',
+    });
+    expect(turnUnverified).toMatchObject({
+      msg: 'pi.turn', channel: 'chat', outcome: 'ok', configuredModel: 'gpt-6-custom', configuredEffort: 'medium',
+      costStatus: 'unverified',
+    });
+    expect(turnVerified).toMatchObject({ msg: 'pi.turn', channel: 'chat', outcome: 'ok', costStatus: 'verified' });
+    expect(turnInvalid).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.turn', channel: 'chat', outcome: 'ok',
+    });
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
+  });
 });

@@ -156,4 +156,30 @@ describe('PI live smoke', () => {
     expect(toolRanOk([{ tool: 'get_system_health', outcome: 'ok' }])).toBe(false);
     expect(toolRanOk([])).toBe(false);
   });
+
+  it('honors explicit null activePricingModel without falling back to activeModel and records unverified costs honestly without throwing', async () => {
+    const gateway = fakeGateway('ok');
+    const recorded: unknown[] = [];
+    const pricedArgs: (string | null | undefined)[] = [];
+    gateway.smokeKit = {
+      ...gateway.smokeKit,
+      activeModel: () => 'gpt-6-luna',
+      activePricingModel: () => null,
+      verifiedCost: (_usage, model) => {
+        pricedArgs.push(model);
+        return model ? 0.07 : null;
+      },
+      recordSmoke: async (entry) => { recorded.push(entry); },
+    };
+
+    const report = await runPiSmoke(gateway, new AbortController().signal, { warmTurns: 1, part: 'core' });
+    expect(pricedArgs.length).toBeGreaterThan(0);
+    expect(pricedArgs.every((model) => model === null)).toBe(true);
+    expect(report.cold.costDkk).toBeNull();
+    expect(report.cold.costStatus).toBe('unverified');
+    expect(report.totalCostDkk).toBeNull();
+    expect(report.costStatus).toBe('unverified');
+    expect(recorded).not.toHaveLength(0);
+    expect(recorded.every((entry) => (entry as { costDkk: number }).costDkk === 0)).toBe(true);
+  });
 });

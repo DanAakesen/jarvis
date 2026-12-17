@@ -1078,6 +1078,21 @@ class SmokeReportTest(unittest.TestCase):
         self.assertIn("voice-channel replies read as speech (plain words, no markdown or lists, short) | pass", text)
         self.assertIn("a voice turn ran a Jarvis tool through the MCP server and its own result was ok | **FAIL**", text)
 
+    def test_render_shows_unverified_costs_without_crashing(self):
+        unverified_turn = dict(self.turn(1500, 10000), costDkk=None, costStatus="unverified")
+        data = {
+            "cold": unverified_turn,
+            "warm": [unverified_turn],
+            "tools": dict(unverified_turn, toolResults=[{"tool": "list_jobs", "outcome": "ok"}]),
+            "cancel": {"abortToCloseMs": 120, "partialCharacters": 31, "followUpOk": True},
+            "totalCostDkk": None,
+            "costStatus": "unverified",
+            "checks": {"streaming": True, "tools_over_mcp": True, "cancellation": True, "warm_faster_than_cold": True},
+        }
+        text = report.render(data)
+        self.assertIn("| cold, new conversation | 1500 ms | 2300 ms | 9 | 11000 | 10000 | 20 | unverified |", text)
+        self.assertIn("Smoke cost: unverified (pricing unavailable for active model).", text)
+
 
 if __name__ == "__main__":
     unittest.main()

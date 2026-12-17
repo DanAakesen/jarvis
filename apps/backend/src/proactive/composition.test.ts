@@ -10,7 +10,11 @@ const SLOT_TIME = new Date('2026-11-16T06:00:30.000Z');
 
 type SweepClaim = Parameters<NonNullable<EventConsumer['runScheduled']>>[0];
 
-async function build(options: { brain?: (runScheduled: (claim: SweepClaim) => Promise<void>) => EventConsumer; run?: (claim: SweepClaim) => Promise<void> }) {
+async function build(options: {
+  brain?: (runScheduled: (claim: SweepClaim) => Promise<void>) => EventConsumer;
+  run?: (claim: SweepClaim) => Promise<void>;
+  wakePreflightDkk?: () => number | null;
+}) {
   const app = Fastify();
   app.decorateRequest('principal', null);
   app.addHook('onRequest', async (request) => { (request as unknown as { principal: unknown }).principal = { objectId: OWNER }; });
@@ -22,6 +26,7 @@ async function build(options: { brain?: (runScheduled: (claim: SweepClaim) => Pr
   registerProactive(app as never, {
     enabled: true, ownerObjectId: OWNER, store, now: () => SLOT_TIME, logger: { warn, info: vi.fn(), error: vi.fn() } as never,
     ...(options.brain ? { brain: () => options.brain!(runScheduled) } : {}),
+    ...(options.wakePreflightDkk ? { piWakePreflightDkk: options.wakePreflightDkk } : {}),
   });
   await app.ready();
   return { app, store, runScheduled, warn };
@@ -64,6 +69,16 @@ describe('proactive composition: the brain is the only scheduled path', () => {
     await vi.waitFor(() => expect(warn).toHaveBeenCalledWith({ reason: 'internal_error', stage: 'run', errorClass: 'RequestError' }, 'proactive.failed'));
     await vi.waitFor(async () => expect(await store.runs.latest()).toMatchObject({ status: 'failed', reason: 'internal_error' }));
     expect(JSON.stringify(warn.mock.calls)).not.toContain('private');
+    await app.close();
+  });
+
+  it('returns 503 pricing_unavailable instead of 409 budget_exhausted on POST /proactive/runs when active PI pricing is unverifiable', async () => {
+    const { app, runScheduled } = await build({ brain: brainWith, wakePreflightDkk: () => null });
+    await vi.waitFor(() => expect(runScheduled).toHaveBeenCalledTimes(1));
+    const response = await app.inject({ method: 'POST', url: '/proactive/runs' });
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toMatchObject({ error: 'pricing_unavailable' });
+    expect(runScheduled).toHaveBeenCalledTimes(1);
     await app.close();
   });
 });

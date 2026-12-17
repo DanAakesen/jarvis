@@ -20,7 +20,8 @@ interface Measured {
   /** True when PI wrote a sentence before its first tool call (the short commentary spoken while the tool runs). */
   readonly textBeforeTool: boolean;
   readonly usage: PiUsage;
-  readonly costDkk: number;
+  readonly costDkk: number | null;
+  readonly costStatus?: 'verified' | 'unverified';
   readonly aborted: boolean;
 }
 
@@ -33,7 +34,8 @@ export type PiSmokePart = typeof piSmokeParts[number];
 
 interface PiSmokePartReport {
   readonly part: PiSmokePart;
-  readonly totalCostDkk: number;
+  readonly totalCostDkk: number | null;
+  readonly costStatus?: 'verified' | 'unverified';
   readonly checks: Record<string, boolean>;
 }
 
@@ -97,7 +99,8 @@ async function runSmokePart(kit: PiGateway['smokeKit'], conversationId: string, 
 
   async function measure(text: string, config: { abortAfterFirstText?: boolean; voice?: boolean; environment?: boolean; conversation?: string } = {}): Promise<Measured & { abortToCloseMs: number }> {
     const activeModel = kit.activeModel?.() ?? PI_MODEL;
-    const pricingModel = kit.activePricingModel?.() ?? activeModel;
+    // Honor explicit null from activePricingModel() — never fall back to the deployment name via ??.
+    const pricingModel = kit.activePricingModel ? kit.activePricingModel() : activeModel;
     const controller = new AbortController();
     const turnSignal = AbortSignal.any([signal, controller.signal]);
     const grant = kit.openGrant(turnSignal);
@@ -139,13 +142,29 @@ async function runSmokePart(kit: PiGateway['smokeKit'], conversationId: string, 
     }
     const closedMs = abortedAt === null ? 0 : Math.round(performance.now() - abortedAt);
     const totalMs = Math.round(performance.now() - started);
-    const costDkk = kit.cost(usage, pricingModel);
+    let verifiedCost: number | null;
+    if (kit.verifiedCost) {
+      verifiedCost = kit.verifiedCost(usage, pricingModel);
+    } else if (pricingModel === null) {
+      verifiedCost = null;
+    } else {
+      try {
+        verifiedCost = kit.cost(usage, pricingModel);
+      } catch {
+        verifiedCost = null;
+      }
+    }
+    const costVerified = verifiedCost !== null;
     await kit.recordSmoke({
       kind: 'smoke', messageId: null, model: activeModel, inputTokens: usage.inputTokens, cachedTokens: usage.cachedTokens,
-      outputTokens: usage.outputTokens, costDkk, firstTextMs, totalMs, outcome: abortedAt === null ? 'ok' : 'cancelled',
+      outputTokens: usage.outputTokens, costDkk: verifiedCost ?? 0, costStatus: costVerified ? 'verified' : 'unverified',
+      firstTextMs, totalMs, outcome: abortedAt === null ? 'ok' : 'cancelled',
     }, AbortSignal.timeout(10_000)).catch(() => undefined);
-    return { firstTextMs, lastTextMs, totalMs, deltas, toolCalls, toolResults, reachCalls, characters: output.length, text: output.slice(0, 200), usage, costDkk,
-      spokenShape: isSpokenShape(output), textBeforeTool, aborted: abortedAt !== null, abortToCloseMs: closedMs };
+    return {
+      firstTextMs, lastTextMs, totalMs, deltas, toolCalls, toolResults, reachCalls, characters: output.length, text: output.slice(0, 200),
+      usage, costDkk: verifiedCost, ...(!costVerified ? { costStatus: 'unverified' as const } : {}),
+      spokenShape: isSpokenShape(output), textBeforeTool, aborted: abortedAt !== null, abortToCloseMs: closedMs,
+    };
   }
 
   const strip = (turn: Measured & { abortToCloseMs?: number }): Measured => {
@@ -153,7 +172,11 @@ async function runSmokePart(kit: PiGateway['smokeKit'], conversationId: string, 
     void abortToCloseMs;
     return rest;
   };
-  const cost = (turns: readonly Measured[]) => Number(turns.reduce((sum, turn) => sum + turn.costDkk, 0).toFixed(4));
+  const cost = (turns: readonly Measured[]): { readonly totalCostDkk: number | null; readonly costStatus?: 'unverified' } => {
+    const hasUnverified = turns.some(turn => turn.costDkk === null || turn.costStatus === 'unverified');
+    if (hasUnverified) return { totalCostDkk: null, costStatus: 'unverified' };
+    return { totalCostDkk: Number(turns.reduce((sum, turn) => sum + (turn.costDkk ?? 0), 0).toFixed(4)) };
+  };
 
   if (options.part === 'core') {
     // The fixed prompt on its own: a new conversation and a reply that needs no skill or tool. Its input tokens are what every
@@ -175,7 +198,7 @@ async function runSmokePart(kit: PiGateway['smokeKit'], conversationId: string, 
       part: 'core',
       cold: strip(cold), warm, tools: strip(tools), baseline: strip(baseline),
       cancel: { abortToCloseMs: cancelled.abortToCloseMs, partialCharacters: cancelled.characters, followUpOk: followUp },
-      totalCostDkk: cost([baseline, cold, ...warm, tools, cancelled]),
+      ...cost([baseline, cold, ...warm, tools, cancelled]),
       checks: {
         // Real streaming: several deltas, with the last arriving well after the first.
         streaming: cold.deltas > 3 && (cold.lastTextMs ?? 0) - (cold.firstTextMs ?? 0) > 100,
@@ -197,7 +220,7 @@ async function runSmokePart(kit: PiGateway['smokeKit'], conversationId: string, 
     return {
       part: 'voice',
       voice: { plain: strip(voicePlain), tools: strip(voiceTools) },
-      totalCostDkk: cost([voicePlain, voiceTools]),
+      ...cost([voicePlain, voiceTools]),
       checks: {
         // Voice: the reply reads as speech, and a voice turn can use a tool as the server recorded it.
         voice_spoken_shape: voicePlain.spokenShape && voiceTools.spokenShape,
@@ -239,7 +262,7 @@ async function runSmokePart(kit: PiGateway['smokeKit'], conversationId: string, 
   return {
     part: 'reach',
     listed: [...listed].map(([server, entry]) => ({ server, ...entry })), reach, choices,
-    totalCostDkk: cost([...reach.map(({ turn }) => turn), ...choices.map(({ turn }) => turn)]),
+    ...cost([...reach.map(({ turn }) => turn), ...choices.map(({ turn }) => turn)]),
     checks: {
       // A reach check exists only for a server the harness reported on: a server that listed its tools must also answer a read
       // without an error, and one whose listing failed fails its check. A server that is not attached has no check at all.

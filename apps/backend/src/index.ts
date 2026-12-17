@@ -159,7 +159,7 @@ import { createBrain, type Brain, type BrainOptions } from './pi/brain/runner.js
 import { createProfileReflectionJob, reflectionResponseSchema } from './pi/brain/reflection.js';
 import { reflectionFailureReasons } from './pi/brain/outcomes.js';
 import { createManagedVaultMapStore } from './pi/managed-vault-map.js';
-import { PI_WAKE_PREFLIGHT_DKK, piWakePreflightDkk } from './pi/pricing.js';
+import { PI_WAKE_PREFLIGHT_DKK, verifiedPiWakePreflightDkk } from './pi/pricing.js';
 import { createDailyCostReport } from './proactive/daily-cost.js';
 import { createXStreamStore } from './database/x-stream-store.js';
 import { createTiboResetStream } from './proactive/tibo-reset-stream.js';
@@ -743,7 +743,7 @@ try {
       modelCatalogue,
       busy: foundryAgentBusy,
       onChanged: () => {
-        nowEventHub.publish({ type: 'settings_changed' });
+        nowEventHub.publish({ type: 'settings_changed', scope: 'models' });
       },
       log: (event, fields) => logger.info({ msg: event, ...fields }, event),
     })
@@ -1442,8 +1442,9 @@ try {
     ...(taskStore ? { taskStore } : {}),
     ...(memoryStore ? { memoryStore } : {}),
   });
-  const currentPiWakePreflightDkk = () =>
-    piWakePreflightDkk(piGateway?.activePricingModel?.() ?? piGateway?.activeModel?.());
+  const currentPiWakePreflightDkk = () => verifiedPiWakePreflightDkk(
+    piGateway?.activePricingModel ? piGateway.activePricingModel() : piGateway?.activeModel?.(),
+  );
   const brainControl = piGateway && piStore && brainComms && proactiveStore && piSituationService
     ? createBrainControl({
       owner: config.auth.ownerObjectId,
@@ -1989,7 +1990,7 @@ try {
             piSettings,
             config.pi?.agentName,
             activated,
-            () => nowEventHub.publish({ type: 'settings_changed' }),
+            () => nowEventHub.publish({ type: 'settings_changed', scope: 'models' }),
           );
         },
       } : {}),

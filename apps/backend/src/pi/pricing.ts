@@ -1,4 +1,4 @@
-import { foundryTokenCosts, hasVerifiedFoundryTokenRate } from '../core/usage-pricing.js';
+import { foundryTokenCosts, hasVerifiedFoundryTokenRate, highestFoundryTokenCosts } from '../core/usage-pricing.js';
 import { PI_MODEL } from './definition.js';
 
 export interface PiUsage {
@@ -15,12 +15,6 @@ export const ESTIMATED_PROMPT_TOKENS = 18_000;
 
 /** The existing proactive reservation: a long prompt (no cache hits) and a long answer. */
 export const PI_WAKE_PREFLIGHT_USAGE: PiUsage = { inputTokens: 90_000, cachedTokens: 0, outputTokens: 6_000 };
-
-/**
- * Preflight cost returned when the active PI underlying ARM model lacks verified pricing rates.
- * Exceeds the proactive hard cap (1,000 DKK) so budget gates fail closed rather than undercounting.
- */
-export const UNVERIFIED_PI_WAKE_PREFLIGHT_DKK = 1_001;
 
 export function hasVerifiedPiPricing(model: string | null | undefined): boolean {
   if (typeof model !== 'string') return false;
@@ -61,12 +55,21 @@ export function piCostDkk(usage: PiUsage, model: string = PI_MODEL): number {
   return verified;
 }
 
-export function verifiedPiWakePreflightDkk(model: string | null | undefined = PI_MODEL): number | null {
-  return verifiedPiCostDkk(PI_WAKE_PREFLIGHT_USAGE, model);
+/**
+ * Conservative cap-accounting reserve for interactive turns whose pricing could not be verified.
+ * Uses the highest verified token rate without cache discounts solely to protect the monthly cap;
+ * never reported as verified spend or used to admit autonomous wakes.
+ */
+export function conservativeUnverifiedPiCapDkk(
+  usage: Pick<PiUsage, 'inputTokens' | 'outputTokens'>,
+): number {
+  if (usage.inputTokens <= 0 && usage.outputTokens <= 0) return 0;
+  const highest = highestFoundryTokenCosts(usage.inputTokens, usage.outputTokens);
+  return Number((highest.inputDkk + highest.outputDkk).toFixed(6));
 }
 
-export function piWakePreflightDkk(model: string | null | undefined = PI_MODEL): number {
-  return verifiedPiWakePreflightDkk(model) ?? UNVERIFIED_PI_WAKE_PREFLIGHT_DKK;
+export function verifiedPiWakePreflightDkk(model: string | null | undefined = PI_MODEL): number | null {
+  return verifiedPiCostDkk(PI_WAKE_PREFLIGHT_USAGE, model);
 }
 
 /** Default proactive wake reservation for `gpt-6.1-terra`. */
