@@ -574,15 +574,248 @@ final class JarvisProactiveWakesTests: XCTestCase {
         XCTAssertEqual(model.editor?.state, .saved)
     }
 
+    @MainActor
+    func testStagedBudgetNeverAutoSavesOnPauseInvalidClearBlurOrStaleRevision() async throws {
+        let rev1 = String(repeating: "1", count: 64)
+        let server = FakeProactiveSettingsServer(
+            config: makeConfig(revision: rev1, monthlyBudgetDkk: 50, monthlyBudgetMaxDkk: 1000, enabledSources: [.mail])
+        )
+        let model = JarvisProactiveSettingsModel(
+            debounceDuration: .milliseconds(10),
+            loadSettings: { try await server.load() },
+            saveSettings: { try await server.save($0) },
+            sleep: { _ in }
+        )
+
+        await model.loadInitial(force: true)
+        XCTAssertEqual(model.monthlyBudgetMaxDkk, 1000)
+        XCTAssertEqual(model.displayedBudgetText, "50")
+
+        // Prefix typing, out-of-range, empty, non-numeric, and blur/flush never auto-write.
+        for candidate in ["2", "25", "1500", "", "25a", "250"] {
+            model.stageBudgetText(candidate)
+            await model.settle()
+        }
+        model.setTextFocused(false)
+        model.flush()
+        await model.settle()
+        var patches = await server.patches
+        XCTAssertEqual(patches.count, 0)
+        XCTAssertEqual(model.displayedBudgetText, "250")
+        XCTAssertTrue(model.canCommitStagedBudget)
+
+        // If the server revision advances elsewhere, staged budget becomes stale and commit is blocked.
+        let rev2 = String(repeating: "2", count: 64)
+        await server.setServerConfig(
+            makeConfig(revision: rev2, monthlyBudgetDkk: 80, monthlyBudgetMaxDkk: 1000, enabledSources: [.mail])
+        )
+        await model.loadInitial(force: true)
+        XCTAssertTrue(model.isBudgetStale)
+        XCTAssertFalse(model.canCommitStagedBudget)
+        XCTAssertEqual(model.commitStagedBudget(), .staleRevision)
+        await model.settle()
+        patches = await server.patches
+        XCTAssertEqual(patches.count, 0)
+
+        // Discarding resets to the latest server value; explicit commit then writes exact integer once.
+        model.discardStagedBudget()
+        XCTAssertFalse(model.isBudgetStale)
+        XCTAssertEqual(model.displayedBudgetText, "80")
+
+        model.stageBudgetText("275")
+        XCTAssertEqual(model.commitStagedBudget(), .submitted(275))
+        await model.settle()
+        patches = await server.patches
+        XCTAssertEqual(patches.count, 1)
+        XCTAssertEqual(patches[0].monthlyBudgetDkk, 275)
+        XCTAssertEqual(patches[0].expectedRevision, rev2)
+        XCTAssertNil(model.stagedBudgetText)
+        XCTAssertEqual(model.editor?.saved.monthlyBudgetDkk, 275)
+    }
+
+    @MainActor
+    func testBudgetBoundsHonorLegacyDefault100Advertised1000AndZeroMax() async throws {
+        XCTAssertEqual(JarvisProactiveSettingsDraft.parseWholeBudget("73", max: 100), 73)
+        XCTAssertNil(JarvisProactiveSettingsDraft.parseWholeBudget("101", max: 100))
+        XCTAssertNil(JarvisProactiveSettingsDraft.parseWholeBudget("50.5", max: 100))
+        XCTAssertEqual(JarvisProactiveSettingsDraft.parseWholeBudget("0", max: 0), 0)
+        XCTAssertNil(JarvisProactiveSettingsDraft.parseWholeBudget("1", max: 0))
+
+        // Legacy server omits monthlyBudgetMaxDkk -> stays capped at 100.
+        let legacyRev = String(repeating: "3", count: 64)
+        let legacyServer = FakeProactiveSettingsServer(
+            config: makeConfig(revision: legacyRev, monthlyBudgetDkk: 40, enabledSources: [.mail])
+        )
+        let legacyModel = JarvisProactiveSettingsModel(
+            loadSettings: { try await legacyServer.load() },
+            saveSettings: { try await legacyServer.save($0) },
+            sleep: { _ in }
+        )
+        await legacyModel.loadInitial(force: true)
+        XCTAssertEqual(legacyModel.monthlyBudgetMaxDkk, 100)
+        legacyModel.stageBudgetText("101")
+        XCTAssertEqual(legacyModel.commitStagedBudget(), .invalid)
+
+        // Advertised max=0 allows only 0 and rejects positive values.
+        let zeroRev = String(repeating: "4", count: 64)
+        let zeroServer = FakeProactiveSettingsServer(
+            config: makeConfig(revision: zeroRev, monthlyBudgetDkk: 0, monthlyBudgetMaxDkk: 0, enabledSources: [.mail])
+        )
+        let zeroModel = JarvisProactiveSettingsModel(
+            loadSettings: { try await zeroServer.load() },
+            saveSettings: { try await zeroServer.save($0) },
+            sleep: { _ in }
+        )
+        await zeroModel.loadInitial(force: true)
+        XCTAssertEqual(zeroModel.monthlyBudgetMaxDkk, 0)
+        zeroModel.stageBudgetText("1")
+        XCTAssertEqual(zeroModel.commitStagedBudget(), .invalid)
+        zeroModel.stageBudgetText("0")
+        XCTAssertEqual(zeroModel.commitStagedBudget(), .unchanged)
+        let zeroPatches = await zeroServer.patches
+        XCTAssertEqual(zeroPatches.count, 0)
+    }
+
+    @MainActor
+    func testProactiveInboxCloseRequiresReviewedDetailExactShaAndPreventsStaleOrDuplicateMutations() async throws {
+        let shaA = String(repeating: "a", count: 40)
+        let shaB = String(repeating: "b", count: 40)
+        let item1 = JarvisInboxItem(
+            id: "11111111", path: "Inbox/item-1.md", title: "First item", excerpt: "Summary",
+            closed: false, createdAt: "2026-04-20T08:00:00Z"
+        )
+        let item2 = JarvisInboxItem(
+            id: "22222222", path: "Inbox/item-2.md", title: "Second item", excerpt: "Summary 2",
+            closed: false, createdAt: "2026-04-20T09:00:00Z"
+        )
+        let detail1A = JarvisInboxItemDetail(summary: item1, sha: shaA, content: "Body A")
+        let item1Closed = JarvisInboxItem(
+            id: item1.id, path: item1.path, title: item1.title, excerpt: item1.excerpt,
+            closed: true, createdAt: item1.createdAt
+        )
+        let detail1Closed = JarvisInboxItemDetail(summary: item1Closed, sha: shaA, content: "Body A")
+        let item2WrongPath = JarvisInboxItem(
+            id: item2.id, path: "Inbox/other-path.md", title: item2.title, excerpt: item2.excerpt,
+            closed: false, createdAt: item2.createdAt
+        )
+        let detail2MismatchedPath = JarvisInboxItemDetail(summary: item2WrongPath, sha: shaB, content: "Body B")
+
+        let sleepGate = AsyncGate()
+        let closeGate = AsyncGate()
+        let recorder = InboxCallRecorder(
+            openItems: [item1, item2],
+            details: [item1.id: detail1A, item2.id: detail2MismatchedPath]
+        )
+
+        let model = JarvisProactiveInboxModel(
+            undoDuration: .milliseconds(10),
+            loadItems: { _ in try await recorder.fetchOpenItems() },
+            loadDetail: { id in try await recorder.fetchDetail(id: id) },
+            closeItem: { id, sha in
+                await closeGate.enter()
+                return try await recorder.close(id: id, expectedSha: sha)
+            },
+            sendFeedback: { id, rating, sha in
+                try await recorder.feedback(id: id, rating: rating, expectedSha: sha)
+            },
+            sleep: { _ in
+                await sleepGate.enter()
+                try Task.checkCancellation()
+            }
+        )
+
+        await model.loadItems()
+        XCTAssertEqual(model.visibleOpenItems.map(\.id), [item1.id, item2.id])
+
+        // Closing before opening detail is rejected; no refetch happens.
+        XCTAssertFalse(model.canClose(item1))
+        XCTAssertFalse(model.stageClose(for: item1))
+        let detailCallsBeforeOpen = await recorder.detailCallCount
+        XCTAssertEqual(detailCallsBeforeOpen, 0)
+
+        // Open item 2 with mismatched path -> rejected and cannot close.
+        model.openDetail(for: item2)
+        await model.settle()
+        XCTAssertFalse(model.canClose(item2))
+        XCTAssertFalse(model.stageClose(for: item2))
+
+        // Open item 1 -> exact shaA loaded and canClose becomes true.
+        model.openDetail(for: item1)
+        await model.settle()
+        XCTAssertTrue(model.canClose(item1))
+
+        // Stage close, verify hidden, and Undo before send cancels cleanly with 0 closes.
+        await sleepGate.hold()
+        XCTAssertTrue(model.stageClose(for: item1))
+        XCTAssertEqual(model.visibleOpenItems.map(\.id), [item2.id])
+        XCTAssertFalse(model.stageClose(for: item1)) // duplicate close guarded
+        model.undoPendingClose()
+        await sleepGate.release()
+        await model.settle()
+        XCTAssertEqual(model.visibleOpenItems.map(\.id), [item1.id, item2.id])
+        let closesAfterUndo = await recorder.closeCalls
+        XCTAssertTrue(closesAfterUndo.isEmpty)
+
+        // Reopen fresh detail, stage close, hold close RPC: item stays hidden + noninteractive while in flight,
+        // duplicate close and feedback are rejected, and exact shaA is sent without refetching detail.
+        model.openDetail(for: item1)
+        await model.settle()
+        let detailCallsAfterOpen = await recorder.detailCallCount
+        await closeGate.hold()
+        XCTAssertTrue(model.stageClose(for: item1))
+        await closeGate.waitForEntry(1)
+        XCTAssertTrue(model.inFlightCloseIDs.contains(item1.id))
+        XCTAssertFalse(model.visibleOpenItems.contains(where: { $0.id == item1.id }))
+        XCTAssertFalse(model.stageClose(for: item1))
+        let feedbackAccepted = await model.sendFeedback(.up, for: item1)
+        XCTAssertFalse(feedbackAccepted)
+        let feedbackWhileClosing = await recorder.feedbackCallCount
+        XCTAssertEqual(feedbackWhileClosing, 0)
+
+        await closeGate.release()
+        await model.settle()
+        let closeCalls = await recorder.closeCalls
+        XCTAssertEqual(closeCalls.count, 1)
+        XCTAssertEqual(closeCalls[0].id, item1.id)
+        XCTAssertEqual(closeCalls[0].expectedSha, shaA)
+        let detailCallsAfterClose = await recorder.detailCallCount
+        XCTAssertEqual(detailCallsAfterClose, detailCallsAfterOpen) // never refetched to authorize close
+
+        // Already-closed detail is rejected.
+        await recorder.setOpenItems([item1])
+        await recorder.setDetail(id: item1.id, detail: detail1Closed)
+        await model.loadItems()
+        model.openDetail(for: item1)
+        await model.settle()
+        XCTAssertFalse(model.canClose(item1))
+        XCTAssertFalse(model.stageClose(for: item1))
+
+        // Stale async detail from an earlier epoch cannot overwrite a refreshed open detail.
+        let staleDetailGate = AsyncGate()
+        await staleDetailGate.hold()
+        await recorder.setNextDetailHold(detail: detail1A, gate: staleDetailGate)
+        model.openDetail(for: item1) // starts stale detail fetch #1 (captures detail1A and blocks)
+        await staleDetailGate.waitForEntry(1)
+        let detail1B = JarvisInboxItemDetail(summary: item1, sha: shaB, content: "Body B")
+        await recorder.setDetail(id: item1.id, detail: detail1B)
+        await model.loadItems() // refreshes list and loads detail1B immediately
+        XCTAssertEqual(model.details[item1.id]?.sha, shaB)
+        await staleDetailGate.release() // stale fetch #1 now returns detail1A after detail1B landed
+        await model.settle()
+        XCTAssertEqual(model.details[item1.id]?.sha, shaB)
+    }
+
     private func makeConfig(
         revision: String,
         monthlyBudgetDkk: Int = 50,
+        monthlyBudgetMaxDkk: Int? = nil,
         enabledSources: Set<JarvisProactiveSourceID>,
         newsFeeds: [String] = []
     ) -> JarvisProactiveConfig {
         JarvisProactiveConfig(
             paused: false,
             monthlyBudgetDkk: monthlyBudgetDkk,
+            monthlyBudgetMaxDkk: monthlyBudgetMaxDkk ?? JarvisProactiveLimits.defaultMonthlyBudgetMaxDkk,
             backgroundTurnsPerDay: 12,
             sources: JarvisProactiveSourceID.allCases.map {
                 JarvisProactiveToggle(id: $0, enabled: enabledSources.contains($0))
@@ -748,6 +981,7 @@ private actor FakeProactiveSettingsServer {
         config = JarvisProactiveConfig(
             paused: patch.paused ?? config.paused,
             monthlyBudgetDkk: patch.monthlyBudgetDkk ?? config.monthlyBudgetDkk,
+            monthlyBudgetMaxDkk: config.monthlyBudgetMaxDkk,
             backgroundTurnsPerDay: patch.backgroundTurnsPerDay ?? config.backgroundTurnsPerDay,
             sources: nextSources,
             categories: nextCategories,
@@ -758,5 +992,77 @@ private actor FakeProactiveSettingsServer {
         )
         revisionHistory.append(nextRev)
         return config
+    }
+}
+
+private actor InboxCallRecorder {
+    struct CloseCall: Equatable {
+        let id: String
+        let expectedSha: String
+    }
+
+    private var openItems: [JarvisInboxItem]
+    private var details: [String: JarvisInboxItemDetail]
+    private var nextDetailHold: (detail: JarvisInboxItemDetail, gate: AsyncGate)?
+    private(set) var detailCallCount = 0
+    private(set) var closeCalls: [CloseCall] = []
+    private(set) var feedbackCallCount = 0
+
+    init(openItems: [JarvisInboxItem], details: [String: JarvisInboxItemDetail]) {
+        self.openItems = openItems
+        self.details = details
+    }
+
+    func setOpenItems(_ items: [JarvisInboxItem]) { openItems = items }
+    func setDetail(id: String, detail: JarvisInboxItemDetail) { details[id] = detail }
+    func setNextDetailHold(detail: JarvisInboxItemDetail, gate: AsyncGate) {
+        nextDetailHold = (detail, gate)
+    }
+
+    func fetchOpenItems() async throws -> [JarvisInboxItem] {
+        openItems
+    }
+
+    func fetchDetail(id: String) async throws -> JarvisInboxItemDetail {
+        detailCallCount += 1
+        if let held = nextDetailHold {
+            nextDetailHold = nil
+            await held.gate.enter()
+            return held.detail
+        }
+        guard let detail = details[id] else {
+            throw JarvisNotesClientError.invalidResponse
+        }
+        return detail
+    }
+
+    func close(id: String, expectedSha: String) async throws -> JarvisInboxItemUpdate {
+        closeCalls.append(CloseCall(id: id, expectedSha: expectedSha))
+        openItems.removeAll { $0.id == id }
+        guard let current = details[id] else {
+            throw JarvisNotesClientError.invalidResponse
+        }
+        let closedSummary = JarvisInboxItem(
+            id: current.id, path: current.path, title: current.title, excerpt: current.excerpt,
+            scope: current.scope, date: current.date, closed: true, createdAt: current.createdAt,
+            lastNudgedAt: current.lastNudgedAt, lastFeedback: current.lastFeedback,
+            lastFeedbackAt: current.lastFeedbackAt
+        )
+        details[id] = JarvisInboxItemDetail(summary: closedSummary, sha: expectedSha, content: current.content)
+        return JarvisInboxItemUpdate(item: closedSummary, sha: expectedSha, content: current.content)
+    }
+
+    func feedback(id: String, rating: JarvisInboxFeedback, expectedSha: String) async throws -> JarvisInboxItemUpdate {
+        feedbackCallCount += 1
+        guard let current = details[id] else {
+            throw JarvisNotesClientError.invalidResponse
+        }
+        let updatedSummary = JarvisInboxItem(
+            id: current.id, path: current.path, title: current.title, excerpt: current.excerpt,
+            scope: current.scope, date: current.date, closed: current.closed, createdAt: current.createdAt,
+            lastNudgedAt: current.lastNudgedAt, lastFeedback: rating, lastFeedbackAt: "2026-04-20T10:00:00Z"
+        )
+        details[id] = JarvisInboxItemDetail(summary: updatedSummary, sha: expectedSha, content: current.content)
+        return JarvisInboxItemUpdate(item: updatedSummary, sha: expectedSha, content: current.content)
     }
 }

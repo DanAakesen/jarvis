@@ -483,8 +483,17 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
     }
 
     public var budget: Int? {
-        let trimmed = budgetText.trimmingCharacters(in: .whitespaces)
-        guard let value = Int(trimmed), budgetRange.contains(value) else { return nil }
+        Self.parseWholeBudget(budgetText, max: monthlyBudgetMaxDkk)
+    }
+
+    public static func parseWholeBudget(_ raw: String, max: Int) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty,
+              trimmed.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }),
+              let value = Int(trimmed),
+              JarvisProactiveLimits.budgetRange(max: max).contains(value) else {
+            return nil
+        }
         return value
     }
 

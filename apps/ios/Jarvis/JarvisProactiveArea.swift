@@ -1483,12 +1483,6 @@ private struct JarvisProactiveInboxSection: View {
         let token: Int
     }
 
-    private struct PendingClose {
-        let item: JarvisInboxItem
-        let knownSha: String?
-        let task: Task<Void, Never>
-    }
-
     let notesClient: JarvisNotesClient
     let language: JarvisAppLanguage
     let refreshToken: Int
@@ -1496,66 +1490,58 @@ private struct JarvisProactiveInboxSection: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
-    @State private var scope: JarvisInboxScope? = nil
-    @State private var items: [JarvisInboxItem] = []
-    @State private var loaded = false
-    @State private var loadUnavailable = false
-    @State private var loadError: String?
+    @State private var model: JarvisProactiveInboxModel
     @State private var localReload = 0
 
-    @State private var expandedID: String?
-    @State private var details: [String: JarvisInboxItemDetail] = [:]
-    @State private var loadingDetailIDs: Set<String> = []
-    @State private var detailErrors: [String: String] = [:]
-    @State private var busyIDs: Set<String> = []
-    @State private var actionError: String?
-    @State private var pendingClose: PendingClose?
+    init(notesClient: JarvisNotesClient, language: JarvisAppLanguage, refreshToken: Int) {
+        self.notesClient = notesClient
+        self.language = language
+        self.refreshToken = refreshToken
+        _model = State(initialValue: JarvisProactiveInboxModel(notesClient: notesClient))
+    }
 
     private func text(_ key: JarvisInsightsLocalizationKey) -> String {
         jarvisInsightsText(key, language)
     }
 
-    private var visibleOpenItems: [JarvisInboxItem] {
-        items.filter { !$0.closed && $0.id != pendingClose?.item.id }
-    }
-
     var body: some View {
+        let visibleOpenItems = model.visibleOpenItems
         JarvisThemeVStack(alignment: .leading, spacing: .small) {
-            JarvisGroupHeading(title: "Inbox", count: loaded && !loadUnavailable ? visibleOpenItems.count : nil)
+            JarvisGroupHeading(title: "Inbox", count: model.loaded && !model.loadUnavailable ? visibleOpenItems.count : nil)
 
             HStack(spacing: theme.spacing.xSmall) {
                 JarvisChip(
                     title: text(.editorScopeAll),
-                    isOn: scope == nil,
+                    isOn: model.scope == nil,
                     isLarge: false,
                     identifier: "proactive.inbox.scope.all"
-                ) { scope = nil }
+                ) { model.scope = nil }
                 JarvisChip(
                     title: text(.editorScopeWork),
-                    isOn: scope == .work,
+                    isOn: model.scope == .work,
                     isLarge: false,
                     identifier: "proactive.inbox.scope.work"
-                ) { scope = .work }
+                ) { model.scope = .work }
                 JarvisChip(
                     title: text(.editorScopePersonal),
-                    isOn: scope == .personal,
+                    isOn: model.scope == .personal,
                     isLarge: false,
                     identifier: "proactive.inbox.scope.personal"
-                ) { scope = .personal }
+                ) { model.scope = .personal }
                 Spacer(minLength: 0)
             }
 
-            if let pending = pendingClose {
+            if let pending = model.pendingClose {
                 JarvisToast(
-                    text: "Closed \"\(pending.item.title)\"",
+                    text: "Closed \"\(pending.title)\"",
                     systemImage: "checkmark.circle",
                     actionTitle: text(.undo),
-                    action: undoPendingClose
+                    action: { model.undoPendingClose() }
                 )
                 .accessibilityIdentifier("proactive.inbox.undoClose")
             }
 
-            if let actionError {
+            if let actionError = model.actionError {
                 JarvisStatusBanner(
                     systemImage: "exclamationmark.circle",
                     title: actionError,
@@ -1564,7 +1550,7 @@ private struct JarvisProactiveInboxSection: View {
                 .accessibilityIdentifier("proactive.inbox.actionError")
             }
 
-            if !loaded && loadError == nil && !loadUnavailable {
+            if !model.loaded && model.loadError == nil && !model.loadUnavailable {
                 JarvisPanel {
                     JarvisThemeVStack(alignment: .leading, spacing: .small) {
                         JarvisSkeletonLine(width: theme.spacing.large * 8)
@@ -1572,7 +1558,7 @@ private struct JarvisProactiveInboxSection: View {
                     }
                 }
                 .accessibilityIdentifier("proactive.inbox.loading")
-            } else if loadUnavailable {
+            } else if model.loadUnavailable {
                 JarvisPanel {
                     JarvisEmptyState(
                         title: "Inbox unavailable",
@@ -1580,7 +1566,7 @@ private struct JarvisProactiveInboxSection: View {
                     )
                 }
                 .accessibilityIdentifier("proactive.inbox.unavailable")
-            } else if let loadError, visibleOpenItems.isEmpty {
+            } else if let loadError = model.loadError, visibleOpenItems.isEmpty {
                 JarvisPanel {
                     JarvisFailureNotice(
                         title: "Could not load Inbox",
@@ -1594,7 +1580,7 @@ private struct JarvisProactiveInboxSection: View {
                 JarvisPanel {
                     JarvisEmptyState(
                         title: "No open Inbox items",
-                        message: scope == nil
+                        message: model.scope == nil
                             ? "Open items saved to Inbox appear here."
                             : "No open items match this scope."
                     )
@@ -1602,7 +1588,7 @@ private struct JarvisProactiveInboxSection: View {
                 .accessibilityIdentifier("proactive.inbox.empty")
             } else {
                 ForEach(visibleOpenItems) { item in
-                    if expandedID == item.id {
+                    if model.expandedID == item.id {
                         openInboxCard(item)
                     } else {
                         compactInboxCard(item)
@@ -1611,24 +1597,23 @@ private struct JarvisProactiveInboxSection: View {
                 .accessibilityIdentifier("proactive.inbox.list")
             }
         }
-        .task(id: LoadKey(scope: scope, token: refreshToken + localReload)) {
-            await loadItems()
+        .task(id: LoadKey(scope: model.scope, token: refreshToken + localReload)) {
+            await model.loadItems()
         }
         .onDisappear {
-            flushPendingCloseNow()
+            model.flushPendingCloseNow()
         }
     }
 
     private func compactInboxCard(_ item: JarvisInboxItem) -> some View {
         let palette = design.palette
-        let busy = busyIDs.contains(item.id)
         let dates = dateSummaryParts(for: item)
 
         return JarvisPanel {
-            JarvisThemeVStack(alignment: .leading, spacing: .small) {
-                Button {
-                    openDetail(for: item)
-                } label: {
+            Button {
+                model.openDetail(for: item)
+            } label: {
+                JarvisThemeVStack(alignment: .leading, spacing: .small) {
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         Text(item.title)
                             .jarvisType(.subheading)
@@ -1652,43 +1637,38 @@ private struct JarvisProactiveInboxSection: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("proactive.inbox.item.\(item.id)")
 
-                HStack(alignment: .center, spacing: theme.spacing.xSmall) {
-                    if let itemScope = item.scope {
-                        JarvisInlineTag(title: scopeLabel(itemScope))
-                    }
-                    if let rating = item.lastFeedback {
-                        JarvisInlineTag(
-                            title: rating == .up ? text(.proactiveUsefulShort) : text(.proactiveNotUsefulShort),
-                            isAccent: rating == .up
-                        )
-                    }
-                    Spacer(minLength: theme.spacing.xSmall)
-                    JarvisLabelledButton(
-                        title: "Close",
-                        systemImage: "checkmark.circle",
-                        identifier: "proactive.inbox.close.\(item.id)",
-                        isBusy: busy,
-                        isDisabled: busy,
-                        isCompact: true
-                    ) {
-                        stageClose(item, knownSha: details[item.id]?.sha)
+                    HStack(alignment: .center, spacing: theme.spacing.xSmall) {
+                        if let itemScope = item.scope {
+                            JarvisInlineTag(title: scopeLabel(itemScope))
+                        }
+                        if let rating = item.lastFeedback {
+                            JarvisInlineTag(
+                                title: rating == .up ? text(.proactiveUsefulShort) : text(.proactiveNotUsefulShort),
+                                isAccent: rating == .up
+                            )
+                        }
+                        Spacer(minLength: theme.spacing.xSmall)
+                        Text("Open")
+                            .jarvisType(.caption)
+                            .foregroundStyle(palette.inkFaint)
                     }
                 }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .disabled(model.isBusy(item.id))
+            .accessibilityIdentifier("proactive.inbox.item.\(item.id)")
         }
     }
 
     private func openInboxCard(_ item: JarvisInboxItem) -> some View {
         let palette = design.palette
-        let detail = details[item.id]
-        let isLoadingDetail = loadingDetailIDs.contains(item.id)
-        let detailError = detailErrors[item.id]
-        let busy = busyIDs.contains(item.id)
+        let detail = model.details[item.id]
+        let isLoadingDetail = model.loadingDetailIDs.contains(item.id)
+        let detailError = model.detailErrors[item.id]
+        let busy = model.isBusy(item.id)
+        let canClose = model.canClose(item)
         let effective = detail?.summary ?? item
         let dates = detailDateLines(for: effective)
 
@@ -1697,7 +1677,7 @@ private struct JarvisProactiveInboxSection: View {
             subtitle: effective.scope.map(scopeLabel),
             closeTitle: text(.closeSheet),
             closeIdentifier: "proactive.inbox.collapse.\(item.id)",
-            onClose: { expandedID = nil }
+            onClose: { model.collapseDetail() }
         ) {
             JarvisThemeVStack(alignment: .leading, spacing: .small) {
                 if isLoadingDetail && detail == nil {
@@ -1722,7 +1702,7 @@ private struct JarvisProactiveInboxSection: View {
                     JarvisFailureNotice(
                         title: detailError,
                         actionTitle: detail == nil ? text(.retry) : nil,
-                        action: detail == nil ? { Task { await fetchDetail(id: item.id) } } : nil
+                        action: detail == nil ? { Task { await model.fetchDetail(id: item.id) } } : nil
                     )
                 }
 
@@ -1738,15 +1718,15 @@ private struct JarvisProactiveInboxSection: View {
                 }
 
                 HStack(alignment: .center, spacing: theme.spacing.small) {
-                    if let detail {
+                    if let detail, !detail.closed, detail.id == item.id, detail.path == item.path {
                         JarvisFeedbackPair(
                             selection: feedbackSelection(for: detail.lastFeedback),
                             isDisabled: busy,
                             usefulLabel: text(.proactiveUsefulShort),
                             wrongLabel: text(.proactiveNotUsefulShort),
                             identifierPrefix: "proactive.inbox.feedback.\(item.id)",
-                            onUseful: { Task { await sendFeedback(.up, detail: detail) } },
-                            onWrong: { Task { await sendFeedback(.down, detail: detail) } }
+                            onUseful: { Task { await model.sendFeedback(.up, for: item) } },
+                            onWrong: { Task { await model.sendFeedback(.down, for: item) } }
                         )
                     }
                     Spacer(minLength: theme.spacing.small)
@@ -1755,167 +1735,15 @@ private struct JarvisProactiveInboxSection: View {
                         systemImage: "checkmark.circle",
                         identifier: "proactive.inbox.detailClose.\(item.id)",
                         isBusy: busy,
-                        isDisabled: busy,
+                        isDisabled: !canClose,
                         isCompact: true
                     ) {
-                        stageClose(effective, knownSha: detail?.sha)
+                        _ = model.stageClose(for: item)
                     }
                 }
             }
         }
         .accessibilityIdentifier("proactive.inbox.detail.\(item.id)")
-    }
-
-    // MARK: Actions & data
-
-    private func loadItems() async {
-        loadError = nil
-        do {
-            let fetched = try await notesClient.inboxItems(scope: scope)
-            if Task.isCancelled { return }
-            items = fetched
-            loaded = true
-            loadUnavailable = false
-        } catch JarvisClientError.httpStatus(404) {
-            if Task.isCancelled { return }
-            items = []
-            loaded = true
-            loadUnavailable = true
-        } catch {
-            if Task.isCancelled { return }
-            loadError = "Unable to load Inbox items right now."
-            loaded = true
-        }
-    }
-
-    private func openDetail(for item: JarvisInboxItem) {
-        expandedID = item.id
-        actionError = nil
-        if details[item.id] == nil {
-            Task { await fetchDetail(id: item.id) }
-        }
-    }
-
-    private func fetchDetail(id: String) async {
-        loadingDetailIDs.insert(id)
-        detailErrors[id] = nil
-        defer { loadingDetailIDs.remove(id) }
-        do {
-            let fetched = try await notesClient.inboxItem(id: id)
-            if Task.isCancelled { return }
-            details[id] = fetched
-            replaceSummary(fetched.summary)
-        } catch JarvisNotesClientError.inboxNotFound {
-            if Task.isCancelled { return }
-            detailErrors[id] = "Full Inbox detail is unavailable on this server or the item was removed."
-        } catch {
-            if Task.isCancelled { return }
-            detailErrors[id] = "Could not load full Inbox item."
-        }
-    }
-
-    private func sendFeedback(_ rating: JarvisInboxFeedback, detail: JarvisInboxItemDetail) async {
-        guard !busyIDs.contains(detail.id) else { return }
-        busyIDs.insert(detail.id)
-        detailErrors[detail.id] = nil
-        actionError = nil
-        defer { busyIDs.remove(detail.id) }
-        do {
-            let update = try await notesClient.sendInboxFeedback(
-                id: detail.id,
-                rating: rating,
-                expectedSha: detail.sha
-            )
-            replaceSummary(update.item)
-            if let updatedDetail = update.detail {
-                details[detail.id] = updatedDetail
-            } else if let newSha = update.sha {
-                details[detail.id] = JarvisInboxItemDetail(
-                    summary: update.item,
-                    sha: newSha,
-                    content: update.content ?? detail.content
-                )
-            } else {
-                await fetchDetail(id: detail.id)
-            }
-        } catch JarvisNotesClientError.inboxConflict {
-            await fetchDetail(id: detail.id)
-            detailErrors[detail.id] = "This Inbox item changed elsewhere. Refreshed so you can try again."
-        } catch JarvisNotesClientError.inboxNotFound {
-            detailErrors[detail.id] = "Feedback is unavailable for this item on this server."
-        } catch {
-            detailErrors[detail.id] = "Could not save feedback."
-        }
-    }
-
-    private func stageClose(_ item: JarvisInboxItem, knownSha: String?) {
-        actionError = nil
-        if let existing = pendingClose {
-            existing.task.cancel()
-            pendingClose = nil
-            Task { await commitClose(item: existing.item, knownSha: existing.knownSha) }
-        }
-        if expandedID == item.id {
-            expandedID = nil
-        }
-        let itemID = item.id
-        let task = Task {
-            try? await Task.sleep(for: .seconds(5))
-            guard !Task.isCancelled else { return }
-            await commitPendingIfMatching(id: itemID)
-        }
-        pendingClose = PendingClose(item: item, knownSha: knownSha, task: task)
-    }
-
-    private func undoPendingClose() {
-        pendingClose?.task.cancel()
-        pendingClose = nil
-        actionError = nil
-    }
-
-    private func flushPendingCloseNow() {
-        guard let pending = pendingClose else { return }
-        pending.task.cancel()
-        pendingClose = nil
-        Task { await commitClose(item: pending.item, knownSha: pending.knownSha) }
-    }
-
-    private func commitPendingIfMatching(id: String) async {
-        guard let pending = pendingClose, pending.item.id == id else { return }
-        pendingClose = nil
-        await commitClose(item: pending.item, knownSha: pending.knownSha)
-    }
-
-    private func commitClose(item: JarvisInboxItem, knownSha: String?) async {
-        busyIDs.insert(item.id)
-        defer { busyIDs.remove(item.id) }
-        do {
-            let sha: String
-            if let knownSha {
-                sha = knownSha
-            } else {
-                let fetched = try await notesClient.inboxItem(id: item.id)
-                sha = fetched.sha
-            }
-            let update = try await notesClient.closeInboxItem(id: item.id, expectedSha: sha)
-            replaceSummary(update.item)
-            details[item.id] = nil
-        } catch JarvisNotesClientError.inboxConflict {
-            actionError = "This Inbox item changed elsewhere. Refreshed."
-            await loadItems()
-        } catch JarvisNotesClientError.inboxNotFound {
-            actionError = "Closing Inbox items is unavailable on this server or the item was already removed."
-            await loadItems()
-        } catch {
-            actionError = "Could not close \"\(item.title)\"."
-            await loadItems()
-        }
-    }
-
-    private func replaceSummary(_ summary: JarvisInboxItem) {
-        if let index = items.firstIndex(where: { $0.id == summary.id }) {
-            items[index] = summary
-        }
     }
 
     // MARK: Formatting (honest dates only; never invent timestamps)

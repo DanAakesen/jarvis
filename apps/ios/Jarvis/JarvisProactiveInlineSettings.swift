@@ -147,18 +147,35 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
         }.disabled(isSaving)
         JarvisInsightsDisclosure(title: text(.budgetLimits)) {
             if editor != nil {
-                HStack {
-                    Text(text(.editorBudget))
+                HStack(spacing: JarvisSwiftUITheme.baseline.spacing.small) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(text(.editorBudget))
+                        Text("0–\(budgetMax) \(text(.currencyUnit))")
+                            .jarvisType(.caption)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
+                    }
                     Spacer(minLength: 0)
-                    Text("\(budgetValue)")
-                        .monospacedDigit()
-                        .foregroundStyle(JarvisTextTone.secondary.style)
+                    if budgetMax == 0 {
+                        Text("0 \(text(.currencyUnit))")
+                            .monospacedDigit()
+                            .foregroundStyle(JarvisTextTone.secondary.style)
+                            .accessibilityIdentifier("proactive.edit.budget")
+                    } else {
+                        TextField("0", text: budgetTextBinding)
+                            .keyboardType(.numberPad)
+                            .multilineTextAlignment(.trailing)
+                            .monospacedDigit()
+                            .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget * 2)
+                            .accessibilityLabel(text(.editorBudget))
+                            .accessibilityIdentifier("proactive.edit.budget")
+                        Stepper("", value: budgetStepper, in: 0...budgetMax, step: 1)
+                            .labelsHidden()
+                            .accessibilityLabel(text(.editorBudget))
+                            .accessibilityValue("\(budgetValue)")
+                            .accessibilityIdentifier("proactive.edit.budgetStepper")
+                    }
                 }
-                Slider(value: budgetSlider, in: 0...Double(budgetMax), step: budgetMax > 100 ? 10 : 5)
-                    .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
-                    .accessibilityLabel(text(.editorBudget))
-                    .accessibilityValue("\(budgetValue)")
-                    .accessibilityIdentifier("proactive.edit.budget")
+                .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                 if editor?.draft.budget == nil {
                     issue(.budgetOutOfRange)
                 }
@@ -297,14 +314,21 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
         .accessibilityValue(pendingText)
     }
 
-    private var budgetMax: Int { editor?.draft.monthlyBudgetMaxDkk ?? JarvisProactiveLimits.defaultMonthlyBudgetMaxDkk }
+    private var budgetMax: Int { max(0, editor?.draft.monthlyBudgetMaxDkk ?? JarvisProactiveLimits.defaultMonthlyBudgetMaxDkk) }
     private var budgetValue: Int { editor?.draft.budget ?? 0 }
     private var backgroundTurns: Int { editor?.draft.backgroundTurnsPerDay ?? 12 }
 
-    private var budgetSlider: Binding<Double> {
+    private var budgetTextBinding: Binding<String> {
         Binding(
-            get: { min(Double(budgetMax), max(0, Double(budgetValue))) },
-            set: { editor?.draft.budgetText = String(Int($0.rounded())) }
+            get: { editor?.draft.budgetText ?? "" },
+            set: { editor?.draft.budgetText = $0 }
+        )
+    }
+
+    private var budgetStepper: Binding<Int> {
+        Binding(
+            get: { min(budgetMax, max(0, budgetValue)) },
+            set: { editor?.draft.budgetText = String(min(budgetMax, max(0, $0))) }
         )
     }
 

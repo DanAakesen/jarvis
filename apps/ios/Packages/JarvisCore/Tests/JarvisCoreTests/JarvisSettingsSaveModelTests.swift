@@ -336,58 +336,138 @@ final class JarvisSettingsSaveModelTests: XCTestCase {
         }
     }
 
-    func testReadOnlyTranscriptionAndRuntimeRolesPreventMutation() async throws {
+    func testReadOnlyTranscriptionAndRuntimeRolesMatchBackendContractAndUnionGenerically() async throws {
+        // Matches real backend a626881c8: voice has runtimeRoles.voice.readOnly=true while settings.roles.voice
+        // remains an editable preference; transcription is read-only (MAI-Transcribe-2-Streaming); any extra
+        // runtimeRoles key (e.g. rerank) appears in visibleRoleNames as read-only while research is excluded.
         let settingsPayload = JarvisSettingsValue.object([
             "roles": .object([
-                "voice": .object(["model": .string("gpt-realtime-1.5"), "reasoningEffort": .string("none")]),
-                "transcription": .object(["model": .string("gpt-4o-mini-transcribe"), "reasoningEffort": .string("none")]),
+                "voice": .object(["model": .string("gpt-realtime-2.1"), "reasoningEffort": .string("none")]),
+                "research": .object(["model": .string("o3"), "reasoningEffort": .string("high")]),
             ]),
         ])
         let optionsPayload = JarvisSettingsValue.object([
             "roles": .object([
-                "voice": .object(["models": .array([.string("gpt-realtime-1.5")])]),
+                "voice": .object(["models": .array([.string("gpt-realtime-2.1"), .string("gpt-realtime-1.5")])]),
                 "transcription": .object([
-                    "models": .array([.string("gpt-4o-mini-transcribe")]),
+                    "models": .array([]),
                     "readOnly": .boolean(true),
                 ]),
             ]),
             "runtimeRoles": .object([
                 "voice": .object([
-                    "configuredDeployment": .string("gpt-realtime-1.5"),
-                    "activeDeployment": .string("gpt-realtime-1.5"),
+                    "configuredDeployment": .string("gpt-realtime-2.1"),
+                    "activeDeployment": .string("gpt-realtime-2.1"),
                     "deployed": .boolean(true),
-                    "compatibleDeployments": .array([.string("gpt-realtime-1.5")]),
-                    "readOnly": .boolean(false),
+                    "compatibleDeployments": .array([.string("gpt-realtime-2.1")]),
+                    "readOnly": .boolean(true),
                 ]),
                 "transcription": .object([
-                    "configuredDeployment": .string("gpt-4o-mini-transcribe"),
-                    "activeDeployment": .string("gpt-4o-mini-transcribe"),
+                    "configuredDeployment": .string("MAI-Transcribe-2-Streaming"),
+                    "activeDeployment": .string("MAI-Transcribe-2-Streaming"),
                     "deployed": .boolean(true),
-                    "compatibleDeployments": .array([.string("gpt-4o-mini-transcribe")]),
+                    "compatibleDeployments": .array([.string("MAI-Transcribe-2-Streaming")]),
+                    "readOnly": .boolean(true),
+                ]),
+                "rerank": .object([
+                    "configuredDeployment": .string("cohere-rerank"),
+                    "activeDeployment": .null,
+                    "deployed": .boolean(false),
+                    "compatibleDeployments": .array([]),
+                    "readOnly": .boolean(true),
+                ]),
+                "research": .object([
+                    "configuredDeployment": .string("o3"),
+                    "activeDeployment": .string("o3"),
+                    "deployed": .boolean(true),
+                    "compatibleDeployments": .array([.string("o3")]),
                     "readOnly": .boolean(true),
                 ]),
             ]),
         ])
         let initial = JarvisSettingsResponse(settings: settingsPayload, options: optionsPayload, credentials: [])
-        XCTAssertTrue(initial.isRoleReadOnly("transcription"))
+        XCTAssertEqual(initial.visibleRoleNames, ["rerank", "transcription", "voice"])
         XCTAssertFalse(initial.isRoleReadOnly("voice"))
-        XCTAssertEqual(initial.runtimeRole("transcription")?.activeDeployment, "gpt-4o-mini-transcribe")
+        XCTAssertTrue(initial.isRoleReadOnly("transcription"))
+        XCTAssertTrue(initial.isRoleReadOnly("rerank"))
+        XCTAssertEqual(initial.runtimeRole("voice")?.readOnly, true)
+        XCTAssertEqual(initial.runtimeRole("transcription")?.activeDeployment, "MAI-Transcribe-2-Streaming")
         XCTAssertEqual(initial.runtimeRole("transcription")?.deployed, true)
-        XCTAssertEqual(initial.runtimeRole("transcription")?.readOnly, true)
+        XCTAssertNil(initial.runtimeRole("rerank")?.activeDeployment)
+        XCTAssertEqual(initial.runtimeRole("rerank")?.deployed, false)
 
         let server = FakeSettingsServer(settingsPayload)
         let model = JarvisSettingsSaveModel(save: { try await server.save($0) }, sleep: { _ in })
         _ = model.receive(initial)
+        XCTAssertEqual(model.visibleRoleNames, ["rerank", "transcription", "voice"])
+
+        // Read-only roles cannot be mutated via set.
         model.set("roles.transcription.model", .string("other-transcribe"))
+        model.set("roles.rerank.model", .string("other-rerank"))
         await model.settle()
-        let patchCount = await server.patches.count
+        var patchCount = await server.patches.count
         XCTAssertEqual(patchCount, 0)
-        XCTAssertEqual(model.string("roles.transcription.model"), "gpt-4o-mini-transcribe")
+
+        // Editable voice preference can still be changed despite runtimeRoles.voice.readOnly=true.
+        model.set("roles.voice.model", .string("gpt-realtime-1.5"))
+        await model.settle()
+        patchCount = await server.patches.count
+        XCTAssertEqual(patchCount, 1)
+        XCTAssertEqual(model.string("roles.voice.model"), "gpt-realtime-1.5")
 
         XCTAssertThrowsError(
             try JarvisSettingsLogic.validateSettingsPatch(
                 JarvisSettingsPatch(role: "transcription", values: ["model": .string("other-transcribe")])
             )
         )
+    }
+
+    func testReadOnlyGuardBlocksUndoLastAndDeferredSaves() async throws {
+        let baseSettings = JarvisSettingsValue.object([
+            "jarvis": .object(["model": .string("gpt-5.4"), "reasoning": .string("medium")]),
+            "roles": .object([
+                "voice": .object(["model": .string("gpt-realtime-2.1"), "reasoningEffort": .string("none")]),
+            ]),
+        ])
+        let editableOptions = JarvisSettingsValue.object([
+            "roles": .object([
+                "voice": .object(["models": .array([.string("gpt-realtime-2.1"), .string("gpt-realtime-1.5")])]),
+            ]),
+        ])
+        let lockedOptions = JarvisSettingsValue.object([
+            "roles": .object([
+                "voice": .object([
+                    "models": .array([.string("gpt-realtime-2.1")]),
+                    "readOnly": .boolean(true),
+                ]),
+            ]),
+        ])
+
+        let server = FakeSettingsServer(baseSettings)
+        let model = JarvisSettingsSaveModel(save: { try await server.save($0) }, sleep: { _ in })
+        _ = model.receive(JarvisSettingsResponse(settings: baseSettings, options: editableOptions, credentials: []))
+
+        // Save an editable voice change so undoSteps captures roles.voice.model.
+        model.set("roles.voice.model", .string("gpt-realtime-1.5"))
+        await model.settle()
+        XCTAssertNotNil(model.undoSteps?["roles.voice.model"])
+
+        // Stage a deferred edit on roles.voice.model while editable.
+        model.set("roles.voice.model", .string("gpt-realtime-2.1"), timing: .staged)
+        XCTAssertTrue(model.isUnsaved("roles.voice.model"))
+
+        // Server refreshes and marks voice read-only: pending edit and undo step are stripped immediately.
+        let updatedSettings = try XCTUnwrap(model.response?.settings)
+        _ = model.receive(JarvisSettingsResponse(settings: updatedSettings, options: lockedOptions, credentials: []))
+        XCTAssertFalse(model.isUnsaved("roles.voice.model"))
+        XCTAssertNil(model.undoSteps)
+
+        // Calling flush, retry, and undoLast must not emit any patch for the read-only role.
+        model.flush()
+        model.retry()
+        model.undoLast()
+        await model.settle()
+        let patches = await server.patches
+        XCTAssertEqual(patches.count, 1)
     }
 }

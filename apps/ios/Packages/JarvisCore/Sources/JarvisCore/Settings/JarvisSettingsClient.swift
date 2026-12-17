@@ -178,10 +178,17 @@ public struct JarvisSettingsResponse: Codable, Equatable, Sendable {
         options["runtimeRoles"]?[role].flatMap(JarvisRuntimeRoleAssignment.init(value:))
     }
 
+    public var visibleRoleNames: [String] {
+        var names = Set((settings["roles"]?.objectValues ?? [:]).keys)
+        names.formUnion((options["runtimeRoles"]?.objectValues ?? [:]).keys)
+        names.remove("research")
+        return names.sorted()
+    }
+
     public func isRoleReadOnly(_ role: String) -> Bool {
         if role == "transcription" { return true }
         if options["roles"]?[role]?["readOnly"]?.booleanValue == true { return true }
-        if runtimeRole(role)?.readOnly == true { return true }
+        if settings["roles"]?[role] == nil { return true }
         return false
     }
 }

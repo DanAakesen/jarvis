@@ -27,6 +27,15 @@ public final class JarvisProactiveSettingsModel {
         case forbidden
     }
 
+    public enum BudgetCommitOutcome: Equatable, Sendable {
+        case submitted(Int)
+        case unchanged
+        case invalid
+        case staleRevision
+        case readOnly
+        case unavailable
+    }
+
     public struct ReadTicket: Sendable {
         fileprivate let sessionGeneration: Int
         fileprivate let completedSaves: Int
@@ -52,10 +61,43 @@ public final class JarvisProactiveSettingsModel {
     public private(set) var wakeFailed = false
     public private(set) var checking = false
     public private(set) var checkFailed = false
+    public private(set) var stagedBudgetText: String?
+    public private(set) var stagedBudgetRevision: String?
 
     public var draft: JarvisProactiveSettingsDraft? { editor?.draft }
     public var canEdit: Bool { settingsSaver != nil && editor != nil && !readOnly }
     public var isSaving: Bool { savingInFlight }
+
+    public var monthlyBudgetMaxDkk: Int {
+        editor?.saved.monthlyBudgetMaxDkk ?? JarvisProactiveLimits.defaultMonthlyBudgetMaxDkk
+    }
+
+    public var displayedBudgetText: String {
+        stagedBudgetText ?? editor?.draft.budgetText ?? ""
+    }
+
+    public var isBudgetStale: Bool {
+        guard let stagedBudgetRevision, let currentRevision = editor?.saved.revision else { return false }
+        return stagedBudgetRevision != currentRevision
+    }
+
+    public var isBudgetDirty: Bool {
+        guard let stagedBudgetText, let saved = editor?.saved else { return false }
+        return stagedBudgetText.trimmingCharacters(in: .whitespaces) != String(saved.monthlyBudgetDkk)
+    }
+
+    public var stagedBudgetValue: Int? {
+        guard let stagedBudgetText else { return editor?.saved.monthlyBudgetDkk }
+        return JarvisProactiveSettingsDraft.parseWholeBudget(stagedBudgetText, max: monthlyBudgetMaxDkk)
+    }
+
+    public var canCommitStagedBudget: Bool {
+        guard canEdit, !savingInFlight, !isBudgetStale,
+              let saved = editor?.saved,
+              stagedBudgetText != nil,
+              let parsed = stagedBudgetValue else { return false }
+        return parsed != saved.monthlyBudgetDkk
+    }
 
     @ObservationIgnored private var settingsLoader: SettingsLoader?
     @ObservationIgnored private var settingsSaver: SettingsSaver?
@@ -179,6 +221,8 @@ public final class JarvisProactiveSettingsModel {
         wakeFailed = false
         checking = false
         checkFailed = false
+        stagedBudgetText = nil
+        stagedBudgetRevision = nil
     }
 
     // MARK: Stale-read guard
@@ -301,6 +345,46 @@ public final class JarvisProactiveSettingsModel {
     public func isUnsaved<V: Equatable>(_ keyPath: KeyPath<JarvisProactiveSettingsDraft, V>) -> Bool {
         guard let editor else { return false }
         return editor.draft[keyPath: keyPath] != JarvisProactiveSettingsDraft(editor.saved)[keyPath: keyPath]
+    }
+
+    /// Stages budget input locally without scheduling any debounced or blur-triggered write.
+    public func stageBudgetText(_ raw: String) {
+        guard canEdit, let current = editor else { return }
+        if stagedBudgetRevision == nil {
+            stagedBudgetRevision = current.saved.revision
+        }
+        stagedBudgetText = raw
+    }
+
+    /// Discards any staged budget text and returns to the last server-confirmed value.
+    public func discardStagedBudget() {
+        stagedBudgetText = nil
+        stagedBudgetRevision = nil
+    }
+
+    /// Explicitly commits staged budget input only when it is a valid whole integer matching the current revision.
+    @discardableResult
+    public func commitStagedBudget() -> BudgetCommitOutcome {
+        guard settingsSaver != nil, let current = editor else { return .unavailable }
+        guard !readOnly else { return .readOnly }
+        guard let raw = stagedBudgetText else { return .unchanged }
+        if let baseRevision = stagedBudgetRevision, baseRevision != current.saved.revision {
+            return .staleRevision
+        }
+        if savingInFlight {
+            return .staleRevision
+        }
+        guard let parsed = JarvisProactiveSettingsDraft.parseWholeBudget(
+            raw,
+            max: current.saved.monthlyBudgetMaxDkk
+        ) else {
+            return .invalid
+        }
+        stagedBudgetText = nil
+        stagedBudgetRevision = nil
+        guard parsed != current.saved.monthlyBudgetDkk else { return .unchanged }
+        edit({ $0.budgetText = String(parsed) }, immediate: true)
+        return .submitted(parsed)
     }
 
     /// Applies an explicit user edit and schedules (or queues) its save.

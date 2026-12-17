@@ -190,12 +190,7 @@ struct JarvisSettingsModelsPage: View {
     }
 
     private var roles: [String] {
-        var names = Set((model.response?.settings["roles"]?.objectValues ?? [:]).keys)
-        names.remove("research")
-        if model.runtimeRole("transcription") != nil {
-            names.insert("transcription")
-        }
-        return names.sorted()
+        model.visibleRoleNames
     }
 
     private func roleTitle(_ role: String) -> String {
@@ -215,10 +210,9 @@ struct JarvisSettingsModelsPage: View {
 
     private func selectableModels(for role: String) -> [String] {
         let configured = model.response?.options["roles"]?[role]?["models"]?.arrayValues ?? []
-        let raw = configured.isEmpty ? (model.runtimeRole(role)?.compatibleDeployments ?? []) : configured
         return JarvisDeploymentOptionsLogic.selectableCompatibleNames(
             forRole: role,
-            roleOptions: raw,
+            roleOptions: configured,
             deployments: deploymentsController.managedDeployments,
             usableCatalogue: deploymentsController.catalogue
         )
@@ -404,6 +398,9 @@ struct JarvisSettingsModelsPage: View {
                             path: "roles.\(role).reasoningEffort",
                             options: model.reasoningOptions(role: role, model: model.string("roles.\(role).model") ?? "")
                         )
+                        if let runtime = model.runtimeRole(role) {
+                            JarvisRuntimeRoleStatusRow(role: role, runtime: runtime)
+                        }
                     }
                 }
             }
@@ -447,12 +444,7 @@ struct JarvisSettingsRoleModelsPage: View {
     private var fields: JarvisSettingsFields { JarvisSettingsFields(model: model, language: language) }
 
     private var roles: [String] {
-        var names = Set((model.response?.settings["roles"]?.objectValues ?? [:]).keys)
-        names.remove("research")
-        if model.runtimeRole("transcription") != nil {
-            names.insert("transcription")
-        }
-        return names.sorted()
+        model.visibleRoleNames
     }
 
     private func title(_ role: String) -> String {
@@ -471,8 +463,7 @@ struct JarvisSettingsRoleModelsPage: View {
     }
 
     private func roleOptions(for role: String) -> [String] {
-        let configured = model.response?.options["roles"]?[role]?["models"]?.arrayValues ?? []
-        return configured.isEmpty ? (model.runtimeRole(role)?.compatibleDeployments ?? []) : configured
+        model.response?.options["roles"]?[role]?["models"]?.arrayValues ?? []
     }
 
     var body: some View {
@@ -493,6 +484,9 @@ struct JarvisSettingsRoleModelsPage: View {
                             path: "roles.\(role).reasoningEffort",
                             options: model.reasoningOptions(role: role, model: model.string("roles.\(role).model") ?? "")
                         )
+                        if let runtime = model.runtimeRole(role) {
+                            JarvisRuntimeRoleStatusRow(role: role, runtime: runtime)
+                        }
                     }
                 }
             }
@@ -511,11 +505,9 @@ private struct JarvisReadOnlyRoleModelRow: View {
     }
 
     private var confirmedDeployment: String? {
-        if let active = runtime?.activeDeployment, !active.isEmpty {
+        if let runtime {
+            guard runtime.deployed, let active = runtime.activeDeployment, !active.isEmpty else { return nil }
             return active
-        }
-        if let runtime, !runtime.deployed {
-            return nil
         }
         if let saved = model.string("roles.\(role).model"), !saved.isEmpty {
             return saved
@@ -553,6 +545,50 @@ private struct JarvisReadOnlyRoleModelRow: View {
                     .font(JarvisFont.font(size: 13, weight: .medium))
                     .foregroundStyle(design.palette.inkMuted)
                     .accessibilityIdentifier("settings.role.\(role).unconfirmed")
+            }
+        }
+    }
+}
+
+/// Read-only runtime status paired under an editable role preference (e.g. voice), distinguishing live runtime from
+/// the saved preference above.
+private struct JarvisRuntimeRoleStatusRow: View {
+    @Environment(\.jarvisDesign) private var design
+    let role: String
+    let runtime: JarvisRuntimeRoleAssignment
+
+    private var confirmedDeployment: String? {
+        guard runtime.deployed, let active = runtime.activeDeployment, !active.isEmpty else { return nil }
+        return active
+    }
+
+    private var statusNote: String {
+        if confirmedDeployment != nil {
+            return "Read-only · live deployment in use"
+        }
+        if let configured = runtime.configuredDeployment, !configured.isEmpty {
+            return "Read-only · configured \(configured) is not confirmed in deployed models"
+        }
+        return "Read-only · live deployment not confirmed"
+    }
+
+    var body: some View {
+        JarvisSettingsRow(
+            title: "Active runtime",
+            note: statusNote,
+            showsDivider: true
+        ) {
+            if let confirmedDeployment {
+                Text(confirmedDeployment)
+                    .font(JarvisFont.font(size: 13, weight: .medium, mono: true))
+                    .foregroundStyle(design.palette.ink)
+                    .multilineTextAlignment(.trailing)
+                    .accessibilityIdentifier("settings.role.\(role).runtime")
+            } else {
+                Text("Not confirmed")
+                    .font(JarvisFont.font(size: 13, weight: .medium))
+                    .foregroundStyle(design.palette.inkMuted)
+                    .accessibilityIdentifier("settings.role.\(role).runtime.unconfirmed")
             }
         }
     }

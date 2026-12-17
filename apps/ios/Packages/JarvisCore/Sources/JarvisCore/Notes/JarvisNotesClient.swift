@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 public struct VaultNoteSummary: Codable, Equatable, Sendable, Identifiable {
     public let path: String
@@ -1471,5 +1472,423 @@ public extension JarvisNotesClient {
             return JarvisNoteAttachmentError.refused(reason.error)
         }
         return response.statusCode == 404 ? JarvisNotesClientError.noteNotFound : JarvisNotesClientError.invalidResponse
+    }
+}
+
+/// Manages Inbox list, fresh detail loading, feedback, and reversible close with exact reviewed-SHA binding.
+///
+/// Safety invariants:
+/// - Closing is only allowed for an open item whose fresh detail was loaded and reviewed; the exact `(id, path, sha)`
+///   is captured at tap time and never refetched to authorize a close.
+/// - List refreshes, conflicts, and errors invalidate cached details; an expanded item is safely refreshed under a
+///   fresh generation token so stale async responses cannot overwrite newer state.
+/// - Pending and in-flight closes stay hidden and non-interactive; duplicate close and feedback requests are blocked.
+/// - Undo cancels before the close request is sent.
+@MainActor @Observable
+public final class JarvisProactiveInboxModel {
+    public struct PendingClose: Equatable, Sendable {
+        public let id: String
+        public let path: String
+        public let title: String
+        public let expectedSha: String
+        public let token: UUID
+    }
+
+    public typealias ItemsLoader = @Sendable (JarvisInboxScope?) async throws -> [JarvisInboxItem]
+    public typealias DetailLoader = @Sendable (String) async throws -> JarvisInboxItemDetail
+    public typealias ItemCloser = @Sendable (String, String) async throws -> JarvisInboxItemUpdate
+    public typealias FeedbackSender = @Sendable (String, JarvisInboxFeedback, String) async throws -> JarvisInboxItemUpdate
+    public typealias Sleeper = @Sendable (Duration) async throws -> Void
+
+    public var scope: JarvisInboxScope? = nil
+    public private(set) var items: [JarvisInboxItem] = []
+    public private(set) var loaded = false
+    public private(set) var loadUnavailable = false
+    public private(set) var loadError: String?
+
+    public private(set) var expandedID: String?
+    public private(set) var details: [String: JarvisInboxItemDetail] = [:]
+    public private(set) var loadingDetailIDs: Set<String> = []
+    public private(set) var detailErrors: [String: String] = [:]
+    public private(set) var pendingClose: PendingClose?
+    public private(set) var inFlightCloseIDs: Set<String> = []
+    public private(set) var feedbackInFlightIDs: Set<String> = []
+    public private(set) var actionError: String?
+
+    @ObservationIgnored private let itemsLoader: ItemsLoader
+    @ObservationIgnored private let detailLoader: DetailLoader
+    @ObservationIgnored private let itemCloser: ItemCloser
+    @ObservationIgnored private let feedbackSender: FeedbackSender
+    @ObservationIgnored private let undoDuration: Duration
+    @ObservationIgnored private let sleeper: Sleeper
+
+    @ObservationIgnored private var listGeneration = 0
+    @ObservationIgnored private var detailEpoch = 0
+    @ObservationIgnored private var detailGenerationByID: [String: Int] = [:]
+    @ObservationIgnored private var pendingCloseTask: Task<Void, Never>?
+    @ObservationIgnored private var inFlightCloseTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var detailTasks: [String: Task<Void, Never>] = [:]
+
+    public init(
+        undoDuration: Duration = .seconds(5),
+        loadItems: @escaping ItemsLoader,
+        loadDetail: @escaping DetailLoader,
+        closeItem: @escaping ItemCloser,
+        sendFeedback: @escaping FeedbackSender,
+        sleep: @escaping Sleeper = { try await Task.sleep(for: $0) }
+    ) {
+        self.undoDuration = undoDuration
+        itemsLoader = loadItems
+        detailLoader = loadDetail
+        itemCloser = closeItem
+        feedbackSender = sendFeedback
+        sleeper = sleep
+    }
+
+    public convenience init(
+        notesClient: JarvisNotesClient,
+        undoDuration: Duration = .seconds(5)
+    ) {
+        self.init(
+            undoDuration: undoDuration,
+            loadItems: { scope in try await notesClient.inboxItems(scope: scope) },
+            loadDetail: { id in try await notesClient.inboxItem(id: id) },
+            closeItem: { id, expectedSha in try await notesClient.closeInboxItem(id: id, expectedSha: expectedSha) },
+            sendFeedback: { id, rating, expectedSha in
+                try await notesClient.sendInboxFeedback(id: id, rating: rating, expectedSha: expectedSha)
+            }
+        )
+    }
+
+    public var visibleOpenItems: [JarvisInboxItem] {
+        items.filter { item in
+            !item.closed
+                && pendingClose?.id != item.id
+                && !inFlightCloseIDs.contains(item.id)
+        }
+    }
+
+    public func isBusy(_ id: String) -> Bool {
+        pendingClose?.id == id
+            || inFlightCloseIDs.contains(id)
+            || feedbackInFlightIDs.contains(id)
+    }
+
+    public func canClose(_ item: JarvisInboxItem) -> Bool {
+        guard let detail = details[item.id],
+              let liveItem = items.first(where: { $0.id == item.id }),
+              !loadingDetailIDs.contains(item.id),
+              !item.closed,
+              !liveItem.closed,
+              !detail.closed,
+              detail.id == item.id,
+              detail.path == item.path,
+              liveItem.path == detail.path,
+              JarvisInboxItem.validID(detail.id),
+              JarvisInboxItem.validSha(detail.sha),
+              !isBusy(item.id) else {
+            return false
+        }
+        return true
+    }
+
+    public func invalidateDetails() {
+        detailEpoch += 1
+        for task in detailTasks.values { task.cancel() }
+        detailTasks = [:]
+        details = [:]
+        loadingDetailIDs = []
+        detailErrors = [:]
+    }
+
+    public func loadItems() async {
+        listGeneration += 1
+        let generation = listGeneration
+        let requestedScope = scope
+        loadError = nil
+        invalidateDetails()
+
+        do {
+            let fetched = try await itemsLoader(requestedScope)
+            guard !Task.isCancelled, generation == listGeneration, scope == requestedScope else { return }
+            items = fetched
+            loaded = true
+            loadUnavailable = false
+
+            if let expanded = expandedID {
+                if visibleOpenItems.contains(where: { $0.id == expanded }) {
+                    await fetchDetail(id: expanded)
+                } else {
+                    expandedID = nil
+                }
+            }
+        } catch JarvisClientError.httpStatus(404) {
+            guard !Task.isCancelled, generation == listGeneration, scope == requestedScope else { return }
+            invalidateDetails()
+            expandedID = nil
+            items = []
+            loaded = true
+            loadUnavailable = true
+        } catch {
+            guard !Task.isCancelled, generation == listGeneration, scope == requestedScope else { return }
+            invalidateDetails()
+            loadError = "Unable to load Inbox items right now."
+            loaded = true
+        }
+    }
+
+    public func openDetail(for item: JarvisInboxItem) {
+        guard !item.closed, !isBusy(item.id) else { return }
+        expandedID = item.id
+        actionError = nil
+        details[item.id] = nil
+        detailErrors[item.id] = nil
+        detailTasks[item.id]?.cancel()
+        let itemID = item.id
+        detailTasks[itemID] = Task { [weak self] in
+            await self?.fetchDetail(id: itemID)
+        }
+    }
+
+    public func collapseDetail() {
+        expandedID = nil
+    }
+
+    public func fetchDetail(id: String) async {
+        guard JarvisInboxItem.validID(id), !isBusy(id) else { return }
+        let epoch = detailEpoch
+        let gen = (detailGenerationByID[id] ?? 0) + 1
+        detailGenerationByID[id] = gen
+        let expectedPath = items.first(where: { $0.id == id })?.path
+        details[id] = nil
+        detailErrors[id] = nil
+        loadingDetailIDs.insert(id)
+        defer {
+            if epoch == detailEpoch, detailGenerationByID[id] == gen {
+                loadingDetailIDs.remove(id)
+                detailTasks[id] = nil
+            }
+        }
+
+        do {
+            let fetched = try await detailLoader(id)
+            guard !Task.isCancelled, epoch == detailEpoch, detailGenerationByID[id] == gen else { return }
+            guard !isBusy(id) else { return }
+            guard fetched.id == id, expectedPath == nil || fetched.path == expectedPath else {
+                details[id] = nil
+                detailErrors[id] = "This Inbox item changed elsewhere. Refreshed."
+                await loadItems()
+                return
+            }
+            replaceSummary(fetched.summary)
+            if fetched.closed {
+                details[id] = nil
+                if expandedID == id { expandedID = nil }
+                return
+            }
+            details[id] = fetched
+        } catch JarvisNotesClientError.inboxNotFound {
+            guard !Task.isCancelled, epoch == detailEpoch, detailGenerationByID[id] == gen else { return }
+            details[id] = nil
+            detailErrors[id] = "Full Inbox detail is unavailable on this server or the item was removed."
+        } catch {
+            guard !Task.isCancelled, epoch == detailEpoch, detailGenerationByID[id] == gen else { return }
+            details[id] = nil
+            detailErrors[id] = "Could not load full Inbox item."
+        }
+    }
+
+    @discardableResult
+    public func sendFeedback(_ rating: JarvisInboxFeedback, for item: JarvisInboxItem) async -> Bool {
+        guard let detail = details[item.id],
+              let liveItem = items.first(where: { $0.id == item.id }),
+              !item.closed,
+              !liveItem.closed,
+              !detail.closed,
+              detail.id == item.id,
+              detail.path == item.path,
+              liveItem.path == detail.path,
+              JarvisInboxItem.validID(detail.id),
+              JarvisInboxItem.validSha(detail.sha),
+              !isBusy(item.id) else {
+            return false
+        }
+
+        let epoch = detailEpoch
+        let gen = detailGenerationByID[detail.id] ?? 0
+        feedbackInFlightIDs.insert(detail.id)
+        detailErrors[detail.id] = nil
+        actionError = nil
+        defer { feedbackInFlightIDs.remove(detail.id) }
+
+        do {
+            let update = try await feedbackSender(detail.id, rating, detail.sha)
+            guard update.item.id == detail.id, update.item.path == detail.path else {
+                invalidateDetails()
+                actionError = "This Inbox item changed elsewhere. Refreshed."
+                await loadItems()
+                return false
+            }
+            replaceSummary(update.item)
+            if update.item.closed {
+                details[detail.id] = nil
+                if expandedID == detail.id { expandedID = nil }
+                return true
+            }
+            guard epoch == detailEpoch,
+                  (detailGenerationByID[detail.id] ?? 0) == gen,
+                  pendingClose?.id != detail.id,
+                  !inFlightCloseIDs.contains(detail.id) else {
+                return true
+            }
+            if let updatedDetail = update.detail {
+                details[detail.id] = updatedDetail
+            } else if let newSha = update.sha {
+                details[detail.id] = JarvisInboxItemDetail(
+                    summary: update.item,
+                    sha: newSha,
+                    content: update.content ?? detail.content
+                )
+            } else {
+                details[detail.id] = nil
+                await fetchDetail(id: detail.id)
+            }
+            return true
+        } catch JarvisNotesClientError.inboxConflict {
+            details[detail.id] = nil
+            detailGenerationByID[detail.id, default: 0] += 1
+            await loadItems()
+            if expandedID == detail.id {
+                detailErrors[detail.id] = "This Inbox item changed elsewhere. Refreshed so you can try again."
+            } else {
+                actionError = "This Inbox item changed elsewhere. Refreshed."
+            }
+            return false
+        } catch JarvisNotesClientError.inboxNotFound {
+            details[detail.id] = nil
+            detailGenerationByID[detail.id, default: 0] += 1
+            if epoch == detailEpoch {
+                detailErrors[detail.id] = "Feedback is unavailable for this item on this server."
+            }
+            return false
+        } catch {
+            details[detail.id] = nil
+            detailGenerationByID[detail.id, default: 0] += 1
+            if epoch == detailEpoch {
+                detailErrors[detail.id] = "Could not save feedback."
+            }
+            return false
+        }
+    }
+
+    @discardableResult
+    public func stageClose(for item: JarvisInboxItem) -> Bool {
+        guard canClose(item), let detail = details[item.id] else { return false }
+        actionError = nil
+        if let existing = pendingClose {
+            promotePendingToInFlight(existing)
+        }
+        details[detail.id] = nil
+        detailErrors[detail.id] = nil
+        detailGenerationByID[detail.id, default: 0] += 1
+        detailTasks[detail.id]?.cancel()
+        detailTasks[detail.id] = nil
+        if expandedID == detail.id {
+            expandedID = nil
+        }
+
+        let pending = PendingClose(
+            id: detail.id,
+            path: detail.path,
+            title: detail.title,
+            expectedSha: detail.sha,
+            token: UUID()
+        )
+        pendingClose = pending
+        let duration = undoDuration
+        let sleep = sleeper
+        let token = pending.token
+        pendingCloseTask = Task { @MainActor [weak self] in
+            do { try await sleep(duration) } catch { return }
+            guard !Task.isCancelled else { return }
+            await self?.commitPendingIfMatching(token: token)
+        }
+        return true
+    }
+
+    public func undoPendingClose() {
+        pendingCloseTask?.cancel()
+        pendingCloseTask = nil
+        pendingClose = nil
+        actionError = nil
+    }
+
+    public func flushPendingCloseNow() {
+        guard let pending = pendingClose else { return }
+        promotePendingToInFlight(pending)
+    }
+
+    public func settle() async {
+        while pendingCloseTask != nil || !inFlightCloseTasks.isEmpty || !detailTasks.isEmpty {
+            if let task = pendingCloseTask { await task.value }
+            for task in Array(inFlightCloseTasks.values) { await task.value }
+            for task in Array(detailTasks.values) { await task.value }
+        }
+    }
+
+    private func promotePendingToInFlight(_ pending: PendingClose) {
+        pendingCloseTask?.cancel()
+        pendingCloseTask = nil
+        inFlightCloseIDs.insert(pending.id)
+        if pendingClose?.token == pending.token {
+            pendingClose = nil
+        }
+        inFlightCloseTasks[pending.id] = Task { @MainActor [weak self] in
+            await self?.executeClose(pending)
+        }
+    }
+
+    private func commitPendingIfMatching(token: UUID) async {
+        guard let pending = pendingClose, pending.token == token else { return }
+        pendingCloseTask = nil
+        inFlightCloseIDs.insert(pending.id)
+        pendingClose = nil
+        await executeClose(pending)
+    }
+
+    private func executeClose(_ pending: PendingClose) async {
+        defer {
+            inFlightCloseIDs.remove(pending.id)
+            inFlightCloseTasks[pending.id] = nil
+        }
+        do {
+            let update = try await itemCloser(pending.id, pending.expectedSha)
+            guard update.item.id == pending.id, update.item.path == pending.path, update.item.closed else {
+                invalidateDetails()
+                actionError = "This Inbox item changed elsewhere. Refreshed."
+                await loadItems()
+                return
+            }
+            replaceSummary(update.item)
+            details[pending.id] = nil
+        } catch JarvisNotesClientError.inboxConflict {
+            invalidateDetails()
+            actionError = "This Inbox item changed elsewhere. Refreshed."
+            await loadItems()
+        } catch JarvisNotesClientError.inboxNotFound {
+            invalidateDetails()
+            actionError = "Closing Inbox items is unavailable on this server or the item was already removed."
+            await loadItems()
+        } catch {
+            invalidateDetails()
+            actionError = "Could not close \"\(pending.title)\"."
+            await loadItems()
+        }
+    }
+
+    private func replaceSummary(_ summary: JarvisInboxItem) {
+        if let index = items.firstIndex(where: { $0.id == summary.id }) {
+            items[index] = summary
+        }
     }
 }

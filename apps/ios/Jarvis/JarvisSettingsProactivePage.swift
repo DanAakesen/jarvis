@@ -14,6 +14,7 @@ struct JarvisProactiveSettingsTabView: View {
     var onOpenXWatches: () -> Void = {}
 
     @State private var newFeed = ""
+    @FocusState private var budgetFocused: Bool
 
     private func text(_ key: JarvisInsightsLocalizationKey) -> String { jarvisInsightsText(key, language) }
 
@@ -253,26 +254,88 @@ struct JarvisProactiveSettingsTabView: View {
         }
     }
 
+    private var budgetTextBinding: Binding<String> {
+        Binding(
+            get: { model.displayedBudgetText },
+            set: { model.stageBudgetText($0) }
+        )
+    }
+
     private var budgetPanel: some View {
-        let maxBudget = draft?.monthlyBudgetMaxDkk ?? JarvisProactiveLimits.defaultMonthlyBudgetMaxDkk
+        let maxBudget = model.monthlyBudgetMaxDkk
+        let isStale = model.isBudgetStale
+        let isInvalid = model.stagedBudgetText != nil && model.stagedBudgetValue == nil
+        let hasUnsavedBudget = model.isBudgetDirty || isUnsaved(\.budgetText)
+        let palette = design.palette
         return JarvisSettingsGroupPanel(title: text(.budgetLimits), note: budgetNote) {
-            JarvisSettingsNumberRow(
-                title: text(.editorBudget),
-                note: "0–\(maxBudget) \(text(.currencyUnit))",
-                value: draft?.budget.map { .integer($0) },
-                range: 0...Double(maxBudget),
-                isInteger: true,
-                isUnsaved: isUnsaved(\.budgetText),
-                isDisabled: !canEdit,
-                showsDivider: false,
-                identifier: "settings.proactive.budget",
-                onChange: { value in
-                    if let whole = value.integerValue {
-                        model.edit { $0.budgetText = String(whole) }
+            VStack(alignment: .leading, spacing: 0) {
+                JarvisSettingsRow(
+                    title: text(.editorBudget),
+                    note: "0–\(maxBudget) \(text(.currencyUnit))",
+                    isUnsaved: hasUnsavedBudget,
+                    showsDivider: false
+                ) {
+                    HStack(spacing: theme.spacing.xSmall) {
+                        JarvisSettingsTextEntry(
+                            text: budgetTextBinding,
+                            placeholder: "0",
+                            hasError: isInvalid || isStale,
+                            identifier: "settings.proactive.budget",
+                            focus: $budgetFocused
+                        )
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.trailing)
+                        .monospacedDigit()
+                        .frame(maxWidth: JarvisSettingsLayout.hexWidth)
+                        .disabled(!canEdit || maxBudget == 0)
+                        .onSubmit {
+                            budgetFocused = false
+                            _ = model.commitStagedBudget()
+                        }
+
+                        Button("Save") {
+                            budgetFocused = false
+                            _ = model.commitStagedBudget()
+                        }
+                        .buttonStyle(JarvisDesignButtonStyle(.standard, isSmall: true))
+                        .disabled(!model.canCommitStagedBudget)
+                        .accessibilityIdentifier("settings.proactive.budget.save")
                     }
-                },
-                onCommit: { model.flush() }
-            )
+                }
+                if isStale {
+                    HStack(spacing: theme.spacing.small) {
+                        Text("Settings changed elsewhere. Reset to review the latest limit.")
+                            .font(JarvisFont.font(size: 12))
+                            .foregroundStyle(palette.critical)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        Button(JarvisSettingsCopy.reset) {
+                            budgetFocused = false
+                            model.discardStagedBudget()
+                        }
+                        .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+                        .accessibilityIdentifier("settings.proactive.budget.reset")
+                    }
+                    .padding(.horizontal, theme.spacing.large)
+                    .padding(.bottom, theme.spacing.small)
+                } else if isInvalid {
+                    HStack(spacing: theme.spacing.small) {
+                        Text("Use a whole number from 0 to \(maxBudget).")
+                            .font(JarvisFont.font(size: 12))
+                            .foregroundStyle(palette.critical)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        Button(JarvisSettingsCopy.reset) {
+                            budgetFocused = false
+                            model.discardStagedBudget()
+                        }
+                        .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+                        .accessibilityIdentifier("settings.proactive.budget.reset")
+                    }
+                    .padding(.horizontal, theme.spacing.large)
+                    .padding(.bottom, theme.spacing.small)
+                }
+            }
             JarvisSettingsStepperRow(
                 title: text(.editorBackgroundTurns), value: draft?.backgroundTurnsPerDay ?? 12,
                 range: JarvisProactiveLimits.backgroundTurnsRange,
