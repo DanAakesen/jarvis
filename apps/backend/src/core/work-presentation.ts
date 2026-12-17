@@ -5,7 +5,7 @@ import {
 } from '@jarvis/contracts';
 import { knowledgeGraphView } from '../vault/index.js';
 import { archiveVoiceWindow } from './chat-blocks.js';
-import type { VoiceCalendarArchiveInput } from './native-results.js';
+import { extractCalendarResultTitles, type VoiceCalendarArchiveInput } from './native-results.js';
 import { readSettings } from './settings.js';
 import type { WorkspaceCommandBroker } from './workspace-commands.js';
 
@@ -361,15 +361,24 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
     built?: BuiltGoogleView,
   ) => {
     if (!calendar || !app.conversationStore?.saveVoiceWindow) return;
+    const viewId = `google-${turnId}`;
+    const recordCalendar = (fallbackView?: GeneratedView) => {
+      const titles = extractCalendarResultTitles(value, fallbackView);
+      if (titles) {
+        app.nativeResults?.recordVoiceCalendarView(app.ownerObjectId, turnId, viewId, titles);
+      }
+    };
     const resolved = built ?? buildGoogleView(value);
     if (resolved) {
       if (!isGeneratedView(resolved.view)) return;
+      recordCalendar(resolved.view);
       const payload = resolveVoiceCalendarPayload(value, resolved, nativeCalendar);
-      void archiveVoiceWindow({ app, turnId }, `google-${turnId}`, resolved.view, payload).catch(() => {});
+      void archiveVoiceWindow({ app, turnId }, viewId, resolved.view, payload).catch(() => {});
       return;
     }
     if (nativeCalendar && isGeneratedView(nativeCalendar.fallbackView)) {
-      void archiveVoiceWindow({ app, turnId }, `google-${turnId}`, nativeCalendar.fallbackView, nativeCalendar.payload).catch(() => {});
+      recordCalendar(nativeCalendar.fallbackView);
+      void archiveVoiceWindow({ app, turnId }, viewId, nativeCalendar.fallbackView, nativeCalendar.payload).catch(() => {});
       return;
     }
     if (tool === 'calendar_delete_event' && value.status === 'completed') {
@@ -381,7 +390,7 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
         data: { label: 'Calendar event deleted.', state: 'ok' },
       };
       if (isGeneratedView(deleteView)) {
-        void archiveVoiceWindow({ app, turnId }, `google-${turnId}`, deleteView, null).catch(() => {});
+        void archiveVoiceWindow({ app, turnId }, viewId, deleteView, null).catch(() => {});
       }
     }
   };
@@ -402,9 +411,9 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
   const publish = (event: Parameters<typeof app.jarvisActivityHub.publish>[0]) => {
     try { app.jarvisActivityHub.publish(event); } catch { /* Presentation is best effort. */ }
   };
-  const deliver = (command: WorkspaceCommand) => {
+  const deliver = (command: WorkspaceCommand, options?: { readonly archiveInVoiceHistory?: boolean }) => {
     if (signal.aborted) return Promise.resolve(false);
-    return app.workspaceCommands.execute(app.ownerObjectId, command, AbortSignal.timeout(10_000))
+    return app.workspaceCommands.execute(app.ownerObjectId, command, AbortSignal.timeout(10_000), options)
       .then(() => true, () => false);
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -460,7 +469,8 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
               ? existsInSnapshot : Boolean(cached) || existsInSnapshot;
             for (const turn of ownerTurns.values()) turn.views.delete(viewId);
             state.views.set(viewId, snapshot);
-            void deliver({ commandId: randomUUID(), operation: existing ? 'update' : 'create', viewId, view }).then((applied) => {
+            const deliverOptions = surface === 'voice' && calendar ? { archiveInVoiceHistory: false } : undefined;
+            void deliver({ commandId: randomUUID(), operation: existing ? 'update' : 'create', viewId, view }, deliverOptions).then((applied) => {
               if (applied) void deliver({ commandId: randomUUID(), operation: 'focus', viewId });
               else state.views.delete(viewId);
             }).catch(() => {});

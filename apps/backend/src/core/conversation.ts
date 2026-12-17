@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { RecoverableChat } from './recoverable-chat.js';
 import { draftOwner, draftRevisionSchema, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
 import { registerSseShutdown } from './sse.js';
-import { bindWindowsTurn, blockWindowsActionsForTurn, releaseWindowsTurn, windowsTurn, windowsOriginSchema, type WindowsOriginInput, type WindowsTurnOrigin } from './windows-origin.js';
+import { bindWindowsTurn, releaseWindowsTurn, windowsOriginSchema, type WindowsOriginInput, type WindowsTurnOrigin } from './windows-origin.js';
 import { forgetSharedScreen, rememberSharedScreen } from './shared-screen.js';
 import type { FastifyRequest } from 'fastify';
 import { chatBlockLimits, nativeResultsSchema, type ConversationSearchPage } from '@jarvis/contracts';
@@ -35,15 +35,9 @@ import {
 } from './attachment-files.js';
 import type { ConversationAttachmentContext } from '../database/conversation-attachment-store.js';
 import {
-  fastPathAnswerNote,
-  isActiveWindowsV2Origin,
-  reflexTurnNote,
-  registerChatReflex,
   rememberFastPathAnswer,
-  runReflexTurn,
   takeFastPathAnswer,
   tryStopActiveWindowsContinuousScroll,
-  windowsReflexBudgetMs,
 } from './reflex.js';
 import { normalizeVisualContext, visualContextSchema, persistedVisualContextSchema,
   persistedVisualContext, type VisualContext } from './visual-context.js';
@@ -58,7 +52,6 @@ import { registerManagedRuntimeRoutes } from './managed-runtime-routes.js';
 import { showInChatTool } from './chat-blocks.js';
 
 const maxSqlBigInt = 9_223_372_036_854_775_807n;
-const chatReflexBudgetMs = 800;
 const idSchema = { type: 'string', pattern: '^[1-9][0-9]{0,18}$' };
 const errorResponse = {
   type: 'object',
@@ -760,96 +753,14 @@ return {
         const sharedScreenMessages = new Set<string>();
         const windowsMessages = new Set<string>();
         const nativeResultMessages = new Set<string>([userMessage.id]);
-        const windowsV2Active = Boolean(origin && piRequested && isActiveWindowsV2Origin(request, origin, { requireActiveTurn: false }));
         try {
-          // A shared Windows tab keeps the fast path; other shared screens leave the whole turn to PI.
-          const classifier = request.requireSharedScreenContext && !(origin && sharedTab)
-            ? undefined : app.reflexClassifier;
-          const finishReflex = classifier ? registerChatReflex(userMessage.id) : undefined;
-          let fastPathNote: string | undefined;
-          let safeConversationReason: string | undefined;
-          if (classifier && finishReflex) {
-            const reflex = windowsTurn.run(origin, () => runReflexTurn(request, classifier, text, userMessage.id, controller.signal, {
-              source: 'chat',
-              budgetMs: origin ? windowsReflexBudgetMs : chatReflexBudgetMs,
-              onLatency: (phase, startedAt) => logChatLatency(request, phase, startedAt),
-              // An attachment or a picture Dan chose belongs to the request, so nothing may answer it without PI.
-              turnEnding: attachmentIds.length === 0 && visualContext === undefined,
-              rawText: request.body.text,
-              turnId: userMessage.id,
-              turnLedger: app.windowsAppTurnLedger,
-            }));
-            void reflex.then(finishReflex, () => finishReflex(null));
-            // On Windows PI starts after the fast path and is told what it did, so it never opens the same thing twice.
-            // When that action answers the whole message (opening one web destination), the turn ends here with its
-            // reply instead, unless Dan added to the turn meanwhile: then PI handles the rest, told what was done.
-            if (origin) {
-              const action = await reflex.catch(() => null);
-              if (action?.reply && piRequested) {
-                activeTurn.phase = 'finishing';
-                await activeTurn.steeringWrites;
-              }
-              const answered = action?.reply !== undefined && piRequested && activeTurn.pendingFollowUps.length === 0 &&
-                !controller.signal.aborted;
-              if (action?.reply && piRequested && !answered) {
-                // The reply was ready, but Dan stopped the turn or added to it: PI handles it, told what was done.
-                request.log.info({
-                  channel: 'chat',
-                  outcome: controller.signal.aborted ? 'cancelled' : 'superseded',
-                  ...(action.terminalStatus ? { terminalStatus: action.terminalStatus } : {}),
-                  totalMs: Math.round(performance.now() - turnStartedAt),
-                }, 'chat.fast_path_turn');
-              }
-              if (action?.reply && answered) {
-                const replyText = action.reply;
-                yield streamEvent('delta', { text: replyText });
-                logChatLatency(request, 'turn_first_token', turnStartedAt);
-                if (app.replyNotificationsEnabled) await app.awaitReplyNotificationApproval(userMessage.id);
-                const assistantMessage = await store.addMessage({
-                  sessionId,
-                  role: 'jarvis',
-                  text: replyText,
-                  model: null,
-                  replyToTurnId: userMessage.id,
-                  ...(app.replyNotificationsEnabled ? {
-                    replyNotification: { ownerObjectId: request.principal!.objectId, turnMessageId: userMessage.id },
-                  } : {}),
-                });
-                if (!assistantMessage) throw new Error('Chat session ended');
-                publishActivity('ended');
-                try {
-                  app.notifyReply({ sessionId, messageId: assistantMessage.id });
-                } catch {
-                  request.log.warn('reply_notification.delivery_unavailable');
-                }
-                logChatLatency(request, 'turn_complete', turnStartedAt);
-                request.log.info({
-                  channel: 'chat',
-                  outcome: 'ok',
-                  ...(action.terminalStatus ? { terminalStatus: action.terminalStatus } : {}),
-                  totalMs: Math.round(performance.now() - turnStartedAt),
-                }, 'chat.fast_path_turn');
-                rememberFastPathAnswer(request.principal!.objectId, 'chat', sessionId, fastPathAnswerNote(action));
-                yield streamEvent('done', assistantMessage);
-                return;
-              }
-              activeTurn.phase = 'model';
-              fastPathNote = reflexTurnNote(action);
-              if (action?.safeConversationOnly) {
-                safeConversationReason = action.safeConversationReason ?? 'safe_conversation';
-              } else if (windowsV2Active && action?.reply && !answered) {
-                safeConversationReason = 'unclassified_steered_followup';
-              }
-            }
-          }
-          // A turn the fast path answered just before this one in the session never reached PI; PI hears it once now.
+          // Chat goes straight to PI with zero blanket Decision pre-classification; PI explicitly calls control_windows on
+          // authenticated Windows turns when a Windows app or shared-browser control action is needed.
+          // A turn a targeted fast path (such as active continuous-scroll stop on /steer) answered without PI is reported once now.
           const earlierAnswer = piRequested ? takeFastPathAnswer(request.principal!.objectId, 'chat', sessionId) : undefined;
-          if (earlierAnswer) fastPathNote = fastPathNote ? `${earlierAnswer}
-${fastPathNote}` : earlierAnswer;
           let turnMessageId = userMessage.id;
           let turnText = text;
-          let turnFastPathNote = fastPathNote;
-          let turnSafeConversationReason = safeConversationReason;
+          let turnFastPathNote: string | undefined = earlierAnswer;
           let turnFastPathReply: string | undefined;
           let turnFastPathAnswer: string | undefined;
           let isSteering = false;
@@ -929,27 +840,23 @@ ${fastPathNote}` : earlierAnswer;
                     );
                   }
                 }
-                const blockWindowsActions = Boolean(origin && piRequested && turnSafeConversationReason);
-                if (blockWindowsActions && origin) {
-                  blockWindowsActionsForTurn(turnMessageId, origin.ownerId, turnSafeConversationReason!);
-                  windowsMessages.add(turnMessageId);
-                } else if (origin && piRequested) {
-                  bindWindowsTurn(turnMessageId, origin);
+                if (turnWindowsOrigin && piRequested) {
+                  bindWindowsTurn(turnMessageId, turnWindowsOrigin, request);
                   windowsMessages.add(turnMessageId);
                 }
-                if (piRequested && request.sharedScreenContext && !blockWindowsActions) {
+                if (piRequested && request.sharedScreenContext) {
                   // The PI agent calls its tools in requests of their own; they find the shared page by this message.
                   rememberSharedScreen(turnMessageId, request.sharedScreenContext);
                   sharedScreenMessages.add(turnMessageId);
                 }
                 // The rail and other select controls the originating Windows screen lists, so PI can use them too (#2553).
-                const screenNote = origin && !blockWindowsActions ? app.workspaceCommands.windowsScreen(origin) : undefined;
+                const screenNote = origin ? app.workspaceCommands.windowsScreen(origin) : undefined;
                 agentIterator = agent.stream({
                   messageId: turnMessageId,
-                  ...(origin && !blockWindowsActions ? { windowsSurface: origin.surface } : {}),
+                  ...(origin ? { windowsSurface: origin.surface } : {}),
                   ...(screenNote ? { windowsScreen: screenNote } : {}),
                   ...(turnFastPathNote ? { fastPathNote: turnFastPathNote } : {}),
-                  ...(origin?.surface === 'browser' && sharedTab && !blockWindowsActions ? { windowsTabShared: true } : {}),
+                  ...(origin?.surface === 'browser' && sharedTab ? { windowsTabShared: true } : {}),
                   requestId: request.id,
                   agentSessionId,
                   text: turnText,
@@ -1103,11 +1010,6 @@ ${fastPathNote}` : earlierAnswer;
               turnFastPathReply = nextFollowUp.fastPathReply;
               turnFastPathAnswer = nextFollowUp.fastPathReply !== undefined ? nextFollowUp.fastPathNote : undefined;
               turnFastPathNote = nextFollowUp.fastPathReply === undefined ? nextFollowUp.fastPathNote : undefined;
-              turnSafeConversationReason =
-                turnSafeConversationReason ??
-                (windowsV2Active || (origin && piRequested && isActiveWindowsV2Origin(request, origin, { requireActiveTurn: false }))
-                  ? 'unclassified_steered_followup'
-                  : undefined);
               isSteering = true;
               activeTurn.roundController = null;
               continue;

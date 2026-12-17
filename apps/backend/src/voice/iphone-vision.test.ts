@@ -395,10 +395,25 @@ describe('/voice relay iPhone vision integration', () => {
     upstream.on('connection', socket => {
       upstreamSockets.push(socket);
       liveSockets.push(socket);
-      socket.on('message', data => upstreamEvents.push(JSON.parse(data.toString()) as Record<string, unknown>));
+      socket.on('message', data => {
+        const parsed = JSON.parse(data.toString()) as Record<string, unknown>;
+        upstreamEvents.push(parsed);
+        if (parsed.type === 'session.update') {
+          socket.send(JSON.stringify({
+            type: 'session.updated',
+            session: {
+              id: 'rt-vision-session',
+              audio: {
+                input: { format: { type: 'audio/pcm', rate: 24_000 } },
+                output: { format: { type: 'audio/pcm', rate: 24_000 }, voice: 'marin' },
+              },
+            },
+          }));
+        }
+      });
       socket.send(JSON.stringify({
-        type: 'session.started',
-        session: { id: 'live-session', audio: { format: { type: 'audio/pcm', rate: 24_000 } } },
+        type: 'session.created',
+        session: { id: 'rt-vision-session' },
       }));
     });
     await new Promise<void>(resolve => upstream.once('listening', resolve));
@@ -423,6 +438,24 @@ describe('/voice relay iPhone vision integration', () => {
       },
     };
 
+    const maiUpstream = new WebSocketServer({ port: 0 });
+    const maiSockets: WebSocket[] = [];
+    const maiEvents: Record<string, unknown>[] = [];
+    maiUpstream.on('connection', (socket) => {
+      maiSockets.push(socket);
+      liveSockets.push(socket);
+      socket.on('message', (data) => {
+        const event = JSON.parse(data.toString()) as Record<string, unknown>;
+        maiEvents.push(event);
+        if (event.type === 'session.update') {
+          socket.send(JSON.stringify({ type: 'session.updated', session: event.session }));
+        }
+      });
+      socket.send(JSON.stringify({ type: 'session.created', session: { id: 'mai-vision-1' } }));
+    });
+    await new Promise<void>(resolve => maiUpstream.once('listening', resolve));
+    const maiUpstreamUrl = `ws://127.0.0.1:${(maiUpstream.address() as AddressInfo).port}`;
+
     const app = buildApp(
       config,
       options.logs
@@ -437,6 +470,7 @@ describe('/voice relay iPhone vision integration', () => {
         modules: [createVoiceRelayModule({
           getToken: async () => 'token',
           connect: () => new WebSocket(upstreamUrl),
+          connectTranscription: () => new WebSocket(maiUpstreamUrl),
           drainTimeoutMs: 50,
           clock,
           ...(options.withVision ? {
@@ -464,7 +498,9 @@ describe('/voice relay iPhone vision integration', () => {
       browser.terminate();
       await app.close();
       for (const socket of upstreamSockets) socket.terminate();
+      for (const socket of maiSockets) socket.terminate();
       upstream.close();
+      maiUpstream.close();
     });
 
     const until = async (check: () => boolean, label: string) => {
@@ -478,8 +514,13 @@ describe('/voice relay iPhone vision integration', () => {
       throw new Error(`Timed out waiting for ${label}`);
     };
 
-    await until(() => received.some(event => event.type === 'jarvis.session.ready') && upstreamSockets.length === 1, 'ready');
-    return { browser, received, upstreamSockets, upstreamEvents, piInputs, until };
+    await until(
+      () => received.some(event => event.type === 'jarvis.session.ready') &&
+        upstreamSockets.length === 1 &&
+        maiSockets.length === 1,
+      'ready',
+    );
+    return { browser, received, upstreamSockets, maiSockets, upstreamEvents, maiEvents, piInputs, until };
   }
 
   it('delivers an iPhone photo and a live camera frame to PI on delegated turns and returns commentary', async () => {
@@ -501,16 +542,51 @@ describe('/voice relay iPhone vision integration', () => {
       'photo visual_context acknowledgement',
     );
 
-    // Dan asks about the photo and GPT-Live delegates to PI.
-    relay.upstreamSockets[0]!.send(JSON.stringify({
-      type: 'session.input_transcript.delta', event_id: 'photo-q', delta: 'What is in this photo?', start_ms: 0, end_ms: 100,
-    }));
-    relay.upstreamSockets[0]!.send(JSON.stringify({
-      type: 'session.delegation.created', event_id: 'photo-del', offset_ms: 100, delegation: { id: 'del-photo', target: 'client' },
+    // Dan asks about the photo and GPT-Realtime calls ask_jarvis.
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    relay.browser.send(JSON.stringify({
+      type: 'jarvis.voice.input_audio.append',
+      audio: Buffer.alloc(320, 5).toString('base64'),
     }));
     await relay.until(
-      () => relay.upstreamEvents.some(event => event.type === 'session.commentary.append' && event.delegation_id === 'del-photo'),
-      'photo PI commentary',
+      () => relay.maiEvents.some(e => e.type === 'input_audio_buffer.append'),
+      'MAI photo audio append',
+    );
+    relay.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'input_audio_buffer.speech_started', event_id: 'photo-speech', item_id: 'item-photo-1',
+    }));
+    relay.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'input_audio_buffer.committed', event_id: 'photo-commit', item_id: 'item-photo-1',
+    }));
+    await relay.until(
+      () => relay.maiEvents.some(e => e.type === 'input_audio_buffer.commit'),
+      'MAI photo audio commit',
+    );
+    relay.maiSockets[0]!.send(JSON.stringify({
+      type: 'conversation.item.input_audio_transcription.completed', event_id: 'photo-q', item_id: 'item-photo-1', transcript: 'What is in this photo?',
+    }));
+    relay.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'response.done',
+      event_id: 'photo-del',
+      response: {
+        id: 'resp-photo-1',
+        status: 'completed',
+        output: [{
+          type: 'function_call',
+          call_id: 'del-photo',
+          name: 'ask_jarvis',
+          arguments: JSON.stringify({ request: 'What is in this photo?' }),
+        }],
+      },
+    }));
+    const toolOutputFor = (callId: string) => relay.upstreamEvents.find(event => {
+      if (event.type !== 'conversation.item.create') return false;
+      const item = event.item as Record<string, unknown> | undefined;
+      return item?.type === 'function_call_output' && item.call_id === callId;
+    });
+    await relay.until(
+      () => Boolean(toolOutputFor('del-photo')),
+      'photo PI function_call_output',
     );
     expect(relay.piInputs[0]?.visualContext).toMatchObject({
       source: 'camera',
@@ -518,12 +594,43 @@ describe('/voice relay iPhone vision integration', () => {
     });
 
     // 2. iPhone enables live camera and answers input_transcript.completed with a turn-scoped frame.
+    const appendsBeforeCam = relay.maiEvents.filter(e => e.type === 'input_audio_buffer.append').length;
+    const commitsBeforeCam = relay.maiEvents.filter(e => e.type === 'input_audio_buffer.commit').length;
     relay.browser.send(JSON.stringify({ type: 'jarvis.camera.state', on: true }));
+    relay.browser.send(JSON.stringify({
+      type: 'jarvis.voice.input_audio.append',
+      audio: Buffer.alloc(320, 6).toString('base64'),
+    }));
+    await relay.until(
+      () => relay.maiEvents.filter(e => e.type === 'input_audio_buffer.append').length > appendsBeforeCam,
+      'MAI camera audio append',
+    );
     relay.upstreamSockets[0]!.send(JSON.stringify({
-      type: 'session.input_transcript.delta', event_id: 'cam-q', delta: 'What am I holding?', start_ms: 200, end_ms: 300,
+      type: 'input_audio_buffer.speech_started', event_id: 'cam-speech', item_id: 'item-cam-1',
     }));
     relay.upstreamSockets[0]!.send(JSON.stringify({
-      type: 'session.delegation.created', event_id: 'cam-del', offset_ms: 300, delegation: { id: 'del-cam', target: 'client' },
+      type: 'input_audio_buffer.committed', event_id: 'cam-commit', item_id: 'item-cam-1',
+    }));
+    await relay.until(
+      () => relay.maiEvents.filter(e => e.type === 'input_audio_buffer.commit').length > commitsBeforeCam,
+      'MAI camera audio commit',
+    );
+    relay.maiSockets[0]!.send(JSON.stringify({
+      type: 'conversation.item.input_audio_transcription.completed', event_id: 'cam-q', item_id: 'item-cam-1', transcript: 'What am I holding?',
+    }));
+    relay.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'response.done',
+      event_id: 'cam-del',
+      response: {
+        id: 'resp-cam-1',
+        status: 'completed',
+        output: [{
+          type: 'function_call',
+          call_id: 'del-cam',
+          name: 'ask_jarvis',
+          arguments: JSON.stringify({ request: 'What am I holding?' }),
+        }],
+      },
     }));
     await relay.until(
       () => relay.received.some(event => event.type === 'jarvis.voice.input_transcript.completed' && event.transcript === 'What am I holding?'),
@@ -541,19 +648,20 @@ describe('/voice relay iPhone vision integration', () => {
       itemId: completed.itemId,
     }));
     await relay.until(
-      () => relay.upstreamEvents.some(event => event.type === 'session.commentary.append' && event.delegation_id === 'del-cam'),
-      'live camera PI commentary',
+      () => Boolean(toolOutputFor('del-cam')),
+      'live camera PI function_call_output',
     );
     expect(relay.piInputs[1]?.visualContext).toMatchObject({
       source: 'camera',
       description: 'Caption for cam-frame-1 (What am I holding?)',
     });
-    const commentaryFor = (delegationId: string) => relay.upstreamEvents
-      .filter(event => event.type === 'session.commentary.append' && event.delegation_id === delegationId)
-      .map(event => String(event.content))
-      .join(' ');
-    expect(commentaryFor('del-photo')).toContain('Saw camera: Caption for photo-frame-1 (Describe this photo.');
-    expect(commentaryFor('del-cam')).toContain('Saw camera: Caption for cam-frame-1 (What am I holding?');
+    const outputTextFor = (callId: string) => {
+      const event = toolOutputFor(callId);
+      const item = event?.item as Record<string, unknown> | undefined;
+      return String(item?.output ?? '');
+    };
+    expect(outputTextFor('del-photo')).toContain('Saw camera: Caption for photo-frame-1 (Describe this photo.');
+    expect(outputTextFor('del-cam')).toContain('Saw camera: Caption for cam-frame-1 (What am I holding?');
     // No caption text or frame IDs leak to logs.
     const joinedLogs = logs.join('\n');
     expect(joinedLogs).toContain('"visual.path"');

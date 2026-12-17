@@ -1,6 +1,18 @@
 import { describe, expect, it, vi } from 'vitest';
-import { defaultRoleModels, fallbackModelCatalogue, modelsForRole, routineModel } from './model-catalog.js';
-import { readSettings, validateSettingsPatch } from './settings.js';
+import { isModelCatalogue } from '@jarvis/contracts';
+import {
+  decisionModels,
+  defaultRoleModels,
+  fallbackModelCatalogue,
+  inferCapabilities,
+  inferDiscoveryCapabilities,
+  isTranscriptionDeployment,
+  modelsForRole,
+  routineModel,
+  transcriptionModels,
+} from './model-catalog.js';
+import { buildClientSettingsResponse, readSettings, validateSettingsPatch } from './settings.js';
+import { createDecisionResolver, microsoftDecisionDeployment, microsoftDecisionModel } from './decision-provider.js';
 import {
   buildVaultExportApprovalPrompt, createApprovalInterpreter,
   type ApprovalModelPrompt, type ApprovalQuestion,
@@ -55,6 +67,261 @@ describe('model roles across providers', () => {
       expect(validateSettingsPatch({ roles: { [role]: { model: 'gpt-6.2-astra' } } }, catalogue)).toBeNull();
     }
     expect(chooseApprovalModel(catalogue, routineModel)?.model).toBe('gpt-6-luna');
+  });
+
+  it('never fakes a transcription deployment in fallback, surfaces active Transcription only when live in ARM, distinguishes compatible models, preserves legacy GET /models catalogue compatibility, and rejects edits to roles.transcription', async () => {
+    expect(transcriptionModels(catalogue)).toEqual([]);
+    expect(catalogue.deployments.some((d) => isTranscriptionDeployment(d))).toBe(false);
+    expect(isModelCatalogue(catalogue)).toBe(true);
+
+    const stored = await readSettings(settings({}), catalogue);
+    const fallbackResponse = buildClientSettingsResponse(stored, catalogue, {
+      voice: 'gpt-realtime-2.1',
+      transcription: 'MAI-Transcribe-2-Streaming',
+    });
+    expect(fallbackResponse.settings.roles).not.toHaveProperty('transcription');
+    expect(fallbackResponse.options.roles).not.toHaveProperty('transcription');
+    expect(fallbackResponse.options.runtimeRoles?.transcription).toEqual({
+      configuredDeployment: 'MAI-Transcribe-2-Streaming',
+      activeDeployment: null,
+      deployed: false,
+      compatibleDeployments: [],
+      readOnly: true,
+    });
+
+    const armWithCompatibleOnly = {
+      source: 'arm' as const,
+      deployments: [
+        ...catalogue.deployments,
+        {
+          name: 'whisper-compat',
+          model: 'whisper',
+          version: '001',
+          sku: 'Standard',
+          capacity: 1,
+          capabilities: inferCapabilities('whisper', { audioTranscription: 'true' }),
+          reasoningEfforts: ['none' as const],
+        },
+      ],
+    };
+    expect(isModelCatalogue(armWithCompatibleOnly)).toBe(true);
+    const compatOnlyResponse = buildClientSettingsResponse(stored, armWithCompatibleOnly, {
+      voice: 'gpt-realtime-2.1',
+      transcription: 'MAI-Transcribe-2-Streaming',
+    });
+    // Merely compatible deployment is NOT the active transcription assignment
+    expect(compatOnlyResponse.settings.roles).not.toHaveProperty('transcription');
+    expect(compatOnlyResponse.options.runtimeRoles?.transcription).toEqual({
+      configuredDeployment: 'MAI-Transcribe-2-Streaming',
+      activeDeployment: null,
+      deployed: false,
+      compatibleDeployments: ['whisper-compat'],
+      readOnly: true,
+    });
+
+    const armWithActive = {
+      source: 'arm' as const,
+      deployments: [
+        ...armWithCompatibleOnly.deployments,
+        {
+          name: 'MAI-Transcribe-2-Streaming',
+          model: 'MAI-Transcribe-2-Streaming',
+          version: '2026-08-06',
+          sku: 'GlobalStandard',
+          capacity: 10,
+          capabilities: inferCapabilities('MAI-Transcribe-2-Streaming', { audioTranscription: 'true' }),
+          reasoningEfforts: ['none' as const],
+        },
+      ],
+    };
+    expect(isModelCatalogue(armWithActive)).toBe(true);
+    const activeResponse = buildClientSettingsResponse(stored, armWithActive, {
+      voice: 'gpt-realtime-2.1',
+      transcription: 'MAI-Transcribe-2-Streaming',
+    });
+    expect(activeResponse.settings.roles.transcription).toEqual({
+      model: 'MAI-Transcribe-2-Streaming',
+      reasoningEffort: 'none',
+    });
+    expect(activeResponse.options.roles.transcription).toEqual({
+      models: ['MAI-Transcribe-2-Streaming'],
+      reasoningEffortsByModel: { 'MAI-Transcribe-2-Streaming': ['none'] },
+      readOnly: true,
+    });
+    expect(activeResponse.options.runtimeRoles?.transcription).toEqual({
+      configuredDeployment: 'MAI-Transcribe-2-Streaming',
+      activeDeployment: 'MAI-Transcribe-2-Streaming',
+      deployed: true,
+      compatibleDeployments: ['MAI-Transcribe-2-Streaming', 'whisper-compat'],
+      readOnly: true,
+    });
+
+    // Editing roles.transcription must be rejected (no ineffective editable role)
+    expect(validateSettingsPatch({ roles: { transcription: { model: 'whisper-compat' } } }, armWithActive)).toBeNull();
+  });
+
+  it('exposes GPT-Realtime 2.1 for Voice without stale Live or MAI bleed, keeps Microsoft-Decision-1.1 out of legacy /models capabilities, and reports options.decisionProviderModels strictly from live ARM', async () => {
+    expect(inferDiscoveryCapabilities('Microsoft-Decision-1.1', { decision: 'true', chatCompletion: 'false' }, 'Microsoft'))
+      .toEqual(['decision']);
+    expect(inferDiscoveryCapabilities('Microsoft-Decision-1.1', { decision: 'true', chatCompletion: 'false' }, 'OpenAI'))
+      .toEqual([]);
+    expect(inferCapabilities('Microsoft-Decision-1.1', { decision: 'true', chatCompletion: 'false' }, 'Microsoft'))
+      .toEqual([]);
+
+    const armWithVoiceAndDecision = {
+      source: 'arm' as const,
+      deployments: [
+        ...catalogue.deployments.filter((d) => d.name !== 'gpt-realtime-2.1'),
+        {
+          name: 'gpt-live-1.5',
+          model: 'gpt-live-1.5',
+          version: '2025-10-01',
+          sku: 'GlobalStandard',
+          capacity: 1,
+          capabilities: ['realtime' as const],
+          reasoningEfforts: ['none' as const],
+        },
+        {
+          name: 'gpt-realtime-2.1',
+          model: 'gpt-realtime-2.1',
+          version: '2026-08-01',
+          sku: 'GlobalStandard',
+          capacity: 5,
+          capabilities: ['realtime' as const],
+          reasoningEfforts: ['none' as const],
+        },
+        {
+          name: 'MAI-Transcribe-2-Streaming',
+          model: 'MAI-Transcribe-2-Streaming',
+          version: '2026-08-06',
+          sku: 'GlobalStandard',
+          capacity: 10,
+          capabilities: inferCapabilities('MAI-Transcribe-2-Streaming', { audioTranscription: 'true' }),
+          reasoningEfforts: ['none' as const],
+        },
+        {
+          name: 'decision-1',
+          model: 'Microsoft-Decision-1',
+          version: '1',
+          sku: 'GlobalStandard',
+          capacity: 60,
+          capabilities: inferCapabilities('Microsoft-Decision-1', { decision: 'true', chatCompletion: 'false' }, 'Microsoft'),
+          reasoningEfforts: ['none' as const],
+        },
+        {
+          name: 'decision-1.1',
+          model: 'Microsoft-Decision-1.1',
+          version: '1',
+          sku: 'GlobalStandard',
+          capacity: 60,
+          capabilities: inferCapabilities('Microsoft-Decision-1.1', { decision: 'true', chatCompletion: 'false' }, 'Microsoft'),
+          reasoningEfforts: ['none' as const],
+        },
+      ],
+    };
+
+    // Legacy GET /models validation stays green for installed clients.
+    expect(isModelCatalogue(armWithVoiceAndDecision)).toBe(true);
+    expect(decisionModels(armWithVoiceAndDecision)).toEqual(['decision-1', 'decision-1.1']);
+    expect(modelsForRole(armWithVoiceAndDecision, 'chat')).not.toContain('decision-1.1');
+    expect(modelsForRole(armWithVoiceAndDecision, 'chat')).not.toContain('MAI-Transcribe-2-Streaming');
+    expect(modelsForRole(armWithVoiceAndDecision, 'voice', 'gpt-realtime-2.1')).toEqual(['gpt-realtime-2.1']);
+
+    // Stale persisted DB voice role ('gpt-live-1.5') must NOT leak into settings.roles.voice or options.roles.voice.
+    const storedWithStaleVoice = await readSettings(
+      settings({ 'roles.voice.model': '"gpt-live-1.5"', 'roles.voice.reasoning_effort': '"high"' }),
+      armWithVoiceAndDecision,
+    );
+    expect(storedWithStaleVoice.decisions.provider).toBe('jev');
+    const liveResponse = buildClientSettingsResponse(storedWithStaleVoice, armWithVoiceAndDecision, {
+      voice: 'gpt-realtime-2.1',
+      transcription: 'MAI-Transcribe-2-Streaming',
+      decision: microsoftDecisionDeployment,
+      decisionProviderConfigured: true,
+    });
+    expect(liveResponse.settings.roles.voice).toEqual({ model: 'gpt-realtime-2.1', reasoningEffort: 'none' });
+    expect(liveResponse.options.roles.voice).toEqual({
+      models: ['gpt-realtime-2.1'],
+      reasoningEffortsByModel: { 'gpt-realtime-2.1': ['none'] },
+    });
+    expect(liveResponse.settings.roles.transcription).toEqual({
+      model: 'MAI-Transcribe-2-Streaming',
+      reasoningEffort: 'none',
+    });
+    expect(liveResponse.options.decisionProviders).toEqual(['jev', 'microsoft']);
+    expect(liveResponse.options.decisionProviderModels).toEqual({
+      jev: { model: 'jev-latest' },
+      microsoft: {
+        model: microsoftDecisionModel,
+        deployment: 'decision-1.1',
+        version: '1',
+        available: true,
+      },
+    });
+
+    // Synthetic fallback NEVER reports Microsoft Decision as available.
+    const fallbackResponse = buildClientSettingsResponse(storedWithStaleVoice, catalogue, {
+      voice: 'gpt-realtime-2.1',
+      transcription: 'MAI-Transcribe-2-Streaming',
+      decision: 'decision-1.1',
+      decisionProviderConfigured: true,
+    });
+    expect(fallbackResponse.options.decisionProviderModels).toEqual({
+      jev: { model: 'jev-latest' },
+      microsoft: {
+        model: 'Microsoft-Decision-1.1',
+        deployment: 'decision-1.1',
+        version: '1',
+        available: false,
+      },
+    });
+
+    // Missing decision-1.1 in live ARM (only decision-1 deployed) reports available: false for decision-1.1 target.
+    const armWithout11 = {
+      ...armWithVoiceAndDecision,
+      deployments: armWithVoiceAndDecision.deployments.filter((d) => d.name !== 'decision-1.1'),
+    };
+    const missing11Response = buildClientSettingsResponse(storedWithStaleVoice, armWithout11, {
+      voice: 'gpt-realtime-2.1',
+      decision: 'decision-1.1',
+      decisionProviderConfigured: true,
+    });
+    expect(missing11Response.options.decisionProviderModels?.microsoft).toEqual({
+      model: 'Microsoft-Decision-1.1',
+      deployment: 'decision-1.1',
+      version: '1',
+      available: false,
+    });
+
+    // Rollback to decision-1 reports Microsoft-Decision-1 as available when decision-1 is live in ARM.
+    const rollbackResponse = buildClientSettingsResponse(storedWithStaleVoice, armWithout11, {
+      voice: 'gpt-realtime-2.1',
+      decision: 'decision-1',
+      decisionProviderConfigured: true,
+    });
+    expect(rollbackResponse.options.decisionProviderModels?.microsoft).toEqual({
+      model: 'Microsoft-Decision-1',
+      deployment: 'decision-1',
+      version: '1',
+      available: true,
+    });
+
+    // Default Microsoft decision resolver targets decision-1.1 at /providers/microsoft/v1/systemone.
+    const resolver = createDecisionResolver({
+      getProvider: async () => 'microsoft',
+      microsoft: {
+        hosts: ['https://foundry-test.services.ai.azure.com'],
+        deployment: microsoftDecisionDeployment,
+        getToken: async () => 'entra-token',
+      },
+    });
+    const target = await resolver.resolve();
+    expect(target).toEqual({
+      provider: 'microsoft',
+      endpoint: 'https://foundry-test.services.ai.azure.com/providers/microsoft/v1/systemone',
+      model: 'decision-1.1',
+      token: 'entra-token',
+    });
   });
 });
 

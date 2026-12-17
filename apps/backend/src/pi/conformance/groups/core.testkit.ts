@@ -153,6 +153,9 @@ export const coreGroup: GroupFactory = (context) => {
       { label: 'find a nearby station on a connected iPhone', arguments: { query: 'station', nearby: 'category', mode: 'walking' },
         check: (result) => expectFields(result, { matches: 1, nearbyRadiusMeters: 10_000 }) },
     ],
+    control_windows: [
+      { label: 'refuse unbound non-Windows turn fail-closed', arguments: { request: 'Open settings' }, expect: 'refused' },
+    ],
     workspace_command: [
       { label: 'navigate to a settings section', arguments: { commandId: 'nav-settings', operation: 'navigate', page: 'settings', section: 'appearance' } },
       { label: 'navigate to the home page', arguments: { commandId: 'nav-home', operation: 'navigate', page: 'home' } },

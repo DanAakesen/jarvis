@@ -1,0 +1,457 @@
+import { describe, expect, it } from 'vitest';
+import {
+  buildMaiTranscriptionSessionUpdate,
+  buildRealtimeInstructions,
+  buildRealtimeSessionMutableUpdate,
+  buildRealtimeSessionUpdate,
+  buildRealtimeTools,
+  buildSpokenAnnouncementEvent,
+  endLateVoiceSession,
+  extractCompletedFunctionCalls,
+  extractCompletedResponseFunctionCalls,
+  foundryMaiTranscriptionEndpoint,
+  foundryRealtimeEndpoint,
+  FOUNDRY_VOICE_SCOPE,
+  GPT_REALTIME_DEPLOYMENT,
+  isCompatibleRealtimeSessionFormat,
+  MAI_TRANSCRIBE_DEPLOYMENT,
+  MAI_TRANSCRIPTION_SCOPE,
+  RealtimeUsageTracker,
+  settleVoiceSessionCreation,
+  VOICE_OUTPUT_VOICE,
+  VOICE_SAMPLE_RATE,
+  VOICE_TOOL_ASK_JARVIS,
+  VOICE_TOOL_CONTROL_WINDOWS,
+  VoiceTerminationStateMachine,
+  type VoiceTerminationEvent,
+} from './realtime-protocol.js';
+
+describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
+  it('derives the GA Azure OpenAI Realtime endpoint and separate MAI transcription endpoint without api-version', () => {
+    const url = foundryRealtimeEndpoint(
+      'https://jarvis-foundry.services.ai.azure.com/api/projects/jarvis-prod',
+      GPT_REALTIME_DEPLOYMENT,
+    );
+    expect(url).toBe('wss://jarvis-foundry.openai.azure.com/openai/v1/realtime?model=gpt-realtime-2.1');
+    expect(() => foundryRealtimeEndpoint('https://evil.example/api/projects/x', GPT_REALTIME_DEPLOYMENT))
+      .toThrow();
+
+    const maiUrl = foundryMaiTranscriptionEndpoint(
+      'https://jarvis-foundry.services.ai.azure.com/api/projects/jarvis-prod',
+    );
+    expect(maiUrl).toBe('wss://jarvis-foundry.services.ai.azure.com/mai/v1/realtime?intent=transcription');
+    expect(() => foundryMaiTranscriptionEndpoint('https://evil.example/api/projects/x'))
+      .toThrow();
+
+    // Separate Entra token audiences: Foundry Realtime WebSocket guide specifies ai.azure.com/.default,
+    // while MAI-Transcribe-2-Streaming uses cognitiveservices.azure.com/.default (no retry/fallback).
+    expect(FOUNDRY_VOICE_SCOPE).toBe('https://ai.azure.com/.default');
+    expect(MAI_TRANSCRIPTION_SCOPE).toBe('https://cognitiveservices.azure.com/.default');
+    expect(FOUNDRY_VOICE_SCOPE).not.toBe(MAI_TRANSCRIPTION_SCOPE);
+  });
+
+  it('builds a GA Realtime session.update with 24 kHz PCM, marin, semantic_vad, and scoped tools', () => {
+    const iphoneUpdate = buildRealtimeSessionUpdate({
+      language: 'en',
+      windowsControlAvailable: false,
+      carPlay: false,
+    }) as { type: string; session: Record<string, unknown> };
+    expect(iphoneUpdate.type).toBe('session.update');
+    expect(iphoneUpdate.session.type).toBe('realtime');
+    expect(iphoneUpdate.session.output_modalities).toEqual(['audio']);
+    expect(iphoneUpdate.session).not.toHaveProperty('truncation');
+    expect(iphoneUpdate.session.audio).toMatchObject({
+      input: {
+        format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE },
+        noise_reduction: { type: 'near_field' },
+        turn_detection: {
+          type: 'semantic_vad',
+          eagerness: 'auto',
+          create_response: true,
+          interrupt_response: true,
+        },
+      },
+      output: {
+        format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE },
+        voice: VOICE_OUTPUT_VOICE,
+      },
+    });
+    const iphoneTools = iphoneUpdate.session.tools as { name: string }[];
+    expect(iphoneTools.map((tool) => tool.name)).toEqual([VOICE_TOOL_ASK_JARVIS]);
+
+    const windowsUpdate = buildRealtimeSessionUpdate({
+      language: 'en',
+      windowsControlAvailable: true,
+    }) as { session: { tools: { name: string }[]; audio: { input: { transcription?: { model: string } } } } };
+    expect(windowsUpdate.session.tools.map((tool) => tool.name)).toEqual([
+      VOICE_TOOL_ASK_JARVIS,
+      VOICE_TOOL_CONTROL_WINDOWS,
+    ]);
+    expect(windowsUpdate.session.audio.input).not.toHaveProperty('transcription');
+
+    const phoneUpdate = buildRealtimeSessionUpdate({
+      language: 'en',
+      windowsControlAvailable: true,
+      phoneMode: true,
+    }) as { session: { tools: unknown[] } };
+    expect(phoneUpdate.session.tools).toEqual([]);
+  });
+
+  it('keeps bilingual Danish/English instructions without forcing English-only or blanket delegation', () => {
+    const instructions = buildRealtimeInstructions({ language: 'en', windowsControlAvailable: false, carPlay: true });
+    expect(instructions).toContain('Danish');
+    expect(instructions).toContain('English');
+    expect(instructions).toContain(VOICE_TOOL_ASK_JARVIS);
+    expect(instructions).not.toContain(VOICE_TOOL_CONTROL_WINDOWS);
+    expect(instructions).toContain('CarPlay');
+    expect(buildRealtimeTools({ windowsControlAvailable: false }).map((t) => t.name)).toEqual([VOICE_TOOL_ASK_JARVIS]);
+    expect(buildRealtimeTools({ windowsControlAvailable: true }).map((t) => t.name)).toEqual([
+      VOICE_TOOL_ASK_JARVIS,
+      VOICE_TOOL_CONTROL_WINDOWS,
+    ]);
+    expect(buildRealtimeTools({ windowsControlAvailable: true, phoneMode: true })).toEqual([]);
+  });
+
+  it('builds spoken announcement response.create without manufacturing owner instructions', () => {
+    const event = buildSpokenAnnouncementEvent('Good morning Dan.\nNothing urgent.') as {
+      type: string;
+      response: { output_modalities: string[]; tool_choice: string; instructions: string };
+    };
+    expect(event.type).toBe('response.create');
+    expect(event.response.output_modalities).toEqual(['audio']);
+    expect(event.response.tool_choice).toBe('none');
+    expect(event.response.instructions).toContain('Good morning Dan.');
+    expect(event.response.instructions).toContain('Nothing urgent.');
+  });
+
+  it('accepts an omitted optional format and rejects explicit non-24kHz or non-PCM conflicts', () => {
+    expect(isCompatibleRealtimeSessionFormat({ session: { audio: {} } })).toBe(true);
+    expect(isCompatibleRealtimeSessionFormat({ session: {} })).toBe(true);
+    expect(isCompatibleRealtimeSessionFormat({
+      session: {
+        audio: {
+          input: { format: { type: 'audio/pcm', rate: 24_000 } },
+          output: { format: { type: 'audio/pcm', rate: 24_000 } },
+        },
+      },
+    })).toBe(true);
+    expect(isCompatibleRealtimeSessionFormat({
+      session: { audio: { input: { format: { type: 'audio/pcm', rate: 16_000 } } } },
+    })).toBe(false);
+    expect(isCompatibleRealtimeSessionFormat({
+      session: { audio: { output: { format: { type: 'audio/wav', rate: 24_000 } } } },
+    })).toBe(false);
+  });
+
+  it('extracts only completed function calls and ignores arguments deltas', () => {
+    expect(extractCompletedFunctionCalls({
+      type: 'response.function_call_arguments.delta',
+      call_id: 'call_delta',
+      name: VOICE_TOOL_ASK_JARVIS,
+      delta: '{"request":"par',
+    })).toEqual([]);
+
+    expect(extractCompletedFunctionCalls({
+      type: 'response.function_call_arguments.done',
+      call_id: 'call_1',
+      name: VOICE_TOOL_ASK_JARVIS,
+      arguments: '{"request":"What is on my agenda today?"}',
+    })).toEqual([{
+      callId: 'call_1',
+      name: VOICE_TOOL_ASK_JARVIS,
+      requestText: 'What is on my agenda today?',
+      rawArguments: '{"request":"What is on my agenda today?"}',
+    }]);
+
+    expect(extractCompletedFunctionCalls({
+      type: 'response.output_item.done',
+      item: {
+        type: 'function_call',
+        status: 'completed',
+        call_id: 'call_2',
+        name: VOICE_TOOL_CONTROL_WINDOWS,
+        arguments: '{"request":"scroll down"}',
+      },
+    })).toEqual([{
+      callId: 'call_2',
+      name: VOICE_TOOL_CONTROL_WINDOWS,
+      requestText: 'scroll down',
+      rawArguments: '{"request":"scroll down"}',
+    }]);
+
+    expect(extractCompletedFunctionCalls({
+      type: 'conversation.item.done',
+      item: {
+        type: 'function_call',
+        status: 'in_progress',
+        call_id: 'call_incomplete',
+        name: VOICE_TOOL_ASK_JARVIS,
+        arguments: '{"request":"Wait"}',
+      },
+    })).toEqual([]);
+
+    expect(extractCompletedFunctionCalls({
+      type: 'response.done',
+      response: {
+        output: [
+          {
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_3',
+            name: VOICE_TOOL_ASK_JARVIS,
+            arguments: '{"request":"Check mail"}',
+          },
+          {
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_3',
+            name: VOICE_TOOL_ASK_JARVIS,
+            arguments: '{"request":"Check mail"}',
+          },
+        ],
+      },
+    })).toEqual([{
+      callId: 'call_3',
+      name: VOICE_TOOL_ASK_JARVIS,
+      requestText: 'Check mail',
+      rawArguments: '{"request":"Check mail"}',
+    }]);
+  });
+
+  it('omits GA OpenAI input transcription on Realtime, builds MAI transcription session.update cleanly, and omits audio/voice from mutable updates', () => {
+    const initial = buildRealtimeSessionUpdate({
+      language: 'da',
+      windowsControlAvailable: false,
+    }) as { session: { audio: { input: { transcription?: Record<string, unknown> }; output: { voice: string } } } };
+    expect(initial.session.audio.input).not.toHaveProperty('transcription');
+    expect(initial.session.audio.output.voice).toBe(VOICE_OUTPUT_VOICE);
+
+    const maiUpdate = buildMaiTranscriptionSessionUpdate(MAI_TRANSCRIBE_DEPLOYMENT) as {
+      type: string;
+      event_id?: string;
+      session: Record<string, unknown>;
+    };
+    expect(maiUpdate).toMatchObject({
+      type: 'session.update',
+      session: {
+        type: 'transcription',
+        audio: {
+          input: {
+            format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE },
+            transcription: { model: MAI_TRANSCRIBE_DEPLOYMENT, language: null },
+            turn_detection: null,
+            noise_reduction: null,
+          },
+        },
+      },
+    });
+
+    const mutable = buildRealtimeSessionMutableUpdate({
+      language: 'da',
+      windowsControlAvailable: true,
+      proactiveContext: 'Flight moved to 15:10',
+    }) as { type: string; session: Record<string, unknown> };
+    expect(mutable.type).toBe('session.update');
+    expect(mutable.session).not.toHaveProperty('audio');
+    expect(mutable.session).not.toHaveProperty('output_modalities');
+    expect(mutable.session.instructions).toContain('Flight moved to 15:10');
+    expect(mutable.session.instructions).toContain(VOICE_TOOL_CONTROL_WINDOWS);
+    expect((mutable.session.tools as { name: string }[]).map((t) => t.name)).toEqual([
+      VOICE_TOOL_ASK_JARVIS,
+      VOICE_TOOL_CONTROL_WINDOWS,
+    ]);
+
+    const completed = extractCompletedResponseFunctionCalls({
+      type: 'response.done',
+      response: {
+        id: 'resp_multi',
+        status: 'completed',
+        output: [
+          { type: 'function_call', status: 'completed', call_id: 'call_a', name: VOICE_TOOL_ASK_JARVIS, arguments: '{"request":"Agenda"}' },
+          { type: 'function_call', status: 'completed', call_id: 'call_b', name: VOICE_TOOL_CONTROL_WINDOWS, arguments: '{bad json' },
+        ],
+      },
+    });
+    expect(completed.status).toBe('completed');
+    expect(completed.calls).toEqual([
+      { callId: 'call_a', name: VOICE_TOOL_ASK_JARVIS, responseId: 'resp_multi', requestText: 'Agenda', rawArguments: '{"request":"Agenda"}', valid: true },
+      { callId: 'call_b', name: VOICE_TOOL_CONTROL_WINDOWS, responseId: 'resp_multi', valid: false },
+    ]);
+    expect(extractCompletedResponseFunctionCalls({
+      type: 'response.done',
+      response: {
+        id: 'resp_cancelled',
+        status: 'cancelled',
+        output: [
+          { type: 'function_call', status: 'completed', call_id: 'call_c', name: VOICE_TOOL_ASK_JARVIS, arguments: '{"request":"Agenda"}' },
+        ],
+      },
+    }).calls).toEqual([]);
+  });
+
+  it('tracks token usage with GA modality breakdown and deduplicates repeated response IDs', () => {
+    const tracker = new RealtimeUsageTracker();
+    expect(tracker.acceptResponseDone({
+      type: 'response.done',
+      event_id: 'ev1',
+      response: {
+        id: 'resp_1',
+        usage: {
+          input_tokens: 120,
+          output_tokens: 45,
+          input_token_details: {
+            text_tokens: 70,
+            audio_tokens: 50,
+            cached_tokens: 30,
+            cached_tokens_details: { text_tokens: 20, audio_tokens: 10 },
+          },
+          output_token_details: { text_tokens: 15, audio_tokens: 30 },
+        },
+      },
+    })).toEqual({
+      eventId: 'resp_1',
+      inputTokens: 120,
+      outputTokens: 45,
+      breakdown: {
+        textInputTokens: 50,
+        cachedTextInputTokens: 20,
+        audioInputTokens: 40,
+        cachedAudioInputTokens: 10,
+        imageInputTokens: 0,
+        cachedImageInputTokens: 0,
+        textOutputTokens: 15,
+        audioOutputTokens: 30,
+      },
+    });
+    expect(tracker.acceptResponseDone({
+      type: 'response.done',
+      event_id: 'ev1_dup',
+      response: { id: 'resp_1', usage: { input_tokens: 999, output_tokens: 999 } },
+    })).toBeUndefined();
+    expect(tracker.acceptResponseDone({
+      type: 'response.done',
+      event_id: 'ev2',
+      response: { id: 'resp_2', usage: { input_tokens: 80, output_tokens: 25 } },
+    })).toEqual({ eventId: 'resp_2', inputTokens: 80, outputTokens: 25, breakdown: { incomplete: true } });
+    expect(tracker.inputTokens).toBe(200);
+    expect(tracker.outputTokens).toBe(70);
+    expect(tracker.acceptResponseDone({
+      type: 'response.done',
+      event_id: 'ev3',
+      response: { id: 'resp_3', usage: { input_tokens: -1, output_tokens: 0 } },
+    })).toBeUndefined();
+  });
+
+  it.each<{
+    name: string;
+    events: VoiceTerminationEvent[];
+    phase: 'ended' | 'failed';
+    closeCode: 1000 | 1011;
+  }>([
+    {
+      name: 'clean Jarvis acknowledgement',
+      events: [
+        { type: 'end-requested', reason: 'Voice session ended', notifyClient: true },
+        { type: 'finalization-succeeded' },
+        { type: 'ack-sent' },
+      ],
+      phase: 'ended',
+      closeCode: 1000,
+    },
+    {
+      name: 'transport loss',
+      events: [
+        { type: 'failed', closeCode: 1011, reason: 'Browser disconnected', notifyClient: false },
+        { type: 'finalization-succeeded' },
+      ],
+      phase: 'failed',
+      closeCode: 1011,
+    },
+    {
+      name: 'clean end with failed cleanup',
+      events: [
+        { type: 'end-requested', reason: 'Voice session ended', notifyClient: true },
+        { type: 'finalization-failed' },
+      ],
+      phase: 'failed',
+      closeCode: 1011,
+    },
+    {
+      name: 'terminal Jarvis acknowledgement failure',
+      events: [
+        { type: 'end-requested', reason: 'Voice session ended', notifyClient: true },
+        { type: 'finalization-succeeded' },
+        { type: 'ack-failed' },
+      ],
+      phase: 'failed',
+      closeCode: 1011,
+    },
+    {
+      name: 'late failure after acknowledged End',
+      events: [
+        { type: 'end-requested', reason: 'Voice session ended', notifyClient: true },
+        { type: 'finalization-succeeded' },
+        { type: 'ack-sent' },
+        { type: 'failed', closeCode: 1011, reason: 'late failure', notifyClient: true },
+      ],
+      phase: 'ended',
+      closeCode: 1000,
+    },
+    {
+      name: 'late acknowledgement after failure',
+      events: [
+        { type: 'failed', closeCode: 1011, reason: 'transport lost', notifyClient: true },
+        { type: 'finalization-succeeded' },
+        { type: 'ack-sent' },
+      ],
+      phase: 'failed',
+      closeCode: 1011,
+    },
+  ])('enforces terminal ownership for $name', ({ events, phase, closeCode }) => {
+    const termination = new VoiceTerminationStateMachine();
+    const effects = events.map((event) => termination.apply(event));
+    const terminal = effects.filter((effect) =>
+      effect.type === 'close-ended' || effect.type === 'close-failed',
+    );
+
+    expect(termination.phase).toBe(phase);
+    expect(terminal).toHaveLength(1);
+    expect(terminal[0]).toMatchObject({ closeCode });
+    if (phase === 'failed') {
+      expect(effects.some((effect) => effect.type === 'close-ended')).toBe(false);
+    }
+  });
+
+  it('ends a SQL session that resolves after startup was cancelled', async () => {
+    let resolve!: (session: { id: string }) => void;
+    const creation = new Promise<{ id: string }>((done) => { resolve = done; });
+    const controller = new AbortController();
+    let abandoned = false;
+    const ended: string[] = [];
+    const settled = settleVoiceSessionCreation(
+      creation,
+      controller.signal,
+      () => abandoned,
+      () => { throw new Error('cancelled session must not become active'); },
+      async (sessionId) => { ended.push(sessionId); },
+    );
+    abandoned = true;
+    resolve({ id: 'late-7' });
+    await expect(settled).rejects.toThrow('Voice startup was cancelled');
+    expect(ended).toEqual(['late-7']);
+  });
+
+  it('retries thrown or false late-session cleanup results within a fixed bound', async () => {
+    const attempts: number[] = [];
+    await endLateVoiceSession(
+      'late-8',
+      async () => {
+        attempts.push(attempts.length + 1);
+        if (attempts.length === 1) throw new Error('transient');
+        return attempts.length === 3;
+      },
+      async () => undefined,
+    );
+    expect(attempts).toEqual([1, 2, 3]);
+  });
+});

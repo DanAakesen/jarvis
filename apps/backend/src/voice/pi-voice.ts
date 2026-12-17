@@ -19,9 +19,11 @@ export interface PiVoiceTurn {
   /** The stored owner message of this utterance; PI's tools attribute their writes to it. */
   readonly messageId: string;
   readonly sessionId: string;
-  /** Native GPT-Live client-delegation identifier returned with any commentary for this turn. */
+  /** Realtime function call identifier correlated with this voice turn. */
   readonly delegationId?: string;
   readonly proactiveContext?: string | undefined;
+  /** Bounded preceding Voice conversation turns (Dan's actual speech and Jarvis's completed replies) for follow-up continuity. */
+  readonly voiceConversationContext?: string | undefined;
   readonly voiceSurface?: 'carplay';
   readonly windowsOrigin?: WindowsTurnOrigin;
   /** When set, Windows/browser/PC action tools are hard-blocked server-side for this PI turn. */
@@ -62,7 +64,7 @@ export interface PiVoiceTurnsOptions {
   readonly agent: PiVoiceAgent;
   /** Ends with the voice session. */
   readonly signal: AbortSignal;
-  /** Hand a finished sentence to GPT-Live for the matching client delegation. */
+  /** Optional callback for streaming finished sentences (unused when awaiting `run()` for Realtime tool output). */
   readonly speak: (text: string, delegationId?: string) => void;
   /** True while a PI turn is in flight, so the relay keeps the session open and shows that Jarvis is thinking. */
   readonly busy: (active: boolean) => void;
@@ -76,19 +78,27 @@ export interface PiVoiceTurnsOptions {
   readonly now?: () => number;
 }
 
+export interface PiVoiceTurnResult {
+  readonly outcome: PiVoiceTurnLog['outcome'];
+  readonly reply?: string;
+  readonly acknowledged: boolean;
+}
+
 export interface PiVoiceTurns {
-  /** Starts a turn. A turn still in flight is cancelled first: the newest utterance wins. */
+  /** Starts a fire-and-forget turn that speaks via `options.speak`. A turn still in flight is cancelled first. */
   start(turn: PiVoiceTurn): void;
-  /** Stops the turn in flight and says nothing more. Speech never calls this; only the session ending does, as the relay's explicit stop. */
+  /** Runs a turn and returns its verified reply so the Realtime tool handler can send `function_call_output`. */
+  run(turn: PiVoiceTurn): Promise<PiVoiceTurnResult>;
+  /** Stops the turn in flight and says nothing more. */
   cancel(): void;
   /** Primes the shared conversation when the voice session opens, so the first turn does not pay the cold start alone. */
   warm(): void;
 }
 
 /**
- * Every voice turn goes to the one PI agent, in its one long conversation. GPT-Live is only the ears and the voice: this
- * runs the turn, speaks PI's own short note before a tool call (if it wrote one) and then its answer, and says failures
- * plainly. Nothing here answers for PI and nothing falls back to another engine.
+ * Runs Voice turns routed to the PI agent (via the Realtime `ask_jarvis` function) in its shared conversation.
+ * Streams tool activity for client orb feedback, enforces the turn deadline, and reports failures plainly without
+ * falling back to another engine.
  */
 export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
   const now = options.now ?? (() => performance.now());
@@ -96,7 +106,11 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
   let current: AbortController | undefined;
   let running = 0;
 
-  async function run(turn: PiVoiceTurn, controller: AbortController): Promise<void> {
+  async function execute(
+    turn: PiVoiceTurn,
+    controller: AbortController,
+    speakResult: boolean,
+  ): Promise<PiVoiceTurnResult> {
     const requestId = randomUUID();
     const deadlineAt = performance.now() + deadlineMs;
     const deadline = AbortSignal.timeout(deadlineMs);
@@ -148,11 +162,12 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
           ...(turn.windowsOrigin && turn.windowsScreen ? { windowsScreen: turn.windowsScreen } : {}),
           ...(fastPathNote ? { fastPathNote } : {}),
           ...(turn.proactiveContext ? { proactiveContext: turn.proactiveContext } : {}),
+          ...(turn.voiceConversationContext ? { voiceConversationContext: turn.voiceConversationContext } : {}),
           ...(options.tool ? { onToolActivity } : {}),
           onTurnDeadline(text) {
             if (timeoutSpoken || options.signal.aborted || controller.signal.aborted) return;
             timeoutSpoken = true;
-            options.speak(text, turn.delegationId);
+            if (speakResult) options.speak(text, turn.delegationId);
           },
         }, '', signal)) {
           signal.throwIfAborted();
@@ -168,7 +183,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
           if (at >= 0) partial = partial.slice(0, at) + partial.slice(at + note.length);
           if (chunk.type === 'acknowledgment' && !acknowledged && chunk.text.trim() && at >= 0) {
             acknowledged = true;
-            options.speak(chunk.text.trim(), turn.delegationId);
+            if (speakResult) options.speak(chunk.text.trim(), turn.delegationId);
           }
         }
       }
@@ -189,7 +204,9 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     }
     if (outcome === 'ok' && !reply) { outcome = 'failed'; reply = failureCopy.no_reply.voice; }
     // A cancelled or superseded turn says nothing: the session ended, or Dan has already moved on.
-    if (reply && !timeoutSpoken && !options.signal.aborted && !controller.signal.aborted) options.speak(reply, turn.delegationId);
+    if (speakResult && reply && !timeoutSpoken && !options.signal.aborted && !controller.signal.aborted) {
+      options.speak(reply, turn.delegationId);
+    }
     options.log({
       reqId: requestId,
       engine,
@@ -199,26 +216,38 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       transcriptToDoneMs: Math.round(now() - turn.startedAt),
       acknowledged,
     });
+    return {
+      outcome,
+      ...(reply !== undefined ? { reply } : {}),
+      acknowledged,
+    };
+  }
+
+  function launch(turn: PiVoiceTurn, speakResult: boolean): Promise<PiVoiceTurnResult> {
+    current?.abort(superseded);
+    const controller = new AbortController();
+    current = controller;
+    running += 1;
+    options.busy(true);
+    if (turn.windowsActionsBlocked) {
+      blockWindowsActionsForTurn(turn.messageId, turn.windowsActionsBlocked.ownerId, turn.windowsActionsBlocked.reason);
+    } else if (turn.windowsOrigin) {
+      bindWindowsTurn(turn.messageId, turn.windowsOrigin);
+    }
+    return execute(turn, controller, speakResult).finally(() => {
+      if (turn.windowsActionsBlocked || turn.windowsOrigin) releaseWindowsTurn(turn.messageId);
+      running -= 1;
+      if (current === controller) current = undefined;
+      if (running === 0) options.busy(false);
+    });
   }
 
   return {
     start(turn) {
-      current?.abort(superseded);
-      const controller = new AbortController();
-      current = controller;
-      running += 1;
-      options.busy(true);
-      if (turn.windowsActionsBlocked) {
-        blockWindowsActionsForTurn(turn.messageId, turn.windowsActionsBlocked.ownerId, turn.windowsActionsBlocked.reason);
-      } else if (turn.windowsOrigin) {
-        bindWindowsTurn(turn.messageId, turn.windowsOrigin);
-      }
-      void run(turn, controller).catch(() => undefined).finally(() => {
-        if (turn.windowsActionsBlocked || turn.windowsOrigin) releaseWindowsTurn(turn.messageId);
-        running -= 1;
-        if (current === controller) current = undefined;
-        if (running === 0) options.busy(false);
-      });
+      void launch(turn, true).catch(() => undefined);
+    },
+    run(turn) {
+      return launch(turn, false);
     },
     cancel() { current?.abort(); },
     warm() {

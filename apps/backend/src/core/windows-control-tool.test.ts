@@ -1,0 +1,952 @@
+import { randomUUID } from 'node:crypto';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { WorkspaceCommand, WorkspaceSnapshot } from '@jarvis/contracts';
+import { buildApp } from '../app.js';
+import { createPiAuth } from '../auth/pi-credential.js';
+import { loadConfig } from '../config.js';
+import { createLogger } from '../logging.js';
+import { createBrowserAgent, createBrowserAgentModule } from './browser-agent.js';
+import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js';
+import { createConversationModule } from './conversation.js';
+import type { ConversationMessage, ConversationStore } from './conversation-store.js';
+import { coreModule } from './index.js';
+import { createJevReflexClassifier, type ReflexClassifier } from './reflex.js';
+import type { ToolCallRecord, ToolCallStore } from './tool-calls.js';
+import type { RegisteredTool } from './tool-registry.js';
+import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { controlWindowsTool } from './windows-control-tool.js';
+
+const baseConfig = loadConfig({
+  AZURE_TENANT_ID: '11111111-1111-4111-8111-111111111111',
+  AZURE_CLIENT_ID: '22222222-2222-4222-8222-222222222222',
+  AZURE_OWNER_OBJECT_ID: '33333333-3333-4333-8333-333333333333',
+  JARVIS_REQUIRED_SCOPES: 'Jarvis.Access',
+});
+
+const OWNER_ZONE = 'Europe/Copenhagen';
+
+function noul(value: number) {
+  return { type: 'noul' as const, noul: value };
+}
+
+function choice(selected: string, confidence = 0.98) {
+  return { type: 'choice' as const, choice: selected, confidence };
+}
+
+function makeDecisionResponse(
+  body: { questions?: Record<string, { type?: string; criteria?: Record<string, string> }> },
+  overrides: Record<string, unknown>,
+): Record<string, unknown> {
+  const answers: Record<string, unknown> = {
+    addressed: noul(0.99),
+    intent: choice('action', 0.98),
+    target: choice('main_agent', 0.98),
+    needs_confirmation: noul(0.02),
+    whole_request: noul(0.99),
+  };
+  for (const [key, q] of Object.entries(body.questions ?? {})) {
+    if (key in answers) continue;
+    if (q.type === 'noul') {
+      answers[key] = noul(key === 'win_app_single_action' ? 0.98 : 0.02);
+    } else if (q.criteria) {
+      const fallback = 'none' in q.criteria
+        ? 'none'
+        : 'unspecified' in q.criteria
+          ? 'unspecified'
+          : Object.keys(q.criteria)[0]!;
+      answers[key] = choice(fallback, 0.95);
+    }
+  }
+  return { answers: { ...answers, ...overrides } };
+}
+
+describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', () => {
+  const apps: Array<ReturnType<typeof buildApp>> = [];
+  let messageSeq = 900_000;
+
+  afterEach(async () => {
+    await Promise.all(apps.splice(0).map((app) => app.close()));
+  });
+
+  function createHarness(options: {
+    readonly onDecision?: (body: { text?: string; questions?: Record<string, { type?: string; criteria?: Record<string, string> }> }) => Response | Promise<Response>;
+    readonly piStream: (
+      input: ConversationAgentInput,
+      helpers: {
+        readonly callTool: (
+          name: string,
+          payload: Record<string, unknown>,
+          overrides?: { readonly messageId?: string; readonly piHeader?: string | null; readonly useOwnerToken?: boolean },
+        ) => Promise<{ statusCode: number; body: Record<string, unknown> }>;
+        readonly getHistory: () => readonly ConversationMessage[];
+      },
+    ) => AsyncGenerator<string>;
+    readonly extraTools?: readonly RegisteredTool[];
+    readonly onWorkspaceCommand?: (cmd: WorkspaceCommand, ack: () => void, disconnect: () => void) => void;
+    readonly onBrowserFrame?: (frame: Record<string, unknown>) => unknown;
+    readonly onBrowserDecide?: () => Promise<Record<string, unknown>>;
+  }) {
+    const owner = baseConfig.auth.ownerObjectId;
+    const piAuth = createPiAuth(baseConfig.auth.tenantId, 'C'.repeat(43));
+    const messages: ConversationMessage[] = [];
+    const auditRows: ToolCallRecord[] = [];
+    const piInputs: ConversationAgentInput[] = [];
+    const workspaceDispatches: WorkspaceCommand[] = [];
+    const browserDispatches: Array<Record<string, unknown>> = [];
+    let decisionCalls = 0;
+
+    const store = {
+      getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+      addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null; replyToTurnId?: string }) => {
+        const msg: ConversationMessage = {
+          id: String(++messageSeq),
+          sessionId: input.sessionId,
+          role: input.role,
+          text: input.text,
+          model: input.model,
+          at: new Date(),
+          ...(input.replyToTurnId ? { replyToTurnId: input.replyToTurnId } : {}),
+        };
+        messages.push(msg);
+        return msg;
+      },
+      getHistory: async () => ({ messages: [...messages] }),
+      getDanMessagesAfter: async () => [],
+      readRecentUserMessages: async () => [],
+    } as unknown as ConversationStore;
+
+    const reflexClassifier: ReflexClassifier = createJevReflexClassifier(
+      async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+      (async (_url: unknown, init?: RequestInit) => {
+        decisionCalls += 1;
+        const parsed = JSON.parse(String(init?.body)) as { text?: string; questions?: Record<string, { type?: string; criteria?: Record<string, string> }> };
+        if (!options.onDecision) {
+          throw new Error('Decision provider should not have been called');
+        }
+        return options.onDecision(parsed);
+      }) as typeof fetch,
+    );
+
+    const browserAgent = createBrowserAgent(
+      {
+        decide: vi.fn(async () => (
+          options.onBrowserDecide
+            ? (await options.onBrowserDecide()) as { operation: 'done'; confidence: number }
+            : { operation: 'done' as const, confidence: 1 }
+        )),
+      },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) },
+    );
+
+    const appBox: { current?: ReturnType<typeof buildApp> } = {};
+    const piAgent: ConversationAgent = {
+      async *stream(input) {
+        piInputs.push(input);
+        const callTool = async (
+          name: string,
+          payload: Record<string, unknown>,
+          overrides?: { readonly messageId?: string; readonly piHeader?: string | null; readonly useOwnerToken?: boolean },
+        ) => {
+          const headers: Record<string, string> = {
+            authorization: overrides?.useOwnerToken ? 'Bearer a.b.c' : `Bearer ${piAuth.dispatch.token}`,
+            'content-type': 'application/json',
+          };
+          if (overrides?.piHeader !== null) {
+            headers['x-jarvis-pi'] = overrides?.piHeader ?? 'turn';
+          }
+          const msgId = overrides?.messageId ?? input.messageId;
+          if (msgId) headers['x-jarvis-message-id'] = msgId;
+          const res = await appBox.current!.inject({
+            method: 'POST',
+            url: `/tools/${name}`,
+            headers,
+            payload,
+          });
+          return { statusCode: res.statusCode, body: res.json() as Record<string, unknown> };
+        };
+        yield* options.piStream(input, { callTool, getHistory: () => [...messages] });
+      },
+    };
+
+    const app = buildApp(baseConfig, createLogger({ ...baseConfig, logLevel: 'silent' } as unknown as typeof baseConfig), {
+      modules: [
+        coreModule,
+        createConversationModule(),
+        createBrowserAgentModule(browserAgent),
+        ...(options.extraTools?.length
+          ? [{ id: 'test-extra', tools: [...options.extraTools], registerRoutes: async () => {} }]
+          : []),
+      ],
+      auth: async () => ({ objectId: owner, tenantId: baseConfig.auth.tenantId, displayName: 'Dan' }),
+      piAuth,
+      conversationStore: store,
+      piAgent,
+      reflexClassifier,
+      ownerTimeZone: OWNER_ZONE,
+      toolCallStore: { record: async (row: ToolCallRecord) => { auditRows.push(row); } } as unknown as ToolCallStore,
+    });
+    appBox.current = app;
+    apps.push(app);
+
+    const lease = randomUUID();
+    const tabId = `web-${randomUUID()}`;
+    const grant = randomUUID();
+    const conn = app.workspaceCommands.connect(owner, (event, data) => {
+      if (event === 'workspace-command' && data && typeof data === 'object' && 'command' in data) {
+        const cmd = (data as { command: WorkspaceCommand }).command;
+        workspaceDispatches.push(cmd);
+        const ack = () => app.workspaceCommands.acknowledge(owner, conn.sessionId, cmd.commandId, true);
+        if (options.onWorkspaceCommand) {
+          setImmediate(() => options.onWorkspaceCommand!(cmd, ack, () => conn.close()));
+        } else {
+          setImmediate(ack);
+        }
+      }
+      return true;
+    }, false, lease);
+    app.workspaceCommands.windowsBrowser.connect(owner, conn.sessionId, (frame) => {
+      if (frame.kind !== 'cancel') {
+        const recordFrame = frame as unknown as Record<string, unknown>;
+        browserDispatches.push(recordFrame);
+        setImmediate(() =>
+          app.workspaceCommands.windowsBrowser.receipt(
+            owner,
+            conn.sessionId,
+            frame.id,
+            frame.tabId,
+            true,
+            options.onBrowserFrame
+              ? options.onBrowserFrame(recordFrame)
+              : frame.kind === 'open'
+                ? { tabId: frame.tabId }
+                : frame.kind === 'act'
+                  ? { acted: true, action: frame.input.action }
+                  : {
+                      tabId: frame.tabId,
+                      snapshotId: randomUUID(),
+                      title: 'YouTube',
+                      url: 'https://www.youtube.com/',
+                      elements: [{ index: 0, role: 'link', name: 'Home', value: '' }],
+                    },
+          ),
+        );
+      }
+      return true;
+    });
+
+    const publishV2Snapshot = (overrides?: Partial<WorkspaceSnapshot>) => {
+      const updated = app.workspaceCommands.updateSnapshot(
+        owner,
+        conn.sessionId,
+        {
+          device: { kind: 'desktop' },
+          view: { page: 'home' },
+          windows: [{ viewId: tabId, title: 'Home', state: 'open' }],
+          contextPanelOpen: false,
+          controlContext: {
+            version: 2,
+            revision: 'rev-home-1',
+            surface: 'home',
+            targets: [
+              {
+                ref: 'sw_focus',
+                label: 'Focus mode',
+                actions: ['enable', 'disable'],
+                checked: false,
+              },
+            ],
+            recent: [],
+          },
+          ...overrides,
+        } as WorkspaceSnapshot,
+        lease,
+      );
+      expect(updated).toBe(true);
+    };
+
+    const sendChat = async (
+      text: string,
+      opts?: {
+        readonly windows?: boolean;
+        readonly sharedTab?: boolean;
+        readonly overrideGrant?: string;
+        readonly sessionId?: string;
+      },
+    ) => {
+      const useWindows = opts?.windows ?? true;
+      const body: Record<string, unknown> = { text };
+      if (useWindows) {
+        body.windowsOrigin = {
+          sessionId: conn.sessionId,
+          surface: opts?.sharedTab ? 'browser' : 'desktop',
+          ...(opts?.sharedTab ? { tabId } : {}),
+        };
+        if (opts?.sharedTab) {
+          body.sharedScreenContext = {
+            screenDescription: 'Shared DR.dk tab',
+            windowsTab: { id: tabId, grant: opts.overrideGrant ?? grant },
+          };
+        }
+      }
+      return app.inject({
+        method: 'POST',
+        url: `/conversation/sessions/${opts?.sessionId ?? '101'}/turns`,
+        headers: { authorization: 'Bearer a.b.c' },
+        payload: body,
+      });
+    };
+
+    return {
+      app,
+      conn,
+      lease,
+      tabId,
+      grant,
+      messages,
+      auditRows,
+      piInputs,
+      workspaceDispatches,
+      browserDispatches,
+      getDecisionCalls: () => decisionCalls,
+      publishV2Snapshot,
+      sendChat,
+    };
+  }
+
+  it('routes ordinary Chat on Windows and non-Windows directly to PI (0 Decision calls) while preserving device context, ordinary PI tools, and approvals', async () => {
+    const weatherCalls: Array<Record<string, unknown>> = [];
+    const approvalCalls: Array<Record<string, unknown>> = [];
+    const weatherTool: RegisteredTool = {
+      name: 'weather',
+      moduleId: 'core',
+      description: 'Check weather',
+      inputSchema: { type: 'object', properties: { city: { type: 'string' }, report: { type: 'boolean' } } },
+      execute: async (input) => {
+        weatherCalls.push(input as Record<string, unknown>);
+        return { summary: '14 C and clear' };
+      },
+    };
+    const sendNoteTool: RegisteredTool = {
+      name: 'send_draft',
+      moduleId: 'comms',
+      description: 'Approval-gated draft send',
+      inputSchema: { type: 'object', properties: { confirmed: { type: 'boolean' } } },
+      execute: async (input) => {
+        approvalCalls.push(input as Record<string, unknown>);
+        const confirmed = (input as { confirmed?: boolean }).confirmed === true;
+        return confirmed ? { ok: true, sent: true } : { ok: false, needsApproval: true };
+      },
+    };
+
+    const toolResults: Array<Record<string, unknown>> = [];
+    const h = createHarness({
+      extraTools: [weatherTool, sendNoteTool],
+      async *piStream(input, { callTool }) {
+        const w = await callTool('weather', { city: 'Copenhagen', report: false });
+        toolResults.push(w.body);
+        const a = await callTool('send_draft', { confirmed: false });
+        toolResults.push(a.body);
+        yield `Answered directly for ${input.text}`;
+      },
+    });
+    h.publishV2Snapshot();
+
+    // 1. Ordinary Windows Chat with shared browser tab -> 0 Decision calls, 1 PI call, full context & tools preserved.
+    const winRes = await h.sendChat('What is the weather in Copenhagen?', { windows: true, sharedTab: true });
+    expect(winRes.statusCode).toBe(200);
+    expect(h.getDecisionCalls()).toBe(0);
+    expect(h.piInputs).toHaveLength(1);
+    expect(h.piInputs[0]).toMatchObject({
+      windowsSurface: 'browser',
+      windowsTabShared: true,
+    });
+    expect(h.piInputs[0]?.windowsScreen).toBeTruthy();
+    expect(weatherCalls).toHaveLength(1);
+    expect(approvalCalls).toEqual([{ confirmed: false }]);
+    expect(toolResults[1]).toMatchObject({ outcome: 'ok', result: { ok: false, needsApproval: true } });
+
+    // 2. Ordinary non-Windows (iPhone) Chat -> 0 Decision calls, 1 more PI call, no Windows surface.
+    const phoneRes = await h.sendChat('Summarize my afternoon', { windows: false });
+    expect(phoneRes.statusCode).toBe(200);
+    expect(h.getDecisionCalls()).toBe(0);
+    expect(h.piInputs).toHaveLength(2);
+    expect(h.piInputs[1]?.windowsSurface).toBeUndefined();
+    expect(h.workspaceDispatches).toHaveLength(0);
+  });
+
+  it('executes bound Windows v2 Home control via explicit control_windows once, replays duplicates without re-dispatching, and fails closed on non-Windows/unbound/wake', async () => {
+    const controlCalls: Array<Record<string, unknown>> = [];
+    const h = createHarness({
+      onDecision: (body) =>
+        new Response(
+          JSON.stringify(
+            makeDecisionResponse(body, {
+              target: choice('main_agent', 0.99),
+              win_app_route: choice('control', 0.99),
+              win_app_control_target: choice('t_0', 0.99),
+              win_app_control_action: choice('enable', 0.99),
+            }),
+          ),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      async *piStream(input, { callTool }) {
+        const first = await callTool('control_windows', { request: input.text });
+        controlCalls.push(first.body);
+        if (input.windowsSurface) {
+          // Simulate duplicate PI retry on the same messageId: must replay without calling Decision or dispatching again.
+          const duplicate = await callTool('control_windows', { request: input.text });
+          controlCalls.push(duplicate.body);
+        }
+        yield 'Handled.';
+      },
+    });
+    h.publishV2Snapshot();
+
+    // 1. Bound Windows desktop v2 Home turn -> Decision=1, dispatch=1; duplicate call replays with alreadyExecuted: true.
+    const winRes = await h.sendChat('Turn on Focus mode', { windows: true, sharedTab: false });
+    expect(winRes.statusCode).toBe(200);
+    expect(h.getDecisionCalls()).toBe(1);
+    expect(controlCalls[0]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      result: expect.objectContaining({ ok: true, status: 'completed', dispatched: true }),
+    });
+    expect(h.workspaceDispatches).toHaveLength(1);
+    expect(h.workspaceDispatches[0]).toMatchObject({
+      operation: 'control',
+      ref: 'sw_focus',
+      action: 'enable',
+    });
+    expect(controlCalls[1]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      result: expect.objectContaining({ ok: true, dispatched: false, alreadyExecuted: true }),
+    });
+    // Audit row must redact raw user text.
+    const controlAudit = h.auditRows.find((r) => r.tool === 'control_windows');
+    expect(controlAudit?.arguments).toEqual({ redacted: true });
+    expect(JSON.stringify(controlAudit)).not.toContain('Turn on Focus mode');
+
+    // 2. Non-Windows Chat turn -> fail-closed refusal, Decision still 1 (+0), dispatches still 1 (+0).
+    const nonWinRes = await h.sendChat('Turn on Focus mode', { windows: false });
+    expect(nonWinRes.statusCode).toBe(200);
+    expect(h.getDecisionCalls()).toBe(1);
+    expect(h.workspaceDispatches).toHaveLength(1);
+    expect(controlCalls[2]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'refused',
+      result: { refused: expect.stringMatching(/authenticated connected Windows session/u) },
+    });
+
+    // 3. Wake refusal contract declared on controlWindowsTool.
+    expect(controlWindowsTool.wakeRefusal?.()).toMatch(/authenticated interactive Windows conversation/u);
+  });
+
+  it('rejects stale/mismatched shared-browser grant on control_windows and keeps ordinary /steer at 0 Decision calls', async () => {
+    let releaseTurn: (() => void) | undefined;
+    let turnStarted: (() => void) | undefined;
+    const startedPromise = new Promise<void>((resolve) => { turnStarted = resolve; });
+    const controlCalls: Array<Record<string, unknown>> = [];
+
+    const h = createHarness({
+      onDecision: (body) => {
+        const ytChoice = Object.keys(body.questions?.target?.criteria ?? {}).find((k) => k.toLowerCase().includes('youtube'))
+          ?? 'browser_open_youtube';
+        return new Response(
+          JSON.stringify(
+            makeDecisionResponse(body, {
+              target: choice(ytChoice, 0.99),
+            }),
+          ),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+      async *piStream(input, { callTool }) {
+        if (input.text === 'Long running reply') {
+          turnStarted?.();
+          await new Promise<void>((resolve) => { releaseTurn = resolve; });
+          yield 'Finished initial reply.';
+          return;
+        }
+        if (input.text === 'Open YouTube on stale tab' || input.text === 'Open YouTube on shared tab') {
+          const res = await callTool('control_windows', { request: input.text });
+          controlCalls.push(res.body);
+        }
+        yield `PI replied to ${input.text}`;
+      },
+    });
+    h.publishV2Snapshot();
+
+    // 1. Ordinary /steer while a bound Windows Chat turn is active invokes 0 Decision calls.
+    const pendingTurn = h.sendChat('Long running reply', { windows: true, sharedTab: true });
+    await startedPromise;
+    const steerRes = await h.app.inject({
+      method: 'POST',
+      url: '/conversation/sessions/101/steer',
+      headers: { authorization: 'Bearer a.b.c' },
+      payload: { text: 'Also mention tomorrow morning' },
+    });
+    expect(steerRes.statusCode).toBe(202);
+    expect(h.getDecisionCalls()).toBe(0);
+    releaseTurn?.();
+    const completedTurn = await pendingTurn;
+    expect(completedTurn.statusCode).toBe(200);
+    expect(h.getDecisionCalls()).toBe(0);
+    expect(h.piInputs.map((i) => i.text)).toEqual(['Long running reply', 'Also mention tomorrow morning']);
+
+    // 2. Revoked/stale shared-browser grant: browser_open refused before dispatch with 0 frames sent.
+    const revokedGrant = randomUUID();
+    h.app.workspaceCommands.windowsBrowser.revokeGrant(revokedGrant);
+    const staleRes = await h.sendChat('Open YouTube on stale tab', {
+      windows: true,
+      sharedTab: true,
+      overrideGrant: revokedGrant,
+    });
+    expect(staleRes.statusCode).toBe(200);
+    expect(h.browserDispatches.filter((d) => d.grant === revokedGrant)).toHaveLength(0);
+    expect(controlCalls).toHaveLength(1);
+    expect(controlCalls[0]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      result: {
+        ok: false,
+        status: 'refused',
+        dispatched: false,
+      },
+    });
+
+    // 3. Valid shared-browser grant executes through control_windows with exact grant and receipt.
+    const okRes = await h.sendChat('Open YouTube on shared tab', {
+      windows: true,
+      sharedTab: true,
+    });
+    expect(okRes.statusCode).toBe(200);
+    expect(
+      h.browserDispatches.filter((d) => d.kind === 'open' && d.grant === h.grant),
+    ).toHaveLength(1);
+    expect(controlCalls[1]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      result: {
+        ok: true,
+        status: 'completed',
+        dispatched: true,
+      },
+    });
+  });
+
+  it('preserves EN and DA multi-turn conversation context and enforces exactly-once tool outcome on follow-ups', async () => {
+    const seenHistoryCounts: number[] = [];
+    const controlOutcomes: Array<Record<string, unknown>> = [];
+    const weatherTool: RegisteredTool = {
+      name: 'weather',
+      moduleId: 'core',
+      description: 'Check weather',
+      inputSchema: { type: 'object', properties: { city: { type: 'string' }, report: { type: 'boolean' } } },
+      execute: async () => ({ summary: '16 grader, let skyet' }),
+    };
+
+    const h = createHarness({
+      extraTools: [weatherTool],
+      onDecision: (body) => {
+        const criteriaEntries = Object.entries(body.questions?.target?.criteria ?? {});
+        const navChoice = criteriaEntries.find(([, desc]) => desc.toLowerCase().includes('notes page'))?.[0]
+          ?? Object.keys(body.questions?.target?.criteria ?? {}).find((k) => k.toLowerCase().includes('notes'))
+          ?? 'main_agent';
+        return new Response(
+          JSON.stringify(
+            makeDecisionResponse(body, {
+              target: choice(navChoice, 0.99),
+              win_app_route: choice('noncommand', 0.99),
+            }),
+          ),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+      async *piStream(input, { callTool, getHistory }) {
+        seenHistoryCounts.push(getHistory().length);
+        if (input.text === 'Hvad er vejret i København?') {
+          const w = await callTool('weather', { city: 'København', report: false });
+          expect(w.body).toMatchObject({ tool: 'weather', outcome: 'ok' });
+          yield '16 grader og let skyet i København.';
+          return;
+        }
+        if (input.text === 'Skift til noter') {
+          const first = await callTool('control_windows', { request: 'Open Notes' });
+          const second = await callTool('control_windows', { request: 'Open Notes' });
+          controlOutcomes.push(first.body, second.body);
+          yield 'Skiftede til Noter.';
+          return;
+        }
+        yield `Svar på: ${input.text}`;
+      },
+    });
+    h.publishV2Snapshot({ controlContext: undefined });
+
+    // EN Turn 1 + EN follow-up -> both go directly to PI with growing history, 0 Decision calls.
+    expect((await h.sendChat('How are my meetings today?', { sessionId: '202' })).statusCode).toBe(200);
+    expect((await h.sendChat('What about tomorrow?', { sessionId: '202' })).statusCode).toBe(200);
+    expect(h.getDecisionCalls()).toBe(0);
+
+    // DA Turn 3 -> ordinary Danish weather question -> PI tool runs, 0 Decision calls.
+    expect((await h.sendChat('Hvad er vejret i København?', { sessionId: '202' })).statusCode).toBe(200);
+    expect(h.getDecisionCalls()).toBe(0);
+
+    // DA Turn 4 -> explicit control_windows follow-up with retry -> Decision=1, dispatch=1 (exactly once).
+    expect((await h.sendChat('Skift til noter', { sessionId: '202' })).statusCode).toBe(200);
+    expect(h.getDecisionCalls()).toBe(1);
+    expect(h.workspaceDispatches).toHaveLength(1);
+    expect(h.workspaceDispatches[0]).toMatchObject({ operation: 'navigate', page: 'notes' });
+    expect(controlOutcomes[0]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      result: expect.objectContaining({ ok: true, dispatched: true }),
+    });
+    expect(controlOutcomes[1]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      result: expect.objectContaining({ ok: true, dispatched: false, alreadyExecuted: true }),
+    });
+    // Each turn saw the prior conversation turns in history (1, 3, 5, 7 messages including the new owner turn).
+    expect(seenHistoryCounts).toEqual([1, 3, 5, 7]);
+    expect(h.piInputs).toHaveLength(4);
+  });
+
+  it('preserves unverified status, reply, and uncertainty on webOpenTerminal and browserSharedTerminal replay and refuses unrelated second requests on the same messageId', async () => {
+    // 1. webOpenTerminal returns unverified (outcome: 'ok' after acknowledged open landing on sign-in page).
+    const webOpenCalls: Array<Record<string, unknown>> = [];
+    const webHarness = createHarness({
+      onDecision: (body) => {
+        const ytChoice = Object.keys(body.questions?.target?.criteria ?? {}).find((k) => k.toLowerCase().includes('youtube'))
+          ?? 'open_web_youtube';
+        return new Response(
+          JSON.stringify(makeDecisionResponse(body, { target: choice(ytChoice, 0.99) })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+      onBrowserFrame: (frame) => (
+        frame.kind === 'open'
+          ? { tabId: frame.tabId }
+          : {
+              tabId: frame.tabId,
+              snapshotId: randomUUID(),
+              title: 'Sign in - Google Accounts',
+              url: 'https://accounts.google.com/ServiceLogin',
+              elements: [{ index: 0, role: 'textbox', name: 'Email or phone', value: '' }],
+            }
+      ),
+      async *piStream(input, { callTool }) {
+        const first = await callTool('control_windows', { request: input.text });
+        const browserCountAfterFirst = webHarness.browserDispatches.length;
+        const workspaceCountAfterFirst = webHarness.workspaceDispatches.length;
+        const sameRetry = await callTool('control_windows', { request: `  ${input.text.toLowerCase()}  ` });
+        const unrelatedSecond = await callTool('control_windows', { request: 'Open Notes' });
+        expect(webHarness.browserDispatches).toHaveLength(browserCountAfterFirst);
+        expect(webHarness.workspaceDispatches).toHaveLength(workspaceCountAfterFirst);
+        webOpenCalls.push(first.body, sameRetry.body, unrelatedSecond.body);
+        yield 'Checked.';
+      },
+    });
+    webHarness.publishV2Snapshot();
+
+    const webRes = await webHarness.sendChat('Open YouTube', { windows: true, sharedTab: true });
+    expect(webRes.statusCode).toBe(200);
+    expect(webHarness.getDecisionCalls()).toBe(1);
+    expect(webHarness.browserDispatches.filter((d) => d.kind === 'open')).toHaveLength(1);
+    expect(webHarness.workspaceDispatches.filter((d) => d.operation === 'navigate')).toHaveLength(0);
+    expect(webOpenCalls[0]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      confirmation: 'Opened YouTube, showing a sign-in page.',
+      result: expect.objectContaining({
+        ok: false,
+        status: 'unverified',
+        outcomeUnknown: true,
+        dispatched: true,
+        message: 'Opened YouTube, showing a sign-in page.',
+      }),
+    });
+    // Same-request replay must preserve unverified status, reply, result, and uncertainty without redispatching.
+    expect(webOpenCalls[1]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      confirmation: 'Opened YouTube, showing a sign-in page.',
+      result: expect.objectContaining({
+        ok: false,
+        status: 'unverified',
+        outcomeUnknown: true,
+        dispatched: false,
+        alreadyExecuted: true,
+        replayed: true,
+        message: 'Opened YouTube, showing a sign-in page.',
+        result: expect.objectContaining({ status: 'unverified', navigated: true, interstitial: 'login' }),
+      }),
+    });
+    // Unrelated second request on the same messageId must be refused, never converted to success.
+    expect(webOpenCalls[2]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      result: expect.objectContaining({
+        ok: false,
+        status: 'refused',
+        reason: 'different_request_same_turn',
+        dispatched: false,
+        alreadyExecuted: true,
+        replayed: false,
+        previousStatus: 'unverified',
+      }),
+    });
+    expect((webOpenCalls[2]!.result as Record<string, unknown>).outcomeUnknown).toBeUndefined();
+    // Exactly one inner browser open receipt recorded (no duplicate receipt on replay).
+    expect(webHarness.auditRows.filter((r) => r.tool === 'browser_do')).toHaveLength(1);
+
+    // 2. browserSharedTerminal returns unverified (outcome: 'ok' after acknowledged scroll without scroll telemetry).
+    const sharedCalls: Array<Record<string, unknown>> = [];
+    let decideStep = 0;
+    const sharedHarness = createHarness({
+      onDecision: (body) =>
+        new Response(
+          JSON.stringify(makeDecisionResponse(body, { target: choice('browser_shared_page', 0.99) })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      onBrowserDecide: async () => {
+        decideStep += 1;
+        return decideStep === 1
+          ? { operation: 'scroll_down', confidence: 0.96, completesGoal: true }
+          : { operation: 'done', confidence: 0.99 };
+      },
+      onBrowserFrame: (frame) => (
+        frame.kind === 'act'
+          ? { acted: true, action: 'scroll' }
+          : {
+              tabId: frame.tabId,
+              snapshotId: randomUUID(),
+              title: 'DR Nyheder',
+              url: 'https://www.dr.dk/',
+              elements: [{ index: 0, role: 'link', name: 'Forside', value: '' }],
+            }
+      ),
+      async *piStream(input, { callTool }) {
+        const first = await callTool('control_windows', { request: input.text });
+        const actCountAfterFirst = sharedHarness.browserDispatches.filter((d) => d.kind === 'act').length;
+        const sameRetry = await callTool('control_windows', { request: input.text });
+        expect(sharedHarness.browserDispatches.filter((d) => d.kind === 'act')).toHaveLength(actCountAfterFirst);
+        sharedCalls.push(first.body, sameRetry.body);
+        yield 'Scrolled.';
+      },
+    });
+    sharedHarness.publishV2Snapshot({ controlContext: undefined });
+
+    const sharedRes = await sharedHarness.sendChat('Scroll down', { windows: true, sharedTab: true });
+    expect(sharedRes.statusCode).toBe(200);
+    expect(sharedHarness.getDecisionCalls()).toBe(1);
+    expect(sharedHarness.browserDispatches.filter((d) => d.kind === 'act')).toHaveLength(1);
+    expect(sharedCalls[0]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      confirmation: 'Sent scroll down.',
+      result: expect.objectContaining({
+        ok: false,
+        status: 'unverified',
+        outcomeUnknown: true,
+        dispatched: true,
+        message: 'Sent scroll down.',
+      }),
+    });
+    expect(sharedCalls[1]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      confirmation: 'Sent scroll down.',
+      result: expect.objectContaining({
+        ok: false,
+        status: 'unverified',
+        outcomeUnknown: true,
+        dispatched: false,
+        alreadyExecuted: true,
+        replayed: true,
+        message: 'Sent scroll down.',
+        result: expect.objectContaining({ status: 'unverified', actionOutcome: 'scroll_down_unverified', acted: true }),
+      }),
+    });
+    expect(sharedHarness.auditRows.filter((r) => r.tool === 'browser_do')).toHaveLength(1);
+
+    // 3. Even after a completed action on messageId, an unrelated second request is refused rather than returning success.
+    const completedCalls: Array<Record<string, unknown>> = [];
+    const completedHarness = createHarness({
+      onDecision: (body) =>
+        new Response(
+          JSON.stringify(
+            makeDecisionResponse(body, {
+              target: choice('main_agent', 0.99),
+              win_app_route: choice('control', 0.99),
+              win_app_control_target: choice('t_0', 0.99),
+              win_app_control_action: choice('enable', 0.99),
+            }),
+          ),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      async *piStream(input, { callTool }) {
+        const first = await callTool('control_windows', { request: input.text });
+        const unrelated = await callTool('control_windows', { request: 'Open Calendar' });
+        completedCalls.push(first.body, unrelated.body);
+        yield 'Done.';
+      },
+    });
+    completedHarness.publishV2Snapshot();
+
+    const completedRes = await completedHarness.sendChat('Turn on Focus mode', { windows: true, sharedTab: false });
+    expect(completedRes.statusCode).toBe(200);
+    expect(completedHarness.getDecisionCalls()).toBe(1);
+    expect(completedHarness.workspaceDispatches).toHaveLength(1);
+    expect(completedCalls[0]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      result: expect.objectContaining({ ok: true, status: 'completed', dispatched: true }),
+    });
+    expect(completedCalls[1]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      result: expect.objectContaining({
+        ok: false,
+        status: 'refused',
+        reason: 'different_request_same_turn',
+        dispatched: false,
+        alreadyExecuted: true,
+        replayed: false,
+        previousStatus: 'completed',
+      }),
+    });
+  });
+
+  it('keeps flight settled as unknown/doNotRetry on post-dispatch failure and preserves settled receipts on late abort', async () => {
+    // 1. Post-dispatch workspace disconnect must NOT clear the turn flight or allow replay/redispatch.
+    const disconnectCalls: Array<Record<string, unknown>> = [];
+    const disconnectHarness = createHarness({
+      onDecision: (body) =>
+        new Response(
+          JSON.stringify(
+            makeDecisionResponse(body, {
+              target: choice('main_agent', 0.99),
+              win_app_route: choice('control', 0.99),
+              win_app_control_target: choice('t_0', 0.99),
+              win_app_control_action: choice('enable', 0.99),
+            }),
+          ),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      onWorkspaceCommand: (_cmd, _ack, disconnect) => {
+        disconnect();
+      },
+      async *piStream(input, { callTool }) {
+        const first = await callTool('control_windows', { request: input.text });
+        const retry = await callTool('control_windows', { request: input.text });
+        disconnectCalls.push(first.body, retry.body);
+        yield 'Checked.';
+      },
+    });
+    disconnectHarness.publishV2Snapshot();
+
+    const disconnectRes = await disconnectHarness.sendChat('Turn on Focus mode', { windows: true, sharedTab: false });
+    expect(disconnectRes.statusCode).toBe(200);
+    expect(disconnectHarness.getDecisionCalls()).toBe(1);
+    expect(disconnectHarness.workspaceDispatches).toHaveLength(1);
+    expect(disconnectCalls[0]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'error',
+      result: expect.objectContaining({
+        outcomeUnknown: true,
+      }),
+    });
+    expect(disconnectCalls[1]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      result: expect.objectContaining({
+        ok: false,
+        status: 'unverified',
+        outcomeUnknown: true,
+        uncertainEffect: true,
+        doNotRetry: true,
+        dispatched: false,
+        alreadyExecuted: true,
+        replayed: true,
+      }),
+    });
+
+    // 2. Late abort after action settlement must return the settled receipt instead of discarding it as AbortError.
+    const abortController = new AbortController();
+    let settledReceipt: unknown;
+    let replayedReceipt: unknown;
+    let piError: unknown;
+    const abortHarness = createHarness({
+      onDecision: (body) =>
+        new Response(
+          JSON.stringify(
+            makeDecisionResponse(body, {
+              target: choice('main_agent', 0.99),
+              win_app_route: choice('control', 0.99),
+              win_app_control_target: choice('t_0', 0.99),
+              win_app_control_action: choice('enable', 0.99),
+            }),
+          ),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      onWorkspaceCommand: (_cmd, ack) => {
+        ack();
+        abortController.abort();
+      },
+      async *piStream(input, { getHistory }) {
+        try {
+          const msgId = [...getHistory()].reverse().find((m) => m.role === 'dan')?.id;
+          expect(msgId).toBeDefined();
+          const origin: WindowsTurnOrigin = {
+            ownerId: baseConfig.auth.ownerObjectId,
+            clientId: abortHarness.lease,
+            surface: 'desktop',
+          };
+          const toolReq = {
+            jarvisPi: 'turn',
+            headers: { 'x-jarvis-message-id': msgId! },
+            server: abortHarness.app,
+          } as never;
+          settledReceipt = await windowsTurn.run(origin, () =>
+            controlWindowsTool.execute(
+              { request: input.text },
+              toolReq,
+              abortController.signal,
+            ),
+          );
+          replayedReceipt = await windowsTurn.run(origin, () =>
+            controlWindowsTool.execute(
+              { request: input.text },
+              toolReq,
+              new AbortController().signal,
+            ),
+          );
+        } catch (err) {
+          piError = err;
+        }
+        yield 'Done.';
+      },
+    });
+    abortHarness.publishV2Snapshot();
+
+    const abortRes = await abortHarness.sendChat('Turn on Focus mode', { windows: true, sharedTab: false });
+    expect(abortRes.statusCode).toBe(200);
+    expect(piError).toBeUndefined();
+    expect(abortController.signal.aborted).toBe(true);
+    expect(settledReceipt).toMatchObject({
+      ok: true,
+      status: 'completed',
+      dispatched: true,
+    });
+    expect(replayedReceipt).toMatchObject({
+      ok: true,
+      status: 'completed',
+      dispatched: false,
+      alreadyExecuted: true,
+      replayed: true,
+    });
+    expect(abortHarness.getDecisionCalls()).toBe(1);
+    expect(abortHarness.workspaceDispatches).toHaveLength(1);
+  });
+});

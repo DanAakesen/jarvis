@@ -30,14 +30,19 @@ describe('PI definition', () => {
 describe('PI instructions', () => {
   const instructions = readFileSync(new URL('../../../../agents/pi/instructions.md', import.meta.url), 'utf8');
 
-  it('seeds the live voice front end to delegate display requests and repeat visuals', () => {
+  it('defines the GA GPT-Realtime 2.1 voice deployment and guidance for visuals and repeat requests', () => {
     const voice = JSON.parse(readFileSync(new URL('../../../../agents/pi/voice-definition.json', import.meta.url), 'utf8')) as {
-      delegation: { type: string }; instructionsFile: string;
+      deploymentName: string; model: string; modelVersion: string; instructionsFile: string;
+      audio: { format: { type: string; rate: number }; output: { voice: string } };
     };
-    expect(voice.delegation.type).toBe('client');
+    expect(voice.deploymentName).toBe('gpt-realtime-2.1');
+    expect(voice.model).toBe('gpt-realtime-2.1');
+    expect(voice.modelVersion).toBe('2026-07-07');
+    expect(voice.audio).toEqual({ format: { type: 'audio/pcm', rate: 24000 }, output: { voice: 'marin' } });
     const seed = readFileSync(new URL('../../../../agents/pi/' + voice.instructionsFile, import.meta.url), 'utf8');
-    expect(seed).toContain('delegate requests to show, draw or make an on-screen visual');
-    expect(seed).toContain('Delegate follow-ups such as “one more”');
+    expect(seed).toContain('ask_jarvis');
+    expect(seed).toContain('requests to show, draw or make an on-screen visual');
+    expect(seed).toContain('follow-ups such as “one more”');
     expect(seed).toContain('in words calls for a spoken description');
   });
 
