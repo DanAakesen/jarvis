@@ -14,7 +14,7 @@ import type {
   AppearancePreferences, CalendarSettings, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, TimeoutSettings,
 } from '@jarvis/contracts';
 import { PiSettingsError } from '../pi/settings.js';
-import { recordWorkMirrorDefaultsWithoutBackfill, validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
+import { planWorkMirrorDefaultsWithoutBackfill, validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
 import {
   defaultRoleModels, fallbackModelCatalogue, isCompatibleVoiceDeployment, isDecisionDeployment, isRoleModelSupported,
   isTranscriptionDeployment, modelsForRole, readCatalogueWithCodex, realtimeVoiceModels, reasoningForModel,
@@ -150,9 +150,12 @@ type ClearableAppearanceKey = typeof clearableAppearanceKeys[number];
 export type LegacyAppearance = Pick<Settings['appearance'], 'app-icon' | 'opening-screen' | 'background-motion'>;
 export interface SettingsStore {
   read(area?: 'appearance'): Promise<Record<string, unknown>>;
-  write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[], profileChange?: ProfileChange): Promise<void>;
+  /** `internalWrites` commit in the same transaction as the settings, so a crash cannot leave one without the other. */
+  write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[], profileChange?: ProfileChange, internalWrites?: readonly InternalSettingWrite[]): Promise<void>;
   readInternal?(key: string): Promise<string | undefined>;
   writeInternal?(key: string, value: string): Promise<void>;
+  /** Transactional compare-and-set on the stored raw value; `expected` undefined means the key must be absent. */
+  compareAndWriteInternal?(key: string, expected: string | undefined, value: string): Promise<InternalCompareResult>;
   readProfileHistory?(): Promise<ProfileHistoryEntry[]>;
   readXUsage?(month: string): Promise<{ id: string; postReads: number; estimatedUsd: number }[]>;
 }
@@ -161,6 +164,13 @@ export interface ProfileChange { readonly changedBy: 'owner' | 'pi_turn' | 'refl
 export interface ProfileHistoryEntry { readonly field: 'soul' | 'about_me'; readonly revision: number; readonly content: string; readonly changedBy: string; readonly sourceMessageId: string | null; readonly sourceMessageIds: readonly string[]; readonly changedAt: string }
 
 export class XWatchlistConflict extends Error {}
+
+export type InternalCompareResult = { readonly ok: true } | { readonly ok: false; readonly current: string | undefined };
+/** With `expected` set (null: key must be absent) the write commits only if the stored raw value still matches. */
+export interface InternalSettingWrite { readonly key: string; readonly value: string; readonly expected?: string | null }
+export class InternalSettingConflict extends Error {
+  constructor(readonly key: string) { super('An internal setting changed concurrently.'); }
+}
 
 export function publishSettingsChanged(app: Pick<FastifyInstance, 'nowEventHub'>): void {
   app.nowEventHub.publish({ type: 'settings_changed' });
@@ -1643,15 +1653,15 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     const embeddingModelChanged = patch.roles?.embedding?.model !== undefined &&
       patch.roles.embedding.model !== current.roles.embedding.model;
     try {
-      await app.settingsStore.write(patch, body.initializeAppearance, normalizeXWatches(body.expectedXWatches) ?? undefined);
+      const internalWrites = patch.calendar?.workMirrorEmail !== undefined
+        // Saving calendar defaults via PATCH /settings applies only to future event creates/edits
+        // and never triggers retroactive work; the settled marker commits with the address.
+        ? planWorkMirrorDefaultsWithoutBackfill(patch.calendar.workMirrorEmail)
+        : undefined;
+      await app.settingsStore.write(patch, body.initializeAppearance, normalizeXWatches(body.expectedXWatches) ?? undefined, undefined, internalWrites);
     } catch (error) {
       if (error instanceof XWatchlistConflict) return reply.code(409).send({ error: 'Your X settings changed on another device. Refresh and try again.' });
       throw error;
-    }
-    if (patch.calendar?.workMirrorEmail !== undefined) {
-      // Saving calendar defaults via PATCH /settings applies only to future event creates/edits
-      // and never triggers retroactive event updates, invitations, cleanup passes, or mail.
-      await recordWorkMirrorDefaultsWithoutBackfill(app.settingsStore, patch.calendar.workMirrorEmail);
     }
     publishSettingsChanged(app);
     if (embeddingModelChanged) await app.onEmbeddingModelChanged?.(app.backgroundJobs);

@@ -3,7 +3,7 @@ import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { coreModule } from './index.js';
 import type { SettingsStore } from './settings.js';
-import { flattenSettings } from './settings.js';
+import { flattenSettings, InternalSettingConflict } from './settings.js';
 import {
   WORK_MIRROR_BACKFILL_KEY,
   WORK_MIRROR_CLEANUP_KEY,
@@ -20,15 +20,22 @@ afterEach(async () => {
   await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
 });
 
-function makeMemorySettingsStore() {
+function makeMemorySettingsStore(options: { failWrite?: () => boolean } = {}) {
   const raw: Record<string, string> = {};
   const internal = new Map<string, string>();
   const store: SettingsStore = {
     read: async () => ({ ...raw }),
-    write: async (patch) => {
+    write: async (patch, _appearance, _watches, _profile, internalWrites) => {
+      if (options.failWrite?.()) throw new Error('write failed');
+      for (const entry of internalWrites ?? []) {
+        if (entry.expected !== undefined && (internal.get(entry.key) ?? null) !== entry.expected) {
+          throw new InternalSettingConflict(entry.key);
+        }
+      }
       for (const { key, value } of flattenSettings(patch)) {
         raw[key] = value;
       }
+      for (const entry of internalWrites ?? []) internal.set(entry.key, entry.value);
     },
     readInternal: async (key: string) => internal.get(key),
     writeInternal: async (key: string, value: string) => { internal.set(key, value); },
@@ -113,5 +120,29 @@ describe('Calendar defaults on PATCH /settings (Item 7)', () => {
     expect(onCalendarWorkMirrorChanged).not.toHaveBeenCalled();
     expect(internal.get(WORK_MIRROR_CLEANUP_KEY)).toBeUndefined();
     expect(await workMirrorNeedsBackfill(store)).toEqual({ needed: false });
+  });
+
+  it('leaves neither the address nor its no-backfill marker when the save fails', async () => {
+    const { store, raw, internal } = makeMemorySettingsStore({ failWrite: () => true });
+    const app = buildApp(
+      config,
+      createLogger({ ...config, logLevel: 'silent' } as typeof config),
+      {
+        auth: async () => ({ objectId: OWNER, tenantId: config.auth.tenantId, displayName: 'Dan' }),
+        modules: [coreModule],
+        settingsStore: store,
+      },
+    );
+    await app.ready();
+    cleanups.push(() => app.close());
+    const res = await app.inject({
+      method: 'PATCH',
+      url: '/settings',
+      headers: OWNER_HEADERS,
+      payload: { settings: { calendar: { workMirrorEmail: 'work.mirror@example.com' } } },
+    });
+    expect(res.statusCode).toBeGreaterThanOrEqual(500);
+    expect(Object.keys(raw)).toEqual([]);
+    expect(internal.size).toBe(0);
   });
 });

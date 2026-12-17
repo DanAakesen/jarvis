@@ -147,25 +147,33 @@ export function createPiBudgetSettings(options: {
 
     async update(patch: PiBudgetUpdate, signal?: AbortSignal): Promise<PiBudgetSnapshot> {
       signal?.throwIfAborted();
-      if (!options.settingsStore || typeof options.settingsStore.writeInternal !== 'function') {
+      const store = options.settingsStore;
+      if (!store || typeof store.compareAndWriteInternal !== 'function' || typeof store.readInternal !== 'function') {
         throw new PiBudgetUnavailableError('Settings store is unavailable for PI monthly budget updates.');
       }
-      const current = await this.read(signal);
-      if (patch.expectedRevision !== undefined && patch.expectedRevision !== current.revision) {
-        throw new PiBudgetConflictError(current);
-      }
-      const updatedAt = now().toISOString();
-      const payload: StoredPiBudgetOverride = {
-        monthlyCapDkk: patch.monthlyCapDkk,
-        updatedAt,
-      };
+      let raw: string | undefined;
       try {
-        await options.settingsStore.writeInternal(PI_MONTHLY_CAP_STORAGE_KEY, JSON.stringify(payload));
+        raw = await store.readInternal(PI_MONTHLY_CAP_STORAGE_KEY);
+      } catch (error) {
+        signal?.throwIfAborted();
+        throw new PiBudgetUnavailableError('Persisted PI monthly budget could not be read.', { cause: error });
+      }
+      const stored = parseStoredValue(raw);
+      const current = buildSnapshot(defaultCapDkk, stored.monthlyCapDkk, stored.updatedAt);
+      if (patch.expectedRevision !== current.revision) throw new PiBudgetConflictError(current);
+      const payload: StoredPiBudgetOverride = { monthlyCapDkk: patch.monthlyCapDkk, updatedAt: now().toISOString() };
+      let result: Awaited<ReturnType<NonNullable<SettingsStore['compareAndWriteInternal']>>>;
+      try {
+        result = await store.compareAndWriteInternal(PI_MONTHLY_CAP_STORAGE_KEY, raw, JSON.stringify(payload));
       } catch (error) {
         signal?.throwIfAborted();
         throw new PiBudgetUnavailableError('Persisted PI monthly budget could not be written.', { cause: error });
       }
-      return this.read(signal);
+      if (!result.ok) {
+        const latest = parseStoredValue(result.current);
+        throw new PiBudgetConflictError(buildSnapshot(defaultCapDkk, latest.monthlyCapDkk, latest.updatedAt));
+      }
+      return buildSnapshot(defaultCapDkk, payload.monthlyCapDkk, payload.updatedAt);
     },
   };
 }

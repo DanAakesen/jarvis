@@ -1915,9 +1915,10 @@ describe('work calendar mirror', () => {
     raw[WORK_MIRROR_PRIVATE_KEY] = JSON.stringify(privateVisibility);
     const store: SettingsStore = {
       read: async () => ({ ...raw }),
-      write: async (patch) => {
+      write: async (patch, _appearance, _watches, _profile, internalWrites) => {
         if (patch.calendar?.workMirrorEmail !== undefined) raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify(patch.calendar.workMirrorEmail);
         if (patch.calendar?.workMirrorPrivate !== undefined) raw[WORK_MIRROR_PRIVATE_KEY] = JSON.stringify(patch.calendar.workMirrorPrivate);
+        for (const entry of internalWrites ?? []) internal.set(entry.key, entry.value);
       },
       readInternal: async (key) => internal.get(key),
       writeInternal: async (key, value) => { internal.set(key, value); },

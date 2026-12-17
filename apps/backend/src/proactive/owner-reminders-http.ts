@@ -289,12 +289,13 @@ export function createOwnerReminderHandlers(options: {
       }
 
       const recurring = schedule.cadence !== null;
+      const guard = { updatedAt: schedule.updatedAt, fireAt: schedule.fireAt };
       if (!recurring) {
         if (body.scope === 'series') {
           reply.code(400).send({ error: 'not_recurring' });
           return;
         }
-        const cancelled = await options.store.cancel(id);
+        const cancelled = await options.store.cancel(id, guard);
         const updated = await options.store.get(id);
         const updatedView = updated ? toOwnerReminderView(updated, now) : currentView;
         if (!cancelled) {
@@ -318,7 +319,7 @@ export function createOwnerReminderHandlers(options: {
           return;
         }
         const skippedOccurrenceAt = schedule.fireAt.toISOString();
-        const advanced = await options.store.updateScheduled(id, { fireAt: nextOccurrence });
+        const advanced = await options.store.updateScheduled(id, { fireAt: nextOccurrence }, guard);
         const updated = await options.store.get(id);
         const updatedView = updated ? toOwnerReminderView(updated, now) : currentView;
         if (!advanced) {
@@ -348,7 +349,7 @@ export function createOwnerReminderHandlers(options: {
         return;
       }
 
-      const cancelled = await options.store.cancel(id);
+      const cancelled = await options.store.cancel(id, guard);
       const updated = await options.store.get(id);
       const updatedView = updated ? toOwnerReminderView(updated, now) : currentView;
       if (!cancelled) {

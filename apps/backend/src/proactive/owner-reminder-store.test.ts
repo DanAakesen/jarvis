@@ -165,6 +165,29 @@ describe('owner reminder delivery state', () => {
     );
   });
 
+  it('rejects a cancel or edit whose guard is stale and changes nothing', async () => {
+    const store = createMemoryOwnerReminderStore();
+    const { schedule } = await store.create({
+      idempotencyKey: 'e'.repeat(64),
+      taskIdentity: 'f'.repeat(64),
+      taskTitle: 'Call the hotel',
+      fireAt: at,
+      localTime: '11:00',
+      anchorDate: null,
+      cadence: null,
+      untilTaskDone: false,
+    }, new Date(at.getTime() - 300_000));
+    const stale = { updatedAt: schedule.updatedAt, fireAt: schedule.fireAt };
+    const moved = new Date(at.getTime() + 3_600_000);
+    await expect(store.updateScheduled(schedule.id, { fireAt: moved }, stale)).resolves.toBe(true);
+    await expect(store.cancel(schedule.id, stale)).resolves.toBe(false);
+    await expect(store.updateScheduled(schedule.id, { fireAt: at }, stale)).resolves.toBe(false);
+    const current = (await store.get(schedule.id))!;
+    expect(current.state).toBe('scheduled');
+    expect(current.fireAt.getTime()).toBe(moved.getTime());
+    await expect(store.cancel(schedule.id, { updatedAt: current.updatedAt, fireAt: current.fireAt })).resolves.toBe(true);
+  });
+
   it('suppresses pending outbox work atomically on reschedule and cancellation', async () => {
     const registrationId = randomUUID();
     const recipients = [{ registrationId, deviceToken: 'ab'.repeat(32) }];

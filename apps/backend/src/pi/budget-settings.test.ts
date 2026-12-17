@@ -53,6 +53,12 @@ function createMemorySettingsStore(initial?: Map<string, string>) {
     async writeInternal(key: string, value: string) {
       internal.set(key, value);
     },
+    async compareAndWriteInternal(key: string, expected: string | undefined, value: string) {
+      const current = internal.get(key);
+      if (current !== expected) return { ok: false as const, current };
+      internal.set(key, value);
+      return { ok: true as const };
+    },
   };
   return store;
 }
@@ -261,11 +267,16 @@ describe('PI monthly budget settings and fail-closed enforcement', () => {
         spending: { capOverridden: false },
       });
 
+      const beforeLower = (await app.inject({
+        method: 'GET',
+        url: '/settings/pi-budget',
+        headers: { authorization: OWNER_TOKEN },
+      })).json();
       const lowerRes = await app.inject({
         method: 'PATCH',
         url: '/settings/pi-budget',
         headers: { authorization: OWNER_TOKEN },
-        payload: { monthlyCapDkk: 40 },
+        payload: { monthlyCapDkk: 40, expectedRevision: beforeLower.revision },
       });
       expect(lowerRes.statusCode).toBe(200);
 
@@ -344,5 +355,46 @@ describe('PI monthly budget settings and fail-closed enforcement', () => {
     } finally {
       await app.close();
     }
+  });
+
+  it('commits exactly one of two same-revision saves from independent instances and rejects a missing revision', async () => {
+    const settingsStore = createMemorySettingsStore();
+    // Both instances share the persisted value but not process state.
+    const left = createPiBudgetSettings({ settingsStore, defaultCapDkk: 140, now: () => new Date('2026-04-20T10:00:00.000Z') });
+    const right = createPiBudgetSettings({ settingsStore, defaultCapDkk: 140, now: () => new Date('2026-04-20T10:00:00.000Z') });
+    const { revision } = await left.read();
+    const settled = await Promise.allSettled([
+      left.update({ monthlyCapDkk: 10, expectedRevision: revision }),
+      right.update({ monthlyCapDkk: 90, expectedRevision: revision }),
+    ]);
+    const fulfilled = settled.filter((entry) => entry.status === 'fulfilled');
+    const rejected = settled.filter((entry) => entry.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    const winner = (fulfilled[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof left.read>>>).value;
+    expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({ name: 'PiBudgetConflictError', current: { overrideCapDkk: winner.overrideCapDkk } });
+    expect(await right.read()).toEqual(winner);
+  });
+
+  it('refuses a missing revision at the route and an update when the store cannot compare-and-set', async () => {
+    const settingsStore = createMemorySettingsStore();
+    const piBudgetSettings = createPiBudgetSettings({ settingsStore, defaultCapDkk: 140 });
+    const app = buildApp(testConfig(140), undefined, {
+      settingsStore,
+      piBudgetSettings,
+      auth: async () => ({ objectId: OWNER_ID, displayName: 'Dan', tenantId: 't' }),
+    });
+    await app.ready();
+    try {
+      expect((await app.inject({
+        method: 'PATCH', url: '/settings/pi-budget', headers: { authorization: OWNER_TOKEN }, payload: { monthlyCapDkk: 60 },
+      })).statusCode).toBe(400);
+    } finally {
+      await app.close();
+    }
+    const legacyStore: SettingsStore = { ...settingsStore, compareAndWriteInternal: undefined };
+    const legacy = createPiBudgetSettings({ settingsStore: legacyStore, defaultCapDkk: 140 });
+    await expect(legacy.update({ monthlyCapDkk: 60, expectedRevision: (await legacy.read()).revision }))
+      .rejects.toMatchObject({ name: 'PiBudgetUnavailableError' });
   });
 });

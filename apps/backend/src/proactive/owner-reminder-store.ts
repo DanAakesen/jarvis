@@ -81,6 +81,9 @@ export interface NewOwnerReminder {
 export type OwnerReminderUpdate = Partial<Pick<OwnerReminderSchedule,
   'fireAt' | 'localTime' | 'anchorDate' | 'cadence' | 'untilTaskDone' | 'taskTitle'>>;
 
+/** The schedule version a change was based on; SQL stores round-trip it through millisecond precision. */
+export interface OwnerReminderGuard { readonly updatedAt: Date; readonly fireAt: Date }
+
 export interface OwnerReminderDeliverySummary {
   evidenceAvailable: boolean;
   recipientCount: number;
@@ -190,8 +193,9 @@ export interface OwnerReminderStore {
   create(candidate: NewOwnerReminder, now: Date): Promise<{ schedule: OwnerReminderSchedule; created: boolean }>;
   list(limit: number): Promise<OwnerReminderSchedule[]>;
   get(id: string): Promise<OwnerReminderSchedule | null>;
-  updateScheduled(id: string, update: OwnerReminderUpdate): Promise<boolean>;
-  cancel(id: string): Promise<boolean>;
+  /** `guard.updatedAt` makes the change apply only to the exact revision the owner saw, checked in the same transaction. */
+  updateScheduled(id: string, update: OwnerReminderUpdate, guard?: OwnerReminderGuard): Promise<boolean>;
+  cancel(id: string, guard?: OwnerReminderGuard): Promise<boolean>;
   earliestFireAt(): Promise<Date | null>;
   hasTaskReminderNear(taskIdentity: string, fireAt: Date, windowMs: number): Promise<boolean>;
   claimDue(now: Date, limit: number, leaseMs: number): Promise<OwnerReminderSchedule[]>;
@@ -292,6 +296,10 @@ function copy(schedule: OwnerReminderSchedule): OwnerReminderSchedule {
   };
 }
 
+function matchesGuard(schedule: OwnerReminderSchedule, guard: OwnerReminderGuard): boolean {
+  return schedule.updatedAt.getTime() === guard.updatedAt.getTime() && schedule.fireAt.getTime() === guard.fireAt.getTime();
+}
+
 function eventAlertDetails(value: CalendarEventAlertDetails): CalendarEventAlertDetails {
   return {
     calendarId: value.calendarId, eventId: value.eventId, eventStart: new Date(value.eventStart), allDay: value.allDay,
@@ -345,10 +353,11 @@ export function createMemoryOwnerReminderStore(options: {
       }
     }
   };
-  const cancelWith = (id: string, reason: 'cancelled' | CalendarEventAlertCancelReason, kind?: OwnerReminderKind) => {
+  const cancelWith = (id: string, reason: 'cancelled' | CalendarEventAlertCancelReason, kind?: OwnerReminderKind, guard?: OwnerReminderGuard) => {
     const schedule = schedules.get(id);
     if (!schedule || schedule.state !== 'scheduled' && schedule.state !== 'retrying') return false;
     if (kind && (schedule.kind ?? 'task') !== kind) return false;
+    if (guard && !matchesGuard(schedule, guard)) return false;
     suppressOpenDeliveries(id, 'cancelled');
     Object.assign(schedule, {
       state: 'cancelled',
@@ -422,9 +431,10 @@ export function createMemoryOwnerReminderStore(options: {
       const schedule = schedules.get(id);
       return schedule ? copy(schedule) : null;
     },
-    async updateScheduled(id, update) {
+    async updateScheduled(id, update, guard) {
       const schedule = schedules.get(id);
       if (!schedule || schedule.state !== 'scheduled' && schedule.state !== 'retrying') return false;
+      if (guard && !matchesGuard(schedule, guard)) return false;
       suppressOpenDeliveries(id, 'rescheduled');
       Object.assign(schedule, update, {
         state: 'scheduled',
@@ -442,8 +452,8 @@ export function createMemoryOwnerReminderStore(options: {
       });
       return true;
     },
-    async cancel(id) {
-      return cancelWith(id, 'cancelled');
+    async cancel(id, guard) {
+      return cancelWith(id, 'cancelled', undefined, guard);
     },
     async earliestFireAt() {
       const earliest = [...schedules.values()]

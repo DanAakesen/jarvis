@@ -1674,7 +1674,7 @@ export const clientFailureCopy: Readonly<Record<ClientFailureKind, Readonly<{ ch
 export const piBudgetBounds: Readonly<{ minimumDkk: 10; maximumDkk: 1000; currency: 'DKK' }>;
 export interface PiBudgetUpdate {
   monthlyCapDkk: number | null;
-  expectedRevision?: string;
+  expectedRevision: string;
 }
 export function isPiBudgetUpdate(value: unknown): value is PiBudgetUpdate;
 

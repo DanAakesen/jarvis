@@ -21,9 +21,7 @@ export function isPiBudgetUpdate(value) {
     if (value.monthlyCapDkk < piBudgetBounds.minimumDkk || value.monthlyCapDkk > piBudgetBounds.maximumDkk) return false;
     if (Math.round(value.monthlyCapDkk * 100) !== value.monthlyCapDkk * 100) return false;
   }
-  if (Object.hasOwn(value, 'expectedRevision') && (typeof value.expectedRevision !== 'string' || !revisionPattern.test(value.expectedRevision))) {
-    return false;
-  }
+  if (typeof value.expectedRevision !== 'string' || !revisionPattern.test(value.expectedRevision)) return false;
   return true;
 }
 

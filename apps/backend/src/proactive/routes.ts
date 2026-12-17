@@ -198,7 +198,7 @@ async function parseSettingsPatch(
     patch.brainInstructions = body.brainInstructions;
   }
   if (Object.hasOwn(body, 'schedule')) {
-    if (typeof body.schedule !== 'object' || body.schedule === null || Array.isArray(body.schedule)) return undefined;
+    if (typeof body.expectedRevision !== 'string' || typeof body.schedule !== 'object' || body.schedule === null || Array.isArray(body.schedule)) return undefined;
     const rawSchedule = body.schedule as Record<string, unknown>;
     const scheduleKeys = Object.keys(rawSchedule);
     if (scheduleKeys.length === 0 || scheduleKeys.some((key) => !['timeZone', 'briefingTimes', 'digestTimes'].includes(key))) {

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
-import type { SettingsStore } from '../core/settings.js';
+import type { InternalSettingWrite, SettingsStore } from '../core/settings.js';
 
 type Json = Record<string, unknown>;
 
@@ -164,6 +164,68 @@ export async function readWorkMirrorEmail(settingsStore?: SettingsStore | null):
   return (await readWorkMirrorSettings(settingsStore)).email;
 }
 
+export type WorkMirrorStatePlan = {
+  readonly writes: readonly InternalSettingWrite[];
+  readonly runBackground: boolean;
+};
+
+/**
+ * Plans the internal cleanup and backfill markers for a work-mirror address change so they commit in the
+ * same store transaction as the setting itself. The cleanup write is guarded by the raw value read here;
+ * a competing change makes the commit throw `InternalSettingConflict` and the caller re-plans.
+ */
+export async function planWorkMirrorEmailChange(
+  settingsStore: SettingsStore,
+  previousEmail: unknown,
+  nextEmail: unknown,
+  now: Date = new Date(),
+): Promise<WorkMirrorStatePlan> {
+  const previous = normalizeMirrorEmail(previousEmail);
+  const next = normalizeMirrorEmail(nextEmail);
+  const emailChanged = !sameEmail(previous, next) && (previous !== undefined || next !== undefined);
+  const rawCleanup = await settingsStore.readInternal?.(WORK_MIRROR_CLEANUP_KEY);
+  const existing = parseCleanupState(rawCleanup)?.pendingEmails ?? [];
+  const updated = existing.filter((candidate) => !sameEmail(candidate, next));
+  if (previous && !sameEmail(previous, next) && !updated.some((candidate) => sameEmail(candidate, previous))) {
+    updated.push(previous);
+  }
+  const bounded = updated.slice(-MAX_PENDING_CLEANUP_EMAILS);
+  const cleanupChanged = bounded.length !== existing.length || bounded.some((item, index) => item !== existing[index]);
+  const writes: InternalSettingWrite[] = [];
+  if (cleanupChanged) {
+    writes.push({
+      key: WORK_MIRROR_CLEANUP_KEY,
+      expected: rawCleanup ?? null,
+      value: JSON.stringify({ pendingEmails: bounded, updatedAt: now.toISOString() } satisfies WorkMirrorCleanupState),
+    });
+  }
+  if (emailChanged) {
+    writes.push({
+      key: WORK_MIRROR_BACKFILL_KEY,
+      value: JSON.stringify({
+        emailHash: next ? mirrorEmailHash(next) : '',
+        status: 'pending',
+        updatedAt: now.toISOString(),
+      } satisfies WorkMirrorBackfillState),
+    });
+  }
+  return { writes, runBackground: bounded.length > 0 || next !== undefined };
+}
+
+/** Marker for a `PATCH /settings` address save that must not trigger retroactive work; commits with the setting. */
+export function planWorkMirrorDefaultsWithoutBackfill(nextEmail: unknown, now: Date = new Date()): readonly InternalSettingWrite[] {
+  const next = normalizeMirrorEmail(nextEmail);
+  return [{
+    key: WORK_MIRROR_BACKFILL_KEY,
+    value: JSON.stringify({
+      emailHash: next ? mirrorEmailHash(next) : '',
+      status: 'completed',
+      updatedAt: now.toISOString(),
+      completedAt: now.toISOString(),
+    } satisfies WorkMirrorBackfillState),
+  }];
+}
+
 /**
  * Records a change or clear of `calendar.workMirrorEmail` so invitations Jarvis added can be removed
  * from upcoming events in a restart-safe pass (and stays excluded from guest guards until that pass completes), and
@@ -176,53 +238,10 @@ export async function recordWorkMirrorEmailChange(
   nextEmail: unknown,
   now: Date = new Date(),
 ): Promise<boolean> {
-  const previous = normalizeMirrorEmail(previousEmail);
-  const next = normalizeMirrorEmail(nextEmail);
-  const emailChanged = !sameEmail(previous, next) && (previous !== undefined || next !== undefined);
   return withMirrorStateLock(settingsStore, async () => {
-    const existing = parseCleanupState(await settingsStore.readInternal?.(WORK_MIRROR_CLEANUP_KEY))?.pendingEmails ?? [];
-    const updated = existing.filter((candidate) => !sameEmail(candidate, next));
-    if (previous && !sameEmail(previous, next) && !updated.some((candidate) => sameEmail(candidate, previous))) {
-      updated.push(previous);
-    }
-    const bounded = updated.slice(-MAX_PENDING_CLEANUP_EMAILS);
-    const cleanupChanged = bounded.length !== existing.length || bounded.some((item, index) => item !== existing[index]);
-    if (cleanupChanged) {
-      await settingsStore.writeInternal?.(WORK_MIRROR_CLEANUP_KEY, JSON.stringify({
-        pendingEmails: bounded,
-        updatedAt: now.toISOString(),
-      } satisfies WorkMirrorCleanupState));
-    }
-    if (emailChanged) {
-      await settingsStore.writeInternal?.(WORK_MIRROR_BACKFILL_KEY, JSON.stringify({
-        emailHash: next ? mirrorEmailHash(next) : '',
-        status: 'pending',
-        updatedAt: now.toISOString(),
-      } satisfies WorkMirrorBackfillState));
-    }
-    return bounded.length > 0 || next !== undefined;
-  });
-}
-
-/**
- * Records a `PATCH /settings` calendar-default update without triggering retroactive Google Calendar
- * event updates, invitations, cleanup passes, or mail. Marks the active mirror address as settled so
- * a subsequent restart also skips retroactive backfill for existing events; newly created or edited
- * events apply the updated defaults while existing per-event overrides remain untouched.
- */
-export async function recordWorkMirrorDefaultsWithoutBackfill(
-  settingsStore: SettingsStore,
-  nextEmail: unknown,
-  now: Date = new Date(),
-): Promise<void> {
-  const next = normalizeMirrorEmail(nextEmail);
-  await withMirrorStateLock(settingsStore, async () => {
-    await settingsStore.writeInternal?.(WORK_MIRROR_BACKFILL_KEY, JSON.stringify({
-      emailHash: next ? mirrorEmailHash(next) : '',
-      status: 'completed',
-      updatedAt: now.toISOString(),
-      completedAt: now.toISOString(),
-    } satisfies WorkMirrorBackfillState));
+    const plan = await planWorkMirrorEmailChange(settingsStore, previousEmail, nextEmail, now);
+    for (const entry of plan.writes) await settingsStore.writeInternal?.(entry.key, entry.value);
+    return plan.runBackground;
   });
 }
 

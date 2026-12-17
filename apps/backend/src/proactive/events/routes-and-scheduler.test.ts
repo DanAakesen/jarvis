@@ -373,6 +373,11 @@ describe('proactive PI policy', () => {
         });
         expect(rejected.statusCode).toBe(400);
       }
+      const unguarded = await app.inject({
+        method: 'PATCH', url: '/proactive/settings',
+        payload: { schedule: { digestTimes: ['09:30', '16:30'] } },
+      });
+      expect(unguarded.statusCode).toBe(400);
 
       const morningUpdated = await app.inject({
         method: 'PATCH', url: '/proactive/settings',

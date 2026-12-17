@@ -69,6 +69,11 @@ function createMemorySettingsStore(initial: Record<string, string> = {}, fail?: 
         return map.get(key);
       },
       writeInternal: writeSpy,
+      compareAndWriteInternal: async (key: string, expected: string | undefined, value: string) => {
+        if (map.get(key) !== expected) return { ok: false as const, current: map.get(key) };
+        await writeSpy(key, value);
+        return { ok: true as const };
+      },
     } as unknown as SettingsStore,
   };
 }
@@ -478,6 +483,30 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
       expect(bad.statusCode).toBe(400);
     }
   });
+
+  it('lets exactly one of two backend instances accept the same Windows revision and returns the winner as 409 current', async () => {
+    const { auth, ownerSessions } = createAuthFixtures();
+    const { store } = createMemorySettingsStore();
+    const instances = [0, 1].map(() => {
+      const app = buildApp(config, createLogger(config, new Writable({ write(_c, _e, cb) { cb(); } })), {
+        auth, ownerSessions, settingsStore: store, modules: [coreModule],
+      });
+      cleanups.push(() => app.close());
+      return app;
+    });
+    const headers = { authorization: `Bearer ${windowsSessionToken}` };
+    const initial = (await instances[0]!.inject({ method: 'GET', url: '/settings/voice?scope=windows', headers })).json();
+    const results = await Promise.all(['ash', 'echo'].map((voice, index) => instances[index]!.inject({
+      method: 'PATCH',
+      url: '/settings/voice?scope=windows',
+      headers,
+      payload: { expectedRevision: initial.revision, voice },
+    })));
+    expect(results.map((result) => result.statusCode).sort()).toEqual([200, 409]);
+    const winner = results.find((result) => result.statusCode === 200)!.json();
+    const conflict = results.find((result) => result.statusCode === 409)!.json();
+    expect(conflict).toMatchObject({ error: 'voice_settings_changed', current: { scope: 'windows', voice: winner.voice, revision: winner.revision } });
+  });
 });
 
 describe('Voice relay startup settings and interruption enforcement', () => {
@@ -798,6 +827,11 @@ describe('installed Windows 810ebbac4 / 910118cc8 HTTP + bare /voice WS contract
       readInternal: async (key) => kv.get(key),
       writeInternal: async (key, value) => {
         kv.set(key, value);
+      },
+      compareAndWriteInternal: async (key, expected, value) => {
+        if (kv.get(key) !== expected) return { ok: false, current: kv.get(key) };
+        kv.set(key, value);
+        return { ok: true };
       },
     };
     const ownerSessions = new OwnerSessionService({

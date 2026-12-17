@@ -18,14 +18,15 @@ import {
 const validRevision = 'a'.repeat(64);
 
 test('PI budget update validator enforces bounds, null reset and strict keys without touching PI model settings', () => {
-  assert.equal(isPiBudgetUpdate({ monthlyCapDkk: piBudgetBounds.minimumDkk }), true);
+  assert.equal(isPiBudgetUpdate({ monthlyCapDkk: piBudgetBounds.minimumDkk }), false);
+  assert.equal(isPiBudgetUpdate({ monthlyCapDkk: piBudgetBounds.minimumDkk, expectedRevision: validRevision }), true);
   assert.equal(isPiBudgetUpdate({ monthlyCapDkk: piBudgetBounds.maximumDkk, expectedRevision: validRevision }), true);
   assert.equal(isPiBudgetUpdate({ monthlyCapDkk: null, expectedRevision: validRevision }), true);
-  assert.equal(isPiBudgetUpdate({ monthlyCapDkk: 9.99 }), false);
-  assert.equal(isPiBudgetUpdate({ monthlyCapDkk: 1000.01 }), false);
-  assert.equal(isPiBudgetUpdate({ monthlyCapDkk: 50.123 }), false);
-  assert.equal(isPiBudgetUpdate({ monthlyCapDkk: '100' }), false);
-  assert.equal(isPiBudgetUpdate({ monthlyCapDkk: 100, model: 'gpt-6' }), false);
+  assert.equal(isPiBudgetUpdate({ monthlyCapDkk: 9.99, expectedRevision: validRevision }), false);
+  assert.equal(isPiBudgetUpdate({ monthlyCapDkk: 1000.01, expectedRevision: validRevision }), false);
+  assert.equal(isPiBudgetUpdate({ monthlyCapDkk: 50.123, expectedRevision: validRevision }), false);
+  assert.equal(isPiBudgetUpdate({ monthlyCapDkk: '100', expectedRevision: validRevision }), false);
+  assert.equal(isPiBudgetUpdate({ monthlyCapDkk: 100, model: 'gpt-6', expectedRevision: validRevision }), false);
 });
 
 test('proactive schedule validators enforce HH:MM ordering and defaults', () => {

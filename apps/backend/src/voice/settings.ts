@@ -335,7 +335,6 @@ export function registerVoiceSettingsRoutes(
 ): void {
   const runtimeStartupGreetingDefault = options.runtimeStartupGreetingDefault ?? false;
   const now = options.now ?? (() => new Date());
-  let writeChain: Promise<void> = Promise.resolve();
 
   const handleGet = async (request: FastifyRequest, reply: FastifyReply) => {
     reply.header('Cache-Control', 'private, no-store');
@@ -367,7 +366,7 @@ export function registerVoiceSettingsRoutes(
     reply.header('Cache-Control', 'private, no-store');
     if (sendOwnerRejection(request, reply)) return;
     const store = app.settingsStore;
-    if (!store?.readInternal || !store?.writeInternal) {
+    if (!store?.readInternal || !store?.compareAndWriteInternal) {
       return reply.code(503).send({ error: 'Voice settings store is unavailable' });
     }
     const query = (request.query ?? {}) as Record<string, unknown>;
@@ -392,58 +391,48 @@ export function registerVoiceSettingsRoutes(
       | { readonly status: 409; readonly current: VoiceSettingsResponse }
       | { readonly status: 503 };
 
-    const run = writeChain.then(async () => {
-      try {
-        const currentStored = parseStoredVoiceSettings(
-          await store.readInternal!(VOICE_SETTINGS_STORAGE_KEY),
-        );
-        const currentResolved = resolveVoiceSettings(
-          currentStored,
-          scope,
-          runtimeStartupGreetingDefault,
-        );
-        if (currentResolved.revision !== expectedRevision) {
-          outcome = { status: 409, current: currentResolved.response };
-          return;
-        }
+    try {
+      const currentRaw = await store.readInternal(VOICE_SETTINGS_STORAGE_KEY);
+      const currentStored = parseStoredVoiceSettings(currentRaw);
+      const currentResolved = resolveVoiceSettings(currentStored, scope, runtimeStartupGreetingDefault);
+      if (currentResolved.revision !== expectedRevision) {
+        outcome = { status: 409, current: currentResolved.response };
+      } else {
         const nextStored: StoredVoiceSettings = {
           shared: scope === 'shared' ? applyScopePatch(currentStored.shared, body) : { ...currentStored.shared },
           windows: scope === 'windows' ? applyScopePatch(currentStored.windows, body) : { ...currentStored.windows },
           iphone: scope === 'iphone' ? applyScopePatch(currentStored.iphone, body) : { ...currentStored.iphone },
           updatedAt: now().toISOString(),
         };
-        await store.writeInternal!(VOICE_SETTINGS_STORAGE_KEY, JSON.stringify(nextStored));
-        outcome = {
-          status: 200,
-          response: resolveVoiceSettings(
-            nextStored,
-            scope,
-            runtimeStartupGreetingDefault,
-          ).response,
-        };
-      } catch {
-        request.log.warn('voice_settings.write_failed');
-        outcome = { status: 503 };
+        // Store-level compare-and-set keeps two backend instances from both accepting one revision.
+        const written = await store.compareAndWriteInternal(VOICE_SETTINGS_STORAGE_KEY, currentRaw, JSON.stringify(nextStored));
+        outcome = written.ok
+          ? { status: 200, response: resolveVoiceSettings(nextStored, scope, runtimeStartupGreetingDefault).response }
+          : {
+            status: 409,
+            current: resolveVoiceSettings(parseStoredVoiceSettings(written.current), scope, runtimeStartupGreetingDefault).response,
+          };
       }
-    });
-    writeChain = run.catch(() => undefined);
-    await run;
+    } catch {
+      request.log.warn('voice_settings.write_failed');
+      outcome = { status: 503 };
+    }
 
-    if (outcome!.status === 503) {
+    if (outcome.status === 503) {
       return reply.code(503).send({ error: 'Voice settings store is unavailable' });
     }
-    if (outcome!.status === 409) {
+    if (outcome.status === 409) {
       return reply.code(409).send({
         error: 'voice_settings_changed',
         message: 'Voice settings changed since you loaded them. Refresh and try again.',
-        current: outcome!.current,
+        current: outcome.current,
       });
     }
-    return outcome!.response;
+    return outcome.response;
   };
 
   // Canonical backend route mounts at `/settings/voice` matching `/settings/*`;
-  // `/api/settings/voice` is kept as a compatibility alias sharing the exact handler and write serialization.
+  // `/api/settings/voice` is kept as a compatibility alias sharing the exact handler and compare-and-set write.
   for (const path of ['/settings/voice', '/api/settings/voice'] as const) {
     app.get(path, handleGet);
     app.patch(path, handlePatch);
