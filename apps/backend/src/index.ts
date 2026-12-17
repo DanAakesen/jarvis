@@ -2541,6 +2541,18 @@ try {
             event.source === 'x' && event.kind === 'watch.matched' &&
             typeof event.detail.postId === 'string' && liveXContext.textPresented(event.detail.postId),
           decisionLog: createDecisionLog({ area: piArea }), extras: watches, owner: config.auth.ownerObjectId,
+          // A reminder Dan snoozed (a pending follow-up that waits for its own fire time) and its task never lift the wake spacing.
+          ...(ownerReminderStore ? {
+            readSnoozedIdentities: async (at: Date) => {
+              const identities = new Set<string>();
+              for (const schedule of await ownerReminderStore.list(20)) {
+                if (!schedule.snoozeTarget || schedule.fireAt.getTime() <= at.getTime()) continue;
+                identities.add(`reminder:${schedule.id}`);
+                identities.add(schedule.taskIdentity);
+              }
+              return identities;
+            },
+          } : {}),
           timeZone: config.googleTimeZone ?? 'Europe/Copenhagen', now: () => new Date(), logger,
           priority: createPriorityService({
             queue, policies: proactiveStore.priorities, spend: proactiveStore.spend,

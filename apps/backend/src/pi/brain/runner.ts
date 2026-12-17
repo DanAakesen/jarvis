@@ -254,6 +254,8 @@ export interface BrainOptions {
   readonly slots?: PiBackgroundSlotService | undefined;
   /** Scores, closes, folds and orders the waiting events before a wake claims them. Without it the queue's own order applies. */
   readonly priority?: Pick<PriorityService, 'screen'> | undefined;
+  /** Identities Dan has snoozed (for example a snoozed reminder's id and task), so a snoozed topic never lifts the wake spacing. */
+  readonly readSnoozedIdentities?: ((now: Date, signal: AbortSignal) => Promise<ReadonlySet<string>>) | undefined;
 }
 
 export interface BrainTick {
@@ -1130,8 +1132,16 @@ export function createBrain(options: BrainOptions) {
     const persistedLastWakeAt = slotStatus.lastAt === null ? 0 : Date.parse(slotStatus.lastAt);
     lastWakeAt = Math.max(lastWakeAt, persistedLastWakeAt);
     const sinceLast = current.getTime() - lastWakeAt;
-    const preClaimUrgentBypass = lastWakeAt > 0 && sinceLast < MIN_WAKE_GAP_MS
-      ? evaluateUrgentSpacingBypass(waking, current, settings, { nextPermissibleAt: new Date(lastWakeAt + MIN_WAKE_GAP_MS) })
+    const readSnoozed = async (): Promise<ReadonlySet<string> | null> => {
+      if (!options.readSnoozedIdentities) return new Set();
+      try { return await options.readSnoozedIdentities(current, signal); } catch { return null; }
+    };
+    // Spacing is only lifted for an event Dan has not snoozed; when the snooze list cannot be read, nothing bypasses.
+    const preClaimSnoozed = lastWakeAt > 0 && sinceLast < MIN_WAKE_GAP_MS ? await readSnoozed() : null;
+    const preClaimUrgentBypass = preClaimSnoozed
+      ? evaluateUrgentSpacingBypass(waking, current, settings, {
+        nextPermissibleAt: new Date(lastWakeAt + MIN_WAKE_GAP_MS), snoozedIdentities: preClaimSnoozed,
+      })
       : null;
     if (lastWakeAt > 0 && sinceLast < MIN_WAKE_GAP_MS && !preClaimUrgentBypass) {
       wake(new Date(lastWakeAt + MIN_WAKE_GAP_MS));
@@ -1238,8 +1248,12 @@ export function createBrain(options: BrainOptions) {
       // Woken by nothing but a due watch: the ledger says so, since a watch look is not a ledger kind of its own.
       : sourceNames.length === 0 && extra.due.length > 0 ? 'watch' : 'mixed';
     // Past the spacing gap the reservation needs no bypass; inside it, the same lossy-wait test as the pre-claim check applies.
-    const urgentSpacingBypass = evaluateUrgentSpacingBypass(wokenBy, current, settings,
-      lastWakeAt > 0 ? { nextPermissibleAt: new Date(lastWakeAt + MIN_WAKE_GAP_MS) } : undefined);
+    const reserveSnoozed = lastWakeAt > 0 ? await readSnoozed() : new Set<string>();
+    const urgentSpacingBypass = reserveSnoozed
+      ? evaluateUrgentSpacingBypass(wokenBy, current, settings, lastWakeAt > 0
+        ? { nextPermissibleAt: new Date(lastWakeAt + MIN_WAKE_GAP_MS), snoozedIdentities: reserveSnoozed }
+        : { snoozedIdentities: reserveSnoozed })
+      : null;
     // Counted before the call, so a failing or crashing wake still uses up the combined daily allowance.
     const reservation = await slots.reserve({
       runId,

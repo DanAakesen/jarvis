@@ -807,22 +807,22 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
         let outreachId: string | undefined;
         if (input.outreachHistory) {
           const history = input.outreachHistory;
-          const body = input.text.slice(0, 400);
           activeRequest = new sql.Request(transaction)
             .input('owner', sql.UniqueIdentifier, input.ownerObjectId)
+            .input('messageId', sql.BigInt, BigInt(message.id))
             .input('run', sql.NVarChar(64), input.runId)
             .input('tier', sql.NVarChar(8), history.tier)
             .input('title', sql.NVarChar(80), history.title.slice(0, 80))
-            .input('body', sql.NVarChar(400), body)
+            .input('body', sql.NVarChar(1500), input.text)
             .input('why', sql.NVarChar(400), history.why.slice(0, 400))
             .input('category', sql.NVarChar(32), history.category.slice(0, 32))
             .input('eventIds', sql.NVarChar(sql.MAX), JSON.stringify(history.eventIds))
             .input('at', sql.DateTime2, input.at);
           const insertedOutreach = await activeRequest.query<{ id: string }>(`DECLARE @id uniqueidentifier = NEWID();
             INSERT dbo.proactive_outreach
-              (id, owner_object_id, tier, title, body, why, category, event_ids_json, batch_id, created_at)
+              (id, owner_object_id, tier, title, body, why, category, event_ids_json, batch_id, created_at, message_id)
             VALUES (@id, @owner, @tier, @title, @body, @why, @category, @eventIds,
-              COALESCE(TRY_CONVERT(uniqueidentifier, @run), CONVERT(uniqueidentifier, HASHBYTES('MD5', @run))), @at);
+              COALESCE(TRY_CONVERT(uniqueidentifier, @run), CONVERT(uniqueidentifier, HASHBYTES('MD5', @run))), @at, @messageId);
             SELECT LOWER(CONVERT(varchar(36), @id)) AS id;`);
           outreachId = insertedOutreach.recordset[0]?.id;
         }

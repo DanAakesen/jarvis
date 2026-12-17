@@ -222,18 +222,25 @@ export function createPiStore(pool: sql.ConnectionPool): PiStore {
         );`, signal);
     },
     async recordProactiveMessageFeedback(owner, messageId, rating, at, signal) {
-      const result = await query(pool.request()
+      const result = await query<{ changed: number }>(pool.request()
         .input('owner', sql.UniqueIdentifier, owner)
         .input('message', sql.BigInt, BigInt(messageId))
-        .input('feedback', sql.NVarChar(128), JSON.stringify({ rating, at: at.toISOString() })),
+        .input('feedback', sql.NVarChar(128), JSON.stringify({ rating, at: at.toISOString() }))
+        .input('outreachRating', sql.NVarChar(8), rating === 'useful' ? 'up' : 'down')
+        .input('at', sql.DateTime2, at),
       `UPDATE message SET metadata = JSON_MODIFY(COALESCE(message.metadata, N'{}'), '$.piFeedback', JSON_QUERY(@feedback))
         FROM dbo.messages AS message
         WHERE message.id = @message AND EXISTS (
           SELECT 1 FROM dbo.pi_message AS receipt
           WHERE receipt.owner_object_id = @owner AND receipt.message_id = message.id
             AND receipt.session_id = message.jarvis_session_id AND receipt.message_text IS NOT NULL
-        );`, signal);
-      return result.rowsAffected[0] === 1;
+        );
+        DECLARE @changed int = @@ROWCOUNT;
+        IF @changed = 1
+          UPDATE dbo.proactive_outreach SET rating = @outreachRating, rated_at = @at
+          WHERE owner_object_id = @owner AND message_id = @message;
+        SELECT @changed AS changed;`, signal);
+      return result.recordset[0]?.changed === 1;
     },
     async recentMorningCheckIns(owner, before, signal) {
       const result = await query<{ text: string }>(databaseReadRequest(pool)

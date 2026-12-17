@@ -498,15 +498,24 @@ describe('combined PI background slots', () => {
         ...(subjectInMinutes === null ? {} : { subjectAt: new Date(now.getTime() + subjectInMinutes * 60_000) }),
       },
     });
-    // Starts 12 minutes from now; waiting 8 minutes leaves 4, which is too little time.
-    expect(evaluateUrgentSpacingBypass([make(12)], now, settings, { nextPermissibleAt })).not.toBeNull();
+    // Starts 5 minutes from now, before the spacing ends in 8: waiting would lose it.
+    expect(evaluateUrgentSpacingBypass([make(5)], now, settings, { nextPermissibleAt })).not.toBeNull();
+    // Starts 12 minutes from now, 4 minutes after the next wake could run: waiting loses nothing.
+    expect(evaluateUrgentSpacingBypass([make(12)], now, settings, { nextPermissibleAt })).toBeNull();
+    // Starts exactly when the next wake can run, and one that began 5 minutes ago cannot be recovered by a bypass.
+    expect(evaluateUrgentSpacingBypass([make(8)], now, settings, { nextPermissibleAt })).toBeNull();
+    expect(evaluateUrgentSpacingBypass([make(-5)], now, settings, { nextPermissibleAt })).toBeNull();
     // Starts 45 minutes from now; waiting costs nothing.
     expect(evaluateUrgentSpacingBypass([make(45)], now, settings, { nextPermissibleAt })).toBeNull();
     // Undated items never bypass once the spacing end is known.
     expect(evaluateUrgentSpacingBypass([make(null)], now, settings, { nextPermissibleAt })).toBeNull();
+    // A snoozed identity never lifts the spacing, even for a lost opportunity.
+    expect(evaluateUrgentSpacingBypass([make(5)], now, settings, {
+      nextPermissibleAt, snoozedIdentities: new Set(['cal:dentist']),
+    })).toBeNull();
     // The same time keeps its key; a development that moved to a new time gets a new one.
-    const first = evaluateUrgentSpacingBypass([make(12)], now, settings, { nextPermissibleAt });
-    expect(evaluateUrgentSpacingBypass([make(12, 'b'.repeat(64))], now, settings, { nextPermissibleAt })!.key).toBe(first!.key);
-    expect(evaluateUrgentSpacingBypass([make(13)], now, settings, { nextPermissibleAt })!.key).not.toBe(first!.key);
+    const first = evaluateUrgentSpacingBypass([make(5)], now, settings, { nextPermissibleAt });
+    expect(evaluateUrgentSpacingBypass([make(5, 'b'.repeat(64))], now, settings, { nextPermissibleAt })!.key).toBe(first!.key);
+    expect(evaluateUrgentSpacingBypass([make(6)], now, settings, { nextPermissibleAt })!.key).not.toBe(first!.key);
   });
 });

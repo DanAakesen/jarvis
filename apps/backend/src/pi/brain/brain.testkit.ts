@@ -173,7 +173,7 @@ export function memoryConversations(options: {
 } = {}) {
   const messages: ConversationMessage[] = [];
   const addMessageInputs: Parameters<ConversationStore['addMessage']>[0][] = [];
-  const outreach: Array<{ id: string; tier: string; title: string; why: string; category: string; body: string; eventIds: readonly string[] }> = [];
+  const outreach: Array<{ id: string; tier: string; title: string; why: string; category: string; body: string; messageId: string; eventIds: readonly string[] }> = [];
   const proactiveReceipts = new Map<string, {
     ownerObjectId: string;
     runId: string;
@@ -277,7 +277,7 @@ export function memoryConversations(options: {
       if (failure) throw failure instanceof Error ? failure : new Error('chat store unavailable');
       cover(message.id);
       const outreachId = input.outreachHistory ? `outreach-${outreach.length + 1}` : undefined;
-      if (input.outreachHistory && outreachId) outreach.push({ id: outreachId, ...input.outreachHistory, body: input.text });
+      if (input.outreachHistory && outreachId) outreach.push({ id: outreachId, ...input.outreachHistory, body: input.text, messageId: message.id });
       return {
         status: 'stored' as const,
         message,

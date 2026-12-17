@@ -73,6 +73,7 @@ function setup(options: {
   /** A scorer builds the real priority service over the same queue and ledger; `priority` replaces it. */
   scorer?: PriorityScorer;
   priority?: BrainOptions['priority'];
+  readSnoozedIdentities?: BrainOptions['readSnoozedIdentities'];
   activePricingModel?: () => string | null;
 } = {}) {
   const clock = { t: new Date(options.start ?? '2026-11-16T10:00:00Z') };
@@ -102,6 +103,7 @@ function setup(options: {
     decisionLog: createDecisionLog({ area: createPiArea({ vault }) }), owner, timeZone: 'Europe/Copenhagen', now,
     afterScheduledWake: options.afterScheduledWake,
     ...(options.extras ? { extras: options.extras } : {}),
+    ...(options.readSnoozedIdentities ? { readSnoozedIdentities: options.readSnoozedIdentities } : {}),
     ...(options.priority ? { priority: options.priority } : options.scorer ? {
       priority: createPriorityService({ queue, policies: proactive.priorities, scorer: options.scorer, spend: proactive.spend }),
     } : {}),
@@ -1589,10 +1591,10 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect((await t.tick()).outcome).toBe('spaced');
     expect(t.gateway.wakes).toHaveLength(1);
 
-    // 1 minute later: a server-verified imminent owner calendar event (subjectAt 12 minutes from now, so less than 10 minutes remain once
-    // the spacing ends) bypasses spacing ONCE. One 25 minutes out would have waited instead.
+    // 1 minute later: a server-verified imminent owner calendar event (subjectAt 5 minutes from now, before the spacing ends 7 minutes from
+    // now, so waiting would lose it) bypasses spacing ONCE. One 12 minutes out would have waited instead.
     t.advance(60_000);
-    const imminentAt = new Date(t.now().getTime() + 12 * 60_000);
+    const imminentAt = new Date(t.now().getTime() + 5 * 60_000);
     await t.enqueue({
       ...event(602, 'calendar', t.now().toISOString()),
       kind: 'event.updated',
@@ -1642,6 +1644,32 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     });
     expect((await xOnly.tick()).outcome).toBe('waiting');
     expect(xOnly.gateway.wakes).toHaveLength(0);
+  });
+
+  it('never lets a snoozed identity, or an unreadable snooze list, lift the wake spacing', async () => {
+    for (const snoozed of ['calendar:dentist', 'unreadable'] as const) {
+      const t = setup({
+        start: '2026-11-16T10:00:00Z',
+        readSnoozedIdentities: async () => {
+          if (snoozed === 'unreadable') throw new Error('snooze source unavailable');
+          return new Set([snoozed]);
+        },
+      });
+      await t.ready;
+      await t.proactive.settings.patch({ sources: { calendar: true, mail: true } });
+      await t.enqueue(event(700, 'mail', t.now().toISOString()));
+      expect((await t.tick()).outcome).toBe('done');
+      t.advance(60_000);
+      await t.enqueue({
+        ...event(701, 'calendar', t.now().toISOString()),
+        kind: 'event.updated',
+        identity: 'calendar:dentist',
+        summary: 'Dentist moved',
+        signals: { subjectAt: new Date(t.now().getTime() + 5 * 60_000), importance: 'high', group: 'cal:dentist' },
+      });
+      expect((await t.tick()).outcome).toBe('spaced');
+      expect(t.gateway.wakes).toHaveLength(1);
+    }
   });
 
   it('records a refusal code for a held wake and not for a delivered one in the run log', async () => {

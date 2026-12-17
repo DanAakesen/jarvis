@@ -33,14 +33,11 @@ export interface UrgentSpacingBypassOptions {
   /** Event/item identities currently snoozed by Dan (honoured so snoozed topics never bypass spacing). */
   readonly snoozedIdentities?: ReadonlySet<string>;
   /**
-   * The first moment the normal spacing would let this wake run. When given, a bypass needs a dated subject that waiting until then would
-   * lose or leave too little time to act on; an undated or still-distant item waits.
+   * The first moment the normal spacing would let this wake run. When given, a bypass needs a dated subject that starts after now and
+   * before then, so waiting would lose it; a subject that has passed, starts at or after then, or has no date waits.
    */
   readonly nextPermissibleAt?: Date;
 }
-
-/** The least time Dan needs between a message and the thing it is about. */
-export const URGENT_BYPASS_MIN_LEAD_MS = 10 * 60_000;
 
 function isSnoozedEvent(event: QueuedEvent, nowMs: number, snoozedIdentities?: ReadonlySet<string>): boolean {
   if (event.notBeforeAt && event.notBeforeAt.getTime() > nowMs) return true;
@@ -120,10 +117,10 @@ export function evaluateUrgentSpacingBypass(
     const validSubjectAt = subjectAtMs !== undefined && Number.isFinite(subjectAtMs);
     const key = urgentBypassKeyFor(event);
     const scope = urgentBypassScope(event);
-    // With the spacing end known, only a dated subject that waiting would lose may bypass.
+    // With the spacing end known, only a dated subject that falls inside the wait, and not yet passed, is lost by waiting.
     const nextPermissibleMs = options?.nextPermissibleAt?.getTime();
     if (nextPermissibleMs !== undefined && Number.isFinite(nextPermissibleMs) && (
-      !validSubjectAt || subjectAtMs - nextPermissibleMs >= URGENT_BYPASS_MIN_LEAD_MS
+      !validSubjectAt || subjectAtMs < nowMs || subjectAtMs >= nextPermissibleMs
     )) continue;
     const imminentOwnerEvent = validSubjectAt &&
       subjectAtMs >= nowMs &&

@@ -8,6 +8,7 @@ import { createConversationStore } from './conversation-store.js';
 import { createApprovalNotificationStore } from './approval-notification-store.js';
 import { createReplyNotificationStore } from './reply-notification-store.js';
 import { createPiActionReceiptStore } from './pi-action-receipts.js';
+import { createPiStore } from './pi-store.js';
 import { describePiActionReceiptContract, type PiActionReceiptConversations } from './pi-action-receipt-contract.testkit.js';
 
 const configuration = loadDatabaseConfig();
@@ -43,6 +44,27 @@ describePiActionReceiptContract('SQL Server', owner => ({
 }));
 
 describe('durable reply notification store', () => {
+  it('keeps the whole outreach text with its message id and carries a message rating to that row', async () => {
+    const owner = randomUUID();
+    const conversations = createConversationStore(pool);
+    const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    const text = `Synthetic notice. ${'A longer sentence about the dentist. '.repeat(20)}`.trim();
+    const at = new Date();
+    const stored = await conversations.addProactiveMessage!({
+      sessionId: session.id, text, model: 'pi', language: 'en', ownerObjectId: owner, runId: randomUUID(),
+      textHash: 'd'.repeat(64), evidence: [], followUpIds: [], at, dayStart: new Date(at.getTime() - 86_400_000), maxMessages: 100,
+      outreachHistory: { tier: 'medium', title: 'Synthetic', why: 'Sent by PI', category: 'status', eventIds: [] },
+    });
+    if (stored.status !== 'stored') throw new Error('message was not stored');
+    expect(text.length).toBeGreaterThan(400);
+    const piStore = createPiStore(pool);
+    expect(await piStore.recordProactiveMessageFeedback(owner, stored.message.id, 'wrong', new Date(), new AbortController().signal)).toBe(true);
+    const row = (await pool.request().input('id', sql.UniqueIdentifier, stored.outreachId)
+      .query<{ body: string; message_id: string; rating: string }>(
+        `SELECT body, CONVERT(varchar(19), message_id) AS message_id, rating FROM dbo.proactive_outreach WHERE id = @id;`)).recordset[0];
+    expect(row).toEqual({ body: text, message_id: stored.message.id, rating: 'down' });
+  });
+
   it('recovers a confirmed action receipt after service reconstruction and claims one stable run group', async () => {
     const owner = randomUUID();
     const runId = randomUUID();

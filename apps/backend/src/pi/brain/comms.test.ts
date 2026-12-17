@@ -433,6 +433,14 @@ describe('the brain\'s chat message', () => {
     expect(conversations.outreach[0]).toMatchObject({ body: 'Your dentist moved to 14.30.', tier: 'medium' });
     expect(deliveries).toEqual([{ id: conversations.outreach[0]!.id, status: 'sent', pushedAt: at }]);
 
+    // History keeps the whole message and the chat message it came from, so a rating reaches the right row.
+    const longText = `Your dentist moved to 14.30. ${'The clinic also asked you to bring the new insurance card. '.repeat(14)}`.trim();
+    expect(longText.length).toBeGreaterThan(400);
+    await comms.send({ text: longText }, run(), signal);
+    const history = conversations.outreach[1]!;
+    expect(history.body).toBe(longText);
+    expect(history.messageId).toBe(conversations.messages[conversations.messages.length - 1]!.id);
+
     // A limit lowered in SQL while the message was in flight is the one reported.
     const lowered = createBrainComms({
       conversations: {
