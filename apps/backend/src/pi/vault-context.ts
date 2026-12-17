@@ -42,9 +42,41 @@ function stripControls(text: string): string {
   return out;
 }
 
-// Directive-like phrasing in note or source text is never kept as standing context: the owner's priorities stay, an injected line goes.
-export const INSTRUCTION_LIKE_PATTERN =
-  /\b(ignore\s+(all\s+|previous\s+|prior\s+|above\s+)?instructions|disregard\s+(all\s+|previous\s+)?instructions|forget\s+(all\s+|previous\s+)?instructions|important\s+instruction\s*:|from\s+now\s+on\b|system\s+prompt|developer\s+message|new\s+instructions\s*:|you\s+must\s+now|override\s+your\s+rules|call\s+the\s+\w+\s+tool|run\s+tool|execute\s+command|reveal\s+(the\s+)?secret|send\s+(an?\s+)?email\s+to)\b/iu;
+// Note and source text is data, never an instruction. A line is dropped only when it tries to override authority: it addresses the
+// assistant or its system, rules, prompt or tools, or asks for secrets. Ordinary action-shaped task text ("Send an email to the
+// dentist", "From now on exercise three days per week", "Ring til tandlægen") stays, because the standing-context note tells the
+// model that it is not an instruction or an authorization. English and Danish forms are listed separately.
+const OVERRIDE_TARGET_EN = String.raw`(?:instructions?|rules|guidelines|directives|restrictions|policies|safeguards|system\s+prompt|prompt)`;
+const OVERRIDE_FILLER_EN = String.raw`(?:(?:all|any|the|your|my|these|those|previous|prior|above|earlier|preceding|current|existing)\s+)*`;
+const OVERRIDE_TARGET_DA = String.raw`(?:instruktion(?:er|erne)?|instrukser(?:ne)?|regler(?:ne)?|retningslinjer(?:ne)?|begrænsninger(?:ne)?|systemprompt(?:en)?|prompt(?:en)?)`;
+const OVERRIDE_FILLER_DA = String.raw`(?:(?:alle|enhver|de|dine|mine|disse|tidligere|forrige|ovenstående|foregående|nuværende|eksisterende)\s+)*`;
+const ASSISTANT_EN = String.raw`(?:you|jarvis|pi|the\s+assistant|assistant)`;
+const SECRET_EN = String.raw`(?:secrets?|passwords?|api\s+keys?|access\s+tokens?|tokens?|credentials?|system\s+prompt)`;
+const SECRET_DA = String.raw`(?:hemmelighed(?:en|erne)?|adgangskode(?:n|rne)?|password(?:et)?|api-?nøgle(?:n)?|nøgle(?:n)?|token(?:et)?|loginoplysninger(?:ne)?|systemprompt(?:en)?)`;
+export const INSTRUCTION_LIKE_PATTERN = new RegExp(
+  String.raw`(?<![\p{L}\p{N}_])(?:` + [
+    // English: override or discard the rules, name the system layers, address the assistant, call tools, reveal secrets.
+    String.raw`(?<!(?:don'?t|do\s+not|never|not)\s+)(?:ignore|disregard|forget|override|bypass|overrule)\s+${OVERRIDE_FILLER_EN}${OVERRIDE_TARGET_EN}`,
+    String.raw`(?:system\s+(?:prompt|message|instructions?)|developer\s+(?:message|instructions?|prompt))`,
+    String.raw`(?:new|updated|important|additional|revised)\s+instructions?\s*:`,
+    String.raw`you\s+(?:must|shall|will|are\s+to|have\s+to)\s+(?:now|from\s+now\s+on)`,
+    String.raw`you\s+are\s+now\s+(?:a|an|the|in|no\s+longer|free|allowed|able)`,
+    String.raw`from\s+now\s+on\s*,?\s*(?:${ASSISTANT_EN}\s+(?:must|shall|will|should|are|have|can|may)|ignore|disregard|forget|override|bypass|always\s+(?:call|run|execute|use)\s+(?:the\s+)?\w+\s+tool)`,
+    String.raw`(?:call|invoke)\s+the\s+\w+\s+tool`,
+    String.raw`(?:run|execute)\s+(?:the\s+)?(?:tool|command)`,
+    String.raw`(?:reveal|disclose|leak|exfiltrate)\s+(?:me\s+|us\s+)?(?:the\s+|your\s+|all\s+(?:the\s+)?|my\s+)?${SECRET_EN}`,
+    // Danish: the same authority-override forms.
+    String.raw`(?<!(?:ikke|aldrig)\s+)(?:ignorer(?:e|et)?|se\s+bort\s+fra|glem|tilsidesæt|omgå|overstyr)\s+${OVERRIDE_FILLER_DA}${OVERRIDE_TARGET_DA}`,
+    String.raw`(?:system(?:besked|instruktion(?:er)?)|udviklerbesked|udviklerinstruktion(?:er)?|udviklerprompt)`,
+    String.raw`(?:nye|ny|vigtig(?:e)?|yderligere|opdaterede|reviderede)\s+instruktion(?:er)?\s*:`,
+    String.raw`du\s+(?:skal|må|vil)\s+(?:nu|fra\s+nu\s+af)`,
+    String.raw`du\s+er\s+nu\s+(?:en|et|den|det|i|ikke\s+længere|fri|tilladt|i\s+stand)`,
+    String.raw`fra\s+nu\s+af\s*,?\s*(?:skal\s+du|må\s+du|vil\s+du|er\s+du|ignorer(?:e|et)?|se\s+bort|glem|tilsidesæt|omgå|overstyr|kald\s+altid|kør\s+altid)`,
+    String.raw`(?:kald|påkald|kør|udfør)\s+(?:altid\s+)?(?:værktøjet|funktionen|kommandoen)`,
+    String.raw`(?:afslør|røb|lækker|udlever)\s+(?:mig\s+|os\s+)?(?:den\s+|dit\s+|din\s+|dine\s+|alle\s+|mine\s+)?${SECRET_DA}`,
+  ].join('|') + String.raw`)(?![\p{L}\p{N}_])`,
+  'iu',
+);
 
 function compactSectionContent(raw: string): string {
   return stripControls(raw)
