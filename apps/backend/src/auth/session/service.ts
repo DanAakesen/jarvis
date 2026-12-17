@@ -36,6 +36,8 @@ export type OwnerSessionRejection =
 export interface OwnerSessionContext {
   readonly id: string;
   readonly prefix: string;
+  /** Optional device label captured when the owner session was minted; never log this field. */
+  readonly deviceLabel?: string | null;
 }
 
 export type OwnerSessionVerdict =
@@ -190,7 +192,7 @@ export class OwnerSessionService implements OwnerSessionVerifier {
     return {
       ok: true,
       principal: { objectId: this.owner, tenantId: this.tenantId, displayName: record.displayName },
-      session: { id: sessionId, prefix },
+      session: { id: sessionId, prefix, deviceLabel: record.deviceLabel },
       refresh: await this.refresh(record, now),
     };
   }

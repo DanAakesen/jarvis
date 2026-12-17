@@ -1,0 +1,451 @@
+import { createHash } from 'node:crypto';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import {
+  isVoiceNoiseReduction,
+  isVoiceSettingsPatch,
+  isVoiceSettingsScope,
+  isVoiceSupportedVoice,
+  isVoiceTurnDetectionEagerness,
+  normalizeVoiceSpeed,
+  voiceDefaultSpeed,
+  voiceInterruptResponseSupported,
+  voiceNoiseReductionOptions,
+  voiceSpeedOptions,
+  voiceSupportedVoices,
+  voiceTurnDetectionEagernessOptions,
+  type VoiceNoiseReduction,
+  type VoiceSettingsPatch,
+  type VoiceSettingsResponse,
+  type VoiceSettingsScope,
+  type VoiceSupportedVoice,
+  type VoiceTurnDetectionEagerness,
+} from '@jarvis/contracts';
+import type { SettingsStore } from '../core/settings.js';
+import {
+  VOICE_OUTPUT_VOICE,
+  type RealtimeVoiceSettings,
+} from './realtime-protocol.js';
+
+export const VOICE_SETTINGS_STORAGE_KEY = 'voice.settings.v1';
+export const WINDOWS_DEFAULT_VOICE: VoiceSupportedVoice = 'cedar';
+export const DEFAULT_VOICE: VoiceSupportedVoice = VOICE_OUTPUT_VOICE as VoiceSupportedVoice;
+export const DEFAULT_VOICE_SPEED = voiceDefaultSpeed;
+export const DEFAULT_VOICE_EAGERNESS: VoiceTurnDetectionEagerness = 'auto';
+export const DEFAULT_VOICE_NOISE_REDUCTION: VoiceNoiseReduction = 'near_field';
+export const DEFAULT_VOICE_INTERRUPT_RESPONSE = true;
+
+export interface VoiceScopeOverrides {
+  voice?: VoiceSupportedVoice;
+  speed?: number;
+  turnDetectionEagerness?: VoiceTurnDetectionEagerness;
+  startupGreetingEnabled?: boolean;
+  noiseReduction?: VoiceNoiseReduction;
+  interruptResponse?: boolean;
+}
+
+export interface StoredVoiceSettings {
+  shared: VoiceScopeOverrides;
+  windows: VoiceScopeOverrides;
+  iphone: VoiceScopeOverrides;
+  updatedAt: string | null;
+}
+
+export interface EffectiveVoiceSettings {
+  readonly voice: VoiceSupportedVoice;
+  readonly speed: number;
+  readonly turnDetectionEagerness: VoiceTurnDetectionEagerness;
+  readonly startupGreetingEnabled: boolean;
+  readonly noiseReduction: VoiceNoiseReduction;
+  readonly interruptResponse: boolean;
+}
+
+export interface ResolvedVoiceSettings {
+  readonly scope: VoiceSettingsScope;
+  readonly revision: string;
+  readonly effective: EffectiveVoiceSettings;
+  readonly response: VoiceSettingsResponse;
+}
+
+function emptyStored(): StoredVoiceSettings {
+  return { shared: {}, windows: {}, iphone: {}, updatedAt: null };
+}
+
+function sanitizeOverrides(value: unknown): VoiceScopeOverrides {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return {};
+  const obj = value as Record<string, unknown>;
+  const out: VoiceScopeOverrides = {};
+  if (isVoiceSupportedVoice(obj.voice)) out.voice = obj.voice;
+  const speed = normalizeVoiceSpeed(obj.speed);
+  if (speed !== null) out.speed = speed;
+  if (isVoiceTurnDetectionEagerness(obj.turnDetectionEagerness)) {
+    out.turnDetectionEagerness = obj.turnDetectionEagerness;
+  }
+  if (typeof obj.startupGreetingEnabled === 'boolean') {
+    out.startupGreetingEnabled = obj.startupGreetingEnabled;
+  }
+  if (isVoiceNoiseReduction(obj.noiseReduction)) out.noiseReduction = obj.noiseReduction;
+  if (typeof obj.interruptResponse === 'boolean') out.interruptResponse = obj.interruptResponse;
+  return out;
+}
+
+export function parseStoredVoiceSettings(raw: string | undefined): StoredVoiceSettings {
+  if (!raw?.trim()) return emptyStored();
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return emptyStored();
+    const updatedAt = typeof parsed.updatedAt === 'string' && Number.isFinite(Date.parse(parsed.updatedAt))
+      ? parsed.updatedAt
+      : null;
+    return {
+      shared: sanitizeOverrides(parsed.shared),
+      windows: sanitizeOverrides(parsed.windows),
+      iphone: sanitizeOverrides(parsed.iphone),
+      updatedAt,
+    };
+  } catch {
+    return emptyStored();
+  }
+}
+
+function canonicalOverrides(overrides: VoiceScopeOverrides): Record<string, unknown> {
+  return {
+    ...(overrides.voice !== undefined ? { voice: overrides.voice } : {}),
+    ...(overrides.speed !== undefined ? { speed: overrides.speed } : {}),
+    ...(overrides.turnDetectionEagerness !== undefined
+      ? { turnDetectionEagerness: overrides.turnDetectionEagerness }
+      : {}),
+    ...(overrides.startupGreetingEnabled !== undefined
+      ? { startupGreetingEnabled: overrides.startupGreetingEnabled }
+      : {}),
+    ...(overrides.noiseReduction !== undefined ? { noiseReduction: overrides.noiseReduction } : {}),
+    ...(overrides.interruptResponse !== undefined ? { interruptResponse: overrides.interruptResponse } : {}),
+  };
+}
+
+export function voiceSettingsRevision(
+  stored: StoredVoiceSettings,
+  runtimeStartupGreetingDefault: boolean,
+): string {
+  return createHash('sha256')
+    .update(JSON.stringify({
+      shared: canonicalOverrides(stored.shared),
+      windows: canonicalOverrides(stored.windows),
+      iphone: canonicalOverrides(stored.iphone),
+      runtimeStartupGreetingDefault,
+    }))
+    .digest('hex');
+}
+
+function resolveField<K extends keyof VoiceScopeOverrides, V>(
+  scope: VoiceSettingsScope,
+  stored: StoredVoiceSettings,
+  key: K,
+  defaultValue: V,
+  options?: { readonly inheritShared?: boolean; readonly scopeDefault?: V },
+): V {
+  const inheritShared = options?.inheritShared ?? true;
+  if (scope === 'shared') {
+    const sharedValue = stored.shared[key];
+    return sharedValue !== undefined ? (sharedValue as V) : defaultValue;
+  }
+  const scopeValue = stored[scope][key];
+  if (scopeValue !== undefined) return scopeValue as V;
+  if (inheritShared) {
+    const sharedValue = stored.shared[key];
+    if (sharedValue !== undefined) return sharedValue as V;
+  }
+  return options?.scopeDefault !== undefined ? options.scopeDefault : defaultValue;
+}
+
+export function resolveVoiceSettings(
+  stored: StoredVoiceSettings,
+  scope: VoiceSettingsScope,
+  runtimeStartupGreetingDefault: boolean,
+): ResolvedVoiceSettings {
+  // Windows inherits shared preferences unless overridden; explicit choices win, and an otherwise unset
+  // Windows voice defaults to verified masculine voice `cedar` without auto-writing on read.
+  // iPhone and shared keep `marin` as their default.
+  const voice = scope === 'windows'
+    ? resolveField(scope, stored, 'voice', DEFAULT_VOICE, {
+      inheritShared: true,
+      scopeDefault: WINDOWS_DEFAULT_VOICE,
+    })
+    : resolveField(scope, stored, 'voice', DEFAULT_VOICE);
+  const speed = resolveField(scope, stored, 'speed', DEFAULT_VOICE_SPEED);
+  const turnDetectionEagerness = resolveField(
+    scope, stored, 'turnDetectionEagerness', DEFAULT_VOICE_EAGERNESS,
+  );
+  const startupGreetingEnabled = resolveField(
+    scope, stored, 'startupGreetingEnabled', runtimeStartupGreetingDefault,
+  );
+  const noiseReduction = resolveField(scope, stored, 'noiseReduction', DEFAULT_VOICE_NOISE_REDUCTION);
+  const interruptResponse = resolveField(
+    scope, stored, 'interruptResponse', DEFAULT_VOICE_INTERRUPT_RESPONSE,
+  );
+  const revision = voiceSettingsRevision(stored, runtimeStartupGreetingDefault);
+  const effective: EffectiveVoiceSettings = {
+    voice,
+    speed,
+    turnDetectionEagerness,
+    startupGreetingEnabled,
+    noiseReduction,
+    interruptResponse,
+  };
+  const response: VoiceSettingsResponse = {
+    revision,
+    scope,
+    voice,
+    turnDetectionEagerness,
+    startupGreetingEnabled,
+    noiseReduction,
+    interruptResponse,
+    speed,
+    options: {
+      voices: [...voiceSupportedVoices],
+      turnDetectionEagerness: [...voiceTurnDetectionEagernessOptions],
+      noiseReduction: [...voiceNoiseReductionOptions],
+      speed: {
+        min: voiceSpeedOptions.min,
+        max: voiceSpeedOptions.max,
+        step: voiceSpeedOptions.step,
+      },
+      interruptResponse: voiceInterruptResponseSupported,
+    },
+    appliesTo: 'next_session',
+  };
+  return { scope, revision, effective, response };
+}
+
+export async function readEffectiveVoiceSettings(
+  settingsStore: Partial<Pick<SettingsStore, 'readInternal'>> | null | undefined,
+  scope: VoiceSettingsScope,
+  runtimeStartupGreetingDefault: boolean,
+): Promise<ResolvedVoiceSettings> {
+  if (!settingsStore?.readInternal) {
+    return resolveVoiceSettings(emptyStored(), scope, runtimeStartupGreetingDefault);
+  }
+  const raw = await settingsStore.readInternal(VOICE_SETTINGS_STORAGE_KEY).catch(() => undefined);
+  return resolveVoiceSettings(
+    parseStoredVoiceSettings(raw),
+    scope,
+    runtimeStartupGreetingDefault,
+  );
+}
+
+export function toRealtimeVoiceSettings(effective: EffectiveVoiceSettings): RealtimeVoiceSettings {
+  return {
+    voice: effective.voice,
+    speed: effective.speed,
+    turnDetectionEagerness: effective.turnDetectionEagerness,
+    noiseReduction: effective.noiseReduction,
+    interruptResponse: effective.interruptResponse,
+  };
+}
+
+/**
+ * Resolves the voice settings scope for WebSocket (`/voice`) sessions.
+ * Priority: explicit query `scope` > `x-jarvis-voice-scope` header > `x-jarvis-windows-client` header
+ * > authenticated owner session `deviceLabel` (e.g. `"Jarvis Windows"`, `"iPhone"`) > `User-Agent` > `'shared'`.
+ *
+ * HTTP `/settings/voice` (and `/api/settings/voice`) does NOT auto-sniff device headers or session labels:
+ * omitting `scope` on HTTP always resolves `'shared'`.
+ */
+export function resolveVoiceScopeFromRequest(options: {
+  readonly explicitScope?: VoiceSettingsScope | undefined;
+  readonly headerScope?: string | undefined;
+  readonly windowsClient?: boolean | undefined;
+  readonly deviceLabel?: string | null | undefined;
+  readonly userAgent?: string | undefined;
+}): VoiceSettingsScope {
+  if (options.explicitScope) return options.explicitScope;
+  const header = options.headerScope?.trim().toLowerCase();
+  if (header && isVoiceSettingsScope(header)) return header;
+  if (options.windowsClient) return 'windows';
+  const label = options.deviceLabel?.trim() ?? '';
+  if (/\b(windows|win32|desktop)\b/iu.test(label)) return 'windows';
+  if (/\b(iphone|ipad|ios|watch|phone)\b/iu.test(label)) return 'iphone';
+  const ua = options.userAgent ?? '';
+  if (/\b(electron|jarvis-windows|windows nt)\b/iu.test(ua)) return 'windows';
+  if (/\b(iphone|ios|cfnetwork|darwin|jarvis-ios)\b/iu.test(ua)) return 'iphone';
+  return 'shared';
+}
+
+function resolveHttpVoiceScope(explicitScope?: VoiceSettingsScope): VoiceSettingsScope {
+  return explicitScope ?? 'shared';
+}
+
+function applyScopePatch(current: VoiceScopeOverrides, patch: VoiceSettingsPatch): VoiceScopeOverrides {
+  const next: VoiceScopeOverrides = { ...current };
+  if (Object.hasOwn(patch, 'voice')) {
+    if (patch.voice === null) delete next.voice;
+    else if (patch.voice !== undefined) next.voice = patch.voice;
+  }
+  if (Object.hasOwn(patch, 'speed')) {
+    if (patch.speed === null) {
+      delete next.speed;
+    } else if (patch.speed !== undefined) {
+      const normalized = normalizeVoiceSpeed(patch.speed);
+      if (normalized !== null) next.speed = normalized;
+    }
+  }
+  if (Object.hasOwn(patch, 'turnDetectionEagerness')) {
+    if (patch.turnDetectionEagerness === null) delete next.turnDetectionEagerness;
+    else if (patch.turnDetectionEagerness !== undefined) next.turnDetectionEagerness = patch.turnDetectionEagerness;
+  }
+  if (Object.hasOwn(patch, 'startupGreetingEnabled')) {
+    if (patch.startupGreetingEnabled === null) delete next.startupGreetingEnabled;
+    else if (patch.startupGreetingEnabled !== undefined) next.startupGreetingEnabled = patch.startupGreetingEnabled;
+  }
+  if (Object.hasOwn(patch, 'noiseReduction')) {
+    if (patch.noiseReduction === null) delete next.noiseReduction;
+    else if (patch.noiseReduction !== undefined) next.noiseReduction = patch.noiseReduction;
+  }
+  if (Object.hasOwn(patch, 'interruptResponse')) {
+    if (patch.interruptResponse === null) delete next.interruptResponse;
+    else if (patch.interruptResponse !== undefined) next.interruptResponse = patch.interruptResponse;
+  }
+  return next;
+}
+
+function isOwner(request: FastifyRequest, app: FastifyInstance): boolean {
+  const caller = request.principal?.objectId;
+  return typeof caller === 'string' && caller.toLowerCase() === app.ownerObjectId.toLowerCase();
+}
+
+function sendOwnerRejection(request: FastifyRequest, reply: FastifyReply): boolean {
+  if (!request.principal?.objectId) {
+    void reply.code(401).send({ error: 'Unauthorized' });
+    return true;
+  }
+  if (!isOwner(request, request.server)) {
+    void reply.code(403).send({ error: 'Forbidden' });
+    return true;
+  }
+  return false;
+}
+
+export interface RegisterVoiceSettingsOptions {
+  readonly runtimeStartupGreetingDefault?: boolean;
+  readonly now?: () => Date;
+}
+
+export function registerVoiceSettingsRoutes(
+  app: FastifyInstance,
+  options: RegisterVoiceSettingsOptions = {},
+): void {
+  const runtimeStartupGreetingDefault = options.runtimeStartupGreetingDefault ?? false;
+  const now = options.now ?? (() => new Date());
+  let writeChain: Promise<void> = Promise.resolve();
+
+  const handleGet = async (request: FastifyRequest, reply: FastifyReply) => {
+    reply.header('Cache-Control', 'private, no-store');
+    if (sendOwnerRejection(request, reply)) return;
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    const rawScope = query.scope;
+    if (rawScope !== undefined && !isVoiceSettingsScope(rawScope)) {
+      return reply.code(400).send({ error: 'scope must be shared, windows, or iphone' });
+    }
+    const scope = resolveHttpVoiceScope(rawScope);
+    const store = app.settingsStore;
+    if (!store?.readInternal) {
+      return reply.code(503).send({ error: 'Voice settings store is unavailable' });
+    }
+    try {
+      const raw = await store.readInternal(VOICE_SETTINGS_STORAGE_KEY);
+      return resolveVoiceSettings(
+        parseStoredVoiceSettings(raw),
+        scope,
+        runtimeStartupGreetingDefault,
+      ).response;
+    } catch {
+      request.log.warn('voice_settings.read_failed');
+      return reply.code(503).send({ error: 'Voice settings store is unavailable' });
+    }
+  };
+
+  const handlePatch = async (request: FastifyRequest, reply: FastifyReply) => {
+    reply.header('Cache-Control', 'private, no-store');
+    if (sendOwnerRejection(request, reply)) return;
+    const store = app.settingsStore;
+    if (!store?.readInternal || !store?.writeInternal) {
+      return reply.code(503).send({ error: 'Voice settings store is unavailable' });
+    }
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    const rawQueryScope = query.scope;
+    if (rawQueryScope !== undefined && !isVoiceSettingsScope(rawQueryScope)) {
+      return reply.code(400).send({ error: 'scope must be shared, windows, or iphone' });
+    }
+    const body = request.body;
+    if (!isVoiceSettingsPatch(body)) {
+      return reply.code(400).send({
+        error: 'Invalid voice settings patch. Provide expectedRevision and at least one supported editable field (voice, turnDetectionEagerness, startupGreetingEnabled, noiseReduction, interruptResponse, speed).',
+      });
+    }
+    if (rawQueryScope !== undefined && body.scope !== undefined && rawQueryScope !== body.scope) {
+      return reply.code(400).send({ error: 'Query scope and body scope must match' });
+    }
+    const scope = resolveHttpVoiceScope(body.scope ?? rawQueryScope);
+    const expectedRevision = body.expectedRevision;
+
+    let outcome:
+      | { readonly status: 200; readonly response: VoiceSettingsResponse }
+      | { readonly status: 409; readonly current: VoiceSettingsResponse }
+      | { readonly status: 503 };
+
+    const run = writeChain.then(async () => {
+      try {
+        const currentStored = parseStoredVoiceSettings(
+          await store.readInternal!(VOICE_SETTINGS_STORAGE_KEY),
+        );
+        const currentResolved = resolveVoiceSettings(
+          currentStored,
+          scope,
+          runtimeStartupGreetingDefault,
+        );
+        if (currentResolved.revision !== expectedRevision) {
+          outcome = { status: 409, current: currentResolved.response };
+          return;
+        }
+        const nextStored: StoredVoiceSettings = {
+          shared: scope === 'shared' ? applyScopePatch(currentStored.shared, body) : { ...currentStored.shared },
+          windows: scope === 'windows' ? applyScopePatch(currentStored.windows, body) : { ...currentStored.windows },
+          iphone: scope === 'iphone' ? applyScopePatch(currentStored.iphone, body) : { ...currentStored.iphone },
+          updatedAt: now().toISOString(),
+        };
+        await store.writeInternal!(VOICE_SETTINGS_STORAGE_KEY, JSON.stringify(nextStored));
+        outcome = {
+          status: 200,
+          response: resolveVoiceSettings(
+            nextStored,
+            scope,
+            runtimeStartupGreetingDefault,
+          ).response,
+        };
+      } catch {
+        request.log.warn('voice_settings.write_failed');
+        outcome = { status: 503 };
+      }
+    });
+    writeChain = run.catch(() => undefined);
+    await run;
+
+    if (outcome!.status === 503) {
+      return reply.code(503).send({ error: 'Voice settings store is unavailable' });
+    }
+    if (outcome!.status === 409) {
+      return reply.code(409).send({
+        error: 'voice_settings_changed',
+        message: 'Voice settings changed since you loaded them. Refresh and try again.',
+        current: outcome!.current,
+      });
+    }
+    return outcome!.response;
+  };
+
+  // Canonical backend route mounts at `/settings/voice` matching `/settings/*`;
+  // `/api/settings/voice` is kept as a compatibility alias sharing the exact handler and write serialization.
+  for (const path of ['/settings/voice', '/api/settings/voice'] as const) {
+    app.get(path, handleGet);
+    app.patch(path, handlePatch);
+  }
+}

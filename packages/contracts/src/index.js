@@ -19,6 +19,14 @@ export {
   nativeResultLimits, nativeResultSchema, nativeResultsSchema,
   isNativeResultCalendarEvent, isNativeResult, isNativeResults, filterNativeResultsForBlocks,
 } from './native-results.js';
+export {
+  voiceSettingsScopes, voiceSupportedVoices, voiceTurnDetectionEagernessOptions,
+  voiceNoiseReductionOptions, voiceSpeedOptions, voiceDefaultSpeed,
+  voiceInterruptResponseSupported, voiceSettingsRevisionPattern,
+  isVoiceSettingsScope, isVoiceSupportedVoice, isVoiceTurnDetectionEagerness,
+  isVoiceNoiseReduction, isVoiceSettingsRevision, normalizeVoiceSpeed, isVoiceSpeed,
+  isVoiceSettingsPatch, isVoiceSettingsResponse,
+} from './voice-settings.js';
 
 import { appleMapsQuerySchema, appleMapsViewSchema, isAppleMapsQuery, isAppleMapsView } from './apple-maps.js';
 export { appleMapsQuerySchema, appleMapsViewSchema, isAppleMapsQuery, isAppleMapsView };

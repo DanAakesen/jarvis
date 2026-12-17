@@ -191,6 +191,7 @@ declare module 'fastify' {
   }
   interface FastifyInstance {
     ownerObjectId: string;
+    voiceStartupGreetingDefault: boolean;
     backendLogsConfigured: boolean;
     backendLogAuthorizationProbe: BackendLogAuthorizationProbe | null;
     ownerSessionConnections: OwnerSessionConnectionRegistry | null;
@@ -324,6 +325,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   if (options.inboxCapture) installInboxCaptureLimits(app, config.auth.ownerObjectId);
   installAuthentication(app, config, options.auth, options.nutritionExportAuth, options.healthUpload?.enabled === true, ownerSessions, options.watchCredentials, options.inboxCapture?.credentials, options.piAuth);
   app.decorate('ownerObjectId', config.auth.ownerObjectId);
+  app.decorate('voiceStartupGreetingDefault', config.voiceStartupGreetingEnabled);
   app.decorate('notifyApproval', options.notifyApproval ?? (() => {}));
   app.decorate('awaitReplyNotificationApproval', options.awaitReplyNotificationApproval ?? (async () => {}));
   app.decorate('notifyReply', options.notifyReply ?? (() => {}));

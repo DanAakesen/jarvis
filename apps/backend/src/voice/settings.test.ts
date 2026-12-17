@@ -1,0 +1,751 @@
+import { AddressInfo } from 'node:net';
+import { Writable } from 'node:stream';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import WebSocket, { WebSocketServer } from 'ws';
+import {
+  isVoiceSettingsResponse,
+  voiceNoiseReductionOptions,
+  voiceSpeedOptions,
+  voiceSupportedVoices,
+  voiceTurnDetectionEagernessOptions,
+} from '@jarvis/contracts';
+import { buildApp } from '../app.js';
+import { loadConfig } from '../config.js';
+import { AuthenticationDenied, type TokenVerifier } from '../auth/verify.js';
+import type { OwnerSessionService } from '../auth/session/service.js';
+import { ownerSessionTokenPrefix } from '../auth/session/token.js';
+import { coreModule } from '../core/index.js';
+import type { ConversationMessage, ConversationStore } from '../core/conversation-store.js';
+import type { SettingsStore } from '../core/settings.js';
+import { createLogger } from '../logging.js';
+import type { OwnerGreetingContinuity } from '../pi/greeting-continuity.js';
+import type { PiVoiceAgent } from './pi-voice.js';
+import {
+  GPT_REALTIME_DEPLOYMENT,
+  VOICE_SAMPLE_RATE,
+  type VoiceConnectionFactory,
+} from './realtime-protocol.js';
+import { createVoiceRelayModule, VOICE_SUBPROTOCOL } from './relay.js';
+import {
+  VOICE_SETTINGS_STORAGE_KEY,
+  WINDOWS_DEFAULT_VOICE,
+} from './settings.js';
+import { createVirtualClock, settle } from './virtual-clock.testkit.js';
+
+const config = loadConfig({
+  STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net',
+  JARVIS_OWNER_SESSION_ENABLED: 'true',
+});
+const ownerId = config.auth.ownerObjectId;
+const tenantId = config.auth.tenantId;
+const windowsSessionToken = `${ownerSessionTokenPrefix}windows.session`;
+const iphoneSessionToken = `${ownerSessionTokenPrefix}iphone.session`;
+const cleanups: Array<() => Promise<void>> = [];
+let clock = createVirtualClock();
+let liveSockets: WebSocket[] = [];
+
+beforeEach(() => {
+  clock = createVirtualClock();
+  liveSockets = [];
+});
+
+afterEach(async () => {
+  await Promise.all(cleanups.splice(0).map((fn) => fn()));
+});
+
+function createMemorySettingsStore(initial: Record<string, string> = {}, fail?: { read?: boolean; write?: boolean }) {
+  const map = new Map<string, string>(Object.entries(initial));
+  const writeSpy = vi.fn(async (key: string, value: string) => {
+    if (fail?.write) throw new Error('store write failed');
+    map.set(key, value);
+  });
+  return {
+    map,
+    writeSpy,
+    store: {
+      readInternal: async (key: string) => {
+        if (fail?.read) throw new Error('store read failed');
+        return map.get(key);
+      },
+      writeInternal: writeSpy,
+    } as unknown as SettingsStore,
+  };
+}
+
+function createAuthFixtures(): { auth: TokenVerifier; ownerSessions: OwnerSessionService } {
+  const auth: TokenVerifier = async (token) => {
+    if (token === 'owner.entra.token') return { objectId: ownerId, tenantId, displayName: 'Owner' };
+    if (token === 'other.user.token') return { objectId: '00000000-0000-0000-0000-000000000099', tenantId, displayName: 'Other' };
+    throw new AuthenticationDenied('invalid');
+  };
+  const ownerSessions = {
+    verify: async (token: string) => {
+      if (token === windowsSessionToken) {
+        return {
+          ok: true as const,
+          principal: { objectId: ownerId, tenantId, displayName: 'Owner' },
+          session: { id: 'session-win-1', prefix: 'win1', deviceLabel: 'Jarvis Windows' },
+          refresh: false,
+        };
+      }
+      if (token === iphoneSessionToken) {
+        return {
+          ok: true as const,
+          principal: { objectId: ownerId, tenantId, displayName: 'Owner' },
+          session: { id: 'session-ios-1', prefix: 'ios1', deviceLabel: 'iPhone' },
+          refresh: false,
+        };
+      }
+      return { ok: false as const, reason: 'unknown_session' as const, prefix: 'unk' };
+    },
+  } as unknown as OwnerSessionService;
+  return { auth, ownerSessions };
+}
+
+function createConversationStore(sessionId = 'voice-session-1'): ConversationStore {
+  let seq = 0;
+  return {
+    createSession: async () => ({
+      id: sessionId,
+      channel: 'voice',
+      language: 'en',
+      startedAt: new Date(),
+      endedAt: null,
+    }),
+    endSession: async () => true,
+    addMessage: async (input: {
+      sessionId: string;
+      role: string;
+      text: string;
+      model: string | null;
+      sourceItemId?: string;
+    }) => {
+      seq += 1;
+      return {
+        id: `${sessionId}-${seq}`,
+        sessionId: input.sessionId,
+        role: input.role,
+        text: input.text,
+        model: input.model,
+        at: new Date(),
+      } as ConversationMessage;
+    },
+  } as unknown as ConversationStore;
+}
+
+async function until(check: () => boolean, label: string, attempts = 800) {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (check()) return;
+    await settle(liveSockets);
+    if (check()) return;
+    if (attempt >= 3) {
+      const next = clock.nextDeadline();
+      if (next !== undefined) clock.runTo(next);
+    }
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
+const silentPcm = Buffer.alloc(960).toString('base64');
+const audiblePcm = (() => {
+  const buf = Buffer.alloc(960);
+  for (let i = 0; i < buf.length; i += 2) buf.writeInt16LE(1500, i);
+  return buf.toString('base64');
+})();
+
+describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => {
+  it('enforces owner authentication, no-store cache headers, and store failure handling on both mounts', async () => {
+    const { auth, ownerSessions } = createAuthFixtures();
+    const { store } = createMemorySettingsStore({}, { read: true });
+    const app = buildApp(config, createLogger(config, new Writable({ write(_c, _e, cb) { cb(); } })), {
+      auth,
+      ownerSessions,
+      settingsStore: store,
+      modules: [coreModule],
+    });
+    cleanups.push(() => app.close());
+
+    for (const basePath of ['/settings/voice', '/api/settings/voice'] as const) {
+      const unauth = await app.inject({ method: 'GET', url: `${basePath}?scope=windows` });
+      expect(unauth.statusCode).toBe(401);
+
+      const nonOwner = await app.inject({
+        method: 'GET',
+        url: `${basePath}?scope=windows`,
+        headers: { authorization: 'Bearer other.user.token' },
+      });
+      expect(nonOwner.statusCode).toBe(403);
+
+      const readFailed = await app.inject({
+        method: 'GET',
+        url: `${basePath}?scope=windows`,
+        headers: { authorization: 'Bearer owner.entra.token' },
+      });
+      expect(readFailed.statusCode).toBe(503);
+      expect(readFailed.headers['cache-control']).toBe('private, no-store');
+    }
+  });
+
+  it('echoes scope, treats omitted scope as shared even for Windows/iPhone tokens, defaults unset Windows voice to cedar without auto-writing, and keeps iPhone default marin', async () => {
+    const { auth, ownerSessions } = createAuthFixtures();
+    const { store, map, writeSpy } = createMemorySettingsStore();
+    const app = buildApp(config, createLogger(config, new Writable({ write(_c, _e, cb) { cb(); } })), {
+      auth,
+      ownerSessions,
+      settingsStore: store,
+      modules: [coreModule],
+    });
+    cleanups.push(() => app.close());
+
+    const winRes = await app.inject({
+      method: 'GET',
+      url: '/settings/voice?scope=windows',
+      headers: { authorization: `Bearer ${windowsSessionToken}` },
+    });
+    expect(winRes.statusCode).toBe(200);
+    expect(winRes.headers['cache-control']).toBe('private, no-store');
+    const winBody = winRes.json();
+    expect(isVoiceSettingsResponse(winBody)).toBe(true);
+    expect(Object.keys(winBody).sort()).toEqual([
+      'appliesTo',
+      'interruptResponse',
+      'noiseReduction',
+      'options',
+      'revision',
+      'scope',
+      'speed',
+      'startupGreetingEnabled',
+      'turnDetectionEagerness',
+      'voice',
+    ]);
+    expect(winBody).toMatchObject({
+      scope: 'windows',
+      voice: WINDOWS_DEFAULT_VOICE,
+      turnDetectionEagerness: 'auto',
+      startupGreetingEnabled: false,
+      noiseReduction: 'near_field',
+      interruptResponse: true,
+      speed: 1,
+      appliesTo: 'next_session',
+      options: {
+        voices: [...voiceSupportedVoices],
+        turnDetectionEagerness: [...voiceTurnDetectionEagernessOptions],
+        noiseReduction: [...voiceNoiseReductionOptions],
+        speed: { ...voiceSpeedOptions },
+        interruptResponse: true,
+      },
+    });
+    expect(winBody.revision).toMatch(/^[0-9a-f]{64}$/u);
+
+    // Compatibility alias returns the exact same scope-echoed response
+    const aliasWinRes = await app.inject({
+      method: 'GET',
+      url: '/api/settings/voice?scope=windows',
+      headers: { authorization: `Bearer ${windowsSessionToken}` },
+    });
+    expect(aliasWinRes.statusCode).toBe(200);
+    expect(aliasWinRes.json()).toEqual(winBody);
+
+    // Omitting ?scope= ALWAYS resolves to shared defaults, even with a Windows or iPhone session token
+    const noScopeWithWinToken = await app.inject({
+      method: 'GET',
+      url: '/settings/voice',
+      headers: {
+        authorization: `Bearer ${windowsSessionToken}`,
+        'x-jarvis-windows-client': '1',
+      },
+    });
+    expect(noScopeWithWinToken.statusCode).toBe(200);
+    expect(noScopeWithWinToken.json()).toMatchObject({ scope: 'shared', voice: 'marin' });
+
+    const iosRes = await app.inject({
+      method: 'GET',
+      url: '/settings/voice?scope=iphone',
+      headers: { authorization: `Bearer ${iphoneSessionToken}` },
+    });
+    expect(iosRes.statusCode).toBe(200);
+    expect(iosRes.json()).toMatchObject({ scope: 'iphone', voice: 'marin' });
+
+    // Reading unset defaults must NEVER auto-write to storage
+    expect(writeSpy).not.toHaveBeenCalled();
+    expect(map.size).toBe(0);
+
+    const badScope = await app.inject({
+      method: 'GET',
+      url: '/settings/voice?scope=carplay',
+      headers: { authorization: 'Bearer owner.entra.token' },
+    });
+    expect(badScope.statusCode).toBe(400);
+  });
+
+  it('persists Windows-scoped overrides without touching iPhone, inherits shared preferences unless overridden, never hides active marin, and enforces 409/400', async () => {
+    const { auth, ownerSessions } = createAuthFixtures();
+    const { store, map } = createMemorySettingsStore();
+    const app = buildApp(config, createLogger(config, new Writable({ write(_c, _e, cb) { cb(); } })), {
+      auth,
+      ownerSessions,
+      settingsStore: store,
+      modules: [coreModule],
+    });
+    cleanups.push(() => app.close());
+
+    const initialWin = (await app.inject({
+      method: 'GET',
+      url: '/settings/voice?scope=windows',
+      headers: { authorization: `Bearer ${windowsSessionToken}` },
+    })).json();
+    expect(initialWin.scope).toBe('windows');
+    expect(initialWin.voice).toBe('cedar');
+
+    // Explicit Windows choice of 'marin' is returned verbatim on GET (never hidden or assumed cedar)
+    const setMarinOnWin = await app.inject({
+      method: 'PATCH',
+      url: '/settings/voice?scope=windows',
+      headers: { authorization: `Bearer ${windowsSessionToken}` },
+      payload: { expectedRevision: initialWin.revision, voice: 'marin' },
+    });
+    expect(setMarinOnWin.statusCode).toBe(200);
+    expect(setMarinOnWin.json()).toMatchObject({ scope: 'windows', voice: 'marin' });
+
+    const getMarinOnWin = (await app.inject({
+      method: 'GET',
+      url: '/settings/voice?scope=windows',
+      headers: { authorization: `Bearer ${windowsSessionToken}` },
+    })).json();
+    expect(getMarinOnWin).toMatchObject({ scope: 'windows', voice: 'marin' });
+
+    // Partial Windows edit via /api/settings/voice alias shares storage & revision cleanly
+    const patchWin = await app.inject({
+      method: 'PATCH',
+      url: '/api/settings/voice?scope=windows',
+      headers: { authorization: `Bearer ${windowsSessionToken}` },
+      payload: {
+        expectedRevision: getMarinOnWin.revision,
+        voice: 'ash',
+        speed: 1.15,
+        noiseReduction: 'far_field',
+        interruptResponse: false,
+      },
+    });
+    expect(patchWin.statusCode).toBe(200);
+    const updatedWin = patchWin.json();
+    expect(isVoiceSettingsResponse(updatedWin)).toBe(true);
+    expect(updatedWin.revision).not.toBe(getMarinOnWin.revision);
+    expect(updatedWin).toMatchObject({
+      scope: 'windows',
+      voice: 'ash',
+      speed: 1.15,
+      noiseReduction: 'far_field',
+      interruptResponse: false,
+      turnDetectionEagerness: 'auto',
+      startupGreetingEnabled: false,
+      appliesTo: 'next_session',
+    });
+    expect(map.has(VOICE_SETTINGS_STORAGE_KEY)).toBe(true);
+
+    // iPhone and shared stay completely unaffected by Windows overrides
+    const iosAfterWin = (await app.inject({
+      method: 'GET',
+      url: '/settings/voice?scope=iphone',
+      headers: { authorization: `Bearer ${iphoneSessionToken}` },
+    })).json();
+    expect(iosAfterWin).toMatchObject({
+      scope: 'iphone',
+      voice: 'marin',
+      speed: 1,
+      noiseReduction: 'near_field',
+      interruptResponse: true,
+    });
+
+    // Stale expectedRevision returns 409 with current settings echoing scope: 'windows'
+    const stale = await app.inject({
+      method: 'PATCH',
+      url: '/settings/voice?scope=windows',
+      headers: { authorization: `Bearer ${windowsSessionToken}` },
+      payload: {
+        expectedRevision: initialWin.revision,
+        voice: 'echo',
+      },
+    });
+    expect(stale.statusCode).toBe(409);
+    const staleBody = stale.json();
+    expect(staleBody.error).toBe('voice_settings_changed');
+    expect(isVoiceSettingsResponse(staleBody.current)).toBe(true);
+    expect(staleBody.current.scope).toBe('windows');
+    expect(staleBody.current.revision).toBe(updatedWin.revision);
+    expect(staleBody.current.voice).toBe('ash');
+
+    // No-scope PATCH writes shared defaults
+    const patchShared = await app.inject({
+      method: 'PATCH',
+      url: '/settings/voice',
+      headers: { authorization: `Bearer ${windowsSessionToken}` },
+      payload: {
+        expectedRevision: updatedWin.revision,
+        voice: 'verse',
+        turnDetectionEagerness: 'low',
+      },
+    });
+    expect(patchShared.statusCode).toBe(200);
+    const afterShared = patchShared.json();
+    expect(afterShared).toMatchObject({
+      scope: 'shared',
+      voice: 'verse',
+      turnDetectionEagerness: 'low',
+    });
+
+    // Windows keeps its explicit voice ('ash') while inheriting unoverridden shared turnDetectionEagerness ('low')
+    const winAfterShared = (await app.inject({
+      method: 'GET',
+      url: '/settings/voice?scope=windows',
+      headers: { authorization: `Bearer ${windowsSessionToken}` },
+    })).json();
+    expect(winAfterShared).toMatchObject({
+      scope: 'windows',
+      voice: 'ash',
+      turnDetectionEagerness: 'low',
+    });
+
+    // Clearing Windows voice override with null inherits explicit shared voice ('verse')
+    const clearWinVoice = await app.inject({
+      method: 'PATCH',
+      url: '/settings/voice?scope=windows',
+      headers: { authorization: `Bearer ${windowsSessionToken}` },
+      payload: {
+        expectedRevision: winAfterShared.revision,
+        voice: null,
+      },
+    });
+    expect(clearWinVoice.statusCode).toBe(200);
+    expect(clearWinVoice.json()).toMatchObject({ scope: 'windows', voice: 'verse' });
+
+    // Once shared voice is also cleared, Windows falls back to cedar while iPhone/shared return marin
+    const clearSharedVoice = await app.inject({
+      method: 'PATCH',
+      url: '/settings/voice',
+      headers: { authorization: 'Bearer owner.entra.token' },
+      payload: {
+        expectedRevision: clearWinVoice.json().revision,
+        voice: null,
+      },
+    });
+    expect(clearSharedVoice.statusCode).toBe(200);
+    expect(clearSharedVoice.json()).toMatchObject({ scope: 'shared', voice: 'marin' });
+
+    const winUnsetAgain = (await app.inject({
+      method: 'GET',
+      url: '/settings/voice?scope=windows',
+      headers: { authorization: `Bearer ${windowsSessionToken}` },
+    })).json();
+    expect(winUnsetAgain).toMatchObject({ scope: 'windows', voice: 'cedar' });
+
+    const iosUnsetAgain = (await app.inject({
+      method: 'GET',
+      url: '/settings/voice?scope=iphone',
+      headers: { authorization: `Bearer ${iphoneSessionToken}` },
+    })).json();
+    expect(iosUnsetAgain).toMatchObject({ scope: 'iphone', voice: 'marin' });
+
+    // Query/body scope mismatch and invalid payloads rejected with 400
+    const mismatch = await app.inject({
+      method: 'PATCH',
+      url: '/settings/voice?scope=windows',
+      headers: { authorization: `Bearer ${windowsSessionToken}` },
+      payload: {
+        expectedRevision: winUnsetAgain.revision,
+        scope: 'iphone',
+        voice: 'cedar',
+      },
+    });
+    expect(mismatch.statusCode).toBe(400);
+
+    for (const badPayload of [
+      { expectedRevision: winUnsetAgain.revision },
+      { expectedRevision: winUnsetAgain.revision, voice: 'unknown-voice' },
+      { expectedRevision: winUnsetAgain.revision, speed: 0.2 },
+      { expectedRevision: winUnsetAgain.revision, speed: 1.55 },
+      { expectedRevision: winUnsetAgain.revision, speed: 1.03 },
+      { expectedRevision: winUnsetAgain.revision, unsupported: true },
+      { expectedRevision: 'not-a-hex-revision', voice: 'cedar' },
+    ]) {
+      const bad = await app.inject({
+        method: 'PATCH',
+        url: '/settings/voice?scope=windows',
+        headers: { authorization: `Bearer ${windowsSessionToken}` },
+        payload: badPayload,
+      });
+      expect(bad.statusCode).toBe(400);
+    }
+  });
+});
+
+describe('Voice relay startup settings and interruption enforcement', () => {
+  async function openVoiceHarness(options: {
+    readonly token: string;
+    readonly path?: string;
+    readonly initialSettings?: Record<string, string>;
+    readonly runtimeStartupGreetingDefault?: boolean;
+    readonly continuity?: Pick<OwnerGreetingContinuity, 'prepareVoiceStartupGreeting'>;
+    readonly piReply?: () => Promise<{ text: string }>;
+  }) {
+    const upstreamWss = new WebSocketServer({ port: 0 });
+    cleanups.push(() => new Promise<void>((resolve) => upstreamWss.close(() => resolve())));
+    const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+    const upstreamEvents: Record<string, unknown>[] = [];
+    let upstreamSocket: WebSocket | undefined;
+    upstreamWss.on('connection', (socket) => {
+      upstreamSocket = socket;
+      liveSockets.push(socket);
+      socket.send(JSON.stringify({ type: 'session.created', session: { id: 'sess_rt' } }));
+      socket.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamEvents.push(msg);
+        if (msg.type === 'session.update') {
+          const session = msg.session as Record<string, unknown>;
+          const audio = session.audio as { output?: { voice?: string } } | undefined;
+          socket.send(JSON.stringify({
+            type: 'session.updated',
+            session: {
+              type: 'realtime',
+              output_modalities: ['audio'],
+              audio: {
+                input: { format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE } },
+                output: { format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE }, voice: audio?.output?.voice ?? 'marin' },
+              },
+            },
+          }));
+        }
+      });
+    });
+
+    const connect: VoiceConnectionFactory = () => new WebSocket(`ws://127.0.0.1:${upstreamPort}`);
+    const { auth, ownerSessions } = createAuthFixtures();
+    const { store } = createMemorySettingsStore(options.initialSettings);
+    const piAgent = {
+      sendTurn: vi.fn(async () => (options.piReply ? await options.piReply() : { text: 'Checked.' })),
+    } as unknown as PiVoiceAgent;
+
+    const app = buildApp(config, createLogger(config, new Writable({ write(_c, _e, cb) { cb(); } })), {
+      auth,
+      ownerSessions,
+      settingsStore: store,
+      conversationStore: createConversationStore(),
+      piAgent,
+      modules: [
+        coreModule,
+        createVoiceRelayModule({
+          connect,
+          getToken: async () => 'fake-token',
+          clock,
+          startupGreetingEnabled: options.runtimeStartupGreetingDefault ?? false,
+          greetingContinuity: options.continuity,
+        }),
+      ],
+    });
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    cleanups.push(() => app.close());
+    const port = (app.server.address() as AddressInfo).port;
+
+    const clientEvents: Record<string, unknown>[] = [];
+    const client = new WebSocket(`ws://127.0.0.1:${port}${options.path ?? '/voice'}`, [
+      VOICE_SUBPROTOCOL,
+      `jarvis.auth.${options.token}`,
+    ]);
+    liveSockets.push(client);
+    let closeCode: number | undefined;
+    client.on('close', (code) => { closeCode = code; });
+    client.on('message', (raw) => {
+      clientEvents.push(JSON.parse(raw.toString('utf8')) as Record<string, unknown>);
+    });
+    cleanups.push(async () => {
+      if (client.readyState === WebSocket.OPEN || client.readyState === WebSocket.CONNECTING) client.close();
+    });
+
+    return {
+      app,
+      client,
+      clientEvents,
+      upstreamEvents,
+      getCloseCode: () => closeCode,
+      sendUpstream: (event: Record<string, unknown>) => {
+        if (!upstreamSocket) throw new Error('upstream not connected');
+        upstreamSocket.send(JSON.stringify(event));
+      },
+      waitReady: () => until(
+        () => clientEvents.some((e) => e.type === 'jarvis.session.ready') && upstreamEvents.some((e) => e.type === 'session.update'),
+        'voice ready',
+      ),
+    };
+  }
+
+  it('applies distinct Windows cedar default vs iPhone marin default on WS /voice and rejects unsupported query params', async () => {
+    const win = await openVoiceHarness({ token: windowsSessionToken });
+    await win.waitReady();
+    const winUpdate = win.upstreamEvents.find((e) => e.type === 'session.update') as {
+      session: { audio: { output: Record<string, unknown>; input: Record<string, unknown> } };
+    };
+    expect(winUpdate.session.audio.output).toEqual({
+      format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE },
+      voice: 'cedar',
+    });
+    expect(winUpdate.session.audio.input).toEqual({
+      format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE },
+      noise_reduction: { type: 'near_field' },
+      turn_detection: {
+        type: 'semantic_vad',
+        eagerness: 'auto',
+        create_response: true,
+        interrupt_response: true,
+      },
+    });
+    expect(win.clientEvents.find((e) => e.type === 'jarvis.session.ready')).toMatchObject({
+      voiceScope: 'windows',
+      voiceSettings: {
+        voice: 'cedar',
+        speed: 1,
+        turnDetectionEagerness: 'auto',
+        startupGreetingEnabled: false,
+        noiseReduction: 'near_field',
+        interruptResponse: true,
+      },
+    });
+
+    const ios = await openVoiceHarness({ token: iphoneSessionToken });
+    await ios.waitReady();
+    const iosUpdate = ios.upstreamEvents.find((e) => e.type === 'session.update') as {
+      session: { audio: { output: { voice: string } } };
+    };
+    expect(iosUpdate.session.audio.output.voice).toBe('marin');
+    expect(ios.clientEvents.find((e) => e.type === 'jarvis.session.ready')).toMatchObject({
+      voiceScope: 'iphone',
+    });
+
+    const badQuery = await openVoiceHarness({ token: windowsSessionToken, path: '/voice?voice=ash' });
+    await until(() => badQuery.getCloseCode() !== undefined, 'bad query close');
+    expect(badQuery.getCloseCode()).toBe(1008);
+
+    const badScope = await openVoiceHarness({ token: windowsSessionToken, path: '/voice?scope=unknown' });
+    await until(() => badScope.getCloseCode() !== undefined, 'bad scope close');
+    expect(badScope.getCloseCode()).toBe(1008);
+  });
+
+  it('applies persisted overrides on next session, honors startupGreetingEnabled override, and prevents barge-in cancellation when interruptResponse is false', async () => {
+    const confirmRendered = vi.fn();
+    const continuity: Pick<OwnerGreetingContinuity, 'prepareVoiceStartupGreeting'> = {
+      prepareVoiceStartupGreeting: vi.fn(async () => ({
+        text: 'Good morning Dan.',
+        carPlayText: 'Good morning.',
+        freshness: 'fresh' as const,
+        deduped: false,
+        spokenItemCount: 1,
+        confirmRendered,
+      })),
+    };
+    const stored = JSON.stringify({
+      shared: {},
+      windows: {
+        voice: 'echo',
+        speed: 1.2,
+        turnDetectionEagerness: 'high',
+        startupGreetingEnabled: true,
+        noiseReduction: 'off',
+        interruptResponse: false,
+      },
+      iphone: {},
+      updatedAt: '2026-12-18T10:00:00.000Z',
+    });
+
+    const harness = await openVoiceHarness({
+      token: windowsSessionToken,
+      initialSettings: { [VOICE_SETTINGS_STORAGE_KEY]: stored },
+      runtimeStartupGreetingDefault: false,
+      continuity,
+    });
+    await harness.waitReady();
+
+    const update = harness.upstreamEvents.find((e) => e.type === 'session.update') as {
+      session: { audio: { output: Record<string, unknown>; input: Record<string, unknown> } };
+    };
+    expect(update.session.audio.output).toEqual({
+      format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE },
+      voice: 'echo',
+      speed: 1.2,
+    });
+    expect(update.session.audio.input).toEqual({
+      format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE },
+      noise_reduction: null,
+      turn_detection: {
+        type: 'semantic_vad',
+        eagerness: 'high',
+        create_response: true,
+        interrupt_response: false,
+      },
+    });
+
+    // Persisted startupGreetingEnabled: true triggers startup greeting even when runtime env default is false
+    await until(
+      () => harness.upstreamEvents.some((e) => e.type === 'response.create'),
+      'startup greeting response.create',
+    );
+
+    // Active response streams audio; speech_started MUST NOT cancel playback or send response.cancel
+    harness.sendUpstream({ type: 'response.created', response: { id: 'resp_no_barge' } });
+    harness.sendUpstream({
+      type: 'response.output_audio.delta',
+      response_id: 'resp_no_barge',
+      delta: audiblePcm,
+    });
+    harness.sendUpstream({
+      type: 'response.output_audio_transcript.delta',
+      response_id: 'resp_no_barge',
+      delta: 'Good morning Dan.',
+    });
+    await until(
+      () => harness.clientEvents.some((e) => e.type === 'jarvis.voice.audio.delta'),
+      'active audio delta',
+    );
+
+    harness.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_mid_speech' });
+    await settle(liveSockets);
+
+    expect(harness.upstreamEvents.some((e) => e.type === 'response.cancel')).toBe(false);
+    expect(harness.clientEvents.some((e) => e.type === 'jarvis.voice.response.cancelled')).toBe(false);
+
+    // Active response finishes cleanly without interruption and confirms greeting render
+    harness.sendUpstream({
+      type: 'response.done',
+      response: { id: 'resp_no_barge', status: 'completed', output: [] },
+    });
+    await until(
+      () => harness.clientEvents.some((e) => e.type === 'jarvis.voice.response.completed'),
+      'active response completed',
+    );
+    expect(harness.clientEvents.some((e) => e.type === 'jarvis.voice.response.cancelled')).toBe(false);
+    expect(confirmRendered).toHaveBeenCalledTimes(1);
+  });
+
+  it('still cancels active playback on speech_started when interruptResponse is true', async () => {
+    const harness = await openVoiceHarness({ token: windowsSessionToken });
+    await harness.waitReady();
+
+    harness.sendUpstream({ type: 'response.created', response: { id: 'resp_barge' } });
+    harness.sendUpstream({
+      type: 'response.output_audio.delta',
+      response_id: 'resp_barge',
+      delta: audiblePcm,
+    });
+    await until(
+      () => harness.clientEvents.some((e) => e.type === 'jarvis.voice.audio.delta'),
+      'bargeable audio delta',
+    );
+
+    harness.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_barge' });
+    await until(
+      () => harness.upstreamEvents.some((e) => e.type === 'response.cancel') &&
+        harness.clientEvents.some((e) => e.type === 'jarvis.voice.response.cancelled'),
+      'barge-in cancel',
+    );
+    expect(silentPcm.length).toBeGreaterThan(0);
+    expect(GPT_REALTIME_DEPLOYMENT).toBe('gpt-realtime-2.1');
+  });
+});

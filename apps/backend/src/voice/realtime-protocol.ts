@@ -1,4 +1,9 @@
 import { readFileSync } from 'node:fs';
+import type {
+  VoiceNoiseReduction,
+  VoiceSupportedVoice,
+  VoiceTurnDetectionEagerness,
+} from '@jarvis/contracts';
 import WebSocket, { type RawData } from 'ws';
 import type { FoundryTokenModalityBreakdown } from '../core/usage.js';
 
@@ -594,12 +599,21 @@ export function extractCompletedFunctionCalls(event: Record<string, unknown>): C
   return [];
 }
 
+export interface RealtimeVoiceSettings {
+  readonly voice: VoiceSupportedVoice;
+  readonly speed: number;
+  readonly turnDetectionEagerness: VoiceTurnDetectionEagerness;
+  readonly noiseReduction: VoiceNoiseReduction;
+  readonly interruptResponse: boolean;
+}
+
 export interface RealtimeSessionConfigOptions {
   readonly language: 'en' | 'da';
   readonly carPlay?: boolean;
   readonly windowsControlAvailable?: boolean;
   readonly proactiveContext?: string;
   readonly phoneMode?: boolean;
+  readonly voiceSettings?: RealtimeVoiceSettings;
 }
 
 export function buildRealtimeInstructions(options: RealtimeSessionConfigOptions): string {
@@ -687,6 +701,12 @@ export function buildRealtimeTools(options: {
  */
 export function buildRealtimeSessionUpdate(options: RealtimeSessionConfigOptions): Record<string, unknown> {
   const tools = buildRealtimeTools(options);
+  const voiceSettings = options.voiceSettings;
+  const voice = voiceSettings?.voice ?? VOICE_OUTPUT_VOICE;
+  const speed = voiceSettings?.speed ?? 1;
+  const eagerness = voiceSettings?.turnDetectionEagerness ?? 'auto';
+  const noiseReduction = voiceSettings?.noiseReduction ?? 'near_field';
+  const interruptResponse = voiceSettings?.interruptResponse ?? true;
   return {
     type: 'session.update',
     session: {
@@ -696,17 +716,18 @@ export function buildRealtimeSessionUpdate(options: RealtimeSessionConfigOptions
       audio: {
         input: {
           format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE },
-          noise_reduction: { type: 'near_field' },
+          noise_reduction: noiseReduction === 'off' ? null : { type: noiseReduction },
           turn_detection: {
             type: 'semantic_vad',
-            eagerness: 'auto',
+            eagerness,
             create_response: true,
-            interrupt_response: true,
+            interrupt_response: interruptResponse,
           },
         },
         output: {
           format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE },
-          voice: VOICE_OUTPUT_VOICE,
+          voice,
+          ...(speed !== 1 ? { speed } : {}),
         },
       },
       ...(tools.length > 0 ? { tools, tool_choice: 'auto' } : { tools: [] }),

@@ -818,6 +818,69 @@ export interface WorkspacePinsResponse {
 export const workspaceViewIdSchema: Readonly<Record<string, unknown>>;
 export const workspacePinSchema: Readonly<Record<string, unknown>>;
 export const workspacePinPutSchema: Readonly<Record<string, unknown>>;
+
+export type VoiceSettingsScope = 'shared' | 'windows' | 'iphone';
+export type VoiceSupportedVoice =
+  | 'cedar' | 'marin' | 'alloy' | 'ash' | 'ballad' | 'coral' | 'echo' | 'sage' | 'shimmer' | 'verse';
+export type VoiceTurnDetectionEagerness = 'auto' | 'low' | 'medium' | 'high';
+export type VoiceNoiseReduction = 'near_field' | 'far_field' | 'off';
+
+export interface VoiceSpeedOptions {
+  readonly min: number;
+  readonly max: number;
+  readonly step: number;
+}
+
+export interface VoiceSettingsOptions {
+  readonly voices: readonly VoiceSupportedVoice[];
+  readonly turnDetectionEagerness: readonly VoiceTurnDetectionEagerness[];
+  readonly noiseReduction: readonly VoiceNoiseReduction[];
+  readonly speed: VoiceSpeedOptions | null;
+  readonly interruptResponse: boolean;
+}
+
+export interface VoiceSettingsResponse {
+  readonly revision: string;
+  readonly scope: VoiceSettingsScope;
+  readonly voice: VoiceSupportedVoice;
+  readonly turnDetectionEagerness: VoiceTurnDetectionEagerness;
+  readonly startupGreetingEnabled: boolean;
+  readonly noiseReduction: VoiceNoiseReduction;
+  readonly interruptResponse: boolean;
+  readonly speed: number;
+  readonly options: VoiceSettingsOptions;
+  readonly appliesTo: 'next_session';
+}
+
+export interface VoiceSettingsPatch {
+  readonly expectedRevision: string;
+  readonly scope?: VoiceSettingsScope;
+  readonly voice?: VoiceSupportedVoice | null;
+  readonly turnDetectionEagerness?: VoiceTurnDetectionEagerness | null;
+  readonly startupGreetingEnabled?: boolean | null;
+  readonly noiseReduction?: VoiceNoiseReduction | null;
+  readonly interruptResponse?: boolean | null;
+  readonly speed?: number | null;
+}
+
+export const voiceSettingsScopes: readonly VoiceSettingsScope[];
+export const voiceSupportedVoices: readonly VoiceSupportedVoice[];
+export const voiceTurnDetectionEagernessOptions: readonly VoiceTurnDetectionEagerness[];
+export const voiceNoiseReductionOptions: readonly VoiceNoiseReduction[];
+export const voiceSpeedOptions: Readonly<VoiceSpeedOptions>;
+export const voiceDefaultSpeed: number;
+export const voiceInterruptResponseSupported: boolean;
+export const voiceSettingsRevisionPattern: RegExp;
+
+export function isVoiceSettingsScope(value: unknown): value is VoiceSettingsScope;
+export function isVoiceSupportedVoice(value: unknown): value is VoiceSupportedVoice;
+export function isVoiceTurnDetectionEagerness(value: unknown): value is VoiceTurnDetectionEagerness;
+export function isVoiceNoiseReduction(value: unknown): value is VoiceNoiseReduction;
+export function isVoiceSettingsRevision(value: unknown): value is string;
+export function normalizeVoiceSpeed(value: unknown): number | null;
+export function isVoiceSpeed(value: unknown): value is number;
+export function isVoiceSettingsPatch(value: unknown): value is VoiceSettingsPatch;
+export function isVoiceSettingsResponse(value: unknown): value is VoiceSettingsResponse;
 export const workspacePinResponseSchema: Readonly<Record<string, unknown>>;
 export const workspacePinsResponseSchema: Readonly<Record<string, unknown>>;
 export function isWorkspacePin(

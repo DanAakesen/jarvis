@@ -15,7 +15,15 @@ import { createVoiceDiagnostics, VOICE_STARTUP_CLOSE_CODE } from './diagnostics.
 import { createVoiceCredentialCache } from './credential-cache.js';
 import { createSessionLimits, SESSION_LIMIT_CHECK_MS, type SessionEndReason } from './session-limits.js';
 import { createVoiceStatusAnnouncer } from './status-updates.js';
-import { createVoiceStartupGreeting } from './startup-greeting.js';
+import { createVoiceStartupGreeting, type VoiceStartupGreetingController } from './startup-greeting.js';
+import {
+  readEffectiveVoiceSettings,
+  resolveVoiceScopeFromRequest,
+  resolveVoiceSettings,
+  toRealtimeVoiceSettings,
+  type ResolvedVoiceSettings,
+} from './settings.js';
+import { isVoiceSettingsScope } from '@jarvis/contracts';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import type { OwnerGreetingContinuity } from '../pi/greeting-continuity.js';
 import {
@@ -259,11 +267,36 @@ function registerVoiceRoute(
       closeSocket(browser, 1008, 'Unauthorized');
       return;
     }
-    if (Object.keys(request.query as Record<string, unknown>).length > 0) {
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    const queryKeys = Object.keys(query);
+    if (queryKeys.some((key) => key !== 'scope')) {
       diagnostics.summary('relay', 1008);
-      closeSocket(browser, 1008, 'Voice selection is not supported');
+      closeSocket(browser, 1008, 'Unsupported voice query parameter');
       return;
     }
+    const rawScope = query.scope;
+    if (rawScope !== undefined && !isVoiceSettingsScope(rawScope)) {
+      diagnostics.summary('relay', 1008);
+      closeSocket(browser, 1008, 'Invalid voice scope');
+      return;
+    }
+    const voiceScope = resolveVoiceScopeFromRequest({
+      explicitScope: rawScope,
+      headerScope: typeof request.headers['x-jarvis-voice-scope'] === 'string'
+        ? request.headers['x-jarvis-voice-scope']
+        : undefined,
+      windowsClient: typeof request.headers['x-jarvis-windows-client'] === 'string'
+        && request.headers['x-jarvis-windows-client'].trim().length > 0,
+      deviceLabel: request.ownerSession?.deviceLabel,
+      userAgent: typeof request.headers['user-agent'] === 'string'
+        ? request.headers['user-agent']
+        : undefined,
+    });
+    let resolvedVoiceSettings: ResolvedVoiceSettings = resolveVoiceSettings(
+      { shared: {}, windows: {}, iphone: {}, updatedAt: null },
+      voiceScope,
+      startupGreetingEnabled,
+    );
     const store = app.conversationStore;
     if (!store) {
       diagnostics.summary('relay', 1011);
@@ -528,6 +561,7 @@ function registerVoiceRoute(
         language,
         carPlay,
         windowsControlAvailable,
+        voiceSettings: toRealtimeVoiceSettings(resolvedVoiceSettings.effective),
         ...(proactiveText ? { proactiveContext: proactiveText } : {}),
       };
       if (!initialSessionUpdateSent) {
@@ -737,18 +771,22 @@ function registerVoiceRoute(
       return true;
     };
 
-    const startupGreeting = createVoiceStartupGreeting({
-      enabled: startupGreetingEnabled,
-      continuity: greetingContinuity,
-      language,
-      carPlay: () => carPlay,
-      signal: controller.signal,
-      canSpeak: () => providerReady && !piBusy && activeToolBatch === undefined &&
-        !activeOutput && !activeResponseId && pendingAnnouncementSource === null &&
-        !(statusAnnouncer?.hasPending() ?? false) && !currentInput && !latestInput && termination.isActive,
-      speak: (text) => sendAnnouncement(text, 'greeting'),
-      log: (event, fields) => log.info({ ...fields, channel: 'voice' }, event),
-    });
+    const createStartupGreetingController = (enabled: boolean): VoiceStartupGreetingController =>
+      createVoiceStartupGreeting({
+        enabled,
+        continuity: greetingContinuity,
+        language,
+        carPlay: () => carPlay,
+        signal: controller.signal,
+        canSpeak: () => providerReady && !piBusy && activeToolBatch === undefined &&
+          !activeOutput && !activeResponseId && pendingAnnouncementSource === null &&
+          !(statusAnnouncer?.hasPending() ?? false) && !currentInput && !latestInput && termination.isActive,
+        speak: (text) => sendAnnouncement(text, 'greeting'),
+        log: (event, fields) => log.info({ ...fields, channel: 'voice' }, event),
+      });
+
+    // Instantiated once persisted voice settings load before upstream connects; no-op until then.
+    let startupGreeting: VoiceStartupGreetingController = createStartupGreetingController(false);
 
     const finishRunningTools = () => {
       for (const toolCallId of [...runningTools]) {
@@ -841,11 +879,22 @@ function registerVoiceRoute(
       return undefined;
     };
 
+    const canInterruptActiveResponse = (): boolean => resolvedVoiceSettings.effective.interruptResponse;
+    const hasInFlightAssistantWork = (): boolean =>
+      activeOutput !== undefined ||
+      activeResponseId !== undefined ||
+      activeToolBatch !== undefined ||
+      piBusy ||
+      pendingAnnouncementSource !== null ||
+      pendingResponseCreates.length > 0;
+
     const newInputGroup = (providerItemId?: string): InputGroup => {
       startupGreeting.cancelPendingSend();
-      clearPendingAnnouncementWait();
-      pendingAnnouncementSource = null;
-      startupGreeting.onOwnerInput();
+      if (canInterruptActiveResponse() || !hasInFlightAssistantWork()) {
+        clearPendingAnnouncementWait();
+        pendingAnnouncementSource = null;
+        startupGreeting.onOwnerInput();
+      }
       if (handledToolCalls.size >= MAX_TRANSCRIPTS_PER_SESSION) {
         closeSession(1008, 'Too many voice turns');
       }
@@ -1483,6 +1532,8 @@ function registerVoiceRoute(
             ...(windowsControlTimingEnabled ? { timingVersion: WINDOWS_VOICE_CONTROL_TIMING_VERSION } : {}),
             sessionId,
             audio: { format: 'pcm16le', sampleRate: VOICE_SAMPLE_RATE, channels: 1 },
+            voiceScope: resolvedVoiceSettings.scope,
+            voiceSettings: resolvedVoiceSettings.effective,
           });
           refreshActivity('microphone_active');
           if (sessionId && statusAnnouncer) {
@@ -1511,31 +1562,40 @@ function registerVoiceRoute(
       }
 
       if (type === 'input_audio_buffer.speech_started') {
-        bargeInEpoch += 1;
-        startupGreeting.cancelPendingSend();
-        clearPendingAnnouncementWait();
-        pendingAnnouncementSource = null;
-        pendingResponseCreates.length = 0;
-        pendingToolResponseCallId = null;
-        pendingToolResumeOwner = undefined;
-        const interruptedTool = activeToolBatch !== undefined || piBusy;
-        if (activeToolBatch) {
-          const batch = activeToolBatch;
-          activeToolBatch = undefined;
-          windowsControlTiming.supersedeActive();
-          piTurns.cancel();
-          settleSupersededToolBatch(batch);
-        } else if (piBusy) {
-          piTurns.cancel();
-        }
-        const interruptedOutput = activeOutput !== undefined;
-        if (activeOutput) finishOutputGroup(activeOutput, 'cancelled');
-        if (activeResponseId && responseCancelSentForId !== activeResponseId) {
-          responseCancelSentForId = activeResponseId;
-          sendUpstream({ type: 'response.cancel' });
-        }
-        if (interruptedOutput || activeResponseId || interruptedTool) {
-          publishActivity('interrupted', 'speech_started');
+        const allowInterrupt = canInterruptActiveResponse();
+        if (allowInterrupt) {
+          bargeInEpoch += 1;
+          startupGreeting.cancelPendingSend();
+          clearPendingAnnouncementWait();
+          pendingAnnouncementSource = null;
+          pendingResponseCreates.length = 0;
+          pendingToolResponseCallId = null;
+          pendingToolResumeOwner = undefined;
+          const interruptedTool = activeToolBatch !== undefined || piBusy;
+          if (activeToolBatch) {
+            const batch = activeToolBatch;
+            activeToolBatch = undefined;
+            windowsControlTiming.supersedeActive();
+            piTurns.cancel();
+            settleSupersededToolBatch(batch);
+          } else if (piBusy) {
+            piTurns.cancel();
+          }
+          const interruptedOutput = activeOutput !== undefined;
+          if (activeOutput) finishOutputGroup(activeOutput, 'cancelled');
+          if (activeResponseId && responseCancelSentForId !== activeResponseId) {
+            responseCancelSentForId = activeResponseId;
+            sendUpstream({ type: 'response.cancel' });
+          }
+          if (interruptedOutput || activeResponseId || interruptedTool) {
+            publishActivity('interrupted', 'speech_started');
+          }
+        } else {
+          startupGreeting.cancelPendingSend();
+          if (!hasInFlightAssistantWork()) {
+            clearPendingAnnouncementWait();
+            pendingAnnouncementSource = null;
+          }
         }
         const itemId = typeof event.item_id === 'string' && VALID_ITEM_PATTERN.test(event.item_id)
           ? event.item_id : undefined;
@@ -2056,11 +2116,14 @@ function registerVoiceRoute(
           });
         }
         void refreshProactiveContext();
-        const [, token] = await Promise.all([
+        const [, token, loadedVoiceSettings] = await Promise.all([
           sessionReady,
           diagnostics.bound('credential', TOKEN_TIMEOUT_MS, () => credential(getToken, controller.signal)),
+          readEffectiveVoiceSettings(app.settingsStore, voiceScope, startupGreetingEnabled),
         ]);
         if (controller.signal.aborted || browser.readyState !== WebSocket.OPEN) return;
+        resolvedVoiceSettings = loadedVoiceSettings;
+        startupGreeting = createStartupGreetingController(resolvedVoiceSettings.effective.startupGreetingEnabled);
         diagnostics.stage('credential_loaded');
         diagnostics.stage('upstream_connecting');
         const socket = connect(token, controller.signal);

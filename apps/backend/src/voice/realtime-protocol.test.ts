@@ -254,6 +254,50 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
     expect(mutable.type).toBe('session.update');
     expect(mutable.session).not.toHaveProperty('audio');
     expect(mutable.session).not.toHaveProperty('output_modalities');
+
+    const customized = buildRealtimeSessionUpdate({
+      language: 'en',
+      voiceSettings: {
+        voice: 'cedar',
+        speed: 1.25,
+        turnDetectionEagerness: 'low',
+        noiseReduction: 'off',
+        interruptResponse: false,
+      },
+    }) as {
+      session: {
+        audio: {
+          input: { noise_reduction: unknown; turn_detection: Record<string, unknown>; format: Record<string, unknown> };
+          output: Record<string, unknown>;
+        };
+      };
+    };
+    expect(customized.session.audio.input).toEqual({
+      format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE },
+      noise_reduction: null,
+      turn_detection: {
+        type: 'semantic_vad',
+        eagerness: 'low',
+        create_response: true,
+        interrupt_response: false,
+      },
+    });
+    expect(customized.session.audio.output).toEqual({
+      format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE },
+      voice: 'cedar',
+      speed: 1.25,
+    });
+    const defaultSpeed = buildRealtimeSessionUpdate({
+      language: 'en',
+      voiceSettings: {
+        voice: 'cedar',
+        speed: 1,
+        turnDetectionEagerness: 'auto',
+        noiseReduction: 'near_field',
+        interruptResponse: true,
+      },
+    }) as { session: { audio: { output: Record<string, unknown> } } };
+    expect(defaultSpeed.session.audio.output).not.toHaveProperty('speed');
     expect(mutable.session.instructions).toContain('Flight moved to 15:10');
     expect(mutable.session.instructions).toContain(VOICE_TOOL_CONTROL_WINDOWS);
     expect((mutable.session.tools as { name: string }[]).map((t) => t.name)).toEqual([

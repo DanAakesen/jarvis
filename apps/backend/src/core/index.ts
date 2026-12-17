@@ -8,6 +8,7 @@ import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './
 import { declaredEffectOf, effectOf, isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
 import { registerSettingsRoutes } from './settings.js';
 import { registerSettingsLocationRoutes } from './settings-location.js';
+import { registerVoiceSettingsRoutes } from '../voice/settings.js';
 import { setThemeTool } from './theme.js';
 import { registerNowRoutes } from './now.js';
 import { getUsageTool, registerUsageRoutes } from './usage.js';
@@ -115,6 +116,7 @@ export const coreModule: BackendModule = {
   registerRoutes: async (app) => {
     await registerSettingsRoutes(app);
     registerSettingsLocationRoutes(app);
+    registerVoiceSettingsRoutes(app, { runtimeStartupGreetingDefault: app.voiceStartupGreetingDefault });
     registerModelDeploymentRoutes(app);
     registerNowRoutes(app);
     await registerUsageRoutes(app);
