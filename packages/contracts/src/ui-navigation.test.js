@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   isNowSseEvent,
+  isUiNavigationBindingToken,
   isUiNavigationCancelFrame,
   isUiNavigationCapability,
   isUiNavigationCommand,
@@ -11,6 +12,7 @@ import {
   isUiNavigationReviewedDraftRef,
   nowSseEventNames,
   uiNavigationFixtures,
+  uiNavigationHeaders,
 } from './index.js';
 
 test('contextual UI navigation fixtures validate against every runtime contract validator', () => {
@@ -131,4 +133,16 @@ test('ui-navigation SSE frames are recognized by isNowSseEvent without changing 
   assert.equal(isNowSseEvent({ event: 'ui-navigation-command', data: uiNavigationFixtures.navigateCommand }), true);
   assert.equal(isNowSseEvent({ event: 'ui-navigation-cancel', data: uiNavigationFixtures.cancelFrame }), true);
   assert.equal(isNowSseEvent({ event: 'ui-navigation-command', data: { bad: true } }), false);
+});
+
+test('ui-navigation binding tokens, headers, and foreground context validate strictly', () => {
+  assert.equal(uiNavigationHeaders.binding, 'x-jarvis-ui-binding');
+  assert.equal(uiNavigationHeaders.device, 'x-jarvis-ui-device');
+  assert.equal(uiNavigationHeaders.session, 'x-jarvis-ui-session');
+  assert.equal(isUiNavigationBindingToken('uibind_abcdefghijklmnopqrstuvwxyz012345'), true);
+  assert.equal(isUiNavigationBindingToken('uibind_short'), false);
+  assert.equal(isUiNavigationBindingToken('not_a_binding_token_12345678901234567890'), false);
+  assert.equal(isUiNavigationContextSnapshot({ ...uiNavigationFixtures.contextSnapshot, foreground: true }), true);
+  assert.equal(isUiNavigationContextSnapshot({ ...uiNavigationFixtures.contextSnapshot, foreground: false }), true);
+  assert.equal(isUiNavigationContextSnapshot({ ...uiNavigationFixtures.contextSnapshot, foreground: 'yes' }), false);
 });

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { failureCopy } from '@jarvis/contracts';
 import { PiGatewayError } from '../pi/errors.js';
 import type { PiGateway, PiToolActivity } from '../pi/gateway.js';
+import type { PiTurnWriteOutcome } from '../pi/turns.js';
 
 /** A voice turn that has run this long is stopped and said so; the gateway's own deadline is longer than anyone waits on a call. */
 export const PI_VOICE_TURN_DEADLINE_MS = 90_000;
@@ -84,8 +85,10 @@ export interface PiVoiceTurnResult {
   readonly outcome: PiVoiceTurnLog['outcome'];
   readonly reply?: string;
   readonly acknowledged: boolean;
-  /** True when PI executed at least one tool call during this turn (used to distinguish saved vs unapplied/uncertain draft commits). */
+  /** True when PI executed at least one tool call during this turn. */
   readonly hadToolActivity?: boolean;
+  /** Server-observed write tool receipts recorded by PI during this turn (never inferred from reply text or read tools). */
+  readonly writeReceipts?: readonly PiTurnWriteOutcome[];
 }
 
 export interface PiVoiceTurns {
@@ -123,6 +126,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     const openTools = new Map<string, string>();
     let toolsClosed = false;
     let hadToolActivity = false;
+    const writeReceipts: PiTurnWriteOutcome[] = [];
     const finishTools = () => {
       toolsClosed = true;
       for (const toolCallId of openTools.values()) options.tool?.({ state: 'finished', toolCallId });
@@ -171,6 +175,13 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
           ...(turn.proactiveContext ? { proactiveContext: turn.proactiveContext } : {}),
           ...(turn.voiceConversationContext ? { voiceConversationContext: turn.voiceConversationContext } : {}),
           ...(options.tool || turn.uiNavigationContext ? { onToolActivity } : {}),
+          ...(turn.uiNavigationContext
+            ? {
+                onWriteReceipts(receipts) {
+                  writeReceipts.push(...receipts);
+                },
+              }
+            : {}),
           onTurnDeadline(text) {
             if (timeoutSpoken || options.signal.aborted || controller.signal.aborted) return;
             timeoutSpoken = true;
@@ -228,6 +239,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       ...(reply !== undefined ? { reply } : {}),
       acknowledged,
       hadToolActivity,
+      writeReceipts,
     };
   }
 

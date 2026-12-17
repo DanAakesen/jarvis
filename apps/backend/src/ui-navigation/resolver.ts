@@ -65,8 +65,17 @@ export interface UiNavigationResolvedCommand {
   readonly decisionCalled: boolean;
 }
 
+export interface UiNavigationResolvedCompound {
+  readonly kind: 'compound';
+  readonly first: Omit<UiNavigationResolvedCommand, 'kind' | 'decisionCalled'>;
+  readonly followUpRequest: string;
+  readonly followUpAction?: Pick<UiNavigationResolvedCommand, 'action' | 'range' | 'sort' | 'view' | 'filter'>;
+  readonly decisionCalled: boolean;
+}
+
 export type UiNavigationResolution =
   | UiNavigationResolvedCommand
+  | UiNavigationResolvedCompound
   | {
       readonly kind: 'ambiguous';
       readonly reason: string;
@@ -151,7 +160,8 @@ const PERSISTENT_MUTATION_PATTERN =
 const DATA_QUESTION_PATTERN =
   /^\s*(what|how\s+much|how\s+many|why\s+did|who|when\s+is|summarize|explain|tell\s+me|hvad|hvor\s+meget|hvor\s+mange|hvem|hvornår|forklar|opsummer)\b/iu;
 
-const BACK_PATTERN = /\b(go\s+back|back|previous\s+screen|tilbage|gå\s+tilbage|forrige\s+side)\b/iu;
+const LEADING_BACK_PATTERN =
+  /^\s*(?:please\s+|kan\s+du\s+)?(?:go\s+back|back|previous\s+screen|tilbage|gå\s+tilbage|forrige\s+side)(?:\s*(?:,|;|\.|and(?:\s+then)?|then|og(?:\s+så)?|så|derefter)\s*(.+?))?\s*[.!?]?\s*$/iu;
 
 const UNDO_DRAFT_PATTERN =
   /\b(undo(?:\s+(?:that|this|the|my))?\s+draft|revert(?:\s+(?:that|this|the|my))?\s+draft|fortryd(?:\s+(?:det|dette|mit))?\s+(?:udkast|udkastet))\b/iu;
@@ -421,15 +431,83 @@ export async function resolveUiNavigationIntent(
     return { kind: 'defer_to_pi', reason: 'data_question_must_use_pi', decisionCalled: false };
   }
 
-  // 5. Explicit deterministic back (0 Decision calls).
-  if (BACK_PATTERN.test(requestText)) {
+  // 8. Anchored leading "back" — supports both standalone ("go back") and compound
+  // ("Back, show the rest of this week") without silently dropping the follow-up clause.
+  const leadingBack = LEADING_BACK_PATTERN.exec(requestText);
+  if (leadingBack) {
     if (!snapshot.allowedCommands.includes('back')) {
       return { kind: 'unsupported', reason: 'back_not_allowed', decisionCalled: false };
     }
-    return { kind: 'command', action: 'back', decisionCalled: false };
+    const followUp = leadingBack[1]?.trim() ?? '';
+    if (!followUp) {
+      return { kind: 'command', action: 'back', decisionCalled: false };
+    }
+    if (PERSISTENT_MUTATION_PATTERN.test(followUp)) {
+      return { kind: 'defer_to_pi', reason: 'persistent_write_must_use_pi', decisionCalled: false };
+    }
+    return {
+      kind: 'compound',
+      first: { action: 'back' },
+      followUpRequest: followUp,
+      decisionCalled: false,
+    };
   }
 
-  // 6. Explicit visible ordinal ("the second one", "den anden", "number 3") -> 0 Decision calls.
+  // 9. Detect explicit typed route destination BEFORE standalone view modifiers so phrases like
+  // "Show my spending this month" while on `agenda` navigate to `pi/spending` (or clarify/refuse
+  // if unsupported) instead of mutating `agenda`'s date range.
+  const matchedRoutes: UiNavigationRoute[] = [];
+  for (const entry of ROUTE_ALIASES) {
+    if (entry.patterns.some((p) => p.test(requestText))) {
+      // Specific sub-routes (e.g. settings/voice, pi/spending) shadow their generic parent (settings).
+      const shadowed = matchedRoutes.some((r) => r.startsWith(`${entry.route}/`) || r.endsWith(`/${entry.route}`));
+      if (!shadowed) matchedRoutes.push(entry.route);
+    }
+  }
+
+  const matchedModifier: Pick<UiNavigationResolvedCommand, 'action' | 'range' | 'sort' | 'view' | 'filter'> | undefined = (() => {
+    const filterMatch = FILTER_EXTRACT_PATTERN.exec(requestText);
+    if (filterMatch?.[1]) {
+      return {
+        action: 'filter',
+        filter: filterMatch[1].trim().slice(0, uiNavigationLimits.maxFilterChars),
+      };
+    }
+    for (const entry of RANGE_PATTERNS) {
+      if (entry.pattern.test(requestText)) {
+        return { action: 'set_range', range: entry.range };
+      }
+    }
+    for (const entry of SORT_PATTERNS) {
+      if (entry.pattern.test(requestText)) {
+        return { action: 'sort', sort: entry.sort };
+      }
+    }
+    for (const entry of VIEW_PATTERNS) {
+      if (entry.pattern.test(requestText)) {
+        return { action: 'set_view', view: entry.view };
+      }
+    }
+    return undefined;
+  })();
+
+  if (matchedRoutes.length === 1 && matchedRoutes[0] !== snapshot.activeRoute) {
+    const targetRoute = matchedRoutes[0]!;
+    if (!capability.supportedRoutes.includes(targetRoute)) {
+      return { kind: 'unsupported', reason: 'unsupported_route', decisionCalled: false };
+    }
+    if (matchedModifier) {
+      return {
+        kind: 'compound',
+        first: { action: 'navigate', route: targetRoute },
+        followUpRequest: requestText,
+        followUpAction: matchedModifier,
+        decisionCalled: false,
+      };
+    }
+  }
+
+  // 10. Explicit visible ordinal ("the second one", "den anden", "number 3") -> 0 Decision calls.
   for (const entry of ORDINAL_PATTERNS) {
     if (entry.pattern.test(requestText)) {
       const row = snapshot.rowRefs.find((r) => r.ordinal === entry.ordinal);
@@ -453,35 +531,21 @@ export async function resolveUiNavigationIntent(
     }
   }
 
-  // 7. Explicit deterministic filter, date range, sort, view (0 Decision calls).
-  const filterMatch = FILTER_EXTRACT_PATTERN.exec(requestText);
-  if (filterMatch?.[1] && snapshot.allowedCommands.includes('filter')) {
+  // 11. Deterministic filter, date range, sort, or view on the CURRENT screen (ONLY when no other route matched).
+  if (matchedModifier && matchedRoutes.length <= 1) {
+    if (!snapshot.allowedCommands.includes(matchedModifier.action)) {
+      return { kind: 'unsupported', reason: `${matchedModifier.action}_not_allowed`, decisionCalled: false };
+    }
     return {
       kind: 'command',
-      action: 'filter',
-      filter: filterMatch[1].trim().slice(0, uiNavigationLimits.maxFilterChars),
+      ...matchedModifier,
       decisionCalled: false,
     };
   }
-  for (const entry of RANGE_PATTERNS) {
-    if (entry.pattern.test(requestText) && snapshot.allowedCommands.includes('set_range')) {
-      return { kind: 'command', action: 'set_range', range: entry.range, decisionCalled: false };
-    }
-  }
-  for (const entry of SORT_PATTERNS) {
-    if (entry.pattern.test(requestText) && snapshot.allowedCommands.includes('sort')) {
-      return { kind: 'command', action: 'sort', sort: entry.sort, decisionCalled: false };
-    }
-  }
-  for (const entry of VIEW_PATTERNS) {
-    if (entry.pattern.test(requestText) && snapshot.allowedCommands.includes('set_view')) {
-      return { kind: 'command', action: 'set_view', view: entry.view, decisionCalled: false };
-    }
-  }
 
-  // 8. Unique visible row hint match (0 Decision calls).
+  // 12. Unique visible row hint match (0 Decision calls).
   const rowMatches = matchRowsByHint(requestText, snapshot.rowRefs);
-  if (rowMatches.length === 1) {
+  if (rowMatches.length === 1 && matchedRoutes.length === 0) {
     const row = rowMatches[0]!;
     const wantsSelect = /\b(select|highlight|vælg|marker)\b/iu.test(requestText) &&
       snapshot.allowedCommands.includes('select_item');
@@ -499,15 +563,7 @@ export async function resolveUiNavigationIntent(
     };
   }
 
-  // 9. Deterministic typed route destination matching (EN & DA, 0 Decision calls when unique).
-  const matchedRoutes: UiNavigationRoute[] = [];
-  for (const entry of ROUTE_ALIASES) {
-    if (entry.patterns.some((p) => p.test(requestText))) {
-      // Specific sub-routes (e.g. settings/voice, pi/spending) shadow their generic parent (settings).
-      const shadowed = matchedRoutes.some((r) => r.startsWith(`${entry.route}/`) || r.endsWith(`/${entry.route}`));
-      if (!shadowed) matchedRoutes.push(entry.route);
-    }
-  }
+  // 13. Unique typed route destination with no conflicting row matches (0 Decision calls).
   if (matchedRoutes.length === 1 && rowMatches.length === 0) {
     const route = matchedRoutes[0]!;
     if (!capability.supportedRoutes.includes(route)) {

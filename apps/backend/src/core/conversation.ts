@@ -7,7 +7,8 @@ import { registerSseShutdown } from './sse.js';
 import { bindWindowsTurn, releaseWindowsTurn, windowsOriginSchema, type WindowsOriginInput, type WindowsTurnOrigin } from './windows-origin.js';
 import { forgetSharedScreen, rememberSharedScreen } from './shared-screen.js';
 import type { FastifyRequest } from 'fastify';
-import { chatBlockLimits, nativeResultsSchema, type ConversationSearchPage } from '@jarvis/contracts';
+import { chatBlockLimits, nativeResultsSchema, uiNavigationHeaders, type ConversationSearchPage } from '@jarvis/contracts';
+import type { PiTurnWriteOutcome } from '../pi/turns.js';
 import type { BackendModule } from '../modules.js';
 import type {
   ConversationChannel,
@@ -754,15 +755,15 @@ return {
         const windowsMessages = new Set<string>();
         const uiNavigationMessages = new Set<string>();
         const nativeResultMessages = new Set<string>([userMessage.id]);
-        const uiNavigationSessionHeader = typeof request.headers['x-jarvis-ui-session'] === 'string'
-          ? request.headers['x-jarvis-ui-session'].trim()
-          : '';
-        const uiDraftRevisionHeader = typeof request.headers['x-jarvis-ui-draft-revision'] === 'string'
-          ? request.headers['x-jarvis-ui-draft-revision'].trim()
-          : '';
-        const uiDraftTargetRefHeader = typeof request.headers['x-jarvis-ui-target-ref'] === 'string'
-          ? request.headers['x-jarvis-ui-target-ref'].trim()
-          : '';
+        const readHeader = (name: string): string => {
+          const raw = request.headers[name];
+          return typeof raw === 'string' ? raw.trim() : '';
+        };
+        const uiNavigationSessionHeader = readHeader(uiNavigationHeaders.session);
+        const uiNavigationDeviceHeader = readHeader(uiNavigationHeaders.device);
+        const uiNavigationBindingHeader = readHeader(uiNavigationHeaders.binding);
+        const uiDraftRevisionHeader = readHeader(uiNavigationHeaders.draftRevision);
+        const uiDraftTargetRefHeader = readHeader(uiNavigationHeaders.targetRef);
         try {
           // Chat goes straight to PI with zero blanket Decision pre-classification; PI explicitly calls control_windows on
           // authenticated Windows turns when a Windows app or shared-browser control action is needed.
@@ -857,10 +858,23 @@ return {
                 let uiNavigationContext: string | undefined;
                 let uiDraftCommitToken: string | undefined;
                 let uiDraftCommitSettled = false;
-                let uiDraftHadToolActivity = false;
+                const uiDraftWriteReceipts: PiTurnWriteOutcome[] = [];
                 let uiDraftSaveBlockedReply: string | undefined;
-                if (uiNavigationSessionHeader && piRequested && request.principal) {
-                  if (app.uiNavigation.bindChatTurn(request.principal.objectId, turnMessageId, uiNavigationSessionHeader)) {
+                if (
+                  uiNavigationSessionHeader &&
+                  uiNavigationDeviceHeader &&
+                  uiNavigationBindingHeader &&
+                  piRequested &&
+                  request.principal
+                ) {
+                  if (app.uiNavigation.bindChatTurn(
+                    request.principal.objectId,
+                    turnMessageId,
+                    uiNavigationSessionHeader,
+                    uiNavigationDeviceHeader,
+                    uiNavigationBindingHeader,
+                    request.ownerSession?.id,
+                  )) {
                     uiNavigationMessages.add(turnMessageId);
                     const hasDraftHeader = Boolean(uiDraftRevisionHeader && turnMessageId === userMessage.id);
                     if (app.uiNavigation.shouldGateDraftSave(
@@ -882,6 +896,7 @@ return {
                         uiNavigationSessionHeader,
                         {
                           turnId: turnMessageId,
+                          bindingToken: uiNavigationBindingHeader,
                           ...(expectedRef ? { expectedRef } : {}),
                         },
                       );
@@ -930,11 +945,8 @@ return {
                   ...(piRequested ? { sessionId } : {}),
                   ...(uiDraftCommitToken
                     ? {
-                        onToolActivity: (activity) => {
-                          if (activity.state === 'started') uiDraftHadToolActivity = true;
-                        },
-                        onAgentToolCalls: (calls) => {
-                          if (calls.some(call => call.executed !== false)) uiDraftHadToolActivity = true;
+                        onWriteReceipts: (receipts: readonly PiTurnWriteOutcome[]) => {
+                          uiDraftWriteReceipts.push(...receipts);
                         },
                       }
                     : {}),
@@ -1010,17 +1022,19 @@ return {
                 }
                 if (uiDraftCommitToken) {
                   uiDraftCommitSettled = true;
-                  app.uiNavigation.settlePiDraftSave(
+                  app.uiNavigation.settlePiDraftSaveFromReceipts(
                     uiDraftCommitToken,
-                    uiDraftHadToolActivity ? 'committed' : 'not_saved',
+                    uiDraftWriteReceipts,
+                    { turnCompleted: true },
                   );
                 }
                 } finally {
                   if (uiDraftCommitToken && !uiDraftCommitSettled) {
                     uiDraftCommitSettled = true;
-                    app.uiNavigation.settlePiDraftSave(
+                    app.uiNavigation.settlePiDraftSaveFromReceipts(
                       uiDraftCommitToken,
-                      uiDraftHadToolActivity ? 'uncertain' : 'failed_before_write',
+                      uiDraftWriteReceipts,
+                      { turnCompleted: false },
                     );
                   }
                 }

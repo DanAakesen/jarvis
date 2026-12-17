@@ -15,7 +15,7 @@ import { azureToolPrefix, githubToolPrefix, type RemoteMcpBridge } from './remot
 import { compactLargeSchema } from './compact-schema.js';
 import { asksToReadRepositoryFile, providersNamedBy, searchJarvisTools, shortenToolDescription } from './tool-search.js';
 import {
-  noteRequest, piTurnPattern, type PiActionRun, type PiReplayCheck, type PiToolAnswer, type PiTurnGrant, type PiTurnRegistry,
+  noteRequest, piTurnPattern, type PiActionRun, type PiReplayCheck, type PiToolAnswer, type PiTurnGrant, type PiTurnRegistry, type PiTurnWriteOutcome,
 } from './turns.js';
 import type { PiSituationService } from './situation.js';
 import { withWakeReadEvidence } from './brain/read-evidence.js';
@@ -24,7 +24,7 @@ import { jobFor, reconcileJob, type WakeJob } from './brain/job.js';
 import type { PiActionCertainty, PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { isBrainOnlyTool } from './brain/policy.js';
 import { safeActionConfirmation } from './brain/comms.js';
-import { boundedConfirmation, receiptOutcome, unconfirmedOutcome } from './action-outcome.js';
+import { boundedConfirmation, classifyResultStatus, hasNoChangeFlag, receiptOutcome, unconfirmedOutcome } from './action-outcome.js';
 import { failedText, intentOf, isRecord, type ToolReceipt } from '../core/tool-receipt.js';
 
 const maxFullResults = 3;
@@ -86,6 +86,83 @@ function text(value: unknown, isError = false): CallToolResult {
 
 function say(body: { readonly outcome: Outcome } & Record<string, unknown>, isError = false, extra: Pick<Settled, 'provider' | 'truncated'> = {}): Settled {
   return { reply: text(body, isError), outcome: body.outcome, ...extra };
+}
+
+const TARGET_ID_KEYS = [
+  'id', 'eventId', 'reminderId', 'taskId', 'messageId', 'draftId', 'itemId', 'proactiveItemId',
+  'projectId', 'memoryId', 'factId', 'path', 'notePath', 'slug', 'key', 'targetRef', 'seriesId',
+] as const;
+
+function collectTargetIds(source: unknown, into: Set<string>): void {
+  if (!isRecord(source) || into.size >= 12) return;
+  for (const key of TARGET_ID_KEYS) {
+    const raw = source[key];
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed.length > 0 && trimmed.length <= 256) into.add(trimmed);
+    } else if (typeof raw === 'number' && Number.isSafeInteger(raw)) {
+      into.add(String(raw));
+    }
+    if (into.size >= 12) return;
+  }
+  for (const nestedKey of ['item', 'event', 'reminder', 'task', 'note', 'draft', 'project', 'memory', 'fact', 'message']) {
+    const nested = source[nestedKey];
+    if (isRecord(nested)) collectTargetIds(nested, into);
+    if (into.size >= 12) return;
+  }
+}
+
+function extractTargetIds(args: Record<string, unknown>, result?: unknown): readonly string[] | undefined {
+  const ids = new Set<string>();
+  collectTargetIds(args, ids);
+  collectTargetIds(result, ids);
+  return ids.size > 0 ? [...ids] : undefined;
+}
+
+function extractToolOperation(args: Record<string, unknown>): string | undefined {
+  const raw = typeof args.action === 'string' ? args.action : typeof args.operation === 'string' ? args.operation : undefined;
+  const normalized = raw?.trim().toLowerCase();
+  return normalized ? normalized : undefined;
+}
+
+function recordWriteOutcome(grant: PiTurnGrant, entry: PiTurnWriteOutcome): void {
+  grant.writeOutcomes.push(entry);
+  try { grant.onWriteOutcome?.(entry); } catch { /* Receipt observation never changes the call. */ }
+}
+
+function classifyWriteOutcome(
+  tool: RegisteredTool,
+  effect: 'read' | 'action' | 'unclassified',
+  outcome: 'ok' | 'refused' | 'error',
+  args: Record<string, unknown>,
+  result: unknown,
+  outcomeUnknown: boolean,
+): { readonly changed: boolean; readonly outcomeUnknown: boolean } {
+  if (effect === 'read') return { changed: false, outcomeUnknown: false };
+  if (outcome !== 'ok') return { changed: false, outcomeUnknown };
+  if (tool.receipt) {
+    const settled = receiptOutcome(tool.receipt, args, result);
+    if (settled.kind === 'changed') return { changed: true, outcomeUnknown: false };
+    if (settled.kind === 'unconfirmed') return { changed: false, outcomeUnknown: true };
+    return { changed: false, outcomeUnknown: false };
+  }
+  if (!isRecord(result)) return { changed: false, outcomeUnknown: false };
+  if (hasNoChangeFlag(result) || result.commit === null) return { changed: false, outcomeUnknown: false };
+  if (
+    result.approvalRequired === true || result.requiresApproval === true ||
+    result.pendingApproval === true || result.awaitingApproval === true
+  ) {
+    return { changed: false, outcomeUnknown: false };
+  }
+  const category = classifyResultStatus(result.status);
+  if (category === 'partial' || category === 'unverified') return { changed: false, outcomeUnknown: true };
+  if (
+    category === 'unchanged' || category === 'requested_or_queued' ||
+    category === 'awaiting_confirmation' || category === 'not_done'
+  ) {
+    return { changed: false, outcomeUnknown: false };
+  }
+  return { changed: true, outcomeUnknown: false };
 }
 
 const searchedFor = (where: string) => (args: Record<string, unknown>) =>
@@ -643,14 +720,8 @@ export function createPiMcpRoutes(options: {
       const messageId = turnGrant.messageId.trim();
       if (!messageId) return false;
       if (turnGrant.ownerObjectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) return false;
-      const boundSessionId =
-        app.uiNavigation.getChatTurnBinding(turnGrant.ownerObjectId, messageId) ??
-        app.uiNavigation.getChatTurnBinding(app.ownerObjectId, messageId);
-      if (!boundSessionId) return false;
-      return Boolean(
-        app.uiNavigation.getBoundSession(turnGrant.ownerObjectId, boundSessionId) ??
-        app.uiNavigation.getBoundSession(app.ownerObjectId, boundSessionId),
-      );
+      return app.uiNavigation.hasActiveBoundChatTurn(turnGrant.ownerObjectId, messageId) ||
+        app.uiNavigation.hasActiveBoundChatTurn(app.ownerObjectId, messageId);
     };
     server.registerTool('find_tools', {
       title: 'Find Jarvis tools',
@@ -809,6 +880,17 @@ export function createPiMcpRoutes(options: {
       const failed = (mayHaveRun: boolean, actionReceiptId?: string): PiToolAnswer => {
         grant.results.push({ tool: tool.name, outcome: 'error' });
         const unknown = mayHaveRun && effect === 'action';
+        const operation = extractToolOperation(input.arguments);
+        const targetIds = extractTargetIds(input.arguments);
+        recordWriteOutcome(grant, {
+          tool: tool.name,
+          effect,
+          outcome: 'error',
+          changed: false,
+          ...(unknown ? { outcomeUnknown: true } : {}),
+          ...(operation ? { operation } : {}),
+          ...(targetIds ? { targetIds } : {}),
+        });
         return {
           outcome: 'error', isError: true, truncated: false, ...(unknown ? { outcomeUnknown: true } : {}),
           text: JSON.stringify({
@@ -885,6 +967,18 @@ export function createPiMcpRoutes(options: {
           const outcomeUnknown = outcome === 'error' && typeof parsed.result === 'object' && parsed.result !== null &&
             (parsed.result as { outcomeUnknown?: unknown }).outcomeUnknown === true;
           grant.results.push({ tool: tool.name, outcome });
+          const classified = classifyWriteOutcome(tool, effect, outcome, input.arguments, parsed.result, outcomeUnknown);
+          const operation = extractToolOperation(input.arguments);
+          const targetIds = extractTargetIds(input.arguments, parsed.result);
+          recordWriteOutcome(grant, {
+            tool: tool.name,
+            effect,
+            outcome,
+            changed: classified.changed,
+            ...(classified.outcomeUnknown ? { outcomeUnknown: true } : {}),
+            ...(operation ? { operation } : {}),
+            ...(targetIds ? { targetIds } : {}),
+          });
           if (outcome === 'ok' && effect === 'action') grant.actions.count += 1;
           // A background wake reports a durable change even if the model later fails, but only on the tool's own positive signal:
           // a refusal, a conflict, a pending approval, a replay or an idempotent no-op changed nothing and leaves no receipt, an

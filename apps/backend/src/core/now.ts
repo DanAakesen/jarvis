@@ -337,25 +337,24 @@ data: ${JSON.stringify(frame.data)}
 `);
         return true;
       }) : undefined;
-    // Optional contextual Jarvis UI navigation SSE transport for negotiated iPhone/Windows clients.
-    const uiNavSessionHeader = typeof request.headers['x-jarvis-ui-session'] === 'string'
-      ? request.headers['x-jarvis-ui-session'].trim()
-      : '';
-    const uiNavDeviceHeader = typeof request.headers['x-jarvis-ui-device'] === 'string'
-      ? request.headers['x-jarvis-ui-device'].trim()
-      : '';
-    const detachUiNavigation = uiNavSessionHeader && uiNavDeviceHeader
-      ? app.uiNavigation.attachTransport(principal.objectId, uiNavSessionHeader, uiNavDeviceHeader, (frame) => {
+    // Bind contextual Jarvis UI navigation strictly to this authenticated SSE stream's server-issued
+    // `workspaceConnection.sessionId` (and optional owner session). Clients negotiate capabilities
+    // against this live `sessionId`, receive a fresh `bindingToken`, and teardown revokes everything.
+    const detachUiNavigation = app.uiNavigation.registerStreamConnection(
+      principal.objectId,
+      workspaceConnection.sessionId,
+      (frame) => {
         if (closed || response.destroyed || response.writableEnded || response.writableLength > 512 * 1024) return false;
         const sseEvent = frame.kind === 'command'
           ? { event: 'ui-navigation-command' as const, data: frame.command }
           : { event: 'ui-navigation-cancel' as const, data: frame.cancel };
         if (!isNowSseEvent(sseEvent, viewValidation)) return false;
         return writeSseEvent(response, sseEvent);
-      })
-      : undefined;
+      },
+      request.ownerSession?.id,
+    );
     closeWorkspace = () => {
-      detachUiNavigation?.();
+      detachUiNavigation();
       detachBrowser?.();
       detachPc?.();
       workspaceConnection.close();

@@ -19,6 +19,20 @@ function validIsoDateTime(value) {
 
 export const uiNavigationProtocolVersion = 1;
 
+export const uiNavigationHeaders = Object.freeze({
+  session: 'x-jarvis-ui-session',
+  device: 'x-jarvis-ui-device',
+  binding: 'x-jarvis-ui-binding',
+  draftRevision: 'x-jarvis-ui-draft-revision',
+  targetRef: 'x-jarvis-ui-target-ref',
+});
+
+const bindingTokenPattern = /^uibind_[A-Za-z0-9_-]{24,96}$/u;
+
+export function isUiNavigationBindingToken(value) {
+  return typeof value === 'string' && bindingTokenPattern.test(value);
+}
+
 export const uiNavigationPlatforms = Object.freeze(['ios', 'windows']);
 
 export const uiNavigationRoutes = Object.freeze([
@@ -204,9 +218,10 @@ export function isUiNavigationContextSnapshot(value) {
   const allowedKeys = [
     'version', 'sessionId', 'deviceInstanceId', 'sequence', 'activeRoute', 'allowedCommands',
     'rowRefs', 'activeSelection', 'editableFields', 'draftState', 'activeFilters',
-    'activeRange', 'activeSort', 'activeView', 'capturedAt',
+    'activeRange', 'activeSort', 'activeView', 'foreground', 'capturedAt',
   ];
   if (Object.keys(value).some((key) => !allowedKeys.includes(key))) return false;
+  if (Object.hasOwn(value, 'foreground') && typeof value.foreground !== 'boolean') return false;
   if (value.version !== uiNavigationProtocolVersion) return false;
   if (typeof value.sessionId !== 'string' || !uuidOrTokenPattern.test(value.sessionId)) return false;
   if (!isToken(value.deviceInstanceId)) return false;

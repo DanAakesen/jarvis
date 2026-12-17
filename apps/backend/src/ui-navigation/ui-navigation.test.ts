@@ -5,9 +5,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
 import {
   isNowSseEvent,
+  isUiNavigationBindingToken,
   isUiNavigationCancelFrame,
   isUiNavigationCommand,
   uiNavigationFixtures,
+  uiNavigationHeaders,
   type UiNavigationCapability,
   type UiNavigationCommand,
   type UiNavigationCancelFrame,
@@ -168,7 +170,17 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       });
       expect(nonOwner.statusCode).toBe(403);
 
-      // Owner negotiates capability.
+      // Unbound caller without a live stream connection fails closed with 403.
+      const unboundCap = await app.inject({
+        method: 'POST',
+        url: '/ui-navigation/capabilities',
+        headers,
+        payload: { sessionId: 'session-nav-001', capability: makeCapability() },
+      });
+      expect(unboundCap.statusCode).toBe(403);
+
+      // Register live authenticated stream connection, then negotiate capability -> returns fresh server bindingToken.
+      app.uiNavigation.registerStreamConnection(OWNER_ID, 'session-nav-001', () => true);
       const capRes = await app.inject({
         method: 'POST',
         url: '/ui-navigation/capabilities',
@@ -177,19 +189,34 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       });
       expect(capRes.statusCode).toBe(200);
       expect(capRes.headers['cache-control']).toBe('private, no-store');
-      expect(capRes.json()).toMatchObject({
+      const capBody = capRes.json() as { bindingToken: string };
+      expect(isUiNavigationBindingToken(capBody.bindingToken)).toBe(true);
+      expect(capBody).toMatchObject({
         version: 1,
         negotiated: true,
         sessionId: 'session-nav-001',
         deviceInstanceId: 'ios-device-01',
         platform: 'ios',
       });
+      const boundHeaders = {
+        ...headers,
+        [uiNavigationHeaders.device]: 'ios-device-01',
+        [uiNavigationHeaders.binding]: capBody.bindingToken,
+      };
+
+      // Missing bindingToken on context fails closed with 403.
+      expect((await app.inject({
+        method: 'PUT',
+        url: '/ui-navigation/context',
+        headers,
+        payload: makeSnapshot({ sequence: 1 }),
+      })).statusCode).toBe(403);
 
       // Context snapshot gets an opaque server-assigned revision.
       const ctxRes = await app.inject({
         method: 'PUT',
         url: '/ui-navigation/context',
-        headers,
+        headers: boundHeaders,
         payload: makeSnapshot({ sequence: 1 }),
       });
       expect(ctxRes.statusCode).toBe(200);
@@ -202,7 +229,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       const staleSeq = await app.inject({
         method: 'PUT',
         url: '/ui-navigation/context',
-        headers,
+        headers: boundHeaders,
         payload: makeSnapshot({ sequence: 1 }),
       });
       expect(staleSeq.statusCode).toBe(409);
@@ -211,7 +238,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       const dupRows = await app.inject({
         method: 'PUT',
         url: '/ui-navigation/context',
-        headers,
+        headers: boundHeaders,
         payload: makeSnapshot({
           sequence: 2,
           rowRefs: [
@@ -222,11 +249,16 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       });
       expect(dupRows.statusCode).toBe(400);
 
-      // Status reflects bound session including non-text draft metadata.
-      const statusRes = await app.inject({
+      // Status requires bindingToken when bound and reflects bound session including non-text draft metadata.
+      expect((await app.inject({
         method: 'GET',
         url: '/ui-navigation/status?sessionId=session-nav-001',
         headers,
+      })).statusCode).toBe(403);
+      const statusRes = await app.inject({
+        method: 'GET',
+        url: '/ui-navigation/status?sessionId=session-nav-001',
+        headers: boundHeaders,
       });
       expect(statusRes.statusCode).toBe(200);
       expect(statusRes.json()).toMatchObject({
@@ -247,6 +279,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       });
 
       // Capability advertising fill_draft WITHOUT supportedEditableFields is rejected (400).
+      app.uiNavigation.registerStreamConnection(OWNER_ID, 'session-invalid-cap-1', () => true);
       const missingAllowlist = await app.inject({
         method: 'POST',
         url: '/ui-navigation/capabilities',
@@ -265,6 +298,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       expect(missingAllowlist.statusCode).toBe(400);
 
       // Capability advertising an unknown non-allowlisted editable field is rejected (400).
+      app.uiNavigation.registerStreamConnection(OWNER_ID, 'session-invalid-cap-2', () => true);
       const unknownFieldCap = await app.inject({
         method: 'POST',
         url: '/ui-navigation/capabilities',
@@ -279,6 +313,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       expect(unknownFieldCap.statusCode).toBe(400);
 
       // Capability advertising undo_draft without fill_draft is rejected (400).
+      app.uiNavigation.registerStreamConnection(OWNER_ID, 'session-invalid-cap-3', () => true);
       const undoWithoutFill = await app.inject({
         method: 'POST',
         url: '/ui-navigation/capabilities',
@@ -302,44 +337,51 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
 
       const iosCap = makeCapability({ platform: 'ios', deviceInstanceId: 'ios-device-01' });
       const winCap = makeCapability({ platform: 'windows', deviceInstanceId: 'win-device-02' });
+      const iosFrames: UiNavigationTransportEvent[] = [];
+      const winFrames: UiNavigationTransportEvent[] = [];
+      app.uiNavigation.registerStreamConnection(OWNER_ID, 'sess-ios', (ev) => { iosFrames.push(ev); return true; });
+      app.uiNavigation.registerStreamConnection(OWNER_ID, 'sess-win', (ev) => { winFrames.push(ev); return true; });
 
-      expect((await app.inject({
+      const iosCapRes = await app.inject({
         method: 'POST', url: '/ui-navigation/capabilities', headers,
         payload: { sessionId: 'sess-ios', capability: iosCap },
-      })).statusCode).toBe(200);
-      expect((await app.inject({
+      });
+      expect(iosCapRes.statusCode).toBe(200);
+      const iosBinding = (iosCapRes.json() as { bindingToken: string }).bindingToken;
+
+      const winCapRes = await app.inject({
         method: 'POST', url: '/ui-navigation/capabilities', headers,
         payload: { sessionId: 'sess-win', capability: winCap },
-      })).statusCode).toBe(200);
+      });
+      expect(winCapRes.statusCode).toBe(200);
+      const winBinding = (winCapRes.json() as { bindingToken: string }).bindingToken;
+
+      const iosHeaders = { ...headers, [uiNavigationHeaders.binding]: iosBinding };
+      const winHeaders = { ...headers, [uiNavigationHeaders.binding]: winBinding };
 
       expect((await app.inject({
-        method: 'PUT', url: '/ui-navigation/context', headers,
+        method: 'PUT', url: '/ui-navigation/context', headers: iosHeaders,
         payload: makeSnapshot({ sessionId: 'sess-ios', deviceInstanceId: 'ios-device-01', sequence: 1 }),
       })).statusCode).toBe(200);
       expect((await app.inject({
-        method: 'PUT', url: '/ui-navigation/context', headers,
+        method: 'PUT', url: '/ui-navigation/context', headers: winHeaders,
         payload: makeSnapshot({ sessionId: 'sess-win', deviceInstanceId: 'win-device-02', sequence: 1 }),
       })).statusCode).toBe(200);
 
-      // Windows device cannot post context or cancel for the iPhone session.
+      // Windows device cannot post context or cancel for the iPhone session even with its own valid token.
       const crossCtx = await app.inject({
-        method: 'PUT', url: '/ui-navigation/context', headers,
+        method: 'PUT', url: '/ui-navigation/context', headers: winHeaders,
         payload: makeSnapshot({ sessionId: 'sess-ios', deviceInstanceId: 'win-device-02', sequence: 2 }),
       });
       expect(crossCtx.statusCode).toBe(403);
 
       const crossCancel = await app.inject({
-        method: 'POST', url: '/ui-navigation/cancel', headers,
+        method: 'POST', url: '/ui-navigation/cancel', headers: winHeaders,
         payload: { sessionId: 'sess-ios', deviceInstanceId: 'win-device-02', reason: 'barge_in' },
       });
       expect(crossCancel.statusCode).toBe(403);
 
       // Dispatching to sess-ios delivers ONLY to the iPhone transport and rejects Windows receipt.
-      const iosFrames: UiNavigationTransportEvent[] = [];
-      const winFrames: UiNavigationTransportEvent[] = [];
-      app.uiNavigation.attachTransport(OWNER_ID, 'sess-ios', 'ios-device-01', (ev) => iosFrames.push(ev));
-      app.uiNavigation.attachTransport(OWNER_ID, 'sess-win', 'win-device-02', (ev) => winFrames.push(ev));
-
       const dispatchPromise = app.uiNavigation.dispatchCommand(OWNER_ID, {
         sessionId: 'sess-ios',
         turnId: 'turn-iso-1',
@@ -352,11 +394,11 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       const sentCommand = (iosFrames[0] as { kind: 'command'; command: UiNavigationCommand }).command;
       expect(isUiNavigationCommand(sentCommand)).toBe(true);
 
-      // Wrong device tries to acknowledge sess-ios command -> 403 device_mismatch.
+      // Wrong device tries to acknowledge sess-ios command -> 403.
       const wrongAck = await app.inject({
         method: 'POST',
         url: '/ui-navigation/receipt',
-        headers,
+        headers: winHeaders,
         payload: {
           version: 1,
           commandId: sentCommand.commandId,
@@ -369,11 +411,11 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       });
       expect(wrongAck.statusCode).toBe(403);
 
-      // Right device acknowledges -> verified applied.
+      // Right device acknowledges with its server bindingToken -> verified applied.
       const rightAck = await app.inject({
         method: 'POST',
         url: '/ui-navigation/receipt',
-        headers,
+        headers: iosHeaders,
         payload: {
           version: 1,
           commandId: sentCommand.commandId,
@@ -400,11 +442,13 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
     function setupBrokerSnapshot(overrides: Record<string, unknown> = {}) {
       const broker = new UiNavigationBroker({ now: () => 1_797_321_600_000 });
       const cap = makeCapability();
+      broker.registerStreamConnection(OWNER_ID, 'session-nav-001', () => true);
       const reg = broker.registerSession(OWNER_ID, 'session-nav-001', cap);
       expect(reg.ok).toBe(true);
-      const pub = broker.publishContext(OWNER_ID, makeSnapshot(overrides));
+      if (!reg.ok) throw new Error(reg.reason);
+      const pub = broker.publishContext(OWNER_ID, makeSnapshot(overrides), reg.session.bindingToken);
       if (!pub.ok) throw new Error(pub.reason);
-      return { broker, capability: cap, snapshot: pub.snapshot };
+      return { broker, capability: cap, snapshot: pub.snapshot, bindingToken: reg.session.bindingToken };
     }
 
     it('resolves EN and DA routes, back, ordinals, filter, range, sort, view, and unique row hints with 0 Decision calls', async () => {
@@ -460,7 +504,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
     });
 
     it('stages fill_draft safely (allowlist, undoable, never submits, zero Decision calls, preserves unsaved edits, supports undo_draft)', async () => {
-      const { broker, capability, snapshot } = setupBrokerSnapshot({
+      const { broker, capability, snapshot, bindingToken } = setupBrokerSnapshot({
         draftState: {
           field: 'priority_text',
           targetRef: 'rem_101',
@@ -612,7 +656,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
         draftRevision: 'draft_rev_0002',
         canUndo: true,
         receivedAt: '2026-12-15T08:00:02.000Z',
-      });
+      }, bindingToken);
       const okRes = await pending;
       expect(okRes).toMatchObject({
         ok: true,
@@ -697,7 +741,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
         draftRevision: 'draft_rev_0001',
         canUndo: false,
         receivedAt: '2026-12-15T08:00:03.000Z',
-      });
+      }, bindingToken);
       const undoRes = await undoPending;
       expect(undoRes).toMatchObject({
         ok: true,
@@ -817,8 +861,11 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
     it('detects list reorder after utterance start via pinned snapshot (stale) and refuses to open the wrong row', async () => {
       let nowMs = 1_797_321_600_000;
       const broker = new UiNavigationBroker({ now: () => nowMs });
-      broker.registerSession(OWNER_ID, 'sess-1', makeCapability());
-      const pub1 = broker.publishContext(OWNER_ID, makeSnapshot({ sessionId: 'sess-1', sequence: 1 }));
+      const sent: UiNavigationTransportEvent[] = [];
+      broker.registerStreamConnection(OWNER_ID, 'sess-1', (ev) => { sent.push(ev); return true; });
+      const reg = broker.registerSession(OWNER_ID, 'sess-1', makeCapability());
+      if (!reg.ok) throw new Error(reg.reason);
+      const pub1 = broker.publishContext(OWNER_ID, makeSnapshot({ sessionId: 'sess-1', sequence: 1 }), reg.session.bindingToken);
       expect(pub1.ok).toBe(true);
 
       // Utterance starts at t0 -> snapshot rev_1 is pinned.
@@ -834,11 +881,8 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
           { ref: 'rem_103', ordinal: 1, hint: 'Weekly report' },
           { ref: 'rem_101', ordinal: 2, hint: 'Morning review' },
         ],
-      }));
+      }), reg.session.bindingToken);
       expect(pub2.ok).toBe(true);
-
-      const sent: UiNavigationTransportEvent[] = [];
-      broker.attachTransport(OWNER_ID, 'sess-1', 'ios-device-01', (ev) => sent.push(ev));
 
       // Final ASR arrives for turn-slow-asr referencing "open the second one" -> stale, zero dispatch!
       const result = await broker.dispatchCommand(OWNER_ID, {
@@ -861,11 +905,12 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       vi.useFakeTimers();
       try {
         const broker = new UiNavigationBroker({ defaultCommandTimeoutMs: 600 });
-        broker.registerSession(OWNER_ID, 'sess-1', makeCapability());
-        broker.publishContext(OWNER_ID, makeSnapshot({ sessionId: 'sess-1', sequence: 1 }));
-
         const frames: UiNavigationTransportEvent[] = [];
-        broker.attachTransport(OWNER_ID, 'sess-1', 'ios-device-01', (ev) => frames.push(ev));
+        broker.registerStreamConnection(OWNER_ID, 'sess-1', (ev) => { frames.push(ev); return true; });
+        const reg = broker.registerSession(OWNER_ID, 'sess-1', makeCapability());
+        if (!reg.ok) throw new Error(reg.reason);
+        const token = reg.session.bindingToken;
+        broker.publishContext(OWNER_ID, makeSnapshot({ sessionId: 'sess-1', sequence: 1 }), token);
 
         // 1. Barge-in cancellation.
         const bargePromise = broker.dispatchCommand(OWNER_ID, {
@@ -895,7 +940,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
           deviceInstanceId: 'ios-device-01',
           outcome: 'applied',
           receivedAt: '2026-12-15T08:00:05.000Z',
-        });
+        }, token);
         expect(lateAck).toMatchObject({ ok: true, deduplicated: true });
 
         // 2. Duplicate receipt & same-turn replay deduplication.
@@ -914,7 +959,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
           outcome: 'applied',
           appliedRoute: 'pi/spending',
           receivedAt: '2026-12-15T08:00:06.000Z',
-        });
+        }, token);
         expect(ack1).toMatchObject({ ok: true, deduplicated: false });
         const ackDup = broker.acknowledgeReceipt(OWNER_ID, {
           version: 1,
@@ -924,7 +969,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
           outcome: 'applied',
           appliedRoute: 'pi/spending',
           receivedAt: '2026-12-15T08:00:06.000Z',
-        });
+        }, token);
         expect(ackDup).toMatchObject({ ok: true, deduplicated: true });
         expect(await p2).toMatchObject({ ok: true, outcome: 'applied' });
 
@@ -1014,32 +1059,11 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       const address = app.server.address() as AddressInfo;
       const baseUrl = `http://127.0.0.1:${address.port}`;
 
-      // 1. Negotiate capability & publish snapshot with sensitive-looking row hint.
-      expect((await fetch(`${baseUrl}/ui-navigation/capabilities`, {
-        method: 'POST',
-        headers: { ...headers, 'content-type': 'application/json' },
-        body: JSON.stringify({ sessionId: 'sse-sess-1', capability: makeCapability() }),
-      })).status).toBe(200);
-
-      expect((await fetch(`${baseUrl}/ui-navigation/context`, {
-        method: 'PUT',
-        headers: { ...headers, 'content-type': 'application/json' },
-        body: JSON.stringify(makeSnapshot({
-          sessionId: 'sse-sess-1',
-          sequence: 1,
-          rowRefs: [{ ref: 'secret_row_77', ordinal: 1, hint: 'Private medical appointment' }],
-        })),
-      })).status).toBe(200);
-
-      // 2. Open /now/events SSE stream with x-jarvis-ui-session + x-jarvis-ui-device headers.
+      // 1. Open /now/events SSE stream FIRST -> server mints live workspace-ready sessionId bound to this stream.
       const sseAbort = new AbortController();
       cleanups.push(async () => sseAbort.abort());
       const sseRes = await fetch(`${baseUrl}/now/events`, {
-        headers: {
-          ...headers,
-          'x-jarvis-ui-session': 'sse-sess-1',
-          'x-jarvis-ui-device': 'ios-device-01',
-        },
+        headers,
         signal: sseAbort.signal,
       });
       expect(sseRes.status).toBe(200);
@@ -1047,20 +1071,59 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       const reader = sseRes.body!.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
-
-      // Wait for SSE stream to bind transport.
-      for (let i = 0; i < 40 && !app.uiNavigation.getBoundSession(OWNER_ID, 'sse-sess-1')?.transport; i += 1) {
-        await new Promise((r) => setTimeout(r, 15));
+      let sseSessionId = '';
+      while (!sseSessionId) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        const blocks = buffer.split('\n\n');
+        buffer = blocks.pop() ?? '';
+        for (const block of blocks) {
+          const eventMatch = /^event:\s*(.+)$/mu.exec(block);
+          const dataMatch = /^data:\s*(.+)$/mu.exec(block);
+          if (eventMatch?.[1] === 'workspace-ready' && dataMatch?.[1]) {
+            sseSessionId = (JSON.parse(dataMatch[1]) as { sessionId: string }).sessionId;
+          }
+        }
       }
-      expect(app.uiNavigation.getBoundSession(OWNER_ID, 'sse-sess-1')?.transport).toBeDefined();
+      expect(sseSessionId).toBeTruthy();
 
-      // 3. Bind a Chat turn and execute navigate_jarvis_ui tool request.
-      app.uiNavigation.bindChatTurn(OWNER_ID, 'chat-msg-42', 'sse-sess-1');
+      // 2. Negotiate capability against the live server-issued sessionId -> receives server bindingToken.
+      const capRes = await fetch(`${baseUrl}/ui-navigation/capabilities`, {
+        method: 'POST',
+        headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: sseSessionId, capability: makeCapability() }),
+      });
+      expect(capRes.status).toBe(200);
+      const { bindingToken } = (await capRes.json()) as { bindingToken: string };
+      expect(isUiNavigationBindingToken(bindingToken)).toBe(true);
+      const boundHeaders = {
+        ...headers,
+        'content-type': 'application/json',
+        [uiNavigationHeaders.binding]: bindingToken,
+      };
+
+      expect((await fetch(`${baseUrl}/ui-navigation/context`, {
+        method: 'PUT',
+        headers: boundHeaders,
+        body: JSON.stringify(makeSnapshot({
+          sessionId: sseSessionId,
+          sequence: 1,
+          rowRefs: [{ ref: 'secret_row_77', ordinal: 1, hint: 'Private medical appointment' }],
+        })),
+      })).status).toBe(200);
+
+      expect(app.uiNavigation.getBoundSession(OWNER_ID, sseSessionId)?.transport).toBeDefined();
+
+      // 3. Bind a Chat turn with verified device + bindingToken and execute navigate_jarvis_ui tool request.
+      expect(app.uiNavigation.bindChatTurn(OWNER_ID, 'chat-msg-42', sseSessionId, 'ios-device-01', bindingToken)).toBe(true);
       const execPromise = executeUiNavigationToolRequest({
         app,
         ownerId: OWNER_ID,
-        sessionId: 'sse-sess-1',
+        sessionId: sseSessionId,
         turnId: 'chat-msg-42',
+        deviceInstanceId: 'ios-device-01',
+        bindingToken,
         rawInput: { request: 'open Private medical appointment' },
       });
 
@@ -1089,14 +1152,14 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       expect(isNowSseEvent({ event: 'ui-navigation-command', data: receivedCommand })).toBe(true);
       expect(receivedCommand).toMatchObject({ action: 'open_item', targetRef: 'secret_row_77', ordinal: 1 });
 
-      // 4. Client posts receipt over HTTP -> tool resolves cleanly.
+      // 4. Client posts receipt over HTTP with x-jarvis-ui-binding -> tool resolves cleanly.
       const ackRes = await fetch(`${baseUrl}/ui-navigation/receipt`, {
         method: 'POST',
-        headers: { ...headers, 'content-type': 'application/json' },
+        headers: boundHeaders,
         body: JSON.stringify({
           version: 1,
           commandId: receivedCommand!.commandId,
-          sessionId: 'sse-sess-1',
+          sessionId: sseSessionId,
           deviceInstanceId: 'ios-device-01',
           outcome: 'applied',
           receivedAt: '2026-12-15T08:00:02.000Z',
@@ -1127,7 +1190,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       const serialized = JSON.stringify(navLogs[0]);
       expect(serialized).not.toContain('Private medical appointment');
       expect(serialized).not.toContain('secret_row_77');
-      expect(serialized).not.toContain('sse-sess-1');
+      expect(serialized).not.toContain(sseSessionId);
       sseAbort.abort();
     });
   });
@@ -1426,26 +1489,29 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
     it('gates draft saves by target/revision/state, prevents repeated/uncertain writes, allows retry after non-write pause, and never interferes with ordinary non-draft "save that"', async () => {
       let nowMs = 1_797_321_600_000;
       const broker = new UiNavigationBroker({ now: () => nowMs });
-      expect(broker.registerSession(OWNER_ID, 'sess-save-1', makeCapability()).ok).toBe(true);
+      const frames: UiNavigationTransportEvent[] = [];
+      broker.registerStreamConnection(OWNER_ID, 'sess-save-1', (ev) => { frames.push(ev); return true; });
+      const reg = broker.registerSession(OWNER_ID, 'sess-save-1', makeCapability());
+      expect(reg.ok).toBe(true);
+      if (!reg.ok) throw new Error(reg.reason);
+      const token = reg.session.bindingToken;
 
       // 1. Ordinary non-draft session -> "save that" does NOT trigger UI draft save gate.
       expect(broker.publishContext(OWNER_ID, makeSnapshot({
         sessionId: 'sess-save-1',
         sequence: 1,
         draftState: null,
-      })).ok).toBe(true);
+      }), token).ok).toBe(true);
       expect(broker.shouldGateDraftSave(OWNER_ID, 'sess-save-1', 'save that', false)).toBe(false);
       expect(broker.shouldGateDraftSave(OWNER_ID, 'sess-save-1', 'gem det', false)).toBe(false);
-      // Explicit "save the draft" or explicit draft header DOES trigger the gate and fails closed when no draft exists.
+      // Explicit "save the draft" DOES trigger the gate and fails closed when no draft exists.
       expect(broker.shouldGateDraftSave(OWNER_ID, 'sess-save-1', 'save the draft', false)).toBe(true);
-      expect(broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', { turnId: 'turn-no-draft' })).toMatchObject({
+      expect(broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', { turnId: 'turn-no-draft', bindingToken: token })).toMatchObject({
         status: 'no_staged_draft',
         reason: 'no_staged_draft',
       });
 
       // 2. Stage a draft on reminders/rem_101/priority_text -> receipt advances revision to draft_rev_0002.
-      const frames: UiNavigationTransportEvent[] = [];
-      broker.attachTransport(OWNER_ID, 'sess-save-1', 'ios-device-01', (ev) => frames.push(ev));
       expect(broker.publishContext(OWNER_ID, makeSnapshot({
         sessionId: 'sess-save-1',
         sequence: 2,
@@ -1457,7 +1523,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
           canUndo: false,
           charCount: 10,
         },
-      })).ok).toBe(true);
+      }), token).ok).toBe(true);
 
       const stagePromise = broker.dispatchCommand(OWNER_ID, {
         sessionId: 'sess-save-1',
@@ -1484,7 +1550,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
         draftRevision: 'draft_rev_0002',
         canUndo: true,
         receivedAt: '2026-12-15T08:00:02.000Z',
-      });
+      }, token);
       expect(await stagePromise).toMatchObject({ ok: true, draftRevision: 'draft_rev_0002', saved: false });
 
       // Now "save that" and "gem det" both engage the UI draft save gate.
@@ -1494,16 +1560,19 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       // Wrong expected targetRef or revision fails closed without acquiring commit token.
       expect(broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', {
         turnId: 'turn-bad-target',
+        bindingToken: token,
         expectedRef: { route: 'reminders', field: 'priority_text', targetRef: 'rem_999', draftRevision: 'draft_rev_0002' },
       })).toMatchObject({ status: 'target_mismatch', reason: 'expected_target_mismatch' });
       expect(broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', {
         turnId: 'turn-bad-rev',
+        bindingToken: token,
         expectedRef: { route: 'reminders', field: 'priority_text', targetRef: 'rem_101', draftRevision: 'draft_rev_0001' },
       })).toMatchObject({ status: 'stale_revision', reason: 'expected_draft_revision_mismatch' });
 
       // 3. Verified prepare -> PI pauses for approval without running write tools -> settles 'not_saved' -> retry allowed.
       const prepPause = broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', {
         turnId: 'turn-save-pause',
+        bindingToken: token,
         expectedRef: { route: 'reminders', field: 'priority_text', targetRef: 'rem_101', draftRevision: 'draft_rev_0002' },
       });
       expect(prepPause.status).toBe('ready_for_pi');
@@ -1511,21 +1580,22 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       expect(prepPause.piContextNote).toContain('<reviewed_draft_text>');
       expect(prepPause.piContextNote).toContain('Call dentist at 14:00');
       expect(prepPause.piContextNote).toContain('draft_rev_0002');
+      expect(prepPause.piContextNote).not.toContain('Dan explicitly asked to persist this reviewed local draft.');
       // While in-flight, a concurrent second "save that" is blocked.
-      expect(broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', { turnId: 'turn-save-concurrent' })).toMatchObject({
+      expect(broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', { turnId: 'turn-save-concurrent', bindingToken: token })).toMatchObject({
         status: 'duplicate_write_blocked',
         reason: 'save_already_in_flight',
       });
       broker.settlePiDraftSave(prepPause.commitToken, 'not_saved');
 
-      // 4. Retry after approval pause succeeds and commits when PI invokes a tool -> duplicate write blocked, text wiped.
-      const prepCommit = broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', { turnId: 'turn-save-commit' });
+      // 4. Retry after approval pause succeeds and commits when PI records a matching write receipt -> duplicate write blocked, text wiped.
+      const prepCommit = broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', { turnId: 'turn-save-commit', bindingToken: token });
       expect(prepCommit.status).toBe('ready_for_pi');
       if (prepCommit.status !== 'ready_for_pi') throw new Error('expected ready_for_pi');
       broker.settlePiDraftSave(prepCommit.commitToken, 'committed');
       expect(broker.getBoundSession(OWNER_ID, 'sess-save-1')?.stagedDraft?.state).toBe('committed');
       expect(broker.getBoundSession(OWNER_ID, 'sess-save-1')?.stagedDraft?.text).toBe('');
-      expect(broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', { turnId: 'turn-save-dup' })).toMatchObject({
+      expect(broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', { turnId: 'turn-save-dup', bindingToken: token })).toMatchObject({
         status: 'duplicate_write_blocked',
         reason: 'draft_revision_already_saved',
       });
@@ -1556,14 +1626,14 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
         draftRevision: 'draft_rev_0003',
         canUndo: true,
         receivedAt: '2026-12-15T08:00:04.000Z',
-      });
+      }, token);
       await stage2Promise;
 
-      const prepUncertain = broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', { turnId: 'turn-save-uncertain' });
+      const prepUncertain = broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', { turnId: 'turn-save-uncertain', bindingToken: token });
       expect(prepUncertain.status).toBe('ready_for_pi');
       if (prepUncertain.status !== 'ready_for_pi') throw new Error('expected ready_for_pi');
       broker.settlePiDraftSave(prepUncertain.commitToken, 'uncertain');
-      expect(broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', { turnId: 'turn-save-uncertain-retry' })).toMatchObject({
+      expect(broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', { turnId: 'turn-save-uncertain-retry', bindingToken: token })).toMatchObject({
         status: 'duplicate_write_blocked',
         reason: 'previous_commit_outcome_uncertain',
       });
@@ -1594,10 +1664,10 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
         draftRevision: 'draft_rev_0004',
         canUndo: true,
         receivedAt: '2026-12-15T08:00:05.000Z',
-      });
+      }, token);
       await stage3Promise;
       nowMs += 130_000;
-      expect(broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', { turnId: 'turn-save-stale' })).toMatchObject({
+      expect(broker.preparePiDraftSave(OWNER_ID, 'sess-save-1', { turnId: 'turn-save-stale', bindingToken: token })).toMatchObject({
         status: 'stale_revision',
         reason: 'snapshot_expired_or_missing',
       });
@@ -1670,6 +1740,13 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
           piAskCalls.push({ text: input.text, uiNavigationContext: input.uiNavigationContext });
           input.onToolActivity?.({ state: 'started', id: 'tc-save-1' });
           input.onToolActivity?.({ state: 'finished', id: 'tc-save-1' });
+          input.onWriteReceipts?.([{
+            tool: 'vault_write',
+            effect: 'write',
+            outcome: 'ok',
+            changed: true,
+            targetIds: ['rem_101'],
+          }]);
           yield 'Saved your reminder change.';
         },
       };
@@ -2002,6 +2079,13 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
           chatAgentCalls.push(input);
           input.onToolActivity?.({ state: 'started', id: 'chat-tc-1' });
           input.onToolActivity?.({ state: 'finished', id: 'chat-tc-1' });
+          input.onWriteReceipts?.([{
+            tool: 'vault_write',
+            effect: 'write',
+            outcome: 'ok',
+            changed: true,
+            targetIds: ['rem_101'],
+          }]);
           yield 'Saved through PI.';
         },
       };
@@ -2052,8 +2136,13 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       expect(chatAgentCalls).toHaveLength(1);
       expect(chatAgentCalls[0]!.uiNavigationContext).toBeUndefined();
 
-      // 2. Bind Chat UI session and stage a draft.
-      expect(app.uiNavigation.registerSession(OWNER_ID, 'chat-ui-1', makeCapability()).ok).toBe(true);
+      // 2. Bind Chat UI session via live stream connection and stage a draft.
+      const sent: UiNavigationTransportEvent[] = [];
+      app.uiNavigation.registerStreamConnection(OWNER_ID, 'chat-ui-1', (ev) => { sent.push(ev); return true; });
+      const regChat = app.uiNavigation.registerSession(OWNER_ID, 'chat-ui-1', makeCapability());
+      expect(regChat.ok).toBe(true);
+      if (!regChat.ok) throw new Error(regChat.reason);
+      const chatBinding = regChat.session.bindingToken;
       expect(app.uiNavigation.publishContext(OWNER_ID, makeSnapshot({
         sessionId: 'chat-ui-1',
         sequence: 1,
@@ -2065,9 +2154,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
           canUndo: false,
           charCount: 10,
         },
-      })).ok).toBe(true);
-      const sent: UiNavigationTransportEvent[] = [];
-      app.uiNavigation.attachTransport(OWNER_ID, 'chat-ui-1', 'ios-device-01', (ev) => sent.push(ev));
+      }), chatBinding).ok).toBe(true);
       const stagePromise = app.uiNavigation.dispatchCommand(OWNER_ID, {
         sessionId: 'chat-ui-1',
         turnId: 'chat-stage-1',
@@ -2093,58 +2180,422 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
         draftRevision: 'draft_rev_0002',
         canUndo: true,
         receivedAt: '2026-12-15T08:00:02.000Z',
-      });
+      }, chatBinding);
       await stagePromise;
+
+      const chatBoundHeaders = {
+        ...headers,
+        [uiNavigationHeaders.session]: 'chat-ui-1',
+        [uiNavigationHeaders.device]: 'ios-device-01',
+        [uiNavigationHeaders.binding]: chatBinding,
+      };
+
+      // 2b. Negated instruction "Do not save the draft" NEVER triggers persistence or injects <reviewed_draft_text>.
+      const negatedRes = await app.inject({
+        method: 'POST',
+        url: '/conversation/sessions/55/turns',
+        headers: {
+          ...chatBoundHeaders,
+          [uiNavigationHeaders.draftRevision]: 'draft_rev_0002',
+          [uiNavigationHeaders.targetRef]: 'rem_101',
+        },
+        payload: { text: 'Do not save the draft' },
+      });
+      expect(negatedRes.statusCode).toBe(200);
+      expect(chatAgentCalls).toHaveLength(2);
+      expect(chatAgentCalls[1]!.uiNavigationContext ?? '').not.toContain('<reviewed_draft_text>');
+      expect(chatAgentCalls[1]!.uiNavigationContext).toContain('passive context');
+      // Draft remains staged (not committed or wiped).
+      expect(app.uiNavigation.getBoundSession(OWNER_ID, 'chat-ui-1')?.stagedDraft?.state).toBe('staged');
 
       // 3. Stale revision header is refused cleanly without invoking PI.
       const staleRes = await app.inject({
         method: 'POST',
         url: '/conversation/sessions/55/turns',
         headers: {
-          ...headers,
-          'x-jarvis-ui-session': 'chat-ui-1',
-          'x-jarvis-ui-draft-revision': 'draft_rev_0001',
-          'x-jarvis-ui-target-ref': 'rem_101',
+          ...chatBoundHeaders,
+          [uiNavigationHeaders.draftRevision]: 'draft_rev_0001',
+          [uiNavigationHeaders.targetRef]: 'rem_101',
         },
         payload: { text: 'save that' },
       });
       expect(staleRes.statusCode).toBe(200);
       expect(staleRes.body).toMatch(/draft revision|nothing was saved/iu);
-      expect(chatAgentCalls).toHaveLength(1);
+      expect(chatAgentCalls).toHaveLength(2);
 
-      // 4. Matching revision header passes verified <reviewed_draft_text> to PI and commits once.
+      // 4. Matching revision header passes verified <reviewed_draft_text> to PI and commits once on matching write receipt.
       const saveRes = await app.inject({
         method: 'POST',
         url: '/conversation/sessions/55/turns',
         headers: {
-          ...headers,
-          'x-jarvis-ui-session': 'chat-ui-1',
-          'x-jarvis-ui-draft-revision': 'draft_rev_0002',
-          'x-jarvis-ui-target-ref': 'rem_101',
+          ...chatBoundHeaders,
+          [uiNavigationHeaders.draftRevision]: 'draft_rev_0002',
+          [uiNavigationHeaders.targetRef]: 'rem_101',
         },
         payload: { text: 'save that' },
       });
       expect(saveRes.statusCode).toBe(200);
       expect(saveRes.body).toContain('Saved through PI.');
-      expect(chatAgentCalls).toHaveLength(2);
-      expect(chatAgentCalls[1]!.uiNavigationContext).toContain('<reviewed_draft_text>');
-      expect(chatAgentCalls[1]!.uiNavigationContext).toContain('Renew passport this week');
+      expect(chatAgentCalls).toHaveLength(3);
+      expect(chatAgentCalls[2]!.uiNavigationContext).toContain('<reviewed_draft_text>');
+      expect(chatAgentCalls[2]!.uiNavigationContext).toContain('Renew passport this week');
+      expect(chatAgentCalls[2]!.uiNavigationContext).not.toContain('Dan explicitly asked to persist this reviewed local draft.');
 
       // 5. Repeating "save that" on the committed revision is refused without invoking PI again.
       const dupRes = await app.inject({
         method: 'POST',
         url: '/conversation/sessions/55/turns',
         headers: {
-          ...headers,
-          'x-jarvis-ui-session': 'chat-ui-1',
-          'x-jarvis-ui-draft-revision': 'draft_rev_0002',
-          'x-jarvis-ui-target-ref': 'rem_101',
+          ...chatBoundHeaders,
+          [uiNavigationHeaders.draftRevision]: 'draft_rev_0002',
+          [uiNavigationHeaders.targetRef]: 'rem_101',
         },
         payload: { text: 'save that' },
       });
       expect(dupRes.statusCode).toBe(200);
       expect(dupRes.body).toMatch(/already saved|nothing was written again/iu);
-      expect(chatAgentCalls).toHaveLength(2);
+      expect(chatAgentCalls).toHaveLength(3);
+    });
+  });
+
+  describe('Independent review regressions: draft intent & write-receipt proof, single-flight & post-nav invalidation, compound & Decision wiring (#2611 Findings 1–3)', () => {
+    it('rejects negated, quoted, uncertain, and label-framed EN/DA draft save utterances and settles committed ONLY on matching write receipt (Finding 1)', () => {
+      const broker = new UiNavigationBroker({ now: () => 1_797_321_600_000 });
+      const frames: UiNavigationTransportEvent[] = [];
+      broker.registerStreamConnection(OWNER_ID, 'sess-f1', (ev) => { frames.push(ev); return true; });
+      const reg = broker.registerSession(OWNER_ID, 'sess-f1', makeCapability());
+      if (!reg.ok) throw new Error(reg.reason);
+      const token = reg.session.bindingToken;
+      broker.publishContext(OWNER_ID, makeSnapshot({
+        sessionId: 'sess-f1',
+        sequence: 1,
+        draftState: {
+          field: 'priority_text',
+          targetRef: 'rem_101',
+          revision: 'draft_rev_0001',
+          hasUnsavedEdits: true,
+          canUndo: false,
+          charCount: 12,
+        },
+      }), token);
+
+      const stagePromise = broker.dispatchCommand(OWNER_ID, {
+        sessionId: 'sess-f1',
+        turnId: 'turn-f1-stage',
+        action: 'fill_draft',
+        draft: {
+          field: 'priority_text',
+          targetRef: 'rem_101',
+          text: 'Draft text for Finding 1',
+          mode: 'stage_only',
+          preserveUnsavedEdits: true,
+          undoable: true,
+          expectedDraftRevision: 'draft_rev_0001',
+        },
+      });
+      const cmd = (frames[0] as { kind: 'command'; command: UiNavigationCommand }).command;
+      broker.acknowledgeReceipt(OWNER_ID, {
+        version: 1,
+        commandId: cmd.commandId,
+        sessionId: 'sess-f1',
+        deviceInstanceId: 'ios-device-01',
+        outcome: 'applied',
+        draftStatus: 'draft_filled',
+        draftRevision: 'draft_rev_0002',
+        canUndo: true,
+        receivedAt: '2026-12-15T08:00:02.000Z',
+      }, token);
+      void stagePromise;
+
+      const rejectedUtterances = [
+        'Do not save the draft',
+        "Don't save that",
+        'Never save this draft',
+        'Gem ikke udkastet',
+        'Lad være med at gemme det',
+        'Ikke gem det',
+        'He said "save that"',
+        'Label: save that',
+        'Should we save the draft?',
+        'Maybe save that later',
+        'Måske gem det',
+        'Can you save that?',
+        'What does save that mean',
+      ];
+      for (const phrase of rejectedUtterances) {
+        expect(broker.shouldGateDraftSave(OWNER_ID, 'sess-f1', phrase, false), `phrase="${phrase}"`).toBe(false);
+        expect(broker.shouldGateDraftSave(OWNER_ID, 'sess-f1', phrase, true), `explicitHeader phrase="${phrase}"`).toBe(false);
+      }
+
+      // Affirmative EN and DA save utterances ARE accepted.
+      for (const phrase of ['save that', 'Save the draft.', 'please save this draft', 'gem det', 'Gem udkastet!']) {
+        expect(broker.shouldGateDraftSave(OWNER_ID, 'sess-f1', phrase, false), `affirmative="${phrase}"`).toBe(true);
+      }
+
+      // Write-receipt settlement proof: read-only tool, unrelated write tool, missing receipt, unchanged/failed write NEVER settle as committed!
+      const nonCommitCases: Array<{
+        label: string;
+        receipts: Array<{
+          tool: string;
+          effect: 'read' | 'write';
+          outcome: 'ok' | 'error' | 'refused';
+          changed?: boolean;
+          outcomeUnknown?: boolean;
+          targetIds?: string[];
+        }>;
+      }> = [
+        { label: 'empty receipts', receipts: [] },
+        { label: 'successful read only', receipts: [{ tool: 'vault_read', effect: 'read', outcome: 'ok', changed: false }] },
+        { label: 'unrelated write tool', receipts: [{ tool: 'calendar_create_event', effect: 'write', outcome: 'ok', changed: true }] },
+        { label: 'wrong target id', receipts: [{ tool: 'vault_write', effect: 'write', outcome: 'ok', changed: true, targetIds: ['rem_999'] }] },
+        { label: 'failed matching write', receipts: [{ tool: 'vault_write', effect: 'write', outcome: 'error', changed: false, targetIds: ['rem_101'] }] },
+      ];
+      for (const [idx, c] of nonCommitCases.entries()) {
+        const prep = broker.preparePiDraftSave(OWNER_ID, 'sess-f1', { turnId: `turn-noncommit-${idx}`, bindingToken: token });
+        expect(prep.status, c.label).toBe('ready_for_pi');
+        if (prep.status !== 'ready_for_pi') throw new Error(prep.reason);
+        const settled = broker.settlePiDraftSaveFromReceipts(prep.commitToken, c.receipts, { turnCompleted: true });
+        expect(settled, c.label).not.toBe('committed');
+        expect(broker.getBoundSession(OWNER_ID, 'sess-f1')?.stagedDraft?.state, c.label).not.toBe('committed');
+      }
+
+      // Unknown outcome marks 'uncertain' and blocks blind duplicate retry.
+      const prepUnknown = broker.preparePiDraftSave(OWNER_ID, 'sess-f1', { turnId: 'turn-unknown', bindingToken: token });
+      if (prepUnknown.status !== 'ready_for_pi') throw new Error(prepUnknown.reason);
+      expect(broker.settlePiDraftSaveFromReceipts(prepUnknown.commitToken, [{
+        tool: 'vault_write',
+        effect: 'write',
+        outcome: 'error',
+        outcomeUnknown: true,
+        targetIds: ['rem_101'],
+      }], { turnCompleted: false })).toBe('uncertain');
+      expect(broker.preparePiDraftSave(OWNER_ID, 'sess-f1', { turnId: 'turn-after-unknown', bindingToken: token })).toMatchObject({
+        status: 'duplicate_write_blocked',
+        reason: 'previous_commit_outcome_uncertain',
+      });
+    });
+
+    it('enforces single-flight before awaits, rejects changed replay, revokes on replacement/teardown, and invalidates stale refs after navigation (Finding 2)', async () => {
+      const broker = new UiNavigationBroker({ now: () => 1_797_321_600_000, defaultCommandTimeoutMs: 5_000 });
+      const frames1: UiNavigationTransportEvent[] = [];
+      const detach1 = broker.registerStreamConnection(OWNER_ID, 'sess-sf-1', (ev) => { frames1.push(ev); return true; });
+      const reg1 = broker.registerSession(OWNER_ID, 'sess-sf-1', makeCapability({ deviceInstanceId: 'ios-sf-01' }));
+      if (!reg1.ok) throw new Error(reg1.reason);
+      const token1 = reg1.session.bindingToken;
+      broker.publishContext(OWNER_ID, makeSnapshot({ sessionId: 'sess-sf-1', deviceInstanceId: 'ios-sf-01', sequence: 1 }), token1);
+
+      // 1. Two concurrent identical dispatches BEFORE any await share ONE wire frame!
+      const p1 = broker.dispatchCommand(OWNER_ID, {
+        sessionId: 'sess-sf-1',
+        turnId: 'turn-sf-same',
+        action: 'navigate',
+        route: 'pi/spending',
+      });
+      const p2 = broker.dispatchCommand(OWNER_ID, {
+        sessionId: 'sess-sf-1',
+        turnId: 'turn-sf-same',
+        action: 'navigate',
+        route: 'pi/spending',
+      });
+      expect(frames1.filter((f) => f.kind === 'command')).toHaveLength(1);
+
+      // 2. Concurrent CHANGED replay with the same turnId is rejected without sending a second frame.
+      const changedReplay = await broker.dispatchCommand(OWNER_ID, {
+        sessionId: 'sess-sf-1',
+        turnId: 'turn-sf-same',
+        action: 'navigate',
+        route: 'pi/watches',
+      });
+      expect(changedReplay).toMatchObject({ ok: false, outcome: 'stale', reason: 'changed_replay_rejected', saved: false });
+      expect(frames1.filter((f) => f.kind === 'command')).toHaveLength(1);
+
+      // Acknowledge the single command -> both p1 and p2 settle applied.
+      const cmd = (frames1[0] as { kind: 'command'; command: UiNavigationCommand }).command;
+      broker.acknowledgeReceipt(OWNER_ID, {
+        version: 1,
+        commandId: cmd.commandId,
+        sessionId: 'sess-sf-1',
+        deviceInstanceId: 'ios-sf-01',
+        outcome: 'applied',
+        appliedRoute: 'pi/spending',
+        receivedAt: '2026-12-15T08:00:02.000Z',
+      }, token1);
+      expect(await p1).toMatchObject({ ok: true, outcome: 'applied' });
+      expect(await p2).toMatchObject({ ok: true, outcome: 'applied', deduplicated: true });
+
+      // 3. Navigation invalidated old row refs -> open_item on old rem_101 fails closed until fresh snapshot arrives!
+      const staleFollowUp = await broker.dispatchCommand(OWNER_ID, {
+        sessionId: 'sess-sf-1',
+        turnId: 'turn-stale-row-after-nav',
+        action: 'open_item',
+        targetRef: 'rem_101',
+        ordinal: 1,
+      });
+      expect(staleFollowUp).toMatchObject({ ok: false, outcome: 'stale', reason: 'awaiting_fresh_context_after_navigation', saved: false });
+
+      // 4. foreground: false pauses dispatch cleanly.
+      broker.publishContext(OWNER_ID, makeSnapshot({
+        sessionId: 'sess-sf-1',
+        deviceInstanceId: 'ios-sf-01',
+        sequence: 2,
+        activeRoute: 'pi/spending',
+        foreground: false,
+      }), token1);
+      const bgRes = await broker.dispatchCommand(OWNER_ID, {
+        sessionId: 'sess-sf-1',
+        turnId: 'turn-bg',
+        action: 'set_range',
+        range: '30d',
+      });
+      expect(bgRes).toMatchObject({ ok: false, outcome: 'stale', reason: 'app_not_foreground', saved: false });
+
+      // 5. Replacement session for same deviceInstanceId immediately revokes prior session & token1!
+      const frames2: UiNavigationTransportEvent[] = [];
+      broker.registerStreamConnection(OWNER_ID, 'sess-sf-2', (ev) => { frames2.push(ev); return true; });
+      const reg2 = broker.registerSession(OWNER_ID, 'sess-sf-2', makeCapability({ deviceInstanceId: 'ios-sf-01' }));
+      expect(reg2.ok).toBe(true);
+      expect(broker.validateSessionBinding(OWNER_ID, 'sess-sf-1', 'ios-sf-01', token1)).toBeUndefined();
+      detach1();
+    });
+
+    it('resolves compound Back + range and Spending + range chains with fresh post-navigation context and wires production Decision provider with 0 ordinary calls (Finding 3)', async () => {
+      const decisionFetch = vi.fn<typeof fetch>(async () =>
+        new Response(JSON.stringify({ answers: { choice: 'cand_1' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      const decisionProvider: DecisionResolver = {
+        resolve: async () => ({
+          provider: 'microsoft',
+          endpoint: 'https://foundry.example.test/providers/microsoft/v1/systemone',
+          model: 'decision-1.1',
+          token: 'test-decision-token',
+        }),
+        fetch: decisionFetch,
+        singleAttemptFetch: decisionFetch,
+      };
+      const app = buildApp(baseConfig, createLogger({ logLevel: 'silent' }), {
+        modules: [coreModule],
+        uiNavigationDecisionProvider: decisionProvider,
+      });
+      cleanups.push(() => app.close());
+
+      const frames: UiNavigationTransportEvent[] = [];
+      app.uiNavigation.registerStreamConnection(OWNER_ID, 'sess-f3', (ev) => {
+        frames.push(ev);
+        if (ev.kind === 'command') {
+          queueMicrotask(() => {
+            app.uiNavigation.acknowledgeReceipt(OWNER_ID, {
+              version: 1,
+              commandId: ev.command.commandId,
+              sessionId: 'sess-f3',
+              deviceInstanceId: 'ios-f3-01',
+              outcome: 'applied',
+              ...(ev.command.route ? { appliedRoute: ev.command.route } : {}),
+              receivedAt: new Date().toISOString(),
+            }, token);
+            // Publish fresh post-navigation snapshot when navigating or going back!
+            if (ev.command.action === 'navigate' && ev.command.route === 'pi/spending') {
+              seq += 1;
+              app.uiNavigation.publishContext(OWNER_ID, makeSnapshot({
+                sessionId: 'sess-f3',
+                deviceInstanceId: 'ios-f3-01',
+                sequence: seq,
+                activeRoute: 'pi/spending',
+                allowedCommands: ['navigate', 'back', 'set_range'],
+                rowRefs: [],
+                capturedAt: new Date().toISOString(),
+              }), token);
+            } else if (ev.command.action === 'back') {
+              seq += 1;
+              app.uiNavigation.publishContext(OWNER_ID, makeSnapshot({
+                sessionId: 'sess-f3',
+                deviceInstanceId: 'ios-f3-01',
+                sequence: seq,
+                activeRoute: 'agenda',
+                allowedCommands: ['navigate', 'back', 'set_range'],
+                rowRefs: [],
+                capturedAt: new Date().toISOString(),
+              }), token);
+            }
+          });
+        }
+        return true;
+      });
+      const reg = app.uiNavigation.registerSession(OWNER_ID, 'sess-f3', makeCapability({ deviceInstanceId: 'ios-f3-01' }));
+      if (!reg.ok) throw new Error(reg.reason);
+      const token = reg.session.bindingToken;
+      let seq = 1;
+      app.uiNavigation.publishContext(OWNER_ID, makeSnapshot({
+        sessionId: 'sess-f3',
+        deviceInstanceId: 'ios-f3-01',
+        sequence: seq,
+        activeRoute: 'agenda',
+        allowedCommands: ['navigate', 'back', 'set_range'],
+        capturedAt: new Date().toISOString(),
+      }), token);
+
+      // 1. "Show my spending this month" while on Agenda MUST navigate to pi/spending FIRST, wait for fresh context, THEN set_range=this_month on pi/spending (never mutating Agenda!).
+      const spendRes = await executeUiNavigationToolRequest({
+        app,
+        ownerId: OWNER_ID,
+        sessionId: 'sess-f3',
+        turnId: 'turn-f3-spend',
+        deviceInstanceId: 'ios-f3-01',
+        bindingToken: token,
+        rawInput: { request: 'Show my spending this month' },
+      });
+      expect(spendRes).toMatchObject({ ok: true, outcome: 'applied', action: 'set_range', saved: false });
+      const spendCmds = frames.filter((f): f is { kind: 'command'; command: UiNavigationCommand } => f.kind === 'command').map((f) => f.command);
+      expect(spendCmds).toHaveLength(2);
+      expect(spendCmds[0]).toMatchObject({ action: 'navigate', route: 'pi/spending' });
+      expect(spendCmds[1]).toMatchObject({ action: 'set_range', range: 'this_month' });
+      expect(decisionFetch).not.toHaveBeenCalled();
+
+      // 2. "Back, show the rest of this week" executes Back, waits for fresh Agenda context, THEN applies set_range=rest_of_week (never silently dropping the follow-up!).
+      const countBeforeBack = spendCmds.length;
+      const backRes = await executeUiNavigationToolRequest({
+        app,
+        ownerId: OWNER_ID,
+        sessionId: 'sess-f3',
+        turnId: 'turn-f3-back',
+        deviceInstanceId: 'ios-f3-01',
+        bindingToken: token,
+        rawInput: { request: 'Back, show the rest of this week' },
+      });
+      expect(backRes).toMatchObject({ ok: true, outcome: 'applied', action: 'set_range', saved: false });
+      const allCmds = frames.filter((f): f is { kind: 'command'; command: UiNavigationCommand } => f.kind === 'command').map((f) => f.command);
+      expect(allCmds.slice(countBeforeBack)).toHaveLength(2);
+      expect(allCmds[countBeforeBack]).toMatchObject({ action: 'back' });
+      expect(allCmds[countBeforeBack + 1]).toMatchObject({ action: 'set_range', range: 'rest_of_week' });
+      expect(decisionFetch).not.toHaveBeenCalled();
+
+      // 3. Production Decision provider IS actually invoked ONLY on 2+ tied candidates (bounded ambiguity).
+      seq += 1;
+      app.uiNavigation.publishContext(OWNER_ID, makeSnapshot({
+        sessionId: 'sess-f3',
+        deviceInstanceId: 'ios-f3-01',
+        sequence: seq,
+        activeRoute: 'reminders',
+        allowedCommands: ['open_item'],
+        rowRefs: [
+          { ref: 'rem_201', ordinal: 1, hint: 'Project review alpha' },
+          { ref: 'rem_202', ordinal: 2, hint: 'Project review beta' },
+        ],
+        capturedAt: new Date().toISOString(),
+      }), token);
+      const ambigRes = await executeUiNavigationToolRequest({
+        app,
+        ownerId: OWNER_ID,
+        sessionId: 'sess-f3',
+        turnId: 'turn-f3-ambig',
+        deviceInstanceId: 'ios-f3-01',
+        bindingToken: token,
+        rawInput: { request: 'open project review' },
+      });
+      expect(decisionFetch).toHaveBeenCalledTimes(1);
+      expect(ambigRes).toMatchObject({ ok: true, outcome: 'applied', action: 'open_item', targetRef: 'rem_202', decisionCalled: true, saved: false });
     });
   });
 });

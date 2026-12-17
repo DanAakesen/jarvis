@@ -1623,6 +1623,12 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       }
       grant = activation.grant;
       if (input.onToolActivity) grant.onToolRun = toolRun;
+      if (input.onWriteReceipts) {
+        const notifyWriteReceipts = input.onWriteReceipts;
+        grant.onWriteOutcome = () => {
+          try { notifyWriteReceipts([...grant!.writeOutcomes]); } catch { /* Receipt observation never changes the turn. */ }
+        };
+      }
       turn = responseTurn(grant, deadlineAt, input.requestId);
       const activationContext = [context, activation.context].filter(Boolean).join('\n\n').trim();
       const activationHash = contextHash(activationContext);
@@ -1723,7 +1729,12 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       finishCalls();
       outcome ??= timedOut() ? 'timeout' : deadline.aborted ? 'cancelled' : 'failed';
       lastTurnEnd = { outcome, at: performance.now() };
-      if (grant) options.registry.close(grant.turn);
+      if (grant) {
+        if (input.onWriteReceipts) {
+          try { input.onWriteReceipts([...grant.writeOutcomes]); } catch { /* Receipt observation never changes the turn. */ }
+        }
+        options.registry.close(grant.turn);
+      }
       releaseTurn();
       const totalMs = Math.round(performance.now() - started);
       // A turn that ended before the provider reported usage still spent money once the model had started. Charge a

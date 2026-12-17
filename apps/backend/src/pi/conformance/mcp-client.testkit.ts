@@ -119,7 +119,17 @@ export function createMcpClient(options: {
       const controller = new AbortController();
       const messageId = turnOptions.messageId ?? options.messageId();
       if (turnOptions.uiNavigationSessionId) {
-        if (!app.uiNavigation.bindChatTurn(owner, messageId, turnOptions.uiNavigationSessionId)) {
+        const bound = app.uiNavigation.getBoundSession(owner, turnOptions.uiNavigationSessionId);
+        if (
+          !bound ||
+          !app.uiNavigation.bindChatTurn(
+            owner,
+            messageId,
+            turnOptions.uiNavigationSessionId,
+            bound.deviceInstanceId,
+            bound.bindingToken,
+          )
+        ) {
           throw new Error(`Failed to bind conformance UI navigation session ${turnOptions.uiNavigationSessionId} to message ${messageId}`);
         }
       }

@@ -52,6 +52,7 @@ import {
 } from './ui-navigation.js';
 export {
   uiNavigationProtocolVersion,
+  uiNavigationHeaders,
   uiNavigationPlatforms,
   uiNavigationRoutes,
   uiNavigationCommands,
@@ -61,6 +62,7 @@ export {
   uiNavigationReceiptOutcomes,
   uiNavigationCancelReasons,
   uiNavigationLimits,
+  isUiNavigationBindingToken,
   isUiNavigationEditableField,
   isUiNavigationCapability,
   isUiNavigationContextSnapshot,

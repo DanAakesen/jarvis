@@ -79,6 +79,7 @@ const VOICE_REPLY_WAIT_MS = 10_000;
 const CLEAN_END_TIMEOUT_MS = 5_000;
 const VALID_ITEM_PATTERN = /^[A-Za-z0-9_-]{1,128}$/u;
 const MAX_PROVIDER_EVENT_IDS = 4_096;
+const MAX_RESPONSE_BINDINGS = 1_024;
 
 type ActivityReason =
   | 'response_started' | 'response_completed' | 'pi_started' | 'pi_finished'
@@ -89,6 +90,7 @@ type ActivityReason =
 interface InputGroup {
   readonly id: string;
   providerItemId?: string;
+  createdEpoch: number;
   readonly carPlay: boolean;
   readonly windowsOrigin?: WindowsTurnOrigin;
   text: string;
@@ -104,6 +106,14 @@ interface InputGroup {
   persistence?: Promise<ConversationMessage>;
   answered?: boolean;
   nextEventSequence: number;
+}
+
+interface ResponseBinding {
+  readonly responseId: string;
+  readonly owner?: InputGroup;
+  readonly epoch: number;
+  readonly kind: 'owner_turn' | 'tool_resume' | 'announcement';
+  cancelled: boolean;
 }
 
 interface PendingToolCallSlot {
@@ -330,6 +340,10 @@ function registerVoiceRoute(
     const activityId = randomUUID();
     const uiNavSessionId = activityId;
     const ownerObjectId = request.principal.objectId;
+    const ownerSessionId = request.ownerSession?.id;
+    let uiNavBindingToken: string | undefined;
+    let uiNavDeviceInstanceId: string | undefined;
+    let detachUiNavConnection: (() => void) | undefined;
     let upstream: WebSocket | undefined;
     let maiTranscription: MaiTranscriptionClient<InputGroup> | undefined;
     let maiUsageSeq = 0;
@@ -369,7 +383,30 @@ function registerVoiceRoute(
     let latestInput: InputGroup | undefined;
     const inputByProviderItemId = new Map<string, InputGroup>();
     const unansweredInputQueue: InputGroup[] = [];
-    const responseOwnerById = new Map<string, InputGroup>();
+    const responseBindings = new Map<string, ResponseBinding>();
+    const recordResponseBinding = (binding: ResponseBinding): ResponseBinding => {
+      const existing = responseBindings.get(binding.responseId);
+      if (existing) return existing;
+      if (responseBindings.size >= MAX_RESPONSE_BINDINGS) {
+        const oldestKey = responseBindings.keys().next().value;
+        if (oldestKey !== undefined) responseBindings.delete(oldestKey);
+      }
+      responseBindings.set(binding.responseId, binding);
+      return binding;
+    };
+    const markResponseCancelled = (responseId: string): void => {
+      const existing = responseBindings.get(responseId);
+      if (existing) {
+        existing.cancelled = true;
+        return;
+      }
+      recordResponseBinding({
+        responseId,
+        epoch: bargeInEpoch,
+        kind: 'owner_turn',
+        cancelled: true,
+      });
+    };
     const completedOutputResponseIds = new Set<string>();
     const voiceHistory: VoiceHistoryEntry[] = [];
     let activeOutput: OutputGroup | undefined;
@@ -377,6 +414,7 @@ function registerVoiceRoute(
     let responseCancelSentForId: string | undefined;
     let pendingToolResponseCallId: string | null = null;
     let pendingToolResumeOwner: InputGroup | undefined;
+    let pendingToolResumeEpoch: number | undefined;
     const pendingResponseCreates: Array<() => void> = [];
     let pendingAnnouncementSource: 'greeting' | 'status' | null = null;
     let pendingAnnouncementTimer: ReturnType<typeof setTimeout> | undefined;
@@ -552,10 +590,27 @@ function registerVoiceRoute(
       return sendUpstreamRaw(event);
     };
 
+    const getActiveUiNavSession = () => {
+      if (!uiNavBindingToken || !uiNavDeviceInstanceId) return undefined;
+      const checked = app.uiNavigation.validateSessionBinding(
+        ownerObjectId,
+        uiNavSessionId,
+        uiNavDeviceInstanceId,
+        uiNavBindingToken,
+        ownerSessionId,
+      );
+      if (!checked) {
+        uiNavBindingToken = undefined;
+        uiNavDeviceInstanceId = undefined;
+        return undefined;
+      }
+      return checked;
+    };
+
     const syncRealtimeSessionConfig = (force = false): void => {
       if (!sessionCreated || controller.signal.aborted || !termination.isActive) return;
       const windowsControlAvailable = Boolean(windowsOrigin);
-      const boundUiSession = app.uiNavigation.getBoundSession(ownerObjectId, uiNavSessionId);
+      const boundUiSession = getActiveUiNavSession();
       const uiNavigationAvailable = Boolean(boundUiSession);
       const uiNavigationCapabilities = boundUiSession
         ? {
@@ -595,7 +650,7 @@ function registerVoiceRoute(
 
     const receiveUiNavigationClientEvent = (event: Record<string, unknown>): boolean => {
       if (event.type === 'jarvis.ui_navigation.capability') {
-        const result = app.uiNavigation.registerSession(ownerObjectId, uiNavSessionId, event.capability, (frame) => {
+        const wsSender = (frame: import('../ui-navigation/broker.js').UiNavigationTransportFrame) => {
           if (browser.readyState !== WebSocket.OPEN || controller.signal.aborted || !termination.isActive) return false;
           if (frame.kind === 'command') {
             sendClient({ type: 'jarvis.ui_navigation.command', command: frame.command });
@@ -603,15 +658,36 @@ function registerVoiceRoute(
             sendClient({ type: 'jarvis.ui_navigation.cancel', cancel: frame.cancel });
           }
           return true;
-        });
+        };
+        if (!detachUiNavConnection) {
+          detachUiNavConnection = app.uiNavigation.registerStreamConnection(
+            ownerObjectId,
+            uiNavSessionId,
+            wsSender,
+            ownerSessionId,
+          );
+        }
+        const result = app.uiNavigation.registerSession(
+          ownerObjectId,
+          uiNavSessionId,
+          event.capability,
+          wsSender,
+          ownerSessionId,
+        );
         if (!result.ok) {
+          uiNavBindingToken = undefined;
+          uiNavDeviceInstanceId = undefined;
           sendClient({ type: 'jarvis.ui_navigation.error', reason: result.reason });
+          syncRealtimeSessionConfig();
           return true;
         }
+        uiNavBindingToken = result.session.bindingToken;
+        uiNavDeviceInstanceId = result.session.deviceInstanceId;
         sendClient({
           type: 'jarvis.ui_navigation.ready',
           sessionId: uiNavSessionId,
           deviceInstanceId: result.session.deviceInstanceId,
+          bindingToken: result.session.bindingToken,
           version: result.session.capability.version,
           ...(result.session.capability.supportedEditableFields
             ? { supportedEditableFields: result.session.capability.supportedEditableFields }
@@ -631,7 +707,16 @@ function registerVoiceRoute(
           sendClient({ type: 'jarvis.ui_navigation.error', reason: 'session_mismatch' });
           return true;
         }
-        const result = app.uiNavigation.publishContext(ownerObjectId, { ...candidate, sessionId: uiNavSessionId });
+        if (candidate.bindingToken !== undefined && candidate.bindingToken !== uiNavBindingToken) {
+          sendClient({ type: 'jarvis.ui_navigation.error', reason: 'binding_mismatch' });
+          return true;
+        }
+        const result = app.uiNavigation.publishContext(
+          ownerObjectId,
+          { ...candidate, sessionId: uiNavSessionId },
+          uiNavBindingToken,
+          ownerSessionId,
+        );
         if (!result.ok) {
           sendClient({ type: 'jarvis.ui_navigation.error', reason: result.reason });
           return true;
@@ -656,13 +741,24 @@ function registerVoiceRoute(
           sendClient({ type: 'jarvis.ui_navigation.error', reason: 'session_mismatch' });
           return true;
         }
-        const ack = app.uiNavigation.acknowledgeReceipt(ownerObjectId, { ...candidate, sessionId: uiNavSessionId });
+        if (candidate.bindingToken !== undefined && candidate.bindingToken !== uiNavBindingToken) {
+          sendClient({ type: 'jarvis.ui_navigation.error', reason: 'binding_mismatch' });
+          return true;
+        }
+        const ack = app.uiNavigation.acknowledgeReceipt(
+          ownerObjectId,
+          { ...candidate, sessionId: uiNavSessionId },
+          uiNavBindingToken,
+          ownerSessionId,
+        );
         if (!ack.ok) {
           sendClient({ type: 'jarvis.ui_navigation.error', reason: ack.reason });
         }
         return true;
       }
       if (event.type === 'jarvis.ui_navigation.cancel') {
+        const active = getActiveUiNavSession();
+        if (!active) return true;
         const rawReason = event.reason;
         const reason: UiNavigationCancelReason = typeof rawReason === 'string' &&
           (uiNavigationCancelReasons as readonly string[]).includes(rawReason)
@@ -806,6 +902,11 @@ function registerVoiceRoute(
       if (providerResponseId && completedOutputResponseIds.has(providerResponseId)) {
         return undefined;
       }
+      const effectiveResponseId = providerResponseId ?? activeResponseId;
+      const existingBinding = effectiveResponseId ? responseBindings.get(effectiveResponseId) : undefined;
+      if (existingBinding && (existingBinding.cancelled || existingBinding.epoch !== bargeInEpoch)) {
+        return undefined;
+      }
       startupGreeting.cancelPendingSend();
       if (activeOutput && !activeOutput.completed) {
         if (!providerResponseId || !activeOutput.providerResponseId || activeOutput.providerResponseId === providerResponseId) {
@@ -814,7 +915,6 @@ function registerVoiceRoute(
         finishOutputGroup(activeOutput, 'completed');
       }
       clearPendingAnnouncementWait();
-      const effectiveResponseId = providerResponseId ?? activeResponseId;
       const toolCallId = pendingToolResponseCallId;
       pendingToolResponseCallId = null;
       const announcementSource = toolCallId === null ? pendingAnnouncementSource : null;
@@ -822,8 +922,8 @@ function registerVoiceRoute(
       const isOpeningOutput = openedOutputGroups === 0;
       openedOutputGroups += 1;
       const boundOwner = effectiveResponseId
-        ? responseOwnerById.get(effectiveResponseId)
-        : (announcementSource === null && toolCallId === null ? shiftNextUnansweredInput() : undefined);
+        ? existingBinding?.owner
+        : (announcementSource === null && toolCallId === null ? shiftNextUnansweredInput(bargeInEpoch) : undefined);
       const owner = announcementSource !== null ? undefined : boundOwner;
       const group: OutputGroup = {
         id: `voice_${randomUUID().replaceAll('-', '')}`,
@@ -967,15 +1067,20 @@ function registerVoiceRoute(
       unansweredInputQueue.push(group);
     };
 
-    const shiftNextUnansweredInput = (): InputGroup | undefined => {
+    const shiftNextUnansweredInput = (requiredEpoch?: number): InputGroup | undefined => {
       while (unansweredInputQueue.length > 0) {
         const candidate = unansweredInputQueue.shift()!;
-        if (!candidate.boundToResponse) {
+        if (!candidate.boundToResponse && (requiredEpoch === undefined || candidate.createdEpoch === requiredEpoch)) {
           candidate.boundToResponse = true;
           return candidate;
         }
       }
-      if (currentInput && !currentInput.boundToResponse) {
+      if (
+        currentInput &&
+        currentInput.committed &&
+        !currentInput.boundToResponse &&
+        (requiredEpoch === undefined || currentInput.createdEpoch === requiredEpoch)
+      ) {
         currentInput.boundToResponse = true;
         return currentInput;
       }
@@ -1003,6 +1108,7 @@ function registerVoiceRoute(
       }
       const group: InputGroup = {
         carPlay,
+        createdEpoch: bargeInEpoch,
         ...(windowsOrigin ? { windowsOrigin } : {}),
         ...(providerItemId ? { providerItemId } : {}),
         id: `input_${randomUUID().replaceAll('-', '')}`,
@@ -1317,6 +1423,7 @@ function registerVoiceRoute(
       }
       pendingToolResponseCallId = primaryCallId;
       pendingToolResumeOwner = batch.owner;
+      pendingToolResumeEpoch = batch.epoch;
       enqueueResponseCreate(() => {
         if (batch.epoch !== bargeInEpoch) return;
         sendUpstream({
@@ -1336,18 +1443,27 @@ function registerVoiceRoute(
       const windowsSlots = validSlots.filter(slot => slot.entry.name === VOICE_TOOL_CONTROL_WINDOWS);
       const uiNavSlots = validSlots.filter(slot => slot.entry.name === VOICE_TOOL_NAVIGATE_JARVIS_UI);
       const piSlots = validSlots.filter(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS);
+      const allWindowsSlots = batch.slots.filter(slot => slot.entry.name === VOICE_TOOL_CONTROL_WINDOWS);
+      const allUiNavSlots = batch.slots.filter(slot => slot.entry.name === VOICE_TOOL_NAVIGATE_JARVIS_UI);
+      const allPiSlots = batch.slots.filter(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS);
 
-      // Enforce one execution owner per turn across Windows control, Jarvis UI navigation, and PI.
+      // Enforce one execution owner and at most one tool call per utterance across Windows control, Jarvis UI navigation, and PI.
       const mixedOrMultipleControl = windowsSlots.length > 1 ||
         uiNavSlots.length > 1 ||
+        piSlots.length > 1 ||
+        allWindowsSlots.length > 1 ||
+        allUiNavSlots.length > 1 ||
+        allPiSlots.length > 1 ||
         (windowsSlots.length >= 1 && (piSlots.length >= 1 || uiNavSlots.length >= 1)) ||
-        (uiNavSlots.length >= 1 && piSlots.length >= 1);
+        (uiNavSlots.length >= 1 && piSlots.length >= 1) ||
+        (allWindowsSlots.length >= 1 && (allPiSlots.length >= 1 || allUiNavSlots.length >= 1)) ||
+        (allUiNavSlots.length >= 1 && allPiSlots.length >= 1);
       if (mixedOrMultipleControl) {
         for (const slot of batch.slots) {
           sendFunctionCallOutputOnce(slot, {
             ok: false,
             status: 'refused_ambiguous',
-            message: 'Cannot execute mixed or multiple control actions in one turn. Ask for one action at a time.',
+            message: 'Cannot execute mixed or multiple tool actions in one utterance. Ask for one action at a time.',
           });
         }
         scheduleSingleToolResume(batch, primaryCallId);
@@ -1404,7 +1520,8 @@ function registerVoiceRoute(
         }
 
         if (call.name === VOICE_TOOL_NAVIGATE_JARVIS_UI) {
-          if (!app.uiNavigation.hasBoundSession(owner, uiNavSessionId)) {
+          const activeUiSession = getActiveUiNavSession();
+          if (!activeUiSession) {
             sendFunctionCallOutputOnce(slot, {
               ok: false,
               outcome: 'unsupported',
@@ -1422,6 +1539,9 @@ function registerVoiceRoute(
               ownerId: owner,
               sessionId: uiNavSessionId,
               turnId: ownerGroup.id,
+              bindingToken: activeUiSession.bindingToken,
+              deviceInstanceId: activeUiSession.deviceInstanceId,
+              ...(ownerSessionId ? { ownerSessionId } : {}),
               rawInput: { request: actualSpeech },
               signal,
               decisionProvider: app.uiNavigationDecisionProvider,
@@ -1536,10 +1656,12 @@ function registerVoiceRoute(
         let uiNavigationContext: string | undefined;
         let draftCommitToken: string | undefined;
         let draftCommitSettled = false;
-        if (app.uiNavigation.hasBoundSession(owner, uiNavSessionId)) {
+        const activeUiSession = getActiveUiNavSession();
+        if (activeUiSession) {
           if (app.uiNavigation.shouldGateDraftSave(owner, uiNavSessionId, actualSpeech)) {
             const prepared = app.uiNavigation.preparePiDraftSave(owner, uiNavSessionId, {
               turnId: ownerGroup.id,
+              bindingToken: activeUiSession.bindingToken,
             });
             if (prepared.status !== 'ready_for_pi') {
               app.uiNavigation.clearPinnedSnapshot(owner, ownerGroup.id);
@@ -1596,13 +1718,14 @@ function registerVoiceRoute(
             ...(voiceConversationContext ? { voiceConversationContext } : {}),
             startedAt,
           });
+          let draftCommitOutcome: 'committed' | 'not_saved' | 'uncertain' | 'failed_before_write' | undefined;
           if (draftCommitToken) {
             draftCommitSettled = true;
-            if (result.outcome === 'ok') {
-              app.uiNavigation.settlePiDraftSave(draftCommitToken, result.hadToolActivity ? 'committed' : 'not_saved');
-            } else {
-              app.uiNavigation.settlePiDraftSave(draftCommitToken, result.hadToolActivity ? 'uncertain' : 'failed_before_write');
-            }
+            draftCommitOutcome = app.uiNavigation.settlePiDraftSaveFromReceipts(
+              draftCommitToken,
+              result.writeReceipts ?? [],
+              { turnCompleted: result.outcome === 'ok' },
+            );
           }
           if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
             return;
@@ -1611,6 +1734,8 @@ function registerVoiceRoute(
             ok: result.outcome === 'ok',
             outcome: result.outcome,
             answer: result.reply,
+            ...(draftCommitOutcome ? { draftCommitOutcome } : {}),
+            ...(draftCommitOutcome === 'uncertain' ? { uncertainEffect: true, doNotRetry: true } : {}),
           });
         } finally {
           if (draftCommitToken && !draftCommitSettled) {
@@ -1626,6 +1751,21 @@ function registerVoiceRoute(
     const dispatchCompletedResponseToolCalls = (event: Record<string, unknown>): void => {
       const extracted = extractCompletedResponseFunctionCalls(event);
       if (extracted.status !== 'completed' || extracted.calls.length === 0) return;
+
+      // Reject cancelled, stale-epoch, or announcement responses BEFORE consuming queues or dispatching tools.
+      const existingBinding = extracted.responseId ? responseBindings.get(extracted.responseId) : undefined;
+      if (existingBinding && (existingBinding.cancelled || existingBinding.epoch !== bargeInEpoch || existingBinding.kind === 'announcement')) {
+        log.info({
+          responseId: extracted.responseId,
+          bindingEpoch: existingBinding.epoch,
+          currentEpoch: bargeInEpoch,
+          cancelled: existingBinding.cancelled,
+          kind: existingBinding.kind,
+          language,
+        }, 'voice.stale_response_tool_calls_rejected');
+        return;
+      }
+
       const freshCalls = extracted.calls.filter(call => !handledToolCalls.has(call.callId));
       if (freshCalls.length === 0) return;
       if (handledToolCalls.size + freshCalls.length > MAX_TRANSCRIPTS_PER_SESSION) {
@@ -1635,8 +1775,23 @@ function registerVoiceRoute(
       for (const call of freshCalls) handledToolCalls.add(call.callId);
 
       const responseId = extracted.responseId ?? `resp_${randomUUID().replaceAll('-', '')}`;
-      const owner = (extracted.responseId ? responseOwnerById.get(extracted.responseId) : undefined)
-        ?? shiftNextUnansweredInput();
+      let owner: InputGroup | undefined;
+      let batchEpoch = bargeInEpoch;
+      if (existingBinding) {
+        owner = existingBinding.owner;
+        batchEpoch = existingBinding.epoch;
+      } else {
+        owner = shiftNextUnansweredInput(bargeInEpoch);
+        if (extracted.responseId) {
+          recordResponseBinding({
+            responseId: extracted.responseId,
+            ...(owner ? { owner } : {}),
+            epoch: bargeInEpoch,
+            kind: 'owner_turn',
+            cancelled: false,
+          });
+        }
+      }
       if (!owner) {
         for (const call of freshCalls) {
           const orphanSlot: PendingToolCallSlot = { entry: call, dispatched: false, effectSent: false, settled: false };
@@ -1659,7 +1814,7 @@ function registerVoiceRoute(
       const batch: ActiveToolBatch = {
         responseId,
         owner,
-        epoch: bargeInEpoch,
+        epoch: batchEpoch,
         controller: batchController,
         slots: freshCalls.map(entry => ({ entry, dispatched: false, effectSent: false, settled: false })),
       };
@@ -1773,13 +1928,23 @@ function registerVoiceRoute(
       if (type === 'input_audio_buffer.speech_started') {
         const allowInterrupt = canInterruptActiveResponse();
         if (allowInterrupt) {
+          for (const binding of responseBindings.values()) {
+            binding.cancelled = true;
+          }
+          if (activeResponseId) markResponseCancelled(activeResponseId);
           bargeInEpoch += 1;
+          // Discard pre-barge-in unanswered turns so a late or next response cannot bind an interrupted turn.
+          while (unansweredInputQueue.length > 0 && unansweredInputQueue[0]!.createdEpoch < bargeInEpoch) {
+            const stale = unansweredInputQueue.shift()!;
+            stale.boundToResponse = true;
+          }
           startupGreeting.cancelPendingSend();
           clearPendingAnnouncementWait();
           pendingAnnouncementSource = null;
           pendingResponseCreates.length = 0;
           pendingToolResponseCallId = null;
           pendingToolResumeOwner = undefined;
+          pendingToolResumeEpoch = undefined;
           const interruptedTool = activeToolBatch !== undefined || piBusy;
           if (activeToolBatch) {
             const batch = activeToolBatch;
@@ -1810,11 +1975,12 @@ function registerVoiceRoute(
           ? event.item_id : undefined;
         if (currentInput && !currentInput.committed && !currentInput.providerItemId &&
             !currentInput.transcriptionFinalized && !currentInput.boundToResponse) {
+          currentInput.createdEpoch = bargeInEpoch;
           if (itemId) bindProviderItemId(currentInput, itemId);
         } else {
           newInputGroup(itemId);
         }
-        if (app.uiNavigation.hasBoundSession(ownerObjectId, uiNavSessionId)) {
+        if (getActiveUiNavSession()) {
           if (allowInterrupt) {
             app.uiNavigation.cancelPendingForSession(ownerObjectId, uiNavSessionId, 'barge_in');
           }
@@ -1841,12 +2007,36 @@ function registerVoiceRoute(
         const responseId = extractResponseId(event) ?? `resp_${randomUUID().replaceAll('-', '')}`;
         activeResponseId = responseId;
         responseCancelSentForId = undefined;
-        if (pendingToolResumeOwner) {
-          responseOwnerById.set(responseId, pendingToolResumeOwner);
-          pendingToolResumeOwner = undefined;
-        } else if (pendingAnnouncementSource === null) {
-          const owner = shiftNextUnansweredInput();
-          if (owner) responseOwnerById.set(responseId, owner);
+        if (!responseBindings.has(responseId)) {
+          if (pendingToolResumeOwner) {
+            const resumeOwner = pendingToolResumeOwner;
+            const resumeEpoch = pendingToolResumeEpoch ?? bargeInEpoch;
+            pendingToolResumeOwner = undefined;
+            pendingToolResumeEpoch = undefined;
+            recordResponseBinding({
+              responseId,
+              owner: resumeOwner,
+              epoch: resumeEpoch,
+              kind: 'tool_resume',
+              cancelled: resumeEpoch !== bargeInEpoch,
+            });
+          } else if (pendingAnnouncementSource !== null) {
+            recordResponseBinding({
+              responseId,
+              epoch: bargeInEpoch,
+              kind: 'announcement',
+              cancelled: false,
+            });
+          } else {
+            const owner = shiftNextUnansweredInput(bargeInEpoch);
+            recordResponseBinding({
+              responseId,
+              ...(owner ? { owner } : {}),
+              epoch: bargeInEpoch,
+              kind: 'owner_turn',
+              cancelled: false,
+            });
+          }
         }
         return;
       }
@@ -1937,7 +2127,9 @@ function registerVoiceRoute(
 
       if (type === 'response.cancelled') {
         const responseId = extractResponseId(event);
+        if (responseId) markResponseCancelled(responseId);
         if (!responseId || responseId === activeResponseId) {
+          if (activeResponseId) markResponseCancelled(activeResponseId);
           activeResponseId = undefined;
           responseCancelSentForId = undefined;
         }
@@ -1967,13 +2159,20 @@ function registerVoiceRoute(
         const doneResponseId = extractResponseId(event);
         const status = responseObj?.status;
         const terminal: 'completed' | 'cancelled' = status === 'completed' ? 'completed' : 'cancelled';
+        if (doneResponseId && terminal !== 'completed') {
+          markResponseCancelled(doneResponseId);
+        }
+        const doneBinding = doneResponseId ? responseBindings.get(doneResponseId) : undefined;
+        const staleOrCancelledDone = Boolean(
+          doneBinding && (doneBinding.cancelled || doneBinding.epoch !== bargeInEpoch),
+        );
         if (!doneResponseId || doneResponseId === activeResponseId) {
           activeResponseId = undefined;
           responseCancelSentForId = undefined;
         }
         if (activeOutput && (!doneResponseId || !activeOutput.providerResponseId || activeOutput.providerResponseId === doneResponseId)) {
-          finishOutputGroup(activeOutput, terminal);
-          if (terminal === 'completed') {
+          finishOutputGroup(activeOutput, staleOrCancelledDone ? 'cancelled' : terminal);
+          if (terminal === 'completed' && !staleOrCancelledDone) {
             app.systemStatusReader.recordEvidence('foundry.voice', {
               status: 'ok',
               checkedAt: new Date().toISOString(),
@@ -1988,7 +2187,6 @@ function registerVoiceRoute(
           }
         }
         dispatchCompletedResponseToolCalls(event);
-        if (doneResponseId) responseOwnerById.delete(doneResponseId);
         flushNextResponseCreate();
         return;
       }
@@ -2041,8 +2239,13 @@ function registerVoiceRoute(
       pendingResponseCreates.length = 0;
       pendingToolResponseCallId = null;
       pendingToolResumeOwner = undefined;
+      pendingToolResumeEpoch = undefined;
       activeToolBatch?.controller.abort();
       activeToolBatch = undefined;
+      uiNavBindingToken = undefined;
+      uiNavDeviceInstanceId = undefined;
+      detachUiNavConnection?.();
+      detachUiNavConnection = undefined;
       app.uiNavigation.unregisterSession(ownerObjectId, uiNavSessionId, 'disconnected');
       piTurns.cancel();
       finishRunningTools();

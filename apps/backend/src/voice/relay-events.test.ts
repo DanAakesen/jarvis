@@ -1597,7 +1597,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
 
       relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
 
-      // 1. Two ask_jarvis calls in one completed response -> two matching outputs, ONE response.create
+      // 1. Multiple ask_jarvis calls in one completed response -> refused_ambiguous for all slots, 0 PI executions, ONE response.create
       relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_multi_1' });
       await relay.commitTurn('item_multi_1');
       relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Check calendar and weather' });
@@ -1617,7 +1617,9 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         () => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_m2'),
         'both multi-call outputs sent',
       );
-      expect(functionOutputs(relay.upstreamEvents).filter(o => o.callId === 'call_m1' || o.callId === 'call_m2')).toHaveLength(2);
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_m1')?.payload).toMatchObject({ ok: false, status: 'refused_ambiguous' });
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_m2')?.payload).toMatchObject({ ok: false, status: 'refused_ambiguous' });
+      expect(piInputs).toHaveLength(0);
       expect(relay.upstreamEvents.filter(e => e.type === 'response.create').length - resumesBefore).toBe(1);
 
       // 2. Mixed ask_jarvis + control_windows in one response -> refused_ambiguous for both, 0 PI / 0 Jev executed
@@ -1645,37 +1647,137 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       expect(piInputs).toHaveLength(piCountBefore);
       expect(reflexSpy).not.toHaveBeenCalled();
 
-      // 3. Barge-in during slot 1 of a 2-slot batch settles slot 1 as interrupted_after_dispatch and slot 2 as cancelled_before_dispatch
-      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_barge_batch' });
-      await relay.commitTurn('item_barge_batch');
+      // 3. Barge-in during an in-flight single ask_jarvis call settles as interrupted_after_dispatch;
+      //    barge-in before delayed MAI transcript arrives settles as cancelled_before_dispatch without dispatching PI.
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_barge_dispatch' });
+      await relay.commitTurn('item_barge_dispatch');
       relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Please hold this request' });
       relay.sendUpstream({
         type: 'response.done',
         response: {
-          id: 'resp_barge_batch',
+          id: 'resp_barge_dispatch',
           status: 'completed',
           output: [
-            { type: 'function_call', call_id: 'call_bb_1', name: VOICE_TOOL_ASK_JARVIS, arguments: JSON.stringify({ request: 'Please hold' }) },
-            { type: 'function_call', call_id: 'call_bb_2', name: VOICE_TOOL_ASK_JARVIS, arguments: JSON.stringify({ request: 'Second queued' }) },
+            { type: 'function_call', call_id: 'call_bd_1', name: VOICE_TOOL_ASK_JARVIS, arguments: JSON.stringify({ request: 'Please hold' }) },
           ],
         },
       });
       await until(() => piInputs.length === piCountBefore + 1, 'slot 1 dispatched');
       relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_barge_interrupt' });
       await until(
-        () => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_bb_2'),
-        'both interrupted batch slots settled',
+        () => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_bd_1'),
+        'in-flight slot settled',
       );
-      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_bb_1')?.payload).toMatchObject({
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_bd_1')?.payload).toMatchObject({
         ok: false,
         status: 'interrupted_after_dispatch',
       });
-      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_bb_2')?.payload).toMatchObject({
+
+      // Now commit a new turn whose MAI transcript is delayed, receive response.done, then barge in BEFORE MAI completes -> cancelled_before_dispatch, 0 PI dispatch!
+      await relay.commitTurn('item_barge_interrupt');
+      const piCountBeforeDelayed = piInputs.length;
+      relay.sendUpstream({
+        type: 'response.done',
+        response: {
+          id: 'resp_barge_pre',
+          status: 'completed',
+          output: [
+            { type: 'function_call', call_id: 'call_bp_1', name: VOICE_TOOL_ASK_JARVIS, arguments: JSON.stringify({ request: 'Delayed request' }) },
+          ],
+        },
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_barge_new_speech' });
+      await until(
+        () => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_bp_1'),
+        'pre-dispatch barge-in settled',
+      );
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_bp_1')?.payload).toMatchObject({
         ok: false,
         status: 'cancelled_before_dispatch',
       });
+      expect(piInputs).toHaveLength(piCountBeforeDelayed);
       void firstGate;
       void releaseFirst;
+    });
+
+    it('rejects cancelled, stale-epoch, and late response.done BEFORE dispatch even after new speech starts (#2611 Finding 4)', async () => {
+      const piInputs: string[] = [];
+      const relay = await startRelay(
+        storeFor('75201'),
+        {
+          async *stream(input) {
+            piInputs.push(input.text);
+            yield `Handled: ${input.text}`;
+          },
+        },
+      );
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+
+      // 1. Response created for turn A while MAI is delayed; owner barges in and starts turn B BEFORE late response.done arrives for turn A.
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_stale_a' });
+      await relay.commitTurn('item_stale_a');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_stale_a' } });
+
+      // Owner barges in and begins turn B (advances interruptionEpoch and tombstones resp_stale_a).
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_fresh_b' });
+      await relay.commitTurn('item_fresh_b');
+      // Delayed MAI completion for stale turn A arrives after barge-in, followed by fresh turn B's completion.
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Stale turn A speech' });
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Turn B question' });
+
+      // Late completed response.done for tombstoned resp_stale_a arrives AFTER turn B started -> must be ignored BEFORE dispatch and must NOT steal turn B's queue entry!
+      relay.sendUpstream({
+        type: 'response.done',
+        response: {
+          id: 'resp_stale_a',
+          status: 'completed',
+          output: [
+            { type: 'function_call', call_id: 'call_stale_a', name: VOICE_TOOL_ASK_JARVIS, arguments: JSON.stringify({ request: 'Stale action from turn A' }) },
+          ],
+        },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(piInputs).toHaveLength(0);
+      expect(functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_stale_a')).toBe(false);
+
+      // 2. Now turn B gets its own response.created + response.done -> dispatches cleanly for turn B!
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_fresh_b' } });
+      relay.sendUpstream({
+        type: 'response.done',
+        response: {
+          id: 'resp_fresh_b',
+          status: 'completed',
+          output: [
+            { type: 'function_call', call_id: 'call_fresh_b', name: VOICE_TOOL_ASK_JARVIS, arguments: JSON.stringify({ request: 'Turn B question' }) },
+          ],
+        },
+      });
+      await until(
+        () => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_fresh_b'),
+        'turn B output sent',
+      );
+      expect(piInputs).toEqual(['Turn B question']);
+
+      // 3. Explicit response.cancelled tombstones a response so a late response.done with the same ID is rejected before dispatch.
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_cancel_c' });
+      await relay.commitTurn('item_cancel_c');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Turn C cancelled' });
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_cancel_c' } });
+      relay.sendUpstream({ type: 'response.cancelled', response: { id: 'resp_cancel_c' } });
+      relay.sendUpstream({
+        type: 'response.done',
+        response: {
+          id: 'resp_cancel_c',
+          status: 'completed',
+          output: [
+            { type: 'function_call', call_id: 'call_cancel_c', name: VOICE_TOOL_ASK_JARVIS, arguments: JSON.stringify({ request: 'Should never run' }) },
+          ],
+        },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(piInputs).toEqual(['Turn B question']);
+      expect(functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_cancel_c')).toBe(false);
     });
 
     it('syncs late proactive context via mutable session.update without audio/voice, deduplicates unchanged revisions, and preserves owner Voice eligibility and credential-safety framing', async () => {

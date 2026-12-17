@@ -1952,6 +1952,7 @@ try {
   const app = buildApp(config, logger, {
     piAuth,
     piBudgetSettings,
+    ...(decisionsAvailable ? { uiNavigationDecisionProvider: decisions } : {}),
     ...(appleMapsServer ? { appleMapsServer } : {}),
     ...(piGateway ? { piAgent: piGateway } : {}),
     ...(database ? { watchCredentials: new WatchCredentials(createWatchCredentialStore(database.pool), config.auth.ownerObjectId) } : {}),

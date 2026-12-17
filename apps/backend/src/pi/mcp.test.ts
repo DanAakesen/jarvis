@@ -854,6 +854,7 @@ describe('PI MCP server', () => {
     // Unsupported interactive clients (Watch, Web) are rejected during capability negotiation and cannot bind a turn.
     for (const [index, unsupportedPlatform] of ['watch', 'web'].entries()) {
       const msgId = String(902 + index);
+      const detachUnsupported = app.uiNavigation.registerStreamConnection(owner, `sess-${unsupportedPlatform}`, () => true);
       const rejected = app.uiNavigation.registerSession(owner, `sess-${unsupportedPlatform}`, {
         version: 1,
         platform: unsupportedPlatform,
@@ -861,17 +862,40 @@ describe('PI MCP server', () => {
         supportedRoutes: ['home', 'health'],
         supportedCommands: ['navigate'],
       });
-      expect(rejected).toEqual({ ok: false, reason: 'invalid_capability' });
-      expect(app.uiNavigation.bindChatTurn(owner, msgId, `sess-${unsupportedPlatform}`)).toBe(false);
+      detachUnsupported();
+      expect(rejected).toMatchObject({ ok: false, reason: 'invalid_capability', statusCode: 400 });
+      expect(app.uiNavigation.bindChatTurn(owner, msgId, `sess-${unsupportedPlatform}`, `${unsupportedPlatform}-device-01`, '')).toBe(false);
       const unsupportedTurn = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: msgId, signal: live() });
       expect(await listedNames(unsupportedTurn.turn)).not.toContain('navigate_jarvis_ui');
       expect((await tool('call_tool', { turn: unsupportedTurn.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Health' } })).body)
         .toMatchObject({ outcome: 'refused' });
     }
 
-    // Negotiate a supported iOS foreground session with an auto-acknowledging transport and fresh context snapshot.
+    // Negotiate a supported iOS foreground session bound to a live stream connection with an auto-acknowledging transport.
     const iosSessionId = 'sess-ios-1';
     const iosDeviceId = 'ios-device-01';
+    let iosBindingToken = '';
+    const iosTransport = (frame: import('../ui-navigation/broker.js').UiNavigationTransportFrame) => {
+      if (frame.kind === 'command') {
+        queueMicrotask(() => {
+          app.uiNavigation.acknowledgeReceipt(
+            owner,
+            {
+              version: 1,
+              commandId: frame.command.commandId,
+              sessionId: iosSessionId,
+              deviceInstanceId: iosDeviceId,
+              outcome: 'applied',
+              ...(frame.command.route ? { appliedRoute: frame.command.route } : {}),
+              receivedAt: new Date().toISOString(),
+            },
+            iosBindingToken,
+          );
+        });
+      }
+      return true;
+    };
+    const detachIosStream = app.uiNavigation.registerStreamConnection(owner, iosSessionId, iosTransport);
     const registeredIos = app.uiNavigation.registerSession(
       owner,
       iosSessionId,
@@ -882,38 +906,33 @@ describe('PI MCP server', () => {
         supportedRoutes: ['home', 'health', 'reminders'],
         supportedCommands: ['navigate', 'back', 'select_item', 'open_item'],
       },
-      (frame) => {
-        if (frame.kind === 'command') {
-          queueMicrotask(() => {
-            app.uiNavigation.acknowledgeReceipt(owner, {
-              version: 1,
-              commandId: frame.command.commandId,
-              sessionId: iosSessionId,
-              deviceInstanceId: iosDeviceId,
-              outcome: 'applied',
-              ...(frame.command.route ? { appliedRoute: frame.command.route } : {}),
-              receivedAt: new Date().toISOString(),
-            });
-          });
-        }
-        return true;
-      },
+      iosTransport,
     );
     expect(registeredIos.ok).toBe(true);
-    const publishedIos = app.uiNavigation.publishContext(owner, {
-      version: 1,
-      sessionId: iosSessionId,
-      deviceInstanceId: iosDeviceId,
-      sequence: 1,
-      activeRoute: 'home',
-      allowedCommands: ['navigate', 'back', 'select_item', 'open_item'],
-      rowRefs: [{ ref: 'row_1', ordinal: 1, hint: 'Morning review', kind: 'card' }],
-      capturedAt: new Date().toISOString(),
-    });
+    if (!registeredIos.ok) throw new Error(registeredIos.reason);
+    iosBindingToken = registeredIos.session.bindingToken;
+    const publishedIos = app.uiNavigation.publishContext(
+      owner,
+      {
+        version: 1,
+        sessionId: iosSessionId,
+        deviceInstanceId: iosDeviceId,
+        sequence: 1,
+        activeRoute: 'home',
+        allowedCommands: ['navigate', 'back', 'select_item', 'open_item'],
+        rowRefs: [{ ref: 'row_1', ordinal: 1, hint: 'Morning review', kind: 'card' }],
+        capturedAt: new Date().toISOString(),
+      },
+      iosBindingToken,
+    );
     expect(publishedIos.ok).toBe(true);
 
+    // Wrong binding token or wrong device cannot bind a Chat turn.
+    expect(app.uiNavigation.bindChatTurn(owner, '909', iosSessionId, iosDeviceId, 'uibind_wrongtokenwrongtokenwrongtoken')).toBe(false);
+    expect(app.uiNavigation.bindChatTurn(owner, '909', iosSessionId, 'other-device-02', iosBindingToken)).toBe(false);
+
     // Bind only the supported interactive turn; concurrent unbound chat, wake, and smoke turns stay strictly blocked.
-    expect(app.uiNavigation.bindChatTurn(owner, '910', iosSessionId)).toBe(true);
+    expect(app.uiNavigation.bindChatTurn(owner, '910', iosSessionId, iosDeviceId, iosBindingToken)).toBe(true);
     const iosTurn = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '910', signal: live() });
     const siblingUnbound = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '911', signal: live() });
     const wakeDuringSession = registry.open({
@@ -942,26 +961,30 @@ describe('PI MCP server', () => {
       result: { ok: true, outcome: 'applied', action: 'navigate', route: 'health', saved: false },
     });
 
-    // Unbinding the turn revokes both discovery and call authority immediately even after prior discovery.
-    app.uiNavigation.unbindChatTurn(owner, '910');
+    // Disconnecting the live stream revokes both discovery and call authority immediately even without explicit unbind.
+    detachIosStream();
     expect(await listedNames(iosTurn.turn)).not.toContain('navigate_jarvis_ui');
     expect((await tool('call_tool', { turn: iosTurn.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Reminders' } })).body)
       .toMatchObject({ outcome: 'refused' });
+    app.uiNavigation.unbindChatTurn(owner, '910');
 
     // Supported Windows interactive turn discovers navigate_jarvis_ui and loses authority immediately on mid-turn disconnect.
     const winSessionId = 'sess-win-1';
+    const winDeviceId = 'win-device-01';
+    const detachWinStream = app.uiNavigation.registerStreamConnection(owner, winSessionId, () => true);
     const registeredWin = app.uiNavigation.registerSession(owner, winSessionId, {
       version: 1,
       platform: 'windows',
-      deviceInstanceId: 'win-device-01',
+      deviceInstanceId: winDeviceId,
       supportedRoutes: ['home', 'health'],
       supportedCommands: ['navigate'],
     });
     expect(registeredWin.ok).toBe(true);
-    expect(app.uiNavigation.bindChatTurn(owner, '912', winSessionId)).toBe(true);
+    if (!registeredWin.ok) throw new Error(registeredWin.reason);
+    expect(app.uiNavigation.bindChatTurn(owner, '912', winSessionId, winDeviceId, registeredWin.session.bindingToken)).toBe(true);
     const winTurn = registry.open({ ownerObjectId: owner, sessionId: '8', messageId: '912', signal: live() });
     expect(await listedNames(winTurn.turn)).toContain('navigate_jarvis_ui');
-    app.uiNavigation.unregisterSession(owner, winSessionId, 'disconnected');
+    detachWinStream();
     expect(await listedNames(winTurn.turn)).not.toContain('navigate_jarvis_ui');
     expect((await tool('call_tool', { turn: winTurn.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Health' } })).body)
       .toMatchObject({ outcome: 'refused' });

@@ -77,6 +77,7 @@ export interface ConversationAgentInput {
   readonly onAgentSessionTelemetry?: (telemetry: FoundryAgentSessionTelemetry) => void;
   readonly onAgentToolCalls?: (calls: readonly ConversationAgentToolCall[]) => void;
   readonly onToolActivity?: (activity: { readonly state: 'started' | 'finished'; readonly id: string }) => void;
+  readonly onWriteReceipts?: (receipts: readonly import('../pi/turns.js').PiTurnWriteOutcome[]) => void;
 }
 
 export interface ConversationAgentToolCall {

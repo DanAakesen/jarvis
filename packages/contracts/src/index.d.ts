@@ -1745,6 +1745,14 @@ export const factoryProjectDefaultsOptions: Readonly<{
 }>;
 
 export const uiNavigationProtocolVersion: 1;
+export const uiNavigationHeaders: Readonly<{
+  session: 'x-jarvis-ui-session';
+  device: 'x-jarvis-ui-device';
+  binding: 'x-jarvis-ui-binding';
+  draftRevision: 'x-jarvis-ui-draft-revision';
+  targetRef: 'x-jarvis-ui-target-ref';
+}>;
+export function isUiNavigationBindingToken(value: unknown): value is string;
 export type UiNavigationPlatform = 'ios' | 'windows';
 export const uiNavigationPlatforms: readonly UiNavigationPlatform[];
 export type UiNavigationRoute =
@@ -1827,6 +1835,8 @@ export interface UiNavigationContextSnapshot {
   activeRange?: string | null;
   activeSort?: string | null;
   activeView?: string | null;
+  /** Optional explicit foreground indicator; when false the server withholds UI navigation authority. */
+  foreground?: boolean;
   capturedAt: string;
 }
 export interface UiNavigationDraftPayload {

@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
   uiNavigationCancelReasons,
+  uiNavigationHeaders,
   uiNavigationProtocolVersion,
   type UiNavigationCancelReason,
 } from '@jarvis/contracts';
@@ -13,10 +14,17 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function readHeader(request: FastifyRequest, name: string): string | undefined {
+  const value = request.headers[name];
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 /**
  * Registers versioned, owner-authenticated HTTP routes for contextual Jarvis UI navigation
  * on iPhone and Windows clients. All routes are strictly additive and fail closed for
- * unauthenticated, non-owner, unbound, or cross-device callers.
+ * unauthenticated, non-owner, unbound, missing/mismatched bindingToken, or cross-device callers.
  */
 export function registerUiNavigationRoutes(app: FastifyInstance): void {
   const noStore = () => ({ 'cache-control': 'private, no-store' });
@@ -31,16 +39,22 @@ export function registerUiNavigationRoutes(app: FastifyInstance): void {
       return reply.code(400).send({ error: 'Missing sessionId' });
     }
 
-    const result = app.uiNavigation.registerSession(app.ownerObjectId, sessionId, capability);
+    const result = app.uiNavigation.registerSession(
+      app.ownerObjectId,
+      sessionId,
+      capability,
+      undefined,
+      request.ownerSession?.id,
+    );
     if (!result.ok) {
-      const code = result.reason === 'device_mismatch' ? 409 : 400;
-      return reply.code(code).send({ error: result.reason });
+      return reply.code(result.statusCode).send({ error: result.reason });
     }
     return reply.code(200).send({
       version: uiNavigationProtocolVersion,
       negotiated: true,
       sessionId: result.session.sessionId,
       deviceInstanceId: result.session.deviceInstanceId,
+      bindingToken: result.session.bindingToken,
       platform: result.session.platform,
       supportedRoutes: result.session.capability.supportedRoutes,
       supportedCommands: result.session.capability.supportedCommands,
@@ -53,7 +67,13 @@ export function registerUiNavigationRoutes(app: FastifyInstance): void {
   app.put('/ui-navigation/context', async (request, reply) => {
     reply.headers(noStore());
     if (!isOwner(app, request)) return reply.code(403).send({ error: 'Forbidden' });
-    const result = app.uiNavigation.publishContext(app.ownerObjectId, request.body);
+    const bindingToken = readHeader(request, uiNavigationHeaders.binding);
+    const result = app.uiNavigation.publishContext(
+      app.ownerObjectId,
+      request.body,
+      bindingToken,
+      request.ownerSession?.id,
+    );
     if (!result.ok) {
       return reply.code(result.statusCode).send({ error: result.reason });
     }
@@ -65,13 +85,20 @@ export function registerUiNavigationRoutes(app: FastifyInstance): void {
       sequence: result.snapshot.sequence,
       revision: result.snapshot.revision,
       expiresAt: result.snapshot.expiresAt,
+      foreground: result.snapshot.foreground !== false,
     });
   });
 
   app.post('/ui-navigation/receipt', async (request, reply) => {
     reply.headers(noStore());
     if (!isOwner(app, request)) return reply.code(403).send({ error: 'Forbidden' });
-    const result = app.uiNavigation.acknowledgeReceipt(app.ownerObjectId, request.body);
+    const bindingToken = readHeader(request, uiNavigationHeaders.binding);
+    const result = app.uiNavigation.acknowledgeReceipt(
+      app.ownerObjectId,
+      request.body,
+      bindingToken,
+      request.ownerSession?.id,
+    );
     if (!result.ok) {
       return reply.code(result.statusCode).send({ error: result.reason });
     }
@@ -96,6 +123,7 @@ export function registerUiNavigationRoutes(app: FastifyInstance): void {
     const deviceInstanceId = typeof body.deviceInstanceId === 'string' ? body.deviceInstanceId.trim() : '';
     const rawReason = typeof body.reason === 'string' ? body.reason : 'manual_navigation';
     const turnId = typeof body.turnId === 'string' ? body.turnId.trim() : undefined;
+    const bindingToken = readHeader(request, uiNavigationHeaders.binding);
 
     if (!sessionId || !deviceInstanceId) {
       return reply.code(400).send({ error: 'Missing sessionId or deviceInstanceId' });
@@ -103,9 +131,15 @@ export function registerUiNavigationRoutes(app: FastifyInstance): void {
     if (!(uiNavigationCancelReasons as readonly string[]).includes(rawReason)) {
       return reply.code(400).send({ error: 'Invalid cancel reason' });
     }
-    const bound = app.uiNavigation.getBoundSession(app.ownerObjectId, sessionId);
-    if (!bound || bound.deviceInstanceId !== deviceInstanceId) {
-      return reply.code(403).send({ error: 'device_mismatch' });
+    const bound = app.uiNavigation.validateSessionBinding(
+      app.ownerObjectId,
+      sessionId,
+      deviceInstanceId,
+      bindingToken,
+      request.ownerSession?.id,
+    );
+    if (!bound) {
+      return reply.code(403).send({ error: 'invalid_binding_token' });
     }
     const cancelled = app.uiNavigation.cancelPendingForSession(
       app.ownerObjectId,
@@ -127,9 +161,21 @@ export function registerUiNavigationRoutes(app: FastifyInstance): void {
     if (!sessionId) {
       return reply.code(400).send({ error: 'Missing sessionId' });
     }
-    const bound = app.uiNavigation.getBoundSession(app.ownerObjectId, sessionId);
-    if (!bound) {
+    const existing = app.uiNavigation.getBoundSession(app.ownerObjectId, sessionId);
+    if (!existing) {
       return reply.code(200).send({ version: uiNavigationProtocolVersion, bound: false });
+    }
+    const deviceInstanceId = readHeader(request, uiNavigationHeaders.device);
+    const bindingToken = readHeader(request, uiNavigationHeaders.binding);
+    const bound = app.uiNavigation.validateSessionBinding(
+      app.ownerObjectId,
+      sessionId,
+      deviceInstanceId,
+      bindingToken,
+      request.ownerSession?.id,
+    );
+    if (!bound) {
+      return reply.code(403).send({ error: 'invalid_binding_token' });
     }
     const fresh = app.uiNavigation.getFreshSnapshot(app.ownerObjectId, sessionId);
     const staged = bound.stagedDraft;
