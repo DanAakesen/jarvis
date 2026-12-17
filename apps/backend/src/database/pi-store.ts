@@ -1,6 +1,7 @@
 import sql from 'mssql';
-import type {
-  PiConversationRow, PiProactiveMessageContext, PiProactiveMessageFeedback, PiStore, PiStoredTurn, PiTurnKind,
+import {
+  piTurnCostStatus,
+  type PiConversationRow, type PiProactiveMessageContext, type PiProactiveMessageFeedback, type PiStore, type PiStoredTurn, type PiTurnKind,
 } from '../pi/store.js';
 import { databaseReadRequest } from './wake-retry.js';
 
@@ -40,21 +41,25 @@ interface TurnRecord {
   activation_result: PiStoredTurn['activationResult'] | null;
 }
 
-const toTurn = (row: TurnRecord): PiStoredTurn => ({
-  at: row.at, kind: row.kind, messageId: row.message_id, model: row.model, inputTokens: row.input_tokens,
-  cachedTokens: row.cached_tokens, outputTokens: row.output_tokens, costDkk: Number(row.cost_dkk),
-  firstTextMs: row.first_text_ms, totalMs: row.total_ms, outcome: row.outcome,
-  ...(row.activation_id ? { activationId: row.activation_id.toLowerCase() } : {}),
-  ...(row.activation_type ? { activationType: row.activation_type } : {}),
-  activationSource: row.activation_source,
-  slotKey: row.slot_key,
-  stateRevision: row.state_revision === null ? null : Number(row.state_revision),
-  staleSourceCount: Number(row.stale_source_count),
-  toolCount: Number(row.tool_count),
-  actionCount: Number(row.action_count),
-  pushCount: Number(row.push_count),
-  ...(row.activation_result ? { activationResult: row.activation_result } : {}),
-});
+const toTurn = (row: TurnRecord): PiStoredTurn => {
+  const costDkk = Number(row.cost_dkk);
+  return {
+    at: row.at, kind: row.kind, messageId: row.message_id, model: row.model, inputTokens: row.input_tokens,
+    cachedTokens: row.cached_tokens, outputTokens: row.output_tokens, costDkk,
+    costStatus: piTurnCostStatus({ costDkk, inputTokens: row.input_tokens, outputTokens: row.output_tokens }),
+    firstTextMs: row.first_text_ms, totalMs: row.total_ms, outcome: row.outcome,
+    ...(row.activation_id ? { activationId: row.activation_id.toLowerCase() } : {}),
+    ...(row.activation_type ? { activationType: row.activation_type } : {}),
+    activationSource: row.activation_source,
+    slotKey: row.slot_key,
+    stateRevision: row.state_revision === null ? null : Number(row.state_revision),
+    staleSourceCount: Number(row.stale_source_count),
+    toolCount: Number(row.tool_count),
+    actionCount: Number(row.action_count),
+    pushCount: Number(row.push_count),
+    ...(row.activation_result ? { activationResult: row.activation_result } : {}),
+  };
+};
 
 const toRow = (row: ConversationRecord): PiConversationRow => ({
   agentName: row.agent_name, conversationId: row.conversation_id, warmedAt: row.warmed_at, contextHash: row.context_hash,
@@ -144,12 +149,32 @@ export function createPiStore(pool: sql.ConnectionPool): PiStore {
         WHERE activation_id = @activationId;`, signal);
     },
     async spendSince(from, kinds, signal) {
-      const result = await query<{ cost: number | null; turns: number }>(
+      const result = await query<{
+        cost: number | null;
+        turns: number;
+        unverified_turns: number | null;
+        unverified_input_tokens: number | null;
+        unverified_output_tokens: number | null;
+      }>(
         databaseReadRequest(pool).input('from', sql.DateTime2, from).input('kinds', sql.VarChar(64), kinds.join(',')),
-        `SELECT COALESCE(SUM(cost_dkk), 0) AS cost, COUNT(*) AS turns FROM dbo.pi_turn
+        `SELECT COALESCE(SUM(cost_dkk), 0) AS cost,
+                COUNT(*) AS turns,
+                COALESCE(SUM(CASE WHEN cost_dkk = 0 AND (input_tokens > 0 OR output_tokens > 0) THEN 1 ELSE 0 END), 0) AS unverified_turns,
+                COALESCE(SUM(CASE WHEN cost_dkk = 0 AND (input_tokens > 0 OR output_tokens > 0) THEN input_tokens ELSE 0 END), 0) AS unverified_input_tokens,
+                COALESCE(SUM(CASE WHEN cost_dkk = 0 AND (input_tokens > 0 OR output_tokens > 0) THEN output_tokens ELSE 0 END), 0) AS unverified_output_tokens
+           FROM dbo.pi_turn
           WHERE at >= @from AND kind IN (SELECT value FROM STRING_SPLIT(@kinds, ','));`, signal);
       const row = result.recordset[0];
-      return { costDkk: Number(row?.cost ?? 0), turns: Number(row?.turns ?? 0) };
+      const unverifiedTurns = Number(row?.unverified_turns ?? 0);
+      return {
+        costDkk: Number(row?.cost ?? 0),
+        turns: Number(row?.turns ?? 0),
+        ...(unverifiedTurns > 0 ? {
+          unverifiedTurns,
+          unverifiedInputTokens: Number(row?.unverified_input_tokens ?? 0),
+          unverifiedOutputTokens: Number(row?.unverified_output_tokens ?? 0),
+        } : {}),
+      };
     },
     async recentTurns(limit, kinds, signal) {
       const result = await query<TurnRecord>(databaseReadRequest(pool).input('limit', sql.Int, limit).input('kinds', sql.VarChar(64), kinds.join(',')),

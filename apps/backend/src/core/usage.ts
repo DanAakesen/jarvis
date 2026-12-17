@@ -47,6 +47,8 @@ export interface FoundryModelUsage {
   eventId: string;
   breakdown?: FoundryTokenModalityBreakdown;
   imageReservation?: { sessionId: string; itemId: string };
+  /** True when the underlying ARM model could not be verified (e.g., unresolved deployment alias); forces cost_status='unverified' with null cost. */
+  pricingUnverified?: boolean;
 }
 
 export interface AudioTranscriptionUsage {

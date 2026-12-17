@@ -3,6 +3,7 @@ import pino from 'pino';
 import type { Contracts } from 'applicationinsights';
 import type { BackendConfig } from './config.js';
 import {
+  reasoningEfforts,
   systemSmokeCheckIds,
   uiNavigationCommands,
   uiNavigationPlatforms,
@@ -21,6 +22,8 @@ import { outreachRefusalCodes } from './proactive/events/event-queue.js';
 import { budgetCheckFailures, budgetCheckOutcomes } from './operations/budget-alert.js';
 import { azureUsageFailures, azureUsagePeriods } from './operations/azure-cost.js';
 import { foundryJsonCompletionFailureReasons } from './core/approval-interpreter-foundry.js';
+import { foundryAgentIdPattern } from './core/foundry-agents.js';
+import { piSettingsSyncFailureReasons } from './pi/settings.js';
 
 // This is the external export boundary, replaced by an offline sink in tests.
 export interface TelemetrySink {
@@ -76,7 +79,8 @@ const failureEvents = new Set([
   'github.repository_management_failed', 'github.webhook_delivery_store_failed', 'github.webhook_mapping_failed',
   'github.webhook_secret_unavailable', 'github.webhook_signature_invalid', 'github.webhook_workflow_unavailable',
   'memory.embedding_backfill_failed', 'memory.vault_forget_failed', 'models.deployment_operation_failed',
-  'models.deployment_request_failed', 'phone.call_answer_failed', 'phone.call_callback_processing_failed',
+  'models.deployment_request_failed', 'pi.settings_read_failed', 'pi.settings_update_failed',
+  'phone.call_answer_failed', 'phone.call_callback_processing_failed',
   'phone.call_cleanup_failed', 'phone.call_media_cleanup_failed', 'phone.call_shutdown_cleanup_failed',
   'phone.incoming_call_processing_failed', 'phone.status_unavailable', 'phone.transcript_persistence_failed',
   'phone.voice_connection_failed', 'task_status_notification.failed',
@@ -139,6 +143,7 @@ const events = new Set([
   'pi.brain', 'pi.brain_tick', 'pi.brain_state', 'pi.brain_run', 'pi.reflection',
   'pi.unbacked_action_claim',
   'pi.turn_record_failed', 'pi.usage_record_failed', 'pi.mark_warm_failed', 'pi.situation_stale_failed', 'pi.conversation_cleanup_failed',
+  'pi.settings_updated', 'pi.settings_synced', 'pi.settings_sync_failed',
   'pi.smoke_failed', 'pi.watches', 'pi.rehearsal', 'pi.rehearsal_failed', 'pi.rehearsal_listener_unavailable',
   'weather.phase',
   'pc.command_timing', 'pc.wake_word',
@@ -176,7 +181,7 @@ export function safeHistoricalLogFields(input: Record<string, unknown>): Record<
     'sessionStartType', 'part', 'provider', 'intent', 'confidence', 'command', 'action',
     'errorCode', 'errorType', 'param', 'state', 'rung', 'toolBudgetRung', 'probe', 'folder', 'fallbackReason',
     'event', 'code', 'server', 'tool', 'azureCatalogue', 'providerMessage',
-    'errorClass', 'surface', 'model', 'trigger', 'activationType', 'activationSource', 'activationId', 'classes', 'notification', 'holdCode', 'refusalCodes',
+    'errorClass', 'surface', 'model', 'reasoningEffort', 'configuredModel', 'configuredEffort', 'costStatus', 'trigger', 'activationType', 'activationSource', 'activationId', 'classes', 'notification', 'holdCode', 'refusalCodes',
   ]);
   return Object.fromEntries(Object.entries(safeFields(input, true)).filter(([key, value]) =>
     typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) ||
@@ -901,6 +906,13 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       if (typeof input.activationSource === 'string' && /^[a-z][a-z0-9_.-]{0,63}$/u.test(input.activationSource)) {
         fields.activationSource = input.activationSource;
       }
+      if (typeof input.configuredModel === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(input.configuredModel)) {
+        fields.configuredModel = input.configuredModel;
+      }
+      if (typeof input.configuredEffort === 'string' &&
+          (reasoningEfforts as readonly string[]).includes(input.configuredEffort)) {
+        fields.configuredEffort = input.configuredEffort;
+      }
     }
     return fields;
   }
@@ -1029,6 +1041,28 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (typeof input.tool === 'string' && /^[A-Za-z0-9_-]{1,64}$/u.test(input.tool)) fields.tool = input.tool;
     if (['ok', 'refused', 'error'].includes(String(input.outcome))) fields.outcome = input.outcome;
     if (typeof input.kind === 'string' && errorKinds.has(input.kind)) fields.kind = input.kind;
+    return fields;
+  }
+  if (input.msg === 'pi.settings_updated' || input.msg === 'pi.settings_synced' || input.msg === 'pi.settings_sync_failed') {
+    const fields: Record<string, unknown> = {};
+    if (typeof input.agent === 'string' && foundryAgentIdPattern.test(input.agent)) fields.agent = input.agent;
+    if (input.msg === 'pi.settings_sync_failed') {
+      if (typeof input.reason === 'string' &&
+          (piSettingsSyncFailureReasons as readonly string[]).includes(input.reason)) {
+        fields.reason = input.reason;
+      }
+      return fields;
+    }
+    if (input.msg === 'pi.settings_updated' && typeof input.previousVersion === 'string' &&
+        foundryAgentIdPattern.test(input.previousVersion)) {
+      fields.previousVersion = input.previousVersion;
+    }
+    if (typeof input.version === 'string' && foundryAgentIdPattern.test(input.version)) fields.version = input.version;
+    if (typeof input.model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(input.model)) fields.model = input.model;
+    if (typeof input.reasoningEffort === 'string' &&
+        (reasoningEfforts as readonly string[]).includes(input.reasoningEffort)) {
+      fields.reasoningEffort = input.reasoningEffort;
+    }
     return fields;
   }
   if (typeof input.msg === 'string' && failureEvents.has(input.msg)) {
@@ -1253,6 +1287,16 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       if (typeof input.contextAttached === 'boolean') fields.contextAttached = input.contextAttached;
       if (typeof input.contextResent === 'boolean') fields.contextResent = input.contextResent;
       if (typeof input.sessionPrefix === 'string' && /^[a-f0-9]{8}$/u.test(input.sessionPrefix)) fields.sessionPrefix = input.sessionPrefix;
+      if (typeof input.configuredModel === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(input.configuredModel)) {
+        fields.configuredModel = input.configuredModel;
+      }
+      if (typeof input.configuredEffort === 'string' &&
+          (reasoningEfforts as readonly string[]).includes(input.configuredEffort)) {
+        fields.configuredEffort = input.configuredEffort;
+      }
+      if (input.costStatus === 'verified' || input.costStatus === 'unverified') {
+        fields.costStatus = input.costStatus;
+      }
     }
     if (typeof input.azureCatalogue === 'string' && piAzureCatalogueStates.has(input.azureCatalogue)) fields.azureCatalogue = input.azureCatalogue;
   }

@@ -170,7 +170,7 @@ export function createUsageStore(pool: sql.ConnectionPool): UsageStore {
         toolCalls: meteredTools.recordset.map(({ tool, count }) => ({ tool, count, costStatus: 'unverified' as const })),
       };
     },
-    async recordFoundryUsage({ role, model, inputTokens, outputTokens, eventId, breakdown, imageReservation }: FoundryModelUsage) {
+    async recordFoundryUsage({ role, model, inputTokens, outputTokens, eventId, breakdown, imageReservation, pricingUnverified }: FoundryModelUsage) {
       if (imageReservation) {
         if (role !== 'chat') throw new Error('Invalid image usage role');
         await createScreenFrameUsageStore(pool).recordImageTokens!({
@@ -180,7 +180,7 @@ export function createUsageStore(pool: sql.ConnectionPool): UsageStore {
         });
         return;
       }
-      const costs = foundryTokenCosts(model, inputTokens, outputTokens, breakdown);
+      const costs = pricingUnverified ? null : foundryTokenCosts(model, inputTokens, outputTokens, breakdown);
       const status = costs ? 'estimated' : 'unverified';
       const transaction = new sql.Transaction(pool);
       try {

@@ -4,6 +4,7 @@ import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import type { UsageStore } from '../core/usage.js';
 import { createMemoryProactiveStore } from '../proactive/store.js';
+import { createPiBudgetSettings } from './budget-settings.js';
 import { createPiGateway } from './gateway.js';
 import { createPiRoutes } from './routes.js';
 import { createMemoryPiStore } from './store.js';
@@ -203,5 +204,116 @@ describe('GET /pi/status', () => {
         surfaces: { pi: { spentDkk: 0, verified: false, basis: 'unavailable' } },
       },
     });
+  });
+
+  it('combines dynamic PI budget cap with unverified pricing reserves and propagates partial_unverified honestly into spending', async () => {
+    const now = () => new Date('2026-11-16T10:00:00Z');
+    const store = createMemoryPiStore(now);
+    const proactive = createMemoryProactiveStore(config.auth.ownerObjectId);
+    const registry = createPiTurnRegistry();
+    let storedCapJson: string | undefined = JSON.stringify({ monthlyCapDkk: 15, updatedAt: '2026-11-16T09:00:00.000Z' });
+    const budgetSettings = createPiBudgetSettings({
+      settingsStore: {
+        readInternal: async () => storedCapJson,
+        writeInternal: async (_key, value) => { storedCapJson = value; },
+      },
+      defaultCapDkk: 250,
+      now,
+    });
+    const gateway = createPiGateway({
+      projectEndpoint: 'https://acct.services.ai.azure.com/api/projects/proj',
+      agentName: 'jarvis-pi',
+      owner: config.auth.ownerObjectId,
+      monthlyCapDkk: 250,
+      resolveMonthlyCapDkk: (signal) => budgetSettings.read(signal),
+      activeSelection: () => ({ model: 'custom-unpriced-pi', underlyingModel: null, effort: 'high' }),
+      timeZone: 'Europe/Copenhagen',
+      store,
+      registry,
+      activations: {} as never,
+      getToken: async () => 'token',
+      context: async () => '',
+      now,
+      fetcher: (async () => { throw new Error('Must not call model during status/warm skip.'); }) as typeof fetch,
+    });
+    const app = buildApp(config, undefined, {
+      modules: [{ id: 'pi', tools: [], registerRoutes: createPiRoutes({
+        gateway, registry, auth: createPiAuth(config.auth.tenantId, 'A'.repeat(43)),
+        monthlyCapDkk: 250, budgetSettings, proactive, piStore: store, now,
+      }) }],
+      auth: async (token) => {
+        if (token !== ownerToken) throw new Error('rejected');
+        return { objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' };
+      },
+    });
+    apps.push(app);
+
+    // Verified 5 DKK chat turn + unverified chat turn with high token count whose conservative cap reserve exceeds the 15 DKK dynamic cap.
+    await store.recordTurn({
+      kind: 'chat', messageId: 'm1', model: 'gpt-6.1-terra', inputTokens: 1_000, cachedTokens: 0, outputTokens: 100,
+      costDkk: 5, firstTextMs: 200, totalMs: 500, outcome: 'ok',
+    }, new AbortController().signal);
+    await store.recordTurn({
+      kind: 'chat', messageId: 'm2', model: 'custom-unpriced-pi', inputTokens: 400_000, cachedTokens: 0, outputTokens: 400_000,
+      costDkk: null, costStatus: 'unverified', firstTextMs: 250, totalMs: 600, outcome: 'ok',
+    }, new AbortController().signal);
+    // Unverified brain turn so proactive spending also reports partial_unverified honestly.
+    await store.recordTurn({
+      kind: 'brain', messageId: null, model: 'custom-unpriced-pi', inputTokens: 2_000, cachedTokens: 0, outputTokens: 500,
+      costDkk: null, costStatus: 'unverified', firstTextMs: 250, totalMs: 600, outcome: 'ok',
+    }, new AbortController().signal);
+    await proactive.spend.record({
+      runId: 'r-unv', month: '2026-11', inputTokens: 2_000, outputTokens: 500, estimatedDkk: 0,
+      createdAt: new Date('2026-11-16T08:00:00Z'), kind: 'brain',
+    });
+
+    const exhaustedRes = await app.inject({ method: 'GET', url: '/pi/status', headers: { authorization: bearer(ownerToken) } });
+    expect(exhaustedRes.statusCode).toBe(200);
+    const exhaustedBody = exhaustedRes.json();
+    expect(exhaustedBody.enabled).toBe(false);
+    expect(exhaustedBody.reason).toBe('budget_exhausted');
+    expect(exhaustedBody.agent).toEqual({
+      name: 'jarvis-pi',
+      model: 'custom-unpriced-pi',
+      effort: 'high',
+      pricingStatus: 'unverified',
+    });
+    expect(exhaustedBody.month).toMatchObject({
+      spentDkk: 5,
+      capDkk: 15,
+      turns: 2,
+      remainingDkk: 0,
+      costStatus: 'unverified',
+      unverifiedTurns: 1,
+    });
+    expect(exhaustedBody.month.conservativeCapReserveDkk).toBeGreaterThan(10);
+    expect(exhaustedBody.spending.effectiveCapDkk).toBe(15);
+    expect(exhaustedBody.spending.capOverridden).toBe(true);
+    expect(exhaustedBody.spending.surfaces.pi).toMatchObject({
+      spentDkk: 5,
+      turns: 2,
+      unverifiedTurns: 1,
+      verified: false,
+      basis: 'partial_unverified',
+    });
+    expect(exhaustedBody.spending.surfaces.pi.conservativeCapReserveDkk).toBeGreaterThan(10);
+    expect(exhaustedBody.spending.surfaces.proactive).toMatchObject({
+      wakes: 1,
+      unverifiedTurns: 1,
+      verified: false,
+      basis: 'partial_unverified',
+    });
+
+    // Raising the dynamic cap above spent + reserve re-enables PI while keeping pricing unverified and skipping warm-up safely.
+    storedCapJson = JSON.stringify({ monthlyCapDkk: 500, updatedAt: '2026-11-16T09:30:00.000Z' });
+    const reenabledRes = await app.inject({ method: 'GET', url: '/pi/status', headers: { authorization: bearer(ownerToken) } });
+    expect(reenabledRes.statusCode).toBe(200);
+    expect(reenabledRes.json().enabled).toBe(true);
+    expect(reenabledRes.json().month.capDkk).toBe(500);
+    expect(reenabledRes.json().month.remainingDkk).toBeLessThan(495);
+    expect(reenabledRes.json().spending.surfaces.pi.verified).toBe(false);
+
+    const warmRes = await gateway.warm(new AbortController().signal);
+    expect(warmRes.skipped).toBe('unverified_pricing');
   });
 });

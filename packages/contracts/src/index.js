@@ -440,6 +440,48 @@ export function isModelCatalogue(value) {
   });
 }
 
+const piIdentifierPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+
+export const piSettingsUpdateSchema = Object.freeze({
+  type: 'object',
+  additionalProperties: false,
+  required: Object.freeze(['model', 'reasoningEffort', 'expectedVersion']),
+  properties: Object.freeze({
+    model: Object.freeze({ type: 'string', minLength: 1, maxLength: 128, pattern: piIdentifierPattern.source }),
+    reasoningEffort: Object.freeze({ type: 'string', enum: reasoningEfforts }),
+    expectedVersion: Object.freeze({ type: 'string', minLength: 1, maxLength: 128, pattern: piIdentifierPattern.source }),
+  }),
+});
+
+export function isPiSettingsUpdate(value) {
+  return isObject(value) &&
+    Object.keys(value).length === 3 &&
+    typeof value.model === 'string' && piIdentifierPattern.test(value.model) &&
+    typeof value.reasoningEffort === 'string' && reasoningEfforts.includes(value.reasoningEffort) &&
+    typeof value.expectedVersion === 'string' && piIdentifierPattern.test(value.expectedVersion);
+}
+
+export function isPiSettings(value) {
+  if (!isObject(value) ||
+      Object.keys(value).length !== 5 ||
+      typeof value.model !== 'string' || !piIdentifierPattern.test(value.model) ||
+      typeof value.reasoningEffort !== 'string' || !reasoningEfforts.includes(value.reasoningEffort) ||
+      typeof value.version !== 'string' || !piIdentifierPattern.test(value.version) ||
+      !Array.isArray(value.models) || value.models.length > 1_000 ||
+      !value.models.every((model) => typeof model === 'string' && piIdentifierPattern.test(model)) ||
+      new Set(value.models).size !== value.models.length ||
+      !isObject(value.reasoningEffortsByModel)) return false;
+  const effortKeys = Object.keys(value.reasoningEffortsByModel);
+  if (effortKeys.length !== value.models.length ||
+      effortKeys.some((key) => !value.models.includes(key))) return false;
+  return effortKeys.every((key) => {
+    const efforts = value.reasoningEffortsByModel[key];
+    return Array.isArray(efforts) && efforts.length > 0 &&
+      efforts.every((effort) => typeof effort === 'string' && reasoningEfforts.includes(effort)) &&
+      new Set(efforts).size === efforts.length;
+  });
+}
+
 export const generatedViewRenderers = Object.freeze([
   'table', 'list', 'detail', 'text', 'timeline', 'chart', 'task-card', 'status', 'image', 'html-app',
   'knowledge-graph', 'code', 'map',

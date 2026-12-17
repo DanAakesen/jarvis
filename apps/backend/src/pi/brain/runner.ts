@@ -25,7 +25,9 @@ import {
 import type { ProactiveSchedule } from '../../proactive/types.js';
 import { sourceIds, type FindingsStoredContext, type SourceId } from '../../proactive/types.js';
 import { effectiveDailyXWatchChecksLimit, proactiveSettingsRevision } from '../../proactive/preferences.js';
-import { PI_WAKE_PREFLIGHT_DKK, piCostDkk, type PiUsage } from '../pricing.js';
+import {
+  verifiedPiCostDkk, verifiedPiWakePreflightDkk, type PiUsage,
+} from '../pricing.js';
 import type { PiBrainRun } from '../turns.js';
 import { hasCredentialMarker } from '../../core/memory-policy.js';
 import { clipGraphemes } from '../../core/tool-receipt.js';
@@ -207,7 +209,7 @@ interface WatchContext {
 
 export interface BrainOptions {
   readonly queue: EventQueueStore;
-  readonly gateway: Pick<PiGateway, 'runBrain'>;
+  readonly gateway: Pick<PiGateway, 'runBrain'> & Partial<Pick<PiGateway, 'activeModel' | 'activePricingModel'>>;
   readonly proactive: Pick<ProactiveStore, 'settings' | 'spend' | 'runs' | 'items'> & Partial<Pick<ProactiveStore, 'sources'>>;
   readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns' | 'recentOutreach' | 'recordTurnDelivery'>>;
   readonly comms: BrainComms;
@@ -327,6 +329,10 @@ export function createBrain(options: BrainOptions) {
     }
   }
 
+  const activePricingModel = () => options.gateway.activePricingModel
+    ? options.gateway.activePricingModel()
+    : options.gateway.activeModel?.();
+
   type Screened = { events: QueuedEvent[]; scored: boolean } & Partial<Pick<ScreenResult, 'decisions' | 'nextForcedAt' | 'deferred'>>;
   const wakesNow = (screened: Screened, event: QueuedEvent) =>
     !(isWatchChange(event) && event.attempts >= MAX_EVENT_ATTEMPTS) && screened.decisions?.get(event.id)?.decision !== 'wait';
@@ -342,8 +348,10 @@ export function createBrain(options: BrainOptions) {
       const preStatus = await slots.status().catch(() => null);
       const allowXWatchPromptWake = preStatus !== null && canForceXWatchPromptWake(preStatus, current, schedule);
       const turnsAvailable = async () => {
+        const wakePreflightDkk = verifiedPiWakePreflightDkk(activePricingModel());
+        if (wakePreflightDkk === null) return false;
         const [status, spent] = await Promise.all([slots.status(), proactive.spend.monthTotal(monthKey(current))]);
-        return status.used < status.allowed && budgetDkk > 0 && canRunWithinBudget(budgetDkk, spent, PI_WAKE_PREFLIGHT_DKK);
+        return status.used < status.allowed && budgetDkk > 0 && canRunWithinBudget(budgetDkk, spent, wakePreflightDkk);
       };
       try {
         const { ordered, decisions, nextForcedAt, deferred } = await options.priority.screen({
@@ -731,14 +739,23 @@ export function createBrain(options: BrainOptions) {
 
   type ContinuationBudgetInput = Omit<Parameters<PiBackgroundSlotService['reserve']>[0],
     'continuationObservedDkk' | 'worstCaseDkk' | 'policyRevision'>;
-  function authorizeContinuation(input: ContinuationBudgetInput,
-    settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>) {
+  function authorizeContinuation(
+    input: ContinuationBudgetInput,
+    settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
+    pricingModel: string | null | undefined,
+  ) {
     return async (observed: PiUsage): Promise<boolean> => {
+      const observedDkk = verifiedPiCostDkk(observed, pricingModel);
+      const worstCaseDkk = verifiedPiWakePreflightDkk(pricingModel);
+      if (observedDkk === null || worstCaseDkk === null) {
+        log('info', { reason: 'unverified_model_pricing', continuation: true });
+        return false;
+      }
       const topUp = await slots.reserve({
         ...input,
         policyRevision: proactiveSettingsRevision(settings),
-        worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
-        continuationObservedDkk: piCostDkk(observed),
+        worstCaseDkk,
+        continuationObservedDkk: observedDkk,
       });
       if (!topUp.allowed) {
         log('info', { reason: topUp.reason ?? 'continuation_budget_exhausted', continuation: true });
@@ -1124,9 +1141,16 @@ export function createBrain(options: BrainOptions) {
       wake(nextCopenhagenDayStart(current));
       return result('daily_cap');
     }
+    const wakePricingModel = activePricingModel();
+    const wakePreflightDkk = verifiedPiWakePreflightDkk(wakePricingModel);
+    if (wakePreflightDkk === null) {
+      log('warn', { reason: 'unverified_model_pricing' });
+      wake(new Date(current.getTime() + HOUR_MS));
+      return result('failed');
+    }
     const month = monthKey(current);
     const spent = await proactive.spend.monthTotal(month);
-    if (budgetLimit <= 0 || !canRunWithinBudget(budgetLimit, spent, PI_WAKE_PREFLIGHT_DKK)) {
+    if (budgetLimit <= 0 || !canRunWithinBudget(budgetLimit, spent, wakePreflightDkk)) {
       wake(new Date(current.getTime() + HOUR_MS));
       await notifyBudget('exhausted', spent, budgetLimit, signal);
       return result('budget_exhausted');
@@ -1225,7 +1249,7 @@ export function createBrain(options: BrainOptions) {
       ...(urgentSpacingBypass ? { urgentSpacingBypass: { key: urgentSpacingBypass.key, reason: urgentSpacingBypass.reason } } : {}),
       ...(digest ? { digestWindow: digest } : {}),
       policyRevision: proactiveSettingsRevision(settings),
-      worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
+      worstCaseDkk: wakePreflightDkk,
     });
     if (!reservation.allowed) {
       if (reservation.reason === 'digest_reserved') {
@@ -1279,7 +1303,7 @@ export function createBrain(options: BrainOptions) {
         activationType,
         allowQuiet: !digestOnly,
         ...(digest ? { digestWindow: digest } : {}),
-      }, settings),
+      }, settings, wakePricingModel),
     }, signal);
     const sentBeforeDelivery = outcome.run.sent.length;
     await notifyDurableActions(outcome);
@@ -1339,8 +1363,14 @@ export function createBrain(options: BrainOptions) {
     const sweep = Boolean(claim.run.slot) && claim.run.trigger !== 'manual';
     const slot = await slots.status();
     if (slot.used >= slot.allowed) { await finishWithoutWake(claim, 'skipped', 'daily_cap'); return; }
+    const wakePricingModel = activePricingModel();
+    const wakePreflightDkk = verifiedPiWakePreflightDkk(wakePricingModel);
+    if (wakePreflightDkk === null) {
+      await finishWithoutWake(claim, 'failed', 'unverified_model_pricing');
+      return;
+    }
     const spent = await options.proactive.spend.monthTotal(monthKey(current));
-    if (budgetLimit <= 0 || !canRunWithinBudget(budgetLimit, spent, PI_WAKE_PREFLIGHT_DKK)) {
+    if (budgetLimit <= 0 || !canRunWithinBudget(budgetLimit, spent, wakePreflightDkk)) {
       await notifyBudget('exhausted', spent, budgetLimit, signal);
       await finishWithoutWake(claim, 'skipped', 'budget_exhausted');
       return;
@@ -1371,7 +1401,7 @@ export function createBrain(options: BrainOptions) {
       activationType: 'scheduled',
       allowQuiet: claim.run.trigger === 'manual',
       policyRevision: proactiveSettingsRevision(settings),
-      worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
+      worstCaseDkk: wakePreflightDkk,
     });
     if (!reservation.allowed) {
       if (folded.length) await queue.retryLater(folded.map(({ id }) => id), current, 'deferred');
@@ -1424,7 +1454,7 @@ export function createBrain(options: BrainOptions) {
         eventCount: folded.length,
         activationType: 'scheduled',
         allowQuiet: claim.run.trigger === 'manual',
-      }, settings),
+      }, settings, wakePricingModel),
     }, signal);
     const sentBeforeDelivery = outcome.run.sent.length;
     const at = now();

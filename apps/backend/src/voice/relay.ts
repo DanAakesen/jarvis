@@ -282,17 +282,18 @@ function registerVoiceRoute(
       closeSocket(browser, 1008, 'Invalid voice scope');
       return;
     }
+    const firstHeaderValue = (raw: string | readonly string[] | undefined): string | undefined => {
+      if (typeof raw === 'string') return raw;
+      if (Array.isArray(raw)) return raw.find((entry) => typeof entry === 'string' && entry.trim().length > 0);
+      return undefined;
+    };
+    const windowsHeader = firstHeaderValue(request.headers['x-jarvis-windows-client']);
     const voiceScope = resolveVoiceScopeFromRequest({
       explicitScope: rawScope,
-      headerScope: typeof request.headers['x-jarvis-voice-scope'] === 'string'
-        ? request.headers['x-jarvis-voice-scope']
-        : undefined,
-      windowsClient: typeof request.headers['x-jarvis-windows-client'] === 'string'
-        && request.headers['x-jarvis-windows-client'].trim().length > 0,
+      headerScope: firstHeaderValue(request.headers['x-jarvis-voice-scope']),
+      windowsClient: typeof windowsHeader === 'string' && windowsHeader.trim().length > 0,
       deviceLabel: request.ownerSession?.deviceLabel,
-      userAgent: typeof request.headers['user-agent'] === 'string'
-        ? request.headers['user-agent']
-        : undefined,
+      userAgent: firstHeaderValue(request.headers['user-agent']),
     });
     let resolvedVoiceSettings: ResolvedVoiceSettings = resolveVoiceSettings(
       { shared: {}, windows: {}, iphone: {}, updatedAt: null },

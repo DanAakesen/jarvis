@@ -63,6 +63,7 @@ export interface ProactiveCompositionOptions extends ContextDependencies {
   usageStore?: UsageStore;
   taskStore?: TaskStore;
   registerVaultPushHandler?: (handler: () => void) => void;
+  piWakePreflightDkk?: () => number | null;
   pushStore?: PushStore;
   alertLedgerStore?: AlertLedgerStore;
   reminderStore?: ProactiveReminderStore;
@@ -246,7 +247,12 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     databaseAvailable: options.pool !== undefined,
     registerItemDetail: options.pushEnabled !== true,
     now,
-    ...(events?.runScheduled ? { run: events.runScheduled, worstCaseDkk: () => options.brain ? PI_WAKE_PREFLIGHT_DKK : 0.79 } : {}),
+    ...(events?.runScheduled ? {
+      run: events.runScheduled,
+      worstCaseDkk: () => options.brain
+        ? (options.piWakePreflightDkk ? options.piWakePreflightDkk() : PI_WAKE_PREFLIGHT_DKK)
+        : 0.79,
+    } : {}),
     ...(events?.outreach ? { outreach: events.outreach } : {}),
     ...(options.ownerReminderStore ? { ownerReminders: options.ownerReminderStore } : {}),
     ...(events ? { explainEvents: events.explain } : {}),

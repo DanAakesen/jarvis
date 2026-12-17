@@ -2323,4 +2323,122 @@ describe('Model deployment create, update, approval, stale guard and async readb
 
     await app.close();
   });
+
+  it('protects the live Foundry PI deployment from deletion before and after approval, and fails closed when live PI state is unreadable', async () => {
+    const state: FakeArmState = {
+      region: 'swedencentral',
+      modelsPages: [[
+        {
+          format: 'OpenAI',
+          name: 'gpt-6.1-terra',
+          version: '2026-08-01',
+          isDefaultVersion: true,
+          lifecycleStatus: 'GenerallyAvailable',
+          capabilities: { chatCompletion: 'true', responses: 'true' },
+          skus: [{ name: 'GlobalStandard', capacity: { minimum: 1, maximum: 100, step: 1, default: 10 } }],
+        },
+        {
+          format: 'OpenAI',
+          name: 'gpt-6.2-sol',
+          version: '2026-09-01',
+          isDefaultVersion: true,
+          lifecycleStatus: 'GenerallyAvailable',
+          capabilities: { chatCompletion: 'true', responses: 'true' },
+          skus: [{ name: 'GlobalStandard', capacity: { minimum: 1, maximum: 100, step: 1, default: 10 } }],
+        },
+      ]],
+      deployments: [
+        {
+          name: 'gpt-6.1-terra',
+          sku: { name: 'GlobalStandard', capacity: 10 },
+          properties: {
+            provisioningState: 'Succeeded',
+            model: { format: 'OpenAI', name: 'gpt-6.1-terra', version: '2026-08-01' },
+          },
+        },
+        {
+          name: 'gpt-6.2-sol',
+          sku: { name: 'GlobalStandard', capacity: 10 },
+          properties: {
+            provisioningState: 'Succeeded',
+            model: { format: 'OpenAI', name: 'gpt-6.2-sol', version: '2026-09-01' },
+          },
+        },
+      ],
+      usages: [{ name: { value: 'OpenAI.GlobalStandard.gpt-6.2-sol' }, currentValue: 10, limit: 100 }],
+      writes: [],
+      reads: [],
+    };
+    const fetcher = createFakeArmFetcher(state);
+    const client = createArmModelDeploymentClient({
+      resourceId,
+      getToken: async () => 'arm-token',
+      fetcher,
+    });
+    const catalogue = createArmModelCatalogueReader({
+      resourceId,
+      getToken: async () => 'arm-token',
+      fetcher,
+    });
+    const settingsStore = buildSettingsStore({
+      'roles.chat.model': '"gpt-6.1-terra"',
+      'roles.chat.reasoning': '"low"',
+    });
+
+    let livePiModel: string | null = 'gpt-6.2-sol';
+    const workflow = createModelDeploymentWorkflow({
+      catalogue,
+      settings: settingsStore,
+      client,
+      readActivePiModel: async () => livePiModel,
+      confirm: async (_kind, _summary, action) => action(),
+      sleep: async () => {},
+    });
+
+    // Live PI deployment is marked inUse under role 'pi' even though roles.chat points to gpt-6.1-terra.
+    const options = await workflow.readDeploymentOptions({ fresh: true });
+    expect(options.deployments.find((d) => d.name === 'gpt-6.2-sol')).toMatchObject({
+      activeRoles: ['pi'],
+      inUse: true,
+    });
+    await expect(workflow.delete('gpt-6.2-sol')).rejects.toMatchObject({ statusCode: 409, code: 'conflict' });
+    expect(state.writes.filter((w) => w.method === 'DELETE')).toHaveLength(0);
+
+    // Post-approval protection blocks deleting gpt-6.2-sol if PI switches to it during approval.
+    livePiModel = 'gpt-6.1-terra';
+    const postApprovalWorkflow = createModelDeploymentWorkflow({
+      catalogue,
+      settings: settingsStore,
+      client,
+      readActivePiModel: async () => livePiModel,
+      confirm: async (_kind, _summary, action) => {
+        livePiModel = 'gpt-6.2-sol';
+        return action();
+      },
+      sleep: async () => {},
+    });
+    await expect(postApprovalWorkflow.delete('gpt-6.2-sol')).rejects.toMatchObject({ statusCode: 409, code: 'conflict' });
+    expect(state.writes.filter((w) => w.method === 'DELETE')).toHaveLength(0);
+
+    // Fail-closed: if live PI state cannot be verified during delete, refuse deletion with 503.
+    const unreadableWorkflow = createModelDeploymentWorkflow({
+      catalogue,
+      settings: settingsStore,
+      client,
+      readActivePiModel: async () => { throw new Error('foundry down'); },
+      confirm: async (_kind, _summary, action) => action(),
+      sleep: async () => {},
+    });
+    await expect(unreadableWorkflow.delete('gpt-6.2-sol')).rejects.toMatchObject({ statusCode: 503, code: 'unavailable' });
+    expect(state.writes.filter((w) => w.method === 'DELETE')).toHaveLength(0);
+
+    // Options view isolates PI outage: known non-PI active roles stay intact while non-protected deployments omit inUse/activeRoles rather than claiming unused.
+    const degradedOptions = await unreadableWorkflow.readDeploymentOptions({ fresh: true });
+    const terraOption = degradedOptions.deployments.find((d) => d.name === 'gpt-6.1-terra');
+    expect(terraOption?.inUse).toBe(true);
+    expect(terraOption?.activeRoles).toContain('chat');
+    const solOption = degradedOptions.deployments.find((d) => d.name === 'gpt-6.2-sol');
+    expect(solOption?.activeRoles).toBeUndefined();
+    expect(solOption?.inUse).toBeUndefined();
+  });
 });

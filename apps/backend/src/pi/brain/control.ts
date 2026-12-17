@@ -49,6 +49,7 @@ export interface BrainStatus {
     readonly coldSweepMaxDkk: 0.28;
     readonly representativeToolTurnDkk: 0.17;
     readonly preflightWorstCaseDkk: number;
+    readonly pricingStatus?: 'unverified';
     readonly estimatedDayMinDkk: number;
     readonly estimatedDayMaxDkk: number;
     readonly estimatedThirtyDayMinDkk: number;
@@ -68,6 +69,7 @@ export function createBrainControl(options: {
   readonly proactive: Pick<ProactiveStore, 'settings' | 'spend'> & Partial<Pick<ProactiveStore, 'sources'>>;
   readonly now: () => Date;
   readonly situation: PiSituationService;
+  readonly wakePreflightDkk?: () => number | null;
   readonly watchesReadable?: (signal: AbortSignal) => Promise<boolean>;
   readonly lastReflection?: () => Promise<ProfileReflectionStatus | null>;
   /** Present once the brain is wired; its wake is called when the owner turns the switch on. */
@@ -109,6 +111,9 @@ export function createBrainControl(options: {
     };
     const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
     const currentBudgetState = budgetState(budgetLimit, spent);
+    const verifiedPreflightDkk = options.wakePreflightDkk
+      ? options.wakePreflightDkk()
+      : PI_WAKE_PREFLIGHT_DKK;
     const lastWake = last ? {
       at: last.at.toISOString(), totalMs: last.totalMs, inputTokens: last.inputTokens, cachedTokens: last.cachedTokens,
       outputTokens: last.outputTokens, costDkk: last.costDkk, outcome: last.outcome,
@@ -170,7 +175,8 @@ export function createBrainControl(options: {
         coldSweepMinDkk: 0.14,
         coldSweepMaxDkk: 0.28,
         representativeToolTurnDkk: 0.17,
-        preflightWorstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
+        preflightWorstCaseDkk: verifiedPreflightDkk ?? PI_WAKE_PREFLIGHT_DKK,
+        ...(verifiedPreflightDkk === null ? { pricingStatus: 'unverified' as const } : {}),
         estimatedDayMinDkk: Number((slots.allowed * 0.14).toFixed(2)),
         estimatedDayMaxDkk: Number((slots.allowed * 0.28).toFixed(2)),
         estimatedThirtyDayMinDkk: Number((slots.allowed * 0.14 * 30).toFixed(2)),

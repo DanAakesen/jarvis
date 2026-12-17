@@ -20,6 +20,8 @@ export interface PiStatusSpending {
     readonly pi: {
       readonly spentDkk: number;
       readonly turns: number;
+      readonly unverifiedTurns?: number;
+      readonly conservativeCapReserveDkk?: number;
       readonly verified: boolean;
       readonly basis: SpendSurfaceBasis;
       readonly note: string;
@@ -29,6 +31,7 @@ export interface PiStatusSpending {
       readonly wakes: number | null;
       readonly brainTurnDkk: number | null;
       readonly scoringDkk: number | null;
+      readonly unverifiedTurns?: number;
       readonly verified: boolean;
       readonly basis: SpendSurfaceBasis;
       readonly note: string;
@@ -100,6 +103,9 @@ export async function buildPiStatusSpending(
   input: {
     readonly piSpentDkk: number;
     readonly piTurns: number;
+    readonly piUnverifiedTurns?: number | undefined;
+    readonly piConservativeCapReserveDkk?: number | undefined;
+    readonly piPricingUnverified?: boolean | undefined;
     readonly effectiveCapDkk: number;
     readonly defaultCapDkk: number;
     readonly capOverridden?: boolean;
@@ -127,15 +133,20 @@ export async function buildPiStatusSpending(
       : Promise.resolve({ ok: false as const }),
   ]);
 
+  const brainUnverifiedTurns = brainResult.ok ? (brainResult.spend.unverifiedTurns ?? 0) : 0;
+  const proactiveVerified = proactiveResult.ok && brainUnverifiedTurns === 0;
   const proactiveSurface = proactiveResult.ok
     ? {
         spentDkk: roundDkk(proactiveResult.total),
         wakes: brainResult.ok ? brainResult.spend.turns : null,
         brainTurnDkk: brainResult.ok ? roundDkk(brainResult.spend.costDkk) : null,
         scoringDkk: roundDkk(proactiveResult.scoring),
-        verified: true,
-        basis: 'proactive_spend_ledger_estimated_list_price' as const,
-        note: 'Background PI wakes and event-priority scoring tracked against the Proactive monthly budget.',
+        ...(brainUnverifiedTurns > 0 ? { unverifiedTurns: brainUnverifiedTurns } : {}),
+        verified: proactiveVerified,
+        basis: (proactiveVerified ? 'proactive_spend_ledger_estimated_list_price' : 'partial_unverified') as SpendSurfaceBasis,
+        note: proactiveVerified
+          ? 'Background PI wakes and event-priority scoring tracked against the Proactive monthly budget.'
+          : `${brainUnverifiedTurns} Background PI wake ${brainUnverifiedTurns === 1 ? 'turn is' : 'turns are'} missing verified DKK pricing.`,
       }
     : {
         spentDkk: null,
@@ -146,6 +157,23 @@ export async function buildPiStatusSpending(
         basis: 'unavailable' as const,
         note: 'Proactive spend ledger is unavailable on this backend.',
       };
+
+  const piUnverifiedTurns = input.piUnverifiedTurns ?? 0;
+  const piReserve = input.piConservativeCapReserveDkk ?? 0;
+  const piPricingUnverified = input.piPricingUnverified === true;
+  const piVerified = input.piConfigured && piUnverifiedTurns === 0 && !piPricingUnverified;
+  const piBasis: SpendSurfaceBasis = !input.piConfigured
+    ? 'unavailable'
+    : piVerified
+      ? 'pi_turn_ledger_estimated_list_price'
+      : 'partial_unverified';
+  const piNote = !input.piConfigured
+    ? 'PI is not configured on this backend.'
+    : piVerified
+      ? 'Chat, warm, and smoke PI turns counted against the PI monthly cap.'
+      : piUnverifiedTurns > 0
+        ? `${piUnverifiedTurns} PI ${piUnverifiedTurns === 1 ? 'turn is' : 'turns are'} missing verified DKK pricing; a conservative cap reserve (${roundDkk(piReserve).toFixed(2)} DKK) is applied against the PI monthly cap.`
+        : 'The active PI model does not have verified DKK pricing; new turns record unverified cost and apply a conservative cap reserve.';
 
   const unavailableVoice = (label: string) => ({
     spentDkk: null,
@@ -173,11 +201,11 @@ export async function buildPiStatusSpending(
       pi: {
         spentDkk: roundDkk(input.piSpentDkk),
         turns: input.piTurns,
-        verified: input.piConfigured,
-        basis: input.piConfigured ? 'pi_turn_ledger_estimated_list_price' : 'unavailable',
-        note: input.piConfigured
-          ? 'Chat, warm, and smoke PI turns counted against the PI monthly cap.'
-          : 'PI is not configured on this backend.',
+        ...(piUnverifiedTurns > 0 ? { unverifiedTurns: piUnverifiedTurns } : {}),
+        ...(piReserve > 0 ? { conservativeCapReserveDkk: roundDkk(piReserve) } : {}),
+        verified: piVerified,
+        basis: piBasis,
+        note: piNote,
       },
       proactive: proactiveSurface,
       realtime: realtimeSurface,

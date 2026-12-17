@@ -751,7 +751,7 @@ describe('Voice relay startup settings and interruption enforcement', () => {
   });
 });
 
-describe('installed Windows 810ebbac4 HTTP + bare /voice WS contract', () => {
+describe('installed Windows 810ebbac4 / 910118cc8 HTTP + bare /voice WS contract', () => {
   /** Exact field checks matching signed Windows 810ebbac4 isVoiceSettings validator. */
   function expectWindowsVoiceSettingsContract(value: unknown, expectedScope: 'shared' | 'windows' | 'iphone'): void {
     expect(isVoiceSettingsResponse(value)).toBe(true);
@@ -910,11 +910,11 @@ describe('installed Windows 810ebbac4 HTTP + bare /voice WS contract', () => {
     expect(initial.voice).toBe(WINDOWS_DEFAULT_VOICE);
     expect(kv.size).toBe(0);
 
-    const openBareVoiceSocket = (token: string) => new Promise<Record<string, unknown>>((resolve, reject) => {
+    const openBareVoiceSocket = (token: string, extraHeaders?: Record<string, string>) => new Promise<Record<string, unknown>>((resolve, reject) => {
       const ws = new WebSocket(
         `ws://127.0.0.1:${port}/voice`,
         [VOICE_SUBPROTOCOL, `jarvis.auth.${token}`],
-        { headers: { 'User-Agent': 'undici' } },
+        { headers: { 'User-Agent': 'node', ...extraHeaders } },
       );
       const timer = setTimeout(() => {
         ws.close();
@@ -1022,6 +1022,35 @@ describe('installed Windows 810ebbac4 HTTP + bare /voice WS contract', () => {
     const readyIos = await openBareVoiceSocket(iosToken);
     expect(readyIos.voiceScope).toBe('iphone');
     expect((readyIos.voiceSettings as { voice: string }).voice).toBe('marin');
+
+    // Installed Windows 910118cc8 sends x-jarvis-voice-scope: windows with User-Agent: node on bare /voice connect AND reconnect,
+    // even when the owner session has a neutral deviceLabel with no Windows hint.
+    const genericSessionRes = await app.inject({
+      method: 'POST',
+      url: '/auth/session',
+      headers: { authorization: 'Bearer owner.entra.token' },
+      payload: { deviceLabel: 'Owner' },
+    });
+    expect(genericSessionRes.statusCode).toBe(201);
+    const genericToken = (genericSessionRes.json() as { token: string }).token;
+
+    const firstHeaderConnect = await openBareVoiceSocket(genericToken, { 'x-jarvis-voice-scope': 'windows' });
+    expect(firstHeaderConnect.voiceScope).toBe('windows');
+    expect(firstHeaderConnect.voiceSettings).toMatchObject({ voice: 'echo', speed: 1.15 });
+
+    // Update Windows scope again and verify a reconnect carrying x-jarvis-voice-scope: windows picks up the new override.
+    const secondPatch = await app.inject({
+      method: 'PATCH',
+      url: '/settings/voice?scope=windows',
+      headers: { authorization: `Bearer ${genericToken}` },
+      payload: { expectedRevision: receipt.revision, voice: 'cedar', speed: 1.05 },
+    });
+    expect(secondPatch.statusCode).toBe(200);
+    expectWindowsVoiceSettingsContract(secondPatch.json(), 'windows');
+
+    const reconnectHeaderConnect = await openBareVoiceSocket(genericToken, { 'x-jarvis-voice-scope': 'windows' });
+    expect(reconnectHeaderConnect.voiceScope).toBe('windows');
+    expect(reconnectHeaderConnect.voiceSettings).toMatchObject({ voice: 'cedar', speed: 1.05 });
   });
 });
 

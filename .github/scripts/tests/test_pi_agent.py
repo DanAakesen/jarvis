@@ -77,10 +77,15 @@ class DefinitionTest(unittest.TestCase):
             {"type": "skill_reference", "name": "jarvis-watches", "version": "1"},
             {"type": "skill_reference", "name": "jarvis-situational-context", "version": "1"}])
 
-    def test_fingerprint_changes_with_spec_url_and_skill_content_only_never_with_instructions(self):
+    def test_fingerprint_changes_with_code_owned_spec_url_and_skill_content_never_live_owned_fields(self):
         base = pi.fingerprint(self.spec, "https://b/pi/mcp", self.skills)
         self.assertEqual(base, pi.fingerprint(self.spec, "https://b/pi/mcp", self.skills))
-        self.assertNotEqual(base, pi.fingerprint({**self.spec, "reasoningEffort": "high"}, "https://b/pi/mcp", self.skills))
+        self.assertEqual(base, pi.fingerprint({**self.spec, "model": "gpt-6.2-sol"}, "https://b/pi/mcp", self.skills))
+        self.assertEqual(base, pi.fingerprint({**self.spec, "reasoningEffort": "high"}, "https://b/pi/mcp", self.skills))
+        self.assertNotEqual(
+            base,
+            pi.fingerprint({**self.spec, "mcp": {**self.spec["mcp"], "connection": "other-connection"}}, "https://b/pi/mcp", self.skills),
+        )
         self.assertNotEqual(base, pi.fingerprint(self.spec, "https://c/pi/mcp", self.skills))
         changed = [dict(self.skills[0], sha256="0" * 64)]
         self.assertNotEqual(base, pi.fingerprint(self.spec, "https://b/pi/mcp", changed))
@@ -249,8 +254,12 @@ class MainAgentInstructionsTest(unittest.TestCase):
                 if method == "POST" and path == "/agents/jarvis-pi/versions":
                     posted.append(body)
                     versions["9"] = {"status": "active", "definition": body["definition"], "metadata": body["metadata"]}
+                    if "description" in body:
+                        versions["9"]["description"] = body["description"]
                     if live["agent"] is None or not live["agent"].get("agent_endpoint"):
                         live["agent"] = {"versions": {"latest": {"version": 9}}}
+                    else:
+                        live["agent"] = {**live["agent"], "versions": {"latest": {"version": 9}}}
                     return {"version": 9}
                 if method == "POST" and path.startswith("/skills/"):
                     return {"version": 2}
@@ -290,9 +299,151 @@ class MainAgentInstructionsTest(unittest.TestCase):
 
     def test_an_unpinned_latest_version_with_a_matching_fingerprint_is_still_verified_before_it_is_pinned(self):
         # An earlier run can have died after the POST (which stores the fingerprint) and before verify and pin.
-        versions = {"3": self.version(model="another-model")}
-        with self.assertRaisesRegex(pi.Blocked, "readback_model_mismatch"):
-            self.run_provision({"versions": {"latest": {"version": "3"}}}, versions)
+        drifted = self.version()
+        drifted["definition"]["tools"][1]["project_connection_id"] = "wrong-connection"
+        with self.assertRaisesRegex(pi.Blocked, "readback_mcp_connection_mismatch"):
+            self.run_provision({"versions": {"latest": {"version": "3"}}}, {"3": drifted})
+
+    def test_a_live_model_and_reasoning_selection_is_preserved_without_any_write(self):
+        selected = self.version(model="gpt-6.2-sol")
+        selected["definition"]["reasoning"] = {"effort": "high"}
+        result, calls, posted = self.run_provision(self.pinned("4"), {"4": selected})
+        self.assertEqual((result["version"], result["created"]), ("4", False))
+        self.assertEqual(posted, [])
+        self.assertNotIn(("PATCH", "/agents/jarvis-pi"), calls)
+
+    def test_a_code_owned_change_carries_forward_live_model_and_reasoning_effort(self):
+        stale = [dict(skill, sha256="0" * 64) for skill in self.skills]
+        previous = self.version(model="gpt-6.2-sol", skills=stale, fingerprint=pi.fingerprint(self.spec, self.url, stale))
+        previous["definition"]["reasoning"] = {"effort": "high"}
+        previous["metadata"] = {**previous["metadata"], "owner_tag": "preserve-me"}
+        previous["description"] = "Personal intelligence agent"
+        result, calls, posted = self.run_provision(self.pinned("4"), {"4": previous})
+        self.assertEqual((result["version"], result["created"]), ("9", True))
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0]["definition"]["instructions"], self.live)
+        self.assertEqual(posted[0]["definition"]["model"], "gpt-6.2-sol")
+        self.assertEqual(posted[0]["definition"]["reasoning"], {"effort": "high"})
+        self.assertEqual(posted[0]["metadata"], {
+            "owner_tag": "preserve-me",
+            pi.FINGERPRINT_KEY: pi.fingerprint(self.spec, self.url, self.skills),
+        })
+        self.assertEqual(posted[0]["description"], "Personal intelligence agent")
+        self.assertEqual(calls[-1], ("PATCH", "/agents/jarvis-pi"))
+
+    def test_at_latest_rule_resolves_latest_safely_and_pins_on_unchanged_or_drift(self):
+        at_latest_agent = {
+            "versions": {"latest": {"version": "5"}},
+            "agent_endpoint": {
+                "version_selector": {
+                    "version_selection_rules": [
+                        {"type": "FixedRatio", "agent_version": "@latest", "traffic_percentage": 100},
+                    ],
+                },
+            },
+        }
+        result, calls, posted = self.run_provision(at_latest_agent, {"5": self.version()})
+        self.assertEqual((result["version"], result["created"]), ("5", False))
+        self.assertEqual(posted, [])
+        self.assertIn(("PATCH", "/agents/jarvis-pi"), calls)
+
+        stale = self.stale_skills()
+        stale["description"] = "Keep through @latest drift"
+        stale["metadata"]["custom"] = "ok"
+        drift_result, drift_calls, drift_posted = self.run_provision(at_latest_agent, {"5": stale})
+        self.assertEqual((drift_result["version"], drift_result["created"]), ("9", True))
+        self.assertEqual(len(drift_posted), 1)
+        self.assertEqual(drift_posted[0]["description"], "Keep through @latest drift")
+        self.assertEqual(drift_posted[0]["metadata"]["custom"], "ok")
+        self.assertEqual(drift_calls[-1], ("PATCH", "/agents/jarvis-pi"))
+
+    def test_ambiguous_split_non_100_or_unknown_routing_fails_closed(self):
+        invalid_agents = [
+            # Split traffic across two versions
+            {
+                "versions": {"latest": {"version": "2"}},
+                "agent_endpoint": {
+                    "version_selector": {
+                        "version_selection_rules": [
+                            {"type": "FixedRatio", "agent_version": "1", "traffic_percentage": 50},
+                            {"type": "FixedRatio", "agent_version": "2", "traffic_percentage": 50},
+                        ],
+                    },
+                },
+            },
+            # Single rule with <100% traffic
+            {
+                "versions": {"latest": {"version": "2"}},
+                "agent_endpoint": {
+                    "version_selector": {
+                        "version_selection_rules": [
+                            {"type": "FixedRatio", "agent_version": "2", "traffic_percentage": 80},
+                        ],
+                    },
+                },
+            },
+            # Non-FixedRatio routing rule type
+            {
+                "versions": {"latest": {"version": "2"}},
+                "agent_endpoint": {
+                    "version_selector": {
+                        "version_selection_rules": [
+                            {"type": "HeaderMatch", "agent_version": "2", "traffic_percentage": 100},
+                        ],
+                    },
+                },
+            },
+            # Unknown field inside version_selector
+            {
+                "versions": {"latest": {"version": "2"}},
+                "agent_endpoint": {
+                    "version_selector": {
+                        "version_selection_rules": [
+                            {"type": "FixedRatio", "agent_version": "2", "traffic_percentage": 100},
+                        ],
+                        "fallback_version": "1",
+                    },
+                },
+            },
+            # Boolean traffic_percentage
+            {
+                "versions": {"latest": {"version": "2"}},
+                "agent_endpoint": {
+                    "version_selector": {
+                        "version_selection_rules": [
+                            {"type": "FixedRatio", "agent_version": "2", "traffic_percentage": True},
+                        ],
+                    },
+                },
+            },
+        ]
+        for bad_agent in invalid_agents:
+            with self.subTest(bad_agent=bad_agent), self.assertRaisesRegex(pi.Blocked, "agent_version_unknown"):
+                self.run_provision(bad_agent, {"1": self.version(), "2": self.version()})
+
+    def test_an_existing_agent_with_unreadable_model_or_reasoning_fails_closed(self):
+        bad_model = self.stale_skills()
+        bad_model["definition"]["model"] = ""
+        with self.assertRaisesRegex(pi.Blocked, "agent_model_unreadable"):
+            self.run_provision(self.pinned("2"), {"2": bad_model})
+
+        bad_effort = self.stale_skills()
+        bad_effort["definition"]["reasoning"] = {"effort": "turbo"}
+        with self.assertRaisesRegex(pi.Blocked, "agent_reasoning_unreadable"):
+            self.run_provision(self.pinned("2"), {"2": bad_effort})
+
+    def test_a_live_model_change_during_deploy_aborts_instead_of_overwriting(self):
+        def change_model(method, path, live):
+            if (method, path) == ("POST", "/skills/jarvis-inbox-triage/versions"):
+                updated = self.version(model="gpt-6.2-sol")
+                updated["definition"]["reasoning"] = {"effort": "medium"}
+                versions["3"] = updated
+                live["agent"] = self.pinned("3")
+
+        versions = {"2": self.stale_skills()}
+        with self.assertRaisesRegex(pi.Blocked, "agent_changed_during_deploy"):
+            self.run_provision(self.pinned("2"), versions, change_model)
+        self.assertNotIn("9", versions)
 
     def test_an_instructions_only_edit_never_creates_a_version(self):
         for text in (self.live, "", self.seed + "\nand one more line"):
@@ -327,18 +478,24 @@ class MainAgentInstructionsTest(unittest.TestCase):
         self.assertEqual(posted[0]["definition"]["instructions"], self.live)
         self.assertEqual(posted[0]["definition"]["tools"][1]["server_url"], "https://other.example/pi/mcp")
 
-    def test_a_changed_setting_also_carries_the_live_text_forward(self):
-        changed = {**self.spec, "reasoningEffort": "high"}
+    def test_a_changed_code_owned_setting_carries_live_text_model_and_reasoning_forward(self):
+        changed = {**self.spec, "mcp": {**self.spec["mcp"], "connection": "jarvis-pi-mcp-v2"}}
+        previous = self.version(model="gpt-6.2-sol")
+        previous["definition"]["reasoning"] = {"effort": "medium"}
         with mock.patch.object(pi, "load_spec", return_value=changed):
-            _result, _calls, posted = self.run_provision(self.pinned("2"), {"2": self.version()})
+            _result, _calls, posted = self.run_provision(self.pinned("2"), {"2": previous})
         self.assertEqual(posted[0]["definition"]["instructions"], self.live)
-        self.assertEqual(posted[0]["definition"]["reasoning"], {"effort": "high"})
+        self.assertEqual(posted[0]["definition"]["model"], "gpt-6.2-sol")
+        self.assertEqual(posted[0]["definition"]["reasoning"], {"effort": "medium"})
+        self.assertEqual(posted[0]["definition"]["tools"][1]["project_connection_id"], "jarvis-pi-mcp-v2")
 
-    def test_a_missing_agent_is_seeded_from_the_repo_text_and_pinned_once(self):
+    def test_a_missing_agent_is_seeded_from_the_repo_text_model_and_reasoning_and_pinned_once(self):
         result, calls, posted = self.run_provision(None, {})
         self.assertEqual((result["version"], result["created"]), ("9", True))
         self.assertEqual([call for call in calls if call == ("POST", "/agents/jarvis-pi/versions")], [("POST", "/agents/jarvis-pi/versions")])
         self.assertEqual(posted[0]["definition"]["instructions"], self.seed)
+        self.assertEqual(posted[0]["definition"]["model"], self.spec["model"])
+        self.assertEqual(posted[0]["definition"]["reasoning"], {"effort": self.spec["reasoningEffort"]})
         self.assertEqual([call for call in calls if call[0] == "PATCH"], [("PATCH", "/agents/jarvis-pi")])
 
     def stale_skills(self):
@@ -920,6 +1077,21 @@ class SmokeReportTest(unittest.TestCase):
         self.assertIn("PI wrote a sentence before the tool call: yes", text)
         self.assertIn("voice-channel replies read as speech (plain words, no markdown or lists, short) | pass", text)
         self.assertIn("a voice turn ran a Jarvis tool through the MCP server and its own result was ok | **FAIL**", text)
+
+    def test_render_shows_unverified_costs_without_crashing(self):
+        unverified_turn = dict(self.turn(1500, 10000), costDkk=None, costStatus="unverified")
+        data = {
+            "cold": unverified_turn,
+            "warm": [unverified_turn],
+            "tools": dict(unverified_turn, toolResults=[{"tool": "list_jobs", "outcome": "ok"}]),
+            "cancel": {"abortToCloseMs": 120, "partialCharacters": 31, "followUpOk": True},
+            "totalCostDkk": None,
+            "costStatus": "unverified",
+            "checks": {"streaming": True, "tools_over_mcp": True, "cancellation": True, "warm_faster_than_cold": True},
+        }
+        text = report.render(data)
+        self.assertIn("| cold, new conversation | 1500 ms | 2300 ms | 9 | 11000 | 10000 | 20 | unverified |", text)
+        self.assertIn("Smoke cost: unverified (pricing unavailable for active model).", text)
 
 
 if __name__ == "__main__":

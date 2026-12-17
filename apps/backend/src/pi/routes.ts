@@ -97,6 +97,9 @@ export function createPiRoutes(options: PiModuleOptions): FastifyPluginAsync {
           {
             piSpentDkk: status.month.spentDkk,
             piTurns: status.month.turns,
+            piUnverifiedTurns: status.month.unverifiedTurns,
+            piConservativeCapReserveDkk: status.month.conservativeCapReserveDkk,
+            piPricingUnverified: status.agent.pricingStatus === 'unverified',
             effectiveCapDkk,
             defaultCapDkk,
             ...(cap ? { capOverridden: cap.overridden } : {}),
