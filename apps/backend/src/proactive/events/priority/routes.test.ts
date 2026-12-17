@@ -52,6 +52,35 @@ describe('priorities policy over the settings API', () => {
     expect((await stranger.app.inject({ method: 'GET', url: '/proactive/events/explain' })).statusCode).toBe(403);
     await stranger.app.close();
   });
+
+  it('serves private no-store headers, supports repositoryEvents and revision conflicts, and never exposes raw scoring weights (Item 5)', async () => {
+    const { app } = await build();
+    const initial = await app.inject({ method: 'GET', url: '/proactive/settings' });
+    expect(initial.statusCode).toBe(200);
+    expect(initial.headers['cache-control']).toBe('private, no-store');
+    const body = initial.json();
+    expect(body).toHaveProperty('repositoryEvents');
+    expect(body).toHaveProperty('eventPriority.text');
+    expect(body).not.toHaveProperty('scoringWeights');
+    expect(body.eventPriority).not.toHaveProperty('weights');
+
+    const updated = await patch(app, {
+      repositoryEvents: true,
+      expectedRevision: body.revision,
+    });
+    expect(updated.statusCode).toBe(200);
+    expect(updated.headers['cache-control']).toBe('private, no-store');
+    expect(updated.json().repositoryEvents).toBe(true);
+    expect(updated.json().revision).not.toBe(body.revision);
+
+    const staleRevision = await patch(app, {
+      repositoryEvents: false,
+      expectedRevision: body.revision,
+    });
+    expect(staleRevision.statusCode).toBe(409);
+    expect(staleRevision.json()).toEqual({ error: 'settings_changed' });
+    await app.close();
+  });
 });
 
 describe('scoring spend in the status', () => {

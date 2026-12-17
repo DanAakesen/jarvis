@@ -13,7 +13,7 @@ import {
 import type {
   AppearancePreferences, CalendarSettings, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, TimeoutSettings,
 } from '@jarvis/contracts';
-import { recordWorkMirrorEmailChange, validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
+import { recordWorkMirrorDefaultsWithoutBackfill, validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
 import {
   defaultRoleModels, fallbackModelCatalogue, isCompatibleVoiceDeployment, isDecisionDeployment, isRoleModelSupported,
   isTranscriptionDeployment, modelsForRole, readCatalogueWithCodex, realtimeVoiceModels, reasoningForModel,
@@ -1520,9 +1520,12 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       const calendar = (request.body as {
         settings?: { calendar?: Record<string, unknown> };
       } | undefined)?.settings?.calendar;
-      // AJV would otherwise coerce a string such as "false" to a boolean.
-      if (calendar && typeof calendar === 'object' && !Array.isArray(calendar) &&
-          calendar.eventAlerts !== undefined && typeof calendar.eventAlerts !== 'boolean') {
+      // AJV would otherwise coerce a string such as "false" to a boolean or a number to a string.
+      if (calendar && typeof calendar === 'object' && !Array.isArray(calendar) && (
+        (calendar.eventAlerts !== undefined && typeof calendar.eventAlerts !== 'boolean') ||
+        (calendar.workMirrorPrivate !== undefined && typeof calendar.workMirrorPrivate !== 'boolean') ||
+        (calendar.workMirrorEmail !== undefined && typeof calendar.workMirrorEmail !== 'string')
+      )) {
         return reply.code(400).send({ error: 'Invalid setting value' });
       }
       const budget = (request.body as {
@@ -1595,12 +1598,13 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       if (error instanceof XWatchlistConflict) return reply.code(409).send({ error: 'Your X settings changed on another device. Refresh and try again.' });
       throw error;
     }
-    const workMirrorChanged = patch.calendar?.workMirrorEmail !== undefined
-      ? await recordWorkMirrorEmailChange(app.settingsStore, current.calendar.workMirrorEmail, patch.calendar.workMirrorEmail)
-      : false;
+    if (patch.calendar?.workMirrorEmail !== undefined) {
+      // Saving calendar defaults via PATCH /settings applies only to future event creates/edits
+      // and never triggers retroactive event updates, invitations, cleanup passes, or mail.
+      await recordWorkMirrorDefaultsWithoutBackfill(app.settingsStore, patch.calendar.workMirrorEmail);
+    }
     publishSettingsChanged(app);
     if (embeddingModelChanged) await app.onEmbeddingModelChanged?.(app.backgroundJobs);
-    if (workMirrorChanged) await app.onCalendarWorkMirrorChanged?.(app.backgroundJobs);
     return clientSettings(await readSettings(app.settingsStore, catalogue), catalogue);
   });
 }

@@ -205,6 +205,28 @@ export async function recordWorkMirrorEmailChange(
 }
 
 /**
+ * Records a `PATCH /settings` calendar-default update without triggering retroactive Google Calendar
+ * event updates, invitations, cleanup passes, or mail. Marks the active mirror address as settled so
+ * a subsequent restart also skips retroactive backfill for existing events; newly created or edited
+ * events apply the updated defaults while existing per-event overrides remain untouched.
+ */
+export async function recordWorkMirrorDefaultsWithoutBackfill(
+  settingsStore: SettingsStore,
+  nextEmail: unknown,
+  now: Date = new Date(),
+): Promise<void> {
+  const next = normalizeMirrorEmail(nextEmail);
+  await withMirrorStateLock(settingsStore, async () => {
+    await settingsStore.writeInternal?.(WORK_MIRROR_BACKFILL_KEY, JSON.stringify({
+      emailHash: next ? mirrorEmailHash(next) : '',
+      status: 'completed',
+      updatedAt: now.toISOString(),
+      completedAt: now.toISOString(),
+    } satisfies WorkMirrorBackfillState));
+  });
+}
+
+/**
  * Sets Google visibility to `private` (`CLASS:PRIVATE` in the invitation) when the mirror address is added,
  * leaving any visibility the owner already set untouched.
  */

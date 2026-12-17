@@ -11,7 +11,7 @@ const unavailable = 'Conversation summary is unavailable';
 const idSchema = { type: 'string', pattern: '^[1-9][0-9]{0,18}$' };
 const errorResponse = {
   type: 'object',
-  properties: { error: { type: 'string' } },
+  properties: { error: { type: 'string' }, state: { type: 'string' } },
   required: ['error'],
   additionalProperties: false,
 };
@@ -71,15 +71,42 @@ export function registerConversationSummaryRoutes(app: FastifyInstance): void {
     reply.header('Cache-Control', 'private, no-store');
     if (!isOwner(request, app)) return reply.code(403).send({ error: 'Forbidden' });
     const store = app.conversationSummaryStore;
-    if (!store) return reply.code(503).send({ error: unavailable });
+    if (!store) return reply.code(503).send({ error: unavailable, state: 'unavailable' });
     try {
-      const [limit, summary, usedLast24h] = await Promise.all([
-        dailyLimit(app), store.latest(app.ownerObjectId), store.usedSince(app.ownerObjectId),
+      const [limit, summary, usedLast24h, latestHistory] = await Promise.all([
+        dailyLimit(app),
+        store.latest(app.ownerObjectId),
+        store.usedSince(app.ownerObjectId),
+        app.conversationStore
+          ? app.conversationStore.getHistory({ limit: 1, excludeRuntimeTests: true }).catch(() => null)
+          : Promise.resolve(null),
       ]);
-      return { summary, budget: { limit, usedLast24h } };
+      const latestMessage = latestHistory?.messages.at(-1) ?? null;
+      let state: 'empty' | 'current' | 'outdated' = 'empty';
+      let freshnessVerified = true;
+      if (summary) {
+        if (latestHistory === null) {
+          state = 'current';
+          freshnessVerified = false;
+        } else if (latestMessage && BigInt(latestMessage.id) > BigInt(summary.throughMessageId)) {
+          state = 'outdated';
+        } else {
+          state = 'current';
+        }
+      }
+      return {
+        summary,
+        budget: { limit, usedLast24h },
+        state,
+        updatedAt: summary?.createdAt ?? null,
+        latestMessageId: latestMessage?.id ?? null,
+        latestMessageAt: latestMessage ? latestMessage.at.toISOString() : null,
+        freshnessVerified,
+        readOnly: true,
+      };
     } catch {
       request.log.warn('conversation_summary.read_failed');
-      return reply.code(503).send({ error: unavailable });
+      return reply.code(503).send({ error: unavailable, state: 'unavailable' });
     }
   });
 

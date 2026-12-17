@@ -1708,7 +1708,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       const lateUpdate = sessionUpdates(relay.upstreamEvents).at(-1);
       expect(lateUpdate?.session.audio).toBeUndefined();
       expect(lateUpdate?.session.instructions).toContain('Flight SK123 delayed by 20 minutes.');
-      expect(lateUpdate?.session.instructions).toContain('without volunteering private mail, health, financial, or note details aloud');
+      expect(lateUpdate?.session.instructions).toContain('without reciting credentials, secrets, or sensitive identifiers aloud');
 
       // Re-firing with the exact same proactive context does NOT send a duplicate session.update
       const countAfterFirst = sessionUpdates(relay.upstreamEvents).length;

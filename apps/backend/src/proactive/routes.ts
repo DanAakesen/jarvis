@@ -387,6 +387,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
     });
 
     app.get('/proactive/settings', async (request, reply) => {
+      reply.header('Cache-Control', 'private, no-store');
       if (!owner(request, reply)) return;
       return {
         ...responseSettings(await options.store.settings.read()),
@@ -417,6 +418,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
     });
 
     app.patch('/proactive/settings', async (request, reply) => {
+      reply.header('Cache-Control', 'private, no-store');
       if (!owner(request, reply)) return;
       const controller = new AbortController();
       const abortRequest = () => controller.abort();

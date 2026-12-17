@@ -2088,14 +2088,15 @@ describe('work calendar mirror', () => {
       expect(del.statusCode).toBe(204);
       expect(calls.find((c) => c.method === 'DELETE')).toMatchObject({ sendUpdates: 'all' });
 
-      // Clearing workMirrorEmail records the retiring address for cleanup and triggers the background pass.
+      // Clearing workMirrorEmail via PATCH /settings updates defaults only without triggering retroactive
+      // updates, invitations, cleanup passes, or mail for existing events.
       const cleared = await app.inject({
         method: 'PATCH', url: '/settings', headers: owner,
         payload: { settings: { calendar: { workMirrorEmail: '' } } },
       });
       expect(cleared.statusCode).toBe(200);
-      expect(mirrorChanges).toBe(1);
-      expect(internal.get(WORK_MIRROR_CLEANUP_KEY)).toContain(mirrorEmail);
+      expect(mirrorChanges).toBe(0);
+      expect(internal.get(WORK_MIRROR_CLEANUP_KEY)).toBeUndefined();
     } finally {
       await app.close();
     }
