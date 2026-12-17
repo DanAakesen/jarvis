@@ -460,7 +460,6 @@ describe('inbox owner inspect, close, and feedback routes', () => {
       path: 'Inbox/2026-11-10 Work item.md',
       excerpt: 'body A',
       scope: 'work',
-      createdAt: '2026-11-10T08:15:00.000Z',
       lastNudgedAt: '2026-11-12T10:00:00.000Z',
       lastFeedback: 'up',
       lastFeedbackAt: '2026-11-13T11:30:00.000Z',
@@ -503,7 +502,6 @@ describe('inbox owner inspect, close, and feedback routes', () => {
         path: 'Inbox/2026-11-14 Padel night.md',
         excerpt: 'Book a court',
         scope: 'personal',
-        createdAt: '2026-11-14T20:00:00.000Z',
         sha: blobSha(content),
         content: '# Padel night\n\nBook a court\n\n\n<!-- jarvis-inbox:abcdef12 -->\n',
       },
@@ -591,11 +589,12 @@ describe('inbox owner inspect, close, and feedback routes', () => {
     expect(first.json().item).toMatchObject({
       id: 'abcd1234',
       title: 'Dentist',
-      createdAt: '2026-11-14T18:00:00.000Z',
+      date: '2026-11-14',
       lastNudgedAt: '2026-11-14T19:00:00.000Z',
       lastFeedback: 'up',
       lastFeedbackAt: '2026-11-14T21:41:00.000Z',
     });
+    expect(first.json().item).not.toHaveProperty('createdAt');
     expect(first.json().item.content).toContain('thumbs up');
     expect(indexStore!.rows.get('abcd1234')?.lastNudgeItemId).toBeNull();
 
@@ -725,11 +724,12 @@ describe('inbox owner inspect, close, and feedback routes', () => {
     expect(postFailure.statusCode).toBe(200);
     expect(postFailure.json().item).toMatchObject({
       id: 'cafebabe',
-      createdAt: '2026-11-14T18:00:00.000Z',
+      date: '2026-11-14',
       lastNudgedAt: '2026-11-14T19:00:00.000Z',
       lastFeedback: 'up',
       lastFeedbackAt: '2026-11-14T21:41:00.000Z',
     });
+    expect(postFailure.json().item).not.toHaveProperty('createdAt');
   });
 
   it('indexes an unindexed live item on feedback, keeps date/unknown instead of index time, and refuses if closed concurrently', async () => {
@@ -811,7 +811,7 @@ describe('inbox owner inspect, close, and feedback routes', () => {
     expect(undatedDetail.json().item).not.toHaveProperty('createdAt');
     expect(undatedDetail.json().item).not.toHaveProperty('date');
 
-    // Same-day unindexed note also omits createdAt on first feedback while keeping its filename date.
+    // Same-day unindexed note omits createdAt on first feedback AND after same-day re-rating when lastFeedbackAt moves past row.createdAt.
     const liveNote = '# Legacy live\n\nBody\n\n<!-- jarvis-inbox:feedface -->\n';
     files.set('Inbox/2026-11-14 Legacy live.md', liveNote);
     const liveSha = blobSha(liveNote);
@@ -821,11 +821,26 @@ describe('inbox owner inspect, close, and feedback routes', () => {
       payload: { rating: 'up', expectedSha: liveSha },
     });
     expect(ok.statusCode).toBe(200);
-    expect(ok.json().item).toMatchObject({ id: 'feedface', date: '2026-11-14', lastFeedback: 'up' });
+    expect(ok.json().item).toMatchObject({ id: 'feedface', date: '2026-11-14', lastFeedback: 'up', lastFeedbackAt: '2026-11-14T21:41:00.000Z' });
     expect(ok.json().item).not.toHaveProperty('createdAt');
-    expect(indexStore!.rows.get('feedface')).toMatchObject({ lastFeedback: 'up', lastFeedbackAt: at });
+    expect(indexStore!.rows.get('feedface')).toMatchObject({ createdAt: at, lastFeedback: 'up', lastFeedbackAt: at });
 
-    // Genuine new capture preserves its real createdAt across list, detail, feedback, and reload.
+    at = new Date('2026-11-14T22:15:00.000Z');
+    const sameDayRerated = await app.inject({
+      method: 'POST', url: '/inbox/items/feedface/feedback', headers,
+      payload: { rating: 'down', expectedSha: ok.json().item.sha },
+    });
+    expect(sameDayRerated.statusCode).toBe(200);
+    expect(sameDayRerated.json().item).toMatchObject({
+      id: 'feedface', date: '2026-11-14', lastFeedback: 'down', lastFeedbackAt: '2026-11-14T22:15:00.000Z',
+    });
+    expect(sameDayRerated.json().item).not.toHaveProperty('createdAt');
+    const sameDayDetail = await app.inject({ method: 'GET', url: '/inbox/items/feedface', headers });
+    expect(sameDayDetail.json().item).not.toHaveProperty('createdAt');
+    const sameDayList = await app.inject({ method: 'GET', url: '/inbox/items', headers });
+    expect((sameDayList.json().items as Array<Record<string, unknown>>).find((entry) => entry.id === 'feedface')).not.toHaveProperty('createdAt');
+
+    // Capture and rebuilt index rows keep SQL operational createdAt while omitting non-authoritative createdAt from item summaries.
     at = new Date('2026-11-14T18:00:00.000Z');
     const captured = await post('/inbox/capture', {
       captureId: '22222222-2222-4222-8222-222222222222',
@@ -833,11 +848,11 @@ describe('inbox owner inspect, close, and feedback routes', () => {
     }, bearer(credential));
     expect(captured.statusCode).toBe(200);
     const capturedId = (captured.json().saved as Array<{ id: string }>)[0]!.id;
+    expect(indexStore!.rows.get(capturedId)?.createdAt).toEqual(at);
     const capturedDetail = await app.inject({ method: 'GET', url: `/inbox/items/${capturedId}`, headers });
     expect(capturedDetail.statusCode).toBe(200);
-    expect(capturedDetail.json().item).toMatchObject({
-      id: capturedId, date: '2026-11-14', createdAt: '2026-11-14T18:00:00.000Z',
-    });
+    expect(capturedDetail.json().item).toMatchObject({ id: capturedId, date: '2026-11-14' });
+    expect(capturedDetail.json().item).not.toHaveProperty('createdAt');
 
     at = new Date('2026-11-14T21:41:00.000Z');
     const capturedRated = await app.inject({
@@ -848,14 +863,16 @@ describe('inbox owner inspect, close, and feedback routes', () => {
     expect(capturedRated.json().item).toMatchObject({
       id: capturedId,
       date: '2026-11-14',
-      createdAt: '2026-11-14T18:00:00.000Z',
       lastFeedback: 'up',
       lastFeedbackAt: '2026-11-14T21:41:00.000Z',
     });
+    expect(capturedRated.json().item).not.toHaveProperty('createdAt');
     const reloaded = await app.inject({ method: 'GET', url: '/inbox/items', headers });
-    expect((reloaded.json().items as Array<Record<string, unknown>>).find((entry) => entry.id === capturedId)).toMatchObject({
-      id: capturedId, date: '2026-11-14', createdAt: '2026-11-14T18:00:00.000Z', lastFeedback: 'up',
+    const reloadedCaptured = (reloaded.json().items as Array<Record<string, unknown>>).find((entry) => entry.id === capturedId);
+    expect(reloadedCaptured).toMatchObject({
+      id: capturedId, date: '2026-11-14', lastFeedback: 'up', lastFeedbackAt: '2026-11-14T21:41:00.000Z',
     });
+    expect(reloadedCaptured).not.toHaveProperty('createdAt');
 
     // If an unindexed note is closed in Vault between write and index insert, it must not leave a stale live index row.
     const racedNote = '# Legacy raced\n\nBody\n\n<!-- jarvis-inbox:baddcafe -->\n';

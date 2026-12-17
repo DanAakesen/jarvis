@@ -344,7 +344,6 @@ export function createInboxRoutes(options: {
         }
         const row = await bestEffort(() => options.index!.get(finalItem.id, signal), request);
         const summaryRow = row ?? {
-          createdAt: existing?.createdAt ?? null,
           lastNudgedAt: existing?.lastNudgedAt ?? null,
           lastFeedback: rating,
           lastFeedbackAt: at,
