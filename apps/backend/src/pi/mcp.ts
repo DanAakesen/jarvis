@@ -132,7 +132,7 @@ function recordWriteOutcome(grant: PiTurnGrant, entry: PiTurnWriteOutcome): void
 }
 
 function classifyWriteOutcome(
-  tool: RegisteredTool,
+  tool: Pick<RegisteredTool, 'name' | 'receipt'>,
   effect: 'read' | 'action' | 'unclassified',
   outcome: 'ok' | 'refused' | 'error',
   args: Record<string, unknown>,
@@ -164,7 +164,10 @@ function classifyWriteOutcome(
     return { changed: false, outcomeUnknown: false };
   }
   // Only the tool's own positive signal counts as a change; any other successful object may or may not have written.
-  const positive = result.changed === true || result.updated === true || result.saved === true || result.created === true ||
+  // update_profile has none of the generic markers: its result lists the sections it stored and the owner message it cited.
+  const profileSaved = tool.name === 'update_profile' && Array.isArray(result.updated) && result.updated.length > 0 &&
+    typeof result.sourceMessageId === 'string';
+  const positive = result.changed === true || result.updated === true || result.saved === true || result.created === true || profileSaved ||
     (typeof result.commit === 'string' && result.commit.length > 0) || category === 'done_with_proof';
   return positive ? { changed: true, outcomeUnknown: false } : { changed: false, outcomeUnknown: true };
 }
@@ -178,11 +181,39 @@ export function writeReceiptIdentity(
   args: Record<string, unknown>,
   outcome: 'ok' | 'refused' | 'error',
   result?: unknown,
-): Pick<PiTurnWriteOutcome, 'targetIds' | 'contentDigests'> {
+): Pick<PiTurnWriteOutcome, 'targetIds' | 'attemptedTargetIds' | 'contentDigests'> {
   const persisted = persistedDraftWrite(tool, args, outcome, result);
   if (persisted) return persisted;
   const targetIds = extractTargetIds(args, result);
   return targetIds ? { targetIds } : {};
+}
+
+/**
+ * The write receipt of one call as the MCP door records it: the tool's own classification of its result plus the target and
+ * text the tool persisted (or, for a call that did not succeed, the record it aimed at).
+ */
+export function observedWriteOutcome(
+  tool: Pick<RegisteredTool, 'name' | 'receipt'>,
+  effect: 'read' | 'action' | 'unclassified',
+  outcome: 'ok' | 'refused' | 'error',
+  args: Record<string, unknown>,
+  result: unknown,
+  outcomeUnknown: boolean,
+): PiTurnWriteOutcome {
+  const classified = classifyWriteOutcome(tool, effect, outcome, args, result, outcomeUnknown);
+  const operation = extractToolOperation(args);
+  const identity = writeReceiptIdentity(tool.name, args, outcome, result);
+  return {
+    tool: tool.name,
+    effect,
+    outcome,
+    changed: classified.changed,
+    ...(classified.outcomeUnknown ? { outcomeUnknown: true } : {}),
+    ...(operation ? { operation } : {}),
+    ...(identity.targetIds ? { targetIds: identity.targetIds } : {}),
+    ...(identity.attemptedTargetIds ? { attemptedTargetIds: identity.attemptedTargetIds } : {}),
+    ...(identity.contentDigests ? { contentDigests: identity.contentDigests } : {}),
+  };
 }
 
 const searchedFor = (where: string) => (args: Record<string, unknown>) =>
@@ -900,17 +931,7 @@ export function createPiMcpRoutes(options: {
       const failed = (mayHaveRun: boolean, actionReceiptId?: string): PiToolAnswer => {
         grant.results.push({ tool: tool.name, outcome: 'error' });
         const unknown = mayHaveRun && effect === 'action';
-        const operation = extractToolOperation(input.arguments);
-        const identity = writeReceiptIdentity(tool.name, input.arguments, 'error');
-        recordWriteOutcome(grant, {
-          tool: tool.name,
-          effect,
-          outcome: 'error',
-          changed: false,
-          ...(unknown ? { outcomeUnknown: true } : {}),
-          ...(operation ? { operation } : {}),
-          ...identity,
-        });
+        recordWriteOutcome(grant, observedWriteOutcome(tool, effect, 'error', input.arguments, undefined, unknown));
         return {
           outcome: 'error', isError: true, truncated: false, ...(unknown ? { outcomeUnknown: true } : {}),
           text: JSON.stringify({
@@ -987,19 +1008,7 @@ export function createPiMcpRoutes(options: {
           const outcomeUnknown = outcome === 'error' && typeof parsed.result === 'object' && parsed.result !== null &&
             (parsed.result as { outcomeUnknown?: unknown }).outcomeUnknown === true;
           grant.results.push({ tool: tool.name, outcome });
-          const classified = classifyWriteOutcome(tool, effect, outcome, input.arguments, parsed.result, outcomeUnknown);
-          const operation = extractToolOperation(input.arguments);
-          const identity = writeReceiptIdentity(tool.name, input.arguments, outcome, parsed.result);
-          recordWriteOutcome(grant, {
-            tool: tool.name,
-            effect,
-            outcome,
-            changed: classified.changed,
-            ...(classified.outcomeUnknown ? { outcomeUnknown: true } : {}),
-            ...(operation ? { operation } : {}),
-            ...(identity.targetIds ? { targetIds: identity.targetIds } : {}),
-            ...(identity.contentDigests ? { contentDigests: identity.contentDigests } : {}),
-          });
+          recordWriteOutcome(grant, observedWriteOutcome(tool, effect, outcome, input.arguments, parsed.result, outcomeUnknown));
           if (outcome === 'ok' && effect === 'action') grant.actions.count += 1;
           // A background wake reports a durable change even if the model later fails, but only on the tool's own positive signal:
           // a refusal, a conflict, a pending approval, a replay or an idempotent no-op changed nothing and leaves no receipt, an

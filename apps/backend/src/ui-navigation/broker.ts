@@ -89,7 +89,12 @@ function receiptMatchesDraftWrite(
   const binding = draftWriteBinding(field, receipt.tool);
   if (!binding) return false;
   if (binding.operations && (!receipt.operation || !binding.operations.includes(receipt.operation))) return false;
-  return anyTarget || matchesStagedTargetRef(targetRef, receipt.targetIds);
+  if (anyTarget) return true;
+  // A confirmed identity is never replaced by the requested one; only a call that did not succeed is described by what it aimed at.
+  const ids = receipt.targetIds ?? (receipt.outcome === 'ok' ? undefined : receipt.attemptedTargetIds);
+  // A call that may have written but names no record cannot be ruled out as a write to the staged one.
+  if (ids === undefined && receipt.outcomeUnknown === true) return true;
+  return matchesStagedTargetRef(targetRef, ids);
 }
 
 /** The reviewed text must be in an argument this tool persists for this field, not merely anywhere in the call. */

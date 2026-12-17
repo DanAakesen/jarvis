@@ -61,8 +61,13 @@ function contentVariants(key: string, value: string, into: Record<string, string
 }
 
 interface PersistedWrite {
-  /** The one record the write changed. Undefined when the tool did not report it, which matches no staged target. */
+  /** The one record the write changed, as the tool's own success result reports it. Undefined when it did not, which matches no staged target. */
   readonly target?: unknown;
+  /**
+   * The record a refused, failed or unanswered call was aimed at, from the arguments. It can describe a write that may have
+   * happened, never a confirmed one. Left out when the arguments do not name the record the tool would really change.
+   */
+  readonly attempted?: unknown;
   /** The text the tool stored, keyed by the content names of its binding. */
   readonly content: Readonly<Record<string, unknown>>;
 }
@@ -88,7 +93,8 @@ const PERSISTED_WRITES: Readonly<Record<string, (args: Record<string, unknown>, 
   memory_remember: (a, r) => ({ target: r?.id, content: { content: a.content } }),
   // A correction changes the memory it names in place; any other id, or a key that looks like one, is not that memory.
   memory_correct: (a, r) => ({
-    target: r ? (idText(r.id) !== undefined && idText(r.id) === idText(a.memoryId) ? r.id : undefined) : a.memoryId,
+    target: r && idText(r.id) !== undefined && idText(r.id) === idText(a.memoryId) ? r.id : undefined,
+    attempted: a.memoryId,
     content: { content: a.content },
   }),
   // The profile has no record id; each text counts only if the result lists its section as updated.
@@ -99,7 +105,8 @@ const PERSISTED_WRITES: Readonly<Record<string, (args: Record<string, unknown>, 
       soul: !r || updated?.includes('Soul') ? a.soul : undefined,
     } };
   },
-  vault_write: (a, r) => ({ target: r ? r.path : a.path, content: { content: a.content, append: a.append } }),
+  vault_write: (a, r) => ({ target: r?.path, attempted: a.path, content: { content: a.content, append: a.append } }),
+  // A new task has no id until the write reports it, and an edit names its task by path, line and text, not by id.
   vault_task_create: (a, r) => ({ target: r?.id, content: r ? { text: r.text, notes: r.notes } : { text: a.text, notes: a.notes } }),
   // A schedule-only edit resends the existing text, so the stored text is the truth, not newText.
   vault_task_edit: (a, r) => ({ target: r?.id, content: r ? { newText: r.text, notes: r.notes } : { newText: a.newText, notes: a.notes } }),
@@ -108,23 +115,32 @@ const PERSISTED_WRITES: Readonly<Record<string, (args: Record<string, unknown>, 
     target: r?.eventId,
     content: r?.resumed === true ? {} : { subject: a.subject, location: a.location, description: a.description },
   }),
-  // eventId in the result is the event actually patched: a series edit of one occurrence patches its master.
-  calendar_update_event: (a, r) => ({ target: r?.eventId, content: { title: a.title, location: a.location, description: a.description } }),
+  // eventId in the result is the event actually patched: a series edit of one occurrence patches its master, so for that
+  // scope the requested id does not say which event an unanswered call may have changed.
+  calendar_update_event: (a, r) => ({
+    target: r?.eventId,
+    ...(a.scope === 'series' ? {} : { attempted: a.eventId }),
+    content: { title: a.title, location: a.location, description: a.description },
+  }),
   // Only creating stores a title, and it stores the named task's own text; update and snooze move the schedule.
   owner_reminders: (_a, r) => {
     const reminder = asRecord(r?.reminder);
     return { target: reminder?.id, content: { task: reminder?.task } };
   },
   update_project: (a, r) => ({
-    target: r ? (idText(r.id) !== undefined && idText(r.id) === idText(a.projectId) ? r.id : undefined) : a.projectId,
+    target: r && idText(r.id) !== undefined && idText(r.id) === idText(a.projectId) ? r.id : undefined,
+    attempted: a.projectId,
     content: { merge_rules: a.merge_rules },
   }),
-  mail_update_draft: (a) => ({ target: a.draftId, content: { body: a.body } }),
-  mail_draft_reply: (a) => ({ target: a.messageId, content: { replyBody: a.replyBody } }),
+  mail_update_draft: (a) => ({ target: a.draftId, attempted: a.draftId, content: { body: a.body } }),
+  mail_draft_reply: (a) => ({ target: a.messageId, attempted: a.messageId, content: { replyBody: a.replyBody } }),
 };
 
 export interface PersistedDraftWrite {
+  /** Confirmed identity: only from a successful result. */
   readonly targetIds?: readonly string[];
+  /** Requested identity of a call that did not succeed; may be absent when the arguments do not name the real target. */
+  readonly attemptedTargetIds?: readonly string[];
   readonly contentDigests?: Readonly<Record<string, string>>;
 }
 
@@ -141,13 +157,15 @@ export function persistedDraftWrite(
   const extract = Object.hasOwn(PERSISTED_WRITES, tool) ? PERSISTED_WRITES[tool] : undefined;
   if (!extract) return undefined;
   const persisted = extract(args, outcome === 'ok' ? asRecord(result) ?? {} : undefined);
-  const target = idText(persisted.target);
+  const target = idText(outcome === 'ok' ? persisted.target : undefined);
+  const attempted = idText(outcome === 'ok' ? undefined : persisted.attempted);
   const digests: Record<string, string> = {};
   for (const [key, value] of Object.entries(persisted.content)) {
     if (typeof value === 'string') contentVariants(key, value, digests);
   }
   return {
     ...(target ? { targetIds: [target] } : {}),
+    ...(attempted ? { attemptedTargetIds: [attempted] } : {}),
     ...(Object.keys(digests).length > 0 ? { contentDigests: digests } : {}),
   };
 }

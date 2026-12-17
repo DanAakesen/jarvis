@@ -26,7 +26,9 @@ import { ToolRefusal } from '../core/tool-registry.js';
 import { createLogger } from '../logging.js';
 import type { PiVoiceAgent } from '../voice/pi-voice.js';
 import type { PiTurnWriteOutcome } from '../pi/turns.js';
-import { writeReceiptIdentity } from '../pi/mcp.js';
+import { observedWriteOutcome, writeReceiptIdentity } from '../pi/mcp.js';
+import { createGoogleModule } from '../google/tools.js';
+import { factoryTools } from '../factory/tools.js';
 import {
   buildRealtimeSessionUpdate,
   VOICE_TOOL_ASK_JARVIS,
@@ -2483,7 +2485,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
 
     it('commits a draft save only when the tool reports the staged record and the stored text, from real tool result shapes (#2611 R1)', async () => {
       const norm = (text: string) => createHash('sha256').update(text).digest('hex');
-      const stageField = async (field: 'priority_text' | 'calendar_title' | 'reminder_title' | 'task_title' | 'factory_merge_rules', targetRef: string, text: string) => {
+      const stageField = async (field: 'priority_text' | 'calendar_title' | 'calendar_location' | 'reminder_title' | 'task_title' | 'reply_draft' | 'factory_merge_rules', targetRef: string | undefined, text: string) => {
         const name = `sess-r1b-${randomUUID()}`;
         const broker = new UiNavigationBroker({ now: () => 1_797_321_600_000 });
         const frames: UiNavigationTransportEvent[] = [];
@@ -2493,11 +2495,11 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
         const token = reg.session.bindingToken;
         broker.publishContext(OWNER_ID, makeSnapshot({
           sessionId: name, sequence: 1, editableFields: [field],
-          draftState: { field, targetRef, revision: 'draft_rev_0001', hasUnsavedEdits: true, canUndo: false, charCount: 12 },
+          draftState: { field, ...(targetRef ? { targetRef } : {}), revision: 'draft_rev_0001', hasUnsavedEdits: true, canUndo: false, charCount: 12 },
         }), token);
         const pending = broker.dispatchCommand(OWNER_ID, {
           sessionId: name, turnId: `${name}-stage`, action: 'fill_draft',
-          draft: { field, targetRef, text, mode: 'stage_only', preserveUnsavedEdits: true, undoable: true, expectedDraftRevision: 'draft_rev_0001' },
+          draft: { field, ...(targetRef ? { targetRef } : {}), text, mode: 'stage_only', preserveUnsavedEdits: true, undoable: true, expectedDraftRevision: 'draft_rev_0001' },
         });
         const cmd = (frames[0] as { kind: 'command'; command: UiNavigationCommand }).command;
         broker.acknowledgeReceipt(OWNER_ID, {
@@ -2507,15 +2509,18 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
         await pending;
         const prep = broker.preparePiDraftSave(OWNER_ID, name, { turnId: `${name}-save`, bindingToken: token });
         if (prep.status !== 'ready_for_pi') throw new Error(prep.reason);
-        return { broker, name, commitToken: prep.commitToken };
+        return { broker, name, binding: token, commitToken: prep.commitToken };
       };
-      /** The receipt the PI door records for a call: the real identity extraction plus the tool's own changed signal. */
-      const receipt = (tool: string, args: Record<string, unknown>, result: Record<string, unknown>, operation?: string): PiTurnWriteOutcome => ({
-        tool, effect: 'action', outcome: 'ok', changed: true, ...(operation ? { operation } : {}),
-        ...writeReceiptIdentity(tool, args, 'ok', result),
-      });
+      // The real classification and identity extraction of the MCP door, with each tool's own receipt where it declares one.
+      const googleTools = createGoogleModule({} as never, { timeZone: 'Europe/Copenhagen' }).tools;
+      const toolFor = (name: string) =>
+        googleTools.find((tool) => tool.name === name) ?? factoryTools.find((tool) => tool.name === name) ?? { name };
+      type How = 'ok' | 'unknown' | 'failed';
+      const observe = (tool: string, args: Record<string, unknown>, how: How, result?: Record<string, unknown>): PiTurnWriteOutcome =>
+        observedWriteOutcome(toolFor(tool), 'action', how === 'ok' ? 'ok' : 'error', args, how === 'ok' ? result : undefined, how === 'unknown');
+      const receipt = (tool: string, args: Record<string, unknown>, result: Record<string, unknown>) => observe(tool, args, 'ok', result);
       const settle = async (
-        field: Parameters<typeof stageField>[0], targetRef: string, text: string, written: PiTurnWriteOutcome,
+        field: Parameters<typeof stageField>[0], targetRef: string | undefined, text: string, written: PiTurnWriteOutcome,
       ) => {
         const { broker, name, commitToken } = await stageField(field, targetRef, text);
         const outcome = broker.settlePiDraftSaveFromReceipts(commitToken, [written], { turnCompleted: true });
@@ -2548,15 +2553,15 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       // A schedule-only reminder update stores no title, even when the named task differs only in capitalization.
       const moved = { operation: 'update', updated: true, reminder: { id: 'rem_7', task: 'call mom', fireAt: '2026-12-20T08:00:00.000Z' } };
       expect(await settle('reminder_title', 'rem_7', 'Call Mom',
-        receipt('owner_reminders', { operation: 'update', task: 'Call Mom', id: 'rem_7', fireAt: '2026-12-20T09:00:00' }, moved, 'update'))).toEqual({ outcome: 'not_saved', state: 'staged', text: 'Call Mom' });
+        receipt('owner_reminders', { operation: 'update', task: 'Call Mom', id: 'rem_7', fireAt: '2026-12-20T09:00:00' }, moved))).toEqual({ outcome: 'not_saved', state: 'staged', text: 'Call Mom' });
       expect((await settle('reminder_title', 'rem_7', 'Call Mom',
-        receipt('owner_reminders', { operation: 'snooze', task: 'Call Mom', id: 'rem_7', fireAt: '2026-12-20T09:00:00' }, { ...moved, operation: 'snooze' }, 'snooze'))).outcome).not.toBe('committed');
+        receipt('owner_reminders', { operation: 'snooze', task: 'Call Mom', id: 'rem_7', fireAt: '2026-12-20T09:00:00' }, { ...moved, operation: 'snooze' }))).outcome).not.toBe('committed');
       // Creating one stores the task's own text: it saves a title that matches it and not one that differs in case.
       const created = (task: string) => ({ operation: 'create', created: true, reminder: { id: 'rem_7', task } });
       expect(await settle('reminder_title', 'rem_7', 'Call Mom',
-        receipt('owner_reminders', { operation: 'create', task: 'call mom' }, created('Call Mom'), 'create'))).toEqual(cleared);
+        receipt('owner_reminders', { operation: 'create', task: 'call mom' }, created('Call Mom')))).toEqual(cleared);
       expect((await settle('reminder_title', 'rem_7', 'Call Mom',
-        receipt('owner_reminders', { operation: 'create', task: 'Call Mom' }, created('call mom'), 'create'))).outcome).not.toBe('committed');
+        receipt('owner_reminders', { operation: 'create', task: 'Call Mom' }, created('call mom')))).outcome).not.toBe('committed');
 
       // A task edit saves the title the task now carries, not the newText that was sent.
       const edited = (text: string) => ({ id: 'task_5', path: 'Personal/tasks.md', text, commit: 'abc123' });
@@ -2576,6 +2581,98 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
         .toEqual({ aboutMe: norm('A') });
       expect(writeReceiptIdentity('calendar_create_event', { subject: 'S' }, 'ok', { status: 'completed', resumed: true, eventId: 'e1' }))
         .toEqual({ targetIds: ['e1'] });
+
+      // An after-dispatch timeout carries only the request: the call may have patched the staged record, so it is neither a
+      // save nor a failure that allows a blind retry. A known pre-write failure stays retryable.
+      const retryStatus = async (staged: Awaited<ReturnType<typeof stageField>>) =>
+        staged.broker.preparePiDraftSave(OWNER_ID, staged.name, { turnId: `again-${randomUUID()}`, bindingToken: staged.binding }).status;
+      const settleBoth = async (
+        field: Parameters<typeof stageField>[0], targetRef: string | undefined, text: string, written: PiTurnWriteOutcome,
+      ) => {
+        const staged = await stageField(field, targetRef, text);
+        const outcome = staged.broker.settlePiDraftSaveFromReceipts(staged.commitToken, [written], { turnCompleted: true });
+        return { outcome, text: staged.broker.getBoundSession(OWNER_ID, staged.name)?.stagedDraft?.text, retry: await retryStatus(staged) };
+      };
+      const blocked = (text: string) => ({ outcome: 'uncertain', text, retry: 'duplicate_write_blocked' });
+      const retryable = (text: string, outcome = 'not_saved') => ({ outcome, text, retry: 'ready_for_pi' });
+      const instanceArgs = { eventId: 'weekly-instance', title: 'Edited', scope: 'instance' };
+      const timeout = (tool: string, args: Record<string, unknown>) => observe(tool, args, 'unknown');
+      const failedBefore = (tool: string, args: Record<string, unknown>) => observe(tool, args, 'failed');
+      expect(timeout('calendar_update_event', instanceArgs)).toMatchObject({ outcome: 'error', changed: false, outcomeUnknown: true });
+      expect(timeout('calendar_update_event', instanceArgs).targetIds).toBeUndefined();
+
+      // Google calendar: the occurrence itself, a series edit that patched an unknown master, and another event.
+      expect(await settleBoth('calendar_title', 'weekly-instance', 'Edited', timeout('calendar_update_event', instanceArgs)))
+        .toEqual(blocked('Edited'));
+      expect(await settleBoth('calendar_title', 'weekly-instance', 'Edited', timeout('calendar_update_event', { ...instanceArgs, scope: 'series' })))
+        .toEqual(blocked('Edited'));
+      expect(await settleBoth('calendar_title', 'weekly-instance', 'Edited', timeout('calendar_update_event', { ...instanceArgs, eventId: 'other' })))
+        .toEqual(retryable('Edited'));
+      expect(await settleBoth('calendar_title', 'weekly-instance', 'Edited', failedBefore('calendar_update_event', instanceArgs)))
+        .toEqual(retryable('Edited', 'failed_before_write'));
+      expect(await settleBoth('calendar_title', 'weekly-instance', 'Edited', failedBefore('calendar_update_event', { ...instanceArgs, scope: 'series' })))
+        .toEqual(retryable('Edited'));
+      // The unanswered call names this event whatever field it changed, so a location draft for it stays uncertain too.
+      expect(await settleBoth('calendar_location', 'weekly-instance', 'Room 2', timeout('calendar_update_event', instanceArgs)))
+        .toEqual(blocked('Room 2'));
+      // A confirmed write to the master does not fall back to the requested id: the occurrence draft is not shown saved.
+      expect(await settleBoth('calendar_title', 'weekly-instance', 'Edited',
+        receipt('calendar_update_event', { ...instanceArgs, scope: 'series' }, { status: 'completed', eventId: 'weekly', event: 'S', changes: ['title'] })))
+        .toEqual(blocked('Edited'));
+
+      // Creations name nothing until the write reports it, so an unanswered one may have made the staged record.
+      expect(await settleBoth('calendar_title', undefined, 'Lunch', timeout('calendar_create_event', { subject: 'Lunch' }))).toEqual(blocked('Lunch'));
+      expect(await settleBoth('calendar_title', undefined, 'Lunch', failedBefore('calendar_create_event', { subject: 'Lunch' }))).toEqual(retryable('Lunch', 'failed_before_write'));
+      expect(await settleBoth('priority_text', '5', 'Likes tea', timeout('memory_remember', { content: 'Likes tea' }))).toEqual(blocked('Likes tea'));
+      expect(await settleBoth('task_title', 'task_5', 'Buy Milk', timeout('vault_task_create', { text: 'Buy Milk' }))).toEqual(blocked('Buy Milk'));
+      expect(await settleBoth('reminder_title', 'rem_7', 'Call Mom', timeout('owner_reminders', { operation: 'create', task: 'Call Mom' })))
+        .toEqual(blocked('Call Mom'));
+      // The task edit names its task by path, line and text: no id is known when it does not answer.
+      const editArgs = { newText: 'Buy Milk', path: 'Personal/tasks.md', line: 4, text: 'Buy milk', version: 'v1' };
+      expect(await settleBoth('task_title', 'task_5', 'Buy Milk', timeout('vault_task_edit', editArgs))).toEqual(blocked('Buy Milk'));
+      expect(await settleBoth('task_title', 'task_5', 'Buy Milk', failedBefore('vault_task_edit', editArgs))).toEqual(retryable('Buy Milk'));
+
+      // Tools that name their record keep the attempted id apart: the same record is uncertain, another one is unrelated.
+      expect(await settleBoth('priority_text', '2', 'Fresh', timeout('memory_correct', { memoryId: '2', content: 'Fresh' }))).toEqual(blocked('Fresh'));
+      expect(await settleBoth('priority_text', '1', 'Fresh', timeout('memory_correct', { memoryId: '2', content: 'Fresh' }))).toEqual(retryable('Fresh'));
+      expect(await settleBoth('factory_merge_rules', '12', 'Squash only', timeout('update_project', { projectId: '12', merge_rules: 'Squash only' })))
+        .toEqual(blocked('Squash only'));
+      expect(await settleBoth('factory_merge_rules', '12', 'Squash only', timeout('update_project', { projectId: '13', merge_rules: 'Squash only' })))
+        .toEqual(retryable('Squash only'));
+      expect(await settleBoth('factory_merge_rules', '12', 'Squash only', failedBefore('update_project', { projectId: '12', merge_rules: 'Squash only' })))
+        .toEqual(retryable('Squash only', 'failed_before_write'));
+      expect(await settleBoth('priority_text', 'a.md', 'Body', timeout('vault_write', { path: 'a.md', content: 'Body' }))).toEqual(blocked('Body'));
+      expect(await settleBoth('priority_text', 'a.md', 'Body', timeout('vault_write', { path: 'b.md', content: 'Body' }))).toEqual(retryable('Body'));
+      expect(await settleBoth('reply_draft', 'draft_9', 'Thanks', timeout('mail_update_draft', { draftId: 'draft_9', body: 'Thanks' }))).toEqual(blocked('Thanks'));
+      expect(await settleBoth('reply_draft', 'draft_9', 'Thanks', timeout('mail_update_draft', { draftId: 'draft_1', body: 'Thanks' }))).toEqual(retryable('Thanks'));
+
+      // Schedule-only reminder edits and unrelated tools never make a title draft uncertain, even when they time out.
+      expect(await settleBoth('reminder_title', 'rem_7', 'Call Mom', timeout('owner_reminders', { operation: 'update', task: 'Call Mom', id: 'rem_7' })))
+        .toEqual(retryable('Call Mom'));
+      expect(await settleBoth('reminder_title', 'rem_7', 'Call Mom', timeout('owner_reminders', { operation: 'snooze', task: 'Call Mom', id: 'rem_7' })))
+        .toEqual(retryable('Call Mom'));
+      expect(await settleBoth('calendar_title', 'weekly-instance', 'Edited', timeout('calendar_move_event', { eventId: 'weekly-instance' })))
+        .toEqual(retryable('Edited'));
+      expect(await settleBoth('calendar_title', 'weekly-instance', 'Edited', timeout('mail_send', { to: 'a@b.c' }))).toEqual(retryable('Edited'));
+
+      // A confirmed write still commits and is then not retried; a result the tool could not confirm does not.
+      const okUpdate = receipt('calendar_update_event', instanceArgs, { status: 'completed', eventId: 'weekly-instance', event: 'S', changes: ['title'] });
+      expect(okUpdate).toMatchObject({ outcome: 'ok', changed: true, targetIds: ['weekly-instance'] });
+      expect(await settleBoth('calendar_title', 'weekly-instance', 'Edited', okUpdate))
+        .toEqual({ outcome: 'committed', text: '', retry: 'duplicate_write_blocked' });
+
+      // update_profile: only a result that lists the staged text's section and the source message confirms the save.
+      const profileArgs = { aboutMe: 'I like tea', soul: 'Calm' };
+      const profileOk = (updated: string[]) => receipt('update_profile', profileArgs, { updated, sourceMessageId: 'msg_1' });
+      expect(profileOk(['About me'])).toMatchObject({ outcome: 'ok', changed: true, contentDigests: { aboutMe: norm('I like tea') } });
+      expect(await settle('priority_text', undefined, 'I like tea', profileOk(['About me']))).toEqual(cleared);
+      expect(await settle('priority_text', undefined, 'Calm', profileOk(['Soul']))).toEqual(cleared);
+      expect((await settle('priority_text', undefined, 'I like tea', profileOk(['Soul']))).outcome).not.toBe('committed');
+      expect((await settle('priority_text', undefined, 'I like tea', profileOk(['Morning questions']))).outcome).not.toBe('committed');
+      expect((await settle('priority_text', undefined, 'I like tea', receipt('update_profile', profileArgs, { updated: ['About me'] }))).outcome)
+        .not.toBe('committed');
+      expect(await settleBoth('priority_text', undefined, 'I like tea', timeout('update_profile', profileArgs))).toEqual(blocked('I like tea'));
+      expect(await settleBoth('priority_text', undefined, 'I like tea', failedBefore('update_profile', profileArgs))).toEqual(retryable('I like tea', 'failed_before_write'));
     });
 
     it('settles an old draft write only against its own session generation and staging, never a replacement staged at the same revision (#2611 R2)', async () => {
