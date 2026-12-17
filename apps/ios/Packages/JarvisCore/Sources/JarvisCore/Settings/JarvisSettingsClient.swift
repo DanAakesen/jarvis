@@ -818,6 +818,10 @@ public struct JarvisSettingsClient: Sendable {
                 idempotent: idempotent,
                 additionalSuccessStatuses: additionalSuccessStatuses
             )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
         } catch {
             throw Self.map(error)
         }
@@ -875,6 +879,10 @@ public struct JarvisSettingsClient: Sendable {
                 idempotent: idempotent,
                 additionalSuccessStatuses: [202, 204]
             )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
         } catch {
             throw Self.map(error)
         }
@@ -885,6 +893,7 @@ public struct JarvisSettingsClient: Sendable {
         switch error {
         case .signInRequired: return .signInRequired
         case .notOwner: return .notOwner
+        case .rateLimited: return .httpStatus(429)
         case .serviceUnavailable: return .unavailable
         case .networkFailure: return .offline
         case .timedOut: return .timedOut

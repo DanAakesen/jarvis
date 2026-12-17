@@ -97,8 +97,8 @@ struct JarvisSettingsPiPanel: View {
     @ViewBuilder
     private func loadedContent(_ saved: JarvisPiSettingsResponse) -> some View {
         JarvisSettingsRow(
-            title: copy(.piVerifiedAssignment),
-            note: copy(.piVerifiedNote),
+            title: copy(model.isShowingLastKnownAssignment ? .piLastKnownAssignment : .piVerifiedAssignment),
+            note: copy(model.isShowingLastKnownAssignment ? .piLastKnownNote : .piVerifiedNote),
             showsDivider: false
         ) {
             Text("\(saved.model) · \(effortTitle(saved.reasoningEffort))")
@@ -190,7 +190,7 @@ struct JarvisSettingsPiPanel: View {
                 .disabled(!canExplicitlySave)
                 .accessibilityIdentifier("settings.pi.save")
 
-                if model.hasStagedChanges && !model.isSaving {
+                if model.hasStagedChanges && !model.isSaving && !model.needsRefresh && !effectiveReadOnly {
                     Button(JarvisSettingsCopy.reset) {
                         model.discardStagedChanges()
                     }
@@ -219,6 +219,17 @@ struct JarvisSettingsPiPanel: View {
             return (.caution, copy(.readOnly))
         }
         switch model.saveOutcome {
+        case .conflictRefreshFailed:
+            return (.critical, copy(.piConflictRefreshFailed))
+        case .unknownEffectUnverified:
+            return (.critical, copy(.piUnknownEffectUnverified))
+        default:
+            break
+        }
+        if model.refreshError != nil {
+            return (.caution, copy(.piRefreshFailed))
+        }
+        switch model.saveOutcome {
         case .saved(let date):
             let time = date.formatted(date: .omitted, time: .shortened)
             return (.positive, "\(copy(.saved)) · \(time)")
@@ -241,9 +252,6 @@ struct JarvisSettingsPiPanel: View {
         case .readOnly:
             return (.caution, copy(.readOnly))
         case .none:
-            if model.refreshError != nil {
-                return (.caution, copy(.piRefreshFailed))
-            }
             if model.hasStagedChanges {
                 return (.caution, copy(.piStagedHint))
             }
@@ -257,7 +265,7 @@ struct JarvisSettingsPiPanel: View {
         }
         switch error {
         case .offline: return copy(.offline)
-        case .timedOut, .unavailable: return copy(.unavailable)
+        case .timedOut, .unavailable, .httpStatus(429): return copy(.unavailable)
         case .signInRequired, .notOwner: return copy(.notOwner)
         default: return copy(.loadFailed)
         }

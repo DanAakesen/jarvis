@@ -201,6 +201,8 @@ public enum JarvisSettingsLocalizationKey: String, CaseIterable, Hashable, Senda
     case piSectionNote = "settings.pi.note"
     case piVerifiedAssignment = "settings.pi.verified"
     case piVerifiedNote = "settings.pi.verifiedNote"
+    case piLastKnownAssignment = "settings.pi.lastKnown"
+    case piLastKnownNote = "settings.pi.lastKnownNote"
     case piModel = "settings.pi.model"
     case piReasoning = "settings.pi.reasoning"
     case piReasoningNote = "settings.pi.reasoningNote"

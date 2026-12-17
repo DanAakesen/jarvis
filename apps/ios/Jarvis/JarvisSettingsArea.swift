@@ -281,7 +281,7 @@ struct JarvisSettingsArea: View {
         case .models:
             [
                 .init(id: "models", title: JarvisSettingsCopy.groupModels, note: JarvisSettingsCopy.modelsNote,
-                      value: model.string("jarvis.model"), action: .page(.models)),
+                      action: .page(.models)),
                 .init(id: "limits", title: JarvisSettingsCopy.limits, note: JarvisSettingsCopy.limitsNote,
                       action: .page(.limits), needsSettings: true),
             ]

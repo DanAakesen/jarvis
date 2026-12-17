@@ -87,6 +87,10 @@ public enum JarvisPiSettingsLogic {
         }
     }
 
+    public static func isCancellation(_ error: Error) -> Bool {
+        error is CancellationError || (error as? URLError)?.code == .cancelled
+    }
+
     public static func normalizeError(_ error: Error) -> JarvisSettingsClientError {
         if let settingsError = error as? JarvisSettingsClientError {
             return settingsError
@@ -95,6 +99,7 @@ public enum JarvisPiSettingsLogic {
             switch clientError {
             case .signInRequired: return .signInRequired
             case .notOwner: return .notOwner
+            case .rateLimited: return .httpStatus(429)
             case .serviceUnavailable: return .unavailable
             case .networkFailure: return .offline
             case .timedOut: return .timedOut
@@ -129,24 +134,10 @@ public enum JarvisPiSettingsLogic {
         }
     }
 
-    /// On `GET /settings/pi`, 404/405/501 or non-contract payloads (HTML/empty/malformed) mean the backend does not
-    /// serve the PI settings route yet.
-    public static func isUnsupportedOnLoad(_ error: JarvisSettingsClientError) -> Bool {
-        switch error {
-        case .notFound, .emptyResponse, .webPageResponse, .invalidResponse:
-            return true
-        case .httpStatus(let status):
-            return status == 404 || status == 405 || status == 501
-        case .serverError(let status, _, _):
-            return status == 404 || status == 405 || status == 501
-        default:
-            return false
-        }
-    }
-
-    /// On `PATCH /settings/pi`, only explicit missing/unimplemented route statuses mean unsupported; empty or
-    /// malformed responses after sending a PATCH are treated as unknown-effect and verified via readback.
-    public static func isUnsupportedOnSave(_ error: JarvisSettingsClientError) -> Bool {
+    /// Explicit missing/unimplemented route statuses (`404`, `405`, `501`). After a verified assignment exists
+    /// (manual refresh, `PATCH`, conflict recovery, or unknown-effect readback), only these verified missing-route
+    /// statuses may transition to `.unsupported`.
+    public static func isMissingRouteStatus(_ error: JarvisSettingsClientError) -> Bool {
         switch error {
         case .notFound:
             return true
@@ -157,6 +148,26 @@ public enum JarvisPiSettingsLogic {
         default:
             return false
         }
+    }
+
+    /// On initial `GET /settings/pi` before a verified assignment exists, 404/405/501 or non-contract payloads
+    /// (HTML/empty/malformed) mean the older backend does not serve the PI settings route yet.
+    public static func isUnsupportedOnLoad(_ error: JarvisSettingsClientError) -> Bool {
+        if isMissingRouteStatus(error) {
+            return true
+        }
+        switch error {
+        case .emptyResponse, .webPageResponse, .invalidResponse:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// On `PATCH /settings/pi`, only explicit missing/unimplemented route statuses mean unsupported; empty or
+    /// malformed responses after sending a PATCH are treated as unknown-effect and verified via readback.
+    public static func isUnsupportedOnSave(_ error: JarvisSettingsClientError) -> Bool {
+        isMissingRouteStatus(error)
     }
 
     public static func isDefiniteRejection(_ error: JarvisSettingsClientError) -> Bool {
@@ -307,6 +318,10 @@ public final class JarvisPiSettingsModel {
             && isStagedPairValid
     }
 
+    public var isShowingLastKnownAssignment: Bool {
+        saved != nil && (needsRefresh || refreshError != nil)
+    }
+
     public func load(force: Bool = false) async {
         guard let loader else {
             if saved == nil {
@@ -318,6 +333,8 @@ public final class JarvisPiSettingsModel {
         if !force, saved != nil { return }
 
         let saveEpochAtStart = completedSaves
+        let previousRefreshError = refreshError
+        let previousLoadState = loadState
         isLoading = true
         refreshError = nil
         if saved == nil {
@@ -351,6 +368,12 @@ public final class JarvisPiSettingsModel {
             default:
                 break
             }
+        } catch let error where JarvisPiSettingsLogic.isCancellation(error) {
+            guard saveEpochAtStart == completedSaves, !isSaving else { return }
+            refreshError = previousRefreshError
+            if saved == nil, loadState == .loading {
+                loadState = previousLoadState == .loading ? .idle : previousLoadState
+            }
         } catch {
             guard saveEpochAtStart == completedSaves, !isSaving else { return }
             let settingsError = JarvisPiSettingsLogic.normalizeError(error)
@@ -358,10 +381,13 @@ public final class JarvisPiSettingsModel {
                 readOnly = true
                 if saved == nil {
                     loadState = .denied
+                } else {
+                    refreshError = settingsError
                 }
-                refreshError = settingsError
                 onFailure(settingsError)
-            } else if JarvisPiSettingsLogic.isUnsupportedOnLoad(settingsError) {
+            } else if saved == nil
+                ? JarvisPiSettingsLogic.isUnsupportedOnLoad(settingsError)
+                : JarvisPiSettingsLogic.isMissingRouteStatus(settingsError) {
                 saved = nil
                 stagedModel = ""
                 stagedReasoningEffort = ""
@@ -410,8 +436,9 @@ public final class JarvisPiSettingsModel {
     }
 
     /// Reverts locally staged choices back to the verified server assignment without writing.
+    /// Blocked while `needsRefresh` or `readOnly` is active so Reset cannot imply stale saved data is current.
     public func discardStagedChanges() {
-        guard let saved, !isSaving else { return }
+        guard let saved, !isSaving, !readOnly, !needsRefresh else { return }
         stagedModel = saved.model
         stagedReasoningEffort = saved.reasoningEffort
         if case .rejected = saveOutcome {
@@ -447,6 +474,9 @@ public final class JarvisPiSettingsModel {
             refreshError = nil
             saveOutcome = .saved(now())
             onSaved()
+        } catch let error where JarvisPiSettingsLogic.isCancellation(error) {
+            needsRefresh = true
+            saveOutcome = .unknownEffectUnverified
         } catch {
             let settingsError = JarvisPiSettingsLogic.normalizeError(error)
             if JarvisPiSettingsLogic.isAccessDenied(settingsError) {
@@ -460,6 +490,7 @@ public final class JarvisPiSettingsModel {
                 stagedModel = ""
                 stagedReasoningEffort = ""
                 needsRefresh = false
+                refreshError = nil
                 loadState = .unsupported
                 saveOutcome = .unsupported
             } else if JarvisPiSettingsLogic.isConflict(settingsError) {
@@ -490,21 +521,28 @@ public final class JarvisPiSettingsModel {
             refreshError = nil
             let alreadyMatches = fresh.model == attempted.model && fresh.reasoningEffort == attempted.reasoningEffort
             saveOutcome = .conflictRefreshed(alreadyMatches: alreadyMatches)
+        } catch let error where JarvisPiSettingsLogic.isCancellation(error) {
+            needsRefresh = true
+            saveOutcome = .conflictRefreshFailed
         } catch {
             let readbackError = JarvisPiSettingsLogic.normalizeError(error)
             if JarvisPiSettingsLogic.isAccessDenied(readbackError) {
                 readOnly = true
+                needsRefresh = true
+                refreshError = readbackError
                 saveOutcome = .readOnly
                 onFailure(readbackError)
-            } else if JarvisPiSettingsLogic.isUnsupportedOnLoad(readbackError) {
+            } else if JarvisPiSettingsLogic.isMissingRouteStatus(readbackError) {
                 saved = nil
                 stagedModel = ""
                 stagedReasoningEffort = ""
                 needsRefresh = false
+                refreshError = nil
                 loadState = .unsupported
                 saveOutcome = .unsupported
             } else {
                 needsRefresh = true
+                refreshError = readbackError
                 saveOutcome = .conflictRefreshFailed
                 onFailure(readbackError)
             }
@@ -541,21 +579,28 @@ public final class JarvisPiSettingsModel {
                 }
                 saveOutcome = .notAppliedAfterUnknownEffect
             }
+        } catch let error where JarvisPiSettingsLogic.isCancellation(error) {
+            needsRefresh = true
+            saveOutcome = .unknownEffectUnverified
         } catch {
             let readbackError = JarvisPiSettingsLogic.normalizeError(error)
             if JarvisPiSettingsLogic.isAccessDenied(readbackError) {
                 readOnly = true
+                needsRefresh = true
+                refreshError = readbackError
                 saveOutcome = .readOnly
                 onFailure(readbackError)
-            } else if JarvisPiSettingsLogic.isUnsupportedOnLoad(readbackError) {
+            } else if JarvisPiSettingsLogic.isMissingRouteStatus(readbackError) {
                 saved = nil
                 stagedModel = ""
                 stagedReasoningEffort = ""
                 needsRefresh = false
+                refreshError = nil
                 loadState = .unsupported
                 saveOutcome = .unsupported
             } else {
                 needsRefresh = true
+                refreshError = readbackError
                 saveOutcome = .unknownEffectUnverified
                 onFailure(readbackError)
             }

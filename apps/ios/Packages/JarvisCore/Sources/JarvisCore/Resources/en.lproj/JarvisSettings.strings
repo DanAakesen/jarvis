@@ -199,6 +199,8 @@
 "settings.pi.note" = "Handles Chat, Voice handoffs, and Proactive. Separate from the Chat role below.";
 "settings.pi.verified" = "Active on server";
 "settings.pi.verifiedNote" = "Verified PI assignment";
+"settings.pi.lastKnown" = "Last known on server";
+"settings.pi.lastKnownNote" = "Refresh to verify current PI assignment";
 "settings.pi.model" = "PI model";
 "settings.pi.reasoning" = "PI reasoning";
 "settings.pi.reasoningNote" = "Efforts supported by the selected PI model";

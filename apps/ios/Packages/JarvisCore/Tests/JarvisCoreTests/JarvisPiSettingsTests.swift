@@ -566,6 +566,8 @@ final class JarvisPiSettingsTests: XCTestCase {
             .piSectionNote,
             .piVerifiedAssignment,
             .piVerifiedNote,
+            .piLastKnownAssignment,
+            .piLastKnownNote,
             .piModel,
             .piReasoning,
             .piReasoningNote,
@@ -631,6 +633,297 @@ final class JarvisPiSettingsTests: XCTestCase {
 
         let requests = await transport.recordedRequests()
         XCTAssertEqual(requests.map(\.url.path), ["/api/settings", "/api/settings/pi"])
+    }
+
+    @MainActor
+    func testRateLimitedMapsToHttp429AcrossClientAndLogicWithoutFalseUnsupported() async throws {
+        XCTAssertEqual(
+            JarvisPiSettingsLogic.normalizeError(JarvisClientError.rateLimited(retryAfter: 5)),
+            .httpStatus(429)
+        )
+        XCTAssertFalse(JarvisPiSettingsLogic.isUnsupportedOnLoad(.httpStatus(429)))
+        XCTAssertFalse(JarvisPiSettingsLogic.isMissingRouteStatus(.httpStatus(429)))
+
+        // Client GET /settings/pi on HTTP 429 throws .httpStatus(429), not .invalidResponse.
+        let getTransport = PiSettingsFakeTransport([
+            .response(HTTPResponse(statusCode: 429, headers: ["Retry-After": "120"], body: Data())),
+        ])
+        let getApi = JarvisSettingsClient(
+            client: try makeClient(
+                transport: getTransport,
+                tokenStore: PiSettingsTokenStore(token: "js.fixture"),
+                retryPolicy: RetryPolicy(maximumRetries: 0, delay: .zero, maximumDelay: .zero)
+            )
+        )
+        do {
+            _ = try await getApi.loadPiSettings()
+            XCTFail("Expected HTTP 429 error")
+        } catch let error as JarvisSettingsClientError {
+            XCTAssertEqual(error, .httpStatus(429))
+        }
+
+        // Initial load on 429 enters .failed(.httpStatus(429)), never .unsupported.
+        let initialModel = JarvisPiSettingsModel(
+            loader: { throw JarvisClientError.rateLimited(retryAfter: 30) },
+            saver: { _ in XCTFail("Must not save"); throw JarvisSettingsClientError.offline }
+        )
+        await initialModel.load()
+        XCTAssertEqual(initialModel.loadState, .failed(.httpStatus(429)))
+        XCTAssertNil(initialModel.saved)
+
+        // Client PATCH /settings/pi on HTTP 429 throws .httpStatus(429) and never retries.
+        let patchTransport = PiSettingsFakeTransport([
+            .response(HTTPResponse(statusCode: 429, headers: ["Retry-After": "5"], body: Data())),
+        ])
+        let patchApi = JarvisSettingsClient(
+            client: try makeClient(
+                transport: patchTransport,
+                tokenStore: PiSettingsTokenStore(token: "js.fixture"),
+                retryPolicy: RetryPolicy(maximumRetries: 3, delay: .zero, maximumDelay: .zero)
+            )
+        )
+        do {
+            _ = try await patchApi.savePiSettings(
+                JarvisPiSettingsPatch(model: "m2", reasoningEffort: "high", expectedVersion: "v1")
+            )
+            XCTFail("Expected HTTP 429 error")
+        } catch let error as JarvisSettingsClientError {
+            XCTAssertEqual(error, .httpStatus(429))
+        }
+        let patchRequests = await patchTransport.recordedRequests()
+        XCTAssertEqual(patchRequests.count, 1)
+        XCTAssertEqual(patchRequests.first?.method, .patch)
+    }
+
+    @MainActor
+    func testPostVerificationManualRefreshPreservesSavedExceptMissingRouteStatuses() async {
+        let v1 = sampleResponse(model: "m1", effort: "low", version: "v1")
+        let preservedErrors: [JarvisSettingsClientError] = [
+            .httpStatus(429),
+            .invalidResponse,
+            .emptyResponse,
+            .webPageResponse,
+            .offline,
+            .timedOut,
+            .unavailable,
+            .httpStatus(502),
+        ]
+        for clientError in preservedErrors {
+            let recorder = PiTestRecorder(loads: [.success(v1), .failure(clientError)], saves: [])
+            var reported: [JarvisSettingsClientError] = []
+            let model = JarvisPiSettingsModel(
+                loader: { try await recorder.nextLoad() },
+                saver: { patch in try await recorder.nextSave(patch) },
+                onFailure: { error in
+                    if let settingsError = error as? JarvisSettingsClientError {
+                        reported.append(settingsError)
+                    }
+                }
+            )
+            await model.load()
+            model.selectModel("m2")
+            model.selectReasoningEffort("high")
+
+            await model.load(force: true)
+            XCTAssertEqual(model.loadState, .loaded, "Must not mark unsupported on \(clientError)")
+            XCTAssertEqual(model.saved, v1)
+            XCTAssertEqual(model.stagedModel, "m2")
+            XCTAssertEqual(model.stagedReasoningEffort, "high")
+            XCTAssertEqual(model.refreshError, clientError)
+            XCTAssertTrue(model.isShowingLastKnownAssignment)
+            XCTAssertEqual(reported, [clientError])
+        }
+
+        // Only verified missing-route statuses (404/405/501) may mark unsupported after a verified load.
+        let missingRouteErrors: [JarvisSettingsClientError] = [
+            .notFound,
+            .httpStatus(404),
+            .httpStatus(405),
+            .httpStatus(501),
+            .serverError(status: 404, message: "Not found", code: nil),
+            .serverError(status: 405, message: "Method not allowed", code: nil),
+            .serverError(status: 501, message: "Not implemented", code: nil),
+        ]
+        for missingError in missingRouteErrors {
+            let recorder = PiTestRecorder(loads: [.success(v1), .failure(missingError)], saves: [])
+            let model = JarvisPiSettingsModel(
+                loader: { try await recorder.nextLoad() },
+                saver: { patch in try await recorder.nextSave(patch) }
+            )
+            await model.load()
+            await model.load(force: true)
+            XCTAssertEqual(model.loadState, .unsupported, "Expected unsupported for \(missingError)")
+            XCTAssertNil(model.saved)
+            XCTAssertEqual(model.saveOutcome, .unsupported)
+        }
+
+        // 403 on manual refresh preserves last-known saved assignment and enters read-only mode.
+        do {
+            let recorder = PiTestRecorder(loads: [.success(v1), .failure(JarvisSettingsClientError.notOwner)], saves: [])
+            let model = JarvisPiSettingsModel(
+                loader: { try await recorder.nextLoad() },
+                saver: { patch in try await recorder.nextSave(patch) }
+            )
+            await model.load()
+            await model.load(force: true)
+            XCTAssertEqual(model.loadState, .loaded)
+            XCTAssertEqual(model.saved, v1)
+            XCTAssertTrue(model.readOnly)
+            XCTAssertEqual(model.refreshError, .notOwner)
+            XCTAssertTrue(model.isShowingLastKnownAssignment)
+            XCTAssertFalse(model.canSave)
+        }
+    }
+
+    @MainActor
+    func testConflictAndUnknownEffectReadbackPreserveSavedThroughNonMissingRouteFailuresAndBlockReset() async {
+        let v1 = sampleResponse(model: "m1", effort: "low", version: "v1")
+        let nonMissingRouteReadbackErrors: [JarvisSettingsClientError] = [
+            .httpStatus(429),
+            .invalidResponse,
+            .emptyResponse,
+            .webPageResponse,
+            .offline,
+            .timedOut,
+        ]
+
+        // 409 conflict readback failures preserve saved, surface conflictRefreshFailed, never retry PATCH, and block Reset.
+        for readbackError in nonMissingRouteReadbackErrors {
+            let recorder = PiTestRecorder(
+                loads: [.success(v1), .failure(readbackError)],
+                saves: [.failure(JarvisSettingsClientError.conflict)]
+            )
+            let model = JarvisPiSettingsModel(
+                loader: { try await recorder.nextLoad() },
+                saver: { patch in try await recorder.nextSave(patch) }
+            )
+            await model.load()
+            model.selectModel("m2")
+            model.selectReasoningEffort("high")
+            await model.save()
+
+            let patches = await recorder.recordedPatches()
+            XCTAssertEqual(patches.count, 1, "Must never retry PATCH after 409")
+            XCTAssertEqual(model.loadState, .loaded, "Must not mark unsupported on conflict readback \(readbackError)")
+            XCTAssertEqual(model.saved, v1)
+            XCTAssertTrue(model.needsRefresh)
+            XCTAssertEqual(model.refreshError, readbackError)
+            XCTAssertTrue(model.isShowingLastKnownAssignment)
+            XCTAssertEqual(model.saveOutcome, .conflictRefreshFailed)
+            XCTAssertFalse(model.canSave)
+
+            // Reset must be blocked while needsRefresh is true so stale saved data cannot appear current.
+            model.discardStagedChanges()
+            XCTAssertEqual(model.stagedModel, "m2")
+            XCTAssertEqual(model.stagedReasoningEffort, "high")
+            XCTAssertTrue(model.needsRefresh)
+            XCTAssertEqual(model.saveOutcome, .conflictRefreshFailed)
+        }
+
+        // Unknown-effect PATCH readback failures preserve saved, surface unknownEffectUnverified, never retry PATCH, and block Reset.
+        for readbackError in nonMissingRouteReadbackErrors {
+            let recorder = PiTestRecorder(
+                loads: [.success(v1), .failure(readbackError)],
+                saves: [.failure(JarvisSettingsClientError.httpStatus(429))]
+            )
+            let model = JarvisPiSettingsModel(
+                loader: { try await recorder.nextLoad() },
+                saver: { patch in try await recorder.nextSave(patch) }
+            )
+            await model.load()
+            model.selectModel("m2")
+            model.selectReasoningEffort("high")
+            await model.save()
+
+            let patches = await recorder.recordedPatches()
+            XCTAssertEqual(patches.count, 1, "Must never retry PATCH after unknown effect")
+            XCTAssertEqual(model.loadState, .loaded, "Must not mark unsupported on unknown-effect readback \(readbackError)")
+            XCTAssertEqual(model.saved, v1)
+            XCTAssertTrue(model.needsRefresh)
+            XCTAssertEqual(model.refreshError, readbackError)
+            XCTAssertTrue(model.isShowingLastKnownAssignment)
+            XCTAssertEqual(model.saveOutcome, .unknownEffectUnverified)
+            XCTAssertFalse(model.canSave)
+
+            model.discardStagedChanges()
+            XCTAssertEqual(model.stagedModel, "m2")
+            XCTAssertEqual(model.stagedReasoningEffort, "high")
+            XCTAssertTrue(model.needsRefresh)
+            XCTAssertEqual(model.saveOutcome, .unknownEffectUnverified)
+        }
+
+        // Verified missing-route status (405) on conflict/unknown-effect readback does mark unsupported.
+        for saveError in [JarvisSettingsClientError.conflict, JarvisSettingsClientError.timedOut] {
+            let recorder = PiTestRecorder(
+                loads: [.success(v1), .failure(JarvisSettingsClientError.httpStatus(405))],
+                saves: [.failure(saveError)]
+            )
+            let model = JarvisPiSettingsModel(
+                loader: { try await recorder.nextLoad() },
+                saver: { patch in try await recorder.nextSave(patch) }
+            )
+            await model.load()
+            model.selectModel("m2")
+            model.selectReasoningEffort("high")
+            await model.save()
+            XCTAssertEqual(model.loadState, .unsupported)
+            XCTAssertNil(model.saved)
+            XCTAssertEqual(model.saveOutcome, .unsupported)
+        }
+    }
+
+    @MainActor
+    func testCancelledManualRefreshDoesNotReportOfflineOrClearPriorRefreshError() async throws {
+        // Client propagates CancellationError instead of mapping it to .offline.
+        let cancelTransport = PiSettingsFakeTransport([.cancelled])
+        let api = JarvisSettingsClient(
+            client: try makeClient(transport: cancelTransport, tokenStore: PiSettingsTokenStore(token: "js.fixture"))
+        )
+        do {
+            _ = try await api.loadPiSettings()
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        let v1 = sampleResponse(model: "m1", effort: "low", version: "v1")
+        var reported: [Error] = []
+        let recorder = PiTestRecorder(
+            loads: [
+                .success(v1),
+                .failure(CancellationError()),
+                .failure(JarvisSettingsClientError.httpStatus(429)),
+                .failure(URLError(.cancelled)),
+            ],
+            saves: []
+        )
+        let model = JarvisPiSettingsModel(
+            loader: { try await recorder.nextLoad() },
+            saver: { patch in try await recorder.nextSave(patch) },
+            onFailure: { error in reported.append(error) }
+        )
+
+        await model.load()
+        XCTAssertEqual(model.saved, v1)
+        XCTAssertNil(model.refreshError)
+
+        // Cancelled manual refresh must not report offline or set refreshError.
+        await model.load(force: true)
+        XCTAssertEqual(model.loadState, .loaded)
+        XCTAssertEqual(model.saved, v1)
+        XCTAssertNil(model.refreshError)
+        XCTAssertFalse(model.isShowingLastKnownAssignment)
+        XCTAssertTrue(reported.isEmpty)
+
+        // A failed manual refresh followed by a cancelled retry preserves the prior refreshError without adding .offline.
+        await model.load(force: true)
+        XCTAssertEqual(model.refreshError, .httpStatus(429))
+        XCTAssertEqual(reported.count, 1)
+
+        await model.load(force: true)
+        XCTAssertEqual(model.refreshError, .httpStatus(429))
+        XCTAssertTrue(model.isShowingLastKnownAssignment)
+        XCTAssertEqual(reported.count, 1)
     }
 
     private func sampleResponse(
@@ -708,6 +1001,7 @@ private actor PiSettingsFakeTransport: HTTPTransport {
     enum Stub: Sendable {
         case response(HTTPResponse)
         case failure(HTTPTransportFailure)
+        case cancelled
     }
 
     private var stubs: [Stub]
@@ -725,6 +1019,8 @@ private actor PiSettingsFakeTransport: HTTPTransport {
             return response
         case .failure(let failure):
             throw failure
+        case .cancelled:
+            throw CancellationError()
         }
     }
 
