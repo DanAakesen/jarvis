@@ -484,4 +484,29 @@ describe('combined PI background slots', () => {
       }),
     ], now, settings)).toBeNull();
   });
+
+  it('bypasses spacing only when waiting would lose a dated subject, and treats a material change as a new bypass', () => {
+    const now = new Date('2026-11-19T10:00:00.000Z');
+    const settings = defaultProactiveSettings();
+    const nextPermissibleAt = new Date(now.getTime() + 8 * 60_000);
+    const make = (subjectInMinutes: number | null, materialHash = 'a'.repeat(64)): QueuedEvent => ({
+      id: randomUUID(), source: 'calendar', kind: 'calendar.changed', dedupeKey: 'cal:1', identity: 'cal:dentist',
+      materialHash, summary: 'Update', detail: {}, occurredAt: new Date(now.getTime() - 60_000), receivedAt: now,
+      notBeforeAt: null, attempts: 0,
+      signals: {
+        ownerDirect: true, importance: 'high',
+        ...(subjectInMinutes === null ? {} : { subjectAt: new Date(now.getTime() + subjectInMinutes * 60_000) }),
+      },
+    });
+    // Starts 12 minutes from now; waiting 8 minutes leaves 4, which is too little time.
+    expect(evaluateUrgentSpacingBypass([make(12)], now, settings, { nextPermissibleAt })).not.toBeNull();
+    // Starts 45 minutes from now; waiting costs nothing.
+    expect(evaluateUrgentSpacingBypass([make(45)], now, settings, { nextPermissibleAt })).toBeNull();
+    // Undated items never bypass once the spacing end is known.
+    expect(evaluateUrgentSpacingBypass([make(null)], now, settings, { nextPermissibleAt })).toBeNull();
+    // The same time keeps its key; a development that moved to a new time gets a new one.
+    const first = evaluateUrgentSpacingBypass([make(12)], now, settings, { nextPermissibleAt });
+    expect(evaluateUrgentSpacingBypass([make(12, 'b'.repeat(64))], now, settings, { nextPermissibleAt })!.key).toBe(first!.key);
+    expect(evaluateUrgentSpacingBypass([make(13)], now, settings, { nextPermissibleAt })!.key).not.toBe(first!.key);
+  });
 });

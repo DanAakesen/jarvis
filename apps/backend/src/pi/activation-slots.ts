@@ -32,7 +32,15 @@ export interface UrgentSpacingBypassEvaluation {
 export interface UrgentSpacingBypassOptions {
   /** Event/item identities currently snoozed by Dan (honoured so snoozed topics never bypass spacing). */
   readonly snoozedIdentities?: ReadonlySet<string>;
+  /**
+   * The first moment the normal spacing would let this wake run. When given, a bypass needs a dated subject that waiting until then would
+   * lose or leave too little time to act on; an undated or still-distant item waits.
+   */
+  readonly nextPermissibleAt?: Date;
 }
+
+/** The least time Dan needs between a message and the thing it is about. */
+export const URGENT_BYPASS_MIN_LEAD_MS = 10 * 60_000;
 
 function isSnoozedEvent(event: QueuedEvent, nowMs: number, snoozedIdentities?: ReadonlySet<string>): boolean {
   if (event.notBeforeAt && event.notBeforeAt.getTime() > nowMs) return true;
@@ -48,13 +56,22 @@ function isSnoozedEvent(event: QueuedEvent, nowMs: number, snoozedIdentities?: R
   return false;
 }
 
+function urgentBypassScope(event: QueuedEvent): string {
+  const normalizedGroup = event.signals?.group?.trim().toLowerCase();
+  return normalizedGroup ? `group:${normalizedGroup}` : `${event.source}\0${event.identity ?? event.dedupeKey}`;
+}
+
 function urgentBypassKeyFor(event: QueuedEvent): string {
+  // A development that moves to a different time is a verified new one and gets its own bypass; a reworded update of the same
+  // time does not.
+  const subjectAtMs = event.signals?.subjectAt?.getTime();
+  const material = subjectAtMs !== undefined && Number.isFinite(subjectAtMs) ? `\0${subjectAtMs}` : '';
   const normalizedGroup = event.signals?.group?.trim().toLowerCase();
   if (normalizedGroup) {
-    return `urgent:group:${createHash('sha256').update(normalizedGroup).digest('hex').slice(0, 48)}`;
+    return `urgent:group:${createHash('sha256').update(`${normalizedGroup}${material}`).digest('hex').slice(0, 48)}`;
   }
   const subjectScope = event.identity ?? event.dedupeKey;
-  return `urgent:${createHash('sha256').update(`${event.source}\0${subjectScope}`).digest('hex').slice(0, 48)}`;
+  return `urgent:${createHash('sha256').update(`${event.source}\0${subjectScope}${material}`).digest('hex').slice(0, 48)}`;
 }
 
 /**
@@ -73,6 +90,7 @@ export function evaluateUrgentSpacingBypass(
   const nowMs = now.getTime();
   let imminentCandidate: {
     key: string;
+    scope: string;
     eventId: string;
     consolidatedEventIds: string[];
     source: string;
@@ -80,6 +98,7 @@ export function evaluateUrgentSpacingBypass(
   } | null = null;
   let criticalCandidate: {
     key: string;
+    scope: string;
     eventId: string;
     consolidatedEventIds: string[];
     source: string;
@@ -100,6 +119,12 @@ export function evaluateUrgentSpacingBypass(
     const subjectAtMs = event.signals?.subjectAt?.getTime();
     const validSubjectAt = subjectAtMs !== undefined && Number.isFinite(subjectAtMs);
     const key = urgentBypassKeyFor(event);
+    const scope = urgentBypassScope(event);
+    // With the spacing end known, only a dated subject that waiting would lose may bypass.
+    const nextPermissibleMs = options?.nextPermissibleAt?.getTime();
+    if (nextPermissibleMs !== undefined && Number.isFinite(nextPermissibleMs) && (
+      !validSubjectAt || subjectAtMs - nextPermissibleMs >= URGENT_BYPASS_MIN_LEAD_MS
+    )) continue;
     const imminentOwnerEvent = validSubjectAt &&
       subjectAtMs >= nowMs &&
       subjectAtMs - nowMs <= URGENT_BYPASS_IMMINENT_HORIZON_MS &&
@@ -109,12 +134,13 @@ export function evaluateUrgentSpacingBypass(
       if (!imminentCandidate) {
         imminentCandidate = {
           key,
+          scope,
           eventId: event.id,
           consolidatedEventIds: [event.id],
           source: event.source,
           kind: event.kind,
         };
-      } else if (imminentCandidate.key === key) {
+      } else if (imminentCandidate.scope === scope) {
         imminentCandidate.consolidatedEventIds.push(event.id);
       }
       continue;
@@ -131,28 +157,26 @@ export function evaluateUrgentSpacingBypass(
       if (!criticalCandidate) {
         criticalCandidate = {
           key,
+          scope,
           eventId: event.id,
           consolidatedEventIds: [event.id],
           source: event.source,
           kind: event.kind,
         };
-      } else if (criticalCandidate.key === key) {
+      } else if (criticalCandidate.scope === scope) {
         criticalCandidate.consolidatedEventIds.push(event.id);
       }
     }
   }
-  if (imminentCandidate) {
-    return {
-      ...imminentCandidate,
-      reason: 'imminent_owner_event',
-    };
-  }
-  if (criticalCandidate) {
-    return {
-      ...criticalCandidate,
-      reason: 'critical_time_sensitive_development',
-    };
-  }
+  const evaluation = (
+    candidate: NonNullable<typeof imminentCandidate>,
+    reason: UrgentSpacingBypassReason,
+  ): UrgentSpacingBypassEvaluation => ({
+    key: candidate.key, reason, eventId: candidate.eventId, consolidatedEventIds: candidate.consolidatedEventIds,
+    source: candidate.source, kind: candidate.kind,
+  });
+  if (imminentCandidate) return evaluation(imminentCandidate, 'imminent_owner_event');
+  if (criticalCandidate) return evaluation(criticalCandidate, 'critical_time_sensitive_development');
   return null;
 }
 

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import type { ConversationStore } from '../core/conversation-store.js';
+import type { ConversationStore, ProactiveOutreachHistoryEntry } from '../core/conversation-store.js';
 import type { PiActionReceipt, PiActionReceiptStore } from './pi-action-receipts.js';
 
 export type PiActionReceiptConversations = Pick<ConversationStore, 'createSession'> & {
@@ -33,7 +33,7 @@ export function describePiActionReceiptContract(
     });
     const deliver = (store: Conversations, input: {
       runId: string; hash?: string; actionReceipts?: { actionIds: string[]; claimToken?: string }; replyNotification?: boolean;
-      actionReceipt?: boolean; maxMessages?: number;
+      actionReceipt?: boolean; maxMessages?: number; outreachHistory?: ProactiveOutreachHistoryEntry;
     }) => {
       const at = new Date();
       return store.addProactiveMessage({
@@ -42,6 +42,7 @@ export function describePiActionReceiptContract(
         ...(input.actionReceipts ? { actionReceipts: input.actionReceipts } : {}),
         ...(input.replyNotification ? { replyNotification: { ownerObjectId: owner } } : {}),
         ...(input.actionReceipt ? { actionReceipt: true } : {}),
+        ...(input.outreachHistory ? { outreachHistory: input.outreachHistory } : {}),
         at, dayStart: new Date(at.getTime() - 86_400_000), maxMessages: input.maxMessages ?? 100,
       });
     };
@@ -236,6 +237,16 @@ export function describePiActionReceiptContract(
       }
       expect((await t.deliver(t.conversations, { runId: randomUUID(), maxMessages: 1 })).status).toBe('stored');
       expect((await t.deliver(t.conversations, { runId: randomUUID(), maxMessages: 1 })).status).toBe('daily_limit');
+    });
+
+    it('adds one outreach-history row per stored message and none for a refused one', async () => {
+      const t = await start();
+      const history = { tier: 'medium' as const, title: 'Dentist moved', why: 'Sent by PI', category: 'status', eventIds: [] };
+      const stored = await t.deliver(t.conversations, { runId: randomUUID(), maxMessages: 1, outreachHistory: history });
+      expect(stored.status).toBe('stored');
+      expect(stored.status === 'stored' ? typeof stored.outreachId : undefined).toBe('string');
+      const refused = await t.deliver(t.conversations, { runId: randomUUID(), maxMessages: 1, outreachHistory: history });
+      expect(refused).toMatchObject({ status: 'daily_limit', limit: 1 });
     });
 
     it('reports latest delivered receipts with createdAt and detects recent delivered successes', async () => {

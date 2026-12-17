@@ -44,6 +44,12 @@ export interface BrainCommsOptions {
   readonly now: () => Date;
   /** Owner's configured daily proactive outreach limit (`0..24`, default 8). Exempts mandatory action receipts and owner subscriptions. */
   readonly dailyOutreachLimit?: () => Promise<number> | number;
+  /** Records the real outcome of the push for a PI outreach-history row. Never called for a push that was only queued. */
+  readonly recordOutreachDelivery?: (
+    outreachId: string,
+    delivery: ReadonlyArray<{ channel: string; status: 'sent' | 'failed' | 'skipped'; reason: string | null }>,
+    pushedAt: Date | null,
+  ) => Promise<void> | void;
   /** The wait between two runs of the message transaction. Tests pass an immediate one. */
   readonly pause?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
@@ -223,6 +229,7 @@ export function createBrainComms(options: BrainCommsOptions) {
     let message: Awaited<ReturnType<ConversationStore['addMessage']>>;
     let newlyStored: boolean;
     let pushDeliveries: number | undefined;
+    let outreachId: string | undefined;
     const pushAllowed = options.pushEnabled !== false && input.delivery?.push !== false;
     let delivery: BrainPushState = pushAllowed ? 'queued' : 'disabled';
     const baseNotificationEvidence: Readonly<Record<string, unknown>> | undefined =
@@ -269,6 +276,17 @@ export function createBrainComms(options: BrainCommsOptions) {
           },
         } : {}),
         ...(input.actionReceipt ? { actionReceipt: true } : {}),
+        ...(options.dailyOutreachLimit && !(subscription || legacyNotice || input.actionReceipt)
+          ? { dailyLimitFromSettings: true } : {}),
+        ...(input.actionReceipt ? {} : {
+          outreachHistory: {
+            tier: 'medium' as const,
+            title: notificationTitle ?? text,
+            why: 'Sent by PI after its own review of what matters now.',
+            category: 'status',
+            eventIds: [...new Set(evidence.flatMap(entry => entry.origin === 'event' && entry.ref ? [entry.ref] : []))],
+          },
+        }),
         at,
         dayStart: copenhagenDayStart(at),
         maxMessages: subscription || legacyNotice || input.actionReceipt ? Number.MAX_SAFE_INTEGER : configuredDailyLimit,
@@ -288,10 +306,11 @@ export function createBrainComms(options: BrainCommsOptions) {
         }
       }
       if (atomic.status === 'daily_limit') {
-        if (configuredDailyLimit === 0) {
+        const limit = atomic.limit ?? configuredDailyLimit;
+        if (limit === 0) {
           throw new BrainCommsRefusal('Proactive outreach messages are disabled by the daily outreach limit (0). Nothing was sent.', 'daily_limit');
         }
-        throw new BrainCommsRefusal(`I have already messaged Dan ${configuredDailyLimit} times today, which is the limit. Nothing was sent; put it in a note for tomorrow.`, 'daily_limit');
+        throw new BrainCommsRefusal(`I have already messaged Dan ${limit} times today, which is the limit. Nothing was sent; put it in a note for tomorrow.`, 'daily_limit');
       }
       if (atomic.status === 'duplicate') {
         throw new BrainCommsRefusal('Dan was already told exactly this today. Nothing was sent; send a message only if it says something new.', 'duplicate');
@@ -301,7 +320,10 @@ export function createBrainComms(options: BrainCommsOptions) {
       }
       message = atomic.message;
       newlyStored = atomic.status === 'stored';
-      if (atomic.status === 'stored') pushDeliveries = atomic.pushDeliveries;
+      if (atomic.status === 'stored') {
+        pushDeliveries = atomic.pushDeliveries;
+        outreachId = atomic.outreachId;
+      }
       if (atomic.status === 'existing') delivery = 'existing';
     }
     if (!message) throw new BrainCommsRefusal('The chat could not store the message. Nothing was sent.');
@@ -322,6 +344,16 @@ export function createBrainComms(options: BrainCommsOptions) {
           } catch {
             delivery = 'failed';
           }
+        }
+        if (outreachId !== undefined && options.recordOutreachDelivery && delivery !== 'queued') {
+          const status = delivery === 'sent' ? 'sent' : delivery === 'failed' || delivery === 'refused' ? 'failed' : 'skipped';
+          try {
+            await options.recordOutreachDelivery(
+              outreachId,
+              [{ channel: 'push', status, reason: status === 'sent' ? null : delivery }],
+              status === 'sent' ? options.now() : null,
+            );
+          } catch { /* The message and its push are final; a missing history delivery note must not fail the run. */ }
         }
       }
     }

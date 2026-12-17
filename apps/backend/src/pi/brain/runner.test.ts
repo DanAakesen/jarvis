@@ -1589,9 +1589,10 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect((await t.tick()).outcome).toBe('spaced');
     expect(t.gateway.wakes).toHaveLength(1);
 
-    // 1 minute later: a server-verified imminent owner calendar event (subjectAt 25 minutes from now) bypasses spacing ONCE.
+    // 1 minute later: a server-verified imminent owner calendar event (subjectAt 12 minutes from now, so less than 10 minutes remain once
+    // the spacing ends) bypasses spacing ONCE. One 25 minutes out would have waited instead.
     t.advance(60_000);
-    const imminentAt = new Date(t.now().getTime() + 25 * 60_000);
+    const imminentAt = new Date(t.now().getTime() + 12 * 60_000);
     await t.enqueue({
       ...event(602, 'calendar', t.now().toISOString()),
       kind: 'event.updated',

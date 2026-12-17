@@ -173,6 +173,7 @@ export function memoryConversations(options: {
 } = {}) {
   const messages: ConversationMessage[] = [];
   const addMessageInputs: Parameters<ConversationStore['addMessage']>[0][] = [];
+  const outreach: Array<{ id: string; tier: string; title: string; why: string; category: string; body: string; eventIds: readonly string[] }> = [];
   const proactiveReceipts = new Map<string, {
     ownerObjectId: string;
     runId: string;
@@ -232,7 +233,9 @@ export function memoryConversations(options: {
     if (!input.actionReceipt && !input.runId.startsWith('azure-cost:') && !input.runId.startsWith('tibo-reset:')
       && !input.runId.startsWith('legacy-tasks:')
       && today.filter(receipt => !receipt.actionReceipt && !receipt.runId.startsWith('azure-cost:') && !receipt.runId.startsWith('tibo-reset:')
-        && !receipt.runId.startsWith('legacy-tasks:')).length >= input.maxMessages) return { status: 'daily_limit' as const, message: null };
+        && !receipt.runId.startsWith('legacy-tasks:')).length >= input.maxMessages) {
+      return { status: 'daily_limit' as const, message: null, limit: input.maxMessages };
+    }
     const session = sessions.find((candidate) => candidate.id === input.sessionId);
     if (!session) return { status: 'session_missing' as const, message: null };
     const inputsBefore = addMessageInputs.length;
@@ -273,10 +276,13 @@ export function memoryConversations(options: {
       const failure = options.failBeforeCommit?.();
       if (failure) throw failure instanceof Error ? failure : new Error('chat store unavailable');
       cover(message.id);
+      const outreachId = input.outreachHistory ? `outreach-${outreach.length + 1}` : undefined;
+      if (input.outreachHistory && outreachId) outreach.push({ id: outreachId, ...input.outreachHistory, body: input.text });
       return {
         status: 'stored' as const,
         message,
         ...(input.replyNotification && options.pushDeliveries !== undefined ? { pushDeliveries: options.pushDeliveries } : {}),
+        ...(outreachId ? { outreachId } : {}),
       };
     } catch (error) {
       addMessageInputs.length = inputsBefore;
@@ -295,7 +301,7 @@ export function memoryConversations(options: {
       !receipt.runId.startsWith('legacy-tasks:'),
     ).length;
   Object.assign(store, { addProactiveMessage: atomic, countProactiveMessagesSince });
-  return { store, messages, sessions, addMessageInputs, proactiveReceipts };
+  return { store, messages, sessions, addMessageInputs, proactiveReceipts, outreach };
 }
 
 export interface ScriptedWake {

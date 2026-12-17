@@ -269,6 +269,7 @@ import { buildSourceRegistry } from './proactive/sources/registry.js';
 import type { ProactiveSource } from './proactive/types.js';
 import { registerHomeBriefRoutes } from './home/brief.js';
 import { createProactiveStore } from './database/proactive-store.js';
+import { createProactiveOutreachStore } from './database/proactive-outreach-store.js';
 import { createOwnerReminderStore } from './database/owner-reminder-store.js';
 import { createMemoryProactiveStore } from './proactive/store.js';
 import { createProactiveToolsModule } from './proactive/tools.js';
@@ -1405,6 +1406,10 @@ try {
       announce: () => announceSharedMessage(), now: () => new Date(),
       ...(proactiveStore ? {
         dailyOutreachLimit: async () => effectiveDailyOutreachLimit(await proactiveStore.settings.read()),
+      } : {}),
+      ...(database ? {
+        recordOutreachDelivery: (id, delivery, pushedAt) =>
+          createProactiveOutreachStore(database.pool, config.auth.ownerObjectId).recordDelivery(id, delivery, pushedAt),
       } : {}),
     }) : undefined;
   const brainComms = piGateway && piStore && piArea ? chatDelivery : undefined;

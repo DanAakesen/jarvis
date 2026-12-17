@@ -1131,7 +1131,7 @@ export function createBrain(options: BrainOptions) {
     lastWakeAt = Math.max(lastWakeAt, persistedLastWakeAt);
     const sinceLast = current.getTime() - lastWakeAt;
     const preClaimUrgentBypass = lastWakeAt > 0 && sinceLast < MIN_WAKE_GAP_MS
-      ? evaluateUrgentSpacingBypass(waking, current, settings)
+      ? evaluateUrgentSpacingBypass(waking, current, settings, { nextPermissibleAt: new Date(lastWakeAt + MIN_WAKE_GAP_MS) })
       : null;
     if (lastWakeAt > 0 && sinceLast < MIN_WAKE_GAP_MS && !preClaimUrgentBypass) {
       wake(new Date(lastWakeAt + MIN_WAKE_GAP_MS));
@@ -1237,7 +1237,9 @@ export function createBrain(options: BrainOptions) {
       ? sourceNames[0]!
       // Woken by nothing but a due watch: the ledger says so, since a watch look is not a ledger kind of its own.
       : sourceNames.length === 0 && extra.due.length > 0 ? 'watch' : 'mixed';
-    const urgentSpacingBypass = evaluateUrgentSpacingBypass(wokenBy, current, settings);
+    // Past the spacing gap the reservation needs no bypass; inside it, the same lossy-wait test as the pre-claim check applies.
+    const urgentSpacingBypass = evaluateUrgentSpacingBypass(wokenBy, current, settings,
+      lastWakeAt > 0 ? { nextPermissibleAt: new Date(lastWakeAt + MIN_WAKE_GAP_MS) } : undefined);
     // Counted before the call, so a failing or crashing wake still uses up the combined daily allowance.
     const reservation = await slots.reserve({
       runId,

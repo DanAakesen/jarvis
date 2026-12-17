@@ -413,4 +413,35 @@ describe('the brain\'s chat message', () => {
       .rejects.toMatchObject({ reason: 'daily_limit' });
     expect(pushes).toHaveLength(6);
   });
+
+  it('records one outreach-history row per stored message, notes only the real push outcome, and reports the limit the store enforced', async () => {
+    const conversations = memoryConversations();
+    const deliveries: Array<{ id: string; status: string; pushedAt: Date | null }> = [];
+    const at = new Date('2026-11-16T10:00:00Z');
+    const comms = createBrainComms({
+      conversations: conversations.store,
+      ownerObjectId: 'o',
+      push: async () => 'sent',
+      announce: () => {},
+      now: () => at,
+      dailyOutreachLimit: () => 8,
+      recordOutreachDelivery: (id, delivery, pushedAt) => { deliveries.push({ id, status: delivery[0]!.status, pushedAt }); },
+    });
+    await comms.send({ text: 'Your dentist moved to 14.30.' }, run(), signal);
+    await comms.send({ text: 'I added the flight to your calendar.', actionReceipt: true }, run(), signal);
+    expect(conversations.outreach).toHaveLength(1);
+    expect(conversations.outreach[0]).toMatchObject({ body: 'Your dentist moved to 14.30.', tier: 'medium' });
+    expect(deliveries).toEqual([{ id: conversations.outreach[0]!.id, status: 'sent', pushedAt: at }]);
+
+    // A limit lowered in SQL while the message was in flight is the one reported.
+    const lowered = createBrainComms({
+      conversations: {
+        ...conversations.store,
+        addProactiveMessage: async () => ({ status: 'daily_limit' as const, message: null, limit: 3 }),
+      },
+      ownerObjectId: 'o', push: async () => 'sent', announce: () => {}, now: () => at, dailyOutreachLimit: () => 8,
+    });
+    await expect(lowered.send({ text: 'Another update.' }, run(), signal))
+      .rejects.toMatchObject({ reason: 'daily_limit', message: expect.stringContaining('3 times today') });
+  });
 });
