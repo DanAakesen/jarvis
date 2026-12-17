@@ -35,13 +35,6 @@ func jarvisSettingsOptionTitle(_ value: String, language: JarvisAppLanguage) -> 
     return key.map { JarvisSettingsLocalization.string($0, language: language) } ?? value
 }
 
-extension JarvisSettingsValue {
-    var objectValues: [String: JarvisSettingsValue] {
-        guard case .object(let values) = self else { return [:] }
-        return values
-    }
-}
-
 /// Copy the approved Settings design adds. It is English only for now; the older rows keep their localised keys.
 enum JarvisSettingsCopy {
     static let settings = "Settings"

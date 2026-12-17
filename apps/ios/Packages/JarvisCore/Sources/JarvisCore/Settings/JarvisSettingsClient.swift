@@ -71,6 +71,11 @@ public indirect enum JarvisSettingsValue: Codable, Equatable, Sendable {
         return values[key]
     }
 
+    public var objectValues: [String: JarvisSettingsValue] {
+        guard case .object(let values) = self else { return [:] }
+        return values
+    }
+
     public var arrayValues: [String] {
         guard case .array(let values) = self else { return [] }
         return values.compactMap(\.stringValue)
