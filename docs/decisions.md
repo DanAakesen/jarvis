@@ -21,6 +21,24 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-17 · Choose the model and reasoning on the serving PI agent ([#2610](https://github.com/DanAakesen/jarvis/pull/2610))
+
+Foundry owns the model and reasoning effort for `jarvis-pi` after bootstrap. The owner can read the active assignment and eligible deployments through `GET /settings/pi`. A save checks the version, preserves instructions and tools, pins the new version and verifies it. Later releases preserve that choice. Delayed reads cannot replace a newer selection or allow deletion of the serving deployment. Ordinary Chat and Voice turns use the cached assignment.
+
+When pricing is unknown, interactive turns remain available within the cap. Record tokens as unverified and reserve budget separately from actual spend. Pause automatic wakes and warm-ups until pricing is available.
+
+### 2026-12-17 · Discover Codex choices from the packaged runner ([#2605](https://github.com/DanAakesen/jarvis/pull/2605))
+
+Settings, Factory task creation and dispatch use the model IDs and reasoning levels supported by the packaged Codex CLI and its adapter. Azure deployment names do not establish Codex eligibility. Keep task-only choices separate and preserve saved assignments during catalogue outages. Ordinary Chat and Voice requests skip runner metadata.
+
+The owner approved the verified OpenAI release archives for CLI 0.177.3 while the package mirror lacked that version. The lockfile pins their integrity. [Both Linux images](https://github.com/DanAakesen/jarvis/actions/runs/49986393381/job/154079574600) produced identical catalogues and accepted GPT-6.3 Astra with every advertised reasoning level offline.
+
+### 2026-12-17 · Give later priorities room in PI briefings and keep Inbox actions reversible ([#2606](https://github.com/DanAakesen/jarvis/pull/2606))
+
+Share the existing priority excerpt across headings so a long opening section cannot crowd out later topics. Suppress recent mentions across Chat and Voice. Give PI due questions even without a feed, distinguish standing interests from new findings and recheck their sources before delivery. Keep private notes out of spoken greetings.
+
+Remove blanket overnight suppression while preserving pause, snooze, source preferences, reminders, scheduled windows and budget limits. Expose a monthly ceiling of 1,000 DKK and retain the 100 DKK default and saved values. Keep Inbox notes separate from Findings. Check the reviewed note revision for ratings and reversible close. Record ratings in SQL before appending note history. Show the filename date when available and omit unknown capture times.
+
 ### 2026-12-17 · Let PI handle Chat and let Realtime choose Voice tools ([#2601](https://github.com/DanAakesen/jarvis/pull/2601))
 
 Sending every request through Decision could turn an ordinary calendar question into a request for clarification. Chat now goes directly to PI with the conversation context. GPT-Realtime 2.1 handles Danish and English speech in one session, answers general questions directly and calls `ask_jarvis` for personal information and actions. MAI-Transcribe-2-Streaming supplies captions and the owner's words for history and tools. A failed or incomplete transcription cannot authorize a tool call.
