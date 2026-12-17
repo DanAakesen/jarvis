@@ -89,7 +89,14 @@ function verbatim(source: string, requested: string | undefined): string {
   return `${clipped}…`;
 }
 
-export function itemSummary(item: InboxItem, row?: { lastNudgedAt: Date | null; lastFeedback: string | null }) {
+export function itemSummary(
+  item: InboxItem,
+  row?: {
+    readonly lastNudgedAt: Date | null;
+    readonly lastFeedback: string | null;
+    readonly lastFeedbackAt?: Date | null;
+  },
+) {
   return {
     id: item.id,
     title: item.title,
@@ -100,6 +107,7 @@ export function itemSummary(item: InboxItem, row?: { lastNudgedAt: Date | null; 
     ...(item.scope ? { scope: item.scope } : {}),
     ...(row?.lastNudgedAt ? { lastNudgedAt: row.lastNudgedAt.toISOString() } : {}),
     ...(row?.lastFeedback ? { lastFeedback: row.lastFeedback } : {}),
+    ...(row?.lastFeedbackAt ? { lastFeedbackAt: row.lastFeedbackAt.toISOString() } : {}),
   };
 }
 

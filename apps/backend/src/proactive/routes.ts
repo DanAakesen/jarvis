@@ -8,9 +8,9 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { approvalDeciderFor } from '../core/approval-interpreter.js';
 import { errorClassName } from '../logging.js';
 import {
-  budgetState, canRunWithinBudget, dayBudget, effectiveProactiveBudget, estimateCost,
+  PROACTIVE_HARD_CAP_DKK, budgetState, canRunWithinBudget, dayBudget, effectiveProactiveBudget, estimateCost,
 } from './budget.js';
-import { copenhagenDayStart, monthKey, nextSlotAfter, isQuietHour } from './time.js';
+import { copenhagenDayStart, monthKey, nextSlotAfter } from './time.js';
 import { itemFeedback, itemIdPattern as uuidPattern, outreachFeedback } from './feedback.js';
 import type { OutreachStore } from './events/outreach-store.js';
 import { withoutRefusalCode } from './events/event-queue.js';
@@ -103,7 +103,7 @@ async function parseSettingsPatch(
   }
   if (Object.hasOwn(body, 'monthlyBudgetDkk')) {
     if (!Number.isInteger(body.monthlyBudgetDkk) ||
-        (body.monthlyBudgetDkk as number) < 0 || (body.monthlyBudgetDkk as number) > 100) {
+        (body.monthlyBudgetDkk as number) < 0 || (body.monthlyBudgetDkk as number) > PROACTIVE_HARD_CAP_DKK) {
       return undefined;
     }
     patch.monthlyBudgetDkk = body.monthlyBudgetDkk as number;
@@ -195,6 +195,7 @@ function responseSettings(settings: Awaited<ReturnType<ProactiveStore['settings'
   return {
     paused: settings.paused,
     monthlyBudgetDkk: effectiveProactiveBudget(settings.monthlyBudgetDkk),
+    monthlyBudgetMaxDkk: PROACTIVE_HARD_CAP_DKK,
     backgroundTurnsPerDay: settings.backgroundTurnsPerDay,
     sources: sourceIds.map((id) => ({ id, enabled: settings.sources[id] })),
     repositoryEvents: settings.repositoryEvents === true,
@@ -273,7 +274,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       });
       return {
         paused: settings.paused,
-        quietNow: isQuietHour(now),
+        quietNow: false,
         nextSlotAt: settings.paused ? null : nextSlotAfter(now).at.toISOString(),
         lastRun: lastRun && { ...lastRun, reason: withoutRefusalCode(lastRun.reason) },
         budget: {

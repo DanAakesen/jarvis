@@ -12,7 +12,7 @@ import { AUDIT_DAY_KEY, WEEKLY_WEEK_KEY, type InboxOpsStore, type InboxSpendKind
 
 /** A review reads at most about 14 000 tokens and writes at most 4 096; priced at the highest known rate until measured. */
 const worstCaseTokens = { input: 14_000, output: 4_096 } as const;
-/** The design's inbox ceiling, inside the shared 100 DKK a month. Counted per replica. */
+/** The design's inbox daily ceiling, inside the shared monthly proactive budget. Counted per replica. */
 export const INBOX_DAILY_CEILING_DKK = 1;
 
 /** Delivers a nudge as a proactive item (the card) and, for medium and high, as an insight push through the existing alert hook. */
@@ -80,7 +80,7 @@ function copenhagenHourAndWeekday(at: Date): { hour: number; sunday: boolean } {
 
 /**
  * The inbox work of a proactive run as an `onFindingsStored` hook: it runs once per claimed run (so the existing slot lease,
- * quiet hours, pause switch and monthly budget gate apply), and records what it spent in the shared ledger and, by kind, in
+ * pause switch and monthly budget gate apply), and records what it spent in the shared ledger and, by kind, in
  * the inbox's own ledger. The slot review always goes first. The daily missed-capture audit (18:00 run) and the weekly
  * deep review (first Sunday run) only run while the month is under the 80% warning, so they stop first when money is short.
  */

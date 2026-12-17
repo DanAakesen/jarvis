@@ -514,4 +514,244 @@ describe('owner shared greeting and continuity', () => {
     });
     expect(voiceReply.notes[0]).toContain('On Voice/CarPlay, avoid volunteering sensitive private mail, health, financial or note details aloud');
   });
+
+  it('extracts distinct priorities across reordered p0.md sections, suppresses recently covered topics across channels, stays filler-free on no-news, and preserves Voice privacy (#2579)', async () => {
+    const readVault = async (sections: Array<{ heading: string; content: string }>) => {
+      const vault = createVaultPiContext({
+        mapFiles: async () => [{ path: 'p0.md', blobSha: 'sha-p0', title: 'P0', updatedAt: NOW }],
+        searchByPath: async (path) => path === 'p0.md'
+          ? sections.map((section) => ({ path: 'p0.md', ...section }))
+          : [],
+      });
+      return vault.read(new AbortController().signal);
+    };
+
+    const orderA = await readVault([
+      {
+        heading: 'Active Priorities',
+        content: [
+          '- Track solar inverter firmware release notes and warranty terms',
+          '  - Sub-detail that should not crowd out top-level items',
+          '- Compare Nordic fiber router replacements before renewal window',
+        ].join('\n'),
+      },
+      {
+        heading: 'Open Decisions',
+        content: '- Decide summer ferry booking dates for Bornholm trip',
+      },
+    ]);
+    const selectedA = selectBriefingItems({
+      situation: null,
+      nowFeed: null,
+      vaultContext: orderA,
+      now: NOW,
+    });
+    expect(selectedA.items.map((item) => item.source)).toEqual(['vault_p0', 'vault_p0', 'vault_p0']);
+    expect(selectedA.items.every((item) => !item.aloudSafe)).toBe(true);
+    expect(selectedA.items[0]?.text).toContain('solar inverter firmware');
+    expect(selectedA.items[1]?.text).toContain('Bornholm trip');
+    expect(selectedA.items[2]?.text).toContain('Nordic fiber router');
+
+    // A multi-line first section does not crowd out later sections under the 3-item greeting cap.
+    const multiSectionVault = await readVault([
+      {
+        heading: 'Section One',
+        content: [
+          '- Track solar inverter firmware release notes and warranty terms',
+          '- Compare Nordic fiber router replacements before renewal window',
+          '- Review heat pump night tariff calculator settings',
+        ].join('\n'),
+      },
+      {
+        heading: 'Section Two',
+        content: '- Decide summer ferry booking dates for Bornholm trip',
+      },
+      {
+        heading: 'Section Three',
+        content: '- Finalize garden shed permit drawings with municipality',
+      },
+    ]);
+    const continuityBalanced = createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen',
+      now: () => NOW,
+    });
+    const balancedChat = continuityBalanced.buildPiTurnNotes({
+      channel: 'chat',
+      sessionId: 'chat-balanced',
+      messageId: 'm-balanced',
+      situation: null,
+      vaultContext: multiSectionVault,
+      localState: { nowFeed: null, history: [] },
+    });
+    const balancedNote = balancedChat.notes.find((n) => n.includes('[Shared greeting & fresh briefing context'))!;
+    expect(balancedNote).toContain('solar inverter firmware');
+    expect(balancedNote).toContain('Bornholm trip');
+    expect(balancedNote).toContain('garden shed permit');
+    expect(balancedNote).not.toContain('heat pump night tariff');
+
+    // High-priority live items still occupy the 3-item cap without a forced standing-priority slot.
+    const threeLiveSituation = makeSituation({
+      state: {
+        summary: 'Busy morning',
+        summaryRefIds: ['ref-cal-1'],
+        refs: [
+          { id: 'ref-cal-1', source: 'calendar', identity: 'cal:1', label: 'A', observedAt: '2026-04-15T07:00:00Z', expiresAt: '2026-04-15T12:00:00Z' },
+          { id: 'ref-cal-2', source: 'calendar', identity: 'cal:2', label: 'B', observedAt: '2026-04-15T07:00:00Z', expiresAt: '2026-04-15T12:00:00Z' },
+          { id: 'ref-x-1', source: 'x', identity: 'x:1', label: 'C', observedAt: '2026-04-15T07:00:00Z', expiresAt: '2026-04-15T12:00:00Z' },
+        ],
+        facts: [
+          { id: 'f1', source: 'calendar', refIds: ['ref-cal-1'], text: 'Quarterly architecture review board presentation slides Copenhagen', observedAt: '2026-04-15T07:00:00Z', expiresAt: '2026-04-15T12:00:00Z', stale: false },
+          { id: 'f2', source: 'calendar', refIds: ['ref-cal-2'], text: 'Dentist appointment moved to Thursday afternoon', observedAt: '2026-04-15T07:00:00Z', expiresAt: '2026-04-15T12:00:00Z', stale: false },
+          { id: 'f3', source: 'x', refIds: ['ref-x-1'], text: 'Major runtime security patch announced overnight', observedAt: '2026-04-15T07:00:00Z', expiresAt: '2026-04-15T12:00:00Z', stale: false },
+        ],
+        followUps: [],
+      },
+    });
+    const livePriorityChat = continuityBalanced.buildPiTurnNotes({
+      channel: 'chat',
+      sessionId: 'chat-live-cap',
+      messageId: 'm-live-cap',
+      situation: threeLiveSituation,
+      vaultContext: multiSectionVault,
+      localState: { nowFeed: null, history: [] },
+    });
+    const liveCapNote = livePriorityChat.notes.find((n) => n.includes('[Shared greeting & fresh briefing context'))!;
+    expect(liveCapNote).toContain('Quarterly architecture review');
+    expect(liveCapNote).toContain('Dentist appointment');
+    expect(liveCapNote).toContain('Major runtime security patch');
+    expect(liveCapNote).not.toContain('solar inverter firmware');
+
+    // Dedup cap of 3 tokens applies only to vault_p0 summaries, preserving the 50% threshold for live agenda/work items.
+    const partialOverlapHistory: ConversationHistoryMessage[] = [
+      makeHistoryMessage({
+        id: 'm-partial-1',
+        role: 'jarvis',
+        text: 'Mentioned quarterly architecture review and solar inverter firmware briefly.',
+        at: new Date(NOW.getTime() - 10 * 60_000),
+      }),
+    ];
+    const scopedThresholdChat = continuityBalanced.buildPiTurnNotes({
+      channel: 'chat',
+      sessionId: 'chat-threshold',
+      messageId: 'm-threshold',
+      situation: makeSituation({
+        state: {
+          summary: 'Architecture review',
+          summaryRefIds: ['ref-cal-1'],
+          refs: [
+            { id: 'ref-cal-1', source: 'calendar', identity: 'cal:1', label: 'A', observedAt: '2026-04-15T07:00:00Z', expiresAt: '2026-04-15T12:00:00Z' },
+          ],
+          facts: [
+            {
+              id: 'f-long-live',
+              source: 'calendar',
+              refIds: ['ref-cal-1'],
+              // 8 distinctive tokens -> live threshold is ceil(8 * 0.5) = 4, so 3 shared tokens do NOT suppress it.
+              text: 'Quarterly architecture review board presentation slides Copenhagen venue',
+              observedAt: '2026-04-15T07:00:00Z',
+              expiresAt: '2026-04-15T12:00:00Z',
+              stale: false,
+            },
+          ],
+          followUps: [],
+        },
+      }),
+      vaultContext: orderA,
+      localState: { nowFeed: null, history: partialOverlapHistory },
+    });
+    const scopedThresholdNote = scopedThresholdChat.notes.find((n) => n.includes('[Shared greeting & fresh briefing context'))!;
+    expect(scopedThresholdNote).toContain('Quarterly architecture review board presentation slides Copenhagen venue');
+    expect(scopedThresholdNote).not.toContain('solar inverter firmware');
+    expect(scopedThresholdNote).toContain('Bornholm trip');
+
+    // Reordering p0.md changes selection order naturally without hardcoded subjects or forced rotation.
+    const orderB = await readVault([
+      {
+        heading: 'Open Decisions',
+        content: '- Decide summer ferry booking dates for Bornholm trip',
+      },
+      {
+        heading: 'Active Priorities',
+        content: '- Track solar inverter firmware release notes and warranty terms',
+      },
+    ]);
+    const selectedB = selectBriefingItems({
+      situation: null,
+      nowFeed: null,
+      vaultContext: orderB,
+      now: NOW,
+    });
+    expect(selectedB.items[0]?.text).toContain('Bornholm trip');
+    expect(selectedB.items[1]?.text).toContain('solar inverter firmware');
+
+    // Cross-channel recent coverage suppresses the already-covered first priority and surfaces uncovered ones.
+    let nowMs = NOW.getTime();
+    const continuity = createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen',
+      now: () => new Date(nowMs),
+      vaultContext: { read: async () => orderA },
+    });
+    const voiceStartup = await continuity.prepareVoiceStartupGreeting({
+      sessionId: 'voice-p0',
+      language: 'en',
+      signal: new AbortController().signal,
+    });
+    // Voice startup never reads private p0.md contents aloud.
+    expect(voiceStartup.spokenItemCount).toBe(0);
+    expect(voiceStartup.text).not.toContain('solar inverter');
+    expect(voiceStartup.text).not.toContain('Bornholm');
+
+    // Simulate earlier Chat coverage of the first priority (2 hours ago) -> a new Chat opening skips it and surfaces uncovered priorities.
+    const recentChatHistory: ConversationHistoryMessage[] = [
+      makeHistoryMessage({
+        id: 'm-old-1',
+        role: 'jarvis',
+        text: 'Checked solar inverter firmware release notes and warranty terms — no update yet.',
+        at: new Date(nowMs - 2 * 60 * 60_000),
+      }),
+    ];
+    const uncoveredOpening = continuity.buildPiTurnNotes({
+      channel: 'chat',
+      sessionId: 'chat-new-1',
+      messageId: 'm-open-1',
+      situation: null,
+      vaultContext: orderA,
+      localState: { nowFeed: null, history: recentChatHistory },
+    });
+    const uncoveredNote = uncoveredOpening.notes.find((n) => n.includes('[Shared greeting & fresh briefing context'));
+    expect(uncoveredNote).toBeDefined();
+    expect(uncoveredNote).not.toContain('solar inverter firmware');
+    expect(uncoveredNote).toContain('Bornholm trip');
+    expect(uncoveredNote).toContain('Nordic fiber router');
+    expect(uncoveredNote).toContain('any concrete request from Dan always wins');
+
+    // When all priorities were recently covered across Chat/Voice, emit no filler and never invent urgency.
+    nowMs += 60_000;
+    const allCoveredHistory: ConversationHistoryMessage[] = [
+      ...recentChatHistory,
+      makeHistoryMessage({
+        id: 'm-old-2',
+        sessionId: 'voice-old',
+        channel: 'voice',
+        role: 'jarvis',
+        text: 'Reviewed Bornholm trip ferry booking dates and compared Nordic fiber router replacements.',
+        at: new Date(nowMs - 60 * 60_000),
+      }),
+    ];
+    const noNewsOpening = continuity.buildPiTurnNotes({
+      channel: 'chat',
+      sessionId: 'chat-new-2',
+      messageId: 'm-open-2',
+      situation: null,
+      vaultContext: orderA,
+      localState: { nowFeed: null, history: allCoveredHistory },
+    });
+    const noNewsNote = noNewsOpening.notes.find((n) => n.includes('[Shared greeting & fresh briefing context'));
+    expect(noNewsNote).toBeDefined();
+    expect(noNewsNote).toContain('already covered recently');
+    expect(noNewsNote).toContain('no filler');
+    expect(noNewsNote).not.toContain('solar inverter');
+    expect(noNewsNote).not.toContain('Bornholm');
+    expect(noNewsNote).not.toContain('Nordic fiber router');
+  });
 });

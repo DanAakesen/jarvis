@@ -5,7 +5,7 @@ import type {
   OwnerReminderProvider,
   OwnerReminderProviderOutcome,
 } from './owner-reminder-store.js';
-import { copenhagenDayStart, dayKey, isQuietHour, localTimeLabel } from './time.js';
+import { copenhagenDayStart, dayKey, localTimeLabel } from './time.js';
 
 export type SystemPushKind = 'alert' | 'due_soon' | 'overdue' | 'mixed' | 'owner_reminder' | 'insight';
 
@@ -252,9 +252,6 @@ export function createSystemPushSender(dependencies: {
     };
 
     if (signal.aborted) return outcome('skipped', 'aborted');
-    const explicitReminder = request.ownerRequested === true && request.kind === 'owner_reminder' &&
-      request.origin === 'proactive_reminder' && request.count === 1;
-    if (isQuietHour(now()) && !explicitReminder && request.bypassQuietHours !== true) return outcome('skipped', 'quiet_hours');
     async function sendWeb(request: SystemPushRequest) {
       const subscriptions = await dependencies.store.listSubscriptions(dependencies.ownerObjectId);
       if (subscriptions.length === 0) return outcome('skipped', 'no_subscription');

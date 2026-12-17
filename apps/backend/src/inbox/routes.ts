@@ -4,11 +4,79 @@ import {
   type InboxCaptureCredentials,
 } from '../auth/inbox-capture-credential.js';
 import { createInboxCapture, MAX_RAW_CAPTURE_CHARACTERS, captureSources } from './capture.js';
-import { InboxError, type InboxScope } from './note.js';
+import type { InboxFeedback, InboxIndex } from './item-index.js';
+import { InboxError, appendTrail, trailDay, withoutIdComment, type InboxScope } from './note.js';
 import { itemSummary } from './module.js';
-import type { InboxStore } from './store.js';
+import type { InboxItem, InboxStore } from './store.js';
 
 const apiError = { type: 'object', properties: { error: { type: 'string' } }, required: ['error'], additionalProperties: false };
+const inboxItemIdPattern = '^[0-9a-f]{8,32}$';
+const inboxShaRegex = /^[0-9a-f]{40}$/u;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function parseCloseBody(body: unknown): { expectedSha: string } | undefined {
+  if (!isRecord(body)) return undefined;
+  const keys = Object.keys(body);
+  if (keys.length !== 1 || keys[0] !== 'expectedSha') return undefined;
+  return typeof body.expectedSha === 'string' && inboxShaRegex.test(body.expectedSha)
+    ? { expectedSha: body.expectedSha }
+    : undefined;
+}
+
+function parseFeedbackBody(body: unknown): { rating: InboxFeedback; expectedSha: string } | undefined {
+  if (!isRecord(body)) return undefined;
+  const keys = Object.keys(body);
+  if (keys.length !== 2 || !keys.includes('rating') || !keys.includes('expectedSha')) return undefined;
+  if (body.rating !== 'up' && body.rating !== 'down') return undefined;
+  return typeof body.expectedSha === 'string' && inboxShaRegex.test(body.expectedSha)
+    ? { rating: body.rating, expectedSha: body.expectedSha }
+    : undefined;
+}
+const itemSummaryProperties = {
+  id: { type: 'string' },
+  path: { type: 'string' },
+  title: { type: 'string' },
+  scope: { type: 'string', enum: ['work', 'personal'] },
+  excerpt: { type: 'string' },
+  date: { type: 'string' },
+  createdAt: { type: 'string' },
+  lastNudgedAt: { type: 'string' },
+  lastFeedback: { type: 'string', enum: ['up', 'down'] },
+  lastFeedbackAt: { type: 'string' },
+  closed: { type: 'boolean' },
+};
+const itemSummarySchema = {
+  type: 'object',
+  properties: itemSummaryProperties,
+  required: ['id', 'path', 'title', 'excerpt', 'closed'],
+  additionalProperties: false,
+};
+const itemDetailSchema = {
+  type: 'object',
+  properties: {
+    item: {
+      type: 'object',
+      properties: {
+        ...itemSummaryProperties,
+        sha: { type: 'string' },
+        content: { type: 'string' },
+      },
+      required: ['id', 'path', 'title', 'excerpt', 'closed', 'sha', 'content'],
+      additionalProperties: false,
+    },
+  },
+  required: ['item'],
+  additionalProperties: false,
+};
+const itemIdParamsSchema = {
+  type: 'object',
+  properties: { id: { type: 'string', pattern: inboxItemIdPattern } },
+  required: ['id'],
+  additionalProperties: false,
+};
 const savedItems = {
   type: 'array',
   items: {
@@ -27,17 +95,58 @@ function titleList(items: ReadonlyArray<{ title: string }>): string {
 export function createInboxRoutes(options: {
   readonly capture: ReturnType<typeof createInboxCapture>;
   readonly store: InboxStore;
+  readonly index?: InboxIndex | undefined;
   readonly credentials?: InboxCaptureCredentials | undefined;
   readonly ownerObjectId: string;
+  readonly now?: () => Date;
 }): FastifyPluginAsync {
+  const now = options.now ?? (() => new Date());
+  const noStore = async (_request: FastifyRequest, reply: FastifyReply, payload: unknown) => {
+    reply.header('Cache-Control', 'no-store');
+    return payload;
+  };
   const ownerOnly = (request: FastifyRequest, reply: FastifyReply): boolean => {
-    if (request.principal?.objectId.toLowerCase() === options.ownerObjectId.toLowerCase()) return true;
+    if (!request.inboxCaptureCredentialHash && !request.agentPrincipal &&
+        request.principal?.objectId.toLowerCase() === options.ownerObjectId.toLowerCase()) return true;
     void reply.code(403).send({ error: 'Forbidden' });
     return false;
+  };
+  const bestEffort = async <T>(work: () => Promise<T>, request: FastifyRequest): Promise<T | undefined> => {
+    try { return await work(); } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') throw error;
+      request.log.warn({ msg: 'inbox.index_unavailable' }, 'inbox.index_unavailable');
+      return undefined;
+    }
+  };
+  const resolveSingleItem = async (
+    id: string,
+    signal: AbortSignal,
+    reply: FastifyReply,
+  ): Promise<InboxItem | undefined> => {
+    const matches = await options.store.findAll(id, signal);
+    if (matches.length === 0) {
+      void reply.code(404).send({ error: 'Inbox item not found.' });
+      return undefined;
+    }
+    if (matches.length > 1) {
+      void reply.code(409).send({ error: 'Multiple inbox items share that id.' });
+      return undefined;
+    }
+    return matches[0]!;
+  };
+  const handleItemError = (error: unknown, tool: string, request: FastifyRequest, reply: FastifyReply) => {
+    if (error instanceof InboxError) {
+      if (error.code === 'invalid' || error.code === 'refused') return reply.code(400).send({ error: error.message });
+      if (error.code === 'not_found') return reply.code(404).send({ error: error.message });
+      if (error.code === 'conflict') return reply.code(409).send({ error: error.message });
+    }
+    request.log.warn({ msg: 'inbox.tool', tool, outcome: 'error' }, 'inbox.tool');
+    return reply.code(503).send({ error: 'Inbox is unavailable.' });
   };
 
   return async (app) => {
     app.get<{ Querystring: { scope?: InboxScope; includeClosed?: boolean; query?: string; limit?: number } }>('/inbox/items', {
+      onSend: noStore,
       schema: {
         querystring: {
           type: 'object',
@@ -53,16 +162,7 @@ export function createInboxRoutes(options: {
           200: {
             type: 'object',
             properties: {
-              items: { type: 'array', items: {
-                type: 'object',
-                properties: {
-                  id: { type: 'string' }, path: { type: 'string' }, title: { type: 'string' },
-                  scope: { type: 'string', enum: ['work', 'personal'] }, excerpt: { type: 'string' },
-                  date: { type: 'string' }, closed: { type: 'boolean' },
-                },
-                required: ['id', 'path', 'title', 'excerpt', 'closed'],
-                additionalProperties: false,
-              } },
+              items: { type: 'array', items: itemSummarySchema },
               truncated: { type: 'boolean' },
             },
             required: ['items', 'truncated'],
@@ -72,20 +172,185 @@ export function createInboxRoutes(options: {
         },
       },
     }, async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
       if (!ownerOnly(request, reply)) return;
+      const signal = AbortSignal.timeout(20_000);
       try {
-        const { items, truncated } = await options.store.list({
-          ...(request.query.scope ? { scope: request.query.scope } : {}),
-          ...(request.query.includeClosed ? { includeClosed: true } : {}),
-          ...(request.query.query ? { query: request.query.query } : {}),
-          ...(request.query.limit ? { limit: request.query.limit } : {}),
-        }, AbortSignal.timeout(20_000));
-        reply.header('Cache-Control', 'no-store');
-        return { items: items.map((item) => itemSummary(item)), truncated };
+        const [{ items, truncated }, rows] = await Promise.all([
+          options.store.list({
+            ...(request.query.scope ? { scope: request.query.scope } : {}),
+            ...(request.query.includeClosed ? { includeClosed: true } : {}),
+            ...(request.query.query ? { query: request.query.query } : {}),
+            ...(request.query.limit ? { limit: request.query.limit } : {}),
+          }, signal),
+          options.index ? bestEffort(() => options.index!.rows(signal), request) : Promise.resolve(undefined),
+        ]);
+        const byId = new Map((rows ?? []).map((row) => [row.itemId, row]));
+        const liveCountById = new Map<string, number>();
+        for (const item of items) {
+          if (!item.closed) liveCountById.set(item.id, (liveCountById.get(item.id) ?? 0) + 1);
+        }
+        return {
+          items: items.map((item) => {
+            const row = !item.closed ? byId.get(item.id) : undefined;
+            const matched = row && (row.path === item.path || liveCountById.get(item.id) === 1) ? row : undefined;
+            return itemSummary(item, matched);
+          }),
+          truncated,
+        };
       } catch (error) {
-        if (error instanceof InboxError && error.code === 'invalid') return reply.code(400).send({ error: error.message });
-        request.log.warn({ msg: 'inbox.tool', tool: 'inbox_items', outcome: 'error' }, 'inbox.tool');
-        return reply.code(503).send({ error: 'Inbox is unavailable.' });
+        return handleItemError(error, 'inbox_items', request, reply);
+      }
+    });
+
+    app.get<{ Params: { id: string } }>('/inbox/items/:id', {
+      onSend: noStore,
+      schema: {
+        params: itemIdParamsSchema,
+        response: {
+          200: itemDetailSchema,
+          400: apiError, 403: apiError, 404: apiError, 409: apiError, 503: apiError,
+        },
+      },
+    }, async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      if (!ownerOnly(request, reply)) return;
+      const signal = AbortSignal.timeout(20_000);
+      try {
+        const item = await resolveSingleItem(request.params.id, signal, reply);
+        if (!item) return;
+        const row = !item.closed && options.index
+          ? await bestEffort(() => options.index!.get(item.id, signal), request)
+          : undefined;
+        return { item: { ...itemSummary(item, row ?? undefined), sha: item.sha, content: item.content } };
+      } catch (error) {
+        return handleItemError(error, 'inbox_item', request, reply);
+      }
+    });
+
+    app.post<{ Params: { id: string }; Body: unknown }>('/inbox/items/:id/close', {
+      onSend: noStore,
+      bodyLimit: 1024,
+      schema: {
+        params: itemIdParamsSchema,
+        response: {
+          200: itemDetailSchema,
+          400: apiError, 403: apiError, 404: apiError, 409: apiError, 503: apiError,
+        },
+      },
+    }, async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      if (!ownerOnly(request, reply)) return;
+      const body = parseCloseBody(request.body);
+      if (!body) return reply.code(400).send({ error: 'expectedSha must be a 40-character lowercase hex SHA.' });
+      const signal = AbortSignal.timeout(20_000);
+      try {
+        const item = await resolveSingleItem(request.params.id, signal, reply);
+        if (!item) return;
+        if (item.closed) return reply.code(409).send({ error: 'That inbox item is already closed.' });
+        if (item.sha !== body.expectedSha) {
+          return reply.code(409).send({ error: 'The inbox item changed since it was read. Read it again.' });
+        }
+        const closed = await options.store.close(item.path, 'in Jarvis Inbox', signal, body.expectedSha);
+        if (options.index) await bestEffort(() => options.index!.forget(closed.id, signal), request);
+        return { item: { ...itemSummary(closed), sha: closed.sha, content: closed.content } };
+      } catch (error) {
+        return handleItemError(error, 'inbox_close', request, reply);
+      }
+    });
+
+    app.post<{ Params: { id: string }; Body: unknown }>('/inbox/items/:id/feedback', {
+      onSend: noStore,
+      bodyLimit: 1024,
+      schema: {
+        params: itemIdParamsSchema,
+        response: {
+          200: itemDetailSchema,
+          400: apiError, 403: apiError, 404: apiError, 409: apiError, 503: apiError,
+        },
+      },
+    }, async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      if (!ownerOnly(request, reply)) return;
+      const body = parseFeedbackBody(request.body);
+      if (!body) return reply.code(400).send({ error: 'rating must be up or down and expectedSha must be a 40-character lowercase hex SHA.' });
+      if (!options.index) return reply.code(503).send({ error: 'Inbox feedback is unavailable.' });
+      const signal = AbortSignal.timeout(20_000);
+      try {
+        const item = await resolveSingleItem(request.params.id, signal, reply);
+        if (!item) return;
+        if (item.closed) return reply.code(409).send({ error: 'Only live inbox items can be rated.' });
+        if (item.sha !== body.expectedSha) {
+          return reply.code(409).send({ error: 'The inbox item changed since it was read. Read it again.' });
+        }
+        const at = now();
+        const existing = await options.index.get(item.id, signal);
+        if (existing?.lastFeedbackAt && existing.lastFeedbackAt.getTime() > at.getTime()) {
+          return reply.code(409).send({ error: 'Newer feedback is already recorded for this inbox item.' });
+        }
+        const rating = body.rating;
+        const createIfMissing = existing === null;
+        const saved = await options.index.setFeedback(item.id, rating, at, signal, {
+          detachNudgeCard: true,
+          path: item.path,
+          sha: item.sha,
+          expectedFeedback: existing?.lastFeedback ?? null,
+          expectedFeedbackAt: existing?.lastFeedbackAt ?? null,
+          createIfMissing,
+        });
+        if (!saved) {
+          return reply.code(409).send({ error: 'The inbox item changed, was closed, or already has newer feedback. Read it again.' });
+        }
+        const createdMatch = { path: item.path, sha: item.sha, lastFeedback: rating, lastFeedbackAt: at } as const;
+        if (createIfMissing) {
+          let stillLive: InboxItem | null;
+          try {
+            stillLive = await options.store.read(item.path, signal);
+          } catch (error) {
+            await bestEffort(() => options.index!.forgetIfUnchanged(item.id, createdMatch, signal), request);
+            throw error;
+          }
+          if (!stillLive || stillLive.closed) {
+            await bestEffort(() => options.index!.forgetIfUnchanged(item.id, createdMatch, signal), request);
+            return reply.code(409).send({ error: 'The inbox item was closed before feedback completed. Read it again.' });
+          }
+        }
+        // SQL feedback is now authoritative. Update the note trail best-effort using expectedSha so
+        // concurrent edits are never overwritten and transient vault failures never report false failure.
+        let finalItem: InboxItem = item;
+        if (existing?.lastFeedback !== rating) {
+          const line = existing?.lastFeedback ? `changed the thumb to ${rating}` : `thumbs ${rating}`;
+          const trailed = await bestEffort(async () => {
+            const nextContent = appendTrail(item.content, line, at, item.id);
+            const expectedLine = `- ${trailDay(at)}: ${line}`;
+            if (withoutIdComment(item.content).trimEnd().endsWith(`\n${expectedLine}`)) return item;
+            return options.store.replace(item.path, nextContent, body.expectedSha, signal);
+          }, request);
+          if (trailed) {
+            finalItem = trailed;
+            if (trailed.sha !== item.sha) {
+              await bestEffort(() => options.index!.setFeedback(trailed.id, rating, at, signal, {
+                path: trailed.path,
+                sha: trailed.sha,
+                expectedFeedback: rating,
+                expectedFeedbackAt: at,
+                createIfMissing: false,
+              }), request);
+            }
+          } else {
+            const latest = await bestEffort(() => options.store.read(item.path, signal), request);
+            if (latest && !latest.closed) finalItem = latest;
+          }
+        }
+        const row = await bestEffort(() => options.index!.get(finalItem.id, signal), request);
+        const summaryRow = row ?? {
+          lastNudgedAt: existing?.lastNudgedAt ?? null,
+          lastFeedback: rating,
+          lastFeedbackAt: at,
+        };
+        return { item: { ...itemSummary(finalItem, summaryRow), sha: finalItem.sha, content: finalItem.content } };
+      } catch (error) {
+        return handleItemError(error, 'inbox_feedback', request, reply);
       }
     });
 

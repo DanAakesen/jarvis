@@ -138,7 +138,7 @@ import { createPiAuth } from './auth/pi-credential.js';
 import { createPiStore } from './database/pi-store.js';
 import { createPiActionReceiptStore } from './database/pi-action-receipts.js';
 import { createPiSituationStore } from './database/pi-situation-store.js';
-import { createVaultPiContext } from './pi/vault-context.js';
+import { createVaultPiContext, formatVaultPrioritiesForRanking, P0_PATH_SEARCH_LIMIT } from './pi/vault-context.js';
 import { hasCredentialMarker, memoryContainsCredential } from './core/memory-policy.js';
 import { buildPiContext, buildPiEnvironment, buildPiOwnerContext, readFusedRecallContext } from './pi/context.js';
 import { createPiGateway } from './pi/gateway.js';
@@ -895,6 +895,7 @@ try {
       ops: inboxOps,
       routes: [createInboxRoutes({
         store: inboxStore,
+        index: inboxIndex,
         ownerObjectId: config.auth.ownerObjectId,
         credentials: inboxCredentials,
         capture: createInboxCapture({
@@ -2444,8 +2445,8 @@ try {
             context: async signal => {
               const settings = await proactiveStore.settings.read();
               if (!settings.sources.notes || !watches) return { text: '', related: () => [] };
-              const hits = await vaultIndexStore?.searchByPath?.('p0.md', 4, signal);
-              const priorities = hits?.map(hit => boundedEventContent(hit.content)).filter(Boolean).join(' ') ?? '';
+              const hits = await vaultIndexStore?.searchByPath?.('p0.md', P0_PATH_SEARCH_LIMIT, signal);
+              const priorities = hits ? formatVaultPrioritiesForRanking(hits) : '';
               return watches.ranking(priorities, signal);
             },
             transientContent: event => event.source === 'x' && typeof event.detail.postId === 'string'
