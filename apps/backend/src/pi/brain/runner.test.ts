@@ -1672,6 +1672,29 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     }
   });
 
+  it('re-reads the snooze list when the wake is reserved, so a snooze made after the first check cannot lift the spacing', async () => {
+    let reads = 0;
+    const t = setup({
+      start: '2026-11-16T10:00:00Z',
+      readSnoozedIdentities: async () => (reads++ === 0 ? new Set() : new Set(['calendar:dentist'])),
+    });
+    await t.ready;
+    await t.proactive.settings.patch({ sources: { calendar: true, mail: true } });
+    await t.enqueue(event(710, 'mail', t.now().toISOString()));
+    expect((await t.tick()).outcome).toBe('done');
+    t.advance(60_000);
+    await t.enqueue({
+      ...event(711, 'calendar', t.now().toISOString()),
+      kind: 'event.updated',
+      identity: 'calendar:dentist',
+      summary: 'Dentist moved',
+      signals: { subjectAt: new Date(t.now().getTime() + 5 * 60_000), importance: 'high', group: 'cal:dentist' },
+    });
+    expect((await t.tick()).outcome).toBe('spaced');
+    expect(reads).toBeGreaterThanOrEqual(2);
+    expect(t.gateway.wakes).toHaveLength(1);
+  });
+
   it('records a refusal code for a held wake and not for a delivered one in the run log', async () => {
     const logs = captureLogs();
     const t = setup({ logger: logs.logger, decide: async ({ run }) => {

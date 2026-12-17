@@ -126,6 +126,53 @@ describe('proactive composition: the brain is the only scheduled path', () => {
     }
   });
 
+  it('serves GET and PATCH /proactive/settings and /proactive/status from one X cap setting and one counter (#2611 R8)', async () => {
+    const app = Fastify();
+    app.decorateRequest('principal', null);
+    app.decorate('nowEventHub', { publish: vi.fn() } as never);
+    app.addHook('onRequest', async (request) => { (request as unknown as { principal: unknown }).principal = { objectId: OWNER }; });
+    const store = createMemoryProactiveStore(OWNER);
+    let stored = 100;
+    const writes: unknown[] = [];
+    let received = 40;
+    registerProactive(app as never, {
+      enabled: true,
+      ownerObjectId: OWNER,
+      store,
+      settingsStore: {
+        read: async () => ({ 'global.x_daily_post_cap': stored }),
+        write: async (patch: { global?: { xDailyPostCap?: number } }) => { writes.push(patch); stored = patch.global!.xDailyPostCap!; },
+      } as never,
+      xDailyPosts: () => ({ utcDay: '2026-11-16', received, cap: stored }),
+      now: () => SLOT_TIME,
+      brain: () => brainWith(async (claim) => { await store.runs.finish(claim.run.id, claim.generation, 'done', null, 0, SLOT_TIME); }),
+    });
+    await app.ready();
+    try {
+      const viaSettings = async () => (await app.inject({ method: 'GET', url: '/proactive/settings' })).json();
+      const viaStatus = async () => (await app.inject({ method: 'GET', url: '/proactive/status' })).json().xDailyPosts;
+      expect(await viaSettings()).toMatchObject({ xDailyPostCap: 100, xDailyPosts: { received: 40, cap: 100, remaining: 60 } });
+      expect(await viaStatus()).toMatchObject({ received: 40, cap: 100, remaining: 60 });
+
+      const patched = await app.inject({ method: 'PATCH', url: '/proactive/settings', payload: { xDailyPostCap: 40, expectedXDailyPostCap: 100 } });
+      expect(patched.statusCode).toBe(200);
+      expect(writes).toEqual([{ global: { xDailyPostCap: 40 } }]);
+      // The same setting and the same counter now show on every endpoint, and the counter was not reset by the change.
+      for (const view of [patched.json().xDailyPosts, (await viaSettings()).xDailyPosts, await viaStatus()]) {
+        expect(view).toMatchObject({ received: 40, cap: 40, remaining: 0, pausedByCap: true });
+      }
+      received = 41;
+      expect((await viaSettings()).xDailyPosts.received).toBe(41);
+      expect((await viaStatus()).received).toBe(41);
+
+      const stale = await app.inject({ method: 'PATCH', url: '/proactive/settings', payload: { xDailyPostCap: 0, expectedXDailyPostCap: 100 } });
+      expect(stale.statusCode).toBe(409);
+      expect(writes).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('returns 503 pricing_unavailable instead of 409 budget_exhausted on POST /proactive/runs when active PI pricing is unverifiable', async () => {
     const { app, runScheduled } = await build({ brain: brainWith, wakePreflightDkk: () => null });
     await vi.waitFor(() => expect(runScheduled).toHaveBeenCalledTimes(1));

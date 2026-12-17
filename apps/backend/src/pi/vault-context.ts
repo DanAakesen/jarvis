@@ -42,11 +42,15 @@ function stripControls(text: string): string {
   return out;
 }
 
+// Directive-like phrasing in note or source text is never kept as standing context: the owner's priorities stay, an injected line goes.
+export const INSTRUCTION_LIKE_PATTERN =
+  /\b(ignore\s+(all\s+|previous\s+|prior\s+|above\s+)?instructions|disregard\s+(all\s+|previous\s+)?instructions|forget\s+(all\s+|previous\s+)?instructions|important\s+instruction\s*:|from\s+now\s+on\b|system\s+prompt|developer\s+message|new\s+instructions\s*:|you\s+must\s+now|override\s+your\s+rules|call\s+the\s+\w+\s+tool|run\s+tool|execute\s+command|reveal\s+(the\s+)?secret|send\s+(an?\s+)?email\s+to)\b/iu;
+
 function compactSectionContent(raw: string): string {
   return stripControls(raw)
     .split(/\r?\n/u)
     .map((line) => {
-      if (ownerNoteHasCredential(line)) return '';
+      if (ownerNoteHasCredential(line) || INSTRUCTION_LIKE_PATTERN.test(line)) return '';
       const indent = /^(?:\t|\s{2,})/u.test(line) ? '  ' : '';
       const body = line.trim().replace(/\s+/gu, ' ');
       return body ? `${indent}${body}` : '';
@@ -126,7 +130,7 @@ export function selectVaultPriorityPage(
 
   for (const hit of hits) {
     if (hit.path !== 'p0.md') continue;
-    if (hasCredentialMarker(hit.path) || ownerNoteHasCredential(hit.heading)) continue;
+    if (hasCredentialMarker(hit.path) || ownerNoteHasCredential(hit.heading) || INSTRUCTION_LIKE_PATTERN.test(hit.heading)) continue;
     const heading = stripControls(hit.heading).trim().replace(/\s+/gu, ' ').slice(0, P0_MAX_HEADING_CHARACTERS);
     const content = compactSectionContent(hit.content);
     if (!content) continue;

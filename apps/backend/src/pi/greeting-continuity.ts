@@ -6,7 +6,7 @@ import type { NowFeedSnapshot, NowFeedStore } from '../core/now.js';
 import type { SourceId } from '../proactive/types.js';
 import { GPT_REALTIME_DEPLOYMENT } from '../voice/realtime-protocol.js';
 import type { PiSituationService, PiSituationView } from './situation.js';
-import { parseVaultPriorities } from './vault-context.js';
+import { INSTRUCTION_LIKE_PATTERN, parseVaultPriorities } from './vault-context.js';
 
 type PiSituationRef = NonNullable<PiSituationView['state']>['refs'][number];
 
@@ -116,8 +116,7 @@ const CREDENTIAL_ALOUD_PATTERN =
   /(?:\b(iban|account\s+number|routing\s+number|card\s+number|cpr|ssn|social\s+security|password|passcode|pin[\s-]?code|pin[\s-]?kode|pinkode|otp|one-time\s+code|kortnummer|kontonummer|nemid|mitid|kodeord|adgangskode|engangskode|bekræftelseskode|bekraeftelseskode)\b|\bbearer\s+[A-Za-z0-9._-]{8,}|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/iu;
 
 // Untrusted source text (e.g. X posts or external feeds) carrying directive-like phrasing must never be fed as spoken commentary.
-const INJECTION_LIKE_PATTERN =
-  /\b(ignore\s+(all\s+|previous\s+|prior\s+|above\s+)?instructions|disregard\s+(all\s+|previous\s+)?instructions|forget\s+(all\s+|previous\s+)?instructions|important\s+instruction\s*:|from\s+now\s+on\b|system\s+prompt|developer\s+message|new\s+instructions\s*:|you\s+must\s+now|override\s+your\s+rules|call\s+the\s+\w+\s+tool|run\s+tool|execute\s+command|reveal\s+(the\s+)?secret|send\s+(an?\s+)?email\s+to)\b/iu;
+const INJECTION_LIKE_PATTERN = INSTRUCTION_LIKE_PATTERN;
 
 const TOKEN_STOP_WORDS = new Set((
   'about after again also around back been before being between both check could details doing from good have help here ' +

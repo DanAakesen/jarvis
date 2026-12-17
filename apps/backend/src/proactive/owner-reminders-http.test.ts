@@ -7,7 +7,7 @@ import { registerProactiveRoutes } from './routes.js';
 const OWNER_ID = '11111111-1111-4111-8111-111111111111';
 const OTHER_ID = '22222222-2222-4222-8222-222222222222';
 
-async function buildReminderApp(now: () => Date, withStore = true) {
+async function buildReminderApp(now: () => Date, withStore = true, sharedStore?: ReturnType<typeof createMemoryOwnerReminderStore>) {
   const app = Fastify();
   app.decorateRequest('principal', undefined);
   app.addHook('preHandler', async (request) => {
@@ -18,7 +18,7 @@ async function buildReminderApp(now: () => Date, withStore = true) {
       request.principal = { objectId: OTHER_ID, displayName: 'Other', tenantId: 't' };
     }
   });
-  const ownerReminders = withStore ? createMemoryOwnerReminderStore(now) : undefined;
+  const ownerReminders = withStore ? sharedStore ?? createMemoryOwnerReminderStore(now) : undefined;
   registerProactiveRoutes(app, {
     store: createMemoryProactiveStore(OWNER_ID),
     ownerObjectId: OWNER_ID,
@@ -244,6 +244,53 @@ describe('Owner reminder HTTP routes', () => {
       });
     } finally {
       await app.close();
+    }
+  });
+
+  it('lets a competing replica or a timeout replay act on one reminder revision only once, with a refreshed 409 instead of a second success (#2611 R6)', async () => {
+    const current = new Date('2026-04-20T07:00:00.000Z');
+    const store = createMemoryOwnerReminderStore(() => current);
+    const replicaA = await buildReminderApp(() => current, true, store);
+    const replicaB = await buildReminderApp(() => current, true, store);
+    const cancel = (replica: typeof replicaA, id: string, payload: Record<string, unknown>) => replica.app.inject({
+      method: 'POST', url: `/proactive/reminders/${id}/cancel`, headers: { authorization: 'Bearer owner' }, payload,
+    });
+    const make = async (key: string, cadence: 'weekly' | null) => (await store.create({
+      idempotencyKey: key, taskIdentity: `Tasks/General.md#${key}`, taskTitle: key,
+      fireAt: new Date('2026-04-21T07:00:00.000Z'), localTime: '09:00', anchorDate: cadence ? '2026-04-21' : null,
+      cadence, untilTaskDone: false,
+    }, current)).schedule;
+    const revisionOf = async (id: string) => (await replicaA.app.inject({
+      method: 'GET', url: '/proactive/reminders', headers: { authorization: 'Bearer owner' },
+    })).json().reminders.find((reminder: { id: string }) => reminder.id === id).revision as string;
+    try {
+      // Two replicas race on the same revision: exactly one cancels, the other gets a refreshed 409.
+      const raced = await make('race-one-off', null);
+      const revision = await revisionOf(raced.id);
+      const results = await Promise.all([cancel(replicaA, raced.id, { expectedRevision: revision }), cancel(replicaB, raced.id, { expectedRevision: revision })]);
+      expect(results.map((result) => result.statusCode).sort()).toEqual([200, 409]);
+      const loser = results.find((result) => result.statusCode === 409)!.json();
+      expect(loser).toMatchObject({ error: 'reminder_changed', reminder: { state: 'cancelled' } });
+      expect(store.snapshot().filter((schedule) => schedule.id === raced.id && schedule.state === 'cancelled')).toHaveLength(1);
+
+      // A timeout replay on a replica without the receipt is refused with the verified current state and no second cancel.
+      const replay = await cancel(replicaB, raced.id, { expectedRevision: revision });
+      expect([200, 409]).toContain(replay.statusCode);
+      if (replay.statusCode === 200) expect(replay.json()).toMatchObject({ alreadyCancelled: true });
+      expect(replay.json().reminder.state).toBe('cancelled');
+
+      // A recurring skip applied by one replica cannot be applied again by a replay of the same revision elsewhere.
+      const weekly = await make('weekly-skip', 'weekly');
+      const weeklyRevision = await revisionOf(weekly.id);
+      const skipped = await cancel(replicaA, weekly.id, { expectedRevision: weeklyRevision, scope: 'single' });
+      expect(skipped.statusCode).toBe(200);
+      const fireAfterSkip = skipped.json().reminder.schedule.fireAt;
+      const replayedSkip = await cancel(replicaB, weekly.id, { expectedRevision: weeklyRevision, scope: 'single' });
+      expect(replayedSkip.statusCode).toBe(409);
+      expect(replayedSkip.json().reminder.schedule.fireAt).toBe(fireAfterSkip);
+    } finally {
+      await replicaA.app.close();
+      await replicaB.app.close();
     }
   });
 });
