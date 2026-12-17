@@ -615,52 +615,13 @@ resource gpt6LunaVisionDeployment 'Microsoft.CognitiveServices/accounts/deployme
   }
 }
 
-// Serialize the model deployments. Global Standard capacity limits throughput.
-resource gpt62AstraDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
-  parent: foundryAccount
-  name: 'gpt-6.2-astra'
-  dependsOn: [
-    gpt6LunaVisionDeployment
-  ]
-  sku: {
-    name: 'GlobalStandard'
-    capacity: 150
-  }
-  properties: {
-    model: {
-      format: 'OpenAI'
-      name: 'gpt-6.2-astra'
-      version: '2026-11-17'
-    }
-  }
-}
-
-resource gpt62SolDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
-  parent: foundryAccount
-  name: 'gpt-6.2-sol'
-  dependsOn: [
-    gpt62AstraDeployment
-  ]
-  sku: {
-    name: 'GlobalStandard'
-    capacity: 50
-  }
-  properties: {
-    model: {
-      format: 'OpenAI'
-      name: 'gpt-6.2-sol'
-      version: '2026-11-17'
-    }
-  }
-}
-
 // Main-chat option/default requested 27 October. Request the established chat
 // throughput allocation; normal main-only Deploy validates Azure acceptance.
 resource gpt61TerraChatDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
   parent: foundryAccount
   name: 'gpt-6.1-terra'
   dependsOn: [
-    gpt62SolDeployment
+    gpt6LunaVisionDeployment
   ]
   sku: {
     name: 'GlobalStandard'

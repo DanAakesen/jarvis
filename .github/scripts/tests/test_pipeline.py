@@ -629,6 +629,37 @@ class DeployWorkflowTests(unittest.TestCase):
         self.assertIn("JARVIS_PI_MCP_SECRET", bicep)
         self.assertIn("JARVIS_PI_AZURE_MCP_URL", bicep)
 
+    def test_bicep_omits_obsolete_62_deployments_and_keeps_serialized_chain(self):
+        bicep = (ROOT / "infra/main.bicep").read_text()
+        self.assertNotIn("gpt-6.2-astra", bicep)
+        self.assertNotIn("gpt-6.2-sol", bicep)
+        self.assertNotIn("gpt62AstraDeployment", bicep)
+        self.assertNotIn("gpt62SolDeployment", bicep)
+        self.assertNotIn("gpt-live-1", bicep)
+        self.assertNotIn("gpt-6.3-astra-2026-12-11", bicep)
+        deployments = re.findall(
+            r"resource\s+(\w+)\s+'Microsoft\.CognitiveServices/accounts/deployments@2024-10-01'\s*=\s*\{(.*?)\n\}",
+            bicep,
+            re.S,
+        )
+        names = [res_name for res_name, _ in deployments]
+        self.assertEqual(
+            names,
+            [
+                "gptRealtime21Deployment",
+                "maiTranscribe2StreamingDeployment",
+                "memoryEmbeddingDeployment",
+                "memoryEmbeddingLargeDeployment",
+                "gpt6LunaVisionDeployment",
+                "gpt61TerraChatDeployment",
+                "decision1Deployment",
+                "decision11Deployment",
+            ],
+        )
+        blocks = dict(deployments)
+        self.assertRegex(blocks["maiTranscribe2StreamingDeployment"], r"capacity:\s*10\b")
+        self.assertRegex(blocks["gpt61TerraChatDeployment"], r"dependsOn:\s*\[\s*gpt6LunaVisionDeployment\s*\]")
+
 
 if __name__ == "__main__":
     unittest.main()
