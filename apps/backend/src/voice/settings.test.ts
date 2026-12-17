@@ -1053,4 +1053,3 @@ describe('installed Windows 810ebbac4 / 910118cc8 HTTP + bare /voice WS contract
     expect(reconnectHeaderConnect.voiceSettings).toMatchObject({ voice: 'cedar', speed: 1.05 });
   });
 });
-
