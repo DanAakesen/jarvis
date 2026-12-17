@@ -638,7 +638,7 @@ final class JarvisPiSettingsTests: XCTestCase {
     @MainActor
     func testRateLimitedMapsToHttp429AcrossClientAndLogicWithoutFalseUnsupported() async throws {
         XCTAssertEqual(
-            JarvisPiSettingsLogic.normalizeError(JarvisClientError.rateLimited(retryAfter: 5)),
+            JarvisPiSettingsLogic.normalizeError(JarvisClientError.rateLimited(retryAfter: .seconds(5))),
             .httpStatus(429)
         )
         XCTAssertFalse(JarvisPiSettingsLogic.isUnsupportedOnLoad(.httpStatus(429)))
@@ -664,7 +664,7 @@ final class JarvisPiSettingsTests: XCTestCase {
 
         // Initial load on 429 enters .failed(.httpStatus(429)), never .unsupported.
         let initialModel = JarvisPiSettingsModel(
-            loader: { throw JarvisClientError.rateLimited(retryAfter: 30) },
+            loader: { throw JarvisClientError.rateLimited(retryAfter: .seconds(30)) },
             saver: { _ in XCTFail("Must not save"); throw JarvisSettingsClientError.offline }
         )
         await initialModel.load()
