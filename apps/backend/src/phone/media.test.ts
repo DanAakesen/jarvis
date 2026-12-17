@@ -2,7 +2,7 @@ import type { AddressInfo } from 'node:net';
 import type { FastifyRequest } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
-import { MAI_TRANSCRIBE_DEPLOYMENT } from '../voice/realtime-protocol.js';
+import { GPT_REALTIME_DEPLOYMENT, MAI_TRANSCRIBE_DEPLOYMENT } from '../voice/realtime-protocol.js';
 import { bridgePhoneMedia } from './media.js';
 
 interface StoredPhoneMessage {
@@ -69,6 +69,7 @@ describe('bridgePhoneMedia', () => {
     const acsReceived: Array<Record<string, unknown>> = [];
     const messages: StoredPhoneMessage[] = [];
     const transcriptionUsage: Array<{ model: string; audioSeconds: number; eventId: string }> = [];
+    const foundryUsage: Array<{ role: string; model: string; inputTokens: number; outputTokens: number; eventId: string }> = [];
 
     acs.client.on('message', raw => {
       acsReceived.push(JSON.parse(raw.toString('utf8')) as Record<string, unknown>);
@@ -110,6 +111,9 @@ describe('bridgePhoneMedia', () => {
           recordAudioTranscriptionUsage: vi.fn(async (input: { model: string; audioSeconds: number; eventId: string }) => {
             transcriptionUsage.push(input);
           }),
+          recordFoundryUsage: vi.fn(async (input: { role: string; model: string; inputTokens: number; outputTokens: number; eventId: string }) => {
+            foundryUsage.push(input);
+          }),
         },
       },
     } as unknown as FastifyRequest;
@@ -136,7 +140,7 @@ describe('bridgePhoneMedia', () => {
     const [upstreamPeer, maiPeer] = await Promise.all([upstreamPeerPromise, maiPeerPromise]);
     await waitFor(() => upstreamPeer.readyState === WebSocket.OPEN && maiPeer.readyState === WebSocket.OPEN);
 
-    return { acs, upstreamPeer, upstreamReceived, maiPeer, maiReceived, acsReceived, messages, transcriptionUsage, stop };
+    return { acs, upstreamPeer, upstreamReceived, maiPeer, maiReceived, acsReceived, messages, transcriptionUsage, foundryUsage, stop };
   }
 
   it('omits GA OpenAI input transcription on Realtime and configures separate MAI-Transcribe-2-Streaming session', async () => {
@@ -295,5 +299,99 @@ describe('bridgePhoneMedia', () => {
     expect(upstreamReceived.filter(e => e.type === 'response.cancel')).toHaveLength(1);
     expect(acs.client.readyState).toBe(WebSocket.OPEN);
     expect(upstreamPeer.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it('records Realtime usage on response.done (deduplicated) and migrates synthetic owner ID to real item_id without hangup duplicates or failed partial writes', async () => {
+    const { acs, upstreamPeer, maiPeer, maiReceived, messages, foundryUsage, stop } = await startBridge();
+
+    upstreamPeer.send(JSON.stringify({ type: 'session.created', session: { id: 'sess_usage_1' } }));
+    upstreamPeer.send(JSON.stringify({
+      type: 'session.updated',
+      session: {
+        audio: {
+          input: { format: { type: 'audio/pcm', rate: 24000 } },
+          output: { format: { type: 'audio/pcm', rate: 24000 } },
+        },
+      },
+    }));
+    await waitFor(() => maiReceived.some(e => e.type === 'session.update'));
+
+    // 1. Realtime response.done records Foundry voice usage once per response ID (deduplicated via RealtimeUsageTracker).
+    upstreamPeer.send(JSON.stringify({
+      type: 'response.done',
+      response: {
+        id: 'resp_phone_usage_1',
+        status: 'completed',
+        usage: { input_tokens: 180, output_tokens: 60 },
+      },
+    }));
+    upstreamPeer.send(JSON.stringify({
+      type: 'response.done',
+      response: {
+        id: 'resp_phone_usage_1',
+        status: 'completed',
+        usage: { input_tokens: 180, output_tokens: 60 },
+      },
+    }));
+    await waitFor(() => foundryUsage.length === 1);
+    expect(foundryUsage).toEqual([
+      expect.objectContaining({
+        role: 'voice',
+        model: GPT_REALTIME_DEPLOYMENT,
+        inputTokens: 180,
+        outputTokens: 60,
+        eventId: 'phone_rt:phone-session-1:resp_phone_usage_1',
+      }),
+    ]);
+
+    // 2. Pre-commit MAI delta starts with synthetic ID, then input_audio_buffer.committed migrates it in place to 'item_real_1'.
+    acs.client.send(JSON.stringify({
+      kind: 'AudioMetadata',
+      audioMetadata: { encoding: 'PCM', sampleRate: 24000, channels: 1 },
+    }));
+    acs.client.send(JSON.stringify({ kind: 'AudioData', audioData: { data: Buffer.alloc(4800, 1).toString('base64') } }));
+    await waitFor(() => maiReceived.some(e => e.type === 'input_audio_buffer.append'));
+
+    maiPeer.send(JSON.stringify({
+      type: 'conversation.item.input_audio_transcription.delta',
+      delta: 'Call me back ',
+    }));
+    await new Promise(resolve => setTimeout(resolve, 25));
+    upstreamPeer.send(JSON.stringify({ type: 'input_audio_buffer.committed', item_id: 'item_real_1' }));
+    await waitFor(() => maiReceived.some(e => e.type === 'input_audio_buffer.commit'));
+
+    maiPeer.send(JSON.stringify({
+      type: 'conversation.item.input_audio_transcription.completed',
+      transcript: 'Call me back later.',
+    }));
+    await waitFor(() => messages.length === 1);
+
+    // 3. Second turn receives partial delta before MAI fails; failed partial words must NOT be persisted on hangup.
+    acs.client.send(JSON.stringify({ kind: 'AudioData', audioData: { data: Buffer.alloc(4800, 2).toString('base64') } }));
+    await waitFor(() => maiReceived.filter(e => e.type === 'input_audio_buffer.append').length >= 2);
+    maiPeer.send(JSON.stringify({
+      type: 'conversation.item.input_audio_transcription.delta',
+      delta: 'Half spoken',
+    }));
+    await new Promise(resolve => setTimeout(resolve, 25));
+    maiPeer.send(JSON.stringify({
+      type: 'error',
+      error: { message: 'MAI stream dropped' },
+    }));
+    await new Promise(resolve => setTimeout(resolve, 35));
+
+    // Hangup must NOT duplicate 'item_real_1' and must NOT persist the failed partial turn.
+    stop();
+    await new Promise(resolve => setTimeout(resolve, 60));
+
+    expect(messages).toEqual([
+      {
+        sessionId: 'phone-session-1',
+        role: 'dan',
+        text: 'Call me back later.',
+        model: null,
+        sourceItemId: 'item_real_1',
+      },
+    ]);
   });
 });

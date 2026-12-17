@@ -158,8 +158,8 @@ export function windowsPresentation(surface: WindowsSurface, tabShared = false):
         'Use the external browser (Chrome) (browser_do with surface "chrome" or pc_open) ONLY when Dan explicitly asks for it ("in Chrome", "in my browser", "external"). Act instead of saying a control is missing; pc_ tools handle other PC apps, files, media and windows. Keep the originating tab even if focus changes.';
   const windowsControlGuidance =
     'For explicit Windows app controls (Home v2 controls such as enable/disable/recent/resume/show-data, app navigation, or fast shared internal browser controls like scroll/stop/open), ' +
-    'call control_windows once with Dan’s resolved request; it validates against the live Windows snapshot, executes once with receipts, and returns the exact outcome so you never repeat or redo the action. ' +
-    'Do not call control_windows for ordinary conversation, mail, calendar, Vault, search, or non-Windows tasks. ';
+    'discover control_windows via find_tools and then invoke it once via call_tool with Dan’s resolved request; it validates against the live Windows snapshot, executes once with receipts, and returns the exact outcome so you never repeat or redo the action. ' +
+    'Do not call control_windows without discovering it first, and do not use it for ordinary conversation, mail, calendar, Vault, search, or non-Windows tasks. ';
   return '[Current surface: ' + location + '. The owner has one ongoing Chat. Present results on this Windows client. ' +
     (surface === 'widget' ? 'Keep the reply concise; use desktop Chat for a larger visual. ' : 'Use the right Chat pane for visual results. ') +
     windowsControlGuidance +

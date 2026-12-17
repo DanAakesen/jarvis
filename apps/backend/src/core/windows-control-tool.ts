@@ -115,6 +115,10 @@ export const controlWindowsTool: RegisteredTool = {
       throw new ToolRefusal('Provide a non-empty Windows control request. Nothing was changed.');
     }
 
+    if (signal.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
     const { action, outcome, replayed } = await runWindowsChatControl(
       ownerRequest,
       classifier,
@@ -123,7 +127,7 @@ export const controlWindowsTool: RegisteredTool = {
       origin,
       signal,
     );
-    if (signal.aborted) {
+    if (!replayed && !action && signal.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
     if (replayed) {
@@ -164,7 +168,7 @@ export const controlWindowsTool: RegisteredTool = {
         ok: isCompleted,
         status: normalized.status,
         ...(normalized.reason ? { reason: normalized.reason } : {}),
-        ...(isUnverified ? { outcomeUnknown: true } : {}),
+        ...(isUnverified ? { outcomeUnknown: true, uncertainEffect: true, doNotRetry: true } : {}),
         tool: prior.tool,
         dispatched: false,
         alreadyExecuted: true,
@@ -211,7 +215,7 @@ export const controlWindowsTool: RegisteredTool = {
         ok: isCompleted,
         status: normalized.status,
         ...(normalized.reason ? { reason: normalized.reason } : {}),
-        ...(isUnverified ? { outcomeUnknown: true } : {}),
+        ...(isUnverified ? { outcomeUnknown: true, uncertainEffect: true, doNotRetry: true } : {}),
         tool: action.tool,
         dispatched: true,
         message: outcome.reply ?? action.reply ?? (isCompleted ? 'Done.' : action.note),

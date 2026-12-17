@@ -662,8 +662,12 @@ export async function findChatReflexReplay(
   }
   // Browser work the fast path already did, or may have done, for this message is not run again with other arguments:
   // the caller gets that receipt instead. Only a read-only look at the page still runs.
-  if (browserTools.has(tool) && browserTools.has(action.tool) && action.outcome !== 'refused' &&
-      record(arguments_)?.mode !== 'observe') {
+  const actionResultRecord = record(action.result);
+  const actionOutcomeUnknown = action.terminalStatus === 'unverified' ||
+    actionResultRecord?.outcomeUnknown === true ||
+    actionResultRecord?.uncertainEffect === true;
+  if (browserTools.has(tool) && (browserTools.has(action.tool) || (action.tool === 'windows_command' && actionOutcomeUnknown)) &&
+      action.outcome !== 'refused' && record(arguments_)?.mode !== 'observe') {
     return {
       tool,
       outcome: 'refused',
@@ -674,7 +678,6 @@ export async function findChatReflexReplay(
   // Windows v2 fast-path commands store redacted audit arguments, so fingerprint equality alone cannot match a raw PI
   // `workspace_command` call on the same message (for example when `separatePiAnalysisRequested` hands analysis to PI).
   // Never allow PI to dispatch a second `workspace_command` for a message the fast path already acted on or settled terminally.
-  const actionResultRecord = record(action.result);
   if (
     tool === 'workspace_command' &&
     (action.tool === 'workspace_command' || action.tool === 'windows_command') &&
@@ -2228,6 +2231,30 @@ function isUnclassifiedPreDispatchSafeError(
     isVerifiedWindowsV2OwnerOrigin(request);
 }
 
+function makeUnknownEffectWindowsReflexAction(reason = 'unexpected_error_after_dispatch'): ReflexActionResult {
+  const message =
+    'The Windows action may or may not have completed. Do not retry automatically; check Windows before trying again.';
+  return {
+    tool: 'windows_command',
+    arguments: { redacted: true, status: 'unverified', reason },
+    result: {
+      redacted: true,
+      status: 'unverified',
+      reason,
+      outcomeUnknown: true,
+      uncertainEffect: true,
+      dispatched: true,
+      terminal: true,
+      doNotRetry: true,
+      failure: message,
+    },
+    outcome: 'error',
+    terminalStatus: 'unverified',
+    reply: message,
+    note: `Windows control outcome is unknown after dispatch (${reason}); do not retry automatically.`,
+  };
+}
+
 async function executeWindowsV2ReflexAction(
   classification: ReflexClassification,
   v2: WindowsV2ClassificationPayload,
@@ -2237,6 +2264,7 @@ async function executeWindowsV2ReflexAction(
   mode: 'partial' | 'final' | 'undo' = 'final',
   turnLedger?: WindowsAppDecisionTurnLedger,
   timingHooks?: WindowsVoiceControlTimingHooks,
+  onDispatchStart?: () => void,
 ): Promise<{ readonly handled: false } | { readonly handled: true; readonly result: ReflexActionResult | null }> {
   if (signal.aborted) return { handled: true, result: null };
   if (v2.prepared.status === 'error') {
@@ -2304,6 +2332,7 @@ async function executeWindowsV2ReflexAction(
           }
           if (!dispatchStarted) {
             dispatchStarted = true;
+            onDispatchStart?.();
             timingHooks?.onDispatchStart?.(timingHooks.now());
           }
           return { ok: true };
@@ -2314,6 +2343,14 @@ async function executeWindowsV2ReflexAction(
     if (activityStarted) {
       request.server.jarvisActivityHub.publish({ type: 'failed', activityId, source, ...activityMessage });
     }
+    if (dispatchStarted) {
+      return {
+        handled: true,
+        result: makeUnknownEffectWindowsReflexAction(
+          signal.aborted ? 'aborted_after_dispatch' : 'unexpected_error_after_dispatch',
+        ),
+      };
+    }
     if (signal.aborted) return { handled: true, result: null };
     const failure = 'The Windows command failed unexpectedly.';
     return {
@@ -2321,7 +2358,7 @@ async function executeWindowsV2ReflexAction(
       result: {
         tool: 'windows_command',
         arguments: { redacted: true, status: 'failed', reason: 'unexpected_error' },
-        result: { redacted: true, status: 'failed', reason: 'unexpected_error', failure },
+        result: { redacted: true, status: 'failed', reason: 'unexpected_error', dispatched: false, failure },
         outcome: 'error',
         terminalStatus: 'failed',
         reply: failure,
@@ -2582,6 +2619,7 @@ export async function executeReflexAction(
   options?: {
     readonly turnLedger?: WindowsAppDecisionTurnLedger;
     readonly timingHooks?: WindowsVoiceControlTimingHooks;
+    readonly onDispatchStart?: () => void;
   },
 ): Promise<ReflexActionResult | null> {
   if (signal.aborted || !request.principal) return null;
@@ -2595,6 +2633,7 @@ export async function executeReflexAction(
       mode,
       options?.turnLedger,
       options?.timingHooks,
+      options?.onDispatchStart,
     );
     if (v2Outcome.handled) return v2Outcome.result;
   }
@@ -2618,6 +2657,7 @@ export async function executeReflexAction(
     request.routeOptions.url?.includes('/voice') ? 'voice' : 'chat',
   );
   try {
+    options?.onDispatchStart?.();
     options?.timingHooks?.onDispatchStart?.(options.timingHooks.now());
     const execute = () => runFastPathToolCall(request, () => target.tool.execute(target.arguments, request, signal));
     result = /^[1-9][0-9]{0,18}$/u.test(messageId) &&
@@ -3511,6 +3551,8 @@ export interface ReflexTurnOptions {
   readonly precomputedTargets?: readonly ReflexTarget[];
   /** Optional monotonic stage hooks for P0 Windows Voice control timing v1 (#2581). */
   readonly timingHooks?: WindowsVoiceControlTimingHooks;
+  /** Invoked at the exact boundary when downstream action dispatch begins so callers can distinguish pre- vs post-dispatch failures. */
+  readonly onDispatchStart?: () => void;
 }
 
 interface InFlightReflexV2Entry {
@@ -3676,6 +3718,7 @@ export async function runReflexTurn(
     let decisionMs: number | undefined;
     let actionMs: number | undefined;
     let enteredExecution = false;
+    let dispatchStarted = false;
     const activeV2Turn = () => windows && options.turnEnding !== false && isActiveWindowsV2Origin(request, origin);
     const v2SafeConversationOrPartial = (reason: string, providerAttempts: number): ReflexActionResult | null => {
       if (options.source === 'voice-partial') return null;
@@ -3862,6 +3905,10 @@ export async function runReflexTurn(
       action = await executeReflexAction(classification, request, messageId, runSignal, executionMode, {
         ...(turnLedger ? { turnLedger } : {}),
         ...(options.timingHooks ? { timingHooks: options.timingHooks } : {}),
+        onDispatchStart: () => {
+          dispatchStarted = true;
+          options.onDispatchStart?.();
+        },
       });
       // The action is timed apart from the decision: for a browser open it is the native open, its receipt and one read.
       if (action && action.tool !== 'windows_command') {
@@ -3870,6 +3917,28 @@ export async function runReflexTurn(
       }
       return action;
     } catch {
+      if (dispatchStarted) {
+        failureReason = runSignal.aborted ? 'aborted_after_dispatch' : 'unexpected_error_after_dispatch';
+        if (activeV2Turn()) {
+          try {
+            recordAndFailV2({
+              kind: 'error',
+              code: 'failed',
+              reason: failureReason,
+              message: 'The Windows action may or may not have completed. Do not retry automatically; check Windows before trying again.',
+              terminal: true,
+              retryable: false,
+              fallbackToPi: false,
+              dispatchState: 'uncertain',
+              dispatched: true,
+            }, 0);
+          } catch {
+            // Preserve unknown-effect receipt even if ledger recording fails.
+          }
+        }
+        action = makeUnknownEffectWindowsReflexAction(failureReason);
+        return action;
+      }
       if (!runSignal.aborted && activeV2Turn()) {
         failureReason = 'unexpected_error';
         if (!enteredExecution) {
@@ -3890,7 +3959,7 @@ export async function runReflexTurn(
         }, 0);
         return action;
       }
-      // Reflex is best effort for legacy/non-v2 turns; the agent stream owns the response.
+      // Reflex is best effort for legacy/non-v2 turns before dispatch; the agent stream owns the response.
       return null;
     } finally {
       if (attempted) {
@@ -3927,6 +3996,8 @@ export async function runReflexTurn(
 export interface WindowsFastPathOutcome {
   readonly reply?: string;
   readonly terminalStatus?: WindowsCommandTerminalStatus;
+  /** True when dispatch may already have occurred and the final effect is unknown/unverified (must not auto-retry). */
+  readonly uncertainEffect?: true;
   readonly note?: string;
   /** With a reply: what the next PI turn of the session is told about this one (fastPathAnswerNote). */
   readonly answerNote?: string;
@@ -3941,7 +4012,7 @@ export interface WindowsFastPathOutcome {
 function deriveActionTerminalStatus(action: ReflexActionResult): WindowsCommandTerminalStatus {
   if (action.terminalStatus) return action.terminalStatus;
   const resultRecord = record(action.result);
-  if (resultRecord?.status === 'unverified' || resultRecord?.outcomeUnknown === true) {
+  if (resultRecord?.status === 'unverified' || resultRecord?.outcomeUnknown === true || resultRecord?.uncertainEffect === true) {
     return 'unverified';
   }
   if (action.outcome === 'ok') return 'completed';
@@ -3953,9 +4024,11 @@ function deriveActionTerminalStatus(action: ReflexActionResult): WindowsCommandT
 export function windowsFastPathOutcome(action: ReflexActionResult | null): WindowsFastPathOutcome {
   if (action?.reply) {
     const answerNote = fastPathAnswerNote(action);
+    const derivedStatus = action.terminalStatus ?? deriveActionTerminalStatus(action);
+    const terminalStatus = action.terminalStatus ?? (derivedStatus === 'unverified' ? 'unverified' : undefined);
     return {
       reply: action.reply,
-      ...(action.terminalStatus ? { terminalStatus: action.terminalStatus } : {}),
+      ...(terminalStatus ? { terminalStatus } : {}),
       ...(answerNote ? { answerNote } : {}),
     };
   }
@@ -3969,9 +4042,15 @@ export function windowsFastPathOutcome(action: ReflexActionResult | null): Windo
   }
   const note = reflexTurnNote(action);
   if (!note || !action) return {};
+  const terminalStatus = deriveActionTerminalStatus(action);
+  const resultRecord = record(action.result);
+  const uncertainEffect = terminalStatus === 'unverified' ||
+    resultRecord?.outcomeUnknown === true ||
+    resultRecord?.uncertainEffect === true;
   return {
     note,
-    terminalStatus: deriveActionTerminalStatus(action),
+    terminalStatus,
+    ...(uncertainEffect ? { uncertainEffect: true as const } : {}),
   };
 }
 
@@ -4003,17 +4082,45 @@ export function startWindowsVoiceFastPath(
     ? Object.assign(Object.create(request) as FastifyRequest, { requireSharedScreenContext: true, sharedScreenContext: shared })
     : request;
   const source: 'voice-partial' | 'voice-final' = options.mode === 'partial' ? 'voice-partial' : 'voice-final';
+  let dispatchStarted = false;
   const run = windowsTurn.run(origin, () => runReflexTurn(turnRequest, classifier, text, messageId, signal, {
     source,
     budgetMs: windowsReflexBudgetMs,
     rawText: text,
+    onDispatchStart: () => { dispatchStarted = true; },
     ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
     ...(options.turnLedger !== undefined ? { turnLedger: options.turnLedger } : {}),
     ...(options.precomputedTargets !== undefined ? { precomputedTargets: options.precomputedTargets } : {}),
     ...(options.timingHooks !== undefined ? { timingHooks: options.timingHooks } : {}),
   }));
-  void run.then(finish, () => finish(null));
-  return run.then(windowsFastPathOutcome, () => ({}));
+  return run.then(
+    (action) => {
+      if (action === null && dispatchStarted) {
+        const unknown = makeUnknownEffectWindowsReflexAction(
+          signal.aborted ? 'aborted_after_dispatch' : 'unsettled_after_dispatch',
+        );
+        finish(unknown);
+        return windowsFastPathOutcome(unknown);
+      }
+      finish(action);
+      return windowsFastPathOutcome(action);
+    },
+    () => {
+      if (dispatchStarted) {
+        const unknown = makeUnknownEffectWindowsReflexAction(
+          signal.aborted ? 'aborted_after_dispatch' : 'unexpected_error_after_dispatch',
+        );
+        finish(unknown);
+        return windowsFastPathOutcome(unknown);
+      }
+      finish(null);
+      if (signal.aborted) return {};
+      return {
+        terminalStatus: 'failed',
+        reply: 'The Windows control action failed before dispatch. Nothing was changed.',
+      };
+    },
+  );
 }
 
 export interface WindowsChatControlReplay {
@@ -4048,18 +4155,34 @@ export async function runWindowsChatControl(
     }
   }
   const finish = registerChatReflex(messageId, text);
+  let dispatchStarted = false;
   const run = windowsTurn.run(origin, () => runReflexTurn(request, classifier, text, messageId, signal, {
     source: 'chat',
     budgetMs: windowsReflexBudgetMs,
     rawText: text,
     turnId: messageId,
     turnLedger: request.server.windowsAppTurnLedger,
+    onDispatchStart: () => { dispatchStarted = true; },
   }));
   try {
     const action = await run;
+    if (action === null && dispatchStarted) {
+      const unknown = makeUnknownEffectWindowsReflexAction(
+        signal.aborted ? 'aborted_after_dispatch' : 'unsettled_after_dispatch',
+      );
+      finish(unknown);
+      return { action: unknown, outcome: windowsFastPathOutcome(unknown) };
+    }
     finish(action);
     return { action, outcome: windowsFastPathOutcome(action) };
   } catch (error) {
+    if (dispatchStarted) {
+      const unknown = makeUnknownEffectWindowsReflexAction(
+        signal.aborted ? 'aborted_after_dispatch' : 'unexpected_error_after_dispatch',
+      );
+      finish(unknown);
+      throw new ToolFailure(unknown.reply!, { outcomeUnknown: true });
+    }
     finish(null);
     throw error;
   }

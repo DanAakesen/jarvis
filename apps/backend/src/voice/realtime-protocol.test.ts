@@ -11,9 +11,11 @@ import {
   extractCompletedResponseFunctionCalls,
   foundryMaiTranscriptionEndpoint,
   foundryRealtimeEndpoint,
+  FOUNDRY_VOICE_SCOPE,
   GPT_REALTIME_DEPLOYMENT,
   isCompatibleRealtimeSessionFormat,
   MAI_TRANSCRIBE_DEPLOYMENT,
+  MAI_TRANSCRIPTION_SCOPE,
   RealtimeUsageTracker,
   settleVoiceSessionCreation,
   VOICE_OUTPUT_VOICE,
@@ -40,6 +42,12 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
     expect(maiUrl).toBe('wss://jarvis-foundry.services.ai.azure.com/mai/v1/realtime?intent=transcription');
     expect(() => foundryMaiTranscriptionEndpoint('https://evil.example/api/projects/x'))
       .toThrow();
+
+    // Separate Entra token audiences: Foundry Realtime WebSocket guide specifies ai.azure.com/.default,
+    // while MAI-Transcribe-2-Streaming uses cognitiveservices.azure.com/.default (no retry/fallback).
+    expect(FOUNDRY_VOICE_SCOPE).toBe('https://ai.azure.com/.default');
+    expect(MAI_TRANSCRIPTION_SCOPE).toBe('https://cognitiveservices.azure.com/.default');
+    expect(FOUNDRY_VOICE_SCOPE).not.toBe(MAI_TRANSCRIPTION_SCOPE);
   });
 
   it('builds a GA Realtime session.update with 24 kHz PCM, marin, semantic_vad, and scoped tools', () => {

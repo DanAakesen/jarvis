@@ -86,6 +86,7 @@ interface InputGroup {
   completedSent: boolean;
   committed: boolean;
   transcriptionFinalized: boolean;
+  transcriptionFailed: boolean;
   transcriptionWaiters: Array<() => void>;
   boundToResponse: boolean;
   locked: boolean;
@@ -858,6 +859,7 @@ function registerVoiceRoute(
         completedSent: false,
         committed: false,
         transcriptionFinalized: false,
+        transcriptionFailed: false,
         transcriptionWaiters: [],
         boundToResponse: false,
         locked: false,
@@ -869,8 +871,8 @@ function registerVoiceRoute(
       return group;
     };
 
-    const sendInputCompletion = (group: InputGroup, allowUnfinalized = false) => {
-      if (group.completedSent || (!group.transcriptionFinalized && !allowUnfinalized) || !group.text.trim()) return;
+    const sendInputCompletion = (group: InputGroup) => {
+      if (group.completedSent || !group.transcriptionFinalized || group.transcriptionFailed || !group.text.trim()) return;
       group.completedSent = true;
       sendClient({
         type: 'jarvis.voice.input_transcript.completed',
@@ -886,10 +888,11 @@ function registerVoiceRoute(
       if (group.persisted) return Promise.resolve(group.persisted);
       if (group.persistence) return group.persistence;
       const turnText = group.text.trim();
-      if ((!group.transcriptionFinalized && reason !== 'session_end') || !turnText) {
+      const allowSessionEndFlush = reason === 'session_end' && !group.committed && !group.transcriptionFailed;
+      if ((!group.transcriptionFinalized && !allowSessionEndFlush) || group.transcriptionFailed || !turnText) {
         return Promise.reject(new Error('Cannot persist unfinalized owner transcription'));
       }
-      sendInputCompletion(group, reason === 'session_end');
+      if (group.transcriptionFinalized) sendInputCompletion(group);
       group.locked = true;
       log.info({
         groupId: group.id,
@@ -925,13 +928,15 @@ function registerVoiceRoute(
         await owner.persistence.catch(() => undefined);
         return;
       }
-      if (owner.transcriptionFinalized && owner.text.trim()) {
+      if (owner.transcriptionFinalized && !owner.transcriptionFailed && owner.text.trim()) {
         await persistOwnerGroup(owner, 'before_output').catch(() => undefined);
       }
     };
 
     const waitForFinalTranscription = (group: InputGroup, signal: AbortSignal): Promise<boolean> => {
+      if (group.transcriptionFailed) return Promise.resolve(false);
       if (group.transcriptionFinalized) return Promise.resolve(Boolean(group.text.trim()));
+      if (maiTranscription && !maiTranscription.isAvailable()) return Promise.resolve(false);
       if (signal.aborted) return Promise.resolve(false);
       return new Promise<boolean>((resolve) => {
         let settled = false;
@@ -942,7 +947,7 @@ function registerVoiceRoute(
           signal.removeEventListener('abort', done);
           const idx = group.transcriptionWaiters.indexOf(done);
           if (idx >= 0) group.transcriptionWaiters.splice(idx, 1);
-          resolve(group.transcriptionFinalized && Boolean(group.text.trim()));
+          resolve(group.transcriptionFinalized && !group.transcriptionFailed && Boolean(group.text.trim()));
         };
         const timer = clock.setTimeout(done, TOOL_TRANSCRIPT_WAIT_MS);
         timer.unref();
@@ -1004,7 +1009,8 @@ function registerVoiceRoute(
     };
 
     const resolveMaiActiveInput = (): InputGroup => {
-      if (currentInput && !currentInput.persisted && !currentInput.locked && !currentInput.transcriptionFinalized) {
+      if (currentInput && !currentInput.persisted && !currentInput.locked &&
+          !currentInput.transcriptionFinalized && !currentInput.transcriptionFailed) {
         return currentInput;
       }
       return newInputGroup();
@@ -1016,11 +1022,15 @@ function registerVoiceRoute(
         connect: connectTranscription,
         deploymentName: effectiveTranscriptionModel,
         signal: controller.signal,
-        getActiveTurn: () => currentInput,
+        getActiveTurn: () => (
+          currentInput && !currentInput.committed && !currentInput.transcriptionFinalized && !currentInput.transcriptionFailed
+            ? currentInput
+            : undefined
+        ),
         onDelta: ({ turn, delta, finalizedText, eventId }) => {
           if (!termination.isActive || controller.signal.aborted) return;
           const group = turn ?? resolveMaiActiveInput();
-          if (group.transcriptionFinalized || group.completedSent) return;
+          if (group.transcriptionFinalized || group.transcriptionFailed || group.completedSent) return;
           if (finalizedText.length > MAX_TRANSCRIPT_CHARACTERS) return;
           group.text = finalizedText;
           group.lastDeltaAt = clock.now();
@@ -1036,7 +1046,7 @@ function registerVoiceRoute(
         onIntermediate: ({ turn, intermediate, finalizedText, hypothesis, eventId }) => {
           if (!termination.isActive || controller.signal.aborted) return;
           const group = turn ?? resolveMaiActiveInput();
-          if (group.transcriptionFinalized || group.completedSent) return;
+          if (group.transcriptionFinalized || group.transcriptionFailed || group.completedSent) return;
           if (hypothesis.length > MAX_TRANSCRIPT_CHARACTERS) return;
           group.lastDeltaAt = clock.now();
           limits.touch();
@@ -1051,7 +1061,7 @@ function registerVoiceRoute(
         },
         onCompleted: ({ turn: group, transcript }) => {
           recordMaiAudioUsage();
-          if (group.transcriptionFinalized) return;
+          if (group.transcriptionFinalized || group.transcriptionFailed) return;
           const trimmed = transcript.trim();
           group.text = trimmed;
           group.transcriptionFinalized = true;
@@ -1072,12 +1082,12 @@ function registerVoiceRoute(
           log.warn({ failure: reason, deployment: effectiveTranscriptionModel, language }, 'voice.mai_transcription_failed');
           for (const turn of pendingTurns) {
             if (!turn.transcriptionFinalized) {
-              turn.transcriptionFinalized = true;
+              turn.transcriptionFailed = true;
               wakeTranscriptionWaiters(turn);
             }
           }
           if (currentInput && !currentInput.transcriptionFinalized) {
-            currentInput.transcriptionFinalized = true;
+            currentInput.transcriptionFailed = true;
             wakeTranscriptionWaiters(currentInput);
           }
         },
@@ -1102,7 +1112,7 @@ function registerVoiceRoute(
       if (currentInput === group) currentInput = undefined;
       const committedToMai = maiTranscription?.commitTurn(group) ?? false;
       if (!committedToMai && !group.transcriptionFinalized) {
-        group.transcriptionFinalized = true;
+        group.transcriptionFailed = true;
         wakeTranscriptionWaiters(group);
       }
       limits.touch();
@@ -1286,10 +1296,18 @@ function registerVoiceRoute(
               transcriptToDoneMs: Math.round(clock.now() - startedAt),
             }, 'voice.fast_path_turn');
             // One-shot: report the actual Jev/Windows outcome back to GPT-Realtime 2.1 with NO automatic PI retry.
+            const uncertainEffect = fastPath?.terminalStatus === 'unverified' || fastPath?.uncertainEffect === true;
             sendFunctionCallOutputOnce(slot, {
               ok: fastPath?.terminalStatus === 'completed',
               status: fastPath?.terminalStatus ?? 'no_action',
-              message: fastPath?.reply ?? (fastPath?.terminalStatus === 'completed' ? 'Done.' : 'That Windows action could not be completed.'),
+              ...(uncertainEffect ? { uncertainEffect: true, outcomeUnknown: true, doNotRetry: true } : {}),
+              message: fastPath?.reply ?? (
+                fastPath?.terminalStatus === 'completed'
+                  ? 'Done.'
+                  : uncertainEffect
+                    ? 'The Windows action may or may not have completed. Do not retry automatically; check Windows before trying again.'
+                    : 'That Windows action could not be completed.'
+              ),
               ...(fastPath?.note ? { note: fastPath.note } : {}),
             });
           } finally {
@@ -1720,7 +1738,8 @@ function registerVoiceRoute(
         await sessionReady;
         await Promise.allSettled([...toolTasks, ...maiUsageTasks]);
         const open = currentInput;
-        if (open && open.text.trim() && !open.persisted && !open.persistence) {
+        if (open && !open.committed && !open.transcriptionFailed &&
+            open.text.trim() && !open.persisted && !open.persistence) {
           await persistOwnerGroup(open, 'session_end');
         }
         await persistenceQueue;

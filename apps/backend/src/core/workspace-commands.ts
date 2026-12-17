@@ -1268,7 +1268,7 @@ export class WorkspaceCommandBroker {
     }, commandTimeoutMs);
     signal.addEventListener('abort', onAbort, { once: true });
 
-    await this.waitForV2(promise, signal);
+    await this.waitForV2(promise, signal, () => record.state === 'pending');
   }
 
   mapReady(owner:string,lookupId:string){
@@ -1404,8 +1404,8 @@ export class WorkspaceCommandBroker {
         'The active workspace disconnected before acknowledging the command; it may already have been applied.', true);
     }
   }
-  private waitForV2<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-    if (signal.aborted) {
+  private waitForV2<T>(promise: Promise<T>, signal: AbortSignal, isPending: () => boolean = () => true): Promise<T> {
+    if (signal.aborted && isPending()) {
       return Promise.reject(
         new WindowsV2DispatchError(
           'uncertain',
@@ -1416,6 +1416,7 @@ export class WorkspaceCommandBroker {
     }
     return new Promise((resolve, reject) => {
       const onAbort = () => {
+        if (!isPending()) return;
         signal.removeEventListener('abort', onAbort);
         reject(
           new WindowsV2DispatchError(

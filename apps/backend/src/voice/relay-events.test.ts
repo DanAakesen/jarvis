@@ -1898,5 +1898,196 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       });
       expect(Number(audioUsageRecords[0]?.audioSeconds)).toBeCloseTo(0.5, 4);
     });
+
+    it('never executes PI/control or persists partial words when MAI fails after partial deltas, while preserving completed turns and direct speech', async () => {
+      const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+      const piInputs: ConversationAgentInput[] = [];
+      const reflexSpy = vi.fn();
+      const relay = await startRelay(
+        storeFor('763', writes),
+        {
+          async *stream(input) {
+            piInputs.push(input);
+            yield 'Should not run on failed partial words.';
+          },
+        },
+        undefined,
+        { reflexClassifier: { classify: reflexSpy } as unknown as ReflexClassifier },
+      );
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+
+      // Turn 1: genuinely completed turn + direct response is preserved and persisted.
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'rt_good_1' });
+      await relay.commitTurn('rt_good_1');
+      relay.sendMai({
+        type: 'conversation.item.input_audio_transcription.completed',
+        transcript: 'Good morning',
+      });
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_good_1' } });
+      relay.sendUpstream({
+        type: 'response.output_audio_transcript.done',
+        response_id: 'resp_good_1',
+        transcript: 'Morning Dan.',
+      });
+      relay.sendUpstream({
+        type: 'response.done',
+        response: { id: 'resp_good_1', status: 'completed', usage: { input_tokens: 40, output_tokens: 10 } },
+      });
+      await until(() => writes.length === 2, 'completed turn 1 and reply persisted');
+
+      // Turn 2: partial MAI delta arrives before commit, ask_jarvis waits, then MAI errors -> waiter wakes promptly,
+      // partial text is NOT sent to PI/control, NOT emitted as completed caption, and NOT persisted on session end.
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'rt_partial_fail' });
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append',
+        audio: Buffer.alloc(480, 5).toString('base64'),
+      }));
+      await until(() => relay.maiEvents.filter(e => e.type === 'input_audio_buffer.append').length >= 2, 'turn 2 audio');
+      relay.sendMai({
+        type: 'conversation.item.input_audio_transcription.delta',
+        delta: 'Delete all my',
+      });
+      await relay.commitTurn('rt_partial_fail');
+      relay.sendUpstream(completedToolResponse('call_partial_fail', VOICE_TOOL_ASK_JARVIS, { request: 'Delete all my notes' }));
+      relay.sendMai({ type: 'error', error: { message: 'MAI stream failed mid-turn' } });
+
+      await until(
+        () => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_partial_fail'),
+        'waiter unblocked promptly on MAI failure',
+      );
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_partial_fail')?.payload).toMatchObject({
+        ok: false,
+        status: 'transcription_unavailable',
+      });
+      expect(piInputs).toHaveLength(0);
+      expect(reflexSpy).not.toHaveBeenCalled();
+      const completedCaptions = relay.received.filter(e => e.type === 'jarvis.voice.input_transcript.completed');
+      expect(completedCaptions.map(e => e.transcript)).toEqual(['Good morning']);
+
+      // Direct Realtime speech still works after MAI failure.
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_direct_ok' } });
+      relay.sendUpstream({
+        type: 'response.output_audio_transcript.done',
+        response_id: 'resp_direct_ok',
+        transcript: 'Could you repeat that?',
+      });
+      relay.sendUpstream({
+        type: 'response.done',
+        response: { id: 'resp_direct_ok', status: 'completed', usage: { input_tokens: 50, output_tokens: 15 } },
+      });
+      await until(() => writes.some(w => w.role === 'jarvis'), 'direct reply persisted');
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.session.end' }));
+      await until(() => relay.received.some(e => e.type === 'jarvis.session.ended'), 'session ended');
+
+      expect(writes.map(w => `${w.role}:${w.text}`)).toEqual([
+        'dan:Good morning',
+        'jarvis:Morning Dan.',
+        'jarvis:Could you repeat that?',
+      ]);
+    });
+
+    it('reports explicit uncertainEffect/doNotRetry on Voice control_windows post-dispatch failure instead of returning empty', async () => {
+      let decisionFetchCalls = 0;
+      const reflexClassifier = createJevReflexClassifier(
+        async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+        (async (_url: unknown, init?: RequestInit) => {
+          decisionFetchCalls += 1;
+          const body = JSON.parse(String(init?.body)) as { questions: Record<string, { type: string; criteria?: Record<string, string> }> };
+          const answers: Record<string, unknown> = {};
+          for (const [key, q] of Object.entries(body.questions)) {
+            if (q.type === 'noul') {
+              answers[key] = { type: 'noul', noul: key === 'win_app_single_action' ? 0.99 : 0.02 };
+            } else if (q.criteria) {
+              const fallback = 'none' in q.criteria ? 'none' : Object.keys(q.criteria)[0]!;
+              answers[key] = { type: 'choice', choice: fallback, confidence: 0.95 };
+            }
+          }
+          Object.assign(answers, {
+            addressed: { type: 'noul', noul: 0.99 },
+            intent: { type: 'choice', choice: 'action', confidence: 0.99 },
+            target: { type: 'choice', choice: 'main_agent', confidence: 0.96 },
+            whole_request: { type: 'noul', noul: 0.99 },
+            win_app_route: { type: 'choice', choice: 'control', confidence: 0.99 },
+            win_app_control_action: { type: 'choice', choice: 'enable', confidence: 0.99 },
+            win_app_control_target: { type: 'choice', choice: 't_0', confidence: 0.99 },
+          });
+          return new Response(JSON.stringify({ answers }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }) as typeof fetch,
+      );
+
+      const piInputs: ConversationAgentInput[] = [];
+      const relay = await startRelay(
+        storeFor('764'),
+        { async *stream(input) { piInputs.push(input); yield 'unused'; } },
+        undefined,
+        {
+          reflexClassifier,
+          toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+          modules: [{ id: 'workspace-v2-fail', tools: [workspaceCommandTool], registerRoutes: async () => {} }],
+        },
+      );
+
+      const lease = crypto.randomUUID();
+      const workspaceCommandsSent: WorkspaceCommand[] = [];
+      const connection = relay.broker.connect(
+        relay.owner,
+        (event, data) => {
+          if (event === 'workspace-command' && 'command' in data) {
+            workspaceCommandsSent.push(data.command as WorkspaceCommand);
+            // Disconnect immediately after receiving the dispatched command to simulate post-dispatch unknown outcome.
+            setImmediate(() => connection.close());
+          }
+          return true;
+        },
+        false,
+        lease,
+      );
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+        device: { kind: 'desktop' },
+        view: { page: 'settings' },
+        windows: [{ viewId: 'main', title: 'Settings', state: 'open' }],
+        contextPanelOpen: false,
+        controlContext: {
+          version: 2,
+          revision: 'rev-fail-1',
+          surface: 'settings',
+          targets: [{ ref: 'dark_mode', label: 'Dark mode', actions: ['enable', 'disable'], checked: false }],
+          recent: [],
+        },
+      } as WorkspaceSnapshot, lease);
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append',
+        audio: 'AAE=',
+        windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' },
+      }));
+      await until(() => relay.upstreamEvents.some(e => e.type === 'input_audio_buffer.append'), 'voice audio forwarded');
+
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_post_dispatch_fail' });
+      await relay.commitTurn('item_post_dispatch_fail');
+      relay.sendMai({
+        type: 'conversation.item.input_audio_transcription.completed',
+        transcript: 'Turn on Dark mode',
+      });
+      relay.sendUpstream(completedToolResponse('call_post_dispatch_fail', VOICE_TOOL_CONTROL_WINDOWS, { request: 'Turn on Dark mode' }));
+      await until(
+        () => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_post_dispatch_fail'),
+        'post-dispatch failure output settled',
+      );
+
+      expect(decisionFetchCalls).toBe(1);
+      expect(workspaceCommandsSent).toHaveLength(1);
+      expect(piInputs).toHaveLength(0);
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_post_dispatch_fail')?.payload).toMatchObject({
+        ok: false,
+        status: 'unverified',
+        uncertainEffect: true,
+        outcomeUnknown: true,
+        doNotRetry: true,
+      });
+    });
   });
 });

@@ -84,9 +84,21 @@ type QueuedOp =
   | { readonly kind: 'append'; readonly audio: string; readonly decodedBytes: number }
   | { readonly kind: 'commit' };
 
+interface TurnBuffer {
+  finalizedText: string;
+  provisionalText: string;
+  maiItemId?: string;
+  ambiguous?: boolean;
+}
+
 interface PendingCommit<Turn> {
   readonly turn: Turn;
   committed: boolean;
+  buffer: TurnBuffer;
+}
+
+function emptyBuffer(): TurnBuffer {
+  return { finalizedText: '', provisionalText: '' };
 }
 
 function decodedBase64Bytes(base64: string): number {
@@ -143,13 +155,39 @@ export function createMaiTranscriptionClient<Turn>({
   let queuedAudioBytes = 0;
   const preReadyQueue: QueuedOp[] = [];
   const pendingCommits: PendingCommit<Turn>[] = [];
+  const completedMaiItemIds = new Set<string>();
   let hasUncommittedAudio = false;
-  let finalizedText = '';
-  let provisionalText = '';
+  let preCommitBuffer: TurnBuffer = emptyBuffer();
+  let preCommitTurn: Turn | undefined;
   let streamedPcmBytes = 0;
   let meteredPcmBytes = 0;
   let handshakeTimer: ReturnType<typeof setTimeout> | undefined;
   let lifetimeTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const rememberCompletedItemId = (itemId: string | undefined) => {
+    if (!itemId) return;
+    if (completedMaiItemIds.size >= MAX_SEEN_EVENT_IDS) {
+      const oldest = completedMaiItemIds.values().next().value;
+      if (oldest) completedMaiItemIds.delete(oldest);
+    }
+    completedMaiItemIds.add(itemId);
+  };
+
+  const resetPreCommit = (turn?: Turn) => {
+    preCommitBuffer = emptyBuffer();
+    preCommitTurn = turn;
+  };
+
+  const syncPreCommitTurn = (): Turn | undefined => {
+    const active = getActiveTurn();
+    if (preCommitTurn !== undefined && active !== undefined && preCommitTurn !== active) {
+      // Interruption/barge-in moved the active owner turn before commit; discard stale pre-commit text.
+      resetPreCommit(active);
+    } else if (preCommitTurn === undefined && active !== undefined) {
+      preCommitTurn = active;
+    }
+    return active;
+  };
 
   const clearTimers = () => {
     clock.clearTimeout(handshakeTimer);
@@ -175,8 +213,7 @@ export function createMaiTranscriptionClient<Turn>({
     preReadyQueue.length = 0;
     queuedAudioBytes = 0;
     hasUncommittedAudio = false;
-    finalizedText = '';
-    provisionalText = '';
+    resetPreCommit();
     const dropped = pendingCommits.splice(0).map((entry) => entry.turn);
     internalController.abort();
     if (socket) {
@@ -194,8 +231,7 @@ export function createMaiTranscriptionClient<Turn>({
     queuedAudioBytes = 0;
     pendingCommits.length = 0;
     hasUncommittedAudio = false;
-    finalizedText = '';
-    provisionalText = '';
+    resetPreCommit();
     internalController.abort();
     if (socket) {
       closeSocket(socket, 1000, reason.slice(0, 120));
@@ -225,7 +261,63 @@ export function createMaiTranscriptionClient<Turn>({
 
   const seenEventIds = new Set<string>();
 
-  const targetTurn = (): Turn | undefined => pendingCommits[0]?.turn ?? getActiveTurn();
+  type StreamingTarget =
+    | { readonly kind: 'drop' }
+    | { readonly kind: 'match'; readonly turn: Turn | undefined; readonly buffer: TurnBuffer };
+
+  const resolveStreamingTarget = (itemId: string | undefined): StreamingTarget => {
+    if (itemId) {
+      if (completedMaiItemIds.has(itemId)) return { kind: 'drop' };
+      const exactPending = pendingCommits.find((entry) => entry.buffer.maiItemId === itemId);
+      if (exactPending) return { kind: 'match', turn: exactPending.turn, buffer: exactPending.buffer };
+
+      const active = syncPreCommitTurn();
+      if (preCommitBuffer.maiItemId === itemId) {
+        return { kind: 'match', turn: active, buffer: preCommitBuffer };
+      }
+
+      const committedUnbound = pendingCommits.filter((entry) => entry.committed && entry.buffer.maiItemId === undefined);
+      if (committedUnbound.length === 1 && !hasUncommittedAudio) {
+        committedUnbound[0]!.buffer.maiItemId = itemId;
+        return { kind: 'match', turn: committedUnbound[0]!.turn, buffer: committedUnbound[0]!.buffer };
+      }
+
+      if (hasUncommittedAudio && preCommitBuffer.maiItemId === undefined &&
+          pendingCommits.every((entry) => entry.buffer.maiItemId !== undefined)) {
+        preCommitBuffer.maiItemId = itemId;
+        return { kind: 'match', turn: active, buffer: preCommitBuffer };
+      }
+
+      if (pendingCommits.length === 1 && !hasUncommittedAudio && pendingCommits[0]!.buffer.maiItemId === undefined) {
+        pendingCommits[0]!.buffer.maiItemId = itemId;
+        return { kind: 'match', turn: pendingCommits[0]!.turn, buffer: pendingCommits[0]!.buffer };
+      }
+
+      // Unattributable or stale item_id: never mix it into an unrelated turn.
+      return { kind: 'drop' };
+    }
+
+    // Id-less MAI streaming frame.
+    if (pendingCommits.length === 0) {
+      const active = syncPreCommitTurn();
+      return { kind: 'match', turn: active, buffer: preCommitBuffer };
+    }
+
+    const committedEntries = pendingCommits.filter((entry) => entry.committed);
+    if (committedEntries.length === 1 && !hasUncommittedAudio) {
+      return { kind: 'match', turn: committedEntries[0]!.turn, buffer: committedEntries[0]!.buffer };
+    }
+    if (committedEntries.length === 0 && pendingCommits.length === 1 && !hasUncommittedAudio) {
+      return { kind: 'match', turn: pendingCommits[0]!.turn, buffer: pendingCommits[0]!.buffer };
+    }
+
+    // Ambiguous id-less live frame across overlapping turns (e.g., lagging prior turn while next turn streams):
+    // drop live mutation and mark unbound pending buffers ambiguous so completion relies only on authoritative transcript.
+    for (const entry of pendingCommits) {
+      if (entry.buffer.maiItemId === undefined) entry.buffer.ambiguous = true;
+    }
+    return { kind: 'drop' };
+  };
 
   const handleMessage = (data: RawData, isBinary: boolean) => {
     if (state === 'failed' || state === 'closed') return;
@@ -276,8 +368,19 @@ export function createMaiTranscriptionClient<Turn>({
     if (state !== 'ready') return;
 
     if (type === 'input_audio_buffer.committed') {
+      const itemId = validEventId(event.item_id);
       const nextUncommitted = pendingCommits.find((entry) => !entry.committed);
-      if (nextUncommitted) nextUncommitted.committed = true;
+      if (nextUncommitted) {
+        nextUncommitted.committed = true;
+        if (itemId) {
+          if (nextUncommitted.buffer.maiItemId === undefined) {
+            nextUncommitted.buffer.maiItemId = itemId;
+          } else if (nextUncommitted.buffer.maiItemId !== itemId) {
+            // Pre-commit buffer belonged to a different MAI item_id; reset cleanly before binding the committed ID.
+            nextUncommitted.buffer = { finalizedText: '', provisionalText: '', maiItemId: itemId };
+          }
+        }
+      }
       return;
     }
 
@@ -288,17 +391,19 @@ export function createMaiTranscriptionClient<Turn>({
         return;
       }
       if (!delta) return;
-      if (finalizedText.length + delta.length > MAX_TRANSCRIPT_CHARACTERS) {
+      const target = resolveStreamingTarget(validEventId(event.item_id));
+      if (target.kind === 'drop') return;
+      if (target.buffer.finalizedText.length + delta.length > MAX_TRANSCRIPT_CHARACTERS) {
         fail('mai_transcript_too_large');
         return;
       }
       // Append finalized delta verbatim without inserting or trimming whitespace.
-      finalizedText += delta;
-      provisionalText = '';
+      target.buffer.finalizedText += delta;
+      target.buffer.provisionalText = '';
       onDelta({
-        turn: targetTurn(),
+        turn: target.turn,
         delta,
-        finalizedText,
+        finalizedText: target.buffer.finalizedText,
         ...(eventId ? { eventId } : {}),
       });
       return;
@@ -314,17 +419,19 @@ export function createMaiTranscriptionClient<Turn>({
         fail('mai_invalid_intermediate');
         return;
       }
-      if (finalizedText.length + intermediate.length > MAX_TRANSCRIPT_CHARACTERS) {
+      const target = resolveStreamingTarget(validEventId(event.item_id));
+      if (target.kind === 'drop') return;
+      if (target.buffer.finalizedText.length + intermediate.length > MAX_TRANSCRIPT_CHARACTERS) {
         fail('mai_transcript_too_large');
         return;
       }
       // Replace provisional suffix relative to finalizedText; never append or duplicate.
-      provisionalText = intermediate;
+      target.buffer.provisionalText = intermediate;
       onIntermediate?.({
-        turn: targetTurn(),
-        intermediate: provisionalText,
-        finalizedText,
-        hypothesis: `${finalizedText}${provisionalText}`,
+        turn: target.turn,
+        intermediate: target.buffer.provisionalText,
+        finalizedText: target.buffer.finalizedText,
+        hypothesis: `${target.buffer.finalizedText}${target.buffer.provisionalText}`,
         ...(eventId ? { eventId } : {}),
       });
       return;
@@ -335,17 +442,45 @@ export function createMaiTranscriptionClient<Turn>({
         fail('mai_invalid_completed');
         return;
       }
-      const head = pendingCommits.shift();
-      const rawTranscript = typeof event.transcript === 'string' ? event.transcript : finalizedText;
+      const itemId = validEventId(event.item_id);
+      if (itemId && completedMaiItemIds.has(itemId)) return;
+
+      let matchIndex: number;
+      if (itemId) {
+        matchIndex = pendingCommits.findIndex((entry) => entry.buffer.maiItemId === itemId);
+        if (matchIndex < 0) {
+          matchIndex = pendingCommits.findIndex((entry) => entry.buffer.maiItemId === undefined);
+        }
+        if (matchIndex < 0) {
+          // Stale or unattributable completed frame for an unknown item_id; ignore without shifting other turns.
+          rememberCompletedItemId(itemId);
+          return;
+        }
+      } else {
+        if (pendingCommits.length === 0) return;
+        matchIndex = pendingCommits.findIndex((entry) => entry.buffer.maiItemId === undefined);
+        if (matchIndex < 0 && pendingCommits.length === 1 && pendingCommits[0]!.committed) {
+          matchIndex = 0;
+        }
+        if (matchIndex < 0) return;
+      }
+
+      const [matched] = pendingCommits.splice(matchIndex, 1);
+      if (!matched) return;
+      rememberCompletedItemId(itemId);
+      rememberCompletedItemId(matched.buffer.maiItemId);
+
+      const rawTranscript = typeof event.transcript === 'string' && event.transcript.length > 0
+        ? event.transcript
+        : matched.buffer.ambiguous
+          ? ''
+          : matched.buffer.finalizedText;
       if (rawTranscript.length > MAX_TRANSCRIPT_CHARACTERS) {
         fail('mai_transcript_too_large');
         return;
       }
-      finalizedText = '';
-      provisionalText = '';
-      if (!head) return;
       onCompleted({
-        turn: head.turn,
+        turn: matched.turn,
         transcript: rawTranscript,
         ...(eventId ? { eventId } : {}),
       });
@@ -417,7 +552,11 @@ export function createMaiTranscriptionClient<Turn>({
         return false;
       }
       hasUncommittedAudio = false;
-      pendingCommits.push({ turn, committed: false });
+      const transferred = (preCommitTurn === undefined || preCommitTurn === turn)
+        ? preCommitBuffer
+        : emptyBuffer();
+      resetPreCommit();
+      pendingCommits.push({ turn, committed: false, buffer: transferred });
       if (state === 'ready') {
         if (!sendFrame({ type: 'input_audio_buffer.commit' })) {
           fail('mai_commit_send_failed');

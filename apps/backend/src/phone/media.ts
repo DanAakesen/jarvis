@@ -11,6 +11,7 @@ import {
   isCompatibleRealtimeSessionFormat,
   MAI_TRANSCRIBE_DEPLOYMENT,
   parseVoiceEvent,
+  RealtimeUsageTracker,
   validPcm24Base64,
   type VoiceConnectionFactory,
 } from '../voice/realtime-protocol.js';
@@ -95,12 +96,19 @@ export function bridgePhoneMedia({
   const queuedAudio: string[] = [];
   const savedUserItems = new Set<string>();
   const savedAssistantItems = new Set<string>();
-  const pendingInputs = new Map<string, string>();
+  interface PhoneInputTurn {
+    itemId: string;
+    text: string;
+    committed: boolean;
+    failed: boolean;
+  }
+  const openInputTurns = new Set<PhoneInputTurn>();
   const pendingOutputs = new Map<string, string>();
+  const providerUsage = new RealtimeUsageTracker();
   let syntheticInputSeq = 0;
   let syntheticOutputSeq = 0;
   let maiUsageSeq = 0;
-  let activeSyntheticInputId: string | undefined;
+  let activeInputTurn: PhoneInputTurn | undefined;
   let activeSyntheticOutputId: string | undefined;
   let activeResponseId: string | undefined;
   let responseCancelSentForId: string | undefined;
@@ -141,7 +149,7 @@ export function bridgePhoneMedia({
       saveTranscript(role, itemId, buffered);
     }
   };
-  let maiTranscription: MaiTranscriptionClient<string> | undefined;
+  let maiTranscription: MaiTranscriptionClient<PhoneInputTurn> | undefined;
   const recordMaiAudioUsage = () => {
     if (!maiTranscription || !effectiveTranscriptionModel) return;
     const audioSeconds = maiTranscription.takeUnmeteredAudioSeconds();
@@ -157,31 +165,60 @@ export function bridgePhoneMedia({
     });
   };
   const nextPhoneInputId = () => `phone_input_${access.sessionId}_${++syntheticInputSeq}`;
+  const createInputTurn = (itemId = nextPhoneInputId()): PhoneInputTurn => {
+    const turn: PhoneInputTurn = { itemId, text: '', committed: false, failed: false };
+    openInputTurns.add(turn);
+    activeInputTurn = turn;
+    return turn;
+  };
+  const flushOpenInputTurns = () => {
+    for (const turn of [...openInputTurns]) {
+      openInputTurns.delete(turn);
+      if (!turn.failed) saveTranscript('dan', turn.itemId, turn.text);
+    }
+    activeInputTurn = undefined;
+  };
   if (connectTranscription && effectiveTranscriptionModel) {
-    maiTranscription = createMaiTranscriptionClient<string>({
+    maiTranscription = createMaiTranscriptionClient<PhoneInputTurn>({
       getToken,
       connect: connectTranscription,
       deploymentName: effectiveTranscriptionModel,
       signal: controller.signal,
-      getActiveTurn: () => (activeSyntheticInputId ??= nextPhoneInputId()),
-      onDelta: ({ turn, delta }) => {
+      getActiveTurn: () => (
+        activeInputTurn && !activeInputTurn.committed && !activeInputTurn.failed
+          ? activeInputTurn
+          : undefined
+      ),
+      onDelta: ({ turn, finalizedText }) => {
         if (closed) return;
-        const itemId = turn ?? (activeSyntheticInputId ??= nextPhoneInputId());
-        if (savedUserItems.has(itemId)) return;
-        pendingInputs.set(itemId, appendBounded(pendingInputs.get(itemId) ?? '', delta));
+        const target = turn ?? (
+          activeInputTurn && !activeInputTurn.committed && !activeInputTurn.failed
+            ? activeInputTurn
+            : createInputTurn()
+        );
+        if (target.failed || savedUserItems.has(target.itemId)) return;
+        target.text = finalizedText.slice(0, MAX_TRANSCRIPT_CHARACTERS);
       },
       onCompleted: ({ turn, transcript }) => {
-        if (closed) return;
+        if (closed || turn.failed) return;
         recordMaiAudioUsage();
-        const buffered = pendingInputs.get(turn) ?? '';
-        pendingInputs.delete(turn);
-        if (activeSyntheticInputId === turn) activeSyntheticInputId = undefined;
-        const finalText = transcript.trim() ? transcript : buffered;
-        saveTranscript('dan', turn, finalText);
+        openInputTurns.delete(turn);
+        if (activeInputTurn === turn) activeInputTurn = undefined;
+        const finalText = transcript.trim() ? transcript : turn.text;
+        saveTranscript('dan', turn.itemId, finalText);
       },
-      onFailed: ({ reason }) => {
+      onFailed: ({ reason, pendingTurns }) => {
         recordMaiAudioUsage();
         request.log.warn({ failure: reason }, 'phone.mai_transcription_failed');
+        for (const turn of pendingTurns) {
+          turn.failed = true;
+          openInputTurns.delete(turn);
+        }
+        if (activeInputTurn) {
+          activeInputTurn.failed = true;
+          openInputTurns.delete(activeInputTurn);
+          activeInputTurn = undefined;
+        }
       },
     });
   }
@@ -190,9 +227,8 @@ export function bridgePhoneMedia({
     closed = true;
     recordMaiAudioUsage();
     maiTranscription?.close(reason);
-    flushPendingMap('dan', pendingInputs);
+    flushOpenInputTurns();
     flushPendingMap('jarvis', pendingOutputs);
-    activeSyntheticInputId = undefined;
     activeSyntheticOutputId = undefined;
     activeResponseId = undefined;
     responseCancelSentForId = undefined;
@@ -301,13 +337,21 @@ export function bridgePhoneMedia({
             responseCancelSentForId = activeResponseId;
             sendUpstream({ type: 'response.cancel' });
           }
-          activeSyntheticInputId ??= nextPhoneInputId();
+          if (!activeInputTurn || activeInputTurn.committed || activeInputTurn.failed) {
+            createInputTurn();
+          }
           return;
         }
         if (event.type === 'input_audio_buffer.committed') {
-          const turnId = providerItemId(event.item_id) ?? activeSyntheticInputId ?? nextPhoneInputId();
-          activeSyntheticInputId = undefined;
-          maiTranscription?.commitTurn(turnId);
+          const explicitId = providerItemId(event.item_id);
+          const turn = activeInputTurn && !activeInputTurn.committed && !activeInputTurn.failed
+            ? activeInputTurn
+            : createInputTurn(explicitId);
+          if (explicitId) turn.itemId = explicitId;
+          turn.committed = true;
+          if (activeInputTurn === turn) activeInputTurn = undefined;
+          const committedToMai = maiTranscription?.commitTurn(turn) ?? false;
+          if (!committedToMai && !turn.text.trim()) openInputTurns.delete(turn);
           return;
         }
         if (event.type === 'response.output_audio_transcript.delta' && typeof event.delta === 'string') {
@@ -330,6 +374,22 @@ export function bridgePhoneMedia({
           return;
         }
         if (event.type === 'response.done' || event.type === 'response.cancelled') {
+          if (event.type === 'response.done') {
+            const usage = providerUsage.acceptResponseDone(event);
+            const usageStore = request.server.usageStore;
+            if (usage && usageStore?.recordFoundryUsage) {
+              void usageStore.recordFoundryUsage({
+                role: 'voice',
+                model: GPT_REALTIME_DEPLOYMENT,
+                inputTokens: usage.inputTokens,
+                outputTokens: usage.outputTokens,
+                breakdown: usage.breakdown,
+                eventId: `phone_rt:${access.sessionId}:${usage.eventId}`,
+              }).catch(() => {
+                request.log.warn('phone.usage_recording_failed');
+              });
+            }
+          }
           activeResponseId = undefined;
           responseCancelSentForId = undefined;
           flushPendingMap('jarvis', pendingOutputs);

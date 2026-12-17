@@ -266,4 +266,105 @@ describe('createMaiTranscriptionClient', () => {
     expect(client.commitTurn('turn-after-fail')).toBe(false);
     expect(socket.sent.length).toBe(sentBefore);
   });
+
+  it('isolates per-turn buffers across rapid overlapping turns, late echoes, unknown item_ids, barge-in, and id-less overlap', async () => {
+    const socket = new MockMaiSocket();
+    const deltas: Array<{ turn: string | undefined; delta: string; finalizedText: string }> = [];
+    const intermediates: Array<{ turn: string | undefined; hypothesis: string }> = [];
+    const completions: Array<{ turn: string; transcript: string }> = [];
+    let activeTurn: string | undefined = 'turn-1';
+
+    const client = createMaiTranscriptionClient<string>({
+      getToken: async () => 'token',
+      connect: () => socket as never,
+      deploymentName: MAI_TRANSCRIBE_DEPLOYMENT,
+      signal: new AbortController().signal,
+      getActiveTurn: () => activeTurn,
+      onDelta: ({ turn, delta, finalizedText }) => deltas.push({ turn, delta, finalizedText }),
+      onIntermediate: ({ turn, hypothesis }) => intermediates.push({ turn, hypothesis }),
+      onCompleted: ({ turn, transcript }) => completions.push({ turn, transcript }),
+      onFailed: () => {},
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    socket.receive({ type: 'session.created' });
+    socket.receive({ type: 'session.updated' });
+
+    // Turn 1 streams pre-commit delta and commits, then lags while Turn 2 starts streaming pre-commit.
+    client.appendAudio(pcmBase64(4800));
+    socket.receive({ type: 'conversation.item.input_audio_transcription.delta', item_id: 'mai_1', delta: 'First ' });
+    expect(client.commitTurn('turn-1')).toBe(true);
+    socket.receive({ type: 'input_audio_buffer.committed', item_id: 'mai_1' });
+
+    activeTurn = 'turn-2';
+    client.appendAudio(pcmBase64(4800));
+    socket.receive({ type: 'conversation.item.input_audio_transcription.delta', item_id: 'mai_2', delta: 'Second ' });
+    socket.receive({ type: 'conversation.item.input_audio_transcription.intermediate', item_id: 'mai_2', delta: 'turn' });
+
+    // Late delta + completion for Turn 1 must stay isolated to Turn 1 without polluting Turn 2.
+    socket.receive({ type: 'conversation.item.input_audio_transcription.delta', item_id: 'mai_1', delta: 'utterance.' });
+    socket.receive({
+      type: 'conversation.item.input_audio_transcription.completed',
+      item_id: 'mai_1',
+      transcript: 'First utterance.',
+    });
+    // Duplicate/late echo for already-completed mai_1 and unknown item_id must be ignored.
+    socket.receive({ type: 'conversation.item.input_audio_transcription.delta', item_id: 'mai_1', delta: 'echo' });
+    socket.receive({
+      type: 'conversation.item.input_audio_transcription.completed',
+      item_id: 'mai_1',
+      transcript: 'First utterance.',
+    });
+    socket.receive({
+      type: 'conversation.item.input_audio_transcription.completed',
+      item_id: 'mai_unknown_stale',
+      transcript: 'Stale frame',
+    });
+
+    // Turn 2 commits and completes with only Turn 2's words.
+    expect(client.commitTurn('turn-2')).toBe(true);
+    socket.receive({ type: 'input_audio_buffer.committed', item_id: 'mai_2' });
+    socket.receive({
+      type: 'conversation.item.input_audio_transcription.completed',
+      item_id: 'mai_2',
+      transcript: 'Second turn.',
+    });
+
+    expect(completions).toEqual([
+      { turn: 'turn-1', transcript: 'First utterance.' },
+      { turn: 'turn-2', transcript: 'Second turn.' },
+    ]);
+    expect(deltas.find(d => d.turn === 'turn-1' && d.delta === 'utterance.')?.finalizedText).toBe('First utterance.');
+    expect(deltas.find(d => d.turn === 'turn-2' && d.delta === 'Second ')?.finalizedText).toBe('Second ');
+    expect(intermediates).toEqual([{ turn: 'turn-2', hypothesis: 'Second turn' }]);
+
+    // Pre-commit barge-in: switching activeTurn from turn-3a to turn-3b before commit resets pre-commit buffer.
+    activeTurn = 'turn-3a';
+    client.appendAudio(pcmBase64(4800));
+    socket.receive({ type: 'conversation.item.input_audio_transcription.delta', delta: 'Aborted prefix ' });
+    activeTurn = 'turn-3b';
+    socket.receive({ type: 'conversation.item.input_audio_transcription.delta', delta: 'Fresh words' });
+    expect(client.commitTurn('turn-3b')).toBe(true);
+    socket.receive({ type: 'conversation.item.input_audio_transcription.completed', transcript: '' });
+    expect(completions.at(-1)).toEqual({ turn: 'turn-3b', transcript: 'Fresh words' });
+
+    // Ambiguous id-less overlap: turn-4 is committed without item_id while turn-5 is active pre-commit.
+    // An id-less delta cannot be safely attributed and must NOT pollute turn-5's buffer.
+    activeTurn = 'turn-4';
+    client.appendAudio(pcmBase64(4800));
+    expect(client.commitTurn('turn-4')).toBe(true);
+    activeTurn = 'turn-5';
+    client.appendAudio(pcmBase64(4800));
+    const deltaCountBeforeAmbiguous = deltas.length;
+    socket.receive({ type: 'conversation.item.input_audio_transcription.delta', delta: 'Ambiguous id-less fragment' });
+    expect(deltas).toHaveLength(deltaCountBeforeAmbiguous);
+    socket.receive({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Turn four done.' });
+    expect(client.commitTurn('turn-5')).toBe(true);
+    socket.receive({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Turn five done.' });
+    expect(completions.slice(-2)).toEqual([
+      { turn: 'turn-4', transcript: 'Turn four done.' },
+      { turn: 'turn-5', transcript: 'Turn five done.' },
+    ]);
+  });
 });

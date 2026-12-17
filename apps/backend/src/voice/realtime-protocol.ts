@@ -2,6 +2,12 @@ import { readFileSync } from 'node:fs';
 import WebSocket, { type RawData } from 'ws';
 import type { FoundryTokenModalityBreakdown } from '../core/usage.js';
 
+// Microsoft Foundry Realtime WebSockets guide (https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/realtime-audio-websockets)
+// specifies `https://ai.azure.com/.default` as the bearer-token audience for GA Realtime WS
+// (`wss://<account>.openai.azure.com/openai/v1/realtime?model=<deployment>`), distinct from the generic REST reference
+// (`https://cognitiveservices.azure.com/.default`). MAI-Transcribe-2-Streaming uses its separate Cognitive Services
+// audience on `wss://<account>.services.ai.azure.com/mai/v1/realtime?intent=transcription`. Do not silently retry or
+// fall back across scopes; confirm live WS handshake authorization during rollout verification.
 export const FOUNDRY_VOICE_SCOPE = 'https://ai.azure.com/.default';
 export const MAI_TRANSCRIPTION_SCOPE = 'https://cognitiveservices.azure.com/.default';
 export const GPT_REALTIME_DEPLOYMENT = 'gpt-realtime-2.1';

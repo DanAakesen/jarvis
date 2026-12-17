@@ -13,6 +13,7 @@ import { coreModule } from './index.js';
 import { createJevReflexClassifier, type ReflexClassifier } from './reflex.js';
 import type { ToolCallRecord, ToolCallStore } from './tool-calls.js';
 import type { RegisteredTool } from './tool-registry.js';
+import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { controlWindowsTool } from './windows-control-tool.js';
 
 const baseConfig = loadConfig({
@@ -81,6 +82,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       },
     ) => AsyncGenerator<string>;
     readonly extraTools?: readonly RegisteredTool[];
+    readonly onWorkspaceCommand?: (cmd: WorkspaceCommand, ack: () => void, disconnect: () => void) => void;
     readonly onBrowserFrame?: (frame: Record<string, unknown>) => unknown;
     readonly onBrowserDecide?: () => Promise<Record<string, unknown>>;
   }) {
@@ -193,7 +195,12 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       if (event === 'workspace-command' && data && typeof data === 'object' && 'command' in data) {
         const cmd = (data as { command: WorkspaceCommand }).command;
         workspaceDispatches.push(cmd);
-        setImmediate(() => app.workspaceCommands.acknowledge(owner, conn.sessionId, cmd.commandId, true));
+        const ack = () => app.workspaceCommands.acknowledge(owner, conn.sessionId, cmd.commandId, true);
+        if (options.onWorkspaceCommand) {
+          setImmediate(() => options.onWorkspaceCommand!(cmd, ack, () => conn.close()));
+        } else {
+          setImmediate(ack);
+        }
       }
       return true;
     }, false, lease);
@@ -809,5 +816,137 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         previousStatus: 'completed',
       }),
     });
+  });
+
+  it('keeps flight settled as unknown/doNotRetry on post-dispatch failure and preserves settled receipts on late abort', async () => {
+    // 1. Post-dispatch workspace disconnect must NOT clear the turn flight or allow replay/redispatch.
+    const disconnectCalls: Array<Record<string, unknown>> = [];
+    const disconnectHarness = createHarness({
+      onDecision: (body) =>
+        new Response(
+          JSON.stringify(
+            makeDecisionResponse(body, {
+              target: choice('main_agent', 0.99),
+              win_app_route: choice('control', 0.99),
+              win_app_control_target: choice('t_0', 0.99),
+              win_app_control_action: choice('enable', 0.99),
+            }),
+          ),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      onWorkspaceCommand: (_cmd, _ack, disconnect) => {
+        disconnect();
+      },
+      async *piStream(input, { callTool }) {
+        const first = await callTool('control_windows', { request: input.text });
+        const retry = await callTool('control_windows', { request: input.text });
+        disconnectCalls.push(first.body, retry.body);
+        yield 'Checked.';
+      },
+    });
+    disconnectHarness.publishV2Snapshot();
+
+    const disconnectRes = await disconnectHarness.sendChat('Turn on Focus mode', { windows: true, sharedTab: false });
+    expect(disconnectRes.statusCode).toBe(200);
+    expect(disconnectHarness.getDecisionCalls()).toBe(1);
+    expect(disconnectHarness.workspaceDispatches).toHaveLength(1);
+    expect(disconnectCalls[0]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'error',
+      result: expect.objectContaining({
+        outcomeUnknown: true,
+      }),
+    });
+    expect(disconnectCalls[1]).toMatchObject({
+      tool: 'control_windows',
+      outcome: 'ok',
+      result: expect.objectContaining({
+        ok: false,
+        status: 'unverified',
+        outcomeUnknown: true,
+        uncertainEffect: true,
+        doNotRetry: true,
+        dispatched: false,
+        alreadyExecuted: true,
+        replayed: true,
+      }),
+    });
+
+    // 2. Late abort after action settlement must return the settled receipt instead of discarding it as AbortError.
+    const abortController = new AbortController();
+    let settledReceipt: unknown;
+    let replayedReceipt: unknown;
+    let piError: unknown;
+    const abortHarness = createHarness({
+      onDecision: (body) =>
+        new Response(
+          JSON.stringify(
+            makeDecisionResponse(body, {
+              target: choice('main_agent', 0.99),
+              win_app_route: choice('control', 0.99),
+              win_app_control_target: choice('t_0', 0.99),
+              win_app_control_action: choice('enable', 0.99),
+            }),
+          ),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      onWorkspaceCommand: (_cmd, ack) => {
+        ack();
+        abortController.abort();
+      },
+      async *piStream(input, { getHistory }) {
+        try {
+          const msgId = [...getHistory()].reverse().find((m) => m.role === 'dan')?.id;
+          expect(msgId).toBeDefined();
+          const origin: WindowsTurnOrigin = {
+            ownerId: baseConfig.auth.ownerObjectId,
+            clientId: abortHarness.lease,
+            surface: 'desktop',
+          };
+          const toolReq = {
+            jarvisPi: 'turn',
+            headers: { 'x-jarvis-message-id': msgId! },
+            server: abortHarness.app,
+          } as never;
+          settledReceipt = await windowsTurn.run(origin, () =>
+            controlWindowsTool.execute(
+              { request: input.text },
+              toolReq,
+              abortController.signal,
+            ),
+          );
+          replayedReceipt = await windowsTurn.run(origin, () =>
+            controlWindowsTool.execute(
+              { request: input.text },
+              toolReq,
+              new AbortController().signal,
+            ),
+          );
+        } catch (err) {
+          piError = err;
+        }
+        yield 'Done.';
+      },
+    });
+    abortHarness.publishV2Snapshot();
+
+    const abortRes = await abortHarness.sendChat('Turn on Focus mode', { windows: true, sharedTab: false });
+    expect(abortRes.statusCode).toBe(200);
+    expect(piError).toBeUndefined();
+    expect(abortController.signal.aborted).toBe(true);
+    expect(settledReceipt).toMatchObject({
+      ok: true,
+      status: 'completed',
+      dispatched: true,
+    });
+    expect(replayedReceipt).toMatchObject({
+      ok: true,
+      status: 'completed',
+      dispatched: false,
+      alreadyExecuted: true,
+      replayed: true,
+    });
+    expect(abortHarness.getDecisionCalls()).toBe(1);
+    expect(abortHarness.workspaceDispatches).toHaveLength(1);
   });
 });
