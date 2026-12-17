@@ -40,9 +40,31 @@ type StoredScrollState = SharedTabScrollState & {
 
 /** How an operation ended without its receipt, for the bounded diagnostic line. */
 type Ended = 'receipt' | 'timeout' | 'cancelled' | 'revoked' | 'disconnected';
-/** The fixed not-performed codes a receipt may carry; anything else is logged only as `failed`. */
-const receiptReasons = new Set(['sharing_ended', 'widget_mode', 'tab_limit', 'pane_unavailable', 'tab_unavailable', 'invalid_address',
-  'action_unavailable', 'tab_exists', 'page_changed', 'confirmation_required', 'covered', 'blocked']);
+/**
+ * Fixed client receipt reason codes (`browser-reasons.mjs`) mapped to their `windows_browser.operation` outcome.
+ * Client `cancelled` maps to `client_cancelled` so it stays distinguishable from server-side `cancelled`, and
+ * client `expired` stays distinct from server `timeout`; anything else is logged only as `failed`.
+ * Only diagnostic logging uses `expired`, `load_failed`, `superseded` and `cancelled`; `notPerformedReasonError`
+ * stays unchanged so action outcomes, retries and user wording do not shift.
+ */
+const receiptReasons = new Map<string, string>([
+  ['sharing_ended', 'sharing_ended'],
+  ['widget_mode', 'widget_mode'],
+  ['tab_limit', 'tab_limit'],
+  ['pane_unavailable', 'pane_unavailable'],
+  ['tab_unavailable', 'tab_unavailable'],
+  ['invalid_address', 'invalid_address'],
+  ['action_unavailable', 'action_unavailable'],
+  ['tab_exists', 'tab_exists'],
+  ['page_changed', 'page_changed'],
+  ['confirmation_required', 'confirmation_required'],
+  ['covered', 'covered'],
+  ['blocked', 'blocked'],
+  ['expired', 'expired'],
+  ['load_failed', 'load_failed'],
+  ['superseded', 'superseded'],
+  ['cancelled', 'client_cancelled'],
+]);
 /** Grants a Voice call revoked (unshared, switched, refused or ended), kept only to refuse their late use. */
 const maxRevokedGrants = 256;
 /** Bounded per-(owner, session, tabId, grant) shared-tab scroll capability and snapshot cache. */
@@ -101,9 +123,9 @@ export class WindowsBrowserChannel {
   private readonly continuousScrollMaxMs: number;
   private readonly lastScrollDirectionMaxMs: number;
   /**
-   * Set to the app's logger when the app builds the broker. One line per operation: its fixed kind, how it ended (`ok`, a fixed receipt code,
-   * `failed`, `timeout`, `cancelled`, `revoked`, `disconnected` or `unsent`) and how long it took; never an address, tab,
-   * grant, page content or free text (#2553).
+   * Set to the app's logger when the app builds the broker. One line per operation: its fixed kind, how it ended (`ok`, a fixed client receipt code
+   * including `expired`, `load_failed`, `superseded`, or `client_cancelled`, `failed`, `timeout`, `cancelled`, `revoked`, `disconnected` or `unsent`)
+   * and how long it took; never an address, tab, grant, page content or free text (#2553, #2563).
    */
   log?: Pick<FastifyBaseLogger, 'info'>;
 
@@ -508,7 +530,7 @@ export class WindowsBrowserChannel {
         this.log?.info({
           kind: request.kind,
           outcome: !sent ? 'unsent' : ended !== 'receipt' ? ended : success ? 'ok'
-            : typeof reason === 'string' && receiptReasons.has(reason) ? reason : 'failed',
+            : typeof reason === 'string' ? (receiptReasons.get(reason) ?? 'failed') : 'failed',
           ms: Math.round(performance.now() - startedAt),
         }, 'windows_browser.operation');
         if (success) resolve(value);

@@ -691,7 +691,7 @@ jobs:
             echo "FOUNDRY_PROJECT=$(jq -er .foundryProjectName.value "$RUNNER_TEMP/infra-outputs.json")"
             echo "AZURE_MCP_URL=$(jq -r '.azureMcpUrl.value // ""' "$RUNNER_TEMP/infra-outputs.json")"
           } >>"$GITHUB_ENV"
-      - name: Define PI and GPT-Live, configure the backend, then remove replaced deployments
+      - name: Define PI, verify GPT-Realtime 2.1 deployment, and configure the backend
         id: provision
         env:
           JARVIS_AZURE_MCP_CLIENT_ID: ${{ vars.JARVIS_AZURE_MCP_CLIENT_ID }}
@@ -716,9 +716,8 @@ jobs:
             echo "- Skills: $(jq -r '.skills | to_entries | map("\(.key) v\(.value)") | join(", ")' "$RUNNER_TEMP/pi-agent.json")"
             echo "- Reach: $(jq -r '.reach | to_entries | map("\(.key): \(.value)") | join("; ")' "$RUNNER_TEMP/pi-agent.json")"
             echo "- Experiment: $(jq -r .experiment "$RUNNER_TEMP/pi-agent.json") (anything but none is a measurement variant: Deploy again without it to restore the full agent)"
-            echo "- Voice agent: \`$(jq -r .voiceAgent.agent "$RUNNER_TEMP/pi-agent.json")\` version \`$(jq -r .voiceAgent.version "$RUNNER_TEMP/pi-agent.json")\` on \`$(jq -r .voiceAgent.model "$RUNNER_TEMP/pi-agent.json")\`"
-            echo "- Replaced deployments deleted: $(jq -r '.replacedVoiceDeploymentsDeleted | if length == 0 then "none (already absent)" else join(", ") end' "$RUNNER_TEMP/pi-agent.json")"
-            echo "- PI is the only normal chat and voice engine."
+            echo "- Voice deployment: \`$(jq -r .voiceDeployment.deployment "$RUNNER_TEMP/pi-agent.json")\` (\`$(jq -r .voiceDeployment.modelVersion "$RUNNER_TEMP/pi-agent.json")\`, startup greeting: \`$(jq -r .voiceDeployment.startupGreeting "$RUNNER_TEMP/pi-agent.json")\`)"
+            echo "- PI is the only normal chat and reasoning engine; GPT-Realtime 2.1 is the single Voice path."
           } >>"$GITHUB_STEP_SUMMARY"
           exit "${status:-0}"
       - name: Wait for the exact PI-configured backend revision

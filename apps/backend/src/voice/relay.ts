@@ -3,13 +3,11 @@ import {
   createWindowsVoiceControlTiming,
   WINDOWS_VOICE_CONTROL_TIMING_VERSION,
 } from './windows-control-timing.js';
-import { createWindowsVoiceIncrementalPrep } from './windows-incremental-prep.js';
 import { IphoneVoiceVision, type VoiceFrameCaptioner } from './iphone-vision.js';
 import { isWindowsClientId, withVoiceTab, type WindowsTurnOrigin } from '../core/windows-origin.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import WebSocket, { type RawData } from 'ws';
-import { failureCopy } from '@jarvis/contracts';
 import type { BackendModule } from '../modules.js';
 import type { ConversationMessage } from '../core/conversation-store.js';
 import type { VisionWatchService } from '../vision/watch.js';
@@ -24,72 +22,114 @@ import {
   rememberFastPathAnswer,
   startWindowsVoiceFastPath,
   takeFastPathAnswer,
-  tryStopActiveWindowsContinuousScroll,
-  type ActiveScrollStopOutcome,
-  type WindowsFastPathOutcome,
 } from '../core/reflex.js';
 import {
-  commentaryParts, dataSize, FOUNDRY_VOICE_SCOPE, GPT_LIVE_DEPLOYMENT, isCompatibleLiveSessionFormat,
-  endLateVoiceSession, LiveVoiceUsageTracker, parseVoiceEvent,
-  settleVoiceSessionCreation, VoiceTerminationStateMachine,
-  decodePcm24Base64, hasAudiblePcm, validPcm24Base64, VOICE_TURN_QUIET_MS, VOICE_INPUT_QUIET_MS, VOICE_SAMPLE_RATE, VOICE_TRANSCRIPT_MAX_WAIT_MS,
-  type VoiceConnectionFactory, type VoiceFailureCloseCode, type VoiceTerminationEffect,
-} from './live-protocol.js';
+  buildRealtimeSessionMutableUpdate,
+  buildRealtimeSessionUpdate,
+  buildSpokenAnnouncementEvent,
+  dataSize,
+  decodePcm24Base64,
+  endLateVoiceSession,
+  extractCompletedResponseFunctionCalls,
+  FOUNDRY_VOICE_SCOPE,
+  GPT_REALTIME_DEPLOYMENT,
+  hasAudiblePcm,
+  isCompatibleRealtimeSessionFormat,
+  MAI_TRANSCRIBE_DEPLOYMENT,
+  MAI_TRANSCRIPTION_SCOPE,
+  parseVoiceEvent,
+  RealtimeUsageTracker,
+  settleVoiceSessionCreation,
+  validPcm24Base64,
+  VOICE_SAMPLE_RATE,
+  VOICE_TOOL_ASK_JARVIS,
+  VOICE_TOOL_CONTROL_WINDOWS,
+  VoiceTerminationStateMachine,
+  type CompletedResponseFunctionCallEntry,
+  type VoiceConnectionFactory,
+  type VoiceFailureCloseCode,
+  type VoiceTerminationEffect,
+} from './realtime-protocol.js';
+import {
+  createMaiTranscriptionClient,
+  type MaiTranscriptionClient,
+} from './mai-transcription.js';
 export { VOICE_SUBPROTOCOL } from '../websocket.js';
 
 const MAX_CLIENT_MESSAGE_BYTES = 1_048_576;
 const MAX_QUEUED_AUDIO_BYTES = 512_000;
 const MAX_TRANSCRIPT_CHARACTERS = 20_000;
 const MAX_TRANSCRIPTS_PER_SESSION = 1_000;
-const OUTPUT_QUIET_MS = VOICE_INPUT_QUIET_MS;
-const OUTPUT_PERSIST_BOUND_MS = VOICE_TRANSCRIPT_MAX_WAIT_MS;
-const EMPTY_TRANSCRIPT_POLL_MS = 50;
+const TOOL_TRANSCRIPT_WAIT_MS = 1_500;
+const OUTPUT_PERSIST_BOUND_MS = 3_000;
+const MAX_VOICE_HISTORY_ENTRIES = 8;
+const MAX_VOICE_HISTORY_CHARS = 2_000;
 const TOKEN_TIMEOUT_MS = 10_000;
 const VOICE_REPLY_WAIT_MS = 10_000;
 const CLEAN_END_TIMEOUT_MS = 5_000;
 const VALID_ITEM_PATTERN = /^[A-Za-z0-9_-]{1,128}$/u;
 const MAX_PROVIDER_EVENT_IDS = 4_096;
-// A stored direct turn can still be the request of a delegation that follows it; an older one cannot.
-const ADOPTABLE_TURN_MAX_AGE_MS = 10_000;
 
 type ActivityReason =
-  | 'response_started' | 'response_completed' | 'pi_started' | 'pi_finished' | 'delegation_received'
-  | 'delegation_settled' | 'commentary_sent' | 'commentary_audio_timeout' | 'output_audio' | 'microphone_active'
-  | 'input_quiet' | 'input_resumed' | 'reply_wait_timeout' | 'session_ended' | 'session_failed' | 'session_reconnecting';
+  | 'response_started' | 'response_completed' | 'pi_started' | 'pi_finished'
+  | 'tool_started' | 'tool_settled' | 'announcement_sent' | 'output_audio'
+  | 'microphone_active' | 'speech_started' | 'speech_stopped'
+  | 'session_ended' | 'session_failed' | 'session_reconnecting';
 
 interface InputGroup {
   readonly id: string;
+  providerItemId?: string;
   readonly carPlay: boolean;
   readonly windowsOrigin?: WindowsTurnOrigin;
   text: string;
   lastDeltaAt: number;
-  quietSent: boolean;
+  completedSent: boolean;
+  committed: boolean;
+  transcriptionFinalized: boolean;
+  transcriptionFailed: boolean;
+  transcriptionWaiters: Array<() => void>;
+  boundToResponse: boolean;
   locked: boolean;
-  delegationId?: string;
   persisted?: ConversationMessage;
   persistence?: Promise<ConversationMessage>;
-  // A completed reply has been given to this turn, so a later delegation is a new request.
   answered?: boolean;
-  scrollStopAttempted?: boolean;
-  scrollStopText?: string;
-  scrollStopTask?: Promise<ActiveScrollStopOutcome | null>;
   nextEventSequence: number;
+}
+
+interface PendingToolCallSlot {
+  readonly entry: CompletedResponseFunctionCallEntry;
+  dispatched: boolean;
+  effectSent: boolean;
+  settled: boolean;
+}
+
+interface ActiveToolBatch {
+  readonly responseId: string;
+  readonly owner: InputGroup;
+  readonly epoch: number;
+  readonly controller: AbortController;
+  readonly slots: PendingToolCallSlot[];
+}
+
+interface VoiceHistoryEntry {
+  readonly id: string;
+  readonly role: 'dan' | 'jarvis';
+  text: string;
 }
 
 interface OutputGroup {
   readonly id: string;
-  delegationId: string | null;
-  readonly commentarySource: 'greeting' | 'status' | null;
+  readonly providerResponseId?: string;
+  readonly toolCallId: string | null;
+  readonly announcementSource: 'greeting' | 'status' | null;
   readonly isOpeningOutput: boolean;
   text: string;
   readonly startedAt: number;
   lastDeltaAt: number;
-  // The owner turn this output replies to; its message is stored before this one.
   readonly answers?: InputGroup;
   messageId?: string;
   persistedTextLength: number;
-  quietTimer?: ReturnType<typeof setTimeout>;
-  persistenceTimer?: ReturnType<typeof setTimeout>;
+  lastPersistedAt: number;
   completed: boolean;
   hasAudio: boolean;
   nextEventSequence: number;
@@ -98,6 +138,7 @@ interface OutputGroup {
 export interface VoiceRelayOptions {
   readonly getToken: (scope: string, signal: AbortSignal) => Promise<string>;
   readonly connect?: VoiceConnectionFactory;
+  readonly connectTranscription?: VoiceConnectionFactory;
   readonly vision?: VoiceFrameCaptioner;
   readonly visionWatch?: Pick<VisionWatchService, 'registerVoice'>;
   readonly greetingContinuity?: OwnerGreetingContinuity;
@@ -106,11 +147,11 @@ export interface VoiceRelayOptions {
   readonly clock?: VoiceRelayClock;
   /** Optional local opt-in for P0 Windows Voice control timing v1 (#2581). Default false. */
   readonly windowsControlTimingEnabled?: boolean;
-  /** Optional local opt-in for side-effect-free Windows Voice delta prep & safe quiet wait (#2581). Default false. */
-  readonly windowsIncrementalPrepEnabled?: boolean;
+  /** Optional MAI-Transcribe-2-Streaming deployment override. */
+  readonly transcriptionModel?: string;
 }
 
-/** Time source for the quiet windows and waits that decide when Dan's turn or a reply is closed. Tests supply one they advance by hand. */
+/** Time source for waits and timers in the voice relay. Tests supply one they advance by hand. */
 export interface VoiceRelayClock {
   readonly now: () => number;
   readonly setTimeout: (callback: () => void, milliseconds: number) => ReturnType<typeof setTimeout>;
@@ -155,23 +196,14 @@ function upstreamErrorFields(event: Record<string, unknown>): Record<string, str
   };
 }
 
-function delay(clock: VoiceRelayClock, milliseconds: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(signal.reason);
-      return;
-    }
-    const timer = clock.setTimeout(() => {
-      signal.removeEventListener('abort', abort);
-      resolve();
-    }, Math.max(0, milliseconds));
-    timer.unref();
-    const abort = () => {
-      clock.clearTimeout(timer);
-      reject(signal.reason);
-    };
-    signal.addEventListener('abort', abort, { once: true });
-  });
+function extractResponseId(event: Record<string, unknown>): string | undefined {
+  if (typeof event.response_id === 'string' && VALID_ITEM_PATTERN.test(event.response_id)) {
+    return event.response_id;
+  }
+  const response = typeof event.response === 'object' && event.response !== null && !Array.isArray(event.response)
+    ? event.response as Record<string, unknown> : undefined;
+  return typeof response?.id === 'string' && VALID_ITEM_PATTERN.test(response.id)
+    ? response.id : undefined;
 }
 
 async function credential(
@@ -200,6 +232,8 @@ function registerVoiceRoute(
   app: Parameters<BackendModule['registerRoutes']>[0],
   connect: VoiceConnectionFactory,
   getToken: VoiceRelayOptions['getToken'],
+  connectTranscription?: VoiceConnectionFactory,
+  getTranscriptionToken?: VoiceRelayOptions['getToken'],
   vision?: VoiceRelayOptions['vision'],
   visionWatch?: VoiceRelayOptions['visionWatch'],
   drainTimeoutMs = CLEAN_END_TIMEOUT_MS,
@@ -207,7 +241,7 @@ function registerVoiceRoute(
   greetingContinuity?: VoiceRelayOptions['greetingContinuity'],
   startupGreetingEnabled = false,
   windowsControlTimingEnabled = false,
-  windowsIncrementalPrepEnabled = false,
+  transcriptionModel?: string,
 ): void {
   app.get('/voice', { websocket: true }, (browser, request) => {
     const controller = new AbortController();
@@ -253,14 +287,22 @@ function registerVoiceRoute(
         closeSession(1008, 'Session ended');
       }) ?? (() => {})
       : () => {};
+    const effectiveTranscriptionModel = transcriptionModel === undefined
+      ? MAI_TRANSCRIBE_DEPLOYMENT
+      : (transcriptionModel.trim() || undefined);
     const limits = createSessionLimits();
     const activityId = randomUUID();
     let upstream: WebSocket | undefined;
+    let maiTranscription: MaiTranscriptionClient<InputGroup> | undefined;
+    let maiUsageSeq = 0;
+    const maiUsageTasks = new Set<Promise<void>>();
+    let sessionCreated = false;
+    let initialSessionUpdateSent = false;
     let providerReady = false;
+    let lastSessionConfigKey: string | undefined;
     let sessionId: string | undefined;
     let carPlay = false;
     let windowsOrigin: WindowsTurnOrigin | undefined;
-    // The last Windows context revision this call took (#2553); every grant it ever held is revoked when it ends.
     let windowsContextRevision = 0;
     const windowsGrants = new Set<string>();
     const revokeWindowsGrant = (grant: string | undefined) => {
@@ -273,48 +315,48 @@ function registerVoiceRoute(
       sendClient: (event) => sendClient(event),
       log,
     });
-    const windowsPrep = createWindowsVoiceIncrementalPrep({
-      enabled: windowsIncrementalPrepEnabled,
-      request,
-    });
     let receivedAudio = false;
     let microphoneActive = false;
     let microphoneMuted = true;
     let piBusy = false;
-    // Tools Dan's app was told started and not yet that they finished: it shows the orb acting while this is not empty.
+    let bargeInEpoch = 0;
+    let activeToolBatch: ActiveToolBatch | undefined;
     const runningTools = new Set<string>();
     let finalization: Promise<void> | undefined;
+    let latestProactiveContext: string | undefined;
     let proactiveRead: Promise<string | undefined> | undefined;
+    let proactiveRefreshRequested = false;
+    let unsubscribeProactiveContext: (() => void) | undefined;
     let currentInput: InputGroup | undefined;
     let latestInput: InputGroup | undefined;
+    const inputByProviderItemId = new Map<string, InputGroup>();
+    const unansweredInputQueue: InputGroup[] = [];
+    const responseOwnerById = new Map<string, InputGroup>();
+    const completedOutputResponseIds = new Set<string>();
+    const voiceHistory: VoiceHistoryEntry[] = [];
     let activeOutput: OutputGroup | undefined;
-    let pendingDelegation: AbortController | undefined;
-    let pendingDelegationGroup: InputGroup | undefined;
-    let lastCommentaryDelegation: string | null = null;
-    let pendingCommentarySource: 'greeting' | 'status' | null = null;
-    let pendingCommentaryTimer: ReturnType<typeof setTimeout> | undefined;
+    let activeResponseId: string | undefined;
+    let responseCancelSentForId: string | undefined;
+    let pendingToolResponseCallId: string | null = null;
+    let pendingToolResumeOwner: InputGroup | undefined;
+    const pendingResponseCreates: Array<() => void> = [];
+    let pendingAnnouncementSource: 'greeting' | 'status' | null = null;
+    let pendingAnnouncementTimer: ReturnType<typeof setTimeout> | undefined;
     let openedOutputGroups = 0;
-    let inputWaitTimer: ReturnType<typeof setTimeout> | undefined;
-    let waitingForDirectReply = false;
-    const clearInputWait = () => {
-      clock.clearTimeout(inputWaitTimer);
-      waitingForDirectReply = false;
-    };
-    let commentaryAudioTimer: ReturnType<typeof setTimeout> | undefined;
     let endTimer: ReturnType<typeof setTimeout> | undefined;
     let persistenceQueue = Promise.resolve();
-    const delegationTasks = new Set<Promise<void>>();
+    const toolTasks = new Set<Promise<void>>();
     const seenProviderEventIds = new Set<string>();
+    const handledToolCalls = new Set<string>();
+    const settledToolCallIds = new Set<string>();
     let persistedOutputGroups = 0;
     let persistenceFailed = false;
-    const seenDelegations = new Set<string>();
     let queuedAudioBytes = 0;
     const queuedProviderEvents: Record<string, unknown>[] = [];
     const seenEventTypes = new Set<string>();
-    const providerUsage = new LiveVoiceUsageTracker();
+    const providerUsage = new RealtimeUsageTracker();
     const voiceSessionUsage = (allowWallClockFallback: boolean) => ({
       allowWallClockFallback,
-      ...(providerUsage.seconds === undefined ? {} : { providerVoiceSeconds: providerUsage.seconds }),
     });
     let unregisterVisionVoice: (() => void) | undefined;
     let activityFinished = false;
@@ -322,20 +364,67 @@ function registerVoiceRoute(
     let activityState: 'listening' | 'thinking' | 'speaking' | 'interrupted' | 'reconnecting' | null = null;
     const termination = new VoiceTerminationStateMachine();
     let terminalTeardownStarted = false;
+
+    const recordVoiceHistory = (role: 'dan' | 'jarvis', id: string, text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      const existing = voiceHistory.find(entry => entry.id === id && entry.role === role);
+      if (existing) {
+        existing.text = trimmed;
+        return;
+      }
+      voiceHistory.push({ id, role, text: trimmed });
+      while (voiceHistory.length > MAX_VOICE_HISTORY_ENTRIES) voiceHistory.shift();
+    };
+
+    const formatVoiceConversationContext = (excludeOwnerId?: string): string | undefined => {
+      const eligible = voiceHistory.filter(entry => entry.id !== excludeOwnerId);
+      if (eligible.length === 0) return undefined;
+      const lines: string[] = [];
+      let total = 0;
+      for (let index = eligible.length - 1; index >= 0; index -= 1) {
+        const entry = eligible[index]!;
+        const speaker = entry.role === 'dan' ? 'Dan' : 'Jarvis';
+        const line = `${speaker}: ${entry.text}`;
+        if (total + line.length + 1 > MAX_VOICE_HISTORY_CHARS && lines.length > 0) break;
+        lines.unshift(line.slice(0, MAX_VOICE_HISTORY_CHARS));
+        total += line.length + 1;
+      }
+      return lines.length > 0 ? lines.join('\n') : undefined;
+    };
+
     const refreshProactiveContext = async (): Promise<string | undefined> => {
       const reader = app.proactiveConversationContext;
       if (!reader) return undefined;
-      proactiveRead ??= diagnostics.bound('proactive_context', 1_500, () => reader.read(request.principal!.objectId)).then(text => {
-        diagnostics.stage('proactive_context_loaded');
-        return text;
-      }, (error: unknown) => {
-        if (!controller.signal.aborted) {
-          diagnostics.stage('proactive_context_unavailable');
-          log.warn({ failure: safeFailure(error), language }, 'voice.proactive_context_unavailable');
-        }
-        return undefined;
-      }).finally(() => { proactiveRead = undefined; });
-      return proactiveRead;
+      if (proactiveRead) {
+        proactiveRefreshRequested = true;
+        return proactiveRead;
+      }
+      const runRead = (): Promise<string | undefined> => {
+        proactiveRefreshRequested = false;
+        const pending = diagnostics.bound('proactive_context', 1_500, () => reader.read(request.principal!.objectId)).then(text => {
+          diagnostics.stage('proactive_context_loaded');
+          latestProactiveContext = text;
+          if (sessionCreated && !controller.signal.aborted && termination.isActive) {
+            syncRealtimeSessionConfig();
+          }
+          return text;
+        }, (error: unknown) => {
+          if (!controller.signal.aborted) {
+            diagnostics.stage('proactive_context_unavailable');
+            log.warn({ failure: safeFailure(error), language }, 'voice.proactive_context_unavailable');
+          }
+          return undefined;
+        }).finally(() => {
+          proactiveRead = undefined;
+          if (proactiveRefreshRequested && !controller.signal.aborted && termination.isActive) {
+            void refreshProactiveContext();
+          }
+        });
+        proactiveRead = pending;
+        return pending;
+      };
+      return runRead();
     };
 
     const publishActivity = (
@@ -346,7 +435,6 @@ function registerVoiceRoute(
       if (type === 'failed' || type === 'ended' || type === 'reconnecting') activityFinished = type !== 'reconnecting';
       if (type === activityState) return;
       activityState = type === 'failed' || type === 'ended' ? null : type;
-      // Lets a stuck "Speaking" be traced: what published it, how long since the last publish, and what held the others back.
       const publishedAt = clock.now();
       log.info({
         state: type,
@@ -354,7 +442,7 @@ function registerVoiceRoute(
         ...(lastActivityPublishAt === undefined ? {} : { sinceLastMs: Math.round(publishedAt - lastActivityPublishAt) }),
         outputActive: activeOutput !== undefined,
         piBusy,
-        delegationPending: pendingDelegation !== undefined,
+        toolBusy: activeToolBatch !== undefined,
         language,
       }, 'voice.activity_published');
       lastActivityPublishAt = publishedAt;
@@ -367,7 +455,7 @@ function registerVoiceRoute(
     const refreshActivity = (reason: ActivityReason) => {
       if (!providerReady || !termination.isActive || controller.signal.aborted) return;
       if (activeOutput?.hasAudio) publishActivity('speaking', reason);
-      else if (activeOutput || piBusy || pendingDelegation || commentaryAudioTimer || waitingForDirectReply) publishActivity('thinking', reason);
+      else if (activeOutput || piBusy || activeToolBatch !== undefined) publishActivity('thinking', reason);
       else if (microphoneActive || activityState !== null) publishActivity('listening', reason);
     };
 
@@ -392,8 +480,8 @@ function registerVoiceRoute(
       })
       : undefined;
 
-    const sendUpstream = (event: Record<string, unknown>): boolean => {
-      if (upstream?.readyState !== WebSocket.OPEN || !providerReady) {
+    const sendUpstreamRaw = (event: Record<string, unknown>): boolean => {
+      if (upstream?.readyState !== WebSocket.OPEN) {
         if (!controller.signal.aborted && termination.isActive) closeSession(1011, 'Voice connection failed');
         return false;
       }
@@ -418,6 +506,53 @@ function registerVoiceRoute(
       }
     };
 
+    const sendUpstream = (event: Record<string, unknown>): boolean => {
+      if (!providerReady) {
+        if (!controller.signal.aborted && termination.isActive) closeSession(1011, 'Voice connection failed');
+        return false;
+      }
+      return sendUpstreamRaw(event);
+    };
+
+    const syncRealtimeSessionConfig = (force = false): void => {
+      if (!sessionCreated || controller.signal.aborted || !termination.isActive) return;
+      const windowsControlAvailable = Boolean(windowsOrigin);
+      const proactiveText = latestProactiveContext?.trim();
+      const proactiveRevision = proactiveText
+        ? createHash('sha256').update(proactiveText).digest('hex').slice(0, 16)
+        : 'none';
+      const key = `${carPlay ? 'carplay' : 'std'}:${windowsControlAvailable ? 'win' : 'nowin'}:${proactiveRevision}`;
+      if (!force && key === lastSessionConfigKey) return;
+      lastSessionConfigKey = key;
+      const options = {
+        language,
+        carPlay,
+        windowsControlAvailable,
+        ...(proactiveText ? { proactiveContext: proactiveText } : {}),
+      };
+      if (!initialSessionUpdateSent) {
+        initialSessionUpdateSent = true;
+        sendUpstreamRaw(buildRealtimeSessionUpdate(options));
+      } else {
+        sendUpstreamRaw(buildRealtimeSessionMutableUpdate(options));
+      }
+    };
+
+    const enqueueResponseCreate = (send: () => void): void => {
+      if (controller.signal.aborted || !termination.isActive || !providerReady) return;
+      if (!activeResponseId) {
+        send();
+      } else {
+        pendingResponseCreates.push(send);
+      }
+    };
+
+    const flushNextResponseCreate = (): void => {
+      if (activeResponseId || controller.signal.aborted || !termination.isActive || !providerReady) return;
+      const next = pendingResponseCreates.shift();
+      if (next) next();
+    };
+
     const serializePersistence = <T>(operation: () => Promise<T>): Promise<T> => {
       const result = persistenceQueue.then(operation);
       persistenceQueue = result.then(() => undefined, () => undefined);
@@ -437,7 +572,7 @@ function registerVoiceRoute(
         try {
           await endLateVoiceSession(
             lateSessionId,
-            async (sessionId) => await store.endSession(sessionId, voiceSessionUsage(false)),
+            async (id) => await store.endSession(id, voiceSessionUsage(false)),
           );
           log.warn('voice.late_session_ended');
         } catch {
@@ -447,18 +582,28 @@ function registerVoiceRoute(
       },
     );
     const sessionReady = diagnostics.bound('session_creation', 10_000, () => sessionCreation);
-    // Startup work begins before the first awaited stage (proactive context). Consume a possible rejection now;
-    // the original promise is still awaited below and its error remains a session failure.
     void sessionReady.catch(() => { sessionStartupAbandoned = true; });
+
+    const clearPendingAnnouncementWait = () => {
+      clock.clearTimeout(pendingAnnouncementTimer);
+      pendingAnnouncementTimer = undefined;
+    };
 
     const finishOutputGroup = (group: OutputGroup, terminal: 'completed' | 'cancelled' = 'completed') => {
       if (group.completed) return;
       group.completed = true;
-      if (group.quietTimer) clock.clearTimeout(group.quietTimer);
-      if (group.persistenceTimer) clock.clearTimeout(group.persistenceTimer);
+      if (group.providerResponseId) {
+        if (completedOutputResponseIds.size >= MAX_PROVIDER_EVENT_IDS) {
+          const oldest = completedOutputResponseIds.values().next().value;
+          if (oldest) completedOutputResponseIds.delete(oldest);
+        }
+        completedOutputResponseIds.add(group.providerResponseId);
+      }
       if (activeOutput === group) activeOutput = undefined;
       if (terminal === 'completed' && group.answers) group.answers.answered = true;
-      // Work may continue after a spoken acknowledgement. Publish that before the player drains.
+      if (terminal === 'completed' && group.text.trim()) {
+        recordVoiceHistory('jarvis', group.id, group.text);
+      }
       refreshActivity('response_completed');
       if (termination.isActive && !controller.signal.aborted) {
         sendClient({
@@ -466,17 +611,16 @@ function registerVoiceRoute(
           responseId: group.id,
         });
       }
-      // Completion describes the audio stream, not whether Chat history has been written.
-      if (group.delegationId === null) {
-        const renderedGreeting = group.commentarySource === 'greeting' && sessionId && group.text.trim()
+      if (group.toolCallId === null) {
+        const renderedGreeting = group.announcementSource === 'greeting' && sessionId && group.text.trim()
           ? startupGreeting.onRenderedSpeech(sessionId, group.text, terminal)
           : false;
-        if (group.commentarySource === 'greeting' && !renderedGreeting) {
+        if (group.announcementSource === 'greeting' && !renderedGreeting) {
           startupGreeting.cancel();
         }
         if (!renderedGreeting && sessionId && group.text.trim()) {
           greetingContinuity?.recordDirectVoiceSpeech(sessionId, group.text, {
-            isGreeting: group.commentarySource !== 'status' && group.isOpeningOutput && !group.answers,
+            isGreeting: group.announcementSource !== 'status' && group.isOpeningOutput && !group.answers,
           });
         }
       }
@@ -506,7 +650,7 @@ function registerVoiceRoute(
             sessionId,
             role: 'jarvis',
             text,
-            model: GPT_LIVE_DEPLOYMENT,
+            model: GPT_REALTIME_DEPLOYMENT,
             sourceItemId: group.id,
           });
           if (!message) throw new Error('Voice transcript was not stored');
@@ -521,47 +665,41 @@ function registerVoiceRoute(
       });
     };
 
-    const scheduleOutputPersistence = (group: OutputGroup) => {
-      if (group.quietTimer) clock.clearTimeout(group.quietTimer);
-      group.quietTimer = clock.setTimeout(() => finishOutputGroup(group), OUTPUT_QUIET_MS);
-      group.quietTimer.unref();
-      if (!group.persistenceTimer) {
-        group.persistenceTimer = clock.setTimeout(() => {
-          delete group.persistenceTimer;
-          void persistOutput(group);
-          if (!group.completed && activeOutput === group) scheduleOutputPersistence(group);
-        }, OUTPUT_PERSIST_BOUND_MS);
-        group.persistenceTimer.unref();
+    const ensureOutputGroup = (providerResponseId?: string): OutputGroup | undefined => {
+      if (providerResponseId && completedOutputResponseIds.has(providerResponseId)) {
+        return undefined;
       }
-    };
-
-    const clearPendingCommentaryWait = () => {
-      clock.clearTimeout(pendingCommentaryTimer);
-      pendingCommentaryTimer = undefined;
-    };
-
-    const ensureOutputGroup = (delegationId = lastCommentaryDelegation) => {
       startupGreeting.cancelPendingSend();
-      if (activeOutput && !activeOutput.completed) return activeOutput;
-      clearInputWait();
-      clearPendingCommentaryWait();
-      const commentarySource = delegationId === null ? pendingCommentarySource : null;
-      pendingCommentarySource = null;
+      if (activeOutput && !activeOutput.completed) {
+        if (!providerResponseId || !activeOutput.providerResponseId || activeOutput.providerResponseId === providerResponseId) {
+          return activeOutput;
+        }
+        finishOutputGroup(activeOutput, 'completed');
+      }
+      clearPendingAnnouncementWait();
+      const effectiveResponseId = providerResponseId ?? activeResponseId;
+      const toolCallId = pendingToolResponseCallId;
+      pendingToolResponseCallId = null;
+      const announcementSource = toolCallId === null ? pendingAnnouncementSource : null;
+      pendingAnnouncementSource = null;
       const isOpeningOutput = openedOutputGroups === 0;
       openedOutputGroups += 1;
-      const owner = currentInput ?? pendingDelegationGroup;
+      const boundOwner = effectiveResponseId
+        ? responseOwnerById.get(effectiveResponseId)
+        : (announcementSource === null && toolCallId === null ? shiftNextUnansweredInput() : undefined);
+      const owner = announcementSource !== null ? undefined : boundOwner;
       const group: OutputGroup = {
         id: `voice_${randomUUID().replaceAll('-', '')}`,
-        delegationId,
-        commentarySource,
+        ...(effectiveResponseId ? { providerResponseId: effectiveResponseId } : {}),
+        toolCallId,
+        announcementSource,
         isOpeningOutput,
         text: '',
         startedAt: clock.now(),
         lastDeltaAt: clock.now(),
-        // A delegation can precede its transcript, so its still-empty turn is already the one being answered.
-        ...(owner && !owner.persisted && (owner.text.trim() || owner === pendingDelegationGroup)
-          ? { answers: owner } : {}),
+        ...(owner ? { answers: owner } : {}),
         persistedTextLength: 0,
+        lastPersistedAt: clock.now(),
         completed: false,
         hasAudio: false,
         nextEventSequence: 0,
@@ -570,57 +708,32 @@ function registerVoiceRoute(
       sendClient({
         type: 'jarvis.voice.response.started',
         responseId: group.id,
-        ...(delegationId ? { delegationId } : {}),
+        ...(toolCallId ? { delegationId: toolCallId } : {}),
       });
       refreshActivity('response_started');
-      scheduleOutputPersistence(group);
       return group;
     };
 
-    const clearCommentaryAudioWait = () => {
-      clock.clearTimeout(commentaryAudioTimer);
-      commentaryAudioTimer = undefined;
-    };
-
-    const armPendingCommentaryWait = (source: 'greeting' | 'status') => {
-      clearPendingCommentaryWait();
-      pendingCommentarySource = source;
-      pendingCommentaryTimer = clock.setTimeout(() => {
-        pendingCommentaryTimer = undefined;
-        if (pendingCommentarySource !== source) return;
-        pendingCommentarySource = null;
+    const armPendingAnnouncementWait = (source: 'greeting' | 'status') => {
+      clearPendingAnnouncementWait();
+      pendingAnnouncementSource = source;
+      pendingAnnouncementTimer = clock.setTimeout(() => {
+        pendingAnnouncementTimer = undefined;
+        if (pendingAnnouncementSource !== source) return;
+        pendingAnnouncementSource = null;
         if (source === 'greeting') startupGreeting.cancel();
         if (termination.isActive && !controller.signal.aborted) statusAnnouncer?.flush();
       }, VOICE_REPLY_WAIT_MS);
-      pendingCommentaryTimer.unref();
+      pendingAnnouncementTimer.unref();
     };
 
-    const sendCommentary = (text: string, delegationId: string | null): boolean => {
-      if (!providerReady || controller.signal.aborted || !termination.isActive) return false;
-      const parts = commentaryParts(text);
-      if (parts.length === 0) return false;
-      if (delegationId !== null) {
-        clearPendingCommentaryWait();
-        pendingCommentarySource = null;
-      }
-      lastCommentaryDelegation = delegationId;
-      for (const content of parts) {
-        if (!sendUpstream({
-          type: 'session.commentary.append',
-          delegation_id: delegationId,
-          content,
-        })) return false;
-      }
-      if (delegationId !== null) {
-        // PI has handed off its words, but GPT-Live hasn't started voicing them yet.
-        clearCommentaryAudioWait();
-        commentaryAudioTimer = clock.setTimeout(() => {
-          commentaryAudioTimer = undefined;
-          refreshActivity('commentary_audio_timeout');
-        }, VOICE_REPLY_WAIT_MS);
-        commentaryAudioTimer.unref();
-        refreshActivity('commentary_sent');
-      }
+    const sendAnnouncement = (text: string, source: 'greeting' | 'status'): boolean => {
+      if (!providerReady || controller.signal.aborted || !termination.isActive || !text.trim()) return false;
+      armPendingAnnouncementWait(source);
+      enqueueResponseCreate(() => {
+        if (!sendUpstream(buildSpokenAnnouncementEvent(text))) return;
+        refreshActivity('announcement_sent');
+      });
       return true;
     };
 
@@ -630,13 +743,10 @@ function registerVoiceRoute(
       language,
       carPlay: () => carPlay,
       signal: controller.signal,
-      canSpeak: () => providerReady && !piBusy && !activeOutput && pendingCommentarySource === null &&
+      canSpeak: () => providerReady && !piBusy && activeToolBatch === undefined &&
+        !activeOutput && !activeResponseId && pendingAnnouncementSource === null &&
         !(statusAnnouncer?.hasPending() ?? false) && !currentInput && !latestInput && termination.isActive,
-      speak: (text) => {
-        if (!sendCommentary(text, null)) return false;
-        armPendingCommentaryWait('greeting');
-        return true;
-      },
+      speak: (text) => sendAnnouncement(text, 'greeting'),
       log: (event, fields) => log.info({ ...fields, channel: 'voice' }, event),
     });
 
@@ -647,33 +757,28 @@ function registerVoiceRoute(
       }
     };
 
+    const emitToolState = (state: 'started' | 'finished', toolCallId: string) => {
+      if (state === 'started') {
+        if (!termination.isActive || controller.signal.aborted || runningTools.has(toolCallId)) return;
+        runningTools.add(toolCallId);
+        sendClient({ type: 'jarvis.voice.tool.started', toolCallId, running: runningTools.size });
+      } else if (runningTools.delete(toolCallId)) {
+        sendClient({ type: 'jarvis.voice.tool.finished', toolCallId, running: runningTools.size });
+      }
+    };
+
     const piTurns = createPiVoiceTurns({
       agent: piAgent,
-      // The relay's clock stamps each turn's start, so the turn's timings must be read from the same clock.
       now: () => clock.now(),
       signal: controller.signal,
-      speak: (text, delegationId) => sendCommentary(text, delegationId ?? null),
-      // A side message: sent as it happens, never waited on, and nothing in the audio path waits for it.
-      tool: ({ state, toolCallId }) => {
-        if (state === 'started') {
-          if (!termination.isActive || controller.signal.aborted || runningTools.has(toolCallId)) return;
-          runningTools.add(toolCallId);
-          sendClient({ type: 'jarvis.voice.tool.started', toolCallId, running: runningTools.size });
-        } else if (runningTools.delete(toolCallId)) {
-          sendClient({ type: 'jarvis.voice.tool.finished', toolCallId, running: runningTools.size });
-        }
-      },
+      speak: () => true,
+      tool: ({ state, toolCallId }) => emitToolState(state, toolCallId),
       busy: (active) => {
         piBusy = active;
         refreshActivity(active ? 'pi_started' : 'pi_finished');
         if (!active) statusAnnouncer?.flush();
       },
       log: (turn) => {
-        if (turn.engine === 'fast_path') {
-          // PI did not run, so this is no evidence about it either way.
-          log.info({ ...turn, channel: 'voice' }, 'voice.fast_path_turn');
-          return;
-        }
         log.info({ ...turn, channel: 'voice' }, 'voice.pi_turn');
         app.systemStatusReader.recordEvidence('foundry.voice', {
           status: turn.outcome === 'ok' ? 'ok'
@@ -681,9 +786,9 @@ function registerVoiceRoute(
           checkedAt: new Date().toISOString(),
           details: {
             configured: true,
-            engine: 'pi',
-            agent: 'jarvis-pi-live',
-            evidence: 'voice-turn',
+            engine: 'realtime',
+            deployment: GPT_REALTIME_DEPLOYMENT,
+            evidence: 'pi-tool-turn',
             outcome: turn.outcome,
           },
         });
@@ -693,47 +798,82 @@ function registerVoiceRoute(
     const requestGracefulEnd = (reason: string, notifyClient = true) => {
       if (!termination.isActive) return;
       for (const grant of windowsGrants) revokeWindowsGrant(grant);
-      pendingDelegation?.abort();
+      activeToolBatch?.controller.abort();
+      activeToolBatch = undefined;
       piTurns.cancel();
-      clearPendingCommentaryWait();
+      clearPendingAnnouncementWait();
       startupGreeting.cancelPendingSend();
       statusAnnouncer?.close();
+      if (!providerReady) {
+        closeSession(1011, reason, notifyClient);
+        return;
+      }
       handleTerminationEffect(termination.apply({
         type: 'end-requested',
-        canSendClose: providerReady && upstream?.readyState === WebSocket.OPEN,
         reason,
         notifyClient,
       }));
     };
 
-    const newInputGroup = (): InputGroup => {
+    const bindProviderItemId = (group: InputGroup, providerItemId: string) => {
+      if (group.providerItemId === providerItemId) return;
+      group.providerItemId = providerItemId;
+      inputByProviderItemId.set(providerItemId, group);
+    };
+
+    const enqueueUnansweredInput = (group: InputGroup) => {
+      if (group.boundToResponse || unansweredInputQueue.includes(group)) return;
+      unansweredInputQueue.push(group);
+    };
+
+    const shiftNextUnansweredInput = (): InputGroup | undefined => {
+      while (unansweredInputQueue.length > 0) {
+        const candidate = unansweredInputQueue.shift()!;
+        if (!candidate.boundToResponse) {
+          candidate.boundToResponse = true;
+          return candidate;
+        }
+      }
+      if (currentInput && !currentInput.boundToResponse) {
+        currentInput.boundToResponse = true;
+        return currentInput;
+      }
+      return undefined;
+    };
+
+    const newInputGroup = (providerItemId?: string): InputGroup => {
       startupGreeting.cancelPendingSend();
-      clearPendingCommentaryWait();
-      if (activeOutput) finishOutputGroup(activeOutput, 'cancelled');
-      pendingCommentarySource = null;
+      clearPendingAnnouncementWait();
+      pendingAnnouncementSource = null;
       startupGreeting.onOwnerInput();
-      lastCommentaryDelegation = null;
-      if (seenDelegations.size >= MAX_TRANSCRIPTS_PER_SESSION) {
+      if (handledToolCalls.size >= MAX_TRANSCRIPTS_PER_SESSION) {
         closeSession(1008, 'Too many voice turns');
       }
       const group: InputGroup = {
         carPlay,
         ...(windowsOrigin ? { windowsOrigin } : {}),
+        ...(providerItemId ? { providerItemId } : {}),
         id: `input_${randomUUID().replaceAll('-', '')}`,
         text: '',
         lastDeltaAt: clock.now(),
-        quietSent: false,
+        completedSent: false,
+        committed: false,
+        transcriptionFinalized: false,
+        transcriptionFailed: false,
+        transcriptionWaiters: [],
+        boundToResponse: false,
         locked: false,
         nextEventSequence: 0,
       };
       currentInput = group;
       latestInput = group;
+      if (providerItemId) inputByProviderItemId.set(providerItemId, group);
       return group;
     };
 
     const sendInputCompletion = (group: InputGroup) => {
-      if (group.quietSent || !group.text.trim()) return;
-      group.quietSent = true;
+      if (group.completedSent || !group.transcriptionFinalized || group.transcriptionFailed || !group.text.trim()) return;
+      group.completedSent = true;
       sendClient({
         type: 'jarvis.voice.input_transcript.completed',
         itemId: group.id,
@@ -743,18 +883,20 @@ function registerVoiceRoute(
 
     const persistOwnerGroup = (
       group: InputGroup,
-      reason: 'delegated' | 'direct_quiet' | 'before_output' | 'session_end',
+      reason: 'transcription_completed' | 'tool_call' | 'before_output' | 'session_end',
     ): Promise<ConversationMessage> => {
       if (group.persisted) return Promise.resolve(group.persisted);
       if (group.persistence) return group.persistence;
-      sendInputCompletion(group);
+      const turnText = group.text.trim();
+      const allowSessionEndFlush = reason === 'session_end' && !group.committed && !group.transcriptionFailed;
+      if ((!group.transcriptionFinalized && !allowSessionEndFlush) || group.transcriptionFailed || !turnText) {
+        return Promise.reject(new Error('Cannot persist unfinalized owner transcription'));
+      }
+      if (group.transcriptionFinalized) sendInputCompletion(group);
       group.locked = true;
-      const turnText = group.text;
       log.info({
         groupId: group.id,
-        ...(group.delegationId ? { delegationId: group.delegationId } : {}),
         textLength: turnText.length,
-        quietMs: Math.round(clock.now() - group.lastDeltaAt),
         reason,
         language,
       }, 'voice.owner_group_persisted');
@@ -778,77 +920,46 @@ function registerVoiceRoute(
       return persistence;
     };
 
-    const receiveInputTranscript = (event: Record<string, unknown>) => {
-      const delta = event.delta;
-      if (typeof delta !== 'string' || delta.length > MAX_TRANSCRIPT_CHARACTERS) {
-        closeSession(1008, 'Invalid voice transcript');
+    const settleOwnerTurnBefore = async (output: OutputGroup): Promise<void> => {
+      const owner = output.answers;
+      if (!owner) return;
+      if (owner.persisted) return;
+      if (owner.persistence) {
+        await owner.persistence.catch(() => undefined);
         return;
       }
-      const eventId = typeof event.event_id === 'string' &&
-        /^[A-Za-z0-9_-]{1,128}$/u.test(event.event_id) ? event.event_id : undefined;
-      const startMs = typeof event.start_ms === 'number' && Number.isSafeInteger(event.start_ms) && event.start_ms >= 0
-        ? event.start_ms : undefined;
-      const endMs = typeof event.end_ms === 'number' && Number.isSafeInteger(event.end_ms) && event.end_ms >= 0
-        ? event.end_ms : undefined;
-      if ((event.start_ms !== undefined && startMs === undefined) ||
-          (event.end_ms !== undefined && endMs === undefined) ||
-          startMs !== undefined && endMs !== undefined && endMs < startMs) {
-        closeSession(1008, 'Invalid voice transcript timeline');
-        return;
+      if (owner.transcriptionFinalized && !owner.transcriptionFailed && owner.text.trim()) {
+        await persistOwnerGroup(owner, 'before_output').catch(() => undefined);
       }
-      // The delegation's offset_ms is not where Dan's utterance ends, so no timestamp splits a turn: every word joins
-      // the open turn until PI has started for it or the reply to it has begun.
-      let group = currentInput;
-      if (!group || group.persisted || group.locked) group = newInputGroup();
-      group.text += delta;
-      if (group.text.length > MAX_TRANSCRIPT_CHARACTERS) {
-        closeSession(1009, 'Voice transcript too large');
-        return;
-      }
-      group.lastDeltaAt = clock.now();
-      const deltaRevision = windowsControlTiming.recordDelta(group.id, group.lastDeltaAt);
-      windowsPrep.onDelta({
-        groupId: group.id,
-        text: group.text,
-        revision: deltaRevision,
-        origin: resolveDispatchWindowsOrigin(group.windowsOrigin),
-        contextRevision: windowsContextRevision,
-        visualSource: windowsVision.currentSource,
-      });
-      // Direct replies can arrive as one audio burst. Reflect the wait after a quiet input
-      // without closing the transcript or interrupting an ongoing delegated turn.
-      const resumed = waitingForDirectReply;
-      clearInputWait();
-      if (resumed) refreshActivity('input_resumed');
-      if (!activeOutput && !group.answered && !group.delegationId && group.text.trim()) {
-        const quietGroup = group;
-        inputWaitTimer = clock.setTimeout(() => {
-          maybeStopActiveWindowsScroll(quietGroup);
-          waitingForDirectReply = true;
-          refreshActivity('input_quiet');
-          inputWaitTimer = clock.setTimeout(() => {
-            waitingForDirectReply = false;
-            refreshActivity('reply_wait_timeout');
-          }, VOICE_REPLY_WAIT_MS);
-          inputWaitTimer.unref();
-        }, VOICE_INPUT_QUIET_MS);
-        inputWaitTimer.unref();
-      }
-      limits.touch();
-      const normalizedEventId = eventId ?? `${group.id}:${group.nextEventSequence++}`;
-      sendClient({
-        type: 'jarvis.voice.input_transcript.delta',
-        itemId: group.id,
-        delta,
-        eventId: normalizedEventId,
+    };
+
+    const waitForFinalTranscription = (group: InputGroup, signal: AbortSignal): Promise<boolean> => {
+      if (group.transcriptionFailed) return Promise.resolve(false);
+      if (group.transcriptionFinalized) return Promise.resolve(Boolean(group.text.trim()));
+      if (maiTranscription && !maiTranscription.isAvailable()) return Promise.resolve(false);
+      if (signal.aborted) return Promise.resolve(false);
+      return new Promise<boolean>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clock.clearTimeout(timer);
+          signal.removeEventListener('abort', done);
+          const idx = group.transcriptionWaiters.indexOf(done);
+          if (idx >= 0) group.transcriptionWaiters.splice(idx, 1);
+          resolve(group.transcriptionFinalized && !group.transcriptionFailed && Boolean(group.text.trim()));
+        };
+        const timer = clock.setTimeout(done, TOOL_TRANSCRIPT_WAIT_MS);
+        timer.unref();
+        group.transcriptionWaiters.push(done);
+        signal.addEventListener('abort', done, { once: true });
       });
     };
 
     /**
      * Revalidates a group's pinned Windows origin at dispatch against the latest authorized same-owner/same-client
-     * session state. Never retargets an in-flight utterance to a new surface or tab (a `jarvis.windows.context` update
-     * applies to the next utterance), never escalates or substitutes a grant, and drops any revoked, dropped, or
-     * replaced starting grant unconditionally.
+     * session state. Never retargets an in-flight utterance to a new surface or tab, never escalates or substitutes
+     * a grant, and drops any revoked, dropped, or replaced starting grant unconditionally.
      */
     const resolveDispatchWindowsOrigin = (bound: WindowsTurnOrigin | undefined): WindowsTurnOrigin | undefined => {
       if (!bound) return undefined;
@@ -871,235 +982,451 @@ function registerVoiceRoute(
       return boundGrantValid ? bound : stripGrant(bound);
     };
 
-    const persistDelegatedTurn = async (group: InputGroup, delegationId: string, signal: AbortSignal) => {
-      const waitStartedAt = clock.now();
-      const deadline = waitStartedAt + VOICE_TRANSCRIPT_MAX_WAIT_MS;
-      let quietShortened = false;
-      for (;;) {
-        signal.throwIfAborted();
-        const now = clock.now();
-        if (now >= deadline) break;
-        if (!group.text.trim()) {
-          // The transcript can trail the delegation; an empty turn is not a quiet one.
-          await delay(clock, Math.min(deadline - now, EMPTY_TRANSCRIPT_POLL_MS), signal);
-          continue;
-        }
-        // A turn that is already stored cannot grow, so there is nothing left to wait for.
-        if (group.locked) break;
-        const quietDecision = windowsPrep.quietWaitMs({
-          text: group.text,
-          revision: windowsControlTiming.latestRevision(group.id),
-          hasWindowsOrigin: Boolean(group.windowsOrigin),
-          origin: resolveDispatchWindowsOrigin(group.windowsOrigin),
+    const wakeTranscriptionWaiters = (group: InputGroup) => {
+      const waiters = group.transcriptionWaiters.splice(0);
+      for (const wake of waiters) wake();
+    };
+
+    const recordMaiAudioUsage = () => {
+      if (!maiTranscription || !effectiveTranscriptionModel || !app.usageStore?.recordAudioTranscriptionUsage) return;
+      const audioSeconds = maiTranscription.takeUnmeteredAudioSeconds();
+      if (audioSeconds <= 0) return;
+      const seq = ++maiUsageSeq;
+      const recordUsage = app.usageStore.recordAudioTranscriptionUsage;
+      const task = sessionReady.then(async () => {
+        if (!sessionId) return;
+        await recordUsage({
+          model: effectiveTranscriptionModel,
+          audioSeconds,
+          eventId: `voice_mai:${sessionId}:${seq}`,
         });
-        quietShortened = quietDecision.shortened;
-        const quietFor = now - group.lastDeltaAt;
-        if (quietFor >= quietDecision.waitMs) break;
-        await delay(clock, Math.min(deadline - now, quietDecision.waitMs - quietFor), signal);
+      }).catch(() => {
+        log.warn({ language }, 'voice.mai_usage_recording_failed');
+      }).finally(() => {
+        maiUsageTasks.delete(task);
+      });
+      maiUsageTasks.add(task);
+    };
+
+    const resolveMaiActiveInput = (): InputGroup => {
+      if (currentInput && !currentInput.persisted && !currentInput.locked &&
+          !currentInput.transcriptionFinalized && !currentInput.transcriptionFailed) {
+        return currentInput;
       }
-      signal.throwIfAborted();
-      if (!group.text.trim()) {
-        log.info({
-          delegationId,
-          groupId: group.id,
-          waitedMs: Math.round(clock.now() - waitStartedAt),
-          language,
-        }, 'voice.did_not_catch');
-        sendCommentary(failureCopy.did_not_catch.voice, delegationId);
-        // Words that still arrive are a new request, not a late part of this one.
-        if (currentInput === group) currentInput = undefined;
-        return;
+      return newInputGroup();
+    };
+
+    if (connectTranscription && effectiveTranscriptionModel) {
+      maiTranscription = createMaiTranscriptionClient<InputGroup>({
+        getToken: getTranscriptionToken ?? getToken,
+        connect: connectTranscription,
+        deploymentName: effectiveTranscriptionModel,
+        signal: controller.signal,
+        getActiveTurn: () => (
+          currentInput && !currentInput.committed && !currentInput.transcriptionFinalized && !currentInput.transcriptionFailed
+            ? currentInput
+            : undefined
+        ),
+        onDelta: ({ turn, delta, finalizedText, eventId }) => {
+          if (!termination.isActive || controller.signal.aborted) return;
+          const group = turn ?? resolveMaiActiveInput();
+          if (group.transcriptionFinalized || group.transcriptionFailed || group.completedSent) return;
+          if (finalizedText.length > MAX_TRANSCRIPT_CHARACTERS) return;
+          group.text = finalizedText;
+          group.lastDeltaAt = clock.now();
+          windowsControlTiming.recordDelta(group.id, group.lastDeltaAt);
+          limits.touch();
+          sendClient({
+            type: 'jarvis.voice.input_transcript.delta',
+            itemId: group.id,
+            delta,
+            eventId: eventId ?? `${group.id}:${group.nextEventSequence++}`,
+          });
+        },
+        onIntermediate: ({ turn, intermediate, finalizedText, hypothesis, eventId }) => {
+          if (!termination.isActive || controller.signal.aborted) return;
+          const group = turn ?? resolveMaiActiveInput();
+          if (group.transcriptionFinalized || group.transcriptionFailed || group.completedSent) return;
+          if (hypothesis.length > MAX_TRANSCRIPT_CHARACTERS) return;
+          group.lastDeltaAt = clock.now();
+          limits.touch();
+          sendClient({
+            type: 'jarvis.voice.input_transcript.intermediate',
+            itemId: group.id,
+            finalized: finalizedText,
+            intermediate,
+            transcript: hypothesis,
+            eventId: eventId ?? `${group.id}:${group.nextEventSequence++}`,
+          });
+        },
+        onCompleted: ({ turn: group, transcript }) => {
+          recordMaiAudioUsage();
+          if (group.transcriptionFinalized || group.transcriptionFailed) return;
+          const trimmed = transcript.trim();
+          group.text = trimmed;
+          group.transcriptionFinalized = true;
+          group.lastDeltaAt = clock.now();
+          wakeTranscriptionWaiters(group);
+          if (!trimmed) return;
+          recordVoiceHistory('dan', group.id, trimmed);
+          limits.touch();
+          if (!termination.isActive || controller.signal.aborted) return;
+          void persistOwnerGroup(group, 'transcription_completed').catch((error: unknown) => {
+            if (controller.signal.aborted) return;
+            log.warn({ failure: safeFailure(error), language }, 'voice.direct_transcript_failed');
+            closeSession(1011, 'Voice turn could not be saved');
+          });
+        },
+        onFailed: ({ reason, pendingTurns }) => {
+          recordMaiAudioUsage();
+          log.warn({ failure: reason, deployment: effectiveTranscriptionModel, language }, 'voice.mai_transcription_failed');
+          for (const turn of pendingTurns) {
+            if (!turn.transcriptionFinalized) {
+              turn.transcriptionFailed = true;
+              wakeTranscriptionWaiters(turn);
+            }
+          }
+          if (currentInput && !currentInput.transcriptionFinalized) {
+            currentInput.transcriptionFailed = true;
+            wakeTranscriptionWaiters(currentInput);
+          }
+        },
+      });
+    }
+
+    const receiveInputBufferCommitted = (event: Record<string, unknown>) => {
+      const validItemId = typeof event.item_id === 'string' && VALID_ITEM_PATTERN.test(event.item_id)
+        ? event.item_id : undefined;
+      let group: InputGroup;
+      if (validItemId && inputByProviderItemId.has(validItemId)) {
+        group = inputByProviderItemId.get(validItemId)!;
+      } else if (currentInput && !currentInput.committed &&
+          (!validItemId || !currentInput.providerItemId || currentInput.providerItemId === validItemId)) {
+        group = currentInput;
+        if (validItemId) bindProviderItemId(group, validItemId);
+      } else {
+        group = newInputGroup(validItemId);
       }
-      const turnText = group.text;
-      const message = await persistOwnerGroup(group, 'delegated');
-      if (signal.aborted || controller.signal.aborted || !termination.isActive ||
-          pendingDelegationGroup !== group) return;
-      const proactivePromise = refreshProactiveContext();
-      void proactivePromise.catch(() => {});
-      log.info({
-        delegationId,
-        groupId: group.id,
-        textLength: turnText.length,
-        language,
-      }, 'voice.pi_turn_started');
-      const captureSignal = AbortSignal.any([signal, controller.signal]);
-      const dispatchOrigin = resolveDispatchWindowsOrigin(group.windowsOrigin);
-      if (dispatchOrigin || iphoneVision?.willCapture(group.id)) piTurns.cancel();
-      const preStop = group.scrollStopTask ? await group.scrollStopTask : null;
-      if (signal.aborted || controller.signal.aborted || !termination.isActive ||
-          pendingDelegationGroup !== group) return;
-      // Windows: Decision may act at once, alongside the screen capture, instead of after PI's start-up. A turn it answers is
-      // timed from here, so its log covers Decision, the open and the read rather than only the handover to speech.
-      const fastPathStartedAt = clock.now();
-      const preStopMatchesFinalText = Boolean(preStop?.wholeRequest && turnText.trim() === group.scrollStopText);
-      const preStopFastPath: WindowsFastPathOutcome | undefined = preStopMatchesFinalText && preStop
-        ? {
-          reply: preStop.reply,
-          answerNote: preStop.note,
-          terminalStatus: preStop.stopped ? 'completed' : 'unverified',
-        }
-        : undefined;
-      const timingAttempt = !preStopFastPath && dispatchOrigin && app.reflexClassifier
-        ? windowsControlTiming.beginAttempt(group.id, { quietShortened })
-        : undefined;
-      const preparedTargets = timingAttempt && dispatchOrigin
-        ? await windowsPrep.takeTargets({
-          groupId: group.id,
-          text: turnText,
-          revision: windowsControlTiming.latestRevision(group.id),
-          origin: dispatchOrigin,
-          contextRevision: windowsContextRevision,
-          visualSource: windowsVision.currentSource,
-          signal: captureSignal,
-        })
-        : undefined;
-      timingAttempt?.setPrepReused(preparedTargets !== undefined);
-      const fastPathRun = !preStopFastPath && dispatchOrigin && app.reflexClassifier
-        ? startWindowsVoiceFastPath(request, app.reflexClassifier, turnText, message.id, dispatchOrigin, captureSignal, {
-          mode: 'final',
-          turnId: group.id,
-          turnLedger: app.windowsAppTurnLedger,
-          ...(preparedTargets ? { precomputedTargets: preparedTargets } : {}),
-          ...(timingAttempt ? { timingHooks: timingAttempt.hooks } : {}),
-        })
-        : undefined;
-      const iphoneCapture = !dispatchOrigin && iphoneVision
-        ? await iphoneVision.capture(group.id, turnText, captureSignal)
-        : undefined;
-      // A turn the fast path answers needs no frame: its capture is abandoned rather than waited for.
-      const windowsCaptureController = new AbortController();
-      const windowsCapture = !preStopFastPath && dispatchOrigin
-        ? windowsVision.capture(sendClient, AbortSignal.any([captureSignal, windowsCaptureController.signal]), turnText)
-        : undefined;
-      const fastPath = preStopFastPath ?? (fastPathRun ? await fastPathRun : undefined);
-      if (fastPath?.reply) windowsCaptureController.abort();
-      const visualContext = fastPath?.reply ? undefined
-        : dispatchOrigin ? await windowsCapture : iphoneCapture?.context;
-      const turnProactiveContext = fastPath?.reply ? undefined : await proactivePromise;
-      if (signal.aborted || controller.signal.aborted || !termination.isActive ||
-          pendingDelegationGroup !== group) {
-        const superseded = pendingDelegationGroup !== group && !signal.aborted && !controller.signal.aborted &&
-          termination.isActive;
-        if (superseded) timingAttempt?.finish({ kind: 'superseded' });
-        else {
-          timingAttempt?.finish(
-            { kind: 'cancelled' },
-            { emitToClient: !controller.signal.aborted && termination.isActive },
-          );
-        }
-        // The fast path's reply was ready but is never spoken: the call ended or Dan's newer turn took over.
-        if (fastPath?.reply) {
-          log.info({
-            channel: 'voice',
-            outcome: superseded ? 'superseded' : 'cancelled',
-            ...(fastPath.terminalStatus ? { terminalStatus: fastPath.terminalStatus } : {}),
-            transcriptToDoneMs: Math.round(clock.now() - fastPathStartedAt),
-          }, 'voice.fast_path_turn');
-        }
-        return;
+      group.committed = true;
+      enqueueUnansweredInput(group);
+      if (currentInput === group) currentInput = undefined;
+      const committedToMai = maiTranscription?.commitTurn(group) ?? false;
+      if (!committedToMai && !group.transcriptionFinalized) {
+        group.transcriptionFailed = true;
+        wakeTranscriptionWaiters(group);
       }
-      timingAttempt?.finish({ kind: 'fast_path', fastPath });
-      iphoneCapture?.commit();
-      const owner = request.principal!.objectId;
-      // A turn the fast path answered just before this one in the session never reached PI; PI hears it once now.
-      const earlierAnswer = fastPath?.reply ? undefined : takeFastPathAnswer(owner, 'voice', message.sessionId);
-      const preStopNote = !preStopMatchesFinalText && preStop?.note ? preStop.note : undefined;
-      const combinedNote = [earlierAnswer, preStopNote, fastPath?.note].filter(Boolean).join('\n') || undefined;
-      const turnFastPath = combinedNote ? { ...fastPath, note: combinedNote } : fastPath;
-      if (fastPath?.reply) rememberFastPathAnswer(owner, 'voice', message.sessionId, fastPath.answerNote);
-      const safeConversationOnly = fastPath?.safeConversationOnly === true;
-      const piOrigin = safeConversationOnly ? undefined : resolveDispatchWindowsOrigin(dispatchOrigin);
-      const screenNote = fastPath?.reply || safeConversationOnly ? undefined : app.workspaceCommands.windowsScreen(piOrigin);
-      piTurns.start({
-        ...(visualContext ? {visualContext} : {}),
-        text: turnText,
-        messageId: message.id,
-        sessionId: message.sessionId,
-        delegationId,
-        ...(group.carPlay ? { voiceSurface: 'carplay' as const } : {}),
-        ...(piOrigin ? { windowsOrigin: piOrigin } : {}),
-        ...(safeConversationOnly && dispatchOrigin ? {
-          windowsActionsBlocked: {
-            ownerId: dispatchOrigin.ownerId,
-            reason: fastPath.safeConversationReason ?? 'safe_conversation',
-          },
-        } : {}),
-        ...(screenNote ? { windowsScreen: screenNote } : {}),
-        ...(turnFastPath ? { fastPath: turnFastPath } : {}),
-        ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
-        startedAt: fastPath?.reply ? fastPathStartedAt : clock.now(),
+      limits.touch();
+    };
+
+    const sendFunctionCallOutputOnce = (
+      slot: PendingToolCallSlot,
+      payload: Record<string, unknown>,
+    ): boolean => {
+      if (slot.settled || settledToolCallIds.has(slot.entry.callId)) return false;
+      slot.settled = true;
+      settledToolCallIds.add(slot.entry.callId);
+      if (controller.signal.aborted || !termination.isActive || !providerReady) return false;
+      return sendUpstream({
+        type: 'conversation.item.create',
+        item: {
+          type: 'function_call_output',
+          call_id: slot.entry.callId,
+          output: JSON.stringify(payload),
+        },
       });
     };
 
-    const receiveDelegation = (event: Record<string, unknown>) => {
-      const delegation = event.delegation;
-      if (typeof delegation !== 'object' || delegation === null || Array.isArray(delegation)) {
-        closeSession(1011, 'Voice delegation was invalid');
+    const settleSupersededToolBatch = (batch: ActiveToolBatch): void => {
+      batch.controller.abort();
+      for (const slot of batch.slots) {
+        if (slot.settled || settledToolCallIds.has(slot.entry.callId)) continue;
+        if (!slot.dispatched) {
+          sendFunctionCallOutputOnce(slot, {
+            ok: false,
+            status: 'cancelled_before_dispatch',
+            interrupted: true,
+            message: 'Cancelled by owner interruption before execution started.',
+          });
+        } else {
+          sendFunctionCallOutputOnce(slot, {
+            ok: false,
+            status: 'interrupted_after_dispatch',
+            interrupted: true,
+            uncertainEffect: true,
+            message: 'Interrupted after the request was dispatched; an effect may already have been sent. Do not retry automatically.',
+          });
+        }
+      }
+    };
+
+    const scheduleSingleToolResume = (batch: ActiveToolBatch, primaryCallId: string): void => {
+      if (controller.signal.aborted || !termination.isActive || !providerReady || batch.epoch !== bargeInEpoch) {
         return;
       }
-      const value = delegation as Record<string, unknown>;
-      if (value.target !== 'client' || typeof value.id !== 'string' || !VALID_ITEM_PATTERN.test(value.id)) {
-        closeSession(1011, 'Voice delegation target is unsupported');
-        return;
-      }
-      if (seenDelegations.has(value.id)) return;
-      const offsetMs = typeof event.offset_ms === 'number' &&
-        Number.isSafeInteger(event.offset_ms) && event.offset_ms >= 0
-        ? event.offset_ms : undefined;
-      if (event.offset_ms !== undefined && offsetMs === undefined) {
-        closeSession(1008, 'Invalid voice delegation timeline');
-        return;
-      }
-      // The request is Dan's whole open turn. offset_ms is logged only: GPT-Live sends the delegation while his
-      // transcript is still arriving, so it is not where his words end. A turn already stored, locked or owned by
-      // a delegation that has started is never reused; one still settling is taken over by the newer delegation.
-      const candidate = currentInput;
-      const open = candidate && !candidate.persisted && !candidate.persistence && !candidate.locked &&
-        (!candidate.delegationId || candidate === pendingDelegationGroup);
-      // GPT-Live can start answering before it delegates, which stores Dan's words as a direct turn. With no reply
-      // completed for it and nothing newer said, that stored turn is the request: PI answers its stored message.
-      const stored = !open && latestInput && (candidate === undefined || candidate === latestInput) &&
-        (latestInput.persisted || latestInput.persistence) && !latestInput.delegationId && !latestInput.answered &&
-        latestInput.text.trim() !== '' &&
-        clock.now() - latestInput.lastDeltaAt <= ADOPTABLE_TURN_MAX_AGE_MS
-        ? latestInput : undefined;
-      const reusable = open ? candidate : stored;
-      const group = reusable ?? newInputGroup();
-      seenDelegations.add(value.id);
-      log.info({
-        delegationId: value.id,
-        groupId: group.id,
-        ...(offsetMs === undefined ? {} : { offsetMs }),
-        textLength: group.text.length,
-        reusedGroup: Boolean(reusable),
-        outcome: stored ? 'adopted_stored_turn' : 'attached',
-        language,
-      }, 'voice.delegation_received');
-      clearInputWait();
-      windowsControlTiming.supersedeActive(group.id);
-      if (pendingDelegationGroup && pendingDelegationGroup !== group) {
-        windowsPrep.invalidate('delegation_superseded');
-      }
-      group.delegationId = value.id;
-      const pending = new AbortController();
-      pendingDelegation?.abort();
-      pendingDelegation = pending;
-      pendingDelegationGroup = group;
-      clearCommentaryAudioWait();
-      refreshActivity('delegation_received');
-      const work = persistDelegatedTurn(group, value.id, AbortSignal.any([controller.signal, pending.signal]))
-        .catch((error: unknown) => {
-          if (controller.signal.aborted || pending.signal.aborted) return;
-          log.warn({ failure: safeFailure(error), language }, 'voice.delegation_failed');
-          closeSession(1011, 'Voice turn could not be saved');
+      pendingToolResponseCallId = primaryCallId;
+      pendingToolResumeOwner = batch.owner;
+      enqueueResponseCreate(() => {
+        if (batch.epoch !== bargeInEpoch) return;
+        sendUpstream({
+          type: 'response.create',
+          response: { output_modalities: ['audio'] },
         });
-      delegationTasks.add(work);
+      });
+    };
+
+    const runCompletedToolBatch = async (
+      batch: ActiveToolBatch,
+      signal: AbortSignal,
+    ): Promise<void> => {
+      if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) return;
+      const primaryCallId = batch.slots[0]!.entry.callId;
+      const validSlots = batch.slots.filter(slot => slot.entry.valid);
+      const windowsSlots = validSlots.filter(slot => slot.entry.name === VOICE_TOOL_CONTROL_WINDOWS);
+      const piSlots = validSlots.filter(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS);
+
+      // Refuse mixed or multiple desktop-mutation batches safely without executing any action.
+      if (windowsSlots.length > 1 || (windowsSlots.length >= 1 && piSlots.length >= 1)) {
+        for (const slot of batch.slots) {
+          sendFunctionCallOutputOnce(slot, {
+            ok: false,
+            status: 'refused_ambiguous',
+            message: 'Cannot execute mixed or multiple control actions in one turn. Ask for one action at a time.',
+          });
+        }
+        scheduleSingleToolResume(batch, primaryCallId);
+        return;
+      }
+
+      const ownerGroup = batch.owner;
+      const boundOrigin = ownerGroup.windowsOrigin ?? windowsOrigin;
+      const dispatchOrigin = resolveDispatchWindowsOrigin(boundOrigin);
+      const owner = request.principal!.objectId;
+
+      for (const slot of batch.slots) {
+        if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
+          return;
+        }
+        const call = slot.entry;
+        if (!call.valid || !call.requestText) {
+          sendFunctionCallOutputOnce(slot, {
+            ok: false,
+            status: 'invalid_arguments',
+            error: `Invalid arguments for voice tool: ${call.name}`,
+          });
+          continue;
+        }
+        if (call.name !== VOICE_TOOL_CONTROL_WINDOWS && call.name !== VOICE_TOOL_ASK_JARVIS) {
+          sendFunctionCallOutputOnce(slot, {
+            ok: false,
+            error: `Unsupported voice tool: ${call.name}`,
+          });
+          continue;
+        }
+
+        // Wait briefly for final owner ASR transcription if it lags behind response.done; never act on partial text or paraphrase.
+        const hasFinalSpeech = await waitForFinalTranscription(ownerGroup, signal);
+        if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
+          return;
+        }
+        const actualSpeech = hasFinalSpeech ? ownerGroup.text.trim() : '';
+        if (!actualSpeech) {
+          sendFunctionCallOutputOnce(slot, {
+            ok: false,
+            status: 'transcription_unavailable',
+            message: 'I did not capture your spoken words clearly enough to run that. Please say it again.',
+          });
+          continue;
+        }
+        const message = await persistOwnerGroup(ownerGroup, 'tool_call');
+        if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
+          return;
+        }
+
+        if (call.name === VOICE_TOOL_CONTROL_WINDOWS) {
+          if (!dispatchOrigin) {
+            log.info({ callId: call.callId, outcome: 'unbound_surface', language }, 'voice.control_windows_denied');
+            sendFunctionCallOutputOnce(slot, {
+              ok: false,
+              status: 'unavailable',
+              message: 'Windows control is only available on an authenticated Windows session.',
+            });
+            continue;
+          }
+          if (!app.reflexClassifier) {
+            sendFunctionCallOutputOnce(slot, {
+              ok: false,
+              status: 'unavailable',
+              message: 'Windows control is not configured on this backend.',
+            });
+            continue;
+          }
+          const startedAt = clock.now();
+          const timingAttempt = windowsControlTiming.beginAttempt(ownerGroup.id, { quietShortened: false });
+          emitToolState('started', call.callId);
+          slot.dispatched = true;
+          slot.effectSent = true;
+          try {
+            const fastPath = await startWindowsVoiceFastPath(
+              request,
+              app.reflexClassifier,
+              actualSpeech,
+              message.id,
+              dispatchOrigin,
+              signal,
+              {
+                mode: 'final',
+                turnId: call.callId,
+                turnLedger: app.windowsAppTurnLedger,
+                ...(timingAttempt ? { timingHooks: timingAttempt.hooks } : {}),
+              },
+            );
+            if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
+              timingAttempt?.finish({ kind: 'cancelled' }, { emitToClient: false });
+              return;
+            }
+            timingAttempt?.finish({ kind: 'fast_path', fastPath });
+            if (fastPath?.answerNote) {
+              rememberFastPathAnswer(owner, 'voice', message.sessionId, fastPath.answerNote);
+            }
+            log.info({
+              channel: 'voice',
+              callId: call.callId,
+              outcome: fastPath?.reply || fastPath?.terminalStatus === 'completed' ? 'answered' : 'no_action',
+              ...(fastPath?.terminalStatus ? { terminalStatus: fastPath.terminalStatus } : {}),
+              transcriptToDoneMs: Math.round(clock.now() - startedAt),
+            }, 'voice.fast_path_turn');
+            // One-shot: report the actual Jev/Windows outcome back to GPT-Realtime 2.1 with NO automatic PI retry.
+            const uncertainEffect = fastPath?.terminalStatus === 'unverified' || fastPath?.uncertainEffect === true;
+            sendFunctionCallOutputOnce(slot, {
+              ok: fastPath?.terminalStatus === 'completed',
+              status: fastPath?.terminalStatus ?? 'no_action',
+              ...(uncertainEffect ? { uncertainEffect: true, outcomeUnknown: true, doNotRetry: true } : {}),
+              message: fastPath?.reply ?? (
+                fastPath?.terminalStatus === 'completed'
+                  ? 'Done.'
+                  : uncertainEffect
+                    ? 'The Windows action may or may not have completed. Do not retry automatically; check Windows before trying again.'
+                    : 'That Windows action could not be completed.'
+              ),
+              ...(fastPath?.note ? { note: fastPath.note } : {}),
+            });
+          } finally {
+            emitToolState('finished', call.callId);
+          }
+          continue;
+        }
+
+        // VOICE_TOOL_ASK_JARVIS — direct PI path (zero Jev) using Dan's actual spoken words plus bounded preceding Voice context.
+        const startedAt = clock.now();
+        const proactivePromise = refreshProactiveContext();
+        void proactivePromise.catch(() => {});
+        const captureSignal = AbortSignal.any([signal, controller.signal]);
+        const iphoneCapture = !dispatchOrigin && iphoneVision
+          ? await iphoneVision.capture(ownerGroup.id, actualSpeech, captureSignal)
+          : undefined;
+        const windowsCapture = dispatchOrigin
+          ? await windowsVision.capture(sendClient, captureSignal, actualSpeech)
+          : undefined;
+        const visualContext = dispatchOrigin ? windowsCapture : iphoneCapture?.context;
+        const turnProactiveContext = await proactivePromise;
+        if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
+          return;
+        }
+        iphoneCapture?.commit();
+        const earlierAnswer = takeFastPathAnswer(owner, 'voice', message.sessionId);
+        const screenNote = dispatchOrigin ? app.workspaceCommands.windowsScreen(dispatchOrigin) : undefined;
+        const voiceConversationContext = formatVoiceConversationContext(ownerGroup.id);
+        slot.dispatched = true;
+        slot.effectSent = true;
+        const result = await piTurns.run({
+          ...(visualContext ? { visualContext } : {}),
+          text: actualSpeech,
+          messageId: message.id,
+          sessionId: message.sessionId,
+          delegationId: call.callId,
+          ...(ownerGroup.carPlay ? { voiceSurface: 'carplay' as const } : {}),
+          ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin } : {}),
+          ...(screenNote ? { windowsScreen: screenNote } : {}),
+          ...(earlierAnswer ? { fastPath: { note: earlierAnswer } } : {}),
+          ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
+          ...(voiceConversationContext ? { voiceConversationContext } : {}),
+          startedAt,
+        });
+        if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
+          return;
+        }
+        sendFunctionCallOutputOnce(slot, {
+          ok: result.outcome === 'ok',
+          outcome: result.outcome,
+          answer: result.reply,
+        });
+      }
+
+      scheduleSingleToolResume(batch, primaryCallId);
+    };
+
+    const dispatchCompletedResponseToolCalls = (event: Record<string, unknown>): void => {
+      const extracted = extractCompletedResponseFunctionCalls(event);
+      if (extracted.status !== 'completed' || extracted.calls.length === 0) return;
+      const freshCalls = extracted.calls.filter(call => !handledToolCalls.has(call.callId));
+      if (freshCalls.length === 0) return;
+      if (handledToolCalls.size + freshCalls.length > MAX_TRANSCRIPTS_PER_SESSION) {
+        closeSession(1008, 'Too many voice tool calls');
+        return;
+      }
+      for (const call of freshCalls) handledToolCalls.add(call.callId);
+
+      const responseId = extracted.responseId ?? `resp_${randomUUID().replaceAll('-', '')}`;
+      const owner = (extracted.responseId ? responseOwnerById.get(extracted.responseId) : undefined)
+        ?? shiftNextUnansweredInput();
+      if (!owner) {
+        for (const call of freshCalls) {
+          const orphanSlot: PendingToolCallSlot = { entry: call, dispatched: false, effectSent: false, settled: false };
+          sendFunctionCallOutputOnce(orphanSlot, {
+            ok: false,
+            status: 'uncorrelated_turn',
+            message: 'No spoken request was associated with that tool call. Please repeat what you wanted.',
+          });
+        }
+        return;
+      }
+
+      if (activeToolBatch) {
+        windowsControlTiming.supersedeActive();
+        piTurns.cancel();
+        settleSupersededToolBatch(activeToolBatch);
+      }
+
+      const batchController = new AbortController();
+      const batch: ActiveToolBatch = {
+        responseId,
+        owner,
+        epoch: bargeInEpoch,
+        controller: batchController,
+        slots: freshCalls.map(entry => ({ entry, dispatched: false, effectSent: false, settled: false })),
+      };
+      activeToolBatch = batch;
+      refreshActivity('tool_started');
+      const work = runCompletedToolBatch(
+        batch,
+        AbortSignal.any([controller.signal, batchController.signal]),
+      ).catch((error: unknown) => {
+        if (controller.signal.aborted || batchController.signal.aborted || batch.epoch !== bargeInEpoch) return;
+        log.warn({ responseId: batch.responseId, failure: safeFailure(error), language }, 'voice.tool_failed');
+        for (const slot of batch.slots) {
+          sendFunctionCallOutputOnce(slot, {
+            ok: false,
+            error: 'That request could not be completed right now.',
+          });
+        }
+        scheduleSingleToolResume(batch, batch.slots[0]!.entry.callId);
+      });
+      toolTasks.add(work);
       void work.finally(() => {
-        delegationTasks.delete(work);
-        if (pendingDelegation === pending) {
-          pendingDelegation = undefined;
-          pendingDelegationGroup = undefined;
-          refreshActivity('delegation_settled');
+        toolTasks.delete(work);
+        if (activeToolBatch === batch) {
+          activeToolBatch = undefined;
+          refreshActivity('tool_settled');
         }
       });
     };
@@ -1111,115 +1438,8 @@ function registerVoiceRoute(
       queuedAudioBytes = 0;
     };
 
-    const maybeStopActiveWindowsScroll = (group: InputGroup): void => {
-      if (group.delegationId || group.scrollStopAttempted || !app.reflexClassifier) return;
-      const text = group.text.trim();
-      if (!text) return;
-      const dispatchOrigin = resolveDispatchWindowsOrigin(group.windowsOrigin);
-      if (!dispatchOrigin?.tabId || !dispatchOrigin.grant) return;
-      const known = app.workspaceCommands.windowsBrowserScrollState?.(dispatchOrigin, dispatchOrigin.tabId);
-      if (!known?.supportsContinuousScroll || !known.continuousScrollActive) return;
-      group.scrollStopAttempted = true;
-      group.scrollStopText = text;
-      const stopAttempt = windowsControlTiming.beginAttempt(group.id);
-      const stopTask = tryStopActiveWindowsContinuousScroll(
-        request,
-        app.reflexClassifier,
-        text,
-        dispatchOrigin,
-        AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]),
-        { timingHooks: stopAttempt.hooks },
-      ).then(outcome => {
-        if (outcome) {
-          stopAttempt.finish({
-            kind: 'fast_path',
-            fastPath: {
-              reply: outcome.reply,
-              answerNote: outcome.note,
-              terminalStatus: outcome.stopped ? 'completed' : 'unverified',
-            },
-          });
-          if (sessionId && request.principal) {
-            rememberFastPathAnswer(request.principal.objectId, 'voice', sessionId, outcome.note);
-          }
-        } else {
-          stopAttempt.abandon();
-        }
-        return outcome;
-      }, () => {
-        stopAttempt.abandon();
-        return null;
-      });
-      group.scrollStopTask = stopTask;
-      const tracked = stopTask.then(() => undefined);
-      delegationTasks.add(tracked);
-      void tracked.finally(() => delegationTasks.delete(tracked));
-    };
-
-    const persistDirectGroup = (
-      group: InputGroup,
-      reason: 'direct_quiet' | 'before_output' | 'session_end',
-    ): Promise<void> => {
-      if (reason !== 'session_end') maybeStopActiveWindowsScroll(group);
-      return persistOwnerGroup(group, reason).then(() => undefined, (error: unknown) => {
-        if (controller.signal.aborted) return;
-        log.warn({ failure: safeFailure(error), language }, 'voice.direct_transcript_failed');
-        closeSession(1011, 'Voice turn could not be saved');
-      });
-    };
-
-    // GPT-Live starts answering while Dan's transcript still arrives. Closing the owner turn then would
-    // split his sentence, so a direct turn is stored only once its input has been quiet.
-    const persistDirectOwnerTurn = () => {
-      const group = currentInput;
-      if (!group?.text.trim() || group.persisted || group.persistence || group === pendingDelegationGroup) return;
-      if (clock.now() - group.lastDeltaAt < VOICE_TURN_QUIET_MS) return;
-      void persistDirectGroup(group, 'direct_quiet');
-    };
-
-    // Dan's message is stored before the reply to it, without closing his turn while he is still speaking.
-    const settleOwnerTurnBefore = async (output: OutputGroup): Promise<void> => {
-      const owner = output.answers;
-      if (!owner) return;
-      const deadline = clock.now() + VOICE_TRANSCRIPT_MAX_WAIT_MS;
-      while (!owner.persisted) {
-        if (owner.persistence) {
-          await owner.persistence.catch(() => undefined);
-          return;
-        }
-        const hasText = owner.text.trim().length > 0;
-        const waiting = owner === pendingDelegationGroup;
-        if (!termination.isActive || terminalTeardownStarted || controller.signal.aborted) {
-          if (hasText) await persistDirectGroup(owner, 'session_end');
-          return;
-        }
-        // An empty turn that is no longer the pending delegation's has nothing to store.
-        if (!hasText && !waiting) return;
-        const now = clock.now();
-        const quietFor = now - owner.lastDeltaAt;
-        if (hasText && !waiting && quietFor >= VOICE_TURN_QUIET_MS) {
-          void persistDirectGroup(owner, 'before_output');
-          continue;
-        }
-        if (now >= deadline) return;
-        const pauseMs = Math.min(
-          deadline - now,
-          waiting || !hasText ? 25 : VOICE_TURN_QUIET_MS - quietFor,
-        );
-        await new Promise<void>(resolve => {
-          const wake = () => {
-            clock.clearTimeout(timer);
-            controller.signal.removeEventListener('abort', wake);
-            resolve();
-          };
-          const timer = clock.setTimeout(wake, pauseMs);
-          controller.signal.addEventListener('abort', wake, { once: true });
-        });
-      }
-    };
-
     const receiveProvider = (data: RawData, isBinary: boolean) => {
-      if (!termination.isActive && termination.phase !== 'awaiting-provider-close') return;
+      if (!termination.isActive) return;
       const event = parseVoiceEvent(data, isBinary);
       if (!event || typeof event.type !== 'string') {
         log.warn({ failure: 'invalid_upstream_event', language }, 'voice.upstream_event_error');
@@ -1228,8 +1448,7 @@ function registerVoiceRoute(
       }
       const type = event.type;
       const eventId = typeof event.event_id === 'string' && VALID_ITEM_PATTERN.test(event.event_id)
-        ? event.event_id
-        : undefined;
+        ? event.event_id : undefined;
       if (eventId) {
         if (seenProviderEventIds.has(eventId)) return;
         if (seenProviderEventIds.size >= MAX_PROVIDER_EVENT_IDS) {
@@ -1240,73 +1459,138 @@ function registerVoiceRoute(
       }
       if (seenEventTypes.size < 40) seenEventTypes.add(type);
       diagnostics.event(type);
-      if ((type === 'session.start' || type === 'session.started') &&
-          !isCompatibleLiveSessionFormat(event)) {
-        closeSession(1011, 'Voice audio format conflicted with the provisioned format');
+
+      if (type === 'session.created') {
+        sessionCreated = true;
+        syncRealtimeSessionConfig(true);
         return;
       }
-      if (type === 'session.start') return;
-      if (type === 'session.started') {
-        providerReady = true;
-        diagnostics.clearWatchdog();
-        diagnostics.stage('session_started');
-        flushQueuedProviderEvents();
-        sendClient({
-          type: 'jarvis.session.ready',
-          windowsVision: true,
-          windowsVoiceContextUpdates: true,
-          ...(windowsControlTimingEnabled ? { timingVersion: WINDOWS_VOICE_CONTROL_TIMING_VERSION } : {}),
-          sessionId,
-          audio: { format: 'pcm16le', sampleRate: VOICE_SAMPLE_RATE, channels: 1 },
-        });
-        refreshActivity('microphone_active');
-        if (sessionId && statusAnnouncer) {
-          unregisterVisionVoice = visionWatch?.registerVoice(
-            sessionId,
-            (text) => statusAnnouncer?.announce(text) ?? false,
-          );
-        }
-        const flushedStatus = statusAnnouncer?.flush() ?? false;
-        if (flushedStatus || statusAnnouncer?.hasPending()) {
-          startupGreeting.cancel();
-        } else {
-          startupGreeting.onSessionStarted(sessionId);
-        }
-        piTurns.warm();
-        return;
-      }
-      if (type === 'session.usage.updated' || type === 'session.closed') {
-        try {
-          providerUsage.accept(event);
-        } catch {
-          closeSession(1011, 'Voice provider usage was invalid');
+
+      if (type === 'session.updated') {
+        if (!isCompatibleRealtimeSessionFormat(event)) {
+          closeSession(1011, 'Voice audio format conflicted with the provisioned format');
           return;
         }
-        if (type === 'session.usage.updated') return;
-        handleTerminationEffect(termination.apply({ type: 'provider-closed' }));
+        if (!providerReady) {
+          providerReady = true;
+          diagnostics.clearWatchdog();
+          diagnostics.stage('session_started');
+          flushQueuedProviderEvents();
+          sendClient({
+            type: 'jarvis.session.ready',
+            windowsVision: true,
+            windowsVoiceContextUpdates: true,
+            ...(windowsControlTimingEnabled ? { timingVersion: WINDOWS_VOICE_CONTROL_TIMING_VERSION } : {}),
+            sessionId,
+            audio: { format: 'pcm16le', sampleRate: VOICE_SAMPLE_RATE, channels: 1 },
+          });
+          refreshActivity('microphone_active');
+          if (sessionId && statusAnnouncer) {
+            unregisterVisionVoice = visionWatch?.registerVoice(
+              sessionId,
+              (text) => statusAnnouncer?.announce(text) ?? false,
+            );
+          }
+          const flushedStatus = statusAnnouncer?.flush() ?? false;
+          if (flushedStatus || statusAnnouncer?.hasPending()) {
+            startupGreeting.cancel();
+          } else {
+            startupGreeting.onSessionStarted(sessionId);
+          }
+          piTurns.warm();
+        }
         return;
       }
+
       if (!providerReady) {
         if (type === 'error') {
           log.warn({ failure: 'startup_error', ...upstreamErrorFields(event), language }, 'voice.upstream_event_error');
+          closeSession(1011, 'Voice connection failed');
         }
         return;
       }
-      if (type === 'session.input_transcript.delta') {
-        receiveInputTranscript(event);
+
+      if (type === 'input_audio_buffer.speech_started') {
+        bargeInEpoch += 1;
+        startupGreeting.cancelPendingSend();
+        clearPendingAnnouncementWait();
+        pendingAnnouncementSource = null;
+        pendingResponseCreates.length = 0;
+        pendingToolResponseCallId = null;
+        pendingToolResumeOwner = undefined;
+        const interruptedTool = activeToolBatch !== undefined || piBusy;
+        if (activeToolBatch) {
+          const batch = activeToolBatch;
+          activeToolBatch = undefined;
+          windowsControlTiming.supersedeActive();
+          piTurns.cancel();
+          settleSupersededToolBatch(batch);
+        } else if (piBusy) {
+          piTurns.cancel();
+        }
+        const interruptedOutput = activeOutput !== undefined;
+        if (activeOutput) finishOutputGroup(activeOutput, 'cancelled');
+        if (activeResponseId && responseCancelSentForId !== activeResponseId) {
+          responseCancelSentForId = activeResponseId;
+          sendUpstream({ type: 'response.cancel' });
+        }
+        if (interruptedOutput || activeResponseId || interruptedTool) {
+          publishActivity('interrupted', 'speech_started');
+        }
+        const itemId = typeof event.item_id === 'string' && VALID_ITEM_PATTERN.test(event.item_id)
+          ? event.item_id : undefined;
+        if (currentInput && !currentInput.committed && !currentInput.providerItemId &&
+            !currentInput.transcriptionFinalized && !currentInput.boundToResponse) {
+          if (itemId) bindProviderItemId(currentInput, itemId);
+        } else {
+          newInputGroup(itemId);
+        }
+        limits.touch();
+        refreshActivity('speech_started');
         return;
       }
-      if (type === 'session.delegation.created') {
-        receiveDelegation(event);
+
+      if (type === 'input_audio_buffer.speech_stopped') {
+        limits.touch();
         return;
       }
-      if (type === 'session.output_transcript.delta') {
+
+      if (type === 'input_audio_buffer.committed') {
+        receiveInputBufferCommitted(event);
+        return;
+      }
+
+      if (type === 'response.created') {
+        const responseId = extractResponseId(event) ?? `resp_${randomUUID().replaceAll('-', '')}`;
+        activeResponseId = responseId;
+        responseCancelSentForId = undefined;
+        if (pendingToolResumeOwner) {
+          responseOwnerById.set(responseId, pendingToolResumeOwner);
+          pendingToolResumeOwner = undefined;
+        } else if (pendingAnnouncementSource === null) {
+          const owner = shiftNextUnansweredInput();
+          if (owner) responseOwnerById.set(responseId, owner);
+        }
+        return;
+      }
+
+      // Never act on partial arguments or intermediate item completions; execute only from completed response.done.
+      if (
+        type === 'response.function_call_arguments.delta' ||
+        type === 'response.function_call_arguments.done' ||
+        type === 'response.output_item.done' ||
+        type === 'conversation.item.done'
+      ) {
+        return;
+      }
+
+      if (type === 'response.output_audio_transcript.delta') {
         if (typeof event.delta !== 'string' || event.delta.length > MAX_TRANSCRIPT_CHARACTERS) {
           closeSession(1008, 'Invalid voice output transcript');
           return;
         }
-        persistDirectOwnerTurn();
-        const group = ensureOutputGroup();
+        const group = ensureOutputGroup(extractResponseId(event));
+        if (!group) return;
         group.text += event.delta;
         group.lastDeltaAt = clock.now();
         if (group.text.length > MAX_TRANSCRIPT_CHARACTERS) {
@@ -1319,42 +1603,128 @@ function registerVoiceRoute(
           delta: event.delta,
           eventId: eventId ?? `${group.id}:${group.nextEventSequence++}`,
         });
-        scheduleOutputPersistence(group);
+        if (group.text.trim() && clock.now() - group.lastPersistedAt >= OUTPUT_PERSIST_BOUND_MS) {
+          group.lastPersistedAt = clock.now();
+          void persistOutput(group);
+        }
         return;
       }
-      if (type === 'session.output_audio.delta') {
+
+      if (type === 'response.output_audio_transcript.done') {
+        if (typeof event.transcript === 'string' && event.transcript.trim()) {
+          if (event.transcript.length > MAX_TRANSCRIPT_CHARACTERS) {
+            closeSession(1009, 'Voice output transcript too large');
+            return;
+          }
+          const group = ensureOutputGroup(extractResponseId(event));
+          if (!group) return;
+          if (!group.text.trim()) {
+            group.text = event.transcript;
+            sendClient({
+              type: 'jarvis.voice.output_transcript.delta',
+              responseId: group.id,
+              delta: event.transcript,
+              eventId: eventId ?? `${group.id}:${group.nextEventSequence++}`,
+            });
+          } else if (event.transcript.length > group.text.length) {
+            group.text = event.transcript;
+          }
+        }
+        return;
+      }
+
+      if (type === 'response.output_audio.delta') {
         const samples = decodePcm24Base64(event.delta);
         if (!samples) {
           closeSession(1008, 'Invalid voice audio');
           return;
         }
         const audible = hasAudiblePcm(samples);
-        // Padding belongs to an existing stream. It cannot start an answer or clear a pending lookup.
         if (!audible && !activeOutput) return;
-        persistDirectOwnerTurn();
-        const group = ensureOutputGroup();
+        const group = ensureOutputGroup(extractResponseId(event));
+        if (!group) return;
         group.lastDeltaAt = clock.now();
-        const audio = {
+        sendClient({
           type: 'jarvis.voice.audio.delta',
           responseId: group.id,
           delta: event.delta,
           eventId: eventId ?? `${group.id}:${group.nextEventSequence++}`,
-          ...(typeof event.start_ms === 'number' ? { startMs: event.start_ms } : {}),
-          ...(typeof event.end_ms === 'number' ? { endMs: event.end_ms } : {}),
-        };
-        sendClient(audio);
+        });
         if (!audible) return;
-        // GPT-Live sends one output audio stream, without a commentary ID on each delta.
-        clearCommentaryAudioWait();
         if (!group.hasAudio) {
           group.hasAudio = true;
           refreshActivity('output_audio');
         }
-        scheduleOutputPersistence(group);
         return;
       }
+
+      if (type === 'response.cancelled') {
+        const responseId = extractResponseId(event);
+        if (!responseId || responseId === activeResponseId) {
+          activeResponseId = undefined;
+          responseCancelSentForId = undefined;
+        }
+        if (activeOutput && (!responseId || !activeOutput.providerResponseId || activeOutput.providerResponseId === responseId)) {
+          finishOutputGroup(activeOutput, 'cancelled');
+        }
+        flushNextResponseCreate();
+        return;
+      }
+
+      if (type === 'response.done') {
+        const usage = providerUsage.acceptResponseDone(event);
+        if (usage && sessionId && app.usageStore?.recordFoundryUsage) {
+          void app.usageStore.recordFoundryUsage({
+            role: 'voice',
+            model: GPT_REALTIME_DEPLOYMENT,
+            inputTokens: usage.inputTokens,
+            outputTokens: usage.outputTokens,
+            breakdown: usage.breakdown,
+            eventId: `voice_rt:${sessionId}:${usage.eventId}`,
+          }).catch(() => {
+            log.warn({ language }, 'voice.usage_recording_failed');
+          });
+        }
+        const responseObj = typeof event.response === 'object' && event.response !== null && !Array.isArray(event.response)
+          ? event.response as Record<string, unknown> : undefined;
+        const doneResponseId = extractResponseId(event);
+        const status = responseObj?.status;
+        const terminal: 'completed' | 'cancelled' = status === 'completed' ? 'completed' : 'cancelled';
+        if (!doneResponseId || doneResponseId === activeResponseId) {
+          activeResponseId = undefined;
+          responseCancelSentForId = undefined;
+        }
+        if (activeOutput && (!doneResponseId || !activeOutput.providerResponseId || activeOutput.providerResponseId === doneResponseId)) {
+          finishOutputGroup(activeOutput, terminal);
+          if (terminal === 'completed') {
+            app.systemStatusReader.recordEvidence('foundry.voice', {
+              status: 'ok',
+              checkedAt: new Date().toISOString(),
+              details: {
+                configured: true,
+                engine: 'realtime',
+                deployment: GPT_REALTIME_DEPLOYMENT,
+                evidence: 'voice-turn',
+                outcome: 'ok',
+              },
+            });
+          }
+        }
+        dispatchCompletedResponseToolCalls(event);
+        if (doneResponseId) responseOwnerById.delete(doneResponseId);
+        flushNextResponseCreate();
+        return;
+      }
+
       if (type === 'error') {
-        log.warn({ failure: 'provider_error', ...upstreamErrorFields(event), language }, 'voice.upstream_event_error');
+        const fields = upstreamErrorFields(event);
+        if (fields.errorCode === 'response_cancel_not_active') {
+          activeResponseId = undefined;
+          responseCancelSentForId = undefined;
+          flushNextResponseCreate();
+          return;
+        }
+        log.warn({ failure: 'provider_error', ...fields, language }, 'voice.upstream_event_error');
         closeSession(1011, 'Voice connection failed');
       }
     };
@@ -1362,16 +1732,16 @@ function registerVoiceRoute(
     const finalizeSession = (allowWallClockFallback: boolean) => {
       finalization ??= (async () => {
         if (activeOutput && !activeOutput.completed) {
-          clock.clearTimeout(activeOutput.quietTimer);
-          clock.clearTimeout(activeOutput.persistenceTimer);
           activeOutput.completed = true;
           await persistOutput(activeOutput);
         }
         await sessionReady;
-        await Promise.allSettled([...delegationTasks]);
-        // Words Dan said that no reply or delegation has stored yet are still part of the conversation.
+        await Promise.allSettled([...toolTasks, ...maiUsageTasks]);
         const open = currentInput;
-        if (open?.text.trim() && !open.persisted && !open.persistence) await persistOwnerGroup(open, 'session_end');
+        if (open && !open.committed && !open.transcriptionFailed &&
+            open.text.trim() && !open.persisted && !open.persistence) {
+          await persistOwnerGroup(open, 'session_end');
+        }
         await persistenceQueue;
         const transcriptsPersisted = !persistenceFailed;
         if (!sessionId || !await store.endSession(
@@ -1386,26 +1756,30 @@ function registerVoiceRoute(
     function beginTerminalTeardown(effect: Extract<VoiceTerminationEffect, { type: 'finalize' }>): void {
       if (terminalTeardownStarted) return;
       terminalTeardownStarted = true;
-      clearInputWait();
+      recordMaiAudioUsage();
+      maiTranscription?.close(effect.reason);
       clearTimeout(endTimer);
       endTimer = undefined;
-      clearCommentaryAudioWait();
-      clearPendingCommentaryWait();
-      pendingDelegation?.abort();
+      clearPendingAnnouncementWait();
+      pendingResponseCreates.length = 0;
+      pendingToolResponseCallId = null;
+      pendingToolResumeOwner = undefined;
+      activeToolBatch?.controller.abort();
+      activeToolBatch = undefined;
       piTurns.cancel();
-      // Every tool the app saw start is finished before the session's last word, so its orb never stays acting.
       finishRunningTools();
       startupGreeting.cancelPendingSend();
       statusAnnouncer?.close();
       iphoneVision?.close();
-      windowsPrep.close();
       windowsControlTiming.close();
       unregisterVisionVoice?.();
       unregisterVisionVoice = undefined;
+      unsubscribeProactiveContext?.();
+      unsubscribeProactiveContext = undefined;
       if (activeOutput) {
         finishOutputGroup(activeOutput, effect.allowWallClockFallback ? 'completed' : 'cancelled');
       }
-      pendingCommentarySource = null;
+      pendingAnnouncementSource = null;
       startupGreeting.cancel();
       controller.abort();
       for (const grant of windowsGrants) revokeWindowsGrant(grant);
@@ -1417,18 +1791,6 @@ function registerVoiceRoute(
       switch (effect.type) {
         case 'none':
           return;
-        case 'send-close': {
-          if (!sendUpstream({ type: 'session.close' })) {
-            closeSession(1011, 'Voice session close could not be sent', effect.notifyClient);
-            return;
-          }
-          endTimer = setTimeout(
-            () => closeSession(1011, 'Voice session close was not confirmed', effect.notifyClient),
-            drainTimeoutMs,
-          );
-          endTimer.unref();
-          return;
-        }
         case 'finalize':
           beginTerminalTeardown(effect);
           void finalizeSession(effect.allowWallClockFallback).then(() => {
@@ -1501,18 +1863,18 @@ function registerVoiceRoute(
     const statusAnnouncer = createVoiceStatusAnnouncer({
       taskEvents: app.eventHub,
       nowEvents: app.nowEventHub,
-      canSpeak: () => providerReady && termination.isActive && !piBusy && !activeOutput &&
-        pendingCommentarySource === null &&
+      canSpeak: () => providerReady && termination.isActive && !piBusy && activeToolBatch === undefined &&
+        !activeOutput && !activeResponseId && pendingAnnouncementSource === null &&
         browser.readyState === WebSocket.OPEN && upstream?.readyState === WebSocket.OPEN,
       speak: (text) => {
         startupGreeting.cancel();
-        if (sendCommentary(text, null)) armPendingCommentaryWait('status');
+        sendAnnouncement(text, 'status');
       },
     });
 
     const limitTimer = setInterval(() => {
       if (termination.isEnding) return;
-      const reason: SessionEndReason | undefined = limits.due(piBusy || pendingDelegation !== undefined);
+      const reason: SessionEndReason | undefined = limits.due(piBusy || activeToolBatch !== undefined);
       if (reason) {
         diagnostics.endReason(reason);
         requestGracefulEnd('Voice session time limit reached');
@@ -1551,18 +1913,12 @@ function registerVoiceRoute(
         microphoneActive = true;
         microphoneMuted = false;
         limits.touch();
-        const providerEvent = { type: 'session.input_audio.unmute' };
-        if (providerReady) sendUpstream(providerEvent);
-        else queueProviderEvent(providerEvent);
         refreshActivity('microphone_active');
         return;
       }
       if (event.type === 'jarvis.microphone.muted') {
         microphoneMuted = true;
         microphoneActive = false;
-        const providerEvent = { type: 'session.input_audio.mute' };
-        if (providerReady) sendUpstream(providerEvent);
-        else queueProviderEvent(providerEvent);
         return;
       }
       if (event.type === 'jarvis.voice.input_audio.append') {
@@ -1589,8 +1945,13 @@ function registerVoiceRoute(
         if (firstAudio) {
           windowsControlTiming.negotiate(event.timingVersion, Boolean(windowsOrigin));
         }
+        const previousCarPlay = carPlay;
         carPlay = !windowsOrigin && event.surface === 'carplay';
-        const providerEvent = { type: 'session.input_audio.append', audio: event.audio };
+        // If session.created already ran before first audio bound Windows/CarPlay (including after startup speech),
+        // update mutable Realtime tools/instructions now without resending immutable voice/audio fields.
+        if (firstAudio || carPlay !== previousCarPlay) syncRealtimeSessionConfig();
+        maiTranscription?.appendAudio(event.audio);
+        const providerEvent = { type: 'input_audio_buffer.append', audio: event.audio };
         if (providerReady) sendUpstream(providerEvent);
         else queueProviderEvent(providerEvent, Buffer.byteLength(event.audio, 'base64'));
         return;
@@ -1607,10 +1968,7 @@ function registerVoiceRoute(
         receiveWindowsContext(event);
         return;
       }
-      if (windowsVision.receive(event)) {
-        if (event.type === 'jarvis.voice.visual.source') windowsPrep.invalidate('visual_source');
-        return;
-      }
+      if (windowsVision.receive(event)) return;
       if (!windowsOrigin && iphoneVision?.receive(event)) return;
       if (event.type === 'jarvis.camera.state' && event.on === true ||
           event.type === 'jarvis.screen.context') {
@@ -1660,19 +2018,16 @@ function registerVoiceRoute(
       );
       const next = grantRejected ? undefined : candidate;
       if (!next) {
-        // Refused: the call keeps pointing where it did, never keeps a share it can no longer prove, and revokes any incoming grant.
         revokeWindowsGrant(current.grant);
         if (isWindowsClientId(grant)) revokeWindowsGrant(grant);
         windowsOrigin = { clientId: current.clientId, ownerId: current.ownerId, surface: current.surface,
           ...(current.tabId ? { tabId: current.tabId } : {}) };
-        windowsPrep.invalidate('grant_changed');
         answer(false, 'refused');
         return;
       }
       if (current.grant && !(next.grant === current.grant && next.tabId === current.tabId)) revokeWindowsGrant(current.grant);
       if (next.grant) windowsGrants.add(next.grant);
       windowsOrigin = next;
-      windowsPrep.invalidate(next.grant !== current.grant ? 'grant_changed' : 'context_revision');
       answer(true, next.grant ? 'shared' : 'unshared');
     }
 
@@ -1694,6 +2049,12 @@ function registerVoiceRoute(
 
     void (async () => {
       try {
+        if (app.proactiveConversationContext?.subscribe) {
+          unsubscribeProactiveContext = app.proactiveConversationContext.subscribe(async () => {
+            if (controller.signal.aborted || !termination.isActive) return;
+            await refreshProactiveContext();
+          });
+        }
         void refreshProactiveContext();
         const [, token] = await Promise.all([
           sessionReady,
@@ -1719,16 +2080,12 @@ function registerVoiceRoute(
             failure: reason.toString('utf8').replace(/[^A-Za-z0-9 .:,'()_-]/gu, ' ').slice(0, 120) || 'none',
             language,
           }, 'voice.upstream_closed');
-          closeSession(1011, termination.phase === 'awaiting-provider-close'
-            ? 'Voice connection ended before session.closed'
-            : 'Voice connection ended');
+          closeSession(1011, 'Voice connection ended');
         });
         socket.once('error', (error) => {
           if (socket !== upstream || controller.signal.aborted || termination.isTerminal) return;
           log.warn({ failure: safeFailure(error), language }, 'voice.connection_failed');
-          closeSession(1011, termination.phase === 'awaiting-provider-close'
-            ? 'Voice connection failed before session.closed'
-            : 'Voice connection failed');
+          closeSession(1011, 'Voice connection failed');
         });
       } catch (error) {
         if (controller.signal.aborted) return;
@@ -1749,10 +2106,20 @@ export function createVoiceRelayModule(options: VoiceRelayOptions): BackendModul
         app.log.warn({ failure: safeFailure(error) }, 'voice.credential_refresh_failed');
       });
       credentialCache.warm();
+      const transcriptionCredentialCache = options.connectTranscription
+        ? createVoiceCredentialCache(options.getToken, MAI_TRANSCRIPTION_SCOPE, (error) => {
+          app.log.warn({ failure: safeFailure(error) }, 'voice.mai_credential_refresh_failed');
+        })
+        : undefined;
+      transcriptionCredentialCache?.warm();
       registerVoiceRoute(
         app,
         options.connect,
         (_scope, signal) => credentialCache.get(signal),
+        options.connectTranscription,
+        transcriptionCredentialCache
+          ? (_scope, signal) => transcriptionCredentialCache.get(signal)
+          : undefined,
         options.vision,
         options.visionWatch,
         options.drainTimeoutMs,
@@ -1760,7 +2127,7 @@ export function createVoiceRelayModule(options: VoiceRelayOptions): BackendModul
         options.greetingContinuity,
         options.startupGreetingEnabled === true,
         options.windowsControlTimingEnabled,
-        options.windowsIncrementalPrepEnabled,
+        options.transcriptionModel,
       );
     },
   };

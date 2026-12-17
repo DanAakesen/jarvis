@@ -1,6 +1,6 @@
 import sql from 'mssql';
-import { foundryTokenCosts, DKK_PER_USD } from '../core/usage-pricing.js';
-import type { FoundryModelUsage } from '../core/usage.js';
+import { audioTranscriptionCosts, foundryTokenCosts, DKK_PER_USD } from '../core/usage-pricing.js';
+import type { AudioTranscriptionUsage, FoundryModelUsage } from '../core/usage.js';
 import { databaseReadRequest } from './wake-retry.js';
 import type { HealthToolCount, UsageEntry, UsageStore } from '../core/usage.js';
 import { imageUsageEventId } from '../vision/screen.js';
@@ -170,7 +170,7 @@ export function createUsageStore(pool: sql.ConnectionPool): UsageStore {
         toolCalls: meteredTools.recordset.map(({ tool, count }) => ({ tool, count, costStatus: 'unverified' as const })),
       };
     },
-    async recordFoundryUsage({ role, model, inputTokens, outputTokens, eventId, imageReservation }: FoundryModelUsage) {
+    async recordFoundryUsage({ role, model, inputTokens, outputTokens, eventId, breakdown, imageReservation }: FoundryModelUsage) {
       if (imageReservation) {
         if (role !== 'chat') throw new Error('Invalid image usage role');
         await createScreenFrameUsageStore(pool).recordImageTokens!({
@@ -180,7 +180,7 @@ export function createUsageStore(pool: sql.ConnectionPool): UsageStore {
         });
         return;
       }
-      const costs = foundryTokenCosts(model, inputTokens, outputTokens);
+      const costs = foundryTokenCosts(model, inputTokens, outputTokens, breakdown);
       const status = costs ? 'estimated' : 'unverified';
       const transaction = new sql.Transaction(pool);
       try {
@@ -213,6 +213,36 @@ export function createUsageStore(pool: sql.ConnectionPool): UsageStore {
       } catch {
         try { await transaction.rollback(); } catch { /* Preserve the stable persistence error. */ }
         throw new Error('Foundry usage could not be recorded');
+      }
+    },
+    async recordAudioTranscriptionUsage({ model, audioSeconds, eventId }: AudioTranscriptionUsage) {
+      if (!Number.isFinite(audioSeconds) || audioSeconds <= 0) return;
+      const audioMinutes = Number((audioSeconds / 60).toFixed(6));
+      if (audioMinutes <= 0) return;
+      const costs = audioTranscriptionCosts(model, audioSeconds);
+      const status = costs ? 'estimated' : 'unverified';
+      const transaction = new sql.Transaction(pool);
+      try {
+        await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+        await transaction.request()
+          .input('model', sql.NVarChar(128), model)
+          .input('minutes', sql.Decimal(19, 6), costs?.audioMinutes ?? audioMinutes)
+          .input('costDkk', sql.Decimal(19, 8), costs?.costDkk ?? null)
+          .input('costUsd', sql.Decimal(19, 8), costs?.costUsd ?? null)
+          .input('costStatus', sql.NVarChar(16), status)
+          .input('eventId', sql.NVarChar(300), eventId)
+          .query(`INSERT INTO dbo.usage
+            (source, metric, quantity, cost_dkk, cost_usd, cost_status, role, model, source_event_id, at)
+            SELECT N'voice', N'minutes', @minutes, @costDkk, @costUsd, @costStatus, N'voice', @model, @eventId, SYSUTCDATETIME()
+            WHERE NOT EXISTS (
+              SELECT 1 FROM dbo.usage WITH (UPDLOCK, HOLDLOCK)
+              WHERE task_id IS NULL AND source = N'voice' AND metric = N'minutes'
+                AND source_event_id = @eventId
+            );`);
+        await transaction.commit();
+      } catch {
+        try { await transaction.rollback(); } catch { /* Preserve the stable persistence error. */ }
+        throw new Error('Audio transcription usage could not be recorded');
       }
     },
   };

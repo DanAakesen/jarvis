@@ -26,13 +26,33 @@ export interface HealthToolCount {
   count: string;
 }
 
+export interface FoundryTokenModalityBreakdown {
+  readonly textInputTokens?: number;
+  readonly cachedTextInputTokens?: number;
+  readonly audioInputTokens?: number;
+  readonly cachedAudioInputTokens?: number;
+  readonly imageInputTokens?: number;
+  readonly cachedImageInputTokens?: number;
+  readonly textOutputTokens?: number;
+  readonly audioOutputTokens?: number;
+  /** True when the provider omitted or reported an inconsistent modality/cache split; cost must remain unverified. */
+  readonly incomplete?: boolean;
+}
+
 export interface FoundryModelUsage {
   role: UsageRole;
   model: string;
   inputTokens: number;
   outputTokens: number;
   eventId: string;
+  breakdown?: FoundryTokenModalityBreakdown;
   imageReservation?: { sessionId: string; itemId: string };
+}
+
+export interface AudioTranscriptionUsage {
+  readonly model: string;
+  readonly audioSeconds: number;
+  readonly eventId: string;
 }
 
 export interface UsageStore {
@@ -47,6 +67,7 @@ export interface UsageStore {
     toolCalls?: UsageToolCallCount[];
   }>;
   recordFoundryUsage?(usage: FoundryModelUsage): Promise<void>;
+  recordAudioTranscriptionUsage?(usage: AudioTranscriptionUsage): Promise<void>;
 }
 
 const periodDays: Record<Exclude<UsagePeriod, 'current_month' | 'last_month'>, number | null> = {
@@ -75,7 +96,7 @@ const roleCoverage: UsageRoleCoverage[] = [
     role: 'voice',
     usageStatus: 'measured',
     costStatus: 'estimated',
-    note: 'Foundry-reported model tokens; list-price costs are estimates, not provider invoices.',
+    note: 'Foundry-reported GPT-Realtime 2.1 tokens use verified Sweden Central Global modality/cached list rates when full breakdown is reported; MAI-Transcribe-2-Streaming bills actual streamed audio at $0.54/audio hour introductory pricing through end of 2026.',
   },
   {
     role: 'vision',

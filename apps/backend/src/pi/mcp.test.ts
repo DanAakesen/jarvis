@@ -819,12 +819,18 @@ describe('PI MCP server', () => {
       .toEqual({
         'only in a wake': wakeOnly,
         'only in chat': [
-          'cancel_job', 'get_current_location', 'renew_credential', 'set_jarvis_model',
+          'cancel_job', 'control_windows', 'get_current_location', 'renew_credential', 'set_jarvis_model',
           'set_theme', 'update_profile', 'update_settings', 'workspace_command',
         ],
       });
     // The catalogue is real: chat finds ordinary, situation and remote tools.
     expect(inChat).toEqual(expect.arrayContaining(['get_settings', 'probe_echo', 'situation_read', 'gh_issue_write', 'az_group_list']));
+    // Proactive wake cannot discover or invoke control_windows, and interactive turns must discover it via find_tools before call_tool.
+    const wakeCall = await tool('call_tool', { turn: wake.turn, name: 'control_windows', arguments: { request: 'Open Notes' } });
+    expect(wakeCall.body).toMatchObject({ outcome: 'refused' });
+    const freshChat = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '43', signal: live() });
+    const undiscoveredCall = await tool('call_tool', { turn: freshChat.turn, name: 'control_windows', arguments: { request: 'Open Notes' } });
+    expect(undiscoveredCall.body).toMatchObject({ outcome: 'refused' });
   });
 
   it('shows chat the system-health tool without its smoke-only operation selector', async () => {

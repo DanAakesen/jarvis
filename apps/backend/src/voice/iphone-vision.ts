@@ -169,7 +169,7 @@ function isTurnScopedItemId(itemId: string | undefined): itemId is string {
 }
 
 // Routes iPhone Voice photos, live camera frames and screen captions through the same
-// /screen/frames + vision-budget captioning boundary as Windows Voice, never to GPT-Live.
+// /screen/frames + vision-budget captioning boundary as Windows Voice, never to GPT-Realtime.
 export class IphoneVoiceVision {
   private readonly wallNow: () => number;
   private cameraOn = false;

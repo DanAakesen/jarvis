@@ -1647,4 +1647,226 @@ describe('server-derived nativeResults (#2588)', () => {
     expect(taskArchives[2]!.sourceItemId).not.toBe(taskArchives[0]!.sourceItemId);
     expect(taskArchives[2]!.nativeResult).toMatchObject({ kind: 'task', taskId: taskIdA, taskVersion: taskVersion2, done: false });
   });
+
+  it('Voice calendar dedup (#2563): keeps one native Calendar archive without broker race, suppresses duplicate PI agenda list, and preserves distinct views', async () => {
+    const { voiceWindowTurn } = await import('./chat-blocks.js');
+    const { WorkspaceCommandBroker, workspaceCommandTool } = await import('./workspace-commands.js');
+    const { startWorkPresentation } = await import('./work-presentation.js');
+
+    const ownerId = 'owner-voice-dedup';
+    const broker = new WorkspaceCommandBroker();
+    const dispatched: Array<{ operation: string; viewId?: string }> = [];
+    let sessionId = '';
+    const tab = broker.connect(ownerId, (_event, data) => {
+      const command = (data as { command?: { commandId: string; operation: string; viewId?: string } }).command;
+      if (command) {
+        dispatched.push({ operation: command.operation, viewId: command.viewId });
+        queueMicrotask(() => {
+          broker.acknowledge(ownerId, sessionId, command.commandId, true);
+        });
+      }
+      return true;
+    });
+    sessionId = tab.sessionId;
+
+    const saved: Array<{ turnId: string; sourceItemId: string; title: string; nativeResult?: unknown }> = [];
+    const nativeResults = new NativeResultBuffer();
+    const appStub = {
+      ownerObjectId: ownerId,
+      workspaceCommands: broker,
+      nativeResults,
+      jarvisActivityHub: { publish: () => {} },
+      nowEventHub: { publish: () => {} },
+      jarvisTools: { get: () => undefined, list: () => [] },
+      conversationStore: {
+        saveVoiceWindow: vi.fn(async (_owner: string, savedTurnId: string, sourceItemId: string, block: { data: { view: { title: string } } }, nativeResult?: unknown) => {
+          saved.push({
+            turnId: savedTurnId,
+            sourceItemId,
+            title: block.data.view.title,
+            nativeResult,
+          });
+          return true;
+        }),
+      },
+    };
+
+    const reqStub = {
+      headers: {},
+      agentPrincipal: { kind: 'agent' },
+      principal: { objectId: ownerId },
+      server: appStub,
+      log: { warn: vi.fn(), info: vi.fn() },
+    } as never;
+
+    const turnId = '601';
+    const updatedAt = '2026-04-20T08:00:00.000Z';
+    const calendarResult = {
+      events: [
+        { id: 'ev-1', subject: 'Standup', start: '2026-04-20T09:00:00Z', end: '2026-04-20T09:30:00Z' },
+        { id: 'ev-2', subject: 'Design Review', start: '2026-04-20T13:00:00Z', end: '2026-04-20T14:00:00Z' },
+      ],
+    };
+    const nativeCalendar = {
+      exactIndexAlignment: true,
+      payload: {
+        kind: 'calendar' as const,
+        events: [
+          { eventId: 'ev-1', calendarId: 'primary', readOnly: false },
+          { eventId: 'ev-2', calendarId: 'primary', readOnly: false },
+        ],
+      },
+      fallbackView: {
+        version: 1 as const,
+        title: 'Calendar',
+        renderer: 'list' as const,
+        source: { id: 'now', status: 'complete' as const, updatedAt },
+        data: { items: [{ title: 'Standup' }, { title: 'Design Review' }] },
+      },
+    };
+
+    await voiceWindowTurn.run({ app: appStub as never, turnId }, async () => {
+      // 1. Server-owned Voice calendar presentation: delivers to desktop without broker re-archiving,
+      //    so exactly one archive row is written and its native event links are never clobbered.
+      const pres = startWorkPresentation(
+        'calendar_list_events',
+        { from: '2026-04-20T00:00:00Z', to: '2026-04-20T23:59:59Z' },
+        reqStub,
+        'act-voice-601',
+        turnId,
+        new AbortController().signal,
+        'voice',
+      );
+      pres.finish(calendarResult, true, nativeCalendar);
+      await vi.waitFor(() => expect(saved).toHaveLength(1));
+      await vi.waitFor(() => expect(dispatched.some((d) => d.operation === 'create' && d.viewId === `google-${turnId}`)).toBe(true));
+      // Allow any microtasks from broker receipt to settle and verify no second/clobbered archive occurred.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(saved).toHaveLength(1);
+      expect(saved[0]!.title).toBe('Calendar');
+      expect(saved[0]!.nativeResult).toMatchObject({ kind: 'calendar', events: nativeCalendar.payload.events });
+
+      // 2. Duplicate PI agenda list for the same events is suppressed at the producer, retaining native links.
+      const dupResult = await workspaceCommandTool.execute(
+        {
+          commandId: '2ed79a11-b638-5283-84d6-a362ee8fc510',
+          operation: 'create',
+          viewId: 'today-agenda',
+          view: {
+            version: 1,
+            title: "Today's Agenda",
+            renderer: 'list',
+            source: { id: 'now', status: 'complete', updatedAt },
+            data: {
+              items: [
+                { title: '09:00 - 09:30 Standup' },
+                { title: '13:00 - 14:00 Design Review' },
+              ],
+            },
+          },
+        },
+        reqStub,
+        new AbortController().signal,
+      );
+      expect(dupResult).toMatchObject({ applied: true, reusedViewId: `google-${turnId}` });
+      expect(saved).toHaveLength(1);
+      expect(dispatched.some((d) => d.viewId === 'today-agenda')).toBe(false);
+
+      // 2b. Attempting to overwrite the server-owned google-${turnId} native Calendar window directly, or
+      //     creating a duplicate agenda table for the same events, is also suppressed so native links stay intact.
+      const beforeOverwriteCount = dispatched.filter((d) => d.viewId === `google-${turnId}`).length;
+      const overwriteAttempt = await workspaceCommandTool.execute(
+        {
+          commandId: '2ed79a11-b638-5283-84d6-a362ee8fc512',
+          operation: 'update',
+          viewId: `google-${turnId}`,
+          view: {
+            version: 1,
+            title: 'Calendar',
+            renderer: 'list',
+            source: { id: 'now', status: 'complete', updatedAt },
+            data: { items: [{ title: 'Standup' }] },
+          },
+        },
+        reqStub,
+        new AbortController().signal,
+      );
+      expect(overwriteAttempt).toMatchObject({ applied: true, reusedViewId: `google-${turnId}` });
+      const dupTableAttempt = await workspaceCommandTool.execute(
+        {
+          commandId: '2ed79a11-b638-5283-84d6-a362ee8fc513',
+          operation: 'create',
+          viewId: 'today-agenda-table',
+          view: {
+            version: 1,
+            title: "Today's Schedule",
+            renderer: 'table',
+            source: { id: 'now', status: 'complete', updatedAt },
+            data: {
+              columns: ['Time', 'Event'],
+              rows: [
+                ['09:00', 'Standup'],
+                ['13:00', 'Design Review'],
+              ],
+            },
+          },
+        },
+        reqStub,
+        new AbortController().signal,
+      );
+      expect(dupTableAttempt).toMatchObject({ applied: true, reusedViewId: `google-${turnId}` });
+      expect(saved).toHaveLength(1);
+      expect(dispatched.some((d) => d.viewId === 'today-agenda-table')).toBe(false);
+      expect(dispatched.filter((d) => d.viewId === `google-${turnId}`)).toHaveLength(beforeOverwriteCount);
+
+      // 3. Distinct views in the same turn (different day's events or unrelated list) are NOT collapsed.
+      const distinctResult = await workspaceCommandTool.execute(
+        {
+          commandId: '2ed79a11-b638-5283-84d6-a362ee8fc511',
+          operation: 'create',
+          viewId: 'open-tasks',
+          view: {
+            version: 1,
+            title: 'Open tasks',
+            renderer: 'list',
+            source: { id: 'now', status: 'complete', updatedAt },
+            data: {
+              items: [
+                { title: 'Pay electricity bill' },
+                { title: 'Book dentist appointment' },
+              ],
+            },
+          },
+        },
+        reqStub,
+        new AbortController().signal,
+      );
+      expect(distinctResult).toMatchObject({ type: 'generated-view', view: { title: 'Open tasks' } });
+      await vi.waitFor(() => expect(saved).toHaveLength(2));
+      expect(saved[1]!.title).toBe('Open tasks');
+      expect(saved[1]!.sourceItemId).not.toBe(saved[0]!.sourceItemId);
+    });
+
+    // 4. Empty calendar read still protects google-${turnId} from overwrite without guessing on unrelated headings/views.
+    const emptyTurnId = '602';
+    nativeResults.recordVoiceCalendarView(ownerId, emptyTurnId, `google-${emptyTurnId}`, []);
+    expect(
+      nativeResults.findDuplicateVoiceCalendarView(ownerId, emptyTurnId, `google-${emptyTurnId}`, {
+        version: 1,
+        title: 'Calendar',
+        renderer: 'status',
+        source: { id: 'now', status: 'complete' },
+        data: { label: 'Nothing scheduled', state: 'ok' },
+      }),
+    ).toBe(`google-${emptyTurnId}`);
+    expect(
+      nativeResults.findDuplicateVoiceCalendarView(ownerId, emptyTurnId, 'other-empty-list', {
+        version: 1,
+        title: 'Tasks',
+        renderer: 'list',
+        source: { id: 'now', status: 'complete' },
+        data: { items: [] },
+      }),
+    ).toBeUndefined();
+  });
 });

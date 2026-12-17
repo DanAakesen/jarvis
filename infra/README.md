@@ -100,15 +100,31 @@ Foundry resource names use the 14-digit UTC timestamp (`yyyyMMddHHmmss`) in
 a new value creates a different account and project. Change it only for an
 authorised rebuild after the previous account is removed.
 
-### Decision-1 deployment
+### Foundry model deployments
 
-[`main.bicep`](main.bicep) also deploys `Microsoft-Decision-1` version `1` as
-the Foundry deployment `decision-1` (GlobalStandard, capacity 60). The backend
-uses it when Settings select the Microsoft [Decision](../docs/architecture.md#stack-overview)
-provider; Jev is the default. The deployment name cannot contain "microsoft", a
-reserved word. The Bicep comment records the model's quota as 60 requests per
-minute. As with Terra, Deploy validates Azure's current limits, not offline
-Bicep CI.
+[`main.bicep`](main.bicep) deploys Foundry account model deployments
+incrementally in a serialized `dependsOn` chain: `gpt-realtime-2.1`
+(`GlobalStandard`, capacity `10`), `MAI-Transcribe-2-Streaming` (`Microsoft`,
+`2026-08-06`, `GlobalStandard`, capacity `10`), `text-embedding-3-small`,
+`text-embedding-3-large`, `gpt-6-luna` (`GlobalStandard`, capacity `50`),
+`gpt-6.1-terra` (`GlobalStandard`, `terraChatCapacity`), `decision-1`, and
+`decision-1.1`. Obsolete `gpt-6.2-astra` and `gpt-6.2-sol` deployments are
+absent from the template so Incremental Deploy will not recreate them, while
+existing rollback or separately managed account deployments (such as
+`gpt-live-1` and `gpt-6.3-astra-2026-12-11`) remain untouched.
+
+### Decision deployment
+
+[`main.bicep`](main.bicep) deploys `Microsoft-Decision-1.1` version `1` (format `Microsoft`) as
+the Foundry deployment `decision-1.1` (GlobalStandard, capacity 60) and wires
+`JARVIS_DECISION_DEPLOYMENT_NAME` to `decision-1.1` on the backend container app
+after the deployment is provisioned. The existing `Microsoft-Decision-1`
+(`decision-1`) deployment remains intact in Bicep for rollback while migrating.
+The backend uses the configured deployment when Settings select the Microsoft
+[Decision](../docs/architecture.md#stack-overview) provider; Jev remains the
+default. The deployment name cannot contain "microsoft", a reserved word. The
+Bicep comment records the model's quota as 60 requests per minute. As with
+Terra, Deploy validates Azure's current limits, not offline Bicep CI.
 
 ## GitHub vault setup
 

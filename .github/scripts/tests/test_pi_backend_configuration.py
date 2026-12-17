@@ -37,6 +37,10 @@ class PiBackendConfigurationTest(unittest.TestCase):
     def test_preserves_secure_and_plain_pi_inputs_without_printing_secrets(self):
         backends = self.backends()
         backends[0]["pi"].append({"name": "JARVIS_PI_MONTHLY_CAP_DKK", "value": "100"})
+        backends[0]["voice"] = [
+            {"name": "JARVIS_VOICE_AGENT_NAME", "value": "jarvis-pi-live"},
+            {"name": "JARVIS_VOICE_STARTUP_GREETING", "value": "true"},
+        ]
         result = cfg.configuration(backends, self.secrets(), "jarvis-pi")
         self.assertEqual(result, {
             "agentName": "jarvis-pi",
@@ -46,6 +50,8 @@ class PiBackendConfigurationTest(unittest.TestCase):
             "azureMcpUrl": "https://azure-mcp.example",
             "azureMcpClientId": self.client,
             "monthlyCapDkk": "100",
+            "voiceAgentName": "jarvis-pi-live",
+            "voiceStartupGreeting": "true",
         })
         self.assertNotIn(self.secret, cfg.main.__doc__ or "")
 
@@ -58,6 +64,8 @@ class PiBackendConfigurationTest(unittest.TestCase):
             "azureMcpUrl": "",
             "azureMcpClientId": "",
             "monthlyCapDkk": "",
+            "voiceAgentName": "",
+            "voiceStartupGreeting": "",
         })
 
     def test_a_retained_secret_recovers_an_unmanaged_env_that_was_dropped(self):
@@ -100,7 +108,8 @@ class PiBackendConfigurationTest(unittest.TestCase):
             self.assertNotIn(self.secret, result.stdout + result.stderr)
             self.assertNotIn(self.token, result.stdout + result.stderr)
             self.assertEqual(json.loads(output.read_text())["parameters"]["piAgentConfiguration"]["value"]["agentName"], "jarvis-pi")
-            self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+            if sys.platform != "win32":
+                self.assertEqual(output.stat().st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":

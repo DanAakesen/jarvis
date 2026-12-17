@@ -116,5 +116,12 @@ describe('Windows turn routing', () => {
     expect(unshared).toContain('By default, web navigation');
     expect(unshared).toContain('ONLY when Dan explicitly asks for it');
     expect(windowsPresentation('desktop', true)).toContain('By default, web navigation');
+
+    // Authorized Windows PI guidance must route control_windows through MCP discovery (find_tools -> call_tool).
+    for (const text of [widget, shared, unshared, windowsPresentation('desktop', true)]) {
+      expect(text).toContain('find_tools');
+      expect(text).toContain('control_windows');
+      expect(text).toContain('call_tool');
+    }
   });
 });

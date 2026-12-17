@@ -4,6 +4,7 @@ import type { FastifyRequest } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WorkspaceSnapshot } from '@jarvis/contracts';
 import { buildApp } from '../app.js';
+import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
 import { coreModule } from './index.js';
@@ -124,6 +125,62 @@ describe('Windows pane operations', () => {
         [{ kind: 'open', outcome: 'timeout', ms: 0 }, 'windows_browser.operation'],
       ]);
       for (const secret of [grant, other, first, second, third, 'youtube', 'orca']) expect(JSON.stringify(lines)).not.toContain(secret);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('logs fixed client receipt reasons expired, load_failed, superseded and client_cancelled separately from server cancellation/timeout without changing outcomes (#2563)', async () => {
+    vi.useFakeTimers();
+    try {
+      const channel = new WindowsBrowserChannel();
+      const lines: unknown[][] = [];
+      channel.log = { info: (...args: unknown[]) => lines.push(args) };
+      const sessionId = randomUUID();
+      const tabId = 'web-' + randomUUID();
+      let pendingFrame: WindowsBrowserFrame | undefined;
+      channel.connect('owner', sessionId, (frame) => {
+        if (frame.kind !== 'cancel') pendingFrame = frame;
+        return true;
+      });
+
+      const expectedOpenMessage = 'The internal browser did not confirm navigation; the page may have loaded. Check the tab before repeating it.';
+      for (const reason of ['expired', 'load_failed', 'superseded', 'cancelled', 'arbitrary private text https://secret.example/x']) {
+        pendingFrame = undefined;
+        const call = channel.request('owner', sessionId, { kind: 'open', tabId, url: 'https://www.youtube.com/watch?v=secret', create: false }, new AbortController().signal);
+        expect(pendingFrame).toBeDefined();
+        channel.receipt('owner', sessionId, pendingFrame!.id, tabId, false, { reason, extra: 'secret-id' });
+        await expect(call).rejects.toMatchObject({
+          name: 'ToolFailure',
+          message: expectedOpenMessage,
+          outcomeUnknown: true,
+        });
+      }
+
+      // Server-side abort stays `cancelled`, distinct from client receipt `cancelled` (`client_cancelled`).
+      const abortController = new AbortController();
+      const aborted = channel.request('owner', sessionId, { kind: 'open', tabId, url: 'https://www.youtube.com/', create: false }, abortController.signal);
+      abortController.abort();
+      await expect(aborted).rejects.toMatchObject({ name: 'ToolFailure', message: expectedOpenMessage, outcomeUnknown: true });
+
+      // Server-side 10s timer stays `timeout`, distinct from client receipt `expired`.
+      const timedOut = channel.request('owner', sessionId, { kind: 'open', tabId, url: 'https://www.youtube.com/', create: false }, new AbortController().signal);
+      const timedOutCheck = expect(timedOut).rejects.toMatchObject({ name: 'ToolFailure', message: expectedOpenMessage, outcomeUnknown: true });
+      await vi.advanceTimersByTimeAsync(10_000);
+      await timedOutCheck;
+
+      expect(lines.map(([fields, message]) => [{ ...(fields as Record<string, unknown>), ms: 0 }, message])).toEqual([
+        [{ kind: 'open', outcome: 'expired', ms: 0 }, 'windows_browser.operation'],
+        [{ kind: 'open', outcome: 'load_failed', ms: 0 }, 'windows_browser.operation'],
+        [{ kind: 'open', outcome: 'superseded', ms: 0 }, 'windows_browser.operation'],
+        [{ kind: 'open', outcome: 'client_cancelled', ms: 0 }, 'windows_browser.operation'],
+        [{ kind: 'open', outcome: 'failed', ms: 0 }, 'windows_browser.operation'],
+        [{ kind: 'open', outcome: 'cancelled', ms: 0 }, 'windows_browser.operation'],
+        [{ kind: 'open', outcome: 'timeout', ms: 0 }, 'windows_browser.operation'],
+      ]);
+      for (const secret of [sessionId, tabId, 'youtube', 'secret', 'arbitrary']) {
+        expect(JSON.stringify(lines)).not.toContain(secret);
+      }
     } finally {
       vi.useRealTimers();
     }
@@ -2862,6 +2919,7 @@ describe('the real Windows Chat turn for a web destination', () => {
   const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
   const apps: Array<ReturnType<typeof buildApp>> = [];
   let chatSessions = 0;
+  let chatMessageIds = 0;
   afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close())); });
 
   /**
@@ -2875,25 +2933,61 @@ describe('the real Windows Chat turn for a web destination', () => {
     classify?: ReflexClassifier['classify'];
     workspaceAck?: boolean;
     openFailure?: 'refused' | 'unverified' | 'failed';
+    callControlWindows?: boolean | ((input: ConversationAgentInput) => boolean);
   } = {}) {
     const owner = config.auth.ownerObjectId;
+    const piAuth = createPiAuth(config.auth.tenantId, 'B'.repeat(43));
     const order: string[] = [];
     const logs: Array<Record<string, unknown>> = [];
     const workspaceCommandsSent: Array<Record<string, unknown>> = [];
-    const messages: Array<{ id: string; sessionId: string; role: string; text: string; replyToTurnId?: string }> = [];
+    const controlResults: Array<Record<string, unknown>> = [];
+    const messages: Array<{ id: string; sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null; at: Date; replyToTurnId?: string }> = [];
     const store = {
       getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
       addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null; replyToTurnId?: string }) => {
-        const message = { id: String(messages.length + 1), sessionId: input.sessionId, role: input.role, text: input.text,
+        const message = { id: String(100_000 + (chatMessageIds += 1)), sessionId: input.sessionId, role: input.role, text: input.text,
           model: input.model, at: new Date(), ...(input.replyToTurnId ? { replyToTurnId: input.replyToTurnId } : {}) };
         messages.push(message);
         return message;
       },
+      getHistory: async () => ({ messages }),
       getDanMessagesAfter: async () => [],
       readRecentUserMessages: async () => [],
     } as unknown as ConversationStore;
     const piInputs: ConversationAgentInput[] = [];
-    const piAgent: ConversationAgent = { async *stream(input) { order.push('pi'); piInputs.push(input); yield 'PI answered.'; } };
+    const piAgent: ConversationAgent = {
+      async *stream(input) {
+        order.push('pi');
+        piInputs.push(input);
+        const shouldControl = typeof options.callControlWindows === 'function'
+          ? options.callControlWindows(input)
+          : options.callControlWindows === true;
+        if (shouldControl) {
+          const response = await app.inject({
+            method: 'POST',
+            url: '/tools/control_windows',
+            headers: {
+              authorization: `Bearer ${piAuth.dispatch.token}`,
+              'x-jarvis-message-id': input.messageId,
+              'x-jarvis-pi': 'turn',
+              'content-type': 'application/json',
+            },
+            payload: { request: input.text },
+          });
+          const body = response.json() as Record<string, unknown>;
+          controlResults.push(body);
+          const result = body.result as Record<string, unknown> | undefined;
+          const reply = typeof result?.message === 'string'
+            ? result.message
+            : typeof body.error === 'string'
+              ? body.error
+              : 'PI answered.';
+          yield reply;
+          return;
+        }
+        yield 'PI answered.';
+      },
+    };
     const reflexClassifier: ReflexClassifier = {
       classify: async (text, targets, signal, context) => {
         order.push('decision');
@@ -2913,12 +3007,12 @@ describe('the real Windows Chat turn for a web destination', () => {
     }));
     const app = buildApp(config, logger, {
       modules: [
+        coreModule,
         createConversationModule(),
         createBrowserAgentModule(browserAgent),
-        { id: 'workspace-test', tools: [workspaceCommandTool], registerRoutes: async () => {} },
       ],
       auth: async () => ({ objectId: owner, tenantId: config.auth.tenantId, displayName: 'Owner' }),
-      conversationStore: store, piAgent, reflexClassifier,
+      conversationStore: store, piAgent, reflexClassifier, piAuth,
       toolCallStore: { record: async (row: unknown) => { rows.push(row); } } as unknown as ToolCallStore,
     });
     apps.push(app);
@@ -2977,21 +3071,21 @@ describe('the real Windows Chat turn for a web destination', () => {
       }));
     };
     const steer = (text: string) => app.inject({ method: 'POST', url: `/conversation/sessions/${session}/steer`, headers, payload: { text } });
-    return { turn, steer, releaseOpen: () => releaseOpen(), messages, order, frames, piInputs, rows, logs, decide, tabId, grant, workspaceCommandsSent, broker, connection, lease, owner };
+    return { turn, steer, releaseOpen: () => releaseOpen(), messages, order, frames, piInputs, controlResults, rows, logs, decide, tabId, grant, workspaceCommandsSent, broker, connection, lease, owner };
   }
 
-  async function windowsChat(text: string, options: { shared: boolean; wholeRequest: boolean }) {
-    const chat = await windowsChatApp({ wholeRequest: options.wholeRequest });
+  async function windowsChat(text: string, options: { shared: boolean; wholeRequest: boolean; callControlWindows?: boolean }) {
+    const chat = await windowsChatApp({ wholeRequest: options.wholeRequest, callControlWindows: options.callControlWindows });
     return { ...chat, events: await chat.turn(text, { shared: options.shared }) };
   }
 
-  it('opens YouTube and ends the turn from the receipt without starting PI, with and without a shared tab', async () => {
+  it('opens YouTube via explicit PI control_windows on a bound Windows Chat turn, with and without a shared tab', async () => {
     for (const shared of [false, true]) {
-      const turn = await windowsChat('Open YouTube', { shared, wholeRequest: true });
+      const turn = await windowsChat('Open YouTube', { shared, wholeRequest: true, callControlWindows: true });
       const label = shared ? 'shared tab' : 'no shared tab';
-      // Decision, then the native open and its read; PI never starts and nothing acts on the page.
-      expect(turn.order, label).toEqual(['decision', 'open', 'inspect']);
-      expect(turn.piInputs, label).toEqual([]);
+      // Chat goes straight to PI first; PI explicitly invokes control_windows -> Decision -> native open + inspect once.
+      expect(turn.order, label).toEqual(['pi', 'decision', 'open', 'inspect']);
+      expect(turn.piInputs, label).toHaveLength(1);
       expect(turn.decide, label).not.toHaveBeenCalled();
       expect(turn.frames.map(({ kind, tabId, ...rest }) => ({ kind, tabId,
         ...('url' in rest ? { url: rest.url, create: rest.create } : {}), grant: rest.grant })), label).toEqual([
@@ -2999,41 +3093,37 @@ describe('the real Windows Chat turn for a web destination', () => {
         { kind: 'open', tabId: turn.tabId, url: 'https://www.youtube.com/', create: false, grant: shared ? turn.grant : undefined },
         { kind: 'inspect', tabId: turn.tabId, grant: shared ? turn.grant : undefined },
       ]);
-      expect(turn.rows, label).toHaveLength(1);
-      // The reply is streamed, stored as the answer to Dan's message and finishes the turn.
-      expect(turn.events.filter(({ name }) => name !== 'tool_activity').map(({ name }) => name), label).toEqual(['user', 'delta', 'done']);
+      expect(turn.controlResults, label).toEqual([
+        expect.objectContaining({
+          outcome: 'ok',
+          result: expect.objectContaining({ ok: true, status: 'completed', dispatched: true, message: 'Opened YouTube.' }),
+        }),
+      ]);
       expect(turn.events.find(({ name }) => name === 'delta')?.data, label).toEqual({ text: 'Opened YouTube.' });
       expect(turn.messages.map(({ role, text, replyToTurnId }) => ({ role, text, replyToTurnId })), label).toEqual([
         { role: 'dan', text: 'Open YouTube', replyToTurnId: undefined },
-        { role: 'jarvis', text: 'Opened YouTube.', replyToTurnId: '1' },
+        { role: 'jarvis', text: 'Opened YouTube.', replyToTurnId: turn.messages[0]!.id },
       ]);
-      // Content-free timings: the decision, the native open and read, the action and the whole turn, separately. The
-      // decision log says only that a reply was ready; the turn's own log says it ended with it.
       const decision = turn.logs.find(({ msg }) => msg === 'reflex.decision');
       expect(decision, label).toMatchObject({ source: 'chat', executed: true, replyReady: true,
         decisionMs: expect.any(Number), actionMs: expect.any(Number) });
-      expect(decision, label).not.toHaveProperty('completedTurn');
-      expect(turn.logs.filter(({ msg }) => msg === 'chat.fast_path_turn'), label).toEqual([
-        expect.objectContaining({ channel: 'chat', outcome: 'ok', totalMs: expect.any(Number) })]);
       expect(turn.logs.find(({ msg }) => msg === 'browser_do.fast_open'), label).toMatchObject({
         surface: shared ? 'shared_internal_browser' : 'internal_browser', openMs: expect.any(Number), readMs: expect.any(Number) });
-      for (const phase of ['reflex_targets', 'jev', 'reflex_action', 'turn_complete']) {
-        expect(turn.logs.some((entry) => entry.msg === 'chat.latency' && entry.phase === phase), `${label}: ${phase}`).toBe(true);
-      }
       expect(JSON.stringify(turn.logs).toLowerCase(), label).not.toContain('youtube');
     }
   });
 
   it('opens an explicit new tab from a shared tab as a fresh unshared tab of the same app, never touching the shared one (#2553)', async () => {
     const turn = await windowsChatApp({
+      callControlWindows: true,
       classify: async (_text, targets) => ({
         addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
         target: targets.find(({ choice }) => choice === 'open_web_youtube_new_tab') ?? null,
       }),
     });
     const events = await turn.turn('Open YouTube in a new tab', { shared: true });
-    expect(turn.order).toEqual(['decision', 'open', 'inspect']);
-    expect(turn.piInputs).toEqual([]);
+    expect(turn.order).toEqual(['pi', 'decision', 'open', 'inspect']);
+    expect(turn.piInputs).toHaveLength(1);
     expect(turn.decide).not.toHaveBeenCalled();
     const fresh = turn.frames[0]!.tabId;
     expect(fresh).not.toBe(turn.tabId);
@@ -3050,30 +3140,35 @@ describe('the real Windows Chat turn for a web destination', () => {
     expect(JSON.stringify(turn.logs)).not.toContain(fresh);
   });
 
-  it('leaves non-commands and separately requested analysis beyond app data to PI, which runs once and opens nothing first', async () => {
-    const nonCommand = await windowsChatApp({
-      classify: async () => ({
-        addressed: true, intent: 'question', confidence: 0.95, needsConfirmation: false, wholeRequest: true, target: null,
-      }),
-    });
+  it('routes ordinary Chat directly to PI with zero Decision calls, and declines partial requests cleanly if control_windows is invoked', async () => {
+    // Ordinary non-command Chat turn never calls Decision at all.
+    const nonCommand = await windowsChatApp({ callControlWindows: false });
     await nonCommand.turn('What is YouTube?');
-    expect(nonCommand.order).toEqual(['decision', 'pi']);
+    expect(nonCommand.order).toEqual(['pi']);
     expect(nonCommand.frames).toEqual([]);
     expect(nonCommand.piInputs).toHaveLength(1);
     expect(nonCommand.piInputs[0]?.fastPathNote).toBeUndefined();
     expect(nonCommand.messages.at(-1)?.text).toBe('PI answered.');
-    expect(nonCommand.logs.find(({ msg }) => msg === 'reflex.decision')).toMatchObject({ executed: false, reason: 'not_action' });
-    // Offered, but Decision marks wholeRequest false (command + separately requested analysis): PI runs once, fast path runs nothing.
-    const declined = await windowsChat('Open YouTube and summarize the top videos', { shared: false, wholeRequest: false });
-    expect(declined.order).toEqual(['decision', 'pi']);
+    expect(nonCommand.logs.find(({ msg }) => msg === 'reflex.decision')).toBeUndefined();
+    // If PI calls control_windows on a request Decision marks wholeRequest false, control_windows executes nothing and returns not_attempted.
+    const declined = await windowsChat('Open YouTube and summarize the top videos', { shared: false, wholeRequest: false, callControlWindows: true });
+    expect(declined.order).toEqual(['pi', 'decision']);
     expect(declined.frames).toEqual([]);
     expect(declined.piInputs).toHaveLength(1);
+    expect(declined.controlResults).toEqual([
+      expect.objectContaining({
+        outcome: 'ok',
+        result: expect.objectContaining({ ok: false, status: 'not_attempted', reason: 'no_matching_action', dispatched: false }),
+      }),
+    ]);
     expect(declined.logs.find(({ msg }) => msg === 'reflex.decision')).toMatchObject({ executed: false, reason: 'partial_request' });
   });
 
-  it('proves Chat dispatch counts across all Windows command terminal statuses and PI pass-throughs', async () => {
+  it('proves Chat dispatch counts across all control_windows terminal statuses and zero-Decision PI pass-throughs', async () => {
     let scripted: ((targets: Parameters<ReflexClassifier['classify']>[1]) => ReturnType<ReflexClassifier['classify']>) | undefined;
+    let invokeControl = true;
     const chat = await windowsChatApp({
+      callControlWindows: () => invokeControl,
       classify: async (_text, targets) => scripted!(targets),
     });
     // Seed a live workspace snapshot with navigation + visible control so workspace commands are offered.
@@ -3084,124 +3179,126 @@ describe('the real Windows Chat turn for a web destination', () => {
       controlContext: { revision: 'r-chat-1', surface: 'notes', targets: [{ ref: 'note-1', label: 'Note · Weekly plan', actions: ['open'] }], recent: [] },
     } as WorkspaceSnapshot, chat.lease);
 
-    // 1. Executed Windows navigation -> Decision=1, workspace_command=1, PI=0, completed.
+    // 1. Executed Windows navigation via control_windows -> PI=1, Decision=1, workspace_command=1, completed.
     scripted = async (targets) => ({
       addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
       target: targets.find(({ arguments: a }) => a.operation === 'navigate' && a.page === 'notes') ?? null,
     });
     const navEvents = await chat.turn('Go to Notes');
     expect(navEvents.find(({ name }) => name === 'delta')?.data).toEqual({ text: 'Opened Notes.' });
-    expect(chat.piInputs).toHaveLength(0);
+    expect(chat.piInputs).toHaveLength(1);
     expect(chat.workspaceCommandsSent).toHaveLength(1);
 
-    // 2. Executed visible control -> Decision+1, workspace_command+1, PI=0, completed.
+    // 2. Executed visible control via control_windows -> PI+1, Decision+1, workspace_command+1, completed.
     scripted = async (targets) => ({
       addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
       target: targets.find(({ arguments: a }) => a.operation === 'control' && a.ref === 'note-1') ?? null,
     });
     const ctrlEvents = await chat.turn('Open Weekly plan');
     expect(ctrlEvents.find(({ name }) => name === 'delta')?.data).toEqual({ text: 'Opened Note · Weekly plan.' });
-    expect(chat.piInputs).toHaveLength(0);
+    expect(chat.piInputs).toHaveLength(2);
     expect(chat.workspaceCommandsSent).toHaveLength(2);
 
-    // 3. Terminal no-exec statuses (missing, ambiguous, unsupported, confirmation-required -> refused, low-confidence -> ambiguous) -> 0 tool calls, 0 PI dispatches.
+    // 3. Terminal no-exec statuses (missing -> not_found, ambiguous -> needs_clarification, unsupported, confirmation-required -> refused, low-confidence -> needs_clarification) -> 0 dispatches.
     const beforeFrames = chat.frames.length;
     const beforeWorkspace = chat.workspaceCommandsSent.length;
-    const noExecChecks: Array<[string, Parameters<ReflexClassifier['classify']>[1] extends infer T ? (targets: T) => ReturnType<ReflexClassifier['classify']> : never, string]> = [
-      ['missing', async () => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true, target: null, terminalCommand: 'missing' }), 'missing'],
-      ['ambiguous', async () => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true, target: null, terminalCommand: 'ambiguous' }), 'ambiguous'],
-      ['unsupported', async () => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true, target: null, terminalCommand: 'unsupported' }), 'unsupported'],
-      ['confirmation-refused', async (targets) => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: true, wholeRequest: true, target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null }), 'refused'],
-      ['low-confidence-ambiguous', async (targets) => ({ addressed: true, intent: 'action', confidence: 0.5, needsConfirmation: false, wholeRequest: true, target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null }), 'ambiguous'],
+    const noExecChecks: Array<[string, Parameters<ReflexClassifier['classify']>[1] extends infer T ? (targets: T) => ReturnType<ReflexClassifier['classify']> : never, string, string | undefined]> = [
+      ['missing', async () => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true, target: null, terminalCommand: 'missing' }), 'not_found', 'missing'],
+      ['ambiguous', async () => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true, target: null, terminalCommand: 'ambiguous' }), 'needs_clarification', 'ambiguous'],
+      ['unsupported', async () => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true, target: null, terminalCommand: 'unsupported' }), 'unsupported', undefined],
+      ['confirmation-refused', async (targets) => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: true, wholeRequest: true, target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null }), 'refused', undefined],
+      ['low-confidence-ambiguous', async (targets) => ({ addressed: true, intent: 'action', confidence: 0.5, needsConfirmation: false, wholeRequest: true, target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null }), 'needs_clarification', 'ambiguous'],
     ];
-    for (const [label, fn, expectedStatus] of noExecChecks) {
+    for (const [label, fn, expectedStatus, expectedReason] of noExecChecks) {
       scripted = fn;
-      const ev = await chat.turn(`Terminal ${label}`);
-      expect(ev.find(({ name }) => name === 'delta')?.data, label).toEqual({ text: expect.any(String) });
-      expect(chat.logs.filter(({ msg }) => msg === 'chat.fast_path_turn').at(-1), label).toMatchObject({ terminalStatus: expectedStatus });
+      await chat.turn(`Terminal ${label}`);
+      expect(chat.controlResults.at(-1), label).toMatchObject({
+        outcome: 'ok',
+        result: expect.objectContaining({
+          ok: false,
+          status: expectedStatus,
+          ...(expectedReason ? { reason: expectedReason } : {}),
+          dispatched: false,
+        }),
+      });
     }
     expect(chat.frames).toHaveLength(beforeFrames);
     expect(chat.workspaceCommandsSent).toHaveLength(beforeWorkspace);
-    expect(chat.piInputs).toHaveLength(0);
 
-    // 4. Executed browser open refusal, unverified receipt & delivery failure -> terminal reply directly, 0 PI dispatches, 1 attempt.
-    for (const [openFailure, expectedStatus] of [['refused', 'refused'], ['unverified', 'unverified'], ['failed', 'failed']] as const) {
-      const failChat = await windowsChatApp({ openFailure });
-      const ev = await failChat.turn('Open YouTube');
-      expect(ev.find(({ name }) => name === 'delta')?.data, openFailure).toEqual({ text: expect.any(String) });
+    // 4. Executed browser open refusal, unverified receipt & delivery failure -> honest terminal status, 1 attempt.
+    for (const [openFailure, expectedOutcome] of [['refused', 'ok'], ['unverified', 'error'], ['failed', 'error']] as const) {
+      const failChat = await windowsChatApp({ openFailure, callControlWindows: true });
+      await failChat.turn('Open YouTube');
       expect(failChat.frames.filter(({ kind }) => kind === 'open'), openFailure).toHaveLength(1);
-      expect(failChat.piInputs, openFailure).toHaveLength(0);
-      expect(failChat.logs.filter(({ msg }) => msg === 'chat.fast_path_turn').at(-1), openFailure)
-        .toMatchObject({ terminalStatus: expectedStatus });
+      expect(failChat.piInputs, openFailure).toHaveLength(1);
+      expect(failChat.controlResults.at(-1), openFailure).toMatchObject({ outcome: expectedOutcome });
+      if (openFailure === 'refused') {
+        expect(failChat.controlResults.at(-1)).toMatchObject({ result: expect.objectContaining({ ok: false, status: 'refused' }) });
+      }
     }
 
-    // 5. Normal non-command + separately requested analysis -> PI dispatches increment by 1 each, 0 fast-path tool calls.
-    scripted = async () => ({ addressed: true, intent: 'question', confidence: 0.95, needsConfirmation: false, wholeRequest: true, target: null });
+    // 5. Normal non-command goes straight to PI with 0 Decision calls and 0 tool dispatches.
+    const decisionCountBeforeOrdinary = chat.order.filter((x) => x === 'decision').length;
+    invokeControl = false;
     await chat.turn('What is on my schedule?');
-    expect(chat.piInputs).toHaveLength(1);
-    scripted = async (targets) => ({
-      addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: false,
-      target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null,
-    });
-    await chat.turn('Open YouTube and analyze my watch habits');
-    expect(chat.piInputs).toHaveLength(2);
+    expect(chat.order.filter((x) => x === 'decision')).toHaveLength(decisionCountBeforeOrdinary);
     expect(chat.frames).toHaveLength(beforeFrames);
     expect(chat.workspaceCommandsSent).toHaveLength(beforeWorkspace);
   });
 
-  it('leaves a turn with a picture Dan chose to PI whole, without opening anything', async () => {
-    const chat = await windowsChatApp();
+  it('leaves a turn with a picture Dan chose to PI whole, with zero Decision calls and without opening anything', async () => {
+    const chat = await windowsChatApp({ callControlWindows: false });
     await chat.turn('Open YouTube', { extra: { screenContext: 'A shared picture of a playlist.' } });
-    expect(chat.order).toEqual(['decision', 'pi']);
+    expect(chat.order).toEqual(['pi']);
     expect(chat.frames).toEqual([]);
     expect(chat.piInputs).toHaveLength(1);
   });
 
-  it('hands the turn to PI with the receipt when Dan steers while the open runs, and logs that it did not end the turn', async () => {
-    const chat = await windowsChatApp({ holdOpen: true });
+  it('processes steering cleanly while PI runs control_windows without duplicating the open', async () => {
+    const chat = await windowsChatApp({
+      holdOpen: true,
+      callControlWindows: (input) => input.text === 'Open YouTube',
+    });
     const pending = chat.turn('Open YouTube');
     await vi.waitFor(() => expect(chat.frames).toHaveLength(1));
     expect((await chat.steer('and search for jazz')).statusCode).toBe(202);
     chat.releaseOpen();
     await pending;
-    // The open ran once; PI then answers the first message told what was done, and the added message after it.
-    expect(chat.order).toEqual(['decision', 'open', 'inspect', 'pi', 'pi']);
+    // The open ran once inside PI's explicit control_windows call; steering delivers the follow-up to PI with zero duplicate open.
+    expect(chat.order).toEqual(['pi', 'decision', 'open', 'inspect', 'pi']);
     expect(chat.frames.filter(({ kind }) => kind === 'open')).toHaveLength(1);
     expect(chat.piInputs.map(({ text }) => text)).toEqual(['Open YouTube', 'and search for jazz']);
-    expect(chat.piInputs[0]?.fastPathNote).toMatch(/^\[Already acted on for this message by the fast decision path.*Opened https:\/\/www\.youtube\.com\//u);
-    expect(chat.messages.some(({ text }) => text === 'Opened YouTube.')).toBe(false);
     expect(chat.logs.find(({ msg }) => msg === 'reflex.decision')).toMatchObject({ executed: true, replyReady: true });
-    expect(chat.logs.filter(({ msg }) => msg === 'chat.fast_path_turn')).toEqual([
-      expect.objectContaining({ channel: 'chat', outcome: 'superseded', totalMs: expect.any(Number) })]);
   });
 
-  it('tells the next PI turn of the same session, once, what a turn PI never saw opened', async () => {
-    let pickOpen = true;
+  it('tells the next PI turn of the same session, once, when a /steer fast-path stop answered without PI', async () => {
     const chat = await windowsChatApp({
+      callControlWindows: false,
       classify: async (_text, targets) => ({
-        addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
-        target: pickOpen ? targets.find(({ choice }) => choice === 'open_web_youtube') ?? null : null,
+        addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+        target: targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null,
       }),
     });
-    await chat.turn('Open YouTube');
-    const openedTab = chat.frames[0]!.tabId;
-    pickOpen = false;
+    const origin: WindowsTurnOrigin = { ownerId: chat.owner, clientId: chat.lease, surface: 'browser', tabId: chat.tabId, grant: chat.grant };
+    chat.broker.recordWindowsBrowserSnapshot(origin, chat.tabId, {
+      supportsContinuousScroll: true, snapshotId: 'snap-next-turn', url: 'https://www.youtube.com/',
+    });
+    chat.broker.recordWindowsBrowserScrollAct(origin, chat.tabId, {
+      mode: 'continuous', direction: 'down', scrollState: 'running',
+    });
+    // Record a fast-path answer for this session (matching /steer active scroll stop), then verify only the matching session hears it once.
+    const { rememberFastPathAnswer } = await import('./reflex.js');
+    rememberFastPathAnswer(chat.owner, 'chat', String(700 + chatSessions),
+      '[Dan\'s previous message in this conversation was answered by the fast decision path without you: Stopped scrolling.]');
     // Another session never hears of it.
     await chat.turn('Search for jazz there', { sessionId: '999' });
     await chat.turn('Search for jazz there');
     await chat.turn('Close it');
-    expect(chat.order).toEqual(['decision', 'open', 'inspect', 'decision', 'pi', 'decision', 'pi', 'decision', 'pi']);
+    expect(chat.order).toEqual(['pi', 'pi', 'pi']);
     expect(chat.piInputs.map(({ text }) => text)).toEqual(['Search for jazz there', 'Search for jazz there', 'Close it']);
     expect(chat.piInputs[0]?.fastPathNote).toBeUndefined();
-    expect(chat.piInputs[1]?.fastPathNote).toMatch(/^\[Dan's previous message in this conversation was answered by the fast decision path without you/u);
-    expect(chat.piInputs[1]?.fastPathNote).toContain('Opened https://www.youtube.com/');
-    expect(chat.piInputs[1]?.fastPathNote).toContain(`The page is in internal browser tab ${openedTab}.`);
-    expect(chat.piInputs[1]?.fastPathNote).toContain('Jarvis told Dan: "Opened YouTube."');
+    expect(chat.piInputs[1]?.fastPathNote).toContain('Stopped scrolling.');
     expect(chat.piInputs[2]?.fastPathNote).toBeUndefined();
-    // History is untouched: one stored reply for the open, and PI's answers.
-    expect(chat.messages.filter(({ role }) => role === 'jarvis').map(({ text }) => text))
-      .toEqual(['Opened YouTube.', 'PI answered.', 'PI answered.', 'PI answered.']);
-    expect(JSON.stringify(chat.logs).toLowerCase()).not.toContain('youtube');
   });
 
   it('handles model-driven browser completion, PI new-tab navigation state, single-action receipts, anti-duplicate click, and confirmed scroll-area contract (#2553)', async () => {
@@ -3539,25 +3636,42 @@ describe('the real Windows Chat turn for a web destination', () => {
     await expect(lockedRoot.run()).resolves.toMatchObject({ status: 'not_completed', acted: false, steps: 1 });
     expect((lockedRoot.sOps[1] as Extract<WindowsBrowserRequest, { kind: 'act' }>).input).not.toHaveProperty('elementIndex');
 
-    // 3h. Direct Chat Decision fast path (POST /conversation/sessions/:id/turns) executes root "Page" scroll area directly and passes fastPathNote to PI.
+    // 3h. Explicit PI control_windows on a bound shared Windows tab executes root "Page" scroll area once and returns confirmed receipt.
     const directScrollOps: WindowsBrowserRequest[] = [];
     const directSnapshotId = randomUUID();
     let directInspects = 0;
     const directTab = 'web-' + randomUUID();
     const directGrant = randomUUID();
     const directOwner = config.auth.ownerObjectId;
+    const directPiAuth = createPiAuth(config.auth.tenantId, 'C'.repeat(43));
     const directLogger = createLogger({ ...config, logLevel: 'info' } as typeof config, undefined, new Writable({
       write(_chunk, _encoding, done) { done(); },
     }));
     const directPiInputs: ConversationAgentInput[] = [];
+    const directControlResults: Array<Record<string, unknown>> = [];
+    let directDecisionCalls = 0;
     const directPiAgent: ConversationAgent = {
       async *stream(input) {
         directPiInputs.push(input);
+        const toolRes = await directApp.inject({
+          method: 'POST',
+          url: '/tools/control_windows',
+          headers: {
+            authorization: `Bearer ${directPiAuth.dispatch.token}`,
+            'x-jarvis-message-id': input.messageId,
+            'x-jarvis-pi': 'turn',
+            'content-type': 'application/json',
+          },
+          payload: { request: input.text },
+        });
+        directControlResults.push(toolRes.json() as Record<string, unknown>);
         yield 'Scrolled down.';
       },
     };
+    const directMessages: Array<{ id: string; sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null; at: Date }> = [];
     const directApp = buildApp(config, directLogger, {
       modules: [
+        coreModule,
         createConversationModule(),
         createBrowserAgentModule(createBrowserAgent(
           { decide: async () => ({ operation: 'scroll_down', targetIndex: 0, confidence: 0.96, completesGoal: true }) },
@@ -3567,20 +3681,29 @@ describe('the real Windows Chat turn for a web destination', () => {
       auth: async () => ({ objectId: directOwner, tenantId: config.auth.tenantId, displayName: 'Owner' }),
       conversationStore: {
         getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
-        addMessage: async (m: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null }) => ({ id: 'm-' + randomUUID(), ...m, at: new Date() }),
+        addMessage: async (m: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null }) => {
+          const message = { id: String(100_000 + (chatMessageIds += 1)), ...m, at: new Date() };
+          directMessages.push(message);
+          return message;
+        },
+        getHistory: async () => ({ messages: directMessages }),
         getDanMessagesAfter: async () => [],
         readRecentUserMessages: async () => [],
       } as unknown as ConversationStore,
       piAgent: directPiAgent,
+      piAuth: directPiAuth,
       reflexClassifier: {
-        classify: async (_text, targets) => ({
-          addressed: true,
-          intent: 'action',
-          confidence: 0.95,
-          needsConfirmation: false,
-          wholeRequest: true,
-          target: targets.find(({ choice }) => choice === 'browser_shared_page') ?? null,
-        }),
+        classify: async (_text, targets) => {
+          directDecisionCalls += 1;
+          return {
+            addressed: true,
+            intent: 'action',
+            confidence: 0.95,
+            needsConfirmation: false,
+            wholeRequest: true,
+            target: targets.find(({ choice }) => choice === 'browser_shared_page') ?? null,
+          };
+        },
       },
       toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
     });
@@ -3634,14 +3757,20 @@ describe('the real Windows Chat turn for a web destination', () => {
       },
     });
     expect(res.statusCode).toBe(200);
+    expect(directDecisionCalls).toBe(1);
+    expect(directPiInputs).toHaveLength(1);
     expect(directScrollOps.map((op) => op.kind)).toEqual(['inspect', 'act', 'inspect']);
     expect(directScrollOps[1]).toMatchObject({
       kind: 'act',
       tabId: directTab,
       input: { action: 'scroll', direction: 'down', elementIndex: 0, snapshotId: directSnapshotId },
     });
-    // Terminal fast-path: browser scroll completes directly on the fast path with 0 PI dispatches and a server-authored reply.
-    expect(directPiInputs).toHaveLength(0);
+    expect(directControlResults).toEqual([
+      expect.objectContaining({
+        outcome: 'ok',
+        result: expect.objectContaining({ ok: true, dispatched: true, message: 'Scrolled down.' }),
+      }),
+    ]);
     expect(res.body).toContain('Scrolled down.');
   });
 
@@ -7584,13 +7713,15 @@ describe('the real Windows Chat turn for a web destination', () => {
     }
   });
 
-  it('preserves safe-conversation restriction across Chat /steer passes and enforces it on unclassified v2 steered follow-ups while keeping stop fast path and v1 intact', async () => {
+  it('enforces safe-conversation restriction on degraded control_windows while keeping ordinary Chat /steer zero-classifier and active-scroll stop intact', async () => {
     const owner = randomUUID();
     const leaseV2 = randomUUID();
     const leaseV1 = randomUUID();
     const tabV2 = `web-${randomUUID()}`;
     const grantV2 = randomUUID();
+    const piAuth = createPiAuth('tenant-1', 'D'.repeat(43));
     let seq = 500000;
+    let classifierCalls = 0;
     const piInputs: Array<{
       input: ConversationAgentInput;
       blocked: string | undefined;
@@ -7614,6 +7745,7 @@ describe('the real Windows Chat turn for a web destination', () => {
     };
     const app = buildApp(routeConfig, createLogger({ ...routeConfig, logLevel: 'silent' } as unknown as typeof routeConfig), {
       auth: async () => ({ objectId: owner, tenantId: 'tenant-1', displayName: 'Dan' }),
+      piAuth,
       conversationStore: {
         getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
         listRecentMessages: async () => [],
@@ -7650,6 +7782,19 @@ describe('the real Windows Chat turn for a web destination', () => {
       ],
       piAgent: {
         async *stream(input) {
+          if (input.text.includes('timeout')) {
+            await app.inject({
+              method: 'POST',
+              url: '/tools/control_windows',
+              headers: {
+                authorization: `Bearer ${piAuth.dispatch.token}`,
+                'x-jarvis-message-id': input.messageId,
+                'x-jarvis-pi': 'turn',
+                'content-type': 'application/json',
+              },
+              payload: { request: input.text },
+            });
+          }
           const blocked = isWindowsActionsBlockedForMessage(owner, input.messageId);
           const probe = await app.inject({
             method: 'POST',
@@ -7672,6 +7817,7 @@ describe('the real Windows Chat turn for a web destination', () => {
       reflexClassifier: createJevReflexClassifier(
         async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
         async (_url, init) => {
+          classifierCalls += 1;
           const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
             state?: { text?: string };
             questions?: Record<string, { type: string; criteria?: Record<string, string> }>;
@@ -7752,7 +7898,7 @@ describe('the real Windows Chat turn for a web destination', () => {
         expect(outcome, label).toBe('started');
       };
 
-      // Case A: Blocked v2 M1 (pre-dispatch failure) -> steered M2 remains restricted while steered M3 explicit stop fast path still fires.
+      // Case A: PI calls control_windows on v2 M1 -> 404 triggers safe-conversation restriction on M1; steered M3 explicit stop fast path still fires.
       const v2Origin: WindowsTurnOrigin = { ownerId: owner, clientId: leaseV2, surface: 'browser', tabId: tabV2, grant: grantV2 };
       app.workspaceCommands.recordWindowsBrowserSnapshot(v2Origin, tabV2, {
         supportsContinuousScroll: true,
@@ -7792,18 +7938,14 @@ describe('the real Windows Chat turn for a web destination', () => {
       const turnARes = await turnAPromise;
       expect(turnARes.statusCode).toBe(200);
       expect(turnARes.body).toContain('Stopped scrolling.');
-      // M1 and M2 ran restricted; M3 stopped via explicit stop fast path without calling PI.
+      // M1 was restricted after control_windows degraded; M3 stopped via targeted active-scroll stop fast path without calling PI.
       expect(piInputs).toHaveLength(2);
-      for (const pass of piInputs) {
-        expect(pass.blocked).toBeTruthy();
-        expect(pass.folioOpenOutcome).toBe('refused');
-        expect(pass.input.windowsSurface).toBeUndefined();
-        expect(pass.input.windowsScreen).toBeUndefined();
-        expect(pass.input.windowsTabShared).toBeUndefined();
-        expect(isWindowsActionsBlockedForMessage(owner, pass.input.messageId)).toBeUndefined();
-      }
+      expect(piInputs[0]?.blocked).toBeTruthy();
+      expect(piInputs[0]?.folioOpenOutcome).toBe('refused');
+      expect(isWindowsActionsBlockedForMessage(owner, piInputs[0]!.input.messageId)).toBeUndefined();
 
-      // Case B: Unblocked v2 M1 (non-shared-tab sharedScreenContext skipped classifier) -> unclassified steered M2 & M3 are restricted and cleaned up.
+      // Case B: Ordinary v2 Chat turn + steered follow-ups (with no active continuous scroll) make 0 classifier calls and stay unblocked.
+      const callsBeforeB = classifierCalls;
       piInputs.length = 0;
       m1Started = new Promise<void>((r) => { m1StartedResolve = r; });
       m1Gate = new Promise<void>((r) => { releaseM1 = r; });
@@ -7833,17 +7975,16 @@ describe('the real Windows Chat turn for a web destination', () => {
       releaseM1?.();
       const turnBRes = await turnBPromise;
       expect(turnBRes.statusCode).toBe(200);
+      expect(classifierCalls).toBe(callsBeforeB);
       expect(piInputs).toHaveLength(3);
       for (const pass of piInputs.slice(1)) {
-        expect(pass.blocked).toBe('unclassified_steered_followup');
-        expect(pass.folioOpenOutcome).toBe('refused');
-        expect(pass.input.windowsSurface).toBeUndefined();
-        expect(pass.input.windowsScreen).toBeUndefined();
-        expect(pass.input.windowsTabShared).toBeUndefined();
-        expect(isWindowsActionsBlockedForMessage(owner, pass.input.messageId)).toBeUndefined();
+        expect(pass.blocked).toBeUndefined();
+        expect(pass.folioOpenOutcome).toBe('ok');
+        expect(pass.input.windowsSurface).toBe('browser');
       }
 
-      // Case C: v1 Windows turn keeps ordinary steering behavior unblocked.
+      // Case C: v1 Windows turn keeps ordinary steering behavior unblocked with 0 classifier calls.
+      const callsBeforeC = classifierCalls;
       disconnectV2Browser();
       connV2.close();
       connV1 = app.workspaceCommands.connect(owner, () => true, false, leaseV1);
@@ -7873,6 +8014,7 @@ describe('the real Windows Chat turn for a web destination', () => {
       })).statusCode).toBe(202);
       releaseM1?.();
       expect((await turnCPromise).statusCode).toBe(200);
+      expect(classifierCalls).toBe(callsBeforeC);
       expect(piInputs).toHaveLength(2);
       expect(piInputs[1]?.blocked).toBeUndefined();
       expect(piInputs[1]?.folioOpenOutcome).toBe('ok');

@@ -177,11 +177,12 @@ export function safeHistoricalLogFields(input: Record<string, unknown>): Record<
     (typeof value === 'string' && categories.has(key))));
 }
 
-/** How a Windows internal-browser frame ended: sent or not, a receipt, its fixed not-performed reason, or no receipt. */
+/** How a Windows internal-browser frame ended: sent or not, a receipt, its fixed client reason, or no receipt. */
 const windowsBrowserOutcomes = new Set([
-  'ok', 'failed', 'unsent', 'timeout', 'cancelled', 'revoked', 'disconnected',
+  'ok', 'failed', 'unsent', 'timeout', 'cancelled', 'client_cancelled', 'revoked', 'disconnected',
   'sharing_ended', 'widget_mode', 'tab_limit', 'pane_unavailable', 'tab_unavailable', 'invalid_address',
   'action_unavailable', 'tab_exists', 'page_changed', 'confirmation_required', 'covered', 'blocked',
+  'expired', 'load_failed', 'superseded',
 ]);
 
 /** Tries one budget check run used (#2518); the monitor stops at four. */

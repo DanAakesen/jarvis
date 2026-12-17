@@ -595,9 +595,11 @@ describe('the PI fallback of a Windows turn sees the originating screen and may 
       getDanMessagesAfter: async () => [],
       readRecentUserMessages: async () => [],
     };
+    let classifierCalls = 0;
     let decisionChoice: ((targets: readonly { choice: string; arguments: Readonly<Record<string, unknown>> }[]) => string | undefined) | undefined;
     const classifier = {
       classify: async (_text: string, targets: readonly { choice: string; arguments: Readonly<Record<string, unknown>> }[]) => {
+        classifierCalls += 1;
         const picked = decisionChoice?.(targets);
         const match = picked ? targets.find(({ choice }) => choice === picked) ?? null : null;
         return match
@@ -605,15 +607,19 @@ describe('the PI fallback of a Windows turn sees the originating screen and may 
           : { addressed: true, intent: 'action' as const, confidence: 0.4, needsConfirmation: false, wholeRequest: true, target: null };
       },
     };
-    // What PI does in each turn: the workspace_command calls it makes through the real tool route, as its own calls.
-    let plan: Array<Record<string, unknown>> = [];
+    // What PI does in each turn: explicit tool calls through the real tool route, as its own calls.
+    let plan: Array<{ tool?: string; payload: Record<string, unknown> }> = [];
     const results: unknown[] = [];
     const piInputs: Array<{ text: string; windowsScreen?: string; fastPathNote?: string; messageId: string }> = [];
     const piAgent = {
       async *stream(input: { text: string; windowsScreen?: string; fastPathNote?: string; messageId: string }) {
         piInputs.push(input);
-        for (const payload of plan) {
-          const response = await app.inject({ method: 'POST', url: '/tools/workspace_command', payload: { commandId: randomUUID(), ...payload },
+        for (const step of plan) {
+          const toolName = step.tool ?? 'workspace_command';
+          const payload = toolName === 'workspace_command'
+            ? { commandId: randomUUID(), ...step.payload }
+            : step.payload;
+          const response = await app.inject({ method: 'POST', url: `/tools/${toolName}`, payload,
             headers: { authorization: `Bearer ${piAuth.dispatch.token}`, 'x-jarvis-message-id': input.messageId, 'x-jarvis-pi': 'turn', 'content-type': 'application/json' } });
           results.push(response.json());
         }
@@ -678,14 +684,15 @@ describe('the PI fallback of a Windows turn sees the originating screen and may 
       return piInputs.at(-1)!;
     };
     try {
-      // PI fallback: late rail controls #16 (full Chat) and #17 (Search), Edit Home/Steps picker select, and visible note open all work.
+      // PI direct calls: late rail controls #16 (full Chat) and #17 (Search), Edit Home/Steps picker select, and visible note open all work with 0 blanket Decision calls.
       plan = [
-        { operation: 'control', revision: 'r-notes', ref: 'rail-chat', action: 'select' },
-        { operation: 'control', revision: 'r-notes', ref: 'rail-search', action: 'select' },
-        { operation: 'control', revision: 'r-notes', ref: 'steps-picker', action: 'select' },
-        { operation: 'control', revision: 'r-notes', ref: 'note-2', action: 'open' },
+        { payload: { operation: 'control', revision: 'r-notes', ref: 'rail-chat', action: 'select' } },
+        { payload: { operation: 'control', revision: 'r-notes', ref: 'rail-search', action: 'select' } },
+        { payload: { operation: 'control', revision: 'r-notes', ref: 'steps-picker', action: 'select' } },
+        { payload: { operation: 'control', revision: 'r-notes', ref: 'note-2', action: 'open' } },
       ];
       const piTurn = await turn('Open the note below that');
+      expect(classifierCalls).toBe(0);
       expect(piTurn.windowsScreen).toContain('shows its notes screen now');
       expect(piTurn.windowsScreen).toContain('16. "Go to full Chat page in Jarvis" ref=rail-chat actions=select');
       expect(piTurn.windowsScreen).toContain('17. "Go to Search page in Jarvis" ref=rail-search actions=select');
@@ -700,48 +707,50 @@ describe('the PI fallback of a Windows turn sees the originating screen and may 
         expect.objectContaining({ outcome: 'ok', result: expect.objectContaining({ applied: true, ref: 'note-2', action: 'open' }) }),
       ]);
 
-      // Describe-only turn: PI receives Edit Home / Steps picker & draft choices and sends zero workspace commands.
+      // Describe-only turn: PI receives Edit Home / Steps picker & draft choices with 0 Decision calls and 0 workspace commands.
       const beforeDescribe = commands.length;
       plan = [];
       const describeTurn = await turn('What choices are in the Steps picker?');
+      expect(classifierCalls).toBe(0);
       expect(describeTurn.windowsScreen).toContain('"Edit Home" ref=edit-home actions=select');
       expect(describeTurn.windowsScreen).toContain('"Steps" ref=steps-picker actions=select');
       expect(describeTurn.windowsScreen).toContain('"Draft: Evening summary" ref=draft-brief actions=select');
       expect(commands.length).toBe(beforeDescribe);
 
-      // Decision fast path runs note-2 open directly and ends the turn with 0 PI dispatches.
+      // Explicit PI control_windows tool runs Decision once, dispatches note-2 open once, and deduplicates a follow-up workspace_command replay on the same turn.
       const beforeFastPath = commands.length;
-      const beforePi = piInputs.length;
+      const beforeFastPathClassifier = classifierCalls;
       decisionChoice = (targets) => targets.find(({ arguments: args }) =>
         args.operation === 'control' && args.ref === 'note-2' && args.action === 'open')?.choice;
-      plan = [{ operation: 'control', revision: 'r-notes', ref: 'note-2', action: 'open' }];
-      const fastPathResponse = await app.inject({
-        method: 'POST', url: '/conversation/sessions/1/turns',
-        headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
-        payload: { text: 'Open the note below that', windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' } },
-      });
+      plan = [
+        { tool: 'control_windows', payload: { request: 'Open the note below that' } },
+        { tool: 'workspace_command', payload: { operation: 'control', revision: 'r-notes', ref: 'note-2', action: 'open' } },
+      ];
+      await turn('Open the note below that');
       decisionChoice = undefined;
-      expect(fastPathResponse.statusCode).toBe(200);
-      expect(fastPathResponse.body).toContain('Opened Note · Shopping list.');
-      expect(piInputs).toHaveLength(beforePi);
+      expect(classifierCalls - beforeFastPathClassifier).toBe(1);
+      expect(results.slice(-2)).toEqual([
+        expect.objectContaining({ outcome: 'ok', result: expect.objectContaining({ ok: true, dispatched: true, message: 'Opened Note · Shopping list.' }) }),
+        expect.objectContaining({ outcome: 'ok', result: expect.objectContaining({ applied: true, ref: 'note-2', action: 'open' }) }),
+      ]);
       expect(commands.slice(beforeFastPath)).toEqual([
         expect.objectContaining({ operation: 'control', revision: 'r-notes', ref: 'note-2', action: 'open' }),
       ]);
 
-      // Terminal fast-path failure/refusal: when the app refuses a visible control, fast path finishes with a clear terminal
-      // reply and 0 PI dispatches (no retry, no substitute).
+      // Terminal control_windows refusal: when the app refuses a visible control, control_windows returns a clear terminal
+      // refusal with 1 Decision call and 1 command dispatch (no retry, no substitute).
       const beforeRefusal = commands.length;
+      const beforeRefusalClassifier = classifierCalls;
       decisionChoice = (targets) => targets.find(({ arguments: args }) =>
         args.operation === 'control' && args.ref === 'rail-proactive' && args.action === 'select')?.choice;
-      const refusedResponse = await app.inject({
-        method: 'POST', url: '/conversation/sessions/1/turns',
-        headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
-        payload: { text: 'Open Proactive', windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' } },
-      });
+      plan = [{ tool: 'control_windows', payload: { request: 'Open Proactive' } }];
+      await turn('Open Proactive');
       decisionChoice = undefined;
-      expect(refusedResponse.statusCode).toBe(200);
-      expect(refusedResponse.body).toContain('The workspace could not apply the command.');
-      expect(piInputs).toHaveLength(beforePi);
+      expect(classifierCalls - beforeRefusalClassifier).toBe(1);
+      expect(results.at(-1)).toMatchObject({
+        outcome: 'ok',
+        result: { ok: false, status: 'refused', message: 'The workspace could not apply the command.' },
+      });
       expect(commands.slice(beforeRefusal)).toEqual([
         expect.objectContaining({ operation: 'control', revision: 'r-notes', ref: 'rail-proactive', action: 'select' }),
       ]);
@@ -750,13 +759,13 @@ describe('the PI fallback of a Windows turn sees the originating screen and may 
       broker.updateSnapshot(ownerId, connection.sessionId, snapshotWithRecent('tasks', 'notes', mixedTargets), clientId);
       const sent = commands.length;
       plan = [
-        { operation: 'control', revision: 'r-tasks', ref: 'rail-proactive', action: 'select' },
-        { operation: 'control', revision: 'r-tasks', ref: 'rec-resume', action: 'resume' },
-        { operation: 'control', revision: 'r-tasks', ref: 'rec-open', action: 'open' },
-        { operation: 'control', revision: 'r-tasks', ref: 'rail-search', action: 'open' },
-        { operation: 'control', revision: 'r-tasks', ref: 'note-2', action: 'select' },
-        { operation: 'control', revision: 'r-notes', ref: 'rail-tasks', action: 'select' },
-        { operation: 'control', revision: 'r-health', ref: 'evil', action: 'select' },
+        { payload: { operation: 'control', revision: 'r-tasks', ref: 'rail-proactive', action: 'select' } },
+        { payload: { operation: 'control', revision: 'r-tasks', ref: 'rec-resume', action: 'resume' } },
+        { payload: { operation: 'control', revision: 'r-tasks', ref: 'rec-open', action: 'open' } },
+        { payload: { operation: 'control', revision: 'r-tasks', ref: 'rail-search', action: 'open' } },
+        { payload: { operation: 'control', revision: 'r-tasks', ref: 'note-2', action: 'select' } },
+        { payload: { operation: 'control', revision: 'r-notes', ref: 'rail-tasks', action: 'select' } },
+        { payload: { operation: 'control', revision: 'r-health', ref: 'evil', action: 'select' } },
       ];
       const negativeTurn = await turn('Try invalid controls');
       expect(negativeTurn.windowsScreen).toContain('shows its tasks screen now');
@@ -777,7 +786,7 @@ describe('the PI fallback of a Windows turn sees the originating screen and may 
 
       // On Calendar (legacy view "daily") Windows navigation to daily is the Calendar page; navigate names the page opened.
       broker.updateSnapshot(ownerId, connection.sessionId, snapshotOf('calendar', 'daily', rail), clientId);
-      plan = [{ operation: 'navigate', page: 'daily' }];
+      plan = [{ payload: { operation: 'navigate', page: 'daily' } }];
       const calendar = await turn('Open Calendar');
       expect(calendar.windowsScreen).toContain('shows its calendar screen now');
       expect(results.at(-1)).toMatchObject({ outcome: 'ok', result: { applied: true, page: 'daily', opened: 'the Calendar page' } });
