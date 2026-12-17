@@ -60,7 +60,8 @@ final class JarvisDeploymentOptionsTests: XCTestCase {
         XCTAssertFalse(deployment.isSucceeded)
         XCTAssertTrue(deployment.editableFieldSet.isEmpty)
 
-        let request = try XCTUnwrap(await transport.recordedRequests().first)
+        let requests = await transport.recordedRequests()
+        let request = try XCTUnwrap(requests.first)
         XCTAssertEqual(request.url.path, "/api/models/deployment-options")
         let query = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         XCTAssertEqual(query.first(where: { $0.name == "model" })?.value, "gpt-5.4")
@@ -146,7 +147,8 @@ final class JarvisDeploymentOptionsTests: XCTestCase {
             XCTFail("Unadvertised field must fail")
         } catch JarvisSettingsClientError.invalidRequest {}
 
-        XCTAssertEqual(await transport.recordedRequests().count, 0)
+        let rejectedRequests = await transport.recordedRequests()
+        XCTAssertTrue(rejectedRequests.isEmpty)
 
         let result = try await api.updateDeployment(
             named: "gpt-5.4",

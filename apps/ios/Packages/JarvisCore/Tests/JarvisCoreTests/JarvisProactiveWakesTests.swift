@@ -587,7 +587,7 @@ final class JarvisProactiveWakesTests: XCTestCase {
             sleep: { _ in }
         )
 
-        await model.loadInitial(force: true)
+        await model.load(force: true)
         XCTAssertEqual(model.monthlyBudgetMaxDkk, 1000)
         XCTAssertEqual(model.displayedBudgetText, "50")
 
@@ -609,7 +609,7 @@ final class JarvisProactiveWakesTests: XCTestCase {
         await server.setServerConfig(
             makeConfig(revision: rev2, monthlyBudgetDkk: 80, monthlyBudgetMaxDkk: 1000, enabledSources: [.mail])
         )
-        await model.loadInitial(force: true)
+        await model.load(force: true)
         XCTAssertTrue(model.isBudgetStale)
         XCTAssertFalse(model.canCommitStagedBudget)
         XCTAssertEqual(model.commitStagedBudget(), .staleRevision)
@@ -651,7 +651,7 @@ final class JarvisProactiveWakesTests: XCTestCase {
             saveSettings: { try await legacyServer.save($0) },
             sleep: { _ in }
         )
-        await legacyModel.loadInitial(force: true)
+        await legacyModel.load(force: true)
         XCTAssertEqual(legacyModel.monthlyBudgetMaxDkk, 100)
         legacyModel.stageBudgetText("101")
         XCTAssertEqual(legacyModel.commitStagedBudget(), .invalid)
@@ -666,7 +666,7 @@ final class JarvisProactiveWakesTests: XCTestCase {
             saveSettings: { try await zeroServer.save($0) },
             sleep: { _ in }
         )
-        await zeroModel.loadInitial(force: true)
+        await zeroModel.load(force: true)
         XCTAssertEqual(zeroModel.monthlyBudgetMaxDkk, 0)
         zeroModel.stageBudgetText("1")
         XCTAssertEqual(zeroModel.commitStagedBudget(), .invalid)
