@@ -38,6 +38,8 @@ export {
   isProactiveBriefingTimes,
   isProactiveDigestTimes,
   xDailyPostCapBounds,
+  proactiveDailyLimitBounds,
+  urgentSpacingBypassReasons,
   jarvisQuietReasons,
   isJarvisQuietReason,
   reminderCancelScopes,

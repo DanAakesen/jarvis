@@ -24,7 +24,7 @@ import {
 } from '../../proactive/time.js';
 import type { ProactiveSchedule } from '../../proactive/types.js';
 import { sourceIds, type FindingsStoredContext, type SourceId } from '../../proactive/types.js';
-import { proactiveSettingsRevision } from '../../proactive/preferences.js';
+import { effectiveDailyXWatchChecksLimit, proactiveSettingsRevision } from '../../proactive/preferences.js';
 import { PI_WAKE_PREFLIGHT_DKK, piCostDkk, type PiUsage } from '../pricing.js';
 import type { PiBrainRun } from '../turns.js';
 import { hasCredentialMarker } from '../../core/memory-policy.js';
@@ -47,6 +47,7 @@ import {
   MIN_WAKE_GAP_MS,
   canForceXWatchPromptWake,
   createPiBackgroundSlotService,
+  evaluateUrgentSpacingBypass,
   type PiBackgroundSlotService,
 } from '../activation-slots.js';
 
@@ -1112,7 +1113,10 @@ export function createBrain(options: BrainOptions) {
     const persistedLastWakeAt = slotStatus.lastAt === null ? 0 : Date.parse(slotStatus.lastAt);
     lastWakeAt = Math.max(lastWakeAt, persistedLastWakeAt);
     const sinceLast = current.getTime() - lastWakeAt;
-    if (lastWakeAt > 0 && sinceLast < MIN_WAKE_GAP_MS) {
+    const preClaimUrgentBypass = lastWakeAt > 0 && sinceLast < MIN_WAKE_GAP_MS
+      ? evaluateUrgentSpacingBypass(waking, current, settings)
+      : null;
+    if (lastWakeAt > 0 && sinceLast < MIN_WAKE_GAP_MS && !preClaimUrgentBypass) {
       wake(new Date(lastWakeAt + MIN_WAKE_GAP_MS));
       return result('spaced');
     }
@@ -1127,7 +1131,9 @@ export function createBrain(options: BrainOptions) {
       await notifyBudget('exhausted', spent, budgetLimit, signal);
       return result('budget_exhausted');
     }
-    const xWatchPromptAllowed = canForceXWatchPromptWake(slotStatus, current, settings.schedule);
+    const xWatchPromptAllowed = canForceXWatchPromptWake(
+      slotStatus, current, settings.schedule, effectiveDailyXWatchChecksLimit(settings),
+    );
     // Only background events woke PI. Prompt X watch matches may bypass today's daily allowance while within their bounded daily
     // allowance, above the daily turn reserve, and outside the pre-morning-wake spacing window. Once that allowance or
     // reserve is hit, X-watch-only wakes wait like ordinary background events for the next owner wake or scheduled look.
@@ -1207,6 +1213,7 @@ export function createBrain(options: BrainOptions) {
       ? sourceNames[0]!
       // Woken by nothing but a due watch: the ledger says so, since a watch look is not a ledger kind of its own.
       : sourceNames.length === 0 && extra.due.length > 0 ? 'watch' : 'mixed';
+    const urgentSpacingBypass = evaluateUrgentSpacingBypass(wokenBy, current, settings);
     // Counted before the call, so a failing or crashing wake still uses up the combined daily allowance.
     const reservation = await slots.reserve({
       runId,
@@ -1215,6 +1222,7 @@ export function createBrain(options: BrainOptions) {
       allowQuiet: !digestOnly,
       ...(backgroundOnly ? { backgroundOnly } : {}),
       ...(xWatchPromptWake ? { xWatchPromptWake: true } : {}),
+      ...(urgentSpacingBypass ? { urgentSpacingBypass: { key: urgentSpacingBypass.key, reason: urgentSpacingBypass.reason } } : {}),
       ...(digest ? { digestWindow: digest } : {}),
       policyRevision: proactiveSettingsRevision(settings),
       worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
@@ -1240,6 +1248,13 @@ export function createBrain(options: BrainOptions) {
       await queue.retryLater(survivors.map(({ id }) => id), retryAt, 'deferred');
       wake(retryAt);
       return result(reservation.reason, claimed.length);
+    }
+    if (reservation.urgentSpacingBypassed) {
+      log('info', {
+        reason: 'urgent_spacing_bypass',
+        bypassReason: reservation.urgentSpacingBypassed,
+        events: survivors.length,
+      });
     }
     lastWakeAt = current.getTime();
     const reservationMonth = monthKey(reservation.reservedAt);

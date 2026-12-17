@@ -183,7 +183,7 @@ import { NUDGE_STYLE_KEY } from './inbox/ops.js';
 import { createInboxOpsStore } from './database/inbox-ops-store.js';
 import { estimateCost } from './proactive/budget.js';
 import { dayKey, monthKey } from './proactive/time.js';
-import { proactiveSettingsRevision } from './proactive/preferences.js';
+import { effectiveDailyOutreachLimit, proactiveSettingsRevision } from './proactive/preferences.js';
 import { createInboxCapture } from './inbox/capture.js';
 import type { FoundryModelUsage } from './core/usage.js';
 import { createInboxNudgePass } from './inbox/nudge.js';
@@ -1383,6 +1383,9 @@ try {
       pushEnabled: notifyReply !== undefined,
       push: (message, signal) => replyNotificationWorker?.deliverMessage?.(message.messageId, signal) ?? notifyReply?.(message),
       announce: () => announceSharedMessage(), now: () => new Date(),
+      ...(proactiveStore ? {
+        dailyOutreachLimit: async () => effectiveDailyOutreachLimit(await proactiveStore.settings.read()),
+      } : {}),
     }) : undefined;
   const brainComms = piGateway && piStore && piArea ? chatDelivery : undefined;
   // Standing watches: private free-text operational records, woken by the same ticker, listed and stopped from chat.
@@ -2427,6 +2430,9 @@ try {
     ...(xStatus ? { xStatus } : {}),
     ...(xDailyPosts ? { xDailyPosts } : {}),
     ...(xPosts ? { xReadsOnDay: (day: string) => xPosts.readsOnDay(day) } : {}),
+    ...(conversationStore?.countProactiveMessagesSince ? {
+      outreachSentToday: (dayStart: Date) => conversationStore.countProactiveMessagesSince!(config.auth.ownerObjectId, dayStart),
+    } : {}),
     ...(piSituationService ? { situation: piSituationService } : {}),
     ...(brainControl ? { background: brainControl } : {}),
     ...(inboxNudgeHook ? { reviewInbox: inboxNudgeHook } : {}),

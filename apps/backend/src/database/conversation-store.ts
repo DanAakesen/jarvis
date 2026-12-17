@@ -810,6 +810,17 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       }
     },
 
+    async countProactiveMessagesSince(ownerObjectId, dayStart) {
+      const result = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, ownerObjectId)
+        .input('dayStart', sql.DateTime2, dayStart)
+        .query<{ sent_today: number }>(`SELECT COUNT(CASE WHEN run_id NOT LIKE N'azure-cost:%' AND run_id NOT LIKE N'tibo-reset:%'
+            AND run_id NOT LIKE N'legacy-tasks:%' AND action_receipt = 0 THEN 1 END) AS sent_today
+          FROM dbo.pi_message
+          WHERE owner_object_id = @owner AND at >= @dayStart;`);
+      return Number(result.recordset[0]?.sent_today ?? 0);
+    },
+
     async setVisualContext({ sessionId, messageId, visualContext }) {
       const metadata = messageMetadata({ sessionId, role: 'dan', text: '', model: null, visualContext });
       const result = await pool.request()

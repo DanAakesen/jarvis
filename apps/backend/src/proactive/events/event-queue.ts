@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { UrgentSpacingBypassReason } from '@jarvis/contracts';
 import {
   compareEventsForClaim, EVENT_DETAIL_MAX_BYTES, EVENT_KIND_PATTERN, EVENT_SOURCE_PATTERN, EVENT_SUMMARY_MAX,
   isOwnerEvent, isPromptXWatchEvent,
@@ -257,6 +258,14 @@ export interface EventBatchReserveInput {
   readonly xWatchPromptWake?: boolean;
   readonly xWatchPromptLimit?: number;
   readonly xWatchTurnReserve?: number;
+  /**
+   * Server-verified urgent development allowed to bypass the 10-minute wake spacing rule at most once per unique
+   * development key. Never relaxes paused, policy revision, digest, daily turn, daily budget, X watch, or monthly spend caps.
+   */
+  readonly urgentSpacingBypass?: {
+    readonly key: string;
+    readonly reason: UrgentSpacingBypassReason;
+  };
   readonly allowQuiet: boolean;
   readonly minimumGapMs: number;
   readonly expectedPolicyRevision: string;
@@ -278,6 +287,7 @@ export interface EventBatchReserveResult {
   readonly allowed: boolean;
   readonly reason?: 'paused' | 'quiet_hours' | 'spaced' | 'daily_cap' | 'daily_budget' | 'policy_changed' | 'budget_exhausted'
     | 'digest_reserved';
+  readonly urgentSpacingBypassed?: UrgentSpacingBypassReason;
   readonly status: {
     readonly used: number;
     readonly allowed: number;
@@ -324,6 +334,7 @@ export interface EventQueueStore extends PriorityQueueStore {
   /** Event batches since `since` that handled a prompt X watch match without an owner-class event. */
   xWatchPromptBatchesSince(since: Date): Promise<number>;
   lastBatch(): Promise<EventBatchReservation | null>;
+  lastUrgentSpacingBypass?(): Promise<{ readonly at: Date; readonly reason: UrgentSpacingBypassReason } | null>;
   recovery(now: Date): Promise<{
     readonly pending: number;
     readonly leased: number;
@@ -429,6 +440,8 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
   const batches: EventBatchReservation[] = [];
   const batchIds = new Map<string, EventBatchReservation>();
   const digestWindows = new Set<string>();
+  const usedUrgentBypassKeys = new Set<string>();
+  let latestUrgentBypass: { at: Date; reason: UrgentSpacingBypassReason } | null = null;
   const reservedDkk = new Map<string, { amount: number; month: string }>();
   let continuationReservationInFlight = false;
   const view = (row: MemoryRow): QueuedEvent => ({
@@ -697,7 +710,11 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
         return denied('digest_reserved');
       }
       if (used >= input.fallbackAllowed) return denied('daily_cap');
-      if (last && at.getTime() - last.at.getTime() < input.minimumGapMs) return denied('spaced');
+      const isSpaced = last !== null && at.getTime() - last.at.getTime() < input.minimumGapMs;
+      const applyUrgentBypass = isSpaced &&
+        input.urgentSpacingBypass !== undefined &&
+        !usedUrgentBypassKeys.has(input.urgentSpacingBypass.key);
+      if (isSpaced && !applyUrgentBypass) return denied('spaced');
       if (input.backgroundOnly && input.fallbackBudgetDkk !== undefined && input.fallbackDayTotals &&
           dayBudget(input.fallbackBudgetDkk, await input.fallbackDayTotals(monthKey(at), dayStart), at).spent) {
         return denied('daily_budget');
@@ -729,8 +746,13 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       batchIds.set(input.batchId, reservation);
       reservedDkk.set(input.batchId, { amount: input.worstCaseDkk, month: monthKey(at) });
       if (input.digestWindow) digestWindows.add(input.digestWindow);
+      if (applyUrgentBypass && input.urgentSpacingBypass) {
+        usedUrgentBypassKeys.add(input.urgentSpacingBypass.key);
+        latestUrgentBypass = { at: new Date(at), reason: input.urgentSpacingBypass.reason };
+      }
       return {
         allowed: true,
+        ...(applyUrgentBypass && input.urgentSpacingBypass ? { urgentSpacingBypassed: input.urgentSpacingBypass.reason } : {}),
         status: {
           used: used + 1,
           allowed: input.fallbackAllowed,
@@ -758,6 +780,9 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       if (batches.length === 0) return null;
       const value = batches.reduce((latest, entry) => entry.at > latest.at ? entry : latest);
       return { ...value, at: new Date(value.at) };
+    },
+    async lastUrgentSpacingBypass() {
+      return latestUrgentBypass ? { at: new Date(latestUrgentBypass.at), reason: latestUrgentBypass.reason } : null;
     },
     async recovery(now) {
       const open = [...rows.values()].filter((row) => row.processedAt === null);

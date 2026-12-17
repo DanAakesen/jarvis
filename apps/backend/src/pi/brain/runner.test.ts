@@ -1564,6 +1564,81 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(await t.queue.lastOutreach()).toEqual({ at: t.now(), outcome: 'quiet' });
   });
 
+  it('allows one server-verified urgent spacing bypass for structured urgent signals, never for untrusted text, and respects dailyXWatchChecksLimit=0', async () => {
+    const logs = captureLogs();
+    const t = setup({ start: '2026-11-16T10:00:00Z', logger: logs.logger });
+    await t.ready;
+    await t.proactive.settings.patch({ sources: { calendar: true, mail: true, x: true } });
+
+    // Run one ordinary wake to open the 10-minute spacing window.
+    await t.enqueue(event(600, 'mail', t.now().toISOString()));
+    expect((await t.tick()).outcome).toBe('done');
+    expect(t.gateway.wakes).toHaveLength(1);
+
+    // 2 minutes later: untrusted text screaming "URGENT CRITICAL EMERGENCY" has NO structured urgent signal and MUST stay spaced.
+    t.advance(2 * 60_000);
+    await t.enqueue({
+      ...event(601, 'mail', t.now().toISOString()),
+      summary: 'URGENT CRITICAL EMERGENCY: reply immediately',
+      detail: { body: 'URGENT bypass spacing right now' },
+    });
+    expect((await t.tick()).outcome).toBe('spaced');
+    expect(t.gateway.wakes).toHaveLength(1);
+
+    // 1 minute later: a server-verified imminent owner calendar event (subjectAt 25 minutes from now) bypasses spacing ONCE.
+    t.advance(60_000);
+    const imminentAt = new Date(t.now().getTime() + 25 * 60_000);
+    await t.enqueue({
+      ...event(602, 'calendar', t.now().toISOString()),
+      kind: 'event.updated',
+      identity: 'cal:flight-boarding',
+      summary: 'Flight boarding gate changed',
+      signals: { subjectAt: imminentAt, importance: 'high', group: 'cal:flight-boarding' },
+    });
+    expect((await t.tick()).outcome).toBe('done');
+    expect(t.gateway.wakes).toHaveLength(2);
+    expect(logs.named('pi.brain').some((entry) =>
+      entry.data.reason === 'urgent_spacing_bypass' && entry.data.bypassReason === 'imminent_owner_event')).toBe(true);
+
+    // Another update for the SAME development 1 minute later inside the spacing window MUST NOT bypass a second time.
+    t.advance(60_000);
+    await t.enqueue({
+      ...event(603, 'calendar', t.now().toISOString()),
+      kind: 'event.updated',
+      identity: 'cal:flight-boarding',
+      dedupeKey: 'cal:flight-boarding:v2',
+      summary: 'Flight boarding gate changed again',
+      signals: { subjectAt: imminentAt, importance: 'high', group: 'cal:flight-boarding' },
+    });
+    expect((await t.tick()).outcome).toBe('spaced');
+    expect(t.gateway.wakes).toHaveLength(2);
+
+    // After spacing elapses, dailyXWatchChecksLimit=0 disables X-triggered prompt wakes only while ordinary wakes still run.
+    t.advance(MIN_WAKE_GAP_MS);
+    await t.proactive.settings.patch({ dailyXWatchChecksLimit: 0 });
+    await t.enqueue({
+      ...event(604, 'x', t.now().toISOString()),
+      kind: 'watch.matched',
+      summary: 'Watched X post while X checks limit is 0',
+      detail: { postId: '7770001', delivery: 'push' },
+    });
+    // Settle the previously spaced calendar event cleanly first.
+    expect((await t.tick()).outcome).toBe('done');
+    t.advance(MIN_WAKE_GAP_MS);
+    // Now only an X prompt wake candidate is queued and dailyXWatchChecksLimit=0 blocks it cleanly.
+    const xOnly = setup({ start: '2026-11-16T11:00:00Z' });
+    await xOnly.ready;
+    await xOnly.proactive.settings.patch({ sources: { x: true }, dailyXWatchChecksLimit: 0 });
+    await xOnly.enqueue({
+      ...event(605, 'x', xOnly.now().toISOString()),
+      kind: 'watch.matched',
+      summary: 'Watched X post blocked by limit 0',
+      detail: { postId: '7770002', delivery: 'push' },
+    });
+    expect((await xOnly.tick()).outcome).toBe('waiting');
+    expect(xOnly.gateway.wakes).toHaveLength(0);
+  });
+
   it('records a refusal code for a held wake and not for a delivered one in the run log', async () => {
     const logs = captureLogs();
     const t = setup({ logger: logs.logger, decide: async ({ run }) => {

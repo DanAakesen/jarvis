@@ -5,10 +5,10 @@ import { isOperationalDocumentPath } from '../database/operational-paths.js';
 
 const MAP_MAX_FILES = 80;
 const MAP_MAX_CHARACTERS = 3_000;
-export const P0_PATH_SEARCH_LIMIT = 20;
-export const P0_MAX_CHARACTERS = 1_500;
+export const P0_PATH_SEARCH_LIMIT = 40;
+export const P0_MAX_CHARACTERS = 4_000;
 const P0_MAX_HEADING_CHARACTERS = 100;
-const P0_MAX_SECTION_CHARACTERS = 700;
+export const P0_MAX_SECTION_CHARACTERS = 900;
 const MAP_TTL_MS = 6 * 60 * 60 * 1_000;
 const MAP_RETRY_MS = 60_000;
 
@@ -60,13 +60,22 @@ function truncateSectionContent(text: string, limit: number): string {
   return lastBreak >= minKeep ? slice.slice(0, lastBreak).trimEnd() : slice;
 }
 
+export interface SelectVaultPriorityOptions {
+  /** Optional 0-based page index for bounded paging over large priority sets. */
+  readonly page?: number | undefined;
+  /** Optional maximum sections per page when paging is requested. */
+  readonly pageSize?: number | undefined;
+}
+
 /**
  * Selects sanitized p0.md sections with fair water-filling per-section character budgets so a long
- * opening section or >4 headings cannot crowd out later priorities under the shared character cap.
+ * opening section or many headings cannot crowd out later priorities under the shared character cap.
+ * Optional bounded paging supports overflow rotation across many sections without reciting a whole note.
  */
 export function selectVaultPrioritySections(
   hits: readonly VaultSearchHit[],
   maxCharacters = P0_MAX_CHARACTERS,
+  options?: SelectVaultPriorityOptions,
 ): VaultPrioritySection[] {
   const byKey = new Map<string, { heading: string; parts: string[] }>();
   const ordered: { heading: string; parts: string[] }[] = [];
@@ -88,10 +97,21 @@ export function selectVaultPrioritySections(
     }
   }
 
-  const sections = ordered
+  const allSections = ordered
     .map((entry) => ({ heading: entry.heading, content: entry.parts.join('\n') }))
     .filter((entry) => entry.heading.length > 0 || entry.content.length > 0);
-  if (sections.length === 0 || maxCharacters <= 0) return [];
+  if (allSections.length === 0 || maxCharacters <= 0) return [];
+
+  const pageSize = options?.pageSize !== undefined && options.pageSize > 0
+    ? Math.floor(options.pageSize)
+    : allSections.length;
+  const pageCount = Math.max(1, Math.ceil(allSections.length / pageSize));
+  const rawPage = options?.page !== undefined && Number.isFinite(options.page) && options.page >= 0
+    ? Math.floor(options.page) % pageCount
+    : 0;
+  const start = rawPage * pageSize;
+  const sections = allSections.slice(start, start + pageSize);
+  if (sections.length === 0) return [];
 
   const needs = sections.map((entry) => Math.min(entry.content.length, P0_MAX_SECTION_CHARACTERS));
   const budgets = new Array<number>(sections.length).fill(0);

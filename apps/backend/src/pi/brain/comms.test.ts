@@ -376,4 +376,41 @@ describe('the brain\'s chat message', () => {
     ], recentPrior, now);
     expect(changed.kept.map(a => a.id)).toEqual(['6']);
   });
+
+  it('enforces configurable dailyOutreachLimit (0..24) on ordinary proactive outreach while keeping action receipts, subscriptions, and legacy notices exempt', async () => {
+    let limit = 0;
+    const conversations = memoryConversations();
+    const pushes: unknown[] = [];
+    const comms = createBrainComms({
+      conversations: conversations.store,
+      ownerObjectId: 'o',
+      push: async (message) => { pushes.push(message); return 'sent'; },
+      announce: () => {},
+      now: () => new Date('2026-11-16T10:00:00Z'),
+      dailyOutreachLimit: () => limit,
+    });
+
+    // At 0, ordinary proactive outreach is disabled cleanly with daily_limit refusal.
+    await expect(comms.send({ text: 'Ordinary spontaneous update.' }, run(), signal))
+      .rejects.toMatchObject({ reason: 'daily_limit', message: expect.stringContaining('daily outreach limit (0)') });
+
+    // Mandatory action receipts, owner subscriptions, and legacy task notices still deliver when limit is 0.
+    await expect(comms.send({ text: 'I added your flight to the calendar.', actionReceipt: true }, run(), signal))
+      .resolves.toMatchObject({ delivery: 'sent' });
+    await expect(comms.send({ text: 'Azure cost report.' }, run('azure-cost:2026-11-16'), signal))
+      .resolves.toMatchObject({ delivery: 'sent' });
+    await expect(comms.send({ text: 'Tibo reset.' }, run('tibo-reset:999'), signal))
+      .resolves.toMatchObject({ delivery: 'sent' });
+    await expect(comms.send({ text: 'Legacy task note.' }, run('legacy-tasks:Personal'), signal))
+      .resolves.toMatchObject({ delivery: 'sent' });
+    expect(pushes).toHaveLength(4);
+
+    // Raising the owner limit to 2 allows exactly 2 ordinary proactive messages.
+    limit = 2;
+    await comms.send({ text: 'First allowed proactive message.' }, run(), signal);
+    await comms.send({ text: 'Second allowed proactive message.' }, run(), signal);
+    await expect(comms.send({ text: 'Third proactive message exceeds limit.' }, run(), signal))
+      .rejects.toMatchObject({ reason: 'daily_limit' });
+    expect(pushes).toHaveLength(6);
+  });
 });

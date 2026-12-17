@@ -10,7 +10,9 @@ import {
   isReminderCancelRequest,
   jarvisQuietReasons,
   piBudgetBounds,
+  proactiveDailyLimitBounds,
   proactiveScheduleDefaults,
+  urgentSpacingBypassReasons,
 } from './index.js';
 
 const validRevision = 'a'.repeat(64);
@@ -46,4 +48,13 @@ test('quiet reasons, reminder cancel request and factory project defaults metada
   assert.equal(isReminderCancelRequest({ scope: 'single' }), false);
   assert.equal(isReminderCancelRequest({ expectedRevision: validRevision, scope: 'all' }), false);
   assert.ok(factoryProjectDefaultsOptions.sandboxSizes.some((item) => item.value === '2x4' && /cost/i.test(item.costImplication)));
+  assert.deepEqual(proactiveDailyLimitBounds, {
+    resetTimeZone: 'Europe/Copenhagen',
+    dailyOutreachLimit: { minimum: 0, maximum: 24, defaultValue: 8 },
+    dailyXWatchChecksLimit: { minimum: 0, maximum: 24, defaultValue: 6 },
+  });
+  assert.deepEqual(urgentSpacingBypassReasons, [
+    'imminent_owner_event',
+    'critical_time_sensitive_development',
+  ]);
 });

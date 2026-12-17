@@ -4,7 +4,15 @@ import { createPiArea } from './area.js';
 import { memoryVault } from './brain/brain.testkit.js';
 import { selectBriefingItems } from './greeting-continuity.js';
 import { createMemoryPiStore } from './store.js';
-import { createVaultPiContext, formatVaultPrioritiesForRanking, P0_MAX_CHARACTERS, P0_PATH_SEARCH_LIMIT, parseVaultPriorities } from './vault-context.js';
+import {
+  createVaultPiContext,
+  formatVaultPrioritiesForRanking,
+  P0_MAX_CHARACTERS,
+  P0_MAX_SECTION_CHARACTERS,
+  P0_PATH_SEARCH_LIMIT,
+  parseVaultPriorities,
+  selectVaultPrioritySections,
+} from './vault-context.js';
 import { createWatches } from './watch/store.js';
 
 const at = new Date('2026-12-06T12:00:00Z');
@@ -62,11 +70,11 @@ describe('shared PI Vault context', () => {
     expect(await context.read(new AbortController().signal)).toBe('');
   });
 
-  it('keeps late priorities reachable for greeting selection and priority scoring across >4 headings and >1500 chars', async () => {
-    const longOpening = `- Primary opening milestone with extensive notes: ${'detail '.repeat(140)}`;
+  it('keeps late priorities reachable for greeting selection and priority scoring across >4 headings and >4000 chars', async () => {
+    const longOpening = `- Primary opening milestone with extensive notes: ${'detail '.repeat(350)}`;
     const hits: VaultSearchHit[] = [
       { path: 'p0.md', heading: 'Section 1', content: longOpening },
-      { path: 'p0.md', heading: 'Section 1', content: `- Additional opening sub-notes: ${'extra '.repeat(120)}` },
+      { path: 'p0.md', heading: 'Section 1', content: `- Additional opening sub-notes: ${'extra '.repeat(300)}` },
       { path: 'p0.md', heading: 'Section 2', content: '- Second priority deliverable scheduled for Tuesday.\n- Keep budget review current.' },
       { path: 'p0.md', heading: 'Section 3', content: '- Third priority coordination with infrastructure lead.' },
       { path: 'p0.md', heading: 'Section 4', content: '- Fourth priority quarterly milestone check.' },
@@ -74,6 +82,9 @@ describe('shared PI Vault context', () => {
       { path: 'p0.md', heading: 'Section 6', content: '- Late priority marker 6B: confirm autumn travel booking.' },
       { path: 'p0.md', heading: 'Secret Section', content: 'My api_key=sk-secret1234567890 must never leak.' },
     ];
+    expect(P0_PATH_SEARCH_LIMIT).toBe(40);
+    expect(P0_MAX_CHARACTERS).toBe(4_000);
+    expect(P0_MAX_SECTION_CHARACTERS).toBe(900);
     expect(hits.reduce((sum, hit) => sum + hit.content.length, 0)).toBeGreaterThan(P0_MAX_CHARACTERS);
 
     const searchByPath = vi.fn(async (path: string, limit: number) =>
@@ -82,7 +93,7 @@ describe('shared PI Vault context', () => {
     const signal = new AbortController().signal;
 
     const rendered = await context.read(signal, { curatedMap: false });
-    expect(searchByPath).toHaveBeenCalledWith('p0.md', 20, signal);
+    expect(searchByPath).toHaveBeenCalledWith('p0.md', P0_PATH_SEARCH_LIMIT, signal);
     const sections = parseVaultPriorities(rendered);
     expect(sections.map(section => section.heading)).toEqual([
       'Section 1', 'Section 2', 'Section 3', 'Section 4', 'Section 5', 'Section 6',
@@ -105,5 +116,19 @@ describe('shared PI Vault context', () => {
     const ranked = await watches.ranking(rankingPriorities, signal);
     expect(ranked.text.length).toBeLessThanOrEqual(6_000);
     expect(ranked.text).toContain('Late priority marker 6B');
+  });
+
+  it('supports paged traversal across long p0.md files without dropping trailing headings', () => {
+    const manyHits: VaultSearchHit[] = Array.from({ length: 12 }, (_, index) => ({
+      path: 'p0.md',
+      heading: `Priority ${index + 1}`,
+      content: `- Track deliverable ${index + 1} with milestone details.`,
+    }));
+    const page1 = selectVaultPrioritySections(manyHits, P0_MAX_CHARACTERS, { page: 0, pageSize: 5 });
+    const page2 = selectVaultPrioritySections(manyHits, P0_MAX_CHARACTERS, { page: 1, pageSize: 5 });
+    const page3 = selectVaultPrioritySections(manyHits, P0_MAX_CHARACTERS, { page: 2, pageSize: 5 });
+    expect(page1.map((section) => section.heading)).toEqual(['Priority 1', 'Priority 2', 'Priority 3', 'Priority 4', 'Priority 5']);
+    expect(page2.map((section) => section.heading)).toEqual(['Priority 6', 'Priority 7', 'Priority 8', 'Priority 9', 'Priority 10']);
+    expect(page3.map((section) => section.heading)).toEqual(['Priority 11', 'Priority 12']);
   });
 });

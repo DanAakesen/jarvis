@@ -1,7 +1,12 @@
 import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { randomUUID } from 'node:crypto';
 import { briefingSlotAliases, copenhagenDayStart, effectiveProactiveSchedule, isDefaultProactiveSchedule } from './time.js';
-import { proactiveSettingsRevision, ProactiveSettingsConflictError } from './preferences.js';
+import {
+  effectiveDailyOutreachLimit,
+  effectiveDailyXWatchChecksLimit,
+  proactiveSettingsRevision,
+  ProactiveSettingsConflictError,
+} from './preferences.js';
 import {
   findingCategories, sourceIds, type FindingCategory, type Item, type ProactiveSchedule, type ProactiveSettings,
   type RunSummary, type SourceId, type SourceStatus, type SuggestionScope, type SuggestionScopePreference,
@@ -59,7 +64,10 @@ export function defaultProactiveSettings(): ProactiveSettings {
 
 export type ProactiveSchedulePatch = Partial<Pick<ProactiveSchedule, 'briefingTimes' | 'digestTimes'>>;
 
-export type ProactiveSettingsPatch = Partial<Pick<ProactiveSettings, 'paused' | 'monthlyBudgetDkk' | 'backgroundTurnsPerDay' | 'newsFeeds' | 'brainInstructions' | 'repositoryEvents'>> & {
+export type ProactiveSettingsPatch = Partial<Pick<ProactiveSettings,
+  'paused' | 'monthlyBudgetDkk' | 'backgroundTurnsPerDay' | 'dailyOutreachLimit' | 'dailyXWatchChecksLimit' |
+  'newsFeeds' | 'brainInstructions' | 'repositoryEvents'
+>> & {
   sources?: Partial<Record<SourceId, boolean>>;
   categories?: Partial<Record<FindingCategory, boolean>>;
   suggestionScope?: SuggestionScopePreference;
@@ -199,6 +207,8 @@ export function createMemoryProactiveStore(
       ...settings, sources: { ...settings.sources }, categories: { ...settings.categories },
       newsFeeds: [...settings.newsFeeds],
       ...(schedule ? { schedule } : {}),
+      ...(settings.dailyOutreachLimit === undefined ? {} : { dailyOutreachLimit: effectiveDailyOutreachLimit(settings) }),
+      ...(settings.dailyXWatchChecksLimit === undefined ? {} : { dailyXWatchChecksLimit: effectiveDailyXWatchChecksLimit(settings) }),
       backgroundTurnsPerDay: Math.min(settings.backgroundTurnsPerDay, backgroundTurnAllowance.maximum),
     };
   };
@@ -218,6 +228,8 @@ export function createMemoryProactiveStore(
         const previousScope = settings.suggestionScope;
         const previousPaused = settings.paused;
         const previousTurns = clamped().backgroundTurnsPerDay;
+        const previousOutreachLimit = effectiveDailyOutreachLimit(settings);
+        const previousXWatchLimit = effectiveDailyXWatchChecksLimit(settings);
         const previousSources = { ...settings.sources };
         const previousRepositoryEvents = settings.repositoryEvents === true;
         const previousSchedule = JSON.stringify(effectiveProactiveSchedule(settings.schedule));
@@ -263,6 +275,8 @@ export function createMemoryProactiveStore(
         }
         if (previousPaused !== settings.paused ||
             previousTurns !== clamped().backgroundTurnsPerDay ||
+            previousOutreachLimit !== effectiveDailyOutreachLimit(settings) ||
+            previousXWatchLimit !== effectiveDailyXWatchChecksLimit(settings) ||
             previousRepositoryEvents !== (settings.repositoryEvents === true) ||
             previousSchedule !== JSON.stringify(effectiveProactiveSchedule(settings.schedule)) ||
             sourceIds.some((source) => previousSources[source] !== settings.sources[source]) ||

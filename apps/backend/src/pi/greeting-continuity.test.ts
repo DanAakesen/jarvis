@@ -810,4 +810,130 @@ describe('owner shared greeting and continuity', () => {
     expect(noNewsNote).not.toContain('Bornholm');
     expect(noNewsNote).not.toContain('Nordic fiber router');
   });
+
+  it('uses neutral recency ordering without fixed category priority, suppresses repeated substance while allowing changed details, and speaks new highlights within 5 min on Voice', async () => {
+    // 1. Neutral recency ordering: a newer calendar/work item is NOT overridden by an older development item.
+    const newerCalendar = makeSituation({
+      state: {
+        summary: '',
+        summaryRefIds: [],
+        refs: [
+          { id: 'ref-x-old', source: 'x', identity: 'x:old', label: 'Older post', observedAt: '2026-04-15T06:00:00Z', expiresAt: '2026-04-16T06:00:00Z' },
+          { id: 'ref-cal-new', source: 'calendar', identity: 'cal:new', label: 'New event', observedAt: '2026-04-15T07:25:00Z', expiresAt: '2026-04-15T12:00:00Z' },
+        ],
+        facts: [
+          { id: 'dev-old', source: 'x', refIds: ['ref-x-old'], text: 'Older watched X thread about GPU benchmarks', observedAt: '2026-04-15T06:00:00Z', expiresAt: '2026-04-16T06:00:00Z', stale: false },
+          { id: 'cal-new', source: 'calendar', refIds: ['ref-cal-new'], text: 'Board sync at 09:30 in meeting room B', observedAt: '2026-04-15T07:25:00Z', expiresAt: '2026-04-15T12:00:00Z', stale: false },
+        ],
+        followUps: [],
+      },
+    });
+    const ordered = selectBriefingItems({ situation: newerCalendar, nowFeed: null, now: NOW });
+    expect(ordered.items.map((item) => item.id)).toEqual(['fact:cal-new', 'fact:dev-old']);
+
+    // 2. Substance-based repeat suppression: paraphrasing the same event/clock is suppressed, while a changed time surfaces again.
+    const sameMeetingTime: ConversationHistoryMessage[] = [
+      makeHistoryMessage({
+        id: 'm-sub-1',
+        role: 'jarvis',
+        text: 'Heads up: board sync starts at 09:30 in room B.',
+        at: new Date(NOW.getTime() - 20 * 60_000),
+      }),
+    ];
+    const continuity = createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen',
+      now: () => NOW,
+    });
+    const repeatedChat = continuity.buildPiTurnNotes({
+      channel: 'chat',
+      sessionId: 'chat-repeat',
+      messageId: 'm-repeat',
+      situation: newerCalendar,
+      localState: { nowFeed: null, history: sameMeetingTime },
+    });
+    const repeatedNote = repeatedChat.notes.find((n) => n.includes('[Shared greeting & fresh briefing context'))!;
+    expect(repeatedNote).not.toContain('Board sync at 09:30');
+    expect(repeatedNote).toContain('GPU benchmarks');
+
+    const movedMeetingSituation = makeSituation({
+      state: {
+        summary: '',
+        summaryRefIds: [],
+        refs: [{ id: 'ref-cal-new', source: 'calendar', identity: 'cal:new', label: 'New event', observedAt: '2026-04-15T07:28:00Z', expiresAt: '2026-04-15T12:00:00Z' }],
+        facts: [
+          { id: 'cal-moved', source: 'calendar', refIds: ['ref-cal-new'], text: 'Board sync moved to 11:45 in meeting room B', observedAt: '2026-04-15T07:28:00Z', expiresAt: '2026-04-15T12:00:00Z', stale: false },
+        ],
+        followUps: [],
+      },
+    });
+    const changedChat = continuity.buildPiTurnNotes({
+      channel: 'chat',
+      sessionId: 'chat-moved',
+      messageId: 'm-moved',
+      situation: movedMeetingSituation,
+      localState: { nowFeed: null, history: sameMeetingTime },
+    });
+    const changedNote = changedChat.notes.find((n) => n.includes('[Shared greeting & fresh briefing context'))!;
+    expect(changedNote).toContain('11:45');
+
+    // 3. 5-minute Voice startup greeting fix: even if Jarvis replied 2 minutes ago, a NEW highlight is still spoken (EN & DA),
+    //    whereas if all highlights were already covered, neutral fallback still applies.
+    const twoMinAgoHistory = [
+      makeHistoryMessage({
+        id: 'm-recent-1',
+        role: 'jarvis',
+        text: 'Done, I updated the shopping list for tonight.',
+        at: new Date(NOW.getTime() - 2 * 60_000),
+      }),
+    ];
+    const voiceWithNewHighlight = createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen',
+      now: () => NOW,
+      situation: { read: async () => movedMeetingSituation },
+      conversationStore: {
+        getHistory: async () => ({ messages: twoMinAgoHistory, hasMore: false, nextCursor: null }),
+      },
+    });
+    const enVoice = await voiceWithNewHighlight.prepareVoiceStartupGreeting({
+      sessionId: 'voice-new-en',
+      language: 'en',
+      signal: new AbortController().signal,
+    });
+    expect(enVoice.spokenItemCount).toBe(1);
+    expect(enVoice.text).toContain('11:45');
+    const daVoice = await voiceWithNewHighlight.prepareVoiceStartupGreeting({
+      sessionId: 'voice-new-da',
+      language: 'da',
+      signal: new AbortController().signal,
+    });
+    expect(daVoice.spokenItemCount).toBe(1);
+    expect(daVoice.text).toContain('11:45');
+
+    const voiceAllCovered = createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen',
+      now: () => NOW,
+      situation: { read: async () => movedMeetingSituation },
+      conversationStore: {
+        getHistory: async () => ({
+          messages: [
+            makeHistoryMessage({
+              id: 'm-recent-covered',
+              role: 'jarvis',
+              text: 'Your board sync moved to 11:45 in meeting room B.',
+              at: new Date(NOW.getTime() - 2 * 60_000),
+            }),
+          ],
+          hasMore: false,
+          nextCursor: null,
+        }),
+      },
+    });
+    const quietVoice = await voiceAllCovered.prepareVoiceStartupGreeting({
+      sessionId: 'voice-quiet-en',
+      language: 'en',
+      signal: new AbortController().signal,
+    });
+    expect(quietVoice.spokenItemCount).toBe(0);
+    expect(quietVoice.text).toBe('Hi Dan.');
+  });
 });

@@ -68,6 +68,25 @@ export const xDailyPostCapBounds = Object.freeze({
   resetPeriod: 'utc_day',
 });
 
+export const proactiveDailyLimitBounds = Object.freeze({
+  resetTimeZone: 'Europe/Copenhagen',
+  dailyOutreachLimit: Object.freeze({
+    minimum: 0,
+    maximum: 24,
+    defaultValue: 8,
+  }),
+  dailyXWatchChecksLimit: Object.freeze({
+    minimum: 0,
+    maximum: 24,
+    defaultValue: 6,
+  }),
+});
+
+export const urgentSpacingBypassReasons = Object.freeze([
+  'imminent_owner_event',
+  'critical_time_sensitive_development',
+]);
+
 export const jarvisQuietReasons = Object.freeze([
   'intentional_silence',
   'no_new_evidence',

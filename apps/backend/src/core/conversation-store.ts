@@ -194,6 +194,8 @@ export interface ConversationStore {
     readonly dayStart: Date;
     readonly maxMessages: number;
   }): Promise<AddProactiveMessageResult>;
+  /** Count of ordinary proactive outreach messages stored since `dayStart` (exempting subscriptions, legacy notices, and action receipts). */
+  countProactiveMessagesSince?(ownerObjectId: string, dayStart: Date): Promise<number>;
   setVisualContext?(input: {
     readonly sessionId: string;
     readonly messageId: string;

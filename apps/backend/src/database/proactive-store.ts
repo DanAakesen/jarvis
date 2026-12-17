@@ -25,7 +25,12 @@ import {
   type SourceStatus, type SuggestionScope,
 } from '../proactive/types.js';
 import { findingAllowed, itemAllowed } from '../proactive/policy.js';
-import { proactiveSettingsRevision, ProactiveSettingsConflictError } from '../proactive/preferences.js';
+import {
+  effectiveDailyOutreachLimit,
+  effectiveDailyXWatchChecksLimit,
+  proactiveSettingsRevision,
+  ProactiveSettingsConflictError,
+} from '../proactive/preferences.js';
 import { createSqlPriorityPolicyStore } from './proactive-priority-store.js';
 
 interface ItemRow {
@@ -186,6 +191,8 @@ export interface ProactiveSettingsRow {
   paused: boolean;
   monthly_budget_dkk: number;
   background_turns_per_day: number;
+  daily_outreach_limit?: number | null;
+  daily_x_watch_checks_limit?: number | null;
   sources_json: string;
   categories_json: string | null;
   suggestion_scope: ProactiveSettings['suggestionScope'] | null;
@@ -200,11 +207,19 @@ export function proactiveSettingsFromRow(
 ): ProactiveSettings {
   const { github, ...stored } = parseJson<Partial<ProactiveSettings['sources']> & { github?: unknown }>(row.sources_json, {});
   const schedule = parseProactiveScheduleJson(row.schedule_json);
+  const dailyOutreachLimit = row.daily_outreach_limit == null
+    ? undefined
+    : effectiveDailyOutreachLimit({ dailyOutreachLimit: row.daily_outreach_limit });
+  const dailyXWatchChecksLimit = row.daily_x_watch_checks_limit == null
+    ? undefined
+    : effectiveDailyXWatchChecksLimit({ dailyXWatchChecksLimit: row.daily_x_watch_checks_limit });
   return {
     paused: row.paused,
     monthlyBudgetDkk: row.monthly_budget_dkk,
     // The database allows more than the contract; every reader sees at most the contract maximum.
     backgroundTurnsPerDay: Math.min(row.background_turns_per_day, backgroundTurnAllowance.maximum),
+    ...(dailyOutreachLimit === undefined ? {} : { dailyOutreachLimit }),
+    ...(dailyXWatchChecksLimit === undefined ? {} : { dailyXWatchChecksLimit }),
     sources: { ...defaults.sources, ...stored },
     ...(github === true ? { repositoryEvents: true } : {}),
     categories: parseCategories(row.categories_json, defaults.categories),
@@ -245,7 +260,8 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
   const readSettings = async (): Promise<ProactiveSettings> => {
     const { recordset } = await databaseReadRequest(pool)
       .input('owner', sql.UniqueIdentifier, owner)
-      .query<ProactiveSettingsRow>(`SELECT paused, monthly_budget_dkk, background_turns_per_day, sources_json, categories_json, suggestion_scope,
+      .query<ProactiveSettingsRow>(`SELECT paused, monthly_budget_dkk, background_turns_per_day,
+          daily_outreach_limit, daily_x_watch_checks_limit, sources_json, categories_json, suggestion_scope,
           news_feeds_json, brain_instructions, schedule_json
         FROM dbo.proactive_settings WHERE owner_object_id = @owner;`);
     return recordset[0] ? proactiveSettingsFromRow(recordset[0], defaults) : {
@@ -285,7 +301,8 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
         try {
           const read = await new sql.Request(transaction)
             .input('owner', sql.UniqueIdentifier, owner)
-            .query<ProactiveSettingsRow>(`SELECT paused, monthly_budget_dkk, background_turns_per_day, sources_json, categories_json, suggestion_scope,
+            .query<ProactiveSettingsRow>(`SELECT paused, monthly_budget_dkk, background_turns_per_day,
+                daily_outreach_limit, daily_x_watch_checks_limit, sources_json, categories_json, suggestion_scope,
                 news_feeds_json, brain_instructions, schedule_json
               FROM dbo.proactive_settings WITH (UPDLOCK, HOLDLOCK) WHERE owner_object_id = @owner;`);
           const row = read.recordset[0];
@@ -322,6 +339,8 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             .input('paused', sql.Bit, updated.paused)
             .input('budget', sql.Int, updated.monthlyBudgetDkk)
             .input('backgroundTurns', sql.Int, updated.backgroundTurnsPerDay)
+            .input('dailyOutreachLimit', sql.Int, updated.dailyOutreachLimit ?? null)
+            .input('dailyXWatchChecksLimit', sql.Int, updated.dailyXWatchChecksLimit ?? null)
             .input('sources', sql.NVarChar(sql.MAX), JSON.stringify({
               ...updated.sources,
               ...(updated.repositoryEvents === undefined ? {} : { github: updated.repositoryEvents }),
@@ -336,13 +355,16 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
               ON target.owner_object_id = source.owner_object_id
               WHEN MATCHED THEN UPDATE SET paused = @paused, monthly_budget_dkk = @budget,
                 background_turns_per_day = @backgroundTurns,
+                daily_outreach_limit = @dailyOutreachLimit,
+                daily_x_watch_checks_limit = @dailyXWatchChecksLimit,
                 sources_json = @sources, categories_json = @categories, suggestion_scope = @suggestionScope,
                 news_feeds_json = @feeds, brain_instructions = @brain, schedule_json = @schedule,
                 updated_at = SYSUTCDATETIME()
               WHEN NOT MATCHED THEN INSERT
-                (owner_object_id, paused, monthly_budget_dkk, background_turns_per_day, sources_json, categories_json, suggestion_scope,
-                 news_feeds_json, brain_instructions, schedule_json)
-                VALUES (@owner, @paused, @budget, @backgroundTurns, @sources, @categories, @suggestionScope, @feeds, @brain, @schedule);`);
+                (owner_object_id, paused, monthly_budget_dkk, background_turns_per_day, daily_outreach_limit, daily_x_watch_checks_limit,
+                 sources_json, categories_json, suggestion_scope, news_feeds_json, brain_instructions, schedule_json)
+                VALUES (@owner, @paused, @budget, @backgroundTurns, @dailyOutreachLimit, @dailyXWatchChecksLimit,
+                 @sources, @categories, @suggestionScope, @feeds, @brain, @schedule);`);
           if (disabledSources.length > 0) {
             await new sql.Request(transaction)
               .input('owner', sql.UniqueIdentifier, owner)
@@ -384,6 +406,8 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           await transaction.commit();
           if (current.paused !== updated.paused ||
               current.backgroundTurnsPerDay !== updated.backgroundTurnsPerDay ||
+              effectiveDailyOutreachLimit(current) !== effectiveDailyOutreachLimit(updated) ||
+              effectiveDailyXWatchChecksLimit(current) !== effectiveDailyXWatchChecksLimit(updated) ||
               (current.repositoryEvents === true) !== (updated.repositoryEvents === true) ||
               JSON.stringify(effectiveProactiveSchedule(current.schedule)) !== JSON.stringify(effectiveProactiveSchedule(updated.schedule)) ||
               sourceIds.some((source) => current.sources[source] !== updated.sources[source]) ||

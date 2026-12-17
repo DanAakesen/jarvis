@@ -3,6 +3,7 @@ import { setTimeout as pauseFor } from 'node:timers/promises';
 import type { ConversationStore } from '../../core/conversation-store.js';
 import type { PiProactiveEvidence } from '../store.js';
 import { copenhagenDayStart } from '../../proactive/time.js';
+import { effectiveDailyOutreachLimit } from '../../proactive/preferences.js';
 import { shouldRedact } from '../../vault/index.js';
 import type { MessageNeed, PiBrainRun } from '../turns.js';
 import type { PiActionCertainty } from '../../database/pi-action-receipts.js';
@@ -41,6 +42,8 @@ export interface BrainCommsOptions {
   /** Tells an open app to refresh its chat history. */
   readonly announce: () => void;
   readonly now: () => Date;
+  /** Owner's configured daily proactive outreach limit (`0..24`, default 8). Exempts mandatory action receipts and owner subscriptions. */
+  readonly dailyOutreachLimit?: () => Promise<number> | number;
   /** The wait between two runs of the message transaction. Tests pass an immediate one. */
   readonly pause?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
@@ -239,6 +242,9 @@ export function createBrainComms(options: BrainCommsOptions) {
     {
       type Save = NonNullable<BrainCommsOptions['conversations']['addProactiveMessage']>;
       const pause = options.pause ?? ((ms: number, wait: AbortSignal) => pauseFor(ms, undefined, { signal: wait }));
+      const configuredDailyLimit = options.dailyOutreachLimit
+        ? effectiveDailyOutreachLimit({ dailyOutreachLimit: await options.dailyOutreachLimit() })
+        : MAX_BRAIN_MESSAGES_PER_DAY;
       const saveInput = {
         signal,
         sessionId: session.id,
@@ -265,7 +271,7 @@ export function createBrainComms(options: BrainCommsOptions) {
         ...(input.actionReceipt ? { actionReceipt: true } : {}),
         at,
         dayStart: copenhagenDayStart(at),
-        maxMessages: subscription || legacyNotice || input.actionReceipt ? Number.MAX_SAFE_INTEGER : MAX_BRAIN_MESSAGES_PER_DAY,
+        maxMessages: subscription || legacyNotice || input.actionReceipt ? Number.MAX_SAFE_INTEGER : configuredDailyLimit,
       } satisfies Parameters<Save>[0];
       // The store runs the whole message transaction and rolls it back on any error, so running it again is a fresh attempt. Its first
       // read finds the run and text hash receipt of an attempt that did commit, so a retry never stores the message twice.
@@ -282,7 +288,10 @@ export function createBrainComms(options: BrainCommsOptions) {
         }
       }
       if (atomic.status === 'daily_limit') {
-        throw new BrainCommsRefusal(`I have already messaged Dan ${MAX_BRAIN_MESSAGES_PER_DAY} times today, which is the limit. Nothing was sent; put it in a note for tomorrow.`, 'daily_limit');
+        if (configuredDailyLimit === 0) {
+          throw new BrainCommsRefusal('Proactive outreach messages are disabled by the daily outreach limit (0). Nothing was sent.', 'daily_limit');
+        }
+        throw new BrainCommsRefusal(`I have already messaged Dan ${configuredDailyLimit} times today, which is the limit. Nothing was sent; put it in a note for tomorrow.`, 'daily_limit');
       }
       if (atomic.status === 'duplicate') {
         throw new BrainCommsRefusal('Dan was already told exactly this today. Nothing was sent; send a message only if it says something new.', 'duplicate');

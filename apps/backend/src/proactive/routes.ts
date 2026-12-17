@@ -1,6 +1,6 @@
 import {
-  backgroundTurnAllowance, isProactiveBriefingTimes, isProactiveDigestTimes, proactiveScheduleDefaults,
-  xDailyPostCapBounds,
+  backgroundTurnAllowance, isProactiveBriefingTimes, isProactiveDigestTimes, proactiveDailyLimitBounds,
+  proactiveScheduleDefaults, xDailyPostCapBounds,
 } from '@jarvis/contracts';
 import { defaultBrainInstructions, maxBrainInstructionLength } from './brain-instructions.js';
 import type {
@@ -30,6 +30,7 @@ import {
   type ProactiveStore,
 } from './store.js';
 import {
+  effectiveDailyOutreachLimit, effectiveDailyXWatchChecksLimit,
   explicitProactivePreferenceIntent, patchForProactivePreference, proactivePreferenceCandidates, proactivePreferenceHelp,
   resolveProactivePreferenceIntent,
   proactiveSettingsRevision, understoodProactivePreferences, ProactiveSettingsConflictError,
@@ -66,6 +67,8 @@ export interface ProactiveRouteOptions {
   xStatus?: () => Pick<SourceStatus, 'state' | 'reason' | 'observedAt'>;
   /** Unique X posts read on the current UTC day against the owner's cap; `received` is null before the stream has counted. */
   xDailyPosts?: () => Promise<{ utcDay: string; received: number | null; cap: number }>;
+  /** Count of ordinary proactive outreach messages stored since the Copenhagen local day start. */
+  outreachSentToday?: (dayStart: Date) => Promise<number>;
   /** Owner-requested task reminders for `/proactive/reminders` list and guarded cancel. */
   ownerReminders?: OwnerReminderStore;
 }
@@ -99,7 +102,8 @@ async function parseSettingsPatch(
       : { error: 'unsupported_preference' };
   }
   if (Object.keys(body).some((key) =>
-    !['paused', 'monthlyBudgetDkk', 'backgroundTurnsPerDay', 'sources', 'repositoryEvents', 'categories', 'suggestionScope', 'newsFeeds', 'brainInstructions',
+    !['paused', 'monthlyBudgetDkk', 'backgroundTurnsPerDay', 'dailyOutreachLimit', 'dailyXWatchChecksLimit',
+      'sources', 'repositoryEvents', 'categories', 'suggestionScope', 'newsFeeds', 'brainInstructions',
       'schedule', 'expectedRevision'].includes(key))) {
     return undefined;
   }
@@ -124,6 +128,22 @@ async function parseSettingsPatch(
       return undefined;
     }
     patch.backgroundTurnsPerDay = body.backgroundTurnsPerDay as number;
+  }
+  if (Object.hasOwn(body, 'dailyOutreachLimit')) {
+    if (!Number.isInteger(body.dailyOutreachLimit) ||
+        (body.dailyOutreachLimit as number) < proactiveDailyLimitBounds.dailyOutreachLimit.minimum ||
+        (body.dailyOutreachLimit as number) > proactiveDailyLimitBounds.dailyOutreachLimit.maximum) {
+      return undefined;
+    }
+    patch.dailyOutreachLimit = body.dailyOutreachLimit as number;
+  }
+  if (Object.hasOwn(body, 'dailyXWatchChecksLimit')) {
+    if (!Number.isInteger(body.dailyXWatchChecksLimit) ||
+        (body.dailyXWatchChecksLimit as number) < proactiveDailyLimitBounds.dailyXWatchChecksLimit.minimum ||
+        (body.dailyXWatchChecksLimit as number) > proactiveDailyLimitBounds.dailyXWatchChecksLimit.maximum) {
+      return undefined;
+    }
+    patch.dailyXWatchChecksLimit = body.dailyXWatchChecksLimit as number;
   }
   if (Object.hasOwn(body, 'sources')) {
     if (!Array.isArray(body.sources)) return undefined;
@@ -232,6 +252,9 @@ function responseSettings(settings: Awaited<ReturnType<ProactiveStore['settings'
     monthlyBudgetDkk: effectiveProactiveBudget(settings.monthlyBudgetDkk),
     monthlyBudgetMaxDkk: PROACTIVE_HARD_CAP_DKK,
     backgroundTurnsPerDay: settings.backgroundTurnsPerDay,
+    dailyOutreachLimit: effectiveDailyOutreachLimit(settings),
+    dailyXWatchChecksLimit: effectiveDailyXWatchChecksLimit(settings),
+    dailyLimitBounds: proactiveDailyLimitBounds,
     sources: sourceIds.map((id) => ({ id, enabled: settings.sources[id] })),
     repositoryEvents: settings.repositoryEvents === true,
     categories: findingCategories.map((id) => ({ id, enabled: settings.categories[id] })),
@@ -277,16 +300,18 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       reply.header('Cache-Control', 'private, no-store');
       if (!owner(request, reply)) return;
       const now = options.now();
-      const [settings, lastRun, estimatedSpendDkk, scoringSpendDkk, day, storedStatuses, background, liveLocation, xDailyPosts] = await Promise.all([
+      const dayStart = copenhagenDayStart(now);
+      const [settings, lastRun, estimatedSpendDkk, scoringSpendDkk, day, storedStatuses, background, liveLocation, xDailyPosts, outreachSentToday] = await Promise.all([
         options.store.settings.read(),
         options.store.runs.latest(),
         options.store.spend.monthTotal(monthKey(now)),
         options.store.spend.monthTotalOfKind(monthKey(now), 'scoring'),
-        options.store.spend.dayTotals(monthKey(now), copenhagenDayStart(now)),
+        options.store.spend.dayTotals(monthKey(now), dayStart),
         options.store.sources.list(),
         options.background?.read(AbortSignal.timeout(10_000)) ?? Promise.resolve(null),
         options.locationStatus?.() ?? Promise.resolve(null),
         options.xDailyPosts?.().catch(() => null) ?? Promise.resolve(null),
+        options.outreachSentToday?.(dayStart).catch(() => null) ?? Promise.resolve(null),
       ]);
       const byId = new Map(storedStatuses.map((entry) => [entry.id, entry]));
       const liveX = options.xStatus?.();
@@ -344,6 +369,28 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
             pausedByCap: xDailyPosts.cap === 0 || (xDailyPosts.received !== null && xDailyPosts.received >= xDailyPosts.cap),
           }
           : null,
+        dailyLimits: (() => {
+          const outreachLimit = effectiveDailyOutreachLimit(settings);
+          const xWatchChecksLimit = effectiveDailyXWatchChecksLimit(settings);
+          const xWatchChecksUsed = typeof background?.slots?.xWatchPromptUsed === 'number'
+            ? background.slots.xWatchPromptUsed
+            : null;
+          return {
+            resetTimeZone: proactiveDailyLimitBounds.resetTimeZone,
+            outreach: {
+              used: outreachSentToday,
+              limit: outreachLimit,
+              remaining: outreachSentToday === null ? null : Math.max(0, outreachLimit - outreachSentToday),
+              disabledByLimit: outreachLimit === 0,
+            },
+            xWatchChecks: {
+              used: xWatchChecksUsed,
+              limit: xWatchChecksLimit,
+              remaining: xWatchChecksUsed === null ? null : Math.max(0, xWatchChecksLimit - xWatchChecksUsed),
+              disabledByLimit: xWatchChecksLimit === 0,
+            },
+          };
+        })(),
         capabilities: {
           todoWrites: options.todoWritesEnabled,
           alerts: options.alertsEnabled && options.pushEnabled,

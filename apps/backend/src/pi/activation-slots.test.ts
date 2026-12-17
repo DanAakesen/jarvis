@@ -244,4 +244,101 @@ describe('combined PI background slots', () => {
     now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
     await expect(reserve('scheduled')).resolves.toMatchObject({ allowed: true });
   });
+
+  it('enforces independent dailyXWatchChecksLimit (0..24) without affecting ordinary wakes', async () => {
+    let now = new Date('2026-11-19T09:00:00.000Z');
+    const queue = createMemoryEventQueueStore();
+    const proactive = createMemoryProactiveStore(owner);
+    const slots = createPiBackgroundSlotService({ queue, proactive, now: () => now });
+    expect(await slots.status()).toMatchObject({ xWatchPromptAllowed: 6, xWatchPromptUsed: 0 });
+
+    // Setting dailyXWatchChecksLimit=0 disables X-triggered prompt wakes only.
+    await proactive.settings.patch({ dailyXWatchChecksLimit: 0, backgroundTurnsPerDay: 20 });
+    expect(await slots.status()).toMatchObject({ xWatchPromptAllowed: 0 });
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event', xWatchPromptWake: true,
+    })).resolves.toMatchObject({ allowed: false, reason: 'daily_budget' });
+    // Ordinary non-X event wake still succeeds.
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event',
+    })).resolves.toMatchObject({ allowed: true });
+
+    // Raising dailyXWatchChecksLimit to 2 allows 2 X-triggered prompt wakes and refuses the 3rd.
+    await proactive.settings.patch({ dailyXWatchChecksLimit: 2 });
+    for (let i = 0; i < 2; i += 1) {
+      now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
+      const runId = randomUUID();
+      await expect(slots.reserve({
+        runId, eventCount: 1, activationType: 'event', xWatchPromptWake: true,
+      })).resolves.toMatchObject({ allowed: true });
+      const { id } = await queue.enqueue({
+        source: 'x',
+        kind: 'watch.matched',
+        dedupeKey: `x:watch:${i}`,
+        summary: 'Matched X watch post',
+        detail: { handle: 'example', postId: `${i}` },
+        occurredAt: now,
+      }, now);
+      await queue.settle([{ id, outcome: 'background_outreach:sent', batchId: runId }], now);
+    }
+    expect(await slots.status()).toMatchObject({ xWatchPromptUsed: 2, xWatchPromptAllowed: 2 });
+    now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event', xWatchPromptWake: true,
+    })).resolves.toMatchObject({ allowed: false, reason: 'daily_budget' });
+  });
+
+  it('allows an atomic once-per-key urgent spacing bypass inside the 10m window while still enforcing pause, daily_cap, and budget', async () => {
+    let now = new Date('2026-11-19T09:00:00.000Z');
+    const proactive = createMemoryProactiveStore(owner);
+    await proactive.settings.patch({ backgroundTurnsPerDay: 3 });
+    const slots = createPiBackgroundSlotService({ queue: createMemoryEventQueueStore(), proactive, now: () => now });
+
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event',
+    })).resolves.toMatchObject({ allowed: true });
+
+    // 2 minutes later: ordinary event is spaced.
+    now = new Date(now.getTime() + 2 * 60_000);
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event',
+    })).resolves.toMatchObject({ allowed: false, reason: 'spaced' });
+
+    // Verified urgent development bypasses spacing once and records lastUrgentSpacingBypass.
+    const urgentKey = 'urgent:' + 'a'.repeat(48);
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event',
+      urgentSpacingBypass: { key: urgentKey, reason: 'imminent_owner_event' },
+    })).resolves.toMatchObject({ allowed: true, urgentSpacingBypassed: 'imminent_owner_event' });
+    expect(await slots.status()).toMatchObject({
+      lastUrgentSpacingBypass: { at: now.toISOString(), reason: 'imminent_owner_event' },
+    });
+
+    // Reusing the same urgent key inside the 10m window is refused (spaced) so retries cannot hot-loop.
+    now = new Date(now.getTime() + 60_000);
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event',
+      urgentSpacingBypass: { key: urgentKey, reason: 'imminent_owner_event' },
+    })).resolves.toMatchObject({ allowed: false, reason: 'spaced' });
+
+    // Paused setting still blocks even a brand-new urgent bypass key.
+    await proactive.settings.patch({ paused: true });
+    const secondUrgentKey = 'urgent:' + 'b'.repeat(48);
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event',
+      urgentSpacingBypass: { key: secondUrgentKey, reason: 'critical_time_sensitive_development' },
+    })).resolves.toMatchObject({ allowed: false, reason: 'paused' });
+
+    // Unpause, consume the 3rd (last) daily slot, then verify daily_cap still blocks a brand-new urgent bypass key.
+    await proactive.settings.patch({ paused: false });
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event',
+      urgentSpacingBypass: { key: secondUrgentKey, reason: 'critical_time_sensitive_development' },
+    })).resolves.toMatchObject({ allowed: true, urgentSpacingBypassed: 'critical_time_sensitive_development' });
+    const thirdUrgentKey = 'urgent:' + 'c'.repeat(48);
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event',
+      urgentSpacingBypass: { key: thirdUrgentKey, reason: 'imminent_owner_event' },
+    })).resolves.toMatchObject({ allowed: false, reason: 'daily_cap' });
+  });
 });

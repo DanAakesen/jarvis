@@ -1683,6 +1683,15 @@ export function isProactiveDigestTimes(value: unknown): value is string[];
 
 export const xDailyPostCapBounds: Readonly<{ minimum: 0; maximum: 1000; resetPeriod: 'utc_day' }>;
 
+export const proactiveDailyLimitBounds: Readonly<{
+  resetTimeZone: 'Europe/Copenhagen';
+  dailyOutreachLimit: Readonly<{ minimum: 0; maximum: 24; defaultValue: 8 }>;
+  dailyXWatchChecksLimit: Readonly<{ minimum: 0; maximum: 24; defaultValue: 6 }>;
+}>;
+
+export type UrgentSpacingBypassReason = 'imminent_owner_event' | 'critical_time_sensitive_development';
+export const urgentSpacingBypassReasons: readonly UrgentSpacingBypassReason[];
+
 export type JarvisQuietReason =
   | 'intentional_silence'
   | 'no_new_evidence'

@@ -12,7 +12,7 @@ type PiSituationRef = NonNullable<PiSituationView['state']>['refs'][number];
 
 const DEDUP_WINDOW_MS = 45 * 60_000;
 const PRIORITY_RECENT_COVERAGE_MS = 6 * 60 * 60_000;
-const MAX_PRIORITY_ITEMS = 6;
+export const MAX_PRIORITY_ITEMS = 12;
 const RECENT_GREETING_QUIET_MS = 5 * 60_000;
 const OPENING_QUIET_MS = 15 * 60_000;
 const CONTINUITY_WINDOW_MS = 45 * 60_000;
@@ -143,20 +143,110 @@ function fingerprintOf(text: string): string {
   return distinctiveTokens(text).slice(0, 6).join(' ');
 }
 
+const WEEKDAY_MARKER_MAP: Readonly<Record<string, string>> = {
+  monday: 'mon', mandag: 'mon',
+  tuesday: 'tue', tirsdag: 'tue',
+  wednesday: 'wed', onsdag: 'wed',
+  thursday: 'thu', torsdag: 'thu',
+  friday: 'fri', fredag: 'fri',
+  saturday: 'sat', lørdag: 'sat',
+  sunday: 'sun', søndag: 'sun',
+};
+
+const STATE_MARKER_PATTERNS: readonly (readonly [RegExp, string])[] = [
+  [/\b(?:cancelled|canceled|aflyst|annulleret)\b/iu, 'state:cancelled'],
+  [/\b(?:rescheduled|postponed|moved|flyttet|udskudt)\b/iu, 'state:rescheduled'],
+  [/\b(?:delayed|forsinket)\b/iu, 'state:delayed'],
+  [/\b(?:approved|godkendt)\b/iu, 'state:approved'],
+  [/\b(?:rejected|declined|denied|afvist|afslået)\b/iu, 'state:rejected'],
+  [/\b(?:confirmed|bekræftet)\b/iu, 'state:confirmed'],
+  [/\b(?:merged|flettet)\b/iu, 'state:merged'],
+  [/\b(?:failed|broken|crashed|fejlet|fejlede)\b/iu, 'state:failed'],
+  [/\b(?:resolved|fixed|løst|rettet)\b/iu, 'state:resolved'],
+  [/\b(?:blocked|blokeret)\b/iu, 'state:blocked'],
+  [/\b(?:paid|settled|betalt)\b/iu, 'state:paid'],
+  [/\b(?:shipped|delivered|released|afsendt|leveret|udgivet)\b/iu, 'state:shipped'],
+  [/\b(?:urgent|critical|haster|kritisk)\b/iu, 'state:urgent'],
+];
+
+/**
+ * Extracts concrete substance markers (times, dates/weekdays, amounts, status/decision shifts,
+ * and reference IDs) so repeat suppression distinguishes rewording from meaningful new facts.
+ */
+export function extractSubstanceMarkers(text: string): ReadonlySet<string> {
+  const clean = sanitizePlainText(text).normalize('NFKC');
+  const lower = clean.toLowerCase();
+  const markers = new Set<string>();
+
+  for (const match of lower.matchAll(/\b([01]?\d|2[0-3]):([0-5]\d)\b/gu)) {
+    markers.add(`time:${match[1]!.padStart(2, '0')}:${match[2]!}`);
+  }
+  for (const match of lower.matchAll(/\b(1[0-2]|0?[1-9])\s*(am|pm)\b/gu)) {
+    let hour = Number(match[1]);
+    if (match[2] === 'pm' && hour < 12) hour += 12;
+    if (match[2] === 'am' && hour === 12) hour = 0;
+    markers.add(`time:${String(hour).padStart(2, '0')}:00`);
+  }
+  for (const match of lower.matchAll(/\b(\d{4}-\d{2}-\d{2})\b/gu)) {
+    markers.add(`date:${match[1]!}`);
+  }
+  for (const match of lower.matchAll(/\b(\d{1,2})\.\s*(jan|feb|mar|apr|maj|may|jun|jul|aug|sep|okt|oct|nov|dec)[a-zæøå]*\b/gu)) {
+    markers.add(`date:${match[1]!.padStart(2, '0')}-${match[2]!}`);
+  }
+  for (const match of lower.matchAll(/\b(monday|mandag|tuesday|tirsdag|wednesday|onsdag|thursday|torsdag|friday|fredag|saturday|lørdag|sunday|søndag)\b/gu)) {
+    const mapped = WEEKDAY_MARKER_MAP[match[1]!];
+    if (mapped) markers.add(`day:${mapped}`);
+  }
+  for (const match of lower.matchAll(/\b(\d+(?:[.,]\d+)?)\s*(dkk|kr\.?|usd|eur|gbp|%|pct)\b/gu)) {
+    const unit = match[2]!.replace(/\.$/u, '') === 'kr' ? 'dkk' : match[2]!.replace(/\.$/u, '') === 'pct' ? '%' : match[2]!;
+    markers.add(`amount:${match[1]!.replace(',', '.')}${unit}`);
+  }
+  for (const match of clean.matchAll(/(?:€|\$|£)\s*(\d+(?:[.,]\d+)?)/gu)) {
+    markers.add(`amount:${match[0]![0]!}${match[1]!.replace(',', '.')}`);
+  }
+  for (const match of clean.matchAll(/#(\d{2,8})\b/gu)) {
+    markers.add(`ref:#${match[1]!}`);
+  }
+  for (const match of clean.matchAll(/\b([A-Z]{2,4}[- ]?\d{2,6})\b/gu)) {
+    markers.add(`ref:${match[1]!.replace(/[- ]/gu, '').toUpperCase()}`);
+  }
+  for (const [pattern, marker] of STATE_MARKER_PATTERNS) {
+    if (pattern.test(lower)) markers.add(marker);
+  }
+  return markers;
+}
+
+interface RecentMentionSignature {
+  readonly tokens: ReadonlySet<string>;
+  readonly substance: ReadonlySet<string>;
+}
+
 function overlapsRecentMentions(
   item: Pick<GreetingBriefingItem, 'text' | 'fingerprint' | 'source'>,
-  recentTokenSets: readonly ReadonlySet<string>[],
+  recentMentions: readonly RecentMentionSignature[],
 ): boolean {
   const tokens = distinctiveTokens(item.text);
   if (tokens.length === 0) return false;
+  const candidateSubstance = extractSubstanceMarkers(item.text);
   const baseThreshold = tokens.length === 1 ? 1 : Math.max(2, Math.ceil(tokens.length * 0.5));
   const threshold = item.source === 'vault_p0' ? Math.min(3, baseThreshold) : baseThreshold;
-  for (const set of recentTokenSets) {
+  for (const mention of recentMentions) {
     let hits = 0;
     for (const token of tokens) {
-      if (set.has(token)) hits += 1;
-      if (hits >= threshold) return true;
+      if (mention.tokens.has(token)) hits += 1;
+      if (hits >= threshold) break;
     }
+    if (hits < threshold) continue;
+    // Substance-based repeat suppression: a concrete new time, date, amount, reference, or decision/status
+    // marker absent from the overlapping mention reopens the topic instead of suppressing it as a repeat.
+    let hasNewSubstance = false;
+    for (const marker of candidateSubstance) {
+      if (!mention.substance.has(marker)) {
+        hasNewSubstance = true;
+        break;
+      }
+    }
+    if (!hasNewSubstance) return true;
   }
   return false;
 }
@@ -210,7 +300,11 @@ function inspectRefs(
   return { allFresh, hasExpiredOrStale };
 }
 
-function extractPrioritySummaries(vaultContext: string | undefined, maxItems = MAX_PRIORITY_ITEMS): string[] {
+export function extractPrioritySummaries(
+  vaultContext: string | undefined,
+  maxItems = MAX_PRIORITY_ITEMS,
+  rotationOffset = 0,
+): string[] {
   const sections = parseVaultPriorities(vaultContext);
   const perSection: { sectionIndex: number; lineIndex: number; label: string; fingerprint: string }[][] = [];
   const seenFingerprints = new Set<string>();
@@ -247,21 +341,24 @@ function extractPrioritySummaries(vaultContext: string | undefined, maxItems = M
     if (extracted.length > 0) perSection.push(extracted);
   }
 
-  // Take one entry per section per pass in natural p0.md section order so a multi-line first section
-  // does not crowd out later sections under the greeting display cap (no forced rotation).
-  const chosen: string[] = [];
-  for (let lineIndex = 0; chosen.length < maxItems; lineIndex += 1) {
+  // Round-robin across sections in natural p0.md section order so a multi-line first section
+  // never crowds out later sections; optional rotationOffset pages fairly through overflow items.
+  const allBalanced: string[] = [];
+  for (let lineIndex = 0; ; lineIndex += 1) {
     let added = false;
     for (const entries of perSection) {
-      if (chosen.length >= maxItems) break;
       const entry = entries[lineIndex];
       if (!entry) continue;
-      chosen.push(entry.label);
+      allBalanced.push(entry.label);
       added = true;
     }
     if (!added) break;
   }
-  return chosen;
+  if (allBalanced.length <= maxItems || maxItems <= 0) return allBalanced.slice(0, Math.max(0, maxItems));
+  const offset = rotationOffset > 0 ? Math.floor(rotationOffset) % allBalanced.length : 0;
+  if (offset === 0) return allBalanced.slice(0, maxItems);
+  const rotated = [...allBalanced.slice(offset), ...allBalanced.slice(0, offset)];
+  return rotated.slice(0, maxItems);
 }
 
 function classifySourceKind(source: SourceId): BriefingKind {
@@ -270,13 +367,6 @@ function classifySourceKind(source: SourceId): BriefingKind {
   if (source === 'todos') return 'priority';
   return 'development';
 }
-
-const KIND_PRIORITY: Readonly<Record<BriefingKind, number>> = {
-  agenda: 0,
-  work: 1,
-  development: 2,
-  priority: 3,
-};
 
 /**
  * Races an async read (including non-abortable SQL/store reads that ignore AbortSignal)
@@ -370,7 +460,12 @@ export function selectBriefingItems(input: {
       }
     }
 
-    for (const fact of state.facts) {
+    const eligibleFacts: Array<{
+      readonly item: Omit<GreetingBriefingItem, 'fingerprint'>;
+      readonly observedMs: number;
+      readonly index: number;
+    }> = [];
+    for (const [index, fact] of state.facts.entries()) {
       if (disabledSet.has(fact.source)) continue;
       if (fact.stale || !allowedFreshSet.has(fact.source)) {
         hasStaleItems = true;
@@ -388,15 +483,23 @@ export function selectBriefingItems(input: {
           continue;
         }
       }
-      push({
-        id: `fact:${fact.id}`,
-        kind: classifySourceKind(fact.source),
-        source: fact.source,
-        text: fact.text,
-        aloudSafe: isAloudSafeText(fact.text),
-        observedAt: fact.observedAt,
+      eligibleFacts.push({
+        item: {
+          id: `fact:${fact.id}`,
+          kind: classifySourceKind(fact.source),
+          source: fact.source,
+          text: fact.text,
+          aloudSafe: isAloudSafeText(fact.text),
+          observedAt: fact.observedAt,
+        },
+        observedMs: parseTimestampMs(fact.observedAt) ?? Number.NEGATIVE_INFINITY,
+        index,
       });
     }
+    eligibleFacts.sort((left, right) =>
+      right.observedMs !== left.observedMs ? right.observedMs - left.observedMs : left.index - right.index,
+    );
+    for (const entry of eligibleFacts) push(entry.item);
 
     if (items.length === 0 && state.summary.trim() && allowedFreshSet.size > 0 && state.summaryRefIds.length > 0) {
       const refCheck = inspectRefs(state.summaryRefIds, refsById, allowedFreshSet, disabledSet, nowMs);
@@ -416,6 +519,7 @@ export function selectBriefingItems(input: {
   }
 
   if (input.nowFeed) {
+    const nowFeedEntries: Array<Omit<GreetingBriefingItem, 'fingerprint'> & { readonly observedMs: number }> = [];
     for (const task of input.nowFeed.running.slice(0, 2)) {
       if (!isWithinRecencyWindow(task.startedAt, nowMs, NOW_ACTIVITY_FRESH_MS)) {
         hasStaleItems = true;
@@ -424,13 +528,14 @@ export function selectBriefingItems(input: {
       const text = task.project
         ? `${task.project}: ${task.title} (${task.activity})`
         : `${task.title} (${task.activity})`;
-      push({
+      nowFeedEntries.push({
         id: `now:running:${task.id}`,
         kind: 'work',
         source: 'factory',
         text,
         aloudSafe: isAloudSafeText(text),
         observedAt: task.startedAt,
+        observedMs: parseTimestampMs(task.startedAt) ?? 0,
       });
     }
     for (const activity of input.nowFeed.items.slice(0, 3)) {
@@ -439,13 +544,26 @@ export function selectBriefingItems(input: {
         hasStaleItems = true;
         continue;
       }
-      push({
+      nowFeedEntries.push({
         id: `now:item:${activity.id}`,
         kind: activity.category === 'alert' ? 'development' : 'work',
         source: `now:${activity.category}`,
         text: activity.title,
         aloudSafe: isAloudSafeText(activity.title),
         observedAt: activity.at,
+        observedMs: parseTimestampMs(activity.at) ?? 0,
+      });
+    }
+    // Neutral recency ordering across Now feed items (no fixed category priority).
+    nowFeedEntries.sort((left, right) => right.observedMs - left.observedMs);
+    for (const entry of nowFeedEntries) {
+      push({
+        id: entry.id,
+        kind: entry.kind,
+        source: entry.source,
+        text: entry.text,
+        aloudSafe: entry.aloudSafe,
+        observedAt: entry.observedAt ?? null,
       });
     }
   }
@@ -463,7 +581,9 @@ export function selectBriefingItems(input: {
     });
   }
 
-  items.sort((left, right) => KIND_PRIORITY[left.kind] - KIND_PRIORITY[right.kind]);
+  // Preserve PI's own prioritisation order from situation.state (followUps, then facts across all sources
+  // without a fixed agenda > work > development > priority hierarchy), followed by recency-ordered Now items
+  // and standing Vault priorities.
 
   const hasFreshLiveItems = items.some((item) => item.source !== 'vault_p0');
   const hasFreshSituation = Boolean(
@@ -577,6 +697,7 @@ interface SurfaceMention {
   readonly sessionId?: string | undefined;
   readonly text: string;
   readonly tokens: ReadonlySet<string>;
+  readonly substance: ReadonlySet<string>;
 }
 
 interface GreetingRecord {
@@ -631,25 +752,28 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
     const clean = sanitizePlainText(text);
     if (!clean || hasCredentialMarker(clean)) return;
     const tokens = new Set(distinctiveTokens(clean));
-    mentions.push({ at: atMs, channel, sessionId, text: clean.slice(0, MAX_NOTE_MESSAGE_CHARS), tokens });
+    const substance = extractSubstanceMarkers(clean);
+    mentions.push({ at: atMs, channel, sessionId, text: clean.slice(0, MAX_NOTE_MESSAGE_CHARS), tokens, substance });
     while (mentions.length > MAX_SURFACE_MENTIONS) mentions.shift();
   };
 
-  const recentTokenSetsFrom = (
+  const recentMentionsFrom = (
     history: readonly ConversationHistoryMessage[],
     nowMs: number,
     maxAgeMs = DEDUP_WINDOW_MS,
-  ): ReadonlySet<string>[] => {
-    const sets: ReadonlySet<string>[] = mentions
+  ): RecentMentionSignature[] => {
+    const signatures: RecentMentionSignature[] = mentions
       .filter((entry) => nowMs - entry.at <= maxAgeMs)
-      .map((entry) => entry.tokens);
+      .map((entry) => ({ tokens: entry.tokens, substance: entry.substance }));
     for (const message of history) {
       if (message.role !== 'jarvis') continue;
       if (nowMs - message.at.getTime() > maxAgeMs) continue;
       const tokens = new Set(distinctiveTokens(message.text));
-      if (tokens.size > 0) sets.push(tokens);
+      if (tokens.size > 0) {
+        signatures.push({ tokens, substance: extractSubstanceMarkers(message.text) });
+      }
     }
-    return sets;
+    return signatures;
   };
 
   const readLocalStateWithTimeout = async (signal: AbortSignal, timeoutMs: number): Promise<PiContinuityLocalState> => {
@@ -782,11 +906,11 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
     const isOpeningTurn = !hasRecentJarvisInCurrentSession;
 
     if (isOpeningTurn) {
-      const recentTokenSets = recentTokenSetsFrom(local.history, nowMs, DEDUP_WINDOW_MS);
-      const priorityRecentTokenSets = recentTokenSetsFrom(local.history, nowMs, PRIORITY_RECENT_COVERAGE_MS);
+      const recentMentions = recentMentionsFrom(local.history, nowMs, DEDUP_WINDOW_MS);
+      const priorityRecentMentions = recentMentionsFrom(local.history, nowMs, PRIORITY_RECENT_COVERAGE_MS);
       const freshUnmentioned = items.filter((item) => !overlapsRecentMentions(
         item,
-        item.source === 'vault_p0' ? priorityRecentTokenSets : recentTokenSets,
+        item.source === 'vault_p0' ? priorityRecentMentions : recentMentions,
       ));
       const suppressedByRecentCoverage = items.length > 0 && freshUnmentioned.length === 0;
       const displayItems = (input.channel === 'voice'
@@ -859,19 +983,22 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         vaultContext,
         now: currentNow,
       });
-      const recentTokenSets = recentTokenSetsFrom(local.history, nowMs);
-      const priorityRecentTokenSets = recentTokenSetsFrom(local.history, nowMs, PRIORITY_RECENT_COVERAGE_MS);
+      const recentMentions = recentMentionsFrom(local.history, nowMs);
+      const priorityRecentMentions = recentMentionsFrom(local.history, nowMs, PRIORITY_RECENT_COVERAGE_MS);
       const aloudUnmentioned = items.filter(
         (item) => item.aloudSafe && !overlapsRecentMentions(
           item,
-          item.source === 'vault_p0' ? priorityRecentTokenSets : recentTokenSets,
+          item.source === 'vault_p0' ? priorityRecentMentions : recentMentions,
         ),
       );
 
       const recentJarvisInHistory = [...local.history]
         .reverse()
         .find((message) => message.role === 'jarvis' && nowMs - message.at.getTime() <= RECENT_GREETING_QUIET_MS);
-      const recentlyGreeted = Boolean(
+      // Do not silence new or substantively changed highlights merely because Jarvis replied within
+      // the last 5 minutes. Only use the ultra-brief greeting when there is nothing new to mention
+      // or the exact same voice session already delivered a greeting with no new highlights.
+      const recentlyGreetedWithoutNewHighlights = aloudUnmentioned.length === 0 && Boolean(
         (lastGreeting && nowMs - lastGreeting.at <= RECENT_GREETING_QUIET_MS) ||
         recentJarvisInHistory,
       );
@@ -883,7 +1010,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         carPlay: false,
         items: aloudUnmentioned,
         freshness,
-        recentlyGreetedOnOtherSurface: recentlyGreeted,
+        recentlyGreetedOnOtherSurface: recentlyGreetedWithoutNewHighlights,
       });
       const carPlayBuilt = buildVoiceStartupGreeting({
         language: input.language,
@@ -892,7 +1019,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         carPlay: true,
         items: aloudUnmentioned,
         freshness,
-        recentlyGreetedOnOtherSurface: recentlyGreeted,
+        recentlyGreetedOnOtherSurface: recentlyGreetedWithoutNewHighlights,
       });
       const activeBuilt = input.carPlay ? carPlayBuilt : defaultBuilt;
       const fingerprints = activeBuilt.spokenItems.map((item) => item.fingerprint).filter(Boolean);
@@ -901,7 +1028,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         text: activeBuilt.text,
         carPlayText: carPlayBuilt.text,
         freshness,
-        deduped: recentlyGreeted || (items.some((item) => item.aloudSafe) && aloudUnmentioned.length === 0),
+        deduped: recentlyGreetedWithoutNewHighlights || (items.some((item) => item.aloudSafe) && aloudUnmentioned.length === 0),
         spokenItemCount: activeBuilt.spokenItems.length,
         fingerprints,
         confirmRendered: (deliveredSessionId, renderedText) => {

@@ -89,6 +89,10 @@ export interface ProactiveSettings {
   paused: boolean;
   monthlyBudgetDkk: number;
   backgroundTurnsPerDay: number;
+  /** Max ordinary proactive outreach messages per Copenhagen local day (0..24; default 8). Action receipts and requested reminders stay exempt. */
+  dailyOutreachLimit?: number;
+  /** Max X-triggered prompt wakes per Copenhagen local day (0..24; default 6). Independent of X daily post-read allowance and ordinary outreach. */
+  dailyXWatchChecksLimit?: number;
   sources: Record<SourceId, boolean>;
   /**
    * Whether repository (GitHub) events are put on the event queue. Off unless true. It is not one of `sourceIds`: the

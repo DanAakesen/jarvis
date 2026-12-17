@@ -1,16 +1,92 @@
-import { backgroundTurnAllowance } from '@jarvis/contracts';
+import { createHash } from 'node:crypto';
+import { backgroundTurnAllowance, type UrgentSpacingBypassReason } from '@jarvis/contracts';
 import type { EventQueueStore } from '../proactive/events/event-queue.js';
+import {
+  contextOnlyReason, eventSourceSwitches, isDigestChange, isOwnerEvent, type QueuedEvent,
+} from '../proactive/events/types.js';
 import { dayBudget, effectiveProactiveBudget } from '../proactive/budget.js';
-import { proactiveSettingsRevision } from '../proactive/preferences.js';
+import { effectiveDailyXWatchChecksLimit, proactiveSettingsRevision } from '../proactive/preferences.js';
 import type { ProactiveStore } from '../proactive/store.js';
 import { copenhagenDayStart, isMorningSlotKey, monthKey, nextSlotAfter } from '../proactive/time.js';
-import type { ProactiveSchedule } from '../proactive/types.js';
+import type { ProactiveSchedule, ProactiveSettings } from '../proactive/types.js';
 
 export const MIN_WAKE_GAP_MS = 10 * 60_000;
-/** Daily allowance of X-forced prompt wakes per local day so live watch posts wake promptly without starving other work. */
+/** Default daily allowance of X-forced prompt wakes per local day so live watch posts wake promptly without starving other work. */
 export const MAX_X_WATCH_PROMPT_WAKES_PER_DAY = 6;
 /** Daily turns kept in reserve for mail/calendar/owner wakes and scheduled morning/evening looks; X never spends them. */
 export const X_WATCH_PROMPT_WAKE_TURN_RESERVE = 6;
+/** Structured urgent spacing bypass horizons: never reads untrusted text. */
+export const URGENT_BYPASS_IMMINENT_HORIZON_MS = 60 * 60_000;
+export const URGENT_BYPASS_MAX_OCCURRED_LAG_MS = 2 * 60 * 60_000;
+export const URGENT_BYPASS_MAX_RECEIVED_AGE_MS = 30 * 60_000;
+
+export interface UrgentSpacingBypassEvaluation {
+  readonly key: string;
+  readonly reason: UrgentSpacingBypassReason;
+  readonly eventId: string;
+  readonly source: string;
+  readonly kind: string;
+}
+
+/**
+ * Evaluates whether a waking batch contains a server-verified urgent development that may bypass the normal 10-minute wake
+ * spacing rule at most once. Strictly inspects structured event metadata (source, kind, timestamps, owner-direct, structured
+ * priority/signals) — never untrusted message/post text.
+ */
+export function evaluateUrgentSpacingBypass(
+  events: readonly QueuedEvent[],
+  now: Date,
+  settings: ProactiveSettings,
+): UrgentSpacingBypassEvaluation | null {
+  const nowMs = now.getTime();
+  let criticalCandidate: UrgentSpacingBypassEvaluation | null = null;
+  for (const event of events) {
+    if (contextOnlyReason(event)) continue;
+    if (isDigestChange(event)) continue;
+    if (eventSourceSwitches(event).some((source) => !settings.sources[source])) continue;
+    const occurredLag = nowMs - event.occurredAt.getTime();
+    const receivedAge = nowMs - event.receivedAt.getTime();
+    if (occurredLag > URGENT_BYPASS_MAX_OCCURRED_LAG_MS || occurredLag < -5 * 60_000) continue;
+    if (receivedAge < 0 || receivedAge > URGENT_BYPASS_MAX_RECEIVED_AGE_MS) continue;
+    const ownerDirect = isOwnerEvent(event) || event.signals?.ownerDirect === true;
+    if (!ownerDirect) continue;
+    const subjectAtMs = event.signals?.subjectAt?.getTime();
+    const validSubjectAt = subjectAtMs !== undefined && Number.isFinite(subjectAtMs);
+    const subjectScope = event.signals?.group ?? event.identity ?? event.dedupeKey;
+    const buildKey = () =>
+      `urgent:${createHash('sha256').update(`${event.source}\0${event.kind}\0${subjectScope}`).digest('hex').slice(0, 48)}`;
+    const imminentOwnerEvent = validSubjectAt &&
+      subjectAtMs >= nowMs &&
+      subjectAtMs - nowMs <= URGENT_BYPASS_IMMINENT_HORIZON_MS &&
+      (event.source === 'calendar' || event.source === 'reminder' ||
+        event.signals?.importance === 'high' || event.signals?.importance === 'critical');
+    if (imminentOwnerEvent) {
+      return {
+        key: buildKey(),
+        reason: 'imminent_owner_event',
+        eventId: event.id,
+        source: event.source,
+        kind: event.kind,
+      };
+    }
+    const criticalTimeSensitive = event.signals?.importance === 'critical' && (
+      event.priority?.reasons.includes('time_critical') === true ||
+      event.kind === 'clash' ||
+      /(?:alert|reminder|cancel|delay|urgent)/iu.test(event.kind) ||
+      (validSubjectAt && subjectAtMs >= nowMs - 15 * 60_000 && subjectAtMs <= nowMs + 2 * 60 * 60_000)
+    );
+    if (criticalTimeSensitive && !criticalCandidate) {
+      criticalCandidate = {
+        key: buildKey(),
+        reason: 'critical_time_sensitive_development',
+        eventId: event.id,
+        source: event.source,
+        kind: event.kind,
+      };
+    }
+  }
+  return criticalCandidate;
+}
 
 export interface PiBackgroundSlotStatus {
   /** Full wakes today, against the daily turn fuse (`allowed`). The fuse only stops a runaway loop; money paces the wakes. */
@@ -19,8 +95,11 @@ export interface PiBackgroundSlotStatus {
   readonly remaining: number;
   /** Event wakes today that handled a prompt X watch match without an owner-class event, read from stored batches/events. */
   readonly xWatchPromptUsed?: number;
+  /** Owner's configured daily X watch check allowance (`0..24`, default 6). */
+  readonly xWatchPromptAllowed?: number;
   readonly lastAt: string | null;
   readonly lastActivationType: 'event' | 'scheduled' | null;
+  readonly lastUrgentSpacingBypass?: { readonly at: string; readonly reason: UrgentSpacingBypassReason } | null;
   readonly nextAllowedAt: string | null;
   readonly quiet: boolean;
   /** Today's wake and scoring spend against the allowance for background wakes (`dayBudget`). Null when spend cannot be read. */
@@ -37,11 +116,13 @@ export interface PiBackgroundSlotStatus {
  * reserve, and outside the spacing window immediately before the 07:00 scheduled morning wake.
  */
 export function canForceXWatchPromptWake(
-  status: Pick<PiBackgroundSlotStatus, 'remaining' | 'xWatchPromptUsed'>,
+  status: Pick<PiBackgroundSlotStatus, 'remaining' | 'xWatchPromptUsed' | 'xWatchPromptAllowed'>,
   at: Date,
   schedule?: ProactiveSchedule,
+  xWatchPromptLimit = status.xWatchPromptAllowed ?? MAX_X_WATCH_PROMPT_WAKES_PER_DAY,
 ): boolean {
-  if ((status.xWatchPromptUsed ?? 0) >= MAX_X_WATCH_PROMPT_WAKES_PER_DAY) return false;
+  if (xWatchPromptLimit <= 0) return false;
+  if ((status.xWatchPromptUsed ?? 0) >= xWatchPromptLimit) return false;
   if (status.remaining <= X_WATCH_PROMPT_WAKE_TURN_RESERVE) return false;
   const nextSlot = nextSlotAfter(at, schedule);
   // Keep a 2x wake-gap margin so a tick starting just before the window cannot reserve inside the 10m gap and space out the morning briefing.
@@ -50,7 +131,12 @@ export function canForceXWatchPromptWake(
 }
 
 export type PiBackgroundReservation =
-  | { readonly allowed: true; readonly status: PiBackgroundSlotStatus; readonly reservedAt: Date }
+  | {
+    readonly allowed: true;
+    readonly status: PiBackgroundSlotStatus;
+    readonly reservedAt: Date;
+    readonly urgentSpacingBypassed?: UrgentSpacingBypassReason;
+  }
   | {
     readonly allowed: false;
     readonly reason: 'paused' | 'quiet_hours' | 'spaced' | 'daily_cap' | 'daily_budget' | 'policy_changed' | 'budget_exhausted'
@@ -74,6 +160,11 @@ export interface PiBackgroundSlotService {
     readonly backgroundOnly?: boolean;
     /** An X watch match forced this background wake under the bounded daily X allowance and turn reserve. */
     readonly xWatchPromptWake?: boolean;
+    /** Server-verified urgent development allowed to bypass the 10-minute spacing rule at most once per unique key. */
+    readonly urgentSpacingBypass?: {
+      readonly key: string;
+      readonly reason: UrgentSpacingBypassReason;
+    };
     /** Cumulative, already observed spend in this same wake before another provider response. */
     readonly continuationObservedDkk?: number;
   }): Promise<PiBackgroundReservation>;
@@ -88,10 +179,12 @@ export function createPiBackgroundSlotService(options: {
     const at = options.now();
     const settings = await options.proactive.settings.read();
     const day = copenhagenDayStart(at);
-    const [used, xWatchPromptUsed, last, recovery, spent] = await Promise.all([
+    const xWatchPromptAllowed = effectiveDailyXWatchChecksLimit(settings);
+    const [used, xWatchPromptUsed, last, lastUrgentBypass, recovery, spent] = await Promise.all([
       options.queue.modelBatchesSince(day),
-      options.queue.xWatchPromptBatchesSince(day).catch(() => MAX_X_WATCH_PROMPT_WAKES_PER_DAY),
+      options.queue.xWatchPromptBatchesSince(day).catch(() => Math.max(1, xWatchPromptAllowed)),
       options.queue.lastBatch(),
+      options.queue.lastUrgentSpacingBypass?.().catch(() => null) ?? Promise.resolve(null),
       options.queue.recovery(at),
       options.proactive.spend?.dayTotals(monthKey(at), day).catch(() => null) ?? null,
     ]);
@@ -104,8 +197,12 @@ export function createPiBackgroundSlotService(options: {
       allowed,
       remaining: Math.max(0, allowed - used),
       xWatchPromptUsed,
+      xWatchPromptAllowed,
       lastAt: lastAt?.toISOString() ?? null,
       lastActivationType: last?.activationType ?? null,
+      lastUrgentSpacingBypass: lastUrgentBypass
+        ? { at: lastUrgentBypass.at.toISOString(), reason: lastUrgentBypass.reason }
+        : null,
       nextAllowedAt: used >= allowed || !settings.paused && nextAllowed.getTime() <= at.getTime()
         ? null
         : nextAllowed.toISOString(),
@@ -149,9 +246,10 @@ export function createPiBackgroundSlotService(options: {
         ...(input.backgroundOnly ? { backgroundOnly: true } : {}),
         ...(input.xWatchPromptWake ? {
           xWatchPromptWake: true,
-          xWatchPromptLimit: MAX_X_WATCH_PROMPT_WAKES_PER_DAY,
+          xWatchPromptLimit: effectiveDailyXWatchChecksLimit(settings),
           xWatchTurnReserve: X_WATCH_PROMPT_WAKE_TURN_RESERVE,
         } : {}),
+        ...(input.urgentSpacingBypass ? { urgentSpacingBypass: input.urgentSpacingBypass } : {}),
         allowQuiet: input.allowQuiet === true,
         minimumGapMs: MIN_WAKE_GAP_MS,
         fallbackAllowed: Math.min(backgroundTurnAllowance.maximum, settings.backgroundTurnsPerDay),
@@ -174,7 +272,12 @@ export function createPiBackgroundSlotService(options: {
         };
       }
       const updated = await status();
-      return { allowed: true, status: updated, reservedAt };
+      return {
+        allowed: true,
+        status: updated,
+        reservedAt,
+        ...(reservation.urgentSpacingBypassed ? { urgentSpacingBypassed: reservation.urgentSpacingBypassed } : {}),
+      };
     },
   };
 }
