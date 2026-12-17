@@ -266,4 +266,52 @@ describe('GET /pi/watches (Item 1)', () => {
     expect(body.unknownPriorities).toHaveLength(45);
     expect(body.totals).toMatchObject({ uncoveredPriorityCount: null, unknownPriorityCount: 45 });
   });
+
+  it('verifies coverage across 121 chunks, reports unknown when a later page fails, and never reads p0.md with Notes off (#2611 R5)', async () => {
+    const all = Array.from({ length: 121 }, (_, idx) => ({
+      path: 'p0.md', heading: `Section ${idx}`, content: `## Section ${idx}\n- Priority number ${idx} alpha`,
+    }));
+    const calls: number[] = [];
+    let failFromOffset = Infinity;
+    const proactive = createMemoryProactiveStore(config.auth.ownerObjectId);
+    const app = buildApp(config, undefined, {
+      modules: [{ id: 'pi', tools: [], registerRoutes: createPiRoutes({
+        registry: createPiTurnRegistry(),
+        auth: createPiAuth(config.auth.tenantId, 'A'.repeat(43)),
+        monthlyCapDkk: 250,
+        proactive,
+        picture: { async inspect() { return { open: [], closed: [], unavailable: false }; } },
+        watches: { async list() { return []; } },
+        vaultIndex: {
+          async searchByPath(_query, limit, _signal, offset = 0) {
+            calls.push(offset);
+            if (offset >= failFromOffset) throw new Error('page unavailable');
+            return all.slice(offset, offset + limit);
+          },
+        },
+      }) }],
+      auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+    });
+    apps.push(app);
+    const get = () => app.inject({ method: 'GET', url: '/pi/watches', headers: { authorization: bearer(ownerToken) } });
+
+    const complete = (await get()).json();
+    expect(calls).toEqual([0, 40, 80, 120]);
+    expect(complete.priorityCoverageStatus).toBe('verified');
+    expect(complete.priorities).toHaveLength(121);
+    expect(complete.priorities.at(-1)).toMatchObject({ section: 'Section 120', coverageStatus: 'uncovered' });
+
+    calls.length = 0;
+    failFromOffset = 80;
+    const partial = (await get()).json();
+    expect(partial.priorityCoverageStatus).toBe('unknown');
+    expect(partial.priorities).toEqual([]);
+    expect(partial.uncoveredPriorities).toEqual([]);
+
+    await proactive.settings.patch({ sources: { notes: false } });
+    calls.length = 0;
+    const off = (await get()).json();
+    expect(calls).toEqual([]);
+    expect(off).toMatchObject({ notesSourceEnabled: false, priorityCoverageStatus: 'disabled', priorities: [] });
+  });
 });

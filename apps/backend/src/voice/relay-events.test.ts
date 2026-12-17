@@ -654,6 +654,93 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
     expect(piInputs).toHaveLength(1);
   });
 
+  it('reaches the Windows app once per spoken utterance when a resumed response brings a new or repeated call ID, and still runs a later identical utterance (#2611 R4)', async () => {
+    let classifications = 0;
+    const relay = await startRelay(
+      storeFor('72059'),
+      { async *stream() { yield 'PI answered.'; } },
+      [],
+      {
+        reflexClassifier: {
+          classify: async (_text, targets) => {
+            classifications += 1;
+            return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+              target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null };
+          },
+        },
+        toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+        modules: [createBrowserAgentModule(createBrowserAgent(
+          { decide: async () => ({ operation: 'scroll_down', targetIndex: 0, confidence: 0.95, completesGoal: true }) },
+          { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' as const }) },
+        )), { id: 'workspace-test', tools: [workspaceCommandTool], registerRoutes: async () => {} }],
+      },
+    );
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    const lease = crypto.randomUUID();
+    const tabId = 'web-' + crypto.randomUUID();
+    const grant = crypto.randomUUID();
+    const connection = relay.broker.connect(relay.owner, (event, data) => {
+      if (event === 'workspace-command' && 'command' in data) {
+        setImmediate(() => relay.broker.acknowledge(relay.owner, connection.sessionId, data.command.commandId, true));
+      }
+      return true;
+    }, false, lease);
+    relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+      device: { kind: 'desktop' }, windows: [{ viewId: tabId, title: 'Start' }], contextPanelOpen: false,
+    }, lease);
+    const frames: WindowsBrowserFrame[] = [];
+    relay.broker.windowsBrowser.connect(relay.owner, connection.sessionId, (frame) => {
+      if (frame.kind === 'cancel') return true;
+      frames.push(frame);
+      setImmediate(() => relay.broker.windowsBrowser.receipt(
+        relay.owner, connection.sessionId, frame.id, frame.tabId, true,
+        frame.kind === 'open'
+          ? { tabId: frame.tabId }
+          : { tabId: frame.tabId, snapshotId: crypto.randomUUID(), title: 'Page', url: 'https://www.youtube.com/', supportsContinuousScroll: true, elements: [{ index: 0, role: 'scroll area', name: 'Page', value: 'more below' }, { index: 1, role: 'link', name: 'Home', value: '' }] },
+      ));
+      return true;
+    });
+    relay.browser.send(JSON.stringify({
+      type: 'jarvis.voice.input_audio.append',
+      audio: 'AAE=',
+      windowsOrigin: { sessionId: connection.sessionId, surface: 'browser', tabId },
+      windowsTabGrant: grant,
+    }));
+    await until(() => relay.upstreamEvents.some(e => e.type === 'input_audio_buffer.append'), 'first audio forwarded');
+    const output = (callId: string) => functionOutputs(relay.upstreamEvents).find(o => o.callId === callId)?.payload;
+    const call = (callId: string, responseId: string) =>
+      relay.sendUpstream(completedToolResponse(callId, VOICE_TOOL_CONTROL_WINDOWS, { request: 'Open YouTube' }, responseId));
+
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_r4w_1' });
+    await relay.commitTurn('item_r4w_1');
+    relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Open YouTube' });
+
+    // The first response runs the Windows request once.
+    call('call_w_1', 'resp_w_1');
+    await until(() => output('call_w_1') !== undefined, 'first Windows output');
+    expect(output('call_w_1')).toMatchObject({ ok: true, status: 'completed' });
+    const framesAfterFirst = frames.length;
+
+    // Resumed after completion, with a new and with a repeated call ID: honest receipt, no second dispatch.
+    call('call_w_3', 'resp_w_3');
+    await until(() => output('call_w_3') !== undefined, 'resumed duplicate refusal');
+    expect(output('call_w_3')).toMatchObject({ ok: false, status: 'already_executed', doNotRetry: true, earlierStatus: 'completed' });
+    expect(output('call_w_3')).not.toHaveProperty('outcomeUnknown');
+    call('call_w_1', 'resp_w_4');
+    await settle(liveSockets);
+    expect(classifications).toBe(1);
+    expect(frames).toHaveLength(framesAfterFirst);
+
+    // A separate, later utterance with the same words is a new request and runs.
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_r4w_2' });
+    await relay.commitTurn('item_r4w_2');
+    relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Open YouTube' });
+    call('call_w_5', 'resp_w_5');
+    await until(() => output('call_w_5') !== undefined, 'second utterance output');
+    expect(output('call_w_5')).toMatchObject({ ok: true, status: 'completed' });
+    expect(classifications).toBe(2);
+  }, 30_000);
+
   it('aborts an in-flight ask_jarvis PI turn and closes open tool indicators when Dan ends the session', async () => {
     let observedSignal: AbortSignal | undefined;
     const relay = await startRelay(
@@ -1380,6 +1467,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
           { status: 200, headers: { 'content-type': 'application/json' } },
         );
       };
+      const claimSpy = vi.spyOn(relay.app.uiNavigation, 'claimTurnExecution');
       relay.sendUpstream(completedToolResponse('call_v2_ctrl_1', VOICE_TOOL_CONTROL_WINDOWS, { request: 'Turn on Dark mode' }));
       await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_v2_ctrl_1'), 'v2 control output');
       expect(decisionFetchCalls).toBe(1);
@@ -1392,12 +1480,15 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       // Verify turn ledger recorded call_v2_ctrl_1 for once-only replay protection
       const pinnedOrigin: WindowsTurnOrigin = { clientId: lease, ownerId: relay.owner, surface: 'browser', tabId };
       const fakeReq = { principal: { objectId: relay.owner }, server: relay.app } as unknown as Parameters<typeof lookupSequentialWindowsAppDecisionOutcome>[0];
+      // The ledger is keyed by the stable spoken-utterance group, not by the provider call ID.
+      const utteranceGroupId = claimSpy.mock.calls.find(call => call[2] === 'control_windows')![1];
+      claimSpy.mockRestore();
       const ledgerHit = windowsTurn.run(pinnedOrigin, () =>
         lookupSequentialWindowsAppDecisionOutcome(fakeReq, {
           text: 'Turn on Dark mode',
           channel: 'voice',
           voiceMode: 'final',
-          turnId: 'call_v2_ctrl_1',
+          turnId: utteranceGroupId,
           origin: pinnedOrigin,
           turnLedger: relay.app.windowsAppTurnLedger,
         }),

@@ -11,11 +11,13 @@ import {
   P0_MAX_CHARACTERS,
   P0_MAX_SECTION_CHARACTERS,
   P0_PATH_SEARCH_LIMIT,
+  P0_PATH_SEARCH_MAX_PAGES,
   parseMarkdownToVaultPriorityHits,
   parseVaultPriorities,
   readVaultPathHits,
   selectVaultPriorityPage,
   selectVaultPrioritySections,
+  VaultPathReadIncompleteError,
 } from './vault-context.js';
 import { createWatches } from './watch/store.js';
 
@@ -181,6 +183,43 @@ describe('shared PI Vault context', () => {
       .toEqual(all.map(hit => hit.heading));
     expect(calls).toEqual([[40, undefined], [40, 40], [40, 80]]);
     expect(await readVaultPathHits({}, 'p0.md', signal)).toEqual([]);
+  });
+
+  it('reads 121 and 512 chunks through deterministic 40-chunk pages and refuses a prefix it cannot prove complete (#2611 R5)', async () => {
+    const signal = new AbortController().signal;
+    const note = (count: number): VaultSearchHit[] => Array.from({ length: count }, (_, index) => ({
+      path: 'p0.md', heading: `Section ${index}`, content: `- Priority ${index}`,
+    }));
+    const store = (all: readonly VaultSearchHit[], failFromOffset = Infinity) =>
+      vi.fn(async (_path: string, limit: number, _signal: AbortSignal, offset = 0) => {
+        if (offset >= failFromOffset) throw new Error('page unavailable');
+        return all.slice(offset, offset + limit);
+      });
+
+    for (const count of [121, 512]) {
+      const searchByPath = store(note(count));
+      const hits = await readVaultPathHits({ searchByPath }, 'p0.md', signal);
+      expect(hits).toHaveLength(count);
+      expect(hits.at(-1)?.heading).toBe(`Section ${count - 1}`);
+      expect(searchByPath).toHaveBeenCalledTimes(Math.floor(count / 40) + 1);
+    }
+
+    // A failed later page, a store that ignores the offset and a never-ending store all throw rather than return a prefix.
+    await expect(readVaultPathHits({ searchByPath: store(note(200), 120) }, 'p0.md', signal)).rejects.toThrow('page unavailable');
+    const ignoresOffset = vi.fn(async (_path: string, limit: number) => note(limit));
+    await expect(readVaultPathHits({ searchByPath: ignoresOffset }, 'p0.md', signal)).rejects.toBeInstanceOf(VaultPathReadIncompleteError);
+    const endless = vi.fn(async (_path: string, limit: number, _signal: AbortSignal, offset = 0) =>
+      Array.from({ length: limit }, (_, index) => ({ path: 'p0.md', heading: `S${offset + index}`, content: '- x' })));
+    await expect(readVaultPathHits({ searchByPath: endless }, 'p0.md', signal)).rejects.toBeInstanceOf(VaultPathReadIncompleteError);
+    expect(endless).toHaveBeenCalledTimes(P0_PATH_SEARCH_MAX_PAGES);
+    expect(P0_PATH_SEARCH_MAX_PAGES * P0_PATH_SEARCH_LIMIT).toBeGreaterThanOrEqual(512);
+
+    // The standing context stays bounded for a 512-chunk note, and a partial read adds no priorities at all.
+    const full = createVaultPiContext({ mapFiles: vi.fn(async () => []), searchByPath: store(note(512)) });
+    const rendered = await full.read(signal, { curatedMap: false });
+    expect(parseVaultPriorities(rendered).reduce((sum, section) => sum + section.content.length, 0)).toBeLessThanOrEqual(P0_MAX_CHARACTERS);
+    const partial = createVaultPiContext({ mapFiles: vi.fn(async () => []), searchByPath: store(note(200), 120) });
+    expect(parseVaultPriorities(await partial.read(signal, { curatedMap: false }))).toEqual([]);
   });
 
   it('fairly represents later EN/DA p0.md sections after long early content, bounds size, and rotates overflow across pages', () => {

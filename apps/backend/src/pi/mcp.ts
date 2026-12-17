@@ -24,7 +24,7 @@ import { jobFor, reconcileJob, type WakeJob } from './brain/job.js';
 import type { PiActionCertainty, PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { isBrainOnlyTool } from './brain/policy.js';
 import { safeActionConfirmation } from './brain/comms.js';
-import { draftContentDigest, normalizeDraftContent } from '../ui-navigation/draft-digest.js';
+import { draftWriteContentDigests } from '../ui-navigation/draft-write-bindings.js';
 import { boundedConfirmation, classifyResultStatus, hasNoChangeFlag, receiptOutcome, unconfirmedOutcome } from './action-outcome.js';
 import { failedText, intentOf, isRecord, type ToolReceipt } from '../core/tool-receipt.js';
 
@@ -169,22 +169,9 @@ function classifyWriteOutcome(
   return positive ? { changed: true, outcomeUnknown: false } : { changed: false, outcomeUnknown: true };
 }
 
-/** SHA-256 of every string argument, so a receipt can be tied to the exact reviewed text without keeping the text. */
-export function argumentContentDigests(args: Record<string, unknown>): readonly string[] | undefined {
-  const digests = new Set<string>();
-  const visit = (value: unknown, depth: number): void => {
-    if (digests.size >= 24) return;
-    if (typeof value === 'string') {
-      const normalized = normalizeDraftContent(value);
-      if (normalized.length > 0 && normalized.length <= 65_536) digests.add(draftContentDigest(normalized));
-    } else if (depth < 3 && Array.isArray(value)) {
-      for (const item of value.slice(0, 12)) visit(item, depth + 1);
-    } else if (depth < 3 && isRecord(value)) {
-      for (const item of Object.values(value).slice(0, 24)) visit(item, depth + 1);
-    }
-  };
-  visit(args, 0);
-  return digests.size > 0 ? [...digests] : undefined;
+/** Digests of only the arguments a draft-capable tool persists as content (see draft-write-bindings.ts). */
+export function argumentContentDigests(tool: string, args: Record<string, unknown>): Readonly<Record<string, string>> | undefined {
+  return draftWriteContentDigests(tool, args);
 }
 
 const searchedFor = (where: string) => (args: Record<string, unknown>) =>
@@ -904,7 +891,7 @@ export function createPiMcpRoutes(options: {
         const unknown = mayHaveRun && effect === 'action';
         const operation = extractToolOperation(input.arguments);
         const targetIds = extractTargetIds(input.arguments);
-        const contentDigests = effect === 'read' ? undefined : argumentContentDigests(input.arguments);
+        const contentDigests = effect === 'read' ? undefined : argumentContentDigests(tool.name, input.arguments);
         recordWriteOutcome(grant, {
           tool: tool.name,
           effect,
@@ -994,7 +981,7 @@ export function createPiMcpRoutes(options: {
           const classified = classifyWriteOutcome(tool, effect, outcome, input.arguments, parsed.result, outcomeUnknown);
           const operation = extractToolOperation(input.arguments);
           const targetIds = extractTargetIds(input.arguments, parsed.result);
-          const contentDigests = effect === 'read' ? undefined : argumentContentDigests(input.arguments);
+          const contentDigests = effect === 'read' ? undefined : argumentContentDigests(tool.name, input.arguments);
           recordWriteOutcome(grant, {
             tool: tool.name,
             effect,

@@ -1750,7 +1750,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
             outcome: 'ok',
             changed: true,
             targetIds: ['rem_101'],
-            contentDigests: [sha256Hex('Prepare slides before noon')],
+            contentDigests: { content: sha256Hex('Prepare slides before noon') },
           }]);
           yield 'Saved your reminder change.';
         },
@@ -2090,7 +2090,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
             outcome: 'ok',
             changed: true,
             targetIds: ['rem_101'],
-            contentDigests: [sha256Hex('Renew passport this week')],
+            contentDigests: { content: sha256Hex('Renew passport this week') },
           }]);
           yield 'Saved through PI.';
         },
@@ -2436,32 +2436,109 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
         outcome: 'ok' as const,
         changed: true,
         targetIds: ['rem_101'],
-        contentDigests: [digest(REVIEWED)],
+        contentDigests: { content: digest(REVIEWED) },
       };
       const settle = async (receipts: readonly PiTurnWriteOutcome[], turnCompleted = true, field?: 'reply_draft') => {
         const { broker, token, name } = await stage(`sess-r1-${randomUUID()}`, field);
         const outcome = broker.settlePiDraftSaveFromReceipts(token, receipts, { turnCompleted });
-        return { outcome, state: broker.getBoundSession(OWNER_ID, name)?.stagedDraft?.state };
+        const staged = broker.getBoundSession(OWNER_ID, name)?.stagedDraft;
+        return { outcome, state: staged?.state, text: staged?.text };
       };
 
-      expect(await settle([exact])).toEqual({ outcome: 'committed', state: 'committed' });
-      expect((await settle([{ ...exact, contentDigests: [digest(`${REVIEWED}\r\n`)] }])).outcome).toBe('committed');
+      expect(await settle([exact])).toEqual({ outcome: 'committed', state: 'committed', text: '' });
+      expect((await settle([{ ...exact, contentDigests: { content: digest(`${REVIEWED}\r\n`) } }])).outcome).toBe('committed');
 
       // Missing target, another namespace with the same suffix, and an unrelated operation never commit.
       expect((await settle([{ ...exact, targetIds: undefined }])).outcome).not.toBe('committed');
       expect((await settle([{ ...exact, targetIds: ['mail:rem_101'] }])).outcome).not.toBe('committed');
       expect((await settle([{ ...exact, tool: 'owner_reminders', operation: 'delete' }])).outcome).not.toBe('committed');
       // A write to the exact target with other text, or without a content binding, is uncertain rather than saved or retryable.
-      expect((await settle([{ ...exact, contentDigests: [digest('Something else')] }])).outcome).toBe('uncertain');
+      expect((await settle([{ ...exact, contentDigests: { content: digest('Something else') } }])).outcome).toBe('uncertain');
       expect((await settle([{ ...exact, contentDigests: undefined }])).outcome).toBe('uncertain');
       // mail_send has no authority to save a reply draft.
       expect((await settle([{ ...exact, tool: 'mail_send' }], true, 'reply_draft')).outcome).not.toBe('committed');
-      expect((await settle([{ ...exact, tool: 'mail_update_draft' }], true, 'reply_draft')).outcome).toBe('committed');
+      const mailUpdate = { ...exact, tool: 'mail_update_draft', targetIds: ['rem_101', 'draft_9'] };
+      expect((await settle([{ ...mailUpdate, contentDigests: { body: digest(REVIEWED) } }], true, 'reply_draft')))
+        .toEqual({ outcome: 'committed', state: 'committed', text: '' });
+      // The reviewed text only in the subject while the body differs is not the save: nothing is marked or cleared.
+      const subjectOnly = await settle(
+        [{ ...mailUpdate, contentDigests: { subject: digest(REVIEWED), body: digest('A different body') } }],
+        true,
+        'reply_draft',
+      );
+      expect(subjectOnly).toEqual({ outcome: 'uncertain', state: 'staged', text: REVIEWED });
+      // The same text in an argument that is not persisted content for the field (or a tool for another field) never commits.
+      expect((await settle([{ ...mailUpdate, contentDigests: { subject: digest(REVIEWED) } }], true, 'reply_draft')).outcome).toBe('uncertain');
+      // A reply-draft tool never saves a priority text, whatever it carries.
+      expect((await settle([{ ...mailUpdate, contentDigests: { body: digest(REVIEWED) } }])).outcome).not.toBe('committed');
+      // An unknown outcome of the exact write never clears the staged text.
+      expect(await settle([{ ...exact, changed: false, outcomeUnknown: true }])).toEqual({ outcome: 'uncertain', state: 'staged', text: REVIEWED });
       // An interrupted turn with no receipt yet stays uncertain and blocks a blind retry.
       const interrupted = await stage(`sess-r1-${randomUUID()}`);
       expect(interrupted.broker.settlePiDraftSaveFromReceipts(interrupted.token, [], { turnCompleted: false })).toBe('uncertain');
       expect(interrupted.broker.preparePiDraftSave(OWNER_ID, interrupted.name, { turnId: 'again', bindingToken: interrupted.binding }))
         .toMatchObject({ status: 'duplicate_write_blocked' });
+    });
+
+    it('settles an old draft write only against its own session generation and staging, never a replacement staged at the same revision (#2611 R2)', async () => {
+      const name = `sess-r2-${randomUUID()}`;
+      const broker = new UiNavigationBroker({ now: () => 1_797_321_600_000 });
+      const frames: UiNavigationTransportEvent[] = [];
+      broker.registerStreamConnection(OWNER_ID, name, (ev) => { frames.push(ev); return true; });
+      const stage = async (field: 'priority_text' | 'reply_draft', text: string, sequence: number) => {
+        const reg = broker.registerSession(OWNER_ID, name, makeCapability({ supportedEditableFields: ['priority_text', 'reply_draft'] }));
+        if (!reg.ok) throw new Error(reg.reason);
+        const token = reg.session.bindingToken;
+        broker.publishContext(OWNER_ID, makeSnapshot({
+          sessionId: name,
+          sequence,
+          editableFields: [field],
+          draftState: { field, targetRef: 'rem_101', revision: 'draft_rev_0001', hasUnsavedEdits: true, canUndo: false, charCount: 12 },
+        }), token);
+        const before = frames.length;
+        const pending = broker.dispatchCommand(OWNER_ID, {
+          sessionId: name,
+          turnId: `${name}-stage-${sequence}`,
+          action: 'fill_draft',
+          draft: { field, targetRef: 'rem_101', text, mode: 'stage_only', preserveUnsavedEdits: true, undoable: true, expectedDraftRevision: 'draft_rev_0001' },
+        });
+        const cmd = (frames[before] as { kind: 'command'; command: UiNavigationCommand }).command;
+        broker.acknowledgeReceipt(OWNER_ID, {
+          version: 1,
+          commandId: cmd.commandId,
+          sessionId: name,
+          deviceInstanceId: 'ios-device-01',
+          outcome: 'applied',
+          draftStatus: 'draft_filled',
+          draftRevision: 'draft_rev_0002',
+          canUndo: true,
+          receivedAt: '2026-12-15T08:00:02.000Z',
+        }, token);
+        await pending;
+        return token;
+      };
+      const firstToken = await stage('priority_text', 'First reviewed text', 1);
+      const prep = broker.preparePiDraftSave(OWNER_ID, name, { turnId: 'r2-save', bindingToken: firstToken });
+      if (prep.status !== 'ready_for_pi') throw new Error(prep.reason);
+
+      // The same device re-registers the same session and stages another field at the same draft revision before the old write settles.
+      const secondToken = await stage('reply_draft', 'Replacement reply', 2);
+      const replacement = broker.getBoundSession(OWNER_ID, name)?.stagedDraft;
+      expect(replacement).toMatchObject({ field: 'reply_draft', draftRevision: 'draft_rev_0002', state: 'staged', text: 'Replacement reply' });
+      expect(secondToken).not.toBe(firstToken);
+
+      const receipt: PiTurnWriteOutcome = {
+        tool: 'memory_remember',
+        effect: 'action',
+        outcome: 'ok',
+        changed: true,
+        targetIds: ['rem_101'],
+        contentDigests: { content: createHash('sha256').update('First reviewed text').digest('hex') },
+      };
+      // The old write really happened, so its own record stays accurately committed, but the replacement is not touched.
+      expect(broker.settlePiDraftSaveFromReceipts(prep.commitToken, [receipt], { turnCompleted: true })).toBe('committed');
+      expect(broker.getBoundSession(OWNER_ID, name)?.stagedDraft).toMatchObject({ state: 'staged', text: 'Replacement reply', canUndo: true });
+      expect(broker.preparePiDraftSave(OWNER_ID, name, { turnId: 'r2-save-again', bindingToken: firstToken }).status).not.toBe('ready_for_pi');
     });
 
     it('enforces single-flight before awaits, rejects changed replay, revokes on replacement/teardown, and invalidates stale refs after navigation (Finding 2)', async () => {

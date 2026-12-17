@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { draftContentDigest, normalizeDraftContent } from './draft-digest.js';
+import { draftWriteBinding } from './draft-write-bindings.js';
 import type { Logger } from 'pino';
 import {
   isUiNavigationBindingToken,
@@ -70,29 +71,6 @@ export function isUiNavigationDraftSaveIntent(text: string | undefined): boolean
   return AFFIRMATIVE_SAVE_DRAFT_WHOLE_UTTERANCE_PATTERN.test(trimmed);
 }
 
-/**
- * Authoritative mapping from each editable UI draft field to the existing Jarvis domain write tools
- * capable of persisting that field. Reads and unrelated tools NEVER satisfy a draft commit.
- */
-const ALLOWED_DRAFT_WRITE_TOOLS_BY_FIELD: Readonly<Record<UiNavigationEditableField, ReadonlySet<string>>> = {
-  priority_text: new Set(['memory_remember', 'memory_correct', 'update_profile', 'vault_write']),
-  note_title: new Set(['vault_write']),
-  note_body: new Set(['vault_write']),
-  task_title: new Set(['vault_task_create', 'vault_task_edit']),
-  task_notes: new Set(['vault_task_create', 'vault_task_edit']),
-  calendar_title: new Set(['calendar_create_event', 'calendar_update_event']),
-  calendar_location: new Set(['calendar_create_event', 'calendar_update_event']),
-  calendar_notes: new Set(['calendar_create_event', 'calendar_update_event']),
-  reminder_title: new Set(['owner_reminders']),
-  reminder_notes: new Set(['owner_reminders']),
-  outreach_feedback_note: new Set(['proactive_item_feedback', 'proactive_message_feedback']),
-  factory_merge_rules: new Set(['update_project']),
-  reply_draft: new Set(['mail_draft_reply', 'mail_update_draft']),
-};
-
-/** Operations of a multi-operation write tool that persist or change content; anything else (delete, send, complete) never saves a draft. */
-const DRAFT_WRITE_OPERATIONS = new Set(['create', 'add', 'update', 'edit', 'set', 'write', 'save', 'append', 'replace', 'draft']);
-
 /** Exact canonical match only: a missing id, another namespace or a shared suffix never stands for the staged target. */
 function matchesStagedTargetRef(stagedTargetRef: string | undefined, receiptTargetIds: readonly string[] | undefined): boolean {
   if (!stagedTargetRef) return true;
@@ -107,13 +85,17 @@ function receiptMatchesDraftWrite(
   receipt: PiTurnWriteOutcome,
 ): boolean {
   if (receipt.effect === 'read') return false;
-  const allowedTools = ALLOWED_DRAFT_WRITE_TOOLS_BY_FIELD[field];
-  if (!allowedTools.has(receipt.tool)) return false;
-  if (receipt.tool === 'owner_reminders') {
-    if (!receipt.operation) return false;
-  }
-  if (receipt.operation && !DRAFT_WRITE_OPERATIONS.has(receipt.operation)) return false;
+  const binding = draftWriteBinding(field, receipt.tool);
+  if (!binding) return false;
+  if (binding.operations && (!receipt.operation || !binding.operations.includes(receipt.operation))) return false;
   return matchesStagedTargetRef(targetRef, receipt.targetIds);
+}
+
+/** The reviewed text must be in an argument this tool persists for this field, not merely anywhere in the call. */
+function receiptCarriesReviewedText(field: UiNavigationEditableField, receipt: PiTurnWriteOutcome, contentBinding: string): boolean {
+  const binding = draftWriteBinding(field, receipt.tool);
+  if (!binding || !receipt.contentDigests) return false;
+  return binding.content.some((key) => receipt.contentDigests?.[key] === contentBinding);
 }
 
 function makeBindingToken(): string {
@@ -133,6 +115,8 @@ export interface UiNavigationStagedDraft {
   readonly targetRef?: string;
   viewRevision: string;
   readonly draftRevision: string;
+  /** Identity of this staging; a replacement staged at the same draft revision has another one. */
+  readonly stagingId: string;
   readonly previousDraftRevision?: string;
   /** Ephemeral in-memory staged text; never logged, never persisted, never sent to Decision. */
   text: string;
@@ -415,7 +399,10 @@ interface DraftCommitRecord {
   readonly field: UiNavigationEditableField;
   readonly targetRef?: string;
   readonly draftRevision: string;
-  /** SHA-256 of the normalized reviewed text; only a write carrying exactly this text can commit. */
+  /** Negotiated session generation and staged-draft identity the save was reserved against; a settlement never touches another. */
+  readonly bindingToken: string;
+  readonly stagingId: string;
+  /** SHA-256 of the normalized reviewed text; only a write carrying exactly this text in the field's persisted-content argument can commit. */
   readonly contentBinding: string;
   state: 'in_flight' | 'committed' | 'uncertain';
   updatedAtMs: number;
@@ -1675,6 +1662,7 @@ export class UiNavigationBroker {
         ...(effectiveTargetRef ? { targetRef: effectiveTargetRef } : {}),
         viewRevision: nextViewRevision ?? session.snapshot.revision,
         draftRevision,
+        stagingId: randomUUID(),
         ...(pending.command.draft.expectedDraftRevision
           ? { previousDraftRevision: pending.command.draft.expectedDraftRevision }
           : {}),
@@ -1993,6 +1981,8 @@ export class UiNavigationBroker {
       field: staged.field,
       ...(staged.targetRef ? { targetRef: staged.targetRef } : {}),
       draftRevision: staged.draftRevision,
+      bindingToken: session.bindingToken,
+      stagingId: staged.stagingId,
       contentBinding: draftContentDigest(normalizeDraftContent(staged.text)),
       state: 'in_flight',
       updatedAtMs: this.now(),
@@ -2047,7 +2037,7 @@ export class UiNavigationBroker {
     if (!record) return 'not_saved';
     const matching = receipts.filter((receipt) => receiptMatchesDraftWrite(record.field, record.targetRef, receipt));
     const wrote = (receipt: PiTurnWriteOutcome): boolean => receipt.outcome === 'ok' && receipt.changed === true;
-    const bound = (receipt: PiTurnWriteOutcome): boolean => receipt.contentDigests?.includes(record.contentBinding) === true;
+    const bound = (receipt: PiTurnWriteOutcome): boolean => receiptCarriesReviewedText(record.field, receipt, record.contentBinding);
     let settlement: UiNavigationDraftCommitSettlement;
     if (matching.some((receipt) => wrote(receipt) && bound(receipt))) {
       settlement = 'committed';
@@ -2077,10 +2067,19 @@ export class UiNavigationBroker {
       record.state = 'committed';
       record.updatedAtMs = this.now();
       const session = this.sessions.get(sessionKey(record.ownerId, record.sessionId));
-      if (session?.stagedDraft && session.stagedDraft.state === 'staged' && session.stagedDraft.draftRevision === record.draftRevision) {
-        session.stagedDraft.text = '';
-        session.stagedDraft.state = 'committed';
-        session.stagedDraft.canUndo = false;
+      const staged = session?.stagedDraft;
+      // Clear only the exact staging this save reviewed, on the session generation it was reserved against; a replacement
+      // staged later (even at the same revision) or a re-registered session keeps its own draft.
+      if (
+        session && !session.revoked && session.bindingToken === record.bindingToken &&
+        staged && staged.state === 'staged' && staged.stagingId === record.stagingId &&
+        staged.draftRevision === record.draftRevision && staged.field === record.field &&
+        staged.route === record.route && staged.targetRef === record.targetRef &&
+        draftContentDigest(normalizeDraftContent(staged.text)) === record.contentBinding
+      ) {
+        staged.text = '';
+        staged.state = 'committed';
+        staged.canUndo = false;
       }
       return;
     }

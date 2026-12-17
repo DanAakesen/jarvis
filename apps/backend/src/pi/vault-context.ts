@@ -1,5 +1,5 @@
 import {
-  MAX_VAULT_PATH_SEARCH_LIMIT,
+  MAX_VAULT_NOTE_CHUNKS, MAX_VAULT_PATH_SEARCH_LIMIT,
   type VaultGraphFile, type VaultIndexStore, type VaultSearchHit,
 } from '../database/memory-store.js';
 import { hasCredentialMarker, ownerNoteHasCredential } from '../core/memory-policy.js';
@@ -9,7 +9,8 @@ import { isOperationalDocumentPath } from '../database/operational-paths.js';
 const MAP_MAX_FILES = 80;
 const MAP_MAX_CHARACTERS = 3_000;
 export const P0_PATH_SEARCH_LIMIT = MAX_VAULT_PATH_SEARCH_LIMIT;
-export const P0_PATH_SEARCH_MAX_PAGES = 3;
+/** Pages needed to read every chunk the index can hold for one note. */
+export const P0_PATH_SEARCH_MAX_PAGES = Math.ceil(MAX_VAULT_NOTE_CHUNKS / MAX_VAULT_PATH_SEARCH_LIMIT);
 export const P0_MAX_CHARACTERS = 4_000;
 const P0_MAX_HEADING_CHARACTERS = 100;
 export const P0_MAX_SECTION_CHARACTERS = 900;
@@ -340,6 +341,19 @@ export function parseVaultPriorities(vaultContext: string | undefined): readonly
   }
 }
 
+export class VaultPathReadIncompleteError extends Error {
+  constructor(path: string) {
+    super(`The indexed chunks of ${path} could not be read completely`);
+    this.name = 'VaultPathReadIncompleteError';
+  }
+}
+
+/**
+ * Reads every indexed chunk of one note in order through store pages. The index holds at most
+ * `MAX_VAULT_NOTE_CHUNKS` chunks per note, so paging runs up to that bound. A read that cannot prove it reached
+ * the end (a failed page, a store that ignores the offset, or a full page at the bound) throws instead of
+ * returning a prefix that looks complete; callers report unknown or leave the context out.
+ */
 export async function readVaultPathHits(
   index: Partial<Pick<VaultIndexStore, 'searchByPath'>> | null | undefined,
   path: string,
@@ -348,7 +362,7 @@ export async function readVaultPathHits(
 ): Promise<VaultSearchHit[]> {
   if (!index?.searchByPath) return [];
   const pageSize = Math.max(1, Math.min(options?.pageSize ?? P0_PATH_SEARCH_LIMIT, MAX_VAULT_PATH_SEARCH_LIMIT));
-  const maxPages = Math.max(1, Math.min(options?.maxPages ?? P0_PATH_SEARCH_MAX_PAGES, 10));
+  const maxPages = Math.max(1, Math.min(options?.maxPages ?? Math.ceil(MAX_VAULT_NOTE_CHUNKS / pageSize), MAX_VAULT_NOTE_CHUNKS));
   const hits: VaultSearchHit[] = [];
   let previousPageSignature = '';
   for (let page = 0; page < maxPages; page += 1) {
@@ -356,14 +370,14 @@ export async function readVaultPathHits(
     const batch = page === 0
       ? await index.searchByPath(path, pageSize, signal)
       : await index.searchByPath(path, pageSize, signal, page * pageSize);
-    if (batch.length === 0) break;
+    if (batch.length === 0) return hits;
     const signature = batch.map((hit) => `${hit.heading}\0${hit.content}`).join('\x01');
-    if (page > 0 && signature === previousPageSignature) break;
+    if (page > 0 && signature === previousPageSignature) throw new VaultPathReadIncompleteError(path);
     previousPageSignature = signature;
     hits.push(...batch);
-    if (batch.length < pageSize) break;
+    if (batch.length < pageSize) return hits;
   }
-  return hits;
+  throw new VaultPathReadIncompleteError(path);
 }
 
 /**

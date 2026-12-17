@@ -151,8 +151,8 @@ export interface PiTurnWriteOutcome {
   readonly operation?: string;
   /** Server-extracted target identifiers from the tool arguments and result (ids, paths, keys, messageIds, etc.). */
   readonly targetIds?: readonly string[];
-  /** SHA-256 of each normalized string argument the call carried, to bind a write to reviewed text. */
-  readonly contentDigests?: readonly string[];
+  /** SHA-256 of each persisted-content argument (keyed by argument name) of a draft-capable write tool, to bind a write to reviewed text. */
+  readonly contentDigests?: Readonly<Record<string, string>>;
 }
 
 export interface PiTurnGrant {

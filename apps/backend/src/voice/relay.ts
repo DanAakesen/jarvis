@@ -429,6 +429,8 @@ function registerVoiceRoute(
     const handledToolCalls = new Set<string>();
     // One spoken utterance runs PI at most once, even when a resumed response brings a new call ID.
     const piStartedGroupIds = new Set<string>();
+    // Same for Windows control: one spoken utterance reaches the Windows app at most once, keyed by the stable utterance group.
+    const windowsStartedGroups = new Map<string, { state: 'in_flight' | 'settled'; uncertain: boolean; status?: string }>();
     const settledToolCallIds = new Set<string>();
     let persistedOutputGroups = 0;
     let persistenceFailed = false;
@@ -1711,6 +1713,25 @@ function registerVoiceRoute(
             continue;
           }
           const startedAt = clock.now();
+          // Consumed before the first await: a resumed response carries a new call ID but the same spoken utterance, so the
+          // second slot must never reach the Windows app again, whatever the first one is doing or did.
+          const earlierWindowsRun = windowsStartedGroups.get(ownerGroup.id);
+          if (earlierWindowsRun) {
+            const maybeDone = earlierWindowsRun.state === 'in_flight' || earlierWindowsRun.uncertain;
+            sendFunctionCallOutputOnce(slot, {
+              ok: false,
+              status: 'already_executed',
+              doNotRetry: true,
+              ...(maybeDone ? { outcomeUnknown: true } : {}),
+              ...(earlierWindowsRun.status ? { earlierStatus: earlierWindowsRun.status } : {}),
+              message: maybeDone
+                ? 'Jarvis already sent that spoken Windows request and it may or may not have completed. Do not run it again; check Windows before trying again.'
+                : 'Jarvis already handled that spoken Windows request. Do not run it again; report the earlier result or ask Dan to repeat.',
+            });
+            continue;
+          }
+          const windowsRun: { state: 'in_flight' | 'settled'; uncertain: boolean; status?: string } = { state: 'in_flight', uncertain: false };
+          windowsStartedGroups.set(ownerGroup.id, windowsRun);
           const timingAttempt = windowsControlTiming.beginAttempt(ownerGroup.id, { quietShortened: false });
           emitToolState('started', call.callId);
           slot.dispatched = true;
@@ -1726,7 +1747,7 @@ function registerVoiceRoute(
               signal,
               {
                 mode: 'final',
-                turnId: call.callId,
+                turnId: ownerGroup.id,
                 turnLedger: app.windowsAppTurnLedger,
                 ...(timingAttempt ? { timingHooks: timingAttempt.hooks } : {}),
               },
@@ -1748,6 +1769,9 @@ function registerVoiceRoute(
             }, 'voice.fast_path_turn');
             // One-shot: report the actual Jev/Windows outcome back to GPT-Realtime 2.1 with NO automatic PI retry.
             const uncertainEffect = fastPath?.terminalStatus === 'unverified' || fastPath?.uncertainEffect === true;
+            windowsRun.state = 'settled';
+            windowsRun.uncertain = uncertainEffect;
+            windowsRun.status = fastPath?.terminalStatus ?? 'no_action';
             sendFunctionCallOutputOnce(slot, {
               ok: fastPath?.terminalStatus === 'completed',
               status: fastPath?.terminalStatus ?? 'no_action',
@@ -1815,6 +1839,8 @@ function registerVoiceRoute(
             uiNavigationContext = app.uiNavigation.buildPiUiContextNote(owner, uiNavSessionId);
           }
         }
+        // Consumed before the first await below, so a concurrent resumed response of the same utterance cannot start PI twice.
+        piStartedGroupIds.add(ownerGroup.id);
         try {
           const startedAt = clock.now();
           const proactivePromise = refreshProactiveContext();
@@ -1839,7 +1865,6 @@ function registerVoiceRoute(
           slot.effectSent = true;
           maiCounters.dispatches += 1;
           piRunStarted = true;
-          piStartedGroupIds.add(ownerGroup.id);
           const result = await piTurns.run({
             ...(visualContext ? { visualContext } : {}),
             text: actualSpeech,

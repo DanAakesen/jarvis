@@ -2553,7 +2553,11 @@ try {
             context: async signal => {
               const settings = await proactiveStore.settings.read();
               if (!settings.sources.notes || !watches) return { text: '', related: () => [] };
-              const hits = await readVaultPathHits(vaultIndexStore, 'p0.md', signal);
+              // An unreadable or incomplete p0.md leaves priorities out of ranking rather than scoring against a prefix.
+              const hits = await readVaultPathHits(vaultIndexStore, 'p0.md', signal).catch((error: unknown) => {
+                if (signal.aborted) throw error;
+                return [];
+              });
               const priorities = hits.length > 0 ? formatVaultPrioritiesForRanking(hits, MAX_RANKING_PRIORITIES) : '';
               return watches.ranking(priorities, signal);
             },

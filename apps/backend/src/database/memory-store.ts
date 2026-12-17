@@ -153,6 +153,8 @@ export interface VaultGraphData {
 export const vaultSimilarityThreshold = 0.35;
 export const MAX_VAULT_PATH_SEARCH_LIMIT = 40;
 export const MAX_VAULT_PATH_SEARCH_OFFSET = 1_000;
+/** The index accepts at most this many chunks per note, so a complete path read never needs more. */
+export const MAX_VAULT_NOTE_CHUNKS = 512;
 
 export interface VaultIndexStore {
   initialize(): Promise<void>;
@@ -985,7 +987,7 @@ export function createVaultIndexStore(pool: sql.ConnectionPool): VaultIndexStore
 
     async replaceFile(path, blobSha, title, chunks, links, signal, options) {
       ensureInitialized();
-      if (!/^[\da-f]{40}$/u.test(blobSha) || !title || title.length > 200 || chunks.length > 512 || links.length > 512) {
+      if (!/^[\da-f]{40}$/u.test(blobSha) || !title || title.length > 200 || chunks.length > MAX_VAULT_NOTE_CHUNKS || links.length > 512) {
         throw new TypeError('Vault index entry is invalid');
       }
       if (chunks.some(({ embedding, embeddingModel }) =>

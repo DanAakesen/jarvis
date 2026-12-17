@@ -1298,18 +1298,19 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
   }, 15_000);
 
   it('records an arbitrary successful write object as unknown, a positive marker as changed, and binds the call to its text (#2611 R1)', async () => {
-    const write = counting('vault_write', { defaultEffect: 'action' }, run => (run === 1 ? { path: 'notes/a.md' } : { path: 'notes/a.md', changed: true }));
+    const write = counting('vault_task_create', { defaultEffect: 'action' }, run => (run === 1 ? { path: 'notes/a.md' } : { path: 'notes/a.md', changed: true }));
     const { registry, tool } = setup([], { tools: [write.tool] });
     const grant = open(registry);
-    grant.discovered.add('vault_write');
-    await tool('call_tool', call(grant.turn, 'vault_write', { text: 'Reviewed text', note: 'one' }), as('w-1'));
-    await tool('call_tool', call(grant.turn, 'vault_write', { text: 'Reviewed text', note: 'two' }), as('w-2'));
+    grant.discovered.add('vault_task_create');
+    await tool('call_tool', call(grant.turn, 'vault_task_create', { text: 'Reviewed text', note: 'Reviewed text' }), as('w-1'));
+    await tool('call_tool', call(grant.turn, 'vault_task_create', { text: 'Reviewed text', note: 'other' }), as('w-2'));
     const digest = createHash('sha256').update('Reviewed text').digest('hex');
     expect(grant.writeOutcomes).toMatchObject([
-      { tool: 'vault_write', outcome: 'ok', changed: false, outcomeUnknown: true, targetIds: ['notes/a.md'] },
-      { tool: 'vault_write', outcome: 'ok', changed: true },
+      { tool: 'vault_task_create', outcome: 'ok', changed: false, outcomeUnknown: true, targetIds: ['notes/a.md'] },
+      { tool: 'vault_task_create', outcome: 'ok', changed: true },
     ]);
-    expect(grant.writeOutcomes.every(outcome => outcome.contentDigests?.includes(digest))).toBe(true);
+    // Only the argument the tool persists is digested; the same text in another argument (note) is not content.
+    expect(grant.writeOutcomes.every(outcome => outcome.contentDigests?.text === digest && !('note' in (outcome.contentDigests ?? {})))).toBe(true);
   }, 15_000);
 
   it('reconciles a wake retry with an earlier unconfirmed write-ahead receipt so it is neither lost nor doubled', async () => {
