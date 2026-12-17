@@ -269,6 +269,7 @@ enum JarvisViewTypeCatalog {
         ("JarvisSettingsNavRow", { JarvisSettingsNavRow.Body.self }),
         ("JarvisSettingsNotificationsPage", { JarvisSettingsNotificationsPage.Body.self }),
         ("JarvisSettingsNumberRow", { JarvisSettingsNumberRow.Body.self }),
+        ("JarvisSettingsPiPanel", { JarvisSettingsPiPanel.Body.self }),
         ("JarvisSettingsRoleModelsPage", { JarvisSettingsRoleModelsPage.Body.self }),
         ("JarvisSettingsSliderRow", { JarvisSettingsSliderRow.Body.self }),
         ("JarvisSettingsStatusLine", { JarvisSettingsStatusLine.Body.self }),

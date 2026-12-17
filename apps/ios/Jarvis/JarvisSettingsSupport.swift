@@ -23,9 +23,11 @@ func jarvisSettingsOptionTitle(_ value: String, language: JarvisAppLanguage) -> 
     case "copilot": .copilot
     case "default": .providerDefault
     case "none": .none
+    case "minimal": .minimal
     case "low": .low
     case "medium": .medium
     case "high": .high
+    case "xhigh": .extraHigh
     case "private": .privateVisibility
     case "public": .publicVisibility
     case "deliver_pr": .deliverPullRequest
@@ -93,7 +95,7 @@ enum JarvisSettingsCopy {
     static let groupJarvis = "Jarvis"
     static let groupJarvisNote = "Instructions, voice, memory"
     static let groupModels = "Models"
-    static let groupModelsNote = "Chat model, roles, deployments, limits"
+    static let groupModelsNote = "PI, Chat model, roles, deployments, limits"
     static let groupFactory = "Factory"
     static let groupFactoryNote = "Owner, branch and agent for new projects"
     static let groupHealth = "Health"
@@ -212,7 +214,7 @@ enum JarvisSettingsCopy {
     static let appearanceNote = "Theme, mode and surfaces"
     static let proactiveNote = "Checks, sources and budget"
     static let savedMemoriesNote = "What Jarvis has kept"
-    static let modelsNote = "Chat model, role models and deployments"
+    static let modelsNote = "PI, Chat model, role models and deployments"
     static let roleModelsNote = "A model for each role"
     static let deploymentsNote = "Model deployments"
     static let limitsNote = "Parallel tasks and budgets"

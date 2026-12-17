@@ -4,6 +4,14 @@ import JarvisCore
 /// In-memory settings only. Native field editing checks never write owner settings.
 actor JarvisSettingsFixtureTransport: HTTPTransport {
     private var settings: Data
+    private var piModel = "gpt-5.4"
+    private var piReasoningEffort = "medium"
+    private var piVersion = 1
+    private let piModels = ["gpt-5.4", "gpt-5.4-mini"]
+    private let piReasoningEffortsByModel: [String: [String]] = [
+        "gpt-5.4": ["low", "medium", "high"],
+        "gpt-5.4-mini": ["none", "low", "medium"],
+    ]
     private var training = ["gymSessionsPerWeek": 4, "runSessionsPerWeek": 1, "dailySteps": 6000]
     private var nutrition = ["restingKcal": 2200, "deficitKcal": 300, "proteinGrams": 160]
     private var reads: [String: Int] = [:]
@@ -38,6 +46,42 @@ actor JarvisSettingsFixtureTransport: HTTPTransport {
             return HTTPResponse(statusCode: 200, body: try JSONSerialization.data(withJSONObject: [
                 "items": items, "count": items.count, "limit": 50, "offset": 0, "hasMore": false,
             ]))
+        }
+        if request.url.path == "/api/settings/pi" {
+            if request.method == .patch {
+                guard let data = request.body,
+                      let patch = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let model = patch["model"] as? String,
+                      let effort = patch["reasoningEffort"] as? String,
+                      let expectedVersion = patch["expectedVersion"] as? String else {
+                    return HTTPResponse(statusCode: 400, body: try JSONSerialization.data(withJSONObject: [
+                        "error": "Invalid PI settings payload.",
+                    ]))
+                }
+                guard expectedVersion == "v\(piVersion)" else {
+                    return HTTPResponse(statusCode: 409, body: try JSONSerialization.data(withJSONObject: [
+                        "error": "PI settings changed on the server.",
+                        "code": "version_conflict",
+                    ]))
+                }
+                guard piModels.contains(model),
+                      piReasoningEffortsByModel[model]?.contains(effort) == true else {
+                    return HTTPResponse(statusCode: 422, body: try JSONSerialization.data(withJSONObject: [
+                        "error": "Unsupported PI model or reasoning effort.",
+                    ]))
+                }
+                piModel = model
+                piReasoningEffort = effort
+                piVersion += 1
+            }
+            let body: [String: Any] = [
+                "model": piModel,
+                "reasoningEffort": piReasoningEffort,
+                "version": "v\(piVersion)",
+                "models": piModels,
+                "reasoningEffortsByModel": piReasoningEffortsByModel,
+            ]
+            return HTTPResponse(statusCode: 200, body: try JSONSerialization.data(withJSONObject: body))
         }
         if request.url.path == "/api/settings/appearance" {
             let root = try JSONSerialization.jsonObject(with: settings) as! [String: Any]

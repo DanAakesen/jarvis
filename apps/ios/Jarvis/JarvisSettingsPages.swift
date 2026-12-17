@@ -143,6 +143,7 @@ struct JarvisSettingsModelsPage: View {
 
     @State private var section: Section
     @State private var deploymentsController = JarvisDeploymentsController()
+    @State private var piModel: JarvisPiSettingsModel
     @State private var activityOpen = false
     @State private var activityModel: JarvisChatModel?
 
@@ -171,6 +172,10 @@ struct JarvisSettingsModelsPage: View {
         self.onEnsureSettingsFresh = onEnsureSettingsFresh
         self.onOpen = onOpen
         _section = State(initialValue: initialSection)
+        _piModel = State(initialValue: JarvisPiSettingsModel(
+            client: client ?? model.client,
+            onFailure: { error in onFailure(error) }
+        ))
     }
 
     private var fields: JarvisSettingsFields { JarvisSettingsFields(model: model, language: language) }
@@ -255,7 +260,7 @@ struct JarvisSettingsModelsPage: View {
                     title: JarvisSettingsCopy.refresh,
                     systemImage: "arrow.clockwise",
                     identifier: "settings.models.refresh",
-                    isBusy: deploymentsController.isLoading,
+                    isBusy: deploymentsController.isLoading || piModel.isLoading,
                     isDisabled: resolvedClient == nil
                 ) { Task { await refreshAll(bypassCaches: true) } }
                 if model.undoSteps != nil {
@@ -277,12 +282,14 @@ struct JarvisSettingsModelsPage: View {
             deploymentsController.setSceneActive(scenePhase == .active)
             deploymentsController.setVisible(true)
             if startsDetailedRequest { deploymentsController.showDetailedOptions = true }
-            await deploymentsController.loadInitialIfNeeded(
+            async let piLoad: Void = piModel.load(force: false)
+            async let deploymentsLoad: Void = deploymentsController.loadInitialIfNeeded(
                 client: resolvedClient,
                 onFailure: onFailure,
                 onRefreshSettings: onRefreshSettings,
                 onEnsureSettingsFresh: onEnsureSettingsFresh
             )
+            _ = await (piLoad, deploymentsLoad)
         }
         .onDisappear {
             model.flush()
@@ -347,6 +354,12 @@ struct JarvisSettingsModelsPage: View {
     }
 
     @ViewBuilder private var modelsSection: some View {
+        JarvisSettingsPiPanel(
+            model: piModel,
+            language: language,
+            readOnlyOverride: model.readOnly
+        )
+        .jarvisTypeBoundary()
         if model.response == nil {
             JarvisLoadingView(title: JarvisSettingsCopy.loading, size: .inline)
         } else {
@@ -416,7 +429,8 @@ struct JarvisSettingsModelsPage: View {
     }
 
     private func refreshAll(bypassCaches: Bool, requireVisible: Bool = false) async {
-        await deploymentsController.refreshAll(
+        async let piRefresh: Void = piModel.load(force: bypassCaches)
+        async let deploymentsRefresh: Void = deploymentsController.refreshAll(
             client: resolvedClient,
             bypassCaches: bypassCaches,
             requireVisible: requireVisible,
@@ -424,6 +438,7 @@ struct JarvisSettingsModelsPage: View {
             onRefreshSettings: onRefreshSettings,
             onEnsureSettingsFresh: onEnsureSettingsFresh
         )
+        _ = await (piRefresh, deploymentsRefresh)
     }
 
     private func refreshDeferredIfNeeded() async {

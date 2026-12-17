@@ -453,6 +453,33 @@ public struct JarvisSettingsClient: Sendable {
         try await send(.get, path: ["settings"], idempotent: true)
     }
 
+    /// Dedicated owner PI model & reasoning configuration (`GET /settings/pi`).
+    public func loadPiSettings() async throws -> JarvisPiSettingsResponse {
+        let response: JarvisPiSettingsResponse = try await sendWithStructuredErrors(
+            .get,
+            path: ["settings", "pi"],
+            idempotent: true,
+            additionalSuccessStatuses: [400, 404, 405, 409, 422, 501]
+        )
+        try JarvisPiSettingsLogic.validateResponse(response)
+        return response
+    }
+
+    /// Dedicated owner PI model & reasoning update (`PATCH /settings/pi`). Never auto-retried (`idempotent: false`).
+    public func savePiSettings(_ patch: JarvisPiSettingsPatch) async throws -> JarvisPiSettingsResponse {
+        try JarvisPiSettingsLogic.validatePatch(patch)
+        let body = try JSONEncoder().encode(patch)
+        let response: JarvisPiSettingsResponse = try await sendWithStructuredErrors(
+            .patch,
+            path: ["settings", "pi"],
+            body: body,
+            idempotent: false,
+            additionalSuccessStatuses: [400, 404, 405, 409, 422, 501, 503]
+        )
+        try JarvisPiSettingsLogic.validateResponse(response)
+        return response
+    }
+
     public func loadProfileHistory() async throws -> [JarvisProfileHistoryEntry] {
         struct Response: Decodable { let entries: [JarvisProfileHistoryEntry] }
         let response: Response = try await send(.get, path: ["settings", "profile-history"], idempotent: true)
@@ -778,7 +805,8 @@ public struct JarvisSettingsClient: Sendable {
         path: [String],
         queryItems: [URLQueryItem] = [],
         body: Data? = nil,
-        idempotent: Bool
+        idempotent: Bool,
+        additionalSuccessStatuses: Set<Int> = [202, 204, 400, 404, 409, 422, 503]
     ) async throws -> Response {
         let response: HTTPResponse
         do {
@@ -788,7 +816,7 @@ public struct JarvisSettingsClient: Sendable {
                 queryItems: queryItems,
                 body: body,
                 idempotent: idempotent,
-                additionalSuccessStatuses: [202, 204, 400, 404, 409, 422, 503]
+                additionalSuccessStatuses: additionalSuccessStatuses
             )
         } catch {
             throw Self.map(error)
