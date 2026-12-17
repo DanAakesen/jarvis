@@ -157,12 +157,12 @@ describe('who reads the event queue', () => {
     expect(() => createEventPath({ ...base, enabled: true, brain: () => ({ wake() {}, async start() {}, async tick() {} }) })).toThrow(ConfigurationError);
   });
 
-  it('feeds the queue to the brain, wakes it when a producer enqueues, and has no outreach store of the old pipeline', async () => {
+  it('feeds the queue to the brain, wakes it when a producer enqueues, and mounts the outreach store for feedback routes', async () => {
     let woken = 0;
     let given: unknown;
     const path = createEventPath({ ...base, enabled: false, brain: (queue) => { given = queue; return { wake() { woken += 1; }, async start() {}, async tick() { return 'brain'; } }; } })!;
     expect(given).toBeDefined();
-    expect(path.outreach).toBeUndefined();
+    expect(path.outreach).toBeDefined();
     await path.sink.enqueue({ source: 'worker', kind: 'task.done', dedupeKey: 'w:1', summary: 'Task 1 is done.', occurredAt: new Date() });
     expect(woken).toBe(1);
     expect(await path.tick(new AbortController().signal)).toBe('brain');

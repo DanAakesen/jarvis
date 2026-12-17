@@ -235,9 +235,9 @@ export function buildNotesCases(fixtures: NotesFixtures): Readonly<Record<string
       { label: 'allows suggestions about everything again', arguments: { operation: 'update', suggestionScope: 'all' } },
       {
         label: 'changes how events are prioritised when Dan asks',
-        ownerMessage: 'Let events score lower before they are dropped',
-        arguments: { operation: 'update', eventPriority: { floorScore: 15 } },
-        check: (result) => { expect(record(result)).toMatchObject({ saved: true, eventPriority: { floorScore: 15 } }); },
+        ownerMessage: 'Let events about my travel matter more',
+        arguments: { operation: 'update', eventPriority: { text: 'Travel bookings and changes to them matter most. Everything else matters little.' } },
+        check: (result) => { expect(record(result)).toMatchObject({ saved: true, eventPriority: { text: expect.stringContaining('Travel bookings') } }); },
       },
     ],
     proactive_item_feedback: [

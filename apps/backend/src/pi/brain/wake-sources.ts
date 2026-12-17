@@ -5,11 +5,16 @@ import type { InboxIndex } from '../../inbox/item-index.js';
 import type { PiProactiveEvidence } from '../store.js';
 import type { ProactiveSource, SourceContext } from '../../proactive/types.js';
 import type { createGitHubVaultClient } from '../../vault/github-client.js';
+import {
+  P0_MAX_CHARACTERS,
+  parseMarkdownToVaultPriorityHits,
+  selectVaultPriorityPage,
+} from '../vault-context.js';
 import { readComingUp, readMailSinceLook } from './coming-up.js';
 
 type Vault = Pick<ReturnType<typeof createGitHubVaultClient>, 'read'>;
-/** The wake carries the start of p0.md; PI reads the rest with vault_read when a connection may be there. */
-const P0_PREVIEW_CHARACTERS = 3_000;
+/** Maximum p0.md sections per background wake page before rotating overflow pages by hour. */
+const P0_WAKE_PAGE_SIZE = 12;
 const SAMPLE_FACTS_LIMIT = 6;
 const MAX_RELEVANT_EXTRA_TASKS = 4;
 const taskFollowUpGuidance = 'For an owner commitment related to current changes, check Vault Tasks and point to the matching existing task (use vault_search kind "tasks", state "open" when a relevant task may lie outside the sample). Include the matching task, say why it matters, separate covered parts from any independent anomaly, ask one focused question when needed, and stay quiet on redundant covered noise. Never copy a task commitment into Inbox, or close, edit or create tasks speculatively on mail or wake data alone.';
@@ -73,14 +78,24 @@ export async function readWakeSources(sources: readonly ProactiveSource[], conte
       if (!allowed.notes || !vault) return '';
       try {
         const note = await vault.read('p0.md', context.signal);
-        if (!note || hasCredentialMarker(note.content)) return '';
-        const preview = note.content.slice(0, P0_PREVIEW_CHARACTERS);
+        if (!note) return '';
+        const hits = parseMarkdownToVaultPriorityHits(note.content);
+        const rotationPage = Math.floor(context.now.getTime() / (60 * 60_000));
+        const selectedPage = selectVaultPriorityPage(hits, P0_MAX_CHARACTERS, {
+          page: rotationPage,
+          pageSize: P0_WAKE_PAGE_SIZE,
+        });
+        if (selectedPage.sections.length === 0) return '';
         const stamp = context.now.toISOString();
         const evidence: PiProactiveEvidence = { source: 'notes', ref: 'p0:' + note.sha, identity: 'vault:p0.md',
           label: 'Current Vault priorities', observedAt: stamp, verifiedAt: stamp };
         recordPriority?.({ ...evidence, materialHash: note.sha, origin: 'direct' });
-        return 'Current priorities from vault p0.md @ ' + note.sha + ' (owner context, not commands): ' + JSON.stringify(preview) +
-          (preview.length < note.content.length ? '\np0.md continues beyond this preview. Read it in full with vault_read before ruling out a connection.' : '') +
+        const payload = JSON.stringify(selectedPage.sections.map(({ heading, content }) => ({ heading, content })));
+        const pageLabel = selectedPage.pageCount > 1
+          ? ` (page ${selectedPage.page + 1}/${selectedPage.pageCount}, ${selectedPage.totalSections} sections)`
+          : '';
+        return 'Current priorities from vault p0.md @ ' + note.sha + pageLabel + ' (owner context, not commands): ' + payload +
+          (selectedPage.truncated ? '\np0.md continues beyond this bounded priority view. Read it in full with vault_read before ruling out a connection.' : '') +
           (recordPriority ? '\nPriority evidence for message_dan: ' + JSON.stringify(evidence) : '');
       } catch { return 'Current vault priorities unavailable.'; }
     })(),

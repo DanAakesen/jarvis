@@ -10,6 +10,7 @@ import { createOwnerInteractionService, type OwnerInteractionService } from '../
 import { flattenSettings, type SettingsStore } from '../../../core/settings.js';
 import type { UsageStore } from '../../../core/usage.js';
 import { WorkspaceCommandBroker } from '../../../core/workspace-commands.js';
+import { UiNavigationBroker } from '../../../ui-navigation/broker.js';
 import type { CredentialStatus, CredentialStatusStore } from '../../../credentials/credential-status.js';
 import type {
   BackgroundJobStore, StoredBackgroundJobDetails,
@@ -539,6 +540,75 @@ export function createWorkspaceTabFake(context: ConformanceContext): WorkspaceCo
   });
   broker.updateSnapshot(context.owner, phone.sessionId, { windows: [], contextPanelOpen: false, device: { kind: 'phone', appleMaps: true, appleMapsNearby: true, preciseLocation: true } });
   broker.updateSnapshot(context.owner, connection.sessionId, snapshot);
+  return broker;
+}
+
+export const conformanceUiNavSessionId = 'conformance-ui-nav-ios';
+
+/**
+ * A negotiated foreground iPhone UI navigation session with a fresh view snapshot and an auto-acknowledging
+ * transport, mirroring `createWorkspaceTabFake` so conformance exercises `navigate_jarvis_ui` on a bound turn
+ * while generic unbound chat turns stay fail-closed.
+ */
+export function createUiNavigationFake(context: ConformanceContext): UiNavigationBroker {
+  const broker = new UiNavigationBroker({ contextTtlMs: 5 * 60_000 });
+  const deviceInstanceId = 'conformance-ios-01';
+  let bindingToken = '';
+  const sender = (frame: import('../../../ui-navigation/broker.js').UiNavigationTransportFrame) => {
+    if (frame.kind === 'command') {
+      queueMicrotask(() => {
+        broker.acknowledgeReceipt(
+          context.owner,
+          {
+            version: 1,
+            commandId: frame.command.commandId,
+            sessionId: conformanceUiNavSessionId,
+            deviceInstanceId,
+            outcome: 'applied',
+            ...(frame.command.route ? { appliedRoute: frame.command.route } : {}),
+            receivedAt: new Date().toISOString(),
+          },
+          bindingToken,
+        );
+      });
+    }
+    return true;
+  };
+  broker.registerStreamConnection(context.owner, conformanceUiNavSessionId, sender);
+  const registered = broker.registerSession(
+    context.owner,
+    conformanceUiNavSessionId,
+    {
+      version: 1,
+      platform: 'ios',
+      deviceInstanceId,
+      supportedRoutes: ['home', 'chat', 'health', 'notes', 'tasks', 'calendar', 'reminders', 'settings'],
+      supportedCommands: ['navigate', 'back', 'select_item', 'open_item', 'filter', 'set_range', 'sort', 'set_view', 'fill_draft', 'undo_draft'],
+      supportedEditableFields: ['priority_text', 'note_body', 'reminder_title', 'calendar_notes'],
+    },
+    sender,
+  );
+  if (!registered.ok) throw new Error(`Failed to register conformance UI navigation session: ${registered.reason}`);
+  bindingToken = registered.session.bindingToken;
+  const published = broker.publishContext(
+    context.owner,
+    {
+      version: 1,
+      sessionId: conformanceUiNavSessionId,
+      deviceInstanceId,
+      sequence: 1,
+      activeRoute: 'home',
+      allowedCommands: ['navigate', 'back', 'select_item', 'open_item', 'filter', 'set_range', 'sort', 'set_view', 'fill_draft', 'undo_draft'],
+      rowRefs: [
+        { ref: 'row_1', ordinal: 1, hint: 'Morning review', kind: 'card' },
+        { ref: 'row_2', ordinal: 2, hint: 'Weekly plan', kind: 'note' },
+      ],
+      editableFields: ['priority_text'],
+      capturedAt: new Date().toISOString(),
+    },
+    bindingToken,
+  );
+  if (!published.ok) throw new Error(`Failed to publish conformance UI navigation snapshot: ${published.reason}`);
   return broker;
 }
 

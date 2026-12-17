@@ -7,7 +7,8 @@ import { registerSseShutdown } from './sse.js';
 import { bindWindowsTurn, releaseWindowsTurn, windowsOriginSchema, type WindowsOriginInput, type WindowsTurnOrigin } from './windows-origin.js';
 import { forgetSharedScreen, rememberSharedScreen } from './shared-screen.js';
 import type { FastifyRequest } from 'fastify';
-import { chatBlockLimits, nativeResultsSchema, type ConversationSearchPage } from '@jarvis/contracts';
+import { chatBlockLimits, nativeResultsSchema, uiNavigationHeaders, type ConversationSearchPage } from '@jarvis/contracts';
+import type { PiTurnWriteOutcome } from '../pi/turns.js';
 import type { BackendModule } from '../modules.js';
 import type {
   ConversationChannel,
@@ -752,7 +753,17 @@ return {
         app.chatBlocks.discard(sessionId);
         const sharedScreenMessages = new Set<string>();
         const windowsMessages = new Set<string>();
+        const uiNavigationMessages = new Set<string>();
         const nativeResultMessages = new Set<string>([userMessage.id]);
+        const readHeader = (name: string): string => {
+          const raw = request.headers[name];
+          return typeof raw === 'string' ? raw.trim() : '';
+        };
+        const uiNavigationSessionHeader = readHeader(uiNavigationHeaders.session);
+        const uiNavigationDeviceHeader = readHeader(uiNavigationHeaders.device);
+        const uiNavigationBindingHeader = readHeader(uiNavigationHeaders.binding);
+        const uiDraftRevisionHeader = readHeader(uiNavigationHeaders.draftRevision);
+        const uiDraftTargetRefHeader = readHeader(uiNavigationHeaders.targetRef);
         try {
           // Chat goes straight to PI with zero blanket Decision pre-classification; PI explicitly calls control_windows on
           // authenticated Windows turns when a Windows app or shared-browser control action is needed.
@@ -844,6 +855,73 @@ return {
                   bindWindowsTurn(turnMessageId, turnWindowsOrigin, request);
                   windowsMessages.add(turnMessageId);
                 }
+                let uiNavigationContext: string | undefined;
+                let uiDraftCommitToken: string | undefined;
+                let uiDraftCommitSettled = false;
+                const uiDraftWriteReceipts: PiTurnWriteOutcome[] = [];
+                let uiDraftSaveBlockedReply: string | undefined;
+                if (
+                  uiNavigationSessionHeader &&
+                  uiNavigationDeviceHeader &&
+                  uiNavigationBindingHeader &&
+                  piRequested &&
+                  request.principal
+                ) {
+                  if (app.uiNavigation.bindChatTurn(
+                    request.principal.objectId,
+                    turnMessageId,
+                    uiNavigationSessionHeader,
+                    uiNavigationDeviceHeader,
+                    uiNavigationBindingHeader,
+                    request.ownerSession?.id,
+                  )) {
+                    uiNavigationMessages.add(turnMessageId);
+                    const hasDraftHeader = Boolean(uiDraftRevisionHeader && turnMessageId === userMessage.id);
+                    if (app.uiNavigation.shouldGateDraftSave(
+                      request.principal.objectId,
+                      uiNavigationSessionHeader,
+                      turnText,
+                      hasDraftHeader,
+                    )) {
+                      const expectedRef = (hasDraftHeader || (uiDraftTargetRefHeader && turnMessageId === userMessage.id))
+                        ? {
+                            ...(hasDraftHeader ? { draftRevision: uiDraftRevisionHeader } : {}),
+                            ...(uiDraftTargetRefHeader && turnMessageId === userMessage.id
+                              ? { targetRef: uiDraftTargetRefHeader }
+                              : {}),
+                          }
+                        : undefined;
+                      const prepared = app.uiNavigation.preparePiDraftSave(
+                        request.principal.objectId,
+                        uiNavigationSessionHeader,
+                        {
+                          turnId: turnMessageId,
+                          bindingToken: uiNavigationBindingHeader,
+                          ...(expectedRef ? { expectedRef } : {}),
+                        },
+                      );
+                      if (prepared.status === 'ready_for_pi') {
+                        uiDraftCommitToken = prepared.commitToken;
+                        uiNavigationContext = prepared.piContextNote;
+                      } else {
+                        uiDraftSaveBlockedReply = prepared.message;
+                      }
+                    } else {
+                      uiNavigationContext = app.uiNavigation.buildPiUiContextNote(
+                        request.principal.objectId,
+                        uiNavigationSessionHeader,
+                      );
+                    }
+                  }
+                }
+                if (uiDraftSaveBlockedReply !== undefined) {
+                  partial = uiDraftSaveBlockedReply;
+                  if (!firstTurnTokenLogged) {
+                    firstTurnTokenLogged = true;
+                    logChatLatency(request, 'turn_first_token', turnStartedAt);
+                  }
+                  yield streamEvent('delta', { text: partial });
+                } else {
                 if (piRequested && request.sharedScreenContext) {
                   // The PI agent calls its tools in requests of their own; they find the shared page by this message.
                   rememberSharedScreen(turnMessageId, request.sharedScreenContext);
@@ -851,10 +929,12 @@ return {
                 }
                 // The rail and other select controls the originating Windows screen lists, so PI can use them too (#2553).
                 const screenNote = origin ? app.workspaceCommands.windowsScreen(origin) : undefined;
+                try {
                 agentIterator = agent.stream({
                   messageId: turnMessageId,
                   ...(origin ? { windowsSurface: origin.surface } : {}),
                   ...(screenNote ? { windowsScreen: screenNote } : {}),
+                  ...(uiNavigationContext ? { uiNavigationContext } : {}),
                   ...(turnFastPathNote ? { fastPathNote: turnFastPathNote } : {}),
                   ...(origin?.surface === 'browser' && sharedTab ? { windowsTabShared: true } : {}),
                   requestId: request.id,
@@ -863,6 +943,13 @@ return {
                   ...(proactiveContext ? { proactiveContext } : {}),
                   turnId: activeTurn.rootMessageId,
                   ...(piRequested ? { sessionId } : {}),
+                  ...(uiDraftCommitToken
+                    ? {
+                        onWriteReceipts: (receipts: readonly PiTurnWriteOutcome[]) => {
+                          uiDraftWriteReceipts.push(...receipts);
+                        },
+                      }
+                    : {}),
                   onAgentPhaseTimings: (timings) => {
                     const replyTimings: AgentPhaseTimings = {};
                     for (const phase of CHAT_AGENT_PHASES) {
@@ -932,6 +1019,25 @@ return {
                   partial += delta;
                   yield streamEvent('delta', { text: delta });
                   next = agentIterator.next();
+                }
+                if (uiDraftCommitToken) {
+                  uiDraftCommitSettled = true;
+                  app.uiNavigation.settlePiDraftSaveFromReceipts(
+                    uiDraftCommitToken,
+                    uiDraftWriteReceipts,
+                    { turnCompleted: true },
+                  );
+                }
+                } finally {
+                  if (uiDraftCommitToken && !uiDraftCommitSettled) {
+                    uiDraftCommitSettled = true;
+                    app.uiNavigation.settlePiDraftSaveFromReceipts(
+                      uiDraftCommitToken,
+                      uiDraftWriteReceipts,
+                      { turnCompleted: false },
+                    );
+                  }
+                }
                 }
               }
             } catch (error) {
@@ -1114,6 +1220,9 @@ return {
           for (const id of nativeResultMessages) app.nativeResults?.discardTurn(app.ownerObjectId, id);
           for (const id of sharedScreenMessages) forgetSharedScreen(id);
           for (const id of windowsMessages) releaseWindowsTurn(id);
+          if (request.principal) {
+            for (const id of uiNavigationMessages) app.uiNavigation.unbindChatTurn(request.principal.objectId, id);
+          }
           if (activeTurns.get(sessionId) === activeTurn) activeTurns.delete(sessionId);
           if (!activityFinished) publishActivity(controller.signal.aborted ? 'interrupted' : 'ended');
         }

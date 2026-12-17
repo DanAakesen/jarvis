@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createMaiTranscriptionClient } from './mai-transcription.js';
+import { createMaiTranscriptionClient, type MaiTranscriptionFailure } from './mai-transcription.js';
 import { MAI_TRANSCRIBE_DEPLOYMENT, MAI_TRANSCRIPTION_SCOPE } from './realtime-protocol.js';
 
 class MockMaiSocket extends EventEmitter {
@@ -198,7 +198,8 @@ describe('createMaiTranscriptionClient', () => {
     for (let i = 0; i < 20; i += 1) {
       overflowClient.appendAudio(pcmBase64(48_000));
     }
-    expect(overflowFailures).toEqual([{ reason: 'mai_audio_queue_overflow', pendingTurns: [] }]);
+    expect(overflowFailures).toEqual([expect.objectContaining({ reason: 'mai_audio_queue_overflow', pendingTurns: [] })]);
+    expect(overflowFailures[0]?.diagnostics).toMatchObject({ audioSent: false, appendsSent: 0, retryable: false });
     expect(overflowSocket.closed).toBe(true);
     expect(overflowClient.isAvailable()).toBe(false);
     expect(overflowClient.takeUnmeteredAudioSeconds()).toBe(0);
@@ -224,10 +225,136 @@ describe('createMaiTranscriptionClient', () => {
     expect(timeoutClient.takeUnmeteredAudioSeconds()).toBe(0);
 
     vi.advanceTimersByTime(500);
-    expect(timeoutFailures).toEqual([{ reason: 'mai_handshake_timeout', pendingTurns: ['pending-turn-1'] }]);
+    // Nothing was sent upstream, so one bounded reconnect is allowed before the failure is final.
+    expect(timeoutFailures).toEqual([]);
+    expect(timeoutClient.isAvailable()).toBe(true);
+    await vi.advanceTimersByTimeAsync(250 + 500);
+    expect(timeoutFailures).toEqual([expect.objectContaining({ reason: 'mai_handshake_timeout', pendingTurns: ['pending-turn-1'] })]);
+    expect(timeoutFailures[0]?.diagnostics).toMatchObject({ attempts: 2, audioSent: false, retryable: true });
     expect(timeoutSocket.closed).toBe(true);
     expect(timeoutClient.isAvailable()).toBe(false);
     expect(timeoutClient.takeUnmeteredAudioSeconds()).toBe(0);
+  });
+
+  it('reports an HTTP handshake rejection with its numeric status and never retries authorization or deployment faults', async () => {
+    const failures: MaiTranscriptionFailure<string>[] = [];
+    let connects = 0;
+    const client = createMaiTranscriptionClient<string>({
+      getToken: async () => 'secret-token-value',
+      connect: () => {
+        connects += 1;
+        const socket = new MockMaiSocket();
+        queueMicrotask(() => socket.emit('error', new Error('Unexpected server response: 404')));
+        return socket as never;
+      },
+      signal: new AbortController().signal,
+      getActiveTurn: () => undefined,
+      onDelta: () => {},
+      onCompleted: () => {},
+      onFailed: (failure) => failures.push(failure),
+    });
+    client.appendAudio(pcmBase64(480));
+    await vi.waitFor(() => expect(failures).toHaveLength(1));
+    expect(connects).toBe(1);
+    expect(failures[0]).toMatchObject({
+      reason: 'mai_handshake_rejected',
+      pendingTurns: [],
+      diagnostics: { stage: 'connect', httpStatus: 404, retryable: false, attempts: 1, audioSent: false, sessionCreated: false },
+    });
+    expect(JSON.stringify(failures)).not.toContain('secret-token-value');
+  });
+
+  it('retries a transient pre-audio failure once, then streams the queued audio for the first time on the new session', async () => {
+    const sockets: MockMaiSocket[] = [];
+    const failures: MaiTranscriptionFailure<string>[] = [];
+    const completions: string[] = [];
+    const client = createMaiTranscriptionClient<string>({
+      getToken: async () => 'token',
+      connect: () => {
+        const socket = new MockMaiSocket();
+        sockets.push(socket);
+        if (sockets.length === 1) queueMicrotask(() => socket.emit('error', new Error('Unexpected server response: 503')));
+        return socket as never;
+      },
+      signal: new AbortController().signal,
+      getActiveTurn: () => 'turn-1',
+      recoveryDelayMs: 1,
+      onDelta: () => {},
+      onCompleted: (event) => completions.push(event.transcript),
+      onFailed: (failure) => failures.push(failure),
+    });
+    expect(client.appendAudio(pcmBase64(4800))).toBe(true);
+    expect(client.commitTurn('turn-1')).toBe(true);
+    await vi.waitFor(() => expect(sockets).toHaveLength(2));
+    expect(sockets[0]?.sent.some(frame => String(frame.type).startsWith('input_audio_buffer'))).toBe(false);
+    sockets[1]!.receive({ type: 'session.created' });
+    sockets[1]!.receive({ type: 'session.updated' });
+    expect(sockets[1]!.sent.filter(frame => frame.type === 'input_audio_buffer.append')).toHaveLength(1);
+    expect(sockets[1]!.sent.filter(frame => frame.type === 'input_audio_buffer.commit')).toHaveLength(1);
+    sockets[1]!.receive({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Hello Jarvis' });
+    expect(completions).toEqual(['Hello Jarvis']);
+    expect(failures).toEqual([]);
+    expect(client.diagnostics()).toMatchObject({ attempts: 2, appendsSent: 1, commitsSent: 1, finalsReceived: 1 });
+    client.close();
+  });
+
+  it('never retries or replays after audio was sent upstream and reports the close code and counts', async () => {
+    const sockets: MockMaiSocket[] = [];
+    const failures: MaiTranscriptionFailure<string>[] = [];
+    const client = createMaiTranscriptionClient<string>({
+      getToken: async () => 'token',
+      connect: () => {
+        const socket = new MockMaiSocket();
+        sockets.push(socket);
+        return socket as never;
+      },
+      signal: new AbortController().signal,
+      getActiveTurn: () => 'turn-1',
+      recoveryDelayMs: 1,
+      onDelta: () => {},
+      onCompleted: () => {},
+      onFailed: (failure) => failures.push(failure),
+    });
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    sockets[0]!.receive({ type: 'session.created' });
+    sockets[0]!.receive({ type: 'session.updated' });
+    client.appendAudio(pcmBase64(480));
+    client.commitTurn('turn-1');
+    sockets[0]!.emit('close', 1011, Buffer.from('provider text must not be exported'));
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatchObject({
+      reason: 'mai_socket_closed',
+      pendingTurns: ['turn-1'],
+      diagnostics: {
+        stage: 'ready', closeCode: 1011, appendsSent: 1, commitsSent: 1, finalsReceived: 0, audioSent: true,
+        sessionCreated: true, sessionUpdated: true, retryable: true,
+      },
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(sockets).toHaveLength(1);
+    expect(JSON.stringify(failures)).not.toContain('provider text');
+  });
+
+  it('separates a token failure from a connect failure and retries the token once', async () => {
+    const failures: MaiTranscriptionFailure<string>[] = [];
+    let tokenCalls = 0;
+    createMaiTranscriptionClient<string>({
+      getToken: async () => {
+        tokenCalls += 1;
+        throw new Error('AADSTS70011 secret detail');
+      },
+      connect: () => { throw new Error('should not connect'); },
+      signal: new AbortController().signal,
+      getActiveTurn: () => undefined,
+      recoveryDelayMs: 1,
+      onDelta: () => {},
+      onCompleted: () => {},
+      onFailed: (failure) => failures.push(failure),
+    });
+    await vi.waitFor(() => expect(failures).toHaveLength(1));
+    expect(tokenCalls).toBe(2);
+    expect(failures[0]).toMatchObject({ reason: 'mai_token_unavailable', diagnostics: { stage: 'token', attempts: 2 } });
+    expect(JSON.stringify(failures)).not.toContain('AADSTS');
   });
 
   it('fails boundedly on provider error frame, releases pending turns, and ignores subsequent appends/commits', async () => {
@@ -258,7 +385,12 @@ describe('createMaiTranscriptionClient', () => {
       type: 'error',
       error: { code: 'deployment_not_found', message: 'MAI-Transcribe-2-Streaming not deployed' },
     });
-    expect(failures).toEqual([{ reason: 'mai_server_error', pendingTurns: ['inflight-turn'] }]);
+    expect(failures).toEqual([expect.objectContaining({ reason: 'mai_server_error', pendingTurns: ['inflight-turn'] })]);
+    expect(failures[0]?.diagnostics).toMatchObject({
+      stage: 'ready', appendsSent: 1, commitsSent: 1, retryable: false, audioSent: true,
+    });
+    expect(JSON.stringify(failures)).not.toContain('deployment_not_found');
+    expect(JSON.stringify(failures)).not.toContain('not deployed');
     expect(client.isAvailable()).toBe(false);
     expect(socket.closed).toBe(true);
 

@@ -1,3 +1,4 @@
+import { createServer as createHttpServer } from 'node:http';
 import { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -206,7 +207,19 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
       (extra.connectTranscription ? true : maiSockets.length === 1 && maiEvents.some(e => e.type === 'session.update')),
     'GPT-Realtime 2.1 + MAI relay readiness',
   );
-  const sendUpstream = (event: Record<string, unknown>) => upstreamSockets[0]!.send(JSON.stringify(event));
+  // A real provider always sends response.created before response.done; the relay binds an utterance only at response.created.
+  const createdResponseIds = new Set<string>();
+  const sendUpstream = (event: Record<string, unknown>, options: { unbound?: boolean } = {}) => {
+    const response = event.response as { id?: unknown } | undefined;
+    const id = typeof response?.id === 'string' ? response.id : undefined;
+    if (id && event.type === 'response.created') createdResponseIds.add(id);
+    if (id && event.type === 'response.done' && !createdResponseIds.has(id) && options.unbound !== true &&
+      (event.response as { status?: unknown }).status !== 'cancelled') {
+      createdResponseIds.add(id);
+      upstreamSockets[0]!.send(JSON.stringify({ type: 'response.created', response: { id } }));
+    }
+    upstreamSockets[0]!.send(JSON.stringify(event));
+  };
   const sendMai = (event: Record<string, unknown>) => maiSockets[0]!.send(JSON.stringify(event));
   const commitTurn = async (itemId?: string, audio = Buffer.alloc(320, 7).toString('base64')) => {
     const appendsBefore = maiEvents.filter(e => e.type === 'input_audio_buffer.append').length;
@@ -598,6 +611,135 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
     expect(reflexSpy).not.toHaveBeenCalled();
     expect(relay.browser.readyState).toBe(WebSocket.OPEN);
   });
+
+  it('rejects an unknown response.done without consuming the next utterance and never re-runs PI for a resumed response with a new call ID (R4)', async () => {
+    const piInputs: ConversationAgentInput[] = [];
+    const relay = await startRelay(storeFor('704'), {
+      async *stream(input) {
+        piInputs.push(input);
+        yield 'Agenda answer';
+      },
+    });
+
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_r4_1' });
+    await relay.commitTurn('item_r4_1');
+    relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'What is on my agenda?' });
+
+    // The provider never created this response, so it has no immutable binding and must not take Dan's utterance.
+    relay.sendUpstream(
+      completedToolResponse('call_unbound', VOICE_TOOL_ASK_JARVIS, { request: 'Injected unbound request' }, 'resp_unbound'),
+      { unbound: true },
+    );
+    await settle(liveSockets);
+    expect(piInputs).toHaveLength(0);
+    expect(functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_unbound')).toBe(false);
+
+    // The genuine response still receives the untouched utterance.
+    relay.sendUpstream(completedToolResponse('call_real', VOICE_TOOL_ASK_JARVIS, { request: 'What is on my agenda?' }, 'resp_real'));
+    await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_real'), 'real PI output');
+    expect(piInputs).toHaveLength(1);
+    expect(piInputs[0]!.text).toBe('What is on my agenda?');
+
+    // The resumed response is bound to the same owner turn; a new call ID must not run PI a second time.
+    await until(() => relay.upstreamEvents.some(e => e.type === 'response.create'), 'tool resume response.create');
+    relay.sendUpstream({ type: 'response.created', response: { id: 'resp_resume' } });
+    relay.sendUpstream(completedToolResponse('call_again', VOICE_TOOL_ASK_JARVIS, { request: 'What is on my agenda?' }, 'resp_resume'));
+    await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_again'), 'duplicate PI refusal');
+    expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_again')?.payload).toMatchObject({
+      ok: false,
+      status: 'already_executed',
+      doNotRetry: true,
+    });
+    expect(piInputs).toHaveLength(1);
+  });
+
+  it('reaches the Windows app once per spoken utterance when a resumed response brings a new or repeated call ID, and still runs a later identical utterance (#2611 R4)', async () => {
+    let classifications = 0;
+    const relay = await startRelay(
+      storeFor('72059'),
+      { async *stream() { yield 'PI answered.'; } },
+      [],
+      {
+        reflexClassifier: {
+          classify: async (_text, targets) => {
+            classifications += 1;
+            return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+              target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null };
+          },
+        },
+        toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+        modules: [createBrowserAgentModule(createBrowserAgent(
+          { decide: async () => ({ operation: 'scroll_down', targetIndex: 0, confidence: 0.95, completesGoal: true }) },
+          { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' as const }) },
+        )), { id: 'workspace-test', tools: [workspaceCommandTool], registerRoutes: async () => {} }],
+      },
+    );
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    const lease = crypto.randomUUID();
+    const tabId = 'web-' + crypto.randomUUID();
+    const grant = crypto.randomUUID();
+    const connection = relay.broker.connect(relay.owner, (event, data) => {
+      if (event === 'workspace-command' && 'command' in data) {
+        setImmediate(() => relay.broker.acknowledge(relay.owner, connection.sessionId, data.command.commandId, true));
+      }
+      return true;
+    }, false, lease);
+    relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+      device: { kind: 'desktop' }, windows: [{ viewId: tabId, title: 'Start' }], contextPanelOpen: false,
+    }, lease);
+    const frames: WindowsBrowserFrame[] = [];
+    relay.broker.windowsBrowser.connect(relay.owner, connection.sessionId, (frame) => {
+      if (frame.kind === 'cancel') return true;
+      frames.push(frame);
+      setImmediate(() => relay.broker.windowsBrowser.receipt(
+        relay.owner, connection.sessionId, frame.id, frame.tabId, true,
+        frame.kind === 'open'
+          ? { tabId: frame.tabId }
+          : { tabId: frame.tabId, snapshotId: crypto.randomUUID(), title: 'Page', url: 'https://www.youtube.com/', supportsContinuousScroll: true, elements: [{ index: 0, role: 'scroll area', name: 'Page', value: 'more below' }, { index: 1, role: 'link', name: 'Home', value: '' }] },
+      ));
+      return true;
+    });
+    relay.browser.send(JSON.stringify({
+      type: 'jarvis.voice.input_audio.append',
+      audio: 'AAE=',
+      windowsOrigin: { sessionId: connection.sessionId, surface: 'browser', tabId },
+      windowsTabGrant: grant,
+    }));
+    await until(() => relay.upstreamEvents.some(e => e.type === 'input_audio_buffer.append'), 'first audio forwarded');
+    const output = (callId: string) => functionOutputs(relay.upstreamEvents).find(o => o.callId === callId)?.payload;
+    const call = (callId: string, responseId: string) =>
+      relay.sendUpstream(completedToolResponse(callId, VOICE_TOOL_CONTROL_WINDOWS, { request: 'Open YouTube' }, responseId));
+
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_r4w_1' });
+    await relay.commitTurn('item_r4w_1');
+    relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Open YouTube' });
+
+    // The first response runs the Windows request once.
+    call('call_w_1', 'resp_w_1');
+    await until(() => output('call_w_1') !== undefined, 'first Windows output');
+    expect(output('call_w_1')).toMatchObject({ ok: true, status: 'completed' });
+    const framesAfterFirst = frames.length;
+
+    // Resumed after completion, with a new and with a repeated call ID: honest receipt, no second dispatch.
+    call('call_w_3', 'resp_w_3');
+    await until(() => output('call_w_3') !== undefined, 'resumed duplicate refusal');
+    expect(output('call_w_3')).toMatchObject({ ok: false, status: 'already_executed', doNotRetry: true, earlierStatus: 'completed' });
+    expect(output('call_w_3')).not.toHaveProperty('outcomeUnknown');
+    call('call_w_1', 'resp_w_4');
+    await settle(liveSockets);
+    expect(classifications).toBe(1);
+    expect(frames).toHaveLength(framesAfterFirst);
+
+    // A separate, later utterance with the same words is a new request and runs.
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_r4w_2' });
+    await relay.commitTurn('item_r4w_2');
+    relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Open YouTube' });
+    call('call_w_5', 'resp_w_5');
+    await until(() => output('call_w_5') !== undefined, 'second utterance output');
+    expect(output('call_w_5')).toMatchObject({ ok: true, status: 'completed' });
+    expect(classifications).toBe(2);
+  }, 30_000);
 
   it('aborts an in-flight ask_jarvis PI turn and closes open tool indicators when Dan ends the session', async () => {
     let observedSignal: AbortSignal | undefined;
@@ -1325,6 +1467,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
           { status: 200, headers: { 'content-type': 'application/json' } },
         );
       };
+      const claimSpy = vi.spyOn(relay.app.uiNavigation, 'claimTurnExecution');
       relay.sendUpstream(completedToolResponse('call_v2_ctrl_1', VOICE_TOOL_CONTROL_WINDOWS, { request: 'Turn on Dark mode' }));
       await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_v2_ctrl_1'), 'v2 control output');
       expect(decisionFetchCalls).toBe(1);
@@ -1337,12 +1480,15 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       // Verify turn ledger recorded call_v2_ctrl_1 for once-only replay protection
       const pinnedOrigin: WindowsTurnOrigin = { clientId: lease, ownerId: relay.owner, surface: 'browser', tabId };
       const fakeReq = { principal: { objectId: relay.owner }, server: relay.app } as unknown as Parameters<typeof lookupSequentialWindowsAppDecisionOutcome>[0];
+      // The ledger is keyed by the stable spoken-utterance group, not by the provider call ID.
+      const utteranceGroupId = claimSpy.mock.calls.find(call => call[2] === 'control_windows')![1];
+      claimSpy.mockRestore();
       const ledgerHit = windowsTurn.run(pinnedOrigin, () =>
         lookupSequentialWindowsAppDecisionOutcome(fakeReq, {
           text: 'Turn on Dark mode',
           channel: 'voice',
           voiceMode: 'final',
-          turnId: 'call_v2_ctrl_1',
+          turnId: utteranceGroupId,
           origin: pinnedOrigin,
           turnLedger: relay.app.windowsAppTurnLedger,
         }),
@@ -1597,7 +1743,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
 
       relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
 
-      // 1. Two ask_jarvis calls in one completed response -> two matching outputs, ONE response.create
+      // 1. Multiple ask_jarvis calls in one completed response -> refused_ambiguous for all slots, 0 PI executions, ONE response.create
       relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_multi_1' });
       await relay.commitTurn('item_multi_1');
       relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Check calendar and weather' });
@@ -1617,7 +1763,9 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         () => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_m2'),
         'both multi-call outputs sent',
       );
-      expect(functionOutputs(relay.upstreamEvents).filter(o => o.callId === 'call_m1' || o.callId === 'call_m2')).toHaveLength(2);
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_m1')?.payload).toMatchObject({ ok: false, status: 'refused_ambiguous' });
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_m2')?.payload).toMatchObject({ ok: false, status: 'refused_ambiguous' });
+      expect(piInputs).toHaveLength(0);
       expect(relay.upstreamEvents.filter(e => e.type === 'response.create').length - resumesBefore).toBe(1);
 
       // 2. Mixed ask_jarvis + control_windows in one response -> refused_ambiguous for both, 0 PI / 0 Jev executed
@@ -1645,40 +1793,140 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       expect(piInputs).toHaveLength(piCountBefore);
       expect(reflexSpy).not.toHaveBeenCalled();
 
-      // 3. Barge-in during slot 1 of a 2-slot batch settles slot 1 as interrupted_after_dispatch and slot 2 as cancelled_before_dispatch
-      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_barge_batch' });
-      await relay.commitTurn('item_barge_batch');
+      // 3. Barge-in during an in-flight single ask_jarvis call settles as interrupted_after_dispatch;
+      //    barge-in before delayed MAI transcript arrives settles as cancelled_before_dispatch without dispatching PI.
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_barge_dispatch' });
+      await relay.commitTurn('item_barge_dispatch');
       relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Please hold this request' });
       relay.sendUpstream({
         type: 'response.done',
         response: {
-          id: 'resp_barge_batch',
+          id: 'resp_barge_dispatch',
           status: 'completed',
           output: [
-            { type: 'function_call', call_id: 'call_bb_1', name: VOICE_TOOL_ASK_JARVIS, arguments: JSON.stringify({ request: 'Please hold' }) },
-            { type: 'function_call', call_id: 'call_bb_2', name: VOICE_TOOL_ASK_JARVIS, arguments: JSON.stringify({ request: 'Second queued' }) },
+            { type: 'function_call', call_id: 'call_bd_1', name: VOICE_TOOL_ASK_JARVIS, arguments: JSON.stringify({ request: 'Please hold' }) },
           ],
         },
       });
       await until(() => piInputs.length === piCountBefore + 1, 'slot 1 dispatched');
       relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_barge_interrupt' });
       await until(
-        () => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_bb_2'),
-        'both interrupted batch slots settled',
+        () => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_bd_1'),
+        'in-flight slot settled',
       );
-      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_bb_1')?.payload).toMatchObject({
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_bd_1')?.payload).toMatchObject({
         ok: false,
         status: 'interrupted_after_dispatch',
       });
-      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_bb_2')?.payload).toMatchObject({
+
+      // Now commit a new turn whose MAI transcript is delayed, receive response.done, then barge in BEFORE MAI completes -> cancelled_before_dispatch, 0 PI dispatch!
+      await relay.commitTurn('item_barge_interrupt');
+      const piCountBeforeDelayed = piInputs.length;
+      relay.sendUpstream({
+        type: 'response.done',
+        response: {
+          id: 'resp_barge_pre',
+          status: 'completed',
+          output: [
+            { type: 'function_call', call_id: 'call_bp_1', name: VOICE_TOOL_ASK_JARVIS, arguments: JSON.stringify({ request: 'Delayed request' }) },
+          ],
+        },
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_barge_new_speech' });
+      await until(
+        () => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_bp_1'),
+        'pre-dispatch barge-in settled',
+      );
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_bp_1')?.payload).toMatchObject({
         ok: false,
         status: 'cancelled_before_dispatch',
       });
+      expect(piInputs).toHaveLength(piCountBeforeDelayed);
       void firstGate;
       void releaseFirst;
     });
 
-    it('syncs late proactive context via mutable session.update without audio/voice, deduplicates unchanged revisions, and preserves Voice privacy framing', async () => {
+    it('rejects cancelled, stale-epoch, and late response.done BEFORE dispatch even after new speech starts (#2611 Finding 4)', async () => {
+      const piInputs: string[] = [];
+      const relay = await startRelay(
+        storeFor('75201'),
+        {
+          async *stream(input) {
+            piInputs.push(input.text);
+            yield `Handled: ${input.text}`;
+          },
+        },
+      );
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+
+      // 1. Response created for turn A while MAI is delayed; owner barges in and starts turn B BEFORE late response.done arrives for turn A.
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_stale_a' });
+      await relay.commitTurn('item_stale_a');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_stale_a' } });
+
+      // Owner barges in and begins turn B (advances interruptionEpoch and tombstones resp_stale_a).
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_fresh_b' });
+      await relay.commitTurn('item_fresh_b');
+      // Delayed MAI completion for stale turn A arrives after barge-in, followed by fresh turn B's completion.
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Stale turn A speech' });
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Turn B question' });
+
+      // Late completed response.done for tombstoned resp_stale_a arrives AFTER turn B started -> must be ignored BEFORE dispatch and must NOT steal turn B's queue entry!
+      relay.sendUpstream({
+        type: 'response.done',
+        response: {
+          id: 'resp_stale_a',
+          status: 'completed',
+          output: [
+            { type: 'function_call', call_id: 'call_stale_a', name: VOICE_TOOL_ASK_JARVIS, arguments: JSON.stringify({ request: 'Stale action from turn A' }) },
+          ],
+        },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(piInputs).toHaveLength(0);
+      expect(functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_stale_a')).toBe(false);
+
+      // 2. Now turn B gets its own response.created + response.done -> dispatches cleanly for turn B!
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_fresh_b' } });
+      relay.sendUpstream({
+        type: 'response.done',
+        response: {
+          id: 'resp_fresh_b',
+          status: 'completed',
+          output: [
+            { type: 'function_call', call_id: 'call_fresh_b', name: VOICE_TOOL_ASK_JARVIS, arguments: JSON.stringify({ request: 'Turn B question' }) },
+          ],
+        },
+      });
+      await until(
+        () => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_fresh_b'),
+        'turn B output sent',
+      );
+      expect(piInputs).toEqual(['Turn B question']);
+
+      // 3. Explicit response.cancelled tombstones a response so a late response.done with the same ID is rejected before dispatch.
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_cancel_c' });
+      await relay.commitTurn('item_cancel_c');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Turn C cancelled' });
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_cancel_c' } });
+      relay.sendUpstream({ type: 'response.cancelled', response: { id: 'resp_cancel_c' } });
+      relay.sendUpstream({
+        type: 'response.done',
+        response: {
+          id: 'resp_cancel_c',
+          status: 'completed',
+          output: [
+            { type: 'function_call', call_id: 'call_cancel_c', name: VOICE_TOOL_ASK_JARVIS, arguments: JSON.stringify({ request: 'Should never run' }) },
+          ],
+        },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(piInputs).toEqual(['Turn B question']);
+      expect(functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_cancel_c')).toBe(false);
+    });
+
+    it('syncs late proactive context via mutable session.update without audio/voice, deduplicates unchanged revisions, and preserves owner Voice eligibility and credential-safety framing', async () => {
       let currentProactive: string | undefined;
       const listeners = new Set<() => Promise<void>>();
       const relay = await startRelay(
@@ -1700,15 +1948,16 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       const initialUpdate = sessionUpdates(relay.upstreamEvents)[0];
       expect(initialUpdate?.session.audio).toBeDefined();
 
-      // Late proactive context arrives after connection -> mutable session.update carries instructions with privacy framing, NO audio field
+      // Late proactive context arrives after connection -> mutable session.update carries instructions with owner eligibility + credential safety, NO audio field
       const beforeCount = sessionUpdates(relay.upstreamEvents).length;
-      currentProactive = 'Flight SK123 delayed by 20 minutes.';
+      currentProactive = 'Flight SK123 delayed by 20 minutes and Totalkredit realkredit rate quote arrived.';
       await Promise.all([...listeners].map(listener => listener()));
       await until(() => sessionUpdates(relay.upstreamEvents).length > beforeCount, 'late proactive mutable update');
       const lateUpdate = sessionUpdates(relay.upstreamEvents).at(-1);
       expect(lateUpdate?.session.audio).toBeUndefined();
-      expect(lateUpdate?.session.instructions).toContain('Flight SK123 delayed by 20 minutes.');
-      expect(lateUpdate?.session.instructions).toContain('without volunteering private mail, health, financial, or note details aloud');
+      expect(lateUpdate?.session.instructions).toContain('Flight SK123 delayed by 20 minutes and Totalkredit realkredit rate quote arrived.');
+      expect(lateUpdate?.session.instructions).toContain('authorized owner notes, priorities, mail, health and financial matters are eligible aloud');
+      expect(lateUpdate?.session.instructions).toContain('without reciting credentials, tokens, passwords, or OTP/verification codes aloud');
 
       // Re-firing with the exact same proactive context does NOT send a duplicate session.update
       const countAfterFirst = sessionUpdates(relay.upstreamEvents).length;
@@ -1722,7 +1971,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       await until(() => sessionUpdates(relay.upstreamEvents).length > countAfterFirst, 'cleared proactive mutable update');
       const clearedUpdate = sessionUpdates(relay.upstreamEvents).at(-1);
       expect(clearedUpdate?.session.audio).toBeUndefined();
-      expect(clearedUpdate?.session.instructions).not.toContain('Flight SK123 delayed by 20 minutes.');
+      expect(clearedUpdate?.session.instructions).not.toContain('Flight SK123 delayed by 20 minutes');
     });
   });
 
@@ -2046,6 +2295,169 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         'jarvis:Morning Dan.',
         'jarvis:Could you repeat that?',
       ]);
+    });
+
+    describe('MAI sidecar startup failures and final-only dispatch (#2611)', () => {
+      const failureLogs = (logs: string[]) => logs
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+        .filter(record => record.msg === 'voice.mai_transcription_failed');
+      const summaryLogs = (logs: string[]) => logs
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+        .filter(record => record.msg === 'voice.mai_session_summary');
+      const waitLogs = (logs: string[]) => logs
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+        .filter(record => record.msg === 'voice.mai_wait_outcome');
+
+      async function rejectingMaiServer(statusLine: string) {
+        const server = createHttpServer();
+        server.on('upgrade', (_request, socket) => {
+          socket.end(`HTTP/1.1 ${statusLine}\r\nContent-Length: 0\r\n\r\n`);
+        });
+        await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+        cleanups.push(() => new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }));
+        return `ws://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      }
+
+      it('reports a safe numeric handshake failure, says so once, and never dispatches or claims action when MAI is down before any audio', async () => {
+        const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+        const piInputs: ConversationAgentInput[] = [];
+        const logs: string[] = [];
+        const rejectingUrl = await rejectingMaiServer('404 Not Found');
+        const relay = await startRelay(
+          storeFor('2611a', writes),
+          { async *stream(input) { piInputs.push(input); yield 'must not run'; } },
+          logs,
+          { connectTranscription: () => new WebSocket(rejectingUrl) },
+        );
+
+        await until(() => failureLogs(logs).length === 1, 'registered MAI failure log');
+        const [failure] = failureLogs(logs);
+        expect(failure).toMatchObject({
+          stage: 'connect', cause: 'mai_handshake_rejected', httpStatus: 404, attempts: 1,
+          sessionCreated: false, sessionUpdated: false, audioSent: false, appendsSent: 0, commitsSent: 0,
+        });
+        expect(JSON.stringify(failure)).not.toMatch(/token|Bearer|Not Found/i);
+
+        // The notice is spoken exactly once, in the Realtime session that stays alive.
+        await until(
+          () => relay.upstreamEvents.some(e => e.type === 'response.create'),
+          'one-time unavailability notice',
+        );
+        const notices = relay.upstreamEvents.filter(e => e.type === 'response.create');
+        expect(notices).toHaveLength(1);
+        expect(JSON.stringify(notices[0])).toContain("Speech recognition isn't available");
+        // Danish owners hear it in Danish, and no claim covers an earlier or in-flight command.
+        expect(JSON.stringify(notices[0])).toContain('Talegenkendelsen er ikke tilgængelig');
+        expect(JSON.stringify(notices[0])).not.toMatch(/nothing was changed|ingenting er ændret/i);
+
+        // Dan's speech reaches Realtime, the model asks for ask_jarvis, and nothing runs without a real final.
+        relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+        relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'rt_down_1' });
+        relay.sendUpstream({ type: 'input_audio_buffer.committed', item_id: 'rt_down_1' });
+        relay.sendUpstream(completedToolResponse('call_down_1', VOICE_TOOL_ASK_JARVIS, { request: 'Cancel my meeting' }));
+        await until(
+          () => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_down_1'),
+          'truthful unavailable tool output',
+        );
+        expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_down_1')?.payload).toMatchObject({
+          ok: false, status: 'transcription_unavailable', unavailable: true, doNotRetry: true, actionTaken: false,
+        });
+        expect(piInputs).toHaveLength(0);
+        expect(writes.filter(w => w.role === 'dan')).toHaveLength(0);
+        expect(relay.received.some(e => e.type === 'jarvis.session.failed')).toBe(false);
+        expect(relay.received.some(e => e.type === 'jarvis.voice.input_transcript.completed')).toBe(false);
+
+        // The closing summary keeps the real startup position and zero dispatches, without content.
+        relay.browser.close();
+        await until(() => summaryLogs(logs).length === 1, 'MAI session summary');
+        expect(summaryLogs(logs)[0]).toMatchObject({
+          stage: 'connect', cause: 'mai_handshake_rejected', httpStatus: 404, attempts: 1,
+          groupsBound: 1, groupsFinalized: 0, dispatches: 0, language: 'en',
+        });
+        expect(JSON.stringify(summaryLogs(logs)[0])).not.toMatch(/Cancel my meeting|token|Bearer|Not Found|ws:/i);
+      });
+
+      it('does not dispatch when MAI is healthy but never delivers an owner final, even with a model paraphrase', async () => {
+        const piInputs: ConversationAgentInput[] = [];
+        const logs: string[] = [];
+        const relay = await startRelay(
+          storeFor('2611b'),
+          { async *stream(input) { piInputs.push(input); yield 'must not run'; } },
+          logs,
+        );
+        relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+        relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'rt_nofinal_1' });
+        await relay.commitTurn('rt_nofinal_1');
+        relay.sendMai({ type: 'input_audio_buffer.committed' });
+        // A partial delta is never an owner final.
+        relay.sendMai({ type: 'conversation.item.input_audio_transcription.delta', delta: 'Delete everything' });
+        relay.sendUpstream(completedToolResponse('call_nofinal_1', VOICE_TOOL_ASK_JARVIS, { request: 'Delete everything' }));
+        await until(
+          () => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_nofinal_1'),
+          'timed-out tool output',
+        );
+        expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_nofinal_1')?.payload).toMatchObject({
+          ok: false, status: 'transcription_unavailable',
+        });
+        expect(piInputs).toHaveLength(0);
+        expect(failureLogs(logs)).toHaveLength(0);
+
+        // A healthy socket with no final is still diagnosable, content-free, and counts no dispatch.
+        expect(waitLogs(logs)).toHaveLength(1);
+        expect(waitLogs(logs)[0]).toMatchObject({
+          stage: 'ready', waitOutcome: 'timeout', groupFinalized: false, groupFailed: false,
+          commitsSent: 1, finalsReceived: 0, groupsBound: 1, toolWaits: 1, dispatches: 0, language: 'en',
+        });
+        expect(waitLogs(logs)[0]!.waitMs).toBeGreaterThanOrEqual(1_000);
+        expect(JSON.stringify(waitLogs(logs)[0])).not.toMatch(/Delete everything|token|Bearer|ws:/i);
+      });
+
+      it('dispatches exactly once per owner final over the 24 kHz path and binds each tool call to its own turn', async () => {
+        const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+        const piInputs: ConversationAgentInput[] = [];
+        const logs: string[] = [];
+        const relay = await startRelay(
+          storeFor('2611c', writes),
+          { async *stream(input) { piInputs.push(input); yield `Done: ${input.text}`; } },
+          logs,
+        );
+        relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+
+        const halfSecond24k = Buffer.alloc(24_000, 3).toString('base64');
+        relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'rt_ok_1' });
+        await relay.commitTurn('rt_ok_1', halfSecond24k);
+        expect(relay.maiEvents.find(e => e.type === 'input_audio_buffer.append')).toMatchObject({ audio: halfSecond24k });
+        relay.sendMai({ type: 'input_audio_buffer.committed' });
+        relay.sendMai({
+          type: 'conversation.item.input_audio_transcription.completed',
+          transcript: 'Move my dentist to Friday',
+        });
+        relay.sendUpstream({ type: 'response.created', response: { id: 'resp_ok_1' } });
+        relay.sendUpstream(completedToolResponse('call_ok_1', VOICE_TOOL_ASK_JARVIS, { request: 'paraphrase one' }, 'resp_ok_1'));
+        await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_ok_1'), 'first dispatch output');
+
+        relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'rt_ok_2' });
+        await relay.commitTurn('rt_ok_2', halfSecond24k);
+        relay.sendMai({ type: 'input_audio_buffer.committed' });
+        relay.sendMai({
+          type: 'conversation.item.input_audio_transcription.completed',
+          transcript: 'And remind me at five',
+        });
+        relay.sendUpstream({ type: 'response.created', response: { id: 'resp_ok_2' } });
+        relay.sendUpstream(completedToolResponse('call_ok_2', VOICE_TOOL_ASK_JARVIS, { request: 'paraphrase two' }, 'resp_ok_2'));
+        await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_ok_2'), 'second dispatch output');
+
+        expect(piInputs.map(input => input.text)).toEqual(['Move my dentist to Friday', 'And remind me at five']);
+        expect(writes.filter(w => w.role === 'dan').map(w => w.text))
+          .toEqual(['Move my dentist to Friday', 'And remind me at five']);
+        expect(JSON.stringify(piInputs)).not.toContain('paraphrase');
+
+        // Dispatches are counted at the real invocation, once per final, and a healthy wait emits no outcome warning.
+        relay.browser.close();
+        await until(() => summaryLogs(logs).length === 1, 'MAI session summary');
+        expect(summaryLogs(logs)[0]).toMatchObject({ groupsFinalized: 2, toolWaits: 2, dispatches: 2 });
+        expect(waitLogs(logs)).toHaveLength(0);
+      });
     });
 
     it('reports explicit uncertainEffect/doNotRetry on Voice control_windows post-dispatch failure instead of returning empty', async () => {

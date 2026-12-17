@@ -1,4 +1,7 @@
+import type { JarvisQuietReason } from '@jarvis/contracts';
+import { classifyEventExplainQuietDiagnostic } from '../../quiet-diagnostics.js';
 import { nextSlotAfter } from '../../time.js';
+import type { ProactiveSchedule } from '../../types.js';
 import { closeBlock, wakeDecision, type CloseBlock, type CloseCandidate } from './plan.js';
 import type { PriorityPolicy, PriorityPolicyStore } from './policy.js';
 import { effectiveScore } from './scoring.js';
@@ -43,6 +46,8 @@ export interface DecisionExplanation {
   /** For an event that waits: the latest moment a full wake or scheduled look takes it, by its own deadline or the next look. */
   readonly waitUntil: string | null;
   readonly why: string;
+  readonly quietReason: JarvisQuietReason | null;
+  readonly deliveryConfirmed: boolean;
 }
 
 function stateOf(record: EventPriorityRecord): DecisionState {
@@ -109,6 +114,7 @@ export async function explainEvents(
   policies: Pick<PriorityPolicyStore, 'current'>,
   query: EventExplainQuery,
   now: Date,
+  schedule?: ProactiveSchedule,
 ): Promise<DecisionExplanation[]> {
   const records = await queue.explain(query);
   const current = records.length > 0 ? await readCurrent(policies) : undefined;
@@ -131,12 +137,14 @@ export async function explainEvents(
       priority: record.priority, ...(record.protected ? { priorityProtected: true } : {}),
       attempts: record.attempts, collapsedCount: record.collapsedCount,
     } : undefined;
-    const block = below && current && candidate ? closeBlock(candidate, current, now) : undefined;
+    const block = below && current && candidate ? closeBlock(candidate, current, now, undefined, schedule) : undefined;
     const decision = state === 'waiting' && current && candidate && !(below && !block)
       ? wakeDecision(candidate, current, now) : undefined;
     const step: NextStep | null = state !== 'waiting' || !current || !candidate ? null
       : below && !block ? 'close' : decision!.decision;
-    const waitUntil = step !== 'wait' ? null : decision?.forcedAt ?? nextSlotAfter(now).at;
+    const waitUntil = step !== 'wait' ? null : decision?.forcedAt ?? nextSlotAfter(now, schedule).at;
+    const why = sentence(state, record, { effective, block, below, step, waitUntil, forced: decision?.forcedAt !== undefined });
+    const diagnostic = classifyEventExplainQuietDiagnostic({ state, outcome: record.outcome, nextStep: step, why });
     explanations.push({
       id: record.id, source: record.source, kind: record.kind, receivedAt: record.receivedAt.toISOString(),
       state, outcome: record.outcome,
@@ -153,7 +161,9 @@ export async function explainEvents(
       wakeScore: current?.wakeScore ?? null,
       nextStep: step,
       waitUntil: waitUntil?.toISOString() ?? null,
-      why: sentence(state, record, { effective, block, below, step, waitUntil, forced: decision?.forcedAt !== undefined }),
+      why,
+      quietReason: diagnostic.quietReason,
+      deliveryConfirmed: diagnostic.deliveryConfirmed,
     });
   }
   return explanations;

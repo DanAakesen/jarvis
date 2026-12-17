@@ -12,7 +12,7 @@ const readConcurrency = 5;
 const dueFullNoteCharacters = 2_400;
 const listedExcerptCharacters = 220;
 const MAX_RANKING_PAYLOAD = 6_000;
-const MAX_RANKING_PRIORITIES = 1_800;
+export const MAX_RANKING_PRIORITIES = 1_800;
 
 function safeWatchField(value: string, maxChars: number): string {
   const compact = value.replace(/\s+/gu, ' ').trim();

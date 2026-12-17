@@ -19,9 +19,61 @@ export {
   nativeResultLimits, nativeResultSchema, nativeResultsSchema,
   isNativeResultCalendarEvent, isNativeResult, isNativeResults, filterNativeResultsForBlocks,
 } from './native-results.js';
+export {
+  voiceSettingsScopes, voiceSupportedVoices, voiceTurnDetectionEagernessOptions,
+  voiceNoiseReductionOptions, voiceSpeedOptions, voiceDefaultSpeed,
+  voiceInterruptResponseSupported, voiceSettingsRevisionPattern,
+  isVoiceSettingsScope, isVoiceSupportedVoice, isVoiceTurnDetectionEagerness,
+  isVoiceNoiseReduction, isVoiceSettingsRevision, normalizeVoiceSpeed, isVoiceSpeed,
+  isVoiceSettingsPatch, isVoiceSettingsResponse,
+  voiceEnglishStyleOptions, voiceDefaultWindowsEnglishStyle, isVoiceEnglishStyle,
+  isVoiceSettingsPatchV2, isVoiceSettingsResponseV2,
+} from './voice-settings.js';
 
 import { appleMapsQuerySchema, appleMapsViewSchema, isAppleMapsQuery, isAppleMapsView } from './apple-maps.js';
 export { appleMapsQuerySchema, appleMapsViewSchema, isAppleMapsQuery, isAppleMapsView };
+export {
+  piBudgetBounds,
+  isPiBudgetUpdate,
+  proactiveScheduleDefaults,
+  isLocalTimeHhMm,
+  isProactiveBriefingTimes,
+  isProactiveDigestTimes,
+  xDailyPostCapBounds,
+  proactiveDailyLimitBounds,
+  urgentSpacingBypassReasons,
+  jarvisQuietReasons,
+  isJarvisQuietReason,
+  reminderCancelScopes,
+  isReminderCancelRequest,
+  factoryProjectDefaultsOptions,
+} from './owner-controls.js';
+import {
+  isUiNavigationCancelFrame,
+  isUiNavigationCommand,
+} from './ui-navigation.js';
+export {
+  uiNavigationProtocolVersion,
+  uiNavigationHeaders,
+  uiNavigationPlatforms,
+  uiNavigationRoutes,
+  uiNavigationCommands,
+  uiNavigationEditableFields,
+  uiNavigationDraftStatuses,
+  uiNavigationDraftSaveOutcomes,
+  uiNavigationReceiptOutcomes,
+  uiNavigationCancelReasons,
+  uiNavigationLimits,
+  isUiNavigationBindingToken,
+  isUiNavigationEditableField,
+  isUiNavigationCapability,
+  isUiNavigationContextSnapshot,
+  isUiNavigationCommand,
+  isUiNavigationCancelFrame,
+  isUiNavigationReceipt,
+  isUiNavigationReviewedDraftRef,
+  uiNavigationFixtures,
+} from './ui-navigation.js';
 export const appearanceBuiltInThemeIds = Object.freeze(['orange', 'red', 'teal', 'blue']);
 export const appearanceBuiltInThemeAccents = Object.freeze({
   orange: Object.freeze({ accent: '#FFB45C', 'accent-secondary': '#5F9FF9' }),
@@ -2499,7 +2551,7 @@ export function isBackgroundJobEvent(value) {
 
 export const nowSseEventNames = Object.freeze([
   'mode', 'now', 'settings_changed', 'voice-wake', 'job', 'jarvis-activity', 'workspace-ready', 'workspace-command',
-  'workspace-cancel', 'board',
+  'workspace-cancel', 'board', 'ui-navigation-command', 'ui-navigation-cancel',
 ]);
 export const factoryBoardColumnIds = Object.freeze([
   'backlog', 'needs_dan', 'ready', 'in_progress', 'in_review', 'done',
@@ -2664,6 +2716,10 @@ export function isNowSseEvent(value, options = {}) {
     case 'workspace-cancel':
       return isObject(value.data) && Object.keys(value.data).length === 1 &&
         typeof value.data.commandId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value.data.commandId);
+    case 'ui-navigation-command':
+      return isUiNavigationCommand(value.data);
+    case 'ui-navigation-cancel':
+      return isUiNavigationCancelFrame(value.data);
     default:
       return false;
   }

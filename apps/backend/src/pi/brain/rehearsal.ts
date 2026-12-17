@@ -253,7 +253,8 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
     logger: { info: (data, message) => note(message)(data), warn: (data, message) => note(message)(data) },
   });
   const signal = options.signal ?? AbortSignal.timeout(REHEARSAL_DEADLINE_MS);
-  const look = options.look ? latestSlotAtOrBefore(options.at).key : undefined;
+  const currentSettings = await options.proactive.settings.read();
+  const look = options.look ? latestSlotAtOrBefore(options.at, currentSettings.schedule).key : undefined;
   let tick: Pick<RehearsalReport, 'tick' | 'claimed'>;
   if (look) {
     await brain.runScheduled({ run: { id: randomUUID(), slot: look, trigger: 'scheduled' }, generation: 0 }, signal);

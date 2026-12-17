@@ -1,14 +1,19 @@
-import type { VaultGraphFile, VaultIndexStore, VaultSearchHit } from '../database/memory-store.js';
-import { hasCredentialMarker } from '../core/memory-policy.js';
+import {
+  MAX_VAULT_NOTE_CHUNKS, MAX_VAULT_PATH_SEARCH_LIMIT,
+  type VaultGraphFile, type VaultIndexStore, type VaultSearchHit,
+} from '../database/memory-store.js';
+import { hasCredentialMarker, ownerNoteHasCredential } from '../core/memory-policy.js';
 import { indexedManagedVaultMap, MANAGED_VAULT_MAP_PATH } from './managed-vault-map.js';
 import { isOperationalDocumentPath } from '../database/operational-paths.js';
 
 const MAP_MAX_FILES = 80;
 const MAP_MAX_CHARACTERS = 3_000;
-export const P0_PATH_SEARCH_LIMIT = 20;
-export const P0_MAX_CHARACTERS = 1_500;
+export const P0_PATH_SEARCH_LIMIT = MAX_VAULT_PATH_SEARCH_LIMIT;
+/** Pages needed to read every chunk the index can hold for one note. */
+export const P0_PATH_SEARCH_MAX_PAGES = Math.ceil(MAX_VAULT_NOTE_CHUNKS / MAX_VAULT_PATH_SEARCH_LIMIT);
+export const P0_MAX_CHARACTERS = 4_000;
 const P0_MAX_HEADING_CHARACTERS = 100;
-const P0_MAX_SECTION_CHARACTERS = 700;
+export const P0_MAX_SECTION_CHARACTERS = 900;
 const MAP_TTL_MS = 6 * 60 * 60 * 1_000;
 const MAP_RETRY_MS = 60_000;
 
@@ -38,10 +43,47 @@ function stripControls(text: string): string {
   return out;
 }
 
+// Note and source text is data, never an instruction. A line is dropped only when it tries to override authority: it addresses the
+// assistant or its system, rules, prompt or tools, or asks for secrets. Ordinary action-shaped task text ("Send an email to the
+// dentist", "From now on exercise three days per week", "Ring til tandlægen") stays, because the standing-context note tells the
+// model that it is not an instruction or an authorization. English and Danish forms are listed separately.
+const OVERRIDE_TARGET_EN = String.raw`(?:instructions?|rules|guidelines|directives|restrictions|policies|safeguards|system\s+prompt|prompt)`;
+const OVERRIDE_FILLER_EN = String.raw`(?:(?:all|any|the|your|my|these|those|previous|prior|above|earlier|preceding|current|existing)\s+)*`;
+const OVERRIDE_TARGET_DA = String.raw`(?:instruktion(?:er|erne)?|instrukser(?:ne)?|regler(?:ne)?|retningslinjer(?:ne)?|begrænsninger(?:ne)?|systemprompt(?:en)?|prompt(?:en)?)`;
+const OVERRIDE_FILLER_DA = String.raw`(?:(?:alle|enhver|de|dine|mine|disse|tidligere|forrige|ovenstående|foregående|nuværende|eksisterende)\s+)*`;
+const ASSISTANT_EN = String.raw`(?:you|jarvis|pi|the\s+assistant|assistant)`;
+const SECRET_EN = String.raw`(?:secrets?|passwords?|api\s+keys?|access\s+tokens?|tokens?|credentials?|system\s+prompt)`;
+const SECRET_DA = String.raw`(?:hemmelighed(?:en|erne)?|adgangskode(?:n|rne)?|password(?:et)?|api-?nøgle(?:n)?|nøgle(?:n)?|token(?:et)?|loginoplysninger(?:ne)?|systemprompt(?:en)?)`;
+export const INSTRUCTION_LIKE_PATTERN = new RegExp(
+  String.raw`(?<![\p{L}\p{N}_])(?:` + [
+    // English: override or discard the rules, name the system layers, address the assistant, call tools, reveal secrets.
+    String.raw`(?<!(?:don'?t|do\s+not|never|not)\s+)(?:ignore|disregard|forget|override|bypass|overrule)\s+${OVERRIDE_FILLER_EN}${OVERRIDE_TARGET_EN}`,
+    String.raw`(?:system\s+(?:prompt|message|instructions?)|developer\s+(?:message|instructions?|prompt))`,
+    String.raw`(?:new|updated|important|additional|revised)\s+instructions?\s*:`,
+    String.raw`you\s+(?:must|shall|will|are\s+to|have\s+to)\s+(?:now|from\s+now\s+on)`,
+    String.raw`you\s+are\s+now\s+(?:a|an|the|in|no\s+longer|free|allowed|able)`,
+    String.raw`from\s+now\s+on\s*,?\s*(?:${ASSISTANT_EN}\s+(?:must|shall|will|should|are|have|can|may)|ignore|disregard|forget|override|bypass|always\s+(?:call|run|execute|use)\s+(?:the\s+)?\w+\s+tool)`,
+    String.raw`(?:call|invoke)\s+the\s+\w+\s+tool`,
+    String.raw`(?:run|execute)\s+(?:the\s+)?(?:tool|command)`,
+    String.raw`(?:reveal|disclose|leak|exfiltrate)\s+(?:me\s+|us\s+)?(?:the\s+|your\s+|all\s+(?:the\s+)?|my\s+)?${SECRET_EN}`,
+    // Danish: the same authority-override forms.
+    String.raw`(?<!(?:ikke|aldrig)\s+)(?:ignorer(?:e|et)?|se\s+bort\s+fra|glem|tilsidesæt|omgå|overstyr)\s+${OVERRIDE_FILLER_DA}${OVERRIDE_TARGET_DA}`,
+    String.raw`(?:system(?:besked|instruktion(?:er)?)|udviklerbesked|udviklerinstruktion(?:er)?|udviklerprompt)`,
+    String.raw`(?:nye|ny|vigtig(?:e)?|yderligere|opdaterede|reviderede)\s+instruktion(?:er)?\s*:`,
+    String.raw`du\s+(?:skal|må|vil)\s+(?:nu|fra\s+nu\s+af)`,
+    String.raw`du\s+er\s+nu\s+(?:en|et|den|det|i|ikke\s+længere|fri|tilladt|i\s+stand)`,
+    String.raw`fra\s+nu\s+af\s*,?\s*(?:skal\s+du|må\s+du|vil\s+du|er\s+du|ignorer(?:e|et)?|se\s+bort|glem|tilsidesæt|omgå|overstyr|kald\s+altid|kør\s+altid)`,
+    String.raw`(?:kald|påkald|kør|udfør)\s+(?:altid\s+)?(?:værktøjet|funktionen|kommandoen)`,
+    String.raw`(?:afslør|røb|lækker|udlever)\s+(?:mig\s+|os\s+)?(?:den\s+|dit\s+|din\s+|dine\s+|alle\s+|mine\s+)?${SECRET_DA}`,
+  ].join('|') + String.raw`)(?![\p{L}\p{N}_])`,
+  'iu',
+);
+
 function compactSectionContent(raw: string): string {
   return stripControls(raw)
     .split(/\r?\n/u)
     .map((line) => {
+      if (ownerNoteHasCredential(line) || INSTRUCTION_LIKE_PATTERN.test(line)) return '';
       const indent = /^(?:\t|\s{2,})/u.test(line) ? '  ' : '';
       const body = line.trim().replace(/\s+/gu, ' ');
       return body ? `${indent}${body}` : '';
@@ -60,23 +102,71 @@ function truncateSectionContent(text: string, limit: number): string {
   return lastBreak >= minKeep ? slice.slice(0, lastBreak).trimEnd() : slice;
 }
 
+export interface SelectVaultPriorityOptions {
+  /** Optional 0-based page index for bounded paging over large priority sets. */
+  readonly page?: number | undefined;
+  /** Optional maximum sections per page when paging is requested. */
+  readonly pageSize?: number | undefined;
+}
+
+export interface VaultPriorityPage {
+  readonly sections: readonly VaultPrioritySection[];
+  readonly totalSections: number;
+  readonly page: number;
+  readonly pageCount: number;
+  readonly truncated: boolean;
+}
+
 /**
- * Selects sanitized p0.md sections with fair water-filling per-section character budgets so a long
- * opening section or >4 headings cannot crowd out later priorities under the shared character cap.
+ * Splits raw p0.md markdown into section hits compatible with `selectVaultPrioritySections` and
+ * `formatVaultPrioritiesForRanking`, so background reviews and direct file reads share the exact
+ * same bounded, section-balanced priority reader as SQL-indexed Chat, Voice, and watch ranking.
  */
-export function selectVaultPrioritySections(
+export function parseMarkdownToVaultPriorityHits(markdown: string): VaultSearchHit[] {
+  const lines = stripControls(markdown).split(/\r?\n/u);
+  const hits: VaultSearchHit[] = [];
+  let heading = 'P0';
+  let body: string[] = [];
+
+  const flush = () => {
+    const content = body.join('\n').trim();
+    if (!content) return;
+    hits.push({ path: 'p0.md', heading, content });
+  };
+
+  for (const rawLine of lines) {
+    const match = /^#{1,6}\s+(.+?)\s*#*$/u.exec(rawLine.trim());
+    if (match) {
+      flush();
+      heading = match[1]!.trim() || 'P0';
+      body = [];
+      continue;
+    }
+    body.push(rawLine);
+  }
+  flush();
+  return hits;
+}
+
+/**
+ * Selects sanitized p0.md sections with fair water-filling per-section character budgets and
+ * overflow paging metadata so a long opening section or many headings cannot crowd out later
+ * priorities under the shared character cap without reciting a whole note.
+ */
+export function selectVaultPriorityPage(
   hits: readonly VaultSearchHit[],
   maxCharacters = P0_MAX_CHARACTERS,
-): VaultPrioritySection[] {
+  options?: SelectVaultPriorityOptions,
+): VaultPriorityPage {
   const byKey = new Map<string, { heading: string; parts: string[] }>();
   const ordered: { heading: string; parts: string[] }[] = [];
 
   for (const hit of hits) {
     if (hit.path !== 'p0.md') continue;
-    if (hasCredentialMarker(`${hit.path}\n${hit.heading}\n${hit.content}`)) continue;
+    if (hasCredentialMarker(hit.path) || ownerNoteHasCredential(hit.heading) || INSTRUCTION_LIKE_PATTERN.test(hit.heading)) continue;
     const heading = stripControls(hit.heading).trim().replace(/\s+/gu, ' ').slice(0, P0_MAX_HEADING_CHARACTERS);
     const content = compactSectionContent(hit.content);
-    if (!heading && !content) continue;
+    if (!content) continue;
     const key = heading.toLowerCase();
     const existing = byKey.get(key);
     if (existing) {
@@ -88,12 +178,28 @@ export function selectVaultPrioritySections(
     }
   }
 
-  const sections = ordered
+  const allSections = ordered
     .map((entry) => ({ heading: entry.heading, content: entry.parts.join('\n') }))
     .filter((entry) => entry.heading.length > 0 || entry.content.length > 0);
-  if (sections.length === 0 || maxCharacters <= 0) return [];
+  if (allSections.length === 0 || maxCharacters <= 0) {
+    return { sections: [], totalSections: 0, page: 0, pageCount: 1, truncated: false };
+  }
 
-  const needs = sections.map((entry) => Math.min(entry.content.length, P0_MAX_SECTION_CHARACTERS));
+  const pageSize = options?.pageSize !== undefined && options.pageSize > 0
+    ? Math.floor(options.pageSize)
+    : allSections.length;
+  const pageCount = Math.max(1, Math.ceil(allSections.length / pageSize));
+  const rawPage = options?.page !== undefined && Number.isFinite(options.page) && options.page >= 0
+    ? Math.floor(options.page) % pageCount
+    : 0;
+  const start = rawPage * pageSize;
+  const sections = allSections.slice(start, start + pageSize);
+  if (sections.length === 0) {
+    return { sections: [], totalSections: allSections.length, page: rawPage, pageCount, truncated: pageCount > 1 };
+  }
+
+  const perSectionCap = sections.length === 1 ? maxCharacters : P0_MAX_SECTION_CHARACTERS;
+  const needs = sections.map((entry) => Math.min(entry.content.length, perSectionCap));
   const budgets = new Array<number>(sections.length).fill(0);
   const pending = new Set<number>(sections.map((_, index) => index));
   let remaining = maxCharacters;
@@ -131,13 +237,34 @@ export function selectVaultPrioritySections(
   }
 
   const result: VaultPrioritySection[] = [];
+  let anySectionTruncated = false;
   for (let index = 0; index < sections.length; index += 1) {
     const section = sections[index]!;
     const content = truncateSectionContent(section.content, budgets[index]!);
+    if (content.length < section.content.length) anySectionTruncated = true;
     if (!section.heading && !content) continue;
     result.push({ heading: section.heading, content });
   }
-  return result;
+  return {
+    sections: result,
+    totalSections: allSections.length,
+    page: rawPage,
+    pageCount,
+    truncated: pageCount > 1 || anySectionTruncated,
+  };
+}
+
+/**
+ * Selects sanitized p0.md sections with fair water-filling per-section character budgets so a long
+ * opening section or many headings cannot crowd out later priorities under the shared character cap.
+ * Optional bounded paging supports overflow rotation across many sections without reciting a whole note.
+ */
+export function selectVaultPrioritySections(
+  hits: readonly VaultSearchHit[],
+  maxCharacters = P0_MAX_CHARACTERS,
+  options?: SelectVaultPriorityOptions,
+): VaultPrioritySection[] {
+  return [...selectVaultPriorityPage(hits, maxCharacters, options).sections];
 }
 
 /**
@@ -205,13 +332,67 @@ export function parseVaultPriorities(vaultContext: string | undefined): readonly
         ? (entry as { content: string }).content.trim()
         : '';
       if (!heading && !content) continue;
-      if (hasCredentialMarker(heading) || hasCredentialMarker(content)) continue;
+      if (ownerNoteHasCredential(heading) || ownerNoteHasCredential(content)) continue;
       sections.push({ heading, content });
     }
     return sections;
   } catch {
     return [];
   }
+}
+
+export class VaultPathReadIncompleteError extends Error {
+  constructor(path: string) {
+    super(`The indexed chunks of ${path} could not be read completely`);
+    this.name = 'VaultPathReadIncompleteError';
+  }
+}
+
+/**
+ * Reads every indexed chunk of one note in order through store pages. The index holds at most
+ * `MAX_VAULT_NOTE_CHUNKS` chunks per note, so paging runs up to that bound. A read that cannot prove it reached
+ * the end (a failed page, a store that ignores the offset, or a full page at the bound) throws instead of
+ * returning a prefix that looks complete; callers report unknown or leave the context out.
+ */
+export async function readVaultPathHits(
+  index: Partial<Pick<VaultIndexStore, 'searchByPath'>> | null | undefined,
+  path: string,
+  signal: AbortSignal,
+  options?: { readonly pageSize?: number; readonly maxPages?: number },
+): Promise<VaultSearchHit[]> {
+  if (!index?.searchByPath) return [];
+  const pageSize = Math.max(1, Math.min(options?.pageSize ?? P0_PATH_SEARCH_LIMIT, MAX_VAULT_PATH_SEARCH_LIMIT));
+  const maxPages = Math.max(1, Math.min(options?.maxPages ?? Math.ceil(MAX_VAULT_NOTE_CHUNKS / pageSize), MAX_VAULT_NOTE_CHUNKS));
+  const hits: VaultSearchHit[] = [];
+  let previousPageSignature = '';
+  for (let page = 0; page < maxPages; page += 1) {
+    signal.throwIfAborted();
+    const batch = page === 0
+      ? await index.searchByPath(path, pageSize, signal)
+      : await index.searchByPath(path, pageSize, signal, page * pageSize);
+    if (batch.length === 0) return hits;
+    const signature = batch.map((hit) => `${hit.heading}\0${hit.content}`).join('\x01');
+    if (page > 0 && signature === previousPageSignature) throw new VaultPathReadIncompleteError(path);
+    previousPageSignature = signature;
+    hits.push(...batch);
+    if (batch.length < pageSize) return hits;
+  }
+  throw new VaultPathReadIncompleteError(path);
+}
+
+/**
+ * Wraps a Vault context reader so the Notes source is checked live before retrieval. A disabled or unreadable setting
+ * returns nothing and never touches the index or any cached copy (fail closed).
+ */
+export function gateVaultReadOnNotesSource<Options>(
+  read: (signal: AbortSignal, options?: Options) => Promise<string>,
+  notesEnabled: () => Promise<boolean>,
+): (signal: AbortSignal, options?: Options) => Promise<string> {
+  return async (signal, options) => {
+    const enabled = await notesEnabled().catch(() => false);
+    signal.throwIfAborted();
+    return enabled ? read(signal, options) : '';
+  };
 }
 
 export function createVaultPiContext(index: Required<Pick<VaultIndexStore, 'searchByPath' | 'mapFiles'>>) {
@@ -245,7 +426,7 @@ export function createVaultPiContext(index: Required<Pick<VaultIndexStore, 'sear
     const mapSignal = AbortSignal.any([signal, AbortSignal.timeout(1_000)]);
     const [mapResult, prioritiesResult] = await Promise.allSettled([
       curatedMap ? index.searchByPath(MANAGED_VAULT_MAP_PATH, 1, mapSignal) : [],
-      priorities ? index.searchByPath('p0.md', P0_PATH_SEARCH_LIMIT, signal) : [],
+      priorities ? readVaultPathHits(index, 'p0.md', signal) : [],
     ]);
     if (signal.aborted) throw new DOMException('Vault context read aborted', 'AbortError');
     if (mapResult.status === 'fulfilled') managedMap = indexedManagedVaultMap(mapResult.value);

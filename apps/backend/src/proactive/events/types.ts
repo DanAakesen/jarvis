@@ -230,6 +230,9 @@ export interface OutreachRecord extends OutreachDecision {
   pushedAt: string | null;
   rating: OutreachRating | null;
   ratingNote: string | null;
+  ratedAt?: string | null;
+  /** The chat message that carried this outreach, when it was a PI message (the full text, not a 400 character cut). */
+  messageId?: string | null;
   createdAt: string;
 }
 

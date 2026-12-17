@@ -43,6 +43,7 @@ import { HealthProcessingWorker } from './health/health/worker.js';
 import type { SqlHealthProcessor } from './health/health/processor.js';
 import { registerHealthCapabilityRoutes } from './health/health-upload/capability-routes.js';
 import type { SqlHealthCapabilities } from './health/health-upload/sql-capabilities.js';
+import { createPiBudgetSettings, type PiBudgetSettings } from './pi/budget-settings.js';
 import type { RuntimeModelAssignments, SettingsStore } from './core/settings.js';
 import { fallbackModelCatalogue, type ModelCatalogueReader } from './core/model-catalog.js';
 import type { CodexCatalogueReader } from './core/codex-model-catalog.js';
@@ -63,6 +64,8 @@ import type { GitHubIssueClient } from './github/issues.js';
 import { recordIssueTaskProgress } from './factory/issues.js';
 import { WorkspaceCommandBroker } from './core/workspace-commands.js';
 import { WindowsAppDecisionTurnLedger } from './core/windows-app-decision-adapter.js';
+import { UiNavigationBroker } from './ui-navigation/index.js';
+import type { DecisionResolver } from './core/decision-provider.js';
 import type { AppleMapsServer } from './core/apple-maps-server.js';
 import type { WorkspaceHtmlArtifactStore } from './database/workspace-html-artifact-store.js';
 import type { ConversationAttachmentStore } from './database/conversation-attachment-store.js';
@@ -175,8 +178,16 @@ export interface BuildAppOptions {
   readonly workspaceCommands?: WorkspaceCommandBroker;
   /** Shared per-app turn ledger for once-only Windows v2 fast-path dispatch across Chat and Voice (#2563). */
   readonly windowsAppTurnLedger?: WindowsAppDecisionTurnLedger;
+  /** Contextual Jarvis UI navigation broker for iPhone and Windows sessions (#2611). */
+  readonly uiNavigation?: UiNavigationBroker;
+  /** Optional single-attempt Decision provider for ambiguous UI navigation disambiguation (#2611). */
+  readonly uiNavigationDecisionProvider?: DecisionResolver;
   /** Canonical IANA time zone for owner-relative date resolution (defaults to config.googleTimeZone ?? 'Europe/Copenhagen'). */
   readonly ownerTimeZone?: string;
+  /** Shared PI monthly budget settings resolver/editor for `/settings/pi-budget` and PI admission/status. */
+  readonly piBudgetSettings?: PiBudgetSettings;
+  /** Deployed PI monthly cap in DKK used when `piBudgetSettings` is not supplied directly. */
+  readonly piDefaultMonthlyCapDkk?: number;
   /** Apple Maps Server API; production supplies it only when the APPLE_MAPS_* settings are present. */
   readonly appleMapsServer?: AppleMapsServer;
   readonly workspaceHtmlArtifacts?: Pick<WorkspaceHtmlArtifactStore, 'read'> & Partial<Pick<WorkspaceHtmlArtifactStore, 'readVersion'>>;
@@ -192,6 +203,7 @@ declare module 'fastify' {
   }
   interface FastifyInstance {
     ownerObjectId: string;
+    voiceStartupGreetingDefault: boolean;
     backendLogsConfigured: boolean;
     backendLogAuthorizationProbe: BackendLogAuthorizationProbe | null;
     ownerSessionConnections: OwnerSessionConnectionRegistry | null;
@@ -212,6 +224,7 @@ declare module 'fastify' {
     taskController: TaskController | null;
     eventHub: TaskEventHub;
     settingsStore: SettingsStore | null;
+    piBudgetSettings: PiBudgetSettings | null;
     modelCatalogue: ModelCatalogueReader;
     codexModelCatalogue: CodexCatalogueReader | null;
     runtimeModelAssignments: () => RuntimeModelAssignments;
@@ -248,6 +261,8 @@ declare module 'fastify' {
     reconcileFactoryDelivery: (mapping: GithubWebhookMapping) => Promise<void>;
     workspaceCommands: WorkspaceCommandBroker;
     windowsAppTurnLedger: WindowsAppDecisionTurnLedger;
+    uiNavigation: UiNavigationBroker;
+    uiNavigationDecisionProvider: DecisionResolver | undefined;
     ownerTimeZone: string;
     appleMapsServer: AppleMapsServer | null;
     workspaceHtmlArtifacts: NonNullable<BuildAppOptions['workspaceHtmlArtifacts']> | null;
@@ -326,6 +341,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   if (options.inboxCapture) installInboxCaptureLimits(app, config.auth.ownerObjectId);
   installAuthentication(app, config, options.auth, options.nutritionExportAuth, options.healthUpload?.enabled === true, ownerSessions, options.watchCredentials, options.inboxCapture?.credentials, options.piAuth);
   app.decorate('ownerObjectId', config.auth.ownerObjectId);
+  app.decorate('voiceStartupGreetingDefault', config.voiceStartupGreetingEnabled);
   app.decorate('notifyApproval', options.notifyApproval ?? (() => {}));
   app.decorate('awaitReplyNotificationApproval', options.awaitReplyNotificationApproval ?? (async () => {}));
   app.decorate('notifyReply', options.notifyReply ?? (() => {}));
@@ -432,10 +448,19 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorate('workspaceCommands', workspaceCommands);
   // Each Windows internal-browser frame is logged by fixed kind and outcome only (#2553).
   workspaceCommands.windowsBrowser.log ??= app.log;
+  const uiNavigation = options.uiNavigation ?? new UiNavigationBroker({ logger: app.log });
+  app.decorate('uiNavigation', uiNavigation);
+  app.decorate('uiNavigationDecisionProvider', options.uiNavigationDecisionProvider);
   app.decorate('appleMapsServer', options.appleMapsServer ?? null);
   app.decorate('workspaceHtmlArtifacts', options.workspaceHtmlArtifacts ?? null);
   app.addHook('onClose', async () => { workspaceCommands.dispose(); });
   app.decorate('settingsStore', options.settingsStore ?? null);
+  app.decorate('piBudgetSettings', options.piBudgetSettings ?? (options.settingsStore
+    ? createPiBudgetSettings({
+      settingsStore: options.settingsStore,
+      defaultCapDkk: options.piDefaultMonthlyCapDkk ?? config.pi?.monthlyCapDkk ?? 100,
+    })
+    : null));
   app.decorate('modelCatalogue', options.modelCatalogue ?? { read: async () => fallbackModelCatalogue() });
   app.decorate('codexModelCatalogue', options.codexModelCatalogue ?? null);
   const foundryConfigured = Boolean(config.foundryEndpoints || config.foundryProjectEndpoint);

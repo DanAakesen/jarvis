@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { databaseReadRequest } from './wake-retry.js';
 import { defaultProactiveSettings } from '../proactive/store.js';
+import { effectiveDailyOutreachLimit } from '../proactive/preferences.js';
 import { consumeDraft, readDraft, writeDraft } from './conversation-drafts.js';
 import type {
   ConversationChannel,
@@ -607,7 +608,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           .input('run', sql.Char(36), input.runId)
           .input('hash', sql.Char(64), input.textHash)
           .input('dayStart', sql.DateTime2, input.dayStart)
-          .input('sessionId', sql.BigInt, BigInt(input.sessionId));
+          .input('sessionId', sql.BigInt, BigInt(input.sessionId))
+          .input('readLimit', sql.Bit, input.dailyLimitFromSettings === true);
         const existing = await activeRequest.query<MessageRow>(`DECLARE @lockResult int;
           DECLARE @resource nvarchar(255) =
             CONCAT(N'jarvis.pi.message:', LOWER(CONVERT(nvarchar(36), @owner)));
@@ -631,7 +633,10 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           SELECT CONVERT(bit, CASE WHEN EXISTS (
             SELECT 1 FROM dbo.jarvis_sessions
             WHERE id = @sessionId
-          ) THEN 1 ELSE 0 END) AS session_exists;`);
+          ) THEN 1 ELSE 0 END) AS session_exists;
+
+          SELECT daily_outreach_limit FROM dbo.proactive_settings WITH (UPDLOCK, HOLDLOCK)
+          WHERE owner_object_id = @owner AND @readLimit = 1;`);
         const existingRecord = existing.recordsets[0] as MessageRow[] | undefined;
         if (existingRecord?.[0]) {
           await coverActionReceipts(existingRecord[0].id);
@@ -644,6 +649,11 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           duplicate_today: number | null;
         }> | undefined)?.[0];
         const session = (existing.recordsets[2] as Array<{ session_exists: boolean }> | undefined)?.[0];
+        const storedLimit = (existing.recordsets[3] as Array<{ daily_outreach_limit: number | null }> | undefined)?.[0]
+          ?.daily_outreach_limit;
+        const effectiveMax = input.dailyLimitFromSettings === true && storedLimit !== undefined && storedLimit !== null
+          ? effectiveDailyOutreachLimit({ dailyOutreachLimit: storedLimit })
+          : input.maxMessages;
         if (!session?.session_exists) {
           input.signal?.throwIfAborted();
           await transaction.commit();
@@ -654,10 +664,10 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           await transaction.commit();
           return { status: 'duplicate', message: null };
         }
-        if (Number(counts?.sent_today ?? 0) >= input.maxMessages) {
+        if (!input.actionReceipt && Number(counts?.sent_today ?? 0) >= effectiveMax) {
           input.signal?.throwIfAborted();
           await transaction.commit();
-          return { status: 'daily_limit', message: null };
+          return { status: 'daily_limit', message: null, limit: effectiveMax };
         }
         activeRequest = new sql.Request(transaction)
           .input('owner', sql.UniqueIdentifier, input.ownerObjectId)
@@ -794,6 +804,28 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           const insertedDeliveries = await activeRequest.query(insertReplyNotificationDeliveries);
           pushDeliveries = insertedDeliveries.rowsAffected[0] ?? 0;
         }
+        let outreachId: string | undefined;
+        if (input.outreachHistory) {
+          const history = input.outreachHistory;
+          activeRequest = new sql.Request(transaction)
+            .input('owner', sql.UniqueIdentifier, input.ownerObjectId)
+            .input('messageId', sql.BigInt, BigInt(message.id))
+            .input('run', sql.NVarChar(64), input.runId)
+            .input('tier', sql.NVarChar(8), history.tier)
+            .input('title', sql.NVarChar(80), history.title.slice(0, 80))
+            .input('body', sql.NVarChar(1500), input.text)
+            .input('why', sql.NVarChar(400), history.why.slice(0, 400))
+            .input('category', sql.NVarChar(32), history.category.slice(0, 32))
+            .input('eventIds', sql.NVarChar(sql.MAX), JSON.stringify(history.eventIds))
+            .input('at', sql.DateTime2, input.at);
+          const insertedOutreach = await activeRequest.query<{ id: string }>(`DECLARE @id uniqueidentifier = NEWID();
+            INSERT dbo.proactive_outreach
+              (id, owner_object_id, tier, title, body, why, category, event_ids_json, batch_id, created_at, message_id)
+            VALUES (@id, @owner, @tier, @title, @body, @why, @category, @eventIds,
+              COALESCE(TRY_CONVERT(uniqueidentifier, @run), CONVERT(uniqueidentifier, HASHBYTES('MD5', @run))), @at, @messageId);
+            SELECT LOWER(CONVERT(varchar(36), @id)) AS id;`);
+          outreachId = insertedOutreach.recordset[0]?.id;
+        }
         await coverActionReceipts(message.id);
         input.signal?.throwIfAborted();
         await transaction.commit();
@@ -801,6 +833,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           status: 'stored',
           message: messageFromRow(message),
           ...(pushDeliveries === undefined ? {} : { pushDeliveries }),
+          ...(outreachId === undefined ? {} : { outreachId }),
         };
       } catch (error) {
         try { await transaction.rollback(); } catch { /* Preserve the message write failure. */ }
@@ -808,6 +841,17 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       } finally {
         input.signal?.removeEventListener('abort', cancel);
       }
+    },
+
+    async countProactiveMessagesSince(ownerObjectId, dayStart) {
+      const result = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, ownerObjectId)
+        .input('dayStart', sql.DateTime2, dayStart)
+        .query<{ sent_today: number }>(`SELECT COUNT(CASE WHEN run_id NOT LIKE N'azure-cost:%' AND run_id NOT LIKE N'tibo-reset:%'
+            AND run_id NOT LIKE N'legacy-tasks:%' AND action_receipt = 0 THEN 1 END) AS sent_today
+          FROM dbo.pi_message
+          WHERE owner_object_id = @owner AND at >= @dayStart;`);
+      return Number(result.recordset[0]?.sent_today ?? 0);
     },
 
     async setVisualContext({ sessionId, messageId, visualContext }) {

@@ -624,6 +624,7 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
         const sendToolCall = toolCallEvent
           ? () => {
               if (socket.readyState !== WebSocket.OPEN) return;
+              socket.send(JSON.stringify({ type: 'response.created', event_id: `${id}-created`, response: { id: `${id}-resp` } }));
               socket.send(JSON.stringify(toolCallEvent));
             }
           : undefined;

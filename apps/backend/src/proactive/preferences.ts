@@ -1,10 +1,34 @@
+import { proactiveDailyLimitBounds } from '@jarvis/contracts';
 import { defaultBrainInstructions } from './brain-instructions.js';
 import { createHash } from 'node:crypto';
 import { safeDecision, type ApprovalDecider } from '../core/approval-interpreter.js';
+import { isDefaultProactiveSchedule } from './time.js';
 import {
   findingCategories, sourceIds, type FindingCategory, type ProactiveSettings, type SuggestionScopePreference,
 } from './types.js';
 import type { ProactiveSettingsPatch } from './store.js';
+
+export function effectiveDailyOutreachLimit(settings?: Pick<ProactiveSettings, 'dailyOutreachLimit'>): number {
+  const value = settings?.dailyOutreachLimit;
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    return proactiveDailyLimitBounds.dailyOutreachLimit.defaultValue;
+  }
+  return Math.max(
+    proactiveDailyLimitBounds.dailyOutreachLimit.minimum,
+    Math.min(proactiveDailyLimitBounds.dailyOutreachLimit.maximum, value),
+  );
+}
+
+export function effectiveDailyXWatchChecksLimit(settings?: Pick<ProactiveSettings, 'dailyXWatchChecksLimit'>): number {
+  const value = settings?.dailyXWatchChecksLimit;
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    return proactiveDailyLimitBounds.dailyXWatchChecksLimit.defaultValue;
+  }
+  return Math.max(
+    proactiveDailyLimitBounds.dailyXWatchChecksLimit.minimum,
+    Math.min(proactiveDailyLimitBounds.dailyXWatchChecksLimit.maximum, value),
+  );
+}
 
 export type ProactivePreferenceIntent =
   | { paused: boolean }
@@ -47,10 +71,17 @@ export function understoodProactivePreferences(settings: ProactiveSettings): str
 }
 
 export function proactiveSettingsRevision(settings: ProactiveSettings): string {
+  const dailyOutreachLimit = effectiveDailyOutreachLimit(settings);
+  const dailyXWatchChecksLimit = effectiveDailyXWatchChecksLimit(settings);
   const value = {
     paused: settings.paused,
     monthlyBudgetDkk: settings.monthlyBudgetDkk,
     backgroundTurnsPerDay: settings.backgroundTurnsPerDay,
+    // Only when customized, so owners on defaults keep the same revision hash while edits stay revision-protected.
+    ...(dailyOutreachLimit !== proactiveDailyLimitBounds.dailyOutreachLimit.defaultValue
+      ? { dailyOutreachLimit } : {}),
+    ...(dailyXWatchChecksLimit !== proactiveDailyLimitBounds.dailyXWatchChecksLimit.defaultValue
+      ? { dailyXWatchChecksLimit } : {}),
     sources: sourceIds.map((id) => [id, settings.sources[id]]),
     // Only when on, so the revision of an owner who never switched it on does not change.
     ...(settings.repositoryEvents === true ? { repositoryEvents: true } : {}),
@@ -58,6 +89,8 @@ export function proactiveSettingsRevision(settings: ProactiveSettings): string {
     suggestionScope: settings.suggestionScope,
     newsFeeds: settings.newsFeeds,
     brainInstructions: settings.brainInstructions ?? defaultBrainInstructions,
+    // Only when customized, so owners on default briefing/digest times keep the same revision hash.
+    ...(!isDefaultProactiveSchedule(settings.schedule) ? { schedule: settings.schedule } : {}),
   };
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }

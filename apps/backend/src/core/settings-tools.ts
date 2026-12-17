@@ -1,14 +1,14 @@
 import { modelRoles } from '@jarvis/contracts';
 import type { FastifyRequest } from 'fastify';
 import {
-  publishSettingsChanged, readSettings, settingsFieldsForCatalogue, settingsOptionsForCatalogue, settingsPatchRefusal,
+  InternalSettingConflict, publishSettingsChanged, readSettings, settingsFieldsForCatalogue, settingsOptionsForCatalogue, settingsPatchRefusal,
   validateSettingsPatch, type SettingsPatch,
 } from './settings.js';
 import { readCatalogueWithCodex } from './model-catalog.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { isRecord, receiptName, type ToolReceipt } from './tool-receipt.js';
 import { hasCredentialMarker } from './memory-policy.js';
-import { recordWorkMirrorEmailChange } from '../google/calendar-mirror.js';
+import { planWorkMirrorEmailChange } from '../google/calendar-mirror.js';
 import { readDeviceLocation } from '../proactive/sources/location.js';
 
 const getSettingsSchema = {
@@ -85,10 +85,19 @@ export async function applySettingsPatch(
     if (!acceptedPatch) throw new ToolRefusal(settingsPatchRefusal(value, catalogue, latest));
     const embeddingModelChanged = acceptedPatch.roles?.embedding?.model !== undefined &&
       acceptedPatch.roles.embedding.model !== latest.roles.embedding.model;
-    await store.write(acceptedPatch);
-    const workMirrorChanged = acceptedPatch.calendar?.workMirrorEmail !== undefined
-      ? await recordWorkMirrorEmailChange(store, latest.calendar.workMirrorEmail, acceptedPatch.calendar.workMirrorEmail)
-      : false;
+    let workMirrorChanged: boolean;
+    for (let attempt = 0; ; attempt += 1) {
+      const plan = acceptedPatch.calendar?.workMirrorEmail !== undefined
+        ? await planWorkMirrorEmailChange(store, latest.calendar.workMirrorEmail, acceptedPatch.calendar.workMirrorEmail)
+        : undefined;
+      try {
+        await store.write(acceptedPatch, undefined, undefined, undefined, plan?.writes);
+        workMirrorChanged = plan?.runBackground ?? false;
+        break;
+      } catch (error) {
+        if (!(error instanceof InternalSettingConflict) || attempt >= 4) throw error;
+      }
+    }
     publishSettingsChanged(request.server);
     if (embeddingModelChanged) await request.server.onEmbeddingModelChanged?.(request.server.backgroundJobs);
     if (workMirrorChanged) await request.server.onCalendarWorkMirrorChanged?.(request.server.backgroundJobs);

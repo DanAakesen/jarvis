@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { isModelCatalogue, type ModelCatalogue } from '@jarvis/contracts';
 import {
   codexTaskModels,
+  createArmModelCatalogueReader,
   decisionModels,
   defaultRoleModels,
   fallbackModelCatalogue,
@@ -172,6 +173,42 @@ describe('model roles across providers', () => {
   it('uses a supported effort when an older preference follows a role to Terra', async () => {
     const stored = settings({ 'roles.vision.model': '"gpt-6.1-terra"', 'roles.vision.reasoning_effort': '"minimal"' });
     expect((await readSettings(stored, catalogue)).roles.vision).toEqual({ model: 'gpt-6.1-terra', reasoningEffort: 'none' });
+  });
+
+  it('keeps OpenAI multi-capability deployments usable when ARM also lists decision:true (gpt-6-luna), while Microsoft Decision stays exclusive', async () => {
+    const lunaCapabilities = {
+      agentsV2: 'true', area: 'EUR', assistants: 'true', chatCompletion: 'true', decision: 'true', responses: 'true',
+    };
+    expect(inferDiscoveryCapabilities('gpt-6-luna', lunaCapabilities, 'OpenAI')).toEqual(['chat', 'responses', 'image']);
+    expect(inferCapabilities('gpt-6-luna', lunaCapabilities, 'OpenAI')).toEqual(['chat', 'responses', 'image']);
+    // Exclusive Microsoft Decision and transcription isolation are unchanged.
+    expect(inferDiscoveryCapabilities('Microsoft-Decision-1.1', lunaCapabilities, 'Microsoft')).toEqual(['decision']);
+    expect(inferDiscoveryCapabilities('some-decision-only', { decision: 'true' })).toEqual(['decision']);
+    expect(inferDiscoveryCapabilities('Microsoft-Decision-1.1', { decision: 'true' }, 'OpenAI')).toEqual([]);
+    expect(inferDiscoveryCapabilities('MAI-Transcribe-2-Streaming', { ...lunaCapabilities, decision: 'true' }, 'OpenAI'))
+      .toEqual(['transcription']);
+
+    const reader = createArmModelCatalogueReader({
+      resourceId: '/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/acct',
+      getToken: async () => 'arm-token',
+      fetcher: (async () => new Response(JSON.stringify({
+        value: [{
+          name: 'gpt-6-luna',
+          sku: { name: 'GlobalStandard', capacity: 100 },
+          properties: {
+            provisioningState: 'Succeeded',
+            model: { format: 'OpenAI', name: 'gpt-6-luna', version: '2026-01-01', capabilities: lunaCapabilities },
+          },
+        }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } })) as typeof fetch,
+    });
+    const live = await reader.read({ fresh: true });
+    expect(live.source).toBe('arm');
+    expect(live.deployments[0]?.capabilities).toEqual(['chat', 'responses', 'image']);
+    expect(modelsForRole(live, 'vision')).toEqual(['gpt-6-luna']);
+    expect(modelsForRole(live, 'chat')).toEqual(['gpt-6-luna']);
+    expect(isTranscriptionDeployment(live.deployments[0]!)).toBe(false);
+    expect(isModelCatalogue(live)).toBe(true);
   });
 
   it('offers a priced Terra for vision and excludes retired models and task-only Astra from defaults', () => {

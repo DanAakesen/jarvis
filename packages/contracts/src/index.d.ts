@@ -462,6 +462,12 @@ export interface ModelCatalogue {
   reason?: string;
   codex?: CodexModelCatalogue;
   codexReason?: string;
+  codexReasonCode?: CodexSourceUnavailableReason;
+}
+export type CodexSourceUnavailableReason = 'not_configured' | 'not_published' | 'invalid' | 'oversized' | 'unavailable';
+export interface CodexModelSourceStatus {
+  status: 'unavailable';
+  reason: CodexSourceUnavailableReason;
 }
 export function isModelCatalogue(value: unknown): value is ModelCatalogue;
 export interface PiSettings {
@@ -833,6 +839,85 @@ export interface WorkspacePinsResponse {
 export const workspaceViewIdSchema: Readonly<Record<string, unknown>>;
 export const workspacePinSchema: Readonly<Record<string, unknown>>;
 export const workspacePinPutSchema: Readonly<Record<string, unknown>>;
+
+export type VoiceSettingsScope = 'shared' | 'windows' | 'iphone';
+export type VoiceSupportedVoice =
+  | 'cedar' | 'marin' | 'alloy' | 'ash' | 'ballad' | 'coral' | 'echo' | 'sage' | 'shimmer' | 'verse';
+export type VoiceTurnDetectionEagerness = 'auto' | 'low' | 'medium' | 'high';
+export type VoiceNoiseReduction = 'near_field' | 'far_field' | 'off';
+
+export interface VoiceSpeedOptions {
+  readonly min: number;
+  readonly max: number;
+  readonly step: number;
+}
+
+export interface VoiceSettingsOptions {
+  readonly voices: readonly VoiceSupportedVoice[];
+  readonly turnDetectionEagerness: readonly VoiceTurnDetectionEagerness[];
+  readonly noiseReduction: readonly VoiceNoiseReduction[];
+  readonly speed: VoiceSpeedOptions | null;
+  readonly interruptResponse: boolean;
+}
+
+export interface VoiceSettingsResponse {
+  readonly revision: string;
+  readonly scope: VoiceSettingsScope;
+  readonly voice: VoiceSupportedVoice;
+  readonly turnDetectionEagerness: VoiceTurnDetectionEagerness;
+  readonly startupGreetingEnabled: boolean;
+  readonly noiseReduction: VoiceNoiseReduction;
+  readonly interruptResponse: boolean;
+  readonly speed: number;
+  readonly options: VoiceSettingsOptions;
+  readonly appliesTo: 'next_session';
+}
+
+export interface VoiceSettingsPatch {
+  readonly expectedRevision: string;
+  readonly scope?: VoiceSettingsScope;
+  readonly voice?: VoiceSupportedVoice | null;
+  readonly turnDetectionEagerness?: VoiceTurnDetectionEagerness | null;
+  readonly startupGreetingEnabled?: boolean | null;
+  readonly noiseReduction?: VoiceNoiseReduction | null;
+  readonly interruptResponse?: boolean | null;
+  readonly speed?: number | null;
+}
+
+export type VoiceEnglishStyle = 'natural' | 'british_masculine';
+
+export interface VoiceSettingsResponseV2 extends VoiceSettingsResponse {
+  readonly englishStyle: VoiceEnglishStyle;
+  readonly options: VoiceSettingsOptions & { readonly englishStyle: readonly VoiceEnglishStyle[] };
+}
+
+export interface VoiceSettingsPatchV2 extends VoiceSettingsPatch {
+  readonly englishStyle?: VoiceEnglishStyle | null;
+}
+
+export const voiceSettingsScopes: readonly VoiceSettingsScope[];
+export const voiceEnglishStyleOptions: readonly VoiceEnglishStyle[];
+export const voiceDefaultWindowsEnglishStyle: VoiceEnglishStyle;
+export function isVoiceEnglishStyle(value: unknown): value is VoiceEnglishStyle;
+export function isVoiceSettingsPatchV2(value: unknown): value is VoiceSettingsPatchV2;
+export function isVoiceSettingsResponseV2(value: unknown): value is VoiceSettingsResponseV2;
+export const voiceSupportedVoices: readonly VoiceSupportedVoice[];
+export const voiceTurnDetectionEagernessOptions: readonly VoiceTurnDetectionEagerness[];
+export const voiceNoiseReductionOptions: readonly VoiceNoiseReduction[];
+export const voiceSpeedOptions: Readonly<VoiceSpeedOptions>;
+export const voiceDefaultSpeed: number;
+export const voiceInterruptResponseSupported: boolean;
+export const voiceSettingsRevisionPattern: RegExp;
+
+export function isVoiceSettingsScope(value: unknown): value is VoiceSettingsScope;
+export function isVoiceSupportedVoice(value: unknown): value is VoiceSupportedVoice;
+export function isVoiceTurnDetectionEagerness(value: unknown): value is VoiceTurnDetectionEagerness;
+export function isVoiceNoiseReduction(value: unknown): value is VoiceNoiseReduction;
+export function isVoiceSettingsRevision(value: unknown): value is string;
+export function normalizeVoiceSpeed(value: unknown): number | null;
+export function isVoiceSpeed(value: unknown): value is number;
+export function isVoiceSettingsPatch(value: unknown): value is VoiceSettingsPatch;
+export function isVoiceSettingsResponse(value: unknown): value is VoiceSettingsResponse;
 export const workspacePinResponseSchema: Readonly<Record<string, unknown>>;
 export const workspacePinsResponseSchema: Readonly<Record<string, unknown>>;
 export function isWorkspacePin(
@@ -1275,7 +1360,7 @@ export function isBackgroundJobEvent(value: unknown): value is BackgroundJobEven
 
 export const nowSseEventNames: readonly [
   'mode', 'now', 'settings_changed', 'voice-wake', 'job', 'jarvis-activity', 'workspace-ready', 'workspace-command',
-  'workspace-cancel', 'board',
+  'workspace-cancel', 'board', 'ui-navigation-command', 'ui-navigation-cancel',
 ];
 export interface TaskEventRecord {
   id: string;
@@ -1607,3 +1692,264 @@ export const failureCopy: Readonly<Record<FailureKind, Readonly<{ chat: string; 
 /** The words the web client itself uses when it cannot finish a turn; the server never sends these. */
 export type ClientFailureKind = 'lost_connection' | 'lost_track' | 'unreadable_reply' | 'not_sent' | 'not_saved';
 export const clientFailureCopy: Readonly<Record<ClientFailureKind, Readonly<{ chat: string }>>>;
+
+export const piBudgetBounds: Readonly<{ minimumDkk: 10; maximumDkk: 1000; currency: 'DKK' }>;
+export interface PiBudgetUpdate {
+  monthlyCapDkk: number | null;
+  expectedRevision: string;
+}
+export function isPiBudgetUpdate(value: unknown): value is PiBudgetUpdate;
+
+export interface ProactiveBriefingTimes {
+  morning: string;
+  evening: string;
+}
+export interface ProactiveSchedule {
+  timeZone: 'Europe/Copenhagen';
+  briefingTimes: ProactiveBriefingTimes;
+  digestTimes: readonly string[];
+}
+export const proactiveScheduleDefaults: Readonly<{
+  timeZone: 'Europe/Copenhagen';
+  briefingTimes: Readonly<ProactiveBriefingTimes>;
+  digestTimes: readonly ['10:00', '14:00', '20:00'];
+}>;
+export function isLocalTimeHhMm(value: unknown): value is string;
+export function isProactiveBriefingTimes(value: unknown): value is ProactiveBriefingTimes;
+export function isProactiveDigestTimes(value: unknown): value is string[];
+
+export const xDailyPostCapBounds: Readonly<{ minimum: 0; maximum: 1000; resetPeriod: 'utc_day' }>;
+
+export const proactiveDailyLimitBounds: Readonly<{
+  resetTimeZone: 'Europe/Copenhagen';
+  dailyOutreachLimit: Readonly<{ minimum: 0; maximum: 24; defaultValue: 8 }>;
+  dailyXWatchChecksLimit: Readonly<{ minimum: 0; maximum: 24; defaultValue: 6 }>;
+}>;
+
+export type UrgentSpacingBypassReason = 'imminent_owner_event' | 'critical_time_sensitive_development';
+export const urgentSpacingBypassReasons: readonly UrgentSpacingBypassReason[];
+
+export type JarvisQuietReason =
+  | 'intentional_silence'
+  | 'no_new_evidence'
+  | 'delayed'
+  | 'filtered'
+  | 'budget'
+  | 'paused'
+  | 'missing_source'
+  | 'stale_source'
+  | 'failed_source'
+  | 'failed_delivery'
+  | 'unknown';
+export const jarvisQuietReasons: readonly JarvisQuietReason[];
+export function isJarvisQuietReason(value: unknown): value is JarvisQuietReason;
+
+export type ReminderCancelScope = 'single' | 'series';
+export const reminderCancelScopes: readonly ReminderCancelScope[];
+export interface ReminderCancelRequest {
+  expectedRevision: string;
+  scope?: ReminderCancelScope;
+  confirmSeries?: boolean;
+}
+export function isReminderCancelRequest(value: unknown): value is ReminderCancelRequest;
+
+export interface FactoryProjectDefaultChoice<T extends string = string> {
+  readonly value: T;
+  readonly label: string;
+  readonly costImplication: string;
+}
+export const factoryProjectDefaultsOptions: Readonly<{
+  defaultAgents: readonly FactoryProjectDefaultChoice<'codex' | 'copilot'>[];
+  policies: readonly FactoryProjectDefaultChoice<'deliver_pr' | 'complete_without_deployment'>[];
+  sandboxSizes: readonly FactoryProjectDefaultChoice<'1x2' | '2x4'>[];
+  maxParallelTasks: Readonly<{ minimum: number; maximum: number; recommendedMaximum: number; costImplication: string }>;
+  mergeRules: Readonly<{ maxLength: number; nullable: true; costImplication: string }>;
+}>;
+
+export const uiNavigationProtocolVersion: 1;
+export const uiNavigationHeaders: Readonly<{
+  session: 'x-jarvis-ui-session';
+  device: 'x-jarvis-ui-device';
+  binding: 'x-jarvis-ui-binding';
+  draftRevision: 'x-jarvis-ui-draft-revision';
+  targetRef: 'x-jarvis-ui-target-ref';
+}>;
+export function isUiNavigationBindingToken(value: unknown): value is string;
+export type UiNavigationPlatform = 'ios' | 'windows';
+export const uiNavigationPlatforms: readonly UiNavigationPlatform[];
+export type UiNavigationRoute =
+  | 'home' | 'chat' | 'voice' | 'agenda' | 'calendar' | 'notes' | 'tasks' | 'health' | 'inbox' | 'factory' | 'status'
+  | 'settings' | 'settings/voice' | 'settings/calendar' | 'settings/proactive' | 'settings/priority'
+  | 'settings/pi-budget' | 'settings/briefings' | 'settings/x-allowance' | 'settings/factory'
+  | 'pi/watches' | 'pi/spending' | 'pi/quiet' | 'memory/summary' | 'reminders' | 'usage/azure' | 'usage/github' | 'outreach';
+export const uiNavigationRoutes: readonly UiNavigationRoute[];
+export type UiNavigationCommandAction =
+  | 'navigate' | 'back' | 'select_item' | 'open_item' | 'filter' | 'set_range' | 'sort' | 'set_view' | 'fill_draft' | 'undo_draft';
+export const uiNavigationCommands: readonly UiNavigationCommandAction[];
+export type UiNavigationEditableField =
+  | 'priority_text'
+  | 'note_title'
+  | 'note_body'
+  | 'task_title'
+  | 'task_notes'
+  | 'calendar_title'
+  | 'calendar_location'
+  | 'calendar_notes'
+  | 'reminder_title'
+  | 'reminder_notes'
+  | 'outreach_feedback_note'
+  | 'factory_merge_rules'
+  | 'reply_draft';
+export const uiNavigationEditableFields: readonly UiNavigationEditableField[];
+export type UiNavigationDraftStatus = 'draft_filled' | 'draft_undone' | 'unchanged';
+export const uiNavigationDraftStatuses: readonly UiNavigationDraftStatus[];
+export type UiNavigationDraftSaveOutcome =
+  | 'ready_for_pi' | 'stale_revision' | 'target_mismatch' | 'duplicate_write_blocked' | 'no_staged_draft';
+export const uiNavigationDraftSaveOutcomes: readonly UiNavigationDraftSaveOutcome[];
+export type UiNavigationReceiptOutcome = 'applied' | 'stale' | 'ambiguous' | 'unsupported' | 'cancelled' | 'unverified';
+export const uiNavigationReceiptOutcomes: readonly UiNavigationReceiptOutcome[];
+export type UiNavigationCancelReason = 'barge_in' | 'manual_navigation' | 'superseded' | 'expired' | 'disconnected';
+export const uiNavigationCancelReasons: readonly UiNavigationCancelReason[];
+export const uiNavigationLimits: Readonly<{
+  maxRowRefs: 40;
+  maxHintChars: 120;
+  maxDraftChars: 4000;
+  maxTokenChars: 64;
+  maxFilterChars: 120;
+  maxDraftFields: 10;
+  maxCommandTtlMs: 30000;
+}>;
+export interface UiNavigationCapability {
+  version: 1;
+  platform: UiNavigationPlatform;
+  deviceInstanceId: string;
+  supportedRoutes: readonly UiNavigationRoute[];
+  supportedCommands: readonly UiNavigationCommandAction[];
+  /** Required non-empty allowlist when `fill_draft` is advertised; forbidden otherwise. */
+  supportedEditableFields?: readonly UiNavigationEditableField[];
+}
+export interface UiNavigationRowRef {
+  ref: string;
+  ordinal: number;
+  hint: string;
+  kind?: string;
+}
+export interface UiNavigationDraftState {
+  field: UiNavigationEditableField;
+  targetRef?: string;
+  revision: string;
+  hasUnsavedEdits: boolean;
+  canUndo?: boolean;
+  charCount: number;
+}
+export interface UiNavigationContextSnapshot {
+  version: 1;
+  sessionId: string;
+  deviceInstanceId: string;
+  sequence: number;
+  activeRoute: UiNavigationRoute;
+  allowedCommands: readonly UiNavigationCommandAction[];
+  rowRefs: readonly UiNavigationRowRef[];
+  activeSelection?: { ref: string; hint?: string } | null;
+  editableFields?: readonly UiNavigationEditableField[];
+  draftState?: UiNavigationDraftState | null;
+  activeFilters?: readonly string[];
+  activeRange?: string | null;
+  activeSort?: string | null;
+  activeView?: string | null;
+  /** Optional explicit foreground indicator; when false the server withholds UI navigation authority. */
+  foreground?: boolean;
+  capturedAt: string;
+}
+export interface UiNavigationDraftPayload {
+  field: UiNavigationEditableField;
+  targetRef?: string;
+  text: string;
+  mode: 'stage_only';
+  preserveUnsavedEdits: true;
+  undoable: true;
+  expectedDraftRevision?: string;
+}
+export interface UiNavigationUndoDraftPayload {
+  field: UiNavigationEditableField;
+  targetRef?: string;
+  expectedDraftRevision: string;
+}
+interface UiNavigationCommandBase {
+  version: 1;
+  commandId: string;
+  turnId: string;
+  sessionId: string;
+  deviceInstanceId: string;
+  revision: string;
+  expiresAt: number;
+}
+export type UiNavigationCommand =
+  | (UiNavigationCommandBase & { action: 'navigate'; route: UiNavigationRoute })
+  | (UiNavigationCommandBase & { action: 'back' })
+  | (UiNavigationCommandBase & { action: 'select_item' | 'open_item'; targetRef: string; ordinal?: number })
+  | (UiNavigationCommandBase & { action: 'filter'; filter: string })
+  | (UiNavigationCommandBase & { action: 'set_range'; range: string })
+  | (UiNavigationCommandBase & { action: 'sort'; sort: string })
+  | (UiNavigationCommandBase & { action: 'set_view'; view: string })
+  | (UiNavigationCommandBase & { action: 'fill_draft'; draft: UiNavigationDraftPayload })
+  | (UiNavigationCommandBase & { action: 'undo_draft'; draftUndo: UiNavigationUndoDraftPayload });
+export interface UiNavigationCancelFrame {
+  version: 1;
+  commandId: string;
+  sessionId: string;
+  deviceInstanceId: string;
+  reason: UiNavigationCancelReason;
+}
+export interface UiNavigationReceipt {
+  version: 1;
+  commandId: string;
+  sessionId: string;
+  deviceInstanceId: string;
+  outcome: UiNavigationReceiptOutcome;
+  nextRevision?: string;
+  appliedRoute?: UiNavigationRoute;
+  draftStatus?: UiNavigationDraftStatus;
+  draftRevision?: string;
+  canUndo?: boolean;
+  reason?: string;
+  receivedAt: string;
+}
+export interface UiNavigationReviewedDraftRef {
+  version: 1;
+  sessionId: string;
+  deviceInstanceId: string;
+  route: UiNavigationRoute;
+  field: UiNavigationEditableField;
+  targetRef?: string;
+  viewRevision: string;
+  draftRevision: string;
+}
+export function isUiNavigationEditableField(value: unknown): value is UiNavigationEditableField;
+export function isUiNavigationCapability(value: unknown): value is UiNavigationCapability;
+export function isUiNavigationContextSnapshot(value: unknown): value is UiNavigationContextSnapshot;
+export function isUiNavigationCommand(value: unknown): value is UiNavigationCommand;
+export function isUiNavigationCancelFrame(value: unknown): value is UiNavigationCancelFrame;
+export function isUiNavigationReceipt(value: unknown): value is UiNavigationReceipt;
+export function isUiNavigationReviewedDraftRef(value: unknown): value is UiNavigationReviewedDraftRef;
+export const uiNavigationFixtures: Readonly<{
+  capability: Readonly<UiNavigationCapability>;
+  contextSnapshot: Readonly<UiNavigationContextSnapshot>;
+  navigateCommand: Readonly<Extract<UiNavigationCommand, { action: 'navigate' }>>;
+  ordinalOpenCommand: Readonly<Extract<UiNavigationCommand, { action: 'open_item' }>>;
+  filterCommand: Readonly<Extract<UiNavigationCommand, { action: 'filter' }>>;
+  fillDraftCommand: Readonly<Extract<UiNavigationCommand, { action: 'fill_draft' }>>;
+  undoDraftCommand: Readonly<Extract<UiNavigationCommand, { action: 'undo_draft' }>>;
+  reviewedDraftSaveRef: Readonly<UiNavigationReviewedDraftRef>;
+  cancelFrame: Readonly<UiNavigationCancelFrame>;
+  receipts: Readonly<{
+    applied: Readonly<UiNavigationReceipt>;
+    draftFilled: Readonly<UiNavigationReceipt>;
+    draftUndone: Readonly<UiNavigationReceipt>;
+    stale: Readonly<UiNavigationReceipt>;
+    ambiguous: Readonly<UiNavigationReceipt>;
+    unsupported: Readonly<UiNavigationReceipt>;
+    cancelled: Readonly<UiNavigationReceipt>;
+    unverified: Readonly<UiNavigationReceipt>;
+  }>;
+}>;

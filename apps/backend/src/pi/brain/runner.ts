@@ -20,10 +20,11 @@ import {
 import type { ProactiveStore } from '../../proactive/store.js';
 import { wakeFacts } from '../../proactive/wake-log.js';
 import {
-  dayKey, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
+  dayKey, effectiveProactiveSchedule, isMorningSlotKey, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
 } from '../../proactive/time.js';
+import type { ProactiveSchedule } from '../../proactive/types.js';
 import { sourceIds, type FindingsStoredContext, type SourceId } from '../../proactive/types.js';
-import { proactiveSettingsRevision } from '../../proactive/preferences.js';
+import { effectiveDailyXWatchChecksLimit, proactiveSettingsRevision } from '../../proactive/preferences.js';
 import {
   verifiedPiCostDkk, verifiedPiWakePreflightDkk, type PiUsage,
 } from '../pricing.js';
@@ -48,6 +49,7 @@ import {
   MIN_WAKE_GAP_MS,
   canForceXWatchPromptWake,
   createPiBackgroundSlotService,
+  evaluateUrgentSpacingBypass,
   type PiBackgroundSlotService,
 } from '../activation-slots.js';
 
@@ -62,7 +64,10 @@ const defaultMaxAgeMs = 24 * HOUR_MS;
 const maxPendingLogs = 24;
 /** A diagnostic read must never hold up a tick, a wake or startup. */
 const diagnosticReadMs = 5_000;
-const morningRitualInstruction = 'Morning ritual: send exactly one short, personal update during the 07:00 Copenhagen sweep each local day. Use the supplied calendar, tasks and About me to do useful preparation and share the outcome. Base every claim on the evidence available in this wake.';
+function morningRitualInstructionFor(schedule?: ProactiveSchedule): string {
+  const morning = effectiveProactiveSchedule(schedule).briefingTimes.morning;
+  return `Morning ritual: send exactly one short, personal update during the ${morning} Copenhagen sweep each local day. Use the supplied calendar, tasks and About me to do useful preparation and share the outcome. Base every claim on the evidence available in this wake.`;
+}
 
 type ActionReceiptDetails = Pick<PiActionReceipt, 'id' | 'tool' | 'certainty' | 'confirmation'>;
 
@@ -249,6 +254,8 @@ export interface BrainOptions {
   readonly slots?: PiBackgroundSlotService | undefined;
   /** Scores, closes, folds and orders the waiting events before a wake claims them. Without it the queue's own order applies. */
   readonly priority?: Pick<PriorityService, 'screen'> | undefined;
+  /** Identities Dan has snoozed (for example a snoozed reminder's id and task), so a snoozed topic never lifts the wake spacing. */
+  readonly readSnoozedIdentities?: ((now: Date, signal: AbortSignal) => Promise<ReadonlySet<string>>) | undefined;
 }
 
 export interface BrainTick {
@@ -304,9 +311,15 @@ export function createBrain(options: BrainOptions) {
    * left out, or the brain would wake again at once and spin. When the screening left events unscored (its per-tick bound), it
    * screens again in a minute so an urgent one among them is not left until the next look; stored scores are not scored again.
    */
-  async function waitForLook(current: Date, forcedAt: Date | null, extraDue: Date | null, unscored: number): Promise<void> {
+  async function waitForLook(
+    current: Date,
+    forcedAt: Date | null,
+    extraDue: Date | null,
+    unscored: number,
+    schedule?: ProactiveSchedule,
+  ): Promise<void> {
     const notSooner = (at: Date) => new Date(Math.max(at.getTime(), lastWakeAt + MIN_WAKE_GAP_MS));
-    wake(nextSlotAfter(current).at);
+    wake(nextSlotAfter(current, schedule).at);
     if (unscored > 0) wake(new Date(current.getTime() + RESCREEN_MS));
     if (forcedAt) wake(notSooner(forcedAt));
     if (extraDue) wake(notSooner(extraDue));
@@ -326,11 +339,16 @@ export function createBrain(options: BrainOptions) {
   const wakesNow = (screened: Screened, event: QueuedEvent) =>
     !(isWatchChange(event) && event.attempts >= MAX_EVENT_ATTEMPTS) && screened.decisions?.get(event.id)?.decision !== 'wait';
   /** The events a wake would take, best first. Without screening, or when it cannot run, the queue's own order applies and every event wakes PI. */
-  async function waiting(current: Date, budgetDkk: number, signal: AbortSignal): Promise<Screened> {
+  async function waiting(
+    current: Date,
+    budgetDkk: number,
+    signal: AbortSignal,
+    schedule?: ProactiveSchedule,
+  ): Promise<Screened> {
     if (options.priority) {
       // Nothing is closed or folded unless a wake can actually present what is left: the daily turns and the monthly cap both have room.
       const preStatus = await slots.status().catch(() => null);
-      const allowXWatchPromptWake = preStatus !== null && canForceXWatchPromptWake(preStatus, current);
+      const allowXWatchPromptWake = preStatus !== null && canForceXWatchPromptWake(preStatus, current, schedule);
       const turnsAvailable = async () => {
         const wakePreflightDkk = verifiedPiWakePreflightDkk(activePricingModel());
         if (wakePreflightDkk === null) return false;
@@ -340,6 +358,7 @@ export function createBrain(options: BrainOptions) {
       try {
         const { ordered, decisions, nextForcedAt, deferred } = await options.priority.screen({
           now: current, limit: MAX_WAKE_EVENTS, budgetDkk, signal, turnsAvailable, allowXWatchPromptWake,
+          ...(schedule ? { schedule } : {}),
         });
         return { events: ordered, scored: true, decisions, nextForcedAt, deferred };
       } catch {
@@ -753,7 +772,7 @@ export function createBrain(options: BrainOptions) {
     settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
     screened: Screened,
   ): Promise<QueuedEvent[]> {
-    const digest = await queue.claim(at, MAX_WAKE_EVENTS, LEASE_MS, nextDigestAt(at));
+    const digest = await queue.claim(at, MAX_WAKE_EVENTS, LEASE_MS, nextDigestAt(at, settings.schedule));
     // A scheduled run also takes everything else that waits, in the screened order an event wake uses (waiting events
     // included), so background events never go unseen. Without screening the queue's owner-first order applies.
     const room = MAX_WAKE_EVENTS - digest.length;
@@ -1079,7 +1098,7 @@ export function createBrain(options: BrainOptions) {
     if (settings.paused) return result('paused');
     if (!Object.values(settings.sources).some(Boolean)) return result('no_sources');
     const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
-    const screened = await waiting(current, budgetLimit, signal);
+    const screened = await waiting(current, budgetLimit, signal, settings.schedule);
     const expired = screened.events.filter(event => reviewExhausted(event, current));
     if (expired.length) {
       await finishExpiredClaims(await queue.claimIds(current, expired.map(event => event.id), LEASE_MS), settings, current);
@@ -1101,7 +1120,7 @@ export function createBrain(options: BrainOptions) {
     }
     const extraNow = extraDue !== null && extraDue <= current;
     if (!queueDue && !extraNow) {
-      if (onlyWaiting) await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0);
+      if (onlyWaiting) await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0, settings.schedule);
       if (expired.length) return result('filtered', expired.length);
       if (!reflectionReady || !settings.sources.memory || !options.runReflection) return result(onlyWaiting ? 'waiting' : 'empty');
       const reflection = await options.runReflection({ at: current, settings, slots, signal });
@@ -1113,7 +1132,18 @@ export function createBrain(options: BrainOptions) {
     const persistedLastWakeAt = slotStatus.lastAt === null ? 0 : Date.parse(slotStatus.lastAt);
     lastWakeAt = Math.max(lastWakeAt, persistedLastWakeAt);
     const sinceLast = current.getTime() - lastWakeAt;
-    if (lastWakeAt > 0 && sinceLast < MIN_WAKE_GAP_MS) {
+    const readSnoozed = async (): Promise<ReadonlySet<string> | null> => {
+      if (!options.readSnoozedIdentities) return new Set();
+      try { return await options.readSnoozedIdentities(current, signal); } catch { return null; }
+    };
+    // Spacing is only lifted for an event Dan has not snoozed; when the snooze list cannot be read, nothing bypasses.
+    const preClaimSnoozed = lastWakeAt > 0 && sinceLast < MIN_WAKE_GAP_MS ? await readSnoozed() : null;
+    const preClaimUrgentBypass = preClaimSnoozed
+      ? evaluateUrgentSpacingBypass(waking, current, settings, {
+        nextPermissibleAt: new Date(lastWakeAt + MIN_WAKE_GAP_MS), snoozedIdentities: preClaimSnoozed,
+      })
+      : null;
+    if (lastWakeAt > 0 && sinceLast < MIN_WAKE_GAP_MS && !preClaimUrgentBypass) {
       wake(new Date(lastWakeAt + MIN_WAKE_GAP_MS));
       return result('spaced');
     }
@@ -1135,20 +1165,22 @@ export function createBrain(options: BrainOptions) {
       await notifyBudget('exhausted', spent, budgetLimit, signal);
       return result('budget_exhausted');
     }
-    const xWatchPromptAllowed = canForceXWatchPromptWake(slotStatus, current);
+    const xWatchPromptAllowed = canForceXWatchPromptWake(
+      slotStatus, current, settings.schedule, effectiveDailyXWatchChecksLimit(settings),
+    );
     // Only background events woke PI. Prompt X watch matches may bypass today's daily allowance while within their bounded daily
-    // allowance, above the daily turn reserve, and outside the pre-07:00 morning-wake spacing window. Once that allowance or
+    // allowance, above the daily turn reserve, and outside the pre-morning-wake spacing window. Once that allowance or
     // reserve is hit, X-watch-only wakes wait like ordinary background events for the next owner wake or scheduled look.
     if (queueDue && !extraNow && waking.every(isBackground)) {
       const xWatchPromptWaking = waking.some(isPromptXWatchEvent);
       const xWatchPromptOnly = waking.every(isPromptXWatchEvent);
       if (xWatchPromptWaking) {
         if (!xWatchPromptAllowed && (slotStatus.day?.spent || xWatchPromptOnly)) {
-          await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0);
+          await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0, settings.schedule);
           return result(slotStatus.day?.spent ? 'daily_budget' : 'waiting');
         }
       } else if (slotStatus.day?.spent) {
-        await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0);
+        await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0, settings.schedule);
         return result('daily_budget');
       }
     }
@@ -1163,7 +1195,7 @@ export function createBrain(options: BrainOptions) {
     if (claimed.length === MAX_WAKE_EVENTS) wake(current);
     const survivors: QueuedEvent[] = [];
     const heldDigestIds: string[] = [];
-    const currentDigestWindow = digestWindow(current);
+    const currentDigestWindow = digestWindow(current, settings.schedule);
     const settled: { id: string; outcome: string; reopenable?: boolean }[] = [];
     for (const event of await finishExpiredClaims(claimed, settings, current)) {
       const contextOnly = contextOnlyReason(event);
@@ -1178,7 +1210,7 @@ export function createBrain(options: BrainOptions) {
       else survivors.push(event);
     }
     if (heldDigestIds.length > 0) {
-      const retryAt = nextDigestAt(current);
+      const retryAt = nextDigestAt(current, settings.schedule);
       await queue.retryLater(heldDigestIds, retryAt, 'deferred');
       wake(retryAt);
     }
@@ -1215,6 +1247,13 @@ export function createBrain(options: BrainOptions) {
       ? sourceNames[0]!
       // Woken by nothing but a due watch: the ledger says so, since a watch look is not a ledger kind of its own.
       : sourceNames.length === 0 && extra.due.length > 0 ? 'watch' : 'mixed';
+    // Past the spacing gap the reservation needs no bypass; inside it, the same lossy-wait test as the pre-claim check applies.
+    const reserveSnoozed = lastWakeAt > 0 ? await readSnoozed() : new Set<string>();
+    const urgentSpacingBypass = reserveSnoozed
+      ? evaluateUrgentSpacingBypass(wokenBy, current, settings, lastWakeAt > 0
+        ? { nextPermissibleAt: new Date(lastWakeAt + MIN_WAKE_GAP_MS), snoozedIdentities: reserveSnoozed }
+        : { snoozedIdentities: reserveSnoozed })
+      : null;
     // Counted before the call, so a failing or crashing wake still uses up the combined daily allowance.
     const reservation = await slots.reserve({
       runId,
@@ -1223,13 +1262,14 @@ export function createBrain(options: BrainOptions) {
       allowQuiet: !digestOnly,
       ...(backgroundOnly ? { backgroundOnly } : {}),
       ...(xWatchPromptWake ? { xWatchPromptWake: true } : {}),
+      ...(urgentSpacingBypass ? { urgentSpacingBypass: { key: urgentSpacingBypass.key, reason: urgentSpacingBypass.reason } } : {}),
       ...(digest ? { digestWindow: digest } : {}),
       policyRevision: proactiveSettingsRevision(settings),
       worstCaseDkk: wakePreflightDkk,
     });
     if (!reservation.allowed) {
       if (reservation.reason === 'digest_reserved') {
-        const nextDigest = nextDigestAt(current);
+        const nextDigest = nextDigestAt(current, settings.schedule);
         await queue.retryLater(survivors.filter(isDigestChange).map(({ id }) => id), nextDigest, 'deferred');
         const immediate = survivors.filter(event => !isDigestChange(event)).map(({ id }) => id);
         await queue.retryLater(immediate, current, 'deferred');
@@ -1239,7 +1279,7 @@ export function createBrain(options: BrainOptions) {
       // Today's allowance refused it after the claim (spend moved since the check): give the events back to wait as above.
       if (reservation.reason === 'daily_budget') {
         await queue.retryLater(survivors.map(({ id }) => id), current, 'deferred');
-        await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0);
+        await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0, settings.schedule);
         return result('daily_budget', claimed.length);
       }
       const retryAt = reservation.status.nextAllowedAt
@@ -1248,6 +1288,13 @@ export function createBrain(options: BrainOptions) {
       await queue.retryLater(survivors.map(({ id }) => id), retryAt, 'deferred');
       wake(retryAt);
       return result(reservation.reason, claimed.length);
+    }
+    if (reservation.urgentSpacingBypassed) {
+      log('info', {
+        reason: 'urgent_spacing_bypass',
+        bypassReason: reservation.urgentSpacingBypassed,
+        events: survivors.length,
+      });
     }
     lastWakeAt = current.getTime();
     const reservationMonth = monthKey(reservation.reservedAt);
@@ -1348,8 +1395,8 @@ export function createBrain(options: BrainOptions) {
       ? `The proactive budget is ${Math.round((spent / budgetLimit) * 100)} percent used this month. Be sparing.`
       : undefined;
     // Only a look that will run pays for screening. A sweep takes the digest changes held for it and then the screened queue, closures and waiting events as in an event wake.
-    const held = sweep ? await queue.peekDue(current, MAX_WAKE_EVENTS, nextDigestAt(current)) : [];
-    const screened: Screened = sweep ? await waiting(current, budgetLimit, signal) : { events: [], scored: false };
+    const held = sweep ? await queue.peekDue(current, MAX_WAKE_EVENTS, nextDigestAt(current, settings.schedule)) : [];
+    const screened: Screened = sweep ? await waiting(current, budgetLimit, signal, settings.schedule) : { events: [], scored: false };
     const pending = [...held, ...screened.events.filter(({ id }) => !held.some((event) => event.id === id))].slice(0, MAX_WAKE_EVENTS);
     const prepared = await prepareContext(settings, current, pending, signal);
     let extra: WatchContext = {
@@ -1362,7 +1409,7 @@ export function createBrain(options: BrainOptions) {
         return;
       }
     }
-    const morningCheckIn = claim.run.slot?.endsWith('T07:00') === true;
+    const morningCheckIn = isMorningSlotKey(claim.run.slot);
     const folded = sweep ? await claimSweepDigest(current, settings, screened) : [];
     const reservation = await slots.reserve({
       runId: claim.run.id,
@@ -1410,8 +1457,8 @@ export function createBrain(options: BrainOptions) {
         timeZone: options.timeZone,
         events: folded,
         sections: [...extra.sections, ...context, ...(options.takeLiveSourceContext?.(folded) ?? []), ...morningHistory, ...(seed ? [seed] : [])],
-        brainInstructions: claim.run.slot?.endsWith('T07:00')
-          ? [settings.brainInstructions ?? defaultBrainInstructions, morningRitualInstruction].join('\n')
+        brainInstructions: morningCheckIn
+          ? [settings.brainInstructions ?? defaultBrainInstructions, morningRitualInstructionFor(settings.schedule)].join('\n')
           : settings.brainInstructions,
         policyNote: policyNote(settings),
         feedback: await feedbackForWake(signal),

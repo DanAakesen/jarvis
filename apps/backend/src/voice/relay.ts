@@ -15,9 +15,18 @@ import { createVoiceDiagnostics, VOICE_STARTUP_CLOSE_CODE } from './diagnostics.
 import { createVoiceCredentialCache } from './credential-cache.js';
 import { createSessionLimits, SESSION_LIMIT_CHECK_MS, type SessionEndReason } from './session-limits.js';
 import { createVoiceStatusAnnouncer } from './status-updates.js';
-import { createVoiceStartupGreeting } from './startup-greeting.js';
+import { createVoiceStartupGreeting, type VoiceStartupGreetingController } from './startup-greeting.js';
+import {
+  readEffectiveVoiceSettings,
+  resolveVoiceScopeFromRequest,
+  resolveVoiceSettings,
+  toRealtimeVoiceSettings,
+  type ResolvedVoiceSettings,
+} from './settings.js';
+import { isVoiceSettingsScope, uiNavigationCancelReasons, type UiNavigationCancelReason } from '@jarvis/contracts';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import type { OwnerGreetingContinuity } from '../pi/greeting-continuity.js';
+import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
 import {
   rememberFastPathAnswer,
   startWindowsVoiceFastPath,
@@ -44,6 +53,7 @@ import {
   VOICE_SAMPLE_RATE,
   VOICE_TOOL_ASK_JARVIS,
   VOICE_TOOL_CONTROL_WINDOWS,
+  VOICE_TOOL_NAVIGATE_JARVIS_UI,
   VoiceTerminationStateMachine,
   type CompletedResponseFunctionCallEntry,
   type VoiceConnectionFactory,
@@ -61,6 +71,9 @@ const MAX_QUEUED_AUDIO_BYTES = 512_000;
 const MAX_TRANSCRIPT_CHARACTERS = 20_000;
 const MAX_TRANSCRIPTS_PER_SESSION = 1_000;
 const TOOL_TRANSCRIPT_WAIT_MS = 1_500;
+export const MAI_UNAVAILABLE_ANNOUNCEMENT =
+  "Speech recognition isn't available right now, so I can't act on new voice requests. " +
+  'Talegenkendelsen er ikke tilgængelig lige nu, så jeg kan ikke handle på nye stemmeanmodninger.';
 const OUTPUT_PERSIST_BOUND_MS = 3_000;
 const MAX_VOICE_HISTORY_ENTRIES = 8;
 const MAX_VOICE_HISTORY_CHARS = 2_000;
@@ -69,6 +82,7 @@ const VOICE_REPLY_WAIT_MS = 10_000;
 const CLEAN_END_TIMEOUT_MS = 5_000;
 const VALID_ITEM_PATTERN = /^[A-Za-z0-9_-]{1,128}$/u;
 const MAX_PROVIDER_EVENT_IDS = 4_096;
+const MAX_RESPONSE_BINDINGS = 1_024;
 
 type ActivityReason =
   | 'response_started' | 'response_completed' | 'pi_started' | 'pi_finished'
@@ -79,6 +93,7 @@ type ActivityReason =
 interface InputGroup {
   readonly id: string;
   providerItemId?: string;
+  createdEpoch: number;
   readonly carPlay: boolean;
   readonly windowsOrigin?: WindowsTurnOrigin;
   text: string;
@@ -94,6 +109,14 @@ interface InputGroup {
   persistence?: Promise<ConversationMessage>;
   answered?: boolean;
   nextEventSequence: number;
+}
+
+interface ResponseBinding {
+  readonly responseId: string;
+  readonly owner?: InputGroup;
+  readonly epoch: number;
+  readonly kind: 'owner_turn' | 'tool_resume' | 'announcement';
+  cancelled: boolean;
 }
 
 interface PendingToolCallSlot {
@@ -259,11 +282,37 @@ function registerVoiceRoute(
       closeSocket(browser, 1008, 'Unauthorized');
       return;
     }
-    if (Object.keys(request.query as Record<string, unknown>).length > 0) {
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    const queryKeys = Object.keys(query);
+    if (queryKeys.some((key) => key !== 'scope')) {
       diagnostics.summary('relay', 1008);
-      closeSocket(browser, 1008, 'Voice selection is not supported');
+      closeSocket(browser, 1008, 'Unsupported voice query parameter');
       return;
     }
+    const rawScope = query.scope;
+    if (rawScope !== undefined && !isVoiceSettingsScope(rawScope)) {
+      diagnostics.summary('relay', 1008);
+      closeSocket(browser, 1008, 'Invalid voice scope');
+      return;
+    }
+    const firstHeaderValue = (raw: string | readonly string[] | undefined): string | undefined => {
+      if (typeof raw === 'string') return raw;
+      if (Array.isArray(raw)) return raw.find((entry) => typeof entry === 'string' && entry.trim().length > 0);
+      return undefined;
+    };
+    const windowsHeader = firstHeaderValue(request.headers['x-jarvis-windows-client']);
+    const voiceScope = resolveVoiceScopeFromRequest({
+      explicitScope: rawScope,
+      headerScope: firstHeaderValue(request.headers['x-jarvis-voice-scope']),
+      windowsClient: typeof windowsHeader === 'string' && windowsHeader.trim().length > 0,
+      deviceLabel: request.ownerSession?.deviceLabel,
+      userAgent: firstHeaderValue(request.headers['user-agent']),
+    });
+    let resolvedVoiceSettings: ResolvedVoiceSettings = resolveVoiceSettings(
+      { shared: {}, windows: {}, iphone: {}, updatedAt: null },
+      voiceScope,
+      startupGreetingEnabled,
+    );
     const store = app.conversationStore;
     if (!store) {
       diagnostics.summary('relay', 1011);
@@ -292,6 +341,12 @@ function registerVoiceRoute(
       : (transcriptionModel.trim() || undefined);
     const limits = createSessionLimits();
     const activityId = randomUUID();
+    const uiNavSessionId = activityId;
+    const ownerObjectId = request.principal.objectId;
+    const ownerSessionId = request.ownerSession?.id;
+    let uiNavBindingToken: string | undefined;
+    let uiNavDeviceInstanceId: string | undefined;
+    let detachUiNavConnection: (() => void) | undefined;
     let upstream: WebSocket | undefined;
     let maiTranscription: MaiTranscriptionClient<InputGroup> | undefined;
     let maiUsageSeq = 0;
@@ -331,7 +386,30 @@ function registerVoiceRoute(
     let latestInput: InputGroup | undefined;
     const inputByProviderItemId = new Map<string, InputGroup>();
     const unansweredInputQueue: InputGroup[] = [];
-    const responseOwnerById = new Map<string, InputGroup>();
+    const responseBindings = new Map<string, ResponseBinding>();
+    const recordResponseBinding = (binding: ResponseBinding): ResponseBinding => {
+      const existing = responseBindings.get(binding.responseId);
+      if (existing) return existing;
+      if (responseBindings.size >= MAX_RESPONSE_BINDINGS) {
+        const oldestKey = responseBindings.keys().next().value;
+        if (oldestKey !== undefined) responseBindings.delete(oldestKey);
+      }
+      responseBindings.set(binding.responseId, binding);
+      return binding;
+    };
+    const markResponseCancelled = (responseId: string): void => {
+      const existing = responseBindings.get(responseId);
+      if (existing) {
+        existing.cancelled = true;
+        return;
+      }
+      recordResponseBinding({
+        responseId,
+        epoch: bargeInEpoch,
+        kind: 'owner_turn',
+        cancelled: true,
+      });
+    };
     const completedOutputResponseIds = new Set<string>();
     const voiceHistory: VoiceHistoryEntry[] = [];
     let activeOutput: OutputGroup | undefined;
@@ -339,6 +417,7 @@ function registerVoiceRoute(
     let responseCancelSentForId: string | undefined;
     let pendingToolResponseCallId: string | null = null;
     let pendingToolResumeOwner: InputGroup | undefined;
+    let pendingToolResumeEpoch: number | undefined;
     const pendingResponseCreates: Array<() => void> = [];
     let pendingAnnouncementSource: 'greeting' | 'status' | null = null;
     let pendingAnnouncementTimer: ReturnType<typeof setTimeout> | undefined;
@@ -348,6 +427,10 @@ function registerVoiceRoute(
     const toolTasks = new Set<Promise<void>>();
     const seenProviderEventIds = new Set<string>();
     const handledToolCalls = new Set<string>();
+    // One spoken utterance runs PI at most once, even when a resumed response brings a new call ID.
+    const piStartedGroupIds = new Set<string>();
+    // Same for Windows control: one spoken utterance reaches the Windows app at most once, keyed by the stable utterance group.
+    const windowsStartedGroups = new Map<string, { state: 'in_flight' | 'settled'; uncertain: boolean; status?: string }>();
     const settledToolCallIds = new Set<string>();
     let persistedOutputGroups = 0;
     let persistenceFailed = false;
@@ -514,20 +597,54 @@ function registerVoiceRoute(
       return sendUpstreamRaw(event);
     };
 
+    const getActiveUiNavSession = () => {
+      if (!uiNavBindingToken || !uiNavDeviceInstanceId) return undefined;
+      const checked = app.uiNavigation.validateSessionBinding(
+        ownerObjectId,
+        uiNavSessionId,
+        uiNavDeviceInstanceId,
+        uiNavBindingToken,
+        ownerSessionId,
+      );
+      if (!checked) {
+        uiNavBindingToken = undefined;
+        uiNavDeviceInstanceId = undefined;
+        return undefined;
+      }
+      return checked;
+    };
+
     const syncRealtimeSessionConfig = (force = false): void => {
       if (!sessionCreated || controller.signal.aborted || !termination.isActive) return;
       const windowsControlAvailable = Boolean(windowsOrigin);
+      const boundUiSession = getActiveUiNavSession();
+      const uiNavigationAvailable = Boolean(boundUiSession);
+      const uiNavigationCapabilities = boundUiSession
+        ? {
+            supportsFillDraft: boundUiSession.capability.supportedCommands.includes('fill_draft'),
+            supportsUndoDraft: boundUiSession.capability.supportedCommands.includes('undo_draft'),
+            ...(boundUiSession.capability.supportedEditableFields
+              ? { supportedEditableFields: boundUiSession.capability.supportedEditableFields }
+              : {}),
+          }
+        : undefined;
+      const uiCapKey = uiNavigationCapabilities
+        ? `${uiNavigationCapabilities.supportsFillDraft ? (uiNavigationCapabilities.supportedEditableFields ?? []).join(',') : 'nav'}:${uiNavigationCapabilities.supportsUndoDraft ? 'undo' : 'noundo'}`
+        : 'nouinav';
       const proactiveText = latestProactiveContext?.trim();
       const proactiveRevision = proactiveText
         ? createHash('sha256').update(proactiveText).digest('hex').slice(0, 16)
         : 'none';
-      const key = `${carPlay ? 'carplay' : 'std'}:${windowsControlAvailable ? 'win' : 'nowin'}:${proactiveRevision}`;
+      const key = `${carPlay ? 'carplay' : 'std'}:${windowsControlAvailable ? 'win' : 'nowin'}:${uiCapKey}:${proactiveRevision}`;
       if (!force && key === lastSessionConfigKey) return;
       lastSessionConfigKey = key;
       const options = {
         language,
         carPlay,
         windowsControlAvailable,
+        uiNavigationAvailable,
+        ...(uiNavigationCapabilities ? { uiNavigationCapabilities } : {}),
+        voiceSettings: toRealtimeVoiceSettings(resolvedVoiceSettings.effective),
         ...(proactiveText ? { proactiveContext: proactiveText } : {}),
       };
       if (!initialSessionUpdateSent) {
@@ -536,6 +653,129 @@ function registerVoiceRoute(
       } else {
         sendUpstreamRaw(buildRealtimeSessionMutableUpdate(options));
       }
+    };
+
+    const receiveUiNavigationClientEvent = (event: Record<string, unknown>): boolean => {
+      if (event.type === 'jarvis.ui_navigation.capability') {
+        const wsSender = (frame: import('../ui-navigation/broker.js').UiNavigationTransportFrame) => {
+          if (browser.readyState !== WebSocket.OPEN || controller.signal.aborted || !termination.isActive) return false;
+          if (frame.kind === 'command') {
+            sendClient({ type: 'jarvis.ui_navigation.command', command: frame.command });
+          } else {
+            sendClient({ type: 'jarvis.ui_navigation.cancel', cancel: frame.cancel });
+          }
+          return true;
+        };
+        if (!detachUiNavConnection) {
+          detachUiNavConnection = app.uiNavigation.registerStreamConnection(
+            ownerObjectId,
+            uiNavSessionId,
+            wsSender,
+            ownerSessionId,
+          );
+        }
+        const result = app.uiNavigation.registerSession(
+          ownerObjectId,
+          uiNavSessionId,
+          event.capability,
+          wsSender,
+          ownerSessionId,
+        );
+        if (!result.ok) {
+          uiNavBindingToken = undefined;
+          uiNavDeviceInstanceId = undefined;
+          sendClient({ type: 'jarvis.ui_navigation.error', reason: result.reason });
+          syncRealtimeSessionConfig();
+          return true;
+        }
+        uiNavBindingToken = result.session.bindingToken;
+        uiNavDeviceInstanceId = result.session.deviceInstanceId;
+        sendClient({
+          type: 'jarvis.ui_navigation.ready',
+          sessionId: uiNavSessionId,
+          deviceInstanceId: result.session.deviceInstanceId,
+          bindingToken: result.session.bindingToken,
+          version: result.session.capability.version,
+          ...(result.session.capability.supportedEditableFields
+            ? { supportedEditableFields: result.session.capability.supportedEditableFields }
+            : {}),
+        });
+        syncRealtimeSessionConfig();
+        return true;
+      }
+      if (event.type === 'jarvis.ui_navigation.context') {
+        const raw = event.context;
+        if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+          sendClient({ type: 'jarvis.ui_navigation.error', reason: 'invalid_context_snapshot' });
+          return true;
+        }
+        const candidate = raw as Record<string, unknown>;
+        if (candidate.sessionId !== undefined && candidate.sessionId !== uiNavSessionId) {
+          sendClient({ type: 'jarvis.ui_navigation.error', reason: 'session_mismatch' });
+          return true;
+        }
+        if (candidate.bindingToken !== undefined && candidate.bindingToken !== uiNavBindingToken) {
+          sendClient({ type: 'jarvis.ui_navigation.error', reason: 'binding_mismatch' });
+          return true;
+        }
+        const result = app.uiNavigation.publishContext(
+          ownerObjectId,
+          { ...candidate, sessionId: uiNavSessionId },
+          uiNavBindingToken,
+          ownerSessionId,
+        );
+        if (!result.ok) {
+          sendClient({ type: 'jarvis.ui_navigation.error', reason: result.reason });
+          return true;
+        }
+        sendClient({
+          type: 'jarvis.ui_navigation.context.ack',
+          sessionId: uiNavSessionId,
+          revision: result.snapshot.revision,
+          sequence: result.snapshot.sequence,
+          expiresAt: new Date(result.snapshot.expiresAtMs).toISOString(),
+        });
+        return true;
+      }
+      if (event.type === 'jarvis.ui_navigation.receipt') {
+        const raw = event.receipt;
+        if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+          sendClient({ type: 'jarvis.ui_navigation.error', reason: 'invalid_receipt' });
+          return true;
+        }
+        const candidate = raw as Record<string, unknown>;
+        if (candidate.sessionId !== undefined && candidate.sessionId !== uiNavSessionId) {
+          sendClient({ type: 'jarvis.ui_navigation.error', reason: 'session_mismatch' });
+          return true;
+        }
+        if (candidate.bindingToken !== undefined && candidate.bindingToken !== uiNavBindingToken) {
+          sendClient({ type: 'jarvis.ui_navigation.error', reason: 'binding_mismatch' });
+          return true;
+        }
+        const ack = app.uiNavigation.acknowledgeReceipt(
+          ownerObjectId,
+          { ...candidate, sessionId: uiNavSessionId },
+          uiNavBindingToken,
+          ownerSessionId,
+        );
+        if (!ack.ok) {
+          sendClient({ type: 'jarvis.ui_navigation.error', reason: ack.reason });
+        }
+        return true;
+      }
+      if (event.type === 'jarvis.ui_navigation.cancel') {
+        const active = getActiveUiNavSession();
+        if (!active) return true;
+        const rawReason = event.reason;
+        const reason: UiNavigationCancelReason = typeof rawReason === 'string' &&
+          (uiNavigationCancelReasons as readonly string[]).includes(rawReason)
+          ? rawReason as UiNavigationCancelReason
+          : 'manual_navigation';
+        const turnId = typeof event.turnId === 'string' && event.turnId.trim() ? event.turnId.trim() : undefined;
+        app.uiNavigation.cancelPendingForSession(ownerObjectId, uiNavSessionId, reason, turnId);
+        return true;
+      }
+      return false;
     };
 
     const enqueueResponseCreate = (send: () => void): void => {
@@ -669,6 +909,11 @@ function registerVoiceRoute(
       if (providerResponseId && completedOutputResponseIds.has(providerResponseId)) {
         return undefined;
       }
+      const effectiveResponseId = providerResponseId ?? activeResponseId;
+      const existingBinding = effectiveResponseId ? responseBindings.get(effectiveResponseId) : undefined;
+      if (existingBinding && (existingBinding.cancelled || existingBinding.epoch !== bargeInEpoch)) {
+        return undefined;
+      }
       startupGreeting.cancelPendingSend();
       if (activeOutput && !activeOutput.completed) {
         if (!providerResponseId || !activeOutput.providerResponseId || activeOutput.providerResponseId === providerResponseId) {
@@ -677,7 +922,6 @@ function registerVoiceRoute(
         finishOutputGroup(activeOutput, 'completed');
       }
       clearPendingAnnouncementWait();
-      const effectiveResponseId = providerResponseId ?? activeResponseId;
       const toolCallId = pendingToolResponseCallId;
       pendingToolResponseCallId = null;
       const announcementSource = toolCallId === null ? pendingAnnouncementSource : null;
@@ -685,8 +929,8 @@ function registerVoiceRoute(
       const isOpeningOutput = openedOutputGroups === 0;
       openedOutputGroups += 1;
       const boundOwner = effectiveResponseId
-        ? responseOwnerById.get(effectiveResponseId)
-        : (announcementSource === null && toolCallId === null ? shiftNextUnansweredInput() : undefined);
+        ? existingBinding?.owner
+        : (announcementSource === null && toolCallId === null ? shiftNextUnansweredInput(bargeInEpoch) : undefined);
       const owner = announcementSource !== null ? undefined : boundOwner;
       const group: OutputGroup = {
         id: `voice_${randomUUID().replaceAll('-', '')}`,
@@ -737,18 +981,22 @@ function registerVoiceRoute(
       return true;
     };
 
-    const startupGreeting = createVoiceStartupGreeting({
-      enabled: startupGreetingEnabled,
-      continuity: greetingContinuity,
-      language,
-      carPlay: () => carPlay,
-      signal: controller.signal,
-      canSpeak: () => providerReady && !piBusy && activeToolBatch === undefined &&
-        !activeOutput && !activeResponseId && pendingAnnouncementSource === null &&
-        !(statusAnnouncer?.hasPending() ?? false) && !currentInput && !latestInput && termination.isActive,
-      speak: (text) => sendAnnouncement(text, 'greeting'),
-      log: (event, fields) => log.info({ ...fields, channel: 'voice' }, event),
-    });
+    const createStartupGreetingController = (enabled: boolean): VoiceStartupGreetingController =>
+      createVoiceStartupGreeting({
+        enabled,
+        continuity: greetingContinuity,
+        language,
+        carPlay: () => carPlay,
+        signal: controller.signal,
+        canSpeak: () => providerReady && !piBusy && activeToolBatch === undefined &&
+          !activeOutput && !activeResponseId && pendingAnnouncementSource === null &&
+          !(statusAnnouncer?.hasPending() ?? false) && !currentInput && !latestInput && termination.isActive,
+        speak: (text) => sendAnnouncement(text, 'greeting'),
+        log: (event, fields) => log.info({ ...fields, channel: 'voice' }, event),
+      });
+
+    // Instantiated once persisted voice settings load before upstream connects; no-op until then.
+    let startupGreeting: VoiceStartupGreetingController = createStartupGreetingController(false);
 
     const finishRunningTools = () => {
       for (const toolCallId of [...runningTools]) {
@@ -826,31 +1074,48 @@ function registerVoiceRoute(
       unansweredInputQueue.push(group);
     };
 
-    const shiftNextUnansweredInput = (): InputGroup | undefined => {
+    const shiftNextUnansweredInput = (requiredEpoch?: number): InputGroup | undefined => {
       while (unansweredInputQueue.length > 0) {
         const candidate = unansweredInputQueue.shift()!;
-        if (!candidate.boundToResponse) {
+        if (!candidate.boundToResponse && (requiredEpoch === undefined || candidate.createdEpoch === requiredEpoch)) {
           candidate.boundToResponse = true;
           return candidate;
         }
       }
-      if (currentInput && !currentInput.boundToResponse) {
+      if (
+        currentInput &&
+        currentInput.committed &&
+        !currentInput.boundToResponse &&
+        (requiredEpoch === undefined || currentInput.createdEpoch === requiredEpoch)
+      ) {
         currentInput.boundToResponse = true;
         return currentInput;
       }
       return undefined;
     };
 
+    const canInterruptActiveResponse = (): boolean => resolvedVoiceSettings.effective.interruptResponse;
+    const hasInFlightAssistantWork = (): boolean =>
+      activeOutput !== undefined ||
+      activeResponseId !== undefined ||
+      activeToolBatch !== undefined ||
+      piBusy ||
+      pendingAnnouncementSource !== null ||
+      pendingResponseCreates.length > 0;
+
     const newInputGroup = (providerItemId?: string): InputGroup => {
       startupGreeting.cancelPendingSend();
-      clearPendingAnnouncementWait();
-      pendingAnnouncementSource = null;
-      startupGreeting.onOwnerInput();
+      if (canInterruptActiveResponse() || !hasInFlightAssistantWork()) {
+        clearPendingAnnouncementWait();
+        pendingAnnouncementSource = null;
+        startupGreeting.onOwnerInput();
+      }
       if (handledToolCalls.size >= MAX_TRANSCRIPTS_PER_SESSION) {
         closeSession(1008, 'Too many voice turns');
       }
       const group: InputGroup = {
         carPlay,
+        createdEpoch: bargeInEpoch,
         ...(windowsOrigin ? { windowsOrigin } : {}),
         ...(providerItemId ? { providerItemId } : {}),
         id: `input_${randomUUID().replaceAll('-', '')}`,
@@ -933,13 +1198,65 @@ function registerVoiceRoute(
       }
     };
 
-    const waitForFinalTranscription = (group: InputGroup, signal: AbortSignal): Promise<boolean> => {
-      if (group.transcriptionFailed) return Promise.resolve(false);
-      if (group.transcriptionFinalized) return Promise.resolve(Boolean(group.text.trim()));
-      if (maiTranscription && !maiTranscription.isAvailable()) return Promise.resolve(false);
-      if (signal.aborted) return Promise.resolve(false);
+    type MaiWaitOutcome = 'finalized' | 'failed' | 'timeout' | 'unavailable' | 'aborted';
+    const maiCounters = { groupsBound: 0, groupsCommitted: 0, groupsFinalized: 0, groupsFailed: 0, toolWaits: 0, dispatches: 0 };
+    let lastMaiWaitOutcome: MaiWaitOutcome | undefined;
+    let maiUnavailableNoticeSent = false;
+    let maiTranscriptionFailedOnce = false;
+    let maiLastFailure: { cause: string; httpStatus?: number; closeCode?: number } | undefined;
+    // Content-free sidecar position and counters: never a transcript, token, URL or provider message.
+    const maiDiagnosticFields = (): Record<string, unknown> => {
+      if (!maiTranscription) return {};
+      const d = maiTranscription.diagnostics();
+      return {
+        stage: d.stage,
+        attempts: d.attempts,
+        elapsedMs: d.elapsedMs,
+        sessionCreated: d.sessionCreated,
+        sessionUpdated: d.sessionUpdated,
+        audioSent: d.audioSent,
+        appendsSent: d.appendsSent,
+        appendsQueued: d.appendsQueued,
+        commitsSent: d.commitsSent,
+        commitAcks: d.commitAcks,
+        finalsReceived: d.finalsReceived,
+        finalsUnmatched: d.finalsUnmatched,
+        pendingCommits: d.pendingCommits,
+        ...maiCounters,
+        ...(maiLastFailure ?? {}),
+        ...(lastMaiWaitOutcome ? { waitOutcome: lastMaiWaitOutcome } : {}),
+        language,
+      };
+    };
+    // Said once instead of listening silently, in both session languages because the owner may be speaking Danish.
+    // No claim about earlier or in-flight commands: only this request is known to be blocked.
+    const announceMaiUnavailable = (): boolean => {
+      if (!maiTranscriptionFailedOnce || maiUnavailableNoticeSent) return false;
+      maiUnavailableNoticeSent = sendAnnouncement(MAI_UNAVAILABLE_ANNOUNCEMENT, 'status');
+      return maiUnavailableNoticeSent;
+    };
+    const awaitFinalTranscription = (group: InputGroup, signal: AbortSignal): Promise<boolean> => {
+      maiCounters.toolWaits += 1;
+      if (group.transcriptionFailed) {
+        lastMaiWaitOutcome = 'failed';
+        return Promise.resolve(false);
+      }
+      if (group.transcriptionFinalized) {
+        const finalized = Boolean(group.text.trim());
+        lastMaiWaitOutcome = finalized ? 'finalized' : 'failed';
+        return Promise.resolve(finalized);
+      }
+      if (maiTranscription && !maiTranscription.isAvailable()) {
+        lastMaiWaitOutcome = 'unavailable';
+        return Promise.resolve(false);
+      }
+      if (signal.aborted) {
+        lastMaiWaitOutcome = 'aborted';
+        return Promise.resolve(false);
+      }
       return new Promise<boolean>((resolve) => {
         let settled = false;
+        let timedOut = false;
         const done = () => {
           if (settled) return;
           settled = true;
@@ -947,13 +1264,35 @@ function registerVoiceRoute(
           signal.removeEventListener('abort', done);
           const idx = group.transcriptionWaiters.indexOf(done);
           if (idx >= 0) group.transcriptionWaiters.splice(idx, 1);
-          resolve(group.transcriptionFinalized && !group.transcriptionFailed && Boolean(group.text.trim()));
+          const finalized = group.transcriptionFinalized && !group.transcriptionFailed && Boolean(group.text.trim());
+          lastMaiWaitOutcome = finalized ? 'finalized'
+            : group.transcriptionFailed ? 'failed'
+              : timedOut ? 'timeout'
+                : signal.aborted ? 'aborted' : 'failed';
+          resolve(finalized);
         };
-        const timer = clock.setTimeout(done, TOOL_TRANSCRIPT_WAIT_MS);
+        const timer = clock.setTimeout(() => {
+          timedOut = true;
+          done();
+        }, TOOL_TRANSCRIPT_WAIT_MS);
         timer.unref();
         group.transcriptionWaiters.push(done);
         signal.addEventListener('abort', done, { once: true });
       });
+    };
+    // A wait that ends without an owner final is diagnosable even when the socket never failed.
+    const waitForFinalTranscription = async (group: InputGroup, signal: AbortSignal): Promise<boolean> => {
+      const startedAt = clock.now();
+      const finalized = await awaitFinalTranscription(group, signal);
+      if (!finalized && lastMaiWaitOutcome && maiTranscription) {
+        log.warn({
+          ...maiDiagnosticFields(),
+          waitMs: Math.max(0, Math.round(clock.now() - startedAt)),
+          groupFinalized: group.transcriptionFinalized,
+          groupFailed: group.transcriptionFailed,
+        }, 'voice.mai_wait_outcome');
+      }
+      return finalized;
     };
 
     /**
@@ -1065,6 +1404,7 @@ function registerVoiceRoute(
           const trimmed = transcript.trim();
           group.text = trimmed;
           group.transcriptionFinalized = true;
+          if (trimmed) maiCounters.groupsFinalized += 1;
           group.lastDeltaAt = clock.now();
           wakeTranscriptionWaiters(group);
           if (!trimmed) return;
@@ -1077,9 +1417,36 @@ function registerVoiceRoute(
             closeSession(1011, 'Voice turn could not be saved');
           });
         },
-        onFailed: ({ reason, pendingTurns }) => {
+        onFailed: ({ reason, pendingTurns, diagnostics }) => {
           recordMaiAudioUsage();
-          log.warn({ failure: reason, deployment: effectiveTranscriptionModel, language }, 'voice.mai_transcription_failed');
+          maiCounters.groupsFailed += pendingTurns.filter((turn) => !turn.transcriptionFinalized).length;
+          maiLastFailure = {
+            cause: reason,
+            ...(diagnostics.httpStatus !== undefined ? { httpStatus: diagnostics.httpStatus } : {}),
+            ...(diagnostics.closeCode !== undefined ? { closeCode: diagnostics.closeCode } : {}),
+          };
+          log.warn({
+            stage: diagnostics.stage,
+            cause: reason,
+            ...(diagnostics.httpStatus !== undefined ? { httpStatus: diagnostics.httpStatus } : {}),
+            ...(diagnostics.closeCode !== undefined ? { closeCode: diagnostics.closeCode } : {}),
+            attempts: diagnostics.attempts,
+            elapsedMs: diagnostics.elapsedMs,
+            sessionCreated: diagnostics.sessionCreated,
+            sessionUpdated: diagnostics.sessionUpdated,
+            audioSent: diagnostics.audioSent,
+            retryable: diagnostics.retryable,
+            appendsSent: diagnostics.appendsSent,
+            appendsQueued: diagnostics.appendsQueued,
+            commitsSent: diagnostics.commitsSent,
+            commitAcks: diagnostics.commitAcks,
+            finalsReceived: diagnostics.finalsReceived,
+            finalsUnmatched: diagnostics.finalsUnmatched,
+            pendingCommits: diagnostics.pendingCommits,
+            ...maiCounters,
+            ...(lastMaiWaitOutcome ? { waitOutcome: lastMaiWaitOutcome } : {}),
+            language,
+          }, 'voice.mai_transcription_failed');
           for (const turn of pendingTurns) {
             if (!turn.transcriptionFinalized) {
               turn.transcriptionFailed = true;
@@ -1090,6 +1457,9 @@ function registerVoiceRoute(
             currentInput.transcriptionFailed = true;
             wakeTranscriptionWaiters(currentInput);
           }
+          // Say it once instead of listening silently; no voice request can run without Dan's actual transcript.
+          maiTranscriptionFailedOnce = true;
+          announceMaiUnavailable();
         },
       });
     }
@@ -1108,9 +1478,11 @@ function registerVoiceRoute(
         group = newInputGroup(validItemId);
       }
       group.committed = true;
+      maiCounters.groupsBound += 1;
       enqueueUnansweredInput(group);
       if (currentInput === group) currentInput = undefined;
       const committedToMai = maiTranscription?.commitTurn(group) ?? false;
+      if (committedToMai) maiCounters.groupsCommitted += 1;
       if (!committedToMai && !group.transcriptionFinalized) {
         group.transcriptionFailed = true;
         wakeTranscriptionWaiters(group);
@@ -1165,6 +1537,7 @@ function registerVoiceRoute(
       }
       pendingToolResponseCallId = primaryCallId;
       pendingToolResumeOwner = batch.owner;
+      pendingToolResumeEpoch = batch.epoch;
       enqueueResponseCreate(() => {
         if (batch.epoch !== bargeInEpoch) return;
         sendUpstream({
@@ -1182,15 +1555,29 @@ function registerVoiceRoute(
       const primaryCallId = batch.slots[0]!.entry.callId;
       const validSlots = batch.slots.filter(slot => slot.entry.valid);
       const windowsSlots = validSlots.filter(slot => slot.entry.name === VOICE_TOOL_CONTROL_WINDOWS);
+      const uiNavSlots = validSlots.filter(slot => slot.entry.name === VOICE_TOOL_NAVIGATE_JARVIS_UI);
       const piSlots = validSlots.filter(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS);
+      const allWindowsSlots = batch.slots.filter(slot => slot.entry.name === VOICE_TOOL_CONTROL_WINDOWS);
+      const allUiNavSlots = batch.slots.filter(slot => slot.entry.name === VOICE_TOOL_NAVIGATE_JARVIS_UI);
+      const allPiSlots = batch.slots.filter(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS);
 
-      // Refuse mixed or multiple desktop-mutation batches safely without executing any action.
-      if (windowsSlots.length > 1 || (windowsSlots.length >= 1 && piSlots.length >= 1)) {
+      // Enforce one execution owner and at most one tool call per utterance across Windows control, Jarvis UI navigation, and PI.
+      const mixedOrMultipleControl = windowsSlots.length > 1 ||
+        uiNavSlots.length > 1 ||
+        piSlots.length > 1 ||
+        allWindowsSlots.length > 1 ||
+        allUiNavSlots.length > 1 ||
+        allPiSlots.length > 1 ||
+        (windowsSlots.length >= 1 && (piSlots.length >= 1 || uiNavSlots.length >= 1)) ||
+        (uiNavSlots.length >= 1 && piSlots.length >= 1) ||
+        (allWindowsSlots.length >= 1 && (allPiSlots.length >= 1 || allUiNavSlots.length >= 1)) ||
+        (allUiNavSlots.length >= 1 && allPiSlots.length >= 1);
+      if (mixedOrMultipleControl) {
         for (const slot of batch.slots) {
           sendFunctionCallOutputOnce(slot, {
             ok: false,
             status: 'refused_ambiguous',
-            message: 'Cannot execute mixed or multiple control actions in one turn. Ask for one action at a time.',
+            message: 'Cannot execute mixed or multiple tool actions in one utterance. Ask for one action at a time.',
           });
         }
         scheduleSingleToolResume(batch, primaryCallId);
@@ -1215,7 +1602,11 @@ function registerVoiceRoute(
           });
           continue;
         }
-        if (call.name !== VOICE_TOOL_CONTROL_WINDOWS && call.name !== VOICE_TOOL_ASK_JARVIS) {
+        if (
+          call.name !== VOICE_TOOL_CONTROL_WINDOWS &&
+          call.name !== VOICE_TOOL_ASK_JARVIS &&
+          call.name !== VOICE_TOOL_NAVIGATE_JARVIS_UI
+        ) {
           sendFunctionCallOutputOnce(slot, {
             ok: false,
             error: `Unsupported voice tool: ${call.name}`,
@@ -1230,11 +1621,21 @@ function registerVoiceRoute(
         }
         const actualSpeech = hasFinalSpeech ? ownerGroup.text.trim() : '';
         if (!actualSpeech) {
-          sendFunctionCallOutputOnce(slot, {
-            ok: false,
-            status: 'transcription_unavailable',
-            message: 'I did not capture your spoken words clearly enough to run that. Please say it again.',
-          });
+          const recognitionDown = ownerGroup.transcriptionFailed || maiTranscription?.isAvailable() === false;
+          sendFunctionCallOutputOnce(slot, recognitionDown
+            ? {
+              ok: false,
+              status: 'transcription_unavailable',
+              unavailable: true,
+              doNotRetry: true,
+              actionTaken: false,
+              message: 'Speech recognition is unavailable, so nothing was done. Tell Dan plainly that you could not act on his request. Do not say it was done.',
+            }
+            : {
+              ok: false,
+              status: 'transcription_unavailable',
+              message: 'I did not capture your spoken words clearly enough to run that. Please say it again.',
+            });
           continue;
         }
         const message = await persistOwnerGroup(ownerGroup, 'tool_call');
@@ -1242,7 +1643,58 @@ function registerVoiceRoute(
           return;
         }
 
+        if (call.name === VOICE_TOOL_NAVIGATE_JARVIS_UI) {
+          const activeUiSession = getActiveUiNavSession();
+          if (!activeUiSession) {
+            sendFunctionCallOutputOnce(slot, {
+              ok: false,
+              outcome: 'unsupported',
+              saved: false,
+              message: 'Contextual UI navigation is not enabled on this Jarvis client session. Nothing was changed.',
+            });
+            continue;
+          }
+          emitToolState('started', call.callId);
+          slot.dispatched = true;
+          slot.effectSent = true;
+          maiCounters.dispatches += 1;
+          try {
+            const navResult = await executeUiNavigationToolRequest({
+              app,
+              ownerId: owner,
+              sessionId: uiNavSessionId,
+              turnId: ownerGroup.id,
+              bindingToken: activeUiSession.bindingToken,
+              deviceInstanceId: activeUiSession.deviceInstanceId,
+              ...(ownerSessionId ? { ownerSessionId } : {}),
+              rawInput: { request: actualSpeech },
+              signal,
+              decisionProvider: app.uiNavigationDecisionProvider,
+            });
+            if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
+              return;
+            }
+            sendFunctionCallOutputOnce(slot, {
+              ...navResult,
+              ...(navResult.outcome === 'unverified' ? { outcomeUnknown: true, doNotRetry: true } : {}),
+            });
+          } finally {
+            app.uiNavigation.clearPinnedSnapshot(owner, ownerGroup.id);
+            emitToolState('finished', call.callId);
+          }
+          continue;
+        }
+
         if (call.name === VOICE_TOOL_CONTROL_WINDOWS) {
+          const claim = app.uiNavigation.claimTurnExecution(owner, ownerGroup.id, 'control_windows');
+          if (!claim.allowed) {
+            sendFunctionCallOutputOnce(slot, {
+              ok: false,
+              status: 'refused_ambiguous',
+              message: `Skipped Windows control because this turn is already owned by ${claim.existingOwner}.`,
+            });
+            continue;
+          }
           if (!dispatchOrigin) {
             log.info({ callId: call.callId, outcome: 'unbound_surface', language }, 'voice.control_windows_denied');
             sendFunctionCallOutputOnce(slot, {
@@ -1261,10 +1713,30 @@ function registerVoiceRoute(
             continue;
           }
           const startedAt = clock.now();
+          // Consumed before the first await: a resumed response carries a new call ID but the same spoken utterance, so the
+          // second slot must never reach the Windows app again, whatever the first one is doing or did.
+          const earlierWindowsRun = windowsStartedGroups.get(ownerGroup.id);
+          if (earlierWindowsRun) {
+            const maybeDone = earlierWindowsRun.state === 'in_flight' || earlierWindowsRun.uncertain;
+            sendFunctionCallOutputOnce(slot, {
+              ok: false,
+              status: 'already_executed',
+              doNotRetry: true,
+              ...(maybeDone ? { outcomeUnknown: true } : {}),
+              ...(earlierWindowsRun.status ? { earlierStatus: earlierWindowsRun.status } : {}),
+              message: maybeDone
+                ? 'Jarvis already sent that spoken Windows request and it may or may not have completed. Do not run it again; check Windows before trying again.'
+                : 'Jarvis already handled that spoken Windows request. Do not run it again; report the earlier result or ask Dan to repeat.',
+            });
+            continue;
+          }
+          const windowsRun: { state: 'in_flight' | 'settled'; uncertain: boolean; status?: string } = { state: 'in_flight', uncertain: false };
+          windowsStartedGroups.set(ownerGroup.id, windowsRun);
           const timingAttempt = windowsControlTiming.beginAttempt(ownerGroup.id, { quietShortened: false });
           emitToolState('started', call.callId);
           slot.dispatched = true;
           slot.effectSent = true;
+          maiCounters.dispatches += 1;
           try {
             const fastPath = await startWindowsVoiceFastPath(
               request,
@@ -1275,7 +1747,7 @@ function registerVoiceRoute(
               signal,
               {
                 mode: 'final',
-                turnId: call.callId,
+                turnId: ownerGroup.id,
                 turnLedger: app.windowsAppTurnLedger,
                 ...(timingAttempt ? { timingHooks: timingAttempt.hooks } : {}),
               },
@@ -1297,6 +1769,9 @@ function registerVoiceRoute(
             }, 'voice.fast_path_turn');
             // One-shot: report the actual Jev/Windows outcome back to GPT-Realtime 2.1 with NO automatic PI retry.
             const uncertainEffect = fastPath?.terminalStatus === 'unverified' || fastPath?.uncertainEffect === true;
+            windowsRun.state = 'settled';
+            windowsRun.uncertain = uncertainEffect;
+            windowsRun.status = fastPath?.terminalStatus ?? 'no_action';
             sendFunctionCallOutputOnce(slot, {
               ok: fastPath?.terminalStatus === 'completed',
               status: fastPath?.terminalStatus ?? 'no_action',
@@ -1317,49 +1792,120 @@ function registerVoiceRoute(
         }
 
         // VOICE_TOOL_ASK_JARVIS — direct PI path (zero Jev) using Dan's actual spoken words plus bounded preceding Voice context.
-        const startedAt = clock.now();
-        const proactivePromise = refreshProactiveContext();
-        void proactivePromise.catch(() => {});
-        const captureSignal = AbortSignal.any([signal, controller.signal]);
-        const iphoneCapture = !dispatchOrigin && iphoneVision
-          ? await iphoneVision.capture(ownerGroup.id, actualSpeech, captureSignal)
-          : undefined;
-        const windowsCapture = dispatchOrigin
-          ? await windowsVision.capture(sendClient, captureSignal, actualSpeech)
-          : undefined;
-        const visualContext = dispatchOrigin ? windowsCapture : iphoneCapture?.context;
-        const turnProactiveContext = await proactivePromise;
-        if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
-          return;
+        const piClaim = app.uiNavigation.claimTurnExecution(owner, ownerGroup.id, 'ask_jarvis');
+        if (!piClaim.allowed) {
+          sendFunctionCallOutputOnce(slot, {
+            ok: false,
+            status: 'refused_ambiguous',
+            message: `Skipped ask_jarvis because this turn is already owned by ${piClaim.existingOwner}.`,
+          });
+          continue;
         }
-        iphoneCapture?.commit();
-        const earlierAnswer = takeFastPathAnswer(owner, 'voice', message.sessionId);
-        const screenNote = dispatchOrigin ? app.workspaceCommands.windowsScreen(dispatchOrigin) : undefined;
-        const voiceConversationContext = formatVoiceConversationContext(ownerGroup.id);
-        slot.dispatched = true;
-        slot.effectSent = true;
-        const result = await piTurns.run({
-          ...(visualContext ? { visualContext } : {}),
-          text: actualSpeech,
-          messageId: message.id,
-          sessionId: message.sessionId,
-          delegationId: call.callId,
-          ...(ownerGroup.carPlay ? { voiceSurface: 'carplay' as const } : {}),
-          ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin } : {}),
-          ...(screenNote ? { windowsScreen: screenNote } : {}),
-          ...(earlierAnswer ? { fastPath: { note: earlierAnswer } } : {}),
-          ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
-          ...(voiceConversationContext ? { voiceConversationContext } : {}),
-          startedAt,
-        });
-        if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
-          return;
+        if (piStartedGroupIds.has(ownerGroup.id)) {
+          sendFunctionCallOutputOnce(slot, {
+            ok: false,
+            status: 'already_executed',
+            doNotRetry: true,
+            message: 'Jarvis already handled that spoken request. Do not run it again; report the earlier result or ask Dan to repeat.',
+          });
+          continue;
         }
-        sendFunctionCallOutputOnce(slot, {
-          ok: result.outcome === 'ok',
-          outcome: result.outcome,
-          answer: result.reply,
-        });
+        let uiNavigationContext: string | undefined;
+        let draftCommitToken: string | undefined;
+        let draftCommitSettled = false;
+        let piRunStarted = false;
+        const activeUiSession = getActiveUiNavSession();
+        if (activeUiSession) {
+          if (app.uiNavigation.shouldGateDraftSave(owner, uiNavSessionId, actualSpeech)) {
+            const prepared = app.uiNavigation.preparePiDraftSave(owner, uiNavSessionId, {
+              turnId: ownerGroup.id,
+              bindingToken: activeUiSession.bindingToken,
+            });
+            if (prepared.status !== 'ready_for_pi') {
+              app.uiNavigation.clearPinnedSnapshot(owner, ownerGroup.id);
+              sendFunctionCallOutputOnce(slot, {
+                ok: false,
+                outcome: prepared.status,
+                saved: false,
+                reason: prepared.reason,
+                message: prepared.message,
+                ...(prepared.status === 'duplicate_write_blocked' ? { doNotRetry: true } : {}),
+              });
+              continue;
+            }
+            draftCommitToken = prepared.commitToken;
+            uiNavigationContext = prepared.piContextNote;
+          } else {
+            uiNavigationContext = app.uiNavigation.buildPiUiContextNote(owner, uiNavSessionId);
+          }
+        }
+        // Consumed before the first await below, so a concurrent resumed response of the same utterance cannot start PI twice.
+        piStartedGroupIds.add(ownerGroup.id);
+        try {
+          const startedAt = clock.now();
+          const proactivePromise = refreshProactiveContext();
+          void proactivePromise.catch(() => {});
+          const captureSignal = AbortSignal.any([signal, controller.signal]);
+          const iphoneCapture = !dispatchOrigin && iphoneVision
+            ? await iphoneVision.capture(ownerGroup.id, actualSpeech, captureSignal)
+            : undefined;
+          const windowsCapture = dispatchOrigin
+            ? await windowsVision.capture(sendClient, captureSignal, actualSpeech)
+            : undefined;
+          const visualContext = dispatchOrigin ? windowsCapture : iphoneCapture?.context;
+          const turnProactiveContext = await proactivePromise;
+          if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
+            return;
+          }
+          iphoneCapture?.commit();
+          const earlierAnswer = takeFastPathAnswer(owner, 'voice', message.sessionId);
+          const screenNote = dispatchOrigin ? app.workspaceCommands.windowsScreen(dispatchOrigin) : undefined;
+          const voiceConversationContext = formatVoiceConversationContext(ownerGroup.id);
+          slot.dispatched = true;
+          slot.effectSent = true;
+          maiCounters.dispatches += 1;
+          piRunStarted = true;
+          const result = await piTurns.run({
+            ...(visualContext ? { visualContext } : {}),
+            text: actualSpeech,
+            messageId: message.id,
+            sessionId: message.sessionId,
+            delegationId: call.callId,
+            ...(ownerGroup.carPlay ? { voiceSurface: 'carplay' as const } : {}),
+            ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin } : {}),
+            ...(screenNote ? { windowsScreen: screenNote } : {}),
+            ...(uiNavigationContext ? { uiNavigationContext } : {}),
+            ...(earlierAnswer ? { fastPath: { note: earlierAnswer } } : {}),
+            ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
+            ...(voiceConversationContext ? { voiceConversationContext } : {}),
+            startedAt,
+          });
+          let draftCommitOutcome: 'committed' | 'not_saved' | 'uncertain' | 'failed_before_write' | undefined;
+          if (draftCommitToken) {
+            draftCommitSettled = true;
+            draftCommitOutcome = app.uiNavigation.settlePiDraftSaveFromReceipts(
+              draftCommitToken,
+              result.writeReceipts ?? [],
+              { turnCompleted: result.outcome === 'ok' },
+            );
+          }
+          if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
+            return;
+          }
+          sendFunctionCallOutputOnce(slot, {
+            ok: result.outcome === 'ok',
+            outcome: result.outcome,
+            answer: result.reply,
+            ...(draftCommitOutcome ? { draftCommitOutcome } : {}),
+            ...(draftCommitOutcome === 'uncertain' ? { uncertainEffect: true, doNotRetry: true } : {}),
+          });
+        } finally {
+          if (draftCommitToken && !draftCommitSettled) {
+            // Once PI has started, a write may have been dispatched, so an interrupted turn stays uncertain and is never retried blindly.
+            app.uiNavigation.settlePiDraftSave(draftCommitToken, piRunStarted ? 'uncertain' : 'failed_before_write');
+          }
+          app.uiNavigation.clearPinnedSnapshot(owner, ownerGroup.id);
+        }
       }
 
       scheduleSingleToolResume(batch, primaryCallId);
@@ -1368,6 +1914,27 @@ function registerVoiceRoute(
     const dispatchCompletedResponseToolCalls = (event: Record<string, unknown>): void => {
       const extracted = extractCompletedResponseFunctionCalls(event);
       if (extracted.status !== 'completed' || extracted.calls.length === 0) return;
+
+      // Reject cancelled, stale-epoch, or announcement responses BEFORE consuming queues or dispatching tools.
+      // Only a response the relay itself bound at response.created may execute. An unknown or unbound completion is rejected
+      // BEFORE any queue is consumed, so it can never take the next spoken utterance.
+      const existingBinding = extracted.responseId ? responseBindings.get(extracted.responseId) : undefined;
+      if (!existingBinding) {
+        log.warn({ responseId: extracted.responseId, language }, 'voice.unbound_response_tool_calls_rejected');
+        return;
+      }
+      if (existingBinding.cancelled || existingBinding.epoch !== bargeInEpoch || existingBinding.kind === 'announcement') {
+        log.info({
+          responseId: extracted.responseId,
+          bindingEpoch: existingBinding.epoch,
+          currentEpoch: bargeInEpoch,
+          cancelled: existingBinding.cancelled,
+          kind: existingBinding.kind,
+          language,
+        }, 'voice.stale_response_tool_calls_rejected');
+        return;
+      }
+
       const freshCalls = extracted.calls.filter(call => !handledToolCalls.has(call.callId));
       if (freshCalls.length === 0) return;
       if (handledToolCalls.size + freshCalls.length > MAX_TRANSCRIPTS_PER_SESSION) {
@@ -1376,9 +1943,9 @@ function registerVoiceRoute(
       }
       for (const call of freshCalls) handledToolCalls.add(call.callId);
 
-      const responseId = extracted.responseId ?? `resp_${randomUUID().replaceAll('-', '')}`;
-      const owner = (extracted.responseId ? responseOwnerById.get(extracted.responseId) : undefined)
-        ?? shiftNextUnansweredInput();
+      const responseId = extracted.responseId!;
+      const owner = existingBinding.owner;
+      const batchEpoch = existingBinding.epoch;
       if (!owner) {
         for (const call of freshCalls) {
           const orphanSlot: PendingToolCallSlot = { entry: call, dispatched: false, effectSent: false, settled: false };
@@ -1401,7 +1968,7 @@ function registerVoiceRoute(
       const batch: ActiveToolBatch = {
         responseId,
         owner,
-        epoch: bargeInEpoch,
+        epoch: batchEpoch,
         controller: batchController,
         slots: freshCalls.map(entry => ({ entry, dispatched: false, effectSent: false, settled: false })),
       };
@@ -1483,6 +2050,8 @@ function registerVoiceRoute(
             ...(windowsControlTimingEnabled ? { timingVersion: WINDOWS_VOICE_CONTROL_TIMING_VERSION } : {}),
             sessionId,
             audio: { format: 'pcm16le', sampleRate: VOICE_SAMPLE_RATE, channels: 1 },
+            voiceScope: resolvedVoiceSettings.scope,
+            voiceSettings: resolvedVoiceSettings.effective,
           });
           refreshActivity('microphone_active');
           if (sessionId && statusAnnouncer) {
@@ -1492,7 +2061,10 @@ function registerVoiceRoute(
             );
           }
           const flushedStatus = statusAnnouncer?.flush() ?? false;
-          if (flushedStatus || statusAnnouncer?.hasPending()) {
+          if (maiTranscriptionFailedOnce && !maiUnavailableNoticeSent && !flushedStatus) {
+            startupGreeting.cancel();
+            announceMaiUnavailable();
+          } else if (flushedStatus || statusAnnouncer?.hasPending()) {
             startupGreeting.cancel();
           } else {
             startupGreeting.onSessionStarted(sessionId);
@@ -1511,39 +2083,67 @@ function registerVoiceRoute(
       }
 
       if (type === 'input_audio_buffer.speech_started') {
-        bargeInEpoch += 1;
-        startupGreeting.cancelPendingSend();
-        clearPendingAnnouncementWait();
-        pendingAnnouncementSource = null;
-        pendingResponseCreates.length = 0;
-        pendingToolResponseCallId = null;
-        pendingToolResumeOwner = undefined;
-        const interruptedTool = activeToolBatch !== undefined || piBusy;
-        if (activeToolBatch) {
-          const batch = activeToolBatch;
-          activeToolBatch = undefined;
-          windowsControlTiming.supersedeActive();
-          piTurns.cancel();
-          settleSupersededToolBatch(batch);
-        } else if (piBusy) {
-          piTurns.cancel();
-        }
-        const interruptedOutput = activeOutput !== undefined;
-        if (activeOutput) finishOutputGroup(activeOutput, 'cancelled');
-        if (activeResponseId && responseCancelSentForId !== activeResponseId) {
-          responseCancelSentForId = activeResponseId;
-          sendUpstream({ type: 'response.cancel' });
-        }
-        if (interruptedOutput || activeResponseId || interruptedTool) {
-          publishActivity('interrupted', 'speech_started');
+        const allowInterrupt = canInterruptActiveResponse();
+        if (allowInterrupt) {
+          for (const binding of responseBindings.values()) {
+            binding.cancelled = true;
+          }
+          if (activeResponseId) markResponseCancelled(activeResponseId);
+          bargeInEpoch += 1;
+          // Discard pre-barge-in unanswered turns so a late or next response cannot bind an interrupted turn.
+          while (unansweredInputQueue.length > 0 && unansweredInputQueue[0]!.createdEpoch < bargeInEpoch) {
+            const stale = unansweredInputQueue.shift()!;
+            stale.boundToResponse = true;
+          }
+          startupGreeting.cancelPendingSend();
+          clearPendingAnnouncementWait();
+          pendingAnnouncementSource = null;
+          pendingResponseCreates.length = 0;
+          pendingToolResponseCallId = null;
+          pendingToolResumeOwner = undefined;
+          pendingToolResumeEpoch = undefined;
+          const interruptedTool = activeToolBatch !== undefined || piBusy;
+          if (activeToolBatch) {
+            const batch = activeToolBatch;
+            activeToolBatch = undefined;
+            windowsControlTiming.supersedeActive();
+            piTurns.cancel();
+            settleSupersededToolBatch(batch);
+          } else if (piBusy) {
+            piTurns.cancel();
+          }
+          const interruptedOutput = activeOutput !== undefined;
+          if (activeOutput) finishOutputGroup(activeOutput, 'cancelled');
+          if (activeResponseId && responseCancelSentForId !== activeResponseId) {
+            responseCancelSentForId = activeResponseId;
+            sendUpstream({ type: 'response.cancel' });
+          }
+          if (interruptedOutput || activeResponseId || interruptedTool) {
+            publishActivity('interrupted', 'speech_started');
+          }
+        } else {
+          startupGreeting.cancelPendingSend();
+          if (!hasInFlightAssistantWork()) {
+            clearPendingAnnouncementWait();
+            pendingAnnouncementSource = null;
+          }
         }
         const itemId = typeof event.item_id === 'string' && VALID_ITEM_PATTERN.test(event.item_id)
           ? event.item_id : undefined;
         if (currentInput && !currentInput.committed && !currentInput.providerItemId &&
             !currentInput.transcriptionFinalized && !currentInput.boundToResponse) {
+          currentInput.createdEpoch = bargeInEpoch;
           if (itemId) bindProviderItemId(currentInput, itemId);
         } else {
           newInputGroup(itemId);
+        }
+        if (getActiveUiNavSession()) {
+          if (allowInterrupt) {
+            app.uiNavigation.cancelPendingForSession(ownerObjectId, uiNavSessionId, 'barge_in');
+          }
+          if (currentInput) {
+            app.uiNavigation.pinUtteranceSnapshot(ownerObjectId, uiNavSessionId, currentInput.id);
+          }
         }
         limits.touch();
         refreshActivity('speech_started');
@@ -1564,12 +2164,36 @@ function registerVoiceRoute(
         const responseId = extractResponseId(event) ?? `resp_${randomUUID().replaceAll('-', '')}`;
         activeResponseId = responseId;
         responseCancelSentForId = undefined;
-        if (pendingToolResumeOwner) {
-          responseOwnerById.set(responseId, pendingToolResumeOwner);
-          pendingToolResumeOwner = undefined;
-        } else if (pendingAnnouncementSource === null) {
-          const owner = shiftNextUnansweredInput();
-          if (owner) responseOwnerById.set(responseId, owner);
+        if (!responseBindings.has(responseId)) {
+          if (pendingToolResumeOwner) {
+            const resumeOwner = pendingToolResumeOwner;
+            const resumeEpoch = pendingToolResumeEpoch ?? bargeInEpoch;
+            pendingToolResumeOwner = undefined;
+            pendingToolResumeEpoch = undefined;
+            recordResponseBinding({
+              responseId,
+              owner: resumeOwner,
+              epoch: resumeEpoch,
+              kind: 'tool_resume',
+              cancelled: resumeEpoch !== bargeInEpoch,
+            });
+          } else if (pendingAnnouncementSource !== null) {
+            recordResponseBinding({
+              responseId,
+              epoch: bargeInEpoch,
+              kind: 'announcement',
+              cancelled: false,
+            });
+          } else {
+            const owner = shiftNextUnansweredInput(bargeInEpoch);
+            recordResponseBinding({
+              responseId,
+              ...(owner ? { owner } : {}),
+              epoch: bargeInEpoch,
+              kind: 'owner_turn',
+              cancelled: false,
+            });
+          }
         }
         return;
       }
@@ -1660,7 +2284,9 @@ function registerVoiceRoute(
 
       if (type === 'response.cancelled') {
         const responseId = extractResponseId(event);
+        if (responseId) markResponseCancelled(responseId);
         if (!responseId || responseId === activeResponseId) {
+          if (activeResponseId) markResponseCancelled(activeResponseId);
           activeResponseId = undefined;
           responseCancelSentForId = undefined;
         }
@@ -1690,13 +2316,20 @@ function registerVoiceRoute(
         const doneResponseId = extractResponseId(event);
         const status = responseObj?.status;
         const terminal: 'completed' | 'cancelled' = status === 'completed' ? 'completed' : 'cancelled';
+        if (doneResponseId && terminal !== 'completed') {
+          markResponseCancelled(doneResponseId);
+        }
+        const doneBinding = doneResponseId ? responseBindings.get(doneResponseId) : undefined;
+        const staleOrCancelledDone = Boolean(
+          doneBinding && (doneBinding.cancelled || doneBinding.epoch !== bargeInEpoch),
+        );
         if (!doneResponseId || doneResponseId === activeResponseId) {
           activeResponseId = undefined;
           responseCancelSentForId = undefined;
         }
         if (activeOutput && (!doneResponseId || !activeOutput.providerResponseId || activeOutput.providerResponseId === doneResponseId)) {
-          finishOutputGroup(activeOutput, terminal);
-          if (terminal === 'completed') {
+          finishOutputGroup(activeOutput, staleOrCancelledDone ? 'cancelled' : terminal);
+          if (terminal === 'completed' && !staleOrCancelledDone) {
             app.systemStatusReader.recordEvidence('foundry.voice', {
               status: 'ok',
               checkedAt: new Date().toISOString(),
@@ -1711,7 +2344,6 @@ function registerVoiceRoute(
           }
         }
         dispatchCompletedResponseToolCalls(event);
-        if (doneResponseId) responseOwnerById.delete(doneResponseId);
         flushNextResponseCreate();
         return;
       }
@@ -1757,6 +2389,8 @@ function registerVoiceRoute(
       if (terminalTeardownStarted) return;
       terminalTeardownStarted = true;
       recordMaiAudioUsage();
+      // The closing totals, so an early startup failure does not leave its all-zero counters as the only record.
+      if (maiTranscription) log.info(maiDiagnosticFields(), 'voice.mai_session_summary');
       maiTranscription?.close(effect.reason);
       clearTimeout(endTimer);
       endTimer = undefined;
@@ -1764,8 +2398,14 @@ function registerVoiceRoute(
       pendingResponseCreates.length = 0;
       pendingToolResponseCallId = null;
       pendingToolResumeOwner = undefined;
+      pendingToolResumeEpoch = undefined;
       activeToolBatch?.controller.abort();
       activeToolBatch = undefined;
+      uiNavBindingToken = undefined;
+      uiNavDeviceInstanceId = undefined;
+      detachUiNavConnection?.();
+      detachUiNavConnection = undefined;
+      app.uiNavigation.unregisterSession(ownerObjectId, uiNavSessionId, 'disconnected');
       piTurns.cancel();
       finishRunningTools();
       startupGreeting.cancelPendingSend();
@@ -1968,6 +2608,7 @@ function registerVoiceRoute(
         receiveWindowsContext(event);
         return;
       }
+      if (receiveUiNavigationClientEvent(event)) return;
       if (windowsVision.receive(event)) return;
       if (!windowsOrigin && iphoneVision?.receive(event)) return;
       if (event.type === 'jarvis.camera.state' && event.on === true ||
@@ -2056,11 +2697,14 @@ function registerVoiceRoute(
           });
         }
         void refreshProactiveContext();
-        const [, token] = await Promise.all([
+        const [, token, loadedVoiceSettings] = await Promise.all([
           sessionReady,
           diagnostics.bound('credential', TOKEN_TIMEOUT_MS, () => credential(getToken, controller.signal)),
+          readEffectiveVoiceSettings(app.settingsStore, voiceScope, startupGreetingEnabled),
         ]);
         if (controller.signal.aborted || browser.readyState !== WebSocket.OPEN) return;
+        resolvedVoiceSettings = loadedVoiceSettings;
+        startupGreeting = createStartupGreetingController(resolvedVoiceSettings.effective.startupGreetingEnabled);
         diagnostics.stage('credential_loaded');
         diagnostics.stage('upstream_connecting');
         const socket = connect(token, controller.signal);
@@ -2107,8 +2751,9 @@ export function createVoiceRelayModule(options: VoiceRelayOptions): BackendModul
       });
       credentialCache.warm();
       const transcriptionCredentialCache = options.connectTranscription
-        ? createVoiceCredentialCache(options.getToken, MAI_TRANSCRIPTION_SCOPE, (error) => {
-          app.log.warn({ failure: safeFailure(error) }, 'voice.mai_credential_refresh_failed');
+        ? createVoiceCredentialCache(options.getToken, MAI_TRANSCRIPTION_SCOPE, () => {
+          // The provider's error text is never logged; the position and cause are enough to find the failing hop.
+          app.log.warn({ stage: 'token', cause: 'mai_token_unavailable' }, 'voice.mai_credential_refresh_failed');
         })
         : undefined;
       transcriptionCredentialCache?.warm();

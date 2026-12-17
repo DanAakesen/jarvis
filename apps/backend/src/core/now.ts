@@ -337,7 +337,28 @@ data: ${JSON.stringify(frame.data)}
 `);
         return true;
       }) : undefined;
-    closeWorkspace = () => { detachBrowser?.(); detachPc?.(); workspaceConnection.close(); };
+    // Bind contextual Jarvis UI navigation strictly to this authenticated SSE stream's server-issued
+    // `workspaceConnection.sessionId` (and optional owner session). Clients negotiate capabilities
+    // against this live `sessionId`, receive a fresh `bindingToken`, and teardown revokes everything.
+    const detachUiNavigation = app.uiNavigation.registerStreamConnection(
+      principal.objectId,
+      workspaceConnection.sessionId,
+      (frame) => {
+        if (closed || response.destroyed || response.writableEnded || response.writableLength > 512 * 1024) return false;
+        const sseEvent = frame.kind === 'command'
+          ? { event: 'ui-navigation-command' as const, data: frame.command }
+          : { event: 'ui-navigation-cancel' as const, data: frame.cancel };
+        if (!isNowSseEvent(sseEvent, viewValidation)) return false;
+        return writeSseEvent(response, sseEvent);
+      },
+      request.ownerSession?.id,
+    );
+    closeWorkspace = () => {
+      detachUiNavigation();
+      detachBrowser?.();
+      detachPc?.();
+      workspaceConnection.close();
+    };
     const trustedBlobHost = viewValidation.trustedBlobHost;
     const ready: Extract<NowSseEvent, { event: 'workspace-ready' }>['data'] = {
       sessionId: workspaceConnection.sessionId,

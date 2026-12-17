@@ -151,6 +151,10 @@ export interface VaultGraphData {
 
 /** Mean note embeddings of related notes typically score 0.4-0.6; 0.35 keeps real neighbours only. */
 export const vaultSimilarityThreshold = 0.35;
+export const MAX_VAULT_PATH_SEARCH_LIMIT = 40;
+export const MAX_VAULT_PATH_SEARCH_OFFSET = 1_000;
+/** The index accepts at most this many chunks per note, so a complete path read never needs more. */
+export const MAX_VAULT_NOTE_CHUNKS = 512;
 
 export interface VaultIndexStore {
   initialize(): Promise<void>;
@@ -184,7 +188,7 @@ export interface VaultIndexStore {
   searchByVector(embedding: readonly number[], embeddingModel: string, limit: number, signal: AbortSignal): Promise<VaultSearchHit[]>;
   searchByTerms(terms: readonly string[], limit: number, signal: AbortSignal): Promise<VaultSearchHit[]>;
   /** Exact-path lookup over indexed chunks for standing owner context such as p0.md. */
-  searchByPath?(path: string, limit: number, signal: AbortSignal): Promise<VaultSearchHit[]>;
+  searchByPath?(path: string, limit: number, signal: AbortSignal, offset?: number): Promise<VaultSearchHit[]>;
 }
 
 export class VectorSearchUnavailableError extends Error {
@@ -983,7 +987,7 @@ export function createVaultIndexStore(pool: sql.ConnectionPool): VaultIndexStore
 
     async replaceFile(path, blobSha, title, chunks, links, signal, options) {
       ensureInitialized();
-      if (!/^[\da-f]{40}$/u.test(blobSha) || !title || title.length > 200 || chunks.length > 512 || links.length > 512) {
+      if (!/^[\da-f]{40}$/u.test(blobSha) || !title || title.length > 200 || chunks.length > MAX_VAULT_NOTE_CHUNKS || links.length > 512) {
         throw new TypeError('Vault index entry is invalid');
       }
       if (chunks.some(({ embedding, embeddingModel }) =>
@@ -1290,20 +1294,27 @@ export function createVaultIndexStore(pool: sql.ConnectionPool): VaultIndexStore
       return result.recordset.map((hit) => ({ ...hit, score: Number(hit.score) }));
     },
 
-    async searchByPath(path, limit, signal) {
+    async searchByPath(path, limit, signal, offset = 0) {
       ensureInitialized();
-      if (!path || path.length > 1024 || !Number.isInteger(limit) || limit < 1 || limit > 20) {
+      if (
+        !path || path.length > 1024 ||
+        !Number.isInteger(limit) || limit < 1 || limit > MAX_VAULT_PATH_SEARCH_LIMIT ||
+        !Number.isInteger(offset) || offset < 0 || offset > MAX_VAULT_PATH_SEARCH_OFFSET
+      ) {
         throw new RangeError('Vault path search bounds are invalid');
       }
       const request = databaseReadRequest(pool)
         .input('pathHash', sql.VarBinary(32), pathHash(path))
+        .input('offset', sql.Int, offset)
         .input('take', sql.Int, limit);
       const result = await execute(request, signal, () => request.query<{
         path: string; heading: string; content: string;
-      }>(`SELECT TOP (@take) chunks.path, chunks.heading, chunks.content
+      }>(`SELECT chunks.path, chunks.heading, chunks.content
         FROM dbo.vault_notes AS notes JOIN dbo.vault_chunks AS chunks
           ON chunks.path_hash=notes.path_hash AND chunks.blob_sha=notes.blob_sha
-        WHERE notes.path_hash=@pathHash ORDER BY chunks.chunk_index;`));
+        WHERE notes.path_hash=@pathHash
+        ORDER BY chunks.chunk_index
+        OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY;`));
       return result.recordset;
     },
   };

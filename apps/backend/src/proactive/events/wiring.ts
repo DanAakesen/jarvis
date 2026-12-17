@@ -64,7 +64,7 @@ export interface EventPathOptions {
 
 export interface EventPath {
   sink: ProactiveEventSink;
-  /** Only the old pipeline records outreach. */
+  /** Persists proactive outreach records and feedback ratings for /proactive/outreach. */
   outreach?: OutreachStore | undefined;
   tick(signal: AbortSignal): Promise<unknown>;
   start(): Promise<void>;
@@ -83,7 +83,8 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
   if (!options.enabled && !options.brain) return undefined;
   const queue = options.pool
     ? createProactiveEventStore(options.pool, options.ownerObjectId) : createMemoryEventQueueStore();
-  let outreach: OutreachStore | undefined;
+  const outreach: OutreachStore = options.pool
+    ? createProactiveOutreachStore(options.pool, options.ownerObjectId) : createMemoryOutreachStore();
   let pipeline: EventConsumer;
   if (options.brain) {
     pipeline = options.brain(queue);
@@ -93,8 +94,6 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
       return undefined;
     }
     const getToken = options.getCredentialToken;
-    outreach = options.pool
-      ? createProactiveOutreachStore(options.pool, options.ownerObjectId) : createMemoryOutreachStore();
     const channels: OutreachChannel[] = [
       ...(options.nowCardFeed ? [createNowCardChannel(options.nowCardFeed)] : []),
       ...(options.systemPushSender ? [createPushChannel(options.systemPushSender)] : []),
@@ -179,7 +178,7 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
   });
   return {
     sink, outreach, runScheduled: pipeline.runScheduled, deferScheduledSlot: pipeline.deferScheduledSlot,
-    explain: (query) => explainEvents(queue, options.store.priorities, query, options.now()),
+    explain: async (query) => explainEvents(queue, options.store.priorities, query, options.now(), (await options.store.settings.read()).schedule),
     tick: async (signal) => {
       if (closeRepositoryEventsDue) await closeRepositoryEvents();
       try {

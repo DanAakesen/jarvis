@@ -207,9 +207,24 @@ export function bridgePhoneMedia({
         const finalText = transcript.trim() ? transcript : turn.text;
         saveTranscript('dan', turn.itemId, finalText);
       },
-      onFailed: ({ reason, pendingTurns }) => {
+      onFailed: ({ reason, pendingTurns, diagnostics }) => {
         recordMaiAudioUsage();
-        request.log.warn({ failure: reason }, 'phone.mai_transcription_failed');
+        request.log.warn({
+          stage: diagnostics.stage,
+          cause: reason,
+          ...(diagnostics.httpStatus !== undefined ? { httpStatus: diagnostics.httpStatus } : {}),
+          ...(diagnostics.closeCode !== undefined ? { closeCode: diagnostics.closeCode } : {}),
+          attempts: diagnostics.attempts,
+          elapsedMs: diagnostics.elapsedMs,
+          sessionCreated: diagnostics.sessionCreated,
+          sessionUpdated: diagnostics.sessionUpdated,
+          audioSent: diagnostics.audioSent,
+          retryable: diagnostics.retryable,
+          appendsSent: diagnostics.appendsSent,
+          commitsSent: diagnostics.commitsSent,
+          finalsReceived: diagnostics.finalsReceived,
+          finalsUnmatched: diagnostics.finalsUnmatched,
+        }, 'phone.mai_transcription_failed');
         for (const turn of pendingTurns) {
           turn.failed = true;
           openInputTurns.delete(turn);

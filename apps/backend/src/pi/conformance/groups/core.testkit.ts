@@ -17,7 +17,7 @@ import {
   attachmentIds, attachmentVisionFake, createAttachmentsFake, createBackgroundJobFake, createCodexRenewalFake,
   createContainerAppScalerFake, createConversationSummaryFake, createCredentialStatusFake, createLogAnalyticsFetch, createModelCatalogueFake,
   createModelDeploymentFake, createNotesFolderOrderFake, createNowFeedFake, createOwnerInteractionsFake, createPhoneSessionFake,
-  createSettingsFake, createSystemStatusFake, createTaskStatusNotificationFake, createUsageFake, createWebhookDeliveryFake,
+  createSettingsFake, createSystemStatusFake, createTaskStatusNotificationFake, createUiNavigationFake, createUsageFake, createWebhookDeliveryFake,
   createWorkspaceTabFake, installConversationSearch, seededJobIds, startRunningJobs, systemSmokeProbesFake, tabWindows,
 } from './core-stubs.testkit.js';
 
@@ -53,6 +53,7 @@ export const coreGroup: GroupFactory = (context) => {
   const credentialStatusStore = createCredentialStatusFake();
   const scaler = createContainerAppScalerFake();
   const workspaceCommands = createWorkspaceTabFake(context);
+  const uiNavigation = createUiNavigationFake(context);
   const logsConfig = loadBackendLogsConfig({
     JARVIS_BACKEND_LOGS_ENABLED: 'true',
     JARVIS_BACKEND_LOGS_WORKSPACE_ID: '00000000-0000-4000-8000-000000000001',
@@ -155,6 +156,14 @@ export const coreGroup: GroupFactory = (context) => {
     ],
     control_windows: [
       { label: 'refuse unbound non-Windows turn fail-closed', arguments: { request: 'Open settings' }, expect: 'refused' },
+    ],
+    navigate_jarvis_ui: [
+      {
+        label: 'navigate bound foreground Jarvis app to Health',
+        arguments: { request: 'Open Health' },
+        turn: 'ui_navigation',
+        check: (result) => expectFields(result, { ok: true, outcome: 'applied', action: 'navigate', route: 'health', saved: false }),
+      },
     ],
     workspace_command: [
       { label: 'navigate to a settings section', arguments: { commandId: 'nav-settings', operation: 'navigate', page: 'settings', section: 'appearance' } },
@@ -286,6 +295,7 @@ export const coreGroup: GroupFactory = (context) => {
         },
       },
       workspaceCommands,
+      uiNavigation,
       systemStatusReader: createSystemStatusFake(),
       systemSmokeProbes: systemSmokeProbesFake as Partial<Record<SystemSmokeCheckId, SystemStatusProbe>>,
       phoneSessionStore: createPhoneSessionFake(),

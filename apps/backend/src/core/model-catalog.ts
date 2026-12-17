@@ -118,10 +118,12 @@ export function inferDiscoveryCapabilities(
 
   const decisionModelName = /^microsoft-decision(?:[.-]|$)/u.test(key);
   const decisionRawCapability = hasRawEnabled(['decision']);
-  if (decisionModelName || decisionRawCapability) {
+  if (decisionModelName || (decisionRawCapability && isMicrosoftFormat(format))) {
     // Dedicated Microsoft Decision capability: honor exact Microsoft format and never classify as chat/voice.
     return isMicrosoftFormat(format) ? ['decision'] : [];
   }
+  // A non-Microsoft deployment (for example OpenAI gpt-6-luna) can list `decision: true` next to chat,
+  // Responses and agent flags; the flag is not exclusive there, so the remaining capabilities apply.
 
   const capabilities = new Set<DeploymentDiscoveryCapability>();
   if (/^gpt-[56](?:[.-]|$)/u.test(key)) {
@@ -320,6 +322,7 @@ export async function readCatalogueWithCodex(
     codex
       ? codex.read(options).catch((): CodexCatalogueReadResult => ({
           reason: 'Published Codex runner model catalogue is unavailable.',
+          reasonCode: 'unavailable',
         }))
       : Promise.resolve(undefined),
   ]);
@@ -328,6 +331,7 @@ export async function readCatalogueWithCodex(
     ...armCatalogue,
     ...(codexResult.codex ? { codex: codexResult.codex } : {}),
     ...(codexResult.reason ? { codexReason: codexResult.reason } : {}),
+    ...(!codexResult.codex && codexResult.reasonCode ? { codexReasonCode: codexResult.reasonCode } : {}),
   };
 }
 

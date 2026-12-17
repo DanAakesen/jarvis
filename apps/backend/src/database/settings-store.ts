@@ -1,7 +1,26 @@
 import sql from 'mssql';
 import { defaultTiboResetWatch, normalizeXWatches } from '@jarvis/contracts';
 import { databaseReadRequest } from './wake-retry.js';
-import { appearanceStoreKeys, flattenSettings, settingsStoreKeys, xWatchlistStoreKey, XWatchlistConflict, type ProfileChange, type SettingsPatch, type SettingsStore } from '../core/settings.js';
+import { appearanceStoreKeys, flattenSettings, settingsStoreKeys, xWatchlistStoreKey, InternalSettingConflict, XWatchlistConflict, type ProfileChange, type SettingsPatch, type SettingsStore } from '../core/settings.js';
+
+async function readInternalForUpdate(transaction: sql.Transaction, key: string): Promise<string | undefined> {
+  const result = await transaction.request().input('key', sql.NVarChar(128), key).query<{ value: string }>(
+    `SELECT value FROM dbo.settings WITH (UPDLOCK,HOLDLOCK) WHERE scope=N'global' AND [key]=@key;`,
+  );
+  return result.recordset[0]?.value;
+}
+
+async function mergeInternal(transaction: sql.Transaction, key: string, value: string): Promise<void> {
+  await transaction.request()
+    .input('scope', sql.NVarChar(64), 'global')
+    .input('key', sql.NVarChar(128), key)
+    .input('value', sql.NVarChar(sql.MAX), value)
+    .query(`MERGE dbo.settings WITH (HOLDLOCK) AS target
+      USING (SELECT @scope AS scope, @key AS [key], @value AS value) AS source
+      ON target.scope = source.scope AND target.[key] = source.[key]
+      WHEN MATCHED THEN UPDATE SET value = source.value, updated_at = SYSUTCDATETIME()
+      WHEN NOT MATCHED THEN INSERT (scope, [key], value) VALUES (source.scope, source.[key], source.value);`);
+}
 
 export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
   return {
@@ -32,6 +51,23 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
           ON target.scope = source.scope AND target.[key] = source.[key]
           WHEN MATCHED THEN UPDATE SET value = source.value, updated_at = SYSUTCDATETIME()
           WHEN NOT MATCHED THEN INSERT (scope, [key], value) VALUES (source.scope, source.[key], source.value);`);
+    },
+    async compareAndWriteInternal(key, expected, value) {
+      const transaction = new sql.Transaction(pool);
+      try {
+        await transaction.begin();
+        const current = await readInternalForUpdate(transaction, key);
+        if (current !== expected) {
+          await transaction.rollback();
+          return { ok: false, current };
+        }
+        await mergeInternal(transaction, key, value);
+        await transaction.commit();
+        return { ok: true };
+      } catch (error) {
+        try { await transaction.rollback(); } catch { /* The transaction may already be closed. */ }
+        throw error;
+      }
     },
     async readXUsage(month) {
       const result = await databaseReadRequest(pool).input('start', sql.Char(10), month + '-01')
@@ -69,16 +105,22 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
         sourceMessageIds: (JSON.parse(row.source_message_ids_json) as { id: string }[]).map(({ id }) => id),
         changedAt: row.changed_at.toISOString() }));
     },
-    async write(settings: SettingsPatch, initializeAppearance, expectedXWatches, profileChange: ProfileChange = { changedBy: 'owner' }) {
+    async write(settings: SettingsPatch, initializeAppearance, expectedXWatches, profileChange: ProfileChange = { changedBy: 'owner' }, internalWrites = []) {
       const updates = flattenSettings(settings);
       const explicit = new Set(updates.map(entry => entry.key));
       const initial = initializeAppearance ? flattenSettings({ appearance: initializeAppearance }).filter(entry => !explicit.has(entry.key)) : [];
       const entries = [...updates, ...initial].sort((a, b) => a.key.localeCompare(b.key));
-      if (entries.length === 0) return;
+      if (entries.length === 0 && internalWrites.length === 0) return;
 
       const transaction = new sql.Transaction(pool);
       try {
         await transaction.begin();
+        for (const internal of internalWrites) {
+          if (internal.expected !== undefined &&
+              (await readInternalForUpdate(transaction, internal.key)) !== (internal.expected ?? undefined)) {
+            throw new InternalSettingConflict(internal.key);
+          }
+        }
         if (expectedXWatches) {
           const result = await transaction.request().input('key', sql.NVarChar(128), xWatchlistStoreKey).query<{ value: string }>(
             `SELECT value FROM dbo.settings WITH (UPDLOCK,HOLDLOCK)
@@ -139,10 +181,11 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
               WHEN MATCHED AND @overwrite = 1 THEN UPDATE SET value = source.value, updated_at = SYSUTCDATETIME()
               WHEN NOT MATCHED THEN INSERT (scope, [key], value) VALUES (source.scope, source.[key], source.value);`);
         }
+        for (const internal of internalWrites) await mergeInternal(transaction, internal.key, internal.value);
         await transaction.commit();
       } catch (error) {
         try { await transaction.rollback(); } catch { /* Preserve the sanitized store error. */ }
-        if (error instanceof XWatchlistConflict) throw error;
+        if (error instanceof XWatchlistConflict || error instanceof InternalSettingConflict) throw error;
         throw new Error('Settings could not be saved', { cause: error });
       }
     },

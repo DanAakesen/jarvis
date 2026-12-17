@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { voiceCapabilityInstructions } from '../core/capability-instructions.js';
+import { carPlayVoiceNote, voiceChannelNote } from '../pi/prompt.js';
 import {
   buildMaiTranscriptionSessionUpdate,
   buildRealtimeInstructions,
@@ -22,6 +24,7 @@ import {
   VOICE_SAMPLE_RATE,
   VOICE_TOOL_ASK_JARVIS,
   VOICE_TOOL_CONTROL_WINDOWS,
+  VOICE_TOOL_NAVIGATE_JARVIS_UI,
   VoiceTerminationStateMachine,
   type VoiceTerminationEvent,
 } from './realtime-protocol.js';
@@ -110,6 +113,94 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
       VOICE_TOOL_CONTROL_WINDOWS,
     ]);
     expect(buildRealtimeTools({ windowsControlAvailable: true, phoneMode: true })).toEqual([]);
+  });
+
+  it('allows authorized owner private topics aloud across Windows, iPhone, CarPlay, and proactive follow-ups while keeping CarPlay brevity and credential redaction (#2611)', () => {
+    const windowsInstructions = buildRealtimeInstructions({
+      language: 'en',
+      windowsControlAvailable: true,
+      carPlay: false,
+      proactiveContext: 'Totalkredit sent a new realkredit refinancing offer and clinic blood test results are in.',
+    });
+    expect(windowsInstructions).toContain('authorized personal notes, priorities, mail, health and financial matters are eligible aloud');
+    expect(windowsInstructions).toContain('existing priority rather than a live finding');
+    expect(windowsInstructions).toContain('never recite credentials, tokens, passwords, or OTP/verification codes aloud');
+    expect(windowsInstructions).toContain('Totalkredit sent a new realkredit refinancing offer');
+    expect(windowsInstructions).not.toContain('sensitive identifiers');
+
+    const iphoneCarPlayInstructions = buildRealtimeInstructions({
+      language: 'da',
+      windowsControlAvailable: false,
+      carPlay: true,
+      proactiveContext: 'Blodprøvesvar fra lægen er klar.',
+    });
+    expect(iphoneCarPlayInstructions).toContain('CarPlay mode is active: keep answers extra brief and driving-safe');
+    expect(iphoneCarPlayInstructions).toContain('keep replies extra brief and driving-safe');
+    expect(iphoneCarPlayInstructions).toContain('authorized owner notes, priorities, mail, health and financial matters are eligible aloud');
+    expect(iphoneCarPlayInstructions).not.toContain('sensitive identifiers');
+  });
+
+  it('scopes navigate_jarvis_ui Realtime instructions and tool schema by negotiated fill_draft, undo_draft, and allowlisted editable fields', () => {
+    const navOnlyInstructions = buildRealtimeInstructions({
+      language: 'en',
+      uiNavigationAvailable: true,
+      uiNavigationCapabilities: {
+        supportsFillDraft: false,
+        supportsUndoDraft: false,
+        supportedEditableFields: [],
+      },
+    });
+    expect(navOnlyInstructions).toContain(VOICE_TOOL_NAVIGATE_JARVIS_UI);
+    expect(navOnlyInstructions).not.toContain('stage-only local draft filling');
+    expect(navOnlyInstructions).not.toContain('explicit local draft undo');
+
+    const navOnlyTools = buildRealtimeTools({
+      uiNavigationAvailable: true,
+      uiNavigationCapabilities: {
+        supportsFillDraft: false,
+        supportsUndoDraft: false,
+        supportedEditableFields: [],
+      },
+    });
+    const navOnlyTool = navOnlyTools.find((t) => t.name === VOICE_TOOL_NAVIGATE_JARVIS_UI) as {
+      description: string;
+      parameters: { required?: string[]; properties: { request?: { type?: string } } };
+    };
+    expect(navOnlyTool.description).not.toContain('stage-only local draft fill');
+    expect(navOnlyTool.description).toContain('Never use for data questions, "save that", persistent writes, or real actions.');
+    expect(navOnlyTool.parameters.required).toEqual(['request']);
+
+    const draftInstructions = buildRealtimeInstructions({
+      language: 'en',
+      uiNavigationAvailable: true,
+      uiNavigationCapabilities: {
+        supportsFillDraft: true,
+        supportsUndoDraft: true,
+        supportedEditableFields: ['priority_text', 'note_body'],
+      },
+    });
+    expect(draftInstructions).toContain('stage-only local draft filling for allowlisted editable fields (priority_text, note_body)');
+    expect(draftInstructions).toContain('explicit local draft undo');
+    expect(draftInstructions).toContain('staged locally, not saved');
+    expect(draftInstructions).toContain('save that');
+    expect(draftInstructions).toContain(VOICE_TOOL_ASK_JARVIS);
+
+    const draftTools = buildRealtimeTools({
+      uiNavigationAvailable: true,
+      uiNavigationCapabilities: {
+        supportsFillDraft: true,
+        supportsUndoDraft: true,
+        supportedEditableFields: ['priority_text', 'note_body'],
+      },
+    });
+    const draftTool = draftTools.find((t) => t.name === VOICE_TOOL_NAVIGATE_JARVIS_UI) as {
+      description: string;
+      parameters: { required?: string[]; properties: { request?: { type?: string } } };
+    };
+    expect(draftTool.description).toContain('stage-only local draft fill (priority_text, note_body)/undo without saving');
+    expect(draftTool.description).toContain('Never use for data questions, "save that", persistent writes, or real actions.');
+    const askTool = draftTools.find((t) => t.name === VOICE_TOOL_ASK_JARVIS) as { description: string };
+    expect(askTool.description).toContain('saving a reviewed local draft ("save that")');
   });
 
   it('builds spoken announcement response.create without manufacturing owner instructions', () => {
@@ -254,6 +345,50 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
     expect(mutable.type).toBe('session.update');
     expect(mutable.session).not.toHaveProperty('audio');
     expect(mutable.session).not.toHaveProperty('output_modalities');
+
+    const customized = buildRealtimeSessionUpdate({
+      language: 'en',
+      voiceSettings: {
+        voice: 'cedar',
+        speed: 1.25,
+        turnDetectionEagerness: 'low',
+        noiseReduction: 'off',
+        interruptResponse: false,
+      },
+    }) as {
+      session: {
+        audio: {
+          input: { noise_reduction: unknown; turn_detection: Record<string, unknown>; format: Record<string, unknown> };
+          output: Record<string, unknown>;
+        };
+      };
+    };
+    expect(customized.session.audio.input).toEqual({
+      format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE },
+      noise_reduction: null,
+      turn_detection: {
+        type: 'semantic_vad',
+        eagerness: 'low',
+        create_response: true,
+        interrupt_response: false,
+      },
+    });
+    expect(customized.session.audio.output).toEqual({
+      format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE },
+      voice: 'cedar',
+      speed: 1.25,
+    });
+    const defaultSpeed = buildRealtimeSessionUpdate({
+      language: 'en',
+      voiceSettings: {
+        voice: 'cedar',
+        speed: 1,
+        turnDetectionEagerness: 'auto',
+        noiseReduction: 'near_field',
+        interruptResponse: true,
+      },
+    }) as { session: { audio: { output: Record<string, unknown> } } };
+    expect(defaultSpeed.session.audio.output).not.toHaveProperty('speed');
     expect(mutable.session.instructions).toContain('Flight moved to 15:10');
     expect(mutable.session.instructions).toContain(VOICE_TOOL_CONTROL_WINDOWS);
     expect((mutable.session.tools as { name: string }[]).map((t) => t.name)).toEqual([
@@ -453,5 +588,28 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
       async () => undefined,
     );
     expect(attempts).toEqual([1, 2, 3]);
+  });
+
+  it('applies personal-topic eligibility, CarPlay brevity, distinct post-answer observations, and secret refusal across Voice runtime prompts', () => {
+    const standard = buildRealtimeInstructions({ language: 'en' });
+    expect(standard).toContain('authorized personal notes, priorities, mail, health and financial matters are eligible aloud');
+    expect(standard).toContain('never recite credentials, tokens, passwords, or OTP/verification codes aloud');
+    expect(standard).toContain('add one brief, relevant observation or suggestion when helpful');
+    expect(standard).toContain('never imply a new action or repeat one');
+
+    const carPlay = buildRealtimeInstructions({ language: 'da', carPlay: true });
+    expect(carPlay).toContain('authorized personal notes, priorities, mail, health and financial matters are eligible aloud');
+    expect(carPlay).toContain('CarPlay');
+    expect(carPlay).toContain('driving');
+
+    const cap = voiceCapabilityInstructions({ automaticCapture: true, captureHealthAndFinance: false });
+    expect(cap).toContain('authorized personal notes, priorities, mail, health and financial context are eligible aloud');
+    expect(cap).not.toContain('Do not repeat sensitive memory content');
+    expect(cap).toContain('Never save or recite secrets, credentials, tokens, passwords, or OTP/verification codes aloud');
+
+    expect(voiceChannelNote).toContain('Authorized owner notes, priorities, mail, health and financial matters are eligible aloud');
+    expect(voiceChannelNote).toContain('observation or suggestion');
+    expect(carPlayVoiceNote).toContain('CarPlay');
+    expect(carPlayVoiceNote).toContain('Authorized owner notes, priorities, mail, health and financial matters are eligible aloud');
   });
 });

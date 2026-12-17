@@ -406,7 +406,7 @@ export function createOwnerReminderTool(options: {
       }
       if (input.operation === 'cancel') {
         if (intent.action !== 'cancel') throw new ToolRefusal('A direct cancellation request is required.');
-        const cancelled = await options.store.cancel(schedule.id);
+        const cancelled = await options.store.cancel(schedule.id, { updatedAt: schedule.updatedAt, fireAt: schedule.fireAt });
         if (!cancelled) throw new ToolRefusal('That reminder is no longer scheduled.');
         return { operation: 'cancel', cancelled: true, reminder: scheduleResult({ ...schedule, state: 'cancelled', reason: 'cancelled', nextAttemptAt: null }, now) };
       }
@@ -429,7 +429,7 @@ export function createOwnerReminderTool(options: {
         };
       let updated: boolean;
       try {
-        updated = await options.store.updateScheduled(schedule.id, update);
+        updated = await options.store.updateScheduled(schedule.id, update, { updatedAt: schedule.updatedAt, fireAt: schedule.fireAt });
       } catch (error) {
         if (error instanceof ToolRefusal) throw error;
         throw new ToolFailure('The reminder could not be updated. Nothing was confirmed.');

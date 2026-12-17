@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { createProactiveScheduler } from '../scheduler.js';
 import { registerProactiveRoutes, type ProactiveRouteOptions } from '../routes.js';
 import { createMemoryProactiveStore } from '../store.js';
+import { resolveCopenhagenLocalInstant } from '../time.js';
+import { createMemoryEventQueueStore } from './event-queue.js';
 import { wakeFacts, wakeLogEntry } from '../wake-log.js';
 import { createMemoryOutreachStore } from './outreach-store.js';
 import { createEventPath } from './wiring.js';
@@ -210,7 +212,13 @@ describe('outreach thumbs', () => {
     const { app, store, outreach, item, record } = await build();
     const response = await app.inject({ method: 'POST', url: `/proactive/outreach/${record.id}/feedback`, payload: { rating: 'down', note: 'too noisy' } });
     expect(response.statusCode).toBe(200);
+    expect(response.headers['cache-control']).toBe('private, no-store');
     expect(response.json()).toMatchObject({ rating: 'down', ratingNote: 'too noisy' });
+    expect(typeof response.json().ratedAt).toBe('string');
+    const firstRatedAt = response.json().ratedAt;
+    const duplicate = await app.inject({ method: 'POST', url: `/proactive/outreach/${record.id}/feedback`, payload: { rating: 'down', note: 'too noisy' } });
+    expect(duplicate.statusCode).toBe(200);
+    expect(duplicate.json().ratedAt).toBe(firstRatedAt);
     expect((await outreach.get(record.id))?.rating).toBe('down');
     expect((await store.items.get(item.id, false))?.feedback).toBe('wrong');
     await app.close();
@@ -227,7 +235,8 @@ describe('outreach thumbs', () => {
   it('lists recent outreach for the owner', async () => {
     const { app, record } = await build();
     const response = await app.inject({ method: 'GET', url: '/proactive/outreach?limit=5' });
-    expect(response.json().outreach).toMatchObject([{ id: record.id, tier: 'medium', rating: null }]);
+    expect(response.headers['cache-control']).toBe('private, no-store');
+    expect(response.json().outreach).toMatchObject([{ id: record.id, tier: 'medium', rating: null, ratedAt: null }]);
     await app.close();
   });
 
@@ -336,6 +345,147 @@ describe('proactive PI policy', () => {
     await store.settings.patch({ backgroundTurnsPerDay: 5 });
     expect(changed).toHaveBeenCalledTimes(1);
   });
+
+  it('validates and persists proactive briefing and digest schedule, updates status nextSlotAt/nextDigestAt, and handles DST safely', async () => {
+    const { app } = await build();
+    try {
+      const initial = await app.inject({ method: 'GET', url: '/proactive/settings' });
+      expect(initial.headers['cache-control']).toBe('private, no-store');
+      expect(initial.json().schedule).toEqual({
+        timeZone: 'Europe/Copenhagen',
+        briefingTimes: { morning: '07:00', evening: '18:00' },
+        digestTimes: ['10:00', '14:00', '20:00'],
+      });
+
+      const invalidPayloads = [
+        { schedule: {} },
+        { schedule: { timeZone: 'America/New_York', briefingTimes: { morning: '07:00', evening: '18:00' } } },
+        { schedule: { briefingTimes: { morning: '18:00', evening: '07:00' } } },
+        { schedule: { briefingTimes: { morning: '08:00', evening: '08:00' } } },
+        { schedule: { digestTimes: [] } },
+        { schedule: { digestTimes: ['14:00', '10:00'] } },
+        { schedule: { digestTimes: ['08:00', '10:00', '12:00', '14:00', '16:00', '18:00', '20:00'] } },
+      ];
+      for (const payload of invalidPayloads) {
+        const rejected = await app.inject({
+          method: 'PATCH', url: '/proactive/settings',
+          payload: { ...payload, expectedRevision: initial.json().revision },
+        });
+        expect(rejected.statusCode).toBe(400);
+      }
+      const unguarded = await app.inject({
+        method: 'PATCH', url: '/proactive/settings',
+        payload: { schedule: { digestTimes: ['09:30', '16:30'] } },
+      });
+      expect(unguarded.statusCode).toBe(400);
+
+      const morningUpdated = await app.inject({
+        method: 'PATCH', url: '/proactive/settings',
+        payload: {
+          schedule: { briefingTimes: { morning: '08:30', evening: '19:15' } },
+          expectedRevision: initial.json().revision,
+        },
+      });
+      expect(morningUpdated.statusCode).toBe(200);
+      expect(morningUpdated.json().schedule).toEqual({
+        timeZone: 'Europe/Copenhagen',
+        briefingTimes: { morning: '08:30', evening: '19:15' },
+        digestTimes: ['10:00', '14:00', '20:00'],
+      });
+
+      const stale = await app.inject({
+        method: 'PATCH', url: '/proactive/settings',
+        payload: {
+          schedule: { digestTimes: ['09:30', '16:30'] },
+          expectedRevision: initial.json().revision,
+        },
+      });
+      expect(stale.statusCode).toBe(409);
+
+      const digestUpdated = await app.inject({
+        method: 'PATCH', url: '/proactive/settings',
+        payload: {
+          schedule: { digestTimes: ['09:30', '16:30'] },
+          expectedRevision: morningUpdated.json().revision,
+        },
+      });
+      expect(digestUpdated.statusCode).toBe(200);
+      expect(digestUpdated.json().schedule).toEqual({
+        timeZone: 'Europe/Copenhagen',
+        briefingTimes: { morning: '08:30', evening: '19:15' },
+        digestTimes: ['09:30', '16:30'],
+      });
+
+      const status = await app.inject({ method: 'GET', url: '/proactive/status' });
+      expect(status.headers['cache-control']).toBe('private, no-store');
+      expect(status.json()).toMatchObject({
+        quietNow: false,
+        schedule: {
+          timeZone: 'Europe/Copenhagen',
+          briefingTimes: { morning: '08:30', evening: '19:15' },
+          digestTimes: ['09:30', '16:30'],
+        },
+        // NOW is 2026-11-15T01:00:00Z (02:00 CET): next briefing is 08:30 CET (07:30Z), next digest is 09:30 CET (08:30Z).
+        nextSlotAt: '2026-11-15T07:30:00.000Z',
+        nextDigestAt: '2026-11-15T08:30:00.000Z',
+      });
+
+      // DST spring-forward non-existent local time (2026-03-29 02:30 in Copenhagen) advances cleanly to 03:00 CEST (01:00Z).
+      const springGap = resolveCopenhagenLocalInstant('2026-03-29', '02:30');
+      expect(Number.isNaN(springGap.getTime())).toBe(false);
+      expect(springGap.toISOString()).toBe('2026-03-29T01:00:00.000Z');
+      // DST fall-back ambiguous local time (2026-10-25 02:30 in Copenhagen) picks the earlier instant deterministically (00:30Z).
+      const fallOverlap = resolveCopenhagenLocalInstant('2026-10-25', '02:30');
+      expect(Number.isNaN(fallOverlap.getTime())).toBe(false);
+      expect(fallOverlap.toISOString()).toBe('2026-10-25T00:30:00.000Z');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('deduplicates same-day morning sweeps and digest windows when schedule times change mid-day', async () => {
+    const store = createMemoryProactiveStore(OWNER);
+    // Morning already ran under default 07:00 key.
+    await store.runs.claim({ trigger: 'scheduled', slot: '2026-11-15T07:00', now: new Date('2026-11-15T06:00:00.000Z') });
+    // Owner shifts morning time to 08:30; at 08:35 Copenhagen (07:35Z) it must NOT claim a duplicate morning run.
+    await store.settings.patch({ schedule: { briefingTimes: { morning: '08:30', evening: '18:00' } } });
+    const run = vi.fn(async () => undefined);
+    const scheduler = createProactiveScheduler({ store, now: () => new Date('2026-11-15T07:35:00.000Z'), run });
+    await scheduler.tick();
+    expect(run).not.toHaveBeenCalled();
+    await scheduler.stop();
+
+    // Digest window alias deduplication: T10:00 reserved blocks #d1 on the same day.
+    const queue = createMemoryEventQueueStore();
+    const dayStart = new Date('2026-11-14T23:00:00.000Z');
+    const first = await queue.reserveBatch({
+      batchId: 'batch-1',
+      sampleTime: () => ({ at: new Date('2026-11-15T09:00:00.000Z'), dayStart, quiet: false }),
+      eventCount: 1,
+      activationType: 'scheduled',
+      allowQuiet: true,
+      minimumGapMs: 0,
+      expectedPolicyRevision: 'rev-1',
+      worstCaseDkk: 0,
+      digestWindow: '2026-11-15T10:00',
+      fallbackAllowed: 10,
+    });
+    expect(first.allowed).toBe(true);
+    const second = await queue.reserveBatch({
+      batchId: 'batch-2',
+      sampleTime: () => ({ at: new Date('2026-11-15T09:30:00.000Z'), dayStart, quiet: false }),
+      eventCount: 1,
+      activationType: 'scheduled',
+      allowQuiet: true,
+      minimumGapMs: 0,
+      expectedPolicyRevision: 'rev-1',
+      worstCaseDkk: 0,
+      digestWindow: '2026-11-15#d1',
+      fallbackAllowed: 10,
+    });
+    expect(second.allowed).toBe(false);
+    expect(second.reason).toBe('digest_reserved');
+  });
 });
 
 describe('scheduler event tick', () => {
@@ -415,6 +565,289 @@ describe('scheduler event tick', () => {
     expect(warn).toHaveBeenCalledWith({ reason: 'internal_error', stage: 'event_tick', errorClass: 'RequestError' }, 'proactive.failed');
     expect(JSON.stringify(warn.mock.calls)).not.toContain('private');
     await scheduler.stop();
+  });
+
+  it('validates and exposes independent dailyOutreachLimit and dailyXWatchChecksLimit (0..24) on /proactive/settings and /proactive/status', async () => {
+    const app = Fastify();
+    app.decorateRequest('principal', null);
+    app.addHook('onRequest', async (request) => {
+      (request as unknown as { principal: unknown }).principal = { objectId: OWNER };
+    });
+    const store = createMemoryProactiveStore(OWNER);
+    let outreachUsed = 3;
+    let xChecksUsed = 2;
+    registerProactiveRoutes(app as never, {
+      store,
+      ownerObjectId: OWNER,
+      todoWritesEnabled: false,
+      alertsEnabled: true,
+      pushEnabled: true,
+      databaseAvailable: false,
+      now: () => NOW,
+      outreachSentToday: async () => outreachUsed,
+      background: {
+        read: async () => ({
+          enabled: true,
+          slots: {
+            used: 4,
+            allowed: 20,
+            remaining: 16,
+            xWatchPromptUsed: xChecksUsed,
+            xWatchPromptAllowed: (await store.settings.read()).dailyXWatchChecksLimit,
+            lastAt: null,
+            lastActivationType: null,
+            nextAllowedAt: null,
+            quiet: false,
+            day: null,
+            queue: { pending: 0, leased: 0, retrying: 0 },
+          },
+        }),
+      } as never,
+    });
+    await app.ready();
+    try {
+      const initial = await app.inject({ method: 'GET', url: '/proactive/settings' });
+      expect(initial.statusCode).toBe(200);
+      expect(initial.headers['cache-control']).toBe('private, no-store');
+      expect(initial.json()).toMatchObject({
+        dailyOutreachLimit: 8,
+        dailyXWatchChecksLimit: 6,
+        dailyLimitBounds: {
+          resetTimeZone: 'Europe/Copenhagen',
+          dailyOutreachLimit: { minimum: 0, maximum: 24, defaultValue: 8 },
+          dailyXWatchChecksLimit: { minimum: 0, maximum: 24, defaultValue: 6 },
+        },
+      });
+
+      const expectedBounds = {
+        resetTimeZone: 'Europe/Copenhagen',
+        dailyOutreachLimit: { minimum: 0, maximum: 24, defaultValue: 8 },
+        dailyXWatchChecksLimit: { minimum: 0, maximum: 24, defaultValue: 6 },
+      };
+      const status = await app.inject({ method: 'GET', url: '/proactive/status' });
+      expect(status.statusCode).toBe(200);
+      expect(status.json().dailyLimits).toEqual({
+        resetTimeZone: 'Europe/Copenhagen',
+        resetAt: '2026-11-15T23:00:00.000Z',
+        bounds: expectedBounds,
+        outreach: { used: 3, limit: 8, remaining: 5, disabledByLimit: false },
+        xWatchChecks: { used: 2, limit: 6, remaining: 4, disabledByLimit: false },
+      });
+
+      // Invalid bounds and non-integers are rejected.
+      for (const bad of [
+        { dailyOutreachLimit: -1 },
+        { dailyOutreachLimit: 25 },
+        { dailyOutreachLimit: 4.5 },
+        { dailyXWatchChecksLimit: -1 },
+        { dailyXWatchChecksLimit: 25 },
+        { dailyXWatchChecksLimit: '6' },
+      ]) {
+        const rejected = await app.inject({
+          method: 'PATCH',
+          url: '/proactive/settings',
+          payload: { ...bad, expectedRevision: initial.json().revision },
+        });
+        expect(rejected.statusCode).toBe(400);
+      }
+
+      // Setting dailyOutreachLimit=0 and dailyXWatchChecksLimit=12 updates independently and bumps revision.
+      const patched = await app.inject({
+        method: 'PATCH',
+        url: '/proactive/settings',
+        payload: {
+          dailyOutreachLimit: 0,
+          dailyXWatchChecksLimit: 12,
+          expectedRevision: initial.json().revision,
+        },
+      });
+      expect(patched.statusCode).toBe(200);
+      expect(patched.json()).toMatchObject({ dailyOutreachLimit: 0, dailyXWatchChecksLimit: 12 });
+      expect(patched.json().revision).not.toBe(initial.json().revision);
+
+      // Stale revision fails with 409.
+      const stale = await app.inject({
+        method: 'PATCH',
+        url: '/proactive/settings',
+        payload: { dailyOutreachLimit: 4, expectedRevision: initial.json().revision },
+      });
+      expect(stale.statusCode).toBe(409);
+
+      // Status reports disabledByLimit=true for outreach=0 while X checks remain enabled independently.
+      const statusAfter = await app.inject({ method: 'GET', url: '/proactive/status' });
+      expect(statusAfter.json().dailyLimits).toEqual({
+        resetTimeZone: 'Europe/Copenhagen',
+        resetAt: '2026-11-15T23:00:00.000Z',
+        bounds: expectedBounds,
+        outreach: { used: 3, limit: 0, remaining: 0, disabledByLimit: true },
+        xWatchChecks: { used: 2, limit: 12, remaining: 10, disabledByLimit: false },
+      });
+
+      // Verify setting dailyXWatchChecksLimit=0 disables only X checks.
+      outreachUsed = 1;
+      xChecksUsed = 0;
+      const flipped = await app.inject({
+        method: 'PATCH',
+        url: '/proactive/settings',
+        payload: {
+          dailyOutreachLimit: 24,
+          dailyXWatchChecksLimit: 0,
+          expectedRevision: patched.json().revision,
+        },
+      });
+      expect(flipped.statusCode).toBe(200);
+      const statusFlipped = await app.inject({ method: 'GET', url: '/proactive/status' });
+      expect(statusFlipped.json().dailyLimits).toEqual({
+        resetTimeZone: 'Europe/Copenhagen',
+        resetAt: '2026-11-15T23:00:00.000Z',
+        bounds: expectedBounds,
+        outreach: { used: 1, limit: 24, remaining: 23, disabledByLimit: false },
+        xWatchChecks: { used: 0, limit: 0, remaining: 0, disabledByLimit: true },
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('serves dedicated versioned GET/PATCH /proactive/limits with revision checks, bounds, usage preservation, and strict installed /proactive/settings compatibility', async () => {
+    const app = Fastify();
+    app.decorateRequest('principal', null);
+    app.addHook('onRequest', async (request) => {
+      (request as unknown as { principal: unknown }).principal = { objectId: OWNER };
+    });
+    const store = createMemoryProactiveStore(OWNER);
+    let outreachUsed = 4;
+    let xChecksUsed = 2;
+    registerProactiveRoutes(app as never, {
+      store,
+      ownerObjectId: OWNER,
+      todoWritesEnabled: false,
+      alertsEnabled: true,
+      pushEnabled: true,
+      databaseAvailable: false,
+      now: () => NOW,
+      outreachSentToday: async () => outreachUsed,
+      background: {
+        read: async () => ({
+          enabled: true,
+          slots: {
+            used: 4,
+            allowed: 20,
+            remaining: 16,
+            xWatchPromptUsed: xChecksUsed,
+            xWatchPromptAllowed: (await store.settings.read()).dailyXWatchChecksLimit,
+            lastAt: null,
+            lastActivationType: null,
+            nextAllowedAt: null,
+            quiet: false,
+            day: null,
+            queue: { pending: 0, leased: 0, retrying: 0 },
+          },
+        }),
+      } as never,
+    });
+    await app.ready();
+    try {
+      // Existing installed Windows client strict shape on /proactive/settings remains valid.
+      const legacySettings = await app.inject({ method: 'GET', url: '/proactive/settings' });
+      expect(legacySettings.statusCode).toBe(200);
+      const s = legacySettings.json();
+      expect(Boolean(s?.revision && Array.isArray(s.sources) && Array.isArray(s.categories) && Array.isArray(s.newsFeeds))).toBe(true);
+
+      // Legacy PATCH /proactive/settings modifying daily limits MUST require expectedRevision (400 when omitted).
+      const missingRevLegacy = await app.inject({
+        method: 'PATCH',
+        url: '/proactive/settings',
+        payload: { dailyOutreachLimit: 5 },
+      });
+      expect(missingRevLegacy.statusCode).toBe(400);
+
+      // Dedicated versioned GET /proactive/limits returns defaults 8 & 6, bounds, usage, and Copenhagen resetAt.
+      const initial = await app.inject({ method: 'GET', url: '/proactive/limits' });
+      expect(initial.statusCode).toBe(200);
+      expect(initial.headers['cache-control']).toBe('private, no-store');
+      const initialBody = initial.json();
+      expect(initialBody).toEqual({
+        version: 1,
+        revision: expect.stringMatching(/^[0-9a-f]{64}$/u),
+        dailyOutreachLimit: 8,
+        dailyXWatchChecksLimit: 6,
+        bounds: {
+          resetTimeZone: 'Europe/Copenhagen',
+          dailyOutreachLimit: { minimum: 0, maximum: 24, defaultValue: 8 },
+          dailyXWatchChecksLimit: { minimum: 0, maximum: 24, defaultValue: 6 },
+        },
+        resetTimeZone: 'Europe/Copenhagen',
+        resetAt: '2026-11-15T23:00:00.000Z',
+        usage: {
+          outreach: { used: 4, limit: 8, remaining: 4, disabledByLimit: false },
+          xWatchChecks: { used: 2, limit: 6, remaining: 4, disabledByLimit: false },
+        },
+      });
+
+      // Missing expectedRevision returns 400; stale expectedRevision returns 409 with current limits snapshot.
+      const missingRev = await app.inject({
+        method: 'PATCH',
+        url: '/proactive/limits',
+        payload: { dailyOutreachLimit: 0 },
+      });
+      expect(missingRev.statusCode).toBe(400);
+
+      const staleRev = await app.inject({
+        method: 'PATCH',
+        url: '/proactive/limits',
+        payload: { dailyOutreachLimit: 0, expectedRevision: '0'.repeat(64) },
+      });
+      expect(staleRev.statusCode).toBe(409);
+      expect(staleRev.json().current.revision).toBe(initialBody.revision);
+
+      // Rejects out-of-range, non-integer, and unknown fields with 400.
+      for (const badPayload of [
+        { dailyOutreachLimit: -1, expectedRevision: initialBody.revision },
+        { dailyOutreachLimit: 25, expectedRevision: initialBody.revision },
+        { dailyXWatchChecksLimit: 2.5, expectedRevision: initialBody.revision },
+        { dailyOutreachLimit: 5, extraField: true, expectedRevision: initialBody.revision },
+      ]) {
+        const res = await app.inject({ method: 'PATCH', url: '/proactive/limits', payload: badPayload });
+        expect(res.statusCode).toBe(400);
+      }
+
+      // Disabling only ordinary outreach (0) preserves existing usage (4) and keeps X checks (6) active.
+      const disabledOutreach = await app.inject({
+        method: 'PATCH',
+        url: '/proactive/limits',
+        payload: { dailyOutreachLimit: 0, expectedRevision: initialBody.revision },
+      });
+      expect(disabledOutreach.statusCode).toBe(200);
+      const disabledBody = disabledOutreach.json();
+      expect(disabledBody.revision).not.toBe(initialBody.revision);
+      expect(disabledBody.dailyOutreachLimit).toBe(0);
+      expect(disabledBody.dailyXWatchChecksLimit).toBe(6);
+      expect(disabledBody.usage).toEqual({
+        outreach: { used: 4, limit: 0, remaining: 0, disabledByLimit: true },
+        xWatchChecks: { used: 2, limit: 6, remaining: 4, disabledByLimit: false },
+      });
+
+      // Re-raising outreach limit still preserves today's accumulated usage (4), while 0 disables only X checks.
+      const raised = await app.inject({
+        method: 'PATCH',
+        url: '/proactive/limits',
+        payload: { dailyOutreachLimit: 10, dailyXWatchChecksLimit: 0, expectedRevision: disabledBody.revision },
+      });
+      expect(raised.statusCode).toBe(200);
+      expect(raised.json().usage).toEqual({
+        outreach: { used: 4, limit: 10, remaining: 6, disabledByLimit: false },
+        xWatchChecks: { used: 2, limit: 0, remaining: 0, disabledByLimit: true },
+      });
+      outreachUsed = 5;
+      xChecksUsed = 2;
+      const readback = await app.inject({ method: 'GET', url: '/proactive/limits' });
+      expect(readback.statusCode).toBe(200);
+      expect(readback.json().usage.outreach).toEqual({ used: 5, limit: 10, remaining: 5, disabledByLimit: false });
+      expect(readback.json().usage.xWatchChecks).toEqual({ used: 2, limit: 0, remaining: 0, disabledByLimit: true });
+    } finally {
+      await app.close();
+    }
   });
 });
 

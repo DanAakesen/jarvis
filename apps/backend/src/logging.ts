@@ -2,10 +2,18 @@ import { Writable } from 'node:stream';
 import pino from 'pino';
 import type { Contracts } from 'applicationinsights';
 import type { BackendConfig } from './config.js';
-import { reasoningEfforts, systemSmokeCheckIds } from '@jarvis/contracts';
+import {
+  reasoningEfforts,
+  systemSmokeCheckIds,
+  uiNavigationCommands,
+  uiNavigationPlatforms,
+  uiNavigationReceiptOutcomes,
+  urgentSpacingBypassReasons,
+} from '@jarvis/contracts';
 import { safeSmokeReason } from './system-status.js';
 import { sanitizeManagedProviderCause } from './managed-provider-cause.js';
 import { voiceStages, voiceTimeoutStages, voiceEventTypes } from './voice/diagnostics.js';
+import { MAI_FAILURE_CAUSES } from './voice/mai-transcription.js';
 import { WINDOWS_VOICE_CONTROL_TIMING_OUTCOMES } from './voice/windows-control-timing.js';
 import { brainGatewayStages, brainLogReasons, brainTickOutcomes, isBrainFailureDetail, reflectionFailureReasons, vaultMapOutcomes, wakeRefusals } from './pi/brain/outcomes.js';
 import { safeRateLimitMessages } from './pi/rate-limit.js';
@@ -126,12 +134,12 @@ const events = new Set([
   'vault.title_backfill',
   'inbox.write', 'inbox.tool', 'inbox.index_unavailable', 'inbox.triage', 'inbox.nudge',
   'pc_act.step', 'browser_do.verification_failed', 'browser_do.opened_unverified', 'browser_do.open_receipt',
-  'browser_do.fast_open', 'reflex.decision', 'windows_browser.operation', 'voice.windows_context',
+  'browser_do.fast_open', 'reflex.decision', 'windows_browser.operation', 'ui_navigation.command', 'voice.windows_context',
   'voice.control_timing',
   'voice.proactive_context_unavailable', 'voice.credential_refresh_failed',
   'vision.watch', 'visual.path', 'health.meal_estimate',
   'conversation.reply_failed', 'voice.connection_failed', 'voice.upstream_closed', 'voice.upstream_error',
-  'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'voice.fast_path_turn', 'chat.fast_path_turn', 'pi.turn', 'pi.budget_unreadable',
+  'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'voice.fast_path_turn', 'chat.fast_path_turn', 'pi.turn', 'pi.budget_unreadable', 'pi.budget_cap_unreadable',
   'pi.stream_failed', 'pi.stream_retry', 'pi.stream_cancelled', 'pi.harness_item', 'pi.mcp_list_failed', 'pi.mcp_call_failed', 'pi.mcp_tool',
   'pi.brain', 'pi.brain_tick', 'pi.brain_state', 'pi.brain_run', 'pi.reflection',
   'pi.unbacked_action_claim',
@@ -146,6 +154,8 @@ const events = new Set([
   'voice.tool_budget_probe',
   'voice.delegation_received', 'voice.owner_group_persisted', 'voice.did_not_catch', 'voice.pi_turn_started',
   'voice.activity_published',
+  'voice.mai_transcription_failed', 'phone.mai_transcription_failed', 'voice.mai_credential_refresh_failed',
+  'voice.mai_wait_outcome', 'voice.mai_session_summary',
   'credentials.codex_renewal', 'dispatcher.start_failed',
   'tool.invalid_arguments', 'tool.execution_failed', 'decision.provider_unavailable', 'approval.interpreted',
   'foundry.json_completion_failed',
@@ -273,6 +283,7 @@ const piBrainReasons = new Set<string>(brainLogReasons);
 const piWakeRefusals = new Set<string>(Object.values(wakeRefusals));
 const piBrainNotificationStates = new Set(['queued', 'disabled', 'existing']);
 const piOutreachRefusalCodes = new Set<string>(outreachRefusalCodes);
+const piUrgentBypassReasons = new Set<string>(urgentSpacingBypassReasons);
 /** Where a proactive scheduler or manual check failed: the only vocabulary `proactive.failed` may carry as a stage. */
 const proactiveFailureStages = new Set([
   'startup', 'slot', 'run', 'run_finish', 'event_tick', 'manual_run', 'manual_run_finish',
@@ -342,6 +353,16 @@ function safeBoardDuration(value: unknown): value is number {
 }
 
 function safeFields(input: Record<string, unknown>, historical = false): Record<string, unknown> {
+  // One contextual Jarvis UI navigation command (#2611): closed platform, action, outcome, decision flag, and elapsed ms only.
+  if (input.msg === 'ui_navigation.command') {
+    const fields: Record<string, unknown> = {};
+    if ((uiNavigationPlatforms as readonly string[]).includes(String(input.platform))) fields.platform = input.platform;
+    if ((uiNavigationCommands as readonly string[]).includes(String(input.action))) fields.action = input.action;
+    if ((uiNavigationReceiptOutcomes as readonly string[]).includes(String(input.outcome))) fields.outcome = input.outcome;
+    if (typeof input.decisionCalled === 'boolean') fields.decisionCalled = input.decisionCalled;
+    if (Number.isSafeInteger(input.ms) && Number(input.ms) >= 0 && Number(input.ms) <= 600_000) fields.ms = input.ms;
+    return fields;
+  }
   // One Windows internal-browser frame (#2553): its fixed kind, how it ended and how long it took, so a receipt that never
   // came (timeout) is told apart from a refusal; never its tab, address, grant or page.
   if (input.msg === 'windows_browser.operation') {
@@ -856,6 +877,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       if (typeof input.notification === 'string' && piBrainNotificationStates.has(input.notification)) fields.notification = input.notification;
       if (amount(input.costDkk, 1_000)) fields.costDkk = input.costDkk;
       if (typeof input.holdCode === 'string' && piOutreachRefusalCodes.has(input.holdCode)) fields.holdCode = input.holdCode;
+      if (typeof input.bypassReason === 'string' && piUrgentBypassReasons.has(input.bypassReason)) fields.bypassReason = input.bypassReason;
     } else {
       if (['ok', 'failed', 'cancelled', 'timeout'].includes(String(input.outcome))) fields.outcome = input.outcome;
       // Wake diagnostics stay in telemetry. They never enter the historical logs tool.
@@ -1389,6 +1411,36 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (typeof input.decision === 'string' && reconciliationDecisions.has(input.decision)) {
       fields.decision = input.decision;
     }
+  }
+  if (input.msg === 'voice.mai_transcription_failed' || input.msg === 'phone.mai_transcription_failed' ||
+      input.msg === 'voice.mai_credential_refresh_failed' || input.msg === 'voice.mai_wait_outcome' ||
+      input.msg === 'voice.mai_session_summary') {
+    // The speech sidecar's failure position and counters only: no transcript, token, URL or provider message.
+    if (['token', 'connect', 'configure', 'ready', 'wait'].includes(String(input.stage))) fields.stage = input.stage;
+    if (typeof input.cause === 'string' && (MAI_FAILURE_CAUSES as readonly string[]).includes(input.cause)) {
+      fields.cause = input.cause;
+    }
+    if (['finalized', 'failed', 'timeout', 'unavailable', 'aborted'].includes(String(input.waitOutcome))) {
+      fields.waitOutcome = input.waitOutcome;
+    }
+    if (typeof input.httpStatus === 'number' && Number.isInteger(input.httpStatus) &&
+        input.httpStatus >= 100 && input.httpStatus <= 599) fields.httpStatus = input.httpStatus;
+    if (typeof input.closeCode === 'number' && Number.isInteger(input.closeCode) &&
+        input.closeCode >= 1000 && input.closeCode <= 4999) fields.closeCode = input.closeCode;
+    for (const key of [
+      'attempts', 'elapsedMs', 'appendsSent', 'appendsQueued', 'commitsSent', 'commitAcks', 'finalsReceived',
+      'finalsUnmatched', 'pendingCommits', 'groupsBound', 'groupsCommitted', 'groupsFinalized', 'groupsFailed',
+      'toolWaits', 'dispatches', 'waitMs',
+    ]) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 100_000_000) {
+        fields[key] = value;
+      }
+    }
+    for (const key of ['sessionCreated', 'sessionUpdated', 'audioSent', 'retryable', 'groupFinalized', 'groupFailed']) {
+      if (typeof input[key] === 'boolean') fields[key] = input[key];
+    }
+    if (input.language === 'da' || input.language === 'en') fields.language = input.language;
   }
   if (input.msg === 'voice.upstream_closed' && typeof input.events === 'string' &&
       /^[a-z_.,]{0,400}$/.test(input.events)) {

@@ -2,6 +2,7 @@ import { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
+import { withProviderResponseCreated } from './provider-response-created.testkit.js';
 import type { WorkspaceCommand, WorkspaceSnapshot } from '@jarvis/contracts';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
@@ -216,7 +217,7 @@ async function startWindowsVoiceRelay(options: {
     client,
     received,
     upstreamEvents,
-    upstream: upstreamSockets[0]!,
+    upstream: withProviderResponseCreated(upstreamSockets[0]!),
     mai: maiSockets[0]!,
     broker: app.workspaceCommands,
     owner: config.auth.ownerObjectId,

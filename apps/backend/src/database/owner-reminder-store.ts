@@ -13,6 +13,7 @@ import type {
   OwnerReminderKind,
   OwnerReminderProvider,
   OwnerReminderProviderOutcome,
+  OwnerReminderGuard,
   OwnerReminderSchedule,
   OwnerReminderState,
   OwnerReminderStore,
@@ -166,6 +167,15 @@ function mapClaimedDelivery(row: OwnerReminderDeliveryDatabaseRow): ClaimedOwner
   };
 }
 
+const revisionExpression = `CONVERT(varchar(27), updated_at, 121) + N'|' + CONVERT(varchar(27), fire_at, 121)`;
+
+// Exact 100 ns comparison against the revision text `get` returned; a guard without one never matches.
+const guardCondition = `AND (@guardActive = 0 OR ${revisionExpression} = @guardRevision)`;
+
+const bindGuard = (request: sql.Request, guard?: OwnerReminderGuard) => request
+  .input('guardActive', sql.Bit, guard ? 1 : 0)
+  .input('guardRevision', sql.VarChar(64), guard?.revision ?? '');
+
 const cancelPendingDeliveries = `
   -- Every descendant points directly to its series, even after another snooze.
   DECLARE @cancelledIds TABLE (id uniqueidentifier PRIMARY KEY);
@@ -208,8 +218,8 @@ export function createOwnerReminderStore(
       lastAttemptAt: row.last_attempt_at === null ? null : date(row.last_attempt_at),
     })));
   };
-  const cancelWith = async (id: string, reason: 'cancelled' | CalendarEventAlertCancelReason, kind?: OwnerReminderKind) => {
-    const { recordset } = await new sql.Request(pool)
+  const cancelWith = async (id: string, reason: 'cancelled' | CalendarEventAlertCancelReason, kind?: OwnerReminderKind, guard?: OwnerReminderGuard) => {
+    const { recordset } = await bindGuard(new sql.Request(pool), guard)
       .input('owner', sql.UniqueIdentifier, owner)
       .input('id', sql.UniqueIdentifier, id)
       .input('reason', sql.NVarChar(64), reason)
@@ -222,7 +232,8 @@ export function createOwnerReminderStore(
             next_attempt_at = NULL, claim_token = NULL, lease_until = NULL,
             updated_at = SYSUTCDATETIME()
           WHERE owner_object_id = @owner AND id = @id
-            AND state IN (N'scheduled', N'retrying') AND (@kind IS NULL OR kind = @kind);
+            AND state IN (N'scheduled', N'retrying') AND (@kind IS NULL OR kind = @kind)
+            ${guardCondition};
         SET @cancelled = @@ROWCOUNT;
         IF @cancelled = 1
         BEGIN
@@ -299,18 +310,39 @@ export function createOwnerReminderStore(
             fire_at DESC;`);
       return recordset.map(mapRow);
     },
+    async listSnoozed(now) {
+      const { recordset } = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner)
+        .input('now', sql.DateTime2, now)
+        .query<{ id: string; task_identity: string }>(`SELECT id, task_identity FROM dbo.owner_reminder_schedules
+          WHERE owner_object_id = @owner AND kind = N'task' AND snooze_target IS NOT NULL
+            AND state IN (N'scheduled', N'sending', N'retrying') AND fire_at > @now;`);
+      return recordset.map((row) => ({ id: row.id.toLowerCase(), taskIdentity: row.task_identity }));
+    },
+    async listForItems(itemIds) {
+      const ids = [...new Set(itemIds.map((id) => id.toLowerCase()))];
+      if (ids.length === 0) return [];
+      const { recordset } = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner)
+        .input('items', sql.NVarChar(sql.MAX), JSON.stringify(ids))
+        .query<{ id: string; task_identity: string }>(`SELECT id, task_identity FROM dbo.owner_reminder_schedules
+          WHERE owner_object_id = @owner AND kind = N'task'
+            AND item_id IN (SELECT TRY_CONVERT(uniqueidentifier, value) FROM OPENJSON(@items));`);
+      return recordset.map((row) => ({ id: row.id.toLowerCase(), taskIdentity: row.task_identity }));
+    },
     async get(id) {
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner)
         .input('id', sql.UniqueIdentifier, id)
-        .query<OwnerReminderDatabaseRow>(`SELECT ${columns} FROM dbo.owner_reminder_schedules
+        .query<OwnerReminderDatabaseRow & { revision: string }>(`SELECT ${columns}, ${revisionExpression} AS revision
+          FROM dbo.owner_reminder_schedules
           WHERE owner_object_id = @owner AND id = @id;`);
-      return recordset[0] ? mapRow(recordset[0]) : null;
+      return recordset[0] ? { ...mapRow(recordset[0]), revision: recordset[0].revision } : null;
     },
-    async updateScheduled(id, update) {
+    async updateScheduled(id, update, guard) {
       const entries = Object.entries(update) as [keyof OwnerReminderUpdate, OwnerReminderUpdate[keyof OwnerReminderUpdate]][];
       if (entries.length === 0) return false;
-      const request = new sql.Request(pool)
+      const request = bindGuard(new sql.Request(pool), guard)
         .input('owner', sql.UniqueIdentifier, owner)
         .input('id', sql.UniqueIdentifier, id);
       const assignments = entries.map(([key, value], index) => {
@@ -333,7 +365,7 @@ export function createOwnerReminderStore(
             last_provider_status_code = NULL, recipient_count = 0,
             accepted_recipient_count = 0, updated_at = SYSUTCDATETIME()
           WHERE owner_object_id = @owner AND id = @id
-            AND state IN (N'scheduled', N'retrying');
+            AND state IN (N'scheduled', N'retrying') ${guardCondition};
         SET @updated = @@ROWCOUNT;
         IF @updated = 1
           UPDATE dbo.owner_reminder_deliveries
@@ -346,8 +378,8 @@ export function createOwnerReminderStore(
         SELECT CONVERT(bit, @updated) AS updated;`);
       return recordset[0]?.updated === true;
     },
-    async cancel(id) {
-      return cancelWith(id, 'cancelled');
+    async cancel(id, guard) {
+      return cancelWith(id, 'cancelled', undefined, guard);
     },
     async earliestFireAt() {
       const { recordset } = await databaseReadRequest(pool)

@@ -1,9 +1,14 @@
 import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { randomUUID } from 'node:crypto';
-import { copenhagenDayStart } from './time.js';
-import { proactiveSettingsRevision, ProactiveSettingsConflictError } from './preferences.js';
+import { briefingSlotAliases, copenhagenDayStart, effectiveProactiveSchedule, isDefaultProactiveSchedule } from './time.js';
 import {
-  findingCategories, sourceIds, type FindingCategory, type Item, type ProactiveSettings,
+  effectiveDailyOutreachLimit,
+  effectiveDailyXWatchChecksLimit,
+  proactiveSettingsRevision,
+  ProactiveSettingsConflictError,
+} from './preferences.js';
+import {
+  findingCategories, sourceIds, type FindingCategory, type Item, type ProactiveSchedule, type ProactiveSettings,
   type RunSummary, type SourceId, type SourceStatus, type SuggestionScope, type SuggestionScopePreference,
 } from './types.js';
 import { findingAllowed, itemAllowed } from './policy.js';
@@ -57,10 +62,16 @@ export function defaultProactiveSettings(): ProactiveSettings {
   };
 }
 
-export type ProactiveSettingsPatch = Partial<Pick<ProactiveSettings, 'paused' | 'monthlyBudgetDkk' | 'backgroundTurnsPerDay' | 'newsFeeds' | 'brainInstructions' | 'repositoryEvents'>> & {
+export type ProactiveSchedulePatch = Partial<Pick<ProactiveSchedule, 'briefingTimes' | 'digestTimes'>>;
+
+export type ProactiveSettingsPatch = Partial<Pick<ProactiveSettings,
+  'paused' | 'monthlyBudgetDkk' | 'backgroundTurnsPerDay' | 'dailyOutreachLimit' | 'dailyXWatchChecksLimit' |
+  'newsFeeds' | 'brainInstructions' | 'repositoryEvents'
+>> & {
   sources?: Partial<Record<SourceId, boolean>>;
   categories?: Partial<Record<FindingCategory, boolean>>;
   suggestionScope?: SuggestionScopePreference;
+  schedule?: ProactiveSchedulePatch;
 };
 export type FeedbackAction = 'seen' | 'dismiss' | 'snooze' | 'useful' | 'wrong' | 'fewer' | 'undo_fewer';
 export type FeedbackGuard = Pick<Item, 'state' | 'snoozedUntil' | 'feedback' | 'title' | 'body' | 'dueAt' | 'urgency'>;
@@ -103,6 +114,8 @@ export interface ProactiveItemsStore {
   list(state: 'new' | 'seen' | 'open' | 'earlier' | 'all' | 'fewer' | 'asked_in_chat', limit: number, now: Date): Promise<Item[]>;
   get(id: string, markLoaded?: boolean): Promise<Item | undefined>;
   getMany(ids: readonly string[]): Promise<Pick<Item, 'id' | 'state'>[]>;
+  /** Every finding whose snooze is still running, regardless of any list page size. Ids only. */
+  snoozedIds(now: Date): Promise<string[]>;
   applyFeedback(id: string, action: FeedbackAction, snoozeUntil?: string, expected?: FeedbackGuard): Promise<Item | undefined>;
   upsertFinding(input: FindingInput, guard?: FindingWriteGuard): Promise<Item>;
   markTodoAdded(itemIds: readonly string[]): Promise<void>;
@@ -186,11 +199,21 @@ export function createMemoryProactiveStore(
   const sources = new Map<SourceId, SourceStatus>();
   const spend: { month: string; estimatedDkk: number; runId: string; kind: ProactiveSpendKind; createdAt: Date }[] = [];
   // Mirrors the SQL row mapper: a stored allowance above the contract maximum is read as the maximum.
-  const clamped = (): ProactiveSettings => ({
-    ...settings, sources: { ...settings.sources }, categories: { ...settings.categories },
-    newsFeeds: [...settings.newsFeeds],
-    backgroundTurnsPerDay: Math.min(settings.backgroundTurnsPerDay, backgroundTurnAllowance.maximum),
-  });
+  const copySchedule = (schedule: ProactiveSchedule | undefined): ProactiveSchedule | undefined =>
+    schedule && !isDefaultProactiveSchedule(schedule)
+      ? { briefingTimes: { ...schedule.briefingTimes }, digestTimes: [...schedule.digestTimes] }
+      : undefined;
+  const clamped = (): ProactiveSettings => {
+    const schedule = copySchedule(settings.schedule);
+    return {
+      ...settings, sources: { ...settings.sources }, categories: { ...settings.categories },
+      newsFeeds: [...settings.newsFeeds],
+      ...(schedule ? { schedule } : {}),
+      ...(settings.dailyOutreachLimit === undefined ? {} : { dailyOutreachLimit: effectiveDailyOutreachLimit(settings) }),
+      ...(settings.dailyXWatchChecksLimit === undefined ? {} : { dailyXWatchChecksLimit: effectiveDailyXWatchChecksLimit(settings) }),
+      backgroundTurnsPerDay: Math.min(settings.backgroundTurnsPerDay, backgroundTurnAllowance.maximum),
+    };
+  };
 
   const wakes: WakeLogEntry[] = [];
   return {
@@ -207,15 +230,29 @@ export function createMemoryProactiveStore(
         const previousScope = settings.suggestionScope;
         const previousPaused = settings.paused;
         const previousTurns = clamped().backgroundTurnsPerDay;
+        const previousOutreachLimit = effectiveDailyOutreachLimit(settings);
+        const previousXWatchLimit = effectiveDailyXWatchChecksLimit(settings);
         const previousSources = { ...settings.sources };
         const previousRepositoryEvents = settings.repositoryEvents === true;
+        const previousSchedule = JSON.stringify(effectiveProactiveSchedule(settings.schedule));
+        const currentEffectiveSchedule = effectiveProactiveSchedule(settings.schedule);
+        const nextSchedule = patch.schedule === undefined
+          ? copySchedule(settings.schedule)
+          : copySchedule(effectiveProactiveSchedule({
+            briefingTimes: patch.schedule.briefingTimes ?? currentEffectiveSchedule.briefingTimes,
+            digestTimes: patch.schedule.digestTimes ?? currentEffectiveSchedule.digestTimes,
+          }));
+        const { schedule: _ignoredSchedule, ...restPatch } = patch;
+        void _ignoredSchedule;
         settings = {
           ...settings,
-          ...patch,
+          ...restPatch,
           sources: { ...settings.sources, ...patch.sources },
           categories: { ...settings.categories, ...patch.categories },
           newsFeeds: patch.newsFeeds === undefined ? [...settings.newsFeeds] : [...patch.newsFeeds],
+          ...(nextSchedule ? { schedule: nextSchedule } : {}),
         };
+        if (!nextSchedule) delete settings.schedule;
         for (const source of sourceIds) {
           if (previousSources[source] && !settings.sources[source]) {
             const previous = sources.get(source);
@@ -240,7 +277,10 @@ export function createMemoryProactiveStore(
         }
         if (previousPaused !== settings.paused ||
             previousTurns !== clamped().backgroundTurnsPerDay ||
+            previousOutreachLimit !== effectiveDailyOutreachLimit(settings) ||
+            previousXWatchLimit !== effectiveDailyXWatchChecksLimit(settings) ||
             previousRepositoryEvents !== (settings.repositoryEvents === true) ||
+            previousSchedule !== JSON.stringify(effectiveProactiveSchedule(settings.schedule)) ||
             sourceIds.some((source) => previousSources[source] !== settings.sources[source]) ||
             previousScope !== settings.suggestionScope ||
             findingCategories.some((category) => previousCategories[category] !== settings.categories[category])) {
@@ -277,6 +317,11 @@ export function createMemoryProactiveStore(
           const item = items.get(id.toLowerCase());
           return item && itemAllowed(settings, item) ? [{ id: item.id, state: item.state }] : [];
         });
+      },
+      async snoozedIds(now) {
+        return [...items.values()]
+          .filter((item) => item.state === 'snoozed' && item.snoozedUntil !== null && Date.parse(item.snoozedUntil) > now.getTime())
+          .map((item) => item.id);
       },
       async applyFeedback(id, action, snoozeUntil, expected) {
         const key = id.toLowerCase();
@@ -401,7 +446,8 @@ export function createMemoryProactiveStore(
           }
         }
         const active = runs.some((run) => run.status === 'running' && run.leaseUntil > now.getTime());
-        if (active || (slot !== null && runs.some((run) => run.slot === slot))) return null;
+        const slotKeys = slot === null ? null : new Set(briefingSlotAliases(slot));
+        if (active || (slotKeys !== null && runs.some((run) => run.slot !== null && slotKeys.has(run.slot)))) return null;
         if (trigger === 'manual') {
           const manual = runs.filter((run) => run.trigger === 'manual');
           if (manual.some((run) => Date.parse(run.startedAt) > now.getTime() - 5 * 60_000) ||

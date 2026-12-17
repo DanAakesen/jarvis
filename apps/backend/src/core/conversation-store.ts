@@ -44,9 +44,19 @@ export interface ProactiveConversationEvidence {
 }
 
 export type AddProactiveMessageResult =
-  | { readonly status: 'stored'; readonly message: ConversationMessage; readonly pushDeliveries?: number }
+  | { readonly status: 'stored'; readonly message: ConversationMessage; readonly pushDeliveries?: number; readonly outreachId?: string }
   | { readonly status: 'existing'; readonly message: ConversationMessage }
-  | { readonly status: 'daily_limit' | 'duplicate' | 'session_missing'; readonly message: null };
+  | { readonly status: 'daily_limit'; readonly message: null; readonly limit?: number }
+  | { readonly status: 'duplicate' | 'session_missing'; readonly message: null };
+
+/** The dated outreach-history row a stored PI message adds in its own transaction. */
+export interface ProactiveOutreachHistoryEntry {
+  readonly tier: 'low' | 'medium' | 'high';
+  readonly title: string;
+  readonly why: string;
+  readonly category: string;
+  readonly eventIds: readonly string[];
+}
 
 export interface ConversationToolCall {
   readonly id: string;
@@ -193,7 +203,16 @@ export interface ConversationStore {
     readonly at: Date;
     readonly dayStart: Date;
     readonly maxMessages: number;
+    /**
+     * Reads the owner's current daily outreach limit under the same lock and transaction as the count, so a limit lowered while this
+     * message is in flight still applies. `maxMessages` is the fallback when no setting is stored.
+     */
+    readonly dailyLimitFromSettings?: boolean;
+    /** Adds the dated outreach-history row (the message, its rating handle) in the same transaction as the message. */
+    readonly outreachHistory?: ProactiveOutreachHistoryEntry;
   }): Promise<AddProactiveMessageResult>;
+  /** Count of ordinary proactive outreach messages stored since `dayStart` (exempting subscriptions, legacy notices, and action receipts). */
+  countProactiveMessagesSince?(ownerObjectId: string, dayStart: Date): Promise<number>;
   setVisualContext?(input: {
     readonly sessionId: string;
     readonly messageId: string;

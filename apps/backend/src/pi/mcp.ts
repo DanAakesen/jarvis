@@ -15,7 +15,7 @@ import { azureToolPrefix, githubToolPrefix, type RemoteMcpBridge } from './remot
 import { compactLargeSchema } from './compact-schema.js';
 import { asksToReadRepositoryFile, providersNamedBy, searchJarvisTools, shortenToolDescription } from './tool-search.js';
 import {
-  noteRequest, piTurnPattern, type PiActionRun, type PiReplayCheck, type PiToolAnswer, type PiTurnGrant, type PiTurnRegistry,
+  noteRequest, piTurnPattern, type PiActionRun, type PiReplayCheck, type PiToolAnswer, type PiTurnGrant, type PiTurnRegistry, type PiTurnWriteOutcome,
 } from './turns.js';
 import type { PiSituationService } from './situation.js';
 import { withWakeReadEvidence } from './brain/read-evidence.js';
@@ -24,7 +24,8 @@ import { jobFor, reconcileJob, type WakeJob } from './brain/job.js';
 import type { PiActionCertainty, PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { isBrainOnlyTool } from './brain/policy.js';
 import { safeActionConfirmation } from './brain/comms.js';
-import { boundedConfirmation, receiptOutcome, unconfirmedOutcome } from './action-outcome.js';
+import { persistedDraftWrite } from '../ui-navigation/draft-write-bindings.js';
+import { boundedConfirmation, classifyResultStatus, hasNoChangeFlag, receiptOutcome, unconfirmedOutcome } from './action-outcome.js';
 import { failedText, intentOf, isRecord, type ToolReceipt } from '../core/tool-receipt.js';
 
 const maxFullResults = 3;
@@ -86,6 +87,133 @@ function text(value: unknown, isError = false): CallToolResult {
 
 function say(body: { readonly outcome: Outcome } & Record<string, unknown>, isError = false, extra: Pick<Settled, 'provider' | 'truncated'> = {}): Settled {
   return { reply: text(body, isError), outcome: body.outcome, ...extra };
+}
+
+const TARGET_ID_KEYS = [
+  'id', 'eventId', 'reminderId', 'taskId', 'messageId', 'draftId', 'itemId', 'proactiveItemId',
+  'projectId', 'memoryId', 'factId', 'path', 'notePath', 'slug', 'key', 'targetRef', 'seriesId',
+] as const;
+
+function collectTargetIds(source: unknown, into: Set<string>): void {
+  if (!isRecord(source) || into.size >= 12) return;
+  for (const key of TARGET_ID_KEYS) {
+    const raw = source[key];
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed.length > 0 && trimmed.length <= 256) into.add(trimmed);
+    } else if (typeof raw === 'number' && Number.isSafeInteger(raw)) {
+      into.add(String(raw));
+    }
+    if (into.size >= 12) return;
+  }
+  for (const nestedKey of ['item', 'event', 'reminder', 'task', 'note', 'draft', 'project', 'memory', 'fact', 'message']) {
+    const nested = source[nestedKey];
+    if (isRecord(nested)) collectTargetIds(nested, into);
+    if (into.size >= 12) return;
+  }
+}
+
+function extractTargetIds(args: Record<string, unknown>, result?: unknown): readonly string[] | undefined {
+  const ids = new Set<string>();
+  collectTargetIds(args, ids);
+  collectTargetIds(result, ids);
+  return ids.size > 0 ? [...ids] : undefined;
+}
+
+function extractToolOperation(args: Record<string, unknown>): string | undefined {
+  const raw = typeof args.action === 'string' ? args.action : typeof args.operation === 'string' ? args.operation : undefined;
+  const normalized = raw?.trim().toLowerCase();
+  return normalized ? normalized : undefined;
+}
+
+function recordWriteOutcome(grant: PiTurnGrant, entry: PiTurnWriteOutcome): void {
+  grant.writeOutcomes.push(entry);
+  try { grant.onWriteOutcome?.(entry); } catch { /* Receipt observation never changes the call. */ }
+}
+
+function classifyWriteOutcome(
+  tool: Pick<RegisteredTool, 'name' | 'receipt'>,
+  effect: 'read' | 'action' | 'unclassified',
+  outcome: 'ok' | 'refused' | 'error',
+  args: Record<string, unknown>,
+  result: unknown,
+  outcomeUnknown: boolean,
+): { readonly changed: boolean; readonly outcomeUnknown: boolean } {
+  if (effect === 'read') return { changed: false, outcomeUnknown: false };
+  if (outcome !== 'ok') return { changed: false, outcomeUnknown };
+  if (tool.receipt) {
+    const settled = receiptOutcome(tool.receipt, args, result);
+    if (settled.kind === 'changed') return { changed: true, outcomeUnknown: false };
+    if (settled.kind === 'unconfirmed') return { changed: false, outcomeUnknown: true };
+    return { changed: false, outcomeUnknown: false };
+  }
+  if (!isRecord(result)) return { changed: false, outcomeUnknown: false };
+  if (hasNoChangeFlag(result) || result.commit === null) return { changed: false, outcomeUnknown: false };
+  if (
+    result.approvalRequired === true || result.requiresApproval === true ||
+    result.pendingApproval === true || result.awaitingApproval === true
+  ) {
+    return { changed: false, outcomeUnknown: false };
+  }
+  const category = classifyResultStatus(result.status);
+  if (category === 'partial' || category === 'unverified') return { changed: false, outcomeUnknown: true };
+  if (
+    category === 'unchanged' || category === 'requested_or_queued' ||
+    category === 'awaiting_confirmation' || category === 'not_done'
+  ) {
+    return { changed: false, outcomeUnknown: false };
+  }
+  // Only the tool's own positive signal counts as a change; any other successful object may or may not have written.
+  // update_profile has none of the generic markers: its result lists the sections it stored and the owner message it cited.
+  const profileSaved = tool.name === 'update_profile' && Array.isArray(result.updated) && result.updated.length > 0 &&
+    typeof result.sourceMessageId === 'string';
+  const positive = result.changed === true || result.updated === true || result.saved === true || result.created === true || profileSaved ||
+    (typeof result.commit === 'string' && result.commit.length > 0) || category === 'done_with_proof';
+  return positive ? { changed: true, outcomeUnknown: false } : { changed: false, outcomeUnknown: true };
+}
+
+/**
+ * The target and text of a write as the tool persisted it, for a tool that can save a draft field; any other tool keeps the
+ * ids found in its arguments and result.
+ */
+export function writeReceiptIdentity(
+  tool: string,
+  args: Record<string, unknown>,
+  outcome: 'ok' | 'refused' | 'error',
+  result?: unknown,
+): Pick<PiTurnWriteOutcome, 'targetIds' | 'attemptedTargetIds' | 'contentDigests'> {
+  const persisted = persistedDraftWrite(tool, args, outcome, result);
+  if (persisted) return persisted;
+  const targetIds = extractTargetIds(args, result);
+  return targetIds ? { targetIds } : {};
+}
+
+/**
+ * The write receipt of one call as the MCP door records it: the tool's own classification of its result plus the target and
+ * text the tool persisted (or, for a call that did not succeed, the record it aimed at).
+ */
+export function observedWriteOutcome(
+  tool: Pick<RegisteredTool, 'name' | 'receipt'>,
+  effect: 'read' | 'action' | 'unclassified',
+  outcome: 'ok' | 'refused' | 'error',
+  args: Record<string, unknown>,
+  result: unknown,
+  outcomeUnknown: boolean,
+): PiTurnWriteOutcome {
+  const classified = classifyWriteOutcome(tool, effect, outcome, args, result, outcomeUnknown);
+  const operation = extractToolOperation(args);
+  const identity = writeReceiptIdentity(tool.name, args, outcome, result);
+  return {
+    tool: tool.name,
+    effect,
+    outcome,
+    changed: classified.changed,
+    ...(classified.outcomeUnknown ? { outcomeUnknown: true } : {}),
+    ...(operation ? { operation } : {}),
+    ...(identity.targetIds ? { targetIds: identity.targetIds } : {}),
+    ...(identity.attemptedTargetIds ? { attemptedTargetIds: identity.attemptedTargetIds } : {}),
+    ...(identity.contentDigests ? { contentDigests: identity.contentDigests } : {}),
+  };
 }
 
 const searchedFor = (where: string) => (args: Record<string, unknown>) =>
@@ -638,6 +766,14 @@ export function createPiMcpRoutes(options: {
         } catch { /* Logging cannot change what a call returns. */ }
       }
     };
+    const hasBoundUiNavigationSession = (turnGrant: PiTurnGrant): boolean => {
+      if (turnGrant.brain || turnGrant.smoke === true) return false;
+      const messageId = turnGrant.messageId.trim();
+      if (!messageId) return false;
+      if (turnGrant.ownerObjectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) return false;
+      return app.uiNavigation.hasActiveBoundChatTurn(turnGrant.ownerObjectId, messageId) ||
+        app.uiNavigation.hasActiveBoundChatTurn(app.ownerObjectId, messageId);
+    };
     server.registerTool('find_tools', {
       title: 'Find Jarvis tools',
       description: 'Look up Jarvis tools using English or Danish keywords (azure resource, github issue, calendar, kalender, note, vejr), then use call_tool. Use this for weather, calendar_list_events and owner_reminders too. Exact names rank first; compact otherMatches can also be called by name. GitHub and Azure tools load only when named (github, repo, issue, azure, resource) and may need a second search. Use Dan’s PC tools (pc_, browser_do) when he asks to use his PC, open a site or work on a page; on Windows desktop Chat turns browser_do uses the internal browser by default and Chrome only when asked. ' + turnWhere,
@@ -660,7 +796,9 @@ export function createPiMcpRoutes(options: {
       const turnSignal = AbortSignal.any([signal, grant.signal, ctx.mcpReq.signal]);
       const named = providersNamedBy(input.query);
       const selected = bridges.filter((bridge) => (named as ReadonlySet<string>).has(bridge.prefix));
+      const uiNavigationBound = hasBoundUiNavigationSession(grant);
       const visible = (name: string) => {
+        if (name === 'navigate_jarvis_ui' && !uiNavigationBound) return false;
         const local = grant.brain
           ? isWakeTool(name)
           : isCurrentAssistantTool(name) || isSituationActivationTool(name);
@@ -757,7 +895,7 @@ export function createPiMcpRoutes(options: {
         return callRemote(bridge, input.name, input.arguments, door, AbortSignal.any([signal, grant.signal, ctx.mcpReq.signal]));
       }
       const tool = app.jarvisTools.get(input.name);
-      const visible = tool && (grant.brain
+      const visible = tool && (tool.name !== 'navigate_jarvis_ui' || hasBoundUiNavigationSession(grant)) && (grant.brain
         ? isWakeTool(tool.name)
         : isCurrentAssistantTool(tool.name) || isSituationActivationTool(tool.name));
       if (!tool || !visible || (tool.name !== 'search_web' && !grant.discovered.has(tool.name))) {
@@ -793,6 +931,7 @@ export function createPiMcpRoutes(options: {
       const failed = (mayHaveRun: boolean, actionReceiptId?: string): PiToolAnswer => {
         grant.results.push({ tool: tool.name, outcome: 'error' });
         const unknown = mayHaveRun && effect === 'action';
+        recordWriteOutcome(grant, observedWriteOutcome(tool, effect, 'error', input.arguments, undefined, unknown));
         return {
           outcome: 'error', isError: true, truncated: false, ...(unknown ? { outcomeUnknown: true } : {}),
           text: JSON.stringify({
@@ -869,6 +1008,7 @@ export function createPiMcpRoutes(options: {
           const outcomeUnknown = outcome === 'error' && typeof parsed.result === 'object' && parsed.result !== null &&
             (parsed.result as { outcomeUnknown?: unknown }).outcomeUnknown === true;
           grant.results.push({ tool: tool.name, outcome });
+          recordWriteOutcome(grant, observedWriteOutcome(tool, effect, outcome, input.arguments, parsed.result, outcomeUnknown));
           if (outcome === 'ok' && effect === 'action') grant.actions.count += 1;
           // A background wake reports a durable change even if the model later fails, but only on the tool's own positive signal:
           // a refusal, a conflict, a pending approval, a replay or an idempotent no-op changed nothing and leaves no receipt, an

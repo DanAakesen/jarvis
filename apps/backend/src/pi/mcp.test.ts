@@ -825,12 +825,184 @@ describe('PI MCP server', () => {
       });
     // The catalogue is real: chat finds ordinary, situation and remote tools.
     expect(inChat).toEqual(expect.arrayContaining(['get_settings', 'probe_echo', 'situation_read', 'gh_issue_write', 'az_group_list']));
-    // Proactive wake cannot discover or invoke control_windows, and interactive turns must discover it via find_tools before call_tool.
+    // Proactive wake cannot discover or invoke control_windows or navigate_jarvis_ui, and interactive turns must discover before call_tool.
     const wakeCall = await tool('call_tool', { turn: wake.turn, name: 'control_windows', arguments: { request: 'Open Notes' } });
     expect(wakeCall.body).toMatchObject({ outcome: 'refused' });
+    const wakeUiNavCall = await tool('call_tool', { turn: wake.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Health' } });
+    expect(wakeUiNavCall.body).toMatchObject({ outcome: 'refused' });
     const freshChat = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '43', signal: live() });
     const undiscoveredCall = await tool('call_tool', { turn: freshChat.turn, name: 'control_windows', arguments: { request: 'Open Notes' } });
     expect(undiscoveredCall.body).toMatchObject({ outcome: 'refused' });
+    const unboundUiNavCall = await tool('call_tool', { turn: freshChat.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Health' } });
+    expect(unboundUiNavCall.body).toMatchObject({ outcome: 'refused' });
+  });
+
+  it('offers navigate_jarvis_ui only to supported bound interactive turns and revokes authority on wake, smoke, unsupported, or disconnected turns', async () => {
+    const { app, registry, tool } = setup();
+    const owner = config.auth.ownerObjectId;
+    const listedNames = async (turn: string, query = 'navigate_jarvis_ui') => {
+      const { result } = (await tool('find_tools', { turn, query })).body!;
+      return [...result.tools, ...result.otherMatches].map((entry: { name: string }) => entry.name);
+    };
+
+    // Generic unbound interactive chat turn receives no UI navigation discovery or call authority.
+    const unboundChat = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '901', signal: live() });
+    expect(await listedNames(unboundChat.turn)).not.toContain('navigate_jarvis_ui');
+    expect((await tool('call_tool', { turn: unboundChat.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Health' } })).body)
+      .toMatchObject({ outcome: 'refused' });
+
+    // Unsupported interactive clients (Watch, Web) are rejected during capability negotiation and cannot bind a turn.
+    for (const [index, unsupportedPlatform] of ['watch', 'web'].entries()) {
+      const msgId = String(902 + index);
+      const detachUnsupported = app.uiNavigation.registerStreamConnection(owner, `sess-${unsupportedPlatform}`, () => true);
+      const rejected = app.uiNavigation.registerSession(owner, `sess-${unsupportedPlatform}`, {
+        version: 1,
+        platform: unsupportedPlatform,
+        deviceInstanceId: `${unsupportedPlatform}-device-01`,
+        supportedRoutes: ['home', 'health'],
+        supportedCommands: ['navigate'],
+      });
+      detachUnsupported();
+      expect(rejected).toMatchObject({ ok: false, reason: 'invalid_capability', statusCode: 400 });
+      expect(app.uiNavigation.bindChatTurn(owner, msgId, `sess-${unsupportedPlatform}`, `${unsupportedPlatform}-device-01`, '')).toBe(false);
+      const unsupportedTurn = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: msgId, signal: live() });
+      expect(await listedNames(unsupportedTurn.turn)).not.toContain('navigate_jarvis_ui');
+      expect((await tool('call_tool', { turn: unsupportedTurn.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Health' } })).body)
+        .toMatchObject({ outcome: 'refused' });
+    }
+
+    // Negotiate a supported iOS foreground session bound to a live stream connection with an auto-acknowledging transport.
+    const iosSessionId = 'sess-ios-1';
+    const iosDeviceId = 'ios-device-01';
+    let iosBindingToken = '';
+    const iosTransport = (frame: import('../ui-navigation/broker.js').UiNavigationTransportFrame) => {
+      if (frame.kind === 'command') {
+        queueMicrotask(() => {
+          app.uiNavigation.acknowledgeReceipt(
+            owner,
+            {
+              version: 1,
+              commandId: frame.command.commandId,
+              sessionId: iosSessionId,
+              deviceInstanceId: iosDeviceId,
+              outcome: 'applied',
+              ...(frame.command.route ? { appliedRoute: frame.command.route } : {}),
+              receivedAt: new Date().toISOString(),
+            },
+            iosBindingToken,
+          );
+        });
+      }
+      return true;
+    };
+    const detachIosStream = app.uiNavigation.registerStreamConnection(owner, iosSessionId, iosTransport);
+    const registeredIos = app.uiNavigation.registerSession(
+      owner,
+      iosSessionId,
+      {
+        version: 1,
+        platform: 'ios',
+        deviceInstanceId: iosDeviceId,
+        supportedRoutes: ['home', 'health', 'reminders'],
+        supportedCommands: ['navigate', 'back', 'select_item', 'open_item'],
+      },
+      iosTransport,
+    );
+    expect(registeredIos.ok).toBe(true);
+    if (!registeredIos.ok) throw new Error(registeredIos.reason);
+    iosBindingToken = registeredIos.session.bindingToken;
+    const publishedIos = app.uiNavigation.publishContext(
+      owner,
+      {
+        version: 1,
+        sessionId: iosSessionId,
+        deviceInstanceId: iosDeviceId,
+        sequence: 1,
+        activeRoute: 'home',
+        allowedCommands: ['navigate', 'back', 'select_item', 'open_item'],
+        rowRefs: [{ ref: 'row_1', ordinal: 1, hint: 'Morning review', kind: 'card' }],
+        capturedAt: new Date().toISOString(),
+      },
+      iosBindingToken,
+    );
+    expect(publishedIos.ok).toBe(true);
+
+    // Wrong binding token or wrong device cannot bind a Chat turn.
+    expect(app.uiNavigation.bindChatTurn(owner, '909', iosSessionId, iosDeviceId, 'uibind_wrongtokenwrongtokenwrongtoken')).toBe(false);
+    expect(app.uiNavigation.bindChatTurn(owner, '909', iosSessionId, 'other-device-02', iosBindingToken)).toBe(false);
+
+    // Bind only the supported interactive turn; concurrent unbound chat, wake, and smoke turns stay strictly blocked.
+    expect(app.uiNavigation.bindChatTurn(owner, '910', iosSessionId, iosDeviceId, iosBindingToken)).toBe(true);
+    const iosTurn = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '910', signal: live() });
+    const siblingUnbound = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '911', signal: live() });
+    const wakeDuringSession = registry.open({
+      ownerObjectId: owner, sessionId: '', messageId: '910', signal: live(),
+      brain: { runId: '00000000-0000-4000-8000-000000000009', sent: [], wrote: [], looked: [] },
+    });
+    const smokeDuringSession = registry.open({
+      ownerObjectId: owner, sessionId: '7', messageId: '910', signal: live(), smoke: true,
+    });
+
+    expect(await listedNames(siblingUnbound.turn)).not.toContain('navigate_jarvis_ui');
+    expect(await listedNames(wakeDuringSession.turn)).not.toContain('navigate_jarvis_ui');
+    expect(await listedNames(smokeDuringSession.turn)).not.toContain('navigate_jarvis_ui');
+    expect((await tool('call_tool', { turn: wakeDuringSession.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Health' } })).body)
+      .toMatchObject({ outcome: 'refused' });
+    expect((await tool('call_tool', { turn: smokeDuringSession.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Health' } })).body)
+      .toMatchObject({ outcome: 'refused' });
+
+    // Bound supported iOS turn still enforces find_tools before call_tool, then executes navigation cleanly.
+    expect((await tool('call_tool', { turn: iosTurn.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Health' } })).body)
+      .toMatchObject({ outcome: 'refused' });
+    expect(await listedNames(iosTurn.turn)).toContain('navigate_jarvis_ui');
+    const navigated = await tool('call_tool', { turn: iosTurn.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Health' } });
+    expect(navigated.body).toMatchObject({
+      outcome: 'ok',
+      result: { ok: true, outcome: 'applied', action: 'navigate', route: 'health', saved: false },
+    });
+
+    // The same owner on another session cannot borrow that turn's binding by quoting its message ID outside a verified PI dispatch.
+    const borrowed = await app.inject({
+      method: 'POST', url: '/tools/navigate_jarvis_ui', payload: { request: 'Open Reminders' },
+      headers: { authorization: bearer(ownerToken), 'x-jarvis-message-id': '910' },
+    });
+    expect(JSON.parse(borrowed.body)).toMatchObject({ outcome: 'refused' });
+    const borrowedWithOtherSession = await app.inject({
+      method: 'POST', url: '/tools/navigate_jarvis_ui', payload: { request: 'Open Reminders' },
+      headers: {
+        authorization: bearer(ownerToken), 'x-jarvis-message-id': '910',
+        'x-jarvis-ui-session': 'sess-other', 'x-jarvis-ui-device': iosDeviceId, 'x-jarvis-ui-binding': iosBindingToken,
+      },
+    });
+    expect(JSON.parse(borrowedWithOtherSession.body)).toMatchObject({ outcome: 'refused' });
+
+    // Disconnecting the live stream revokes both discovery and call authority immediately even without explicit unbind.
+    detachIosStream();
+    expect(await listedNames(iosTurn.turn)).not.toContain('navigate_jarvis_ui');
+    expect((await tool('call_tool', { turn: iosTurn.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Reminders' } })).body)
+      .toMatchObject({ outcome: 'refused' });
+    app.uiNavigation.unbindChatTurn(owner, '910');
+
+    // Supported Windows interactive turn discovers navigate_jarvis_ui and loses authority immediately on mid-turn disconnect.
+    const winSessionId = 'sess-win-1';
+    const winDeviceId = 'win-device-01';
+    const detachWinStream = app.uiNavigation.registerStreamConnection(owner, winSessionId, () => true);
+    const registeredWin = app.uiNavigation.registerSession(owner, winSessionId, {
+      version: 1,
+      platform: 'windows',
+      deviceInstanceId: winDeviceId,
+      supportedRoutes: ['home', 'health'],
+      supportedCommands: ['navigate'],
+    });
+    expect(registeredWin.ok).toBe(true);
+    if (!registeredWin.ok) throw new Error(registeredWin.reason);
+    expect(app.uiNavigation.bindChatTurn(owner, '912', winSessionId, winDeviceId, registeredWin.session.bindingToken)).toBe(true);
+    const winTurn = registry.open({ ownerObjectId: owner, sessionId: '8', messageId: '912', signal: live() });
+    expect(await listedNames(winTurn.turn)).toContain('navigate_jarvis_ui');
+    detachWinStream();
+    expect(await listedNames(winTurn.turn)).not.toContain('navigate_jarvis_ui');
+    expect((await tool('call_tool', { turn: winTurn.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Health' } })).body)
+      .toMatchObject({ outcome: 'refused' });
   });
 
   it('shows chat the system-health tool without its smoke-only operation selector', async () => {
@@ -1123,6 +1295,24 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(writeAnswer.body).toMatchObject({ outcome: 'ok' });
     expect(grant.actions.count).toBe(1);
     expect(grant.receipts).toHaveLength(1);
+  }, 15_000);
+
+  it('records an arbitrary successful write object as unknown, a positive marker as changed, and binds the call to its text (#2611 R1)', async () => {
+    const write = counting('vault_task_create', { defaultEffect: 'action' }, run => (run === 1
+      ? { id: 'task_1', path: 'notes/a.md', text: 'Reviewed text' }
+      : { id: 'task_1', path: 'notes/a.md', text: 'Reviewed text', commit: 'abc123' }));
+    const { registry, tool } = setup([], { tools: [write.tool] });
+    const grant = open(registry);
+    grant.discovered.add('vault_task_create');
+    await tool('call_tool', call(grant.turn, 'vault_task_create', { text: 'Reviewed text', note: 'Reviewed text' }), as('w-1'));
+    await tool('call_tool', call(grant.turn, 'vault_task_create', { text: 'Reviewed text', note: 'other' }), as('w-2'));
+    const digest = createHash('sha256').update('Reviewed text').digest('hex');
+    expect(grant.writeOutcomes).toMatchObject([
+      { tool: 'vault_task_create', outcome: 'ok', changed: false, outcomeUnknown: true, targetIds: ['task_1'] },
+      { tool: 'vault_task_create', outcome: 'ok', changed: true, targetIds: ['task_1'] },
+    ]);
+    // Only the text the tool reports as stored is digested; the same text in another argument (note) is not content.
+    expect(grant.writeOutcomes.every(outcome => outcome.contentDigests?.text === digest && !('note' in (outcome.contentDigests ?? {})))).toBe(true);
   }, 15_000);
 
   it('reconciles a wake retry with an earlier unconfirmed write-ahead receipt so it is neither lost nor doubled', async () => {

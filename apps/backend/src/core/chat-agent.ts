@@ -54,6 +54,8 @@ export interface ConversationAgentInput {
   readonly fastPathNote?: string;
   /** Trusted note: the screen the originating Windows app shows and the visible controls it lists (WorkspaceCommandBroker.windowsScreen). */
   readonly windowsScreen?: string;
+  /** Trusted note: foreground Jarvis UI screen context or a verified reviewed local draft save request for PI. */
+  readonly uiNavigationContext?: string;
   readonly smoke?: boolean;
   readonly smokeHistory?: readonly { readonly role: 'user' | 'assistant'; readonly text: string }[];
   readonly smokeApproval?: boolean;
@@ -74,6 +76,8 @@ export interface ConversationAgentInput {
   readonly onAgentPhaseTimings?: (timings: AgentPhaseTimings) => void;
   readonly onAgentSessionTelemetry?: (telemetry: FoundryAgentSessionTelemetry) => void;
   readonly onAgentToolCalls?: (calls: readonly ConversationAgentToolCall[]) => void;
+  readonly onToolActivity?: (activity: { readonly state: 'started' | 'finished'; readonly id: string }) => void;
+  readonly onWriteReceipts?: (receipts: readonly import('../pi/turns.js').PiTurnWriteOutcome[]) => void;
 }
 
 export interface ConversationAgentToolCall {

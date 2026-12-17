@@ -16,12 +16,14 @@ import { createPiStore } from './pi-store.js';
 import { createNotesPreferencesStore } from './notes-preferences-store.js';
 import { createXPostStore } from './x-post-store.js';
 import { createSettingsStore } from './settings-store.js';
+import { compareAndWriteXDailyPostCap } from '../core/settings.js';
 import { createNotesFolderOrderStore } from './notes-folder-order-store.js';
 import { createPiSituationStore } from './pi-situation-store.js';
 import { parsePiSituationState } from '../pi/situation.js';
 import { sourceIds } from '../proactive/types.js';
 import { createInboxCaptureCredentialStore, InboxCaptureCredentialLimit, InboxCaptureCredentials } from '../auth/inbox-capture-credential.js';
 import { createMemoryStore, createVaultIndexStore } from './memory-store.js';
+import { readVaultPathHits } from '../pi/vault-context.js';
 import { createMemoryProactiveStore, defaultProactiveSettings } from '../proactive/store.js';
 import { createSourceChangePoller } from '../proactive/events/scheduled-producers.js';
 import { createPiActivationService } from '../pi/activation.js';
@@ -268,6 +270,32 @@ describe('real SQL Server migration contract', () => {
     }
   });
 
+  it('commits only one of two competing shared X post cap saves, keeps zero, and treats an absent row as the default', async () => {
+    const migrations = new URL('../../../../db/migrations/', import.meta.url);
+    const core = '0001_core_tables.sql';
+    await pool.request().batch(await readFile(new URL(core, migrations), 'utf8'));
+    try {
+      const store = createSettingsStore(pool);
+      const stored = async () => (await pool.request().query<{ value: string }>(
+        `SELECT value FROM dbo.settings WHERE scope=N'global' AND [key]=N'global.x_daily_post_cap'`)).recordset[0]?.value;
+      expect(await stored()).toBeUndefined();
+      const results = await Promise.all([compareAndWriteXDailyPostCap(store, 100, 0), compareAndWriteXDailyPostCap(store, 100, 60)]);
+      expect(results.filter(result => result.ok)).toEqual([{ ok: true, changed: true }]);
+      const winner = Number(await stored());
+      expect([0, 60]).toContain(winner);
+      expect(results.find(result => !result.ok)).toEqual({ ok: false, current: winner });
+      // A legacy plain write still overwrites without a compare.
+      await store.write({ global: { xDailyPostCap: 0 } });
+      expect(await stored()).toBe('0');
+      expect(await compareAndWriteXDailyPostCap(store, 0, 0)).toEqual({ ok: true, changed: false });
+      expect(await compareAndWriteXDailyPostCap(store, 100, 5)).toEqual({ ok: false, current: 0 });
+      expect(await compareAndWriteXDailyPostCap(store, 0, 7)).toEqual({ ok: true, changed: true });
+      expect(await stored()).toBe('7');
+    } finally {
+      await pool.request().batch(await readFile(new URL('down/' + core, migrations), 'utf8'));
+    }
+  });
+
   it('counts an X post once per UTC day and shares estimated cost across overlapping watches', async () => {
     const migrationPath = new URL('../../../../db/migrations/0113_x_watch_reads.sql', import.meta.url);
     await pool.request().batch(await readFile(migrationPath, 'utf8'));
@@ -394,6 +422,18 @@ describe('real SQL Server migration contract', () => {
       await store.replaceFile(legacyPath, sha, 'Old title', repaired, [], signal, { onlyIfCurrent: true });
       expect(await store.graphFiles(signal, [legacyPath])).toMatchObject([{ path: legacyPath, title: 'Newer title', blobSha: newSha }]);
       expect(await store.searchByTerms(['Newer'], 5, signal)).toMatchObject([{ path: legacyPath }]);
+
+      const p0Chunks = Array.from({ length: 85 }, (_, index) => ({
+        ...repaired[0]!, index, heading: `Section ${index}`, content: `Priority ${index}`,
+      }));
+      await store.replaceFile('p0.md', sha, 'p0', p0Chunks, [], signal);
+      const firstPath = await store.searchByPath!('p0.md', 40, signal);
+      expect(firstPath.map(({ heading }) => heading)).toEqual(p0Chunks.slice(0, 40).map(({ heading }) => heading));
+      expect((await store.searchByPath!('p0.md', 40, signal, 80)).map(({ heading }) => heading))
+        .toEqual(p0Chunks.slice(80).map(({ heading }) => heading));
+      await expect(store.searchByPath!('p0.md', 41, signal)).rejects.toThrow(RangeError);
+      expect((await readVaultPathHits(store, 'p0.md', signal)).map(({ heading }) => heading))
+        .toEqual(p0Chunks.map(({ heading }) => heading));
 
       const linkSource = 'Work/Links.md';
       await store.replaceFile(linkSource, sha, 'Links', [], ['Work/Beta/a.md', 'Work/Betamax/a.md', 'Work/Beta/b.md'], signal);
@@ -753,6 +793,8 @@ describe('real SQL Server migration contract', () => {
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0131_pi_event_priority.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0134_pi_event_wake_score.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0142_proactive_wake_log.sql', import.meta.url), 'utf8'));
+      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0145_proactive_schedule.sql', import.meta.url), 'utf8'));
+      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0146_proactive_daily_limits.sql', import.meta.url), 'utf8'));
       const signal = new AbortController().signal;
       const store = createPiStore(pool);
       const owner = randomUUID();
@@ -1066,6 +1108,132 @@ describe('real SQL Server migration contract', () => {
           expectedPolicyRevision: stalePolicy,
           worstCaseDkk: 0.01,
         })).resolves.toMatchObject({ allowed: false, reason: 'policy_changed' });
+
+        // Proactive schedule persistence (0145), independent SQL daily limits, reservation-time X-watch wake cap,
+        // and atomic urgent spacing bypass dedupe (0146).
+        const limitsOwner = randomUUID();
+        const limitsStore = createProactiveStore(pool, limitsOwner);
+        const limitsQueue = createProactiveEventStore(pool, limitsOwner);
+        const limitsAt = new Date('2026-11-15T10:00:00.000Z');
+        const limitsDayStart = new Date('2026-11-14T23:00:00.000Z');
+        const customSchedule = {
+          briefingTimes: { morning: '08:15', evening: '19:30' },
+          digestTimes: ['11:00', '16:00'],
+        };
+        const updatedLimits = await limitsStore.settings.patch({
+          monthlyBudgetDkk: 50,
+          backgroundTurnsPerDay: 12,
+          dailyOutreachLimit: 0,
+          dailyXWatchChecksLimit: 0,
+          schedule: customSchedule,
+        });
+        expect(updatedLimits).toMatchObject({
+          dailyOutreachLimit: 0,
+          dailyXWatchChecksLimit: 0,
+          schedule: customSchedule,
+        });
+        expect(await limitsStore.settings.read()).toMatchObject({
+          dailyOutreachLimit: 0,
+          dailyXWatchChecksLimit: 0,
+          schedule: customSchedule,
+        });
+        const morningClaim = await limitsStore.runs.claim({ trigger: 'scheduled', slot: '2026-11-15#morn', now: limitsAt });
+        expect(morningClaim?.run.slot).toBe('2026-11-15#morn');
+        expect(await limitsStore.runs.finish(morningClaim!.run.id, morningClaim!.generation, 'done', null, 0, limitsAt)).toBe(true);
+        expect(await limitsStore.runs.claim({ trigger: 'scheduled', slot: '2026-11-15T07:00', now: limitsAt })).toBeNull();
+        const limitsRev = proactiveSettingsRevision(updatedLimits);
+        // dailyXWatchChecksLimit=0 blocks X-triggered wakes while ordinary wakes remain allowed.
+        await expect(limitsQueue.reserveBatch({
+          batchId: randomUUID(),
+          sampleTime: () => ({ at: limitsAt, dayStart: limitsDayStart, quiet: false }),
+          eventCount: 1,
+          activationType: 'event',
+          xWatchPromptWake: true,
+          allowQuiet: true,
+          minimumGapMs: 10 * 60_000,
+          fallbackAllowed: 12,
+          expectedPolicyRevision: limitsRev,
+          worstCaseDkk: 0.2,
+        })).resolves.toMatchObject({ allowed: false, reason: 'daily_budget' });
+        await expect(limitsQueue.reserveBatch({
+          batchId: randomUUID(),
+          sampleTime: () => ({ at: limitsAt, dayStart: limitsDayStart, quiet: false }),
+          eventCount: 1,
+          activationType: 'event',
+          allowQuiet: true,
+          minimumGapMs: 10 * 60_000,
+          fallbackAllowed: 12,
+          expectedPolicyRevision: limitsRev,
+          worstCaseDkk: 0.2,
+        })).resolves.toMatchObject({ allowed: true });
+
+        // Concurrent duplicate urgent spacing bypass inside 10m window: exactly 1 admitted, 1 spaced.
+        const urgentAt = new Date(limitsAt.getTime() + 2 * 60_000);
+        const bypassKey = 'urgent:' + 'f'.repeat(48);
+        const urgentRace = await Promise.all([
+          limitsQueue.reserveBatch({
+            batchId: randomUUID(),
+            sampleTime: () => ({ at: urgentAt, dayStart: limitsDayStart, quiet: false }),
+            eventCount: 1,
+            activationType: 'event',
+            allowQuiet: true,
+            minimumGapMs: 10 * 60_000,
+            fallbackAllowed: 12,
+            expectedPolicyRevision: limitsRev,
+            worstCaseDkk: 0.2,
+            urgentSpacingBypass: { key: bypassKey, reason: 'imminent_owner_event' },
+          }),
+          limitsQueue.reserveBatch({
+            batchId: randomUUID(),
+            sampleTime: () => ({ at: urgentAt, dayStart: limitsDayStart, quiet: false }),
+            eventCount: 1,
+            activationType: 'event',
+            allowQuiet: true,
+            minimumGapMs: 10 * 60_000,
+            fallbackAllowed: 12,
+            expectedPolicyRevision: limitsRev,
+            worstCaseDkk: 0.2,
+            urgentSpacingBypass: { key: bypassKey, reason: 'imminent_owner_event' },
+          }),
+        ]);
+        expect(urgentRace.filter((r) => r.allowed)).toHaveLength(1);
+        expect(urgentRace.filter((r) => r.urgentSpacingBypassed === 'imminent_owner_event')).toHaveLength(1);
+        expect(urgentRace.filter((r) => !r.allowed && r.reason === 'spaced')).toHaveLength(1);
+        expect(await limitsQueue.lastUrgentSpacingBypass!()).toMatchObject({ reason: 'imminent_owner_event' });
+
+        // Concurrent X-watch prompt wakes when dailyXWatchChecksLimit=1: reservation-time atomic cap admits at most 1.
+        const xEnabledRev = proactiveSettingsRevision(await limitsStore.settings.patch({ dailyXWatchChecksLimit: 1 }));
+        const xAt = new Date(urgentAt.getTime() + 11 * 60_000);
+        const xRace = await Promise.all([
+          limitsQueue.reserveBatch({
+            batchId: randomUUID(),
+            sampleTime: () => ({ at: xAt, dayStart: limitsDayStart, quiet: false }),
+            eventCount: 1,
+            activationType: 'event',
+            xWatchPromptWake: true,
+            allowQuiet: true,
+            minimumGapMs: 0,
+            fallbackAllowed: 12,
+            expectedPolicyRevision: xEnabledRev,
+            worstCaseDkk: 0.2,
+          }),
+          limitsQueue.reserveBatch({
+            batchId: randomUUID(),
+            sampleTime: () => ({ at: xAt, dayStart: limitsDayStart, quiet: false }),
+            eventCount: 1,
+            activationType: 'event',
+            xWatchPromptWake: true,
+            allowQuiet: true,
+            minimumGapMs: 0,
+            fallbackAllowed: 12,
+            expectedPolicyRevision: xEnabledRev,
+            worstCaseDkk: 0.2,
+          }),
+        ]);
+        expect(xRace.filter((r) => r.allowed)).toHaveLength(1);
+        expect(xRace.filter((r) => !r.allowed && r.reason === 'daily_budget')).toHaveLength(1);
+        expect(await limitsQueue.xWatchPromptBatchesSince(limitsDayStart)).toBe(1);
+
         await budgetStore.settings.patch({ sources: { mail: false } });
         await budgetStore.settings.patch({ sources: { mail: true } });
         const disabled = (await budgetStore.sources.list()).find(({ id }) => id === 'mail')!;
@@ -1972,19 +2140,58 @@ describe('real SQL Server migration contract', () => {
             FROM dbo.pi_situation_outbox
             WHERE owner_object_id = @owner AND applied_at IS NULL;`))
           .recordset[0]?.pending).toBe(0);
+
+        // Non-default daily limits (including 0) are part of the policy revision that both situation writers re-read.
+        const limitedOwner = randomUUID();
+        const limitedProactive = createProactiveStore(pool, limitedOwner);
+        const defaultPolicy = proactiveSettingsRevision(await limitedProactive.settings.read());
+        const outreachOnlyPolicy = proactiveSettingsRevision(
+          await limitedProactive.settings.patch({ dailyOutreachLimit: 0 }),
+        );
+        const limitedPolicy = proactiveSettingsRevision(
+          await limitedProactive.settings.patch({ dailyXWatchChecksLimit: 7 }),
+        );
+        expect(new Set([defaultPolicy, outreachOnlyPolicy, limitedPolicy]).size).toBe(3);
+        const limitedBlank = await situations.initialize(limitedOwner, situation, at, signal);
+        const limitedCommit = (policyRevision: string) => situations.commit({
+          owner: limitedOwner,
+          expectedRevision: limitedBlank.revision,
+          expectedHash: limitedBlank.hash,
+          state: situation,
+          activation: { ...activation, id: randomUUID() },
+          policyRevision,
+          followUpActions: [],
+          authoritativeRefs: [],
+          observations: [],
+        }, signal);
+        await expect(limitedCommit(defaultPolicy)).rejects.toMatchObject({ code: 'conflict' });
+        await expect(limitedCommit(outreachOnlyPolicy)).rejects.toMatchObject({ code: 'conflict' });
+        const limitedStored = await limitedCommit(limitedPolicy);
+        expect(limitedStored.revision).toBe(limitedBlank.revision + 1);
+
+        const limitedLookup = { ...firstLookup, id: 'calendar:limited', identity: 'calendar-event:limited' };
+        await expect(situations.recordLookupAuthority(limitedOwner, limitedLookup, defaultPolicy, signal))
+          .rejects.toMatchObject({ code: 'conflict' });
+        await expect(situations.recordLookupAuthority(limitedOwner, limitedLookup, outreachOnlyPolicy, signal))
+          .rejects.toMatchObject({ code: 'conflict' });
+        await situations.recordLookupAuthority(limitedOwner, limitedLookup, limitedPolicy, signal);
+        expect((await situations.read(limitedOwner, signal))?.authoritativeRefs)
+          .toEqual([expect.objectContaining({ id: limitedLookup.id })]);
       } finally {
         await pool.request().batch('DELETE FROM dbo.pi_situation_outbox;');
         await pool.request().batch('DELETE FROM dbo.pi_situational_state;');
         await pool.request().batch(
           'DELETE FROM dbo.proactive_events; DELETE FROM dbo.proactive_event_batches; ' +
           'DELETE FROM dbo.pi_message; DELETE FROM dbo.pi_turn; DELETE FROM dbo.proactive_spend; ' +
-          'DELETE FROM dbo.proactive_source_status; DELETE FROM dbo.proactive_settings;',
+          'DELETE FROM dbo.proactive_runs; DELETE FROM dbo.proactive_source_status; DELETE FROM dbo.proactive_settings;',
         );
         const rollback = async (name: string, script: string) => {
           try { await pool.request().batch(script); }
           catch (error) { throw new Error(`Database rollback ${name} failed`, { cause: error }); }
         };
         await pool.request().batch('DELETE FROM dbo.pi_situation_ref_authority;');
+        await rollback('0146', await readFile(new URL('../../../../db/migrations/down/0146_proactive_daily_limits.sql', import.meta.url), 'utf8'));
+        await rollback('0145', await readFile(new URL('../../../../db/migrations/down/0145_proactive_schedule.sql', import.meta.url), 'utf8'));
         await rollback('0142', await readFile(new URL('../../../../db/migrations/down/0142_proactive_wake_log.sql', import.meta.url), 'utf8'));
         await rollback('0134', await readFile(new URL('../../../../db/migrations/down/0134_pi_event_wake_score.sql', import.meta.url), 'utf8'));
         await rollback('0131', priorityDown);

@@ -14,7 +14,7 @@ import type {
   AppearancePreferences, CalendarSettings, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, TimeoutSettings,
 } from '@jarvis/contracts';
 import { PiSettingsError } from '../pi/settings.js';
-import { recordWorkMirrorEmailChange, validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
+import { planWorkMirrorDefaultsWithoutBackfill, validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
 import {
   defaultRoleModels, fallbackModelCatalogue, isCompatibleVoiceDeployment, isDecisionDeployment, isRoleModelSupported,
   isTranscriptionDeployment, modelsForRole, readCatalogueWithCodex, realtimeVoiceModels, reasoningForModel,
@@ -150,9 +150,12 @@ type ClearableAppearanceKey = typeof clearableAppearanceKeys[number];
 export type LegacyAppearance = Pick<Settings['appearance'], 'app-icon' | 'opening-screen' | 'background-motion'>;
 export interface SettingsStore {
   read(area?: 'appearance'): Promise<Record<string, unknown>>;
-  write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[], profileChange?: ProfileChange): Promise<void>;
+  /** `internalWrites` commit in the same transaction as the settings, so a crash cannot leave one without the other. */
+  write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[], profileChange?: ProfileChange, internalWrites?: readonly InternalSettingWrite[]): Promise<void>;
   readInternal?(key: string): Promise<string | undefined>;
   writeInternal?(key: string, value: string): Promise<void>;
+  /** Transactional compare-and-set on the stored raw value; `expected` undefined means the key must be absent. */
+  compareAndWriteInternal?(key: string, expected: string | undefined, value: string): Promise<InternalCompareResult>;
   readProfileHistory?(): Promise<ProfileHistoryEntry[]>;
   readXUsage?(month: string): Promise<{ id: string; postReads: number; estimatedUsd: number }[]>;
 }
@@ -162,8 +165,47 @@ export interface ProfileHistoryEntry { readonly field: 'soul' | 'about_me'; read
 
 export class XWatchlistConflict extends Error {}
 
+export type InternalCompareResult = { readonly ok: true } | { readonly ok: false; readonly current: string | undefined };
+/** With `expected` set (null: key must be absent) the write commits only if the stored raw value still matches. */
+export interface InternalSettingWrite { readonly key: string; readonly value: string; readonly expected?: string | null }
+export class InternalSettingConflict extends Error {
+  constructor(readonly key: string) { super('An internal setting changed concurrently.'); }
+}
+
 export function publishSettingsChanged(app: Pick<FastifyInstance, 'nowEventHub'>): void {
   app.nowEventHub.publish({ type: 'settings_changed' });
+}
+
+export type XDailyPostCapWrite =
+  | { readonly ok: true; readonly changed: boolean }
+  | { readonly ok: false; readonly current: number };
+
+/**
+ * Saves the shared X post cap only while it still equals `expected` (an absent or unreadable row counts as the
+ * default). The stored raw value is compared inside the store transaction, so a competing save cannot be
+ * overwritten. A writer that stored the same logical value in the meantime is not a conflict. Nothing is written
+ * when the value is unchanged, and the caller publishes `settings_changed` only when `changed` is true.
+ */
+export async function compareAndWriteXDailyPostCap(
+  store: SettingsStore,
+  expected: number,
+  cap: number,
+): Promise<XDailyPostCapWrite> {
+  const key = settingKeys.global.xDailyPostCap;
+  for (let attempt = 0; ; attempt += 1) {
+    const raw = (await store.read())[key];
+    const current = mergeSettings(parseStoredValues({ [key]: raw })).global.xDailyPostCap;
+    if (current !== expected) return { ok: false, current };
+    if (cap === current) return { ok: true, changed: false };
+    try {
+      await store.write({}, undefined, undefined, undefined, [{
+        key, value: JSON.stringify(cap), expected: raw === undefined ? null : String(raw),
+      }]);
+      return { ok: true, changed: true };
+    } catch (error) {
+      if (!(error instanceof InternalSettingConflict) || attempt >= 4) throw error;
+    }
+  }
 }
 
 export const builtInModeInstructions: Readonly<Record<'present' | 'away' | 'on_the_move', string>> = Object.freeze({
@@ -1168,6 +1210,9 @@ export function settingsOptionsForCatalogue(
   };
   return {
     ...settingsOptions,
+    ...(!catalogue.codex && catalogue.codexReasonCode
+      ? { codexSource: { status: 'unavailable', reason: catalogue.codexReasonCode } as const }
+      : {}),
     decisionProviderModels: decisionProviderModelsForCatalogue(catalogue, assignments),
     roles,
     taskOnlyModels,
@@ -1570,9 +1615,12 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       const calendar = (request.body as {
         settings?: { calendar?: Record<string, unknown> };
       } | undefined)?.settings?.calendar;
-      // AJV would otherwise coerce a string such as "false" to a boolean.
-      if (calendar && typeof calendar === 'object' && !Array.isArray(calendar) &&
-          calendar.eventAlerts !== undefined && typeof calendar.eventAlerts !== 'boolean') {
+      // AJV would otherwise coerce a string such as "false" to a boolean or a number to a string.
+      if (calendar && typeof calendar === 'object' && !Array.isArray(calendar) && (
+        (calendar.eventAlerts !== undefined && typeof calendar.eventAlerts !== 'boolean') ||
+        (calendar.workMirrorPrivate !== undefined && typeof calendar.workMirrorPrivate !== 'boolean') ||
+        (calendar.workMirrorEmail !== undefined && typeof calendar.workMirrorEmail !== 'string')
+      )) {
         return reply.code(400).send({ error: 'Invalid setting value' });
       }
       const budget = (request.body as {
@@ -1640,17 +1688,18 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     const embeddingModelChanged = patch.roles?.embedding?.model !== undefined &&
       patch.roles.embedding.model !== current.roles.embedding.model;
     try {
-      await app.settingsStore.write(patch, body.initializeAppearance, normalizeXWatches(body.expectedXWatches) ?? undefined);
+      const internalWrites = patch.calendar?.workMirrorEmail !== undefined
+        // Saving calendar defaults via PATCH /settings applies only to future event creates/edits
+        // and never triggers retroactive work; the settled marker commits with the address.
+        ? planWorkMirrorDefaultsWithoutBackfill(patch.calendar.workMirrorEmail)
+        : undefined;
+      await app.settingsStore.write(patch, body.initializeAppearance, normalizeXWatches(body.expectedXWatches) ?? undefined, undefined, internalWrites);
     } catch (error) {
       if (error instanceof XWatchlistConflict) return reply.code(409).send({ error: 'Your X settings changed on another device. Refresh and try again.' });
       throw error;
     }
-    const workMirrorChanged = patch.calendar?.workMirrorEmail !== undefined
-      ? await recordWorkMirrorEmailChange(app.settingsStore, current.calendar.workMirrorEmail, patch.calendar.workMirrorEmail)
-      : false;
     publishSettingsChanged(app);
     if (embeddingModelChanged) await app.onEmbeddingModelChanged?.(app.backgroundJobs);
-    if (workMirrorChanged) await app.onCalendarWorkMirrorChanged?.(app.backgroundJobs);
     return clientSettings(await readSettings(app.settingsStore, catalogue), catalogue);
   });
 }

@@ -1915,9 +1915,10 @@ describe('work calendar mirror', () => {
     raw[WORK_MIRROR_PRIVATE_KEY] = JSON.stringify(privateVisibility);
     const store: SettingsStore = {
       read: async () => ({ ...raw }),
-      write: async (patch) => {
+      write: async (patch, _appearance, _watches, _profile, internalWrites) => {
         if (patch.calendar?.workMirrorEmail !== undefined) raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify(patch.calendar.workMirrorEmail);
         if (patch.calendar?.workMirrorPrivate !== undefined) raw[WORK_MIRROR_PRIVATE_KEY] = JSON.stringify(patch.calendar.workMirrorPrivate);
+        for (const entry of internalWrites ?? []) internal.set(entry.key, entry.value);
       },
       readInternal: async (key) => internal.get(key),
       writeInternal: async (key, value) => { internal.set(key, value); },
@@ -2088,14 +2089,15 @@ describe('work calendar mirror', () => {
       expect(del.statusCode).toBe(204);
       expect(calls.find((c) => c.method === 'DELETE')).toMatchObject({ sendUpdates: 'all' });
 
-      // Clearing workMirrorEmail records the retiring address for cleanup and triggers the background pass.
+      // Clearing workMirrorEmail via PATCH /settings updates defaults only without triggering retroactive
+      // updates, invitations, cleanup passes, or mail for existing events.
       const cleared = await app.inject({
         method: 'PATCH', url: '/settings', headers: owner,
         payload: { settings: { calendar: { workMirrorEmail: '' } } },
       });
       expect(cleared.statusCode).toBe(200);
-      expect(mirrorChanges).toBe(1);
-      expect(internal.get(WORK_MIRROR_CLEANUP_KEY)).toContain(mirrorEmail);
+      expect(mirrorChanges).toBe(0);
+      expect(internal.get(WORK_MIRROR_CLEANUP_KEY)).toBeUndefined();
     } finally {
       await app.close();
     }
@@ -2240,6 +2242,126 @@ describe('work calendar mirror', () => {
     await recordWorkMirrorEmailChange(store, '', mirrorEmail, now());
     expect(await pass()).toMatchObject({ mirrored: 0 });
     expect(writes(google.calls)).toHaveLength(1);
+  });
+
+  it('stops a stale backfill worker after an address edit and never sends it a retroactive invitation or overwrites the newer marker', async () => {
+    const nextEmail = 'other@example.com';
+    const { store, raw, internal } = makeSettings(mirrorEmail, true);
+    const google = scriptedGoogle({
+      events: [event('late', 'Late', '10:00', '11:00', { etag: '"l"', organizer: { self: true } })],
+    });
+    let edited = false;
+    const racing: GoogleApiClient = {
+      async request(api, path, opts) {
+        if (!edited && (opts.method ?? 'GET') === 'GET') {
+          edited = true;
+          raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify(nextEmail);
+          await recordWorkMirrorEmailChange(store, mirrorEmail, nextEmail, now());
+        }
+        return google.client.request(api, path, opts);
+      },
+    };
+    const markerAfterEdit = () => internal.get(WORK_MIRROR_BACKFILL_KEY);
+    const stale = await runWorkCalendarMirrorBackfill({
+      google: racing, settingsStore: store, timeZone: 'UTC', now, signal: AbortSignal.timeout(2000), patchDelayMs: 0,
+    });
+    expect(stale).toMatchObject({ status: 'partial', reason: 'aborted', mirrored: 0 });
+    expect(writes(google.calls).filter((call) => call.sendUpdates === 'all' && JSON.stringify(call.body).includes(mirrorEmail))).toHaveLength(0);
+    // The edit's marker survives: it names the new address and is still pending.
+    expect(markerAfterEdit()).toContain('"status":"pending"');
+    expect(markerAfterEdit()).toContain(mirrorEmailHash(nextEmail));
+
+    const current = await runWorkCalendarMirrorBackfill({
+      google: google.client, settingsStore: store, timeZone: 'UTC', now, signal: AbortSignal.timeout(2000), patchDelayMs: 0,
+    });
+    expect(current).toMatchObject({ status: 'completed', mirrored: 1 });
+    expect(writes(google.calls).every((call) => JSON.stringify(call.body).includes(nextEmail))).toBe(true);
+  });
+
+  it('checks the saved address before every invitation: an edit during the pause stops the next one, and only the already-sent one stays', async () => {
+    const nextEmail = 'other@example.com';
+    const { store, raw, internal } = makeSettings(mirrorEmail, true);
+    const google = scriptedGoogle({
+      events: [
+        event('one', 'One', '10:00', '11:00', { etag: '"1"', organizer: { self: true } }),
+        event('two', 'Two', '11:00', '12:00', { etag: '"2"', organizer: { self: true } }),
+      ],
+    });
+    const result = await runWorkCalendarMirrorBackfill({
+      google: google.client, settingsStore: store, timeZone: 'UTC', now, signal: AbortSignal.timeout(2000), patchDelayMs: 1,
+      sleep: async () => {
+        raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify(nextEmail);
+        await recordWorkMirrorEmailChange(store, mirrorEmail, nextEmail, now());
+      },
+    });
+    expect(result).toMatchObject({ status: 'partial', reason: 'aborted', mirrored: 1 });
+    // The invitation sent before the edit cannot be recalled; the second one is never dispatched to the old address.
+    const invitations = writes(google.calls).filter((call) => call.sendUpdates === 'all');
+    expect(invitations).toHaveLength(1);
+    expect(JSON.stringify(invitations[0]!.body)).toContain(mirrorEmail);
+    expect(internal.get(WORK_MIRROR_BACKFILL_KEY)).toContain(mirrorEmailHash(nextEmail));
+  });
+
+  it('never removes or replaces a retired address after an A to B to A edit restored it, and a stale cleanup cannot erase a newer one', async () => {
+    const addressB = 'other@example.com';
+    const addressC = 'third@example.com';
+    const { store, raw, internal } = makeSettings(mirrorEmail, true);
+    raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify(addressB);
+    await recordWorkMirrorEmailChange(store, mirrorEmail, addressB, now());
+    const addedByJarvis = () => event('swap', 'Dentist', '10:00', '11:00', {
+      etag: '"s1"', organizer: { self: true }, extendedProperties: { private: { jarvisWorkMirror: 'added:' + mirrorEmailHash(mirrorEmail) } },
+      attendees: [{ email: mirrorEmail, responseStatus: 'accepted' }],
+    });
+    const google = scriptedGoogle({ events: [addedByJarvis()] });
+    let edited = false;
+    const racing: GoogleApiClient = {
+      async request(api, path, opts) {
+        if (!edited && (opts.method ?? 'GET') === 'GET') {
+          edited = true;
+          raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify(mirrorEmail);
+          await recordWorkMirrorEmailChange(store, addressB, mirrorEmail, now());
+        }
+        return google.client.request(api, path, opts);
+      },
+    };
+    const stale = await runWorkCalendarMirrorBackfill({
+      google: racing, settingsStore: store, timeZone: 'UTC', now, signal: AbortSignal.timeout(2000), patchDelayMs: 0,
+    });
+    expect(stale).toMatchObject({ status: 'partial', reason: 'aborted', removed: 0, mirrored: 0 });
+    expect(writes(google.calls)).toHaveLength(0);
+    expect(internal.get(WORK_MIRROR_CLEANUP_KEY)).not.toContain(mirrorEmail);
+
+    // A newer cleanup of the same address survives a stale pass that finishes with nothing left to remove.
+    raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify(addressB);
+    await recordWorkMirrorEmailChange(store, mirrorEmail, addressB, now());
+    let listed = false;
+    const emptyList: GoogleApiClient = {
+      async request(_api, _path, opts) {
+        if ((opts.method ?? 'GET') === 'GET' && !listed) {
+          listed = true;
+          raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify(mirrorEmail);
+          await recordWorkMirrorEmailChange(store, addressB, mirrorEmail, now());
+          raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify(addressC);
+          await recordWorkMirrorEmailChange(store, mirrorEmail, addressC, now());
+        }
+        return { items: [] };
+      },
+    };
+    await runWorkCalendarMirrorBackfill({
+      google: emptyList, settingsStore: store, timeZone: 'UTC', now, signal: AbortSignal.timeout(2000), patchDelayMs: 0,
+    });
+    expect(internal.get(WORK_MIRROR_CLEANUP_KEY)).toContain(mirrorEmail);
+
+    // The legitimate cleanup of the newer entry still removes the old address and invites the saved one.
+    const cleanup = scriptedGoogle({ events: [addedByJarvis()] });
+    const result = await runWorkCalendarMirrorBackfill({
+      google: cleanup.client, settingsStore: store, timeZone: 'UTC', now, signal: AbortSignal.timeout(2000), patchDelayMs: 0,
+    });
+    expect(result).toMatchObject({ status: 'completed', removed: 1, mirrored: 1 });
+    expect(writes(cleanup.calls)).toHaveLength(1);
+    expect(JSON.stringify(writes(cleanup.calls)[0]!.body)).toContain(addressC);
+    expect(JSON.stringify(writes(cleanup.calls)[0]!.body)).not.toContain(mirrorEmail);
+    expect(internal.get(WORK_MIRROR_CLEANUP_KEY)).not.toContain(mirrorEmail);
   });
 
   it('keeps cap-truncated backfill and cleanup unfinished until the next pass completes the rest', async () => {

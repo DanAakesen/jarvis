@@ -141,10 +141,12 @@ import { createPiAuth } from './auth/pi-credential.js';
 import { createPiStore } from './database/pi-store.js';
 import { createPiActionReceiptStore } from './database/pi-action-receipts.js';
 import { createPiSituationStore } from './database/pi-situation-store.js';
-import { createVaultPiContext, formatVaultPrioritiesForRanking, P0_PATH_SEARCH_LIMIT } from './pi/vault-context.js';
+import { createVaultPiContext, formatVaultPrioritiesForRanking, gateVaultReadOnNotesSource, readVaultPathHits } from './pi/vault-context.js';
 import { hasCredentialMarker, memoryContainsCredential } from './core/memory-policy.js';
 import { buildPiContext, buildPiEnvironment, buildPiOwnerContext, readFusedRecallContext } from './pi/context.js';
 import { createPiGateway } from './pi/gateway.js';
+import { chatTurnKinds } from './pi/store.js';
+import { createPiBudgetSettings } from './pi/budget-settings.js';
 import { createPiSettingsService, handlePiFoundryActivation } from './pi/settings.js';
 import { createPiRoutes } from './pi/routes.js';
 import { azureToolPrefix, createRemoteMcpBridge, githubToolPrefix } from './pi/remote-mcp.js';
@@ -174,7 +176,7 @@ import { createRehearsalRunner, holdWhileRehearsing, type BrainContextReaders } 
 import { sqlRehearsalSources, startRehearsalListener } from './pi/brain/rehearsal-server.js';
 import { createDecisionLog } from './pi/brain/decision-log.js';
 import { createPicture } from './pi/watch/picture.js';
-import { createWatches } from './pi/watch/store.js';
+import { createWatches, MAX_RANKING_PRIORITIES } from './pi/watch/store.js';
 import { createWatchTools } from './pi/watch/tools.js';
 import { createStorageQueueTools } from './pi/storage-queue-tools.js';
 import { createInboxStatusRoute } from './inbox/status.js';
@@ -183,7 +185,7 @@ import { NUDGE_STYLE_KEY } from './inbox/ops.js';
 import { createInboxOpsStore } from './database/inbox-ops-store.js';
 import { estimateCost } from './proactive/budget.js';
 import { dayKey, monthKey } from './proactive/time.js';
-import { proactiveSettingsRevision } from './proactive/preferences.js';
+import { effectiveDailyOutreachLimit, proactiveSettingsRevision } from './proactive/preferences.js';
 import { createInboxCapture } from './inbox/capture.js';
 import type { FoundryModelUsage } from './core/usage.js';
 import { createInboxNudgePass } from './inbox/nudge.js';
@@ -259,6 +261,7 @@ import { createNativeProactiveDelivery } from './proactive/native-delivery.js';
 import { createSystemPushSender } from './proactive/push-delivery.js';
 import { composeHealth } from './health/composition.js';
 import { registerProactive } from './proactive/composition.js';
+import { readSnoozedIdentities } from './proactive/snoozed-identities.js';
 import { createProactiveConversationContext } from './proactive/conversation-context.js';
 import { createSqlConversationSelectionStore } from './database/proactive-conversation-context.js';
 import { createXSearchTool } from './pi/x-search-tool.js';
@@ -268,6 +271,7 @@ import { buildSourceRegistry } from './proactive/sources/registry.js';
 import type { ProactiveSource } from './proactive/types.js';
 import { registerHomeBriefRoutes } from './home/brief.js';
 import { createProactiveStore } from './database/proactive-store.js';
+import { createProactiveOutreachStore } from './database/proactive-outreach-store.js';
 import { createOwnerReminderStore } from './database/owner-reminder-store.js';
 import { createMemoryProactiveStore } from './proactive/store.js';
 import { createProactiveToolsModule } from './proactive/tools.js';
@@ -705,12 +709,16 @@ try {
   const piActivations = piSituationService
     ? createPiActivationService({ registry: piRegistry, situation: piSituationService })
     : undefined;
+  // The Notes setting is read live before any Vault read, so a disabled source never reaches retrieval, ranking or a cached copy.
+  const readVaultContextWhenNotesEnabled = vaultPiContext && proactiveStore
+    ? gateVaultReadOnNotesSource(vaultPiContext.read, async () => (await proactiveStore.settings.read()).sources.notes)
+    : vaultPiContext?.read;
   const ownerGreetingContinuity = piSituationService || conversationStore || nowFeedStore
     ? createOwnerGreetingContinuity({
       timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
       ...(piSituationService ? { situation: piSituationService } : {}),
       ...(nowFeedStore ? { nowFeed: nowFeedStore } : {}),
-      ...(vaultPiContext ? { vaultPriorities: (signal) => vaultPiContext.read(signal, { curatedMap: false }) } : {}),
+      ...(readVaultContextWhenNotesEnabled ? { vaultPriorities: (signal) => readVaultContextWhenNotesEnabled(signal, { curatedMap: false }) } : {}),
       ...(conversationStore ? { conversationStore } : {}),
     })
     : undefined;
@@ -730,6 +738,11 @@ try {
         });
       }
     : undefined;
+  const piBudgetSettings = createPiBudgetSettings({
+    settingsStore: settingsStore ?? null,
+    defaultCapDkk: config.pi?.monthlyCapDkk ?? 100,
+    ...(piStore ? { spendSince: (since: Date, signal: AbortSignal) => piStore.spendSince(since, chatTurnKinds, signal) } : {}),
+  });
   const foundryAgentBusy = new Set<string>();
   const piSettings = config.pi && config.foundryProjectEndpoint && credential
     ? createPiSettingsService({
@@ -752,7 +765,9 @@ try {
     ? createPiGateway({
       environment: piEnvironment,
       projectEndpoint: config.foundryProjectEndpoint, agentName: config.pi.agentName, owner: config.auth.ownerObjectId,
-      monthlyCapDkk: config.pi.monthlyCapDkk, timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
+      monthlyCapDkk: config.pi.monthlyCapDkk,
+      resolveMonthlyCapDkk: (signal) => piBudgetSettings.read(signal),
+      timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
       store: piStore, registry: piRegistry, activations: piActivations,
       ...(piSettings ? { activeSelection: () => piSettings.activeSelection() } : {}),
       getToken: async (scope, signal) => {
@@ -765,7 +780,7 @@ try {
         piEnvironment,
       ),
       ...(piRecall ? { memoryContext: piRecall } : {}),
-      ...(vaultPiContext ? { vaultContext: vaultPiContext.read } : {}),
+      ...(readVaultContextWhenNotesEnabled ? { vaultContext: readVaultContextWhenNotesEnabled } : {}),
       ...(ownerGreetingContinuity ? { greetingContinuity: ownerGreetingContinuity } : {}),
       recordUsage: usageStore?.recordFoundryUsage
         ? (usage) => usageStore.recordFoundryUsage!({ role: 'chat', ...usage }) : undefined,
@@ -1396,6 +1411,13 @@ try {
       pushEnabled: notifyReply !== undefined,
       push: (message, signal) => replyNotificationWorker?.deliverMessage?.(message.messageId, signal) ?? notifyReply?.(message),
       announce: () => announceSharedMessage(), now: () => new Date(),
+      ...(proactiveStore ? {
+        dailyOutreachLimit: async () => effectiveDailyOutreachLimit(await proactiveStore.settings.read()),
+      } : {}),
+      ...(database ? {
+        recordOutreachDelivery: (id, delivery, pushedAt) =>
+          createProactiveOutreachStore(database.pool, config.auth.ownerObjectId).recordDelivery(id, delivery, pushedAt),
+      } : {}),
     }) : undefined;
   const brainComms = piGateway && piStore && piArea ? chatDelivery : undefined;
   // Standing watches: private free-text operational records, woken by the same ticker, listed and stopped from chat.
@@ -1491,9 +1513,16 @@ try {
       ...(storageQueueClient ? createStorageQueueTools(storageQueueClient) : []),
     ],
     registerRoutes: createPiRoutes({
-      gateway: piGateway, registry: piRegistry, auth: piAuth, monthlyCapDkk: config.pi?.monthlyCapDkk ?? 100, brain: brainControl,
+      gateway: piGateway, registry: piRegistry, auth: piAuth, monthlyCapDkk: config.pi?.monthlyCapDkk ?? 100, budgetSettings: piBudgetSettings, brain: brainControl,
       situation: piSituationService,
       actionReceipts: piActionReceipts,
+      picture,
+      watches,
+      proactive: proactiveStore,
+      piStore,
+      vaultIndex: vaultIndexStore,
+      usageStore,
+      now: () => new Date(),
       bridges: [
         ...(config.pi?.githubToken ? [createRemoteMcpBridge({
           url: PI_GITHUB_MCP_URL, prefix: githubToolPrefix, label: 'GitHub', token: async () => config.pi!.githubToken!,
@@ -1934,6 +1963,8 @@ try {
   });
   const app = buildApp(config, logger, {
     piAuth,
+    piBudgetSettings,
+    ...(decisionsAvailable ? { uiNavigationDecisionProvider: decisions } : {}),
     ...(appleMapsServer ? { appleMapsServer } : {}),
     ...(piGateway ? { piAgent: piGateway } : {}),
     ...(database ? { watchCredentials: new WatchCredentials(createWatchCredentialStore(database.pool), config.auth.ownerObjectId) } : {}),
@@ -2460,6 +2491,10 @@ try {
     xSource, watchedNotes,
     ...(xStatus ? { xStatus } : {}),
     ...(xDailyPosts ? { xDailyPosts } : {}),
+    ...(xPosts ? { xReadsOnDay: (day: string) => xPosts.readsOnDay(day) } : {}),
+    ...(conversationStore?.countProactiveMessagesSince ? {
+      outreachSentToday: (dayStart: Date) => conversationStore.countProactiveMessagesSince!(config.auth.ownerObjectId, dayStart),
+    } : {}),
     ...(piSituationService ? { situation: piSituationService } : {}),
     ...(brainControl ? { background: brainControl } : {}),
     ...(inboxNudgeHook ? { reviewInbox: inboxNudgeHook } : {}),
@@ -2507,6 +2542,10 @@ try {
             event.source === 'x' && event.kind === 'watch.matched' &&
             typeof event.detail.postId === 'string' && liveXContext.textPresented(event.detail.postId),
           decisionLog: createDecisionLog({ area: piArea }), extras: watches, owner: config.auth.ownerObjectId,
+          // A reminder Dan snoozed, a finding he snoozed that a task reminder created, and their tasks never lift the wake spacing.
+          ...(ownerReminderStore ? {
+            readSnoozedIdentities: (at: Date) => readSnoozedIdentities(at, { reminders: ownerReminderStore, items: proactiveStore.items }),
+          } : {}),
           timeZone: config.googleTimeZone ?? 'Europe/Copenhagen', now: () => new Date(), logger,
           priority: createPriorityService({
             queue, policies: proactiveStore.priorities, spend: proactiveStore.spend,
@@ -2514,8 +2553,12 @@ try {
             context: async signal => {
               const settings = await proactiveStore.settings.read();
               if (!settings.sources.notes || !watches) return { text: '', related: () => [] };
-              const hits = await vaultIndexStore?.searchByPath?.('p0.md', P0_PATH_SEARCH_LIMIT, signal);
-              const priorities = hits ? formatVaultPrioritiesForRanking(hits) : '';
+              // An unreadable or incomplete p0.md leaves priorities out of ranking rather than scoring against a prefix.
+              const hits = await readVaultPathHits(vaultIndexStore, 'p0.md', signal).catch((error: unknown) => {
+                if (signal.aborted) throw error;
+                return [];
+              });
+              const priorities = hits.length > 0 ? formatVaultPrioritiesForRanking(hits, MAX_RANKING_PRIORITIES) : '';
               return watches.ranking(priorities, signal);
             },
             transientContent: event => event.source === 'x' && typeof event.detail.postId === 'string'

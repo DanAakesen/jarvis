@@ -129,11 +129,16 @@ export function priorityPolicyChanged(current: PriorityPolicySettings, patch: Pr
 }
 
 /** Reads an untrusted object into a typed patch: right types only, no unknown keys and at least one field. Ranges are checked on update. */
-export function parsePriorityPolicyPatch(value: unknown, extraKeys: readonly string[] = []): PriorityPolicyPatch | undefined {
+export function parsePriorityPolicyPatch(
+  value: unknown,
+  extraKeys: readonly string[] = [],
+  /** Owner-facing controls change what matters in words; the scoring numbers are an internal tuning surface. */
+  textOnly = false,
+): PriorityPolicyPatch | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
   const body = value as Record<string, unknown>;
   if (Object.keys(body).some((key) => key !== 'text' && !extraKeys.includes(key) &&
-      !Object.hasOwn(priorityNumericFields, key))) return undefined;
+      (textOnly || !Object.hasOwn(priorityNumericFields, key)))) return undefined;
   const patch: { -readonly [Key in keyof PriorityPolicySettings]?: PriorityPolicySettings[Key] } = {};
   if (Object.hasOwn(body, 'text')) {
     if (typeof body.text !== 'string') return undefined;

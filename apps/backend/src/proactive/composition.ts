@@ -34,7 +34,7 @@ import type { BrainControl } from '../pi/brain/control.js';
 import type { FindingsStoredContext } from './types.js';
 import { PI_WAKE_PREFLIGHT_DKK } from '../pi/pricing.js';
 import { createProactiveAlertHook } from './alerts.js';
-import { readSettings } from '../core/settings.js';
+import { compareAndWriteXDailyPostCap, publishSettingsChanged, readSettings } from '../core/settings.js';
 import type { PiSituationService } from '../pi/situation.js';
 
 const uuidPattern = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu;
@@ -53,6 +53,10 @@ export interface ProactiveCompositionOptions extends ContextDependencies {
   xStatus?: NonNullable<ProactiveRouteOptions['xStatus']>;
   /** The stream's own count of today's posts against the cap, once it has counted. */
   xDailyPosts?: () => { utcDay: string; received: number; cap: number } | null;
+  /** Persistent read count for a UTC day when the live stream has not cached today's counter (e.g. cap=0 or fresh start). */
+  xReadsOnDay?: (utcDay: string) => Promise<number>;
+  /** Count of ordinary proactive outreach messages stored since the Copenhagen local day start. */
+  outreachSentToday?: (dayStart: Date) => Promise<number>;
   modelCatalogue?: ModelCatalogueReader;
   getCredentialToken?: (scope: string, signal?: AbortSignal) => Promise<string | undefined>;
   foundryProjectEndpoint?: string;
@@ -250,12 +254,28 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
         : 0.79,
     } : {}),
     ...(events?.outreach ? { outreach: events.outreach } : {}),
+    ...(options.ownerReminderStore ? { ownerReminders: options.ownerReminderStore } : {}),
     ...(events ? { explainEvents: events.explain } : {}),
     ...(options.background ? { background: options.background } : {}),
     ...(options.xStatus ? { xStatus: options.xStatus } : {}),
+    ...(options.outreachSentToday ? { outreachSentToday: options.outreachSentToday } : {}),
     ...(options.settingsStore ? {
-      xDailyPosts: async () => options.xDailyPosts?.() ??
-        { utcDay: now().toISOString().slice(0, 10), received: null, cap: (await readSettings(options.settingsStore!)).global.xDailyPostCap },
+      writeXDailyPostCap: async (cap: number, expected: number) => {
+        const saved = await compareAndWriteXDailyPostCap(options.settingsStore!, expected, cap);
+        if (saved.ok && saved.changed) publishSettingsChanged(app);
+        return saved;
+      },
+      xDailyPosts: async () => {
+        const utcDay = now().toISOString().slice(0, 10);
+        const cap = (await readSettings(options.settingsStore!)).global.xDailyPostCap;
+        const live = options.xDailyPosts?.();
+        const received = live && live.utcDay === utcDay
+          ? live.received
+          : options.xReadsOnDay
+            ? await options.xReadsOnDay(utcDay).catch(() => null)
+            : null;
+        return { utcDay, received, cap };
+      },
     } : {}),
     ...(options.settingsStore ? {
       locationStatus: async () => {

@@ -12,18 +12,18 @@ export interface OutreachStore {
   pushesSince(since: Date): Promise<number>;
 }
 
-export function createMemoryOutreachStore(): OutreachStore {
+export function createMemoryOutreachStore(nowClock: () => Date = () => new Date()): OutreachStore {
   const rows = new Map<string, OutreachRecord & { pushedAtDate: Date | null; createdAtDate: Date }>();
   const view = (row: OutreachRecord): OutreachRecord => structuredClone({
     id: row.id, eventIds: row.eventIds, tier: row.tier, title: row.title, body: row.body, why: row.why,
     category: row.category, batchId: row.batchId, itemId: row.itemId, delivery: row.delivery,
-    pushedAt: row.pushedAt, rating: row.rating, ratingNote: row.ratingNote, createdAt: row.createdAt,
+    pushedAt: row.pushedAt, rating: row.rating, ratingNote: row.ratingNote, ratedAt: row.ratedAt ?? null, createdAt: row.createdAt,
   });
   return {
     async create({ decision, batchId, itemId }, now) {
       const id = randomUUID();
       const row = {
-        ...decision, id, batchId, itemId, delivery: [], pushedAt: null, rating: null, ratingNote: null,
+        ...decision, id, batchId, itemId, delivery: [], pushedAt: null, rating: null, ratingNote: null, ratedAt: null,
         createdAt: now.toISOString(), pushedAtDate: null, createdAtDate: now,
       };
       rows.set(id, row);
@@ -45,14 +45,18 @@ export function createMemoryOutreachStore(): OutreachStore {
     async rate(id, rating, note) {
       const row = rows.get(id);
       if (!row) return undefined;
+      if (row.rating === rating && row.ratingNote === note) return view(row);
       row.rating = rating;
       row.ratingNote = note;
+      row.ratedAt = nowClock().toISOString();
       return view(row);
     },
     async rateByItem(itemId, rating) {
       const row = [...rows.values()].find((candidate) => candidate.itemId === itemId);
       if (!row) return false;
+      if (row.rating === rating) return true;
       row.rating = rating;
+      row.ratedAt = nowClock().toISOString();
       return true;
     },
     async pushesSince(since) {

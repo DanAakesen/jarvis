@@ -8,6 +8,8 @@ import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './
 import { declaredEffectOf, effectOf, isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
 import { registerSettingsRoutes } from './settings.js';
 import { registerSettingsLocationRoutes } from './settings-location.js';
+import { registerVoiceSettingsRoutes } from '../voice/settings.js';
+import { registerPiBudgetRoutes } from '../pi/budget-settings.js';
 import { setThemeTool } from './theme.js';
 import { registerNowRoutes } from './now.js';
 import { getUsageTool, registerUsageRoutes } from './usage.js';
@@ -24,6 +26,8 @@ import { generatedViewValidationOptions } from './generated-view-validation.js';
 import { appleMapsTool } from './apple-maps.js';
 import { workspaceCommandTool, registerWorkspaceCommandRoutes } from './workspace-commands.js';
 import { controlWindowsTool } from './windows-control-tool.js';
+import { navigateJarvisUiTool } from '../ui-navigation/tool.js';
+import { registerUiNavigationRoutes } from '../ui-navigation/routes.js';
 import { readWindowTool } from './read-window.js';
 import { cancelJobTool, getJobTool, listJobsTool, registerJobRoutes } from './jobs.js';
 import { findChatReflexReplay } from './reflex.js';
@@ -69,20 +73,22 @@ function smokeToolAllowed(toolName: string, input: unknown): boolean {
   return toolName === 'list_jobs';
 }
 
-// Keep deletable memory content and free-text Windows control requests out of the durable generic tool-call audit.
+// Keep deletable memory content, free-text Windows control requests, and UI draft text out of the durable generic tool-call audit.
 function auditToolArguments(toolName: string, value: unknown): unknown {
   if (toolName.startsWith('memory_')) return {};
-  if (toolName === 'control_windows') return { redacted: true };
+  if (toolName === 'control_windows' || toolName === 'navigate_jarvis_ui') return { redacted: true };
   return value;
 }
 
 function auditToolResult(toolName: string, outcome: ToolCallOutcome, result: unknown): unknown {
-  if (toolName === 'control_windows') {
+  if (toolName === 'control_windows' || toolName === 'navigate_jarvis_ui') {
     if (!isObject(result)) return { redacted: true };
     return {
       redacted: true,
       ...(typeof result.ok === 'boolean' ? { ok: result.ok } : {}),
       ...(typeof result.status === 'string' ? { status: result.status } : {}),
+      ...(typeof result.outcome === 'string' ? { outcome: result.outcome } : {}),
+      ...(typeof result.action === 'string' ? { action: result.action } : {}),
       ...(typeof result.tool === 'string' ? { tool: result.tool } : {}),
       ...(typeof result.dispatched === 'boolean' ? { dispatched: result.dispatched } : {}),
       ...(result.alreadyExecuted === true ? { alreadyExecuted: true } : {}),
@@ -111,15 +117,18 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 export const coreModule: BackendModule = {
   id: 'core',
-  tools: [setThemeTool, getCurrentLocationTool, getSettingsTool, updateSettingsTool, updateProfileTool, proactiveXWatchTool, renewCredentialTool, setJarvisModelTool, manageModelDeploymentTool, manageFoundryAgentTool, getStatusSummaryTool, getSystemHealthTool, workspaceCommandTool, controlWindowsTool, appleMapsTool, readWindowTool, listJobsTool, getJobTool, cancelJobTool, getUsageTool],
+  tools: [setThemeTool, getCurrentLocationTool, getSettingsTool, updateSettingsTool, updateProfileTool, proactiveXWatchTool, renewCredentialTool, setJarvisModelTool, manageModelDeploymentTool, manageFoundryAgentTool, getStatusSummaryTool, getSystemHealthTool, workspaceCommandTool, controlWindowsTool, navigateJarvisUiTool, appleMapsTool, readWindowTool, listJobsTool, getJobTool, cancelJobTool, getUsageTool],
   registerRoutes: async (app) => {
     await registerSettingsRoutes(app);
     registerSettingsLocationRoutes(app);
+    registerVoiceSettingsRoutes(app, { runtimeStartupGreetingDefault: app.voiceStartupGreetingDefault });
+    registerPiBudgetRoutes(app);
     registerModelDeploymentRoutes(app);
     registerNowRoutes(app);
     await registerUsageRoutes(app);
     registerUsageBillingRoutes(app);
     registerWorkspaceCommandRoutes(app);
+    registerUiNavigationRoutes(app);
     registerJobRoutes(app);
     app.get('/database/status', {
       schema: { response: { 200: { type: 'object', properties: { waking: { type: 'boolean' } }, required: ['waking'], additionalProperties: false } } },

@@ -2029,6 +2029,7 @@ export function createGoogleModule(
                 return {
                   status: 'completed',
                   detail,
+                  eventId: target.id,
                   ...(travelResult ? { travel: travelResult } : {}),
                   event: event.summary ?? title,
                   ...(changedFields.length ? { changes: changedFields } : {}),

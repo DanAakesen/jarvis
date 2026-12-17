@@ -50,9 +50,70 @@ export interface MaiTranscriptionCompleted<Turn> {
   readonly eventId?: string;
 }
 
+/** Where the sidecar was when it failed: waiting for a token, connecting, configuring the session or ready. */
+export type MaiFailureStage = 'token' | 'connect' | 'configure' | 'ready';
+
+export const MAI_FAILURE_CAUSES = [
+  'mai_token_unavailable', 'mai_connect_failed', 'mai_handshake_rejected', 'mai_handshake_timeout',
+  'mai_socket_error', 'mai_socket_closed', 'mai_server_error', 'mai_transcription_failed', 'mai_invalid_event',
+  'mai_incompatible_audio_format', 'mai_session_update_send_failed', 'mai_send_failed', 'mai_commit_send_failed',
+  'mai_audio_queue_overflow', 'mai_pending_commits_overflow', 'mai_invalid_delta', 'mai_invalid_intermediate',
+  'mai_invalid_completed', 'mai_transcript_too_large', 'mai_session_duration_limit',
+] as const;
+export type MaiFailureCause = (typeof MAI_FAILURE_CAUSES)[number];
+
+/** Content-free counters and timings: never a token, URL, transcript or provider message. */
+export interface MaiClientDiagnostics {
+  readonly stage: MaiFailureStage;
+  readonly attempts: number;
+  readonly elapsedMs: number;
+  readonly sessionCreated: boolean;
+  readonly sessionUpdated: boolean;
+  readonly appendsSent: number;
+  readonly appendsQueued: number;
+  readonly commitsSent: number;
+  readonly commitAcks: number;
+  readonly finalsReceived: number;
+  readonly finalsUnmatched: number;
+  readonly pendingCommits: number;
+  readonly audioSent: boolean;
+}
+
+export interface MaiFailureDiagnostics extends MaiClientDiagnostics {
+  readonly cause: MaiFailureCause;
+  /** HTTP status of a rejected WebSocket handshake. */
+  readonly httpStatus?: number;
+  /** WebSocket close code the sidecar ended with. */
+  readonly closeCode?: number;
+  /** Whether a fresh session could plausibly succeed; false for authorization, deployment or protocol faults. */
+  readonly retryable: boolean;
+}
+
 export interface MaiTranscriptionFailure<Turn> {
-  readonly reason: string;
+  readonly reason: MaiFailureCause;
   readonly pendingTurns: readonly Turn[];
+  readonly diagnostics: MaiFailureDiagnostics;
+}
+
+const TRANSIENT_HANDSHAKE_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
+const TRANSIENT_CLOSE_CODES = new Set([1001, 1006, 1011, 1012, 1013]);
+const RECOVERY_DELAY_MS = 250;
+const MAX_PRE_AUDIO_RECOVERIES = 1;
+const HANDSHAKE_STATUS = /^Unexpected server response: ([1-5]\d\d)$/u;
+
+function isTransientFailure(cause: MaiFailureCause, httpStatus?: number, closeCode?: number): boolean {
+  switch (cause) {
+    case 'mai_token_unavailable':
+    case 'mai_handshake_timeout':
+    case 'mai_socket_error':
+      return true;
+    case 'mai_handshake_rejected':
+      return httpStatus !== undefined && TRANSIENT_HANDSHAKE_STATUSES.has(httpStatus);
+    case 'mai_socket_closed':
+      return closeCode === undefined || TRANSIENT_CLOSE_CODES.has(closeCode);
+    default:
+      return false;
+  }
 }
 
 export interface MaiTranscriptionClientOptions<Turn> {
@@ -68,10 +129,13 @@ export interface MaiTranscriptionClientOptions<Turn> {
   readonly clock?: MaiTranscriptionClock;
   readonly handshakeTimeoutMs?: number;
   readonly maxSessionDurationMs?: number;
+  readonly recoveryDelayMs?: number;
 }
 
 export interface MaiTranscriptionClient<Turn> {
   readonly deploymentName: string;
+  /** Content-free counters for the safe failure log. */
+  diagnostics(): MaiClientDiagnostics;
   appendAudio(base64Pcm24: string): boolean;
   commitTurn(turn: Turn): boolean;
   streamedAudioSeconds(): number;
@@ -143,6 +207,7 @@ export function createMaiTranscriptionClient<Turn>({
   clock = defaultClock,
   handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS,
   maxSessionDurationMs = MAX_SESSION_DURATION_MS,
+  recoveryDelayMs = RECOVERY_DELAY_MS,
 }: MaiTranscriptionClientOptions<Turn>): MaiTranscriptionClient<Turn> {
   const sessionUpdatePayload = buildMaiTranscriptionSessionUpdate(deploymentName);
   const internalController = new AbortController();
@@ -152,6 +217,20 @@ export function createMaiTranscriptionClient<Turn>({
   let state: 'connecting' | 'configuring' | 'ready' | 'failed' | 'closed' = 'connecting';
   const isClosed = () => state === 'closed';
   const isStopped = () => state === 'failed' || state === 'closed';
+  let stage: MaiFailureStage = 'token';
+  let generation = 0;
+  let attempts = 1;
+  let recoveries = 0;
+  let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
+  const startedAt = Date.now();
+  let sessionCreated = false;
+  let sessionUpdated = false;
+  let appendsSent = 0;
+  let appendsQueued = 0;
+  let commitsSent = 0;
+  let commitAcks = 0;
+  let finalsReceived = 0;
+  let finalsUnmatched = 0;
   let queuedAudioBytes = 0;
   const preReadyQueue: QueuedOp[] = [];
   const pendingCommits: PendingCommit<Turn>[] = [];
@@ -194,6 +273,8 @@ export function createMaiTranscriptionClient<Turn>({
     handshakeTimer = undefined;
     clock.clearTimeout(lifetimeTimer);
     lifetimeTimer = undefined;
+    clock.clearTimeout(recoveryTimer);
+    recoveryTimer = undefined;
   };
 
   const sendFrame = (payload: Record<string, unknown>): boolean => {
@@ -206,8 +287,75 @@ export function createMaiTranscriptionClient<Turn>({
     }
   };
 
-  const fail = (reason: string) => {
+  const snapshot = (): MaiClientDiagnostics => ({
+    stage,
+    attempts,
+    elapsedMs: Math.max(0, Date.now() - startedAt),
+    sessionCreated,
+    sessionUpdated,
+    appendsSent,
+    appendsQueued,
+    commitsSent,
+    commitAcks,
+    finalsReceived,
+    finalsUnmatched,
+    pendingCommits: pendingCommits.length,
+    audioSent: appendsSent > 0 || commitsSent > 0,
+  });
+
+  const armHandshakeTimer = () => {
+    clock.clearTimeout(handshakeTimer);
+    handshakeTimer = clock.setTimeout(() => {
+      handshakeTimer = undefined;
+      if (state === 'connecting' || state === 'configuring') {
+        fail('mai_handshake_timeout');
+      }
+    }, handshakeTimeoutMs);
+    handshakeTimer.unref?.();
+  };
+
+  // One bounded retry, only before any audio left this process: nothing is replayed and nothing can duplicate.
+  const recover = () => {
+    generation += 1;
+    recoveries += 1;
+    attempts += 1;
+    clock.clearTimeout(handshakeTimer);
+    handshakeTimer = undefined;
+    if (socket) {
+      closeSocket(socket, 1000, 'retry');
+      socket = undefined;
+    }
+    state = 'connecting';
+    stage = 'token';
+    sessionCreated = false;
+    sessionUpdated = false;
+    seenEventIds.clear();
+    recoveryTimer = clock.setTimeout(() => {
+      recoveryTimer = undefined;
+      if (isStopped()) return;
+      armHandshakeTimer();
+      void startAttempt();
+    }, recoveryDelayMs);
+    recoveryTimer.unref?.();
+  };
+
+  const fail = (
+    cause: MaiFailureCause,
+    detail: { readonly httpStatus?: number; readonly closeCode?: number } = {},
+  ) => {
     if (state === 'failed' || state === 'closed') return;
+    const retryable = isTransientFailure(cause, detail.httpStatus, detail.closeCode);
+    if (retryable && recoveries < MAX_PRE_AUDIO_RECOVERIES && appendsSent === 0 && commitsSent === 0) {
+      recover();
+      return;
+    }
+    const diagnostics: MaiFailureDiagnostics = {
+      ...snapshot(),
+      cause,
+      retryable,
+      ...(detail.httpStatus !== undefined ? { httpStatus: detail.httpStatus } : {}),
+      ...(detail.closeCode !== undefined ? { closeCode: detail.closeCode } : {}),
+    };
     state = 'failed';
     clearTimers();
     preReadyQueue.length = 0;
@@ -217,10 +365,10 @@ export function createMaiTranscriptionClient<Turn>({
     const dropped = pendingCommits.splice(0).map((entry) => entry.turn);
     internalController.abort();
     if (socket) {
-      closeSocket(socket, 1011, reason.slice(0, 120));
+      closeSocket(socket, 1011, cause);
       socket = undefined;
     }
-    onFailed?.({ reason, pendingTurns: dropped });
+    onFailed?.({ reason: cause, pendingTurns: dropped, diagnostics });
   };
 
   const close = (reason = 'Session ended') => {
@@ -249,11 +397,13 @@ export function createMaiTranscriptionClient<Turn>({
           return;
         }
         streamedPcmBytes += op.decodedBytes;
+        appendsSent += 1;
       } else {
         if (!sendFrame({ type: 'input_audio_buffer.commit' })) {
           fail('mai_commit_send_failed');
           return;
         }
+        commitsSent += 1;
       }
     }
     queuedAudioBytes = 0;
@@ -340,6 +490,8 @@ export function createMaiTranscriptionClient<Turn>({
     if (type === 'session.created') {
       if (state !== 'connecting') return;
       state = 'configuring';
+      stage = 'configure';
+      sessionCreated = true;
       if (!sendFrame(sessionUpdatePayload)) {
         fail('mai_session_update_send_failed');
       }
@@ -353,6 +505,8 @@ export function createMaiTranscriptionClient<Turn>({
       }
       if (state === 'connecting' || state === 'configuring') {
         state = 'ready';
+        stage = 'ready';
+        sessionUpdated = true;
         clock.clearTimeout(handshakeTimer);
         handshakeTimer = undefined;
         flushPreReadyQueue();
@@ -368,6 +522,7 @@ export function createMaiTranscriptionClient<Turn>({
     if (state !== 'ready') return;
 
     if (type === 'input_audio_buffer.committed') {
+      commitAcks += 1;
       const itemId = validEventId(event.item_id);
       const nextUncommitted = pendingCommits.find((entry) => !entry.committed);
       if (nextUncommitted) {
@@ -455,11 +610,15 @@ export function createMaiTranscriptionClient<Turn>({
         }
         if (matchIndex < 0) {
           // Stale or unattributable completed frame for an unknown item_id; ignore without shifting other turns.
+          finalsUnmatched += 1;
           rememberCompletedItemId(itemId);
           return;
         }
       } else {
-        if (pendingCommits.length === 0) return;
+        if (pendingCommits.length === 0) {
+          finalsUnmatched += 1;
+          return;
+        }
         // MAI streaming emits item_id on delta/intermediate frames while input_audio_buffer.committed
         // and completed may omit item_id in strict FIFO commit order.
         matchIndex = pendingCommits.findIndex((entry) => entry.committed);
@@ -468,6 +627,7 @@ export function createMaiTranscriptionClient<Turn>({
 
       const [matched] = pendingCommits.splice(matchIndex, 1);
       if (!matched) return;
+      finalsReceived += 1;
       rememberCompletedItemId(itemId);
       rememberCompletedItemId(matched.buffer.maiItemId);
 
@@ -488,13 +648,7 @@ export function createMaiTranscriptionClient<Turn>({
     }
   };
 
-  handshakeTimer = clock.setTimeout(() => {
-    handshakeTimer = undefined;
-    if (state === 'connecting' || state === 'configuring') {
-      fail('mai_handshake_timeout');
-    }
-  }, handshakeTimeoutMs);
-  handshakeTimer.unref?.();
+  armHandshakeTimer();
 
   lifetimeTimer = clock.setTimeout(() => {
     lifetimeTimer = undefined;
@@ -504,27 +658,44 @@ export function createMaiTranscriptionClient<Turn>({
 
   signal?.addEventListener('abort', () => close('Parent session aborted'), { once: true });
 
-  void (async () => {
+  const startAttempt = async () => {
+    const attempt = generation;
+    const stale = () => attempt !== generation || isStopped() || combinedSignal.aborted;
+    let token: string;
     try {
       const tokenSignal = AbortSignal.any([combinedSignal, AbortSignal.timeout(TOKEN_TIMEOUT_MS)]);
-      const token = await getToken(MAI_TRANSCRIPTION_SCOPE, tokenSignal);
-      if (isStopped() || combinedSignal.aborted) return;
+      token = await getToken(MAI_TRANSCRIPTION_SCOPE, tokenSignal);
+    } catch {
+      if (attempt === generation && !isClosed()) fail('mai_token_unavailable');
+      return;
+    }
+    if (stale()) return;
+    stage = 'connect';
+    try {
       const upstream = connect(token, combinedSignal);
       socket = upstream;
-      upstream.on('message', handleMessage);
-      upstream.once('error', () => fail('mai_socket_error'));
-      upstream.once('close', () => {
-        if (!isStopped()) {
-          fail('mai_socket_closed');
-        }
+      upstream.on('message', (data, isBinary) => {
+        if (attempt === generation) handleMessage(data, isBinary);
+      });
+      upstream.once('error', (error: Error) => {
+        if (attempt !== generation) return;
+        const status = HANDSHAKE_STATUS.exec(error?.message ?? '');
+        if (status) fail('mai_handshake_rejected', { httpStatus: Number(status[1]) });
+        else fail('mai_socket_error');
+      });
+      upstream.once('close', (code: number) => {
+        if (attempt !== generation || isStopped()) return;
+        fail('mai_socket_closed', Number.isInteger(code) && code >= 1000 && code <= 4999 ? { closeCode: code } : {});
       });
     } catch {
-      if (!isClosed()) fail('mai_startup_failed');
+      if (attempt === generation && !isClosed()) fail('mai_connect_failed');
     }
-  })();
+  };
+  void startAttempt();
 
   return {
     deploymentName,
+    diagnostics: snapshot,
     appendAudio(base64Pcm24: string): boolean {
       if (state === 'failed' || state === 'closed') return false;
       const decodedBytes = decodedBase64Bytes(base64Pcm24);
@@ -536,6 +707,7 @@ export function createMaiTranscriptionClient<Turn>({
           return false;
         }
         streamedPcmBytes += decodedBytes;
+        appendsSent += 1;
         return true;
       }
       if (queuedAudioBytes + decodedBytes > MAX_QUEUED_AUDIO_BYTES) {
@@ -543,6 +715,7 @@ export function createMaiTranscriptionClient<Turn>({
         return false;
       }
       queuedAudioBytes += decodedBytes;
+      appendsQueued += 1;
       preReadyQueue.push({ kind: 'append', audio: base64Pcm24, decodedBytes });
       return true;
     },
@@ -563,6 +736,7 @@ export function createMaiTranscriptionClient<Turn>({
           fail('mai_commit_send_failed');
           return false;
         }
+        commitsSent += 1;
         return true;
       }
       preReadyQueue.push({ kind: 'commit' });

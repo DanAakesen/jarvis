@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { createMemoryEventQueueStore } from '../proactive/events/event-queue.js';
-import { createMemoryProactiveStore } from '../proactive/store.js';
-import { createPiBackgroundSlotService, MIN_WAKE_GAP_MS } from './activation-slots.js';
+import { createMemoryProactiveStore, defaultProactiveSettings } from '../proactive/store.js';
+import { createPiBackgroundSlotService, evaluateUrgentSpacingBypass, MIN_WAKE_GAP_MS } from './activation-slots.js';
+import type { QueuedEvent } from '../proactive/events/event-queue.js';
 
 const owner = '11111111-1111-4111-8111-111111111111';
 
@@ -243,5 +244,278 @@ describe('combined PI background slots', () => {
     await expect(reserve('event')).resolves.toMatchObject({ allowed: true });
     now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
     await expect(reserve('scheduled')).resolves.toMatchObject({ allowed: true });
+  });
+
+  it('enforces independent dailyXWatchChecksLimit (0..24) without affecting ordinary wakes', async () => {
+    let now = new Date('2026-11-19T09:00:00.000Z');
+    const queue = createMemoryEventQueueStore();
+    const proactive = createMemoryProactiveStore(owner);
+    const slots = createPiBackgroundSlotService({ queue, proactive, now: () => now });
+    expect(await slots.status()).toMatchObject({ xWatchPromptAllowed: 6, xWatchPromptUsed: 0 });
+
+    // Setting dailyXWatchChecksLimit=0 disables X-triggered prompt wakes only.
+    await proactive.settings.patch({ dailyXWatchChecksLimit: 0, backgroundTurnsPerDay: 20 });
+    expect(await slots.status()).toMatchObject({ xWatchPromptAllowed: 0 });
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event', xWatchPromptWake: true,
+    })).resolves.toMatchObject({ allowed: false, reason: 'daily_budget' });
+    // Ordinary non-X event wake still succeeds.
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event',
+    })).resolves.toMatchObject({ allowed: true });
+
+    // Raising dailyXWatchChecksLimit to 2 allows 2 X-triggered prompt wakes and refuses the 3rd.
+    await proactive.settings.patch({ dailyXWatchChecksLimit: 2 });
+    for (let i = 0; i < 2; i += 1) {
+      now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
+      const runId = randomUUID();
+      await expect(slots.reserve({
+        runId, eventCount: 1, activationType: 'event', xWatchPromptWake: true,
+      })).resolves.toMatchObject({ allowed: true });
+      const { id } = await queue.enqueue({
+        source: 'x',
+        kind: 'watch.matched',
+        dedupeKey: `x:watch:${i}`,
+        summary: 'Matched X watch post',
+        detail: { handle: 'example', postId: `${i}` },
+        occurredAt: now,
+      }, now);
+      await queue.settle([{ id, outcome: 'background_outreach:sent', batchId: runId }], now);
+    }
+    expect(await slots.status()).toMatchObject({ xWatchPromptUsed: 2, xWatchPromptAllowed: 2 });
+    now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event', xWatchPromptWake: true,
+    })).resolves.toMatchObject({ allowed: false, reason: 'daily_budget' });
+  });
+
+  it('allows an atomic once-per-key urgent spacing bypass inside the 10m window while still enforcing pause, daily_cap, and budget', async () => {
+    let now = new Date('2026-11-19T09:00:00.000Z');
+    const proactive = createMemoryProactiveStore(owner);
+    await proactive.settings.patch({ backgroundTurnsPerDay: 3 });
+    const slots = createPiBackgroundSlotService({ queue: createMemoryEventQueueStore(), proactive, now: () => now });
+
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event',
+    })).resolves.toMatchObject({ allowed: true });
+
+    // 2 minutes later: ordinary event is spaced.
+    now = new Date(now.getTime() + 2 * 60_000);
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event',
+    })).resolves.toMatchObject({ allowed: false, reason: 'spaced' });
+
+    // Verified urgent development bypasses spacing once and records lastUrgentSpacingBypass.
+    const urgentKey = 'urgent:' + 'a'.repeat(48);
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event',
+      urgentSpacingBypass: { key: urgentKey, reason: 'imminent_owner_event' },
+    })).resolves.toMatchObject({ allowed: true, urgentSpacingBypassed: 'imminent_owner_event' });
+    expect(await slots.status()).toMatchObject({
+      lastUrgentSpacingBypass: { at: now.toISOString(), reason: 'imminent_owner_event' },
+    });
+
+    // Reusing the same urgent key inside the 10m window is refused (spaced) so retries cannot hot-loop.
+    now = new Date(now.getTime() + 60_000);
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event',
+      urgentSpacingBypass: { key: urgentKey, reason: 'imminent_owner_event' },
+    })).resolves.toMatchObject({ allowed: false, reason: 'spaced' });
+
+    // Paused setting still blocks even a brand-new urgent bypass key.
+    await proactive.settings.patch({ paused: true });
+    const secondUrgentKey = 'urgent:' + 'b'.repeat(48);
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event',
+      urgentSpacingBypass: { key: secondUrgentKey, reason: 'critical_time_sensitive_development' },
+    })).resolves.toMatchObject({ allowed: false, reason: 'paused' });
+
+    // Unpause, consume the 3rd (last) daily slot, then verify daily_cap still blocks a brand-new urgent bypass key.
+    await proactive.settings.patch({ paused: false });
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event',
+      urgentSpacingBypass: { key: secondUrgentKey, reason: 'critical_time_sensitive_development' },
+    })).resolves.toMatchObject({ allowed: true, urgentSpacingBypassed: 'critical_time_sensitive_development' });
+    const thirdUrgentKey = 'urgent:' + 'c'.repeat(48);
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event',
+      urgentSpacingBypass: { key: thirdUrgentKey, reason: 'imminent_owner_event' },
+    })).resolves.toMatchObject({ allowed: false, reason: 'daily_cap' });
+  });
+
+  it('deduplicates concurrent urgent bypasses, enforces reservation-time X-watch caps, and honours monthly spend caps atomically in memory', async () => {
+    let now = new Date('2026-11-19T09:00:00.000Z');
+    const queue = createMemoryEventQueueStore();
+    const proactive = createMemoryProactiveStore(owner);
+    await proactive.settings.patch({ backgroundTurnsPerDay: 20, dailyXWatchChecksLimit: 2, monthlyBudgetDkk: 2 });
+    const slots = createPiBackgroundSlotService({ queue, proactive, now: () => now });
+
+    // Initial baseline wake so subsequent calls land inside the 10-minute spacing window.
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event', worstCaseDkk: 0.2,
+    })).resolves.toMatchObject({ allowed: true });
+
+    // 3 concurrent calls for the exact same urgent bypass key inside the 10m window -> exactly 1 allowed, 2 spaced.
+    now = new Date(now.getTime() + 2 * 60_000);
+    const sharedKey = 'urgent:' + 'd'.repeat(48);
+    const concurrentUrgent = await Promise.all([
+      slots.reserve({
+        runId: randomUUID(), eventCount: 1, activationType: 'event', worstCaseDkk: 0.2,
+        urgentSpacingBypass: { key: sharedKey, reason: 'imminent_owner_event' },
+      }),
+      slots.reserve({
+        runId: randomUUID(), eventCount: 1, activationType: 'event', worstCaseDkk: 0.2,
+        urgentSpacingBypass: { key: sharedKey, reason: 'imminent_owner_event' },
+      }),
+      slots.reserve({
+        runId: randomUUID(), eventCount: 1, activationType: 'event', worstCaseDkk: 0.2,
+        urgentSpacingBypass: { key: sharedKey, reason: 'imminent_owner_event' },
+      }),
+    ]);
+    expect(concurrentUrgent.filter((r) => r.allowed)).toHaveLength(1);
+    expect(concurrentUrgent.filter((r) => r.urgentSpacingBypassed === 'imminent_owner_event')).toHaveLength(1);
+    expect(concurrentUrgent.filter((r) => !r.allowed && r.reason === 'spaced')).toHaveLength(2);
+
+    // Reservation-time X-watch accounting: 2 back-to-back X-watch wakes without event settlement exhaust limit=2.
+    now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event', xWatchPromptWake: true, worstCaseDkk: 0.2,
+    })).resolves.toMatchObject({ allowed: true });
+    now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event', xWatchPromptWake: true, worstCaseDkk: 0.2,
+    })).resolves.toMatchObject({ allowed: true });
+    expect(await slots.status()).toMatchObject({ xWatchPromptUsed: 2, xWatchPromptAllowed: 2 });
+    now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event', xWatchPromptWake: true, worstCaseDkk: 0.2,
+    })).resolves.toMatchObject({ allowed: false, reason: 'daily_budget' });
+
+    // Monthly spend cap blocks even a fresh verified urgent bypass key in memory.
+    await proactive.spend.record({
+      runId: randomUUID(), month: '2026-11', inputTokens: 1, outputTokens: 1, estimatedDkk: 1.9, createdAt: now,
+    });
+    now = new Date(now.getTime() + 2 * 60_000);
+    await expect(slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType: 'event', worstCaseDkk: 0.5,
+      urgentSpacingBypass: { key: 'urgent:' + 'e'.repeat(48), reason: 'critical_time_sensitive_development' },
+    })).resolves.toMatchObject({ allowed: false, reason: 'budget_exhausted' });
+  });
+
+  it('evaluateUrgentSpacingBypass requires verified urgency signals, consolidates related events, and honours pause, source switches, and snoozes', () => {
+    const now = new Date('2026-11-19T10:00:00.000Z');
+    const settings = defaultProactiveSettings();
+    const makeEvent = (overrides: Partial<QueuedEvent>): QueuedEvent => ({
+      id: randomUUID(),
+      source: 'mail',
+      kind: 'mail.arrived',
+      dedupeKey: 'mail:1',
+      identity: 'mail:flight-sk123',
+      materialHash: 'a'.repeat(64),
+      summary: 'Update',
+      detail: {},
+      occurredAt: new Date(now.getTime() - 2 * 60_000),
+      receivedAt: now,
+      notBeforeAt: null,
+      attempts: 0,
+      ...overrides,
+    });
+
+    // Arbitrary "URGENT ASAP" text with no verified urgency signals NEVER triggers bypass.
+    expect(evaluateUrgentSpacingBypass([
+      makeEvent({ summary: 'URGENT ASAP CRITICAL BREAKING ACT NOW!!!' }),
+    ], now, settings)).toBeNull();
+
+    // Verified imminent owner event (within 60m) qualifies.
+    const verified = makeEvent({
+      signals: {
+        ownerDirect: true,
+        subjectAt: new Date(now.getTime() + 25 * 60_000),
+        importance: 'high',
+        group: 'flight:sk123',
+      },
+    });
+    const decision = evaluateUrgentSpacingBypass([verified], now, settings);
+    expect(decision).toMatchObject({
+      reason: 'imminent_owner_event',
+      consolidatedEventIds: [verified.id],
+    });
+
+    // Related events sharing signals.group consolidate onto ONE shared bypass key.
+    const followUp = makeEvent({
+      id: randomUUID(),
+      source: 'calendar',
+      kind: 'calendar.changed',
+      identity: 'cal:flight-sk123',
+      signals: {
+        ownerDirect: true,
+        subjectAt: new Date(now.getTime() + 20 * 60_000),
+        importance: 'critical',
+        group: 'flight:sk123',
+      },
+    });
+    const consolidated = evaluateUrgentSpacingBypass([verified, followUp], now, settings);
+    expect(consolidated).not.toBeNull();
+    expect(consolidated!.key).toBe(decision!.key);
+    expect(consolidated!.consolidatedEventIds).toEqual(expect.arrayContaining([verified.id, followUp.id]));
+
+    // Honours paused setting, disabled source switch, snoozes, and far-future subjectAt.
+    expect(evaluateUrgentSpacingBypass([verified], now, { ...settings, paused: true })).toBeNull();
+    expect(evaluateUrgentSpacingBypass([verified], now, {
+      ...settings,
+      sources: { ...settings.sources, mail: false },
+    })).toBeNull();
+    expect(evaluateUrgentSpacingBypass([
+      makeEvent({ ...verified, notBeforeAt: new Date(now.getTime() + 10 * 60_000) }),
+    ], now, settings)).toBeNull();
+    expect(evaluateUrgentSpacingBypass([
+      makeEvent({ ...verified, detail: { snoozed: true } }),
+    ], now, settings)).toBeNull();
+    expect(evaluateUrgentSpacingBypass([
+      makeEvent({ ...verified, detail: { snoozeUntil: new Date(now.getTime() + 30 * 60_000).toISOString() } }),
+    ], now, settings)).toBeNull();
+    expect(evaluateUrgentSpacingBypass([verified], now, settings, {
+      snoozedIdentities: new Set(['mail:flight-sk123']),
+    })).toBeNull();
+    expect(evaluateUrgentSpacingBypass([
+      makeEvent({
+        ...verified,
+        signals: { ...verified.signals!, subjectAt: new Date(now.getTime() + 180 * 60_000) },
+      }),
+    ], now, settings)).toBeNull();
+  });
+
+  it('bypasses spacing only when waiting would lose a dated subject, and treats a material change as a new bypass', () => {
+    const now = new Date('2026-11-19T10:00:00.000Z');
+    const settings = defaultProactiveSettings();
+    const nextPermissibleAt = new Date(now.getTime() + 8 * 60_000);
+    const make = (subjectInMinutes: number | null, materialHash = 'a'.repeat(64)): QueuedEvent => ({
+      id: randomUUID(), source: 'calendar', kind: 'calendar.changed', dedupeKey: 'cal:1', identity: 'cal:dentist',
+      materialHash, summary: 'Update', detail: {}, occurredAt: new Date(now.getTime() - 60_000), receivedAt: now,
+      notBeforeAt: null, attempts: 0,
+      signals: {
+        ownerDirect: true, importance: 'high',
+        ...(subjectInMinutes === null ? {} : { subjectAt: new Date(now.getTime() + subjectInMinutes * 60_000) }),
+      },
+    });
+    // Starts 5 minutes from now, before the spacing ends in 8: waiting would lose it.
+    expect(evaluateUrgentSpacingBypass([make(5)], now, settings, { nextPermissibleAt })).not.toBeNull();
+    // Starts 12 minutes from now, 4 minutes after the next wake could run: waiting loses nothing.
+    expect(evaluateUrgentSpacingBypass([make(12)], now, settings, { nextPermissibleAt })).toBeNull();
+    // Starts exactly when the next wake can run, and one that began 5 minutes ago cannot be recovered by a bypass.
+    expect(evaluateUrgentSpacingBypass([make(8)], now, settings, { nextPermissibleAt })).toBeNull();
+    expect(evaluateUrgentSpacingBypass([make(-5)], now, settings, { nextPermissibleAt })).toBeNull();
+    // Starts 45 minutes from now; waiting costs nothing.
+    expect(evaluateUrgentSpacingBypass([make(45)], now, settings, { nextPermissibleAt })).toBeNull();
+    // Undated items never bypass once the spacing end is known.
+    expect(evaluateUrgentSpacingBypass([make(null)], now, settings, { nextPermissibleAt })).toBeNull();
+    // A snoozed identity never lifts the spacing, even for a lost opportunity.
+    expect(evaluateUrgentSpacingBypass([make(5)], now, settings, {
+      nextPermissibleAt, snoozedIdentities: new Set(['cal:dentist']),
+    })).toBeNull();
+    // The same time keeps its key; a development that moved to a new time gets a new one.
+    const first = evaluateUrgentSpacingBypass([make(5)], now, settings, { nextPermissibleAt });
+    expect(evaluateUrgentSpacingBypass([make(5, 'b'.repeat(64))], now, settings, { nextPermissibleAt })!.key).toBe(first!.key);
+    expect(evaluateUrgentSpacingBypass([make(6)], now, settings, { nextPermissibleAt })!.key).not.toBe(first!.key);
   });
 });
