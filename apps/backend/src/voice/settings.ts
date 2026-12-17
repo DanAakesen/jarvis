@@ -1,21 +1,27 @@
 import { createHash } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
+  isVoiceEnglishStyle,
   isVoiceNoiseReduction,
   isVoiceSettingsPatch,
+  isVoiceSettingsPatchV2,
   isVoiceSettingsScope,
   isVoiceSupportedVoice,
   isVoiceTurnDetectionEagerness,
   normalizeVoiceSpeed,
   voiceDefaultSpeed,
+  voiceDefaultWindowsEnglishStyle,
+  voiceEnglishStyleOptions,
   voiceInterruptResponseSupported,
   voiceNoiseReductionOptions,
   voiceSpeedOptions,
   voiceSupportedVoices,
   voiceTurnDetectionEagernessOptions,
+  type VoiceEnglishStyle,
   type VoiceNoiseReduction,
-  type VoiceSettingsPatch,
+  type VoiceSettingsPatchV2,
   type VoiceSettingsResponse,
+  type VoiceSettingsResponseV2,
   type VoiceSettingsScope,
   type VoiceSupportedVoice,
   type VoiceTurnDetectionEagerness,
@@ -41,6 +47,8 @@ export interface VoiceScopeOverrides {
   startupGreetingEnabled?: boolean;
   noiseReduction?: VoiceNoiseReduction;
   interruptResponse?: boolean;
+  /** Stored only in the `windows` scope; never inherited from shared. */
+  englishStyle?: VoiceEnglishStyle;
 }
 
 export interface StoredVoiceSettings {
@@ -57,12 +65,14 @@ export interface EffectiveVoiceSettings {
   readonly startupGreetingEnabled: boolean;
   readonly noiseReduction: VoiceNoiseReduction;
   readonly interruptResponse: boolean;
+  readonly englishStyle: VoiceEnglishStyle;
 }
 
 export interface ResolvedVoiceSettings {
   readonly scope: VoiceSettingsScope;
   readonly revision: string;
   readonly effective: EffectiveVoiceSettings;
+  /** Strict six-field Voice v1 response. */
   readonly response: VoiceSettingsResponse;
 }
 
@@ -70,7 +80,7 @@ function emptyStored(): StoredVoiceSettings {
   return { shared: {}, windows: {}, iphone: {}, updatedAt: null };
 }
 
-function sanitizeOverrides(value: unknown): VoiceScopeOverrides {
+function sanitizeOverrides(value: unknown, allowEnglishStyle = false): VoiceScopeOverrides {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return {};
   const obj = value as Record<string, unknown>;
   const out: VoiceScopeOverrides = {};
@@ -85,6 +95,7 @@ function sanitizeOverrides(value: unknown): VoiceScopeOverrides {
   }
   if (isVoiceNoiseReduction(obj.noiseReduction)) out.noiseReduction = obj.noiseReduction;
   if (typeof obj.interruptResponse === 'boolean') out.interruptResponse = obj.interruptResponse;
+  if (allowEnglishStyle && isVoiceEnglishStyle(obj.englishStyle)) out.englishStyle = obj.englishStyle;
   return out;
 }
 
@@ -98,7 +109,7 @@ export function parseStoredVoiceSettings(raw: string | undefined): StoredVoiceSe
       : null;
     return {
       shared: sanitizeOverrides(parsed.shared),
-      windows: sanitizeOverrides(parsed.windows),
+      windows: sanitizeOverrides(parsed.windows, true),
       iphone: sanitizeOverrides(parsed.iphone),
       updatedAt,
     };
@@ -119,6 +130,7 @@ function canonicalOverrides(overrides: VoiceScopeOverrides): Record<string, unkn
       : {}),
     ...(overrides.noiseReduction !== undefined ? { noiseReduction: overrides.noiseReduction } : {}),
     ...(overrides.interruptResponse !== undefined ? { interruptResponse: overrides.interruptResponse } : {}),
+    ...(overrides.englishStyle !== undefined ? { englishStyle: overrides.englishStyle } : {}),
   };
 }
 
@@ -183,6 +195,10 @@ export function resolveVoiceSettings(
     scope, stored, 'interruptResponse', DEFAULT_VOICE_INTERRUPT_RESPONSE,
   );
   const revision = voiceSettingsRevision(stored, runtimeStartupGreetingDefault);
+  // The delivery style is a Windows-only preference; shared and iPhone sessions never carry it.
+  const englishStyle: VoiceEnglishStyle = scope === 'windows'
+    ? stored.windows.englishStyle ?? voiceDefaultWindowsEnglishStyle
+    : 'natural';
   const effective: EffectiveVoiceSettings = {
     voice,
     speed,
@@ -190,6 +206,7 @@ export function resolveVoiceSettings(
     startupGreetingEnabled,
     noiseReduction,
     interruptResponse,
+    englishStyle,
   };
   const response: VoiceSettingsResponse = {
     revision,
@@ -216,6 +233,14 @@ export function resolveVoiceSettings(
   return { scope, revision, effective, response };
 }
 
+export function toVoiceSettingsResponseV2(resolved: ResolvedVoiceSettings): VoiceSettingsResponseV2 {
+  return {
+    ...resolved.response,
+    englishStyle: resolved.effective.englishStyle,
+    options: { ...resolved.response.options, englishStyle: [...voiceEnglishStyleOptions] },
+  };
+}
+
 export async function readEffectiveVoiceSettings(
   settingsStore: Partial<Pick<SettingsStore, 'readInternal'>> | null | undefined,
   scope: VoiceSettingsScope,
@@ -239,6 +264,7 @@ export function toRealtimeVoiceSettings(effective: EffectiveVoiceSettings): Real
     turnDetectionEagerness: effective.turnDetectionEagerness,
     noiseReduction: effective.noiseReduction,
     interruptResponse: effective.interruptResponse,
+    englishStyle: effective.englishStyle,
   };
 }
 
@@ -274,8 +300,12 @@ function resolveHttpVoiceScope(explicitScope?: VoiceSettingsScope): VoiceSetting
   return explicitScope ?? 'shared';
 }
 
-function applyScopePatch(current: VoiceScopeOverrides, patch: VoiceSettingsPatch): VoiceScopeOverrides {
+function applyScopePatch(current: VoiceScopeOverrides, patch: VoiceSettingsPatchV2): VoiceScopeOverrides {
   const next: VoiceScopeOverrides = { ...current };
+  if (Object.hasOwn(patch, 'englishStyle')) {
+    if (patch.englishStyle === null) delete next.englishStyle;
+    else if (patch.englishStyle !== undefined) next.englishStyle = patch.englishStyle;
+  }
   if (Object.hasOwn(patch, 'voice')) {
     if (patch.voice === null) delete next.voice;
     else if (patch.voice !== undefined) next.voice = patch.voice;
@@ -329,6 +359,17 @@ export interface RegisterVoiceSettingsOptions {
   readonly now?: () => Date;
 }
 
+type VoiceSettingsVersion = 1 | 2;
+
+/** Absent or `1` is the strict v1 contract; `2` is the opt-in Windows-only contract with `englishStyle`. */
+function parseVoiceSettingsVersion(query: Record<string, unknown>): VoiceSettingsVersion | null {
+  const raw = query.version;
+  if (raw === undefined || raw === '1') return 1;
+  return raw === '2' ? 2 : null;
+}
+
+const VOICE_VERSION_ERROR = 'version must be 1 or 2, and version 2 requires scope=windows';
+
 export function registerVoiceSettingsRoutes(
   app: FastifyInstance,
   options: RegisterVoiceSettingsOptions = {},
@@ -344,6 +385,10 @@ export function registerVoiceSettingsRoutes(
     if (rawScope !== undefined && !isVoiceSettingsScope(rawScope)) {
       return reply.code(400).send({ error: 'scope must be shared, windows, or iphone' });
     }
+    const version = parseVoiceSettingsVersion(query);
+    if (version === null || (version === 2 && rawScope !== 'windows')) {
+      return reply.code(400).send({ error: VOICE_VERSION_ERROR });
+    }
     const scope = resolveHttpVoiceScope(rawScope);
     const store = app.settingsStore;
     if (!store?.readInternal) {
@@ -351,11 +396,12 @@ export function registerVoiceSettingsRoutes(
     }
     try {
       const raw = await store.readInternal(VOICE_SETTINGS_STORAGE_KEY);
-      return resolveVoiceSettings(
+      const resolved = resolveVoiceSettings(
         parseStoredVoiceSettings(raw),
         scope,
         runtimeStartupGreetingDefault,
-      ).response;
+      );
+      return version === 2 ? toVoiceSettingsResponseV2(resolved) : resolved.response;
     } catch {
       request.log.warn('voice_settings.read_failed');
       return reply.code(503).send({ error: 'Voice settings store is unavailable' });
@@ -374,17 +420,27 @@ export function registerVoiceSettingsRoutes(
     if (rawQueryScope !== undefined && !isVoiceSettingsScope(rawQueryScope)) {
       return reply.code(400).send({ error: 'scope must be shared, windows, or iphone' });
     }
-    const body = request.body;
-    if (!isVoiceSettingsPatch(body)) {
+    const version = parseVoiceSettingsVersion(query);
+    if (version === null) return reply.code(400).send({ error: VOICE_VERSION_ERROR });
+    const body = request.body as VoiceSettingsPatchV2;
+    const validPatch = version === 2 ? isVoiceSettingsPatchV2(body) : isVoiceSettingsPatch(body);
+    if (!validPatch) {
       return reply.code(400).send({
-        error: 'Invalid voice settings patch. Provide expectedRevision and at least one supported editable field (voice, turnDetectionEagerness, startupGreetingEnabled, noiseReduction, interruptResponse, speed).',
+        error: version === 2
+          ? 'Invalid voice settings patch. Provide expectedRevision and at least one supported editable field (voice, turnDetectionEagerness, startupGreetingEnabled, noiseReduction, interruptResponse, speed, englishStyle).'
+          : 'Invalid voice settings patch. Provide expectedRevision and at least one supported editable field (voice, turnDetectionEagerness, startupGreetingEnabled, noiseReduction, interruptResponse, speed).',
       });
     }
     if (rawQueryScope !== undefined && body.scope !== undefined && rawQueryScope !== body.scope) {
       return reply.code(400).send({ error: 'Query scope and body scope must match' });
     }
     const scope = resolveHttpVoiceScope(body.scope ?? rawQueryScope);
+    if (version === 2 && scope !== 'windows') {
+      return reply.code(400).send({ error: VOICE_VERSION_ERROR });
+    }
     const expectedRevision = body.expectedRevision;
+    const present = (resolved: ResolvedVoiceSettings) =>
+      version === 2 ? toVoiceSettingsResponseV2(resolved) : resolved.response;
 
     let outcome:
       | { readonly status: 200; readonly response: VoiceSettingsResponse }
@@ -396,7 +452,7 @@ export function registerVoiceSettingsRoutes(
       const currentStored = parseStoredVoiceSettings(currentRaw);
       const currentResolved = resolveVoiceSettings(currentStored, scope, runtimeStartupGreetingDefault);
       if (currentResolved.revision !== expectedRevision) {
-        outcome = { status: 409, current: currentResolved.response };
+        outcome = { status: 409, current: present(currentResolved) };
       } else {
         const nextStored: StoredVoiceSettings = {
           shared: scope === 'shared' ? applyScopePatch(currentStored.shared, body) : { ...currentStored.shared },
@@ -407,10 +463,10 @@ export function registerVoiceSettingsRoutes(
         // Store-level compare-and-set keeps two backend instances from both accepting one revision.
         const written = await store.compareAndWriteInternal(VOICE_SETTINGS_STORAGE_KEY, currentRaw, JSON.stringify(nextStored));
         outcome = written.ok
-          ? { status: 200, response: resolveVoiceSettings(nextStored, scope, runtimeStartupGreetingDefault).response }
+          ? { status: 200, response: present(resolveVoiceSettings(nextStored, scope, runtimeStartupGreetingDefault)) }
           : {
             status: 409,
-            current: resolveVoiceSettings(parseStoredVoiceSettings(written.current), scope, runtimeStartupGreetingDefault).response,
+            current: present(resolveVoiceSettings(parseStoredVoiceSettings(written.current), scope, runtimeStartupGreetingDefault)),
           };
       }
     } catch {

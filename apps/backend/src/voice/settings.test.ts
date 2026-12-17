@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
 import {
   isVoiceSettingsResponse,
+  isVoiceSettingsResponseV2,
   voiceNoiseReductionOptions,
   voiceSpeedOptions,
   voiceSupportedVoices,
@@ -507,6 +508,104 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
     const conflict = results.find((result) => result.statusCode === 409)!.json();
     expect(conflict).toMatchObject({ error: 'voice_settings_changed', current: { scope: 'windows', voice: winner.voice, revision: winner.revision } });
   });
+
+  it('keeps v1 strictly six-field and rejects englishStyle, while opt-in v2 adds englishStyle to state, receipt and 409 current', async () => {
+    const { auth, ownerSessions } = createAuthFixtures();
+    const { store, map } = createMemorySettingsStore();
+    const app = buildApp(config, createLogger(config, new Writable({ write(_c, _e, cb) { cb(); } })), {
+      auth, ownerSessions, settingsStore: store, modules: [coreModule],
+    });
+    cleanups.push(() => app.close());
+    const headers = { authorization: `Bearer ${windowsSessionToken}` };
+
+    for (const prefix of ['/settings/voice', '/api/settings/voice']) {
+      const v1 = (await app.inject({ method: 'GET', url: `${prefix}?scope=windows`, headers })).json();
+      expect(isVoiceSettingsResponse(v1)).toBe(true);
+      expect(v1).not.toHaveProperty('englishStyle');
+      expect(v1.options).not.toHaveProperty('englishStyle');
+
+      const v1Style = await app.inject({
+        method: 'PATCH', url: `${prefix}?scope=windows`, headers,
+        payload: { expectedRevision: v1.revision, englishStyle: 'natural' },
+      });
+      expect(v1Style.statusCode).toBe(400);
+
+      const v2 = (await app.inject({ method: 'GET', url: `${prefix}?scope=windows&version=2`, headers })).json();
+      expect(isVoiceSettingsResponseV2(v2)).toBe(true);
+      expect(v2).toMatchObject({
+        scope: 'windows', voice: 'cedar', englishStyle: 'british_masculine',
+        options: { englishStyle: ['natural', 'british_masculine'] },
+      });
+      expect(v2.revision).toBe(v1.revision);
+    }
+    expect(map.size).toBe(0);
+
+    const start = (await app.inject({ method: 'GET', url: '/settings/voice?scope=windows&version=2', headers })).json();
+    const saved = await app.inject({
+      method: 'PATCH', url: '/settings/voice?scope=windows&version=2', headers,
+      payload: { expectedRevision: start.revision, englishStyle: 'natural' },
+    });
+    expect(saved.statusCode).toBe(200);
+    expect(isVoiceSettingsResponseV2(saved.json())).toBe(true);
+    expect(saved.json()).toMatchObject({ englishStyle: 'natural', voice: 'cedar' });
+    expect(saved.json().revision).not.toBe(start.revision);
+
+    // A v1 edit with the v1 decoder preserves the stored style and answers in the strict v1 shape.
+    const v1Edit = await app.inject({
+      method: 'PATCH', url: '/settings/voice?scope=windows', headers,
+      payload: { expectedRevision: saved.json().revision, speed: 1.15 },
+    });
+    expect(v1Edit.statusCode).toBe(200);
+    expect(isVoiceSettingsResponse(v1Edit.json())).toBe(true);
+    expect(Object.keys(v1Edit.json())).not.toContain('englishStyle');
+    const afterV1 = (await app.inject({ method: 'GET', url: '/settings/voice?scope=windows&version=2', headers })).json();
+    expect(afterV1).toMatchObject({ englishStyle: 'natural', speed: 1.15 });
+
+    // Stale revision conflicts in v2 shape, and null resets to the Windows default.
+    const conflict = await app.inject({
+      method: 'PATCH', url: '/settings/voice?scope=windows&version=2', headers,
+      payload: { expectedRevision: start.revision, englishStyle: 'british_masculine' },
+    });
+    expect(conflict.statusCode).toBe(409);
+    expect(isVoiceSettingsResponseV2(conflict.json().current)).toBe(true);
+    expect(conflict.json().current).toMatchObject({ englishStyle: 'natural' });
+    const reset = await app.inject({
+      method: 'PATCH', url: '/settings/voice?scope=windows&version=2', headers,
+      payload: { expectedRevision: afterV1.revision, englishStyle: null },
+    });
+    expect(reset.json()).toMatchObject({ englishStyle: 'british_masculine' });
+
+    const badStyle = await app.inject({
+      method: 'PATCH', url: '/settings/voice?scope=windows&version=2', headers,
+      payload: { expectedRevision: reset.json().revision, englishStyle: 'american' },
+    });
+    expect(badStyle.statusCode).toBe(400);
+  });
+
+  it('rejects v2 outside the Windows scope and unknown versions, and leaves shared and iPhone unaffected', async () => {
+    const { auth, ownerSessions } = createAuthFixtures();
+    const { store } = createMemorySettingsStore();
+    const app = buildApp(config, createLogger(config, new Writable({ write(_c, _e, cb) { cb(); } })), {
+      auth, ownerSessions, settingsStore: store, modules: [coreModule],
+    });
+    cleanups.push(() => app.close());
+    const headers = { authorization: `Bearer ${windowsSessionToken}` };
+    for (const url of [
+      '/settings/voice?version=2',
+      '/settings/voice?scope=shared&version=2',
+      '/settings/voice?scope=iphone&version=2',
+      '/settings/voice?scope=windows&version=3',
+    ]) {
+      expect((await app.inject({ method: 'GET', url, headers })).statusCode).toBe(400);
+    }
+    const iphone = (await app.inject({ method: 'GET', url: '/settings/voice?scope=iphone', headers })).json();
+    expect(isVoiceSettingsResponse(iphone)).toBe(true);
+    const patch = await app.inject({
+      method: 'PATCH', url: '/settings/voice?scope=iphone&version=2', headers,
+      payload: { expectedRevision: iphone.revision, englishStyle: 'natural' },
+    });
+    expect(patch.statusCode).toBe(400);
+  });
 });
 
 describe('Voice relay startup settings and interruption enforcement', () => {
@@ -752,6 +851,49 @@ describe('Voice relay startup settings and interruption enforcement', () => {
     );
     expect(harness.clientEvents.some((e) => e.type === 'jarvis.voice.response.cancelled')).toBe(false);
     expect(confirmRendered).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the Windows english delivery style across startup and later mutable session updates, and never adds it for iPhone or natural sessions', async () => {
+    const styleMarker = 'masculine British English delivery';
+    const instructionsOf = (event: Record<string, unknown>) =>
+      (event.session as { instructions?: string }).instructions ?? '';
+
+    const win = await openVoiceHarness({ token: windowsSessionToken });
+    await win.waitReady();
+    const startup = win.upstreamEvents.find((e) => e.type === 'session.update')!;
+    expect(instructionsOf(startup)).toContain(styleMarker);
+    expect(instructionsOf(startup)).toContain('only to English');
+    expect(instructionsOf(startup)).toContain('never switch or force a language');
+
+    win.client.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    win.client.send(JSON.stringify({ type: 'jarvis.voice.input_audio.append', audio: silentPcm, surface: 'carplay' }));
+    await until(() => win.upstreamEvents.filter((e) => e.type === 'session.update').length >= 2 || win.getCloseCode() !== undefined, 'later mutable update');
+    expect(win.getCloseCode()).toBeUndefined();
+    const later = win.upstreamEvents.filter((e) => e.type === 'session.update')[1]!;
+    expect((later.session as Record<string, unknown>)).not.toHaveProperty('audio');
+    expect(instructionsOf(later)).toContain(styleMarker);
+
+    const natural = await openVoiceHarness({
+      token: windowsSessionToken,
+      initialSettings: {
+        [VOICE_SETTINGS_STORAGE_KEY]: JSON.stringify({
+          shared: {}, windows: { englishStyle: 'natural' }, iphone: {}, updatedAt: '2026-12-18T10:00:00.000Z',
+        }),
+      },
+    });
+    await natural.waitReady();
+    expect(instructionsOf(natural.upstreamEvents.find((e) => e.type === 'session.update')!)).not.toContain(styleMarker);
+
+    const ios = await openVoiceHarness({
+      token: iphoneSessionToken,
+      initialSettings: {
+        [VOICE_SETTINGS_STORAGE_KEY]: JSON.stringify({
+          shared: {}, windows: { englishStyle: 'british_masculine' }, iphone: {}, updatedAt: '2026-12-18T10:00:00.000Z',
+        }),
+      },
+    });
+    await ios.waitReady();
+    expect(instructionsOf(ios.upstreamEvents.find((e) => e.type === 'session.update')!)).not.toContain(styleMarker);
   });
 
   it('still cancels active playback on speech_started when interruptResponse is true', async () => {

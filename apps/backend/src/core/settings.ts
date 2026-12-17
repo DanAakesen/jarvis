@@ -1178,6 +1178,9 @@ export function settingsOptionsForCatalogue(
   };
   return {
     ...settingsOptions,
+    ...(!catalogue.codex && catalogue.codexReasonCode
+      ? { codexSource: { status: 'unavailable', reason: catalogue.codexReasonCode } as const }
+      : {}),
     decisionProviderModels: decisionProviderModelsForCatalogue(catalogue, assignments),
     roles,
     taskOnlyModels,

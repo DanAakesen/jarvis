@@ -70,15 +70,20 @@ describe('createCodexCatalogueReader', () => {
     const missing = createCodexCatalogueReader({
       blob: { download: vi.fn(async () => { throw Object.assign(new Error('not found'), { statusCode: 404 }); }) },
     });
-    expect(await missing.read()).toEqual({ reason: 'Published Codex runner model catalogue has not been published yet.' });
+    expect(await missing.read()).toEqual({
+      reason: 'Published Codex runner model catalogue has not been published yet.',
+      reasonCode: 'not_published',
+    });
 
     const malformed = createCodexCatalogueReader({ blob: blobOf('{not-json') });
     expect((await malformed.read()).codex).toBeUndefined();
+    expect((await malformed.read()).reasonCode).toBe('unavailable');
 
     const invalid = createCodexCatalogueReader({
       blob: blobOf(JSON.stringify({ ...sampleCatalogue, models: [{ id: 'bad model id!', reasoningEfforts: ['high'] }] })),
     });
     expect((await invalid.read()).codex).toBeUndefined();
+    expect((await invalid.read()).reasonCode).toBe('invalid');
 
     const oversized = createCodexCatalogueReader({
       blob: blobOf('x'.repeat(130 * 1024)),
@@ -86,7 +91,10 @@ describe('createCodexCatalogueReader', () => {
     expect((await oversized.read()).codex).toBeUndefined();
 
     const unconfigured = createCodexCatalogueReader({});
-    expect(await unconfigured.read()).toEqual({ reason: 'Runner metadata storage is not configured; Codex model discovery is unavailable.' });
+    expect(await unconfigured.read()).toEqual({
+      reason: 'Runner metadata storage is not configured; Codex model discovery is unavailable.',
+      reasonCode: 'not_configured',
+    });
   });
 
   it('reads a local runner metadata file when configured and composes cleanly onto ARM catalogue', async () => {
@@ -225,6 +233,37 @@ describe('Codex catalogue HTTP contract and ordinary-path isolation', () => {
       expect(recovered.reason).toBeUndefined();
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('tells clients the sandbox Codex catalogue is not published (404) without substituting another blob or model list, and preserves assignments', async () => {
+    const download = vi.fn(async () => { throw Object.assign(new Error('not found'), { statusCode: 404 }); });
+    const { app } = createSettingsApp(
+      createCodexCatalogueReader({ blob: { download } }),
+      { 'roles.codex.model': '"gpt-6.3-astra"', 'roles.codex.reasoning_effort': '"xhigh"' },
+    );
+    try {
+      const res = await app.inject({ method: 'GET', url: '/settings' });
+      expect(res.statusCode).toBe(200);
+      const body = res.json() as {
+        settings: { roles: { codex: unknown } };
+        options: { codexSource?: unknown; codexModels: string[] };
+      };
+      expect(body.options.codexSource).toEqual({ status: 'unavailable', reason: 'not_published' });
+      expect(body.options.codexModels).toEqual([]);
+      expect(body.settings.roles.codex).toEqual({ model: 'gpt-6.3-astra', reasoningEffort: 'xhigh' });
+      expect(JSON.stringify(body.options.codexSource)).not.toMatch(/blob|json|sandbox|storage/iu);
+    } finally {
+      await app.close();
+    }
+
+    const available = createSettingsApp(createCodexCatalogueReader({ blob: blobOf(JSON.stringify(sampleCatalogue)) }));
+    try {
+      const body = (await available.app.inject({ method: 'GET', url: '/settings' })).json() as { options: Record<string, unknown> };
+      expect(body.options).not.toHaveProperty('codexSource');
+      expect(body.options.codexModels).toEqual(['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-9-future']);
+    } finally {
+      await available.app.close();
     }
   });
 

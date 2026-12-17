@@ -1,9 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  isVoiceEnglishStyle,
   isVoiceNoiseReduction,
   isVoiceSettingsPatch,
+  isVoiceSettingsPatchV2,
   isVoiceSettingsResponse,
+  isVoiceSettingsResponseV2,
   isVoiceSettingsRevision,
   isVoiceSettingsScope,
   isVoiceSpeed,
@@ -11,6 +14,8 @@ import {
   isVoiceTurnDetectionEagerness,
   normalizeVoiceSpeed,
   voiceDefaultSpeed,
+  voiceDefaultWindowsEnglishStyle,
+  voiceEnglishStyleOptions,
   voiceInterruptResponseSupported,
   voiceNoiseReductionOptions,
   voiceSpeedOptions,
@@ -121,5 +126,44 @@ describe('voice settings contracts', () => {
     assert.equal(isVoiceSettingsResponse({ ...valid, extra: true }), false);
     assert.equal(isVoiceSettingsResponse({ ...valid, appliesTo: 'immediate' }), false);
     assert.equal(isVoiceSettingsResponse({ ...valid, options: { ...valid.options, speed: null } }), true);
+  });
+
+  it('keeps v1 strict while the opt-in v2 contract adds englishStyle to patch and response', () => {
+    const base = {
+      revision: VALID_REVISION,
+      scope: 'windows',
+      voice: 'cedar',
+      turnDetectionEagerness: 'auto',
+      startupGreetingEnabled: false,
+      noiseReduction: 'near_field',
+      interruptResponse: true,
+      speed: 1,
+      options: {
+        voices: [...voiceSupportedVoices],
+        turnDetectionEagerness: [...voiceTurnDetectionEagernessOptions],
+        noiseReduction: [...voiceNoiseReductionOptions],
+        speed: { min: 0.25, max: 1.5, step: 0.05 },
+        interruptResponse: true,
+      },
+      appliesTo: 'next_session',
+    };
+    const v2 = { ...base, englishStyle: 'british_masculine', options: { ...base.options, englishStyle: [...voiceEnglishStyleOptions] } };
+    assert.deepEqual(voiceEnglishStyleOptions, ['natural', 'british_masculine']);
+    assert.equal(voiceDefaultWindowsEnglishStyle, 'british_masculine');
+    assert.equal(isVoiceEnglishStyle('natural'), true);
+    assert.equal(isVoiceEnglishStyle('american'), false);
+
+    assert.equal(isVoiceSettingsResponseV2(v2), true);
+    assert.equal(isVoiceSettingsResponse(v2), false);
+    assert.equal(isVoiceSettingsResponseV2(base), false);
+    assert.equal(isVoiceSettingsResponseV2({ ...v2, englishStyle: 'american' }), false);
+    assert.equal(isVoiceSettingsResponseV2({ ...v2, extra: true }), false);
+
+    assert.equal(isVoiceSettingsPatchV2({ expectedRevision: VALID_REVISION, englishStyle: 'natural' }), true);
+    assert.equal(isVoiceSettingsPatchV2({ expectedRevision: VALID_REVISION, englishStyle: null }), true);
+    assert.equal(isVoiceSettingsPatchV2({ expectedRevision: VALID_REVISION, voice: 'echo' }), true);
+    assert.equal(isVoiceSettingsPatchV2({ expectedRevision: VALID_REVISION, englishStyle: 'american' }), false);
+    assert.equal(isVoiceSettingsPatchV2({ expectedRevision: VALID_REVISION }), false);
+    assert.equal(isVoiceSettingsPatch({ expectedRevision: VALID_REVISION, englishStyle: 'natural' }), false);
   });
 });

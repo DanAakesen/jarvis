@@ -462,6 +462,12 @@ export interface ModelCatalogue {
   reason?: string;
   codex?: CodexModelCatalogue;
   codexReason?: string;
+  codexReasonCode?: CodexSourceUnavailableReason;
+}
+export type CodexSourceUnavailableReason = 'not_configured' | 'not_published' | 'invalid' | 'oversized' | 'unavailable';
+export interface CodexModelSourceStatus {
+  status: 'unavailable';
+  reason: CodexSourceUnavailableReason;
 }
 export function isModelCatalogue(value: unknown): value is ModelCatalogue;
 export interface PiSettings {
@@ -878,7 +884,23 @@ export interface VoiceSettingsPatch {
   readonly speed?: number | null;
 }
 
+export type VoiceEnglishStyle = 'natural' | 'british_masculine';
+
+export interface VoiceSettingsResponseV2 extends VoiceSettingsResponse {
+  readonly englishStyle: VoiceEnglishStyle;
+  readonly options: VoiceSettingsOptions & { readonly englishStyle: readonly VoiceEnglishStyle[] };
+}
+
+export interface VoiceSettingsPatchV2 extends VoiceSettingsPatch {
+  readonly englishStyle?: VoiceEnglishStyle | null;
+}
+
 export const voiceSettingsScopes: readonly VoiceSettingsScope[];
+export const voiceEnglishStyleOptions: readonly VoiceEnglishStyle[];
+export const voiceDefaultWindowsEnglishStyle: VoiceEnglishStyle;
+export function isVoiceEnglishStyle(value: unknown): value is VoiceEnglishStyle;
+export function isVoiceSettingsPatchV2(value: unknown): value is VoiceSettingsPatchV2;
+export function isVoiceSettingsResponseV2(value: unknown): value is VoiceSettingsResponseV2;
 export const voiceSupportedVoices: readonly VoiceSupportedVoice[];
 export const voiceTurnDetectionEagernessOptions: readonly VoiceTurnDetectionEagerness[];
 export const voiceNoiseReductionOptions: readonly VoiceNoiseReduction[];

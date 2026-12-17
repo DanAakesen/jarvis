@@ -11,9 +11,15 @@ const MAX_BYTES = 128 * 1024;
 const DEADLINE_MS = 5_000;
 const CACHE_TTL_MS = 5 * 60_000;
 
+export const codexSourceUnavailableReasons = [
+  'not_configured', 'not_published', 'invalid', 'oversized', 'unavailable',
+] as const;
+export type CodexSourceUnavailableReason = typeof codexSourceUnavailableReasons[number];
+
 export interface CodexCatalogueReadResult {
   readonly codex?: CodexModelCatalogue;
   readonly reason?: string;
+  readonly reasonCode?: CodexSourceUnavailableReason;
 }
 
 export interface CodexCatalogueReader {
@@ -102,36 +108,45 @@ export function createCodexCatalogueReader({
       try {
         const buffer = await readFile(localFilePath);
         if (buffer.byteLength > MAX_BYTES) {
-          return { reason: 'Published Codex runner model catalogue exceeded size limit.' };
+          return { reason: 'Published Codex runner model catalogue exceeded size limit.', reasonCode: 'oversized' };
         }
         const parsed = parseRunnerCodexCatalogue(JSON.parse(buffer.toString('utf8')) as unknown);
         return parsed
           ? { codex: parsed }
-          : { reason: 'Published Codex runner model catalogue was invalid.' };
+          : { reason: 'Published Codex runner model catalogue was invalid.', reasonCode: 'invalid' };
       } catch {
-        return { reason: 'Published Codex runner model catalogue is unavailable.' };
+        return { reason: 'Published Codex runner model catalogue is unavailable.', reasonCode: 'unavailable' };
       }
     }
     if (!blob) {
-      return { reason: 'Runner metadata storage is not configured; Codex model discovery is unavailable.' };
+      return {
+        reason: 'Runner metadata storage is not configured; Codex model discovery is unavailable.',
+        reasonCode: 'not_configured',
+      };
     }
     try {
       const text = await readBlobText(blob);
       if (text === null) {
-        return { reason: 'Published Codex runner model catalogue was invalid or exceeded size limit.' };
+        return {
+          reason: 'Published Codex runner model catalogue was invalid or exceeded size limit.',
+          reasonCode: 'invalid',
+        };
       }
       const parsed = parseRunnerCodexCatalogue(JSON.parse(text) as unknown);
       return parsed
         ? { codex: parsed }
-        : { reason: 'Published Codex runner model catalogue was invalid.' };
+        : { reason: 'Published Codex runner model catalogue was invalid.', reasonCode: 'invalid' };
     } catch (error) {
       const status = typeof error === 'object' && error !== null
         ? (error as { statusCode?: unknown }).statusCode
         : undefined;
       if (status === 404) {
-        return { reason: 'Published Codex runner model catalogue has not been published yet.' };
+        return {
+          reason: 'Published Codex runner model catalogue has not been published yet.',
+          reasonCode: 'not_published',
+        };
       }
-      return { reason: 'Published Codex runner model catalogue is unavailable.' };
+      return { reason: 'Published Codex runner model catalogue is unavailable.', reasonCode: 'unavailable' };
     }
   }
 

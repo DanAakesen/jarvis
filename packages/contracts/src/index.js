@@ -26,6 +26,8 @@ export {
   isVoiceSettingsScope, isVoiceSupportedVoice, isVoiceTurnDetectionEagerness,
   isVoiceNoiseReduction, isVoiceSettingsRevision, normalizeVoiceSpeed, isVoiceSpeed,
   isVoiceSettingsPatch, isVoiceSettingsResponse,
+  voiceEnglishStyleOptions, voiceDefaultWindowsEnglishStyle, isVoiceEnglishStyle,
+  isVoiceSettingsPatchV2, isVoiceSettingsResponseV2,
 } from './voice-settings.js';
 
 import { appleMapsQuerySchema, appleMapsViewSchema, isAppleMapsQuery, isAppleMapsView } from './apple-maps.js';
