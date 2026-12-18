@@ -52,7 +52,7 @@ describe('bridgePhoneMedia', () => {
     }
   });
 
-  async function startBridge(transcriptionModel = MAI_TRANSCRIBE_DEPLOYMENT) {
+  async function startBridge(transcriptionModel = MAI_TRANSCRIBE_DEPLOYMENT, maiConfigureError?: Record<string, unknown>) {
     const acs = await createSocketPair();
     const upstreamServer = new WebSocketServer({ host: '127.0.0.1', port: 0 });
     await new Promise<void>(resolve => upstreamServer.once('listening', resolve));
@@ -90,7 +90,9 @@ describe('bridgePhoneMedia', () => {
           const frame = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
           maiReceived.push(frame);
           if (frame.type === 'session.update') {
-            socket.send(JSON.stringify({ type: 'session.updated', session: frame.session }));
+            socket.send(JSON.stringify(
+              maiConfigureError ?? { type: 'session.updated', session: frame.session },
+            ));
           }
         });
         socket.send(JSON.stringify({ type: 'session.created', session: { id: 'mai_phone_1' } }));
@@ -140,7 +142,7 @@ describe('bridgePhoneMedia', () => {
     const [upstreamPeer, maiPeer] = await Promise.all([upstreamPeerPromise, maiPeerPromise]);
     await waitFor(() => upstreamPeer.readyState === WebSocket.OPEN && maiPeer.readyState === WebSocket.OPEN);
 
-    return { acs, upstreamPeer, upstreamReceived, maiPeer, maiReceived, acsReceived, messages, transcriptionUsage, foundryUsage, stop };
+    return { acs, upstreamPeer, upstreamReceived, maiPeer, maiReceived, acsReceived, messages, transcriptionUsage, foundryUsage, stop, request };
   }
 
   it('omits GA OpenAI input transcription on Realtime and configures separate MAI-Transcribe-2-Streaming session', async () => {
@@ -158,20 +160,44 @@ describe('bridgePhoneMedia', () => {
     expect(session.tools).toEqual([]);
 
     const maiUpdate = maiReceived.find(e => e.type === 'session.update');
-    expect(maiUpdate).toMatchObject({
+    expect(maiUpdate).toEqual({
       type: 'session.update',
       session: {
         type: 'transcription',
         audio: {
           input: {
             format: { type: 'audio/pcm', rate: 24000 },
-            transcription: { model: MAI_TRANSCRIBE_DEPLOYMENT, language: null },
+            transcription: { model: MAI_TRANSCRIBE_DEPLOYMENT },
             turn_detection: null,
-            noise_reduction: null,
           },
         },
       },
     });
+  });
+
+  it('logs only a bounded class for a MAI configure error on the phone bridge, never the provider message', async () => {
+    const { upstreamPeer, upstreamReceived, maiReceived, request } = await startBridge(MAI_TRANSCRIBE_DEPLOYMENT, {
+      type: 'error',
+      event_id: 'evt_private_phone',
+      error: {
+        type: 'invalid_request_error', code: 'invalid_value', param: 'session.audio.input.format.rate', status: 400,
+        message: 'caller said something private',
+      },
+    });
+    upstreamPeer.send(JSON.stringify({ type: 'session.created', session: { id: 'sess_cfg' } }));
+    await waitFor(() => upstreamReceived.some(e => e.type === 'session.update'));
+    await waitFor(() => maiReceived.some(e => e.type === 'session.update'));
+
+    const warn = request.log.warn as unknown as ReturnType<typeof vi.fn>;
+    await waitFor(() => warn.mock.calls.some(call => call[1] === 'phone.mai_transcription_failed'));
+    const [fields] = warn.mock.calls.find(call => call[1] === 'phone.mai_transcription_failed')!;
+    expect(fields).toMatchObject({
+      stage: 'configure', cause: 'mai_server_error', sessionCreated: true, sessionUpdated: false, audioSent: false,
+      providerErrorType: 'invalid_request_error', providerErrorCode: 'invalid_value',
+      providerErrorParam: 'session.audio.input.format.rate', providerErrorStatus: '400',
+    });
+    expect(JSON.stringify(fields)).not.toMatch(/private|evt_/);
+    expect(maiReceived.filter(e => e.type === 'session.update')).toHaveLength(1);
   });
 
   it('shares ACS PCM to MAI, commits explicitly on Realtime commit, deduplicates transcripts across pauses, flushes output, and meters streamed audio', async () => {

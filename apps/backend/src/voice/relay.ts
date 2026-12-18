@@ -64,6 +64,7 @@ import {
   createMaiTranscriptionClient,
   type MaiTranscriptionClient,
 } from './mai-transcription.js';
+import { maiProviderErrorLogFields } from './mai-error-classification.js';
 export { VOICE_SUBPROTOCOL } from '../websocket.js';
 
 const MAX_CLIENT_MESSAGE_BYTES = 1_048_576;
@@ -1203,7 +1204,7 @@ function registerVoiceRoute(
     let lastMaiWaitOutcome: MaiWaitOutcome | undefined;
     let maiUnavailableNoticeSent = false;
     let maiTranscriptionFailedOnce = false;
-    let maiLastFailure: { cause: string; httpStatus?: number; closeCode?: number } | undefined;
+    let maiLastFailure: Record<string, string | number> | undefined;
     // Content-free sidecar position and counters: never a transcript, token, URL or provider message.
     const maiDiagnosticFields = (): Record<string, unknown> => {
       if (!maiTranscription) return {};
@@ -1420,16 +1421,19 @@ function registerVoiceRoute(
         onFailed: ({ reason, pendingTurns, diagnostics }) => {
           recordMaiAudioUsage();
           maiCounters.groupsFailed += pendingTurns.filter((turn) => !turn.transcriptionFinalized).length;
+          const providerFields = maiProviderErrorLogFields(diagnostics.providerError);
           maiLastFailure = {
             cause: reason,
             ...(diagnostics.httpStatus !== undefined ? { httpStatus: diagnostics.httpStatus } : {}),
             ...(diagnostics.closeCode !== undefined ? { closeCode: diagnostics.closeCode } : {}),
+            ...providerFields,
           };
           log.warn({
             stage: diagnostics.stage,
             cause: reason,
             ...(diagnostics.httpStatus !== undefined ? { httpStatus: diagnostics.httpStatus } : {}),
             ...(diagnostics.closeCode !== undefined ? { closeCode: diagnostics.closeCode } : {}),
+            ...providerFields,
             attempts: diagnostics.attempts,
             elapsedMs: diagnostics.elapsedMs,
             sessionCreated: diagnostics.sessionCreated,

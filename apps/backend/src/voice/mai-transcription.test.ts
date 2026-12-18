@@ -73,21 +73,25 @@ describe('createMaiTranscriptionClient', () => {
 
     socket.receive({ type: 'session.created', session: { id: 'sess_mai_1' } });
     expect(socket.sent).toHaveLength(1);
+    // Minimal payload per Microsoft's Python sample: no event_id, language or noise_reduction.
     expect(socket.sent[0]).toEqual({
       type: 'session.update',
-      event_id: 'configure-1',
       session: {
         type: 'transcription',
         audio: {
           input: {
             format: { type: 'audio/pcm', rate: 24000 },
-            transcription: { model: MAI_TRANSCRIBE_DEPLOYMENT, language: null },
+            transcription: { model: MAI_TRANSCRIBE_DEPLOYMENT },
             turn_detection: null,
-            noise_reduction: null,
           },
         },
       },
     });
+    expect(JSON.stringify(socket.sent[0])).toBe(
+      '{"type":"session.update","session":{"type":"transcription","audio":{"input":'
+      + '{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"MAI-Transcribe-2-Streaming"},'
+      + '"turn_detection":null}}}}',
+    );
 
     socket.receive({ type: 'session.updated', session: { id: 'sess_mai_1' } });
     expect(socket.sent.map((frame) => frame.type)).toEqual([
@@ -389,7 +393,7 @@ describe('createMaiTranscriptionClient', () => {
     expect(failures[0]?.diagnostics).toMatchObject({
       stage: 'ready', appendsSent: 1, commitsSent: 1, retryable: false, audioSent: true,
     });
-    expect(JSON.stringify(failures)).not.toContain('deployment_not_found');
+    expect(failures[0]?.diagnostics.providerError).toEqual({ errorCode: 'deployment_not_found' });
     expect(JSON.stringify(failures)).not.toContain('not deployed');
     expect(client.isAvailable()).toBe(false);
     expect(socket.closed).toBe(true);
@@ -398,6 +402,101 @@ describe('createMaiTranscriptionClient', () => {
     expect(client.appendAudio(pcmBase64(4800))).toBe(false);
     expect(client.commitTurn('turn-after-fail')).toBe(false);
     expect(socket.sent.length).toBe(sentBefore);
+  });
+
+  it.each([
+    {
+      name: 'nested error with a rejected optional field',
+      frame: {
+        type: 'error', event_id: 'evt_private_1',
+        error: {
+          type: 'invalid_request_error', code: 'unknown_parameter', param: 'session.audio.input.noise_reduction',
+          status: 400, message: 'raw provider text with Dan words', event_id: 'configure-1',
+        },
+      },
+      expected: {
+        errorType: 'invalid_request_error', errorCode: 'unknown_parameter',
+        param: 'session.audio.input.noise_reduction', status: '400',
+      },
+    },
+    {
+      name: 'deployment not found',
+      frame: { type: 'error', error: { type: 'invalid_request_error', code: 'deployment_not_found', status_code: '404' } },
+      expected: { errorType: 'invalid_request_error', errorCode: 'deployment_not_found', status: '404' },
+    },
+    {
+      name: 'flat server error frame',
+      frame: { type: 'error', code: 'internal_error', param: 'session.audio.input.format.rate', status: 500 },
+      expected: { errorCode: 'internal_error', param: 'session.audio.input.format.rate', status: '500' },
+    },
+    {
+      name: 'values outside the fixed lists collapse to other',
+      frame: {
+        type: 'error',
+        error: { type: 'Free text from provider', code: 'item_abc123', param: 'session.secret[3]', status: 418 },
+      },
+      expected: { errorType: 'other', errorCode: 'other', param: 'other', status: 'other' },
+    },
+    { name: 'error without any class fields', frame: { type: 'error', error: { message: 'only text' } }, expected: undefined },
+  ])('classifies a configure-stage MAI error without logging provider text: $name', async ({ frame, expected }) => {
+    const socket = new MockMaiSocket();
+    const failures: MaiTranscriptionFailure<string>[] = [];
+    const controller = new AbortController();
+    createMaiTranscriptionClient<string>({
+      getToken: async () => 'token',
+      connect: () => socket as never,
+      deploymentName: MAI_TRANSCRIBE_DEPLOYMENT,
+      signal: controller.signal,
+      getActiveTurn: () => undefined,
+      onDelta: () => {},
+      onCompleted: () => {},
+      onFailed: (failure) => failures.push(failure),
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    socket.receive({ type: 'session.created' });
+    socket.receive(frame);
+
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatchObject({
+      reason: 'mai_server_error',
+      diagnostics: {
+        stage: 'configure', attempts: 1, sessionCreated: true, sessionUpdated: false, audioSent: false, retryable: false,
+      },
+    });
+    expect(failures[0]!.diagnostics.providerError).toEqual(expected);
+    expect(JSON.stringify(failures)).not.toMatch(/raw provider|Dan words|evt_private|configure-1|abc123|secret|Free text/);
+    // No blind retry: exactly one session.update was sent and the socket was closed.
+    expect(socket.sent.filter((sent) => sent.type === 'session.update')).toHaveLength(1);
+    expect(socket.closed).toBe(true);
+  });
+
+  it('classifies a transcription.failed frame the same way and fails with its own cause', async () => {
+    const socket = new MockMaiSocket();
+    const failures: MaiTranscriptionFailure<string>[] = [];
+    createMaiTranscriptionClient<string>({
+      getToken: async () => 'token',
+      connect: () => socket as never,
+      deploymentName: MAI_TRANSCRIBE_DEPLOYMENT,
+      signal: new AbortController().signal,
+      getActiveTurn: () => undefined,
+      onDelta: () => {},
+      onCompleted: () => {},
+      onFailed: (failure) => failures.push(failure),
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    socket.receive({ type: 'session.created' });
+    socket.receive({ type: 'session.updated' });
+    socket.receive({
+      type: 'conversation.item.input_audio_transcription.failed',
+      error: { type: 'server_error', code: 'service_unavailable', message: 'secret words' },
+    });
+    expect(failures[0]).toMatchObject({
+      reason: 'mai_transcription_failed',
+      diagnostics: { stage: 'ready', providerError: { errorType: 'server_error', errorCode: 'service_unavailable' } },
+    });
+    expect(JSON.stringify(failures)).not.toContain('secret words');
   });
 
   it('isolates per-turn buffers across rapid overlapping turns, late echoes, unknown item_ids, barge-in, and id-less overlap', async () => {

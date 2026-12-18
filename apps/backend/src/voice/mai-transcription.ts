@@ -1,4 +1,5 @@
 import WebSocket, { type RawData } from 'ws';
+import { classifyMaiProviderError, type MaiProviderErrorClass } from './mai-error-classification.js';
 import {
   buildMaiTranscriptionSessionUpdate,
   isCompatibleRealtimeSessionFormat,
@@ -85,6 +86,8 @@ export interface MaiFailureDiagnostics extends MaiClientDiagnostics {
   readonly httpStatus?: number;
   /** WebSocket close code the sidecar ended with. */
   readonly closeCode?: number;
+  /** Fixed-vocabulary class of the provider's error frame (type, code, param, status); never its message. */
+  readonly providerError?: MaiProviderErrorClass;
   /** Whether a fresh session could plausibly succeed; false for authorization, deployment or protocol faults. */
   readonly retryable: boolean;
 }
@@ -186,8 +189,8 @@ function validEventId(value: unknown): string | undefined {
  * Protocol invariants:
  * - Authenticates with `https://cognitiveservices.azure.com/.default`.
  * - Waits for `session.created`, sends `session.update` (type `transcription`,
- *   `audio/pcm` 24 kHz mono PCM16, `language: null`, `turn_detection: null`,
- *   `noise_reduction: null`), and waits for `session.updated` before sending audio.
+ *   `audio/pcm` 24 kHz mono PCM16, `turn_detection: null`, no `language` (automatic detection),
+ *   no `noise_reduction`, no `event_id`), and waits for `session.updated` before sending audio.
  * - Correlates id-less or independent-ID `committed` / `completed` frames to owner
  *   turns strictly in FIFO commit order.
  * - Appends finalized `delta` verbatim and replaces provisional `intermediate`
@@ -341,7 +344,11 @@ export function createMaiTranscriptionClient<Turn>({
 
   const fail = (
     cause: MaiFailureCause,
-    detail: { readonly httpStatus?: number; readonly closeCode?: number } = {},
+    detail: {
+      readonly httpStatus?: number;
+      readonly closeCode?: number;
+      readonly providerError?: MaiProviderErrorClass;
+    } = {},
   ) => {
     if (state === 'failed' || state === 'closed') return;
     const retryable = isTransientFailure(cause, detail.httpStatus, detail.closeCode);
@@ -355,6 +362,8 @@ export function createMaiTranscriptionClient<Turn>({
       retryable,
       ...(detail.httpStatus !== undefined ? { httpStatus: detail.httpStatus } : {}),
       ...(detail.closeCode !== undefined ? { closeCode: detail.closeCode } : {}),
+      ...(detail.providerError && Object.keys(detail.providerError).length > 0
+        ? { providerError: detail.providerError } : {}),
     };
     state = 'failed';
     clearTimers();
@@ -515,7 +524,10 @@ export function createMaiTranscriptionClient<Turn>({
     }
 
     if (type === 'error' || type === 'conversation.item.input_audio_transcription.failed') {
-      fail(type === 'error' ? 'mai_server_error' : 'mai_transcription_failed');
+      fail(
+        type === 'error' ? 'mai_server_error' : 'mai_transcription_failed',
+        { providerError: classifyMaiProviderError(event) },
+      );
       return;
     }
 

@@ -317,25 +317,22 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
     expect(initial.session.audio.input).not.toHaveProperty('transcription');
     expect(initial.session.audio.output.voice).toBe(VOICE_OUTPUT_VOICE);
 
-    const maiUpdate = buildMaiTranscriptionSessionUpdate(MAI_TRANSCRIBE_DEPLOYMENT) as {
-      type: string;
-      event_id?: string;
-      session: Record<string, unknown>;
-    };
-    expect(maiUpdate).toMatchObject({
+    const maiUpdate = buildMaiTranscriptionSessionUpdate(MAI_TRANSCRIBE_DEPLOYMENT);
+    expect(maiUpdate).toEqual({
       type: 'session.update',
       session: {
         type: 'transcription',
         audio: {
           input: {
             format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE },
-            transcription: { model: MAI_TRANSCRIBE_DEPLOYMENT, language: null },
+            transcription: { model: MAI_TRANSCRIBE_DEPLOYMENT },
             turn_detection: null,
-            noise_reduction: null,
           },
         },
       },
     });
+    // The optional nulls and event_id from the earlier payload are absent from the wire frame.
+    expect(JSON.stringify(maiUpdate)).not.toMatch(/event_id|language|noise_reduction/);
 
     const mutable = buildRealtimeSessionMutableUpdate({
       language: 'da',
