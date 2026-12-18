@@ -4,7 +4,7 @@ import SwiftUI
 /// A titled section that reads one owner-control slot: a loading panel, a failure (or "not on this server yet")
 /// while nothing has been read, and the last good value with its read time when a refresh fails. Reading never
 /// writes.
-struct JarvisOwnerSlotSection<Value, Content: View>: View {
+struct JarvisOwnerSlotSection<Value: Equatable & Sendable, Content: View>: View {
     @Environment(\.jarvisTheme) private var theme
     let title: String
     var count: Int?
