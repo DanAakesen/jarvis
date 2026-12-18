@@ -56,6 +56,8 @@ struct ContentView: View {
     /// Proactive settings live above the Proactive page so asynchronous saves and late edits survive
     /// switching between Log/Checks/Settings or leaving and returning to Proactive.
     @State private var proactiveSettingsModel: JarvisProactiveSettingsModel
+    /// Owner controls that sit inside existing pages (watches, reminders, outreach, budget, voice) share this one store.
+    @State private var ownerControls: JarvisOwnerControlsModel
     @State private var factoryClient: JarvisFactoryClient?
     private let factoryScreenshot: JarvisFactoryScreenshotConfiguration?
     private let factoryFixtureMode: Bool
@@ -175,6 +177,9 @@ struct ContentView: View {
         _statusClient = State(initialValue: insightsClient.map { JarvisStatusClient(client: $0) })
         _proactiveClient = State(initialValue: initialProactiveClient)
         _proactiveSettingsModel = State(initialValue: Self.makeProactiveSettingsModel(client: initialProactiveClient))
+        _ownerControls = State(initialValue: JarvisOwnerControlsModel(
+            client: insightsClient.map { JarvisOwnerControlsClient(client: $0) }
+        ))
         let opensProactiveSettings = arguments.contains("--screenshot-settings-state=proactive")
             || arguments.contains("--screenshot-settings-state=location")
             || arguments.contains("--screenshot-proactive-settings")
@@ -195,6 +200,7 @@ struct ContentView: View {
         .background { JarvisWindowInsetsReader { windowInsets = $0 } }
         .ignoresSafeArea(.container)
         .environment(\.jarvisOpenSwipeRow, $openSwipeRow)
+        .environment(\.jarvisOwnerControls, ownerControls)
         .preferredColorScheme(themeColorScheme)
         .task(id: scenePhase == .active) {
             guard scenePhase == .active, !fixtureMode, let settingsClient else { return }
@@ -351,6 +357,7 @@ struct ContentView: View {
                         chatTurnRecovery.activate(epoch: sessionEpoch)
                         workspaceRuntime.resetSession()
                         proactiveSettingsModel.resetSession()
+                        ownerControls.resetSession()
                         await voiceModel.end(returnToChat: false)
                         guard !Task.isCancelled else { return }
                         appliedSessionEpoch = sessionEpoch
@@ -958,6 +965,7 @@ struct ContentView: View {
         statusClient = client.map { JarvisStatusClient(client: $0) }
         proactiveClient = nextProactive
         proactiveSettingsModel.bind(client: nextProactive)
+        ownerControls.bind(client: client.map { JarvisOwnerControlsClient(client: $0) })
     }
 
     /// "Add to tasks" on a suggestion creates a personal task through the Notes client; the fixtures accept it as is.

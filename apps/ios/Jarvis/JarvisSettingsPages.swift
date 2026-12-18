@@ -360,6 +360,10 @@ struct JarvisSettingsModelsPage: View {
             readOnlyOverride: model.readOnly
         )
         .jarvisTypeBoundary()
+        JarvisOwnerPiBudgetPanel(language: language, readOnly: model.readOnly)
+            .jarvisTypeBoundary()
+        JarvisOwnerVoicePanel(language: language, readOnly: model.readOnly)
+            .jarvisTypeBoundary()
         if model.response == nil {
             JarvisLoadingView(title: JarvisSettingsCopy.loading, size: .inline)
         } else {
@@ -633,6 +637,7 @@ struct JarvisSettingsLimitsPage: View {
 struct JarvisSettingsFactoryPage: View {
     let model: JarvisSettingsSaveModel
     let language: JarvisAppLanguage
+    var factoryClient: JarvisFactoryClient?
     let onOpen: (JarvisSettingsPageID) -> Void
 
     private var fields: JarvisSettingsFields { JarvisSettingsFields(model: model, language: language) }
@@ -648,6 +653,8 @@ struct JarvisSettingsFactoryPage: View {
                 fields.stepper("Parallel tasks", path: "newProjects.maxParallelTasks", range: 1...100)
                 fields.text("Default branch", path: "newProjects.defaultBranch", limit: 255)
             }
+            JarvisFactoryProjectDefaultsPanel(client: factoryClient, language: language, readOnly: model.readOnly)
+                .jarvisTypeBoundary()
             JarvisSettingsGroupPanel(title: "Deployments") {
                 JarvisSettingsNavRow(title: JarvisSettingsCopy.modelDeployments, showsDivider: false,
                                      identifier: "settings.open.deployments") { onOpen(.deployments) }
@@ -679,5 +686,7 @@ struct JarvisSettingsMemoryRows: View {
             fields.slider(JarvisSettingsCopy.graphSimilarity, path: "memory.graphTextSimilarityThreshold", range: 0...1,
                           step: 0.01, digits: 2)
         }
+        JarvisOwnerMemoryStatusRows(language: language)
+            .jarvisTypeBoundary()
     }
 }

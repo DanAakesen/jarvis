@@ -336,6 +336,24 @@ public struct JarvisProactiveSchedule: Codable, Equatable, Sendable {
         value.range(of: "^([01][0-9]|2[0-3]):[0-5][0-9]$", options: .regularExpression) != nil
     }
 
+    /// Minutes after midnight for a valid `HH:MM`, nil otherwise.
+    public static func minutes(_ value: String) -> Int? {
+        guard isValidTime(value), let hours = Int(value.prefix(2)), let minutes = Int(value.suffix(2)) else { return nil }
+        return hours * 60 + minutes
+    }
+
+    public static func time(minutes: Int) -> String {
+        let clamped = min(max(minutes, 0), 24 * 60 - 1)
+        return String(format: "%02d:%02d", clamped / 60, clamped % 60)
+    }
+
+    /// The time a new digest slot starts at: an hour after the last one, never past 23:59. Nil when no valid slot is left.
+    public static func nextDigestTime(after values: [String]) -> String? {
+        guard values.count < digestCountRange.upperBound,
+              let last = values.last.flatMap(minutes(_:)), last < 24 * 60 - 1 else { return nil }
+        return time(minutes: min(last + 60, 24 * 60 - 1))
+    }
+
     /// One to six strictly increasing times.
     public static func isValidDigestList(_ values: [String]) -> Bool {
         digestCountRange.contains(values.count) && values.allSatisfy(isValidTime)

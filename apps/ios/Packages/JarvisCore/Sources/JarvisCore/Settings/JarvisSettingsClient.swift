@@ -1244,6 +1244,10 @@ public enum JarvisSettingsLogic {
                     valid = validSettingsFieldValue(value, options: ["codex", "copilot"])
                 case ("newProjects", "policy"):
                     valid = validSettingsFieldValue(value, options: ["deliver_pr", "complete_without_deployment"])
+                case ("calendar", "workMirrorEmail"):
+                    valid = Self.validWorkMirrorEmail(value)
+                case ("calendar", "workMirrorPrivate"), ("calendar", "eventAlerts"):
+                    valid = validSettingsFieldValue(value)
                 default:
                     valid = false
                 }
@@ -1363,6 +1367,19 @@ public enum JarvisSettingsLogic {
         case ("memory", "similarityThreshold"), ("memory", "graphTextSimilarityThreshold"): 0...1
         default: nil
         }
+    }
+
+    /// Empty switches the mirror off. Otherwise the backend's own shape: no outer spaces or control characters, one @ and a dot.
+    public static func validWorkMirrorEmail(_ value: String) -> Bool {
+        guard value.utf16.count <= 254 else { return false }
+        if value.isEmpty { return true }
+        guard value == value.trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) else { return false }
+        return matches(value, pattern: #"^[^\s@]+@[^\s@]+\.[^\s@]+$"#)
+    }
+
+    private static func validWorkMirrorEmail(_ value: JarvisSettingsValue) -> Bool {
+        stringValue(value).map { validWorkMirrorEmail($0) } == true
     }
 
     private static func validGitBranch(_ value: JarvisSettingsValue) -> Bool {

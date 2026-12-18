@@ -86,6 +86,7 @@ private struct JarvisSettingsEntry: Identifiable {
         case page(JarvisSettingsPageID)
         case openProactiveSettings
         case memory
+        case calendar
         case minimiseWindows
         case unavailable
     }
@@ -114,6 +115,7 @@ struct JarvisSettingsArea: View {
     @State private var search = ""
     @State private var openGroup: JarvisSettingsGroupID?
     @State private var memoryOpen = false
+    @State private var calendarOpen = false
     @State private var path: [JarvisSettingsPageID] = []
     @State private var loading = true
     @State private var loadError: JarvisSettingsClientError?
@@ -225,6 +227,7 @@ struct JarvisSettingsArea: View {
         .refreshable { await reload(force: true) }
         .jarvisMotion(.fast, value: openGroup)
         .jarvisMotion(.fast, value: memoryOpen)
+        .jarvisMotion(.fast, value: calendarOpen)
     }
 
     /// A change made in a row on this list that is not saved shows here with Retry, like on the pages.
@@ -277,6 +280,8 @@ struct JarvisSettingsArea: View {
                       action: .memory, needsSettings: true),
                 .init(id: "savedMemories", title: JarvisSettingsCopy.savedMemories, note: JarvisSettingsCopy.savedMemoriesNote,
                       action: .page(.savedMemories)),
+                .init(id: "calendar", title: "Calendar", note: "Work calendar address, private mirroring and alerts",
+                      action: .calendar, needsSettings: true),
             ]
         case .models:
             [
@@ -336,7 +341,7 @@ struct JarvisSettingsArea: View {
                 } else {
                     groupHeader(group, note: group.note, count: items.count, isOpen: isOpen, value: nil, showsWarning: false) {
                         openGroup = isOpen ? nil : group
-                        if isOpen { memoryOpen = false }
+                        if isOpen { memoryOpen = false; calendarOpen = false }
                     }
                     if isOpen {
                         ForEach(Array(items.enumerated()), id: \.element.id) { index, entry in
@@ -438,6 +443,19 @@ struct JarvisSettingsArea: View {
                 .jarvisPadding(.horizontal, .medium)
                 .jarvisPadding(.bottom, .medium)
             }
+        case .calendar:
+            JarvisSettingsNavRow(
+                title: entry.title, note: entry.note, isDisabled: blocked, showsChevron: false, showsDivider: showsDivider,
+                identifier: "settings.row.calendar"
+            ) { calendarOpen.toggle() }
+            .accessibilityValue(calendarOpen ? "Expanded" : "Collapsed")
+            if calendarOpen {
+                JarvisSettingsInPlaceBox {
+                    JarvisSettingsCalendarRows(model: model, language: language)
+                }
+                .jarvisPadding(.horizontal, .medium)
+                .jarvisPadding(.bottom, .medium)
+            }
         case .minimiseWindows:
             JarvisSettingsFields(model: model, language: language)
                 .toggle(entry.title, note: entry.note, path: "voice.minimizeWindowsOnVoiceStart", divider: showsDivider)
@@ -512,7 +530,10 @@ struct JarvisSettingsArea: View {
         case .limits:
             JarvisSettingsLimitsPage(model: model, language: language)
         case .factory:
-            JarvisSettingsFactoryPage(model: model, language: language) { path.append($0) }
+            JarvisSettingsFactoryPage(
+                model: model, language: language,
+                factoryClient: activityClient.map { JarvisFactoryClient(client: $0) }
+            ) { path.append($0) }
         case .appearance:
             JarvisSettingsAppearancePage(
                 model: model, language: language, startsCustom: debugState == "appearance-custom",
@@ -670,6 +691,9 @@ struct JarvisSettingsArea: View {
         case "memory":
             openGroup = .jarvis
             memoryOpen = true
+        case "calendar":
+            openGroup = .jarvis
+            calendarOpen = true
         case "proactive", "location": onOpenProactiveSettings()
         case "appearance", "appearance-custom": path = [.appearance]
         case "models": path = [.models]

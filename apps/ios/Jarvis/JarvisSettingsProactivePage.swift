@@ -36,6 +36,7 @@ struct JarvisProactiveSettingsTabView: View {
                 locationPanel.jarvisTypeBoundary()
                 categoriesPanel.jarvisTypeBoundary()
                 budgetPanel.jarvisTypeBoundary()
+                JarvisProactiveOwnerSettingsPanels(model: model, language: language).jarvisTypeBoundary()
                 feedsPanel.jarvisTypeBoundary()
                 scopePanel.jarvisTypeBoundary()
                 instructionsPanel.jarvisTypeBoundary()
