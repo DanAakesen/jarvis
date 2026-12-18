@@ -21,6 +21,29 @@ export function quotedTitle(title: string, maxLength = 80): string {
     (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
+/** What the app reports about one listed window, with conflicting or stale signals dropped rather than guessed. */
+export interface WindowFacts { readonly minimised: boolean; readonly front: boolean; readonly focused: boolean }
+
+/**
+ * Open or minimised, front and focused for each listed window. A focus id counts only when it names a listed window that
+ * is not minimised; a stale, archived or minimised focus id marks no window focused, and a minimised window is never
+ * front. Several windows can honestly be front at once, so front alone never selects one.
+ */
+export function workspaceWindowFacts(snapshot: WorkspaceSnapshot): ReadonlyMap<string, WindowFacts> {
+  const reported = snapshot.view?.focusedViewId;
+  const facts = new Map<string, WindowFacts>();
+  for (const { viewId, state, front } of snapshot.windows) {
+    const minimised = state === 'minimised';
+    facts.set(viewId, { minimised, front: front === true && !minimised, focused: !minimised && reported === viewId });
+  }
+  return facts;
+}
+
+export function windowFactsText(facts: WindowFacts | undefined): string {
+  if (!facts) return 'state unknown';
+  return [facts.minimised ? 'minimised' : 'open', ...(facts.focused ? ['focused'] : []), ...(facts.front ? ['front'] : [])].join(' ');
+}
+
 export function workspaceContext(snapshot?: WorkspaceSnapshot, devices?: string): string {
   if (devices) return `${devices}. ${workspaceContext(snapshot)}`;
   if (!snapshot) return 'Dan is looking at: unavailable (no workspace snapshot; no tab connected or reported). Say so instead of guessing.';

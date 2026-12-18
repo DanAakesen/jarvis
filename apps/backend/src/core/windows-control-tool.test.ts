@@ -560,6 +560,109 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(h.messages).toHaveLength(0);
     });
 
+    // The window targets carry what the app reports now, so a contextual "close it" is resolvable (#2611).
+    describe.each([
+      { name: 'legacy', v2: false },
+      { name: 'v2', v2: true },
+    ] as const)('live window state in the Decision payload ($name Windows context)', ({ v2, name }) => {
+      const windows = [
+        { viewId: 'chart-1', title: 'Weather', state: 'open', front: true },
+        { viewId: 'chart-2', title: 'Weather', state: 'open', front: true },
+      ];
+      const publish = (h: Awaited<ReturnType<typeof voiceHarness>>['h'], focusedViewId: string | undefined, list: readonly Record<string, unknown>[] = windows) => {
+        h.publishV2Snapshot({
+          windows: list,
+          view: { page: 'home', ...(focusedViewId ? { focusedViewId } : {}) },
+          ...(v2 ? {} : { controlContext: undefined }),
+        } as unknown as Partial<WorkspaceSnapshot>);
+      };
+      const runTurn = async (
+        harness: Awaited<ReturnType<typeof voiceHarness>>,
+        bodies: string[],
+        messageId: string,
+      ) => {
+        await harness.runVoiceTurn({ messageId, withOwnerRequest: true }, async () => {
+          await harness.callTool('control_windows', messageId, { request: 'Please close it again' });
+        });
+        return bodies.at(-1)!;
+      };
+      const harnessWith = async (bodies: string[]) => voiceHarness((body) => {
+        bodies.push(JSON.stringify(body));
+        return new Response(JSON.stringify(makeDecisionResponse(body, {})), { status: 200, headers: { 'content-type': 'application/json' } });
+      });
+
+      it(`sends a different Decision payload when only the focused window changes, with no command ids (${name})`, async () => {
+        const bodies: string[] = [];
+        const harness = await harnessWith(bodies);
+        publish(harness.h, 'chart-1');
+        const first = await runTurn(harness, bodies, v2 ? '910101' : '910111');
+        publish(harness.h, 'chart-2');
+        const second = await runTurn(harness, bodies, v2 ? '910102' : '910112');
+
+        expect(bodies).toHaveLength(2);
+        expect(first).not.toBe(second);
+        const described = (payload: string, viewId: string) =>
+          [...payload.matchAll(/close the Jarvis workspace window[^"\\]*?\\"Weather\\" \(([a-z0-9-]+)\) \(the app reports it now: ([^)]*)\)/gu)]
+            .filter((m) => m[1] === viewId).map((m) => m[2]);
+        expect(described(first, 'chart-1')).toEqual(['open focused front']);
+        expect(described(first, 'chart-2')).toEqual(['open front']);
+        expect(described(second, 'chart-1')).toEqual(['open front']);
+        expect(described(second, 'chart-2')).toEqual(['open focused front']);
+        for (const payload of [first, second]) {
+          expect(payload).not.toMatch(/commandId|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/u);
+        }
+        expect(harness.h.workspaceDispatches).toHaveLength(0);
+      });
+
+      it(`never marks a stale, unlisted or minimised focus as focused (${name})`, async () => {
+        const bodies: string[] = [];
+        const harness = await harnessWith(bodies);
+        publish(harness.h, 'gone-9');
+        const stale = await runTurn(harness, bodies, v2 ? '910103' : '910113');
+        publish(harness.h, 'chart-1', [
+          { viewId: 'chart-1', title: 'Weather', state: 'minimised', front: true },
+          { viewId: 'chart-2', title: 'Weather', state: 'open', front: false },
+        ]);
+        const minimised = await runTurn(harness, bodies, v2 ? '910104' : '910114');
+
+        expect(stale).toContain('the app reports it now: open front');
+        expect(stale).not.toContain('now: open focused');
+        expect(minimised).toContain('the app reports it now: minimised');
+        expect(minimised).toContain('the app reports it now: open)');
+        expect(minimised).not.toMatch(/now: (open|minimised) focused|now: minimised front/u);
+      });
+    });
+
+    it('carries the live window state to Decision for a Chat turn through PI', async () => {
+      const bodies: string[] = [];
+      const h = createHarness({
+        onDecision: (body) => {
+          bodies.push(JSON.stringify(body));
+          return new Response(JSON.stringify(makeDecisionResponse(body, {})), { status: 200, headers: { 'content-type': 'application/json' } });
+        },
+        async *piStream(input, { callTool }) {
+          await callTool('control_windows', { request: input.text });
+          yield 'Handled.';
+        },
+      });
+      const run = async (focusedViewId: string, messageText: string) => {
+        h.publishV2Snapshot({
+          windows: [
+            { viewId: 'chart-1', title: 'Weather', state: 'open', front: true },
+            { viewId: 'chart-2', title: 'Weather', state: 'open', front: true },
+          ],
+          view: { page: 'home', focusedViewId },
+        } as unknown as Partial<WorkspaceSnapshot>);
+        expect((await h.sendChat(messageText)).statusCode).toBe(200);
+      };
+      await run('chart-1', 'Please close it again');
+      await run('chart-2', 'Please close it again!');
+      expect(bodies).toHaveLength(2);
+      expect(bodies[0]).not.toBe(bodies[1]);
+      expect(bodies[0]).toMatch(/\(chart-1\) \(the app reports it now: open focused front\)/u);
+      expect(bodies[1]).toMatch(/\(chart-2\) \(the app reports it now: open focused front\)/u);
+    });
+
     // A refused, failed or lost acknowledgement of a frame that was sent is never reported as "nothing happened" (#2611).
     describe.each([
       { id: '910010', name: 'the app refuses the command', variant: 'refused', outcome: 'error', dispatchState: 'sent_refused', dispatched: true },
