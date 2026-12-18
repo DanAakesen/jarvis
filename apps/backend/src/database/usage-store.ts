@@ -1,5 +1,5 @@
 import sql from 'mssql';
-import { audioTranscriptionCosts, foundryTokenCosts, DKK_PER_USD } from '../core/usage-pricing.js';
+import { audioTranscriptionCosts, recordedTokenCosts, DKK_PER_USD } from '../core/usage-pricing.js';
 import type { AudioTranscriptionUsage, FoundryModelUsage } from '../core/usage.js';
 import { databaseReadRequest } from './wake-retry.js';
 import type { HealthToolCount, UsageEntry, UsageStore } from '../core/usage.js';
@@ -20,6 +20,7 @@ interface CostTotalRow {
   unverifiedEntries: number;
 }
 
+// Screen reservations may retain a cap hold on unverified rows. Only the screen cap reads that hold as money.
 // Split running sessions at UTC midnight. The same rows feed the detail table and the cost chart.
 const usageRows = `WITH open_sessions AS (
   SELECT task_id, size,
@@ -30,8 +31,8 @@ const usageRows = `WITH open_sessions AS (
 ),
 usage_rows AS (
   SELECT task_id AS taskId, project_id AS projectId, source, metric, quantity,
-    CASE WHEN source NOT IN (N'codex', N'copilot') THEN cost_dkk END AS costDkk,
-    CASE WHEN source NOT IN (N'codex', N'copilot') THEN cost_usd END AS costUsd,
+    CASE WHEN source NOT IN (N'codex', N'copilot') AND cost_status <> N'unverified' THEN cost_dkk END AS costDkk,
+    CASE WHEN source NOT IN (N'codex', N'copilot') AND cost_status <> N'unverified' THEN cost_usd END AS costUsd,
     cost_status AS costStatus, role, model, at,
     CONVERT(bit, CASE WHEN cost_status = N'estimated' OR source IN (N'sandbox', N'voice') OR
       (source = N'jarvis_model' AND metric = N'screen_frames') THEN 1 ELSE 0 END) AS estimated
@@ -170,17 +171,17 @@ export function createUsageStore(pool: sql.ConnectionPool): UsageStore {
         toolCalls: meteredTools.recordset.map(({ tool, count }) => ({ tool, count, costStatus: 'unverified' as const })),
       };
     },
-    async recordFoundryUsage({ role, model, inputTokens, outputTokens, eventId, breakdown, imageReservation, pricingUnverified }: FoundryModelUsage) {
+    async recordFoundryUsage({ role, model, inputTokens, outputTokens, eventId, breakdown, cache, imageReservation, pricingUnverified }: FoundryModelUsage) {
       if (imageReservation) {
         if (role !== 'chat') throw new Error('Invalid image usage role');
         await createScreenFrameUsageStore(pool).recordImageTokens!({
           sessionId: imageReservation.sessionId,
           eventId: imageUsageEventId(imageReservation.sessionId, imageReservation.itemId),
-          model, inputTokens, outputTokens, role,
+          model, inputTokens, outputTokens, role, ...(cache ? { cache } : {}),
         });
         return;
       }
-      const costs = pricingUnverified ? null : foundryTokenCosts(model, inputTokens, outputTokens, breakdown);
+      const costs = pricingUnverified ? null : recordedTokenCosts(model, inputTokens, outputTokens, cache, breakdown);
       const status = costs ? 'estimated' : 'unverified';
       const transaction = new sql.Transaction(pool);
       try {

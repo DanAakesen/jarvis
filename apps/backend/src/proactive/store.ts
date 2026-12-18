@@ -140,18 +140,20 @@ export interface ProactiveSpendStore {
   /** A call without a kind is a model turn. Scoring and rehearsal spend are stored with their own kind but count toward the same monthly cap. */
   record(input: {
     runId: string; month: string; inputTokens: number; outputTokens: number; estimatedDkk: number; createdAt: Date;
+    /** Total cap charge, including any unpriced usage reserve. Never add this to estimatedDkk. */
+    capAccountedDkk?: number;
     kind?: ProactiveSpendKind;
     wake?: WakeFacts;
   }): Promise<void>;
   /** Everything spent in the month, whatever its kind. This is the figure the monthly cap is checked against. */
-  monthTotal(month: string): Promise<number>;
+  monthTotal(month: string, view?: 'reported'): Promise<number>;
   /** The part of the month's spend that one kind accounts for. */
   monthTotalOfKind(month: string, kind: ProactiveSpendKind): Promise<number>;
   /**
    * The figures the daily allowance needs: everything spent in the month before `dayStart`, and what wakes and scoring spent
    * since then. Rehearsal spend counts toward the month but not toward the day.
    */
-  dayTotals(month: string, dayStart: Date): Promise<{ readonly beforeDay: number; readonly day: number }>;
+  dayTotals(month: string, dayStart: Date): Promise<{ readonly beforeDay: number; readonly day: number; readonly reportedDay?: number }>;
 }
 export interface ProactiveStore {
   recentWakes(limit: number): Promise<WakeLogEntry[]>;
@@ -197,7 +199,7 @@ export function createMemoryProactiveStore(
   const materials = new Map<string, string>();
   const runs: (RunSummary & { generation: number; leaseUntil: number })[] = [];
   const sources = new Map<SourceId, SourceStatus>();
-  const spend: { month: string; estimatedDkk: number; runId: string; kind: ProactiveSpendKind; createdAt: Date }[] = [];
+  const spend: { capAccountedDkk: number; month: string; estimatedDkk: number; runId: string; kind: ProactiveSpendKind; createdAt: Date }[] = [];
   // Mirrors the SQL row mapper: a stored allowance above the contract maximum is read as the maximum.
   const copySchedule = (schedule: ProactiveSchedule | undefined): ProactiveSchedule | undefined =>
     schedule && !isDefaultProactiveSchedule(schedule)
@@ -534,21 +536,28 @@ export function createMemoryProactiveStore(
           eventCount: input.wake.eventCount ?? 0, events: [], messages: [], actions: [], turnOutcome: null, result: null,
         }));
         spend.push({
+          capAccountedDkk: input.capAccountedDkk ?? input.estimatedDkk,
           month: input.month, estimatedDkk: input.estimatedDkk, runId: input.runId, kind: input.kind ?? 'turn',
           createdAt: new Date(input.createdAt),
         });
       },
-      async monthTotal(month) { return spend.filter((entry) => entry.month === month).reduce((total, entry) => total + entry.estimatedDkk, 0); },
+      async monthTotal(month, view) {
+        return spend.filter(entry => entry.month === month)
+          .reduce((total, entry) => total + (view === 'reported' ? entry.estimatedDkk : entry.capAccountedDkk), 0);
+      },
       async monthTotalOfKind(month, kind) {
         return spend.filter((entry) => entry.month === month && entry.kind === kind)
           .reduce((total, entry) => total + entry.estimatedDkk, 0);
       },
       async dayTotals(month, dayStart) {
         const inMonth = spend.filter((entry) => entry.month === month);
-        const sum = (entries: typeof spend) => entries.reduce((total, entry) => total + entry.estimatedDkk, 0);
+        const sum = (entries: typeof spend) => entries.reduce((total, entry) => total + entry.capAccountedDkk, 0);
+        const today = inMonth.filter(entry => entry.createdAt >= dayStart && entry.kind !== 'rehearsal');
+        const day = sum(today);
+        const reportedDay = today.reduce((total, entry) => total + entry.estimatedDkk, 0);
         return {
           beforeDay: sum(inMonth.filter((entry) => entry.createdAt < dayStart)),
-          day: sum(inMonth.filter((entry) => entry.createdAt >= dayStart && entry.kind !== 'rehearsal')),
+          day, ...(reportedDay === day ? {} : { reportedDay }),
         };
       },
     },

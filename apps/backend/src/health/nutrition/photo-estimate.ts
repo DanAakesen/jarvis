@@ -89,7 +89,7 @@ export function createMealPhotoEstimator(options: {
     signal.throwIfAborted();
     const answer = await options.model.imageJson({ image, model: selected.model, reasoningEffort: selected.reasoningEffort,
       system, maxCompletionTokens: 2_000, signal });
-    await options.recordUsage({ role: 'vision', model: selected.model, inputTokens: answer.inputTokens,
+    await options.recordUsage({ role: 'vision', model: selected.model, ...(answer.cache ? { cache: answer.cache } : {}), inputTokens: answer.inputTokens,
       outputTokens: answer.outputTokens, eventId: randomUUID() });
     return { estimate: parseMealPhotoEstimate(answer.content), model: selected.model,
       inputTokens: answer.inputTokens, outputTokens: answer.outputTokens };

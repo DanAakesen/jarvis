@@ -135,7 +135,7 @@ export function createInboxNudgeHook(options: {
         let input = 0;
         let output = 0;
         for (const usage of used) {
-          const cost = estimateCost(usage.model, usage.inputTokens, usage.outputTokens);
+          const cost = estimateCost(usage.model, usage.inputTokens, usage.outputTokens, usage.cache);
           dkk += cost.estimatedDkk; input += usage.inputTokens; output += usage.outputTokens;
           try {
             await options.store.spend.record({

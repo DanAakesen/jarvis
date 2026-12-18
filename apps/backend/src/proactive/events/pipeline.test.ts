@@ -130,7 +130,7 @@ describe('event pipeline', () => {
     reason.mockResolvedValueOnce({ decisions: [], quiet: [], reason: 'invalid_model_output', usage: { model: 'gpt-6.1-terra', inputTokens: 1_000_000, outputTokens: 0 } });
     await enqueue(event());
     expect((await pipeline.tick(signal)).outcome).toBe('invalid_model_output');
-    expect(await store.spend.monthTotal('2026-11')).toBeCloseTo(6.5785, 3);
+    expect(await store.spend.monthTotal('2026-11')).toBeCloseTo(6.7, 3);
     expect((await pipeline.tick(signal)).outcome).toBe('idle');
     advance(6 * 60_000);
     expect((await pipeline.tick(signal)).outcome).toBe('done');

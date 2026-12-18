@@ -1,4 +1,4 @@
-import { foundryTokenCosts, highestFoundryTokenCosts } from '../core/usage-pricing.js';
+import { type InputCache, foundryTokenCosts, highestFoundryTokenCosts } from '../core/usage-pricing.js';
 import { daysLeftInMonth } from './time.js';
 
 export type BudgetState = 'ok' | 'warn' | 'exhausted';
@@ -8,14 +8,14 @@ export function effectiveProactiveBudget(monthlyLimitDkk: number): number {
   return Math.max(0, Math.min(PROACTIVE_HARD_CAP_DKK, monthlyLimitDkk));
 }
 
-export function estimateCost(model: string, inputTokens: number, outputTokens: number): {
+export function estimateCost(model: string, inputTokens: number, outputTokens: number, cache?: InputCache): {
   estimatedDkk: number;
   estimated: boolean;
 } {
   if (![inputTokens, outputTokens].every((count) => Number.isSafeInteger(count) && count >= 0)) {
     throw new RangeError('Token counts must be nonnegative safe integers');
   }
-  const known = foundryTokenCosts(model, inputTokens, outputTokens);
+  const known = foundryTokenCosts(model, inputTokens, outputTokens, undefined, cache);
   if (known) return { estimatedDkk: known.inputDkk + known.outputDkk, estimated: false };
   const conservative = highestFoundryTokenCosts(inputTokens, outputTokens);
   return {
@@ -47,8 +47,8 @@ export function canRunWithinBudget(monthlyLimitDkk: number, estimatedSpendDkk: n
  * one comparison every admission path uses; a background-only wake is refused once today reaches the allowance, so the last
  * one admitted may overshoot it by one wake.
  */
-export function dayBudget(monthlyLimitDkk: number, totals: { readonly beforeDay: number; readonly day: number }, at: Date) {
-  const todayDkk = Number(totals.day.toFixed(4));
+export function dayBudget(monthlyLimitDkk: number, totals: { readonly beforeDay: number; readonly day: number; readonly reportedDay?: number }, at: Date) {
+  const todayDkk = Number((totals.reportedDay ?? totals.day).toFixed(4));
   const dailyAllowanceDkk = Math.max(0, Number(((monthlyLimitDkk - totals.beforeDay) / daysLeftInMonth(at)).toFixed(4)));
-  return { todayDkk, dailyAllowanceDkk, spent: todayDkk >= dailyAllowanceDkk };
+  return { todayDkk, dailyAllowanceDkk, spent: Number(totals.day.toFixed(4)) >= dailyAllowanceDkk };
 }

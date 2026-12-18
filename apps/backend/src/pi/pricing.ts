@@ -4,11 +4,13 @@ import { PI_MODEL } from './definition.js';
 export interface PiUsage {
   readonly inputTokens: number;
   readonly cachedTokens: number;
+  readonly cacheWriteTokens?: number;
+  /** Provider returned input usage without a usable hit count. */
+  readonly cacheUnknown?: boolean;
+  /** Failed in-flight requests retain the existing conservative cap estimate. */
+  readonly estimatedInput?: boolean;
   readonly outputTokens: number;
 }
-
-// Azure GPT-6.1 Terra meters, in DKK per million tokens (November 2026).
-const piAzureRates = { cacheRead: 0.34, cacheWrite: 8.39, input: 6.7, output: 33.5 };
 
 /** One harness call measured about 18,008 input tokens. Use this estimate when a started call reports no usage. */
 export const ESTIMATED_PROMPT_TOKENS = 18_000;
@@ -28,21 +30,14 @@ export function hasVerifiedPiPricing(model: string | null | undefined): boolean 
  * pricing rate. Never falls back to Terra or guesses a rate for unknown models or deployment aliases.
  */
 export function verifiedPiCostDkk(
-  { inputTokens, cachedTokens, outputTokens }: PiUsage,
+  usage: PiUsage,
   model: string | null | undefined = PI_MODEL,
 ): number | null {
   if (typeof model !== 'string') return null;
   const normalized = model.trim().toLowerCase();
   if (!normalized) return null;
-  if (normalized === PI_MODEL) {
-    const cacheReads = Math.min(inputTokens, cachedTokens);
-    // Foundry reports cache reads but not writes. Estimate all remaining input at the uncached rate;
-    // do not assume it all incurred the cache-write meter.
-    const uncached = inputTokens - cacheReads;
-    return Number(((cacheReads * piAzureRates.cacheRead + uncached * piAzureRates.input +
-      outputTokens * piAzureRates.output) / 1_000_000).toFixed(6));
-  }
-  const known = foundryTokenCosts(normalized, inputTokens, outputTokens);
+  if (normalized === PI_MODEL && usage.inputTokens > 0 && usage.cacheUnknown) return null;
+  const known = foundryTokenCosts(normalized, usage.inputTokens, usage.outputTokens, undefined, usage);
   if (!known) return null;
   return Number((known.inputDkk + known.outputDkk).toFixed(6));
 }

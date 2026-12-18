@@ -1,3 +1,4 @@
+import { inputCache, type InputCache } from '../core/usage-pricing.js';
 import { changeBasis, isWatchChange } from './watch/picture.js';
 import { createHash } from 'node:crypto';
 import { failureCopy } from '@jarvis/contracts';
@@ -160,6 +161,7 @@ export interface PiGatewayOptions {
     outputTokens: number;
     eventId: string;
     pricingUnverified?: boolean;
+    cache?: InputCache;
   }) => Promise<void>) | undefined;
   readonly fetcher?: typeof fetch;
   readonly now?: () => Date;
@@ -190,6 +192,9 @@ export interface PiBrainRunResult {
   readonly text: string;
   readonly usage: PiUsage;
   readonly costDkk: number;
+  /** Only for budget admission. An unverified turn has no reportable cost. */
+  readonly capAccountedDkk: number;
+  readonly costStatus: 'verified' | 'unverified';
   /** True when the provider never reported usage and the cost is the conservative estimate. */
   readonly estimated: boolean;
   readonly outcome: PiTurnRecord['outcome'];
@@ -307,11 +312,7 @@ function createSpendTracker() {
       if (event.kind === 'delta') { started = true; characters += event.text.length; }
       else if (event.kind === 'tool') started = true;
       else if (event.kind === 'round_done') {
-        completed = {
-          inputTokens: (completed?.inputTokens ?? 0) + event.usage.inputTokens,
-          cachedTokens: (completed?.cachedTokens ?? 0) + event.usage.cachedTokens,
-          outputTokens: (completed?.outputTokens ?? 0) + event.usage.outputTokens,
-        };
+        completed = addResponseUsage(completed, event.usage);
         characters = 0;
         started = false;
       }
@@ -319,6 +320,9 @@ function createSpendTracker() {
     estimate(): PiUsage | undefined {
       if (!started) return completed;
       return {
+        estimatedInput: true,
+        ...(completed?.cacheUnknown ? { cacheUnknown: true } : {}),
+        ...(completed?.cacheWriteTokens ? { cacheWriteTokens: completed.cacheWriteTokens } : {}),
         inputTokens: (completed?.inputTokens ?? 0) + ESTIMATED_PROMPT_TOKENS, cachedTokens: completed?.cachedTokens ?? 0,
         outputTokens: (completed?.outputTokens ?? 0) + Math.ceil(characters / 3),
       };
@@ -336,6 +340,18 @@ function untouched(error: unknown, phase: StreamPhase, grant: PiTurnGrant | unde
   return new PiGatewayError(error.code, 'cut_off_clean', { cause: error, ...(error.detail ? { detail: error.detail } : {}) });
 }
 const monthStart = (now: Date) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+// Each response.completed ends one request. The gateway's final done already contains this sum.
+function addResponseUsage(previous: PiUsage | undefined, next: PiUsage): PiUsage {
+  const writes = (previous?.cacheWriteTokens ?? 0) + (next.cacheWriteTokens ?? 0);
+  return {
+    inputTokens: (previous?.inputTokens ?? 0) + next.inputTokens,
+    cachedTokens: (previous?.cachedTokens ?? 0) + next.cachedTokens,
+    outputTokens: (previous?.outputTokens ?? 0) + next.outputTokens,
+    ...(writes ? { cacheWriteTokens: writes } : {}),
+    ...(previous?.cacheUnknown || next.cacheUnknown ? { cacheUnknown: true } : {}),
+  };
+}
+
 const count = (value: unknown): number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 100_000_000 ? value : 0;
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null;
 /** A server label or tool name from the provider, kept short and plain before it reaches a log or a report. */
@@ -1042,7 +1058,10 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
           } else if (type === 'response.completed' && isObject(payload.response)) {
             const counts = isObject(payload.response.usage) ? payload.response.usage : {};
             const details = isObject(counts.input_tokens_details) ? counts.input_tokens_details : {};
-            usage = { inputTokens: count(counts.input_tokens), cachedTokens: count(details.cached_tokens), outputTokens: count(counts.output_tokens) };
+            const inputTokens = count(counts.input_tokens);
+            const { cache } = inputCache(details, inputTokens);
+            usage = { inputTokens, outputTokens: count(counts.output_tokens),
+              ...(cache ?? { cachedTokens: 0, cacheUnknown: true }) };
             if (Array.isArray(payload.response.output)) {
               // The completed output repeats what unnamed done events gave: it is the text of the first messages, so it is matched first.
               unplaced = unnamedDone + unplaced;
@@ -1202,16 +1221,14 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let next: readonly unknown[] = [{ role: 'user', content: input }];
     let answered = 0;
     const resolved = new Set<string>();
-    const total = { inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
+    let total: PiUsage = { inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
     for (let round = 1; ; round += 1) {
       if (round > 1 && authorizeContinuation && !await authorizeContinuation({ ...total })) {
         throw new PiGatewayError('pi_budget_exhausted', 'allowance_used', { detail: 'background_budget_reservation' });
       }
       // Delegation also closes the provider response if the consumer stops between chunks.
       const { calls, overflow, usage, phase, attempt } = yield* respondRound(conversationId, next, signal, round, turn, sent);
-      total.inputTokens += usage.inputTokens;
-      total.cachedTokens += usage.cachedTokens;
-      total.outputTokens += usage.outputTokens;
+      total = addResponseUsage(total, usage);
       const owned: HarnessCall[] = [];
       let native = 0;
       for (const harnessCall of calls) {
@@ -1348,6 +1365,10 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         model: pricingModel ?? turn.model,
         inputTokens: usage.inputTokens,
         outputTokens: usage.outputTokens,
+        ...(usage.cacheUnknown || usage.estimatedInput ? {} : { cache: {
+          cachedTokens: usage.cachedTokens,
+          ...(usage.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: usage.cacheWriteTokens }),
+        } }),
         eventId,
         ...(!costVerified ? { pricingUnverified: true } : {}),
       })
@@ -1432,7 +1453,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         throw error;
       } finally {
         lastTurnEnd = { outcome, at: performance.now() };
-        const billed = usage ?? (modelStarted ? { inputTokens: ESTIMATED_PROMPT_TOKENS, cachedTokens: 0, outputTokens: 1 } : undefined);
+        const billed = usage ?? (modelStarted ? { inputTokens: ESTIMATED_PROMPT_TOKENS, cachedTokens: 0, estimatedInput: true, outputTokens: 1 } : undefined);
         const verifiedCost = billed ? verifiedPiCostDkk(billed, turnSelection.underlyingModel) : 0;
         const costVerified = verifiedCost !== null;
         const billedCostDkk = verifiedCost ?? 0;
@@ -1947,6 +1968,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     if (!rehearsal) reportRuntime('chat', outcome, 'brain');
     return {
       ok: outcome === 'ok', text: text.trim(), usage: billed ?? { inputTokens: 0, cachedTokens: 0, outputTokens: 0 }, costDkk,
+      capAccountedDkk: verifiedCost ?? (billed ? conservativeUnverifiedPiCapDkk(billed) : 0),
+      costStatus: costVerified ? 'verified' : 'unverified',
       estimated: usage === undefined && billed !== undefined, outcome, firstTextMs, totalMs, toolResults, run, rounds,
       ...(failure ? { error: failure } : {}),
     };

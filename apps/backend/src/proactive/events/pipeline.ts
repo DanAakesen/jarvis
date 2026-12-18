@@ -163,7 +163,7 @@ export function createEventPipeline(options: EventPipelineOptions) {
     if (response.usage) {
       const at = now();
       const usage = response.usage;
-      const cost = estimateCost(usage.model, usage.inputTokens, usage.outputTokens);
+      const cost = estimateCost(usage.model, usage.inputTokens, usage.outputTokens, usage.cache);
       // Spend is recorded even when the answer is unusable: the tokens were billed.
       await Promise.all([
         store.spend.record({ ...usage, runId: batchId, month: monthKey(at), estimatedDkk: cost.estimatedDkk, createdAt: at }),

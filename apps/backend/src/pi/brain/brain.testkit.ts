@@ -335,8 +335,9 @@ export function scriptedGateway(
       wakes.push(wake);
       const decision = await decide(wake);
       const usage = { inputTokens: decision.inputTokens ?? estimatedInputTokens, cachedTokens: decision.cachedTokens ?? 0, outputTokens: decision.outputTokens ?? 300 };
+      const costDkk = piCostDkk(usage);
       return {
-        ok: decision.fail !== true, text: decision.text, usage, costDkk: piCostDkk(usage), estimated: false, outcome: decision.fail ? 'failed' : 'ok',
+        ok: decision.fail !== true, text: decision.text, usage, costDkk, capAccountedDkk: costDkk, costStatus: 'verified', estimated: false, outcome: decision.fail ? 'failed' : 'ok',
         firstTextMs: 900, totalMs: 4_000, toolResults: decision.tools ?? [], run,
         ...(decision.fail ? { error: new (class extends Error { code = 'pi_failed'; })('x') as never } : {}),
       } as PiBrainRunResult;

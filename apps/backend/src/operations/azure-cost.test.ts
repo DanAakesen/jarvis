@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { AzureUsageError, createAzureCostReader, usagePeriodDays } from './azure-cost.js';
+import { AzureUsageError, createAzureCostReader, postingStatus, usagePeriodDays } from './azure-cost.js';
 import { UsageNotConnected } from './usage-cache.js';
 
 // Invented scope, budget and amounts; no call leaves the test.
@@ -19,6 +19,14 @@ function reader(...responses: Response[]) {
 }
 
 describe('Usage periods', () => {
+  it('distinguishes billing lag from an open UTC day across the local month boundary', () => {
+    const at = new Date('2026-11-30T23:30:00Z');
+    expect(postingStatus('2026-12-01', null, at)).toEqual({ partial: true, delayed: true });
+    expect(postingStatus('2026-11-30', '2026-11-29', at)).toEqual({ partial: true, delayed: false });
+    expect(postingStatus('2026-10-31', '2026-10-31', at)).toEqual({ partial: false, delayed: false });
+    expect(postingStatus('2026-10-31', '2026-10-30', at)).toEqual({ partial: true, delayed: true });
+  });
+
   it.each([
     // Copenhagen is already in December while UTC is still in November.
     ['current_month', '2026-12-01', '2026-12-01', '2026-12-01', '2026-11-30', '2026-11-30'],
@@ -50,13 +58,16 @@ describe('Azure bill', () => {
       timePeriod: { from: '2026-12-02T00:00:00Z', to: '2026-12-08T23:59:59Z' },
       dataset: { granularity: 'Daily', grouping: [{ type: 'Dimension', name: 'ServiceName' }] },
     });
+    const previous = await azure.previous('7d', 'service', new Date('2026-12-07T23:30:00Z'), signal);
+    expect(previous).toMatchObject({ from: '2026-11-25', to: '2026-12-01', total: 9.3 });
+    expect(previous.costs.get('Models')).toBe(300_000);
     expect(body(1)).toMatchObject({ timePeriod: { from: '2026-11-25T00:00:00Z', to: '2026-12-01T23:59:59Z' }, dataset: { granularity: 'None' } });
     expect(bill).toMatchObject({
       currency: 'DKK', from: '2026-12-02', to: '2026-12-08', days: 7, billedThrough: '2026-12-07',
-      total: 4.25, previous: { from: '2026-11-25', to: '2026-12-01', total: 9.3 },
+      total: 4.25, previous: null,
       series: ['Apps', 'Models', 'Database', 'Logs', 'Registry', 'Other'], groupCount: 7,
     });
-    expect(bill.groups[1]).toEqual({ name: 'Models', cost: 0.9, previousCost: 0.3 });
+    expect(bill.groups[1]).toEqual({ name: 'Models', cost: 0.9, previousCost: 0 });
     expect(bill.daily[0]).toEqual({ date: '2026-12-02', complete: true, total: 3, costs: [0.6, 0.9, 0.5, 0.4, 0.3, 0.3] });
     expect(bill.daily.map(day => day.complete)).toEqual([true, true, true, true, true, false, false]);
   });

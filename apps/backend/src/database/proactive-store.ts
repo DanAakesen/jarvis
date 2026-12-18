@@ -245,12 +245,16 @@ export async function readDayTotals(request: sql.Request, owner: string, month: 
     .input('owner', sql.UniqueIdentifier, owner)
     .input('month', sql.Char(7), month)
     .input('dayStart', sql.DateTime2, dayStart)
-    .query<{ before_day: number | null; day: number | null }>(`SELECT
-        SUM(CASE WHEN created_at < @dayStart THEN estimated_dkk END) AS before_day,
-        SUM(CASE WHEN created_at >= @dayStart AND kind IN ('turn', 'scoring') THEN estimated_dkk END) AS day
-      FROM dbo.proactive_spend
-      WHERE owner_object_id = @owner AND month_key = @month;`);
-  return { beforeDay: Number(recordset[0]?.before_day ?? 0), day: Number(recordset[0]?.day ?? 0) };
+    .query<{ before_day: number | null; day: number | null; reported: number | null }>(`SELECT
+        SUM(CASE WHEN s.created_at < @dayStart THEN COALESCE(b.actual_dkk, s.estimated_dkk) END) AS before_day,
+        SUM(CASE WHEN s.created_at >= @dayStart AND s.kind IN ('turn', 'scoring') THEN COALESCE(b.actual_dkk, s.estimated_dkk) END) AS day,
+        SUM(CASE WHEN s.created_at >= @dayStart AND s.kind IN ('turn', 'scoring') THEN s.estimated_dkk END) AS reported
+      FROM dbo.proactive_spend s
+      LEFT JOIN dbo.proactive_event_batches b ON b.owner_object_id = s.owner_object_id AND b.id = s.run_id
+      WHERE s.owner_object_id = @owner AND s.month_key = @month;`);
+  const day = Number(recordset[0]?.day ?? 0);
+  const reportedDay = Number(recordset[0]?.reported ?? 0);
+  return { beforeDay: Number(recordset[0]?.before_day ?? 0), day, ...(reportedDay === day ? {} : { reportedDay }) };
 }
 
 export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: string, announceChat?: () => void): ProactiveStore {
@@ -919,6 +923,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             .input('inputTokens', sql.Int, input.inputTokens)
             .input('outputTokens', sql.Int, input.outputTokens)
             .input('estimated', sql.Decimal(9, 4), input.estimatedDkk)
+            .input('capCharge', sql.Decimal(9, 4), input.capAccountedDkk ?? input.estimatedDkk)
             .input('createdAt', sql.DateTime2, input.createdAt)
             .input('kind', sql.VarChar(16), input.kind ?? 'turn')
             .input('wake', sql.NVarChar(sql.MAX), input.wake ? JSON.stringify(input.wake) : null)
@@ -941,11 +946,10 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
                   id, owner_object_id, run_id, month_key, input_tokens, output_tokens, estimated_dkk, created_at, kind
                 ) VALUES (@id, @owner, @run, @month, @inputTokens, @outputTokens, @estimated, @createdAt, @kind);
 
-              DECLARE @actual decimal(9,4);
-              SELECT TOP (1) @actual = estimated_dkk FROM dbo.proactive_spend
-                WHERE owner_object_id = @owner AND run_id = @run;
+              -- The batch settles the reservation once. The spend row remains the reportable estimate.
+              -- A later replay cannot replace either the original cost or its cap charge.
               UPDATE dbo.proactive_event_batches
-                SET actual_dkk = @actual, reconciled_at = @createdAt,
+                SET actual_dkk = @capCharge, reconciled_at = @createdAt,
                   wake_log_json = CASE WHEN DATALENGTH(@wake) <= 4096 AND ISJSON(@wake) = 1 THEN @wake END
                 WHERE owner_object_id = @owner AND id = @run AND actual_dkk IS NULL;`);
           await transaction.commit();
@@ -954,12 +958,16 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           throw error;
         }
       },
-      async monthTotal(month) {
+      async monthTotal(month, view) {
         const { recordset } = await databaseReadRequest(pool)
           .input('owner', sql.UniqueIdentifier, owner)
           .input('month', sql.Char(7), month)
-          .query<{ total: number | null }>(`SELECT SUM(estimated_dkk) AS total FROM dbo.proactive_spend
-            WHERE owner_object_id = @owner AND month_key = @month;`);
+          .query<{ total: number | null }>(view === 'reported'
+            ? `SELECT SUM(estimated_dkk) AS total FROM dbo.proactive_spend
+                WHERE owner_object_id = @owner AND month_key = @month;`
+            : `SELECT SUM(COALESCE(b.actual_dkk, s.estimated_dkk)) AS total FROM dbo.proactive_spend s
+                LEFT JOIN dbo.proactive_event_batches b ON b.owner_object_id = s.owner_object_id AND b.id = s.run_id
+                WHERE s.owner_object_id = @owner AND s.month_key = @month;`);
         return recordset[0]?.total ?? 0;
       },
       async monthTotalOfKind(month, kind) {

@@ -3,8 +3,9 @@ import {
   azureRetryScope,
   queryAzureActualCost,
   readCappedJson,
-  type AzureUsageFailure,
+  type AzureUsageFailure, type AzureBill, type AzureTotal,
 } from '../operations/azure-cost.js';
+import type { UsagePart } from '../operations/usage-cache.js';
 import type { PiProactiveEvidence, PiProactiveReceipt } from '../pi/store.js';
 import { dayKey, localTimeLabel } from './time.js';
 
@@ -40,6 +41,7 @@ export interface DailyCostMessage {
 export interface DailyCostOptions {
   subscription: string;
   group: string;
+  readCost?: (scope: DailyCostScope, at: Date) => Promise<UsagePart<AzureBill> | UsagePart<AzureTotal>>;
   token(signal: AbortSignal): Promise<string>;
   deliver(day: string, report: DailyCostMessage, signal: AbortSignal): Promise<void>;
   warn(event: DailyCostLogEvent): void;
@@ -143,6 +145,26 @@ function isEarlierResult(asOf: string, reportNowMs: number): boolean {
 function formatSettledTime(asOf: string, today: string): string {
   const date = new Date(asOf);
   return dayKey(date) === today ? localTimeLabel(date) : formatAsOf(asOf);
+}
+
+async function cachedOutcome(read: NonNullable<DailyCostOptions['readCost']>, key: DailyCostScope, month: string,
+  now: () => Date, remember: (value: LastKnownCost) => void): Promise<QueryOutcome> {
+  const at = now();
+  const result = await read(key, at);
+  if (result.status === 'not_connected') {
+    return { kind: 'access_denied', text: 'Billing access unavailable', month, asOf: result.checkedAt };
+  }
+  if (result.status === 'ok' && result.stale && result.currency && result.from === month + '-01') {
+    const formatted = new Intl.NumberFormat('en-GB', { style: 'currency', currency: result.currency, currencyDisplay: 'code' });
+    remember({ formatted: formatted.format(result.total), month, asOf: result.fetchedAt });
+  }
+  // Do not settle a stale answer. The existing fallback and recovery state machine owns delivery.
+  if (result.status !== 'ok' || result.stale || result.from !== month + '-01' || result.to !== dayKey(at)) {
+    return { kind: 'transient', failure: 'cost_query', errorKind: 'transport', receivedAtMs: now().getTime() };
+  }
+  if (!result.currency) return { kind: 'no_data', text: 'No billing data posted yet', month, asOf: result.fetchedAt };
+  const formatted = new Intl.NumberFormat('en-GB', { style: 'currency', currency: result.currency, currencyDisplay: 'code' });
+  return { kind: 'ok', text: formatted.format(result.total), month, asOf: result.fetchedAt };
 }
 
 async function queryCost(
@@ -478,7 +500,7 @@ export function createDailyCostReport(options: DailyCostOptions) {
     if (dueScopes.length > 0 && tokenAttempts < maxAttemptsPerDay && queryCheckMs >= tokenNextAttemptAt) {
       let token: string | undefined;
       try {
-        token = await options.token(signal);
+        token = options.readCost ? '' : await options.token(signal);
         tokenAttempts = 0;
         tokenNextAttemptAt = 0;
       } catch (error) {
@@ -505,9 +527,11 @@ export function createDailyCostReport(options: DailyCostOptions) {
           if (currentNow().getTime() < sharedCooldownUntil) break;
           const state = scopes[key];
           state.attempts += 1;
-          const outcome = await queryCost(
-            scopePaths[key], monthStart, monthKey, currentNow, token, fetcher, signal, controller.signal,
-          );
+          const outcome = options.readCost
+            ? await cachedOutcome(options.readCost, key, monthKey, currentNow, value => recordLastKnown(key, value))
+            : await queryCost(
+              scopePaths[key], monthStart, monthKey, currentNow, token, fetcher, signal, controller.signal,
+            );
           if (outcome.kind !== 'transient') {
             state.settled = outcome;
             if (outcome.kind === 'ok') {

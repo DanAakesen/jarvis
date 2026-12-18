@@ -12,6 +12,8 @@ import { createWatchCredentialStore, WatchCredentials } from '../auth/watch-cred
 import { MEMORY_EMBEDDING_DIMENSIONS } from '../core/memory-embeddings.js';
 import { createInboxIndexStore } from './inbox-index-store.js';
 import { createInboxOpsStore } from './inbox-ops-store.js';
+import { createScreenFrameUsageStore, WATCH_FRAME_PENDING_COST_DKK } from './screen-usage-store.js';
+import { createUsageStore } from './usage-store.js';
 import { createPiStore } from './pi-store.js';
 import { createNotesPreferencesStore } from './notes-preferences-store.js';
 import { createXPostStore } from './x-post-store.js';
@@ -69,6 +71,39 @@ afterAll(async () => {
 });
 
 describe('real SQL Server migration contract', () => {
+  it('keeps the image cap hold and both unpriced quantities exactly once on replay', async () => {
+    await pool.request().batch(`
+      CREATE TABLE dbo.jarvis_sessions (id bigint PRIMARY KEY, ended_at datetime2 NULL);
+      INSERT dbo.jarvis_sessions VALUES (1, NULL);
+      CREATE TABLE dbo.usage (
+        jarvis_session_id bigint, source nvarchar(32), metric nvarchar(32), quantity decimal(19,6),
+        cost_dkk decimal(19,8), cost_usd decimal(19,8), cost_status nvarchar(16), role nvarchar(24),
+        model nvarchar(128), source_event_id nvarchar(300), at datetime2, task_id bigint, project_id bigint,
+        UNIQUE(source_event_id, metric)
+      );
+      CREATE TABLE dbo.sandbox_sessions (task_id bigint, size nvarchar(8), started_at datetime2, ended_at datetime2, status nvarchar(16));
+      CREATE TABLE dbo.tasks (id bigint, project_id bigint);`);
+    try {
+      const store = createScreenFrameUsageStore(pool);
+      const at = new Date('2026-12-01T10:00:00Z');
+      const image = { sessionId: '1', eventId: 'image:' + 'a'.repeat(64), model: 'gpt-6.1-terra' };
+      expect(await store.reserveImage!({ ...image, at, limitDkk: 1 })).toBe('reserved');
+      const observed = { ...image, inputTokens: 100_000, outputTokens: 2_000 };
+      await store.recordImageTokens!(observed);
+      await store.recordImageTokens!(observed);
+      await store.recordImageTokens!({ ...image, inputTokens: 0, outputTokens: 0 });
+      expect((await pool.request().query('SELECT metric, quantity, cost_status, cost_dkk FROM dbo.usage ORDER BY metric')).recordset)
+        .toEqual([
+          { metric: 'input_tokens', quantity: 100_000, cost_status: 'unverified', cost_dkk: WATCH_FRAME_PENDING_COST_DKK },
+          { metric: 'output_tokens', quantity: 2_000, cost_status: 'unverified', cost_dkk: null },
+        ]);
+      expect(await store.readWatchBudget(at)).toBe(WATCH_FRAME_PENDING_COST_DKK);
+      expect(await createUsageStore(pool).totalCostDkk!(at, new Date(at.getTime() + 1000))).toBe(0);
+    } finally {
+      await pool.request().batch('DROP TABLE dbo.usage, dbo.jarvis_sessions, dbo.sandbox_sessions, dbo.tasks;');
+    }
+  });
+
   it('folds explicit legacy Soul style into Soul and restores it without losing later Soul edits', async () => {
     const migrations = new URL('../../../../db/migrations/', import.meta.url);
     const core = await readFile(new URL('0001_core_tables.sql', migrations), 'utf8');
@@ -1063,6 +1098,15 @@ describe('real SQL Server migration contract', () => {
           .query<{ reserved_dkk: number; actual_dkk: number | null }>(`
             SELECT reserved_dkk, actual_dkk FROM dbo.proactive_event_batches WHERE owner_object_id = @owner;`);
         expect(rejectedTopUp.recordset).toMatchObject([{ reserved_dkk: 1, actual_dkk: null }]);
+
+        const unverified = { runId: continuationRun, month: '2026-11', inputTokens: 100_000, outputTokens: 2_000,
+          estimatedDkk: 0, capAccountedDkk: 0.737, createdAt: continuationAt };
+        await continuationStore.spend.record(unverified);
+        await continuationStore.spend.record({ ...unverified, capAccountedDkk: 0 });
+        expect(await continuationStore.spend.monthTotal('2026-11')).toBe(0.737);
+        expect(await continuationStore.spend.monthTotal('2026-11', 'reported')).toBe(0);
+        expect(await continuationStore.spend.dayTotals('2026-11', new Date('2026-11-15T00:00:00Z')))
+          .toMatchObject({ day: 0.737, reportedDay: 0 });
 
         const rolloverOwner = randomUUID();
         const rolloverStore = createProactiveStore(pool, rolloverOwner);

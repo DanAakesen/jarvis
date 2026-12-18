@@ -397,10 +397,11 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       if (!owner(request, reply)) return;
       const now = options.now();
       const dayStart = copenhagenDayStart(now);
-      const [settings, lastRun, estimatedSpendDkk, scoringSpendDkk, day, storedStatuses, background, liveLocation, xDailyPosts, outreachSentToday] = await Promise.all([
+      const [settings, lastRun, capAccountedDkk, estimatedSpendDkk, scoringSpendDkk, day, storedStatuses, background, liveLocation, xDailyPosts, outreachSentToday] = await Promise.all([
         options.store.settings.read(),
         options.store.runs.latest(),
         options.store.spend.monthTotal(monthKey(now)),
+        options.store.spend.monthTotal(monthKey(now), 'reported'),
         options.store.spend.monthTotalOfKind(monthKey(now), 'scoring'),
         options.store.spend.dayTotals(monthKey(now), dayStart),
         options.store.sources.list(),
@@ -447,7 +448,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
           month: monthKey(now),
           monthlyLimitDkk: budgetLimit,
           estimatedSpendDkk,
-          state: budgetState(budgetLimit, estimatedSpendDkk),
+          state: budgetState(budgetLimit, capAccountedDkk),
           // The part of estimatedSpendDkk spent on scoring queued events, not on PI turns.
           scoringSpendDkk,
           // Wake and scoring spend today, and the allowance background-only wakes are held to (owner and scheduled wakes are not).

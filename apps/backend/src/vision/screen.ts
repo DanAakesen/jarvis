@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { BackendModule } from '../modules.js';
 import { readSettings } from '../core/settings.js';
-import { DKK_PER_USD, foundryTokenCosts } from '../core/usage-pricing.js';
+import { type InputCache, DKK_PER_USD, foundryTokenCosts } from '../core/usage-pricing.js';
 import { realtimeVoiceModels } from '../core/model-catalog.js';
 import type { VisionWatchUsageStore } from './watch.js';
 import type { FrameStore } from './frame-store.js';
@@ -14,6 +14,7 @@ export const SCREEN_FRAME_BODY_LIMIT = MAX_SCREEN_FRAME_BASE64_BYTES + 1_024;
 export const SCREEN_QUESTION_FRAME_BODY_LIMIT = SCREEN_FRAME_BODY_LIMIT + MAX_SCREEN_QUESTION_CHARACTERS * 12;
 
 export interface ScreenVisionResult {
+  readonly cache?: InputCache;
   readonly description: string;
   readonly inputTokens: number;
   readonly outputTokens: number;
@@ -64,7 +65,7 @@ export interface ScreenFrameUsageStore {
     readonly limitDkk: number; readonly at: Date; readonly model?: string }): Promise<'reserved' | 'limit' | 'inactive'>;
   recordImageTokens?(input: { readonly sessionId: string; readonly eventId: string; readonly model: string;
     readonly inputTokens: number; readonly outputTokens: number; readonly role?: 'chat' | 'voice' | 'vision';
-    readonly imageOnly?: boolean }): Promise<void>;
+    readonly cache?: InputCache; readonly imageOnly?: boolean }): Promise<void>;
   reserveFrame(input: {
     readonly sessionId: string;
     readonly eventId: string;
@@ -179,7 +180,7 @@ export class ScreenVisionService {
         throw new Error('Invalid screen description response');
       }
       await this.usage.recordImageTokens({ sessionId: input.sessionId, eventId, model: input.model,
-        inputTokens: result.inputTokens, outputTokens: result.outputTokens, role: 'vision' });
+        inputTokens: result.inputTokens, outputTokens: result.outputTokens, ...(result.cache ? { cache: result.cache } : {}), role: 'vision' });
       if (input.signal.aborted) throw new Error('Cancelled');
       return { description: result.description.trim(), inputTokens: result.inputTokens,
         outputTokens: result.outputTokens, capturedAt: capturedAt.toISOString(), question: question ?? null,

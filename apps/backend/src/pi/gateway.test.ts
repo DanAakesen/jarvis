@@ -164,11 +164,35 @@ describe('PI gateway', () => {
   });
 
   it('charges a 95% cache hit turn at the Azure cache-read rate in the monthly ledger', async () => {
-    const { run, store, gateway } = setup([() => sse(delta('Done.'), completed(100_000, 95_000, 2_000))]);
+    const { run, store, gateway, usage } = setup([() => sse(delta('Done.'), completed(100_000, 95_000, 2_000))]);
     await run('hi');
+    expect(usage).toMatchObject([{ inputTokens: 100_000, cache: { cachedTokens: 95_000 }, outputTokens: 2_000 }]);
     // 95k cache reads + 5k uncached input + 2k output = 0.1328 DKK, not the old ~0.72.
     expect(store.turns[0]).toMatchObject({ inputTokens: 100_000, cachedTokens: 95_000, outputTokens: 2_000, costDkk: 0.1328 });
     expect((await gateway.status(new AbortController().signal)).month.spentDkk).toBe(0.1328);
+  });
+
+  it('keeps missing Terra cache detail unverified and reserves the cap without assuming zero hits', async () => {
+    const { run, store, gateway, usage } = setup([() => sse(delta('Done.'), frame({
+      type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 100_000, output_tokens: 2_000 } },
+    }))]);
+    await run('hi');
+    expect(usage).toMatchObject([{ pricingUnverified: true }]);
+    expect(usage[0]).not.toHaveProperty('cache');
+    expect(store.turns[0]).toMatchObject({ costStatus: 'unverified', inputTokens: 100_000 });
+    expect((await gateway.status(new AbortController().signal)).month).toMatchObject({
+      unverifiedTurns: 1, conservativeCapReserveDkk: 0.737,
+    });
+  });
+
+  it('carries the unpriced brain turn reserve separately from reported spend', async () => {
+    const { gateway, store, usage } = setup([() => sse(delta('Done.'), frame({
+      type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 100_000, output_tokens: 2_000 } },
+    }))]);
+    const result = await gateway.runBrain({ runId: 'unknown-split', body: 'fixture' }, new AbortController().signal);
+    expect(result).toMatchObject({ costStatus: 'unverified', costDkk: 0, capAccountedDkk: 0.737 });
+    expect(store.turns).toMatchObject([{ kind: 'brain', costStatus: 'unverified', costDkk: 0 }]);
+    expect(usage).toMatchObject([{ pricingUnverified: true }]);
   });
 
   it('hands the agent a live turn reference during the turn and ends it with the turn', async () => {
@@ -1761,7 +1785,7 @@ describe('PI gateway', () => {
       });
       expect(store.turns).toHaveLength(1);
       expect(store.turns[0]).toMatchObject({ outcome: 'ok', inputTokens: 21_000, cachedTokens: 12_000, outputTokens: 80 });
-      expect(usage).toEqual([expect.objectContaining({ inputTokens: 21_000, outputTokens: 80 })]);
+      expect(usage).toEqual([expect.objectContaining({ inputTokens: 21_000, outputTokens: 80, cache: { cachedTokens: 12_000 } })]);
       expect(registry.size).toBe(0);
       expect(harnessCalls(logs)).toEqual([{
         trigger: 'harness_call', attempt: 1, round: 1, classification: 'client_owned', rule: 'last_item_unanswered', outcome: 'answered_default',

@@ -5,13 +5,13 @@ import {
 } from './budget.js';
 
 describe('proactive budget meter', () => {
-  it('prices GPT-6.1 Terra at USD 1 input and USD 5 output per million tokens', () => {
+  it('converts Terra meter estimates to USD at the shared exchange rate', () => {
     const cost = estimateCost('gpt-6.1-terra', 1_000_000, 1_000_000);
     expect(cost.estimated).toBe(false);
-    expect(cost.estimatedDkk).toBeCloseTo(6.5785 + 32.8925, 4);
+    expect(cost.estimatedDkk).toBeCloseTo(6.7 + 33.5, 4);
     const known = foundryTokenCosts('gpt-6.1-terra', 1_000_000, 1_000_000)!;
-    expect(known.inputUsd).toBeCloseTo(1, 3);
-    expect(known.outputUsd).toBeCloseTo(5, 3);
+    expect(known.inputUsd).toBeCloseTo(6.7 / 6.5785, 6);
+    expect(known.outputUsd).toBeCloseTo(33.5 / 6.5785, 6);
   });
 
   it('no longer prices Terra at the Luna rate', () => {

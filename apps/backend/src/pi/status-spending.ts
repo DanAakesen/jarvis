@@ -130,7 +130,7 @@ export async function buildPiStatusSpending(
   const [proactiveResult, brainResult, usageResult] = await Promise.all([
     deps.proactive
       ? Promise.all([
-          deps.proactive.spend.monthTotal(proactivePeriod),
+          deps.proactive.spend.monthTotal(proactivePeriod, 'reported'),
           deps.proactive.spend.monthTotalOfKind(proactivePeriod, 'scoring'),
         ]).then(([total, scoring]) => ({ ok: true as const, total, scoring })).catch(() => ({ ok: false as const }))
       : Promise.resolve({ ok: false as const }),

@@ -1021,8 +1021,8 @@ export function createBrain(options: BrainOptions) {
     if (notified.has(key)) return;
     notified.add(key);
     const text = state === 'warn'
-      ? `I've used ${spent.toFixed(0)} of my ${limit.toFixed(0)} DKK proactive budget this month, so I'll be more sparing.`
-      : `I've used my ${limit.toFixed(0)} DKK proactive budget for this month, so I've stopped looking on my own. Chat still works. You can raise the budget in the proactive settings, or I'll start again next month.`;
+      ? `My proactive spending and reserves have reached ${spent.toFixed(0)} of ${limit.toFixed(0)} DKK this month, so I'll be more sparing.`
+      : `My remaining proactive budget for this month is too low for another check, so I've stopped looking on my own. Chat still works. You can raise the budget in the proactive settings, or I'll start again next month.`;
     try { await options.comms.send({
       text,
       notificationTitle: state === 'warn' ? 'Proactive budget nearing its limit' : 'Proactive budget used for this month',
@@ -1046,7 +1046,7 @@ export function createBrain(options: BrainOptions) {
   /** What Dan asks first about a tick: how many events wait, how many wakes today, what today and the month have cost. */
   async function tickSnapshot(): Promise<LogFields> {
     const [slotStatus, spent] = await bounded(Promise.allSettled([
-      slots.status(), proactive.spend.monthTotal(monthKey(now())),
+      slots.status(), proactive.spend.monthTotal(monthKey(now()), 'reported'),
     ]), diagnosticReadMs);
     const slot = slotStatus.status === 'fulfilled' ? slotStatus.value : undefined;
     return {
@@ -1185,7 +1185,7 @@ export function createBrain(options: BrainOptions) {
       }
     }
     const budgetNote = budgetState(budgetLimit, spent) === 'warn'
-      ? `The proactive budget is ${Math.round((spent / budgetLimit) * 100)} percent used this month (${spent.toFixed(0)} of ${budgetLimit.toFixed(0)} DKK). Be sparing: look at what matters, skip what can wait.`
+      ? `The proactive budget is ${Math.round((spent / budgetLimit) * 100)} percent used or reserved this month (${spent.toFixed(0)} of ${budgetLimit.toFixed(0)} DKK). Be sparing: look at what matters, skip what can wait.`
       : undefined;
     if (budgetNote) await notifyBudget('warn', spent, budgetLimit, signal);
 
@@ -1333,7 +1333,7 @@ export function createBrain(options: BrainOptions) {
     await proactive.spend.record({
       runId, month: reservationMonth, inputTokens: outcome.usage.inputTokens, outputTokens: outcome.usage.outputTokens,
       wake: wakeFacts(trigger, outcome.ok, outcome.run, survivors.length),
-      estimatedDkk: outcome.costDkk, createdAt: at,
+      estimatedDkk: outcome.costDkk, capAccountedDkk: outcome.capAccountedDkk, createdAt: at,
     }).then(() => slots.reconcile(runId)).catch(() => log('warn', { reason: 'spend_record_failed' }));
     await options.extras?.afterRun({ runId, costDkk: outcome.costDkk, events: survivors.length, run: outcome.run, due: extra.due }, signal)
       .catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));
@@ -1392,7 +1392,7 @@ export function createBrain(options: BrainOptions) {
       return;
     }
     const budgetNote = budgetState(budgetLimit, spent) === 'warn'
-      ? `The proactive budget is ${Math.round((spent / budgetLimit) * 100)} percent used this month. Be sparing.`
+      ? `The proactive budget is ${Math.round((spent / budgetLimit) * 100)} percent used or reserved this month. Be sparing.`
       : undefined;
     // Only a look that will run pays for screening. A sweep takes the digest changes held for it and then the screened queue, closures and waiting events as in an event wake.
     const held = sweep ? await queue.peekDue(current, MAX_WAKE_EVENTS, nextDigestAt(current, settings.schedule)) : [];
@@ -1592,7 +1592,7 @@ export function createBrain(options: BrainOptions) {
       month: reservationMonth,
       inputTokens: outcome.usage.inputTokens,
       outputTokens: outcome.usage.outputTokens,
-      estimatedDkk: outcome.costDkk,
+      estimatedDkk: outcome.costDkk, capAccountedDkk: outcome.capAccountedDkk,
       createdAt: at,
     }).then(() => slots.reconcile(claim.run.id)).catch(() => log('warn', { reason: 'spend_record_failed' }));
     await options.extras?.afterRun({

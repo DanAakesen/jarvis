@@ -70,6 +70,21 @@ function setup(options: { watchesReadable?: boolean; wired?: boolean; lastTick?:
 }
 
 describe('the brain test switch', () => {
+  it('uses the reserve for the cap state and excludes it from reported wake spend', async () => {
+    const { call, piStore, proactive } = setup({});
+    await proactive.spend.record({ runId: 'known', month: '2026-11', inputTokens: 1, outputTokens: 1,
+      estimatedDkk: 99.5, createdAt: new Date('2026-11-10T00:00:00Z') });
+    await proactive.spend.record({ runId: 'unknown', month: '2026-11', inputTokens: 100_000, outputTokens: 2_000,
+      estimatedDkk: 0, capAccountedDkk: 0.737, createdAt: new Date('2026-11-16T10:00:00Z') });
+    await piStore.recordTurn({ kind: 'brain', messageId: null, model: 'gpt-6.1-terra', inputTokens: 100_000,
+      cachedTokens: 0, outputTokens: 2_000, costDkk: 0, costStatus: 'unverified', firstTextMs: 1,
+      totalMs: 10, outcome: 'ok' }, new AbortController().signal);
+    expect((await call('GET', ownerToken)).json()).toMatchObject({
+      budget: { limitDkk: 100, spentDkk: 99.5, state: 'exhausted' },
+      month: { costDkk: 0 }, lastWake: { costDkk: 0, costStatus: 'unverified' },
+    });
+  });
+
   it('is off until the owner turns it on, and reports budget, spend and what is pending', async () => {
     const { call, piStore, proactive } = setup({ watchesReadable: false });
     await proactive.spend.record({ runId: 'r', month: '2026-11', inputTokens: 1, outputTokens: 1, estimatedDkk: 82, createdAt: new Date('2026-11-10T00:00:00Z') });

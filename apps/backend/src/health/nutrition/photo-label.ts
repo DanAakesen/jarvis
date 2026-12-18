@@ -197,7 +197,7 @@ export function createNutritionLabelPhotoReader(options: {
     await options.recordUsage({
       role: 'vision',
       model: selected.model,
-      inputTokens: answer.inputTokens,
+      ...(answer.cache ? { cache: answer.cache } : {}), inputTokens: answer.inputTokens,
       outputTokens: answer.outputTokens,
       eventId: randomUUID(),
     });

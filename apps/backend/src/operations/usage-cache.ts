@@ -118,7 +118,7 @@ export function createUsageCache(options: UsageCacheOptions) {
   }
 
   return {
-    async read<T extends object>(key: string, load: (signal: AbortSignal) => Promise<T>): Promise<UsagePart<T>> {
+    async read<T extends object>(key: string, load: (signal: AbortSignal) => Promise<T>, waitForFresh = false): Promise<UsagePart<T>> {
       let entry = entries.get(key);
       if (!entry) {
         entry = {};
@@ -133,7 +133,7 @@ export function createUsageCache(options: UsageCacheOptions) {
       const current = settled !== undefined && at - settled < options.ttlMs;
       const coolingDown = entry.failure !== undefined && at < entry.failure.until;
       if (!current && !coolingDown && !closed) startRefresh(key, entry, load);
-      if (settled === undefined && entry.refresh) await entry.refresh;
+      if ((waitForFresh || settled === undefined) && entry.refresh) await entry.refresh;
       return view<T>(entry);
     },
     async close() {

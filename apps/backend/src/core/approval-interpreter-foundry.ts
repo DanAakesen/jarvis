@@ -1,3 +1,4 @@
+import { inputCache } from './usage-pricing.js';
 import { randomUUID } from 'node:crypto';
 import type { ModelCatalogue } from '@jarvis/contracts';
 import type { ApprovalModelPort, ApprovalModelPrompt } from './approval-interpreter.js';
@@ -208,6 +209,7 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
     await options.recordUsage({
       role: 'chat',
       model: selected.model,
+      ...inputCache(tokens.prompt_tokens_details, tokens.prompt_tokens),
       inputTokens: tokens.prompt_tokens,
       outputTokens: tokens.completion_tokens,
       eventId: randomUUID(),

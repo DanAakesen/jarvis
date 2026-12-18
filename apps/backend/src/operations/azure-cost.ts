@@ -9,14 +9,14 @@ const maxPages = 10;
 const costColumn = /^(PreTaxCost|Cost|totalCost|CostInBillingCurrency)$/iu;
 const budgetResourceIdPattern = /^\/subscriptions\/[\da-f-]+\/resourceGroups\/[a-z\d._()-]+\/providers\/Microsoft\.Consumption\/budgets\/[a-z\d._()-]+$/iu;
 
-function actualCostBody(from: string, to: string, granularity: 'None' | 'Daily', filter?: Record<string, unknown>, grouping?: string) {
+function actualCostBody(from: string, to: string, granularity: 'None' | 'Daily', filter?: Record<string, unknown>, grouping?: string | string[]) {
   return JSON.stringify({
     type: 'ActualCost', timeframe: 'Custom',
     timePeriod: { from, to },
     dataset: {
       granularity, ...(filter && Object.keys(filter).length ? { filter } : {}),
       aggregation: { totalCost: { name: 'PreTaxCost', function: 'Sum' } },
-      ...(grouping ? { grouping: [{ type: 'Dimension', name: grouping }] } : {}),
+      ...(grouping ? { grouping: [grouping].flat().map(name => ({ type: 'Dimension', name })) } : {}),
     },
   });
 }
@@ -31,7 +31,7 @@ function costRequest(token: string, signal: AbortSignal, body: string): RequestI
 
 export function queryAzureActualCost(
   scope: string, from: string, to: string, token: string, fetcher: typeof fetch, signal: AbortSignal,
-  granularity: 'None' | 'Daily' = 'None', filter?: Record<string, unknown>, grouping?: string,
+  granularity: 'None' | 'Daily' = 'None', filter?: Record<string, unknown>, grouping?: string | string[],
 ) {
   return fetcher(costApi + scope + '/providers/Microsoft.CostManagement/query?api-version=' + costApiVersion,
     costRequest(token, signal, actualCostBody(from, to, granularity, filter, grouping)));
@@ -46,6 +46,22 @@ const dimensions: Record<AzureCostGrouping, string> = { service: 'ServiceName', 
 const seriesLimit = 5;
 const groupLimit = 50;
 
+export interface AzureTotal {
+  from: string;
+  to: string;
+  currency: string | null;
+  billedThrough: string | null;
+  total: number;
+  partial: boolean;
+  delayed: boolean;
+}
+
+const categories = ['infrastructure', 'models', 'voice', 'factory', 'shared', 'unclassified'] as const;
+type Category = typeof categories[number];
+export interface AzureBreakdown extends Pick<AzureTotal, 'from' | 'to' | 'currency' | 'billedThrough'> {
+  categories: { key: Category; cost: number }[];
+}
+
 export interface AzureBill {
   /** ISO 4217 billing currency as Azure reports it; null when the period has no cost rows. */
   currency: string | null;
@@ -55,7 +71,8 @@ export interface AzureBill {
   /** The latest UTC usage day Azure has posted cost for in the period. */
   billedThrough: string | null;
   total: number;
-  previous: { from: string; to: string; total: number };
+  previous: { from: string; to: string; total: number } | null;
+  previousAvailable: boolean;
   groups: { name: string; cost: number; previousCost: number }[];
   groupCount: number;
   series: string[];
@@ -86,7 +103,11 @@ export interface AzureCostReaderOptions {
 }
 
 export interface AzureCostReader {
-  bill(period: AzureUsagePeriod, grouping: AzureCostGrouping, now: Date, signal: AbortSignal): Promise<AzureBill>;
+  readonly scope?: string;
+  bill(period: AzureUsagePeriod, grouping: AzureCostGrouping, now: Date, signal: AbortSignal): Promise<AzureBill & { groupKeys: string[] }>;
+  subscription(period: AzureUsagePeriod, now: Date, signal: AbortSignal): Promise<AzureTotal>;
+  detail(period: AzureUsagePeriod, now: Date, signal: AbortSignal): Promise<AzureBreakdown & { daily: Map<string, number> }>;
+  previous(period: AzureUsagePeriod, grouping: AzureCostGrouping, now: Date, signal: AbortSignal): Promise<Comparison>;
   budget(now: Date, signal: AbortSignal): Promise<AzureBudget>;
 }
 
@@ -269,7 +290,7 @@ async function azureStep<T>(step: AzureUsageFailure, kind: 'auth' | 'transport' 
   }
 }
 
-interface CostRow { day: string | null; key: string; cost: number; currency: string; status?: string }
+interface CostRow { meter?: string; day: string | null; key: string; cost: number; currency: string; status?: string }
 
 function usageDay(value: unknown): string {
   if (!Number.isInteger(value)) throw new AzureUsageError('unexpected_date');
@@ -280,14 +301,17 @@ function usageDay(value: unknown): string {
   return day;
 }
 
-function costRows(result: unknown, from: string, to: string, dimension?: string): { rows: CostRow[]; nextLink: string | null } {
+function costRows(result: unknown, from: string, to: string, dimension?: string | string[]): { rows: CostRow[]; nextLink: string | null } {
   const data = object(result) ? result.properties : null;
   if (!object(data) || !Array.isArray(data.rows) || !Array.isArray(data.columns)) throw new AzureUsageError('cost_response');
   const names = data.columns.map(column => object(column) && typeof column.name === 'string' ? column.name.toLowerCase() : '');
   const cost = names.findIndex(name => costColumn.test(name));
   const currency = names.indexOf('currency');
   const date = names.indexOf('usagedate');
-  const group = dimension ? names.indexOf(dimension.toLowerCase()) : -1;
+  const primary = Array.isArray(dimension) ? dimension[0] : dimension;
+  const group = primary ? names.indexOf(primary.toLowerCase()) : -1;
+  const meter = names.indexOf('meter');
+  if (Array.isArray(dimension) && meter < 0) throw new AzureUsageError('cost_columns');
   const status = names.indexOf('coststatus');
   if (cost < 0 || currency < 0 || (dimension && group < 0)) throw new AzureUsageError('cost_columns');
   const rows = data.rows.map((row): CostRow => {
@@ -297,7 +321,7 @@ function costRows(result: unknown, from: string, to: string, dimension?: string)
     const day = date < 0 ? null : usageDay(row[date]);
     if (day !== null && (day < from || day > to)) throw new AzureUsageError('unexpected_date');
     const key = group < 0 ? '' : row[group] == null ? '' : String(row[group]);
-    return { day, key, cost: micro(row[cost]), currency: row[currency], ...(status < 0 ? {} : { status: String(row[status]) }) };
+    return { day, key, ...(meter >= 0 ? { meter: String(row[meter] ?? '') } : {}), cost: micro(row[cost]), currency: row[currency], ...(status < 0 ? {} : { status: String(row[status]) }) };
   });
   const nextLink = typeof data.nextLink === 'string' && data.nextLink ? data.nextLink : null;
   return { rows, nextLink };
@@ -309,8 +333,49 @@ function singleCurrency(rows: readonly CostRow[]): string | null {
   return currencies.values().next().value ?? null;
 }
 
+export function postingStatus(to: string, billedThrough: string | null, now: Date) {
+  const utc = now.toISOString().slice(0, 10);
+  const delayed = !billedThrough || billedThrough < (to < utc ? to : addDays(utc, -1));
+  return { partial: to >= utc || delayed, delayed };
+}
+
+// Only assign charges where the resource type or the meter identifies the workload.
+// A Foundry account serves several workloads. Its generic charges cannot be attributed to a model.
+function category(row: CostRow): Category {
+  const resource = row.key.toLowerCase();
+  const meter = row.meter?.toLowerCase() ?? '';
+  if (/\/microsoft\.app\/sessionpools\/jarvis-runner-|\/microsoft\.app\/sandboxgroups\/jarvis-factory(?:\/|$)/u.test(resource)) return 'factory';
+  if (/\/microsoft\.cognitiveservices\/accounts\//u.test(resource)) {
+    if (/real[- ]?time|mai[- ]transcribe|speech to text|text to speech/u.test(meter)) return 'voice';
+    if (/gpt|terra|luna|embedding|image[- ]tokens/u.test(meter)) return 'models';
+    return 'shared';
+  }
+  if (/\/microsoft\.(operationalinsights|insights|storage|containerregistry|keyvault)\//u.test(resource)) return 'shared';
+  if (/\/microsoft\.(sql|network|compute)\/|\/microsoft\.app\/(containerapps|managedenvironments)\//u.test(resource)) return 'infrastructure';
+  return 'unclassified';
+}
+
+interface Comparison {
+  from: string;
+  to: string;
+  total: number;
+  currency: string | null;
+  costs: Map<string, number>;
+}
+
 export function createAzureCostReader(options: AzureCostReaderOptions): AzureCostReader {
-  const fetcher = options.fetcher ?? fetch;
+  // A shared quota applies across views and scopes, including queued refreshes.
+  const blocked = new Map<string, number>();
+  const fetcher: typeof fetch = async (url, init) => {
+    const scope = String(url).split('/providers/Microsoft.CostManagement/')[0]!;
+    const until = Math.max(blocked.get(scope) ?? 0, blocked.get('*') ?? 0);
+    if (until > Date.now()) throw new AzureUsageError('cost_query', { statusCode: 429, retryAfterMs: until - Date.now() });
+    const response = await (options.fetcher ?? fetch)(url, init);
+    if (response.status === 429 || (response.status === 503 && azureRetryAfterMs(response))) {
+      blocked.set(azureRetryScope(response) === 'entity' ? scope : '*', Date.now() + Math.max(300_000, azureRetryAfterMs(response) ?? 0));
+    }
+    return response;
+  };
   if (options.budgetResourceId !== undefined && !budgetResourceIdPattern.test(options.budgetResourceId)) {
     throw new Error('Invalid Azure budget resource ID');
   }
@@ -322,7 +387,7 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
   }
 
   async function readCost(scope: string, from: string, to: string, accessToken: string, signal: AbortSignal,
-    granularity: 'None' | 'Daily', dimension?: string, filter?: Record<string, unknown>) {
+    granularity: 'None' | 'Daily', dimension?: string | string[], filter?: Record<string, unknown>) {
     const body = actualCostBody(from + 'T00:00:00Z', to + 'T23:59:59Z', granularity, filter, dimension);
     let response = await azureStep('cost_query', 'transport', signal, () => fetcher(
       costApi + scope + '/providers/Microsoft.CostManagement/query?api-version=' + costApiVersion,
@@ -346,7 +411,49 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
     return key || 'Unassigned';
   }
 
+  async function dailyRows(period: AzureUsagePeriod, now: Date, signal: AbortSignal, detail: boolean) {
+    if (!options.billScope) throw new UsageNotConnected('Azure billing is not set up on this server.');
+    const { from, to } = usagePeriodDays(period, localDay(now, options.timeZone));
+    const scope = detail ? options.billScope : options.billScope.split(/\/resourceGroups\//iu)[0]!;
+    if (!detail && !/^\/subscriptions\/[^/]+$/iu.test(scope)) throw new AzureUsageError('cost_query');
+    const rows = await readCost(scope, from, to, await token(signal), signal, 'Daily', detail ? ['ResourceId', 'Meter'] : undefined);
+    if (rows.some(row => !row.day)) throw new AzureUsageError('cost_columns');
+    const billedThrough = rows.map(row => row.day!).sort().at(-1) ?? null;
+    return { rows, from, to, billedThrough, currency: singleCurrency(rows) };
+  }
+
   return {
+    scope: options.billScope?.split('/').at(-1) ?? 'rg-jarvis',
+    async subscription(period, now, signal) {
+      const { rows, ...range } = await dailyRows(period, now, signal, false);
+      return { ...range, ...postingStatus(range.to, range.billedThrough, now), total: money(rows.reduce((sum, row) => sum + row.cost, 0)) };
+    },
+
+    async detail(period, now, signal) {
+      const { rows, ...range } = await dailyRows(period, now, signal, true);
+      if (!rows.length) throw new AzureUsageError('cost_response');
+      const daily = new Map<string, number>();
+      const sums = new Map<Category, number>();
+      for (const row of rows) {
+        const key = category(row);
+        sums.set(key, (sums.get(key) ?? 0) + row.cost);
+        daily.set(row.day!, (daily.get(row.day!) ?? 0) + row.cost);
+      }
+      return { ...range, daily, categories: categories.map(key => ({ key, cost: money(sums.get(key) ?? 0) })) };
+    },
+
+    async previous(period, grouping, now, signal) {
+      if (!options.billScope) throw new UsageNotConnected('Azure billing is not set up on this server.');
+      const { previous } = usagePeriodDays(period, localDay(now, options.timeZone));
+      const rows = await readCost(options.billScope, previous.from, previous.to, await token(signal), signal, 'None', dimensions[grouping]);
+      const costs = new Map<string, number>();
+      for (const row of rows) {
+        const name = grouping === 'resource' ? row.key.toLowerCase() : row.key;
+        costs.set(name, (costs.get(name) ?? 0) + row.cost);
+      }
+      return { ...previous, costs, currency: singleCurrency(rows), total: money(rows.reduce((sum, row) => sum + row.cost, 0)) };
+    },
+
     async bill(period, grouping, now, signal) {
       if (!options.billScope) throw new UsageNotConnected('Azure billing is not set up on this server.');
       const days = usagePeriodDays(period, localDay(now, options.timeZone));
@@ -356,23 +463,16 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
       // One at a time: Cost Management limits queries per scope, and the cache already makes refreshes rare.
       const current = await readCost(options.billScope, days.from, days.to, accessToken, signal, 'Daily', dimension);
       if (current.some(row => row.day === null)) throw new AzureUsageError('cost_columns');
-      const previous = await readCost(options.billScope, days.previous.from, days.previous.to, accessToken, signal, 'None', dimension);
-      const currency = singleCurrency([...current, ...previous]);
+      const currency = singleCurrency(current);
       // ResourceId casing varies between rows; meters and services keep theirs.
       const keyOf = (row: CostRow) => grouping === 'resource' ? row.key.toLowerCase() : row.key;
-      const totals = new Map<string, { cost: number; previousCost: number }>();
+      const totals = new Map<string, number>();
       for (const row of current) {
-        const total = totals.get(keyOf(row)) ?? { cost: 0, previousCost: 0 };
-        total.cost += row.cost;
-        totals.set(keyOf(row), total);
+        totals.set(keyOf(row), (totals.get(keyOf(row)) ?? 0) + row.cost);
       }
-      for (const row of previous) {
-        const total = totals.get(keyOf(row));
-        if (total) total.previousCost += row.cost;
-      }
-      const ranked = [...totals].map(([key, total]) => ({ key, name: groupLabel(grouping, key), ...total }))
+      const ranked = [...totals].map(([key, cost]) => ({ key, name: groupLabel(grouping, key), cost }))
         .sort((a, b) => b.cost - a.cost || a.name.localeCompare(b.name));
-      const folded = ranked.length > seriesLimit + 1;
+      const folded = ranked.length > seriesLimit;
       const shown = folded ? ranked.slice(0, seriesLimit) : ranked;
       const seriesIndex = new Map(shown.map((group, index) => [group.key, index]));
       const series = [...shown.map(group => group.name), ...(folded ? ['Other'] : [])];
@@ -401,8 +501,10 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
         days: days.days,
         billedThrough,
         total: money(current.reduce((sum, row) => sum + row.cost, 0)),
-        previous: { ...days.previous, total: money(previous.reduce((sum, row) => sum + row.cost, 0)) },
-        groups: ranked.slice(0, groupLimit).map(group => ({ name: group.name, cost: money(group.cost), previousCost: money(group.previousCost) })),
+        previous: null, previousAvailable: false,
+        // Join comparisons by full dimension (resource names alone can collide). Never send these keys to a client.
+        groupKeys: ranked.slice(0, groupLimit).map(group => group.key),
+        groups: ranked.slice(0, groupLimit).map(group => ({ name: group.name, cost: money(group.cost), previousCost: 0 })),
         groupCount: ranked.length,
         series,
         daily,

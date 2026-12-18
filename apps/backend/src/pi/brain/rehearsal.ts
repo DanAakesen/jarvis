@@ -136,7 +136,7 @@ export interface RehearsalReport {
 }
 
 const notRun = (runId: string): PiBrainRunResult => ({
-  ok: true, text: '', usage: { inputTokens: 0, cachedTokens: 0, outputTokens: 0 }, costDkk: 0, estimated: false, outcome: 'ok',
+  ok: true, text: '', usage: { inputTokens: 0, cachedTokens: 0, outputTokens: 0 }, costDkk: 0, capAccountedDkk: 0, costStatus: 'verified', estimated: false, outcome: 'ok',
   firstTextMs: null, totalMs: 0, toolResults: [], run: { runId, sent: [], actions: [], wrote: [], looked: [] },
 });
 
@@ -171,7 +171,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   const note = (message: string) => (data: LogFields) => { notes.push(describeNote(message, data)); };
   let costDkk = 0;
   const spend: RehearsalOptions['proactive']['spend'] = {
-    monthTotal: (month) => options.proactive.spend.monthTotal(month),
+    monthTotal: (month, view) => options.proactive.spend.monthTotal(month, view),
     monthTotalOfKind: (month, kind) => options.proactive.spend.monthTotalOfKind(month, kind),
     dayTotals: (month, dayStart) => options.proactive.spend.dayTotals(month, dayStart),
     async record(entry) {
