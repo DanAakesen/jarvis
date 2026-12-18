@@ -1749,6 +1749,81 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       expect(writes.filter(w => w.text === 'Which colour do you like?')).toHaveLength(1);
     });
 
+    it('stores a direct reply before ending the session when the owner ends the call before the MAI final', async () => {
+      const events: Array<{ role: string; text: string }> = [];
+      const store = storeFor('3003', undefined) as unknown as {
+        endSession: () => Promise<boolean>;
+        addMessage: (input: { role: string; text: string; sessionId: string; model: string | null }) => Promise<unknown>;
+      };
+      const addMessage = store.addMessage;
+      store.addMessage = async (input) => {
+        events.push({ role: input.role, text: input.text });
+        return await addMessage(input);
+      };
+      store.endSession = async () => {
+        events.push({ role: 'end', text: '' });
+        return true;
+      };
+      const relay = await startRelay(
+        store as unknown as ConversationStore,
+        { async *stream() { yield 'Done.'; } },
+      );
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_one' });
+      await relay.commitTurn('item_one');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_one' } });
+      relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_one', transcript: 'I like the blue one.' });
+      relay.sendUpstream({ type: 'response.done', response: { id: 'resp_one', status: 'completed' } });
+      await settle(liveSockets);
+      relay.browser.send(JSON.stringify({ type: 'jarvis.session.end' }));
+      await until(() => events.some(e => e.role === 'end'), 'session ended');
+      expect(events.map(e => `${e.role}:${e.text}`)).toEqual(['jarvis:I like the blue one.', 'end:']);
+    });
+
+    it('keeps the newest answer text and one row when a partial and the final reply are written while the owner final is pending', async () => {
+      const ops: Array<{ op: 'add' | 'update'; role: string; text: string }> = [];
+      const rows = new Map<string, { role: string; text: string }>();
+      let seq = 0;
+      const store = {
+        createSession: async () => ({ id: '3004', channel: 'voice', language: 'en', startedAt: new Date(), endedAt: null }),
+        endSession: async () => true,
+        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => {
+          seq += 1;
+          const id = `3004-${seq}`;
+          ops.push({ op: 'add', role: input.role, text: input.text });
+          rows.set(id, { role: input.role, text: input.text });
+          return { id, sessionId: input.sessionId, role: input.role, text: input.text, model: input.model, at: new Date() };
+        },
+        updateMessage: async (input: { messageId: string; sessionId: string; role: string; text: string }) => {
+          ops.push({ op: 'update', role: input.role, text: input.text });
+          rows.set(input.messageId, { role: input.role, text: input.text });
+          return { id: input.messageId, sessionId: input.sessionId, role: input.role, text: input.text, model: null, at: new Date() };
+        },
+      } as unknown as ConversationStore;
+      const relay = await startRelay(store, { async *stream() { yield 'Done.'; } });
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_one' });
+      await relay.commitTurn('item_one');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_one' } });
+      relay.sendUpstream({ type: 'response.output_audio_transcript.delta', response_id: 'resp_one', item_id: 'out_one', delta: 'I like ' });
+      await settle(liveSockets);
+      clock.runTo(clock.now() + 3_100);
+      relay.sendUpstream({ type: 'response.output_audio_transcript.delta', response_id: 'resp_one', item_id: 'out_one', delta: 'the blue' });
+      await settle(liveSockets);
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Which colour do you like?' });
+      relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_one', transcript: 'I like the blue one.' });
+      relay.sendUpstream({ type: 'response.done', response: { id: 'resp_one', status: 'completed' } });
+      await until(() => [...rows.values()].some(r => r.role === 'jarvis' && r.text === 'I like the blue one.'), 'final reply stored');
+      await settle(liveSockets);
+
+      expect(ops.filter(o => o.op === 'add').map(o => o.role)).toEqual(['dan', 'jarvis']);
+      const jarvisTexts = ops.filter(o => o.role === 'jarvis').map(o => o.text);
+      expect(jarvisTexts.at(-1)).toBe('I like the blue one.');
+      expect([...rows.values()].filter(r => r.role === 'jarvis')).toEqual([{ role: 'jarvis', text: 'I like the blue one.' }]);
+    });
+
     it('never splits output responses or writes duplicate SQL rows across >600ms speech pauses', async () => {
       const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
       const relay = await startRelay(

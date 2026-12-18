@@ -155,7 +155,12 @@ interface OutputGroup {
   lastDeltaAt: number;
   readonly answers?: InputGroup;
   messageId?: string;
-  persistedTextLength: number;
+  /** The latest text a write was requested for, so an unchanged text is not written again. */
+  requestedText: string;
+  /** The text the store holds for this group. */
+  storedText?: string;
+  /** The tail of this group's write chain: writes of one group run in request order and always store the latest text. */
+  persisting?: Promise<void>;
   lastPersistedAt: number;
   completed: boolean;
   hasAudio: boolean;
@@ -882,41 +887,60 @@ function registerVoiceRoute(
       if (termination.isActive && !controller.signal.aborted) statusAnnouncer?.flush();
     };
 
+    // Every output write in flight, so session end stores them before it closes the session.
+    const pendingOutputWrites = new Set<Promise<void>>();
+
     const persistOutput = (group: OutputGroup): Promise<void> => {
-      const text = group.text;
-      if (!text.trim() || group.persistedTextLength === text.length) return persistenceQueue;
-      group.persistedTextLength = text.length;
-      return settleOwnerTurnBefore(group).then(() => serializePersistence(async () => {
-        if (!sessionId) throw new Error('Voice session was not created');
-        if (group.messageId && store.updateMessage) {
-          const updated = await store.updateMessage({
-            messageId: group.messageId,
-            sessionId,
-            role: 'jarvis',
-            text,
-          });
-          if (!updated) throw new Error('Voice transcript was not updated');
-        } else {
-          if (persistedOutputGroups >= MAX_TRANSCRIPTS_PER_SESSION) {
-            throw new Error('Voice transcript limit reached');
+      if (!group.text.trim() || group.requestedText === group.text) return group.persisting ?? Promise.resolve();
+      group.requestedText = group.text;
+      const write = (group.persisting ?? Promise.resolve())
+        .then(() => settleOwnerTurnBefore(group))
+        .then(() => serializePersistence(async () => {
+          // Read at write time: a write queued behind an older one stores the newest text and never reverts it.
+          const text = group.text;
+          if (group.storedText === text) return;
+          if (!sessionId) throw new Error('Voice session was not created');
+          if (group.messageId && store.updateMessage) {
+            const updated = await store.updateMessage({
+              messageId: group.messageId,
+              sessionId,
+              role: 'jarvis',
+              text,
+            });
+            if (!updated) throw new Error('Voice transcript was not updated');
+          } else {
+            if (persistedOutputGroups >= MAX_TRANSCRIPTS_PER_SESSION) {
+              throw new Error('Voice transcript limit reached');
+            }
+            const message = await store.addMessage({
+              sessionId,
+              role: 'jarvis',
+              text,
+              model: GPT_REALTIME_DEPLOYMENT,
+              sourceItemId: group.id,
+            });
+            if (!message) throw new Error('Voice transcript was not stored');
+            persistedOutputGroups += 1;
+            group.messageId = message.id;
           }
-          const message = await store.addMessage({
-            sessionId,
-            role: 'jarvis',
-            text,
-            model: GPT_REALTIME_DEPLOYMENT,
-            sourceItemId: group.id,
-          });
-          if (!message) throw new Error('Voice transcript was not stored');
-          persistedOutputGroups += 1;
-          group.messageId = message.id;
-        }
-        app.nowEventHub.publish({ type: 'refresh' });
-      })).catch((error: unknown) => {
-        persistenceFailed = true;
-        log.warn({ failure: safeFailure(error), language }, 'voice.transcript_persistence_failed');
-        if (termination.isActive && !controller.signal.aborted) closeSession(1011, 'Voice transcript could not be saved');
-      });
+          group.storedText = text;
+          app.nowEventHub.publish({ type: 'refresh' });
+        })).catch((error: unknown) => {
+          persistenceFailed = true;
+          log.warn({ failure: safeFailure(error), language }, 'voice.transcript_persistence_failed');
+          if (termination.isActive && !controller.signal.aborted) closeSession(1011, 'Voice transcript could not be saved');
+        });
+      group.persisting = write;
+      pendingOutputWrites.add(write);
+      void write.finally(() => pendingOutputWrites.delete(write));
+      return write;
+    };
+
+    const drainOutputWrites = async (): Promise<void> => {
+      do {
+        await Promise.allSettled([...pendingOutputWrites]);
+        await persistenceQueue;
+      } while (pendingOutputWrites.size > 0);
     };
 
     const ensureOutputGroup = (providerResponseId?: string): OutputGroup | undefined => {
@@ -956,7 +980,7 @@ function registerVoiceRoute(
         startedAt: clock.now(),
         lastDeltaAt: clock.now(),
         ...(owner ? { answers: owner } : {}),
-        persistedTextLength: 0,
+        requestedText: '',
         lastPersistedAt: clock.now(),
         completed: false,
         hasAudio: false,
@@ -1218,14 +1242,16 @@ function registerVoiceRoute(
     };
 
     // A direct reply can finish before MAI finalises the words it answers. The reply is stored and shown after them, for at most one bounded wait and never on the audio path.
+    // The wait ends at once when the session is tearing down: MAI is closed then and no final can still arrive.
     const awaitOwnerFinal = (owner: InputGroup): Promise<void> => {
       if (
         owner.transcriptionFinalized || owner.transcriptionFailed || owner.persisted || owner.persistence ||
-        !maiTranscription || !maiTranscription.isAvailable()
+        !maiTranscription || !maiTranscription.isAvailable() || controller.signal.aborted
       ) return Promise.resolve();
       return new Promise<void>((resolve) => {
         const done = () => {
           clock.clearTimeout(timer);
+          controller.signal.removeEventListener('abort', done);
           const idx = owner.transcriptionWaiters.indexOf(done);
           if (idx >= 0) owner.transcriptionWaiters.splice(idx, 1);
           resolve();
@@ -1233,6 +1259,7 @@ function registerVoiceRoute(
         const timer = clock.setTimeout(done, TOOL_TRANSCRIPT_WAIT_MS);
         timer.unref();
         owner.transcriptionWaiters.push(done);
+        controller.signal.addEventListener('abort', done, { once: true });
       });
     };
 
@@ -2456,7 +2483,7 @@ function registerVoiceRoute(
             open.text.trim() && !open.persisted && !open.persistence) {
           await persistOwnerGroup(open, 'session_end');
         }
-        await persistenceQueue;
+        await drainOutputWrites();
         const transcriptsPersisted = !persistenceFailed;
         if (!sessionId || !await store.endSession(
           sessionId,
