@@ -1,3 +1,5 @@
+import { bytes as mailBytes, parts as mailParts } from '../google/mail-mime.js';
+import { staleMail } from '../google/mail-selection.js';
 import { historyLimit, noteCreatedAt, recoverRename, renameNote, RenameError } from './note-rename.js';
 import type { RenameJournal, VaultPreferenceChange } from './notes-preferences.js';
 import type { FastifyRequest } from 'fastify';
@@ -50,6 +52,7 @@ import {
   VaultTokenError,
   VaultWriteConflictError,
   createGitHubVaultClient,
+  gitBlobSha as attachmentSha,
   type VaultCommitDetails,
   type VaultCommitRangeEntry,
   type VaultFile,
@@ -2118,7 +2121,34 @@ export function createVaultModule(options: {
     }
   }
 
+  async function selectedAttachment(request: FastifyRequest, id: unknown, path: string, signal: AbortSignal) {
+    const selected = request.selectedMail;
+    if (!selected?.active() || !options.client.createBlob || !eligibleMarkdown(path) || isReservedFolderPath(path) ||
+        path.split('/').some(segment => segment.startsWith('.'))) throw new ToolRefusal(staleMail);
+    const file = mailParts(selected.raw).files.find(item => item.attachment.id === id);
+    if (!file || file.attachment.size > maxAttachmentUploadBytes) throw new ToolRefusal('Select one supported attachment up to 5 MiB.');
+    const data = await mailBytes(selected.box,selected.raw,file.part,maxAttachmentUploadBytes);
+    const kind = sniffAttachment(data);
+    if (!kind) throw new ToolRefusal('Only supported images and PDF files can be saved with a note.');
+    const sha = attachmentSha(data);
+    const name = attachmentFileName(file.attachment.name,kind.extension);
+    const plan = (entries: readonly VaultTreeEntry[]) => {
+      const current = entries.find(entry => entry.path === path);
+      if (current && (current.type !== 'blob' || current.mode !== '100644')) throw new VaultWriteConflictError();
+      const tree = current ? entries : [...entries,{path,type:'blob',mode:'100644',sha:''}];
+      try { return planAttachmentUpload(tree,path,name,sha); }
+      catch (e) {
+        if (e instanceof AttachmentAlreadyStored) return {changes:[],result:e.placed};
+        throw e;
+      }
+    };
+    const entries = (await options.client.tree(signal)).map(f => ({...f,type:'blob',mode:'100644'}));
+    const {result} = plan(entries);
+    return {data,sha,plan,result,active:selected.active};
+  }
+
   async function write(path: string, value: {
+    readonly attachment?: Awaited<ReturnType<typeof selectedAttachment>>;
     readonly content?: string;
     readonly append?: string;
     readonly expectedSha?: string;
@@ -2139,6 +2169,21 @@ export function createVaultModule(options: {
       throw new ToolRefusal('Vault notes are limited to 256 KB per write. Nothing was written.');
     }
     assertCaptureIsSafe(source, `${next}\n${value.reason}`);
+    const file = value.attachment;
+    if (file) {
+      if (!file.active() || !options.client.createBlob) throw new ToolRefusal(staleMail);
+      const fileSha = await options.client.createBlob(file.data,signal);
+      const noteSha = await options.client.createBlob(Buffer.from(next),signal);
+      if (fileSha !== file.sha || noteSha !== gitBlobSha(next)) throw new VaultWriteConflictError();
+      const {commit} = await options.client.rewriteTree(entries => {
+        if (!file.active() || entries.find(e => e.path === path)?.sha !== current?.sha) throw new VaultWriteConflictError();
+        const placement = file.plan(entries);
+        if (placement.result.embed !== file.result.embed || placement.result.path !== file.result.path) throw new VaultWriteConflictError();
+        return {changes:[...placement.changes,{path,sha:noteSha}],result:null};
+      },'jarvis: save note and requested mail attachment',signal);
+      await indexWrittenNote(path,next,signal,true);
+      return {path,commit};
+    }
     const sha = await options.client.write(
       path,
       next,
@@ -2636,6 +2681,7 @@ export function createVaultModule(options: {
           expectedSha: { type: 'string', pattern: '^[0-9a-f]{40}$' },
           reason: { type: 'string', minLength: 1, maxLength: maxReasonLength },
           automaticCapture: { type: 'boolean' },
+          mailAttachmentId: {type:'string',pattern:'^[a-f0-9]{64}$',description:'Only when the owner requests saving this selected mail attachment with the note.'},
         },
         required: ['path', 'reason', 'automaticCapture'],
         additionalProperties: false,
@@ -2648,7 +2694,7 @@ export function createVaultModule(options: {
       } satisfies ToolReceipt,
       execute: async (value: unknown, request: FastifyRequest, signal: AbortSignal) => {
         if (!isRecord(value) || Object.keys(value).some((key) =>
-          !['path', 'content', 'append', 'expectedSha', 'reason', 'automaticCapture'].includes(key)) ||
+          !['path', 'content', 'append', 'expectedSha', 'reason', 'automaticCapture','mailAttachmentId'].includes(key)) ||
             (value.expectedSha !== undefined &&
               (typeof value.expectedSha !== 'string' || !/^[0-9a-f]{40}$/u.test(value.expectedSha) ||
                 value.content === undefined)) ||
@@ -2667,7 +2713,15 @@ export function createVaultModule(options: {
         if ((value.content === undefined) === (value.append === undefined)) {
           throw new ToolRefusal('Provide exactly one of content or append. Nothing was written.');
         }
-        const content = validateText(value.content ?? value.append, 'content', MAX_VAULT_FILE_BYTES);
+        let content = validateText(value.content ?? value.append, 'content', MAX_VAULT_FILE_BYTES);
+        const attachment = value.mailAttachmentId === undefined ? undefined :
+          await selectedAttachment(request,value.mailAttachmentId,path,signal);
+        if (request.selectedMail) {
+          const link = 'https://mail.google.com/mail/u/?authuser=' + encodeURIComponent(request.selectedMail.box.email) +
+            '#all/' + request.selectedMail.raw.threadId;
+          if (!content.includes(link)) content += '\n\n[Source email](' + link + ')';
+          if (attachment) content += '\n\n' + attachment.result.embed;
+        }
         const reason = validateText(value.reason, 'reason', maxReasonLength);
         if (hasControlCharacters(reason)) {
           throw new ToolRefusal('The vault write reason must be one line. Nothing was written.');
@@ -2686,6 +2740,7 @@ export function createVaultModule(options: {
           const changes = markdownChange(current?.content ?? '', next);
           const proposal = JSON.stringify({
             destinationPath: path,
+            ...(attachment ? {requestedAttachment:attachment.result.path,size:attachment.data.length} : {}),
             operation: value.content !== undefined
               ? current ? 'replace note content' : 'create note'
               : current ? 'append to note' : 'create note from appended content',
@@ -2722,7 +2777,9 @@ export function createVaultModule(options: {
         }
         let result: { path: string; commit: string };
         try {
+          if (request.selectedMail && !request.selectedMail.active()) throw new ToolRefusal(staleMail);
           result = await write(path, {
+            ...(attachment ? {attachment} : {}),
             reason,
             ...(typeof value.expectedSha === 'string' ? { expectedSha: value.expectedSha } : {}),
             expectedSnapshotSha,

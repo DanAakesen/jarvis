@@ -8,6 +8,7 @@ import { createConversationStore } from './conversation-store.js';
 import { createApprovalNotificationStore } from './approval-notification-store.js';
 import { createReplyNotificationStore } from './reply-notification-store.js';
 import { createPiActionReceiptStore } from './pi-action-receipts.js';
+import { sqlMailStore } from '../google/mail-store.js';
 import { createPiStore } from './pi-store.js';
 import { describePiActionReceiptContract, type PiActionReceiptConversations } from './pi-action-receipt-contract.testkit.js';
 
@@ -42,6 +43,60 @@ describePiActionReceiptContract('SQL Server', owner => ({
     conversations: createConversationStore(pool) as PiActionReceiptConversations,
   }),
 }));
+
+describe('durable mail dispatch', () => {
+  it('claims a due send exactly once when the connection inherits SERIALIZABLE', async () => {
+    const transaction = pool.transaction();
+    await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+    try {
+      const store = sqlMailStore(transaction);
+      const job = { accountId: 'e'.repeat(64), key: randomUUID(), draftId: 'serial', revision: 'f'.repeat(64) };
+      expect(await store.reserve(job.accountId, job.key, job.revision, 'd'.repeat(64))).toBe(true);
+      await store.enqueue(job);
+      expect(await store.claim()).toBeUndefined();
+      await transaction.request().input('key', sql.UniqueIdentifier, job.key)
+        .query('UPDATE dbo.mail_operations SET cancel_until=DATEADD(second,-1,SYSUTCDATETIME()) WHERE operation_id=@key');
+      expect(await store.claim()).toEqual(job);
+      expect(await store.claim()).toBeUndefined();
+    } finally {
+      await transaction.rollback();
+    }
+  });
+
+  it('orders cancellation against dispatch across connections and never reclaims a lost sender',async () => {
+    const first = sqlMailStore(pool), second = sqlMailStore(pool);
+    const accountId = 'a'.repeat(64), resource = 'b'.repeat(64), revision = 'c'.repeat(64);
+    const owner = randomUUID();
+    await first.bindAccount(owner,accountId);
+    expect(await second.ownsAccount(owner,accountId)).toBe(true);
+    expect(await second.ownsAccount(randomUUID(),accountId)).toBe(false);
+    expect(await second.ownsAccount(owner,'f'.repeat(64))).toBe(false);
+    const cancelled = {accountId,key:randomUUID(),draftId:'draft',revision};
+    expect(await first.reserve(accountId,cancelled.key,revision,resource)).toBe(true);
+    expect(await second.reserve(accountId,randomUUID(),revision,resource)).toBe(false);
+    const queued = await first.enqueue(cancelled);
+    expect(await second.claim()).toBeUndefined();
+    expect((await second.sends(accountId))[0]).toEqual(queued);
+    expect((await second.cancel(accountId,cancelled.key)).status).toBe('cancelled');
+    expect((await first.find(accountId,cancelled.key))?.receipt?.status).toBe('cancelled');
+    const job = {...cancelled,key:randomUUID()};
+    expect(await first.reserve(accountId,job.key,revision,resource)).toBe(true);
+    await first.enqueue(job);
+    expect(await second.find('f'.repeat(64),job.key)).toBeUndefined();
+    await pool.request().input('key',sql.UniqueIdentifier,job.key)
+      .query('UPDATE dbo.mail_operations SET cancel_until=DATEADD(second,-1,SYSUTCDATETIME()) WHERE operation_id=@key');
+    const [a,b] = await Promise.all([first.claim(),second.claim()]);
+    expect([a,b].filter(Boolean)).toEqual([job]);
+    expect((await second.cancel(accountId,job.key)).status).toBe('sending');
+    await pool.request().input('key',sql.UniqueIdentifier,job.key)
+      .query('UPDATE dbo.mail_operations SET updated_at=DATEADD(minute,-6,SYSUTCDATETIME()) WHERE operation_id=@key');
+    const restarted = sqlMailStore(pool);
+    expect(await restarted.claim()).toBeUndefined();
+    expect((await restarted.find(accountId,job.key))?.receipt?.status).toBe('uncertain');
+    expect(await restarted.reserve(accountId,randomUUID(),revision,resource)).toBe(false);
+    expect(await restarted.sends(accountId)).toEqual([]);
+  });
+});
 
 describe('durable reply notification store', () => {
   it('keeps the whole outreach text with its message id and carries a message rating to that row', async () => {

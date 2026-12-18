@@ -33,7 +33,13 @@ export interface GoogleReadSession {
   get(path: string): Promise<Record<string, unknown>>;
 }
 
+export interface GmailSession {
+  readonly scopes: readonly string[];
+  call(path: string, options?: Omit<GoogleApiRequest, 'signal'>): Promise<Record<string, unknown>>;
+}
+
 export interface GoogleApiClient {
+  openGmailSession?(signal: AbortSignal): Promise<GmailSession>;
   readonly calendarProviders?: readonly import('../proactive/sources/calendar-reader.js').CalendarProvider[];
   readonly calendarCounts?: (counts: import('../proactive/sources/calendar-reader.js').CalendarCounts) => void;
   openReadSession?(api: GoogleApi, signal: AbortSignal): Promise<GoogleReadSession>;
@@ -282,6 +288,14 @@ export function createGoogleApiClient({
       if (!response.ok) throw await failedResponse(response, true);
       try { return await readJson(response); }
       catch { throw new GoogleApiError('uncertain', response.status); }
+    },
+    // Profile, preconditions and writes must use the very same credential even across a refresh.
+    async openGmailSession(signal) {
+      const token = await accessToken(signal);
+      return {
+        scopes: tokens.scopesFor?.(token) ?? [],
+        call: (path, options) => request('gmail', '/users/me' + path, { ...options, signal }, token),
+      };
     },
     async openReadSession(api, signal) {
       const token = await accessToken(signal);

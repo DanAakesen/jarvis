@@ -1,3 +1,5 @@
+import { selectedContent, sendSelected, staleMail } from './mail-selection.js';
+import { saveDraft } from './mail-drafts.js';
 import { byStart, calendarFailure, calendarPattern, ICloudCalendar } from '../icloud/calendar.js';
 import { isCloud, isCloudEvent } from '../icloud/caldav.js';
 import { CalendarError } from '../icloud/credentials.js';
@@ -2255,8 +2257,14 @@ export function createGoogleModule(
         additionalProperties: false,
       },
       sensitive: true,
-      execute: async (raw, _request, signal) => {
+      execute: async (raw, request, signal) => {
         const input = object(raw);
+        if (input?.threadId === 'selected') {
+          if (!request.selectedMail) throw new ToolRefusal(staleMail);
+          const offset = Number(input.bodyOffset ?? 0);
+          const content = await selectedContent(request.selectedMail,offset);
+          return {messages:[content],threadId:content.threadId,truncated:content.bodyTruncated};
+        }
         const thread = input?.threadId === undefined ? undefined : providerPathId(input.threadId, 'threadId');
         const queryText = thread ? '' : string(input?.query, 'query', 1, 500);
         const offset = input?.offset ?? 0;
@@ -2624,6 +2632,18 @@ export function createGoogleModule(
         const messageId = string(input?.messageId, 'messageId', 1, 512);
         const replyBody = string(input?.replyBody, 'replyBody', 1, 5000, true);
         const source = await currentDanMessage(request);
+        if (request.selectedMail) {
+          const {box,store,raw:mail,active} = request.selectedMail;
+          if (!store || !box.compose || !active() || mail.id !== messageId) throw new ToolRefusal(staleMail);
+          return pendingActions.executeRequested({ signal,requestKey:JSON.stringify(raw),scope:'mail',
+            sourceMessageId:source.id,sourceSessionId:source.sessionId,summary:'Save the requested reply draft.',
+            execute:async () => {
+              if (!active()) throw new ToolRefusal(staleMail);
+              const draft = await saveDraft(box,store,{mode:'reply',messageId,threadId:mail.threadId,text:replyBody});
+              return {status:'completed',draftId:draft.draftId,recipientReviewRequired:!!draft.recipientReviewRequired,
+                detail:'Saved in Gmail. Review recipients before sending.'};
+            } });
+        }
         let original: Record<string, unknown>;
         try {
           original = await google.request(
@@ -2664,21 +2684,24 @@ export function createGoogleModule(
     },
     {
       name: 'mail_send',
-      description: 'Prepare an email to send from Gmail. Send only when Dan requests sending, without another approval.',
+      description: 'Send only on a direct owner request. For an explicitly selected saved draft use selectedDraft:true alone. This queues the unchanged draft with Undo.',
       inputSchema: {
         type: 'object',
         properties: {
           to: { type: 'array', minItems: 1, maxItems: 10, items: { type: 'string', format: 'email', maxLength: 254 } },
           subject: { type: 'string', minLength: 1, maxLength: 200 },
           body: { type: 'string', minLength: 1, maxLength: 5000 },
+          selectedDraft: {type:'boolean',const:true},
         },
-        required: ['to', 'subject', 'body'],
+        oneOf:[{required:['to','subject','body'],not:{required:['selectedDraft']}},
+          {required:['selectedDraft'],maxProperties:1}],
         additionalProperties: false,
       },
       sensitive: true,
       receipt: {
         intent: (input) => `send ${about('email', input.subject)}`,
         changed: (result, input) => {
+          if (result.status === 'queued') return 'The selected draft is queued. Undo is available in Mail until dispatch.';
           if (result.status !== 'completed') return undefined;
           const to = Array.isArray(input.to) ? input.to.flatMap(address => receiptName(address, 80) ?? []).slice(0, 3) : [];
           return `I sent ${about('email', input.subject)}${to.length ? ` to ${to.join(', ')}` : ''}.`;
@@ -2687,6 +2710,10 @@ export function createGoogleModule(
       execute: async (raw, request, signal) => {
         refuseInWake(request, 'A background check never sends mail from Dan’s Google account. Nothing was sent.');
         const input = object(raw);
+        if (request.selectedMail || input?.selectedDraft !== undefined) {
+          if (!request.selectedMail || input?.selectedDraft !== true || Object.keys(input).length !== 1) throw new ToolRefusal(staleMail);
+          return sendSelected(request,signal);
+        }
         const recipients = input?.to;
         const subject = string(input?.subject, 'subject', 1, 200);
         const body = string(input?.body, 'body', 1, 5000, true);

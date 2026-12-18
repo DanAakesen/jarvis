@@ -2550,7 +2550,7 @@ export function isBackgroundJobEvent(value) {
 }
 
 export const nowSseEventNames = Object.freeze([
-  'mode', 'now', 'settings_changed', 'voice-wake', 'job', 'jarvis-activity', 'workspace-ready', 'workspace-command',
+  'mode', 'now', 'settings_changed', 'mail_send_receipt', 'voice-wake', 'job', 'jarvis-activity', 'workspace-ready', 'workspace-command',
   'workspace-cancel', 'board', 'ui-navigation-command', 'ui-navigation-cancel',
 ]);
 export const factoryBoardColumnIds = Object.freeze([
@@ -2688,6 +2688,8 @@ export function isNowSseEvent(value, options = {}) {
     case 'now':
     case 'settings_changed':
       return isEmptyObject(value.data);
+    case 'mail_send_receipt':
+      return mailSendEventSchema.safeParse(value.data).success;
     case 'board':
       return isFactoryBoardUpdate(value.data);
     case 'voice-wake':
@@ -2773,3 +2775,5 @@ export function normalizeXWatches(value) {
   }
   return watches;
 }
+export * from './mail.js';
+import { mailSendEventSchema } from './mail.js';

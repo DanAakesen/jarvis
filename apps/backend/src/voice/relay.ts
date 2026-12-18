@@ -1,3 +1,5 @@
+import { mailSelectionSchema } from '@jarvis/contracts';
+import type { MailSnapshot } from '../google/mail-selection.js';
 import { WindowsVoiceVision } from './windows-vision.js';
 import {
   createWindowsVoiceControlTiming,
@@ -98,6 +100,7 @@ interface InputGroup {
   createdEpoch: number;
   readonly carPlay: boolean;
   readonly windowsOrigin?: WindowsTurnOrigin;
+  readonly mail?: MailSnapshot;
   text: string;
   lastDeltaAt: number;
   completedSent: boolean;
@@ -367,6 +370,23 @@ function registerVoiceRoute(
     let sessionId: string | undefined;
     let carPlay = false;
     let windowsOrigin: WindowsTurnOrigin | undefined;
+    let mail: MailSnapshot | undefined;
+    let mailSession: string | undefined;
+    function updateMail(value: unknown, origin: unknown, same: boolean) {
+      const session = (origin as {sessionId?:string} | undefined)?.sessionId;
+      if (value === undefined && same && session === mailSession) return true;
+      mail = undefined;
+      mailSession = undefined;
+      if (value === undefined || value === null) return true;
+      const parsed = mailSelectionSchema.safeParse(value);
+      const bound = windowsOrigin;
+      if (!session || !bound || !parsed.success || !app.mailService) return false;
+      const snapshot: MailSnapshot = {selection:parsed.data,active:() =>
+        mail === snapshot && termination.isActive && !!app.workspaceCommands.resolveWindowsContextUpdate(bound,origin)};
+      mail = snapshot;
+      mailSession = session;
+      return true;
+    }
     let windowsContextRevision = 0;
     const windowsGrants = new Set<string>();
     const revokeWindowsGrant = (grant: string | undefined) => {
@@ -1173,6 +1193,7 @@ function registerVoiceRoute(
         carPlay,
         createdEpoch: bargeInEpoch,
         ...(windowsOrigin ? { windowsOrigin } : {}),
+        ...(mail ? {mail} : {}),
         ...(providerItemId ? { providerItemId } : {}),
         id: `input_${randomUUID().replaceAll('-', '')}`,
         text: '',
@@ -1703,6 +1724,10 @@ function registerVoiceRoute(
           return;
         }
         const actualSpeech = hasFinalSpeech ? ownerGroup.text.trim() : '';
+        if (ownerGroup.mail && (!dispatchOrigin || !ownerGroup.mail.active())) {
+          sendFunctionCallOutputOnce(slot,{ok:false,status:'refused',message:'The selected email changed. Select it again.'});
+          continue;
+        }
         if (!actualSpeech) {
           const recognitionDown = ownerGroup.transcriptionFailed || maiTranscription?.isAvailable() === false;
           sendFunctionCallOutputOnce(slot, recognitionDown
@@ -1956,6 +1981,7 @@ function registerVoiceRoute(
             delegationId: call.callId,
             ...(ownerGroup.carPlay ? { voiceSurface: 'carplay' as const } : {}),
             ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin, windowsOwnerRequest: request } : {}),
+            ...(ownerGroup.mail ? {mail:ownerGroup.mail} : {}),
             ...(!dispatchOrigin && voiceScope === 'windows' ? { windowsScopeUnbound: { ownerId: owner } } : {}),
             ...(screenNote ? { windowsScreen: screenNote } : {}),
             ...(uiNavigationContext ? { uiNavigationContext } : {}),
@@ -2691,6 +2717,9 @@ function registerVoiceRoute(
           windowsOrigin = bound;
           if (windowsOrigin.grant) windowsGrants.add(windowsOrigin.grant);
         }
+        if (event.mailSelection !== undefined && (!firstAudio || !updateMail(event.mailSelection,event.windowsOrigin,false))) {
+          closeSession(1008,'Invalid Mail context'); return;
+        }
         if (firstAudio) {
           windowsControlTiming.negotiate(event.timingVersion, Boolean(windowsOrigin));
         }
@@ -2758,7 +2787,7 @@ function registerVoiceRoute(
       windowsContextRevision = revision;
       const current = windowsOrigin;
       const grant = event.windowsTabGrant;
-      const wellFormed = Object.keys(event).every(key => ['type', 'revision', 'windowsOrigin', 'windowsTabGrant'].includes(key)) &&
+      const wellFormed = Object.keys(event).every(key => ['type', 'revision', 'windowsOrigin', 'windowsTabGrant', 'mailSelection'].includes(key)) &&
         (grant === undefined || isWindowsClientId(grant));
       const resolved = wellFormed ? app.workspaceCommands.resolveWindowsContextUpdate(current, event.windowsOrigin) : undefined;
       const candidate = resolved ? withVoiceTab(resolved, grant) : undefined;
@@ -2767,7 +2796,8 @@ function registerVoiceRoute(
         (current.grant !== undefined && candidate.grant === current.grant && candidate.tabId !== current.tabId)
       );
       const next = grantRejected ? undefined : candidate;
-      if (!next) {
+      if (!next || !updateMail(event.mailSelection,event.windowsOrigin,current.surface === next.surface && current.tabId === next.tabId)) {
+        mail = undefined;
         revokeWindowsGrant(current.grant);
         if (isWindowsClientId(grant)) revokeWindowsGrant(grant);
         windowsOrigin = { clientId: current.clientId, ownerId: current.ownerId, surface: current.surface,
@@ -2782,6 +2812,7 @@ function registerVoiceRoute(
     }
 
     browser.once('close', (code) => {
+      mail = undefined;
       for (const grant of windowsGrants) revokeWindowsGrant(grant);
       diagnostics.summary('browser', code);
       if (!termination.isTerminal) closeSession(1011, 'Browser disconnected', false);

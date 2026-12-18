@@ -1,3 +1,4 @@
+import { verifySelection } from '../google/mail-selection.js';
 import { backendLogAuthorizationSchema } from '../operations/backend-log-authorization.js';
 import { randomUUID } from 'node:crypto';
 import { generatedViewSchema, isGeneratedView, type JarvisToolCallStatus } from '@jarvis/contracts';
@@ -370,6 +371,7 @@ export const coreModule: BackendModule = {
           if (blockedRefusal) {
             throw new ToolRefusal(blockedRefusal);
           }
+          if (windowsOrigin?.mail) await verifySelection(request, windowsOrigin.mail, tool, controller.signal);
           const execute = async () => phoneSessionId === undefined
             ? tool.execute(request.body, request, controller.signal)
             : executePhoneTool({
@@ -475,8 +477,8 @@ export const coreModule: BackendModule = {
             await app.toolCallStore!.record({
               messageId: messageId!,
               tool: tool.name,
-              arguments: tool.sensitive ? { redacted: true } : auditToolArguments(tool.name, request.body),
-              result: tool.sensitive && tool.name !== 'image_generation'
+              arguments: tool.sensitive || windowsOrigin?.mail ? { redacted: true } : auditToolArguments(tool.name, request.body),
+              result: windowsOrigin?.mail || (tool.sensitive && tool.name !== 'image_generation')
                 ? (toolCallStatus ? { redacted: true, status: toolCallStatus } : { redacted: true })
                 : auditToolResult(tool.name, outcome, result),
               outcome,

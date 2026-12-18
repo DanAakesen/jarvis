@@ -1,3 +1,4 @@
+import { mailNote, type MailSnapshot } from '../google/mail-selection.js';
 import { bindWindowsTurn, blockWindowsActionsForTurn, markWindowsScopeUnbound, releaseWindowsTurn, windowsTurnRequest, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import type { FastifyRequest } from 'fastify';
 import { randomUUID } from 'node:crypto';
@@ -28,6 +29,7 @@ export interface PiVoiceTurn {
   readonly voiceConversationContext?: string | undefined;
   readonly voiceSurface?: 'carplay';
   readonly windowsOrigin?: WindowsTurnOrigin;
+  readonly mail?: MailSnapshot;
   /**
    * The authenticated owner request of this Voice connection. Only it lets `control_windows` act for a Windows-origin PI turn;
    * without it the tool refuses before dispatch. Bound for this message only and released when the turn ends.
@@ -182,7 +184,8 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
           ...(turn.visualContext ? {visualContext:turn.visualContext} : {}),
           ...(turn.windowsOrigin?.grant ? { windowsVoiceTabShared: true } : {}),
           ...(turn.windowsOrigin ? { windowsSurface: turn.windowsOrigin.surface } : {}),
-          ...(turn.windowsOrigin && turn.windowsScreen ? { windowsScreen: turn.windowsScreen } : {}),
+          ...(turn.windowsOrigin && (turn.windowsScreen || turn.mail)
+            ? { windowsScreen:[turn.windowsScreen,turn.mail ? mailNote : undefined].filter(Boolean).join('\n') } : {}),
           ...(turn.uiNavigationContext ? { uiNavigationContext: turn.uiNavigationContext } : {}),
           ...(fastPathNote ? { fastPathNote } : {}),
           ...(turn.proactiveContext ? { proactiveContext: turn.proactiveContext } : {}),
@@ -268,7 +271,8 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     } else if (turn.windowsOrigin) {
       bindWindowsTurn(
         turn.messageId,
-        turn.windowsOrigin,
+        turn.mail ? { ...turn.windowsOrigin,mail:{...turn.mail,sessionId:turn.sessionId,
+          active:()=>!controller.signal.aborted && !!turn.mail?.active()} } : turn.windowsOrigin,
         turn.windowsOwnerRequest ? windowsTurnRequest(turn.windowsOwnerRequest, turn.windowsOrigin) : undefined,
       );
     } else if (turn.windowsScopeUnbound) {

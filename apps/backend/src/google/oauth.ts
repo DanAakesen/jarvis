@@ -26,6 +26,7 @@ export interface GoogleTokenProviderOptions {
 export interface GoogleTokenProvider {
   getToken(signal: AbortSignal): Promise<string>;
   /** Opaque account-grant identity, stable across access-token refreshes. */
+  scopesFor?(accessToken: string): readonly string[] | undefined;
   grantKeyFor?(accessToken: string): string | undefined;
 }
 
@@ -78,10 +79,11 @@ export function createGoogleTokenProvider({
   fetch: fetcher = fetch,
   now = Date.now,
 }: GoogleTokenProviderOptions): GoogleTokenProvider {
-  let cachedToken: { value: string; expiresAt: number; grantKey: string } | undefined;
+  let cachedToken: { value: string; expiresAt: number; grantKey: string; scopes: string[] } | undefined;
   let refreshRequest: Promise<string> | undefined;
 
   return {
+    scopesFor: value => cachedToken?.value === value ? cachedToken.scopes : undefined,
     grantKeyFor: value => cachedToken?.value === value ? cachedToken.grantKey : undefined,
     async getToken(signal) {
       signal.throwIfAborted();
@@ -133,7 +135,9 @@ export function createGoogleTokenProvider({
           throw new GoogleOAuthError('unavailable');
         }
         const grantKey = createHash('sha256').update('jarvis:google-grant:').update(credentials.refreshToken).digest('hex');
-        cachedToken = { value: token, expiresAt: now() + expiresIn * 1000, grantKey };
+        const scope = (payload as Record<string, unknown>).scope;
+        const scopes = typeof scope === 'string' ? scope.split(/\s+/u) : [];
+        cachedToken = { value: token, scopes, expiresAt: now() + expiresIn * 1000, grantKey };
         return token;
       })().finally(() => { refreshRequest = undefined; });
       return waitForSignal(refreshRequest, signal);

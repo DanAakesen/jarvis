@@ -1,3 +1,4 @@
+import { windowsOriginForMessage } from './windows-origin.js';
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
@@ -123,10 +124,10 @@ describe('the chat route keeps the page Dan shares for the turn of that message'
       getDanMessageIdBySourceItemId: async () => null,
       readRecentUserMessages: async () => [],
     } as unknown as ConversationStore;
-    const seen: { messageId: string; page: SharedScreenContext | undefined; agentInput: ConversationAgentInput }[] = [];
+    const seen: { mail?:unknown; messageId: string; page: SharedScreenContext | undefined; agentInput: ConversationAgentInput }[] = [];
     const agent: ConversationAgent = {
       stream: async function* (input) {
-        seen.push({ messageId: input.messageId, page: sharedScreenForMessage(input.messageId), agentInput: input });
+        seen.push({ mail:windowsOriginForMessage(config.auth.ownerObjectId,input.messageId)?.mail?.selection, messageId: input.messageId, page: sharedScreenForMessage(input.messageId), agentInput: input });
         yield 'Done.';
       },
     };
@@ -145,6 +146,7 @@ describe('the chat route keeps the page Dan shares for the turn of that message'
       conversationStore: store, piAgent: agent, workspaceCommands: broker,
     });
     apps.push(app);
+    if (body.mailSelection) app.mailService = {google:{} as never};
     const resolvedBody = body.withWindowsBrowserOrigin
       ? {
           ...body,
@@ -172,6 +174,15 @@ describe('the chat route keeps the page Dan shares for the turn of that message'
   it('has the page ready for the agent\'s tool calls while the turn runs, and forgets it when the turn ends', async () => {
     expect(await chatTurn({ sharedScreenContext: page })).toMatchObject([{ messageId: '41', page }]);
     expect(sharedScreenForMessage('41')).toBeUndefined();
+  });
+
+  it('binds only the authenticated Chat message to the selected mail and releases it after response', async () => {
+    const mailSelection = {accountId:'account',threadId:'thread',messageId:'syntheticPrivateMailId',revision:'r1'};
+    const seen = await chatTurn({withWindowsBrowserOrigin:true,mailSelection});
+    expect(seen[0]?.mail).toEqual(mailSelection);
+    expect(seen[0]?.agentInput.windowsScreen).toContain('mail_search');
+    expect(JSON.stringify(seen[0]?.agentInput)).not.toContain(mailSelection.messageId);
+    expect(windowsOriginForMessage(config.auth.ownerObjectId,'41')).toBeUndefined();
   });
 
   it('keeps nothing for a turn that shared no page', async () => {

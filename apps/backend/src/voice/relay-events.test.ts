@@ -901,6 +901,40 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       expect(JSON.stringify(winRelay.upstreamEvents)).not.toContain(connection.sessionId);
     });
 
+    it('pins mail to the spoken turn, clears it on a newer revision and never forwards selection to audio or logs',async () => {
+      const bound: Array<WindowsTurnOrigin | undefined> = [];
+      const logs:string[] = [];
+      const relay = await startRelay(storeFor('721'),{async *stream(input) {
+        bound.push(windowsOriginForMessage(relay.owner,input.messageId));
+        yield 'Done.';
+      }},logs);
+      relay.app.mailService = {google:{} as never};
+      const lease = crypto.randomUUID();
+      const connection = relay.broker.connect(relay.owner,() => true,false,lease);
+      relay.broker.updateSnapshot(relay.owner,connection.sessionId,{device:{kind:'desktop'},windows:[],contextPanelOpen:true},lease);
+      const windowsOrigin = {sessionId:connection.sessionId,surface:'desktop'};
+      const mailSelection = {accountId:'account',threadId:'thread',messageId:'syntheticPrivateMailId',revision:'v1'};
+      const ask = async (id:string) => {
+        const before = bound.length;
+        relay.sendUpstream({type:'input_audio_buffer.speech_started',item_id:'item_' + id});
+        await relay.commitTurn('item_' + id);
+        relay.sendMai({type:'conversation.item.input_audio_transcription.completed',transcript:'Read this ' + id});
+        relay.sendUpstream(completedToolResponse(id,VOICE_TOOL_ASK_JARVIS,{request:'Read this ' + id}));
+        await until(() => bound.length > before,'mail turn');
+        return bound.at(-1)?.mail;
+      };
+      relay.browser.send(JSON.stringify({type:'jarvis.microphone.active'}));
+      relay.browser.send(JSON.stringify({type:'jarvis.voice.input_audio.append',audio:'AAE=',windowsOrigin,mailSelection}));
+      await until(() => relay.upstreamEvents.some(e => e.type === 'input_audio_buffer.append'),'audio');
+      const first = await ask('selected');
+      expect(first?.selection).toEqual(mailSelection);
+      relay.browser.send(JSON.stringify({type:'jarvis.voice.windows.context',revision:1,windowsOrigin,mailSelection:null}));
+      await until(() => relay.received.some(e => e.type === 'jarvis.voice.windows.context.result' && e.applied),'clear');
+      expect(first?.active()).toBe(false);
+      expect(await ask('empty')).toBeUndefined();
+      expect(JSON.stringify([logs,relay.upstreamEvents,relay.maiEvents])).not.toContain(mailSelection.messageId);
+    });
+
     it('handles Windows context handshake, next-utterance updates, immediate grant revocation, refused updates, and never leaks grants (#2553)', async () => {
       const inputs: ConversationAgentInput[] = [];
       const bound: Array<WindowsTurnOrigin | undefined> = [];
