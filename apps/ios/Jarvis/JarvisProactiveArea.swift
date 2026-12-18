@@ -341,6 +341,10 @@ struct JarvisProactiveArea: View {
             findingsSection
                 .jarvisTypeBoundary()
                 .jarvisStale(isStale)
+            JarvisProactiveOutreachSection(reloadToken: wakesToken, language: language)
+                .jarvisTypeBoundary()
+            JarvisProactiveInboxFollowupsSection(reloadToken: inboxRefreshToken, language: language)
+                .jarvisTypeBoundary()
             if let notesClient {
                 JarvisProactiveInboxSection(
                     notesClient: notesClient,
@@ -721,6 +725,10 @@ struct JarvisProactiveArea: View {
             checksSection
                 .jarvisTypeBoundary()
                 .jarvisStale(isStale)
+            JarvisProactiveWatchesSection(reloadToken: wakesToken, language: language)
+                .jarvisTypeBoundary()
+            JarvisProactiveRemindersSection(reloadToken: wakesToken, language: language)
+                .jarvisTypeBoundary()
             if let client {
                 JarvisProactiveWakesSection(client: client, reloadToken: wakesToken, language: language)
                     .jarvisTypeBoundary()
@@ -770,6 +778,10 @@ struct JarvisProactiveArea: View {
                         isMono: queued > 0,
                         showsTopDivider: true
                     )
+                }
+                if let diagnostic = brain?.quietDiagnostic {
+                    JarvisProactiveQuietDiagnosticRows(diagnostic: diagnostic, language: language)
+                        .jarvisTypeBoundary()
                 }
             }
         }
