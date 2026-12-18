@@ -197,7 +197,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
     func testBudgetConflictKeepsMyValueUntilKeepMineAndNeverOverwritesOnItsOwn() async throws {
         let transport = OwnerFakeTransport([
             ("GET", "/api/settings/pi-budget", 200, budgetJSON(cap: 100, revision: "r1")),
-            ("PATCH", "/api/settings/pi-budget", 409, Data(#"{"error":"changed","current":"#.utf8 + budgetJSON(cap: 150, revision: "r2") + Data("}".utf8))),
+            ("PATCH", "/api/settings/pi-budget", 409, conflictBody(error: "changed", current: budgetJSON(cap: 150, revision: "r2"))),
             ("PATCH", "/api/settings/pi-budget", 200, budgetJSON(cap: 120, revision: "r3")),
         ])
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(transport)))
@@ -225,7 +225,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
     func testBudgetUseLatestDropsMyValue() async throws {
         let transport = OwnerFakeTransport([
             ("GET", "/api/settings/pi-budget", 200, budgetJSON(cap: 100, revision: "r1")),
-            ("PATCH", "/api/settings/pi-budget", 409, Data(#"{"error":"changed","current":"#.utf8 + budgetJSON(cap: 150, revision: "r2") + Data("}".utf8))),
+            ("PATCH", "/api/settings/pi-budget", 409, conflictBody(error: "changed", current: budgetJSON(cap: 150, revision: "r2"))),
         ])
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(transport)))
         await model.loadPiBudget()
@@ -285,7 +285,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
     func testVoiceConflictKeepsOnlyEditsStillDifferentFromNewSaved() async throws {
         let transport = OwnerFakeTransport([
             ("GET", "/api/settings/voice", 200, voiceJSON(revision: "r1", greeting: true)),
-            ("PATCH", "/api/settings/voice", 409, Data(#"{"error":"voice_settings_changed","current":"#.utf8 + voiceJSON(revision: "r2", greeting: false) + Data("}".utf8))),
+            ("PATCH", "/api/settings/voice", 409, conflictBody(error: "voice_settings_changed", current: voiceJSON(revision: "r2", greeting: false))),
         ])
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(transport)))
         await model.loadVoice()
@@ -482,6 +482,15 @@ final class JarvisOwnerControlsTests: XCTestCase {
             accessTokenProvider: OwnerTokenProvider()
         )
     }
+}
+
+/// A 409 body: `{"error":…,"current":<current>}`. Built with `append` because `String.UTF8View + Data` needs a
+/// RangeReplaceableCollection, which the Linux toolchain does not infer.
+private func conflictBody(error: String, current: Data) -> Data {
+    var body = Data(#"{"error":"\#(error)","current":"#.utf8)
+    body.append(current)
+    body.append(Data("}".utf8))
+    return body
 }
 
 private func factoryProjectJSON(id: String, name: String, sandbox: String?, rules: String?) -> Data {
