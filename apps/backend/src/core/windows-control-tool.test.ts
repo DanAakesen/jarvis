@@ -87,6 +87,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     readonly onWorkspaceCommand?: (cmd: WorkspaceCommand, ack: () => void, disconnect: () => void) => void;
     readonly onBrowserFrame?: (frame: Record<string, unknown>) => unknown;
     readonly onBrowserDecide?: () => Promise<Record<string, unknown>>;
+    readonly reflexClassifier?: ReflexClassifier;
   }) {
     const owner = baseConfig.auth.ownerObjectId;
     const piAuth = createPiAuth(baseConfig.auth.tenantId, 'C'.repeat(43));
@@ -117,7 +118,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       readRecentUserMessages: async () => [],
     } as unknown as ConversationStore;
 
-    const reflexClassifier: ReflexClassifier = createJevReflexClassifier(
+    const reflexClassifier: ReflexClassifier = options.reflexClassifier ?? createJevReflexClassifier(
       async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
       (async (_url: unknown, init?: RequestInit) => {
         decisionCalls += 1;
@@ -447,9 +448,13 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
   });
 
   describe('Voice binding through PI MCP to the real Windows tools (#2611)', () => {
-    async function voiceHarness(onDecision?: Parameters<typeof createHarness>[0]['onDecision']) {
+    async function voiceHarness(
+      onDecision?: Parameters<typeof createHarness>[0]['onDecision'],
+      extra?: Pick<Parameters<typeof createHarness>[0], 'reflexClassifier' | 'onWorkspaceCommand'>,
+    ) {
       const h = createHarness({
         ...(onDecision ? { onDecision } : {}),
+        ...extra,
         async *piStream() { yield 'unused'; },
       });
       // The request a Voice connection authenticated with: the real authentication hook ran on it.
@@ -553,6 +558,94 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(closed).toMatchObject({ outcome: 'ok', result: { applied: true, operation: 'close' } });
       expect(h.workspaceDispatches).toEqual([expect.objectContaining({ operation: 'close', viewId: 'weather-1' })]);
       expect(h.messages).toHaveLength(0);
+    });
+
+    // A refused, failed or lost acknowledgement of a frame that was sent is never reported as "nothing happened" (#2611).
+    describe.each([
+      { id: '910010', name: 'the app refuses the command', variant: 'refused', outcome: 'error', dispatchState: 'sent_refused', dispatched: true },
+      { id: '910020', name: 'the app answers with a failure', variant: 'failed', outcome: 'error', dispatchState: 'sent_refused', dispatched: true },
+      { id: '910030', name: 'the app disconnects before it answers', variant: 'disconnect', outcome: 'error', dispatchState: 'uncertain', dispatched: true },
+    ] as const)('when $name', ({ id, variant, dispatchState, dispatched }) => {
+      it('reports the delivery state through PI MCP, says it was not done, forbids a retry and never sends a second frame', async () => {
+        const harness: { current?: Awaited<ReturnType<typeof voiceHarness>> } = {};
+        const targetsSeen: string[] = [];
+        const reflexClassifier: ReflexClassifier = {
+          classify: async (_text, targets) => {
+            targetsSeen.push(...targets.map((t) => t.choice));
+            const nav = targets.find((t) => t.choice.startsWith('workspace_'));
+            return nav
+              ? { addressed: true, intent: 'action', target: nav, confidence: 0.99, needsConfirmation: false, completeCommand: true, wholeRequest: true, choice: nav.choice }
+              : null;
+          },
+        };
+        harness.current = await voiceHarness(undefined, {
+          reflexClassifier,
+          onWorkspaceCommand: (cmd, _ack, disconnect) => {
+            const h = harness.current!.h;
+            if (variant === 'disconnect') { disconnect(); return; }
+            h.app.workspaceCommands.acknowledge(
+              h.owner, h.conn.sessionId, cmd.commandId, false,
+              variant === 'refused' ? 'Target unavailable' : undefined,
+              variant === 'refused' ? 'refused' : 'error',
+            );
+          },
+        });
+        const { h, callTool, runVoiceTurn } = harness.current;
+        expect(h.app.workspaceCommands.updateSnapshot(h.owner, h.conn.sessionId, {
+          device: { kind: 'desktop' }, view: { page: 'settings' }, windows: [], contextPanelOpen: false,
+        } as WorkspaceSnapshot, h.lease)).toBe(true);
+
+        const results: Array<Record<string, unknown>> = [];
+        await runVoiceTurn({ messageId: id, withOwnerRequest: true }, async () => {
+          results.push(await callTool('control_windows', id, { request: 'Go to Home' }));
+          results.push(await callTool('control_windows', id, { request: 'Go to Home' }));
+          results.push(await callTool('control_windows', id, { request: 'Open Notes instead' }));
+        });
+
+        expect(targetsSeen.some((choice) => choice.startsWith('workspace_'))).toBe(true);
+        expect(h.workspaceDispatches).toHaveLength(1);
+        const first = results[0]!;
+        const inner = first.result as Record<string, unknown>;
+        if (variant === 'refused') {
+          expect(first.outcome).toBe('ok');
+          expect(inner).toMatchObject({ ok: false, status: 'refused', dispatched, dispatchState, doNotRetry: true });
+          expect(String(inner.note)).toMatch(/was not done/u);
+          expect(String(inner.note)).not.toMatch(/already did/iu);
+        } else {
+          expect(first.outcome).toBe('error');
+          expect(inner).toMatchObject({ dispatched, dispatchState });
+          expect(String(first.confirmation)).not.toMatch(/^(Done|Reflex already)/u);
+          expect(inner.outcomeUnknown === true).toBe(variant === 'disconnect');
+        }
+        // The same request and a different one on the same turn are both answered from the ledger, never sent again.
+        expect(results[1]).toMatchObject({ result: { dispatched: false, alreadyExecuted: true, doNotRetry: true } });
+        expect(results[2]).toMatchObject({ result: { dispatched: false, alreadyExecuted: true, doNotRetry: true } });
+      });
+    });
+
+    it('keeps an unsent command distinct: nothing connected means dispatched false and no do-not-retry', async () => {
+      const reflexClassifier: ReflexClassifier = {
+        classify: async (_text, targets) => {
+          const nav = targets.find((t) => t.choice.startsWith('workspace_'));
+          return nav
+            ? { addressed: true, intent: 'action', target: nav, confidence: 0.99, needsConfirmation: false, completeCommand: true, wholeRequest: true, choice: nav.choice }
+            : null;
+        },
+      };
+      const { h, callTool, runVoiceTurn } = await voiceHarness(undefined, { reflexClassifier });
+      h.app.workspaceCommands.updateSnapshot(h.owner, h.conn.sessionId, {
+        device: { kind: 'desktop' }, view: { page: 'settings' }, windows: [], contextPanelOpen: false,
+      } as WorkspaceSnapshot, h.lease);
+      let result: Record<string, unknown> | undefined;
+      await runVoiceTurn({ messageId: '910011', withOwnerRequest: true }, async () => {
+        // The app goes away after the turn was bound but before PI acts.
+        h.conn.close();
+        result = await callTool('control_windows', '910011', { request: 'Go to Home' });
+      });
+      expect(h.workspaceDispatches).toHaveLength(0);
+      const inner = (result?.result ?? result) as Record<string, unknown>;
+      expect(inner).toMatchObject({ ok: false, dispatched: false });
+      expect(inner).not.toHaveProperty('doNotRetry');
     });
   });
 

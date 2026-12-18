@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { workspaceSettingsSections, type JarvisToolCallStatus, type WorkspaceSnapshot } from '@jarvis/contracts';
 import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
-import { declaredEffectOf, effectOf, ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
+import { declaredEffectOf, dispatchFieldsOf, effectOf, ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
 import { isWorkspaceFastPathOperation, maxWindowsScreenControls } from './workspace-commands.js';
 import { quotedTitle } from './workspace-context.js';
 import { runFastPathToolCall } from './tool-origin.js';
@@ -2675,11 +2675,11 @@ export async function executeReflexAction(
     if (error instanceof ToolRefusal && !signal.aborted) {
       options?.timingHooks?.onReceipt?.(options.timingHooks.now());
       outcome = 'refused';
-      result = { refused: error.message };
+      result = { refused: error.message, ...dispatchFieldsOf(error) };
     } else if (error instanceof ToolFailure && !signal.aborted) {
       if (!error.outcomeUnknown) options?.timingHooks?.onReceipt?.(options.timingHooks.now());
       outcome = 'error';
-      result = { failure: error.message, ...(error.outcomeUnknown ? { outcomeUnknown: true } : {}) };
+      result = { failure: error.message, ...(error.outcomeUnknown ? { outcomeUnknown: true } : {}), ...dispatchFieldsOf(error) };
     } else {
       const unexpected = unexpectedToolFailure(error, signal.aborted, effectOf(target.tool, target.arguments));
       outcome = 'error';
@@ -2741,10 +2741,24 @@ export async function executeReflexAction(
     arguments: target.arguments,
     result,
     outcome,
-    note: `Reflex already did ${target.description ?? target.tool.name} (${outcome}): ${confirmation}`,
+    note: reflexActionNote(target.description ?? target.tool.name, outcome, result, confirmation),
     ...(reply ? { reply } : {}),
     ...(terminalStatus ? { terminalStatus } : {}),
   };
+}
+
+const dispatchStateNotes = {
+  not_sent: 'nothing was sent to a device',
+  sent_refused: 'the device received the command and declined it',
+  uncertain: 'the device may or may not have applied it',
+} as const;
+
+/** What the turn is told about a reflex action; a refusal or failure never reads as work already done. */
+function reflexActionNote(description: string, outcome: string, result: unknown, confirmation: string): string {
+  if (outcome === 'ok') return `Reflex already did ${description} (ok): ${confirmation}`;
+  const state = record(result)?.dispatchState;
+  const stateNote = typeof state === 'string' ? dispatchStateNotes[state as keyof typeof dispatchStateNotes] : undefined;
+  return `Reflex tried ${description} but it was not done (${outcome}${stateNote ? `; ${stateNote}` : ''}): ${confirmation}`;
 }
 
 function isSafeAppOpenTarget(target: ReflexTarget | null | undefined): boolean {

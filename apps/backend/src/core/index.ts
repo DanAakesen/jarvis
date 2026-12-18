@@ -5,7 +5,7 @@ import { isOpenedUnverifiedBrowserResult } from './browser-agent.js';
 import { isPiDispatch } from './pi-authority.js';
 import type { BackendModule } from '../modules.js';
 import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
-import { declaredEffectOf, effectOf, isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
+import { declaredEffectOf, dispatchFieldsOf, effectOf, isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
 import { registerSettingsRoutes } from './settings.js';
 import { registerSettingsLocationRoutes } from './settings-location.js';
 import { registerVoiceSettingsRoutes } from '../voice/settings.js';
@@ -411,10 +411,10 @@ export const coreModule: BackendModule = {
         } catch (error) {
           if (error instanceof ToolRefusal && !controller.signal.aborted) {
             outcome = 'refused';
-            result = { refused: error.message };
+            result = { refused: error.message, ...dispatchFieldsOf(error) };
           } else if (error instanceof ToolFailure && !controller.signal.aborted) {
             outcome = 'error';
-            result = { error: error.message, ...(error.outcomeUnknown ? { outcomeUnknown: true } : {}) };
+            result = { error: error.message, ...(error.outcomeUnknown ? { outcomeUnknown: true } : {}), ...dispatchFieldsOf(error) };
           } else {
             const unexpected = unexpectedToolFailure(error, controller.signal.aborted, effectOf(tool, request.body));
             outcome = 'error';

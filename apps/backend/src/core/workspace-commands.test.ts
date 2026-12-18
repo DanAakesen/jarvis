@@ -59,6 +59,95 @@ describe('a workspace command that may already have been applied', () => {
     expect(error).toBeInstanceOf(ToolFailure);
     expect(error).toMatchObject({ outcomeUnknown: false });
     expect(error.message).toBe('The workspace failed while applying the command.');
+    expect(error).toMatchObject({ dispatchState: 'sent_refused', dispatchReason: 'client_error' });
+  });
+
+  it('carries a typed delivery state: refused after sending, uncertain after a timeout or disconnect, not sent when the frame is rejected', async () => {
+    const refused = oneTab();
+    const refusedPending = failure(refused.broker.execute(owner, { commandId: randomUUID(), operation: 'navigate', page: 'home' }, new AbortController().signal));
+    refused.broker.acknowledge(owner, refused.tab.sessionId, refused.received[0]!.commandId, false, 'Target unavailable', 'refused');
+    expect(await refusedPending).toMatchObject({ dispatchState: 'sent_refused', dispatchReason: 'client_refused' });
+
+    const gone = oneTab();
+    const gonePending = failure(gone.broker.execute(owner, layout(), new AbortController().signal));
+    gone.tab.close();
+    expect(await gonePending).toMatchObject({ dispatchState: 'uncertain', dispatchReason: 'disconnected_before_ack', outcomeUnknown: true });
+
+    vi.useFakeTimers();
+    const slow = oneTab();
+    const slowPending = failure(slow.broker.execute(owner, layout(), new AbortController().signal));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await slowPending).toMatchObject({ dispatchState: 'uncertain', dispatchReason: 'ack_timeout' });
+    vi.useRealTimers();
+
+    const broker = new WorkspaceCommandBroker();
+    broker.connect(owner, () => false);
+    expect(await failure(broker.execute(owner, layout(), new AbortController().signal))).toMatchObject({ dispatchState: 'not_sent', dispatchReason: 'frame_rejected' });
+  });
+});
+
+describe('an operation on one existing window with no authenticated origin', () => {
+  const owner = 'b331004a-777a-4e53-b7b0-40bf9ab3b9ef';
+  const close = (viewId: string) => ({ commandId: randomUUID(), operation: 'close', viewId }) as const;
+
+  /** A desktop holding `weather_1` that reported first, then a phone that reported later and holds nothing. */
+  function staleDesktopAndPhone() {
+    const broker = new WorkspaceCommandBroker();
+    const sent = { desktop: [] as string[], phone: [] as string[] };
+    const desktop = broker.connect(owner, (event, data) => { if (event === 'workspace-command') sent.desktop.push(data.command.commandId); return true; });
+    broker.updateSnapshot(owner, desktop.sessionId, { windows: [{ viewId: 'weather_1', title: 'Weather', front: true }], contextPanelOpen: false, device: { kind: 'desktop' } });
+    const phone = broker.connect(owner, (event, data) => { if (event === 'workspace-command') sent.phone.push(data.command.commandId); return true; });
+    broker.updateSnapshot(owner, phone.sessionId, { windows: [], contextPanelOpen: false, device: { kind: 'phone' } });
+    return { broker, sent, desktop, phone };
+  }
+
+  it('goes to the device that holds the window, not to the device that reported last', async () => {
+    const { broker, sent, desktop } = staleDesktopAndPhone();
+    const command = close('weather_1');
+    const pending = broker.execute(owner, command, new AbortController().signal);
+    expect(sent).toEqual({ desktop: [command.commandId], phone: [] });
+    broker.acknowledge(owner, desktop.sessionId, command.commandId, true);
+    await pending;
+    broker.dispose();
+  });
+
+  it('is refused without any frame when no connected device reports the window', async () => {
+    const { broker, sent } = staleDesktopAndPhone();
+    const error = await broker.execute(owner, close('ghost_9'), new AbortController().signal).then(() => undefined, (e: unknown) => e as Error);
+    expect(error).toMatchObject({ name: 'ToolRefusal' });
+    expect(error?.message).toMatch(/No connected device reports that window as open/u);
+    expect(sent).toEqual({ desktop: [], phone: [] });
+    broker.dispose();
+  });
+
+  it('keeps explicit targets and generic active operations as they were', async () => {
+    const { broker, sent, phone } = staleDesktopAndPhone();
+    const explicit = { ...close('ghost_9'), target: 'phone' } as const;
+    const pending = broker.execute(owner, explicit, new AbortController().signal);
+    expect(sent.phone).toEqual([explicit.commandId]);
+    broker.acknowledge(owner, phone.sessionId, explicit.commandId, true);
+    await pending;
+
+    const navigate = { commandId: randomUUID(), operation: 'navigate', page: 'home' } as const;
+    const generic = broker.execute(owner, navigate, new AbortController().signal);
+    expect(sent.phone).toContain(navigate.commandId);
+    broker.acknowledge(owner, phone.sessionId, navigate.commandId, true);
+    await generic;
+    broker.dispose();
+  });
+
+  it('cannot prove a window absent from a full snapshot list', async () => {
+    const broker = new WorkspaceCommandBroker();
+    const received: string[] = [];
+    const desktop = broker.connect(owner, (event, data) => { if (event === 'workspace-command') received.push(data.command.commandId); return true; });
+    const windows = Array.from({ length: 32 }, (_, index) => ({ viewId: `view_${index}`, title: `View ${index}` }));
+    broker.updateSnapshot(owner, desktop.sessionId, { windows, contextPanelOpen: false, device: { kind: 'desktop' } });
+    const command = close('beyond_the_list');
+    const pending = broker.execute(owner, command, new AbortController().signal);
+    expect(received).toEqual([command.commandId]);
+    broker.acknowledge(owner, desktop.sessionId, command.commandId, true);
+    await pending;
+    broker.dispose();
   });
 });
 
@@ -367,6 +456,10 @@ describe('the Decision fast path on a Windows turn', () => {
     expect(reflexTurnNote({ ...ran, tool: 'browser_do', outcome: 'refused' })).toMatch(/was refused.*Do not repeat the same browser work blindly/u);
     expect(reflexTurnNote(null)).toBeUndefined();
     expect(reflexTurnNote({ ...ran, outcome: 'ok' })).toMatch(/Reflex already did open "Pay rent".*Do not repeat it/u);
+    // A command the app received and refused must stop PI from dispatching another; one never sent leaves PI free to act.
+    const sentRefused = { ...ran, outcome: 'refused' as const, note: 'Reflex tried go to home but it was not done (refused).', result: { refused: 'Target unavailable', dispatched: true, dispatchState: 'sent_refused' } };
+    expect(reflexTurnNote(sentRefused)).toMatch(/rejected or attempted.*not done.*Do not retry or dispatch another workspace command/u);
+    expect(reflexTurnNote({ ...sentRefused, result: { refused: 'No desktop workspace is connected.', dispatched: false, dispatchState: 'not_sent' } })).toBeUndefined();
   });
 
   it('dispatches Windows Calendar (daily) with Health off and Windows Health as health when enabled, while keeping non-Windows gating and daily rewrite', async () => {

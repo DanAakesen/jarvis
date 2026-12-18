@@ -131,6 +131,11 @@ function recordWriteOutcome(grant: PiTurnGrant, entry: PiTurnWriteOutcome): void
   try { grant.onWriteOutcome?.(entry); } catch { /* Receipt observation never changes the call. */ }
 }
 
+/** A tool can answer successfully at the transport level and still report, in its own `status`, that it did not do the work. */
+function toolReportsNotDone(result: unknown): boolean {
+  return isRecord(result) && classifyResultStatus(result.status) === 'not_done';
+}
+
 function classifyWriteOutcome(
   tool: Pick<RegisteredTool, 'name' | 'receipt'>,
   effect: 'read' | 'action' | 'unclassified',
@@ -1046,7 +1051,7 @@ export function createPiMcpRoutes(options: {
             grant.receipts.push({
               confirmation: parsed.confirmation,
               action: effect === 'action',
-              ...(outcome !== 'ok' ? { failed: true } : {}),
+              ...(outcome !== 'ok' || toolReportsNotDone(parsed.result) ? { failed: true } : {}),
             });
           }
           // The capability catalogue has no page or range selector, so keep every tool and feature visible.

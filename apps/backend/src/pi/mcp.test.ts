@@ -2252,4 +2252,20 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
       { confirmation: 'Not done. The downstream service is unavailable.', action: true, failed: true },
     ]);
   });
+
+  it('counts a call whose own result reports a refused status as not done, though it answered at the transport level', async () => {
+    const statusWrite: JarvisTool = {
+      name: 'probe_status_write',
+      description: 'Answer ok but report a refusal',
+      inputSchema: { type: 'object' },
+      execution: { defaultEffect: 'action' },
+      execute: async () => ({ ok: false, status: 'refused', dispatched: true }),
+    };
+    const { registry, tool } = setup([], { tools: [statusWrite] });
+    const grant = open(registry);
+    grant.discovered.add('probe_status_write');
+    await tool('call_tool', call(grant.turn, 'probe_status_write', {}), as('c-5'));
+    expect(grant.receipts).toHaveLength(1);
+    expect(grant.receipts[0]).toMatchObject({ action: true, failed: true });
+  });
 });
