@@ -1,0 +1,153 @@
+import Foundation
+import Observation
+
+/// What the Azure and GitHub tabs of Usage (#2300) have read, kept by the page so switching tabs does not read again.
+/// Each figure loads on its own, apart from the `/usage` report: a server without the routes shows that on these two
+/// tabs only, and Tasks and agents keeps working.
+///
+/// What is held belongs to one signed-in client: a different one empties the store, so a figure is never shown under
+/// another account, and a read still running for the old account is dropped when it ends, whatever way it ends. When a
+/// read cannot give the bill, the budget or the subscription, the newest good one for the same window stays on screen
+/// with its own read time (`JarvisAzureUsage.carryingLastGood`). After a failure the page waits
+/// (`JarvisUsageReadPolicy`) instead of asking a throttled provider on every tab switch.
+@MainActor @Observable
+public final class JarvisProviderUsageStore {
+    public struct Slot<Value> {
+        public var value: Value?
+        public var receivedAt: Date?
+        /// The last read failed. With a value, that value is the one shown, marked as old.
+        public var failure: JarvisInsightsFailure?
+        public var failedAt: Date?
+        /// A provider asked to be left alone until then.
+        public var throttledUntil: Date?
+        public var isLoading = false
+
+        public init() {}
+    }
+
+    public struct AzureKey: Hashable, Sendable {
+        public let period: JarvisUsagePeriod
+        public let groupBy: String
+
+        public init(period: JarvisUsagePeriod, groupBy: String) {
+            self.period = period
+            self.groupBy = groupBy
+        }
+    }
+
+    public private(set) var azure: [AzureKey: Slot<JarvisAzureUsage>] = [:]
+    public private(set) var github = Slot<JarvisUsagePart<JarvisGitHubUsage>>()
+    private var owner: ObjectIdentifier?
+    /// Counts account changes. A read that finishes under an older count is dropped on every path (value, failure and
+    /// cancellation), so a late answer for one account never lands on, or clears the loading state of, another.
+    private var ownerGeneration = 0
+
+    public init() {}
+
+    /// Forgets everything when the signed-in client is not the one the figures were read with.
+    public func adopt(_ client: JarvisUsageClient) {
+        let identity = ObjectIdentifier(client)
+        guard owner != identity else { return }
+        owner = identity
+        ownerGeneration += 1
+        azure = [:]
+        github = Slot()
+    }
+
+    /// What may be drawn for this client. Before the page has adopted it, or for another account's figures, nothing.
+    public func azureSlot(_ key: AzureKey, for client: JarvisUsageClient?) -> Slot<JarvisAzureUsage> {
+        guard let client, owner == ObjectIdentifier(client) else { return Slot() }
+        return azure[key] ?? Slot()
+    }
+
+    public func githubSlot(for client: JarvisUsageClient?) -> Slot<JarvisUsagePart<JarvisGitHubUsage>> {
+        guard let client, owner == ObjectIdentifier(client) else { return Slot() }
+        return github
+    }
+
+    /// While another grouping of the same period loads, the newest read of that period that still describes today
+    /// stays on screen, so the page does not blank. Never another period, and never a figure the day has moved past.
+    public func azureSlotOrSamePeriod(
+        _ key: AzureKey, for client: JarvisUsageClient?, now: Date
+    ) -> Slot<JarvisAzureUsage> {
+        let own = azureSlot(key, for: client)
+        guard own.value == nil, own.failure == nil, let client, owner == ObjectIdentifier(client) else { return own }
+        let neighbours = azure.filter { $0.key.period == key.period && $0.value.value?.isCurrent(now: now) == true }
+        return neighbours.values.max { ($0.receivedAt ?? .distantPast) < ($1.receivedAt ?? .distantPast) } ?? own
+    }
+
+    public func loadAzure(_ key: AzureKey, client: JarvisUsageClient, force: Bool, now: Date = Date()) async {
+        adopt(client)
+        let generation = ownerGeneration
+        var slot = azure[key] ?? Slot()
+        guard !slot.isLoading, Self.needsRead(slot, lifetime: JarvisUsageFreshness.azureLifetime, force: force, now: now)
+        else { return }
+        slot.isLoading = true
+        azure[key] = slot
+        let outcome: Result<JarvisAzureUsage, Error>
+        do {
+            outcome = .success(try await client.azure(period: key.period, groupBy: key.groupBy))
+        } catch {
+            outcome = .failure(error)
+        }
+        guard generation == ownerGeneration else { return }
+        // Start again from what is held now: another read may have landed while this one ran.
+        var current = azure[key] ?? Slot()
+        current.isLoading = false
+        switch outcome {
+        case .success(let fresh):
+            current.value = fresh.carryingLastGood(from: azure.values.compactMap(\.value))
+            current.receivedAt = Date()
+            current.failure = nil
+            current.throttledUntil = nil
+            current.failedAt = fresh.hasUnreadPart || fresh.hasStalePart ? Date() : nil
+        case .failure(let error) where error is CancellationError:
+            break
+        case .failure(let error):
+            current.failure = JarvisInsightsFailure(error)
+            current.failedAt = Date()
+            current.throttledUntil = JarvisUsageReadPolicy.throttledUntil(after: error, now: Date())
+        }
+        azure[key] = current
+    }
+
+    public func loadGitHub(client: JarvisUsageClient, force: Bool, now: Date = Date()) async {
+        adopt(client)
+        let generation = ownerGeneration
+        guard !github.isLoading,
+              Self.needsRead(github, lifetime: JarvisUsageFreshness.githubLifetime, force: force, now: now)
+        else { return }
+        github.isLoading = true
+        let outcome: Result<JarvisUsagePart<JarvisGitHubUsage>, Error>
+        do {
+            outcome = .success(try await client.github())
+        } catch {
+            outcome = .failure(error)
+        }
+        guard generation == ownerGeneration else { return }
+        github.isLoading = false
+        switch outcome {
+        case .success(let fresh):
+            github.value = fresh.carryingLastGood(github.value)
+            github.receivedAt = Date()
+            github.failure = nil
+            github.throttledUntil = nil
+            if case .unavailable = fresh { github.failedAt = Date() } else { github.failedAt = nil }
+        case .failure(let error) where error is CancellationError:
+            break
+        case .failure(let error):
+            github.failure = JarvisInsightsFailure(error)
+            github.failedAt = Date()
+            github.throttledUntil = JarvisUsageReadPolicy.throttledUntil(after: error, now: Date())
+        }
+    }
+
+    private static func needsRead<Value>(
+        _ slot: Slot<Value>, lifetime: TimeInterval, force: Bool, now: Date
+    ) -> Bool {
+        JarvisUsageReadPolicy.needsRead(
+            hasValue: slot.value != nil, receivedAt: slot.receivedAt, failedAt: slot.failedAt,
+            throttledUntil: slot.throttledUntil, lifetime: lifetime, force: force, now: now
+        )
+    }
+}

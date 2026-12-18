@@ -222,12 +222,23 @@ extension JarvisAzureUsage {
     /// (`candidates` are what this account already holds). The part keeps its own `fetchedAt`, so its age is told
     /// honestly, and is marked stale with the reason the new read failed. A part the server says is not connected is
     /// a real answer and is never replaced. The bill, the subscription and the budget are carried one by one.
+    /// When several held reads qualify, the newest one wins (never an arbitrary one), preferring the same grouping on a tie.
     public func carryingLastGood(from candidates: [JarvisAzureUsage]) -> JarvisAzureUsage {
-        let comparable = candidates.filter { $0.period == period && $0.timeZone == timeZone && $0.month == month }
+        let comparable = candidates.filter { $0.covers(sameWindowAs: self) }
         func held<Value>(_ part: (JarvisAzureUsage) -> JarvisUsagePart<Value>?, where usable: (JarvisAzureUsage) -> Bool = { _ in true })
             -> JarvisUsagePart<Value>?
         {
-            comparable.first { usable($0) && part($0)?.value != nil }.flatMap(part)
+            func readAt(_ candidate: JarvisAzureUsage) -> Date {
+                guard case .ok(_, let fetchedAt, _, _)? = part(candidate) else { return .distantPast }
+                return JarvisUsageDates.instant(fetchedAt) ?? .distantPast
+            }
+            return comparable
+                .filter { usable($0) && part($0)?.value != nil }
+                .max {
+                    let (left, right) = (readAt($0), readAt($1))
+                    return left == right ? ($0.groupBy != groupBy && $1.groupBy == groupBy) : left < right
+                }
+                .flatMap(part)
         }
         return JarvisAzureUsage(
             period: period, groupBy: groupBy, timeZone: timeZone, today: today,
@@ -239,6 +250,30 @@ extension JarvisAzureUsage {
 
     /// `2026-12` of the day the server answered on: a figure held from another month is a different figure.
     var month: String { String(today.prefix(7)) }
+
+    /// A held read describes the same window: same period, time zone and month, and for a period that rolls with the
+    /// day (today, 7d, 30d, 90d, all) the same day too, so a figure read yesterday never stands in for today's.
+    func covers(sameWindowAs other: JarvisAzureUsage) -> Bool {
+        guard period == other.period, timeZone == other.timeZone, month == other.month else { return false }
+        return !rollsWithTheDay || today == other.today
+    }
+
+    private var rollsWithTheDay: Bool {
+        guard let known = JarvisUsagePeriod(rawValue: period) else { return true }
+        return known != .currentMonth && known != .lastMonth
+    }
+
+    /// Whether this read still describes the window that is current at `now` in the server's time zone. A figure
+    /// that fails this is old news: a rolling period has moved on, or the month has changed.
+    public func isCurrent(now: Date) -> Bool {
+        guard let zone = TimeZone(identifier: timeZone) else { return false }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let parts = calendar.dateComponents([.year, .month, .day], from: now)
+        guard let year = parts.year, let monthNumber = parts.month, let day = parts.day else { return false }
+        let month = String(format: "%04d-%02d", year, monthNumber)
+        return rollsWithTheDay ? today == month + String(format: "-%02d", day) : self.month == month
+    }
 
     /// A part is held back by a provider failure. The page then waits before asking again.
     public var hasUnreadPart: Bool {

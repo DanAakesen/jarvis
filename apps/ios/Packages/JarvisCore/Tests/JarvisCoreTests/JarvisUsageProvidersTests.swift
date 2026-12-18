@@ -198,4 +198,216 @@ final class JarvisUsageProvidersTests: XCTestCase {
         )
         XCTAssertEqual(wait, now.addingTimeInterval(3600), "the wait is bounded to an hour")
         XCTAssertNil(JarvisUsageReadPolicy.throttledUntil(after: JarvisClientError.networkFailure, now: now))
-    }}
+    }
+
+    // MARK: Which held figure is carried, and when a read is current
+
+    func testTheNewestHeldFigureWinsWhateverTheOrderAndTheSameGroupingWinsATie() throws {
+        let older = try decode(azureJSON(bill: billJSON(total: 10, fetchedAt: "2026-12-13T08:00:00Z"),
+                                         budget: budgetJSON(spent: 10, fetchedAt: "2026-12-13T08:00:00Z")))
+        let newer = try decode(azureJSON(bill: billJSON(total: 20, fetchedAt: "2026-12-13T10:00:00Z"),
+                                         budget: budgetJSON(spent: 20, fetchedAt: "2026-12-13T10:00:00Z")))
+        let down = try decode(azureJSON())
+        for candidates in [[older, newer], [newer, older]] {
+            let held = down.carryingLastGood(from: candidates)
+            XCTAssertEqual(held.bill.value?.total, 20)
+            XCTAssertEqual(held.budget.value?.spent, 20)
+        }
+
+        // Same read time: the budget does not depend on the grouping, but the same grouping still wins the tie.
+        let tied = "2026-12-13T09:00:00Z"
+        let resource = try decode(azureJSON(group: "resource", budget: budgetJSON(spent: 5, fetchedAt: tied)))
+        let service = try decode(azureJSON(group: "service", budget: budgetJSON(spent: 6, fetchedAt: tied)))
+        for candidates in [[resource, service], [service, resource]] {
+            XCTAssertEqual(down.carryingLastGood(from: candidates).budget.value?.spent, 6)
+        }
+    }
+
+    func testARollingPeriodReadFromAnotherDayIsNotCarriedButAMonthReadFromTheSameMonthIs() throws {
+        let yesterday = try decode(azureJSON(
+            period: "30d", today: "2026-12-12", bill: billJSON(total: 90), budget: budgetJSON(spent: 90)
+        ))
+        let rolling = try decode(azureJSON(period: "30d", today: "2026-12-13")).carryingLastGood(from: [yesterday])
+        XCTAssertNil(rolling.bill.value, "a 30-day window that moved a day is another figure")
+        XCTAssertNil(rolling.budget.value)
+
+        let sameDay = try decode(azureJSON(period: "30d", today: "2026-12-12")).carryingLastGood(from: [yesterday])
+        XCTAssertEqual(sameDay.bill.value?.total, 90)
+
+        let monthRead = try decode(azureJSON(
+            period: "current_month", today: "2026-12-12", bill: billJSON(total: 80), budget: budgetJSON(spent: 80)
+        ))
+        let month = try decode(azureJSON(period: "current_month", today: "2026-12-13")).carryingLastGood(from: [monthRead])
+        XCTAssertEqual(month.bill.value?.total, 80)
+        XCTAssertEqual(month.budget.value?.spent, 80)
+    }
+
+    func testAReadIsCurrentOnlyForTheDayOrMonthItDescribesInTheServersTimeZone() throws {
+        let noon = try XCTUnwrap(JarvisUsageDates.instant("2026-12-13T11:00:00Z"))
+        let lateEvening = try XCTUnwrap(JarvisUsageDates.instant("2026-12-13T23:30:00Z"))
+        let rolling = try decode(azureJSON(period: "7d", today: "2026-12-13"))
+        let month = try decode(azureJSON(period: "current_month", today: "2026-12-01"))
+
+        XCTAssertTrue(rolling.isCurrent(now: noon))
+        XCTAssertFalse(rolling.isCurrent(now: lateEvening), "it is already the 14th in Copenhagen")
+        XCTAssertTrue(month.isCurrent(now: lateEvening), "a month read stays current all month")
+        XCTAssertFalse(month.isCurrent(now: noon.addingTimeInterval(20 * 24 * 3600)))
+    }
+
+    // MARK: The provider store drops a read that ends for another account
+
+    @MainActor
+    private func lateAzureRead(ending outcome: Result<HTTPResponse, Error>) async throws {
+        let store = JarvisProviderUsageStore()
+        let (accountA, gateA) = try makeGatedClient()
+        let (accountB, gateB) = try makeGatedClient()
+        let key = JarvisProviderUsageStore.AzureKey(period: .currentMonth, groupBy: "service")
+
+        XCTAssertNil(store.azureSlot(key, for: accountA).value, "nothing is shown before the page has adopted a client")
+        let first = startAzureRead(store, key, accountA)
+        try await waitForRead(on: gateA)
+        let second = startAzureRead(store, key, accountB)
+        try await waitForRead(on: gateB)
+        XCTAssertTrue(store.azureSlot(key, for: accountB).isLoading)
+        XCTAssertFalse(store.azureSlot(key, for: accountA).isLoading, "account A's figures are gone from the store")
+
+        await gateA.release(outcome)
+        await first.value
+        let whileBLoads = store.azureSlot(key, for: accountB)
+        XCTAssertTrue(whileBLoads.isLoading, "a late end for account A never clears the loading state of account B")
+        XCTAssertNil(whileBLoads.value)
+        XCTAssertNil(whileBLoads.failure)
+
+        await gateB.release(.success(HTTPResponse(statusCode: 200, body: Data(azureBody(total: 222).utf8))))
+        await second.value
+        let done = store.azureSlot(key, for: accountB)
+        XCTAssertFalse(done.isLoading)
+        XCTAssertEqual(done.value?.bill.value?.total, 222)
+        XCTAssertNil(store.azureSlot(key, for: accountA).value)
+    }
+
+    @MainActor
+    func testALateAzureAnswerForThePreviousAccountNeverLandsOnTheNewOne() async throws {
+        try await lateAzureRead(ending: .success(HTTPResponse(statusCode: 200, body: Data(azureBody(total: 111).utf8))))
+    }
+
+    @MainActor
+    func testALateAzureFailureOrCancellationForThePreviousAccountIsDropped() async throws {
+        try await lateAzureRead(ending: .success(HTTPResponse(statusCode: 500)))
+        try await lateAzureRead(ending: .failure(CancellationError()))
+    }
+
+    @MainActor
+    func testACancelledReadLeavesTheHeldFigureAndClearsLoading() async throws {
+        let store = JarvisProviderUsageStore()
+        let (account, gate) = try makeGatedClient()
+        let key = JarvisProviderUsageStore.AzureKey(period: .currentMonth, groupBy: "service")
+
+        let first = startAzureRead(store, key, account)
+        try await waitForRead(on: gate)
+        await gate.release(.success(HTTPResponse(statusCode: 200, body: Data(azureBody(total: 70).utf8))))
+        await first.value
+
+        let second = startAzureRead(store, key, account)
+        try await waitForRead(on: gate)
+        await gate.release(.failure(CancellationError()))
+        await second.value
+        let slot = store.azureSlot(key, for: account)
+        XCTAssertFalse(slot.isLoading)
+        XCTAssertNil(slot.failure, "a cancelled read is not a failure")
+        XCTAssertEqual(slot.value?.bill.value?.total, 70)
+    }
+
+    @MainActor
+    func testALateGitHubReadForThePreviousAccountNeverTouchesTheNewOne() async throws {
+        let store = JarvisProviderUsageStore()
+        let (accountA, gateA) = try makeGatedClient()
+        let (accountB, gateB) = try makeGatedClient()
+
+        let first = startGitHubRead(store, accountA)
+        try await waitForRead(on: gateA)
+        let second = startGitHubRead(store, accountB)
+        try await waitForRead(on: gateB)
+
+        await gateA.release(.success(HTTPResponse(statusCode: 500)))
+        await first.value
+        XCTAssertTrue(store.githubSlot(for: accountB).isLoading)
+        XCTAssertNil(store.githubSlot(for: accountB).failure)
+
+        await gateB.release(.success(HTTPResponse(
+            statusCode: 200, body: Data(#"{"status":"not_connected","reason":"No token."}"#.utf8)
+        )))
+        await second.value
+        let slot = store.githubSlot(for: accountB)
+        XCTAssertFalse(slot.isLoading)
+        XCTAssertEqual(slot.value, .notConnected(reason: "No token."))
+        XCTAssertNil(store.githubSlot(for: accountA).value)
+    }
+
+    private func azureBody(total: Double) -> String {
+        azureJSON(bill: billJSON(total: total))
+    }
+
+    private func makeGatedClient() throws -> (JarvisUsageClient, GatedTransport) {
+        let gate = GatedTransport()
+        let client = try JarvisClient(
+            configuration: JarvisClientConfiguration(
+                baseURL: URL(string: "https://api.example.invalid/api")!,
+                retryPolicy: RetryPolicy(maximumRetries: 0, delay: .zero, maximumDelay: .zero)
+            ),
+            transport: gate,
+            tokenStore: UsageTokenStore(),
+            accessTokenProvider: UsageTokenProvider()
+        )
+        return (JarvisUsageClient(client: client), gate)
+    }
+
+}
+
+
+private func waitForRead(on gate: GatedTransport) async throws {
+    for _ in 0..<20_000 {
+        if await gate.pending > 0 { return }
+        await Task.yield()
+    }
+    XCTFail("the read never reached the transport")
+}
+
+/// Free functions, so the reads that run in the background capture neither the test case nor anything else but the store.
+@MainActor
+private func startAzureRead(
+    _ store: JarvisProviderUsageStore, _ key: JarvisProviderUsageStore.AzureKey, _ client: JarvisUsageClient
+) -> Task<Void, Never> {
+    Task { await store.loadAzure(key, client: client, force: true) }
+}
+
+@MainActor
+private func startGitHubRead(_ store: JarvisProviderUsageStore, _ client: JarvisUsageClient) -> Task<Void, Never> {
+    Task { await store.loadGitHub(client: client, force: true) }
+}
+
+/// Holds each request until the test lets it end, so a read can finish after the account has changed.
+private actor GatedTransport: HTTPTransport {
+    private var waiting: [CheckedContinuation<HTTPResponse, Error>] = []
+    var pending: Int { waiting.count }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        try await withCheckedThrowingContinuation { waiting.append($0) }
+    }
+
+    func release(_ result: Result<HTTPResponse, Error>) {
+        guard !waiting.isEmpty else { return }
+        waiting.removeFirst().resume(with: result)
+    }
+}
+
+private actor UsageTokenStore: TokenStore {
+    func read() async throws -> String? { "token" }
+    func write(_ token: String) async throws {}
+    func delete() async throws {}
+}
+
+private actor UsageTokenProvider: AccessTokenProvider {
+    func currentToken(for request: HTTPRequest) async throws -> String { "token" }
+    func requestSignIn() async {}
+}

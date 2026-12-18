@@ -1094,6 +1094,7 @@ struct JarvisChatCostResultSheet: View {
                 case .azure:
                     JarvisAzureUsageTab(
                         store: providers,
+                        client: usageClient,
                         key: azureKey,
                         format: JarvisProviderUsageFormat(language: language, now: Date()),
                         onGroupBy: { azureGroupBy = $0 },

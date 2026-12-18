@@ -1,102 +1,6 @@
 import JarvisCore
 import SwiftUI
 
-/// What the Azure and GitHub tabs of Usage (#2300) have read, kept by the page so switching tabs does not read again.
-/// Each figure loads on its own, apart from the `/usage` report: a server without the routes shows that on these two
-/// tabs only, and Tasks and agents keeps working.
-///
-/// What is held belongs to one signed-in client: a different one empties the store, so a figure is never shown under
-/// another account. When a read cannot give the bill, the budget or the subscription, the last good one for the same
-/// period and grouping stays on screen with its own read time (`JarvisAzureUsage.carryingLastGood`). After a failure
-/// the page waits (`JarvisUsageReadPolicy`) instead of asking a throttled provider on every tab switch.
-@MainActor @Observable
-final class JarvisProviderUsageStore {
-    struct Slot<Value> {
-        var value: Value?
-        var receivedAt: Date?
-        /// The last read failed. With a value, that value is the one shown, marked as old.
-        var failure: JarvisInsightsFailure?
-        var failedAt: Date?
-        /// A provider asked to be left alone until then.
-        var throttledUntil: Date?
-        var isLoading = false
-    }
-
-    struct AzureKey: Hashable {
-        let period: JarvisUsagePeriod
-        let groupBy: String
-    }
-
-    var azure: [AzureKey: Slot<JarvisAzureUsage>] = [:]
-    var github = Slot<JarvisUsagePart<JarvisGitHubUsage>>()
-    private var owner: ObjectIdentifier?
-
-    /// Forgets everything when the signed-in client is not the one the figures were read with.
-    func adopt(_ client: JarvisUsageClient) {
-        let identity = ObjectIdentifier(client)
-        guard owner != identity else { return }
-        owner = identity
-        azure = [:]
-        github = Slot()
-    }
-
-    func loadAzure(_ key: AzureKey, client: JarvisUsageClient, force: Bool, now: Date = Date()) async {
-        adopt(client)
-        var slot = azure[key] ?? Slot()
-        guard !slot.isLoading, Self.needsRead(slot, lifetime: JarvisUsageFreshness.azureLifetime, force: force, now: now)
-        else { return }
-        slot.isLoading = true
-        azure[key] = slot
-        do {
-            let fresh = try await client.azure(period: key.period, groupBy: key.groupBy)
-            let held = azure.values.compactMap(\.value)
-            let usage = fresh.carryingLastGood(from: held)
-            slot.value = usage
-            slot.receivedAt = Date()
-            slot.failure = nil
-            slot.throttledUntil = nil
-            slot.failedAt = fresh.hasUnreadPart || fresh.hasStalePart ? Date() : nil
-        } catch is CancellationError {
-        } catch {
-            slot.failure = JarvisInsightsFailure(error)
-            slot.failedAt = Date()
-            slot.throttledUntil = JarvisUsageReadPolicy.throttledUntil(after: error, now: Date())
-        }
-        slot.isLoading = false
-        azure[key] = slot
-    }
-
-    func loadGitHub(client: JarvisUsageClient, force: Bool, now: Date = Date()) async {
-        adopt(client)
-        guard !github.isLoading,
-              Self.needsRead(github, lifetime: JarvisUsageFreshness.githubLifetime, force: force, now: now)
-        else { return }
-        github.isLoading = true
-        do {
-            let fresh = try await client.github()
-            github.value = fresh.carryingLastGood(github.value)
-            github.receivedAt = Date()
-            github.failure = nil
-            github.throttledUntil = nil
-            if case .unavailable = fresh { github.failedAt = Date() } else { github.failedAt = nil }
-        } catch is CancellationError {
-        } catch {
-            github.failure = JarvisInsightsFailure(error)
-            github.failedAt = Date()
-            github.throttledUntil = JarvisUsageReadPolicy.throttledUntil(after: error, now: Date())
-        }
-        github.isLoading = false
-    }
-
-    private static func needsRead<Value>(
-        _ slot: Slot<Value>, lifetime: TimeInterval, force: Bool, now: Date
-    ) -> Bool {
-        JarvisUsageReadPolicy.needsRead(
-            hasValue: slot.value != nil, receivedAt: slot.receivedAt, failedAt: slot.failedAt,
-            throttledUntil: slot.throttledUntil, lifetime: lifetime, force: force, now: now
-        )
-    }
-}
 /// Wording and number shapes shared by the Azure and GitHub tabs.
 struct JarvisProviderUsageFormat {
     let language: JarvisAppLanguage
@@ -274,6 +178,7 @@ struct JarvisUsageRefreshBanner: View {
 /// money went. Money is in the bill's own currency; nothing is converted.
 struct JarvisAzureUsageTab: View {
     let store: JarvisProviderUsageStore
+    let client: JarvisUsageClient?
     let key: JarvisProviderUsageStore.AzureKey
     let format: JarvisProviderUsageFormat
     let onGroupBy: (String) -> Void
@@ -281,10 +186,9 @@ struct JarvisAzureUsageTab: View {
     @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
-        // While another grouping of the same period loads, the bill and budget already read stay on screen.
-        let held = store.azure[key] ?? JarvisProviderUsageStore.Slot()
-        let slot = held.value != nil || held.failure != nil
-            ? held : (store.azure.first { $0.key.period == key.period && $0.value.value != nil }?.value ?? held)
+        // While another grouping of the same period loads, the bill and budget already read stay on screen, as long
+        // as they still describe today. Nothing is drawn before this client's figures are adopted.
+        let slot = store.azureSlotOrSamePeriod(key, for: client, now: format.now)
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if let usage = slot.value {
                 if let failure = slot.failure {
@@ -684,12 +588,13 @@ struct JarvisAzureGroupsPanel: View {
 /// requests per day and Actions minutes by runner.
 struct JarvisGitHubUsageSection: View {
     let store: JarvisProviderUsageStore
+    let client: JarvisUsageClient?
     let format: JarvisProviderUsageFormat
     let onRetry: () -> Void
     @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
-        let slot = store.github
+        let slot = store.githubSlot(for: client)
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if let part = slot.value {
                 if let failure = slot.failure {

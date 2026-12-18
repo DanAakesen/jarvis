@@ -257,6 +257,7 @@ struct JarvisUsageArea: View {
     private var azureBody: some View {
         JarvisAzureUsageTab(
             store: providers,
+            client: client,
             key: azureKey,
             format: providerFormat,
             onGroupBy: { azureGroupBy = $0 },
@@ -311,7 +312,7 @@ struct JarvisUsageArea: View {
     /// Every limit in one place: GitHub's, then Proactive's, then what the `/usage` report counted in the period.
     private var githubBody: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-            JarvisGitHubUsageSection(store: providers, format: providerFormat, onRetry: { reloadProviders() })
+            JarvisGitHubUsageSection(store: providers, client: client, format: providerFormat, onRetry: { reloadProviders() })
                 .jarvisTypeBoundary()
             if proactiveClient != nil {
                 proactiveLimitsPanel.jarvisTypeBoundary()
@@ -325,9 +326,9 @@ struct JarvisUsageArea: View {
     @ViewBuilder
     private var providerFreshness: some View {
         let fetchedAt = tab == .azure
-            ? providers.azure[azureKey]?.value.flatMap { Self.azureFetchedAt($0) }
-            : providers.github.value.flatMap { Self.partFetchedAt($0) }
-        let failed = tab == .azure ? providers.azure[azureKey]?.failure : providers.github.failure
+            ? providers.azureSlot(azureKey, for: client).value.flatMap { Self.azureFetchedAt($0) }
+            : providers.githubSlot(for: client).value.flatMap { Self.partFetchedAt($0) }
+        let failed = tab == .azure ? providers.azureSlot(azureKey, for: client).failure : providers.githubSlot(for: client).failure
         if let failed, failed != .unavailable {
             JarvisFreshness(
                 state: failed == .offline || failed == .timedOut ? .stale : .failed,
