@@ -2036,3 +2036,7 @@ export const mailDraftSchema: ZodType<MailDraft>;
 export const mailReceiptSchema: ZodType<MailReceipt>;
 export const mailDeletedSchema: ZodType<MailDeleted>;
 export const mailErrorSchema: ZodType<MailError>;
+export interface MailSendEvent { accountId: string; receipt: MailReceipt }
+export const mailSendEventSchema: ZodType<MailSendEvent>;
+export const mailQueuedSchema: ZodType<{receipts: MailReceipt[]}>;
+export const mailSendLookupSchema: ZodType<{receipt: MailReceipt | null}>;

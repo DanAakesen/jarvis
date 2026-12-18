@@ -63,3 +63,6 @@ export const mailReceiptSchema = z.strictObject({ sendId: id, status: z.enum(['q
 export const mailDeletedSchema = z.strictObject({ id, deleted: z.literal(true) });
 export const mailErrorSchema = z.strictObject({ error: z.string(), message: z.string(),
   retryAfterSeconds: z.int().nonnegative().optional(), outcomeUnknown: z.boolean().optional() });
+export const mailSendEventSchema = z.strictObject({ accountId: id, receipt: mailReceiptSchema });
+export const mailQueuedSchema = z.strictObject({ receipts: z.array(mailReceiptSchema) });
+export const mailSendLookupSchema = z.strictObject({ receipt: mailReceiptSchema.nullable() });
