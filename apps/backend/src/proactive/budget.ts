@@ -47,8 +47,8 @@ export function canRunWithinBudget(monthlyLimitDkk: number, estimatedSpendDkk: n
  * one comparison every admission path uses; a background-only wake is refused once today reaches the allowance, so the last
  * one admitted may overshoot it by one wake.
  */
-export function dayBudget(monthlyLimitDkk: number, totals: { readonly beforeDay: number; readonly day: number }, at: Date) {
-  const todayDkk = Number(totals.day.toFixed(4));
+export function dayBudget(monthlyLimitDkk: number, totals: { readonly beforeDay: number; readonly day: number; readonly reportedDay?: number }, at: Date) {
+  const todayDkk = Number((totals.reportedDay ?? totals.day).toFixed(4));
   const dailyAllowanceDkk = Math.max(0, Number(((monthlyLimitDkk - totals.beforeDay) / daysLeftInMonth(at)).toFixed(4)));
-  return { todayDkk, dailyAllowanceDkk, spent: todayDkk >= dailyAllowanceDkk };
+  return { todayDkk, dailyAllowanceDkk, spent: Number(totals.day.toFixed(4)) >= dailyAllowanceDkk };
 }

@@ -1776,6 +1776,32 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(await t.proactive.items.list('fewer', 8, t.now())).toEqual([]);
   });
 
+  it.each(['scheduled', 'event'])('reconciles an unverified %s wake once without displaying the reserve', async path => {
+    const t = setup({ start: path === 'scheduled' ? '2026-11-16T17:00:00Z' : '2026-11-16T10:00:00Z' });
+    await t.ready;
+    const run = t.gateway.runBrain;
+    vi.spyOn(t.gateway, 'runBrain').mockImplementation(async (...args) => ({
+      ...await run(...args), usage: { inputTokens: 100_000, cachedTokens: 0, outputTokens: 2_000, cacheUnknown: true },
+      costStatus: 'unverified', costDkk: 0, capAccountedDkk: 0.737,
+    }));
+    const record = vi.spyOn(t.proactive.spend, 'record');
+    if (path === 'scheduled') {
+      const claim = await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: t.now() });
+      await t.brain.runScheduled(claim!, signal());
+    } else {
+      await t.enqueue(failedReminder);
+      await t.tick();
+    }
+    expect(record).toHaveBeenCalledOnce();
+    const [entry] = record.mock.calls[0]!;
+    expect(entry).toMatchObject({ estimatedDkk: 0, capAccountedDkk: 0.737, inputTokens: 100_000, outputTokens: 2_000 });
+    await t.proactive.spend.record(entry);
+    expect(await t.proactive.spend.monthTotal('2026-11')).toBe(0.737);
+    expect(await t.proactive.spend.monthTotal('2026-11', 'reported')).toBe(0);
+    expect(await t.proactive.spend.dayTotals('2026-11', new Date('2026-11-16T00:00:00Z'))).toMatchObject({ day: 0.737, reportedDay: 0 });
+    expect((await t.brain.status()).day?.todayDkk).toBe(0);
+  });
+
   it('gives one wake every event that arrived, then settles them and writes the decision with its facts', async () => {
     const t = setup({ decide: async ({ run }) => {
       run.wrote.push('PI/Notes/Reminders.md');

@@ -253,7 +253,7 @@ export function createScreenFrameUsageStore(pool: sql.ConnectionPool): ScreenFra
           (imageOnly && outputTokens !== 0)) {
         throw new Error('Invalid image usage');
       }
-      if (!costs && !imageOnly) return;
+
       const transaction = new sql.Transaction(pool);
       try {
         await transaction.begin();
@@ -268,6 +268,7 @@ export function createScreenFrameUsageStore(pool: sql.ConnectionPool): ScreenFra
           .input('outputDkk', sql.Decimal(19, 8), costs?.outputDkk ?? null)
           .input('inputUsd', sql.Decimal(19, 8), costs?.inputUsd ?? null)
           .input('outputUsd', sql.Decimal(19, 8), costs?.outputUsd ?? null)
+          .input('imageOnly', sql.Bit, imageOnly ?? false)
           .input('costStatus', sql.NVarChar(16), costs ? 'estimated' : 'unverified')
           .query(`DECLARE @frameAt datetime2(7), @lockResource nvarchar(255), @lock_result int;
             SELECT @frameAt = at FROM dbo.usage WITH (READCOMMITTEDLOCK)
@@ -281,17 +282,21 @@ export function createScreenFrameUsageStore(pool: sql.ConnectionPool): ScreenFra
             IF EXISTS (SELECT 1 FROM dbo.usage WITH (UPDLOCK, HOLDLOCK)
               WHERE jarvis_session_id = @sessionId AND source = N'jarvis_model'
                 AND metric = N'input_tokens' AND source_event_id = @eventId AND cost_status = N'unverified')
+              -- An output row marks a completed observation, including zero output. Do not rewrite it on replay.
+              AND NOT EXISTS (SELECT 1 FROM dbo.usage WITH (UPDLOCK, HOLDLOCK)
+                WHERE jarvis_session_id = @sessionId AND source = N'jarvis_model'
+                  AND metric = N'output_tokens' AND source_event_id = @eventId)
             BEGIN
               UPDATE dbo.usage SET quantity = @inputTokens, cost_dkk = COALESCE(@inputDkk, cost_dkk),
                 cost_usd = COALESCE(@inputUsd, cost_usd), cost_status = @costStatus, role = @role
               WHERE jarvis_session_id = @sessionId AND source = N'jarvis_model'
                 AND metric = N'input_tokens' AND source_event_id = @eventId;
-              IF @costStatus = N'estimated'
+              IF @imageOnly = 0 OR @costStatus = N'estimated'
               INSERT INTO dbo.usage
                 (jarvis_session_id, source, metric, quantity, cost_dkk, cost_usd,
                   cost_status, role, model, source_event_id, at)
               VALUES (@sessionId, N'jarvis_model', N'output_tokens', @outputTokens, @outputDkk,
-                @outputUsd, N'estimated', @role, @model, @eventId, @frameAt);
+                @outputUsd, @costStatus, @role, @model, @eventId, @frameAt);
             END;`);
         await transaction.commit();
       } catch {

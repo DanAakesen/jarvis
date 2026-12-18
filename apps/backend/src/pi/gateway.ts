@@ -192,6 +192,9 @@ export interface PiBrainRunResult {
   readonly text: string;
   readonly usage: PiUsage;
   readonly costDkk: number;
+  /** Only for budget admission. An unverified turn has no reportable cost. */
+  readonly capAccountedDkk: number;
+  readonly costStatus: 'verified' | 'unverified';
   /** True when the provider never reported usage and the cost is the conservative estimate. */
   readonly estimated: boolean;
   readonly outcome: PiTurnRecord['outcome'];
@@ -1965,6 +1968,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     if (!rehearsal) reportRuntime('chat', outcome, 'brain');
     return {
       ok: outcome === 'ok', text: text.trim(), usage: billed ?? { inputTokens: 0, cachedTokens: 0, outputTokens: 0 }, costDkk,
+      capAccountedDkk: verifiedCost ?? (billed ? conservativeUnverifiedPiCapDkk(billed) : 0),
+      costStatus: costVerified ? 'verified' : 'unverified',
       estimated: usage === undefined && billed !== undefined, outcome, firstTextMs, totalMs, toolResults, run, rounds,
       ...(failure ? { error: failure } : {}),
     };

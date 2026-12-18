@@ -185,6 +185,16 @@ describe('PI gateway', () => {
     });
   });
 
+  it('carries the unpriced brain turn reserve separately from reported spend', async () => {
+    const { gateway, store, usage } = setup([() => sse(delta('Done.'), frame({
+      type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 100_000, output_tokens: 2_000 } },
+    }))]);
+    const result = await gateway.runBrain({ runId: 'unknown-split', body: 'fixture' }, new AbortController().signal);
+    expect(result).toMatchObject({ costStatus: 'unverified', costDkk: 0, capAccountedDkk: 0.737 });
+    expect(store.turns).toMatchObject([{ kind: 'brain', costStatus: 'unverified', costDkk: 0 }]);
+    expect(usage).toMatchObject([{ pricingUnverified: true }]);
+  });
+
   it('hands the agent a live turn reference during the turn and ends it with the turn', async () => {
     const { run, registry, calls } = setup([() => sse(delta('x'), completed(1, 0, 1))]);
     await run('hi');
