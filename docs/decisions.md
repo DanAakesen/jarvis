@@ -21,6 +21,18 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-18 · Separate Azure billing from usage estimates ([#2618](https://github.com/DanAakesen/jarvis/pull/2618))
+
+Use month-to-date Azure ActualCost for `rg-jarvis` as the default bill. Label the subscription separately. Share cached reads with the morning report and retain the current bill when a comparison, budget or breakdown fails. Mark older figures as stale.
+
+Count cached input once. When Terra cache details are missing, retain observed token quantities and mark the estimate unverified. Reserve budget capacity separately so an unpriced turn cannot bypass the cap or inflate displayed spending. Leave historical records unchanged.
+
+### 2026-12-18 · Keep spoken commands tied to their originating workspace ([#2616](https://github.com/DanAakesen/jarvis/pull/2616))
+
+Jev and PI act on the owner's final transcript and the authenticated workspace that sent it. Use the live snapshot to identify open visuals. An archived result or an ambiguous focus cannot identify the current window. When a device disconnects before acknowledging a command, another device's refusal cannot prove that nothing happened.
+
+Keep audio playback independent of transcript storage. Give a direct reply up to 1.5 seconds to wait for its question before writing it. Drain pending writes before ending the session. A later transcript can still appear after the reply in saved history, even though PI receives the question first in the active conversation.
+
 ### 2026-12-18 · Let Voice control the current screen and keep PI responsible for saves ([#2613](https://github.com/DanAakesen/jarvis/pull/2613))
 
 Bind navigation, selection, filtering and draft edits to the foreground device, session and view. Ordinary turns need no extra Decision call. Use one Windows execution per utterance, even when Realtime resumes. A save needs the reviewed draft and evidence that PI changed the right record and field. A request identifies an attempted change. Only the tool can confirm what it stored. If a response is lost, keep the text and the uncertain outcome to prevent a duplicate. A known failure before sending allows retry. Calendar cleanup checks the current address generation before each change.
