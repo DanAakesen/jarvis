@@ -8,7 +8,7 @@ import { PiAreaError, type PiAreaStore } from '../area.js';
 import type { PiProactiveEvidence, PiStore } from '../store.js';
 import type { PiBrainRun } from '../turns.js';
 import {
-  WatchError, appendTrailLine, composeWatch, parseWatch, watchFileName, withNextLook, type ParsedWatch,
+  WatchError, appendTrailLine, composeWatch, parseWatch, rankingExcerpt, watchFileName, withNextLook, type ParsedWatch,
 } from './note.js';
 
 const readConcurrency = 5;
@@ -223,7 +223,7 @@ export function createWatches(options: {
       }));
       // Keep operational text bounded independently of the size of the Vault, reserving room for questions.
       const boundedPriorities = Array.from(priorities).slice(0, MAX_RANKING_PRIORITIES).join('');
-      const standing = [...open.values()].map(w => w.excerpt).sort();
+      const standing = [...open.values()].map(rankingExcerpt).sort();
       const payload = { priorities: boundedPriorities, questions, standing };
       while (JSON.stringify(payload).length > MAX_RANKING_PAYLOAD && standing.length) standing.pop();
       while (JSON.stringify(payload).length > MAX_RANKING_PAYLOAD && questions.length) questions.pop();

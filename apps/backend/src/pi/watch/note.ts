@@ -89,6 +89,21 @@ export function appendTrailLine(content: string, line: string, at: Date): string
   return withNextLook(grown, next);
 }
 
+/** Only owner changes affect ranking. Keep the latest correction ahead of the original
+ * context within the same excerpt budget, without dates or routine look results. */
+export function rankingExcerpt(watch: ParsedWatch): string {
+  let inTrail = false;
+  let correction: string | undefined;
+  for (const line of watch.body.split(/\r?\n/u)) {
+    if (/^##[ \t]+/u.test(line)) inTrail = /^##[ \t]+trail[ \t]*$/iu.test(line);
+    if (!inTrail) continue;
+    const change = /^- \d{1,2} \S+ \d{2}:\d{2}: changed: (.+)$/u.exec(line);
+    if (change) correction = change[1];
+  }
+  if (!correction) return watch.excerpt;
+  return Array.from(`Latest change: ${correction} | Original: ${watch.excerpt}`).slice(0, 280).join('');
+}
+
 export function parseWatch(path: string, content: string): ParsedWatch {
   const name = path.split('/').at(-1)!.replace(/\.md$/u, '');
   const title = /^#[ \t]+(.+?)[ \t]*$/mu.exec(content)?.[1] ?? name;

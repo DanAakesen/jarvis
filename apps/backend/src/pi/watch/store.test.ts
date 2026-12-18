@@ -9,6 +9,8 @@ import { createPicture, picturePath } from './picture.js';
 import { withWakeReadEvidence } from '../brain/read-evidence.js';
 import type { PiBrainRun } from '../turns.js';
 import { createMemoryProactiveStore } from '../../proactive/store.js';
+import { arrive, createFakeScorer, memoryQueue } from '../../proactive/events/priority/priority.testkit.js';
+import { createPriorityService } from '../../proactive/events/priority/service.js';
 import { createMemoryPiSituationStore, createPiSituationService } from '../situation.js';
 import type { ProactiveEventInput, QueuedEvent } from '../../proactive/events/types.js';
 import { createWatches } from './store.js';
@@ -38,7 +40,29 @@ describe('standing watches in the vault', () => {
     expect(await reborn.nextDueAt(signal)).toEqual(new Date(t.clock.t.getTime() + hours(1)));
   });
 
-  it('invalidates ranking on a visible standing watch edit but ignores its trail and next deadline', async () => {
+  it('rescores a saved owner correction once and ignores subsequent looks and deadline changes', async () => {
+    const t = setup();
+    const queue = memoryQueue();
+    const scorer = createFakeScorer();
+    const store = createMemoryProactiveStore();
+    const service = createPriorityService({
+      queue, scorer, policies: store.priorities, spend: store.spend,
+      context: s => t.watches.ranking('P0', s),
+    });
+    const screen = () => service.screen({ now: t.clock.t, limit: 10, signal, budgetDkk: 100, turnsAvailable: async () => true });
+    await t.watches.create({ title: 'Build', text: 'Track beta releases' }, signal);
+    await arrive(queue, t.clock.t, 'todos', 'item.changed');
+    expect(await screen()).toMatchObject({ scoredByModel: 1 });
+    await t.watches.update({ name: 'Build', change: 'Track stable releases only' }, signal);
+    expect(await screen()).toMatchObject({ scoredByModel: 1 });
+    expect(scorer.calls[1]?.context).toContain('Track stable releases only');
+    await t.watches.look({ name: 'Build', result: 'changed: unrelated', nextLook: new Date(t.clock.t.getTime() + hours(1)) }, t.run(), signal);
+    expect(await screen()).toMatchObject({ scoredByModel: 0 });
+    expect(scorer.calls).toHaveLength(2);
+    expect((await t.make().ranking('P0', signal)).text).toBe(scorer.calls[1]?.context);
+  });
+
+  it('invalidates ranking on a visible standing watch edit but ignores routine looks and the next deadline', async () => {
     const t = setup();
     await t.watches.create({ title: 'Build', text: 'Check the release' }, signal);
     const ranking = () => t.watches.ranking('P0', signal);
