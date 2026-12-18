@@ -226,19 +226,16 @@ export function buildNotesCases(fixtures: NotesFixtures): Readonly<Record<string
     ],
     proactive_preferences: [
       { label: 'explains what can be changed', arguments: { operation: 'help' } },
-      { label: 'reads the current preferences', arguments: { operation: 'read' } },
+      {
+        label: 'reads the current preferences', arguments: { operation: 'read' },
+        check: (result) => { expect(record(result)).not.toHaveProperty('eventPriority'); },
+      },
       { label: 'pauses suggestions', arguments: { operation: 'update', paused: true }, check: (result) => { expect(record(result)).toMatchObject({ saved: true, paused: true }); } },
       { label: 'resumes suggestions', arguments: { operation: 'update', paused: false }, check: (result) => { expect(record(result)).toMatchObject({ saved: true, paused: false }); } },
       { label: 'turns one category off', arguments: { operation: 'update', categories: { news: false } }, check: (result) => { expect(record(result)).toMatchObject({ saved: true }); } },
       { label: 'turns it on again', arguments: { operation: 'update', categories: { news: true } } },
       { label: 'limits suggestions to work', arguments: { operation: 'update', suggestionScope: 'work' } },
       { label: 'allows suggestions about everything again', arguments: { operation: 'update', suggestionScope: 'all' } },
-      {
-        label: 'changes how events are prioritised when Dan asks',
-        ownerMessage: 'Let events about my travel matter more',
-        arguments: { operation: 'update', eventPriority: { text: 'Travel bookings and changes to them matter most. Everything else matters little.' } },
-        check: (result) => { expect(record(result)).toMatchObject({ saved: true, eventPriority: { text: expect.stringContaining('Travel bookings') } }); },
-      },
     ],
     proactive_item_feedback: [
       {

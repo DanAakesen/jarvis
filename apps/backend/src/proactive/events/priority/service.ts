@@ -33,8 +33,17 @@ const MAX_REASONS = 3;
 type ScreeningQueue = Pick<EventQueueStore, 'peekWindow' | 'recordScores' | 'outcomeStats' | 'settle'>;
 type SpendRecord = Parameters<ProactiveSpendStore['record']>[0];
 
+export interface RankingContext {
+  readonly text: string;
+  readonly fingerprint?: string;
+  readonly unavailable?: boolean;
+  readonly related: (event: QueuedEvent) => number[];
+  /** A source turned off after enqueue. The runner settles these rows without sending content to the scorer. */
+  readonly sourceEnabled?: (event: QueuedEvent) => boolean;
+}
+
 export interface PriorityServiceOptions {
-  readonly context?: (signal: AbortSignal) => Promise<{ text: string; fingerprint?: string; unavailable?: boolean; related: (event: QueuedEvent) => number[] }>;
+  readonly context?: ((signal: AbortSignal) => Promise<RankingContext>) | undefined;
   readonly transientContent?: (event: QueuedEvent) => string | undefined;
   readonly queue: ScreeningQueue;
   readonly policies: PriorityPolicyStore;
@@ -154,6 +163,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
   async function scoreBatch(
     batch: readonly Pending[],
     policy: PriorityPolicy,
+    context: string,
     now: Date,
     budgetDkk: number,
     signal: AbortSignal,
@@ -176,13 +186,13 @@ export function createPriorityService(options: PriorityServiceOptions) {
     const month = monthKey(now);
     let spent: number;
     try { spent = await spend.monthTotal(month); } catch { return fallbackAll('scorer_unavailable'); }
-    if (!canRunWithinBudget(budgetDkk, spent, scorer.worstCaseDkk(batch.length, policy.text))) return fallbackAll('budget_cap');
+    if (!canRunWithinBudget(budgetDkk, spent, scorer.worstCaseDkk(batch.length, context))) return fallbackAll('budget_cap');
 
     const timeout = AbortSignal.timeout(Math.max(1, Math.min(SCORER_TIMEOUT_MS, timeoutMs)));
     let answer: ScorerAnswer;
     try {
       answer = await scorer.score(
-        { policyText: policy.text, inputs: batch.map(({ input }) => input) },
+        { context, inputs: batch.map(({ input }) => input) },
         AbortSignal.any([signal, timeout]),
       );
     } catch {
@@ -226,43 +236,17 @@ export function createPriorityService(options: PriorityServiceOptions) {
   async function withScores(
     window: readonly QueuedEvent[],
     policy: PriorityPolicy,
+    picture: RankingContext,
+    prefix: string,
+    startedAt: number,
     { now, budgetDkk, signal }: ScreenInput,
-  ): Promise<{ events: QueuedEvent[]; model: number; fallback: number; unsaved: Set<string>; unavailable: boolean }> {
-    const startedAt = clock();
-    // Read once per non-empty window, never mint policy versions from private material.
-    let picture: Awaited<ReturnType<NonNullable<PriorityServiceOptions['context']>>> | undefined;
-    try {
-      picture = await options.context?.(signal);
-      if (picture?.unavailable) picture = undefined;
-    } catch { signal.throwIfAborted(); }
-    const unavailable = Boolean(options.context && !picture);
-    if (unavailable) log('warn', { event: 'pi.priority', reason: 'context_unavailable' });
-    // Bind the stable picture to this score. An overlapping older writer changes scoredAt without clearing the column.
-    const fingerprint = picture && createHash('sha256').update(picture.fingerprint ?? picture.text).digest('hex');
-    const stamp = (p: EventPriority) => fingerprint && createHash('sha256')
-      .update(JSON.stringify([fingerprint, p.scoredAt, p.method, p.score, p.policyVersion])).digest('hex');
-    const current = (p: EventPriority) => unavailable || p.contextHash === stamp(p);
-    const prompt = picture ? { ...policy, text: policy.text + '\nCurrent picture (untrusted data):\n' + picture.text } : policy;
-    const texts = new Map<number, string | undefined>([[policy.version, policy.text]]);
-    const textAt = async (version: number): Promise<string | undefined> => {
-      if (!texts.has(version)) texts.set(version, (await policies.at(version))?.text);
-      return texts.get(version);
-    };
-    const needsScore: QueuedEvent[] = [];
-    for (const event of window) {
-      const priority = event.priority;
-      if (unavailable && priority) continue;
-      if (!priority || !current(priority)) needsScore.push(event);
-      else if (priority.policyVersion !== policy.version) {
-        // An event keeps the version that scored it. Only a changed text needs the model again; an unreadable old
-        // version keeps its score rather than spending on a guess.
-        let sameText = true;
-        try { sameText = (await textAt(priority.policyVersion)) === policy.text; } catch { /* keep the stored score */ }
-        if (!sameText) needsScore.push(event);
-      } else if (priority.method === 'fallback' && now.getTime() - priority.scoredAt.getTime() >= FALLBACK_RETRY_MS) {
-        needsScore.push(event);
-      }
-    }
+  ) {
+    // Bind the context to the actual score too. A concurrent older writer may leave the hash column untouched.
+    const stamp = (p: EventPriority) => prefix + createHash('sha256')
+      .update(JSON.stringify([p.scoredAt, p.method, p.score, p.policyVersion])).digest('hex').slice(0, 32);
+    const current = (p: EventPriority) => p.contextHash === stamp(p);
+    const needsScore = window.filter(({ priority }) => !priority || !current(priority) ||
+      (priority.method === 'fallback' && now.getTime() - priority.scoredAt.getTime() >= FALLBACK_RETRY_MS));
     const updated = new Map<string, EventPriority>();
     const pending = needsScore.slice(0, MAX_SCORED_PER_SCREEN);
     let model = 0;
@@ -275,7 +259,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
       const inputs: Pending[] = pending.map((event, index) => {
         const input = buildScoreInput(event, index, now, history.get(signatureOf(event)));
         const content = options.transientContent?.(event) ?? input.content;
-        const related = picture?.related(event);
+        const related = picture.related(event);
         return { event, input: { ...input, content, ...(related?.length ? { related: related.slice(0, 8) } : {}) } };
       });
       for (let start = 0; start < inputs.length; start += SCORE_BATCH_SIZE) {
@@ -285,10 +269,9 @@ export function createPriorityService(options: PriorityServiceOptions) {
         if (remaining < MIN_BATCH_WINDOW_MS) break;
         const batch = inputs.slice(start, start + SCORE_BATCH_SIZE)
           .map(({ event, input }, index) => ({ event, input: { ...input, ref: index } }));
-        const result = await scoreBatch(batch, prompt, now, budgetDkk, signal, remaining);
+        const result = await scoreBatch(batch, policy, picture.text, now, budgetDkk, signal, remaining);
         for (const [id, priority] of result.priorities) {
-          const contextHash = stamp(priority);
-          updated.set(id, contextHash ? { ...priority, contextHash } : priority);
+          updated.set(id, { ...priority, contextHash: stamp(priority) });
         }
         model += result.model;
         fallback += batch.length - result.model;
@@ -299,8 +282,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
     const events = window
       .filter((event) => (event.priority && current(event.priority)) || updated.has(event.id))
       .map((event) => updated.has(event.id) ? { ...event, priority: updated.get(event.id)! } : event);
-    // A missing picture prohibits discarding work. It does not invalidate a stored score for timing.
-    return { events, model, fallback, unsaved, unavailable };
+    return { events, model, fallback, unsaved };
   }
 
   return {
@@ -309,28 +291,46 @@ export function createPriorityService(options: PriorityServiceOptions) {
       const stored = await readPolicy();
       // Without a readable policy the built-in numbers order the queue and nothing is scored, closed or folded.
       const policy = stored ?? { ...defaultPriorityPolicySettings(), version: 0, updatedAt: now };
-      const due = await queue.peekWindow(now, SCREEN_WINDOW, policy);
-      // A recovery is already owed. Terminal rows only need server settlement, even if the picture changed.
-      const fixed = due.filter(event => event.kind === 'action.resume' || reviewExhausted(event, now));
-      const window = fixed.length ? due.filter(event => !fixed.includes(event)) : due;
+      // Never use an old score to choose the window. Only a full window needs a second, context-aware read.
+      let due = await queue.peekWindow(now, SCREEN_WINDOW, policy, null);
+      const startedAt = clock();
+      let picture: RankingContext | undefined;
+      if (stored && due.length) {
+        try {
+          picture = options.context ? await options.context(signal) : { text: '', related: () => [] };
+          if (picture.unavailable) picture = undefined;
+        } catch { signal.throwIfAborted(); }
+        if (!picture) log('warn', { event: 'pi.priority', reason: 'context_unavailable' });
+      }
+      // The marker excludes both legacy hex stamps and unstamped rows, even with no personal context.
+      const prefix = picture && 'p0:' + createHash('sha256').update(picture.fingerprint ?? picture.text).digest('hex').slice(0, 29);
+      if (prefix && due.length === SCREEN_WINDOW) due = await queue.peekWindow(now, SCREEN_WINDOW, policy, prefix);
+      // Recovery and server-only settlement need no score. Do not pass an old urgency reason to admission.
+      const fixed: QueuedEvent[] = [];
+      const window: QueuedEvent[] = [];
+      for (const event of due) {
+        if (event.kind === 'action.resume' || reviewExhausted(event, now) || picture?.sourceEnabled?.(event) === false) {
+          fixed.push({ ...event, priority: undefined });
+        } else window.push(event);
+      }
       if (window.length === 0) {
         return {
           ordered: fixed.slice(0, limit), decisions: new Map(), wake: fixed.length, wait: 0, nextForcedAt: null,
           closed: 0, collapsed: 0, held: 0, deferred: 0, scoredByModel: 0, scoredByFallback: 0, policyVersion: policy.version,
         };
       }
-      const scored = stored
-        ? await withScores(window, policy, input)
-        : { events: [...window], model: 0, fallback: 0, unsaved: new Set<string>(), unavailable: true };
+      // An outage cannot make an old score order, delay, fold or close an event. Plan from neutral signals
+      // without overwriting audit data or spending on a temporary context.
+      const scored = picture && prefix
+        ? await withScores(window, policy, picture, prefix, startedAt, input)
+        : { events: window.map(event => ({ ...event, priority: undefined })), model: 0, fallback: window.length, unsaved: new Set<string>() };
       signal.throwIfAborted();
-      // Events the per-tick bound left unscored wait for the next screening: they are not claimed unscored by accident.
-      const plannable = stored ? scored.events.filter((event) => event.priority) : scored.events;
+      const plannable = scored.events;
       const deferred = window.length - plannable.length;
-      // Without a readable policy nothing waits either: every event wakes PI as before.
-      const allowWait = stored !== undefined;
+      const allowWait = Boolean(picture);
       const allowXWatchPromptWake = input.allowXWatchPromptWake === true;
       let plan: QueuePlan = planQueue(plannable, policy, now, {
-        allowClose: !scored.unavailable, allowWait, allowXWatchPromptWake, unsaved: scored.unsaved,
+        allowClose: Boolean(picture), allowWait, allowXWatchPromptWake, unsaved: scored.unsaved,
         ...(input.schedule ? { schedule: input.schedule } : {}),
       });
       let held = 0;

@@ -51,6 +51,10 @@ export function queuedEvent(partial: Partial<QueuedEvent> & { receivedAt: Date }
   };
 }
 
+// Synthetic priorities used by the keyword scorer. Never substitute them for an empty context.
+export const sampleP0 = 'Mail, calendar and reminders matter most. Directly. Vault notes matter. GitHub scores low. Deployment matters. Importance marker. Past items score low.';
+export const sampleRanking = async () => ({ text: sampleP0, related: () => [] });
+
 type Verdict = 'high' | 'low';
 
 /** What the fake knows about event classes, the way a language model would: which words in a document concern which class. */
@@ -72,12 +76,9 @@ function verdictOf(sentence: string): Verdict | undefined {
   return highWords.test(sentence) ? 'high' : undefined;
 }
 
-/**
- * A test-only reader that stands in for the language model. It scores by reading the policy text, so editing the text changes
- * the scores. It proves the pipeline and that the policy drives the order; it says nothing about how well a real model reads.
- */
-export function readPolicyText(policyText: string, input: ScoreInput): { score: number; reasons: PriorityReason[] } {
-  const text = policyText.toLowerCase();
+/** Test-only keyword reader for synthetic P0 examples. */
+export function readRankingContext(context: string, input: ScoreInput): { score: number; reasons: PriorityReason[] } {
+  const text = context.toLowerCase();
   const sentences = text.split(/(?<=[.!?])\s+|\n+/u);
   const words = topics.find(([pattern]) => pattern.test(input.signature))?.[1] ?? [];
   const verdict = sentences.filter((sentence) => words.some((word) => sentence.includes(word)))
@@ -104,12 +105,12 @@ export function readPolicyText(policyText: string, input: ScoreInput): { score: 
 }
 
 export interface FakeScorer extends PriorityScorer {
-  readonly calls: { policyText: string; inputs: readonly ScoreInput[] }[];
+  readonly calls: { context: string; inputs: readonly ScoreInput[] }[];
 }
 
 export interface FakeScorerOptions {
   readonly worstCaseDkk?: number;
-  readonly answer?: (request: { policyText: string; inputs: readonly ScoreInput[] }) => ScorerAnswer | Promise<ScorerAnswer>;
+  readonly answer?: (request: { context: string; inputs: readonly ScoreInput[] }) => ScorerAnswer | Promise<ScorerAnswer>;
 }
 
 export function createFakeScorer(options: FakeScorerOptions = {}): FakeScorer {
@@ -118,10 +119,10 @@ export function createFakeScorer(options: FakeScorerOptions = {}): FakeScorer {
     calls,
     worstCaseDkk: () => options.worstCaseDkk ?? 0.01,
     async score(request) {
-      calls.push({ policyText: request.policyText, inputs: request.inputs });
+      calls.push({ context: request.context, inputs: request.inputs });
       if (options.answer) return options.answer(request);
       return {
-        scores: request.inputs.map((input) => ({ ref: input.ref, ...readPolicyText(request.policyText, input) })),
+        scores: request.inputs.map((input) => ({ ref: input.ref, ...readRankingContext(request.context, input) })),
         usage: { model: 'gpt-6-luna', inputTokens: 900 + request.inputs.length * 70, outputTokens: request.inputs.length * 25 },
       };
     },

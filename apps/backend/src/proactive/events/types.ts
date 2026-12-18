@@ -184,7 +184,7 @@ export interface QueuedEvent {
   materialHash?: string | null;
   notBeforeAt?: Date | null;
   signals?: EventSignals | undefined;
-  /** Set once the event is scored against the owner's priorities policy. */
+  /** Set once the event is scored by the priority screen. */
   priority?: EventPriority | undefined;
   /** How many similar events were folded into this one instead of waking the brain separately. */
   collapsedCount?: number | undefined;

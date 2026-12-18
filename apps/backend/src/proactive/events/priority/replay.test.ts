@@ -4,14 +4,13 @@ import { createMemoryProactiveStore } from '../../store.js';
 import { monthKey } from '../../time.js';
 import { backgroundOutreachReceipt, type EventQueueStore } from '../event-queue.js';
 import { explainEvents, type DecisionState } from './explain.js';
-import { DEFAULT_PRIORITY_POLICY_TEXT } from './policy.js';
-import { arrive, createFakeScorer, memoryQueue, minutesAfter, minutesBefore, NOW } from './priority.testkit.js';
+import { arrive, createFakeScorer, memoryQueue, minutesAfter, minutesBefore, NOW, sampleP0 } from './priority.testkit.js';
 import { createPriorityService } from './service.js';
 
 /**
  * Replays one invented morning through the real queue, scoring service, planner and claim path, with a keyword reader standing
- * in for the language model. It proves the pipeline and that the policy text drives the order and what is closed. It cannot
- * show how well a real model reads a policy.
+ * in for the language model. It proves the pipeline and that the P0 note drives the order and what is closed. It cannot
+ * show how well a real model reads a note.
  */
 
 const LEASE_MS = 6 * 60_000;
@@ -19,7 +18,7 @@ const signal = () => new AbortController().signal;
 const turnsAvailable = async () => true;
 const screenInput = (limit: number) => ({ now: NOW, limit, budgetDkk: 100, signal: signal(), turnsAvailable });
 
-const EDITED_POLICY_TEXT = [
+const EDITED_P0 = [
   'What matters to the owner, most important first.',
   '1. GitHub activity matters most. Pushes, workflow runs and issues must reach the owner first.',
   '2. Mail and calendar changes rarely matter.',
@@ -27,11 +26,11 @@ const EDITED_POLICY_TEXT = [
   'Everything else scores low.',
 ].join('\n');
 
-async function morning() {
+async function morning(text = sampleP0) {
   const queue = memoryQueue();
   const store = createMemoryProactiveStore();
   const scorer = createFakeScorer();
-  const service = createPriorityService({ queue, policies: store.priorities, scorer, spend: store.spend });
+  const service = createPriorityService({ queue, policies: store.priorities, scorer, spend: store.spend, context: async () => ({ text, related: () => [] }) });
   const ids = {
     github: [] as string[], alert: '', mails: [] as string[], calendar: '', note: '', past: [] as string[], todos: [] as string[],
   };
@@ -85,7 +84,7 @@ async function states(world: World): Promise<Record<DecisionState, number>> {
 }
 
 describe('replay of an invented morning', () => {
-  it('serves the morning in one turn under the default policy, and reorders and takes more turns once the policy is edited, without closing what concerns the owner', async () => {
+  it('serves the morning in one turn with one P0 note, and reorders and takes more turns once the note is edited, without closing what concerns the owner', async () => {
     const world = await morning();
     const { ids, scorer } = world;
 
@@ -111,10 +110,7 @@ describe('replay of an invented morning', () => {
     expect(await arrivalOrderTurns((await morning()).queue)).toHaveLength(4);
 
     // The same morning after the owner rewrites the document: another order and more turns.
-    const edited = await morning();
-    expect((await edited.store.priorities.current()).text).toBe(DEFAULT_PRIORITY_POLICY_TEXT);
-    await edited.store.priorities.update({ text: EDITED_POLICY_TEXT }, 1, NOW);
-
+    const edited = await morning(EDITED_P0);
     const editedTurns = await wakeUntilEmpty(edited);
 
     // The edited document scores notes and GitHub alike, so the owner class leads the tie and GitHub fills the turn.
@@ -125,7 +121,7 @@ describe('replay of an invented morning', () => {
     const editedRecords = new Map((await edited.queue.explain({ limit: 500 })).map((record) => [record.id, record]));
     // The edited document ranks mail and calendar low, but events that concern the owner are never closed by a score alone.
     for (const id of [...edited.ids.mails, edited.ids.calendar, ...edited.ids.past]) {
-      expect(editedRecords.get(id)).toMatchObject({ outcome: backgroundOutreachReceipt('quiet'), priority: { policyVersion: 2 } });
+      expect(editedRecords.get(id)).toMatchObject({ outcome: backgroundOutreachReceipt('quiet'), priority: { policyVersion: 1 } });
     }
     for (const id of edited.ids.github) expect(editedRecords.get(id)?.outcome).toBe(backgroundOutreachReceipt('quiet'));
     expect(await states(edited)).toEqual({ waiting: 0, handled: 101, closed_below_floor: 0, collapsed: 11, closed_other: 0 });

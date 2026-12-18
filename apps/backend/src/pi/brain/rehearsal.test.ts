@@ -6,7 +6,7 @@ import { coreModule } from '../../core/index.js';
 import type { JarvisTool } from '../../core/tool-registry.js';
 import { createMemoryEventQueueStore } from '../../proactive/events/event-queue.js';
 import { createMemoryPriorityPolicyStore } from '../../proactive/events/priority/policy.js';
-import { createFakeScorer } from '../../proactive/events/priority/priority.testkit.js';
+import { createFakeScorer, sampleP0, sampleRanking } from '../../proactive/events/priority/priority.testkit.js';
 import { createMemoryProactiveStore } from '../../proactive/store.js';
 import { monthKey } from '../../proactive/time.js';
 import { createPiBackgroundSlotService } from '../activation-slots.js';
@@ -53,12 +53,13 @@ describe('PI rehearsal', () => {
     const scorer = createFakeScorer();
 
     const report = await rehearse({
-      recorded, at, owner, timeZone: 'Europe/Copenhagen', proactive, piStore, scorer, policies: createMemoryPriorityPolicyStore(),
+      recorded, at, owner, timeZone: 'Europe/Copenhagen', proactive, piStore, scorer, rankingContext: sampleRanking, policies: createMemoryPriorityPolicyStore(),
       slotStatus: () => slots.status(), outcomeStats: (since) => live.outcomeStats(since), wallClock: () => at,
     });
 
     // The real chain ran: the model scored every copy, the tick claimed them all and stopped at the wake.
     expect(scorer.calls).toHaveLength(1);
+    expect(scorer.calls[0]?.context).toBe(sampleP0);
     expect(report.screening).toMatchObject({ scoredByModel: 3, closed: 0, collapsed: 0 });
     expect(report).toMatchObject({ loaded: 3, processedInProduction: 1, copied: 3, tick: 'done', claimed: 3 });
     expect(report.wake).toMatchObject({ activationType: 'event', events: 3 });
@@ -91,7 +92,7 @@ describe('PI rehearsal', () => {
     const live = createMemoryEventQueueStore();
     const slots = createPiBackgroundSlotService({ queue: live, proactive, now: () => morning });
     const report = await rehearse({
-      recorded: [], at: morning, look: true, owner, timeZone: 'Europe/Copenhagen', proactive, piStore, scorer: createFakeScorer(),
+      recorded: [], at: morning, look: true, owner, timeZone: 'Europe/Copenhagen', proactive, piStore, rankingContext: sampleRanking, scorer: createFakeScorer(),
       policies: createMemoryPriorityPolicyStore(), slotStatus: () => slots.status(), outcomeStats: (since) => live.outcomeStats(since),
       wallClock: () => morning,
       async wake(input): Promise<PiBrainRunResult> {
@@ -232,7 +233,7 @@ describe('PI rehearsal', () => {
     const before = await live.explain({ limit: 10 });
     const slots = createPiBackgroundSlotService({ queue: live, proactive, now: () => at });
     const report = await rehearse({
-      recorded, at, owner, timeZone: 'Europe/Copenhagen', proactive, piStore, scorer: createFakeScorer(),
+      recorded, at, owner, timeZone: 'Europe/Copenhagen', proactive, piStore, rankingContext: sampleRanking, scorer: createFakeScorer(),
       policies: createMemoryPriorityPolicyStore(), wallClock: () => at,
       slotStatus: () => slots.status(), outcomeStats: (since) => live.outcomeStats(since),
       async wake(input): Promise<PiBrainRunResult> {
@@ -353,7 +354,7 @@ describe('PI rehearsal', () => {
     const slots = createPiBackgroundSlotService({ queue: live, proactive, now: () => at });
     let wakeCalls = 0;
     const runner = createRehearsalRunner({
-      owner, timeZone: 'Europe/Copenhagen', proactive, piStore, scorer: createFakeScorer(),
+      owner, timeZone: 'Europe/Copenhagen', proactive, piStore, rankingContext: sampleRanking, scorer: createFakeScorer(),
       policies: createMemoryPriorityPolicyStore(),
       slotStatus: () => slots.status(),
       outcomeStats: (since) => live.outcomeStats(since),

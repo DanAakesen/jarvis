@@ -267,7 +267,10 @@ describe('proactive PI policy', () => {
     try {
       const url = '/proactive/settings';
       const initial = (await app.inject({ method: 'GET', url })).json();
-      expect(initial.brainInstructions).toContain('About me profile and priorities');
+      expect(initial.brainInstructions.trim()).toContain('About me profile and priorities');
+      expect(initial.brainInstructions.length).toBeLessThanOrEqual(16_000);
+      expect(initial.revision).toMatch(/^[a-f0-9]{64}$/u);
+      expect(initial).not.toHaveProperty('eventPriority');
       const brainInstructions = 'Read my upcoming appointments.\nNotify me about new clashes.';
       const save = (payload: Record<string, unknown>) => app.inject({ method: 'PATCH', url, payload });
       expect((await save({ brainInstructions })).statusCode).toBe(400);
@@ -277,6 +280,15 @@ describe('proactive PI policy', () => {
       const saved = await save({ brainInstructions, expectedRevision: initial.revision });
       expect(saved.statusCode).toBe(200);
       expect(saved.json().revision).not.toBe(initial.revision);
+      expect(saved.json()).toMatchObject({ brainInstructions, guidance: '', sources: initial.sources, categories: initial.categories });
+      expect(saved.json()).not.toHaveProperty('eventPriority');
+      const mixed = await save({ brainInstructions: 'Do not apply this edit.', expectedRevision: saved.json().revision,
+        eventPriority: { text: 'LEGACY_ONLY', expectedVersion: 1 } });
+      expect(mixed.statusCode).toBe(400);
+      const unrelated = await save({ monthlyBudgetDkk: 80, expectedRevision: saved.json().revision });
+      expect(unrelated.statusCode).toBe(200);
+      expect(unrelated.json()).toMatchObject({ monthlyBudgetDkk: 80, brainInstructions });
+      expect(unrelated.json()).not.toHaveProperty('eventPriority');
       expect((await save({ brainInstructions: 'stale edit', expectedRevision: initial.revision })).statusCode).toBe(409);
       expect((await save({ guidance: 'Retired field' })).statusCode).toBe(400);
       expect((await app.inject({ method: 'GET', url })).json().brainInstructions).toBe(brainInstructions);

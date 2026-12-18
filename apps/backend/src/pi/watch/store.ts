@@ -1,3 +1,7 @@
+import { createHash } from 'node:crypto';
+import { eventSourceSwitches } from '../../proactive/events/types.js';
+import type { RankingContext } from '../../proactive/events/priority/service.js';
+import { formatVaultPrioritiesForRanking, readVaultPathHits } from '../vault-context.js';
 import { hasCredentialMarker } from '../../core/memory-policy.js';
 import { picturePath, related, type Focus, type WatchPicture } from './picture.js';
 import { copenhagenDayStart } from '../../proactive/time.js';
@@ -11,8 +15,28 @@ import {
 const readConcurrency = 5;
 const dueFullNoteCharacters = 2_400;
 const listedExcerptCharacters = 220;
-const MAX_RANKING_PAYLOAD = 6_000;
+export const MAX_RANKING_PAYLOAD = 6_000;
 export const MAX_RANKING_PRIORITIES = 1_800;
+
+// The same read supplies screening and rehearsal. Never request even a cached note when Notes is off.
+// Incomplete pages throw. A complete but long note gets a balanced excerpt and a hash covering the entire revision.
+export async function readEventRankingContext(
+  notesEnabled: boolean,
+  index: Parameters<typeof readVaultPathHits>[0],
+  watches: Pick<Watches, 'ranking'> | undefined,
+  signal: AbortSignal,
+): Promise<RankingContext> {
+  const empty = { text: '', related: () => [] };
+  if (!notesEnabled) return { ...empty, sourceEnabled: event => !eventSourceSwitches(event).includes('notes') };
+  const hits = (await readVaultPathHits(index, 'p0.md', signal)).filter(hit => hit.path === 'p0.md');
+  const priorities = formatVaultPrioritiesForRanking(hits, MAX_RANKING_PRIORITIES);
+  if (!priorities) return { ...empty, unavailable: true };
+  const revision = createHash('sha256');
+  for (const hit of hits) revision.update(JSON.stringify([hit.heading, hit.content]));
+  const picture = watches ? await watches.ranking(priorities, signal)
+    : { text: JSON.stringify({ priorities }), fingerprint: '', related: () => [] };
+  return { ...picture, fingerprint: revision.digest('hex') + picture.fingerprint };
+}
 
 function safeWatchField(value: string, maxChars: number): string {
   const compact = value.replace(/\s+/gu, ' ').trim();

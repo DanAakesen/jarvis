@@ -162,7 +162,7 @@ export interface ProactiveStore {
   runs: ProactiveRunsStore;
   sources: ProactiveSourceStatusStore;
   spend: ProactiveSpendStore;
-  /** The owner-editable priorities document that scores queued events. */
+  /** Read-only operational settings for event screening. */
   priorities: PriorityPolicyStore;
 }
 

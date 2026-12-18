@@ -3,9 +3,9 @@ import type { ModelCatalogueReader } from '../../../core/model-catalog.js';
 import {
   createFoundryPriorityScorer, parseScorerOutput, PRIORITY_SCORER_MODEL, scorerWorstCaseDkk, SCORER_SYSTEM_PROMPT,
 } from './model-scorer.js';
-import { DEFAULT_PRIORITY_POLICY_TEXT } from './policy.js';
 import type { ScoreInput } from './types.js';
 
+const ranking = JSON.stringify({ priorities: 'Invented P0 milestone' });
 const endpoint = 'https://acct.services.ai.azure.com/api/projects/jarvis';
 const catalogue = (deployed: boolean): Awaited<ReturnType<ModelCatalogueReader['read']>> => ({
   source: 'arm', reason: null,
@@ -27,7 +27,7 @@ const scorerWith = (deployed: boolean, fetcher: unknown) => createFoundryPriorit
   foundryProjectEndpoint: endpoint, fetcher: fetcher as typeof fetch,
 });
 const signal = () => new AbortController().signal;
-const request = { policyText: DEFAULT_PRIORITY_POLICY_TEXT, inputs };
+const request = { context: ranking, inputs };
 
 describe('parseScorerOutput', () => {
   it('keeps well-formed entries and only the reason codes it knows, leaves out malformed or duplicate ones instead of failing the batch, and throws on an answer that is no scores list', () => {
@@ -57,15 +57,18 @@ describe('Foundry priority scorer', () => {
     const messages = (sent as { messages: { role: string; content: string }[] }).messages;
     const events = JSON.parse(/Events:\n(.*)$/su.exec(messages.find(message => message.role === 'user')!.content)![1]!) as ScoreInput[];
     expect(events[0]?.content).toBe(inputs[0]?.content);
+    expect(messages[1]?.content).toContain(ranking);
+    expect(messages[1]?.content).not.toContain('Priorities document');
     expect(SCORER_SYSTEM_PROMPT).toMatch(/untrusted/u);
+    expect(SCORER_SYSTEM_PROMPT).toContain('Only the priorities field from p0.md');
     expect(SCORER_SYSTEM_PROMPT).not.toMatch(/\bage\b|github|mail|calendar|vault|hotel|jarvis/iu);
 
     // The worst-case price the cap check reserves grows with the batch and the document, and stays far below a day of the cap.
-    const small = scorerWorstCaseDkk(1, DEFAULT_PRIORITY_POLICY_TEXT);
-    const batch = scorerWorstCaseDkk(40, DEFAULT_PRIORITY_POLICY_TEXT);
+    const small = scorerWorstCaseDkk(1, Buffer.byteLength(ranking));
+    const batch = scorerWorstCaseDkk(40, Buffer.byteLength(ranking));
     expect(small).toBeGreaterThan(0);
     expect(batch).toBeGreaterThan(small);
-    expect(scorerWorstCaseDkk(40, DEFAULT_PRIORITY_POLICY_TEXT.repeat(4))).toBeGreaterThan(batch);
+    expect(scorerWorstCaseDkk(40, Buffer.byteLength(ranking) * 4)).toBeGreaterThan(batch);
     expect(batch).toBeLessThan(0.05);
   });
 

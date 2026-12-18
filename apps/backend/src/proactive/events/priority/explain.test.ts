@@ -1,14 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { createMemoryProactiveStore } from '../../store.js';
 import { explainEvents } from './explain.js';
-import { arrive, createFakeScorer, memoryQueue, minutesAfter, minutesBefore, NOW } from './priority.testkit.js';
+import { arrive, createFakeScorer, memoryQueue, minutesAfter, minutesBefore, NOW, sampleRanking } from './priority.testkit.js';
 import { createPriorityService } from './service.js';
 
 async function screened(scorer = createFakeScorer()) {
   const queue = memoryQueue();
   const store = createMemoryProactiveStore();
   const policies = store.priorities;
-  const service = createPriorityService({ queue, policies, scorer, spend: store.spend });
+  const service = createPriorityService({ queue, policies, scorer, context: sampleRanking, spend: store.spend });
   const run = (now: Date = NOW) => service.screen({
     now, limit: 30, budgetDkk: 100, signal: new AbortController().signal, turnsAvailable: async () => true,
   });
@@ -28,7 +28,8 @@ describe('explaining a decision', () => {
     });
     expect(entry!.why).toBe('Scored 90 of 100 because it matches the priorities document; it concerns the owner directly. It is still waiting. It wakes PI as soon as a wake is admitted.');
 
-    await policies.update({ targetMinutes: 30 }, 1, NOW);
+    const previous = await policies.current();
+    policies.current = async () => ({ ...previous, targetMinutes: 30, version: 2 });
     expect((await explain({ eventId: mail, limit: 1 }))[0]).toMatchObject({ policyVersion: 1, currentPolicyVersion: 2, lateMinutes: 120 });
   });
 
@@ -74,7 +75,8 @@ describe('explaining a decision', () => {
     const fallback = await screened(createFakeScorer({ answer: () => ({ scores: [], failure: 'unavailable' }) }));
     const todo = await arrive(fallback.queue, minutesBefore(5), 'todos', 'observation.changed');
     await fallback.run();
-    await fallback.policies.update({ floorScore: 90 }, 1, NOW);
+    const previous = await fallback.policies.current();
+    fallback.policies.current = async () => ({ ...previous, floorScore: 90, version: 2 });
     const [entry] = await fallback.explain({ eventId: todo, limit: 1 }, late);
     expect(entry).toMatchObject({ state: 'waiting', method: 'fallback' });
     expect(entry!.why).toContain('only order events and never close one');

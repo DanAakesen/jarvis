@@ -141,7 +141,7 @@ import { createPiAuth } from './auth/pi-credential.js';
 import { createPiStore } from './database/pi-store.js';
 import { createPiActionReceiptStore } from './database/pi-action-receipts.js';
 import { createPiSituationStore } from './database/pi-situation-store.js';
-import { createVaultPiContext, formatVaultPrioritiesForRanking, gateVaultReadOnNotesSource, readVaultPathHits } from './pi/vault-context.js';
+import { createVaultPiContext, gateVaultReadOnNotesSource } from './pi/vault-context.js';
 import { hasCredentialMarker, memoryContainsCredential } from './core/memory-policy.js';
 import { buildPiContext, buildPiEnvironment, buildPiOwnerContext, readFusedRecallContext } from './pi/context.js';
 import { createPiGateway } from './pi/gateway.js';
@@ -176,7 +176,7 @@ import { createRehearsalRunner, holdWhileRehearsing, type BrainContextReaders } 
 import { sqlRehearsalSources, startRehearsalListener } from './pi/brain/rehearsal-server.js';
 import { createDecisionLog } from './pi/brain/decision-log.js';
 import { createPicture } from './pi/watch/picture.js';
-import { createWatches, MAX_RANKING_PRIORITIES } from './pi/watch/store.js';
+import { createWatches, readEventRankingContext } from './pi/watch/store.js';
 import { createWatchTools } from './pi/watch/tools.js';
 import { createStorageQueueTools } from './pi/storage-queue-tools.js';
 import { createInboxStatusRoute } from './inbox/status.js';
@@ -2464,6 +2464,9 @@ try {
       ? buildPiOwnerContext(await readSettings(settingsStore))
       : '',
   };
+  const rankingContext = async (signal: AbortSignal) => readEventRankingContext(
+    (await proactiveStore?.settings.read())?.sources.notes === true, vaultIndexStore, watches, signal,
+  );
   const priorityScorer = createFoundryPriorityScorer({
     modelCatalogue,
     getCredentialToken: async (scope, signal) => {
@@ -2480,7 +2483,7 @@ try {
       ...sqlRehearsalSources(database.pool, config.auth.ownerObjectId, proactiveStore),
       owner: config.auth.ownerObjectId, timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
       // The live X text is peeked, never taken: a rehearsal must not change what the real review of that post records.
-      scorer: priorityScorer, wake: piGateway.rehearseBrain,
+      scorer: priorityScorer, rankingContext, wake: piGateway.rehearseBrain,
       wakePreflightDkk: currentPiWakePreflightDkk,
       context: { ...brainContext, takeLiveSourceContext: liveXContext.peek, ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}) },
       brainBusy: () => heldBrain?.busy ?? false,
@@ -2553,18 +2556,7 @@ try {
           timeZone: config.googleTimeZone ?? 'Europe/Copenhagen', now: () => new Date(), logger,
           priority: createPriorityService({
             queue, policies: proactiveStore.priorities, spend: proactiveStore.spend,
-            scorer: priorityScorer,
-            context: async signal => {
-              const settings = await proactiveStore.settings.read();
-              if (!settings.sources.notes || !watches) return { text: '', related: () => [] };
-              // An unreadable or incomplete p0.md leaves priorities out of ranking rather than scoring against a prefix.
-              const hits = await readVaultPathHits(vaultIndexStore, 'p0.md', signal).catch((error: unknown) => {
-                if (signal.aborted) throw error;
-                return [];
-              });
-              const priorities = hits.length > 0 ? formatVaultPrioritiesForRanking(hits, MAX_RANKING_PRIORITIES) : '';
-              return watches.ranking(priorities, signal);
-            },
+            scorer: priorityScorer, context: rankingContext,
             transientContent: event => event.source === 'x' && typeof event.detail.postId === 'string'
               ? boundedEventContent(liveXContext.scoringText(event.detail.postId)) : undefined,
             log: (level, fields) => logger[level](fields, 'pi.priority'),

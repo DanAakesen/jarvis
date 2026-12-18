@@ -40,10 +40,6 @@ import {
 } from './preferences.js';
 import type { BrainControl } from '../pi/brain/control.js';
 import { LOCATION_FRESHNESS_MS } from './sources/location.js';
-import {
-  parsePriorityPolicyPatch, PriorityPolicyConflictError, PriorityPolicyInvalidError, priorityNumbers, priorityPolicyLimits,
-  type PriorityPolicy, type PriorityPolicyPatch,
-} from './events/priority/policy.js';
 import type { DecisionExplanation } from './events/priority/explain.js';
 import type { EventExplainQuery } from './events/priority/types.js';
 
@@ -261,27 +257,6 @@ function parseXDailyPostCapBody(value: unknown): { cap: number; expected: number
   const inBounds = (entry: unknown): entry is number => typeof entry === 'number' && Number.isInteger(entry) &&
     entry >= xDailyPostCapBounds.minimum && entry <= xDailyPostCapBounds.maximum;
   return inBounds(cap) && inBounds(expected) ? { cap, expected } : undefined;
-}
-
-function responsePriority(policy: PriorityPolicy) {
-  return {
-    text: policy.text,
-    version: policy.version,
-    updatedAt: policy.updatedAt.toISOString(),
-    ...priorityNumbers(policy),
-    limits: priorityPolicyLimits,
-  };
-}
-
-/** The policy is its own body, so a failed settings check can never leave a half-applied change. */
-function parsePriorityBody(value: unknown): { patch: PriorityPolicyPatch; expectedVersion?: number } | undefined {
-  const patch = parsePriorityPolicyPatch(value, ['expectedVersion'], true);
-  if (!patch) return undefined;
-  const body = value as Record<string, unknown>;
-  if (!Object.hasOwn(body, 'expectedVersion')) return { patch };
-  const expected = body.expectedVersion;
-  if (typeof expected !== 'number' || !Number.isInteger(expected) || expected < 1) return undefined;
-  return { patch, expectedVersion: expected };
 }
 
 function parseDailyLimitsPatch(
@@ -621,7 +596,6 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       if (!owner(request, reply)) return;
       return {
         ...responseSettings(await options.store.settings.read()),
-        eventPriority: responsePriority(await options.store.priorities.current()),
         ...await xDailyPostCapSettings(options),
       };
     });
@@ -658,15 +632,6 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       reply.raw.once('close', abortResponse);
       try {
         const raw = request.body;
-        if (typeof raw === 'object' && raw !== null && Object.hasOwn(raw, 'eventPriority')) {
-          const parsedPriority = Object.keys(raw).length === 1
-            ? parsePriorityBody((raw as Record<string, unknown>).eventPriority) : undefined;
-          if (!parsedPriority) return reply.code(400).send({ error: 'invalid_request' });
-          return {
-            eventPriority: responsePriority(await options.store.priorities.update(
-              parsedPriority.patch, parsedPriority.expectedVersion, options.now())),
-          };
-        }
         const parsedCap = typeof raw === 'object' && raw !== null && Object.hasOwn(raw, 'xDailyPostCap')
           ? parseXDailyPostCapBody(raw) : undefined;
         if (typeof raw === 'object' && raw !== null && Object.hasOwn(raw, 'xDailyPostCap')) {
@@ -694,19 +659,10 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         if (!parsed) return reply.code(400).send({ error: 'invalid_request' });
         if ('error' in parsed) return reply.code(422).send({ error: parsed.error });
         await options.store.settings.patch(parsed.patch, parsed.expectedRevision);
-        return {
-          ...responseSettings(await options.store.settings.read()),
-          eventPriority: responsePriority(await options.store.priorities.current()),
-        };
+        return responseSettings(await options.store.settings.read());
       } catch (error) {
         if (error instanceof ProactiveSettingsConflictError) {
           return reply.code(409).send({ error: 'settings_changed' });
-        }
-        if (error instanceof PriorityPolicyConflictError) {
-          return reply.code(409).send({ error: 'priority_policy_changed' });
-        }
-        if (error instanceof PriorityPolicyInvalidError) {
-          return reply.code(400).send({ error: 'invalid_request', field: error.field });
         }
         throw error;
       } finally {

@@ -6,7 +6,7 @@ import type { PriorityPolicySettings } from './policy.js';
 import { buildScoreInput, effectiveScore, fallbackScore, pastForMinutes, signatureOf } from './scoring.js';
 import { collapsedOutcome, PRIORITY_FLOOR_OUTCOME } from './types.js';
 
-export type PlanPolicy = Omit<PriorityPolicySettings, 'text' | 'historyDays'>;
+export type PlanPolicy = Omit<PriorityPolicySettings, 'historyDays'>;
 
 const MINUTE_MS = 60_000;
 /**

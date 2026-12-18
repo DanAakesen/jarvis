@@ -2,7 +2,6 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type sql from 'mssql';
 import { createPiStore } from '../../database/pi-store.js';
 import { createProactiveEventStore, readRecordedEvents } from '../../database/proactive-event-store.js';
-import { readOnlyPriorityPolicies } from '../../database/proactive-priority-store.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import { createPiBackgroundSlotService } from '../activation-slots.js';
 import { parseRehearsalRequest, type RehearsalRequest, type RehearsalRunnerOptions } from './rehearsal.js';
@@ -31,7 +30,7 @@ export function sqlRehearsalSources(pool: sql.ConnectionPool, owner: string, pro
       recentMorningCheckIns: livePiStore.recentMorningCheckIns,
       recentOutreach: livePiStore.recentOutreach,
     },
-    policies: readOnlyPriorityPolicies(pool, owner),
+    policies: proactive.priorities,
     slotStatus: (at: Date) => createPiBackgroundSlotService({ queue: liveQueue, proactive, now: () => at }).status(),
     outcomeStats: (since: Date) => liveQueue.outcomeStats(since),
     load: (query: RehearsalRequest) => readRecordedEvents(pool, owner, query),

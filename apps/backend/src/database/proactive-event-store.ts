@@ -738,10 +738,11 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
     // The claim order is the decayed score, computed here from the stored score and the two timestamps, so a high score
     // that has aged cannot crowd out a newer event. The shape matches `decayFactor` in priority/scoring.ts; the same
     // elapsed time, half-life and cap apply. Unscored rows rank first so the next screening scores them.
-    async peekWindow(now, limit, decay) {
+    async peekWindow(now, limit, decay, contextPrefix) {
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner).input('now', sql.DateTime2, now)
         .input('limit', sql.Int, limit)
+        .input('contextPrefix', sql.VarChar(32), contextPrefix)
         .input('target', sql.Float, decay.targetMinutes).input('half', sql.Float, decay.halfLifeMinutes)
         .input('maxHalfLives', sql.Float, MAX_HALF_LIVES)
         .query<PriorityEventRow>(`SELECT TOP (@limit) ${PRIORITY_COLUMN_LIST.map((name) => `e.${name}`).join(', ')}
@@ -758,7 +759,8 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             WHEN (el.elapsed - @target) / @half > @maxHalfLives THEN @maxHalfLives
             ELSE (el.elapsed - @target) / @half END AS halfLives) AS decayed
           WHERE e.owner_object_id = @owner AND ${dueClause}
-          ORDER BY CASE WHEN e.priority_score IS NULL THEN CAST(${UNSCORED_RANK} AS float)
+          ORDER BY CASE WHEN e.priority_score IS NULL OR @contextPrefix IS NULL OR e.priority_context IS NULL
+              OR LEFT(e.priority_context, 32) <> @contextPrefix THEN CAST(${UNSCORED_RANK} AS float)
             ELSE e.priority_score * POWER(CAST(0.5 AS float), decayed.halfLives) END DESC, ${EVENT_CLAIM_ORDER_SQL};`);
       return recordset.map(mapPriorityRow);
     },

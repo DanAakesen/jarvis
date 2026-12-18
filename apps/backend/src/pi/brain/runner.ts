@@ -366,7 +366,8 @@ export function createBrain(options: BrainOptions) {
         log('warn', { reason: 'priority_unavailable' });
       }
     }
-    return { events: await queue.peekDue(current, MAX_WAKE_EVENTS), scored: false };
+    const due = await queue.peekDue(current, MAX_WAKE_EVENTS);
+    return { events: due.map(event => ({ ...event, priority: undefined })), scored: false };
   }
   function reviewDue(events: readonly QueuedEvent[], extra: WatchContext) {
     return events.some(e => e.source === 'notes' && (e.kind === 'vault.priority_changed' ||
@@ -1207,7 +1208,8 @@ export function createBrain(options: BrainOptions) {
         settled.push({ id: event.id, outcome: 'stale', reopenable: true });
       }
       else if (isDigestChange(event) && !currentDigestWindow) heldDigestIds.push(event.id);
-      else survivors.push(event);
+      // A claim re-reads the row, which can still hold obsolete urgency reasons after an outage or failed save.
+      else survivors.push({ ...event, priority: pending.find(candidate => candidate.id === event.id)?.priority });
     }
     if (heldDigestIds.length > 0) {
       const retryAt = nextDigestAt(current, settings.schedule);
