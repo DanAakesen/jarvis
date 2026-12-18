@@ -33,11 +33,13 @@ import { cancelJobTool, getJobTool, listJobsTool, registerJobRoutes } from './jo
 import { findChatReflexReplay } from './reflex.js';
 import {
   isWindowsActionsBlockedForMessage,
+  isWindowsScopeUnboundForMessage,
   sharedVoiceTab,
   windowsActionsBlockedToolRefusal,
   windowsActionsBlockedTurn,
   windowsOriginForMessage,
   windowsTurn,
+  windowsUnboundTurn,
 } from './windows-origin.js';
 import { sharedScreenForMessage } from './shared-screen.js';
 import { executePhoneTool } from '../phone/approval.js';
@@ -387,7 +389,11 @@ export const coreModule: BackendModule = {
           const blockedContext = windowsActionsBlocked !== undefined
             ? { ownerId: app.ownerObjectId, reason: windowsActionsBlocked }
             : undefined;
-          const run = () => windowsActionsBlockedTurn.run(blockedContext, withVoiceTurn);
+          const unboundContext = request.jarvisPi === 'turn' && validMessageId &&
+            isWindowsScopeUnboundForMessage(app.ownerObjectId, messageId!)
+            ? { ownerId: app.ownerObjectId }
+            : undefined;
+          const run = () => windowsActionsBlockedTurn.run(blockedContext, () => windowsUnboundTurn.run(unboundContext, withVoiceTurn));
           result = validMessageId
             ? await windowsTurn.run(windowsOrigin, () => withConfirmationTurn(messageId!, run))
             : await run();

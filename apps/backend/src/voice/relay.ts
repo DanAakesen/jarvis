@@ -1903,6 +1903,7 @@ function registerVoiceRoute(
             delegationId: call.callId,
             ...(ownerGroup.carPlay ? { voiceSurface: 'carplay' as const } : {}),
             ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin, windowsOwnerRequest: request } : {}),
+            ...(!dispatchOrigin && voiceScope === 'windows' ? { windowsScopeUnbound: { ownerId: owner } } : {}),
             ...(screenNote ? { windowsScreen: screenNote } : {}),
             ...(uiNavigationContext ? { uiNavigationContext } : {}),
             ...(earlierAnswer ? { fastPath: { note: earlierAnswer } } : {}),

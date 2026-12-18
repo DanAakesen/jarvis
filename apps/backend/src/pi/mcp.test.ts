@@ -2267,5 +2267,7 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     await tool('call_tool', call(grant.turn, 'probe_status_write', {}), as('c-5'));
     expect(grant.receipts).toHaveLength(1);
     expect(grant.receipts[0]).toMatchObject({ action: true, failed: true });
+    // A refusal is no completed action: the activation is not classified as having acted, so Insights stays honest.
+    expect(grant.actions.count).toBe(0);
   });
 });

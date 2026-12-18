@@ -1,4 +1,4 @@
-import { bindWindowsTurn, blockWindowsActionsForTurn, releaseWindowsTurn, windowsTurnRequest, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import { bindWindowsTurn, blockWindowsActionsForTurn, markWindowsScopeUnbound, releaseWindowsTurn, windowsTurnRequest, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import type { FastifyRequest } from 'fastify';
 import { randomUUID } from 'node:crypto';
 import { failureCopy } from '@jarvis/contracts';
@@ -35,6 +35,11 @@ export interface PiVoiceTurn {
   readonly windowsOwnerRequest?: FastifyRequest;
   /** When set, Windows/browser/PC action tools are hard-blocked server-side for this PI turn. */
   readonly windowsActionsBlocked?: { readonly ownerId: string; readonly reason: string };
+  /**
+   * A Windows-scoped Voice connection whose Windows app origin was never validated. The scope names the surface, not authority,
+   * so implicit workspace commands are refused for this message; explicit devices still work.
+   */
+  readonly windowsScopeUnbound?: { readonly ownerId: string };
   /** The originating Windows screen and its visible controls when the turn started (see WorkspaceCommandBroker.windowsScreen). */
   readonly windowsScreen?: string;
   /** Foreground Jarvis UI screen context or a verified reviewed local draft save request for PI. */
@@ -266,9 +271,11 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
         turn.windowsOrigin,
         turn.windowsOwnerRequest ? windowsTurnRequest(turn.windowsOwnerRequest, turn.windowsOrigin) : undefined,
       );
+    } else if (turn.windowsScopeUnbound) {
+      markWindowsScopeUnbound(turn.messageId, turn.windowsScopeUnbound.ownerId);
     }
     return execute(turn, controller, speakResult).finally(() => {
-      if (turn.windowsActionsBlocked || turn.windowsOrigin) releaseWindowsTurn(turn.messageId);
+      if (turn.windowsActionsBlocked || turn.windowsOrigin || turn.windowsScopeUnbound) releaseWindowsTurn(turn.messageId);
       running -= 1;
       if (current === controller) current = undefined;
       if (running === 0) options.busy(false);

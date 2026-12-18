@@ -61,6 +61,24 @@ const blockedWindowsActionTools = new Set([
   'browser_do',
   'browser_do_shared',
 ]);
+// Windows-scoped Voice turns without a validated origin: the scope header names the surface, never authority, so
+// implicit workspace commands (no explicit device) are refused on these turns instead of landing on any desktop.
+const unboundScopeTurns = new Map<string, string>();
+export const windowsUnboundTurn = new AsyncLocalStorage<{ readonly ownerId: string } | undefined>();
+export const windowsUnboundImplicitRefusalMessage =
+  'This Voice turn came from the Windows app, but the app could not be identified, so nothing was sent to any window. Ask Dan to reconnect the Windows app, or have him name a device explicitly.';
+export function markWindowsScopeUnbound(messageId: string, ownerId: string) {
+  unboundScopeTurns.set(messageId, ownerId);
+}
+export function isWindowsScopeUnboundForMessage(ownerId: string, messageId: string): boolean {
+  return unboundScopeTurns.get(messageId)?.toLowerCase() === ownerId.toLowerCase();
+}
+export function assertImplicitWindowsTargetAllowed(ownerId: string): void {
+  const unbound = windowsUnboundTurn.getStore();
+  if (unbound && unbound.ownerId.toLowerCase() === ownerId.toLowerCase()) {
+    throw new ToolRefusal(windowsUnboundImplicitRefusalMessage);
+  }
+}
 export const windowsTurn = new AsyncLocalStorage<WindowsTurnOrigin | undefined>();
 export const windowsActionsBlockedTurn = new AsyncLocalStorage<
   { readonly ownerId: string; readonly reason: string } | undefined
@@ -107,6 +125,7 @@ export function releaseWindowsTurn(messageId: string) {
   turns.delete(messageId);
   turnOwnerRequests.delete(messageId);
   blockedActionTurns.delete(messageId);
+  unboundScopeTurns.delete(messageId);
 }
 export function windowsOriginForMessage(ownerId: string, messageId: string) {
   if (blockedActionTurns.has(messageId)) return undefined;

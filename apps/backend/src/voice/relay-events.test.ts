@@ -6,6 +6,8 @@ import WebSocket, { WebSocketServer } from 'ws';
 import { buildApp, type BuildAppOptions } from '../app.js';
 import { loadConfig } from '../config.js';
 import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
+import { coreModule } from '../core/index.js';
+import { createPiAuth } from '../auth/pi-credential.js';
 import type { ConversationAgentInput } from '../core/chat-agent.js';
 import { createDecisionResolver } from '../core/decision-provider.js';
 import {
@@ -102,6 +104,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
   piAuth?: BuildAppOptions['piAuth'];
   proactiveConversationContext?: BuildAppOptions['proactiveConversationContext'];
   connectTranscription?: VoiceConnectionFactory;
+  headers?: Record<string, string>;
 } = {}) {
   const upstream = new WebSocketServer({ port: 0 });
   const upstreamSockets: WebSocket[] = [];
@@ -187,6 +190,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
   const browser = new WebSocket(
     `ws://127.0.0.1:${port}/voice`,
     [VOICE_SUBPROTOCOL, 'jarvis.auth.aaa.bbb.ccc'],
+    ...(extra.headers ? [{ headers: extra.headers }] : []),
   );
   const received: Record<string, unknown>[] = [];
   liveSockets.push(browser);
@@ -2617,6 +2621,92 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         outcomeUnknown: true,
         doNotRetry: true,
       });
+    });
+  });
+
+  // The scope header names the surface Dan is using, never authority over another device (#2611).
+  describe.each([
+    { mode: 'unbound', desktops: 1, bound: false },
+    { mode: 'unbound with two desktops listing the same window', desktops: 2, bound: false },
+    { mode: 'bound with two desktops listing the same window', desktops: 2, bound: true },
+  ] as const)('Windows-scoped Voice turn: $mode', ({ desktops, bound }) => {
+    it(bound ? 'acts only on the originating desktop' : 'sends no implicit workspace command to any device', async () => {
+      const piAuth = createPiAuth(config.auth.tenantId, 'C'.repeat(43));
+      const frames: Array<WorkspaceCommand & { device?: string }> = [];
+      const results: Array<Record<string, unknown>> = [];
+      let seq = 0;
+      const store = {
+        ...storeFor('781'),
+        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => {
+          seq += 1;
+          return { id: String(7_810_000 + seq + (bound ? 100 : 0) + desktops * 10), sessionId: input.sessionId, role: input.role,
+            text: input.text, model: input.model, at: new Date() } as ConversationMessage;
+        },
+      } as unknown as ConversationStore;
+      const call = async (name: string, messageId: string, payload: Record<string, unknown>) => {
+        const res = await relay.app.inject({
+          method: 'POST',
+          url: `/tools/${name}`,
+          headers: { authorization: `Bearer ${piAuth.dispatch.token}`, 'x-jarvis-pi': 'turn', 'x-jarvis-pi-channel': 'voice', 'x-jarvis-message-id': messageId },
+          payload,
+        });
+        return res.json() as Record<string, unknown>;
+      };
+      const relay = await startRelay(store, {
+        async *stream(input) {
+          results.push(await call('workspace_command', input.messageId, { commandId: 'close-forecast', operation: 'close', viewId: 'forecast-2' }));
+          results.push(await call('workspace_command', input.messageId, { commandId: 'go-home', operation: 'navigate', page: 'home' }));
+          yield 'Done.';
+        },
+      }, undefined, {
+        piAuth,
+        modules: [coreModule],
+        headers: { 'x-jarvis-voice-scope': 'windows' },
+        toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+        reflexClassifier: { classify: async () => null },
+      });
+      const lease = crypto.randomUUID();
+      const connections = Array.from({ length: desktops }, (_, index) => {
+        const device = index === 0 ? 'first' : 'second';
+        const leaseId = index === 0 ? lease : crypto.randomUUID();
+        const connection = relay.broker.connect(relay.owner, (event, data) => {
+          if (event === 'workspace-command' && 'command' in data) {
+            frames.push({ ...(data.command as WorkspaceCommand), device });
+            setImmediate(() => relay.broker.acknowledge(relay.owner, connection.sessionId, (data.command as WorkspaceCommand).commandId, true));
+          }
+          return true;
+        }, false, leaseId);
+        relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+          device: { kind: 'desktop' },
+          windows: [{ viewId: 'forecast-2', title: 'Hourly', state: 'open', front: true }],
+          contextPanelOpen: false,
+          view: { page: 'notes', focusedViewId: 'forecast-2' },
+        } as WorkspaceSnapshot, leaseId);
+        return connection;
+      });
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append',
+        audio: 'AAE=',
+        ...(bound ? { windowsOrigin: { sessionId: connections[0]!.sessionId, surface: 'desktop' } } : {}),
+      }));
+      await until(() => relay.upstreamEvents.some(e => e.type === 'input_audio_buffer.append'), 'first audio');
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_scope' });
+      await relay.commitTurn('item_scope');
+      relay.sendUpstream(completedToolResponse('scope1', VOICE_TOOL_ASK_JARVIS, { request: 'Close it again' }));
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Close it again' });
+      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'scope1'), 'PI turn output');
+
+      expect(results).toHaveLength(2);
+      if (bound) {
+        expect(frames.map(f => [f.device, f.operation])).toEqual([['first', 'close'], ['first', 'navigate']]);
+        expect(results.map(r => r.outcome)).toEqual(['ok', 'ok']);
+      } else {
+        expect(frames).toEqual([]);
+        expect(results.map(r => r.outcome)).toEqual(['refused', 'refused']);
+        expect(results[0]!.result.refused ?? results[0]!.confirmation ?? JSON.stringify(results[0])).toMatch(/could not be identified/u);
+      }
     });
   });
 });

@@ -496,8 +496,36 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           ...(turn.withOwnerRequest ? { windowsOwnerRequest: authenticated! } : {}),
         });
       };
-      return { h, callTool, logs, runVoiceTurn };
+      const runUnboundTurn = (messageId: string, body: () => Promise<void>) => createPiVoiceTurns({
+        agent: { async *stream() { await body(); yield 'Done.'; } },
+        signal: new AbortController().signal,
+        speak: () => {},
+        busy: () => {},
+        log: () => {},
+      }).run({
+        text: 'voice request', messageId, sessionId: '101', startedAt: performance.now(),
+        windowsScopeUnbound: { ownerId: h.owner },
+      });
+      return { h, callTool, logs, runVoiceTurn, runUnboundTurn };
     }
+
+    it('refuses an implicit workspace command on a Windows-scoped Voice turn with no validated origin, but still honours an explicit device', async () => {
+      const { h, callTool, runUnboundTurn } = await voiceHarness();
+      h.publishV2Snapshot({
+        windows: [{ viewId: 'forecast-2', title: 'Hourly', state: 'open', front: true }],
+        view: { page: 'home', focusedViewId: 'forecast-2' },
+      } as unknown as Partial<WorkspaceSnapshot>);
+      const results: Array<Record<string, unknown>> = [];
+      await runUnboundTurn('910201', async () => {
+        results.push(await callTool('workspace_command', '910201', { commandId: 'implicit-close', operation: 'close', viewId: 'forecast-2' }));
+        results.push(await callTool('workspace_command', '910201', { commandId: 'explicit-active', operation: 'close', viewId: 'forecast-2', target: 'active' }));
+        results.push(await callTool('workspace_command', '910201', { commandId: 'implicit-home', operation: 'navigate', page: 'home' }));
+        results.push(await callTool('workspace_command', '910201', { commandId: 'explicit-desktop', operation: 'close', viewId: 'forecast-2', target: 'desktop' }));
+      });
+      expect(results.map((r) => r.outcome)).toEqual(['refused', 'refused', 'refused', 'ok']);
+      expect(JSON.stringify(results[0])).toMatch(/could not be identified/u);
+      expect(h.workspaceDispatches).toEqual([expect.objectContaining({ commandId: 'explicit-desktop', operation: 'close' })]);
+    });
 
     it('lets PI control Windows once with the authenticated Voice request, refuses without it, and revokes the binding when the turn ends', async () => {
       const { h, callTool, logs, runVoiceTurn } = await voiceHarness((body) =>

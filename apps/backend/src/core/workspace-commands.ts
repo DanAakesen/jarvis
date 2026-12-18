@@ -1,6 +1,6 @@
 import { DesktopPcChannel, registerDesktopPcRoutes } from './desktop-pc.js';
 import { WindowsBrowserChannel, registerWindowsBrowserReceipt, type SharedTabScrollState, type WindowsBrowserRequest } from './windows-browser.js';
-import { assertWindowsActionsAllowed, isWindowsClientId, isWindowsOriginInput, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { assertImplicitWindowsTargetAllowed, assertWindowsActionsAllowed, isWindowsClientId, isWindowsOriginInput, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { quotedTitle, windowFactsText, workspaceWindowFacts } from './workspace-context.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifySchemaValidationError } from 'fastify';
@@ -743,6 +743,7 @@ export class WorkspaceCommandBroker {
       command.target !== 'phone'
     ) {
       assertWindowsActionsAllowed(ownerId);
+      if ((command.target ?? 'active') === 'active' && recipientsOnly !== 'browsers') assertImplicitWindowsTargetAllowed(ownerId);
     }
     if (signal.aborted) throw new WorkspaceDispatchError('not_sent', 'cancelled_before_send', 'Workspace command was cancelled before delivery.');
     const ownerConnections = this.connections.get(ownerId);

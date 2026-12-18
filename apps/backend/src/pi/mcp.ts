@@ -1014,7 +1014,7 @@ export function createPiMcpRoutes(options: {
             (parsed.result as { outcomeUnknown?: unknown }).outcomeUnknown === true;
           grant.results.push({ tool: tool.name, outcome });
           recordWriteOutcome(grant, observedWriteOutcome(tool, effect, outcome, input.arguments, parsed.result, outcomeUnknown));
-          if (outcome === 'ok' && effect === 'action') grant.actions.count += 1;
+          if (outcome === 'ok' && effect === 'action' && !toolReportsNotDone(parsed.result)) grant.actions.count += 1;
           // A background wake reports a durable change even if the model later fails, but only on the tool's own positive signal:
           // a refusal, a conflict, a pending approval, a replay or an idempotent no-op changed nothing and leaves no receipt, an
           // outcome that is unknown or only partly confirmed is reported as something that may have happened, and a definite failure
