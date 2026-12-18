@@ -316,6 +316,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorateRequest('requestStartedAt', 0);
   app.addHook('onRequest', async (request, reply) => {
     request.requestStartedAt = performance.now();
+    if (request.routeOptions.url?.startsWith('/mail/')) reply.header('Cache-Control','private, no-store');
     request.log.info({
       method: request.method,
       ...(request.routeOptions.url === undefined ? {} : { route: request.routeOptions.url }),
@@ -351,7 +352,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.register(cors, {
     origin: (origin, callback) => callback(null, origin === undefined || origins.has(origin)),
     methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Authorization', 'Content-Type', 'Last-Event-ID', 'X-Jarvis-Turn-Id'],
+    allowedHeaders: ['Authorization', 'Content-Type', 'Last-Event-ID', 'X-Jarvis-Turn-Id', 'X-Jarvis-Mail-Account', 'Idempotency-Key', 'If-Match'],
     credentials: false,
     strictPreflight: true,
   });

@@ -204,6 +204,8 @@ import { createWorkCalendarMirrorRunner, workMirrorNeedsBackfill } from './googl
 import { createGoogleTokenProvider, type GoogleOAuthCredentials } from './google/oauth.js';
 import { vaultCredentials } from './icloud/credentials.js';
 import { ICloudCalendar } from './icloud/calendar.js';
+import { createMailModule } from './google/mail-routes.js';
+import { sqlMailStore } from './google/mail-store.js';
 import { createGoogleModule } from './google/tools.js';
 import { createGoogleDriveModule } from './google/drive-tools.js';
 import { withCalendarWriteSignal } from './proactive/calendar-event-alerts.js';
@@ -1618,6 +1620,7 @@ try {
     }),
     proactive: proactiveToolsModule,
   });
+  modules.push(createMailModule(rawGoogleApiClient, database ? sqlMailStore(database.pool) : undefined, !!piGateway));
   const budgetAlertStore = alertActivityStore;
   const budgetReader = database && credential && config.monthlyBudgetResourceId
     ? createArmBudgetReader({

@@ -132,6 +132,20 @@ describe('GET /now/events workspace-ready handshake (#2563)', () => {
     return { app, broker, nowEventHub, address };
   }
 
+  it('only sends Mail receipts to Windows sessions, even when a browser copies the client header',async () => {
+    const {address,nowEventHub} = await startApp();
+    const headers = {'x-jarvis-windows-client':randomUUID()};
+    const desktop = await openSse(address,'/now/events',headers);
+    const browser = await openSse(address,'/now/events?client=browser',headers);
+    openStreams.push(desktop,browser);
+    await Promise.all([desktop.nextEvent(),browser.nextEvent()]);
+    const data = {accountId:'test',receipt:{sendId:randomUUID(),status:'queued' as const,cancelUntil:new Date().toISOString()}};
+    nowEventHub.publish({type:'mail_send_receipt',data});
+    nowEventHub.publish({type:'settings_changed',scope:'models'});
+    expect(await desktop.nextEvent()).toEqual({event:'mail_send_receipt',data});
+    expect((await browser.nextEvent()).event).toBe('settings_changed');
+  });
+
   it('advertises windowsControlVersion: 2 on workspace-ready only for authenticated Windows clients and passes isNowSseEvent', async () => {
     const { address } = await startApp();
     const clientId = randomUUID();

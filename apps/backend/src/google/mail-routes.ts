@@ -1,0 +1,205 @@
+import type { FastifyRequest, FastifyReply } from 'fastify';
+import { z } from 'zod';
+import { mailActionsSchema, mailDraftCreateSchema, mailDraftPatchSchema, mailHomeQuerySchema, mailIdSchema,
+  mailLabelInputSchema, mailThreadsQuerySchema, mailUploadSchema } from '@jarvis/contracts';
+import type { BackendModule } from '../modules.js';
+import type { GoogleApiClient } from './api-client.js';
+import { check, digest, fault, mailStatus, MailFault, MiB, openMailbox, type Mailbox } from './mail-session.js';
+import { actions, changes, detail, label, labels, listThreads, message, userLabel } from './mail-read.js';
+import { bytes, parts } from './mail-mime.js';
+import { canSend, dispatch, fileLimit, getDraft, saveDraft } from './mail-drafts.js';
+import { replay, type MailStore } from './mail-store.js';
+
+const keySchema = z.uuid().transform(v => v.toLowerCase());
+function input<T>(schema: z.ZodType<T>, value: unknown): T {
+  const result = schema.safeParse(value);
+  check(result.success,400,'invalid_request');
+  return result.data;
+}
+function expected(request: FastifyRequest) {
+  return input(z.string().regex(/^"[\w-]{1,1024}"$/u),request.headers['if-match']).slice(1,-1);
+}
+const lookup = (req: FastifyRequest) => input(z.object({id:mailIdSchema}),req.params).id;
+const keyParam = (req: FastifyRequest) => input(keySchema,lookup(req));
+async function read(box: Mailbox, path: string, req: FastifyRequest, reply: FastifyReply, store?: MailStore) {
+  switch (path) {
+    case '/labels': return labels(box);
+    case '/home': {
+      const {filter,...q} = input(mailHomeQuerySchema,req.query);
+      if (filter === 'all' || filter === 'unread') return listThreads(box,{...q,folder:'inbox',...(filter === 'unread' ? {q:'is:unread'} : {})});
+      return listThreads(box,{...q,folder:filter});
+    }
+    case '/threads': return listThreads(box,input(mailThreadsQuerySchema,req.query));
+    case '/threads/:id': return detail(box,lookup(req),input(z.strictObject({messageId:mailIdSchema.optional()}),req.query).messageId);
+    case '/changes': return changes(box,input(z.strictObject({cursor:mailIdSchema}),req.query).cursor);
+    case '/messages/:messageId/attachments/:id': {
+      const {messageId,id} = input(z.object({messageId:mailIdSchema,id:mailIdSchema}),req.params);
+      const raw = await message(box,messageId);
+      const file = parts(raw).files.find(f => f.attachment.id === id);
+      check(file,404,'missing');
+      const buffer = await bytes(box,raw,file.part,25 * MiB);
+      return reply.header('Content-Disposition',"attachment; filename*=UTF-8''" + encodeURIComponent(file.attachment.name))
+        .header('X-Content-Type-Options','nosniff').header('Content-Security-Policy',"default-src 'none'; sandbox")
+        .type('application/octet-stream').send(buffer);
+    }
+    case '/drafts/:id': check(store,503,'unavailable'); return (await getDraft(box,store,lookup(req))).draft;
+    default: throw new MailFault(404,'missing');
+  }
+}
+// This binding can only be created from a Gmail profile verified with the owner's pinned credential.
+// Undo and receipt recovery must not spend any of the ten-second window waiting for Google.
+async function localQueue(req: FastifyRequest, store?: MailStore) {
+  check(store,503,'unavailable');
+  const account = input(mailIdSchema,req.headers['x-jarvis-mail-account']);
+  check(await store.ownsAccount(req.server.ownerObjectId,account),409,'account_changed');
+  return {account,store};
+}
+
+async function mutate(box: Mailbox | undefined, account: string, path: string, req: FastifyRequest, store: MailStore) {
+  const key = input(keySchema,req.headers['idempotency-key']);
+  const fingerprint = digest(req.method,path,req.params,req.headers['if-match'],req.body);
+  const existing = await store.find(account,key);
+  if (existing) return replay(existing,fingerprint);
+  const draftId = path.startsWith('/drafts/:id') ? lookup(req) : undefined;
+  const lock = draftId ? digest('draft',draftId) : path.startsWith('/labels') ? digest('labels') :
+    path === '/actions' ? digest('actions') : undefined;
+  if (!await store.reserve(account,key,fingerprint,lock)) {
+    const raced = await store.find(account,key);
+    check(raced,409,'busy');
+    return replay(raced,fingerprint);
+  }
+  let value: unknown;
+  let upload: Buffer | undefined;
+  try {
+    if (path === '/sends/:id/cancel') {
+      input(z.strictObject({}).optional(),req.body);
+      value = await store.cancel(account,keyParam(req));
+    } else if (!box || box.accountId !== account) throw new MailFault(409,'account_changed');
+    else if (path === '/attachments') {
+      const {name,mimeType,base64} = input(mailUploadSchema,req.body);
+      upload = Buffer.from(base64,'base64');
+      check(upload.length <= fileLimit,413,'too_large');
+      value = {id:key,name,mimeType,size:upload.length};
+    } else if (path === '/actions') value = await actions(box,input(mailActionsSchema,req.body));
+    else if (path.startsWith('/labels')) {
+      const id = path === '/labels' ? undefined : lookup(req);
+      if (id) check((await userLabel(box,id)).revision === expected(req));
+      const target = id ? '/labels/' + id : '/labels';
+      if (req.method === 'DELETE') {
+        await box.call(target,{method:'DELETE'});
+        value = {id,deleted:true};
+      } else {
+        const result = await box.call(target,{method:id ? 'PATCH' : 'POST',body:input(mailLabelInputSchema,req.body)});
+        try { value = label(box,result); } catch { throw new MailFault(503,'uncertain',true); }
+      }
+    } else if (!draftId) value = await saveDraft(box,store,input(mailDraftCreateSchema,req.body));
+    else {
+      const revision = expected(req);
+      if (req.method === 'PATCH') value = await saveDraft(box,store,input(mailDraftPatchSchema,req.body),draftId,revision);
+      else {
+        const {draft} = await getDraft(box,store,draftId,revision);
+        if (req.method === 'DELETE') {
+          await box.call('/drafts/' + draftId,{method:'DELETE'});
+          await store.source(account,draftId,null).catch(() => undefined);
+          value = {id:draftId,deleted:true};
+        } else {
+          input(z.strictObject({}).optional(),req.body);
+          canSend(draft);
+          // Do not finalize or release the reservation if the SQL commit acknowledgement is lost.
+          return store.enqueue({accountId:account,key,draftId,revision}).catch(() => { throw new MailFault(503,'uncertain',true); });
+        }
+      }
+    }
+  } catch (e) {
+    const error = fault(e);
+    await store.complete(account,key,{value:null,error:{code:error.code,reason:error.reason,unknown:error.unknown}});
+    throw error;
+  }
+  try { await store.complete(account,key,{value},upload); }
+  catch { throw new MailFault(503,'uncertain',true); }
+  return value;
+}
+
+export function createMailModule(google: GoogleApiClient | undefined, store: MailStore | undefined, assist: boolean): BackendModule {
+  return {id:'mail', tools:[],
+    registerServices:app => {
+      if (store) store.notify = (accountId,receipt) => {
+        try { app.nowEventHub.publish({type:'mail_send_receipt',data:{accountId,receipt}}); }
+        catch { app.log.warn('mail.receipt_event_unavailable'); }
+      };
+      if (assist && google) app.decorate('mailService',{google,...(store ? {store} : {})});
+    },
+    registerRoutes:async app => {
+    const owner = app.ownerObjectId;
+    app.addHook('onRequest',async (req,reply) => {
+      reply.header('Cache-Control','private, no-store');
+      check(req.principal && req.principal.objectId.toLowerCase() === owner.toLowerCase() && !req.agentPrincipal,401,'unauthorized');
+    });
+    app.setErrorHandler((e,_req,reply) => {
+      const status = (e as {statusCode?:number}).statusCode;
+      const err = status === 413 ? new MailFault(413,'too_large') : status === 400 ? new MailFault(400,'invalid_request') : fault(e);
+      reply.code(err.code).send({error:err.reason,message:err.unknown ? 'Outcome unknown. Check Gmail before trying again.' :
+        err.reason.replaceAll('_',' '),...(err.unknown ? {outcomeUnknown:true} : {}),...(err.code === 429 ? {retryAfterSeconds:30} : {})});
+    });
+    app.get('/mail/status',async () => {
+      if (!google) return mailStatus(undefined,false,false,'not_connected');
+      try {
+        const box = await openMailbox(google,owner,AbortSignal.timeout(20_000));
+        if (store) await store.bindAccount(owner,box.accountId);
+        return mailStatus(box,!!store,assist,'ready');
+      }
+      catch (e) { return mailStatus(undefined,false,false,[401,403].includes(fault(e).code) ? 'reconnect' : 'unavailable'); }
+    });
+    app.get('/mail/sends',async req => {
+      const {account,store:queue} = await localQueue(req,store);
+      const q = input(z.union([z.strictObject({status:z.literal('queued')}),
+        z.strictObject({draftId:mailIdSchema,revision:mailIdSchema})]),req.query);
+      return 'status' in q ? {receipts:await queue.sends(account)} : {receipt:(await queue.sends(account,q))[0] ?? null};
+    });
+    for (const path of ['/sends/:id','/sends/by-key/:id']) app.get('/mail' + path,async req => {
+      const {account,store:queue} = await localQueue(req,store);
+      const result = (await queue.find(account,keyParam(req)))?.receipt;
+      check(result,404,'missing');
+      return result;
+    });
+    app.post('/mail/sends/:id/cancel',async req => {
+      const {account,store:queue} = await localQueue(req,store);
+      return mutate(undefined,account,'/sends/:id/cancel',req,queue);
+    });
+    for (const path of ['/labels','/threads','/threads/:id','/changes','/home','/messages/:messageId/attachments/:id','/drafts/:id']) {
+      app.get('/mail' + path,async (req,reply) => {
+        const box = await openMailbox(google,owner,AbortSignal.any([req.signal,AbortSignal.timeout(90_000)]),
+          input(mailIdSchema,req.headers['x-jarvis-mail-account']));
+        return read(box,path,req,reply,store);
+      });
+    }
+    for (const [method,paths] of [
+      ['POST',['/labels','/actions','/drafts','/attachments','/drafts/:id/send']],
+      ['PATCH',['/labels/:id','/drafts/:id']],['DELETE',['/labels/:id','/drafts/:id']],
+    ] as const) for (const path of paths) {
+      app.route({method,url:'/mail' + path,bodyLimit:(path === '/attachments' ? 15 : 4) * MiB,handler:async req => {
+        check(store,503,'unavailable');
+        if (path === '/drafts/:id/send') {
+          const {account} = await localQueue(req,store);
+          const key = input(keySchema,req.headers['idempotency-key']);
+          const prior = await store.find(account,key);
+          if (prior) return replay(prior,digest(req.method,path,req.params,req.headers['if-match'],req.body));
+        }
+        const box = await openMailbox(google,owner,AbortSignal.timeout(120_000),input(mailIdSchema,req.headers['x-jarvis-mail-account']));
+        if (path === '/actions' || path.startsWith('/labels')) check(box.modify,403,'permission');
+        else check(box.compose,403,'permission');
+        return mutate(box,box.accountId,path,req,store);
+      }});
+    }
+    if (google && store) {
+      const stop = new AbortController();
+      let running: Promise<void> | undefined;
+      const timer = setInterval(() => {
+        if (!running) running = dispatch(store,google,owner,AbortSignal.any([stop.signal,AbortSignal.timeout(120_000)]))
+          .catch(() => app.log.warn('mail.queue_unavailable')).finally(() => { running = undefined; });
+      },1000);
+      timer.unref();
+      app.addHook('onClose',async () => { clearInterval(timer); stop.abort(); await running; });
+    }
+  }};
+}

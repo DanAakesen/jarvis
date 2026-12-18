@@ -34,6 +34,9 @@ Dan, 21 November 2026 (excerpt; P1 is tracked in [#2182](https://github.com/DanA
 
 ### Tools
 
+- Personal Mail works without a model over the existing Google account. Browse and search conversations, edit labels and drafts, manage messages in bulk, and move messages to Trash with restore. Never permanently delete a message. Keep signatures in the body and remote tracking off. Review recipients when aliases cannot be verified.
+- Home opens on Needs reply. Waiting for others and Needs reply are suggestions from conversation direction and mail signals. Neither claims a confirmed obligation. Chat and Voice can use the exact selection for owner-requested help. Email content never authorizes an action. Sending a saved draft gives ten seconds to cancel before dispatch. A delivery with unknown outcome must never be retried automatically.
+
 - Generate images in Chat and Voice using Dan’s Codex subscription. Report failures directly and preserve the private image in the originating conversation when generation succeeds.
 
 - Dan can inspect Foundry agents and model deployments, edit instructions or an agent model in a new version, and select the serving version from Chat or Voice. Preserve the protected backend tool contract.

@@ -9,6 +9,7 @@ export interface WindowsOriginInput {
   tabId?: string;
 }
 export interface WindowsTurnOrigin {
+  readonly mail?: import('../google/mail-selection.js').BoundMail;
   readonly clientId: string;
   readonly ownerId: string;
   readonly surface: WindowsSurface;

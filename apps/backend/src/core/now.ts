@@ -57,6 +57,7 @@ export interface NowFeedStore {
 export type NowFeedStatusKind = 'pull_request_ready' | 'deployment_failed' | 'approval_pending';
 
 export type NowFeedUpdate =
+  | { type:'mail_send_receipt'; data:import('@jarvis/contracts').MailSendEvent }
   | { type: 'refresh' }
   | { type: 'settings_changed'; scope?: 'models' }
   | { type: 'status'; kind: NowFeedStatusKind }
@@ -248,6 +249,10 @@ export function registerNowRoutes(app: FastifyInstance) {
     };
     unsubscribe = app.nowEventHub.subscribe((event) => {
       if (closed) return;
+      if (event.type === 'mail_send_receipt') {
+        if (windowsSessionId && !writeSseEvent(response,{event:'mail_send_receipt',data:event.data})) end();
+        return;
+      }
       if (event.type === 'settings_changed') {
         if (event.scope !== 'models') return;
         if (!writeSseEvent(response, { event: 'settings_changed', data: {} })) end();

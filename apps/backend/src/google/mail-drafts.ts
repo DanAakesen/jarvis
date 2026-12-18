@@ -1,0 +1,173 @@
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import { mailDraftSchema, mailAttachmentSchema, type MailDraft, type MailDraftCreate, type MailDraftPatch,
+  type MailAddress, type MailAttachmentRef } from '@jarvis/contracts';
+import { check, digest, fault, MailFault, MiB, opaque, openMailbox, type Mailbox } from './mail-session.js';
+import { addresses, buildMime, bytes, envelope, gmailMessage, header, inertHtml, parts, readMessage,
+  type DraftFile, type RawMessage } from './mail-mime.js';
+import { message } from './mail-read.js';
+import type { DraftSource, MailStore } from './mail-store.js';
+import type { GoogleApiClient } from './api-client.js';
+
+export const fileLimit = 10 * MiB;
+const totalLimit = 18 * MiB;
+function checkSizes(files: { size:number }[]) {
+  check(files.length <= 100 && files.every(f => f.size <= fileLimit) &&
+    files.reduce((sum,f) => sum + f.size,0) <= totalLimit,413,'too_large');
+}
+
+async function replyRecipients(box: Mailbox, original: RawMessage, input: MailDraftCreate) {
+  const explicit = { to:input.to ?? [], cc:input.cc ?? [], bcc:input.bcc ?? [] };
+  if (input.mode === 'forward' || (input.to && (input.mode !== 'reply_all' || input.cc))) return explicit;
+  const review = { ...explicit, recipientReviewRequired: true as const };
+  try {
+    const result = await box.call('/settings/sendAs?fields=sendAs(sendAsEmail,isPrimary,verificationStatus)');
+    const aliases = z.array(z.object({sendAsEmail:z.email(), isPrimary:z.boolean().optional(),verificationStatus:z.string().optional()})).parse(result.sendAs);
+    if (!aliases.some(a => a.isPrimary && a.sendAsEmail.toLowerCase() === box.email)) return review;
+    const self = new Set(aliases.filter(a => a.isPrimary || a.verificationStatus === 'accepted').map(a => a.sendAsEmail.toLowerCase()));
+    const seen = new Set([...self, ...[...explicit.to,...explicit.cc,...explicit.bcc].map(a => a.email.toLowerCase())]);
+    const other = (a: MailAddress) => {
+      const key = a.email.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    };
+    const source = envelope(original,box);
+    if (['reply-to','to','cc'].some(key => header(original.payload,key) && !addresses(header(original.payload,key)).length)) return review;
+    const sender = source.replyTo.length ? source.replyTo : [source.from];
+    const own = self.has(source.from.email.toLowerCase());
+    const to = input.to ?? (own ? source.to : sender).filter(other);
+    const cc = input.cc ?? (input.mode === 'reply_all' ? [...source.to,...source.cc].filter(other) : []);
+    return { to, cc, bcc:explicit.bcc };
+  } catch { return review; }
+}
+
+function references(raw: RawMessage, reply: boolean) {
+  const ids = (s: string) => s.match(/<[^<>\s\p{Cc}]{1,500}>/gu) ?? [];
+  const last = ids(header(raw.payload,reply ? 'message-id' : 'in-reply-to')).at(-1);
+  if (!last) return [];
+  return [...ids(header(raw.payload,'references')).filter(id => id !== last).slice(-20), last];
+}
+async function filesFor(box: Mailbox, store: MailStore, source: RawMessage | undefined, refs: MailAttachmentRef[]) {
+  const retained = source ? parts(source).files : [];
+  const files = [];
+  for (const ref of refs) {
+    if ('uploadId' in ref) {
+      const key = z.uuid().parse(ref.uploadId);
+      const op = await store.find(box.accountId,key);
+      const attachment = mailAttachmentSchema.safeParse(op?.replay?.value);
+      check(attachment.success && attachment.data.id === key,404,'upload_expired');
+      files.push({ attachment:attachment.data, get:() => store.upload(box.accountId,key) });
+    } else {
+      const selected = retained.find(f => f.attachment.id === ref.attachmentId);
+      check(selected && source,409,'attachment_changed');
+      files.push({ attachment:selected.attachment, get:() => bytes(box,source,selected.part,fileLimit) });
+    }
+  }
+  checkSizes(files.map(f => f.attachment));
+  const loaded: DraftFile[] = [];
+  for (const f of files) {
+    const data = await f.get();
+    check(data.length === f.attachment.size,503,'incomplete_content');
+    loaded.push({attachment:f.attachment,data});
+  }
+  return loaded;
+}
+
+export async function getDraft(box: Mailbox, store: MailStore, draftId: string, expected?: string) {
+  const value = await box.call('/drafts/' + opaque(draftId) + '?format=full',{maxResponseBytes:32 * MiB});
+  check(value.id === draftId);
+  const raw = gmailMessage.parse(value.message);
+  const mail = await readMessage(box,raw);
+  const revision = digest('draft',draftId,mail.revision);
+  check(expected === undefined || revision === expected);
+  const source: DraftSource = await store.source(box.accountId,draftId) ?? { mode:'compose', refs:references(raw,false) };
+  const { refs, ...meta } = source;
+  const bcc = addresses(header(raw.payload,'bcc'));
+  const invalid = (['to','cc','bcc'] as const).some(key => header(raw.payload,key) && !(key === 'bcc' ? bcc : mail[key]).length);
+  const draft = mailDraftSchema.parse({ ...meta, draftId, revision, to:mail.to, cc:mail.cc,
+    mailSelection:{accountId:box.accountId,threadId:mail.threadId,messageId:mail.messageId,revision:mail.revision},
+    ...(invalid ? {recipientReviewRequired:true} : {}), bcc, subject:mail.subject, text:mail.text, html:mail.html, attachments:mail.attachments });
+  return { draft, raw, refs };
+}
+
+export async function saveDraft(box: Mailbox, store: MailStore, patch: MailDraftPatch | MailDraftCreate, draftId?: string, expected?: string) {
+  let source: DraftSource, base: MailDraftPatch, raw: RawMessage | undefined;
+  if ('mode' in patch) {
+    const {mode,messageId} = patch;
+    source = { mode, refs:[] };
+    base = {};
+    if (messageId) {
+      raw = await message(box,messageId);
+      check(!patch.threadId || patch.threadId === raw.threadId);
+      const mail = await readMessage(box,raw);
+      const forward = mode === 'forward';
+      const recipients = await replyRecipients(box,raw,patch);
+      source = { mode, threadId:raw.threadId, messageId, refs:forward ? [] : references(raw,true),
+        ...('recipientReviewRequired' in recipients ? {recipientReviewRequired:true} : {}) };
+      base = { ...recipients, subject:(forward ? 'Fwd: ' : /^re:/iu.test(mail.subject) ? '' : 'Re: ') + mail.subject,
+        ...(forward ? { text:`\n\n---------- Forwarded message ----------\nFrom: ${mail.from.email}\nDate: ${mail.at}\nSubject: ${mail.subject}\n\n${mail.text}`,
+          attachments:mail.attachments.map(f => ({attachmentId:f.id})) } : {}) };
+    }
+  } else {
+    check(draftId);
+    const current = await getDraft(box,store,draftId,expected);
+    raw = current.raw;
+    const { mode, threadId, messageId, recipientReviewRequired, attachments, ...fields } = current.draft;
+    const corrected = patch.to !== undefined || patch.cc !== undefined || patch.bcc !== undefined;
+    source = { mode, refs:current.refs, ...(threadId ? {threadId} : {}), ...(messageId ? {messageId} : {}),
+      ...(recipientReviewRequired && !corrected ? { recipientReviewRequired:true } : {}) };
+    base = { ...fields, attachments:attachments.map(f => ({attachmentId:f.id})) };
+    for (const key of ['to','cc','bcc'] as const) {
+      check(patch[key] !== undefined || !header(raw.payload,key) || fields[key].length,409,'recipient_review');
+    }
+  }
+  const edit = { ...base, ...patch };
+  const files = await filesFor(box,store,raw,edit.attachments ?? []);
+  const rich = edit.html ? inertHtml(edit.html) : undefined;
+  const draft = mailDraftSchema.parse({ draftId:draftId ?? 'new', revision:'pending', mode:source.mode,
+    to:edit.to ?? [], cc:edit.cc ?? [], bcc:edit.bcc ?? [], subject:edit.subject ?? '',
+    text:patch.text ?? (patch.html ? rich?.text : base.text) ?? '', html:rich?.html, attachments:files.map(f => f.attachment) });
+  const threadId = source.mode === 'forward' ? undefined : source.threadId ?? (source.refs.length ? raw?.threadId : undefined);
+  const mime = buildMime(draft,files,source.refs,randomUUID());
+  const result = await box.call(draftId ? '/drafts/' + draftId : '/drafts',
+    { method:draftId ? 'PUT' : 'POST', body:{ message:{raw:mime,...(threadId ? {threadId} : {})} } });
+  try {
+    const id = opaque(result.id);
+    check(!draftId || draftId === id);
+    await store.source(box.accountId,id,source);
+    return (await getDraft(box,store,id)).draft;
+  } catch { throw new MailFault(503,'uncertain',true); }
+}
+
+export function canSend(draft: MailDraft) {
+  check(!draft.recipientReviewRequired && draft.to.length + draft.cc.length + draft.bcc.length > 0,409,'recipient_review');
+  checkSizes(draft.attachments);
+}
+
+/** Claim once before any outbound work. A lost response cannot put this draft back into the queue. */
+export async function dispatch(store: MailStore, google: GoogleApiClient, owner: string, signal: AbortSignal) {
+  const job = await store.claim();
+  if (!job) return;
+  let attempted = false;
+  let messageId: string;
+  try {
+    const box = await openMailbox(google,owner,signal,job.accountId);
+    check(box.compose);
+    const {draft,raw} = await getDraft(box,store,job.draftId,job.revision);
+    canSend(draft);
+    // Pin the exact MIME bytes even if another Gmail client edits the draft during dispatch.
+    const snapshot = await box.call('/drafts/' + job.draftId + '?format=raw',{maxResponseBytes:40 * MiB});
+    const current = z.object({id:z.string(),threadId:z.string(),raw:z.string().min(1)}).parse(snapshot.message);
+    check(snapshot.id === job.draftId && current.id === raw.id && current.threadId === raw.threadId);
+    attempted = true;
+    const result = await box.call('/drafts/send',{method:'POST',body:{id:job.draftId,
+      message:{raw:current.raw,threadId:current.threadId}}});
+    messageId = opaque(result.id);
+  } catch (e) {
+    const error = fault(e);
+    return store.settle(job,attempted && (error.unknown || error.code >= 500) ? 'uncertain' : 'failed');
+  }
+  await store.settle(job,'sent',messageId);
+  await store.source(job.accountId,job.draftId,null);
+}

@@ -1,0 +1,346 @@
+import { randomUUID } from 'node:crypto';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import Fastify, { type FastifyRequest } from 'fastify';
+import { mailDetailSchema, mailStatusSchema } from '@jarvis/contracts';
+import { GoogleApiError, type GoogleApiClient, type GoogleApiRequest } from './api-client.js';
+import { createMailModule } from './mail-routes.js';
+import { type Job, type MailStore, type Operation } from './mail-store.js';
+import { dispatch, getDraft, saveDraft } from './mail-drafts.js';
+import { digest, MiB, openMailbox } from './mail-session.js';
+import { buildMime, envelope, inertHtml } from './mail-mime.js';
+import { changes, matchesView } from './mail-read.js';
+import { selectedDraft, sendSelected, verifySelection } from './mail-selection.js';
+
+const owner = randomUUID();
+const profile = { emailAddress:'owner@example.org',historyId:'1234' };
+const account = digest('mail',owner,profile.emailAddress);
+const headers = {'x-jarvis-mail-account':account};
+const signal = new AbortController().signal;
+const encoded = (data: string) => ({data:Buffer.from(data).toString('base64url'),size:Buffer.byteLength(data)});
+function mail(id = 'm1',draft = false) {
+  return {id,threadId:'t1',historyId:'4',labelIds:draft ? ['DRAFT'] : ['INBOX'],internalDate:'1000',snippet:'Dinner?',
+    payload:{mimeType:'multipart/mixed', headers:[
+      {name:'From',value:draft ? profile.emailAddress : '"Family, Friend" <friend@example.org>'},
+      {name:'To',value:draft ? 'friend@example.org' : 'Alias <alias@example.org>, owner@example.org, guest@example.org'},
+      {name:'Cc',value:'Guest <guest@example.org>'},{name:'Subject',value:'Plans'},
+      {name:'Message-Id',value:'<one@example.org>'}],
+    parts:[{mimeType:'text/html',body:encoded('<p onclick="go()">Dinner?</p><img src="https://invalid/track"><script>steal()</script>')},
+      {filename:'file.pdf',mimeType:'application/pdf',body:encoded('%PDF-1.0')}]}};
+}
+function fake() {
+  let raw = mail('draft1',true);
+  let replacement = 1;
+  let to = 'friend@example.org';
+  let cc = '';
+  let aliasFailure = false;
+  const call = vi.fn(async (path: string, options?: GoogleApiRequest): Promise<Record<string,unknown>> => {
+    const route = path.split('?')[0];
+    if (route === '/profile') return profile;
+    if (route === '/settings/sendAs') {
+      if (aliasFailure) throw new GoogleApiError('forbidden');
+      return {sendAs:[{sendAsEmail:profile.emailAddress,isPrimary:true},{sendAsEmail:'alias@example.org',verificationStatus:'accepted'}]};
+    }
+    if (route === '/messages/m1') return mail();
+    if (route === '/messages/' + raw.id) return raw;
+    if (route === '/threads/t1') return {id:'t1',messages:[mail()]};
+    if (route === '/threads') return {threads:[{id:'t1'}],nextPageToken:'next'};
+    if (route === '/drafts/send') return {id:'sent1'};
+    if (route === '/drafts' && !options?.method) return {drafts:[
+      {id:'wrong',message:{id:'another',threadId:'t1'}},{id:'correct',message:{id:raw.id,threadId:'t1'}}]};
+    if (route === '/drafts' || route === '/drafts/correct') {
+      if (options?.method) {
+        const mime = Buffer.from((options.body as {message:{raw:string}}).message.raw,'base64url').toString().replace(/\r\n /gu,' ');
+        to = /^to: (.*)$/imu.exec(mime)?.[1] ?? '';
+        cc = /^cc: (.*)$/imu.exec(mime)?.[1] ?? '';
+        raw = mail('draft' + ++replacement,true);
+        raw.payload.headers = raw.payload.headers.filter(h => !['To','Cc'].includes(h.name));
+        raw.payload.headers.push({name:'To',value:to},{name:'Cc',value:cc});
+      }
+      return {id:'correct',message:path.includes('format=raw') ? {...raw,raw:'c25hcHNob3Q'} : raw};
+    }
+    throw new GoogleApiError('not-found');
+  });
+  const google = {openGmailSession:async () => ({call,scopes:['https://www.googleapis.com/auth/gmail.modify']})} as unknown as GoogleApiClient;
+  return {google,call,raw:()=>raw,denyAliases:()=>{aliasFailure=true;}};
+}
+
+function memory() {
+  const ops = new Map<string,Operation>();
+  const locks = new Map<string,string>();
+  const queue = new Map<string,Job>();
+  const sources = new Map();
+  const accounts = new Map<string,string>();
+  const store: MailStore = {
+    async bindAccount(id,account) { accounts.set(account,id); },
+    async ownsAccount(id,account) { return accounts.get(account) === id; },
+    async reserve(_account,key,fingerprint,resource) {
+      if (ops.has(key) || resource && [...locks.values()].includes(resource)) return false;
+      if (resource) locks.set(key,resource);
+      ops.set(key,{fingerprint});
+      return true;
+    },
+    async find(_,key) { return ops.get(key); },
+    async upload() { throw Error('missing'); },
+    async complete(_,key,replay) { locks.delete(key); ops.get(key)!.replay = replay!; },
+    async source(_,id,value) {
+      if (value !== undefined) sources.set(id,value);
+      return sources.get(id);
+    },
+    async enqueue(job) {
+      queue.set(job.key,job);
+      const receipt = {sendId:job.key,status:'queued' as const,cancelUntil:new Date(Date.now()+10000).toISOString()};
+      ops.get(job.key)!.receipt = receipt;
+      this.notify?.(job.accountId,receipt);
+      return receipt;
+    },
+    async sends(account,draft) {
+      return [...queue.values()].filter(j => j.accountId === account && (draft ? j.draftId === draft.draftId && j.revision === draft.revision :
+        ops.get(j.key)?.receipt?.status === 'queued' && Date.parse(ops.get(j.key)!.receipt!.cancelUntil) > Date.now())).map(j => ops.get(j.key)!.receipt!);
+    },
+    async cancel(account,key) {
+      const current = ops.get(key)!.receipt!;
+      if (current.status === 'queued' && Date.parse(current.cancelUntil) > Date.now()) {
+        current.status = 'cancelled';
+        locks.delete(key);
+        this.notify?.(account,current);
+      }
+      return current;
+    },
+    async claim() {
+      for (const job of queue.values()) {
+        const current = ops.get(job.key)!.receipt!;
+        if (current.status === 'queued' && Date.parse(current.cancelUntil) <= Date.now()) {
+          current.status = 'sending';
+          return job;
+        }
+      }
+    },
+    async settle(job,status,messageId) {
+      Object.assign(ops.get(job.key)!.receipt!,{status,messageId});
+    },
+  };
+  return store;
+}
+
+const apps: ReturnType<typeof Fastify>[] = [];
+afterEach(async () => { vi.useRealTimers(); await Promise.all(apps.splice(0).map(app => app.close())); });
+async function setup() {
+  const service = fake();
+  const store = memory();
+  const app = Fastify();
+  apps.push(app);
+  app.decorate('ownerObjectId',owner);
+  const publish = vi.fn();
+  app.decorate('nowEventHub',{publish} as never);
+  app.addHook('onRequest',async req => { if (!req.headers.anonymous) req.principal = {objectId:req.headers.foreign ? randomUUID() : owner} as never; });
+  const module = createMailModule(service.google,store,true);
+  module.registerServices!(app);
+  app.register(module.registerRoutes);
+  await app.ready();
+  await app.inject('/mail/status');
+  const box = await openMailbox(service.google,owner,signal);
+  const draft = (await getDraft(box,store,'correct')).draft;
+  const send = (key = randomUUID(),revision = draft.revision) => app.inject({method:'POST',url:'/mail/drafts/correct/send',
+    headers:{...headers,'idempotency-key':key,'if-match':'"' + revision + '"'}});
+  return { app,store,...service,box,draft,send,publish };
+}
+
+describe('owner Mail', () => {
+  it('pins owner and account, uses no-store and serves only inert content and scoped binary downloads',async () => {
+    const {app,call} = await setup();
+    expect((await app.inject({url:'/mail/status',headers:{anonymous:'yes'}})).statusCode).toBe(401);
+    const status = await app.inject('/mail/status');
+    expect(status.headers['cache-control']).toContain('no-store');
+    expect(mailStatusSchema.parse(status.json())).toMatchObject({accountId:account,undoSeconds:10,state:'ready'});
+    expect((await app.inject({url:'/mail/threads',headers:{'x-jarvis-mail-account':'other'}})).statusCode).toBe(409);
+    expect((await app.inject({url:'/mail/home',headers})).json().items).toHaveLength(1);
+    expect(call.mock.calls.some(([path])=>path.startsWith('/threads?') && path.includes('INBOX'))).toBe(true);
+    const detail = mailDetailSchema.parse((await app.inject({url:'/mail/threads/t1?messageId=m1',headers})).json());
+    const m = detail.messages[0]!;
+    expect(m.html).toBe('<p>Dinner?</p>');
+    expect(m.text).toBe('Dinner?');
+    expect(m.from.name).toBe('Family, Friend');
+    const file = await app.inject({url:'/mail/messages/m1/attachments/' + m.attachments[0]!.id,headers});
+    expect(file.body).toBe('%PDF-1.0');
+    expect(file.headers['content-disposition']).toContain('attachment');
+    expect((await app.inject({url:'/mail/messages/m1/attachments/foreign',headers})).statusCode).toBe(404);
+    expect((await app.inject({url:'/mail/threads/t1?messageId=other',headers})).statusCode).toBe(404);
+    expect(inertHtml('<svg><script>alert()</script></svg><a href="javascript:x"><b>Safe</b></a><style>url(x)</style>'))
+      .toEqual({html:'<b>Safe</b>',text:'Safe'});
+  });
+  it('uses the profile cursor before reads and resets expired history without accepting another account',async () => {
+    const {box,call} = await setup();
+    call.mockResolvedValueOnce({history:[{messagesDeleted:[{message:{threadId:'t1'}},{message:{threadId:'t2'}}]}],historyId:'1235'});
+    expect(await changes(box,box.syncCursor)).toMatchObject({changedThreadIds:['t1'],removedThreadIds:['t2'],resetRequired:false});
+    expect((await changes(box,box.syncCursor)).resetRequired).toBe(true);
+    await expect(changes({...box,accountId:'other'},box.syncCursor)).rejects.toMatchObject({code:409});
+    expect(matchesView(box,[{...mail(),labelIds:['SENT']}],'waiting')).toBe(true);
+    expect(matchesView(box,[mail(),{...mail(),labelIds:['SENT']}],'needs_reply')).toBe(false);
+  });
+  it('excludes self and accepted aliases, preserves explicit recipients and flags unavailable aliases until correction',async () => {
+    const {box,store,denyAliases,call} = await setup();
+    const create = {mode:'reply_all' as const,messageId:'m1'};
+    const reply = await saveDraft(box,store,create);
+    expect(reply.to.map(a=>a.email)).toEqual(['friend@example.org']);
+    expect(reply.cc.map(a=>a.email)).toEqual(['guest@example.org']);
+    expect(call.mock.calls.some(([path])=>path === '/settings/sendAs?fields=sendAs(sendAsEmail,isPrimary,verificationStatus)')).toBe(true);
+    denyAliases();
+    const flagged = await saveDraft(box,store,create);
+    expect(flagged).toMatchObject({recipientReviewRequired:true,to:[],cc:[],messageId:'m1'});
+    const saved = await saveDraft(box,store,{text:'Signature'},'correct',flagged.revision);
+    expect(saved.recipientReviewRequired).toBe(true);
+    const fixed = await saveDraft(box,store,{to:[{email:'chosen@example.org'}]},'correct',saved.revision);
+    expect(fixed.recipientReviewRequired).toBeUndefined();
+    expect(fixed.to[0]?.email).toBe('chosen@example.org');
+    expect(fixed.mailSelection?.messageId).not.toBe(saved.mailSelection?.messageId);
+    expect(fixed.revision).not.toBe(fixed.mailSelection?.revision);
+    expect((await saveDraft(box,store,{...create,to:[],cc:[]})).recipientReviewRequired).toBeUndefined();
+    const mime = Buffer.from(buildMime({...fixed,text:'Message\nSignature',html:'<b>Message</b>Signature'},[],['<source@example.org>'],'nonce'),'base64url').toString();
+    expect(mime).toContain('In-Reply-To: <source@example.org>');
+    expect(mime).toContain(Buffer.from('Message\nSignature').toString('base64'));
+    expect(mime).toContain('multipart/alternative');
+  });
+  it('rejects oversize uploads and invalid preconditions before touching Gmail drafts', async () => {
+    const {app,call} = await setup();
+    const result = await app.inject({method:'POST',url:'/mail/attachments',headers:{...headers,'idempotency-key':randomUUID()},
+      payload:{name:'example.pdf',mimeType:'application/pdf',base64:Buffer.alloc(10 * MiB + 1).toString('base64')}});
+    expect(result.statusCode).toBe(413);
+    expect((await app.inject({method:'DELETE',url:'/mail/drafts/correct',headers:{...headers,'idempotency-key':randomUUID()}})).statusCode).toBe(400);
+    expect(call.mock.calls.some(([,opts])=>opts?.method === 'DELETE')).toBe(false);
+  });
+  it('refuses oversized retained files before a Gmail write and scopes references to this draft',async () => {
+    const {box,store,raw,draft,call} = await setup();
+    const part = raw().payload.parts[1]!;
+    part.body.size = 10 * MiB;
+    raw().payload.parts.push({...part,filename:'two.pdf'});
+    await expect(saveDraft(box,store,{subject:'Revised'},'correct',draft.revision)).rejects.toMatchObject({code:413});
+    await expect(saveDraft(box,store,{attachments:[{attachmentId:'other'}]},'correct',draft.revision))
+      .rejects.toMatchObject({code:409});
+    expect(call.mock.calls.some(([,opts]) => opts?.method === 'PUT')).toBe(false);
+  });
+
+  it('rejects system label edits and reports partial bulk action conflicts without permanent deletion',async () => {
+    const {app,box,call} = await setup();
+    const original = call.getMockImplementation()!;
+    call.mockImplementation(async (path,options) => {
+      if (path === '/labels/INBOX') return {id:'INBOX',name:'INBOX',type:'system'};
+      if (path === '/messages/m1/trash') return {};
+      return original(path,options);
+    });
+    const deny = await app.inject({method:'DELETE',url:'/mail/labels/INBOX',
+      headers:{...headers,'idempotency-key':randomUUID(),'if-match':'"version"'}});
+    expect(deny.statusCode).toBe(403);
+    const target = {threadId:'t1',messageId:'m1',expectedRevision:envelope(mail(),box).revision};
+    const payload = {action:'trash',items:[target,{...target,expectedRevision:'stale'}]};
+    const result = await app.inject({method:'POST',url:'/mail/actions',headers:{...headers,'idempotency-key':randomUUID()},payload});
+    expect(result.json().results).toMatchObject([{status:'applied'},{status:'conflict'}]);
+    expect(call.mock.calls.filter(([p]) => p.endsWith('/trash'))).toHaveLength(1);
+    expect(call.mock.calls.some(([,options])=>options?.method === 'DELETE')).toBe(false);
+  });
+
+  it('never dispatches a queued draft changed at Gmail during Undo',async () => {
+    const {send,store,google,call,raw} = await setup();
+    const receipt = (await send()).json();
+    raw().historyId = 'changed';
+    vi.useFakeTimers({toFake:['Date']});
+    vi.setSystemTime(Date.parse(receipt.cancelUntil));
+    await dispatch(store,google,owner,signal);
+    expect((await store.find(account,receipt.sendId))?.receipt?.status).toBe('failed');
+    expect(call.mock.calls.some(([p])=>p.endsWith('/send'))).toBe(false);
+  });
+
+  it('recovers queued sends, replays a lost response before draft reads, and cancels durably',async () => {
+    const {send,app,store,draft,publish,google,call} = await setup();
+    const key = randomUUID();
+    const receipt = (await send(key)).json();
+    expect(receipt.status).toBe('queued');
+    expect(publish).toHaveBeenCalledWith({type:'mail_send_receipt',data:{accountId:account,receipt}});
+    call.mockClear();
+    expect((await send(key)).json()).toEqual(receipt);
+    expect(call).not.toHaveBeenCalled();
+    expect((await send(key,'different')).statusCode).toBe(409);
+    expect((await send()).statusCode).toBe(409);
+    for (const path of ['by-key/' + key,key]) expect((await app.inject({url:'/mail/sends/' + path,headers})).json()).toEqual(receipt);
+    expect((await app.inject({url:'/mail/sends?status=queued',headers})).json()).toEqual({receipts:[receipt]});
+    for (const rev of [draft.revision,draft.mailSelection!.revision]) {
+      expect((await app.inject({url:'/mail/sends?draftId=correct&revision=' + rev,headers})).json())
+        .toEqual({receipt:rev === draft.revision ? receipt : null});
+    }
+    await dispatch(store,google,owner,signal);
+    const cancel = await app.inject({method:'POST',url:'/mail/sends/' + key + '/cancel',headers:{...headers,'idempotency-key':randomUUID()}});
+    expect(cancel.json().status).toBe('cancelled');
+    expect((await send(key)).json().status).toBe('cancelled');
+    expect((await app.inject({url:'/mail/sends?status=queued',headers})).json().receipts).toEqual([]);
+    expect(call.mock.calls.some(([p])=>p === '/drafts/send')).toBe(false);
+  });
+  it('keeps recovery and Undo local while Gmail is down, scoped to the verified owner and account',async () => {
+    const {app,send,google,store} = await setup();
+    const key = randomUUID();
+    const queued = (await send(key)).json();
+    const unavailable = vi.fn(async () => { throw new GoogleApiError('unavailable'); });
+    google.openGmailSession = unavailable;
+    const url = '/mail/sends/' + key;
+    const cancelHeaders = {...headers,'idempotency-key':randomUUID()};
+    for (const bad of [{foreign:'1'},{'x-jarvis-mail-account':'f'.repeat(64)}]) {
+      const expected = 'foreign' in bad ? 401 : 409;
+      expect((await app.inject({url,headers:{...headers,...bad}})).statusCode).toBe(expected);
+      expect((await app.inject({url:url + '/cancel',method:'POST',headers:{...cancelHeaders,...bad}})).statusCode).toBe(expected);
+    }
+    expect((await app.inject({url:'/mail/sends?status=queued',headers})).json()).toEqual({receipts:[queued]});
+    expect((await app.inject({url:'/mail/sends/by-key/' + key,headers})).json()).toEqual(queued);
+    const cancel = () => app.inject({url:url + '/cancel',method:'POST',headers:cancelHeaders});
+    const cancelled = {...queued,status:'cancelled'};
+    expect((await cancel()).json()).toEqual(cancelled);
+    expect((await cancel()).json()).toEqual(cancelled);
+    expect((await send(key)).json()).toEqual(cancelled);
+    expect((await app.inject({url,headers})).json()).toEqual(cancelled);
+    vi.useFakeTimers({toFake:['Date']});
+    vi.setSystemTime(Date.parse(queued.cancelUntil) + 1);
+    await dispatch(store,google,owner,signal);
+    expect(unavailable).not.toHaveBeenCalled();
+  });
+
+  it('claims once across workers and never replays an ambiguous dispatch',async () => {
+    const {send,store,google,call} = await setup();
+    const key = randomUUID();
+    const receipt = (await send(key)).json();
+    vi.useFakeTimers({toFake:['Date']});
+    vi.setSystemTime(Date.parse(receipt.cancelUntil));
+    const original = call.getMockImplementation()!;
+    call.mockImplementation(async (path,options) => {
+      if (path === '/drafts/send') throw new GoogleApiError('uncertain');
+      return original(path,options);
+    });
+    await Promise.all([dispatch(store,google,owner,signal),dispatch(store,google,owner,signal)]);
+    await dispatch(store,google,owner,signal);
+    expect(call.mock.calls.filter(([p])=>p === '/drafts/send')).toHaveLength(1);
+    expect((await store.cancel(account,key)).status).toBe('uncertain');
+    expect((await send()).statusCode).toBe(409);
+  });
+  it('requires an authenticated owner turn, exact draft message, fresh revision and explicit sending intent',async () => {
+    const {box,store,google,raw,draft,call} = await setup();
+    const msg = {role:'dan',id:'8',sessionId:'s',text:'Summarize this draft'};
+    const approvalInterpreter = vi.fn(async () => ({verdict:'neither'}));
+    const request = {jarvisPi:'turn',agentPrincipal:{},headers:{'x-jarvis-message-id':'8'},jarvisConversationMessage:msg,
+      server:{ownerObjectId:owner,mailService:{google,store},approvalInterpreter},body:{selectedDraft:true}} as unknown as FastifyRequest;
+    const bound = {selection:draft.mailSelection!,sessionId:'s',active:()=>true};
+    const tool = {name:'mail_send'} as never;
+    for (const wrong of [{sessionId:'x'},{active:()=>false},{selection:{...bound.selection,revision:'old'}},
+      {selection:{...bound.selection,threadId:'other'}},{selection:{...bound.selection,accountId:'wrong'}}]) {
+      await expect(verifySelection(request,{...bound,...wrong},tool,signal)).rejects.toThrow();
+    }
+    await verifySelection(request,bound,tool,signal);
+    expect((await selectedDraft(request.selectedMail!)).draftId).toBe('correct');
+    await expect(sendSelected(request,signal)).rejects.toThrow();
+    expect(await store.sends(account)).toEqual([]);
+    msg.text = 'Send the selected draft now';
+    approvalInterpreter.mockResolvedValue({verdict:'approve'});
+    const result = await sendSelected(request,signal);
+    expect(result.status).toBe('queued');
+    expect(await sendSelected(request,signal)).toEqual(result);
+    expect(call.mock.calls.some(([p])=>p.includes('wrong') || p.includes('/send'))).toBe(false);
+    raw().historyId = 'new';
+    expect(envelope(raw(),box).revision).not.toBe(bound.selection.revision);
+    await expect(verifySelection(request,bound,tool,signal)).rejects.toThrow();
+  });
+});

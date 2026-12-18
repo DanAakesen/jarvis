@@ -17,7 +17,8 @@ import { createGithubWebhookModule } from '../github/webhook.js';
 import type { BackendModule } from '../modules.js';
 import type { MemoryEmbedder } from '../core/memory-embeddings.js';
 import { createMemoryVault, createVaultIndexFake } from '../pi/conformance/groups/notes-vault.testkit.js';
-import { VAULT_BRANCH, VAULT_REPOSITORY, VaultAppNotInstalledError } from './github-client.js';
+import { parts as mailParts } from '../google/mail-mime.js';
+import { gitBlobSha, VAULT_BRANCH, VAULT_REPOSITORY, VaultAppNotInstalledError } from './github-client.js';
 import { createVaultModule, type VaultModule } from './index.js';
 
 const signal = new AbortController().signal;
@@ -99,6 +100,37 @@ async function fixture(
 }
 
 describe('natural-language Vault export intent', () => {
+  it('saves an explicitly requested selected mail attachment and linked note in one tree change only after intent verification',async () => {
+    const text = 'Save this email and the PDF with a note about the pergola.';
+    const {call,vault} = await fixture(undefined,undefined,text);
+    const blobs = new Map<string,string>();
+    const createBlob = vi.fn(async (data:Buffer) => {
+      const sha = gitBlobSha(data);
+      blobs.set(sha,data.toString());
+      return sha;
+    });
+    const commit = vi.fn(async plan => {
+      const {changes,result} = plan([]);
+      expect(changes).toHaveLength(2);
+      for (const change of changes) vault.seed(change.path,blobs.get(change.sha)!);
+      return {commit:'b'.repeat(40),result};
+    });
+    Object.assign(vault,{createBlob,rewriteTree:commit});
+    const raw = {id:'m1',threadId:'t1',historyId:'1',internalDate:'1000',snippet:'',labelIds:[],
+      payload:{mimeType:'application/pdf',filename:'invoice.pdf',body:{data:Buffer.from('%PDF-').toString('base64url'),size:5}}};
+    const args = {...pergola,mailAttachmentId:mailParts(raw).files[0]!.attachment.id};
+    const selectedMail = {box:{email:'test@example.org'},raw,active:()=>true};
+    const ask = (verdict:string) => call('vault_write',args,{
+      ...requestForOwnerText(text,async () => JSON.stringify({verdict,confidence:1})),selectedMail,
+    } as unknown as FastifyRequest);
+    await expect(ask('neither')).rejects.toThrow();
+    expect(createBlob).not.toHaveBeenCalled();
+    await expect(ask('approve')).resolves.toMatchObject({path:pergola.path});
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect(vault.files.get(pergola.path)).toContain('![[invoice.pdf]]');
+    expect(vault.files.get(pergola.path)).toContain('[Source email]');
+    expect(vault.files.get('Personal/invoice.pdf')).toBe('%PDF-');
+  });
   it('gives each remaining verifier an exact-request match rubric and measures the complete Foundry request', () => {
     const intents = ['vault_note_request', 'vault_task_request'] as const;
     for (const intent of intents) {

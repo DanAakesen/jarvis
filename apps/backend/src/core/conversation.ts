@@ -4,6 +4,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { RecoverableChat } from './recoverable-chat.js';
 import { draftOwner, draftRevisionSchema, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
 import { registerSseShutdown } from './sse.js';
+import { mailSelectionSchema, type MailSelection } from '@jarvis/contracts';
+import { mailNote } from '../google/mail-selection.js';
 import { bindWindowsTurn, releaseWindowsTurn, windowsOriginSchema, type WindowsOriginInput, type WindowsTurnOrigin } from './windows-origin.js';
 import { forgetSharedScreen, rememberSharedScreen } from './shared-screen.js';
 import type { FastifyRequest } from 'fastify';
@@ -525,6 +527,7 @@ return {
         /** Older clients may explicitly name PI; normal chat never selects another engine. */
         engine?: 'pi';
         windowsOrigin?: WindowsOriginInput;
+        mailSelection?: MailSelection;
         draftRevision?: number;
         attachmentIds?: string[];
         screenContext?: string;
@@ -548,6 +551,8 @@ return {
             text: { type: 'string', minLength: 1, maxLength: 20_000 },
             engine: { type: 'string', enum: ['pi'] },
             windowsOrigin: windowsOriginSchema,
+            mailSelection: { type:'object',required:['accountId','threadId','messageId','revision'],additionalProperties:false,
+              properties:Object.fromEntries(['accountId','threadId','messageId','revision'].map(key => [key,{type:'string',maxLength:1024}])) },
             draftRevision: draftRevisionSchema,
             attachmentIds: {
               type: 'array',
@@ -622,6 +627,10 @@ return {
       // Isolated runtime tests keep their session's selected runtime, independent of the normal chat default.
       // A turn on PI never falls back: an unconfigured PI ends the turn with its own honest error.
       const piRequested = !session.runtimeTest;
+      const selection = request.body.mailSelection;
+      if (selection && (!owner || !piRequested || !app.mailService || !origin || !mailSelectionSchema.safeParse(selection).success)) {
+        return reply.code(409).send({ error:'Mail selection unavailable' });
+      }
       const agent = piRequested ? (app.piAgent ?? createUnconfiguredPiAgent()) : app.conversationAgent;
       if (!agent) return reply.code(503).send({ error: 'Chat is unavailable until the Jarvis agent is configured' });
       const runtimeOption = session.runtimeTest ? (await runtimeTests())[session.runtimeTest] : undefined;
@@ -852,7 +861,9 @@ return {
                   }
                 }
                 if (turnWindowsOrigin && piRequested) {
-                  bindWindowsTurn(turnMessageId, turnWindowsOrigin, request);
+                  const mail = selection && !isSteering ? { selection, sessionId,
+                    active: () => !signal.aborted && !!app.workspaceCommands.resolveWindowsContextUpdate(turnWindowsOrigin,request.body.windowsOrigin) } : undefined;
+                  bindWindowsTurn(turnMessageId, mail ? { ...turnWindowsOrigin, mail } : turnWindowsOrigin, request);
                   windowsMessages.add(turnMessageId);
                 }
                 let uiNavigationContext: string | undefined;
@@ -928,7 +939,8 @@ return {
                   sharedScreenMessages.add(turnMessageId);
                 }
                 // The rail and other select controls the originating Windows screen lists, so PI can use them too (#2553).
-                const screenNote = origin ? app.workspaceCommands.windowsScreen(origin) : undefined;
+                const screenNote = [origin ? app.workspaceCommands.windowsScreen(origin) : undefined,
+                  selection && !isSteering ? mailNote : undefined].filter(Boolean).join('\n');
                 try {
                 agentIterator = agent.stream({
                   messageId: turnMessageId,

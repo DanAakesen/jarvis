@@ -44,6 +44,7 @@ export async function createTelemetry(connectionString?: string): Promise<Teleme
 }
 
 const failureEvents = new Set([
+  'mail.queue_unavailable', 'mail.receipt_event_unavailable',
   'proactive.failed', 'image_generation.failed',
   'proactive.todo_writer',
   'daily.gym_log',
