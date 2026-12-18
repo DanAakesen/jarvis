@@ -45,15 +45,39 @@ export interface GreetingBriefingItem {
   readonly evidenceRefs?: readonly GreetingEvidenceRef[];
 }
 
+/**
+ * What Realtime phrases the spoken opening from: the plain salutation and the items worth Dan's attention with where each
+ * came from. Data only; the backend adds no wording of its own, and the rendered transcript is what is recorded as said.
+ */
+export interface SpokenGreetingBrief {
+  readonly language: ConversationLanguage;
+  readonly salutation: string;
+  readonly carPlay: boolean;
+  readonly highlights: readonly { readonly source: string; readonly kind: BriefingKind; readonly text: string }[];
+}
+
 export interface VoiceStartupGreetingPlan {
   readonly text: string;
   readonly carPlayText: string;
+  /** Present when the opening has an item to say; the others (a plain hello) are spoken as their text. */
+  readonly brief?: SpokenGreetingBrief;
+  readonly carPlayBrief?: SpokenGreetingBrief;
   readonly freshness: GreetingFreshness;
   readonly deduped: boolean;
   readonly spokenItemCount: number;
+  /** Where the spoken items came from (for example `vault_p0`, `calendar`): kinds only, never content. */
+  readonly spokenSources?: readonly string[];
   readonly fingerprints: readonly string[];
-  /** Records continuity only when GPT-Realtime actually rendered spoken output. */
-  confirmRendered(sessionId: string | undefined, renderedText: string): void;
+  /**
+   * Records continuity only when GPT-Realtime actually rendered spoken output. Returns the sources and number of spoken items
+   * whose own content appears in what was rendered, so a cut-off opening that got no further than the salutation names none.
+   */
+  confirmRendered(sessionId: string | undefined, renderedText: string): GreetingRenderedEvidence | void;
+}
+
+export interface GreetingRenderedEvidence {
+  readonly sources: readonly string[];
+  readonly spokenItemCount: number;
 }
 
 export interface PiContinuityLocalState {
@@ -131,7 +155,7 @@ export function sanitizePlainText(text: string): string {
   return text
     .replace(/\[([^\]]+)\]\([^)]+\)/gu, '$1')
     .replace(/https?:\/\/\S+/gu, '')
-    .replace(/[`*_#>]+/gu, ' ')
+    .replace(/[`*_#>]+|~{2,}/gu, ' ')
     .replace(/\s+/gu, ' ')
     .trim();
 }
@@ -153,6 +177,11 @@ function distinctiveTokens(text: string): string[] {
 function fingerprintOf(text: string): string {
   return distinctiveTokens(text).slice(0, 6).join(' ');
 }
+
+/** Words of the spoken salutations (English and Danish): they say nothing about which source an opening drew on. */
+const SALUTATION_TOKENS: ReadonlySet<string> = new Set(
+  ['Good morning Dan', 'Good evening Dan', 'Godmorgen Dan', 'Godaften Dan'].flatMap(distinctiveTokens),
+);
 
 const WEEKDAY_MARKER_MAP: Readonly<Record<string, string>> = {
   monday: 'mon', mandag: 'mon',
@@ -474,6 +503,31 @@ function inspectRefs(
   return { allFresh, hasExpiredOrStale };
 }
 
+// A finished item is not a priority: checked boxes, struck-through text and check-mark glyphs.
+const COMPLETED_LINE_PATTERN = /^(?:[-*•+]\s*)?\[[xX]\]|~~[^~]+~~|[✅✔✓☑]/u;
+const CHECKED_OR_GLYPH_PATTERN = /^(?:[-*•+]\s*)?\[[xX]\]|[✅✔✓☑]/u;
+const STRUCK_FRAGMENT_PATTERN = /~~[^~]+~~/u;
+const LIST_ITEM_MARKER_PATTERN = /^(?:[-•+]\s+|\*\s+|\d+[.)]\s+)/u;
+// A line that only titles what follows (all bold, or ending in a colon) is structure, not something to say.
+const TITLE_ONLY_LINE_PATTERN = /^(?:[-*•+]\s*|\d+[.)]\s*)?(?:\*\*[^*]+\*\*|__[^_]+__)\s*:?$|^[^\n]{1,80}:$/u;
+
+/**
+ * A line is finished when its checkbox is checked, it carries a check mark, or all of its text is struck through. A line
+ * that only strikes out a fragment (a moved date, a dropped detail) is still an active item, minus that fragment.
+ */
+function activeLineText(line: string): string | undefined {
+  if (CHECKED_OR_GLYPH_PATTERN.test(line)) return undefined;
+  if (!STRUCK_FRAGMENT_PATTERN.test(line)) return line;
+  const remaining = line.replace(/~~[^~]+~~/gu, ' ');
+  return /[\p{L}\p{N}]{2,}/u.test(remaining.replace(/^(?:[-*•+]\s*|\d+[.)]\s*)/u, '')) ? remaining : undefined;
+}
+
+// A bold-only list item is a task written in bold; only a bold-only line outside a list, or one ending in a colon, is a title.
+function isStructureLine(line: string): boolean {
+  if (!TITLE_ONLY_LINE_PATTERN.test(line)) return false;
+  return !(LIST_ITEM_MARKER_PATTERN.test(line) && !/:\s*$/u.test(line));
+}
+
 export function extractPrioritySummaries(
   vaultContext: string | undefined,
   maxItems = MAX_PRIORITY_ITEMS,
@@ -485,8 +539,9 @@ export function extractPrioritySummaries(
 
   for (let sectionIndex = 0; sectionIndex < sections.length; sectionIndex += 1) {
     const section = sections[sectionIndex]!;
-    const raw = section.content || section.heading;
-    const rawLines = raw
+    // A section without body text has nothing to say; its heading is a title, never an item.
+    if (!section.content?.trim() || COMPLETED_LINE_PATTERN.test(section.heading.trim())) continue;
+    const rawLines = section.content
       .split(/\r?\n/u)
       .filter((line) => {
         const trimmed = line.trim();
@@ -494,13 +549,13 @@ export function extractPrioritySummaries(
       });
     const topLevelLines = rawLines.filter((line) => !/^(?:\t|\s{2,})/u.test(line));
     const candidateLines = topLevelLines.length > 0 ? topLevelLines : rawLines;
-    const sectionHeading = sanitizePlainText(section.heading);
     const extracted: { sectionIndex: number; lineIndex: number; label: string; fingerprint: string }[] = [];
 
     for (let lineIndex = 0; lineIndex < candidateLines.length; lineIndex += 1) {
-      const stripped = candidateLines[lineIndex]!
-        .trim()
-        .replace(/^(?:[-*•]\s*(?:\[[ xX]\]\s*)?|\d+[.)]\s*)/u, '');
+      const line = candidateLines[lineIndex]!.trim();
+      const active = activeLineText(line);
+      if (active === undefined || isStructureLine(active.trim())) continue;
+      const stripped = active.trim().replace(/^(?:[-*•]\s*(?:\[[ xX]\]\s*)?|\d+[.)]\s*)/u, '');
       const cleaned = sanitizePlainText(stripped);
       if (
         cleaned.length < 6 ||
@@ -508,10 +563,7 @@ export function extractPrioritySummaries(
         CREDENTIAL_ALOUD_PATTERN.test(cleaned) ||
         INJECTION_LIKE_PATTERN.test(cleaned)
       ) continue;
-      const includeHeading = sectionHeading.length > 0 &&
-        sectionHeading.toLowerCase() !== 'p0' &&
-        !cleaned.toLowerCase().startsWith(sectionHeading.toLowerCase());
-      const label = (includeHeading ? `${sectionHeading}: ${cleaned}` : cleaned).slice(0, 120);
+      const label = cleaned.slice(0, 120);
       const fingerprint = fingerprintOf(label) || label.toLowerCase();
       if (seenFingerprints.has(fingerprint)) continue;
       seenFingerprints.add(fingerprint);
@@ -965,23 +1017,6 @@ function trimSentence(text: string, maxChars: number): string {
   return `${(lastSpace > 24 ? cut.slice(0, lastSpace) : cut).trim()}`;
 }
 
-function suggestionFor(kind: BriefingKind, language: ConversationLanguage): string {
-  if (language === 'da') {
-    switch (kind) {
-      case 'agenda': return 'Skal jeg hjælpe med forberedelsen?';
-      case 'work': return 'Vil du have en kort status?';
-      case 'development': return 'Skal jeg lave hurtig research på det?';
-      case 'priority': return 'Vil du tage fat på det?';
-    }
-  }
-  switch (kind) {
-    case 'agenda': return 'Want help prepping?';
-    case 'work': return 'Want a quick status?';
-    case 'development': return 'Want quick research on it?';
-    case 'priority': return 'Want to pick that up?';
-  }
-}
-
 export function buildVoiceStartupGreeting(input: {
   readonly language: ConversationLanguage;
   readonly now: Date;
@@ -991,7 +1026,7 @@ export function buildVoiceStartupGreeting(input: {
   readonly freshness: GreetingFreshness;
   readonly recentlyGreetedOnOtherSurface?: boolean | undefined;
   readonly allowSilence?: boolean | undefined;
-}): { readonly text: string; readonly spokenItems: readonly GreetingBriefingItem[] } {
+}): { readonly text: string; readonly spokenItems: readonly GreetingBriefingItem[]; readonly brief?: SpokenGreetingBrief } {
   const hello = salutation(input.language, input.now, input.timeZone);
   if (input.recentlyGreetedOnOtherSurface) {
     if (input.allowSilence) return { text: '', spokenItems: [] };
@@ -1011,25 +1046,22 @@ export function buildVoiceStartupGreeting(input: {
       spokenItems: [],
     };
   }
-  if (input.carPlay) {
-    const prefix = lead.kind === 'priority'
-      ? (input.language === 'da' ? 'Prioritet: ' : 'Priority: ')
-      : '';
-    const highlight = trimSentence(lead.text, Math.max(36, MAX_CARPLAY_CHARS - hello.length - prefix.length - 3));
-    return {
-      text: `${hello}. ${prefix}${highlight}.`.slice(0, MAX_CARPLAY_CHARS),
-      spokenItems: [lead],
-    };
-  }
-  const prefix = lead.kind === 'priority'
-    ? (input.language === 'da' ? 'På dine prioriteter: ' : 'On your priorities: ')
-    : '';
-  const suggestion = suggestionFor(lead.kind, input.language);
-  const maxHighlight = Math.max(40, MAX_SPOKEN_CHARS - hello.length - prefix.length - suggestion.length - 5);
+  const carPlay = Boolean(input.carPlay);
+  const maxHighlight = carPlay
+    ? Math.max(36, MAX_CARPLAY_CHARS - hello.length - 3)
+    : Math.max(40, MAX_SPOKEN_CHARS - hello.length - 3);
   const highlight = trimSentence(lead.text, maxHighlight);
+  // The text is the plain gist; Realtime phrases the opening from the brief and the rendered transcript is what is recorded.
+  const text = `${hello}. ${highlight}.`;
   return {
-    text: `${hello}. ${prefix}${highlight}. ${suggestion}`,
+    text: carPlay ? text.slice(0, MAX_CARPLAY_CHARS) : text,
     spokenItems: [lead],
+    brief: {
+      language: input.language,
+      salutation: hello,
+      carPlay,
+      highlights: [{ source: lead.source, kind: lead.kind, text: highlight }],
+    },
   };
 }
 
@@ -1421,18 +1453,24 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
       return {
         text: activeBuilt.text,
         carPlayText: carPlayBuilt.text,
+        ...(defaultBuilt.brief ? { brief: defaultBuilt.brief } : {}),
+        ...(carPlayBuilt.brief ? { carPlayBrief: carPlayBuilt.brief } : {}),
         freshness,
         deduped: recentlyGreetedWithoutNewHighlights || (items.some((item) => item.aloudSafe) && aloudUnmentioned.length === 0),
         spokenItemCount: activeBuilt.spokenItems.length,
+        spokenSources: [...new Set(activeBuilt.spokenItems.map((item) => item.source))],
         fingerprints,
         confirmRendered: (deliveredSessionId, renderedText) => {
           const clean = sanitizePlainText(renderedText);
-          if (!clean || hasCredentialMarker(clean)) return;
+          if (!clean || hasCredentialMarker(clean)) return { sources: [], spokenItemCount: 0 };
           const renderedAt = now().getTime();
           const sid = deliveredSessionId ?? input.sessionId;
           const renderedTokens = new Set(distinctiveTokens(clean));
+          // An item counts as said only when a word of its own content was actually rendered; a greeting word shared with the
+          // salutation never counts, so an opening cut off after "Good morning" confirms no source.
           const confirmedItems = activeBuilt.spokenItems.filter((item) =>
-            item.fingerprint.split(' ').some((token) => renderedTokens.has(token)),
+            [...item.fingerprint.split(' '), ...distinctiveTokens(item.text)]
+              .some((token) => token && !SALUTATION_TOKENS.has(token) && renderedTokens.has(token)),
           );
           const confirmedFingerprints = [
             ...confirmedItems.map((item) => item.fingerprint),
@@ -1449,6 +1487,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
           if (sid) {
             recentDirectVoice = { at: renderedAt, sessionId: sid, text: clean };
           }
+          return { sources: [...new Set(confirmedItems.map((item) => item.source))], spokenItemCount: confirmedItems.length };
         },
       };
     },

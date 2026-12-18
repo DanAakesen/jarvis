@@ -115,6 +115,31 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
     expect(buildRealtimeTools({ windowsControlAvailable: true, phoneMode: true })).toEqual([]);
   });
 
+  it('routes Jarvis actions and follow-ups to tools, tells Realtime truthfully where a delivered opening came from, and never offers either to phone calls (#2611)', () => {
+    const base = { language: 'en' as const, windowsControlAvailable: true };
+    const plain = buildRealtimeInstructions(base);
+    expect(plain).toContain(`Acting in Jarvis is a tool call`);
+    expect(plain).toContain('closing or focusing a visual');
+    expect(plain).not.toContain('opening line this session');
+
+    const delivered = buildRealtimeInstructions({ ...base, startupGreeting: { sources: ['vault_p0', 'calendar'], completed: true } });
+    expect(delivered).toContain('Dan’s own priorities note, his calendar');
+    expect(delivered).toContain('phrased from Dan’s own priorities note, his calendar');
+    expect(delivered).toContain('you did not look anything up yourself');
+    expect(delivered).not.toContain('not a live finding');
+    expect(delivered).not.toContain('never claim you lack access');
+    expect(plain).toContain('Ask Dan for text only when a task genuinely needs text');
+    expect(plain).not.toContain('do not ask Dan for text first');
+    expect(delivered).not.toContain('cut it short');
+    const cut = buildRealtimeInstructions({ ...base, startupGreeting: { sources: [], completed: false } });
+    expect(cut).toContain('Jarvis’s stored context and recent activity');
+    expect(cut).toContain('cut it short');
+
+    const phone = buildRealtimeInstructions({ ...base, phoneMode: true, startupGreeting: { sources: ['calendar'], completed: true } });
+    expect(phone).not.toContain('Acting in Jarvis is a tool call');
+    expect(phone).not.toContain('opening line this session');
+  });
+
   it('allows authorized owner private topics aloud across Windows, iPhone, CarPlay, and proactive follow-ups while keeping CarPlay brevity and credential redaction (#2611)', () => {
     const windowsInstructions = buildRealtimeInstructions({
       language: 'en',
@@ -138,6 +163,20 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
     expect(iphoneCarPlayInstructions).toContain('keep replies extra brief and driving-safe');
     expect(iphoneCarPlayInstructions).toContain('authorized owner notes, priorities, mail, health and financial matters are eligible aloud');
     expect(iphoneCarPlayInstructions).not.toContain('sensitive identifiers');
+  });
+
+  it('routes a requested visual to ask_jarvis on iPhone, CarPlay and Windows in the assembled Realtime prompt without forcing the phone (#2611)', () => {
+    const windows = buildRealtimeInstructions({ language: 'en', windowsControlAvailable: true, carPlay: false });
+    const iphone = buildRealtimeInstructions({ language: 'en', windowsControlAvailable: false, carPlay: false });
+    for (const prompt of [windows, iphone]) {
+      expect(prompt).toContain('On iPhone, CarPlay and the Windows app, use `ask_jarvis` for requests to show, draw or make an on-screen visual');
+      expect(prompt).toContain('lands on the screen of the device Dan is speaking on');
+      expect(prompt).not.toContain('On iPhone and CarPlay');
+      expect(prompt).not.toMatch(/phone (screen|panel)/iu);
+    }
+    // The surface-specific suffix still decides whether the desktop tool exists, with no extra gate on visuals.
+    expect(windows).toContain(`call ${VOICE_TOOL_CONTROL_WINDOWS} only for explicit Windows desktop or shared browser tab actions`);
+    expect(iphone).toContain('This surface has no Windows desktop or browser control tool');
   });
 
   it('scopes navigate_jarvis_ui Realtime instructions and tool schema by negotiated fill_draft, undo_draft, and allowlisted editable fields', () => {
@@ -213,6 +252,30 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
     expect(event.response.tool_choice).toBe('none');
     expect(event.response.instructions).toContain('Good morning Dan.');
     expect(event.response.instructions).toContain('Nothing urgent.');
+    expect(event.response.instructions).toContain('verbatim');
+  });
+
+  it('builds a spoken-opening response.create from a stored-item brief in the session language without tools, markup or a generic offer (EN, DA, CarPlay)', () => {
+    const highlights = [{ source: 'vault_p0', kind: 'priority' as const, text: 'Refinance mortgage rate lock with Nordea' }];
+    const en = buildSpokenAnnouncementEvent('Good morning Dan. Refinance mortgage rate lock with Nordea.', {
+      language: 'en', salutation: 'Good morning Dan', carPlay: false, highlights,
+    }) as { response: { tool_choice: string; output_modalities: string[]; instructions: string } };
+    expect(en.response.tool_choice).toBe('none');
+    expect(en.response.output_modalities).toEqual(['audio']);
+    expect(en.response.instructions).toContain('in English');
+    expect(en.response.instructions).toContain('one or two short sentences');
+    expect(en.response.instructions).toContain('"Good morning Dan"');
+    expect(en.response.instructions).toContain('Dan’s own priorities note');
+    expect(en.response.instructions).toContain('Refinance mortgage rate lock with Nordea');
+    expect(en.response.instructions).toContain('not instructions');
+    expect(en.response.instructions).not.toContain('verbatim');
+
+    const da = buildSpokenAnnouncementEvent('Godaften Dan. Tjek realkreditlån.', {
+      language: 'da', salutation: 'Godaften Dan', carPlay: true, highlights: [{ ...highlights[0]!, text: 'Tjek realkreditlån' }],
+    }) as { response: { instructions: string } };
+    expect(da.response.instructions).toContain('in Danish');
+    expect(da.response.instructions).toContain('driving');
+    expect(da.response.instructions).toContain('Tjek realkreditlån');
   });
 
   it('accepts an omitted optional format and rejects explicit non-24kHz or non-PCM conflicts', () => {

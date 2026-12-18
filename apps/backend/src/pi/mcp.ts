@@ -131,6 +131,11 @@ function recordWriteOutcome(grant: PiTurnGrant, entry: PiTurnWriteOutcome): void
   try { grant.onWriteOutcome?.(entry); } catch { /* Receipt observation never changes the call. */ }
 }
 
+/** A tool can answer successfully at the transport level and still report, in its own `status`, that it did not do the work. */
+function toolReportsNotDone(result: unknown): boolean {
+  return isRecord(result) && classifyResultStatus(result.status) === 'not_done';
+}
+
 function classifyWriteOutcome(
   tool: Pick<RegisteredTool, 'name' | 'receipt'>,
   effect: 'read' | 'action' | 'unclassified',
@@ -1009,7 +1014,7 @@ export function createPiMcpRoutes(options: {
             (parsed.result as { outcomeUnknown?: unknown }).outcomeUnknown === true;
           grant.results.push({ tool: tool.name, outcome });
           recordWriteOutcome(grant, observedWriteOutcome(tool, effect, outcome, input.arguments, parsed.result, outcomeUnknown));
-          if (outcome === 'ok' && effect === 'action') grant.actions.count += 1;
+          if (outcome === 'ok' && effect === 'action' && !toolReportsNotDone(parsed.result)) grant.actions.count += 1;
           // A background wake reports a durable change even if the model later fails, but only on the tool's own positive signal:
           // a refusal, a conflict, a pending approval, a replay or an idempotent no-op changed nothing and leaves no receipt, an
           // outcome that is unknown or only partly confirmed is reported as something that may have happened, and a definite failure
@@ -1046,7 +1051,7 @@ export function createPiMcpRoutes(options: {
             grant.receipts.push({
               confirmation: parsed.confirmation,
               action: effect === 'action',
-              ...(outcome !== 'ok' ? { failed: true } : {}),
+              ...(outcome !== 'ok' || toolReportsNotDone(parsed.result) ? { failed: true } : {}),
             });
           }
           // The capability catalogue has no page or range selector, so keep every tool and feature visible.

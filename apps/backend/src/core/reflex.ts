@@ -2,9 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { workspaceSettingsSections, type JarvisToolCallStatus, type WorkspaceSnapshot } from '@jarvis/contracts';
 import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
-import { declaredEffectOf, effectOf, ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
+import { declaredEffectOf, dispatchFieldsOf, effectOf, ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
 import { isWorkspaceFastPathOperation, maxWindowsScreenControls } from './workspace-commands.js';
-import { quotedTitle } from './workspace-context.js';
+import { ambiguousViewIds, quotedTitle, windowFactsText, workspaceWindowFacts } from './workspace-context.js';
 import { runFastPathToolCall } from './tool-origin.js';
 import { startWorkPresentation } from './work-presentation.js';
 import {
@@ -39,7 +39,7 @@ import {
 } from './decision-provider.js';
 import { withConfirmationTurn } from './owner-interactions.js';
 import type { WindowsVoiceControlTimingHooks } from '../voice/windows-control-timing.js';
-import { sharedVoiceTab, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { windowsTurn, windowsTurnRequest, type WindowsTurnOrigin } from './windows-origin.js';
 import type { WindowsControlV2Binding } from './workspace-control-v2.js';
 import {
   DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES,
@@ -213,7 +213,7 @@ function decisionPartitionInstructions(
   chunkCount: number,
 ): string {
   const scope = domain === 'windows'
-    ? 'open Jarvis workspace window commands (show, focus, minimise, restore, close, resize)'
+    ? 'open Jarvis workspace window commands (show, focus, minimise, restore, close, resize); each window lists what the app reports for it now (open or minimised, focused, front), so a reference to the current window means the one listed focused, or when none is focused the only one listed front, and is ambiguous when that is not exactly one window'
     : domain === 'controls'
       ? 'active-screen visible and recently viewed item/control commands (open, select, resume; count ordinals such as "the second one" and relative references such as "the note below that" after a "(selected)" item strictly in listed display order for the requested action)'
       : domain === 'app'
@@ -238,6 +238,11 @@ function decisionPartitionInstructions(
     'Choose none if Dan\'s request is ordinary conversation, external work, or belongs to a different category.';
 }
 
+function decisionTargetDescription(target: ReflexTarget): string {
+  const state = target.liveState ? ` (the app reports it now: ${target.liveState})` : '';
+  return `${target.description ?? target.tool.name}${state} with arguments ${JSON.stringify(replayArguments(target.tool.name, target.arguments))}`;
+}
+
 function buildDecisionTargetLayout(
   targets: readonly ReflexTarget[],
   hasWindowsCommands: boolean,
@@ -254,7 +259,7 @@ function buildDecisionTargetLayout(
     // The command ID is minted per choice and means nothing to Decision; leave it out of every choice.
     targetEntries.push({
       choice: target.choice,
-      description: `${target.description ?? target.tool.name} with arguments ${JSON.stringify(replayArguments(target.tool.name, target.arguments))}`,
+      description: decisionTargetDescription(target),
       domain: classifyDecisionTargetDomain(target),
     });
   }
@@ -283,6 +288,7 @@ function buildDecisionTargetLayout(
       'When Dan asks to open a listed website or web address without naming an external browser or another task, choose the matching listed open_web_* target: listed open_web_* destinations are already verified and open on desktop even when state.windows_tab_shared is false (only in-page actions on an already-open tab require state.windows_tab_shared to be true). ' +
       'Only for a Windows app or internal browser command that cannot match one listed target cleanly, choose windows_command_missing (missing item/ordinal/relative target), windows_command_ambiguous (matches more than one target), or windows_command_unsupported (not supported in this screen/mode, in-page action on an unshared tab, or invalid/unlisted destination) instead of main_agent; for non-app utility actions that do not match, choose main_agent. ' +
       'An explicit request for the Chat page means the full Chat page control, never the context panel or a side/split/beside Chat control unless Dan explicitly asks for side or split Chat; Search uses its listed Search rail select control. ' +
+      'A workspace window target lists what the app reports for the window now (open or minimised, focused, front): a reference to the current window means the one listed focused, or when none is focused the only one listed front; if that is not exactly one window, choose windows_command_ambiguous. ' +
       'For an ordinal such as "the second one" or a relative reference such as "the note below that" after a "(selected)" item, count only the listed items with the requested action in display order, as their descriptions number them; if none matches or nothing is below the selected item, choose windows_command_missing; if ambiguous, choose windows_command_ambiguous.'
     : 'Choose one exact route. Use main_agent unless one listed safe action completely matches the request. ' +
       'If Dan only asks to list, read, or describe visible choices or options (such as Edit Home, Steps picker, or draft choices), use main_agent. ' +
@@ -452,6 +458,8 @@ export interface ReflexTarget {
   readonly tool: RegisteredTool;
   readonly arguments: Readonly<Record<string, unknown>>;
   readonly description?: string;
+  /** The live state the app reports for the target right now (for a window: open or minimised, focused, front). Shown to Decision only, never in a receipt note, which would go stale once the action ran. */
+  readonly liveState?: string;
   /**
    * True for every Windows app command (navigation, visible/recent controls, workspace windows/panel/layout,
    * internal browser opens & shared-tab actions, and future #2563 show-data/edit targets). Once identified as
@@ -1083,7 +1091,7 @@ export function createJevReflexClassifier(
           buildDecisionTerminalCriteria(hasWindowsCommands),
         );
         for (const target of targets) {
-          flatChoices[target.choice] = target.description ?? target.choice;
+          flatChoices[target.choice] = `${target.description ?? target.choice}${target.liveState ? ` (the app reports it now: ${target.liveState})` : ''}`;
         }
         return {
           targetChoices: flatChoices,
@@ -2675,11 +2683,11 @@ export async function executeReflexAction(
     if (error instanceof ToolRefusal && !signal.aborted) {
       options?.timingHooks?.onReceipt?.(options.timingHooks.now());
       outcome = 'refused';
-      result = { refused: error.message };
+      result = { refused: error.message, ...dispatchFieldsOf(error) };
     } else if (error instanceof ToolFailure && !signal.aborted) {
       if (!error.outcomeUnknown) options?.timingHooks?.onReceipt?.(options.timingHooks.now());
       outcome = 'error';
-      result = { failure: error.message, ...(error.outcomeUnknown ? { outcomeUnknown: true } : {}) };
+      result = { failure: error.message, ...(error.outcomeUnknown ? { outcomeUnknown: true } : {}), ...dispatchFieldsOf(error) };
     } else {
       const unexpected = unexpectedToolFailure(error, signal.aborted, effectOf(target.tool, target.arguments));
       outcome = 'error';
@@ -2741,10 +2749,24 @@ export async function executeReflexAction(
     arguments: target.arguments,
     result,
     outcome,
-    note: `Reflex already did ${target.description ?? target.tool.name} (${outcome}): ${confirmation}`,
+    note: reflexActionNote(target.description ?? target.tool.name, outcome, result, confirmation),
     ...(reply ? { reply } : {}),
     ...(terminalStatus ? { terminalStatus } : {}),
   };
+}
+
+const dispatchStateNotes = {
+  not_sent: 'nothing was sent to a device',
+  sent_refused: 'the device received the command and declined it',
+  uncertain: 'the device may or may not have applied it',
+} as const;
+
+/** What the turn is told about a reflex action; a refusal or failure never reads as work already done. */
+function reflexActionNote(description: string, outcome: string, result: unknown, confirmation: string): string {
+  if (outcome === 'ok') return `Reflex already did ${description} (ok): ${confirmation}`;
+  const state = record(result)?.dispatchState;
+  const stateNote = typeof state === 'string' ? dispatchStateNotes[state as keyof typeof dispatchStateNotes] : undefined;
+  return `Reflex tried ${description} but it was not done (${outcome}${stateNote ? `; ${stateNote}` : ''}): ${confirmation}`;
 }
 
 function isSafeAppOpenTarget(target: ReflexTarget | null | undefined): boolean {
@@ -3273,9 +3295,10 @@ export function createWorkspaceReflexTargets(
 ): ReflexTarget[] {
   const targets: ReflexTarget[] = [];
   const terminal = windows !== undefined && windows.turnEnding !== false;
-  const add = (description: string, arguments_: Record<string, unknown>, replyLabel: string) => {
+  const add = (description: string, arguments_: Record<string, unknown>, replyLabel: string, liveState?: string) => {
     targets.push({
       choice: `workspace_${targets.length}`, tool, description,
+      ...(liveState ? { liveState } : {}),
       arguments: { commandId: randomUUID(), ...arguments_ },
       ...(terminal ? {
         windowsCommand: true,
@@ -3287,14 +3310,20 @@ export function createWorkspaceReflexTargets(
       } : {}),
     });
   };
+  const windowFacts = workspaceWindowFacts(snapshot);
+  const ambiguousViews = ambiguousViewIds(snapshot);
   for (const { viewId, title } of snapshot.windows.slice(0, 32)) {
+    // A view id listed twice cannot be told apart, so neither entry is offered as a target.
+    if (ambiguousViews.has(viewId)) continue;
     const displayTitle = title.trim() || viewId;
+    // The app's live state, so a reference to the current window can be resolved; the title is untrusted screen text.
+    const status = windowFactsText(windowFacts.get(viewId));
     for (const operation of ['show', 'focus', 'minimise', 'restore', 'close']) {
-      add(`${operation} the Jarvis workspace window ${JSON.stringify(title)} (${viewId})`, { operation, viewId }, displayTitle);
+      add(`${operation} the Jarvis workspace window ${JSON.stringify(title)} (${viewId})`, { operation, viewId }, displayTitle, status);
     }
     add(`make the Jarvis workspace window ${JSON.stringify(title)} bigger`, {
       operation: 'resize', viewId, width: 0.9, height: 0.9, x: 0.05, y: 0.05,
-    }, displayTitle);
+    }, displayTitle, status);
   }
   for (const arrangement of ['tiled', 'layered']) {
     add(`arrange Jarvis workspace windows ${arrangement}${arrangement === 'tiled' ? ' / side by side' : ''}`,
@@ -4077,10 +4106,7 @@ export function startWindowsVoiceFastPath(
   options: WindowsVoiceFastPathOptions = {},
 ): Promise<WindowsFastPathOutcome> {
   const finish = registerChatReflex(messageId, text);
-  const shared = sharedVoiceTab(origin);
-  const turnRequest = shared
-    ? Object.assign(Object.create(request) as FastifyRequest, { requireSharedScreenContext: true, sharedScreenContext: shared })
-    : request;
+  const turnRequest = windowsTurnRequest(request, origin);
   const source: 'voice-partial' | 'voice-final' = options.mode === 'partial' ? 'voice-partial' : 'voice-final';
   let dispatchStarted = false;
   const run = windowsTurn.run(origin, () => runReflexTurn(turnRequest, classifier, text, messageId, signal, {

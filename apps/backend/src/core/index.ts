@@ -5,7 +5,7 @@ import { isOpenedUnverifiedBrowserResult } from './browser-agent.js';
 import { isPiDispatch } from './pi-authority.js';
 import type { BackendModule } from '../modules.js';
 import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
-import { declaredEffectOf, effectOf, isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
+import { declaredEffectOf, dispatchFieldsOf, effectOf, isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
 import { registerSettingsRoutes } from './settings.js';
 import { registerSettingsLocationRoutes } from './settings-location.js';
 import { registerVoiceSettingsRoutes } from '../voice/settings.js';
@@ -33,11 +33,13 @@ import { cancelJobTool, getJobTool, listJobsTool, registerJobRoutes } from './jo
 import { findChatReflexReplay } from './reflex.js';
 import {
   isWindowsActionsBlockedForMessage,
+  isWindowsScopeUnboundForMessage,
   sharedVoiceTab,
   windowsActionsBlockedToolRefusal,
   windowsActionsBlockedTurn,
   windowsOriginForMessage,
   windowsTurn,
+  windowsUnboundTurn,
 } from './windows-origin.js';
 import { sharedScreenForMessage } from './shared-screen.js';
 import { executePhoneTool } from '../phone/approval.js';
@@ -387,7 +389,11 @@ export const coreModule: BackendModule = {
           const blockedContext = windowsActionsBlocked !== undefined
             ? { ownerId: app.ownerObjectId, reason: windowsActionsBlocked }
             : undefined;
-          const run = () => windowsActionsBlockedTurn.run(blockedContext, withVoiceTurn);
+          const unboundContext = request.jarvisPi === 'turn' && validMessageId &&
+            isWindowsScopeUnboundForMessage(app.ownerObjectId, messageId!)
+            ? { ownerId: app.ownerObjectId }
+            : undefined;
+          const run = () => windowsActionsBlockedTurn.run(blockedContext, () => windowsUnboundTurn.run(unboundContext, withVoiceTurn));
           result = validMessageId
             ? await windowsTurn.run(windowsOrigin, () => withConfirmationTurn(messageId!, run))
             : await run();
@@ -411,10 +417,10 @@ export const coreModule: BackendModule = {
         } catch (error) {
           if (error instanceof ToolRefusal && !controller.signal.aborted) {
             outcome = 'refused';
-            result = { refused: error.message };
+            result = { refused: error.message, ...dispatchFieldsOf(error) };
           } else if (error instanceof ToolFailure && !controller.signal.aborted) {
             outcome = 'error';
-            result = { error: error.message, ...(error.outcomeUnknown ? { outcomeUnknown: true } : {}) };
+            result = { error: error.message, ...(error.outcomeUnknown ? { outcomeUnknown: true } : {}), ...dispatchFieldsOf(error) };
           } else {
             const unexpected = unexpectedToolFailure(error, controller.signal.aborted, effectOf(tool, request.body));
             outcome = 'error';

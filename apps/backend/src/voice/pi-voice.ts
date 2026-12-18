@@ -1,4 +1,5 @@
-import { bindWindowsTurn, blockWindowsActionsForTurn, releaseWindowsTurn, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import { bindWindowsTurn, blockWindowsActionsForTurn, markWindowsScopeUnbound, releaseWindowsTurn, windowsTurnRequest, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import type { FastifyRequest } from 'fastify';
 import { randomUUID } from 'node:crypto';
 import { failureCopy } from '@jarvis/contracts';
 import { PiGatewayError } from '../pi/errors.js';
@@ -27,8 +28,18 @@ export interface PiVoiceTurn {
   readonly voiceConversationContext?: string | undefined;
   readonly voiceSurface?: 'carplay';
   readonly windowsOrigin?: WindowsTurnOrigin;
+  /**
+   * The authenticated owner request of this Voice connection. Only it lets `control_windows` act for a Windows-origin PI turn;
+   * without it the tool refuses before dispatch. Bound for this message only and released when the turn ends.
+   */
+  readonly windowsOwnerRequest?: FastifyRequest;
   /** When set, Windows/browser/PC action tools are hard-blocked server-side for this PI turn. */
   readonly windowsActionsBlocked?: { readonly ownerId: string; readonly reason: string };
+  /**
+   * A Windows-scoped Voice connection whose Windows app origin was never validated. The scope names the surface, not authority,
+   * so implicit workspace commands are refused for this message; explicit devices still work.
+   */
+  readonly windowsScopeUnbound?: { readonly ownerId: string };
   /** The originating Windows screen and its visible controls when the turn started (see WorkspaceCommandBroker.windowsScreen). */
   readonly windowsScreen?: string;
   /** Foreground Jarvis UI screen context or a verified reviewed local draft save request for PI. */
@@ -61,6 +72,8 @@ export interface PiVoiceTurnLog {
   readonly transcriptToFirstTextMs: number | null;
   readonly transcriptToDoneMs: number;
   readonly acknowledged: boolean;
+  /** Whether this turn's Windows origin carried the authenticated Voice owner request `control_windows` needs. */
+  readonly windowsBinding?: 'authenticated' | 'origin_only';
 }
 
 export interface PiVoiceTurnsOptions {
@@ -233,6 +246,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       transcriptToFirstTextMs: firstTextMs,
       transcriptToDoneMs: Math.round(now() - turn.startedAt),
       acknowledged,
+      ...(turn.windowsOrigin ? { windowsBinding: turn.windowsOwnerRequest ? 'authenticated' as const : 'origin_only' as const } : {}),
     });
     return {
       outcome,
@@ -252,10 +266,16 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     if (turn.windowsActionsBlocked) {
       blockWindowsActionsForTurn(turn.messageId, turn.windowsActionsBlocked.ownerId, turn.windowsActionsBlocked.reason);
     } else if (turn.windowsOrigin) {
-      bindWindowsTurn(turn.messageId, turn.windowsOrigin);
+      bindWindowsTurn(
+        turn.messageId,
+        turn.windowsOrigin,
+        turn.windowsOwnerRequest ? windowsTurnRequest(turn.windowsOwnerRequest, turn.windowsOrigin) : undefined,
+      );
+    } else if (turn.windowsScopeUnbound) {
+      markWindowsScopeUnbound(turn.messageId, turn.windowsScopeUnbound.ownerId);
     }
     return execute(turn, controller, speakResult).finally(() => {
-      if (turn.windowsActionsBlocked || turn.windowsOrigin) releaseWindowsTurn(turn.messageId);
+      if (turn.windowsActionsBlocked || turn.windowsOrigin || turn.windowsScopeUnbound) releaseWindowsTurn(turn.messageId);
       running -= 1;
       if (current === controller) current = undefined;
       if (running === 0) options.busy(false);

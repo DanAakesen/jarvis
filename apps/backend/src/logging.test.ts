@@ -377,6 +377,41 @@ describe('structured log export', () => {
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toMatch(/private|secret/iu);
   });
 
+  it('exports Windows control refusals and Voice routing diagnostics only as flags, a closed source and a bounded count (#2611)', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    const sensitive = { messageId: 'secret-message', viewId: 'secret-view', title: 'Secret Title', text: 'secret words', ownerId: 'secret-owner' };
+    logger.warn({ piTurn: true, originBound: true, messageIdValid: true, ownerRequestBound: false, ownerMatches: true, ...sensitive }, 'windows.control_refused');
+    logger.warn({ piTurn: 'secret', originBound: 'secret' }, 'windows.control_refused');
+    logger.warn({ channel: 'voice', announcementSource: 'greeting', waitingOwnerInputs: 2, ...sensitive }, 'voice.owner_input_waiting_on_announcement_binding');
+    logger.warn({ channel: 'secret', announcementSource: 'secret words', waitingOwnerInputs: 1_000_000 }, 'voice.owner_input_waiting_on_announcement_binding');
+    logger.info({
+      channel: 'voice', language: 'da', toolCalls: 0, windowsControlAvailable: true, uiNavigationAvailable: false,
+      greetingNoteApplied: true, ...sensitive,
+    }, 'voice.owner_turn_answered_without_tool');
+    logger.info({ channel: 'voice', language: 'secret', toolCalls: 7, greetingNoteApplied: 'secret' }, 'voice.owner_turn_answered_without_tool');
+    logger.info({ channel: 'voice', outcome: 'ok', windowsBinding: 'authenticated', ...sensitive }, 'voice.pi_turn');
+    logger.info({ channel: 'voice', outcome: 'ok', windowsBinding: 'secret words' }, 'voice.pi_turn');
+    const base = { time: expect.any(Number), service: 'jarvis-backend' };
+    expect(records.map((r) => JSON.parse(r))).toEqual([
+      { ...base, level: 40, msg: 'windows.control_refused', piTurn: true, originBound: true, messageIdValid: true, ownerRequestBound: false, ownerMatches: true },
+      { ...base, level: 40, msg: 'windows.control_refused' },
+      { ...base, level: 40, msg: 'voice.owner_input_waiting_on_announcement_binding', channel: 'voice', announcementSource: 'greeting', waitingOwnerInputs: 2 },
+      { ...base, level: 40, msg: 'voice.owner_input_waiting_on_announcement_binding' },
+      {
+        ...base, level: 30, msg: 'voice.owner_turn_answered_without_tool', channel: 'voice', language: 'da', toolCalls: 0,
+        windowsControlAvailable: true, uiNavigationAvailable: false, greetingNoteApplied: true,
+      },
+      { ...base, level: 30, msg: 'voice.owner_turn_answered_without_tool', channel: 'voice' },
+      { ...base, level: 30, msg: 'voice.pi_turn', channel: 'voice', outcome: 'ok', windowsBinding: 'authenticated' },
+      { ...base, level: 30, msg: 'voice.pi_turn', channel: 'voice', outcome: 'ok' },
+    ]);
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toMatch(/secret/iu);
+    expect(sink.trackTrace).toHaveBeenCalledWith(expect.objectContaining({ message: 'windows.control_refused' }));
+  });
+
   it.each([
     { event: 'image_generation.failed', fields: { reason: 'provider_http_error', status: 429 } },
   ])('exports only safe generation diagnostics for $event', ({ event, fields }) => {

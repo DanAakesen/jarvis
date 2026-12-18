@@ -6,6 +6,8 @@ import WebSocket, { WebSocketServer } from 'ws';
 import { buildApp, type BuildAppOptions } from '../app.js';
 import { loadConfig } from '../config.js';
 import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
+import { coreModule } from '../core/index.js';
+import { createPiAuth } from '../auth/pi-credential.js';
 import type { ConversationAgentInput } from '../core/chat-agent.js';
 import { createDecisionResolver } from '../core/decision-provider.js';
 import {
@@ -21,7 +23,7 @@ import {
   type ReflexDecisionRequestShape,
 } from '../core/windows-app-decision.js';
 import { lookupSequentialWindowsAppDecisionOutcome } from '../core/windows-app-decision-adapter.js';
-import { windowsOriginForMessage, windowsTurn, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import { windowsOriginForMessage, windowsOwnerRequestForMessage, windowsTurn, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { workspaceCommandTool } from '../core/workspace-commands.js';
 import type { BackendModule } from '../modules.js';
 import type { WorkspaceCommand, WorkspaceSnapshot } from '@jarvis/contracts';
@@ -102,6 +104,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
   piAuth?: BuildAppOptions['piAuth'];
   proactiveConversationContext?: BuildAppOptions['proactiveConversationContext'];
   connectTranscription?: VoiceConnectionFactory;
+  headers?: Record<string, string>;
 } = {}) {
   const upstream = new WebSocketServer({ port: 0 });
   const upstreamSockets: WebSocket[] = [];
@@ -187,6 +190,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
   const browser = new WebSocket(
     `ws://127.0.0.1:${port}/voice`,
     [VOICE_SUBPROTOCOL, 'jarvis.auth.aaa.bbb.ccc'],
+    ...(extra.headers ? [{ headers: extra.headers }] : []),
   );
   const received: Record<string, unknown>[] = [];
   liveSockets.push(browser);
@@ -900,6 +904,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
     it('handles Windows context handshake, next-utterance updates, immediate grant revocation, refused updates, and never leaks grants (#2553)', async () => {
       const inputs: ConversationAgentInput[] = [];
       const bound: Array<WindowsTurnOrigin | undefined> = [];
+      const ownerRequests: Array<Record<string, unknown> | undefined> = [];
       const logs: string[] = [];
       const relay = await startRelay(
         storeFor('721'),
@@ -907,6 +912,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
           async *stream(input) {
             inputs.push(input);
             bound.push(windowsOriginForMessage(relay.owner, input.messageId));
+            ownerRequests.push(windowsOwnerRequestForMessage(relay.owner, input.messageId) as unknown as Record<string, unknown> | undefined);
             yield 'Done.';
           },
         },
@@ -969,6 +975,8 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       const shared = await askTurn('shared');
       expect(shared.input).toMatchObject({ windowsSurface: 'browser', windowsVoiceTabShared: true });
       expect(shared.origin).toMatchObject({ clientId: lease, surface: 'browser', tabId: first, grant });
+      // The PI turn acts under the real authenticated Voice request, narrowed to the one shared tab (#2611).
+      expect(ownerRequests[0]).toMatchObject({ requireSharedScreenContext: true, sharedScreenContext: { windowsTab: { id: first, grant } } });
       expect(shared.input.windowsScreen).toContain('shows its tasks screen now');
       expect(shared.input.windowsScreen).toContain('"Go to Proactive page in Jarvis" ref=p1');
 
@@ -1011,6 +1019,8 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       const unshared = await askTurn('unshared');
       expect(unshared.input.windowsVoiceTabShared).toBeUndefined();
       expect(unshared.origin).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: second });
+      expect(ownerRequests.at(-1)).toBeDefined();
+      expect(ownerRequests.at(-1)?.sharedScreenContext).toBeUndefined();
 
       // Refused updates revoke the active grant and never apply.
       expect(await update(4, tab(first), third)).toEqual(result(4, true));
@@ -1676,6 +1686,142 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       expect(piInputs[1]?.text).toBe('Which gate?');
       expect(piInputs[1]?.voiceConversationContext).toContain('Hvornår går mit fly til Aarhus?');
       expect(piInputs[1]?.voiceConversationContext).toContain('Your flight to Aarhus is at 08:30.');
+    });
+
+    it('stores and shows a direct reply after the owner words it answers when the reply completes before the MAI final', async () => {
+      const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+      const piInputs: ConversationAgentInput[] = [];
+      const relay = await startRelay(
+        storeFor('3001', writes),
+        { async *stream(input) { piInputs.push(input); yield 'Done.'; } },
+      );
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_one' });
+      await relay.commitTurn('item_one');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_one' } });
+      relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_one', transcript: 'I like the blue one.' });
+      relay.sendUpstream({ type: 'response.done', response: { id: 'resp_one', status: 'completed' } });
+      await settle(liveSockets);
+      // Waiting for the final holds the reply back instead of storing it first.
+      expect(writes).toHaveLength(0);
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Which colour do you like?' });
+      await until(() => writes.length === 2, 'both rows stored');
+      expect(writes.map(w => `${w.role}:${w.text}`)).toEqual(['dan:Which colour do you like?', 'jarvis:I like the blue one.']);
+
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_two' });
+      await relay.commitTurn('item_two');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Show me that one.' });
+      relay.sendUpstream(completedToolResponse('call_two', VOICE_TOOL_ASK_JARVIS, { request: 'Show me green' }, 'resp_two'));
+      await until(() => piInputs.length === 1, 'PI turn');
+      expect(piInputs[0]?.text).toBe('Show me that one.');
+      expect(piInputs[0]?.voiceConversationContext).toBe('Dan: Which colour do you like?\nJarvis: I like the blue one.');
+      expect(writes.filter(w => w.role === 'dan').map(w => w.text)).toEqual(['Which colour do you like?', 'Show me that one.']);
+      expect(writes.filter(w => w.role === 'jarvis')).toHaveLength(1);
+    });
+
+    it('stores a reply after a bounded wait when its owner final never arrives, and orders a late final before it without duplicates', async () => {
+      const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+      const piInputs: ConversationAgentInput[] = [];
+      const relay = await startRelay(
+        storeFor('3002', writes),
+        { async *stream(input) { piInputs.push(input); yield 'Done.'; } },
+      );
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_one' });
+      await relay.commitTurn('item_one');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_one' } });
+      relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_one', transcript: 'I like the blue one.' });
+      relay.sendUpstream({ type: 'response.done', response: { id: 'resp_one', status: 'completed' } });
+      await until(() => writes.length === 1, 'reply stored after the bounded wait');
+      expect(writes[0]).toMatchObject({ role: 'jarvis', text: 'I like the blue one.' });
+
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Which colour do you like?' });
+      await until(() => writes.length === 2, 'late owner final stored');
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_two' });
+      await relay.commitTurn('item_two');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Show me that one.' });
+      relay.sendUpstream(completedToolResponse('call_two', VOICE_TOOL_ASK_JARVIS, { request: 'Show me green' }, 'resp_two'));
+      await until(() => piInputs.length === 1, 'PI turn');
+      expect(piInputs[0]?.voiceConversationContext).toBe('Dan: Which colour do you like?\nJarvis: I like the blue one.');
+      expect(writes.filter(w => w.text === 'I like the blue one.')).toHaveLength(1);
+      expect(writes.filter(w => w.text === 'Which colour do you like?')).toHaveLength(1);
+    });
+
+    it('stores a direct reply before ending the session when the owner ends the call before the MAI final', async () => {
+      const events: Array<{ role: string; text: string }> = [];
+      const store = storeFor('3003', undefined) as unknown as {
+        endSession: () => Promise<boolean>;
+        addMessage: (input: { role: string; text: string; sessionId: string; model: string | null }) => Promise<unknown>;
+      };
+      const addMessage = store.addMessage;
+      store.addMessage = async (input) => {
+        events.push({ role: input.role, text: input.text });
+        return await addMessage(input);
+      };
+      store.endSession = async () => {
+        events.push({ role: 'end', text: '' });
+        return true;
+      };
+      const relay = await startRelay(
+        store as unknown as ConversationStore,
+        { async *stream() { yield 'Done.'; } },
+      );
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_one' });
+      await relay.commitTurn('item_one');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_one' } });
+      relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_one', transcript: 'I like the blue one.' });
+      relay.sendUpstream({ type: 'response.done', response: { id: 'resp_one', status: 'completed' } });
+      await settle(liveSockets);
+      relay.browser.send(JSON.stringify({ type: 'jarvis.session.end' }));
+      await until(() => events.some(e => e.role === 'end'), 'session ended');
+      expect(events.map(e => `${e.role}:${e.text}`)).toEqual(['jarvis:I like the blue one.', 'end:']);
+    });
+
+    it('keeps the newest answer text and one row when a partial and the final reply are written while the owner final is pending', async () => {
+      const ops: Array<{ op: 'add' | 'update'; role: string; text: string }> = [];
+      const rows = new Map<string, { role: string; text: string }>();
+      let seq = 0;
+      const store = {
+        createSession: async () => ({ id: '3004', channel: 'voice', language: 'en', startedAt: new Date(), endedAt: null }),
+        endSession: async () => true,
+        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => {
+          seq += 1;
+          const id = `3004-${seq}`;
+          ops.push({ op: 'add', role: input.role, text: input.text });
+          rows.set(id, { role: input.role, text: input.text });
+          return { id, sessionId: input.sessionId, role: input.role, text: input.text, model: input.model, at: new Date() };
+        },
+        updateMessage: async (input: { messageId: string; sessionId: string; role: string; text: string }) => {
+          ops.push({ op: 'update', role: input.role, text: input.text });
+          rows.set(input.messageId, { role: input.role, text: input.text });
+          return { id: input.messageId, sessionId: input.sessionId, role: input.role, text: input.text, model: null, at: new Date() };
+        },
+      } as unknown as ConversationStore;
+      const relay = await startRelay(store, { async *stream() { yield 'Done.'; } });
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_one' });
+      await relay.commitTurn('item_one');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_one' } });
+      relay.sendUpstream({ type: 'response.output_audio_transcript.delta', response_id: 'resp_one', item_id: 'out_one', delta: 'I like ' });
+      await settle(liveSockets);
+      clock.runTo(clock.now() + 3_100);
+      relay.sendUpstream({ type: 'response.output_audio_transcript.delta', response_id: 'resp_one', item_id: 'out_one', delta: 'the blue' });
+      await settle(liveSockets);
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Which colour do you like?' });
+      relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_one', transcript: 'I like the blue one.' });
+      relay.sendUpstream({ type: 'response.done', response: { id: 'resp_one', status: 'completed' } });
+      await until(() => [...rows.values()].some(r => r.role === 'jarvis' && r.text === 'I like the blue one.'), 'final reply stored');
+      await settle(liveSockets);
+
+      expect(ops.filter(o => o.op === 'add').map(o => o.role)).toEqual(['dan', 'jarvis']);
+      const jarvisTexts = ops.filter(o => o.role === 'jarvis').map(o => o.text);
+      expect(jarvisTexts.at(-1)).toBe('I like the blue one.');
+      expect([...rows.values()].filter(r => r.role === 'jarvis')).toEqual([{ role: 'jarvis', text: 'I like the blue one.' }]);
     });
 
     it('never splits output responses or writes duplicate SQL rows across >600ms speech pauses', async () => {
@@ -2611,6 +2757,92 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         outcomeUnknown: true,
         doNotRetry: true,
       });
+    });
+  });
+
+  // The scope header names the surface Dan is using, never authority over another device (#2611).
+  describe.each([
+    { mode: 'unbound', desktops: 1, bound: false },
+    { mode: 'unbound with two desktops listing the same window', desktops: 2, bound: false },
+    { mode: 'bound with two desktops listing the same window', desktops: 2, bound: true },
+  ] as const)('Windows-scoped Voice turn: $mode', ({ desktops, bound }) => {
+    it(bound ? 'acts only on the originating desktop' : 'sends no implicit workspace command to any device', async () => {
+      const piAuth = createPiAuth(config.auth.tenantId, 'C'.repeat(43));
+      const frames: Array<WorkspaceCommand & { device?: string }> = [];
+      const results: Array<Record<string, unknown>> = [];
+      let seq = 0;
+      const store = {
+        ...storeFor('781'),
+        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => {
+          seq += 1;
+          return { id: String(7_810_000 + seq + (bound ? 100 : 0) + desktops * 10), sessionId: input.sessionId, role: input.role,
+            text: input.text, model: input.model, at: new Date() } as ConversationMessage;
+        },
+      } as unknown as ConversationStore;
+      const call = async (name: string, messageId: string, payload: Record<string, unknown>) => {
+        const res = await relay.app.inject({
+          method: 'POST',
+          url: `/tools/${name}`,
+          headers: { authorization: `Bearer ${piAuth.dispatch.token}`, 'x-jarvis-pi': 'turn', 'x-jarvis-pi-channel': 'voice', 'x-jarvis-message-id': messageId },
+          payload,
+        });
+        return res.json() as Record<string, unknown>;
+      };
+      const relay = await startRelay(store, {
+        async *stream(input) {
+          results.push(await call('workspace_command', input.messageId, { commandId: 'close-forecast', operation: 'close', viewId: 'forecast-2' }));
+          results.push(await call('workspace_command', input.messageId, { commandId: 'go-home', operation: 'navigate', page: 'home' }));
+          yield 'Done.';
+        },
+      }, undefined, {
+        piAuth,
+        modules: [coreModule],
+        headers: { 'x-jarvis-voice-scope': 'windows' },
+        toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+        reflexClassifier: { classify: async () => null },
+      });
+      const lease = crypto.randomUUID();
+      const connections = Array.from({ length: desktops }, (_, index) => {
+        const device = index === 0 ? 'first' : 'second';
+        const leaseId = index === 0 ? lease : crypto.randomUUID();
+        const connection = relay.broker.connect(relay.owner, (event, data) => {
+          if (event === 'workspace-command' && 'command' in data) {
+            frames.push({ ...(data.command as WorkspaceCommand), device });
+            setImmediate(() => relay.broker.acknowledge(relay.owner, connection.sessionId, (data.command as WorkspaceCommand).commandId, true));
+          }
+          return true;
+        }, false, leaseId);
+        relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+          device: { kind: 'desktop' },
+          windows: [{ viewId: 'forecast-2', title: 'Hourly', state: 'open', front: true }],
+          contextPanelOpen: false,
+          view: { page: 'notes', focusedViewId: 'forecast-2' },
+        } as WorkspaceSnapshot, leaseId);
+        return connection;
+      });
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append',
+        audio: 'AAE=',
+        ...(bound ? { windowsOrigin: { sessionId: connections[0]!.sessionId, surface: 'desktop' } } : {}),
+      }));
+      await until(() => relay.upstreamEvents.some(e => e.type === 'input_audio_buffer.append'), 'first audio');
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_scope' });
+      await relay.commitTurn('item_scope');
+      relay.sendUpstream(completedToolResponse('scope1', VOICE_TOOL_ASK_JARVIS, { request: 'Close it again' }));
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Close it again' });
+      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'scope1'), 'PI turn output');
+
+      expect(results).toHaveLength(2);
+      if (bound) {
+        expect(frames.map(f => [f.device, f.operation])).toEqual([['first', 'close'], ['first', 'navigate']]);
+        expect(results.map(r => r.outcome)).toEqual(['ok', 'ok']);
+      } else {
+        expect(frames).toEqual([]);
+        expect(results.map(r => r.outcome)).toEqual(['refused', 'refused']);
+        expect(results[0]!.result.refused ?? results[0]!.confirmation ?? JSON.stringify(results[0])).toMatch(/could not be identified/u);
+      }
     });
   });
 });
