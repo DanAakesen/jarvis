@@ -21,6 +21,16 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-18 · Let Voice control the current screen and keep PI responsible for saves ([#2613](https://github.com/DanAakesen/jarvis/pull/2613))
+
+Bind navigation, selection, filtering and draft edits to the foreground device, session and view. Ordinary turns need no extra Decision call. Use one Windows execution per utterance, even when Realtime resumes. A save needs the reviewed draft and evidence that PI changed the right record and field. A request identifies an attempted change. Only the tool can confirm what it stored. If a response is lost, keep the text and the uncertain outcome to prevent a duplicate. A known failure before sending allows retry. Calendar cleanup checks the current address generation before each change.
+
+Use the owner's enabled sources for personal greetings and follow-ups, keep CarPlay brief and allow useful observations alongside PI answers. Rank by relevance and revisit topics when circumstances change. Read up to 512 priority chunks and report incomplete coverage as unknown. Ordinary English and Danish tasks provide context without authorizing actions.
+
+Windows Voice preferences apply on the next connection. The original settings contract stays available. Version 2 defaults to Cedar and requests masculine British delivery for English when unset. Transcription can reconnect once before sending audio. Commands need the owner's final words. Log connection stages, wait outcomes and actual dispatch counts without transcript text.
+
+Keep separate daily limits for ordinary outreach and X checks. Shorten spacing only for verified urgent developments and honor linked snoozes. Check settings revisions inside the write transaction. Deduct unverified cost reserves from available budget while reporting measured spend separately. Preserve model assignments during discovery outages and report a missing sandbox catalogue explicitly. OpenAI deployments can support several roles.
+
 ### 2026-12-17 · Choose the model and reasoning on the serving PI agent ([#2610](https://github.com/DanAakesen/jarvis/pull/2610))
 
 Foundry owns the model and reasoning effort for `jarvis-pi` after bootstrap. The owner can read the active assignment and eligible deployments through `GET /settings/pi`. A save checks the version, preserves instructions and tools, pins the new version and verifies it. Later releases preserve that choice. Delayed reads cannot replace a newer selection or allow deletion of the serving deployment. Ordinary Chat and Voice turns use the cached assignment.
