@@ -4,6 +4,8 @@ import { nextSlotAfter } from '../../time.js';
 import type { ProactiveSchedule } from '../../types.js';
 import { closeBlock, wakeDecision, type CloseBlock, type CloseCandidate } from './plan.js';
 import type { PriorityPolicy, PriorityPolicyStore } from './policy.js';
+import type { PriorityServiceOptions } from './service.js';
+import { dueForRescore, matchesRanking, rankingPrefix } from './stamp.js';
 import { effectiveScore } from './scoring.js';
 import {
   COLLAPSED_OUTCOME_PREFIX, PRIORITY_FLOOR_OUTCOME, priorityReasonLabels,
@@ -93,7 +95,7 @@ function sentence(
   const next = nextStepSentence(context.step, context.waitUntil, context.forced);
   switch (state) {
     case 'waiting':
-      if (!record.priority) return `${scored} It is still waiting.`;
+      if (context.step === null) return `${scored} It is awaiting screening.`;
       if (context.below && context.block) return `${scored} It is still waiting. ${blockSentences[context.block]}${next}`;
       if (context.below) return `${scored} It is still waiting; its score is now below the floor, so it is closed on the next screening if a turn is available.`;
       return `${scored} It is still waiting.${next}`;
@@ -115,19 +117,27 @@ export async function explainEvents(
   query: EventExplainQuery,
   now: Date,
   schedule?: ProactiveSchedule,
+  context?: PriorityServiceOptions['context'],
 ): Promise<DecisionExplanation[]> {
   const records = await queue.explain(query);
   const current = records.length > 0 ? await readCurrent(policies) : undefined;
+  // The SQL row is audit evidence. Only project a pending decision if the scorer could reuse it now.
+  let prefix: string | undefined;
+  if (current && context && records.some(record => !record.processedAt && record.priority?.contextHash?.startsWith('p0:'))) {
+    const picture = await context(AbortSignal.timeout(5_000)).catch(() => undefined);
+    if (picture && !picture.unavailable) prefix = rankingPrefix(picture);
+  }
   const explanations: DecisionExplanation[] = [];
   for (const record of records) {
     const state = stateOf(record);
     const waitedMinutes = Math.max(0, Math.round(((record.processedAt ?? now).getTime() - record.receivedAt.getTime()) / MINUTE_MS));
-    const effective = record.priority && current
+    const applicable = state !== 'waiting' || (record.priority && matchesRanking(prefix, record.priority) && !dueForRescore(record.priority, now));
+    const effective = applicable && record.priority && current
       ? effectiveScore({ source: record.source, kind: record.kind, receivedAt: record.receivedAt,
         signals: { ...(record.subjectAt ? { subjectAt: record.subjectAt } : {}) }, priority: record.priority }, now, current)
       : null;
     const below = state === 'waiting' && effective !== null && current !== undefined && effective < current.floorScore;
-    const candidate: CloseCandidate | undefined = record.priority ? {
+    const candidate: CloseCandidate | undefined = applicable && record.priority ? {
       id: record.id, source: record.source, kind: record.kind, receivedAt: record.receivedAt,
       signals: {
         ...(record.subjectAt ? { subjectAt: record.subjectAt } : {}),

@@ -42,21 +42,19 @@ const patch = (app: Awaited<ReturnType<typeof build>>['app'], payload: unknown) 
   app.inject({ method: 'PATCH', url: '/proactive/settings', payload: payload as Record<string, unknown> });
 
 describe('priorities policy over the settings API', () => {
-  it('versions every edit, keeps the old version readable, refuses a stale save, and answers 403 for anyone but the owner', async () => {
+  it('rejects retired writes, including mixed patches, with no partial changes', async () => {
     const { app, store } = await build();
-    const saved = await patch(app, { eventPriority: { text: 'Only deployments matter. Everything else matters little.', expectedVersion: 1 } });
-    expect(saved.statusCode).toBe(200);
-    expect(saved.json().eventPriority).toMatchObject({ version: 2, text: 'Only deployments matter. Everything else matters little.' });
-    const stale = await patch(app, { eventPriority: { text: 'Only travel matters. Everything else matters little.', expectedVersion: 1 } });
-    expect(stale.statusCode).toBe(409);
-    expect(stale.json()).toEqual({ error: 'priority_policy_changed' });
-    expect((await store.priorities.at(1))?.text).toContain('What matters to the owner');
-
-    const numbers = await patch(app, { eventPriority: { floorScore: 30, halfLifeMinutes: 60, expectedVersion: 2 } });
-    expect(numbers.statusCode).toBe(400);
-    expect((await store.priorities.current()).floorScore).toBe(10);
-    const detail = (await app.inject({ method: 'GET', url: '/proactive/settings' })).json().eventPriority;
-    expect(detail).toMatchObject({ version: 2, floorScore: 10, halfLifeMinutes: 360 });
+    const before = await store.settings.read();
+    const eventPriority = { text: 'LEGACY_ONLY never surface travel.', expectedVersion: 1 };
+    for (const body of [
+      { eventPriority }, { eventPriority, paused: !before.paused }, { eventPriority: { floorScore: 30 } },
+      { eventPriority, xDailyPostCap: 0, expectedXDailyPostCap: 100 },
+    ]) {
+      const result = await patch(app, body);
+      expect(result.statusCode).toBe(400);
+      expect(result.json()).toEqual({ error: 'invalid_request' });
+    }
+    expect(await store.settings.read()).toEqual(before);
     await app.close();
 
     const stranger = await build('99999999-9999-4999-8999-999999999999');
@@ -72,9 +70,8 @@ describe('priorities policy over the settings API', () => {
     expect(initial.headers['cache-control']).toBe('private, no-store');
     const body = initial.json();
     expect(body).toHaveProperty('repositoryEvents');
-    expect(body).toHaveProperty('eventPriority.text');
+    expect(body).not.toHaveProperty('eventPriority');
     expect(body).not.toHaveProperty('scoringWeights');
-    expect(body.eventPriority).not.toHaveProperty('weights');
 
     const updated = await patch(app, {
       repositoryEvents: true,
@@ -83,6 +80,7 @@ describe('priorities policy over the settings API', () => {
     expect(updated.statusCode).toBe(200);
     expect(updated.headers['cache-control']).toBe('private, no-store');
     expect(updated.json().repositoryEvents).toBe(true);
+    expect(updated.json()).not.toHaveProperty('eventPriority');
     expect(updated.json().revision).not.toBe(body.revision);
 
     const staleRevision = await patch(app, {

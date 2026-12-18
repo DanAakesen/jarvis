@@ -2,11 +2,13 @@ import { randomUUID } from 'node:crypto';
 import type { RecordedEvent } from '../../database/proactive-event-store.js';
 import { canRunWithinBudget, effectiveProactiveBudget } from '../../proactive/budget.js';
 import { createMemoryEventQueueStore, returnedHold, type EventQueueStore } from '../../proactive/events/event-queue.js';
+import { eventSourceSwitches } from '../../proactive/events/types.js';
 import { MAX_EVENT_ATTEMPTS } from '../../proactive/events/rules.js';
 import type { PriorityPolicyStore } from '../../proactive/events/priority/policy.js';
 import { scorerWorstCaseDkk } from '../../proactive/events/priority/model-scorer.js';
+import { MAX_RANKING_PAYLOAD } from '../watch/store.js';
 import {
-  createPriorityService, MAX_SCORED_PER_SCREEN, SCORE_BATCH_SIZE, SCREEN_WINDOW, type ScreenResult,
+  createPriorityService, MAX_SCORED_PER_SCREEN, SCORE_BATCH_SIZE, SCREEN_WINDOW, type PriorityServiceOptions, type ScreenResult,
 } from '../../proactive/events/priority/service.js';
 import type { PriorityScorer } from '../../proactive/events/priority/types.js';
 import type { EventConsumer } from '../../proactive/events/wiring.js';
@@ -53,7 +55,8 @@ export interface RehearsalOptions {
   /** Production stores, used for reads; the only write is spend of kind `rehearsal`. */
   readonly proactive: Pick<ProactiveStore, 'settings' | 'items' | 'spend' | 'runs'>;
   /** Read-only: a missing policy is not stored. */
-  readonly policies: Pick<PriorityPolicyStore, 'current' | 'at'>;
+  readonly policies: PriorityPolicyStore;
+  readonly rankingContext?: PriorityServiceOptions['context'];
   readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns' | 'recentOutreach'>>;
   /** The production turn count, spacing and recovery figures as of `at` (read-only). */
   readonly slotStatus: (at: Date) => Promise<PiBackgroundSlotStatus>;
@@ -150,9 +153,12 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   // History comes from production so scoring sees the same track record; everything else stays in memory.
   const queue: EventQueueStore = { ...memory, outcomeStats: options.outcomeStats };
   const original = new Map<string, string>();
+  const currentSettings = await options.proactive.settings.read();
   const repeats: RecordedEvent[] = [];
   for (const entry of options.recorded) {
     const { event } = entry;
+    // Keep disabled Notes and Notes-backed changes out of both scoring and the printed rehearsal.
+    if (!currentSettings.sources.notes && eventSourceSwitches(event).includes('notes')) continue;
     const { id, inserted } = await memory.enqueue({
       source: event.source, kind: event.kind, dedupeKey: event.dedupeKey, summary: event.summary, detail: event.detail,
       occurredAt: event.occurredAt,
@@ -188,7 +194,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   let screening: ScreenResult | undefined;
   const service = createPriorityService({
     queue, scorer: options.scorer, spend,
-    policies: { ...options.policies, update: () => Promise.reject(new Error('A rehearsal does not change the priority policy.')) },
+    policies: options.policies, context: options.rankingContext,
     log: (level, fields) => note(`pi.priority.${level}`)(fields),
   });
   const slotStatus = async (): Promise<PiBackgroundSlotStatus> => {
@@ -253,7 +259,6 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
     logger: { info: (data, message) => note(message)(data), warn: (data, message) => note(message)(data) },
   });
   const signal = options.signal ?? AbortSignal.timeout(REHEARSAL_DEADLINE_MS);
-  const currentSettings = await options.proactive.settings.read();
   const look = options.look ? latestSlotAtOrBefore(options.at, currentSettings.schedule).key : undefined;
   let tick: Pick<RehearsalReport, 'tick' | 'claimed'>;
   if (look) {
@@ -521,7 +526,7 @@ export function createRehearsalRunner(options: RehearsalRunnerOptions) {
     const recorded = request.ids || request.since ? await options.load(request) : [];
     if (recorded.length === 0 && !request.look) return { status: 'done', text: 'No recorded events match. Nothing was rehearsed.\n' };
     const at = request.at ?? new Date(Math.max(...recorded.map(({ event }) => event.receivedAt.getTime())) + 1_000);
-    const [settings, policy] = await Promise.all([options.proactive.settings.read(), options.policies.current()]);
+    const settings = await options.proactive.settings.read();
     const batches = Math.ceil(Math.min(recorded.length, MAX_SCORED_PER_SCREEN) / SCORE_BATCH_SIZE);
     const wakePreflightDkk = request.wake
       ? (options.wakePreflightDkk ? options.wakePreflightDkk() : PI_WAKE_PREFLIGHT_DKK)
@@ -529,7 +534,8 @@ export function createRehearsalRunner(options: RehearsalRunnerOptions) {
     if (wakePreflightDkk === null) {
       return refused('verified pricing for the active PI model is unavailable.');
     }
-    const worstCaseDkk = batches * scorerWorstCaseDkk(SCORE_BATCH_SIZE, policy.text) + wakePreflightDkk;
+    // Reserve the maximum UTF-8 bytes per UTF-16 code unit without reading any personal context for preflight.
+    const worstCaseDkk = batches * scorerWorstCaseDkk(SCORE_BATCH_SIZE, MAX_RANKING_PAYLOAD * 3) + wakePreflightDkk;
     const limitDkk = effectiveProactiveBudget(settings.monthlyBudgetDkk);
     const spentDkk = await options.proactive.spend.monthTotal(monthKey(new Date()));
     if (limitDkk <= 0 || !canRunWithinBudget(limitDkk, spentDkk, worstCaseDkk)) {

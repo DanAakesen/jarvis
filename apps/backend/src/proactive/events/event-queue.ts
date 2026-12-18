@@ -10,6 +10,7 @@ import { monthKey } from '../time.js';
 import { digestWindowAliases } from './digest.js';
 import { withSafeContent } from './content.js';
 import { normalizeSignals } from './priority/signals.js';
+import { matchesRanking } from './priority/stamp.js';
 import { decayFactor } from './priority/scoring.js';
 import {
   type EventExplainQuery, type EventPriority, type EventPriorityRecord, type EventSignals, type TrackRecord,
@@ -217,9 +218,9 @@ export interface PriorityQueueStore {
   /**
    * Due events with their signals and score, in the order the screening will claim them: unscored first, then by decayed
    * score. Decay is computed by the store from the stored score and the timestamps, so the window is the effective order
-   * and an old high score cannot crowd out a newer event. Nothing is claimed.
+   * and an old high score cannot crowd out a newer event. A null prefix ignores every score. Nothing is claimed.
    */
-  peekWindow(now: Date, limit: number, decay: { readonly targetMinutes: number; readonly halfLifeMinutes: number }): Promise<QueuedEvent[]>;
+  peekWindow(now: Date, limit: number, decay: { readonly targetMinutes: number; readonly halfLifeMinutes: number }, contextPrefix: string | null): Promise<QueuedEvent[]>;
   /** Stores scores on events that are still waiting. */
   recordScores(scores: readonly { readonly id: string; readonly priority: EventPriority }[]): Promise<void>;
   /** Claims exactly these events when they are still due, in the order given. */
@@ -589,12 +590,13 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       }
       return claimed.map(view);
     },
-    async peekWindow(now, limit, decay) {
-      const rank = (row: MemoryRow): number => row.priority ? row.priority.score * decayFactor(row, now, decay) : UNSCORED_RANK;
+    async peekWindow(now, limit, decay, contextPrefix) {
       return [...rows.values()].filter((row) => due(row, now))
-        .sort((left, right) => rank(right) - rank(left) || compareEventsForClaim(left, right) ||
-          (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
-        .slice(0, limit).map(view);
+        .map(row => ({ row, rank: row.priority && matchesRanking(contextPrefix, row.priority)
+          ? row.priority.score * decayFactor(row, now, decay) : UNSCORED_RANK }))
+        .sort((left, right) => right.rank - left.rank || compareEventsForClaim(left.row, right.row) ||
+          (left.row.id < right.row.id ? -1 : left.row.id > right.row.id ? 1 : 0))
+        .slice(0, limit).map(({ row }) => view(row));
     },
     async recordScores(scores) {
       for (const { id, priority } of scores) {

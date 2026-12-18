@@ -39,6 +39,7 @@ export interface EventConsumer {
 }
 
 export interface EventPathOptions {
+  rankingContext?: import('./priority/service.js').PriorityServiceOptions['context'];
   pollWatches?: ((sink: ProactiveEventSink, signal: AbortSignal) => Promise<void>) | undefined;
   /** The old one-shot pipeline (switched off in production, deleted with #1887). */
   enabled: boolean;
@@ -178,7 +179,8 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
   });
   return {
     sink, outreach, runScheduled: pipeline.runScheduled, deferScheduledSlot: pipeline.deferScheduledSlot,
-    explain: async (query) => explainEvents(queue, options.store.priorities, query, options.now(), (await options.store.settings.read()).schedule),
+    explain: async (query) => explainEvents(queue, options.store.priorities, query, options.now(),
+      (await options.store.settings.read()).schedule, options.rankingContext),
     tick: async (signal) => {
       if (closeRepositoryEventsDue) await closeRepositoryEvents();
       try {

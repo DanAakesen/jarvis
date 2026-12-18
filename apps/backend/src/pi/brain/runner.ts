@@ -303,6 +303,12 @@ export function createBrain(options: BrainOptions) {
   const pendingLogs: DecisionRecord[] = [];
   const notified = new Set<string>();
 
+  // Standing and derived watches live in Notes. Settings changes wake the loop to rediscover retained deadlines.
+  async function nextWatchDue(signal: AbortSignal) {
+    if (!options.extras || !(await proactive.settings.read()).sources.notes) return null;
+    return options.extras.nextDueAt(signal);
+  }
+
   const wake = (at: Date) => { if (nextWorkAt === null || at < nextWorkAt) nextWorkAt = at; };
   /**
    * Nothing woke PI now: every due event only waits (the first look scored it below the wake score). Nothing is claimed or
@@ -366,7 +372,8 @@ export function createBrain(options: BrainOptions) {
         log('warn', { reason: 'priority_unavailable' });
       }
     }
-    return { events: await queue.peekDue(current, MAX_WAKE_EVENTS), scored: false };
+    const due = await queue.peekDue(current, MAX_WAKE_EVENTS);
+    return { events: due.map(event => ({ ...event, priority: undefined })), scored: false };
   }
   function reviewDue(events: readonly QueuedEvent[], extra: WatchContext) {
     return events.some(e => e.source === 'notes' && (e.kind === 'vault.priority_changed' ||
@@ -1110,9 +1117,10 @@ export function createBrain(options: BrainOptions) {
     const waking = pending.filter((event) => wakesNow(screened, event));
     const onlyWaiting = pending.length > 0 && waking.length === 0;
     const queueDue = waking.length > 0;
+    const watches = settings.sources.notes ? options.extras : undefined;
     let extraDue: Date | null = null;
-    if (options.extras) {
-      try { extraDue = await options.extras.nextDueAt(signal); } catch {
+    if (watches) {
+      try { extraDue = await watches.nextDueAt(signal); } catch {
         // The vault could not be read, so what is due is unknown: look again in a few minutes, without a model call.
         wake(new Date(current.getTime() + RETRY_MS));
         log('warn', { reason: 'watches_unavailable' });
@@ -1207,7 +1215,8 @@ export function createBrain(options: BrainOptions) {
         settled.push({ id: event.id, outcome: 'stale', reopenable: true });
       }
       else if (isDigestChange(event) && !currentDigestWindow) heldDigestIds.push(event.id);
-      else survivors.push(event);
+      // A claim re-reads the row, which can still hold obsolete urgency reasons after an outage or failed save.
+      else survivors.push({ ...event, priority: pending.find(candidate => candidate.id === event.id)?.priority });
     }
     if (heldDigestIds.length > 0) {
       const retryAt = nextDigestAt(current, settings.schedule);
@@ -1218,8 +1227,8 @@ export function createBrain(options: BrainOptions) {
     if (survivors.length === 0 && !extraNow) return result('filtered', claimed.length);
 
     let extra: WatchContext = { sections: [], lines: [], due: [] };
-    if (options.extras) {
-      try { extra = await options.extras.sections(current, signal); } catch {
+    if (watches) {
+      try { extra = await watches.sections(current, signal); } catch {
         // Without the open watches a wake would miss what the events are about; keep the events and try again shortly.
         const retryAt = new Date(current.getTime() + RETRY_MS);
         if (survivors.length > 0) await queue.retryLater(survivors.map(({ id }) => id), retryAt);
@@ -1335,7 +1344,7 @@ export function createBrain(options: BrainOptions) {
       wake: wakeFacts(trigger, outcome.ok, outcome.run, survivors.length),
       estimatedDkk: outcome.costDkk, capAccountedDkk: outcome.capAccountedDkk, createdAt: at,
     }).then(() => slots.reconcile(runId)).catch(() => log('warn', { reason: 'spend_record_failed' }));
-    await options.extras?.afterRun({ runId, costDkk: outcome.costDkk, events: survivors.length, run: outcome.run, due: extra.due }, signal)
+    await watches?.afterRun({ runId, costDkk: outcome.costDkk, events: survivors.length, run: outcome.run, due: extra.due }, signal)
       .catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));
     await settleWake(survivors, outcome, runId, at);
     const record: DecisionRecord = {
@@ -1399,11 +1408,12 @@ export function createBrain(options: BrainOptions) {
     const screened: Screened = sweep ? await waiting(current, budgetLimit, signal, settings.schedule) : { events: [], scored: false };
     const pending = [...held, ...screened.events.filter(({ id }) => !held.some((event) => event.id === id))].slice(0, MAX_WAKE_EVENTS);
     const prepared = await prepareContext(settings, current, pending, signal);
+    const watches = settings.sources.notes ? options.extras : undefined;
     let extra: WatchContext = {
       sections: [], lines: [], due: [],
     };
-    if (options.extras) {
-      try { extra = await options.extras.sections(current, signal); }
+    if (watches) {
+      try { extra = await watches.sections(current, signal); }
       catch {
         await finishWithoutWake(claim, 'failed', 'situation_sources_unavailable');
         return;
@@ -1543,8 +1553,8 @@ export function createBrain(options: BrainOptions) {
             for (const e of cited) {
               if (!isWatchChange(e)) continue;
               const watchId = typeof e.detail.watchId === 'string' ? e.detail.watchId : '';
-              if (!watchId || !options.extras?.picture) throw new Error('Supporting watch unavailable');
-              const check = await options.extras.picture.verifyCitation(watchId, e.receivedAt.toISOString(), signal, statusBySource);
+              if (!watchId || !watches?.picture) throw new Error('Supporting watch unavailable');
+              const check = await watches.picture.verifyCitation(watchId, e.receivedAt.toISOString(), signal, statusBySource);
               if (!check.ok) throw new Error(check.reason);
             }
             for (const entry of citedWatchEvidence) {
@@ -1554,8 +1564,8 @@ export function createBrain(options: BrainOptions) {
               }
               if (entry.identity !== picturePath || !entry.ref?.startsWith('watch:')) continue;
               const watchId = entry.ref.slice('watch:'.length);
-              if (!options.extras?.picture) throw new Error('Supporting watch unavailable');
-              const check = await options.extras.picture.verifyCitation(watchId, entry.verifiedAt, signal, statusBySource);
+              if (!watches?.picture) throw new Error('Supporting watch unavailable');
+              const check = await watches.picture.verifyCitation(watchId, entry.verifiedAt, signal, statusBySource);
               if (!check.ok) throw new Error(check.reason);
             }
           }
@@ -1595,7 +1605,7 @@ export function createBrain(options: BrainOptions) {
       estimatedDkk: outcome.costDkk, capAccountedDkk: outcome.capAccountedDkk,
       createdAt: at,
     }).then(() => slots.reconcile(claim.run.id)).catch(() => log('warn', { reason: 'spend_record_failed' }));
-    await options.extras?.afterRun({
+    await watches?.afterRun({
       runId: claim.run.id, costDkk: outcome.costDkk, events: folded.length, run: outcome.run, due: extra.due,
     }, signal).catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));
     if (pendingLogs.length < maxPendingLogs) {
@@ -1655,7 +1665,7 @@ export function createBrain(options: BrainOptions) {
       await flushReadyActionReceipts();
       const due = await queue.nextDueAt();
       if (due) wake(due);
-      const extraDue = options.extras ? await options.extras.nextDueAt(AbortSignal.timeout(15_000)).catch(() => 'retry' as const) : null;
+      const extraDue = await nextWatchDue(AbortSignal.timeout(15_000)).catch(() => 'retry' as const);
       if (extraDue === 'retry') wake(new Date(now().getTime() + RETRY_MS));
       else if (extraDue) wake(extraDue);
     },
@@ -1675,7 +1685,7 @@ export function createBrain(options: BrainOptions) {
         if (!['off', 'paused', 'budget_exhausted', 'daily_cap', 'spaced', 'daily_budget', 'waiting'].includes(tick.outcome)) {
           const due = await queue.nextDueAt().catch(() => null);
           if (due) wake(new Date(Math.max(due.getTime(), lastWakeAt + MIN_WAKE_GAP_MS)));
-          const extraDue = options.extras ? await options.extras.nextDueAt(signal).catch(() => 'retry' as const) : null;
+          const extraDue = await nextWatchDue(signal).catch(() => 'retry' as const);
           if (extraDue === 'retry') wake(new Date(now().getTime() + RETRY_MS));
           else if (extraDue) wake(new Date(Math.max(extraDue.getTime(), lastWakeAt + MIN_WAKE_GAP_MS)));
         }

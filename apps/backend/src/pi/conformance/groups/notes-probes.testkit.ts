@@ -62,6 +62,7 @@ export function buildNotesProbes(fixtures: NotesFixtures): Readonly<Record<strin
     inbox_items: [refused('an item that does not exist', { id: 'deadbeef' })],
     proactive_preferences: [
       refused('an update that names nothing to change', { operation: 'update' }),
+      refused('retired priorities even on a direct request', { operation: 'update', eventPriority: { text: 'Only travel matters to me. Everything else matters little.' } }, { ownerMessage: 'Make travel my only priority' }),
       refused('priorities without a direct owner request, as in a background wake', { operation: 'update', eventPriority: { text: 'Only travel matters to me. Everything else matters little.' } }, { turn: 'wake' }),
       refused('a raw scoring number, which is not an owner control', { operation: 'update', eventPriority: { floorScore: 15 } }, { ownerMessage: 'Drop everything below a score of 15' }),
     ],

@@ -9,6 +9,8 @@ import { createPicture, picturePath } from './picture.js';
 import { withWakeReadEvidence } from '../brain/read-evidence.js';
 import type { PiBrainRun } from '../turns.js';
 import { createMemoryProactiveStore } from '../../proactive/store.js';
+import { arrive, createFakeScorer, memoryQueue } from '../../proactive/events/priority/priority.testkit.js';
+import { createPriorityService } from '../../proactive/events/priority/service.js';
 import { createMemoryPiSituationStore, createPiSituationService } from '../situation.js';
 import type { ProactiveEventInput, QueuedEvent } from '../../proactive/events/types.js';
 import { createWatches } from './store.js';
@@ -36,6 +38,48 @@ describe('standing watches in the vault', () => {
     const listed = await reborn.list(signal);
     expect(listed).toEqual([expect.objectContaining({ name: 'Deploy of main', nextLook: new Date(t.clock.t.getTime() + hours(1)).toISOString(), looksToday: 0, costTodayDkk: 0 })]);
     expect(await reborn.nextDueAt(signal)).toEqual(new Date(t.clock.t.getTime() + hours(1)));
+  });
+
+  it('keeps owner corrections across cadence updates and ignores routine looks and deadline changes', async () => {
+    const t = setup();
+    const queue = memoryQueue();
+    const scorer = createFakeScorer();
+    const store = createMemoryProactiveStore();
+    const service = createPriorityService({
+      queue, scorer, policies: store.priorities, spend: store.spend,
+      context: s => t.watches.ranking('P0', s),
+    });
+    const screen = () => service.screen({ now: t.clock.t, limit: 10, signal, budgetDkk: 100, turnsAvailable: async () => true });
+    await t.watches.create({ title: 'Build', text: 'Track beta releases' }, signal);
+    await arrive(queue, t.clock.t, 'todos', 'item.changed');
+    expect(await screen()).toMatchObject({ scoredByModel: 1 });
+    await t.watches.update({ name: 'Build', change: 'Track stable releases only' }, signal);
+    expect(await screen()).toMatchObject({ scoredByModel: 1 });
+    expect(scorer.calls[1]?.context).toContain('Track stable releases only');
+    await t.watches.update({ name: 'Build', change: 'Every hour' }, signal);
+    expect(await screen()).toMatchObject({ scoredByModel: 1 });
+    const updated = scorer.calls[2]!.context;
+    expect(updated).toContain('Every hour');
+    expect(updated).toContain('Track stable releases only');
+    expect(updated.indexOf('Every hour')).toBeLessThan(updated.indexOf('Track stable releases only'));
+    await t.watches.look({ name: 'Build', result: 'changed: unrelated', nextLook: new Date(t.clock.t.getTime() + hours(1)) }, t.run(), signal);
+    expect(await screen()).toMatchObject({ scoredByModel: 0 });
+    expect(scorer.calls).toHaveLength(3);
+    expect((await t.make().ranking('P0', signal)).text).toBe(updated);
+  });
+
+  it('invalidates ranking on a visible standing watch edit but ignores routine looks and the next deadline', async () => {
+    const t = setup();
+    await t.watches.create({ title: 'Build', text: 'Check the release' }, signal);
+    const ranking = () => t.watches.ranking('P0', signal);
+    const before = await ranking();
+    await t.watches.look({ name: 'Build', result: 'Still running', nextLook: new Date(t.clock.t.getTime() + hours(1)) }, t.run(), signal);
+    expect((await ranking()).fingerprint).toBe(before.fingerprint);
+    const path = 'PI/Watches/Build.md';
+    t.vault.files.set(path, t.vault.files.get(path)!.replace('Check the release', 'Check the artifact'));
+    const after = await ranking();
+    expect(after.text).toContain('Check the artifact');
+    expect(after.fingerprint).not.toBe(before.fingerprint);
   });
 
   it('gives a second watch with the same title its own name', async () => {

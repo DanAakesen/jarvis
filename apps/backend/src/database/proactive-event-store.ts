@@ -738,10 +738,11 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
     // The claim order is the decayed score, computed here from the stored score and the two timestamps, so a high score
     // that has aged cannot crowd out a newer event. The shape matches `decayFactor` in priority/scoring.ts; the same
     // elapsed time, half-life and cap apply. Unscored rows rank first so the next screening scores them.
-    async peekWindow(now, limit, decay) {
+    async peekWindow(now, limit, decay, contextPrefix) {
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner).input('now', sql.DateTime2, now)
         .input('limit', sql.Int, limit)
+        .input('contextPrefix', sql.VarChar(32), contextPrefix)
         .input('target', sql.Float, decay.targetMinutes).input('half', sql.Float, decay.halfLifeMinutes)
         .input('maxHalfLives', sql.Float, MAX_HALF_LIVES)
         .query<PriorityEventRow>(`SELECT TOP (@limit) ${PRIORITY_COLUMN_LIST.map((name) => `e.${name}`).join(', ')}
@@ -758,7 +759,13 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             WHEN (el.elapsed - @target) / @half > @maxHalfLives THEN @maxHalfLives
             ELSE (el.elapsed - @target) / @half END AS halfLives) AS decayed
           WHERE e.owner_object_id = @owner AND ${dueClause}
-          ORDER BY CASE WHEN e.priority_score IS NULL THEN CAST(${UNSCORED_RANK} AS float)
+          ORDER BY CASE WHEN e.priority_score IS NULL OR @contextPrefix IS NULL OR e.priority_context IS NULL
+              -- Match scoreStamp before TOP. A mixed-version writer can leave the old context on a new score.
+              OR LEFT(e.priority_context, 32) <> @contextPrefix
+              OR RIGHT(e.priority_context, 32) <> LOWER(LEFT(CONVERT(varchar(64), HASHBYTES('SHA2_256', CONCAT(
+                DATEDIFF_BIG(millisecond, CAST('19700101' AS datetime2), e.priority_scored_at), '|', e.priority_method, '|',
+                e.priority_score, '|', e.priority_policy_version, '|', e.priority_reasons)), 2), 32))
+              THEN CAST(${UNSCORED_RANK} AS float)
             ELSE e.priority_score * POWER(CAST(0.5 AS float), decayed.halfLives) END DESC, ${EVENT_CLAIM_ORDER_SQL};`);
       return recordset.map(mapPriorityRow);
     },
@@ -863,15 +870,15 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         .input('id', sql.UniqueIdentifier, eventId ?? null).input('since', sql.DateTime2, since ?? null)
         .query<{
           id: string; source: string; kind: string; received_at: Date | string; processed_at: Date | string | null;
-          outcome: string | null; priority_score: number | null; priority_reasons: string | null;
+          outcome: string | null; priority_context: string | null; priority_score: number | null; priority_reasons: string | null;
           priority_policy_version: number | null; priority_method: ScoreMethod | null;
           priority_scored_at: Date | string | null; burst_count: number; collapsed_into: string | null;
           priority_protected: boolean; signal_subject_at: Date | string | null; signal_owner_direct: boolean | null;
           signal_importance: EventImportance | null; signal_group: string | null; attempts: number;
-        }>(`SELECT TOP (@limit) id, source, kind, received_at, processed_at, outcome, priority_score, priority_reasons,
+        }>(`SELECT TOP (@limit) id, source, kind, received_at, processed_at, outcome, priority_context, priority_score, priority_reasons,
             priority_policy_version, priority_method, priority_scored_at, burst_count, collapsed_into, priority_protected,
             signal_subject_at, signal_owner_direct, signal_importance, signal_group, attempts
-          FROM dbo.proactive_event_priority
+          FROM dbo.proactive_events
           WHERE owner_object_id = @owner AND (@id IS NULL OR id = @id) AND (@since IS NULL OR received_at >= @since)
           ORDER BY received_at DESC, id;`);
       return recordset.map((row): EventPriorityRecord => ({

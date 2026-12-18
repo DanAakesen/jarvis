@@ -51,6 +51,35 @@ async function simulate(t: ReturnType<typeof setup>, until: Date, step = 30_000)
 }
 
 describe('standing watches inside the brain loop', () => {
+  it('retains a due watch with Notes off without waking or leaking into Calendar and scheduled wakes', async () => {
+    const t = setup(async () => ({ text: 'Nothing.' }));
+    await t.ready;
+    await t.watches.create({ title: 'Private watch', text: 'PRIVATE_WATCH', nextLook: t.now() }, signal());
+    const path = 'PI/Watches/Private watch.md';
+    const original = t.vault.files.get(path);
+    await t.proactive.settings.patch({ sources: { notes: false, calendar: true } });
+    await t.brain.start();
+    expect((await t.brain.tick(signal())).outcome).toBe('empty');
+    expect(t.gateway.wakes).toHaveLength(0);
+    expect(t.brain.nextDueAt).toBeNull();
+    await t.queue.enqueue({ source: 'calendar', kind: 'calendar.clash', dedupeKey: 'clash', summary: 'Calendar clash', occurredAt: t.now() }, t.now());
+    t.brain.wake();
+    expect((await t.brain.tick(signal())).outcome).toBe('done');
+    expect(t.gateway.wakes[0]?.body).toContain('Calendar clash');
+    t.clock.t = new Date(t.now().getTime() + hours(1));
+    const claim = await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: t.now() });
+    await t.brain.runScheduled(claim!, signal());
+    expect(t.gateway.wakes).toHaveLength(2);
+    expect(JSON.stringify(t.gateway.wakes)).not.toMatch(/PRIVATE_WATCH|Private watch/u);
+    expect(t.vault.files.get(path)).toBe(original);
+    await t.proactive.settings.patch({ sources: { notes: true } });
+    t.clock.t = new Date(t.now().getTime() + hours(1));
+    t.brain.wake();
+    expect((await t.brain.tick(signal())).outcome).toBe('done');
+    expect(t.gateway.wakes[2]?.body).toContain('PRIVATE_WATCH');
+    expect(t.gateway.wakes[2]?.run.evidence).toContainEqual(expect.objectContaining({ source: 'notes', identity: path }));
+  });
+
   it('wakes the brain when a watch comes due, with no event at all, and gives it the note and its trail', async () => {
     const t = setup(async (wake) => {
       await t.watches.look({ name: 'Deploy of main', result: 'still red', nextLook: new Date(t.clock.t.getTime() + hours(2)) }, wake.run, signal());

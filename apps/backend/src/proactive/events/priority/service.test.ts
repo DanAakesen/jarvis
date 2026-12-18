@@ -1,12 +1,14 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { readEventRankingContext } from '../../../pi/watch/store.js';
+import { P0_PATH_SEARCH_LIMIT } from '../../../pi/vault-context.js';
 import { estimateCost } from '../../budget.js';
 import { createMemoryProactiveStore, type ProactiveSpendStore } from '../../store.js';
 import { monthKey } from '../../time.js';
 import type { EventQueueStore } from '../event-queue.js';
-import { createPriorityService, MAX_SCORED_PER_SCREEN, SCORE_BATCH_SIZE } from './service.js';
+import { createPriorityService, MAX_SCORED_PER_SCREEN, SCORE_BATCH_SIZE, SCREEN_WINDOW } from './service.js';
 import type { PriorityPolicyStore } from './policy.js';
 import {
-  arrive, createFakeScorer, eventInput, memoryQueue, minutesAfter, minutesBefore, NOW, readPolicyText, type FakeScorer,
+  arrive, createFakeScorer, eventInput, memoryQueue, minutesAfter, minutesBefore, NOW, readRankingContext, sampleRanking, type FakeScorer,
 } from './priority.testkit.js';
 import type { PriorityScorer, ScorerAnswer } from './types.js';
 
@@ -26,7 +28,7 @@ function setup(options: {
   const scorer = options.scorer ?? createFakeScorer();
   const logs: Log[] = [];
   const service = createPriorityService({
-    queue, policies: options.policies ?? store.priorities, scorer, spend: options.spend ?? store.spend,
+    queue, context: sampleRanking, policies: options.policies ?? store.priorities, scorer, spend: options.spend ?? store.spend,
     ...(options.clock ? { clock: options.clock } : {}),
     ...(options.maxScreenMs ? { maxScreenMs: options.maxScreenMs } : {}),
     log: (level, fields) => logs.push({ level, fields: { ...fields } }),
@@ -77,7 +79,7 @@ describe('scoring at screening', () => {
       answer: (request) => {
         clock += 30_000;
         return {
-          scores: request.inputs.map((input) => ({ ref: input.ref, ...readPolicyText(request.policyText, input) })),
+          scores: request.inputs.map((input) => ({ ref: input.ref, ...readRankingContext(request.context, input) })),
           usage: { model: 'gpt-6-luna', inputTokens: 1_000, outputTokens: 100 },
         };
       },
@@ -171,7 +173,7 @@ describe('when the scorer fails', () => {
       answer: (request): ScorerAnswer => isDown
         ? { scores: [], failure: 'unavailable' }
         : {
-          scores: request.inputs.map((input) => ({ ref: input.ref, ...readPolicyText(request.policyText, input) })),
+          scores: request.inputs.map((input) => ({ ref: input.ref, ...readRankingContext(request.context, input) })),
           usage: { model: 'gpt-6-luna', inputTokens: 1_000, outputTokens: 100 },
         },
     });
@@ -181,7 +183,8 @@ describe('when the scorer fails', () => {
   it('falls back to the deterministic order, never closes on it however high the floor is set, and tries the model again later', async () => {
     const { scorer, setDown } = down();
     const { queue, screen, explain, store } = setup({ scorer });
-    await store.priorities.update({ floorScore: 90 }, 1, NOW);
+    const previous = await store.priorities.current();
+    store.priorities.current = async () => ({ ...previous, floorScore: 90, version: 2 });
     const mail = await arrive(queue, minutesBefore(10), 'mail', 'message.new', ownerMail);
     const todo = await arrive(queue, minutesBefore(20), 'todos', 'observation.changed');
     const push = await arrive(queue, minutesBefore(5), 'github', 'push.commits');
@@ -249,8 +252,6 @@ describe('when the scorer fails', () => {
     const { queue, screen, scorer, explain } = setup({
       policies: {
         current: async () => { throw new Error('database down'); },
-        at: async () => undefined,
-        update: async () => { throw new Error('database down'); },
       },
     });
     const mail = await arrive(queue, minutesBefore(10), 'mail', 'message.new', ownerMail);
@@ -345,7 +346,7 @@ describe('the monthly cap', () => {
 });
 
 describe('policy versions', () => {
-  it('scores again when the text changes, and a number-only edit keeps the version that scored or closed an event', async () => {
+  it('keeps the original score and audit version when only numeric controls change', async () => {
     const { queue, screen, scorer, store, explain } = setup();
     const push = await arrive(queue, minutesBefore(10), 'github', 'push.commits');
     const mail = await arrive(queue, minutesBefore(10), 'mail', 'message.new', ownerMail);
@@ -354,17 +355,14 @@ describe('policy versions', () => {
     expect((await explain()).get(todo)?.priority).toMatchObject({ policyVersion: 1, score: 25 });
     expect(asFake(scorer).calls).toHaveLength(1);
 
-    await store.priorities.update({ floorScore: 20 }, 1, NOW);
+    const previous = await store.priorities.current();
+    store.priorities.current = async () => ({ ...previous, floorScore: 20, version: 2 });
     await screen();
     expect(asFake(scorer).calls).toHaveLength(1);
     expect((await explain()).get(todo)).toMatchObject({ priority: { policyVersion: 1, score: 25 } });
     expect((await explain()).get(push)).toMatchObject({ outcome: 'below priority floor', priority: { policyVersion: 1, score: 6 } });
 
-    await store.priorities.update({ text: 'Mail matters most and comes first. Everything else, including GitHub, scores low.' }, 2, NOW);
-    await screen();
-    expect(asFake(scorer).calls).toHaveLength(2);
-    expect(asFake(scorer).calls[1]!.policyText).toContain('Mail matters most');
-    expect((await explain()).get(mail)?.priority).toMatchObject({ policyVersion: 3, method: 'model' });
+    expect((await explain()).get(mail)?.priority?.policyVersion).toBe(1);
   });
 });
 
@@ -411,10 +409,93 @@ it('scores transient evidence in memory against the current picture, rescoring o
   text = '';
   const degraded = await screen();
   expect(degraded.ordered).toHaveLength(1);
-  expect(degraded).toMatchObject({ closed: 0, wake: 0, wait: 1 });
+  expect(degraded).toMatchObject({ closed: 0, wake: 1, wait: 0 });
   expect(scorer.calls).toHaveLength(1);
   text = 'Decision made';
   await screen();
   expect(scorer.calls).toHaveLength(2);
-  expect(scorer.calls[1]?.policyText).toContain(text);
+  expect(scorer.calls[1]?.context).toContain(text);
+});
+
+it('ignores conflicting stored rules and pre-cutover scores through outages, P0 edits and Notes toggles without watches', async () => {
+  const queue = memoryQueue();
+  const store = createMemoryProactiveStore();
+  const legacy = { ...await store.priorities.current(), text: 'LEGACY_ONLY GitHub scores low.' };
+  const id = await arrive(queue, NOW, 'github', 'push.commits');
+  const old = { score: 1, method: 'model' as const, reasons: ['policy_demoted' as const], policyVersion: 1, scoredAt: NOW };
+  await queue.recordScores([{ id, priority: old }]);
+  let enabled = true;
+  let mode = 'partial';
+  let visible = 'GitHub matters most. ';
+  let tail = 'first';
+  const searchByPath = vi.fn(async (_path: string, _limit: number, _signal: AbortSignal, offset?: number) => {
+    if (offset) throw new Error('incomplete page');
+    const hit = { path: 'p0.md', heading: 'Projects', content: visible + 'Context '.repeat(400) + tail };
+    if (mode === 'partial') return Array.from({ length: P0_PATH_SEARCH_LIMIT }, () => hit);
+    if (mode === 'missing') return [];
+    return [hit];
+  });
+  const scorer = createFakeScorer();
+  const service = createPriorityService({
+    queue, scorer, policies: { current: async () => legacy }, spend: store.spend,
+    context: signal => readEventRankingContext(enabled, { searchByPath }, undefined, signal),
+  });
+  const screen = () => service.screen({ now: NOW, limit: 10, signal: new AbortController().signal,
+    budgetDkk: 100, turnsAvailable: async () => true });
+  for (mode of ['partial', 'missing']) {
+    expect(await screen()).toMatchObject({ wake: 1, wait: 0, closed: 0, collapsed: 0, scoredByFallback: 1 });
+  }
+  expect(scorer.calls).toHaveLength(0);
+  expect((await queue.explain({ limit: 1 }))[0]?.priority).toEqual(old);
+  mode = 'ready';
+  expect(await screen()).toMatchObject({ wake: 1, closed: 0, scoredByModel: 1 });
+  expect(scorer.calls[0]?.context).toContain('GitHub matters most');
+  expect(await screen()).toMatchObject({ scoredByModel: 0 });
+  tail = 'second';
+  expect(await screen()).toMatchObject({ scoredByModel: 0 });
+  expect(scorer.calls).toHaveLength(1);
+  visible = 'Calendar first. ';
+  expect(await screen()).toMatchObject({ scoredByModel: 1 });
+  expect(scorer.calls[1]?.context).toContain('Calendar first');
+  enabled = false;
+  const queued = await queue.enqueue({ ...eventInput('notes', 'vault.priority_changed'),
+    detail: { content: 'PRIVATE_QUEUED_P0' } }, NOW);
+  searchByPath.mockClear();
+  expect(await screen()).toMatchObject({ scoredByModel: 1 });
+  expect(scorer.calls[2]?.context).toBe('');
+  expect(searchByPath).not.toHaveBeenCalled();
+  expect(JSON.stringify(scorer.calls)).not.toContain('PRIVATE_QUEUED_P0');
+  await queue.settle([{ id: queued.id, outcome: 'source disabled' }], NOW);
+  enabled = true;
+  expect(await screen()).toMatchObject({ wake: 0, wait: 1, scoredByModel: 1 });
+  expect(scorer.calls).toHaveLength(4);
+  expect(JSON.stringify(scorer.calls)).not.toContain('LEGACY_ONLY');
+});
+
+it('treats obsolete scores as unscored before limiting a backlog, including while rescoring is deferred', async () => {
+  const { queue, screen } = setup();
+  const ids = [];
+  for (let i = 0; i <= SCREEN_WINDOW; i++) ids.push(await arrive(queue, minutesBefore(SCREEN_WINDOW - i), 'todos', 'item.changed'));
+  await queue.recordScores(ids.map((id, i) => ({ id, priority: {
+    score: i === 0 ? 1 : 100, reasons: ['policy_match'], policyVersion: 1, method: 'model', scoredAt: NOW, contextHash: 'a'.repeat(64),
+  } })));
+  const result = await screen(NOW, 100, SCREEN_WINDOW);
+  expect(result).toMatchObject({ deferred: SCREEN_WINDOW - MAX_SCORED_PER_SCREEN, closed: 0, scoredByModel: MAX_SCORED_PER_SCREEN });
+  expect(result.ordered.map(e => e.id)).toContain(ids[0]);
+  expect(result.ordered.every(e => e.priority?.contextHash?.startsWith('p0:'))).toBe(true);
+});
+
+it('rescans a low score from an older writer before cutting a 501-row window, even with a current prefix', async () => {
+  const { queue, screen } = setup();
+  const id = await arrive(queue, NOW, 'todos', 'item.changed');
+  const original = (await screen()).ordered[0]!.priority!;
+  // Older binaries update the score columns without touching priority_context.
+  await queue.recordScores([{ id, priority: { ...original, score: 1 } }]);
+  for (let i = 0; i < SCREEN_WINDOW; i++) {
+    const other = await arrive(queue, minutesBefore(i + 1), 'todos', 'item.changed');
+    await queue.recordScores([{ id: other, priority: original }]);
+  }
+  const result = await screen(NOW, 100, SCREEN_WINDOW);
+  expect(result.scoredByModel).toBe(1);
+  expect(result.ordered.find(row => row.id === id)?.priority?.score).toBe(original.score);
 });

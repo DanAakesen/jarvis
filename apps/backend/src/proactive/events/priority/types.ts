@@ -1,6 +1,6 @@
 /**
  * Source-neutral vocabulary for scoring queued events. Nothing here names a source, sender, repository, person or product:
- * a producer states facts about its own event, the policy text says what matters, and the code only applies numbers.
+ * a producer states facts about its own event, p0.md supplies personal priorities, and the code only applies numbers.
  */
 
 export const eventImportances = ['critical', 'high', 'normal', 'low'] as const;
@@ -71,7 +71,7 @@ export interface TrackRecord {
 export interface ScoreInput {
   readonly related?: readonly number[];
   readonly ref: number;
-  /** The event class as opaque data (`source:kind`). The policy text, not code, says which classes matter. */
+  /** The event class as opaque data (`source:kind`). There are no class-specific ranking rules. */
   readonly signature: string;
   /**
    * What the event is about, bounded plain text the producer took from its source. It is untrusted: the scorer reads it as
@@ -102,8 +102,8 @@ export interface ScorerAnswer {
 /** The model call behind an interface. Tests use a fake; production uses the Foundry implementation. */
 export interface PriorityScorer {
   /** Upper bound of one batch call in DKK, checked against the monthly cap before the call is made. */
-  worstCaseDkk(count: number, policyText: string): number;
-  score(request: { readonly policyText: string; readonly inputs: readonly ScoreInput[] }, signal: AbortSignal): Promise<ScorerAnswer>;
+  worstCaseDkk(count: number, context: string): number;
+  score(request: { readonly context: string; readonly inputs: readonly ScoreInput[] }, signal: AbortSignal): Promise<ScorerAnswer>;
 }
 
 /** What a settled event was closed with. These outcomes are shown to people; the link to a summary is the `collapsedInto` column. */

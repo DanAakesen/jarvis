@@ -8,6 +8,7 @@ import { createProactiveEventStore } from './proactive-event-store.js';
 import { createGoogleChangeStore } from './google-change-store.js';
 import { createProactiveOutreachStore } from './proactive-outreach-store.js';
 import { createNowCardChannel, createPushChannel } from '../proactive/events/channels.js';
+import { rankingPrefix, scoreStamp } from '../proactive/events/priority/stamp.js';
 import { createEventPipeline } from '../proactive/events/pipeline.js';
 import { createMemoryProactiveStore } from '../proactive/store.js';
 
@@ -48,6 +49,7 @@ beforeAll(async () => {
   await pool.request().batch('CREATE TABLE dbo.proactive_spend (id uniqueidentifier NOT NULL PRIMARY KEY);');
   await pool.request().batch(await readFile(new URL('../../../../db/migrations/0131_pi_event_priority.sql', import.meta.url), 'utf8'));
   await pool.request().batch(await readFile(new URL('../../../../db/migrations/0134_pi_event_wake_score.sql', import.meta.url), 'utf8'));
+  await pool.request().batch(await readFile(new URL('../../../../db/migrations/0139_priority_context.sql', import.meta.url), 'utf8'));
   await pool.request().batch(await readFile(new URL('../../../../db/migrations/0147_outreach_message_link.sql', import.meta.url), 'utf8'));
 });
 it('admits one forecast per owner and local day across independent concurrent claimants', async () => {
@@ -99,6 +101,28 @@ const event = (key: string, extra: Record<string, unknown> = {}) => ({
 
 describe('proactive event queue on SQL Server', () => {
   const queue = createProactiveEventStore(pool, owner);
+
+  it('projects score stamps and validates the whole stamp before applying the SQL row limit', async () => {
+    const isolated = createProactiveEventStore(pool, randomUUID());
+    const first = await isolated.enqueue(event('first'), now);
+    const second = await isolated.enqueue(event('second'), new Date(now.getTime() + 1));
+    const at = new Date(now.getTime() + 123);
+    const prefix = rankingPrefix({ text: 'Example' });
+    const priority = { score: 80, reasons: ['policy_match', 'owner_direct'], policyVersion: 1, method: 'model', scoredAt: at } as const;
+    const low = { ...priority, score: 25 };
+    const contextHash = scoreStamp(prefix, priority);
+    await isolated.recordScores([
+      { id: first.id, priority: { ...low, contextHash: scoreStamp(prefix, low) } },
+      { id: second.id, priority: { ...priority, contextHash } },
+    ]);
+    const firstInWindow = async () => (await isolated.peekWindow(at, 1, { targetMinutes: 120, halfLifeMinutes: 360 }, prefix))[0]!.id;
+    expect(await firstInWindow()).toBe(second.id);
+    expect((await isolated.explain({ eventId: second.id, limit: 1 }))[0]?.priority).toEqual({ ...priority, contextHash });
+    // The old writer leaves priority_context untouched. Its new low score must enter the window as unscored.
+    await pool.request().input('id', sql.UniqueIdentifier, first.id)
+      .query('UPDATE dbo.proactive_events SET priority_score = 1 WHERE id = @id');
+    expect(await firstInWindow()).toBe(first.id);
+  });
 
   it('can read pending context before admission and defers a held turn without spending a retry', async () => {
     const isolated = createProactiveEventStore(pool, randomUUID());
