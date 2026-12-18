@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import type { FastifyRequest } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WorkspaceCommand, WorkspaceSnapshot } from '@jarvis/contracts';
 import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
+import { createPiVoiceTurns, type PiVoiceTurnLog } from '../voice/pi-voice.js';
 import { createBrowserAgent, createBrowserAgentModule } from './browser-agent.js';
 import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js';
 import { createConversationModule } from './conversation.js';
@@ -302,6 +304,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       lease,
       tabId,
       grant,
+      owner,
+      piToken: piAuth.dispatch.token,
       messages,
       auditRows,
       piInputs,
@@ -440,6 +444,116 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
     // 3. Wake refusal contract declared on controlWindowsTool.
     expect(controlWindowsTool.wakeRefusal?.()).toMatch(/authenticated interactive Windows conversation/u);
+  });
+
+  describe('Voice binding through PI MCP to the real Windows tools (#2611)', () => {
+    async function voiceHarness(onDecision?: Parameters<typeof createHarness>[0]['onDecision']) {
+      const h = createHarness({
+        ...(onDecision ? { onDecision } : {}),
+        async *piStream() { yield 'unused'; },
+      });
+      // The request a Voice connection authenticated with: the real authentication hook ran on it.
+      let authenticated: FastifyRequest | undefined;
+      h.app.get('/voice-binding-test', async (request) => { authenticated = request; return { ok: true }; });
+      const res = await h.app.inject({ method: 'GET', url: '/voice-binding-test', headers: { authorization: 'Bearer a.b.c' } });
+      expect(res.statusCode).toBe(200);
+      expect(authenticated?.principal?.objectId).toBe(h.owner);
+      const callTool = async (name: string, messageId: string, payload: Record<string, unknown>) => {
+        const res = await h.app.inject({
+          method: 'POST',
+          url: `/tools/${name}`,
+          headers: { authorization: `Bearer ${h.piToken}`, 'content-type': 'application/json', 'x-jarvis-pi': 'turn', 'x-jarvis-message-id': messageId },
+          payload,
+        });
+        return res.json() as Record<string, unknown>;
+      };
+      const logs: PiVoiceTurnLog[] = [];
+      const runVoiceTurn = (turn: { messageId: string; withOwnerRequest: boolean }, body: (windowsScreen: string | undefined) => Promise<void>) => {
+        const origin = h.app.workspaceCommands.resolveWindowsOrigin(h.owner, { sessionId: h.conn.sessionId, surface: 'desktop' });
+        expect(origin).toBeDefined();
+        const windowsScreen = h.app.workspaceCommands.windowsScreen(origin);
+        const turns = createPiVoiceTurns({
+          agent: {
+            async *stream() {
+              await body(windowsScreen);
+              yield 'Done.';
+            },
+          },
+          signal: new AbortController().signal,
+          speak: () => {},
+          busy: () => {},
+          log: (entry) => { logs.push(entry); },
+        });
+        return turns.run({
+          text: 'voice request', messageId: turn.messageId, sessionId: '101', startedAt: performance.now(),
+          windowsOrigin: origin!,
+          ...(windowsScreen ? { windowsScreen } : {}),
+          ...(turn.withOwnerRequest ? { windowsOwnerRequest: authenticated! } : {}),
+        });
+      };
+      return { h, callTool, logs, runVoiceTurn };
+    }
+
+    it('lets PI control Windows once with the authenticated Voice request, refuses without it, and revokes the binding when the turn ends', async () => {
+      const { h, callTool, logs, runVoiceTurn } = await voiceHarness((body) =>
+        new Response(JSON.stringify(makeDecisionResponse(body, {
+          target: choice('main_agent', 0.99),
+          win_app_route: choice('control', 0.99),
+          win_app_control_target: choice('t_0', 0.99),
+          win_app_control_action: choice('enable', 0.99),
+        })), { status: 200, headers: { 'content-type': 'application/json' } }));
+      h.publishV2Snapshot();
+      const results: Array<Record<string, unknown>> = [];
+
+      const bound = await runVoiceTurn({ messageId: '910001', withOwnerRequest: true }, async () => {
+        results.push(await callTool('control_windows', '910001', { request: 'Turn on Focus mode' }));
+        results.push(await callTool('control_windows', '910001', { request: 'Turn on Focus mode' }));
+      });
+      expect(bound.outcome).toBe('ok');
+      expect(results[0]).toMatchObject({ tool: 'control_windows', outcome: 'ok', result: { ok: true, status: 'completed', dispatched: true } });
+      expect(results[1]).toMatchObject({ outcome: 'ok', result: { dispatched: false, alreadyExecuted: true } });
+      expect(h.workspaceDispatches).toEqual([expect.objectContaining({ operation: 'control', ref: 'sw_focus', action: 'enable' })]);
+      expect(h.getDecisionCalls()).toBe(1);
+      expect(logs.at(-1)).toMatchObject({ windowsBinding: 'authenticated' });
+
+      // After the turn the binding is gone: the same message id cannot act again, and nothing new is dispatched or classified.
+      const afterTurn = await callTool('control_windows', '910001', { request: 'Turn on Focus mode' });
+      expect(afterTurn).toMatchObject({ outcome: 'refused' });
+      expect(h.workspaceDispatches).toHaveLength(1);
+      expect(h.getDecisionCalls()).toBe(1);
+
+      // An origin without the authenticated request never becomes authority.
+      let originOnly: Record<string, unknown> | undefined;
+      await runVoiceTurn({ messageId: '910002', withOwnerRequest: false }, async () => {
+        originOnly = await callTool('control_windows', '910002', { request: 'Turn on Focus mode' });
+      });
+      expect(originOnly).toMatchObject({ outcome: 'refused', result: { refused: expect.stringMatching(/authenticated connected Windows session/u) } });
+      expect(logs.at(-1)).toMatchObject({ windowsBinding: 'origin_only' });
+      expect(h.workspaceDispatches).toHaveLength(1);
+      expect(h.getDecisionCalls()).toBe(1);
+    });
+
+    it('closes exactly the focused visual with workspace_command, leaving the Voice history untouched, and does not infer an unlisted visual is closed', async () => {
+      const { h, callTool, runVoiceTurn } = await voiceHarness();
+      h.publishV2Snapshot({
+        windows: [
+          { viewId: 'weather-1', title: 'Weather', state: 'open' },
+          { viewId: 'workspace-1', title: 'Workspace', state: 'open' },
+        ],
+        view: { page: 'home', focusedViewId: 'weather-1' },
+      } as Partial<WorkspaceSnapshot>);
+      let screen: string | undefined;
+      let closed: Record<string, unknown> | undefined;
+      await runVoiceTurn({ messageId: '910003', withOwnerRequest: true }, async (windowsScreen) => {
+        screen = windowsScreen;
+        closed = await callTool('workspace_command', '910003', { commandId: 'close-focused-1', operation: 'close', viewId: 'weather-1' });
+      });
+      expect(screen).toContain('weather-1');
+      expect(screen).toContain('workspace-1');
+      expect(closed).toMatchObject({ outcome: 'ok', result: { applied: true, operation: 'close' } });
+      expect(h.workspaceDispatches).toEqual([expect.objectContaining({ operation: 'close', viewId: 'weather-1' })]);
+      expect(h.messages).toHaveLength(0);
+    });
   });
 
   it('rejects stale/mismatched shared-browser grant on control_windows and keeps ordinary /steer at 0 Decision calls', async () => {

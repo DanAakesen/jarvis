@@ -5,12 +5,14 @@ import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import type { ConversationAgentInput } from '../core/chat-agent.js';
 import type { ConversationMessage, ConversationStore } from '../core/conversation-store.js';
+import type { SettingsStore } from '../core/settings.js';
 import { createLogger } from '../logging.js';
 import { createOwnerGreetingContinuity, type OwnerGreetingContinuity } from '../pi/greeting-continuity.js';
 import type { PiSituationView } from '../pi/situation.js';
 import { createVaultPiContext, gateVaultReadOnNotesSource } from '../pi/vault-context.js';
 import type { PiVoiceAgent } from './pi-voice.js';
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL } from './relay.js';
+import { VOICE_SETTINGS_STORAGE_KEY } from './settings.js';
 import { createVoiceStartupGreeting } from './startup-greeting.js';
 import { createVirtualClock, settle } from './virtual-clock.testkit.js';
 
@@ -136,6 +138,7 @@ async function openVoiceHarness(options: {
   continuity?: OwnerGreetingContinuity;
   startupGreetingEnabled?: boolean;
   scope?: 'windows' | 'iphone';
+  interruptResponse?: boolean;
   beforeSessionStarted?: (app: ReturnType<typeof buildApp>) => void;
   deliverUpstreamEvent?: (event: Record<string, unknown>, deliver: () => void) => void;
   deliverClientEvent?: (event: Record<string, unknown>, deliver: () => void) => void;
@@ -217,6 +220,18 @@ async function openVoiceHarness(options: {
       }),
       conversationStore: store,
       piAgent,
+      ...(options.interruptResponse === undefined ? {} : {
+        settingsStore: {
+          readInternal: async (key: string) => key === VOICE_SETTINGS_STORAGE_KEY
+            ? JSON.stringify({
+              shared: { interruptResponse: options.interruptResponse },
+              windows: { interruptResponse: options.interruptResponse },
+              iphone: {},
+              updatedAt: '2026-04-15T06:00:00.000Z',
+            })
+            : undefined,
+        } as unknown as SettingsStore,
+      }),
       modules: [
         createVoiceRelayModule({
           getToken: async () => 'voice-token',
@@ -302,6 +317,10 @@ describe('voice startup greeting and direct-speech continuity', () => {
     expect(announcements.length).toBeGreaterThanOrEqual(1);
     const combined = announcements.map(announcementText).join('');
     expect(combined).toContain('Design review at 10:00');
+    // Realtime phrases the opening itself from stored items; the backend does not ask for a verbatim read or add a generic offer.
+    expect(combined).toContain('Items: ');
+    expect(combined).not.toContain('verbatim');
+    expect(combined).not.toContain('Want help prepping?');
     // Must never manufacture a synthetic owner message item for the greeting.
     expect(enabled.upstreamEvents.some((e) => e.type === 'conversation.item.create')).toBe(false);
 
@@ -319,7 +338,7 @@ describe('voice startup greeting and direct-speech continuity', () => {
       type: 'response.output_audio_transcript.delta',
       event_id: 'evt-rendered-1',
       response_id: 'resp-greet-1',
-      delta: 'Good morning Dan. Design review at 10:00. Want help prepping?',
+      delta: 'Good morning Dan, you have the Design review at 10:00 coming up.',
     }));
     enabled.upstreamSockets[0]!.send(JSON.stringify({
       type: 'response.done',
@@ -342,12 +361,12 @@ describe('voice startup greeting and direct-speech continuity', () => {
     // Realtime then learns, by a mutable session.update (not a model call), that the delivered opening was composed by the backend.
     await advanceUntil(
       () => enabled.upstreamEvents.some((e) => e.type === 'session.update'
-        && String((e.session as { instructions?: string } | undefined)?.instructions ?? '').includes('opening line this session was composed by Jarvis')),
+        && String((e.session as { instructions?: string } | undefined)?.instructions ?? '').includes('opening line this session was phrased from')),
       'greeting provenance session.update',
     );
     const provenance = enabled.upstreamEvents.filter((e) => e.type === 'session.update').at(-1)!.session as Record<string, unknown>;
     expect(provenance.audio).toBeUndefined();
-    expect(String(provenance.instructions)).toContain('not a live finding');
+    expect(String(provenance.instructions)).toContain('you did not look anything up yourself');
     expect(String(provenance.instructions)).not.toContain('Design review at 10:00');
     expect(enabled.upstreamEvents.filter((e) => e.type === 'response.create').length).toBe(announcementEvents(enabled.upstreamEvents).length);
 
@@ -819,6 +838,62 @@ describe('voice startup greeting and direct-speech continuity', () => {
     expect(confirmed[0]?.text).toBe('Morning Dan. Design review at 10:00.');
   });
 
+  it('releases the announcement marker when the greeting ends without any output so the next owner turn keeps its tool calls (interruptResponse off, #2611)', async () => {
+    const situation = freshSituation();
+    const continuity = createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen',
+      now: () => new Date('2026-04-15T06:30:00Z'),
+      situation: { read: async () => situation },
+    });
+    const harness = await openVoiceHarness({ continuity, startupGreetingEnabled: true, interruptResponse: false });
+    await waitForSocket(() => announcementEvents(harness.upstreamEvents).length > 0, 'startup announcement');
+
+    // The greeting response is cancelled by the provider before it produced any transcript or audio.
+    harness.upstreamSockets[0]!.send(JSON.stringify({ type: 'response.created', response: { id: 'resp-greet-empty' } }));
+    harness.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'response.done',
+      event_id: 'evt-greet-empty',
+      response: { id: 'resp-greet-empty', status: 'cancelled', output: [] },
+    }));
+    await settle(liveSockets);
+
+    harness.client.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    harness.client.send(JSON.stringify({
+      type: 'jarvis.voice.input_audio.append',
+      audio: Buffer.alloc(320, 4).toString('base64'),
+    }));
+    await settle(liveSockets);
+    harness.upstreamSockets[0]!.send(JSON.stringify({ type: 'input_audio_buffer.speech_started', event_id: 'evt-sp-r', item_id: 'item-r' }));
+    harness.upstreamSockets[0]!.send(JSON.stringify({ type: 'input_audio_buffer.committed', event_id: 'evt-cm-r', item_id: 'item-r' }));
+    await settle(liveSockets);
+    harness.maiSockets[0]!.send(JSON.stringify({
+      type: 'conversation.item.input_audio_transcription.completed',
+      event_id: 'evt-tr-r',
+      item_id: 'item-r',
+      transcript: 'Open the calendar',
+    }));
+    harness.upstreamSockets[0]!.send(JSON.stringify({ type: 'response.created', response: { id: 'resp-owner-r' } }));
+    harness.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'response.done',
+      event_id: 'evt-owner-r',
+      response: {
+        id: 'resp-owner-r',
+        status: 'completed',
+        output: [{
+          type: 'function_call',
+          status: 'completed',
+          call_id: 'call-r',
+          name: 'ask_jarvis',
+          arguments: JSON.stringify({ request: 'Open the calendar' }),
+        }],
+      },
+    }));
+
+    // Real time only: the virtual announcement timer is not advanced, so only the response end can have released the marker.
+    await waitForSocket(() => harness.receivedPiTurns.length === 1, 'owner tool call reaching PI');
+    expect(harness.receivedPiTurns[0]!.text).toBe('Open the calendar');
+  });
+
   it('delivers actual spoken startup announcements for synthetic EN/DA private P0 (mortgage/realkredit) and mail/health highlights while blocking secrets (#2611)', async () => {
     const enVault = createVaultPiContext({
       mapFiles: async () => [{ path: 'p0.md', blobSha: 'sha-en-p0', title: 'P0', updatedAt: new Date('2026-04-15T06:00:00Z') }],
@@ -855,7 +930,8 @@ describe('voice startup greeting and direct-speech continuity', () => {
       'EN private P0 startup announcement',
     );
     const enSpoken = announcementText(announcementEvents(enHarness.upstreamEvents)[0]!);
-    expect(enSpoken).toContain('On your priorities: Refinance mortgage rate lock with Nordea');
+    expect(enSpoken).toContain('Refinance mortgage rate lock with Nordea');
+    expect(enSpoken).not.toContain('On your priorities');
     expect(enSpoken).not.toContain('sk-live-secret999999999');
 
     const daMailHealthSituation: PiSituationView = {

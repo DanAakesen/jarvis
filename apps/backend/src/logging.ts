@@ -154,6 +154,7 @@ const events = new Set([
   'voice.tool_budget_attempt', 'voice.tool_budget_selected', 'voice.tool_budget_exhausted',
   'voice.tool_budget_probe',
   'voice.delegation_received', 'voice.owner_group_persisted', 'voice.did_not_catch', 'voice.pi_turn_started',
+  'windows.control_refused', 'voice.owner_input_waiting_on_announcement_binding', 'voice.owner_turn_answered_without_tool',
   'voice.activity_published',
   'voice.mai_transcription_failed', 'phone.mai_transcription_failed', 'voice.mai_credential_refresh_failed',
   'voice.mai_wait_outcome', 'voice.mai_session_summary',
@@ -354,6 +355,34 @@ function safeBoardDuration(value: unknown): value is number {
 }
 
 function safeFields(input: Record<string, unknown>, historical = false): Record<string, unknown> {
+  // Why Windows or Voice routing went the way it did (#2611): booleans, one closed source and a bounded count; never an id, text or tab.
+  if (input.msg === 'windows.control_refused') {
+    const fields: Record<string, unknown> = {};
+    for (const key of ['piTurn', 'originBound', 'messageIdValid', 'ownerRequestBound', 'ownerMatches'] as const) {
+      if (typeof input[key] === 'boolean') fields[key] = input[key];
+    }
+    return fields;
+  }
+  if (input.msg === 'voice.owner_input_waiting_on_announcement_binding') {
+    const fields: Record<string, unknown> = {};
+    if (input.channel === 'voice') fields.channel = input.channel;
+    if (input.announcementSource === 'greeting' || input.announcementSource === 'status') {
+      fields.announcementSource = input.announcementSource;
+    }
+    if (Number.isSafeInteger(input.waitingOwnerInputs) && Number(input.waitingOwnerInputs) >= 0 &&
+        Number(input.waitingOwnerInputs) <= 1_000) fields.waitingOwnerInputs = input.waitingOwnerInputs;
+    return fields;
+  }
+  if (input.msg === 'voice.owner_turn_answered_without_tool') {
+    const fields: Record<string, unknown> = {};
+    if (input.channel === 'voice') fields.channel = input.channel;
+    if (input.language === 'en' || input.language === 'da') fields.language = input.language;
+    if (input.toolCalls === 0) fields.toolCalls = 0;
+    for (const key of ['windowsControlAvailable', 'uiNavigationAvailable', 'greetingNoteApplied'] as const) {
+      if (typeof input[key] === 'boolean') fields[key] = input[key];
+    }
+    return fields;
+  }
   // One contextual Jarvis UI navigation command (#2611): closed platform, action, outcome, decision flag, and elapsed ms only.
   if (input.msg === 'ui_navigation.command') {
     const fields: Record<string, unknown> = {};
@@ -1282,6 +1311,9 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       fields.costDkk = input.costDkk;
     }
     if (typeof input.acknowledged === 'boolean') fields.acknowledged = input.acknowledged;
+    if (input.msg === 'voice.pi_turn' && (input.windowsBinding === 'authenticated' || input.windowsBinding === 'origin_only')) {
+      fields.windowsBinding = input.windowsBinding;
+    }
     if (input.budgetRead === 'unavailable') fields.budgetRead = input.budgetRead;
     if (Number.isSafeInteger(input.toolCount) && Number(input.toolCount) >= 0 && Number(input.toolCount) <= 10_000) fields.toolCount = input.toolCount;
     if (input.msg === 'pi.turn') {

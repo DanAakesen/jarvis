@@ -1,5 +1,5 @@
 import type { ConversationLanguage } from '../core/conversation-store.js';
-import type { OwnerGreetingContinuity, VoiceStartupGreetingPlan } from '../pi/greeting-continuity.js';
+import type { OwnerGreetingContinuity, SpokenGreetingBrief, VoiceStartupGreetingPlan } from '../pi/greeting-continuity.js';
 
 export interface VoiceStartupGreetingDelivery {
   /** What the opening rendered, as the transcript recorded it (possibly cut short when terminal is cancelled). */
@@ -39,7 +39,7 @@ export function createVoiceStartupGreeting(options: {
   readonly signal: AbortSignal;
   readonly canSpeak: () => boolean;
   /** Sends commentary upstream and returns true only if all frames were accepted for transmission. */
-  readonly speak: (text: string) => boolean;
+  readonly speak: (text: string, brief?: SpokenGreetingBrief) => boolean;
   readonly log?: (event: string, fields: Record<string, unknown>) => void;
   /** Told once what the opening actually said and where it came from, after its rendered transcript arrived. */
   readonly onDelivered?: (delivery: VoiceStartupGreetingDelivery) => void;
@@ -81,12 +81,13 @@ export function createVoiceStartupGreeting(options: {
     }
     const plan = resolvedPlan;
     const text = readCarPlay() ? plan.carPlayText : plan.text;
+    const brief = readCarPlay() ? plan.carPlayBrief : plan.brief;
     if (!text.trim()) {
       sendCancelled = true;
       return;
     }
     sent = true;
-    const accepted = options.speak(text);
+    const accepted = brief ? options.speak(text, brief) : options.speak(text);
     if (!accepted) {
       options.log?.('voice.startup_greeting_send_failed', {
         language: options.language,

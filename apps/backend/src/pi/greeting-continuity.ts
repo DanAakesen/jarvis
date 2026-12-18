@@ -45,9 +45,23 @@ export interface GreetingBriefingItem {
   readonly evidenceRefs?: readonly GreetingEvidenceRef[];
 }
 
+/**
+ * What Realtime phrases the spoken opening from: the plain salutation and the items worth Dan's attention with where each
+ * came from. Data only; the backend adds no wording of its own, and the rendered transcript is what is recorded as said.
+ */
+export interface SpokenGreetingBrief {
+  readonly language: ConversationLanguage;
+  readonly salutation: string;
+  readonly carPlay: boolean;
+  readonly highlights: readonly { readonly source: string; readonly kind: BriefingKind; readonly text: string }[];
+}
+
 export interface VoiceStartupGreetingPlan {
   readonly text: string;
   readonly carPlayText: string;
+  /** Present when the opening has an item to say; the others (a plain hello) are spoken as their text. */
+  readonly brief?: SpokenGreetingBrief;
+  readonly carPlayBrief?: SpokenGreetingBrief;
   readonly freshness: GreetingFreshness;
   readonly deduped: boolean;
   readonly spokenItemCount: number;
@@ -133,7 +147,7 @@ export function sanitizePlainText(text: string): string {
   return text
     .replace(/\[([^\]]+)\]\([^)]+\)/gu, '$1')
     .replace(/https?:\/\/\S+/gu, '')
-    .replace(/[`*_#>]+/gu, ' ')
+    .replace(/[`*_#>]+|~{2,}/gu, ' ')
     .replace(/\s+/gu, ' ')
     .trim();
 }
@@ -478,8 +492,28 @@ function inspectRefs(
 
 // A finished item is not a priority: checked boxes, struck-through text and check-mark glyphs.
 const COMPLETED_LINE_PATTERN = /^(?:[-*•+]\s*)?\[[xX]\]|~~[^~]+~~|[✅✔✓☑]/u;
+const CHECKED_OR_GLYPH_PATTERN = /^(?:[-*•+]\s*)?\[[xX]\]|[✅✔✓☑]/u;
+const STRUCK_FRAGMENT_PATTERN = /~~[^~]+~~/u;
+const LIST_ITEM_MARKER_PATTERN = /^(?:[-•+]\s+|\*\s+|\d+[.)]\s+)/u;
 // A line that only titles what follows (all bold, or ending in a colon) is structure, not something to say.
 const TITLE_ONLY_LINE_PATTERN = /^(?:[-*•+]\s*|\d+[.)]\s*)?(?:\*\*[^*]+\*\*|__[^_]+__)\s*:?$|^[^\n]{1,80}:$/u;
+
+/**
+ * A line is finished when its checkbox is checked, it carries a check mark, or all of its text is struck through. A line
+ * that only strikes out a fragment (a moved date, a dropped detail) is still an active item, minus that fragment.
+ */
+function activeLineText(line: string): string | undefined {
+  if (CHECKED_OR_GLYPH_PATTERN.test(line)) return undefined;
+  if (!STRUCK_FRAGMENT_PATTERN.test(line)) return line;
+  const remaining = line.replace(/~~[^~]+~~/gu, ' ');
+  return /[\p{L}\p{N}]{2,}/u.test(remaining.replace(/^(?:[-*•+]\s*|\d+[.)]\s*)/u, '')) ? remaining : undefined;
+}
+
+// A bold-only list item is a task written in bold; only a bold-only line outside a list, or one ending in a colon, is a title.
+function isStructureLine(line: string): boolean {
+  if (!TITLE_ONLY_LINE_PATTERN.test(line)) return false;
+  return !(LIST_ITEM_MARKER_PATTERN.test(line) && !/:\s*$/u.test(line));
+}
 
 export function extractPrioritySummaries(
   vaultContext: string | undefined,
@@ -506,8 +540,9 @@ export function extractPrioritySummaries(
 
     for (let lineIndex = 0; lineIndex < candidateLines.length; lineIndex += 1) {
       const line = candidateLines[lineIndex]!.trim();
-      if (COMPLETED_LINE_PATTERN.test(line) || TITLE_ONLY_LINE_PATTERN.test(line)) continue;
-      const stripped = line.replace(/^(?:[-*•]\s*(?:\[[ xX]\]\s*)?|\d+[.)]\s*)/u, '');
+      const active = activeLineText(line);
+      if (active === undefined || isStructureLine(active.trim())) continue;
+      const stripped = active.trim().replace(/^(?:[-*•]\s*(?:\[[ xX]\]\s*)?|\d+[.)]\s*)/u, '');
       const cleaned = sanitizePlainText(stripped);
       if (
         cleaned.length < 6 ||
@@ -969,23 +1004,6 @@ function trimSentence(text: string, maxChars: number): string {
   return `${(lastSpace > 24 ? cut.slice(0, lastSpace) : cut).trim()}`;
 }
 
-function suggestionFor(kind: BriefingKind, language: ConversationLanguage): string {
-  if (language === 'da') {
-    switch (kind) {
-      case 'agenda': return 'Skal jeg hjælpe med forberedelsen?';
-      case 'work': return 'Vil du have en kort status?';
-      case 'development': return 'Skal jeg lave hurtig research på det?';
-      case 'priority': return 'Vil du tage fat på det?';
-    }
-  }
-  switch (kind) {
-    case 'agenda': return 'Want help prepping?';
-    case 'work': return 'Want a quick status?';
-    case 'development': return 'Want quick research on it?';
-    case 'priority': return 'Want to pick that up?';
-  }
-}
-
 export function buildVoiceStartupGreeting(input: {
   readonly language: ConversationLanguage;
   readonly now: Date;
@@ -995,7 +1013,7 @@ export function buildVoiceStartupGreeting(input: {
   readonly freshness: GreetingFreshness;
   readonly recentlyGreetedOnOtherSurface?: boolean | undefined;
   readonly allowSilence?: boolean | undefined;
-}): { readonly text: string; readonly spokenItems: readonly GreetingBriefingItem[] } {
+}): { readonly text: string; readonly spokenItems: readonly GreetingBriefingItem[]; readonly brief?: SpokenGreetingBrief } {
   const hello = salutation(input.language, input.now, input.timeZone);
   if (input.recentlyGreetedOnOtherSurface) {
     if (input.allowSilence) return { text: '', spokenItems: [] };
@@ -1015,25 +1033,22 @@ export function buildVoiceStartupGreeting(input: {
       spokenItems: [],
     };
   }
-  if (input.carPlay) {
-    const prefix = lead.kind === 'priority'
-      ? (input.language === 'da' ? 'Prioritet: ' : 'Priority: ')
-      : '';
-    const highlight = trimSentence(lead.text, Math.max(36, MAX_CARPLAY_CHARS - hello.length - prefix.length - 3));
-    return {
-      text: `${hello}. ${prefix}${highlight}.`.slice(0, MAX_CARPLAY_CHARS),
-      spokenItems: [lead],
-    };
-  }
-  const prefix = lead.kind === 'priority'
-    ? (input.language === 'da' ? 'På dine prioriteter: ' : 'On your priorities: ')
-    : '';
-  const suggestion = suggestionFor(lead.kind, input.language);
-  const maxHighlight = Math.max(40, MAX_SPOKEN_CHARS - hello.length - prefix.length - suggestion.length - 5);
+  const carPlay = Boolean(input.carPlay);
+  const maxHighlight = carPlay
+    ? Math.max(36, MAX_CARPLAY_CHARS - hello.length - 3)
+    : Math.max(40, MAX_SPOKEN_CHARS - hello.length - 3);
   const highlight = trimSentence(lead.text, maxHighlight);
+  // The text is the plain gist; Realtime phrases the opening from the brief and the rendered transcript is what is recorded.
+  const text = `${hello}. ${highlight}.`;
   return {
-    text: `${hello}. ${prefix}${highlight}. ${suggestion}`,
+    text: carPlay ? text.slice(0, MAX_CARPLAY_CHARS) : text,
     spokenItems: [lead],
+    brief: {
+      language: input.language,
+      salutation: hello,
+      carPlay,
+      highlights: [{ source: lead.source, kind: lead.kind, text: highlight }],
+    },
   };
 }
 
@@ -1425,6 +1440,8 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
       return {
         text: activeBuilt.text,
         carPlayText: carPlayBuilt.text,
+        ...(defaultBuilt.brief ? { brief: defaultBuilt.brief } : {}),
+        ...(carPlayBuilt.brief ? { carPlayBrief: carPlayBuilt.brief } : {}),
         freshness,
         deduped: recentlyGreetedWithoutNewHighlights || (items.some((item) => item.aloudSafe) && aloudUnmentioned.length === 0),
         spokenItemCount: activeBuilt.spokenItems.length,

@@ -25,7 +25,7 @@ import {
 } from './settings.js';
 import { isVoiceSettingsScope, uiNavigationCancelReasons, type UiNavigationCancelReason } from '@jarvis/contracts';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
-import type { OwnerGreetingContinuity } from '../pi/greeting-continuity.js';
+import type { OwnerGreetingContinuity, SpokenGreetingBrief } from '../pi/greeting-continuity.js';
 import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
 import {
   rememberFastPathAnswer,
@@ -967,24 +967,38 @@ function registerVoiceRoute(
       return group;
     };
 
+    const expirePendingAnnouncement = () => {
+      const source = pendingAnnouncementSource;
+      clearPendingAnnouncementWait();
+      if (source === null) return;
+      pendingAnnouncementSource = null;
+      if (source === 'greeting') startupGreeting.cancel();
+      if (termination.isActive && !controller.signal.aborted) statusAnnouncer?.flush();
+    };
+
+    /** An announcement response that ended without any output must not leave its marker to capture the next owner response. */
+    const settleEndedAnnouncement = (responseId: string | undefined) => {
+      if (!responseId || pendingAnnouncementSource === null || pendingResponseCreates.length > 0) return;
+      if (responseBindings.get(responseId)?.kind !== 'announcement') return;
+      expirePendingAnnouncement();
+    };
+
     const armPendingAnnouncementWait = (source: 'greeting' | 'status') => {
       clearPendingAnnouncementWait();
       pendingAnnouncementSource = source;
       pendingAnnouncementTimer = clock.setTimeout(() => {
         pendingAnnouncementTimer = undefined;
         if (pendingAnnouncementSource !== source) return;
-        pendingAnnouncementSource = null;
-        if (source === 'greeting') startupGreeting.cancel();
-        if (termination.isActive && !controller.signal.aborted) statusAnnouncer?.flush();
+        expirePendingAnnouncement();
       }, VOICE_REPLY_WAIT_MS);
       pendingAnnouncementTimer.unref();
     };
 
-    const sendAnnouncement = (text: string, source: 'greeting' | 'status'): boolean => {
+    const sendAnnouncement = (text: string, source: 'greeting' | 'status', brief?: SpokenGreetingBrief): boolean => {
       if (!providerReady || controller.signal.aborted || !termination.isActive || !text.trim()) return false;
       armPendingAnnouncementWait(source);
       enqueueResponseCreate(() => {
-        if (!sendUpstream(buildSpokenAnnouncementEvent(text))) return;
+        if (!sendUpstream(buildSpokenAnnouncementEvent(text, brief))) return;
         refreshActivity('announcement_sent');
       });
       return true;
@@ -1000,7 +1014,7 @@ function registerVoiceRoute(
         canSpeak: () => providerReady && !piBusy && activeToolBatch === undefined &&
           !activeOutput && !activeResponseId && pendingAnnouncementSource === null &&
           !(statusAnnouncer?.hasPending() ?? false) && !currentInput && !latestInput && termination.isActive,
-        speak: (text) => sendAnnouncement(text, 'greeting'),
+        speak: (text, brief) => sendAnnouncement(text, 'greeting', brief),
         log: (event, fields) => log.info({ ...fields, channel: 'voice' }, event),
         onDelivered: ({ sources, terminal }) => {
           startupGreetingNote = { sources, completed: terminal === 'completed' };
@@ -2332,6 +2346,7 @@ function registerVoiceRoute(
         if (activeOutput && (!responseId || !activeOutput.providerResponseId || activeOutput.providerResponseId === responseId)) {
           finishOutputGroup(activeOutput, 'cancelled');
         }
+        settleEndedAnnouncement(responseId);
         flushNextResponseCreate();
         return;
       }
@@ -2383,6 +2398,7 @@ function registerVoiceRoute(
           }
         }
         dispatchCompletedResponseToolCalls(event);
+        settleEndedAnnouncement(doneResponseId);
         flushNextResponseCreate();
         return;
       }

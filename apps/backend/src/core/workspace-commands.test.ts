@@ -558,11 +558,39 @@ describe('the PI fallback of a Windows turn sees the originating screen and may 
     expect(note).toContain('"Weather in Aarhus" viewId=weather_1 open front');
     expect(note).toContain('viewId=workspace_2 minimised');
     expect(note).toContain('operation "close" or "focus"');
-    expect(note).toContain('is no longer open');
+    expect(note).toContain('is unknown, not closed');
+    expect(note).not.toContain('no longer open');
     expect(note).not.toContain(web);
+    // The app's own focused view is marked when it is listed; one it no longer lists makes focus unknown, never closed.
+    broker.updateSnapshot(owner, tab.sessionId, {
+      ...withWindows([
+        { viewId: 'weather_1', title: 'Weather', front: true },
+        { viewId: 'workspace_2', title: 'Plan' },
+      ]), view: { page: 'home', focusedViewId: 'workspace_2' },
+    } as never, clientId);
+    expect(broker.windowsScreen(origin)).toContain('"Plan" viewId=workspace_2 open focused');
+    broker.updateSnapshot(owner, tab.sessionId, {
+      ...withWindows([{ viewId: 'weather_1', title: 'Weather' }]), view: { page: 'home', focusedViewId: 'archived_9' },
+    } as never, clientId);
+    const unknownFocus = broker.windowsScreen(origin)!;
+    expect(unknownFocus).toContain('which visual has focus is unknown');
+    expect(unknownFocus).not.toContain('archived_9');
+    expect(unknownFocus).not.toContain('open focused');
+    // Every window up to the snapshot bound is listed, including a focused or front one past the 8th.
+    broker.updateSnapshot(owner, tab.sessionId, {
+      ...withWindows(Array.from({ length: 32 }, (_, index) => ({
+        viewId: `visual_${index}`, title: `Visual ${index}`, ...(index === 31 ? { front: true } : {}),
+      }))), view: { page: 'home', focusedViewId: 'visual_30' },
+    } as never, clientId);
+    const full = broker.windowsScreen(origin)!;
+    expect(full).toContain('viewId=visual_0 open;');
+    expect(full).toContain('viewId=visual_30 open focused');
+    expect(full).toContain('viewId=visual_31 open front');
+    expect(full).toContain('at most 32 windows');
+    expect(full).not.toContain('more omitted');
     // Beside a control context the visuals are appended to the screen note.
     broker.updateSnapshot(owner, tab.sessionId, snapshotOf('tasks', 'notes', rail), clientId);
-    expect(broker.windowsScreen(origin)).not.toContain('Visuals open');
+    expect(broker.windowsScreen(origin)).not.toContain('Visuals the Windows app');
     broker.updateSnapshot(owner, tab.sessionId, {
       ...snapshotOf('tasks', 'notes', rail), windows: [{ viewId: 'weather_1', title: 'Weather', front: true }],
     } as never, clientId);

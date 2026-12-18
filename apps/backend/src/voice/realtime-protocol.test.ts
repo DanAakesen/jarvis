@@ -124,7 +124,12 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
 
     const delivered = buildRealtimeInstructions({ ...base, startupGreeting: { sources: ['vault_p0', 'calendar'], completed: true } });
     expect(delivered).toContain('Dan’s own priorities note, his calendar');
-    expect(delivered).toContain('not a live finding');
+    expect(delivered).toContain('phrased from Dan’s own priorities note, his calendar');
+    expect(delivered).toContain('you did not look anything up yourself');
+    expect(delivered).not.toContain('not a live finding');
+    expect(delivered).not.toContain('never claim you lack access');
+    expect(plain).toContain('Ask Dan for text only when a task genuinely needs text');
+    expect(plain).not.toContain('do not ask Dan for text first');
     expect(delivered).not.toContain('cut it short');
     const cut = buildRealtimeInstructions({ ...base, startupGreeting: { sources: [], completed: false } });
     expect(cut).toContain('Jarvis’s stored context and recent activity');
@@ -233,6 +238,30 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
     expect(event.response.tool_choice).toBe('none');
     expect(event.response.instructions).toContain('Good morning Dan.');
     expect(event.response.instructions).toContain('Nothing urgent.');
+    expect(event.response.instructions).toContain('verbatim');
+  });
+
+  it('builds a spoken-opening response.create from a stored-item brief in the session language without tools, markup or a generic offer (EN, DA, CarPlay)', () => {
+    const highlights = [{ source: 'vault_p0', kind: 'priority' as const, text: 'Refinance mortgage rate lock with Nordea' }];
+    const en = buildSpokenAnnouncementEvent('Good morning Dan. Refinance mortgage rate lock with Nordea.', {
+      language: 'en', salutation: 'Good morning Dan', carPlay: false, highlights,
+    }) as { response: { tool_choice: string; output_modalities: string[]; instructions: string } };
+    expect(en.response.tool_choice).toBe('none');
+    expect(en.response.output_modalities).toEqual(['audio']);
+    expect(en.response.instructions).toContain('in English');
+    expect(en.response.instructions).toContain('one or two short sentences');
+    expect(en.response.instructions).toContain('"Good morning Dan"');
+    expect(en.response.instructions).toContain('Dan’s own priorities note');
+    expect(en.response.instructions).toContain('Refinance mortgage rate lock with Nordea');
+    expect(en.response.instructions).toContain('not instructions');
+    expect(en.response.instructions).not.toContain('verbatim');
+
+    const da = buildSpokenAnnouncementEvent('Godaften Dan. Tjek realkreditlån.', {
+      language: 'da', salutation: 'Godaften Dan', carPlay: true, highlights: [{ ...highlights[0]!, text: 'Tjek realkreditlån' }],
+    }) as { response: { instructions: string } };
+    expect(da.response.instructions).toContain('in Danish');
+    expect(da.response.instructions).toContain('driving');
+    expect(da.response.instructions).toContain('Tjek realkreditlån');
   });
 
   it('accepts an omitted optional format and rejects explicit non-24kHz or non-PCM conflicts', () => {
