@@ -638,7 +638,7 @@ struct JarvisCalendarEditorBox: View {
                 isBad: true
             )
         }
-        if session.draftStored, session.failure == nil, session.conflict == nil, !session.deletedOnServer {
+        if session.draftStored, !session.isNew, session.failure == nil, session.conflict == nil, !session.deletedOnServer {
             JarvisInlineTag(title: "Kept on this phone, waiting to be sent", isAccent: true)
         }
         if let latest = session.conflict {
@@ -685,12 +685,16 @@ struct JarvisCalendarEditorBox: View {
                 } message: {
                     Text("The copy kept on this phone is deleted. The event in the calendar does not change.")
                 }
-                JarvisTextButton(title: "Close", identifier: "calendar.editor.keep") {
-                    model.closeEditorKeepingDraft()
+                // A new event has nothing in the calendar to keep: Discard changes or Done are the only exits.
+                if !session.isNew {
+                    JarvisTextButton(title: "Close", identifier: "calendar.editor.keep") {
+                        model.closeEditorKeepingDraft()
+                    }
                 }
             } else if session.isNew || session.needsDone || session.failure != nil || session.refusal != nil
                 || session.invalid != nil || session.scopeNotice != nil {
-                JarvisTextButton(title: "Close without saving", identifier: "calendar.editor.discard") {
+                JarvisTextButton(title: session.isNew ? "Discard changes" : "Close without saving",
+                                 identifier: "calendar.editor.discard") {
                     model.closeEditorDiscarding()
                 }
             }

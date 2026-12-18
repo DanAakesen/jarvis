@@ -1535,6 +1535,12 @@ final class JarvisNavigationUITests: XCTestCase {
                 attachTree("missing-calendar.editor-create")
                 return XCTFail("Holding an empty slot must open new-event creation")
             }
+            // A new event offers Discard changes and Done only: no Close, no "Kept on this phone" tag.
+            let discardNew = element("calendar.editor.discard")
+            XCTAssertTrue(discardNew.waitForExistence(timeout: 3), "A new event offers Discard changes")
+            XCTAssertEqual(discardNew.label, "Discard changes", "A new event's discard button is labelled Discard changes")
+            XCTAssertFalse(element("calendar.editor.keep").exists, "A new event has no Close button")
+            XCTAssertFalse(app.staticTexts["Kept on this phone, waiting to be sent"].exists, "A new event shows no kept tag")
             guard dismissCalendarEditor(
                 in: "calendar.days",
                 preferring: "calendar.editor.discard",
