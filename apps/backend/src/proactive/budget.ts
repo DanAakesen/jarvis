@@ -1,4 +1,4 @@
-import { foundryTokenCosts, highestFoundryTokenCosts } from '../core/usage-pricing.js';
+import { type InputCache, foundryTokenCosts, highestFoundryTokenCosts } from '../core/usage-pricing.js';
 import { daysLeftInMonth } from './time.js';
 
 export type BudgetState = 'ok' | 'warn' | 'exhausted';
@@ -8,14 +8,14 @@ export function effectiveProactiveBudget(monthlyLimitDkk: number): number {
   return Math.max(0, Math.min(PROACTIVE_HARD_CAP_DKK, monthlyLimitDkk));
 }
 
-export function estimateCost(model: string, inputTokens: number, outputTokens: number): {
+export function estimateCost(model: string, inputTokens: number, outputTokens: number, cache?: InputCache): {
   estimatedDkk: number;
   estimated: boolean;
 } {
   if (![inputTokens, outputTokens].every((count) => Number.isSafeInteger(count) && count >= 0)) {
     throw new RangeError('Token counts must be nonnegative safe integers');
   }
-  const known = foundryTokenCosts(model, inputTokens, outputTokens);
+  const known = foundryTokenCosts(model, inputTokens, outputTokens, undefined, cache);
   if (known) return { estimatedDkk: known.inputDkk + known.outputDkk, estimated: false };
   const conservative = highestFoundryTokenCosts(inputTokens, outputTokens);
   return {

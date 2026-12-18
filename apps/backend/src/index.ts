@@ -968,7 +968,7 @@ try {
               },
               recordUsage: async (usage) => {
                 await usageStore.recordFoundryUsage!(usage);
-                const cost = estimateCost(usage.model, usage.inputTokens, usage.outputTokens);
+                const cost = estimateCost(usage.model, usage.inputTokens, usage.outputTokens, usage.cache);
                 await inboxOps?.addSpend(dayKey(new Date()), 'triage', {
                   calls: 1, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, estimatedDkk: cost.estimatedDkk,
                 }, AbortSignal.timeout(5_000)).catch(() => undefined);
@@ -1214,7 +1214,7 @@ try {
       await usageStore.recordFoundryUsage!({
         role: 'vision',
         model: role.model,
-        inputTokens: result.inputTokens,
+        ...(result.cache ? { cache: result.cache } : {}), inputTokens: result.inputTokens,
         outputTokens: result.outputTokens,
         eventId: randomUUID(),
       });
@@ -2321,7 +2321,7 @@ try {
       } finally {
         if (admitted) {
           const estimatedDkk = attempted && !usage.length ? PI_WAKE_PREFLIGHT_DKK :
-            usage.reduce((sum, item) => sum + estimateCost(item.model, item.inputTokens, item.outputTokens).estimatedDkk, 0);
+            usage.reduce((sum, item) => sum + estimateCost(item.model, item.inputTokens, item.outputTokens, item.cache).estimatedDkk, 0);
           await proactiveStore.spend.record({
             runId, wake, month: spendMonth, inputTokens: usage.reduce((sum, item) => sum + item.inputTokens, 0),
             outputTokens: usage.reduce((sum, item) => sum + item.outputTokens, 0),
@@ -2426,6 +2426,7 @@ try {
   if (credential && chatDelivery && config.proactiveEnabled && billingSubscription && billingGroup) {
     const report = createDailyCostReport({
       subscription: billingSubscription, group: billingGroup,
+      readCost: usageBilling.morning,
       token: async signal => (await credential.getToken('https://management.azure.com/.default', { abortSignal: signal })).token,
       deliver: async (_day, report, signal) => {
         await chatDelivery.send({

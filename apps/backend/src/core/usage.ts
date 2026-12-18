@@ -46,6 +46,7 @@ export interface FoundryModelUsage {
   outputTokens: number;
   eventId: string;
   breakdown?: FoundryTokenModalityBreakdown;
+  cache?: import('./usage-pricing.js').InputCache;
   imageReservation?: { sessionId: string; itemId: string };
   /** True when the underlying ARM model could not be verified (e.g., unresolved deployment alias); forces cost_status='unverified' with null cost. */
   pricingUnverified?: boolean;
@@ -139,8 +140,10 @@ function summarizeSpend(entries: UsageEntry[], key: (entry: UsageEntry) => strin
   for (const entry of entries) {
     const label = key(entry);
     const total = groups.get(label) ?? { usd: 0, dkk: 0, estimatedEntries: 0, unverifiedEntries: 0 };
-    total.usd += entry.costUsd ?? 0;
-    total.dkk += entry.costDkk ?? 0;
+    if (entry.costStatus !== 'unverified') {
+      total.usd += entry.costUsd ?? 0;
+      total.dkk += entry.costDkk ?? 0;
+    }
     if (entry.costStatus === 'estimated') total.estimatedEntries += 1;
     if (entry.costStatus === 'unverified') total.unverifiedEntries += 1;
     groups.set(label, total);
@@ -204,6 +207,7 @@ export async function registerUsageRoutes(app: FastifyInstance) {
       // SQL excludes the next month's midnight. Show the final included day in calendar reports.
       to: (period === 'last_month' ? new Date(to.getTime() - 1) : to).toISOString(),
       ...usageReport,
+      pricing: { basis: 'estimate', historicalEstimates: 'may_include_full_rate_cached_input', unverifiedCosts: 'excluded' },
       healthToolUsage: {
         date: now.toISOString().slice(0, 10),
         tools: healthToolCounts,
@@ -230,6 +234,10 @@ export async function registerUsageRoutes(app: FastifyInstance) {
           role: { type: 'string', enum: [...foundryUsageRoles] },
           model: { type: 'string', minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]*$' },
           inputTokens: { type: 'integer', minimum: 0, maximum: 10_000_000 },
+          cache: { type: 'object', properties: {
+            cachedTokens: { type: 'integer', minimum: 0, maximum: 10_000_000 },
+            cacheWriteTokens: { type: 'integer', minimum: 0, maximum: 10_000_000 },
+          }, required: ['cachedTokens'], additionalProperties: false },
           outputTokens: { type: 'integer', minimum: 0, maximum: 10_000_000 },
           eventId: { type: 'string', format: 'uuid' },
           imageReservation: { type: 'object', properties: {

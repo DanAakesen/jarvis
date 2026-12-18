@@ -1,3 +1,4 @@
+import { terraRates } from './usage-pricing.js';
 import { modelCapabilities, reasoningEfforts } from '@jarvis/contracts';
 import type { ModelCapability, ModelCatalogue, ModelDeployment, ModelRole, ReasoningEffort } from '@jarvis/contracts';
 import type { CodexCatalogueReader, CodexCatalogueReadResult } from './codex-model-catalog.js';
@@ -377,7 +378,7 @@ export const copilotReasoningEfforts: readonly ReasoningEffort[] = ['none', 'low
 
 export const realtimeVoiceModels = ['gpt-realtime-2.1'] as const;
 export const visionModelRatesDkkPerMillionTokens: ReadonlyMap<string, { input: number; output: number }> = new Map([
-  ['gpt-6.1-terra', { input: 6.5785, output: 32.8925 }],
+  ['gpt-6.1-terra', { input: terraRates.input, output: terraRates.output }],
   ['gpt-6-luna', { input: 0.6579, output: 3.2893 }],
 ]);
 

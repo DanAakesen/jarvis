@@ -4,7 +4,7 @@ import sql from 'mssql';
 import type { UsageEntry } from '@jarvis/contracts';
 import { createUsageStore } from '../database/usage-store.js';
 import { getUsageTool, registerUsageRoutes } from './usage.js';
-import { audioTranscriptionCosts, foundryTokenCosts } from './usage-pricing.js';
+import { audioTranscriptionCosts, foundryTokenCosts, recordedTokenCosts, inputCache } from './usage-pricing.js';
 
 const entry = (costUsd: number, costDkk: number): UsageEntry => ({
   taskId: null, taskTitle: null, projectId: null, projectName: null, agent: 'jarvis', source: 'jarvis_model',
@@ -23,6 +23,11 @@ async function usage(entries: UsageEntry[]) {
 }
 
 describe('get_usage spend', () => {
+  it('excludes an unverified reservation from priced spend without hiding the row', async () => {
+    const result = await usage([entry(1, 6), { ...entry(2, 12), costStatus: 'unverified' }]);
+    expect(result.total).toMatchObject({ usd: 1, dkk: 6, unverifiedEntries: 1, costStatus: 'unverified' });
+  });
+
   it('reports sums without floating point noise in the total, each area and each model', async () => {
     const report = await usage([entry(0.1, 0.7), entry(0.2, 0.1)]);
     for (const spend of [report.total, report.areas[0], report.models[0]]) expect(spend).toMatchObject({ usd: 0.3, dkk: 0.8 });
@@ -52,7 +57,7 @@ describe('GET /usage calendar reports', () => {
       const response = await app.inject({ url: '/usage', query: { period } });
       expect(response.statusCode).toBe(200);
       expect(list).toHaveBeenCalledWith(firstDay && new Date(firstDay), new Date(until), period === 'all' ? 'month' : 'day', new Date(now));
-      expect(response.json()).toMatchObject({ period, from: firstDay, to: cutoff, healthToolUsage: { date: now.slice(0, 10) } });
+      expect(response.json()).toMatchObject({ period, from: firstDay, to: cutoff, pricing: { basis: 'estimate', unverifiedCosts: 'excluded' }, healthToolUsage: { date: now.slice(0, 10) } });
     } finally {
       vi.useRealTimers();
       await app.close();
@@ -140,10 +145,40 @@ describe('Voice modality pricing (Sweden Central Global)', () => {
       expect(inputs.get('outputDkk')).toBeNull();
       expect(inputs.get('inputUsd')).toBeNull();
       expect(inputs.get('outputUsd')).toBeNull();
+
+      const terra = { role: 'chat' as const, model: 'gpt-6.1-terra', inputTokens: 100_000, outputTokens: 2_000 };
+      await store.recordFoundryUsage!({ ...terra, eventId: 'fixture-no-split' });
+      expect(inputs.get('costStatus')).toBe('unverified');
+      expect(inputs.get('inputDkk')).toBeNull();
+      await store.recordFoundryUsage!({ ...terra, eventId: 'fixture-cached', cache: { cachedTokens: 95_000 } });
+      expect(inputs.get('costStatus')).toBe('estimated');
+      expect(inputs.get('inputTokens')).toBe(100_000);
+      expect(inputs.get('inputDkk')).toBe(0.0658);
+      expect(inputs.get('outputDkk')).toBe(0.067);
     } finally {
       beginSpy.mockRestore();
       requestSpy.mockRestore();
       commitSpy.mockRestore();
     }
+  });
+});
+
+describe('Terra accounting', () => {
+  it('charges each input token once and keeps unknown or inconsistent splits unpriced', () => {
+    const price = (cache?: { cachedTokens: number; cacheWriteTokens?: number }) =>
+      recordedTokenCosts('gpt-6.1-terra', 1_000_000, 100_000, cache);
+    expect(price({ cachedTokens: 800_000, cacheWriteTokens: 100_000 })).toMatchObject({ inputDkk: 1.781, outputDkk: 3.35 });
+    expect(price({ cachedTokens: 0 })?.inputDkk).toBe(6.7);
+    expect(price({ cachedTokens: 1_000_000 })?.inputDkk).toBe(0.34);
+    expect(price({ cachedTokens: 1_000_000, cacheWriteTokens: 1 })).toBeNull();
+    expect(price(inputCache({}, 1_000_000).cache)).toBeNull();
+    expect(price(inputCache({ cached_tokens: -1 }, 1_000_000).cache)).toBeNull();
+  });
+
+  it('reproduces the legacy full-rate estimate without inferring hits from a separate Azure total', () => {
+    const input = 103_268_594;
+    const output = 354_239;
+    expect((input * 6.5785 + output * 32.8925) / 1e6).toBeCloseTo(691.0042519365, 9);
+    expect(recordedTokenCosts('gpt-6.1-terra', input, output)).toBeNull();
   });
 });

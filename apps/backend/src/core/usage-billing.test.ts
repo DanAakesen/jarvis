@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
-import { AzureUsageError, type AzureCostReader } from '../operations/azure-cost.js';
+import { createAzureCostReader, AzureUsageError, type AzureCostReader } from '../operations/azure-cost.js';
 import type { GitHubBillingReader } from '../operations/github-billing.js';
 import { createUsageCache, UsageNotConnected } from '../operations/usage-cache.js';
 import { createUsageBilling, registerUsageBillingRoutes } from './usage-billing.js';
 
 const minute = 60_000;
+const disconnected = async (): Promise<never> => { throw new UsageNotConnected('Not configured'); };
+const optionalReads = { subscription: disconnected, detail: disconnected, previous: disconnected };
 
 function cache() {
   const clock = { now: Date.parse('2026-12-12T10:00:00Z') };
@@ -56,7 +58,7 @@ describe('Usage billing cache', () => {
       .mockResolvedValue({ total: 1 } as Awaited<ReturnType<AzureCostReader['bill']>>);
     const budget = vi.fn<AzureCostReader['budget']>().mockResolvedValue({ spent: 2 } as Awaited<ReturnType<AzureCostReader['budget']>>);
     const usage = createUsageBilling({
-      azure: { bill, budget }, github: {} as GitHubBillingReader, timeZone: 'Europe/Copenhagen',
+      azure: { bill, budget, ...optionalReads }, github: {} as GitHubBillingReader, timeZone: 'Europe/Copenhagen',
       now: () => new Date(now), onRefreshFailed: (...args) => failures.push(args),
     });
     try {
@@ -161,7 +163,7 @@ describe('Usage billing routes', () => {
     } as unknown as Awaited<ReturnType<GitHubBillingReader['usage']>>);
 
     const usage = createUsageBilling({
-      azure: { bill, budget },
+      azure: { bill, budget, ...optionalReads },
       github: { usage: githubUsage },
       timeZone: 'Europe/Copenhagen',
       now: () => new Date('2026-04-20T10:00:00.000Z'),
@@ -205,5 +207,113 @@ describe('Usage billing routes', () => {
       await app.close();
       await usage.close();
     }
+  });
+});
+
+describe('Azure scope reconciliation', () => {
+  const now = () => new Date('2026-12-18T10:00:00Z');
+  const billScope = '/subscriptions/fixture-private/resourceGroups/rg-jarvis';
+  function fixture(...responses: Response[]) {
+    const fetcher = vi.fn<typeof fetch>();
+    for (const response of responses) fetcher.mockResolvedValueOnce(response);
+    const azure = createAzureCostReader({ billScope, timeZone: 'Europe/Copenhagen', getToken: async () => 'fixture-token', fetcher });
+    const usage = createUsageBilling({ azure, github: {} as GitHubBillingReader, timeZone: 'Europe/Copenhagen', now });
+    return { usage, fetcher };
+  }
+  function cost(dimensions: string[], rows: unknown[][]) {
+    const columns = ['PreTaxCost', 'UsageDate', ...dimensions, 'Currency'].map(name => ({ name }));
+    return Response.json({ properties: { columns, rows: rows.map(([amount, ...keys]) => [amount, 20261217, ...keys, 'DKK']) } });
+  }
+
+  it('shares both current reads with the briefing, separates scopes and reconciles credits once', async () => {
+    const account = billScope + '/providers/Microsoft.CognitiveServices/accounts/fixture';
+    const { usage, fetcher } = fixture(
+      cost(['ServiceName'], [[10, 'Compute'], [11, 'AI']]),
+      cost([], [[99]]),
+      cost(['ResourceId', 'Meter'], [
+        [5, account, 'GPT-6.1 Terra Input'], [6, account, 'GPT Realtime Audio'],
+        [3, billScope + '/providers/Microsoft.Sql/servers/sql', 'Compute'],
+        [4, billScope + '/providers/Microsoft.App/sandboxGroups/jarvis-factory', 'Compute'],
+        [4, account, 'Other'], [-1, null, 'Credit'],
+      ]),
+      Response.json({ properties: {
+        columns: ['PreTaxCost', 'ServiceName', 'Currency'].map(name => ({ name })), rows: [[9, 'Compute', 'DKK']],
+      } }),
+    );
+    const app = Fastify();
+    app.decorate('usageBilling', usage);
+    app.decorateRequest('principal', null);
+    app.addHook('onRequest', async request => { Object.assign(request, { principal: { objectId: 'owner' } }); });
+    registerUsageBillingRoutes(app);
+    try {
+      const [group, subscription, response] = await Promise.all([
+        usage.morning('group', now()), usage.morning('subscription', now()), app.inject({ url: '/usage/azure' }),
+      ]);
+      expect(group).toMatchObject({ total: 21 });
+      expect(subscription).toMatchObject({ total: 99 });
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['cache-control']).toBe('private, no-store');
+      expect(response.body).not.toMatch(/fixture|providers|ResourceId|token|groupKeys/iu);
+      expect(Object.keys(response.json()).sort()).toEqual(['bill', 'budget', 'groupBy', 'period', 'subscription', 'timeZone', 'today']);
+      expect(response.json()).toMatchObject({
+        period: 'current_month', groupBy: 'service', today: '2026-12-18', timeZone: 'Europe/Copenhagen',
+        subscription: { status: 'ok', currency: 'DKK', total: 99, billedThrough: '2026-12-17', partial: true, delayed: false },
+        bill: { status: 'ok', fetchedAt: now().toISOString(), scope: 'rg-jarvis', basis: 'ActualCost', total: 21,
+          previousAvailable: true, previous: { total: 9 }, groups: [{ name: 'AI', previousCost: 0 }, { name: 'Compute', previousCost: 9 }],
+          breakdown: { status: 'ok', categories: [
+            { key: 'infrastructure', cost: 3 }, { key: 'models', cost: 5 }, { key: 'voice', cost: 6 },
+            { key: 'factory', cost: 4 }, { key: 'shared', cost: 4 }, { key: 'unclassified', cost: -1 },
+          ] } },
+      });
+      expect(fetcher).toHaveBeenCalledTimes(4);
+      expect(String(fetcher.mock.calls[1]![0])).not.toContain('resourceGroups');
+      expect(JSON.parse(String(fetcher.mock.calls[2]![1]?.body)).dataset.grouping).toEqual([
+        { type: 'Dimension', name: 'ResourceId' }, { type: 'Dimension', name: 'Meter' },
+      ]);
+    } finally { await app.close(); await usage.close(); }
+  });
+
+  it('returns the current bill on the optional deadline even when a subscription read hangs', async () => {
+    vi.useFakeTimers();
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(cost(['Meter'], [[8, 'Compute']]))
+      .mockImplementationOnce(async (_, init) => new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      }));
+    const azure = createAzureCostReader({ billScope, timeZone: 'Europe/Copenhagen', getToken: async () => 'fixture', fetcher });
+    const usage = createUsageBilling({ azure, github: {} as GitHubBillingReader, timeZone: 'Europe/Copenhagen', now });
+    try {
+      const request = usage.azure('current_month', 'meter');
+      await vi.advanceTimersByTimeAsync(6_010);
+      expect(await request).toMatchObject({
+        bill: { status: 'ok', total: 8, previousAvailable: false, breakdown: { status: 'unavailable' } },
+        subscription: { status: 'unavailable' },
+      });
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    } finally { await usage.close(); vi.useRealTimers(); }
+  });
+
+  it('preserves a successful Daily Meter read when optional reads fail, disagree or throttle', async () => {
+    const { usage, fetcher } = fixture(
+      cost(['Meter'], [[438.7384, 'Compute']]), new Response('private', { status: 403 }),
+      cost(['ResourceId', 'Meter'], [[400, 'private', 'x']]), new Response('private', { status: 429 }),
+    );
+    try {
+      const result = await usage.azure('current_month', 'meter');
+      expect(result).toMatchObject({
+        bill: { status: 'ok', from: '2026-12-01', to: '2026-12-18', currency: 'DKK', total: 438.7384,
+          previousAvailable: false, previous: null, breakdown: { status: 'unavailable' } },
+        subscription: { status: 'not_connected' }, budget: { status: 'not_connected' },
+      });
+      expect(JSON.stringify(result)).not.toContain('private');
+      expect(String(fetcher.mock.calls[0]![0])).toContain('/resourceGroups/rg-jarvis/providers/Microsoft.CostManagement/query?api-version=2025-03-01');
+      expect(JSON.parse(String(fetcher.mock.calls[0]![1]?.body))).toEqual({
+        type: 'ActualCost', timeframe: 'Custom', timePeriod: { from: '2026-12-01T00:00:00Z', to: '2026-12-18T23:59:59Z' },
+        dataset: { aggregation: { totalCost: { name: 'PreTaxCost', function: 'Sum' } },
+          granularity: 'Daily', grouping: [{ type: 'Dimension', name: 'Meter' }] },
+      });
+      await usage.azure('current_month', 'meter');
+      await usage.azure('7d', 'resource');
+      expect(fetcher).toHaveBeenCalledTimes(4);
+    } finally { await usage.close(); }
   });
 });

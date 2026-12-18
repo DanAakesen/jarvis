@@ -1065,6 +1065,7 @@ export interface UsageRoleCoverage {
 }
 
 export interface UsageReport {
+  pricing?: { basis: 'estimate'; historicalEstimates: 'may_include_full_rate_cached_input'; unverifiedCosts: 'excluded' };
   period: UsagePeriod;
   from: string | null;
   to: string;

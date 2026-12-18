@@ -8,13 +8,27 @@ const audioTranscriptionRatesUsdPerHour = new Map<string, number>([
   ['mai-transcribe-2-streaming', MAI_TRANSCRIBE_USD_PER_AUDIO_HOUR],
 ]);
 
-// GPT-6.1 Terra: USD 1.00 input and 5.00 output per million tokens (Azure OpenAI list price,
-// Global short context, 15 November 2026). Cached-input discounts are ignored so the estimate
-// never undercounts.
-const ratesDkkPerMillionTokens = new Map([
+// Azure GPT-6.1 Terra meters, DKK per million tokens (November 2026).
+export const terraRates = { cacheRead: 0.34, cacheWrite: 8.39, input: 6.7, output: 33.5 } as const;
+export interface InputCache {
+  cachedTokens: number;
+  cacheWriteTokens?: number;
+}
+
+// Responses and Chat Completions report inclusive input. Missing cache information is distinct from zero hits.
+export function inputCache(details: unknown, input: number): { cache?: InputCache } {
+  if (!details || typeof details !== 'object') return {};
+  const { cached_tokens: reads, cache_write_tokens: writes } = details as Record<string, unknown>;
+  if (typeof reads !== 'number' || validCount(reads) === null ||
+      (writes !== undefined && (typeof writes !== 'number' || validCount(writes) === null)) ||
+      reads + (writes ?? 0) > input) return {};
+  return { cache: { cachedTokens: reads, ...(writes === undefined ? {} : { cacheWriteTokens: writes }) } };
+}
+
+const ratesDkkPerMillionTokens = new Map<string, { input: number; output: number }>([
   ['gpt-5.6-luna', { input: 1.3157, output: 7.8941 }],
   ['gpt-6-luna', { input: 0.6579, output: 3.2893 }],
-  ['gpt-6.1-terra', { input: 6.5785, output: 32.8925 }],
+  ['gpt-6.1-terra', terraRates],
 ]);
 
 // Verified via Azure Retail Prices API (Sweden Central Global, USD per 1M tokens).
@@ -108,6 +122,7 @@ export function foundryTokenCosts(
   inputTokens: number,
   outputTokens: number,
   breakdown?: FoundryTokenModalityBreakdown,
+  cache?: InputCache,
 ) {
   const normalized = model.trim().toLowerCase();
   const modalityRates = modalityRatesUsdPerMillionTokens.get(normalized);
@@ -116,7 +131,16 @@ export function foundryTokenCosts(
   }
   const rates = ratesDkkPerMillionTokens.get(normalized);
   if (!rates) return null;
-  const inputDkk = roundCost(inputTokens * rates.input / 1_000_000);
+  if (validCount(inputTokens) === null || validCount(outputTokens) === null) return null;
+  let input = inputTokens * rates.input;
+  if (rates === terraRates && cache) {
+    const reads = validCount(cache.cachedTokens);
+    const writes = validCount(cache.cacheWriteTokens);
+    if (reads === null || writes === null || reads + writes > inputTokens) return null;
+    // Both are subsets of total input. No premium for writes unless the provider reported them.
+    input = (inputTokens - reads - writes) * rates.input + reads * terraRates.cacheRead + writes * terraRates.cacheWrite;
+  }
+  const inputDkk = roundCost(input / 1_000_000);
   const outputDkk = roundCost(outputTokens * rates.output / 1_000_000);
   return {
     inputDkk,
@@ -124,6 +148,13 @@ export function foundryTokenCosts(
     inputUsd: roundCost(inputDkk / DKK_PER_USD),
     outputUsd: roundCost(outputDkk / DKK_PER_USD),
   };
+}
+
+// Reservations use the full input rate. Recorded usage needs an observed split for Terra.
+export function recordedTokenCosts(model: string, input: number, output: number, cache?: InputCache,
+  breakdown?: FoundryTokenModalityBreakdown) {
+  if (model.trim().toLowerCase() === 'gpt-6.1-terra' && input > 0 && !cache) return null;
+  return foundryTokenCosts(model, input, output, breakdown, cache);
 }
 
 export function highestFoundryTokenCosts(inputTokens: number, outputTokens: number) {

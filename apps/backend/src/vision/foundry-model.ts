@@ -1,5 +1,5 @@
 import { FOUNDRY_SCOPE } from '../foundry/client.js';
-import { DKK_PER_USD, foundryTokenCosts } from '../core/usage-pricing.js';
+import { DKK_PER_USD, inputCache, recordedTokenCosts, type InputCache } from '../core/usage-pricing.js';
 import { defaultSettings } from '../core/settings.js';
 import type { PcActVisionModel } from '../pc/pc-act.js';
 import { normalizeFoundryProjectEndpoint } from '../voice/realtime-protocol.js';
@@ -67,7 +67,7 @@ export interface ImageJsonModel {
     readonly system: string;
     readonly maxCompletionTokens: number;
     readonly signal: AbortSignal;
-  }): Promise<{ readonly content: string | null; readonly inputTokens: number; readonly outputTokens: number }>;
+  }): Promise<{ readonly cache?: InputCache; readonly content: string | null; readonly inputTokens: number; readonly outputTokens: number }>;
 }
 
 export function createFoundryScreenVisionModel(
@@ -151,10 +151,12 @@ export function createFoundryScreenVisionModel(
         Number(body['usage']['prompt_tokens']) >= 0 &&
         Number.isSafeInteger(body['usage']['completion_tokens']) &&
         Number(body['usage']['completion_tokens']) >= 0;
-      const costs = hasTokenUsage ? foundryTokenCosts(model, inputTokens, outputTokens) : null;
+      const split = inputCache(body['usage']['prompt_tokens_details'], inputTokens);
+      const costs = hasTokenUsage ? recordedTokenCosts(model, inputTokens, outputTokens, split.cache) : null;
       const costDkk = costs ? costs.inputDkk + costs.outputDkk : undefined;
       const costUsd = costs ? costs.inputUsd + costs.outputUsd : undefined;
       return {
+        ...split,
         description: choice['message']['content'],
         inputTokens,
         outputTokens,
@@ -291,7 +293,7 @@ export function createFoundryScreenVisionModel(
       const message = isObject(choice) && isObject(choice['message']) ? choice['message'] : undefined;
       const content = isObject(choice) && choice['finish_reason'] === 'stop' && message && !message['refusal'] &&
         typeof message['content'] === 'string' ? message['content'] : null;
-      return { content, inputTokens, outputTokens };
+      return { content, inputTokens, outputTokens, ...inputCache(body['usage']['prompt_tokens_details'], inputTokens) };
     },
   };
 }
