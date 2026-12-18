@@ -27,7 +27,7 @@ import { createReminderTicker } from './reminder-ticker.js';
 import { createVaultPushReminderPass } from './vault-push-reminders.js';
 import type { SystemPushOutcome, SystemPushRequest } from './push-delivery.js';
 import type { ActivityAlert } from '../alerts.js';
-import { createEventPath, type EventConsumer } from './events/wiring.js';
+import { createEventPath, type EventConsumer, type EventPathOptions } from './events/wiring.js';
 import type { EventQueueStore } from './events/event-queue.js';
 import type { ProactiveEventSink } from './events/types.js';
 import type { BrainControl } from '../pi/brain/control.js';
@@ -81,6 +81,7 @@ export interface ProactiveCompositionOptions extends ContextDependencies {
   logger?: FastifyBaseLogger;
   /** The old one-shot event pipeline (#1858), switched off in production. It cannot run together with the PI brain. */
   eventsEnabled?: boolean;
+  rankingContext?: EventPathOptions['rankingContext'];
   /** The PI brain as the reader of the event queue, built once the queue exists. Cannot be combined with `eventsEnabled`. */
   brain?: (queue: EventQueueStore, afterScheduledWake?: (context: FindingsStoredContext) => Promise<void>) => EventConsumer;
   reviewInbox?: (context: FindingsStoredContext) => Promise<void>;
@@ -139,6 +140,7 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     if (context.findings.length) await alertHook?.(context);
   });
   const events = createEventPath({
+    rankingContext: options.rankingContext,
     pollWatches: options.pollWatches,
     enabled: options.eventsEnabled === true,
     settingsStore: options.settingsStore,

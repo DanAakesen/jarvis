@@ -38,6 +38,20 @@ describe('standing watches in the vault', () => {
     expect(await reborn.nextDueAt(signal)).toEqual(new Date(t.clock.t.getTime() + hours(1)));
   });
 
+  it('invalidates ranking on a visible standing watch edit but ignores its trail and next deadline', async () => {
+    const t = setup();
+    await t.watches.create({ title: 'Build', text: 'Check the release' }, signal);
+    const ranking = () => t.watches.ranking('P0', signal);
+    const before = await ranking();
+    await t.watches.look({ name: 'Build', result: 'Still running', nextLook: new Date(t.clock.t.getTime() + hours(1)) }, t.run(), signal);
+    expect((await ranking()).fingerprint).toBe(before.fingerprint);
+    const path = 'PI/Watches/Build.md';
+    t.vault.files.set(path, t.vault.files.get(path)!.replace('Check the release', 'Check the artifact'));
+    const after = await ranking();
+    expect(after.text).toContain('Check the artifact');
+    expect(after.fingerprint).not.toBe(before.fingerprint);
+  });
+
   it('gives a second watch with the same title its own name', async () => {
     const t = setup();
     await t.watches.create({ title: 'Price', text: 'a' }, signal);

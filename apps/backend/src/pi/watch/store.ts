@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { eventSourceSwitches } from '../../proactive/events/types.js';
 import type { RankingContext } from '../../proactive/events/priority/service.js';
 import { formatVaultPrioritiesForRanking, readVaultPathHits } from '../vault-context.js';
@@ -19,7 +18,8 @@ export const MAX_RANKING_PAYLOAD = 6_000;
 export const MAX_RANKING_PRIORITIES = 1_800;
 
 // The same read supplies screening and rehearsal. Never request even a cached note when Notes is off.
-// Incomplete pages throw. A complete but long note gets a balanced excerpt and a hash covering the entire revision.
+// Incomplete pages throw. A complete note contributes only the balanced excerpt visible to the scorer.
+// The wake records the original revision separately when it reads the note as evidence.
 export async function readEventRankingContext(
   notesEnabled: boolean,
   index: Parameters<typeof readVaultPathHits>[0],
@@ -31,11 +31,8 @@ export async function readEventRankingContext(
   const hits = (await readVaultPathHits(index, 'p0.md', signal)).filter(hit => hit.path === 'p0.md');
   const priorities = formatVaultPrioritiesForRanking(hits, MAX_RANKING_PRIORITIES);
   if (!priorities) return { ...empty, unavailable: true };
-  const revision = createHash('sha256');
-  for (const hit of hits) revision.update(JSON.stringify([hit.heading, hit.content]));
-  const picture = watches ? await watches.ranking(priorities, signal)
-    : { text: JSON.stringify({ priorities }), fingerprint: '', related: () => [] };
-  return { ...picture, fingerprint: revision.digest('hex') + picture.fingerprint };
+  return watches ? watches.ranking(priorities, signal)
+    : { text: JSON.stringify({ priorities }), related: () => [] };
 }
 
 function safeWatchField(value: string, maxChars: number): string {
@@ -234,10 +231,12 @@ export function createWatches(options: {
         payload.priorities = Array.from(payload.priorities).slice(0, 1_000).join('');
       }
       const text = JSON.stringify(payload);
-      const fingerprint = JSON.stringify([boundedPriorities, entries.map(f => [
-        f.id, f.title, f.why, f.change, f.inferred, f.correction?.change,
-        f.basis.map(b => [b.source, b.identity]).sort(),
-      ]), [...open.values()].map(w => w.name).sort()]);
+      // Deadlines and audit revisions can change without changing the question or its event matches.
+      const fingerprint = JSON.stringify([payload.priorities, questions.map((question, index) => {
+        const f = entries[index]!;
+        return [f.id, question.question, question.why, question.change, question.inferred, question.correction,
+          f.basis.map(b => [b.source, b.identity]).sort()];
+      }), standing]);
       return { text, fingerprint, unavailable: !active, related: (event: import('../../proactive/events/types.js').QueuedEvent) =>
         entries.slice(0, questions.length).flatMap((f, index) => related(f, event) ? [index] : []) };
     },

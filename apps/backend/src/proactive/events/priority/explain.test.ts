@@ -12,7 +12,7 @@ async function screened(scorer = createFakeScorer()) {
   const run = (now: Date = NOW) => service.screen({
     now, limit: 30, budgetDkk: 100, signal: new AbortController().signal, turnsAvailable: async () => true,
   });
-  return { queue, policies, run, explain: (query: Parameters<typeof explainEvents>[2], now: Date = NOW) => explainEvents(queue, policies, query, now) };
+  return { queue, policies, run, explain: (query: Parameters<typeof explainEvents>[2], now: Date = NOW) => explainEvents(queue, policies, query, now, undefined, sampleRanking) };
 }
 
 describe('explaining a decision', () => {
@@ -79,6 +79,39 @@ describe('explaining a decision', () => {
     fallback.policies.current = async () => ({ ...previous, floorScore: 90, version: 2 });
     const [entry] = await fallback.explain({ eventId: todo, limit: 1 }, late);
     expect(entry).toMatchObject({ state: 'waiting', method: 'fallback' });
-    expect(entry!.why).toContain('only order events and never close one');
+    expect(entry!.why).toContain('awaiting screening');
+    expect(entry!.nextStep).toBeNull();
+    expect((await fallback.explain({ eventId: todo, limit: 1 }))[0]!.why).toContain('only order events and never close one');
   });
+});
+
+it('keeps an obsolete score as history without predicting a close when the screen wakes during a P0 outage', async () => {
+  const queue = memoryQueue();
+  const store = createMemoryProactiveStore();
+  const id = await arrive(queue, NOW, 'github', 'push.commits');
+  await queue.recordScores([{ id, priority: { score: 1, method: 'model', reasons: ['policy_demoted'], scoredAt: NOW, policyVersion: 1 } }]);
+  const scorer = createFakeScorer();
+  const service = createPriorityService({ queue, policies: store.priorities, spend: store.spend, scorer,
+    context: async () => { throw new Error('Vault unavailable'); } });
+  expect(await service.screen({ now: NOW, limit: 30, budgetDkk: 100, signal: new AbortController().signal,
+    turnsAvailable: async () => true })).toMatchObject({ wake: 1, closed: 0 });
+  const [entry] = await explainEvents(queue, store.priorities, { eventId: id, limit: 1 }, NOW);
+  expect(entry).toMatchObject({ score: 1, reasons: ['policy_demoted'], nextStep: null, waitUntil: null, effectiveScore: null });
+  expect(entry!.why).toContain('awaiting screening');
+  expect(scorer.calls).toHaveLength(0);
+});
+
+it('projects only a verified current score and keeps its history across changes, failures and mixed writers', async () => {
+  const { queue, policies, run } = await screened();
+  const id = await arrive(queue, NOW, 'todos', 'item.changed');
+  const priority = (await run()).ordered[0]!.priority!;
+  const explain = async (context?: Parameters<typeof explainEvents>[5]) =>
+    (await explainEvents(queue, policies, { eventId: id, limit: 1 }, NOW, undefined, context))[0]!;
+  expect(await explain(sampleRanking)).toMatchObject({ nextStep: 'wait', score: 25 });
+  for (const context of [undefined, async () => ({ text: 'Changed', related: () => [] }),
+    async () => ({ ...await sampleRanking(), unavailable: true }), async () => { throw new Error('unreadable'); }]) {
+    expect(await explain(context)).toMatchObject({ nextStep: null, waitUntil: null, effectiveScore: null, score: 25 });
+  }
+  await queue.recordScores([{ id, priority: { ...priority, score: 1 } }]);
+  expect(await explain(sampleRanking)).toMatchObject({ nextStep: null, effectiveScore: null, score: 1 });
 });

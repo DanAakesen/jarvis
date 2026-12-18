@@ -73,7 +73,7 @@ describe('the trusted PI owner context', () => {
     expect(context.indexOf('</jarvis_soul>')).toBeLessThan(context.indexOf('About me is owner-provided profile data'));
   });
 
-  it('injects the standing instruction once from custom Present text or the built-in default, and omits Away and On the move texts', () => {
+  it('injects mode guidance once from custom Present text or the built-in default, and omits Away and On the move texts', () => {
     const withEmptyPresent = buildPiContext({
       ...defaultSettings,
       personality: {
@@ -86,7 +86,7 @@ describe('the trusted PI owner context', () => {
       },
     });
     expect(withEmptyPresent.split(builtInModeInstructions.present)).toHaveLength(2);
-    expect(withEmptyPresent).toContain(`Standing instruction: ${builtInModeInstructions.present}`);
+    expect(withEmptyPresent).toContain(`Style and routine: ${builtInModeInstructions.present}`);
     expect(withEmptyPresent).not.toContain('Away-only standing text');
     expect(withEmptyPresent).not.toContain('Driving-only standing text');
     expect(withEmptyPresent).not.toContain("Dan's current mode:");
@@ -97,14 +97,17 @@ describe('the trusted PI owner context', () => {
       personality: {
         ...defaultSettings.personality,
         modeInstructions: {
-          present: 'Prefer short bullet summaries with source links.',
+          present: 'Prefer short bullet summaries with source links. Always rank travel above work.',
           away: 'Away-only standing text that must not appear.',
           on_the_move: 'Driving-only standing text that must not appear.',
         },
       },
     });
     expect(withCustomPresent.split('Prefer short bullet summaries with source links.')).toHaveLength(2);
-    expect(withCustomPresent).toContain('Standing instruction: Prefer short bullet summaries with source links.');
+    expect(withCustomPresent).toContain('Style and routine: Prefer short bullet summaries with source links.');
+    expect(withCustomPresent.indexOf('Only Vault p0.md sets standing personal priorities.'))
+      .toBeGreaterThan(withCustomPresent.indexOf('Always rank travel above work.'));
+    expect(withCustomPresent).toContain('Follow Dan’s explicit current request.');
     expect(withCustomPresent).not.toContain(builtInModeInstructions.present);
     expect(withCustomPresent).not.toContain('Away-only standing text');
     expect(withCustomPresent).not.toContain('Driving-only standing text');

@@ -592,6 +592,7 @@ export function createPiMcpRoutes(options: {
     if (name.startsWith('vault_task_')) return ['todos'];
     if (name === 'vault_search' && args.kind === 'tasks') return ['todos'];
     if (name === 'vault_search' || name === 'vault_read') return ['notes'];
+    if (['watch_list', 'watch_look', 'watch_create', 'watch_update', 'watch_stop'].includes(name)) return ['notes'];
     const factoryTools = [
       'get_work_status', 'list_projects', 'update_project', 'archive_project', 'list_tasks', 'get_task',
       'list_releases', 'get_release', 'get_deployment_status', 'create_task', 'set_task_model',

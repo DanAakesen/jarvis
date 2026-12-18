@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { canRunWithinBudget, estimateCost } from '../../budget.js';
 import { monthKey } from '../../time.js';
 import type { ProactiveSpendStore } from '../../store.js';
@@ -6,6 +6,7 @@ import type { ProactiveSchedule } from '../../types.js';
 import type { EventQueueStore } from '../event-queue.js';
 import type { QueuedEvent } from '../types.js';
 import { reviewExhausted } from '../rules.js';
+import { dueForRescore, matchesRanking, rankingPrefix, scoreStamp } from './stamp.js';
 import { planQueue, type QueuePlan, type WakeDecision } from './plan.js';
 import { defaultPriorityPolicySettings, type PriorityPolicy, type PriorityPolicyStore } from './policy.js';
 import { buildScoreInput, clampScore, fallbackScore, signatureOf, type FallbackWeights } from './scoring.js';
@@ -25,8 +26,6 @@ export const SCREEN_DEADLINE_MS = 45_000;
 /** No new batch is started when less than this is left of the deadline. */
 const MIN_BATCH_WINDOW_MS = 5_000;
 const SCORER_BACKOFF_MS = 5 * 60_000;
-/** A fallback score is tried again with the model after this long, so one outage does not decide the order for good. */
-const FALLBACK_RETRY_MS = 5 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
 const MAX_REASONS = 3;
 
@@ -241,12 +240,8 @@ export function createPriorityService(options: PriorityServiceOptions) {
     startedAt: number,
     { now, budgetDkk, signal }: ScreenInput,
   ) {
-    // Bind the context to the actual score too. A concurrent older writer may leave the hash column untouched.
-    const stamp = (p: EventPriority) => prefix + createHash('sha256')
-      .update(JSON.stringify([p.scoredAt, p.method, p.score, p.policyVersion])).digest('hex').slice(0, 32);
-    const current = (p: EventPriority) => p.contextHash === stamp(p);
-    const needsScore = window.filter(({ priority }) => !priority || !current(priority) ||
-      (priority.method === 'fallback' && now.getTime() - priority.scoredAt.getTime() >= FALLBACK_RETRY_MS));
+    const current = (p: EventPriority) => matchesRanking(prefix, p);
+    const needsScore = window.filter(({ priority }) => !priority || !current(priority) || dueForRescore(priority, now));
     const updated = new Map<string, EventPriority>();
     const pending = needsScore.slice(0, MAX_SCORED_PER_SCREEN);
     let model = 0;
@@ -271,7 +266,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
           .map(({ event, input }, index) => ({ event, input: { ...input, ref: index } }));
         const result = await scoreBatch(batch, policy, picture.text, now, budgetDkk, signal, remaining);
         for (const [id, priority] of result.priorities) {
-          updated.set(id, { ...priority, contextHash: stamp(priority) });
+          updated.set(id, { ...priority, contextHash: scoreStamp(prefix, priority) });
         }
         model += result.model;
         fallback += batch.length - result.model;
@@ -303,7 +298,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
         if (!picture) log('warn', { event: 'pi.priority', reason: 'context_unavailable' });
       }
       // The marker excludes both legacy hex stamps and unstamped rows, even with no personal context.
-      const prefix = picture && 'p0:' + createHash('sha256').update(picture.fingerprint ?? picture.text).digest('hex').slice(0, 29);
+      const prefix = picture && rankingPrefix(picture);
       if (prefix && due.length === SCREEN_WINDOW) due = await queue.peekWindow(now, SCREEN_WINDOW, policy, prefix);
       // Recovery and server-only settlement need no score. Do not pass an old urgency reason to admission.
       const fixed: QueuedEvent[] = [];

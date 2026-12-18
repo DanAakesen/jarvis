@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { RecordedEvent } from '../../database/proactive-event-store.js';
 import { canRunWithinBudget, effectiveProactiveBudget } from '../../proactive/budget.js';
 import { createMemoryEventQueueStore, returnedHold, type EventQueueStore } from '../../proactive/events/event-queue.js';
+import { eventSourceSwitches } from '../../proactive/events/types.js';
 import { MAX_EVENT_ATTEMPTS } from '../../proactive/events/rules.js';
 import type { PriorityPolicyStore } from '../../proactive/events/priority/policy.js';
 import { scorerWorstCaseDkk } from '../../proactive/events/priority/model-scorer.js';
@@ -152,9 +153,12 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   // History comes from production so scoring sees the same track record; everything else stays in memory.
   const queue: EventQueueStore = { ...memory, outcomeStats: options.outcomeStats };
   const original = new Map<string, string>();
+  const currentSettings = await options.proactive.settings.read();
   const repeats: RecordedEvent[] = [];
   for (const entry of options.recorded) {
     const { event } = entry;
+    // Keep disabled Notes and Notes-backed changes out of both scoring and the printed rehearsal.
+    if (!currentSettings.sources.notes && eventSourceSwitches(event).includes('notes')) continue;
     const { id, inserted } = await memory.enqueue({
       source: event.source, kind: event.kind, dedupeKey: event.dedupeKey, summary: event.summary, detail: event.detail,
       occurredAt: event.occurredAt,
@@ -255,7 +259,6 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
     logger: { info: (data, message) => note(message)(data), warn: (data, message) => note(message)(data) },
   });
   const signal = options.signal ?? AbortSignal.timeout(REHEARSAL_DEADLINE_MS);
-  const currentSettings = await options.proactive.settings.read();
   const look = options.look ? latestSlotAtOrBefore(options.at, currentSettings.schedule).key : undefined;
   let tick: Pick<RehearsalReport, 'tick' | 'claimed'>;
   if (look) {

@@ -2495,6 +2495,7 @@ try {
     app.addHook('onClose', async () => { await listener?.close(); });
   }
   if (config.proactiveEnabled) registerProactive(app, {
+    rankingContext,
     xSource, watchedNotes,
     ...(xStatus ? { xStatus } : {}),
     ...(xDailyPosts ? { xDailyPosts } : {}),

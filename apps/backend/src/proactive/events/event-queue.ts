@@ -10,6 +10,7 @@ import { monthKey } from '../time.js';
 import { digestWindowAliases } from './digest.js';
 import { withSafeContent } from './content.js';
 import { normalizeSignals } from './priority/signals.js';
+import { matchesRanking } from './priority/stamp.js';
 import { decayFactor } from './priority/scoring.js';
 import {
   type EventExplainQuery, type EventPriority, type EventPriorityRecord, type EventSignals, type TrackRecord,
@@ -590,12 +591,12 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       return claimed.map(view);
     },
     async peekWindow(now, limit, decay, contextPrefix) {
-      const rank = (row: MemoryRow): number => contextPrefix && row.priority?.contextHash?.startsWith(contextPrefix)
-        ? row.priority.score * decayFactor(row, now, decay) : UNSCORED_RANK;
       return [...rows.values()].filter((row) => due(row, now))
-        .sort((left, right) => rank(right) - rank(left) || compareEventsForClaim(left, right) ||
-          (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
-        .slice(0, limit).map(view);
+        .map(row => ({ row, rank: row.priority && matchesRanking(contextPrefix, row.priority)
+          ? row.priority.score * decayFactor(row, now, decay) : UNSCORED_RANK }))
+        .sort((left, right) => right.rank - left.rank || compareEventsForClaim(left.row, right.row) ||
+          (left.row.id < right.row.id ? -1 : left.row.id > right.row.id ? 1 : 0))
+        .slice(0, limit).map(({ row }) => view(row));
     },
     async recordScores(scores) {
       for (const { id, priority } of scores) {

@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { backgroundOutreachReceipt } from '../event-queue.js';
+import { scoreStamp } from './stamp.js';
 import { PRIORITY_FLOOR_OUTCOME, type EventPriority } from './types.js';
 import { arrive, memoryQueue, minutesAfter, minutesBefore, NOW } from './priority.testkit.js';
 
-const priority = (score: number): EventPriority => ({
-  score, contextHash: 'p0:test', reasons: ['policy_match'], policyVersion: 1, method: 'model', scoredAt: NOW,
-});
+const priority = (score: number): EventPriority => {
+  const entry: EventPriority = { score, reasons: ['policy_match'], policyVersion: 1, method: 'model', scoredAt: NOW };
+  return { ...entry, contextHash: scoreStamp('p0:test', entry) };
+};
 const decay = { targetMinutes: 120, halfLifeMinutes: 360 };
 
 describe('the queue window the scorer and the claim read', () => {

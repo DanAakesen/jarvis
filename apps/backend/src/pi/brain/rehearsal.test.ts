@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../../app.js';
 import { createPiAuth } from '../../auth/pi-credential.js';
 import { loadConfig } from '../../config.js';
@@ -15,11 +15,12 @@ import type { PiBrainRunResult } from '../gateway.js';
 import { createPiRoutes } from '../routes.js';
 import { createMemoryPiSituationStore, createPiSituationService } from '../situation.js';
 import { createSituationTools } from '../situation-tools.js';
+import { readEventRankingContext } from '../watch/store.js';
 import { createMemoryPiStore } from '../store.js';
 import { createPiTurnRegistry, type PiBrainRun } from '../turns.js';
 import { memoryActionReceipts, memoryConversations, memoryVault } from './brain.testkit.js';
 import { createBrainComms } from './comms.js';
-import { createRehearsalRunner, formatRehearsal, holdWhileRehearsing, parseRehearsalRequest, rehearse } from './rehearsal.js';
+import { createRehearsalRunner, formatRehearsal, holdWhileRehearsing, parseRehearsalRequest, rehearse, type RehearsalOptions } from './rehearsal.js';
 import { isLocalRequest } from './rehearsal-server.js';
 import { createBrainTools } from './tools.js';
 
@@ -82,6 +83,37 @@ describe('PI rehearsal', () => {
     expect(report.costDkk).toBeGreaterThan(0);
     expect(await proactive.spend.monthTotalOfKind(monthKey(at), 'scoring')).toBe(0);
     expect(await proactive.spend.monthTotalOfKind(monthKey(at), 'turn')).toBe(85);
+  });
+
+  it.each([false, true])('excludes disabled Notes-backed watches from scoring, evidence and output while keeping Calendar (look=%s)', async look => {
+    const live = createMemoryEventQueueStore();
+    const proactive = createMemoryProactiveStore(owner);
+    await proactive.settings.patch({ sources: { notes: false, calendar: true } });
+    const piStore = createMemoryPiStore(() => at);
+    await piStore.writeBrainSwitch(owner, true, at, AbortSignal.timeout(1_000));
+    const slots = createPiBackgroundSlotService({ queue: live, proactive, now: () => at });
+    await live.enqueue({ source: 'news', kind: 'watch.changed', dedupeKey: 'watch', summary: 'PRIVATE_WATCH', occurredAt: at,
+      detail: { watchId: 'PRIVATE_WATCH', evidenceSources: ['notes'], content: 'PRIVATE_WATCH' } }, at);
+    await live.enqueue({ source: 'calendar', kind: 'event.moved', dedupeKey: 'meeting', summary: 'Calendar change', occurredAt: at }, at);
+    const scorer = createFakeScorer({ answer: ({ inputs }) => ({ scores: inputs.map(({ ref }) => ({ ref, score: 80, reasons: ['time_critical'] })) }) });
+    const ranking = vi.fn();
+    const searchByPath = vi.fn();
+    const wake = vi.fn<NonNullable<RehearsalOptions['wake']>>(async input => ({
+      ok: true, text: '{}', outcome: 'ok', estimated: false, usage: { inputTokens: 100, cachedTokens: 0, outputTokens: 10 },
+      costDkk: 0.01, firstTextMs: 1, totalMs: 1, toolResults: [], run: { runId: input.runId, sent: [], actions: [], wrote: [], looked: [] },
+    }));
+    const report = await rehearse({
+      recorded: (await live.peekDue(at, 10)).map(event => ({ event, processedAt: null, outcome: null })),
+      at, look, owner, timeZone: 'Europe/Copenhagen', proactive, piStore, scorer, wake, policies: proactive.priorities,
+      rankingContext: async signal => readEventRankingContext((await proactive.settings.read()).sources.notes, { searchByPath }, { ranking }, signal),
+      slotStatus: () => slots.status(), outcomeStats: (since) => live.outcomeStats(since), wallClock: () => at,
+    });
+    expect(ranking).not.toHaveBeenCalled();
+    expect(searchByPath).not.toHaveBeenCalled();
+    expect(wake).toHaveBeenCalledOnce();
+    expect(report.wake?.body).toContain('Calendar change');
+    expect(JSON.stringify([scorer.calls, wake.mock.calls, report])).not.toContain('PRIVATE_WATCH');
+    expect(await live.peekDue(at, 10)).toHaveLength(2);
   });
 
   it('rehearses the scheduled look at a given time with the real look message, and writes no run row, turn or Chat message', async () => {

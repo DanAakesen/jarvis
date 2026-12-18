@@ -426,10 +426,11 @@ it('ignores conflicting stored rules and pre-cutover scores through outages, P0 
   await queue.recordScores([{ id, priority: old }]);
   let enabled = true;
   let mode = 'partial';
+  let visible = 'GitHub matters most. ';
   let tail = 'first';
   const searchByPath = vi.fn(async (_path: string, _limit: number, _signal: AbortSignal, offset?: number) => {
     if (offset) throw new Error('incomplete page');
-    const hit = { path: 'p0.md', heading: 'Projects', content: 'GitHub matters most. ' + 'Context '.repeat(400) + tail };
+    const hit = { path: 'p0.md', heading: 'Projects', content: visible + 'Context '.repeat(400) + tail };
     if (mode === 'partial') return Array.from({ length: P0_PATH_SEARCH_LIMIT }, () => hit);
     if (mode === 'missing') return [];
     return [hit];
@@ -451,8 +452,11 @@ it('ignores conflicting stored rules and pre-cutover scores through outages, P0 
   expect(scorer.calls[0]?.context).toContain('GitHub matters most');
   expect(await screen()).toMatchObject({ scoredByModel: 0 });
   tail = 'second';
+  expect(await screen()).toMatchObject({ scoredByModel: 0 });
+  expect(scorer.calls).toHaveLength(1);
+  visible = 'Calendar first. ';
   expect(await screen()).toMatchObject({ scoredByModel: 1 });
-  expect(scorer.calls[1]?.context).toBe(scorer.calls[0]?.context);
+  expect(scorer.calls[1]?.context).toContain('Calendar first');
   enabled = false;
   const queued = await queue.enqueue({ ...eventInput('notes', 'vault.priority_changed'),
     detail: { content: 'PRIVATE_QUEUED_P0' } }, NOW);
@@ -463,7 +467,7 @@ it('ignores conflicting stored rules and pre-cutover scores through outages, P0 
   expect(JSON.stringify(scorer.calls)).not.toContain('PRIVATE_QUEUED_P0');
   await queue.settle([{ id: queued.id, outcome: 'source disabled' }], NOW);
   enabled = true;
-  expect(await screen()).toMatchObject({ wake: 1, scoredByModel: 1 });
+  expect(await screen()).toMatchObject({ wake: 0, wait: 1, scoredByModel: 1 });
   expect(scorer.calls).toHaveLength(4);
   expect(JSON.stringify(scorer.calls)).not.toContain('LEGACY_ONLY');
 });
@@ -479,4 +483,19 @@ it('treats obsolete scores as unscored before limiting a backlog, including whil
   expect(result).toMatchObject({ deferred: SCREEN_WINDOW - MAX_SCORED_PER_SCREEN, closed: 0, scoredByModel: MAX_SCORED_PER_SCREEN });
   expect(result.ordered.map(e => e.id)).toContain(ids[0]);
   expect(result.ordered.every(e => e.priority?.contextHash?.startsWith('p0:'))).toBe(true);
+});
+
+it('rescans a low score from an older writer before cutting a 501-row window, even with a current prefix', async () => {
+  const { queue, screen } = setup();
+  const id = await arrive(queue, NOW, 'todos', 'item.changed');
+  const original = (await screen()).ordered[0]!.priority!;
+  // Older binaries update the score columns without touching priority_context.
+  await queue.recordScores([{ id, priority: { ...original, score: 1 } }]);
+  for (let i = 0; i < SCREEN_WINDOW; i++) {
+    const other = await arrive(queue, minutesBefore(i + 1), 'todos', 'item.changed');
+    await queue.recordScores([{ id: other, priority: original }]);
+  }
+  const result = await screen(NOW, 100, SCREEN_WINDOW);
+  expect(result.scoredByModel).toBe(1);
+  expect(result.ordered.find(row => row.id === id)?.priority?.score).toBe(original.score);
 });

@@ -373,20 +373,23 @@ describe('PI MCP server', () => {
     expect(recorded).toEqual([]);
   });
 
-  it('does not let a wake read a disabled source by naming its tool', async () => {
-    const calendar: JarvisTool = { ...probe, name: 'calendar_list_events', execution: { defaultEffect: 'read' } };
-    const { registry, tool, recorded } = setup([], { tools: [calendar] });
+  it.each([
+    ['calendar_list_events', 'calendar'], ['watch_list', 'notes'], ['watch_look', 'notes'],
+    ['watch_create', 'notes'], ['watch_update', 'notes'], ['watch_stop', 'notes'],
+  ] as const)('does not let a wake bypass a disabled source by naming %s', async (name, source) => {
+    const target: JarvisTool = { ...probe, name, execution: { defaultEffect: 'read' } };
+    const { registry, tool, recorded } = setup([], { tools: [target] });
     const grant = registry.open({
       ownerObjectId: config.auth.ownerObjectId, sessionId: '', messageId: '', signal: live(),
       brain: { runId: '00000000-0000-4000-8000-000000000002', sent: [], wrote: [], looked: [] },
       activation: {
         id: '00000000-0000-4000-8000-000000000002', type: 'event', source: 'timer', slotKey: null,
-        stateRevision: 0, stateHash: null, policyRevision: 'a'.repeat(64), staleSources: 0, disabledSources: ['calendar'],
+        stateRevision: 0, stateHash: null, policyRevision: 'a'.repeat(64), staleSources: 0, disabledSources: [source],
       },
     });
-    const result = await tool('call_tool', { turn: grant.turn, name: calendar.name, arguments: { text: 'hej' } });
+    const result = await tool('call_tool', { turn: grant.turn, name, arguments: { text: 'hej' } });
     expect(result.body).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('disabled') } });
-    expect(grant.results).toEqual([{ tool: calendar.name, outcome: 'refused' }]);
+    expect(grant.results).toEqual([{ tool: name, outcome: 'refused' }]);
     expect(recorded).toEqual([]);
   });
 
