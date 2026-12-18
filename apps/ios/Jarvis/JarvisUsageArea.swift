@@ -21,6 +21,11 @@ struct JarvisUsageArea: View {
         var id: String { rawValue }
     }
 
+    private struct MonthBoundaryKey: Equatable {
+        let account: ObjectIdentifier?
+        let tick: Int
+    }
+
     private struct LoadKey: Hashable {
         let period: JarvisUsagePeriod
         let token: Int
@@ -57,9 +62,9 @@ struct JarvisUsageArea: View {
 
     private var now: Date { fixedNow ?? Date() }
 
-    /// What the provider read depends on, including the UTC month the GitHub figures belong to.
+    /// Keep a read alive across midnight so the store can validate and recover a late response.
     private var providerLoadKey: String {
-        "\(tab.rawValue)-\(azurePeriod.rawValue)-\(azureGroupBy)-\(providerReloadToken)-\(JarvisGitHubUsage.monthKey(for: now))"
+        "\(tab.rawValue)-\(azurePeriod.rawValue)-\(azureGroupBy)-\(providerReloadToken)"
     }
 
     private var reportScope: String { period.reportScope(now: now) }
@@ -148,13 +153,16 @@ struct JarvisUsageArea: View {
         // The GitHub figures belong to a UTC month. While that tab is open, one sleep runs to the next month start
         // and then redraws and reads once (it keeps the wait after a failure); there is no periodic polling. A
         // fixed clock (fixtures) never sleeps.
-        .task(id: "\(tab == .github)-\(client != nil)-\(monthTick)") {
-            guard tab == .github, client != nil, fixedNow == nil else { return }
+        .task(id: MonthBoundaryKey(account: tab == .github ? client.map { ObjectIdentifier($0) } : nil, tick: monthTick)) {
+            guard tab == .github, let client, fixedNow == nil else { return }
             let boundary = JarvisGitHubUsage.nextMonthStart(after: Date())
             while Date() < boundary {
                 do { try await Task.sleep(for: .seconds(boundary.timeIntervalSinceNow + 1)) } catch { return }
             }
-            monthTick += 1
+            guard !Task.isCancelled else { return }
+            // An in-flight read owns recovery. Otherwise request this month without bypassing cooldown.
+            await providers.loadGitHub(client: client, force: false, now: Date())
+            if !Task.isCancelled { monthTick += 1 }
         }
         .onChange(of: client.map { ObjectIdentifier($0) }) { _, _ in
             // Another signed-in client: what was read for the last one is not shown, and the tab reads again.
