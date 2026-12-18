@@ -749,7 +749,7 @@ describe('the PI fallback of a Windows turn sees the originating screen and may 
     const origin = { clientId, ownerId: owner, surface: 'desktop' as const };
     const pair = [{ viewId: 'dup_1', title: 'Plan', front: true }, { viewId: 'dup_1', title: 'Plan', state: 'minimised' }];
     const snapshot = {
-      windows: [...(minimisedFirst ? pair.reverse() : pair), { viewId: 'weather_1', title: 'Weather' }],
+      windows: [...(minimisedFirst ? pair.reverse() : pair), { viewId: 'weather_1', title: 'Weather', front: true }],
       contextPanelOpen: false, device: { kind: 'desktop' }, view: { page: 'home', focusedViewId: 'dup_1' },
     } as never;
     broker.updateSnapshot(owner, tab.sessionId, snapshot, clientId);
@@ -764,8 +764,25 @@ describe('the PI fallback of a Windows turn sees the originating screen and may 
     expect(targets.some((target) => target.description?.includes('weather_1'))).toBe(true);
     const context = workspaceContext(snapshot);
     expect(context).toContain('[viewId=dup_1] (listed more than once; state and focus unknown, not a target)');
-    expect(context).not.toMatch(/dup_1\] \(focused\)/u);
+    expect(context).not.toContain('(focused)');
     broker.dispose();
+  });
+
+  it('only labels a listed open window with explicit focus in Factory context', async () => {
+    const { workspaceContext } = await import('./workspace-context.js');
+    const describeFocus = (focusedViewId?: string) => workspaceContext({
+      windows: [
+        { viewId: 'front_1', title: 'Weather', front: true },
+        { viewId: 'hidden_1', title: 'Plan', state: 'minimised' },
+        { viewId: 'open_1', title: 'Chart' },
+      ],
+      view: { page: 'home', ...(focusedViewId ? { focusedViewId } : {}) },
+      contextPanelOpen: true,
+    });
+    for (const focus of [undefined, 'missing_1', 'hidden_1']) {
+      expect(describeFocus(focus)).not.toContain('(focused)');
+    }
+    expect(describeFocus('open_1')).toContain('[viewId=open_1] (focused)');
   });
 
   it('escapes untrusted control labels and includes full Chat, Search, picker and selected-row guidance for Decision', async () => {

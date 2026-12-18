@@ -65,8 +65,8 @@ export function workspaceContext(snapshot?: WorkspaceSnapshot, devices?: string)
   const workspacesOpen = view?.workspacesOpen ?? view?.folioOpen;
   const ambiguous = ambiguousViewIds(snapshot);
   const unique = snapshot.windows.filter((window) => !ambiguous.has(window.viewId));
-  const focused = unique.find((window) => window.viewId === view?.focusedViewId) ??
-    unique.find((window) => window.front);
+  const facts = workspaceWindowFacts(snapshot);
+  const focused = unique.find((window) => facts.get(window.viewId)?.focused);
   const windows = [
     ...(focused ? [focused, ...unique.filter((window) => window !== focused)] : unique)
       .map((window) => `${quotedTitle(window.title)} [viewId=${window.viewId}]${window === focused ? ' (focused)' : ''}`),
