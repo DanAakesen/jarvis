@@ -61,6 +61,24 @@ const blockedWindowsActionTools = new Set([
   'browser_do',
   'browser_do_shared',
 ]);
+// Windows-scoped Voice turns without a validated origin: the scope header names the surface, never authority, so
+// implicit workspace commands (no explicit device) are refused on these turns instead of landing on any desktop.
+const unboundScopeTurns = new Map<string, string>();
+export const windowsUnboundTurn = new AsyncLocalStorage<{ readonly ownerId: string } | undefined>();
+export const windowsUnboundImplicitRefusalMessage =
+  'This Voice turn came from the Windows app, but the app could not be identified, so nothing was sent to any window. Ask Dan to reconnect the Windows app, or have him name a device explicitly.';
+export function markWindowsScopeUnbound(messageId: string, ownerId: string) {
+  unboundScopeTurns.set(messageId, ownerId);
+}
+export function isWindowsScopeUnboundForMessage(ownerId: string, messageId: string): boolean {
+  return unboundScopeTurns.get(messageId)?.toLowerCase() === ownerId.toLowerCase();
+}
+export function assertImplicitWindowsTargetAllowed(ownerId: string): void {
+  const unbound = windowsUnboundTurn.getStore();
+  if (unbound && unbound.ownerId.toLowerCase() === ownerId.toLowerCase()) {
+    throw new ToolRefusal(windowsUnboundImplicitRefusalMessage);
+  }
+}
 export const windowsTurn = new AsyncLocalStorage<WindowsTurnOrigin | undefined>();
 export const windowsActionsBlockedTurn = new AsyncLocalStorage<
   { readonly ownerId: string; readonly reason: string } | undefined
@@ -107,6 +125,7 @@ export function releaseWindowsTurn(messageId: string) {
   turns.delete(messageId);
   turnOwnerRequests.delete(messageId);
   blockedActionTurns.delete(messageId);
+  unboundScopeTurns.delete(messageId);
 }
 export function windowsOriginForMessage(ownerId: string, messageId: string) {
   if (blockedActionTurns.has(messageId)) return undefined;
@@ -132,6 +151,16 @@ export function sharedVoiceTab(origin: WindowsTurnOrigin | undefined) {
   if (!origin?.grant || !origin.tabId || origin.surface !== 'browser') return undefined;
   return { screenDescription: 'The owner shared the originating internal browser tab.',
     windowsTab: { id: origin.tabId, grant: origin.grant } };
+}
+/**
+ * The authenticated owner request a Windows turn acts under: the caller's own request, narrowed to the one shared internal
+ * browser tab when the origin names one. Never builds authority; it only wraps a request the caller already authenticated.
+ */
+export function windowsTurnRequest(request: FastifyRequest, origin: WindowsTurnOrigin): FastifyRequest {
+  const shared = sharedVoiceTab(origin);
+  return shared
+    ? Object.assign(Object.create(request) as FastifyRequest, { requireSharedScreenContext: true, sharedScreenContext: shared })
+    : request;
 }
 export function windowsPresentation(surface: WindowsSurface, tabShared = false): string {
   const sharedBrowser = surface === 'browser' && tabShared;

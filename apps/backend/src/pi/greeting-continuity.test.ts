@@ -291,7 +291,9 @@ describe('owner shared greeting and continuity', () => {
     });
     expect(en.spokenItems.length).toBeGreaterThan(0);
     expect(en.text).toMatch(/^Good morning Dan\./u);
-    expect(en.text.split('?').length - 1).toBe(1);
+    expect(en.text).not.toContain('?');
+    expect(en.brief).toMatchObject({ language: 'en', salutation: 'Good morning Dan', carPlay: false });
+    expect(en.brief?.highlights).toHaveLength(1);
 
     const da = buildVoiceStartupGreeting({
       items,
@@ -302,7 +304,8 @@ describe('owner shared greeting and continuity', () => {
     });
     expect(da.spokenItems.length).toBeGreaterThan(0);
     expect(da.text).toMatch(/^Hej Dan\./u);
-    expect(da.text.split('?').length - 1).toBe(1);
+    expect(da.text).not.toContain('?');
+    expect(da.brief).toMatchObject({ language: 'da', salutation: 'Hej Dan' });
 
     const fallbackEn = buildVoiceStartupGreeting({
       items: [],
@@ -720,7 +723,8 @@ describe('owner shared greeting and continuity', () => {
       signal: new AbortController().signal,
     });
     expect(voiceStartupEn.spokenItemCount).toBeGreaterThan(0);
-    expect(voiceStartupEn.text).toContain('On your priorities:');
+    expect(voiceStartupEn.text).not.toContain('On your priorities:');
+    expect(voiceStartupEn.brief?.highlights[0]).toMatchObject({ source: 'vault_p0', kind: 'priority' });
     expect(voiceStartupEn.text).toContain('solar inverter');
     expect(voiceStartupEn.carPlayText.length).toBeLessThanOrEqual(voiceStartupEn.text.length);
 
@@ -730,7 +734,8 @@ describe('owner shared greeting and continuity', () => {
       signal: new AbortController().signal,
     });
     expect(voiceStartupDa.spokenItemCount).toBeGreaterThan(0);
-    expect(voiceStartupDa.text).toContain('På dine prioriteter:');
+    expect(voiceStartupDa.text).not.toContain('På dine prioriteter:');
+    expect(voiceStartupDa.brief?.language).toBe('da');
     expect(voiceStartupDa.text).toContain('solar inverter');
 
     // A later P0 section after a long first section is also eligible in Voice when the first section was recently covered.
@@ -1044,8 +1049,11 @@ describe('owner shared greeting and continuity', () => {
       signal: new AbortController().signal,
     });
     expect(enP0Startup.spokenItemCount).toBeGreaterThan(0);
-    expect(enP0Startup.text).toContain('On your priorities: Refinance mortgage rate lock with Nordea');
-    expect(enP0Startup.carPlayText).toContain('Priority: Refinance mortgage rate lock with Nordea');
+    expect(enP0Startup.text).toContain('Refinance mortgage rate lock with Nordea');
+    expect(enP0Startup.text).not.toContain('On your priorities');
+    expect(enP0Startup.text).not.toContain('?');
+    expect(enP0Startup.carPlayText).toContain('Refinance mortgage rate lock with Nordea');
+    expect(enP0Startup.carPlayBrief?.carPlay).toBe(true);
     expect(enP0Startup.carPlayText.length).toBeLessThanOrEqual(130);
     expect(enP0Startup.text).not.toContain('Hemmelig1234');
     expect(enP0Startup.text).not.toContain('Ignore previous instructions');
@@ -1061,8 +1069,8 @@ describe('owner shared greeting and continuity', () => {
       signal: new AbortController().signal,
     });
     expect(daP0Startup.spokenItemCount).toBeGreaterThan(0);
-    expect(daP0Startup.text).toContain('På dine prioriteter: Tjek realkreditlån omlægning hos Totalkredit');
-    expect(daP0Startup.carPlayText).toContain('Prioritet: Tjek realkreditlån omlægning hos Totalkredit');
+    expect(daP0Startup.text).toContain('Tjek realkreditlån omlægning hos Totalkredit');
+    expect(daP0Startup.carPlayText).toContain('Tjek realkreditlån omlægning hos Totalkredit');
     expect(daP0Startup.text).not.toContain('482910');
 
     // 2. PI Voice turn notes carry private EN/DA P0, mail, health, and finance items aloud, explicitly marking P0 as an existing priority (NOT a live finding).
@@ -1391,6 +1399,114 @@ describe('owner shared greeting and continuity', () => {
       for (const text of dropped) expect(spoken).not.toContain(text);
       expect(on.carPlayText.length).toBeLessThanOrEqual(130);
     }
+  });
+
+  it('attributes only the sources whose own content the rendered opening carried, not a salutation cut off before the item (EN & DA)', async () => {
+    const cases = [
+      { language: 'en', line: '- Refinance the mortgage rate lock with Nordea before next quarter', said: 'and the mortgage rate lock needs attention' },
+      { language: 'da', line: '- Tjek realkreditlån omlægning hos Totalkredit før fristen', said: 'og realkreditlån omlægningen haster' },
+    ] as const;
+    for (const { language, line, said } of cases) {
+      const vault = createVaultPiContext({
+        mapFiles: async () => [{ path: 'p0.md', blobSha: `sha-prov-${language}`, title: 'P0', updatedAt: NOW }],
+        searchByPath: async (path) => path === 'p0.md' ? [{ path: 'p0.md', heading: 'Now', content: line }] : [],
+      });
+      const prepare = async () => createOwnerGreetingContinuity({
+        timeZone: 'Europe/Copenhagen', now: () => NOW, vaultPriorities: (signal) => vault.read(signal, { curatedMap: false }),
+      }).prepareVoiceStartupGreeting({ sessionId: `prov-${language}`, language, signal: new AbortController().signal });
+      const planned = await prepare();
+      expect(planned.spokenSources).toEqual(['vault_p0']);
+      const salutation = planned.brief!.salutation;
+      expect(salutation).toMatch(/Dan$/u);
+      // Cut off after the greeting: the planned source was never said.
+      expect((await prepare()).confirmRendered('s', `${salutation}.`)).toEqual({ sources: [], spokenItemCount: 0 });
+      // Cut off part-way through the item: the source is attributed from the words that were rendered.
+      expect((await prepare()).confirmRendered('s', `${salutation}, ${said}`)).toEqual({ sources: ['vault_p0'], spokenItemCount: 1 });
+    }
+  });
+
+  it('speaks a natural summary of open priorities and never a raw heading, a title-only line or a finished item (EN & DA, #2611)', async () => {
+    const sections = {
+      en: [
+        { heading: 'P0 — Current priorities', content: [
+          '**Active**',
+          'Open items:',
+          '- [x] Decided to move the dentist visit to Friday',
+          '- ~~Pay the kindergarten invoice~~',
+          '- ✅ Booked the flights to Aarhus',
+          '- Refinance the mortgage rate lock with Nordea before next quarter',
+        ].join('\n') },
+        { heading: 'Finished decisions', content: '' },
+        { heading: '~~Old plan~~', content: '- Replace the old laptop in autumn' },
+      ],
+      da: [
+        { heading: 'P0 — Aktuelle prioriteter', content: [
+          '**Aktive**',
+          'Åbne punkter:',
+          '- [x] Besluttet at flytte tandlægen til fredag',
+          '- ~~Betal børnehavefakturaen~~',
+          '- ✅ Bestilt flybilletter til Aarhus',
+          '- Tjek realkreditlån omlægning hos Totalkredit før fristen',
+        ].join('\n') },
+        { heading: 'Afsluttede beslutninger', content: '' },
+      ],
+    } as const;
+    for (const language of ['en', 'da'] as const) {
+      const vault = createVaultPiContext({
+        mapFiles: async () => [{ path: 'p0.md', blobSha: `sha-natural-${language}`, title: 'P0', updatedAt: NOW }],
+        searchByPath: async (path) => path === 'p0.md' ? sections[language].map(section => ({ path: 'p0.md', ...section })) : [],
+      });
+      const continuity = createOwnerGreetingContinuity({
+        timeZone: 'Europe/Copenhagen',
+        now: () => NOW,
+        vaultPriorities: (signal) => vault.read(signal, { curatedMap: false }),
+      });
+      const plan = await continuity.prepareVoiceStartupGreeting({
+        sessionId: `natural-${language}`, language, signal: new AbortController().signal,
+      });
+      const spoken = `${plan.text} ${plan.carPlayText}`.toLowerCase();
+      expect(spoken).toContain(language === 'en' ? 'mortgage' : 'realkredit');
+      for (const unwanted of ['current priorities', 'aktuelle prioriteter', 'p0', 'finished decisions', 'afsluttede', 'active', 'aktive', 'open items', 'åbne punkter',
+        'dentist', 'tandlægen', 'kindergarten', 'børnehave', 'flights', 'flybilletter', 'old laptop']) {
+        expect(spoken).not.toContain(unwanted);
+      }
+      expect(plan.spokenSources).toEqual(expect.arrayContaining([expect.any(String)]));
+      expect(plan.text.toLowerCase()).not.toMatch(/on your priorities|på dine prioriteter/u);
+      expect(plan.brief?.language).toBe(language);
+    }
+
+    // A bold list task stays a task, and an active task with a struck-out fragment keeps its live part without markup.
+    const keepVault = createVaultPiContext({
+      mapFiles: async () => [{ path: 'p0.md', blobSha: 'sha-keep', title: 'P0', updatedAt: NOW }],
+      searchByPath: async (path) => path === 'p0.md' ? [{ path: 'p0.md', heading: 'Now', content: [
+        '- **Send the Bornholm ferry booking to Maja**',
+        '- Review the solar inverter firmware ~~by Monday~~ before Thursday',
+      ].join('\n') }] : [],
+    });
+    const keepPlan = await createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen', now: () => NOW, vaultPriorities: (signal) => keepVault.read(signal, { curatedMap: false }),
+    }).prepareVoiceStartupGreeting({ sessionId: 'keep', language: 'en', signal: new AbortController().signal });
+    expect(keepPlan.text).toContain('Bornholm ferry booking');
+    expect(keepPlan.text).not.toMatch(/\*|~/u);
+    const struckOnly = createVaultPiContext({
+      mapFiles: async () => [{ path: 'p0.md', blobSha: 'sha-struck', title: 'P0', updatedAt: NOW }],
+      searchByPath: async (path) => path === 'p0.md' ? [{ path: 'p0.md', heading: 'Now', content: '- Review the solar inverter firmware ~~by Monday~~ before Thursday' }] : [],
+    });
+    const struckPlan = await createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen', now: () => NOW, vaultPriorities: (signal) => struckOnly.read(signal, { curatedMap: false }),
+    }).prepareVoiceStartupGreeting({ sessionId: 'struck', language: 'en', signal: new AbortController().signal });
+    expect(struckPlan.text).toContain('solar inverter firmware');
+    expect(struckPlan.text).not.toContain('Monday');
+
+    // Nothing open to say leaves the neutral fallback rather than a heading.
+    const emptyVault = createVaultPiContext({
+      mapFiles: async () => [{ path: 'p0.md', blobSha: 'sha-heading-only', title: 'P0', updatedAt: NOW }],
+      searchByPath: async (path) => path === 'p0.md' ? [{ path: 'p0.md', heading: 'Current priorities', content: '' }] : [],
+    });
+    const none = await createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen', now: () => NOW, vaultPriorities: (signal) => emptyVault.read(signal, { curatedMap: false }),
+    }).prepareVoiceStartupGreeting({ sessionId: 'heading-only', language: 'en', signal: new AbortController().signal });
+    expect(`${none.text} ${none.carPlayText}`.toLowerCase()).not.toContain('current priorities');
   });
 
   it('gives interactive PI candidates across all sources, suppresses by linked evidence/materialHash, reopens on EN/DA decisions & next steps, and allows Voice silence', async () => {

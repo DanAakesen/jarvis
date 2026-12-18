@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import type { FastifyRequest } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WorkspaceCommand, WorkspaceSnapshot } from '@jarvis/contracts';
 import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
+import { createPiVoiceTurns, type PiVoiceTurnLog } from '../voice/pi-voice.js';
 import { createBrowserAgent, createBrowserAgentModule } from './browser-agent.js';
 import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js';
 import { createConversationModule } from './conversation.js';
@@ -85,6 +87,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     readonly onWorkspaceCommand?: (cmd: WorkspaceCommand, ack: () => void, disconnect: () => void) => void;
     readonly onBrowserFrame?: (frame: Record<string, unknown>) => unknown;
     readonly onBrowserDecide?: () => Promise<Record<string, unknown>>;
+    readonly reflexClassifier?: ReflexClassifier;
   }) {
     const owner = baseConfig.auth.ownerObjectId;
     const piAuth = createPiAuth(baseConfig.auth.tenantId, 'C'.repeat(43));
@@ -115,7 +118,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       readRecentUserMessages: async () => [],
     } as unknown as ConversationStore;
 
-    const reflexClassifier: ReflexClassifier = createJevReflexClassifier(
+    const reflexClassifier: ReflexClassifier = options.reflexClassifier ?? createJevReflexClassifier(
       async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
       (async (_url: unknown, init?: RequestInit) => {
         decisionCalls += 1;
@@ -302,6 +305,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       lease,
       tabId,
       grant,
+      owner,
+      piToken: piAuth.dispatch.token,
       messages,
       auditRows,
       piInputs,
@@ -440,6 +445,339 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
     // 3. Wake refusal contract declared on controlWindowsTool.
     expect(controlWindowsTool.wakeRefusal?.()).toMatch(/authenticated interactive Windows conversation/u);
+  });
+
+  describe('Voice binding through PI MCP to the real Windows tools (#2611)', () => {
+    async function voiceHarness(
+      onDecision?: Parameters<typeof createHarness>[0]['onDecision'],
+      extra?: Pick<Parameters<typeof createHarness>[0], 'reflexClassifier' | 'onWorkspaceCommand'>,
+    ) {
+      const h = createHarness({
+        ...(onDecision ? { onDecision } : {}),
+        ...extra,
+        async *piStream() { yield 'unused'; },
+      });
+      // The request a Voice connection authenticated with: the real authentication hook ran on it.
+      let authenticated: FastifyRequest | undefined;
+      h.app.get('/voice-binding-test', async (request) => { authenticated = request; return { ok: true }; });
+      const res = await h.app.inject({ method: 'GET', url: '/voice-binding-test', headers: { authorization: 'Bearer a.b.c' } });
+      expect(res.statusCode).toBe(200);
+      expect(authenticated?.principal?.objectId).toBe(h.owner);
+      const callTool = async (name: string, messageId: string, payload: Record<string, unknown>) => {
+        const res = await h.app.inject({
+          method: 'POST',
+          url: `/tools/${name}`,
+          headers: { authorization: `Bearer ${h.piToken}`, 'content-type': 'application/json', 'x-jarvis-pi': 'turn', 'x-jarvis-message-id': messageId },
+          payload,
+        });
+        return res.json() as Record<string, unknown>;
+      };
+      const logs: PiVoiceTurnLog[] = [];
+      const runVoiceTurn = (turn: { messageId: string; withOwnerRequest: boolean }, body: (windowsScreen: string | undefined) => Promise<void>) => {
+        const origin = h.app.workspaceCommands.resolveWindowsOrigin(h.owner, { sessionId: h.conn.sessionId, surface: 'desktop' });
+        expect(origin).toBeDefined();
+        const windowsScreen = h.app.workspaceCommands.windowsScreen(origin);
+        const turns = createPiVoiceTurns({
+          agent: {
+            async *stream() {
+              await body(windowsScreen);
+              yield 'Done.';
+            },
+          },
+          signal: new AbortController().signal,
+          speak: () => {},
+          busy: () => {},
+          log: (entry) => { logs.push(entry); },
+        });
+        return turns.run({
+          text: 'voice request', messageId: turn.messageId, sessionId: '101', startedAt: performance.now(),
+          windowsOrigin: origin!,
+          ...(windowsScreen ? { windowsScreen } : {}),
+          ...(turn.withOwnerRequest ? { windowsOwnerRequest: authenticated! } : {}),
+        });
+      };
+      const runUnboundTurn = (messageId: string, body: () => Promise<void>) => createPiVoiceTurns({
+        agent: { async *stream() { await body(); yield 'Done.'; } },
+        signal: new AbortController().signal,
+        speak: () => {},
+        busy: () => {},
+        log: () => {},
+      }).run({
+        text: 'voice request', messageId, sessionId: '101', startedAt: performance.now(),
+        windowsScopeUnbound: { ownerId: h.owner },
+      });
+      return { h, callTool, logs, runVoiceTurn, runUnboundTurn };
+    }
+
+    it('refuses an implicit workspace command on a Windows-scoped Voice turn with no validated origin, but still honours an explicit device', async () => {
+      const { h, callTool, runUnboundTurn } = await voiceHarness();
+      h.publishV2Snapshot({
+        windows: [{ viewId: 'forecast-2', title: 'Hourly', state: 'open', front: true }],
+        view: { page: 'home', focusedViewId: 'forecast-2' },
+      } as unknown as Partial<WorkspaceSnapshot>);
+      const results: Array<Record<string, unknown>> = [];
+      await runUnboundTurn('910201', async () => {
+        results.push(await callTool('workspace_command', '910201', { commandId: 'implicit-close', operation: 'close', viewId: 'forecast-2' }));
+        results.push(await callTool('workspace_command', '910201', { commandId: 'explicit-active', operation: 'close', viewId: 'forecast-2', target: 'active' }));
+        results.push(await callTool('workspace_command', '910201', { commandId: 'implicit-home', operation: 'navigate', page: 'home' }));
+        results.push(await callTool('workspace_command', '910201', { commandId: 'explicit-desktop', operation: 'close', viewId: 'forecast-2', target: 'desktop' }));
+      });
+      expect(results.map((r) => r.outcome)).toEqual(['refused', 'refused', 'refused', 'ok']);
+      expect(JSON.stringify(results[0])).toMatch(/could not be identified/u);
+      expect(h.workspaceDispatches).toEqual([expect.objectContaining({ commandId: 'explicit-desktop', operation: 'close' })]);
+    });
+
+    it('lets PI control Windows once with the authenticated Voice request, refuses without it, and revokes the binding when the turn ends', async () => {
+      const { h, callTool, logs, runVoiceTurn } = await voiceHarness((body) =>
+        new Response(JSON.stringify(makeDecisionResponse(body, {
+          target: choice('main_agent', 0.99),
+          win_app_route: choice('control', 0.99),
+          win_app_control_target: choice('t_0', 0.99),
+          win_app_control_action: choice('enable', 0.99),
+        })), { status: 200, headers: { 'content-type': 'application/json' } }));
+      h.publishV2Snapshot();
+      const results: Array<Record<string, unknown>> = [];
+
+      const bound = await runVoiceTurn({ messageId: '910001', withOwnerRequest: true }, async () => {
+        results.push(await callTool('control_windows', '910001', { request: 'Turn on Focus mode' }));
+        results.push(await callTool('control_windows', '910001', { request: 'Turn on Focus mode' }));
+      });
+      expect(bound.outcome).toBe('ok');
+      expect(results[0]).toMatchObject({ tool: 'control_windows', outcome: 'ok', result: { ok: true, status: 'completed', dispatched: true } });
+      expect(results[1]).toMatchObject({ outcome: 'ok', result: { dispatched: false, alreadyExecuted: true } });
+      expect(h.workspaceDispatches).toEqual([expect.objectContaining({ operation: 'control', ref: 'sw_focus', action: 'enable' })]);
+      expect(h.getDecisionCalls()).toBe(1);
+      expect(logs.at(-1)).toMatchObject({ windowsBinding: 'authenticated' });
+
+      // After the turn the binding is gone: the same message id cannot act again, and nothing new is dispatched or classified.
+      const afterTurn = await callTool('control_windows', '910001', { request: 'Turn on Focus mode' });
+      expect(afterTurn).toMatchObject({ outcome: 'refused' });
+      expect(h.workspaceDispatches).toHaveLength(1);
+      expect(h.getDecisionCalls()).toBe(1);
+
+      // An origin without the authenticated request never becomes authority.
+      let originOnly: Record<string, unknown> | undefined;
+      await runVoiceTurn({ messageId: '910002', withOwnerRequest: false }, async () => {
+        originOnly = await callTool('control_windows', '910002', { request: 'Turn on Focus mode' });
+      });
+      expect(originOnly).toMatchObject({ outcome: 'refused', result: { refused: expect.stringMatching(/authenticated connected Windows session/u) } });
+      expect(logs.at(-1)).toMatchObject({ windowsBinding: 'origin_only' });
+      expect(h.workspaceDispatches).toHaveLength(1);
+      expect(h.getDecisionCalls()).toBe(1);
+    });
+
+    it('closes exactly the focused visual with workspace_command, leaving the Voice history untouched, and does not infer an unlisted visual is closed', async () => {
+      const { h, callTool, runVoiceTurn } = await voiceHarness();
+      h.publishV2Snapshot({
+        windows: [
+          { viewId: 'weather-1', title: 'Weather', state: 'open' },
+          { viewId: 'workspace-1', title: 'Workspace', state: 'open' },
+        ],
+        view: { page: 'home', focusedViewId: 'weather-1' },
+      } as Partial<WorkspaceSnapshot>);
+      let screen: string | undefined;
+      let closed: Record<string, unknown> | undefined;
+      await runVoiceTurn({ messageId: '910003', withOwnerRequest: true }, async (windowsScreen) => {
+        screen = windowsScreen;
+        closed = await callTool('workspace_command', '910003', { commandId: 'close-focused-1', operation: 'close', viewId: 'weather-1' });
+      });
+      expect(screen).toContain('weather-1');
+      expect(screen).toContain('workspace-1');
+      expect(closed).toMatchObject({ outcome: 'ok', result: { applied: true, operation: 'close' } });
+      expect(h.workspaceDispatches).toEqual([expect.objectContaining({ operation: 'close', viewId: 'weather-1' })]);
+      expect(h.messages).toHaveLength(0);
+    });
+
+    // The window targets carry what the app reports now, so a contextual "close it" is resolvable (#2611).
+    describe.each([
+      { name: 'legacy', v2: false },
+      { name: 'v2', v2: true },
+    ] as const)('live window state in the Decision payload ($name Windows context)', ({ v2, name }) => {
+      const windows = [
+        { viewId: 'chart-1', title: 'Weather', state: 'open', front: true },
+        { viewId: 'chart-2', title: 'Weather', state: 'open', front: true },
+      ];
+      const publish = (h: Awaited<ReturnType<typeof voiceHarness>>['h'], focusedViewId: string | undefined, list: readonly Record<string, unknown>[] = windows) => {
+        h.publishV2Snapshot({
+          windows: list,
+          view: { page: 'home', ...(focusedViewId ? { focusedViewId } : {}) },
+          ...(v2 ? {} : { controlContext: undefined }),
+        } as unknown as Partial<WorkspaceSnapshot>);
+      };
+      const runTurn = async (
+        harness: Awaited<ReturnType<typeof voiceHarness>>,
+        bodies: string[],
+        messageId: string,
+      ) => {
+        await harness.runVoiceTurn({ messageId, withOwnerRequest: true }, async () => {
+          await harness.callTool('control_windows', messageId, { request: 'Please close it again' });
+        });
+        return bodies.at(-1)!;
+      };
+      const harnessWith = async (bodies: string[]) => voiceHarness((body) => {
+        bodies.push(JSON.stringify(body));
+        return new Response(JSON.stringify(makeDecisionResponse(body, {})), { status: 200, headers: { 'content-type': 'application/json' } });
+      });
+
+      it(`sends a different Decision payload when only the focused window changes, with no command ids (${name})`, async () => {
+        const bodies: string[] = [];
+        const harness = await harnessWith(bodies);
+        publish(harness.h, 'chart-1');
+        const first = await runTurn(harness, bodies, v2 ? '910101' : '910111');
+        publish(harness.h, 'chart-2');
+        const second = await runTurn(harness, bodies, v2 ? '910102' : '910112');
+
+        expect(bodies).toHaveLength(2);
+        expect(first).not.toBe(second);
+        const described = (payload: string, viewId: string) =>
+          [...payload.matchAll(/close the Jarvis workspace window[^"\\]*?\\"Weather\\" \(([a-z0-9-]+)\) \(the app reports it now: ([^)]*)\)/gu)]
+            .filter((m) => m[1] === viewId).map((m) => m[2]);
+        expect(described(first, 'chart-1')).toEqual(['open focused front']);
+        expect(described(first, 'chart-2')).toEqual(['open front']);
+        expect(described(second, 'chart-1')).toEqual(['open front']);
+        expect(described(second, 'chart-2')).toEqual(['open focused front']);
+        for (const payload of [first, second]) {
+          expect(payload).not.toMatch(/commandId|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/u);
+        }
+        expect(harness.h.workspaceDispatches).toHaveLength(0);
+      });
+
+      it(`never marks a stale, unlisted or minimised focus as focused (${name})`, async () => {
+        const bodies: string[] = [];
+        const harness = await harnessWith(bodies);
+        publish(harness.h, 'gone-9');
+        const stale = await runTurn(harness, bodies, v2 ? '910103' : '910113');
+        publish(harness.h, 'chart-1', [
+          { viewId: 'chart-1', title: 'Weather', state: 'minimised', front: true },
+          { viewId: 'chart-2', title: 'Weather', state: 'open', front: false },
+        ]);
+        const minimised = await runTurn(harness, bodies, v2 ? '910104' : '910114');
+
+        expect(stale).toContain('the app reports it now: open front');
+        expect(stale).not.toContain('now: open focused');
+        expect(minimised).toContain('the app reports it now: minimised');
+        expect(minimised).toContain('the app reports it now: open)');
+        expect(minimised).not.toMatch(/now: (open|minimised) focused|now: minimised front/u);
+      });
+    });
+
+    it('carries the live window state to Decision for a Chat turn through PI', async () => {
+      const bodies: string[] = [];
+      const h = createHarness({
+        onDecision: (body) => {
+          bodies.push(JSON.stringify(body));
+          return new Response(JSON.stringify(makeDecisionResponse(body, {})), { status: 200, headers: { 'content-type': 'application/json' } });
+        },
+        async *piStream(input, { callTool }) {
+          await callTool('control_windows', { request: input.text });
+          yield 'Handled.';
+        },
+      });
+      const run = async (focusedViewId: string, messageText: string) => {
+        h.publishV2Snapshot({
+          windows: [
+            { viewId: 'chart-1', title: 'Weather', state: 'open', front: true },
+            { viewId: 'chart-2', title: 'Weather', state: 'open', front: true },
+          ],
+          view: { page: 'home', focusedViewId },
+        } as unknown as Partial<WorkspaceSnapshot>);
+        expect((await h.sendChat(messageText)).statusCode).toBe(200);
+      };
+      await run('chart-1', 'Please close it again');
+      await run('chart-2', 'Please close it again!');
+      expect(bodies).toHaveLength(2);
+      expect(bodies[0]).not.toBe(bodies[1]);
+      expect(bodies[0]).toMatch(/\(chart-1\) \(the app reports it now: open focused front\)/u);
+      expect(bodies[1]).toMatch(/\(chart-2\) \(the app reports it now: open focused front\)/u);
+    });
+
+    // A refused, failed or lost acknowledgement of a frame that was sent is never reported as "nothing happened" (#2611).
+    describe.each([
+      { id: '910010', name: 'the app refuses the command', variant: 'refused', outcome: 'error', dispatchState: 'sent_refused', dispatched: true },
+      { id: '910020', name: 'the app answers with a failure', variant: 'failed', outcome: 'error', dispatchState: 'sent_refused', dispatched: true },
+      { id: '910030', name: 'the app disconnects before it answers', variant: 'disconnect', outcome: 'error', dispatchState: 'uncertain', dispatched: true },
+    ] as const)('when $name', ({ id, variant, dispatchState, dispatched }) => {
+      it('reports the delivery state through PI MCP, says it was not done, forbids a retry and never sends a second frame', async () => {
+        const harness: { current?: Awaited<ReturnType<typeof voiceHarness>> } = {};
+        const targetsSeen: string[] = [];
+        const reflexClassifier: ReflexClassifier = {
+          classify: async (_text, targets) => {
+            targetsSeen.push(...targets.map((t) => t.choice));
+            const nav = targets.find((t) => t.choice.startsWith('workspace_'));
+            return nav
+              ? { addressed: true, intent: 'action', target: nav, confidence: 0.99, needsConfirmation: false, completeCommand: true, wholeRequest: true, choice: nav.choice }
+              : null;
+          },
+        };
+        harness.current = await voiceHarness(undefined, {
+          reflexClassifier,
+          onWorkspaceCommand: (cmd, _ack, disconnect) => {
+            const h = harness.current!.h;
+            if (variant === 'disconnect') { disconnect(); return; }
+            h.app.workspaceCommands.acknowledge(
+              h.owner, h.conn.sessionId, cmd.commandId, false,
+              variant === 'refused' ? 'Target unavailable' : undefined,
+              variant === 'refused' ? 'refused' : 'error',
+            );
+          },
+        });
+        const { h, callTool, runVoiceTurn } = harness.current;
+        expect(h.app.workspaceCommands.updateSnapshot(h.owner, h.conn.sessionId, {
+          device: { kind: 'desktop' }, view: { page: 'settings' }, windows: [], contextPanelOpen: false,
+        } as WorkspaceSnapshot, h.lease)).toBe(true);
+
+        const results: Array<Record<string, unknown>> = [];
+        await runVoiceTurn({ messageId: id, withOwnerRequest: true }, async () => {
+          results.push(await callTool('control_windows', id, { request: 'Go to Home' }));
+          results.push(await callTool('control_windows', id, { request: 'Go to Home' }));
+          results.push(await callTool('control_windows', id, { request: 'Open Notes instead' }));
+        });
+
+        expect(targetsSeen.some((choice) => choice.startsWith('workspace_'))).toBe(true);
+        expect(h.workspaceDispatches).toHaveLength(1);
+        const first = results[0]!;
+        const inner = first.result as Record<string, unknown>;
+        if (variant === 'refused') {
+          expect(first.outcome).toBe('ok');
+          expect(inner).toMatchObject({ ok: false, status: 'refused', dispatched, dispatchState, doNotRetry: true });
+          expect(String(inner.note)).toMatch(/was not done/u);
+          expect(String(inner.note)).not.toMatch(/already did/iu);
+        } else {
+          expect(first.outcome).toBe('error');
+          expect(inner).toMatchObject({ dispatched, dispatchState });
+          expect(String(first.confirmation)).not.toMatch(/^(Done|Reflex already)/u);
+          expect(inner.outcomeUnknown === true).toBe(variant === 'disconnect');
+        }
+        // The same request and a different one on the same turn are both answered from the ledger, never sent again.
+        expect(results[1]).toMatchObject({ result: { dispatched: false, alreadyExecuted: true, doNotRetry: true } });
+        expect(results[2]).toMatchObject({ result: { dispatched: false, alreadyExecuted: true, doNotRetry: true } });
+      });
+    });
+
+    it('keeps an unsent command distinct: nothing connected means dispatched false and no do-not-retry', async () => {
+      const reflexClassifier: ReflexClassifier = {
+        classify: async (_text, targets) => {
+          const nav = targets.find((t) => t.choice.startsWith('workspace_'));
+          return nav
+            ? { addressed: true, intent: 'action', target: nav, confidence: 0.99, needsConfirmation: false, completeCommand: true, wholeRequest: true, choice: nav.choice }
+            : null;
+        },
+      };
+      const { h, callTool, runVoiceTurn } = await voiceHarness(undefined, { reflexClassifier });
+      h.app.workspaceCommands.updateSnapshot(h.owner, h.conn.sessionId, {
+        device: { kind: 'desktop' }, view: { page: 'settings' }, windows: [], contextPanelOpen: false,
+      } as WorkspaceSnapshot, h.lease);
+      let result: Record<string, unknown> | undefined;
+      await runVoiceTurn({ messageId: '910011', withOwnerRequest: true }, async () => {
+        // The app goes away after the turn was bound but before PI acts.
+        h.conn.close();
+        result = await callTool('control_windows', '910011', { request: 'Go to Home' });
+      });
+      expect(h.workspaceDispatches).toHaveLength(0);
+      const inner = (result?.result ?? result) as Record<string, unknown>;
+      expect(inner).toMatchObject({ ok: false, dispatched: false });
+      expect(inner).not.toHaveProperty('doNotRetry');
+    });
   });
 
   it('rejects stale/mismatched shared-browser grant on control_windows and keeps ordinary /steer at 0 Decision calls', async () => {

@@ -41,7 +41,7 @@ and when this file no longer matches the registry.
 | # | Tool | Schema tokens | Sent by find_tools | Definition tokens |
 | ---: | --- | ---: | ---: | ---: |
 | 1 | `show_in_chat` | 13075 | 3735 | 13389 |
-| 2 | `workspace_command` | 12642 | 3466 | 13655 |
+| 2 | `workspace_command` | 12642 | 3466 | 13671 |
 | 3 | `owner_reminders` | 1305 | 1305 | 1500 |
 | 4 | `set_theme` | 941 | 941 | 1020 |
 | 5 | `health_food_review` | 891 | 891 | 1218 |

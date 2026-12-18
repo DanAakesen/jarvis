@@ -120,6 +120,30 @@ export class ToolFailure extends Error {
   }
 }
 
+/** Whether a command frame reached a client before a refusal or failure; carried by typed errors, never inferred from text. */
+export type DispatchState = 'not_sent' | 'sent_refused' | 'uncertain';
+
+const DISPATCH_STATES: ReadonlySet<string> = new Set<DispatchState>(['not_sent', 'sent_refused', 'uncertain']);
+
+/**
+ * The delivery state a typed refusal or failure carries, as fields for the tool result so a caller can tell a command that
+ * never left the backend from one a client declined or left unacknowledged. An untyped error has none.
+ */
+export function dispatchFieldsOf(error: unknown): {
+  readonly dispatched: boolean;
+  readonly dispatchState: DispatchState;
+  readonly dispatchReason?: string;
+} | undefined {
+  if (typeof error !== 'object' || error === null) return undefined;
+  const { dispatchState, dispatchReason } = error as { dispatchState?: unknown; dispatchReason?: unknown };
+  if (typeof dispatchState !== 'string' || !DISPATCH_STATES.has(dispatchState)) return undefined;
+  return {
+    dispatched: dispatchState !== 'not_sent',
+    dispatchState: dispatchState as DispatchState,
+    ...(typeof dispatchReason === 'string' && /^[a-z_]{1,40}$/u.test(dispatchReason) ? { dispatchReason } : {}),
+  };
+}
+
 export interface RegisteredTool extends JarvisTool {
   readonly moduleId: string;
 }

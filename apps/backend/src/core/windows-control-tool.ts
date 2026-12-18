@@ -1,4 +1,5 @@
-import { ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
+import { dispatchFieldsOf, ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
+import { WorkspaceDispatchError, type WindowsV2DispatchReason } from './workspace-commands.js';
 import type { ToolCallOutcome } from './tool-calls.js';
 import { runWindowsChatControl, type WindowsCommandTerminalStatus } from './reflex.js';
 import { blockWindowsActionsForTurn, windowsOwnerRequestForMessage, windowsTurn } from './windows-origin.js';
@@ -101,6 +102,14 @@ export const controlWindowsTool: RegisteredTool = {
       : undefined;
     const ownerRequest = messageId ? windowsOwnerRequestForMessage(request.server.ownerObjectId, messageId) : undefined;
     if (request.jarvisPi !== 'turn' || !origin || !messageId || !ownerRequest || origin.ownerId !== request.server.ownerObjectId) {
+      // Which binding piece was missing, never content: a refusal here is otherwise indistinguishable from a wrong surface.
+      request.log.warn({
+        piTurn: request.jarvisPi === 'turn',
+        originBound: Boolean(origin),
+        messageIdValid: Boolean(messageId),
+        ownerRequestBound: Boolean(ownerRequest),
+        ownerMatches: origin ? origin.ownerId === request.server.ownerObjectId : false,
+      }, 'windows.control_refused');
       throw new ToolRefusal(
         'Windows control is only available on an authenticated connected Windows session. Nothing was changed.',
       );
@@ -151,12 +160,14 @@ export const controlWindowsTool: RegisteredTool = {
       const normalized = normalizeWindowsTerminalStatus(prior.terminalStatus, prior.outcome, prior.result);
       if (!replayed.sameRequest) {
         const priorSummary = prior.reply ?? prior.note;
+        const priorDelivery = dispatchFieldsOf(prior.result);
         return {
           ok: false,
           status: 'refused',
           reason: 'different_request_same_turn',
           tool: prior.tool,
           dispatched: false,
+          ...(priorDelivery?.dispatched ? { doNotRetry: true, previousDispatchState: priorDelivery.dispatchState } : {}),
           alreadyExecuted: true,
           replayed: false,
           previousStatus: normalized.status,
@@ -180,11 +191,13 @@ export const controlWindowsTool: RegisteredTool = {
       }
       const isCompleted = normalized.status === 'completed';
       const isUnverified = normalized.status === 'unverified';
+      const priorDelivery = dispatchFieldsOf(prior.result);
       return {
         ok: isCompleted,
         status: normalized.status,
         ...(normalized.reason ? { reason: normalized.reason } : {}),
         ...(isUnverified ? { outcomeUnknown: true, uncertainEffect: true, doNotRetry: true } : {}),
+        ...(priorDelivery?.dispatched ? { doNotRetry: true, previousDispatchState: priorDelivery.dispatchState } : {}),
         tool: prior.tool,
         dispatched: false,
         alreadyExecuted: true,
@@ -240,18 +253,30 @@ export const controlWindowsTool: RegisteredTool = {
       };
     }
     if (action.outcome === 'refused') {
+      // Whether the command reached the app comes from the broker's typed delivery state, never from the outer outcome.
+      const delivery = dispatchFieldsOf(action.result);
       return {
         ok: false,
         status: normalized.status,
         ...(normalized.reason ? { reason: normalized.reason } : {}),
         tool: action.tool,
-        dispatched: isObject(action.result) && action.result.dispatched === true,
+        dispatched: delivery?.dispatched ?? (isObject(action.result) && action.result.dispatched === true),
+        ...(delivery ? { dispatchState: delivery.dispatchState } : {}),
+        ...(delivery?.dispatched ? { doNotRetry: true } : {}),
         message: outcome.reply ?? action.reply ?? action.note,
         note: action.note,
         result: action.result,
       };
     }
     const failureReason = (outcome.reply ?? action.reply ?? action.note ?? 'The Windows control action failed.').slice(0, 480);
+    const delivery = dispatchFieldsOf(action.result);
+    if (delivery) {
+      throw new WorkspaceDispatchError(
+        delivery.dispatchState,
+        (delivery.dispatchReason ?? 'client_error') as WindowsV2DispatchReason,
+        failureReason,
+      );
+    }
     throw new ToolFailure(
       failureReason,
       normalized.status === 'unverified' ? { outcomeUnknown: true } : {},

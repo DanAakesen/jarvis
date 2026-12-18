@@ -25,7 +25,7 @@ import {
 } from './settings.js';
 import { isVoiceSettingsScope, uiNavigationCancelReasons, type UiNavigationCancelReason } from '@jarvis/contracts';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
-import type { OwnerGreetingContinuity } from '../pi/greeting-continuity.js';
+import type { OwnerGreetingContinuity, SpokenGreetingBrief } from '../pi/greeting-continuity.js';
 import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
 import {
   rememberFastPathAnswer,
@@ -48,6 +48,7 @@ import {
   MAI_TRANSCRIPTION_SCOPE,
   parseVoiceEvent,
   RealtimeUsageTracker,
+  type RealtimeStartupGreetingNote,
   settleVoiceSessionCreation,
   validPcm24Base64,
   VOICE_SAMPLE_RATE,
@@ -138,6 +139,8 @@ interface ActiveToolBatch {
 interface VoiceHistoryEntry {
   readonly id: string;
   readonly role: 'dan' | 'jarvis';
+  /** The owner utterance this reply answers, so a late owner transcript is ordered before it. */
+  readonly answersId?: string;
   text: string;
 }
 
@@ -152,7 +155,12 @@ interface OutputGroup {
   lastDeltaAt: number;
   readonly answers?: InputGroup;
   messageId?: string;
-  persistedTextLength: number;
+  /** The latest text a write was requested for, so an unchanged text is not written again. */
+  requestedText: string;
+  /** The text the store holds for this group. */
+  storedText?: string;
+  /** The tail of this group's write chain: writes of one group run in request order and always store the latest text. */
+  persisting?: Promise<void>;
   lastPersistedAt: number;
   completed: boolean;
   hasAudio: boolean;
@@ -449,7 +457,7 @@ function registerVoiceRoute(
     const termination = new VoiceTerminationStateMachine();
     let terminalTeardownStarted = false;
 
-    const recordVoiceHistory = (role: 'dan' | 'jarvis', id: string, text: string) => {
+    const recordVoiceHistory = (role: 'dan' | 'jarvis', id: string, text: string, answersId?: string) => {
       const trimmed = text.trim();
       if (!trimmed) return;
       const existing = voiceHistory.find(entry => entry.id === id && entry.role === role);
@@ -457,7 +465,10 @@ function registerVoiceRoute(
         existing.text = trimmed;
         return;
       }
-      voiceHistory.push({ id, role, text: trimmed });
+      const entry: VoiceHistoryEntry = { id, role, text: trimmed, ...(answersId ? { answersId } : {}) };
+      const answeredAt = role === 'dan' ? voiceHistory.findIndex(other => other.answersId === id) : -1;
+      if (answeredAt >= 0) voiceHistory.splice(answeredAt, 0, entry);
+      else voiceHistory.push(entry);
       while (voiceHistory.length > MAX_VOICE_HISTORY_ENTRIES) voiceHistory.shift();
     };
 
@@ -615,6 +626,9 @@ function registerVoiceRoute(
       return checked;
     };
 
+    // What Realtime may truthfully say about its own opening line; set once the greeting has rendered.
+    let startupGreetingNote: RealtimeStartupGreetingNote | undefined;
+
     const syncRealtimeSessionConfig = (force = false): void => {
       if (!sessionCreated || controller.signal.aborted || !termination.isActive) return;
       const windowsControlAvailable = Boolean(windowsOrigin);
@@ -636,7 +650,10 @@ function registerVoiceRoute(
       const proactiveRevision = proactiveText
         ? createHash('sha256').update(proactiveText).digest('hex').slice(0, 16)
         : 'none';
-      const key = `${carPlay ? 'carplay' : 'std'}:${windowsControlAvailable ? 'win' : 'nowin'}:${uiCapKey}:${proactiveRevision}`;
+      const greetingKey = startupGreetingNote
+        ? `${startupGreetingNote.completed ? 'done' : 'cut'}:${startupGreetingNote.sources.join(',')}`
+        : 'nogreet';
+      const key = `${carPlay ? 'carplay' : 'std'}:${windowsControlAvailable ? 'win' : 'nowin'}:${uiCapKey}:${proactiveRevision}:${greetingKey}`;
       if (!force && key === lastSessionConfigKey) return;
       lastSessionConfigKey = key;
       const options = {
@@ -647,6 +664,7 @@ function registerVoiceRoute(
         ...(uiNavigationCapabilities ? { uiNavigationCapabilities } : {}),
         voiceSettings: toRealtimeVoiceSettings(resolvedVoiceSettings.effective),
         ...(proactiveText ? { proactiveContext: proactiveText } : {}),
+        ...(startupGreetingNote ? { startupGreeting: startupGreetingNote } : {}),
       };
       if (!initialSessionUpdateSent) {
         initialSessionUpdateSent = true;
@@ -843,7 +861,7 @@ function registerVoiceRoute(
       if (activeOutput === group) activeOutput = undefined;
       if (terminal === 'completed' && group.answers) group.answers.answered = true;
       if (terminal === 'completed' && group.text.trim()) {
-        recordVoiceHistory('jarvis', group.id, group.text);
+        recordVoiceHistory('jarvis', group.id, group.text, group.answers?.id);
       }
       refreshActivity('response_completed');
       if (termination.isActive && !controller.signal.aborted) {
@@ -869,41 +887,60 @@ function registerVoiceRoute(
       if (termination.isActive && !controller.signal.aborted) statusAnnouncer?.flush();
     };
 
+    // Every output write in flight, so session end stores them before it closes the session.
+    const pendingOutputWrites = new Set<Promise<void>>();
+
     const persistOutput = (group: OutputGroup): Promise<void> => {
-      const text = group.text;
-      if (!text.trim() || group.persistedTextLength === text.length) return persistenceQueue;
-      group.persistedTextLength = text.length;
-      return settleOwnerTurnBefore(group).then(() => serializePersistence(async () => {
-        if (!sessionId) throw new Error('Voice session was not created');
-        if (group.messageId && store.updateMessage) {
-          const updated = await store.updateMessage({
-            messageId: group.messageId,
-            sessionId,
-            role: 'jarvis',
-            text,
-          });
-          if (!updated) throw new Error('Voice transcript was not updated');
-        } else {
-          if (persistedOutputGroups >= MAX_TRANSCRIPTS_PER_SESSION) {
-            throw new Error('Voice transcript limit reached');
+      if (!group.text.trim() || group.requestedText === group.text) return group.persisting ?? Promise.resolve();
+      group.requestedText = group.text;
+      const write = (group.persisting ?? Promise.resolve())
+        .then(() => settleOwnerTurnBefore(group))
+        .then(() => serializePersistence(async () => {
+          // Read at write time: a write queued behind an older one stores the newest text and never reverts it.
+          const text = group.text;
+          if (group.storedText === text) return;
+          if (!sessionId) throw new Error('Voice session was not created');
+          if (group.messageId && store.updateMessage) {
+            const updated = await store.updateMessage({
+              messageId: group.messageId,
+              sessionId,
+              role: 'jarvis',
+              text,
+            });
+            if (!updated) throw new Error('Voice transcript was not updated');
+          } else {
+            if (persistedOutputGroups >= MAX_TRANSCRIPTS_PER_SESSION) {
+              throw new Error('Voice transcript limit reached');
+            }
+            const message = await store.addMessage({
+              sessionId,
+              role: 'jarvis',
+              text,
+              model: GPT_REALTIME_DEPLOYMENT,
+              sourceItemId: group.id,
+            });
+            if (!message) throw new Error('Voice transcript was not stored');
+            persistedOutputGroups += 1;
+            group.messageId = message.id;
           }
-          const message = await store.addMessage({
-            sessionId,
-            role: 'jarvis',
-            text,
-            model: GPT_REALTIME_DEPLOYMENT,
-            sourceItemId: group.id,
-          });
-          if (!message) throw new Error('Voice transcript was not stored');
-          persistedOutputGroups += 1;
-          group.messageId = message.id;
-        }
-        app.nowEventHub.publish({ type: 'refresh' });
-      })).catch((error: unknown) => {
-        persistenceFailed = true;
-        log.warn({ failure: safeFailure(error), language }, 'voice.transcript_persistence_failed');
-        if (termination.isActive && !controller.signal.aborted) closeSession(1011, 'Voice transcript could not be saved');
-      });
+          group.storedText = text;
+          app.nowEventHub.publish({ type: 'refresh' });
+        })).catch((error: unknown) => {
+          persistenceFailed = true;
+          log.warn({ failure: safeFailure(error), language }, 'voice.transcript_persistence_failed');
+          if (termination.isActive && !controller.signal.aborted) closeSession(1011, 'Voice transcript could not be saved');
+        });
+      group.persisting = write;
+      pendingOutputWrites.add(write);
+      void write.finally(() => pendingOutputWrites.delete(write));
+      return write;
+    };
+
+    const drainOutputWrites = async (): Promise<void> => {
+      do {
+        await Promise.allSettled([...pendingOutputWrites]);
+        await persistenceQueue;
+      } while (pendingOutputWrites.size > 0);
     };
 
     const ensureOutputGroup = (providerResponseId?: string): OutputGroup | undefined => {
@@ -943,7 +980,7 @@ function registerVoiceRoute(
         startedAt: clock.now(),
         lastDeltaAt: clock.now(),
         ...(owner ? { answers: owner } : {}),
-        persistedTextLength: 0,
+        requestedText: '',
         lastPersistedAt: clock.now(),
         completed: false,
         hasAudio: false,
@@ -959,24 +996,38 @@ function registerVoiceRoute(
       return group;
     };
 
+    const expirePendingAnnouncement = () => {
+      const source = pendingAnnouncementSource;
+      clearPendingAnnouncementWait();
+      if (source === null) return;
+      pendingAnnouncementSource = null;
+      if (source === 'greeting') startupGreeting.cancel();
+      if (termination.isActive && !controller.signal.aborted) statusAnnouncer?.flush();
+    };
+
+    /** An announcement response that ended without any output must not leave its marker to capture the next owner response. */
+    const settleEndedAnnouncement = (responseId: string | undefined) => {
+      if (!responseId || pendingAnnouncementSource === null || pendingResponseCreates.length > 0) return;
+      if (responseBindings.get(responseId)?.kind !== 'announcement') return;
+      expirePendingAnnouncement();
+    };
+
     const armPendingAnnouncementWait = (source: 'greeting' | 'status') => {
       clearPendingAnnouncementWait();
       pendingAnnouncementSource = source;
       pendingAnnouncementTimer = clock.setTimeout(() => {
         pendingAnnouncementTimer = undefined;
         if (pendingAnnouncementSource !== source) return;
-        pendingAnnouncementSource = null;
-        if (source === 'greeting') startupGreeting.cancel();
-        if (termination.isActive && !controller.signal.aborted) statusAnnouncer?.flush();
+        expirePendingAnnouncement();
       }, VOICE_REPLY_WAIT_MS);
       pendingAnnouncementTimer.unref();
     };
 
-    const sendAnnouncement = (text: string, source: 'greeting' | 'status'): boolean => {
+    const sendAnnouncement = (text: string, source: 'greeting' | 'status', brief?: SpokenGreetingBrief): boolean => {
       if (!providerReady || controller.signal.aborted || !termination.isActive || !text.trim()) return false;
       armPendingAnnouncementWait(source);
       enqueueResponseCreate(() => {
-        if (!sendUpstream(buildSpokenAnnouncementEvent(text))) return;
+        if (!sendUpstream(buildSpokenAnnouncementEvent(text, brief))) return;
         refreshActivity('announcement_sent');
       });
       return true;
@@ -992,8 +1043,12 @@ function registerVoiceRoute(
         canSpeak: () => providerReady && !piBusy && activeToolBatch === undefined &&
           !activeOutput && !activeResponseId && pendingAnnouncementSource === null &&
           !(statusAnnouncer?.hasPending() ?? false) && !currentInput && !latestInput && termination.isActive,
-        speak: (text) => sendAnnouncement(text, 'greeting'),
+        speak: (text, brief) => sendAnnouncement(text, 'greeting', brief),
         log: (event, fields) => log.info({ ...fields, channel: 'voice' }, event),
+        onDelivered: ({ sources, terminal }) => {
+          startupGreetingNote = { sources, completed: terminal === 'completed' };
+          syncRealtimeSessionConfig();
+        },
       });
 
     // Instantiated once persisted voice settings load before upstream connects; no-op until then.
@@ -1186,9 +1241,33 @@ function registerVoiceRoute(
       return persistence;
     };
 
+    // A direct reply can finish before MAI finalises the words it answers. The reply is stored and shown after them, for at most one bounded wait and never on the audio path.
+    // The wait ends at once when the session is tearing down: MAI is closed then and no final can still arrive.
+    const awaitOwnerFinal = (owner: InputGroup): Promise<void> => {
+      if (
+        owner.transcriptionFinalized || owner.transcriptionFailed || owner.persisted || owner.persistence ||
+        !maiTranscription || !maiTranscription.isAvailable() || controller.signal.aborted
+      ) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        const done = () => {
+          clock.clearTimeout(timer);
+          controller.signal.removeEventListener('abort', done);
+          const idx = owner.transcriptionWaiters.indexOf(done);
+          if (idx >= 0) owner.transcriptionWaiters.splice(idx, 1);
+          resolve();
+        };
+        const timer = clock.setTimeout(done, TOOL_TRANSCRIPT_WAIT_MS);
+        timer.unref();
+        owner.transcriptionWaiters.push(done);
+        controller.signal.addEventListener('abort', done, { once: true });
+      });
+    };
+
     const settleOwnerTurnBefore = async (output: OutputGroup): Promise<void> => {
       const owner = output.answers;
       if (!owner) return;
+      if (owner.persisted) return;
+      await awaitOwnerFinal(owner);
       if (owner.persisted) return;
       if (owner.persistence) {
         await owner.persistence.catch(() => undefined);
@@ -1876,7 +1955,8 @@ function registerVoiceRoute(
             sessionId: message.sessionId,
             delegationId: call.callId,
             ...(ownerGroup.carPlay ? { voiceSurface: 'carplay' as const } : {}),
-            ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin } : {}),
+            ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin, windowsOwnerRequest: request } : {}),
+            ...(!dispatchOrigin && voiceScope === 'windows' ? { windowsScopeUnbound: { ownerId: owner } } : {}),
             ...(screenNote ? { windowsScreen: screenNote } : {}),
             ...(uiNavigationContext ? { uiNavigationContext } : {}),
             ...(earlierAnswer ? { fastPath: { note: earlierAnswer } } : {}),
@@ -1917,7 +1997,22 @@ function registerVoiceRoute(
 
     const dispatchCompletedResponseToolCalls = (event: Record<string, unknown>): void => {
       const extracted = extractCompletedResponseFunctionCalls(event);
-      if (extracted.status !== 'completed' || extracted.calls.length === 0) return;
+      if (extracted.status !== 'completed') return;
+      if (extracted.calls.length === 0) {
+        const binding = extracted.responseId ? responseBindings.get(extracted.responseId) : undefined;
+        if (binding?.kind === 'owner_turn' && !binding.cancelled) {
+          // Whether Realtime had a tool it could have used and answered in speech instead (flags only, no content).
+          log.info({
+            channel: 'voice',
+            language,
+            toolCalls: 0,
+            windowsControlAvailable: Boolean(windowsOrigin),
+            uiNavigationAvailable: Boolean(getActiveUiNavSession()),
+            greetingNoteApplied: startupGreetingNote !== undefined,
+          }, 'voice.owner_turn_answered_without_tool');
+        }
+        return;
+      }
 
       // Reject cancelled, stale-epoch, or announcement responses BEFORE consuming queues or dispatching tools.
       // Only a response the relay itself bound at response.created may execute. An unknown or unbound completion is rejected
@@ -2182,6 +2277,14 @@ function registerVoiceRoute(
               cancelled: resumeEpoch !== bargeInEpoch,
             });
           } else if (pendingAnnouncementSource !== null) {
+            if (unansweredInputQueue.length > 0) {
+              // An owner turn is waiting while this response binds as a spoken announcement: its tool calls would be dropped.
+              log.warn({
+                channel: 'voice',
+                announcementSource: pendingAnnouncementSource,
+                waitingOwnerInputs: unansweredInputQueue.length,
+              }, 'voice.owner_input_waiting_on_announcement_binding');
+            }
             recordResponseBinding({
               responseId,
               epoch: bargeInEpoch,
@@ -2297,6 +2400,7 @@ function registerVoiceRoute(
         if (activeOutput && (!responseId || !activeOutput.providerResponseId || activeOutput.providerResponseId === responseId)) {
           finishOutputGroup(activeOutput, 'cancelled');
         }
+        settleEndedAnnouncement(responseId);
         flushNextResponseCreate();
         return;
       }
@@ -2348,6 +2452,7 @@ function registerVoiceRoute(
           }
         }
         dispatchCompletedResponseToolCalls(event);
+        settleEndedAnnouncement(doneResponseId);
         flushNextResponseCreate();
         return;
       }
@@ -2378,7 +2483,7 @@ function registerVoiceRoute(
             open.text.trim() && !open.persisted && !open.persistence) {
           await persistOwnerGroup(open, 'session_end');
         }
-        await persistenceQueue;
+        await drainOutputWrites();
         const transcriptsPersisted = !persistenceFailed;
         if (!sessionId || !await store.endSession(
           sessionId,
