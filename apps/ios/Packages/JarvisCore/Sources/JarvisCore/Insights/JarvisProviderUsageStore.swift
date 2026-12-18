@@ -65,12 +65,18 @@ public final class JarvisProviderUsageStore {
         return github
     }
 
-    /// While another grouping of the same period loads, the newest read of that period that still describes today
-    /// stays on screen, so the page does not blank. Never another period, and never a figure the day has moved past.
+    /// What the Azure tab draws, and the one thing its header and bill both read. A read the day (or month) has moved
+    /// past is never drawn, not even from the key's own slot, so the same key just after midnight shows a loading or
+    /// failure state until the new read lands. While another grouping of the same period loads, the newest read of
+    /// that period that still describes today stays on screen, so the page does not blank. Never another period.
     public func azureSlotOrSamePeriod(
         _ key: AzureKey, for client: JarvisUsageClient?, now: Date
     ) -> Slot<JarvisAzureUsage> {
-        let own = azureSlot(key, for: client)
+        var own = azureSlot(key, for: client)
+        if let held = own.value, !held.isCurrent(now: now) {
+            own.value = nil
+            own.receivedAt = nil
+        }
         guard own.value == nil, own.failure == nil, let client, owner == ObjectIdentifier(client) else { return own }
         let neighbours = azure.filter { $0.key.period == key.period && $0.value.value?.isCurrent(now: now) == true }
         return neighbours.values.max { ($0.receivedAt ?? .distantPast) < ($1.receivedAt ?? .distantPast) } ?? own
@@ -82,7 +88,14 @@ public final class JarvisProviderUsageStore {
         var slot = azure[key] ?? Slot()
         guard !slot.isLoading else { return }
         // A figure for a window the day has moved past is dropped, not kept on screen until the cache lifetime ends.
-        if let held = slot.value, !held.isCurrent(now: now) { slot = Slot() }
+        // The failure, its cooldown and a provider's wait stay: a throttled provider is not asked just because the
+        // day turned. A figure that was read cleanly has no cooldown for the new window, so it reads at once.
+        if let held = slot.value, !held.isCurrent(now: now) {
+            slot.value = nil
+            slot.receivedAt = nil
+            if slot.failure == nil { slot.failedAt = nil }
+            azure[key] = slot
+        }
         guard Self.needsRead(slot, lifetime: JarvisUsageFreshness.azureLifetime, force: force, now: now)
         else { return }
         slot.isLoading = true

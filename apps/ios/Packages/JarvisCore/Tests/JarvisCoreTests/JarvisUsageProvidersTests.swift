@@ -298,6 +298,83 @@ final class JarvisUsageProvidersTests: XCTestCase {
     }
 
     @MainActor
+    func testTheSameKeyAfterMidnightIsNotDrawnAndIsReadAgainForARollingDayAndForANewMonth() async throws {
+        let store = JarvisProviderUsageStore()
+        let (account, gate) = try makeGatedClient()
+        let day = try XCTUnwrap(JarvisUsageDates.instant("2026-12-13T11:00:00Z"))
+        let afterMidnight = try XCTUnwrap(JarvisUsageDates.instant("2026-12-13T23:30:00Z"))
+        let newYear = try XCTUnwrap(JarvisUsageDates.instant("2026-12-31T23:30:00Z"))
+        let rolling = JarvisProviderUsageStore.AzureKey(period: .sevenDays, groupBy: "service")
+        let month = JarvisProviderUsageStore.AzureKey(period: .currentMonth, groupBy: "service")
+
+        for (key, period, today, later, nextToday) in [
+            (rolling, "7d", "2026-12-13", afterMidnight, "2026-12-14"),
+            (month, "current_month", "2026-12-13", newYear, "2027-01-01"),
+        ] {
+            let first = startAzureRead(store, key, account, now: day)
+            try await waitForRead(on: gate)
+            await gate.release(.success(HTTPResponse(
+                statusCode: 200, body: Data(azureJSON(period: period, today: today, bill: billJSON(total: 50)).utf8)
+            )))
+            await first.value
+            XCTAssertEqual(store.azureSlotOrSamePeriod(key, for: account, now: day).value?.bill.value?.total, 50)
+
+            let drawn = store.azureSlotOrSamePeriod(key, for: account, now: later)
+            XCTAssertNil(drawn.value, "\(period): the bill and the header never show a window the day has moved past")
+            XCTAssertNil(drawn.receivedAt)
+
+            let second = startAzureRead(store, key, account, now: later, force: false)
+            try await waitForRead(on: gate)
+            XCTAssertTrue(store.azureSlotOrSamePeriod(key, for: account, now: later).isLoading)
+            await gate.release(.success(HTTPResponse(
+                statusCode: 200, body: Data(azureJSON(period: period, today: nextToday, bill: billJSON(total: 60)).utf8)
+            )))
+            await second.value
+            XCTAssertEqual(store.azureSlotOrSamePeriod(key, for: account, now: later).value?.bill.value?.total, 60)
+        }
+    }
+
+    @MainActor
+    func testAnExpiredFigureWaitsOutTheCooldownAfterAFailureAndRefreshReadsAnyway() async throws {
+        let store = JarvisProviderUsageStore()
+        let (account, gate) = try makeGatedClient()
+        let key = JarvisProviderUsageStore.AzureKey(period: .sevenDays, groupBy: "service")
+        // Read now, but for the Copenhagen day before, so the figure is already old when the page looks again.
+        let now = Date()
+        var copenhagen = Calendar(identifier: .gregorian)
+        copenhagen.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Copenhagen"))
+        let yesterday = try XCTUnwrap(copenhagen.date(byAdding: .day, value: -1, to: now))
+        let parts = copenhagen.dateComponents([.year, .month, .day], from: yesterday)
+        let oldDay = String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+
+        let first = startAzureRead(store, key, account, now: now)
+        try await waitForRead(on: gate)
+        await gate.release(.success(HTTPResponse(
+            statusCode: 200, body: Data(azureJSON(period: "7d", today: oldDay, bill: billJSON(total: 50)).utf8)
+        )))
+        await first.value
+        let failing = startAzureRead(store, key, account, now: now)
+        try await waitForRead(on: gate)
+        await gate.release(.success(HTTPResponse(statusCode: 500)))
+        await failing.value
+
+        let waiting = startAzureRead(store, key, account, now: now, force: false)
+        for _ in 0..<200 { await Task.yield() }
+        let askedAgain = await gate.pending
+        await gate.release(.failure(CancellationError()))
+        await waiting.value
+        XCTAssertEqual(askedAgain, 0, "the failure's cooldown holds even though the old figure was dropped")
+        let held = store.azureSlotOrSamePeriod(key, for: account, now: now)
+        XCTAssertNil(held.value)
+        XCTAssertNotNil(held.failure, "a failure panel with Retry, not a skeleton that never ends")
+
+        let retry = startAzureRead(store, key, account, now: now, force: true)
+        try await waitForRead(on: gate)
+        await gate.release(.failure(CancellationError()))
+        await retry.value
+    }
+
+    @MainActor
     func testAProviderOutageStaysRetryableAndAMissingRouteReadsAsNotThereYet() async throws {
         let store = JarvisProviderUsageStore()
         let (account, gate) = try makeGatedClient()

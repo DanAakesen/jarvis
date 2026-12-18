@@ -338,10 +338,11 @@ struct JarvisUsageArea: View {
 
     @ViewBuilder
     private var providerFreshness: some View {
+        let azureSlot = providers.azureSlotOrSamePeriod(azureKey, for: client, now: now)
         let fetchedAt = tab == .azure
-            ? providers.azureSlot(azureKey, for: client).value.flatMap { Self.azureFetchedAt($0) }
+            ? azureSlot.value.flatMap { Self.azureFetchedAt($0) }
             : providers.githubSlot(for: client).value.flatMap { Self.partFetchedAt($0) }
-        let failed = tab == .azure ? providers.azureSlot(azureKey, for: client).failure : providers.githubSlot(for: client).failure
+        let failed = tab == .azure ? azureSlot.failure : providers.githubSlot(for: client).failure
         if let failed, failed != .unavailable {
             JarvisFreshness(
                 state: failed == .offline || failed == .timedOut ? .stale : .failed,
