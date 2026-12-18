@@ -11,12 +11,16 @@ export function check(ok: unknown, code = 409, reason = 'conflict'): asserts ok 
   if (!ok) throw new MailFault(code, reason);
 }
 export function fault(error: unknown) {
+  // Windows clears its Jarvis session on 401. Older mutation receipts can still replay a Google 401.
+  if (error instanceof MailFault && error.code === 401 && error.reason === 'reconnect') {
+    return new MailFault(403, 'reconnect', error.unknown);
+  }
   if (error instanceof MailFault) return error;
   if (error instanceof GoogleApiError) {
     if (error.reason === 'too-large' || error.statusCode === 413) return new MailFault(413, 'too_large');
     switch (error.kind) {
       case 'forbidden': return new MailFault(403, 'permission');
-      case 'credentials-expired': return new MailFault(401, 'reconnect');
+      case 'credentials-expired': return new MailFault(403, 'reconnect');
       case 'not-found': return new MailFault(404, 'missing');
       case 'throttled': return new MailFault(429, 'throttled');
       case 'uncertain': return new MailFault(503, 'uncertain', true);

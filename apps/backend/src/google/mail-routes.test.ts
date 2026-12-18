@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Fastify, { type FastifyRequest } from 'fastify';
 import { mailDetailSchema, mailStatusSchema } from '@jarvis/contracts';
-import { GoogleApiError, type GoogleApiClient, type GoogleApiRequest } from './api-client.js';
+import { createGoogleApiClient, GoogleApiError, type GoogleApiClient, type GoogleApiRequest } from './api-client.js';
+import { createGoogleTokenProvider } from './oauth.js';
 import { createMailModule } from './mail-routes.js';
 import { type Job, type MailStore, type Operation } from './mail-store.js';
 import { dispatch, getDraft, saveDraft } from './mail-drafts.js';
@@ -146,6 +147,50 @@ async function setup() {
 }
 
 describe('owner Mail', () => {
+  it('reserves 401 for Jarvis authentication across Google refresh, profile, write and replay failures', async () => {
+    const { app, google, store } = await setup();
+    let failure = 'refresh';
+    const tokens = createGoogleTokenProvider({
+      getCredentials: async () => ({clientId:'fixture',clientSecret:'fixture',refreshToken:'fixture'}),
+      onInvalidGrant: async () => {},
+      fetch: async () => failure === 'refresh'
+        ? Response.json({error:'invalid_grant'},{status:400})
+        : Response.json({access_token:'fixture',expires_in:3600,scope:'https://www.googleapis.com/auth/gmail.modify'}),
+    });
+    const provider = vi.fn(async (url: URL) => {
+      if (url.pathname.endsWith('/profile') && failure !== 'profile') return Response.json(profile);
+      return new Response(null,{status:failure === 'permission' ? 403 : 401});
+    });
+    google.openGmailSession = createGoogleApiClient({tokens,fetch:async url => provider(new URL(String(url)))}).openGmailSession!;
+    const url = '/mail/labels';
+    expect((await app.inject({url,headers:{...headers,anonymous:'1'}})).statusCode).toBe(401);
+    for (failure of ['refresh','profile']) {
+      const read = await app.inject({url,headers});
+      expect(read.statusCode).toBe(403);
+      expect(read.json().error).toBe('reconnect');
+      const status = await app.inject('/mail/status');
+      expect(status.statusCode).toBe(200);
+      expect(status.json().state).toBe('reconnect');
+    }
+    failure = 'write';
+    const key = randomUUID();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const write = await app.inject({method:'POST',url,headers:{...headers,'idempotency-key':key},payload:{name:'Example'}});
+      expect(write.statusCode).toBe(403);
+      expect(write.json().error).toBe('reconnect');
+      if (attempt === 0) {
+        const saved = (await store.find(account,key))!.replay!.error!;
+        expect(saved.code).toBe(403);
+        saved.code = 401; // Replay the same failure persisted by an older backend.
+      }
+    }
+    expect(provider.mock.calls.filter(([url]) => url.pathname.endsWith('/labels'))).toHaveLength(1);
+    failure = 'permission';
+    const denied = await app.inject({url,headers});
+    expect(denied.statusCode).toBe(403);
+    expect(denied.json().error).toBe('permission');
+  });
+
   it('pins owner and account, uses no-store and serves only inert content and scoped binary downloads',async () => {
     const {app,call} = await setup();
     expect((await app.inject({url:'/mail/status',headers:{anonymous:'yes'}})).statusCode).toBe(401);
