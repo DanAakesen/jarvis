@@ -510,6 +510,100 @@ final class JarvisUsageProvidersTests: XCTestCase {
     }
 
     @MainActor
+    func testADelayedGitHubSuccessForTheMonthThatEndedIsRejectedAndTheNewMonthIsReadExactlyOnce() async throws {
+        let beforeMidnight = try XCTUnwrap(JarvisUsageDates.instant("2026-11-30T23:59:59Z"))
+        let afterMidnight = try XCTUnwrap(JarvisUsageDates.instant("2026-12-01T00:00:02Z"))
+        let november = #"{"status":"ok","fetchedAt":"2026-11-30T23:59:58Z","stale":false,"month":"2026-11"}"#
+        let december = #"{"status":"ok","fetchedAt":"2026-12-01T00:00:03Z","stale":false,"month":"2026-12"}"#
+
+        // Begun before midnight, the answer is still November and lands after it: it is never stored, and December
+        // is read once.
+        var clockNow = beforeMidnight
+        let store = JarvisProviderUsageStore(clock: { clockNow })
+        let (account, gate) = try makeGatedClient()
+        let read = startGitHubRead(store, account, now: beforeMidnight)
+        try await waitForRead(on: gate)
+        clockNow = afterMidnight
+        await gate.release(.success(HTTPResponse(statusCode: 200, body: Data(november.utf8))))
+        try await waitForRead(on: gate)
+        XCTAssertNil(store.githubSlot(for: account, now: afterMidnight).value, "November is not drawn while December loads")
+        await gate.release(.success(HTTPResponse(statusCode: 200, body: Data(december.utf8))))
+        await read.value
+        let landed = store.githubSlot(for: account, now: afterMidnight)
+        XCTAssertEqual(landed.value?.value?.month, "2026-12")
+        XCTAssertFalse(landed.isLoading)
+        XCTAssertNil(landed.failure)
+        for _ in 0..<50 { await Task.yield() }
+        let extra = await gate.pending
+        XCTAssertEqual(extra, 0, "one recovery read, no more")
+
+        // The server is still on November for the recovery read too: a retryable failure, nothing drawn, no loop,
+        // no spinner, and the wait after a failure applies to a read that is not forced.
+        clockNow = beforeMidnight
+        let stuck = JarvisProviderUsageStore(clock: { clockNow })
+        let again = startGitHubRead(stuck, account, now: beforeMidnight)
+        try await waitForRead(on: gate)
+        clockNow = afterMidnight
+        await gate.release(.success(HTTPResponse(statusCode: 200, body: Data(november.utf8))))
+        try await waitForRead(on: gate)
+        await gate.release(.success(HTTPResponse(statusCode: 200, body: Data(november.utf8))))
+        await again.value
+        let failed = stuck.githubSlot(for: account, now: afterMidnight)
+        XCTAssertNil(failed.value)
+        XCTAssertNotNil(failed.failure)
+        XCTAssertFalse(failed.isLoading)
+        for _ in 0..<50 { await Task.yield() }
+        let stillOne = await gate.pending
+        XCTAssertEqual(stillOne, 0, "no third read")
+        await stuck.loadGitHub(client: account, force: false, now: afterMidnight.addingTimeInterval(30))
+        let quiet = await gate.pending
+        XCTAssertEqual(quiet, 0, "inside the cooldown a plain read does not ask again")
+        let retry = startGitHubRead(stuck, account, now: afterMidnight.addingTimeInterval(30))
+        try await waitForRead(on: gate)
+        await gate.release(.success(HTTPResponse(statusCode: 200, body: Data(december.utf8))))
+        await retry.value
+        XCTAssertEqual(stuck.githubSlot(for: account, now: afterMidnight).value?.value?.month, "2026-12")
+        XCTAssertNil(stuck.githubSlot(for: account, now: afterMidnight).failure)
+    }
+
+    @MainActor
+    func testAFailedOrCancelledGitHubRecoveryReadAfterTheMonthTurnedLeavesNothingFromLastMonth() async throws {
+        let beforeMidnight = try XCTUnwrap(JarvisUsageDates.instant("2026-11-30T23:59:59Z"))
+        let afterMidnight = try XCTUnwrap(JarvisUsageDates.instant("2026-12-01T00:00:02Z"))
+        let november = #"{"status":"ok","fetchedAt":"2026-11-30T23:59:58Z","stale":false,"month":"2026-11"}"#
+        let (account, gate) = try makeGatedClient()
+
+        for ending in [Result<HTTPResponse, Error>.success(HTTPResponse(statusCode: 500)), .failure(CancellationError())] {
+            var clockNow = beforeMidnight
+            let store = JarvisProviderUsageStore(clock: { clockNow })
+            let read = startGitHubRead(store, account, now: beforeMidnight)
+            try await waitForRead(on: gate)
+            clockNow = afterMidnight
+            await gate.release(.success(HTTPResponse(statusCode: 200, body: Data(november.utf8))))
+            try await waitForRead(on: gate)
+            await gate.release(ending)
+            await read.value
+            let slot = store.githubSlot(for: account, now: afterMidnight)
+            XCTAssertNil(slot.value)
+            XCTAssertFalse(slot.isLoading)
+            if case .failure(let error) = ending, error is CancellationError {
+                XCTAssertNil(slot.failure, "a cancelled read is not a failure")
+            } else {
+                XCTAssertNotNil(slot.failure)
+            }
+        }
+    }
+
+    func testTheNextUTCMonthStartIsExactAcrossAMonthAndAYear() throws {
+        let late = try XCTUnwrap(JarvisUsageDates.instant("2026-11-30T23:59:59Z"))
+        let december = try XCTUnwrap(JarvisUsageDates.instant("2026-12-01T00:00:00Z"))
+        let newYear = try XCTUnwrap(JarvisUsageDates.instant("2027-01-01T00:00:00Z"))
+        XCTAssertEqual(JarvisGitHubUsage.nextMonthStart(after: late), december)
+        XCTAssertEqual(JarvisGitHubUsage.nextMonthStart(after: december.addingTimeInterval(86_400 * 20)), newYear)
+        XCTAssertEqual(JarvisGitHubUsage.monthKey(for: december), "2026-12")
+    }
+
+    @MainActor
     func testALateGitHubReadForThePreviousAccountNeverTouchesTheNewOne() async throws {
         let store = JarvisProviderUsageStore()
         let (accountA, gateA) = try makeGatedClient()

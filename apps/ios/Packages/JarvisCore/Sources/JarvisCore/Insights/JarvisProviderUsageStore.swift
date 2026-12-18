@@ -155,16 +155,22 @@ public final class JarvisProviderUsageStore {
         guard Self.needsRead(github, lifetime: JarvisUsageFreshness.githubLifetime, force: force, now: now)
         else { return }
         github.isLoading = true
-        let outcome: Result<JarvisUsagePart<JarvisGitHubUsage>, Error>
-        do {
-            outcome = .success(try await client.github())
-        } catch {
-            outcome = .failure(error)
-        }
+        var outcome = await readGitHub(client)
         guard generation == ownerGeneration else { return }
-        github.isLoading = false
         // The answer may land after midnight UTC on the 1st: what was held for the month that ended is not carried.
-        let completed = clock()
+        var completed = clock()
+        // An answer for a month that has ended (a read begun before midnight, or a server still on last month) is
+        // never stored. The month is read once more, and only once: if that is old as well, the read fails and the
+        // owner can retry, with the usual wait after a failure, so there is no loop and no endless spinner.
+        if case .success(let part) = outcome, !part.isCurrent(now: completed) {
+            outcome = await readGitHub(client)
+            guard generation == ownerGeneration else { return }
+            completed = clock()
+            if case .success(let again) = outcome, !again.isCurrent(now: completed) {
+                outcome = .failure(JarvisInsightsError.invalidResponse)
+            }
+        }
+        github.isLoading = false
         if let held = github.value, !held.isCurrent(now: completed) {
             github.value = nil
             github.receivedAt = nil
@@ -186,6 +192,14 @@ public final class JarvisProviderUsageStore {
             github.failure = JarvisInsightsFailure(error)
             github.failedAt = completed
             github.throttledUntil = JarvisUsageReadPolicy.throttledUntil(after: error, now: completed)
+        }
+    }
+
+    private func readGitHub(_ client: JarvisUsageClient) async -> Result<JarvisUsagePart<JarvisGitHubUsage>, Error> {
+        do {
+            return .success(try await client.github())
+        } catch {
+            return .failure(error)
         }
     }
 

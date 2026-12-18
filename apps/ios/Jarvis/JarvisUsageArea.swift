@@ -37,6 +37,7 @@ struct JarvisUsageArea: View {
     @State private var providers = JarvisProviderUsageStore()
     @State private var providerReloadToken = 0
     @State private var providerForce = false
+    @State private var monthTick = 0
     @State private var period: JarvisUsagePeriod = .default
     @State private var currency: JarvisUsageCurrency = .dkk
     @State private var breakdownTab: JarvisUsageBreakdownTab = .feature
@@ -55,6 +56,11 @@ struct JarvisUsageArea: View {
     @State private var proactiveReloadToken = 0
 
     private var now: Date { fixedNow ?? Date() }
+
+    /// What the provider read depends on, including the UTC month the GitHub figures belong to.
+    private var providerLoadKey: String {
+        "\(tab.rawValue)-\(azurePeriod.rawValue)-\(azureGroupBy)-\(providerReloadToken)-\(JarvisGitHubUsage.monthKey(for: now))"
+    }
 
     private var reportScope: String { period.reportScope(now: now) }
 
@@ -136,8 +142,19 @@ struct JarvisUsageArea: View {
                 await loadProactiveStatus(force: true)
             }
         }
-        .task(id: "\(tab.rawValue)-\(azurePeriod.rawValue)-\(azureGroupBy)-\(providerReloadToken)") {
+        .task(id: providerLoadKey) {
             await loadProviders()
+        }
+        // The GitHub figures belong to a UTC month. While that tab is open, one sleep runs to the next month start
+        // and then redraws and reads once (it keeps the wait after a failure); there is no periodic polling. A
+        // fixed clock (fixtures) never sleeps.
+        .task(id: "\(tab == .github)-\(client != nil)-\(monthTick)") {
+            guard tab == .github, client != nil, fixedNow == nil else { return }
+            let boundary = JarvisGitHubUsage.nextMonthStart(after: Date())
+            while Date() < boundary {
+                do { try await Task.sleep(for: .seconds(boundary.timeIntervalSinceNow + 1)) } catch { return }
+            }
+            monthTick += 1
         }
         .onChange(of: client.map { ObjectIdentifier($0) }) { _, _ in
             // Another signed-in client: what was read for the last one is not shown, and the tab reads again.

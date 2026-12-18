@@ -383,11 +383,23 @@ public struct JarvisGitHubUsage: Decodable, Equatable, Sendable {
     /// Whether this read is for the calendar month that is current at `now`. The server counts GitHub per UTC month
     /// (its cache is keyed to it), so a figure read before midnight UTC on the last day is old news after it.
     public func isCurrent(now: Date) -> Bool {
+        month == Self.monthKey(for: now)
+    }
+
+    /// `yyyy-MM` of the UTC month `date` is in: the month GitHub's limits and the server's cache are keyed to.
+    public static func monthKey(for date: Date) -> String {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
-        let parts = calendar.dateComponents([.year, .month], from: now)
-        guard let year = parts.year, let monthNumber = parts.month else { return false }
-        return month == String(format: "%04d-%02d", year, monthNumber)
+        let parts = calendar.dateComponents([.year, .month], from: date)
+        return String(format: "%04d-%02d", parts.year ?? 0, parts.month ?? 0)
+    }
+
+    /// The first instant of the UTC month after the one `now` is in: when a figure read now stops being current.
+    public static func nextMonthStart(after now: Date) -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+        let start = calendar.dateInterval(of: .month, for: now)?.start ?? now
+        return calendar.date(byAdding: .month, value: 1, to: start) ?? now.addingTimeInterval(31 * 24 * 3600)
     }
 }
 
