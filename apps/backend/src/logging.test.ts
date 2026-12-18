@@ -1874,10 +1874,14 @@ describe('structured log export', () => {
       stage: 'connect', cause: 'mai_handshake_rejected', httpStatus: 404, closeCode: 1011, attempts: 1, elapsedMs: 391,
       sessionCreated: false, audioSent: false, retryable: false, appendsSent: 0, finalsUnmatched: 0, waitOutcome: 'unavailable',
       groupsBound: 1, dispatches: 0, language: 'en',
+      providerErrorType: 'invalid_request_error', providerErrorCode: 'unknown_parameter',
+      providerErrorParam: 'session.audio.input.transcription.language', providerErrorStatus: '400',
       text: 'Delete my notes', token: 'token-secret', providerMessage: 'AADSTS70011 secret', failure: 'raw provider text',
     }, 'voice.mai_transcription_failed');
     logger.warn({
       stage: 'Bearer abc', cause: 'provider said no', httpStatus: 99999, closeCode: 12, attempts: -1, waitOutcome: 'x', sessionCreated: 'yes',
+      providerErrorType: 'free text from provider', providerErrorCode: 'item_abc123', providerErrorParam: 'session.secret',
+      providerErrorStatus: 418,
     }, 'phone.mai_transcription_failed');
     logger.warn({ stage: 'token', cause: 'mai_token_unavailable', failure: 'AADSTS secret' }, 'voice.mai_credential_refresh_failed');
     logger.warn({
@@ -1902,13 +1906,18 @@ describe('structured log export', () => {
       msg: 'voice.mai_transcription_failed', stage: 'connect', cause: 'mai_handshake_rejected', httpStatus: 404,
       closeCode: 1011, attempts: 1, elapsedMs: 391, sessionCreated: false, audioSent: false, retryable: false,
       waitOutcome: 'unavailable', groupsBound: 1, dispatches: 0, language: 'en',
+      providerErrorType: 'invalid_request_error', providerErrorCode: 'unknown_parameter',
+      providerErrorParam: 'session.audio.input.transcription.language', providerErrorStatus: '400',
     });
     for (const dropped of ['text', 'token', 'providerMessage', 'failure']) {
       expect(JSON.parse(records[5]!)[dropped]).toBeUndefined();
     }
     const invalid = JSON.parse(records[6]!);
     expect(invalid.msg).toBe('phone.mai_transcription_failed');
-    for (const dropped of ['stage', 'cause', 'httpStatus', 'closeCode', 'attempts', 'waitOutcome', 'sessionCreated']) {
+    for (const dropped of [
+      'stage', 'cause', 'httpStatus', 'closeCode', 'attempts', 'waitOutcome', 'sessionCreated',
+      'providerErrorType', 'providerErrorCode', 'providerErrorParam', 'providerErrorStatus',
+    ]) {
       expect(invalid[dropped]).toBeUndefined();
     }
     expect(JSON.parse(records[7]!)).toMatchObject({ msg: 'voice.mai_credential_refresh_failed', stage: 'token', cause: 'mai_token_unavailable' });

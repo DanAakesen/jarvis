@@ -19,6 +19,7 @@ import {
   createMaiTranscriptionClient,
   type MaiTranscriptionClient,
 } from '../voice/mai-transcription.js';
+import { maiProviderErrorLogFields } from '../voice/mai-error-classification.js';
 
 const MAX_MEDIA_MESSAGE_BYTES = 1_048_576;
 const MAX_PCM_BYTES = 512_000;
@@ -214,6 +215,7 @@ export function bridgePhoneMedia({
           cause: reason,
           ...(diagnostics.httpStatus !== undefined ? { httpStatus: diagnostics.httpStatus } : {}),
           ...(diagnostics.closeCode !== undefined ? { closeCode: diagnostics.closeCode } : {}),
+          ...maiProviderErrorLogFields(diagnostics.providerError),
           attempts: diagnostics.attempts,
           elapsedMs: diagnostics.elapsedMs,
           sessionCreated: diagnostics.sessionCreated,

@@ -14,6 +14,7 @@ import { safeSmokeReason } from './system-status.js';
 import { sanitizeManagedProviderCause } from './managed-provider-cause.js';
 import { voiceStages, voiceTimeoutStages, voiceEventTypes } from './voice/diagnostics.js';
 import { MAI_FAILURE_CAUSES } from './voice/mai-transcription.js';
+import { MAI_ERROR_CODES, MAI_ERROR_PARAMS, MAI_ERROR_STATUSES, MAI_ERROR_TYPES } from './voice/mai-error-classification.js';
 import { WINDOWS_VOICE_CONTROL_TIMING_OUTCOMES } from './voice/windows-control-timing.js';
 import { brainGatewayStages, brainLogReasons, brainTickOutcomes, isBrainFailureDetail, reflectionFailureReasons, vaultMapOutcomes, wakeRefusals } from './pi/brain/outcomes.js';
 import { safeRateLimitMessages } from './pi/rate-limit.js';
@@ -1441,6 +1442,14 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       if (typeof input[key] === 'boolean') fields[key] = input[key];
     }
     if (input.language === 'da' || input.language === 'en') fields.language = input.language;
+    // Provider error class: only values from the fixed lists, never the provider's message or ids.
+    for (const [key, allowed] of [
+      ['providerErrorType', MAI_ERROR_TYPES], ['providerErrorCode', MAI_ERROR_CODES],
+      ['providerErrorParam', MAI_ERROR_PARAMS], ['providerErrorStatus', MAI_ERROR_STATUSES],
+    ] as const) {
+      const value = input[key];
+      if (typeof value === 'string' && (allowed as readonly string[]).includes(value)) fields[key] = value;
+    }
   }
   if (input.msg === 'voice.upstream_closed' && typeof input.events === 'string' &&
       /^[a-z_.,]{0,400}$/.test(input.events)) {

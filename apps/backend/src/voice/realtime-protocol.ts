@@ -802,8 +802,9 @@ export function buildRealtimeSessionUpdate(options: RealtimeSessionConfigOptions
 /**
  * Builds the MAI-Transcribe-2-Streaming Realtime `session.update` payload sent once
  * after `session.created` and before any `input_audio_buffer.append` frame.
- * Language is left `null` for automatic EN/DA detection; turn detection and noise
- * reduction are `null` because GPT-Realtime 2.1 semantic VAD owns turn boundaries.
+ * Mirrors Microsoft's minimal Python sample: no `event_id`, no `language` (automatic EN/DA
+ * detection) and no `noise_reduction` (only `null` is supported, so the default is kept).
+ * `turn_detection: null` stays because Jarvis commits manually.
  */
 export function buildMaiTranscriptionSessionUpdate(
   deploymentName = MAI_TRANSCRIBE_DEPLOYMENT,
@@ -813,15 +814,13 @@ export function buildMaiTranscriptionSessionUpdate(
   }
   return {
     type: 'session.update',
-    event_id: 'configure-1',
     session: {
       type: 'transcription',
       audio: {
         input: {
           format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE },
-          transcription: { model: deploymentName, language: null },
+          transcription: { model: deploymentName },
           turn_detection: null,
-          noise_reduction: null,
         },
       },
     },

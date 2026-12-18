@@ -2377,6 +2377,57 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         expect(JSON.stringify(summaryLogs(logs)[0])).not.toMatch(/Cancel my meeting|token|Bearer|Not Found|ws:/i);
       });
 
+      async function configureRejectingMaiServer(errorFrame: Record<string, unknown>, received: Array<Record<string, unknown>>) {
+        const server = new WebSocketServer({ port: 0 });
+        server.on('connection', (socket) => {
+          socket.send(JSON.stringify({ type: 'session.created', session: { id: 'sess_mai_cfg' } }));
+          socket.on('message', (data) => {
+            const frame = JSON.parse(data.toString()) as Record<string, unknown>;
+            received.push(frame);
+            if (frame.type === 'session.update') socket.send(JSON.stringify(errorFrame));
+          });
+        });
+        cleanups.push(() => new Promise<void>(resolve => {
+          for (const client of server.clients) client.terminate();
+          server.close(() => resolve());
+        }));
+        return `ws://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      }
+
+      it('logs a bounded class for a MAI configure error without the provider message, sends the minimal session.update once and never retries', async () => {
+        const logs: string[] = [];
+        const received: Array<Record<string, unknown>> = [];
+        const url = await configureRejectingMaiServer({
+          type: 'error',
+          event_id: 'evt_provider_9f3a',
+          error: {
+            type: 'invalid_request_error',
+            code: 'unknown_parameter',
+            param: 'session.audio.input.noise_reduction',
+            status: 400,
+            message: 'Dan said delete my notes; token Bearer abc',
+          },
+        }, received);
+        const relay = await startRelay(
+          storeFor('2611cfg'),
+          { async *stream() { yield 'must not run'; } },
+          logs,
+          { connectTranscription: () => new WebSocket(url) },
+        );
+
+        await until(() => failureLogs(logs).length === 1, 'MAI configure failure log');
+        const [failure] = failureLogs(logs);
+        expect(failure).toMatchObject({
+          stage: 'configure', cause: 'mai_server_error', attempts: 1, sessionCreated: true, sessionUpdated: false,
+          audioSent: false, appendsSent: 0, commitsSent: 0, retryable: false,
+          providerErrorType: 'invalid_request_error', providerErrorCode: 'unknown_parameter',
+          providerErrorParam: 'session.audio.input.noise_reduction', providerErrorStatus: '400',
+        });
+        expect(JSON.stringify(failure)).not.toMatch(/delete my notes|Bearer|evt_provider|token/i);
+        expect(received.filter(frame => frame.type === 'session.update')).toHaveLength(1);
+        expect(relay.received.some(e => e.type === 'jarvis.session.failed')).toBe(false);
+      });
+
       it('does not dispatch when MAI is healthy but never delivers an owner final, even with a model paraphrase', async () => {
         const piInputs: ConversationAgentInput[] = [];
         const logs: string[] = [];
