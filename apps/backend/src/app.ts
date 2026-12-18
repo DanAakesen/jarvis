@@ -352,7 +352,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.register(cors, {
     origin: (origin, callback) => callback(null, origin === undefined || origins.has(origin)),
     methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Authorization', 'Content-Type', 'Last-Event-ID', 'X-Jarvis-Turn-Id', 'X-Jarvis-Mail-Account', 'Idempotency-Key', 'If-Match'],
+    allowedHeaders: ['Authorization', 'Content-Type', 'Last-Event-ID', 'X-Jarvis-Turn-Id'],
     credentials: false,
     strictPreflight: true,
   });

@@ -45,6 +45,24 @@ describePiActionReceiptContract('SQL Server', owner => ({
 }));
 
 describe('durable mail dispatch', () => {
+  it('claims a due send exactly once when the connection inherits SERIALIZABLE', async () => {
+    const transaction = pool.transaction();
+    await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+    try {
+      const store = sqlMailStore(transaction);
+      const job = { accountId: 'e'.repeat(64), key: randomUUID(), draftId: 'serial', revision: 'f'.repeat(64) };
+      expect(await store.reserve(job.accountId, job.key, job.revision, 'd'.repeat(64))).toBe(true);
+      await store.enqueue(job);
+      expect(await store.claim()).toBeUndefined();
+      await transaction.request().input('key', sql.UniqueIdentifier, job.key)
+        .query('UPDATE dbo.mail_operations SET cancel_until=DATEADD(second,-1,SYSUTCDATETIME()) WHERE operation_id=@key');
+      expect(await store.claim()).toEqual(job);
+      expect(await store.claim()).toBeUndefined();
+    } finally {
+      await transaction.rollback();
+    }
+  });
+
   it('orders cancellation against dispatch across connections and never reclaims a lost sender',async () => {
     const first = sqlMailStore(pool), second = sqlMailStore(pool);
     const accountId = 'a'.repeat(64), resource = 'b'.repeat(64), revision = 'c'.repeat(64);

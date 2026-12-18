@@ -25,7 +25,7 @@ export interface MailStore {
   settle(job: Job, stage: 'sent'|'failed'|'uncertain', messageId?: string): Promise<void>;
 }
 
-export function sqlMailStore(pool: sql.ConnectionPool): MailStore {
+export function sqlMailStore(pool: Pick<sql.ConnectionPool, 'request'>): MailStore {
   const request = (account: string, key: string) => pool.request()
     .input('account',sql.Char(64),account).input('key',sql.UniqueIdentifier,key);
   const match = 'account_id=@account AND operation_id=@key';
@@ -142,8 +142,9 @@ export function sqlMailStore(pool: sql.ConnectionPool): MailStore {
           this.notify?.(row.account_id,receipt(row.operation_id.toLowerCase(),row));
         }
       }
+      // Wait for a competing claim or cancellation. READPAST fails on pooled SERIALIZABLE connections.
       const row = (await pool.request().query(`;WITH due AS (
-          SELECT TOP(1) * FROM dbo.mail_operations WITH (UPDLOCK,READPAST,READCOMMITTEDLOCK)
+          SELECT TOP(1) * FROM dbo.mail_operations WITH (UPDLOCK)
           WHERE stage='queued' AND cancel_until<=SYSUTCDATETIME() ORDER BY cancel_until
         ) UPDATE due SET stage='sending',updated_at=SYSUTCDATETIME()
         OUTPUT inserted.account_id,inserted.operation_id,inserted.draft_id,inserted.draft_revision,inserted.stage,inserted.cancel_until;`)).recordset[0];

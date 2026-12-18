@@ -155,7 +155,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `mail_label` | google | chat and voice | action | ok | "mark that email as read" (en, #1) | ok (3 calls, 1 typed refusals or failures proven) | 84 |  |
 | `mail_list_drafts` | google | chat and voice | unclassified | ok | "show my email drafts" (en, #1) | ok (2 calls) | 30 |  |
 | `mail_search` | google | chat and voice | unclassified | ok | "check my email" (en, #1) | ok (6 calls) | 126 |  |
-| `mail_send` | google | chat and voice | action | ok | "send an email to Anna" (en, #1) | ok (3 calls) | 80 |  |
+| `mail_send` | google | chat and voice | action | ok | "send an email to Anna" (en, #1) | ok (3 calls) | 116 |  |
 | `mail_update_draft` | google | chat and voice | action | ok | "change my draft to Anna" (en, #1) | ok (4 calls, 3 typed refusals or failures proven) | 97 |  |
 | `manage_foundry_agent` | core | chat and voice | unclassified | ok | "show my Foundry agents" (en, #1) | ok (5 calls) | 241 |  |
 | `manage_model_deployment` | core | chat and voice | unclassified | ok | "list Foundry model deployments" (en, #1) | ok (3 calls) | 197 |  |
@@ -228,7 +228,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `vault_task_complete` | notes | chat and voice | action | ok | "mark the milk task as done" (en, #1) | ok (2 calls) | 90 |  |
 | `vault_task_create` | notes | chat and voice | action | ok | "add a task to buy milk" (en, #1) | ok (2 calls) | 280 |  |
 | `vault_task_edit` | notes | chat and voice | action | ok | "move the milk task to Friday" (en, #3) | ok (2 calls) | 220 |  |
-| `vault_write` | notes | chat and voice | action | ok | "save a note about the garden plan" (en, #1) | ok (5 calls, 1 typed refusals or failures proven) | 110 |  |
+| `vault_write` | notes | chat and voice | action | ok | "save a note about the garden plan" (en, #1) | ok (5 calls, 1 typed refusals or failures proven) | 150 |  |
 | `watch_create` | pi | chat and voice | action | ok | "keep me updated on the deploy of main" (en, #1) | ok (2 calls) | 123 |  |
 | `watch_for` | pc | chat and voice | action | ok | "watch my camera and tell me when a package arrives" (en, #1) | ok (3 calls) | 59 |  |
 | `watch_list` | pi | chat and voice | read | ok | "what are you watching for me" (en, #1) | ok (2 calls) | 32 |  |
