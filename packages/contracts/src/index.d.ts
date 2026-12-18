@@ -1997,6 +1997,8 @@ export interface MailActionResults {
 }
 interface MailSource { mode: 'compose'|'reply'|'reply_all'|'forward'; threadId?: string; messageId?: string }
 export interface MailDraft extends MailSource {
+  /** The saved Gmail draft message. The top-level messageId and threadId identify its source. */
+  mailSelection?: MailSelection;
   draftId: string; revision: string; to: MailAddress[]; cc: MailAddress[]; bcc: MailAddress[];
   subject: string; text: string; html?: string; attachments: MailAttachment[]; recipientReviewRequired?: true;
 }

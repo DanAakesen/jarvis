@@ -9,6 +9,11 @@ test('Mail golden turn, unsafe recipient inference and manual correction', () =>
   const flagged = { ...draft, recipientReviewRequired: true };
   const correction = { to: [{ email: 'friend@example.org' }], cc: [], html: null };
   const corrected = { ...draft, revision: 'v2', to: correction.to };
+  const saved = { ...flagged, mailSelection: { ...selection, messageId:'draftMessage1', revision:'v1' } };
+  const replaced = { ...corrected, mailSelection: { ...selection, messageId:'draftMessage2', revision:'v2' } };
+  assert.equal(wire.mailDraftSchema.parse(saved).messageId, 'm1');
+  assert.equal(wire.mailDraftSchema.parse(replaced).mailSelection.messageId, 'draftMessage2');
+  assert.equal(wire.mailDraftPatchSchema.safeParse({mailSelection:selection}).success, false);
   const receipt = { sendId: 's1', status: 'queued', cancelUntil: '2026-01-01T12:00:10.000Z' };
   for (const [schema, value] of [[wire.mailSelectionSchema, selection], [wire.mailDraftSchema, flagged],
     [wire.mailDraftPatchSchema, correction], [wire.mailDraftSchema, corrected], [wire.mailReceiptSchema, receipt]]) {

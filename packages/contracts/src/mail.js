@@ -57,7 +57,7 @@ export const mailDraftCreateSchema = z.strictObject({ ...source, ...editable })
 export const mailDraftPatchSchema = z.strictObject({ ...editable, html: editable.html.nullable() })
   .refine(d => Object.keys(d).length > 0);
 export const mailDraftSchema = z.strictObject({ ...source, ...content, draftId: id, revision: id, bcc: addresses,
-  subject: header, recipientReviewRequired: z.literal(true).optional() });
+  subject: header, recipientReviewRequired: z.literal(true).optional(), mailSelection: mailSelectionSchema.optional() });
 export const mailReceiptSchema = z.strictObject({ sendId: id, status: z.enum(['queued','cancelled','sending','sent','failed','uncertain']),
   cancelUntil: stamp, messageId: id.optional() });
 export const mailDeletedSchema = z.strictObject({ id, deleted: z.literal(true) });
