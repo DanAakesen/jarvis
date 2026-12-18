@@ -29,6 +29,8 @@ test('Mail Undo SSE and missed-event recovery expose only the account and receip
   const receipt = {sendId:'s1',status:'queued',cancelUntil:'2026-01-01T00:00:10.000Z'};
   const data = {accountId:'account1',receipt};
   assert.deepEqual(wire.mailSendEventSchema.parse(data),data);
+  assert.equal(wire.isNowSseEvent({ event:'mail_send_receipt',data }),true);
+  assert.equal(wire.isNowSseEvent({ event:'mail_send_receipt',data:{...data,body:'private'} }),false);
   assert.equal(wire.mailSendEventSchema.safeParse({...data,subject:'private'}).success,false);
   assert.deepEqual(wire.mailQueuedSchema.parse({receipts:[receipt]}).receipts[0],receipt);
   assert.equal(wire.mailSendLookupSchema.parse({receipt:null}).receipt,null);
