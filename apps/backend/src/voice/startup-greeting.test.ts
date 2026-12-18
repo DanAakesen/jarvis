@@ -397,6 +397,35 @@ describe('voice startup greeting and direct-speech continuity', () => {
     expect(afterFailed.notes.join('\n')).not.toContain('already greeted Dan on voice');
   });
 
+  it('reports to the session the sources the rendered opening carried, never the planned ones', async () => {
+    const plan = {
+      text: 'Hi Dan. The mortgage lock needs attention.', carPlayText: 'Hi Dan.', freshness: 'fresh' as const, deduped: false,
+      spokenItemCount: 1, spokenSources: ['vault_p0'], fingerprints: [],
+      confirmRendered: vi.fn()
+        .mockReturnValueOnce({ sources: [], spokenItemCount: 0 })
+        .mockReturnValueOnce({ sources: ['vault_p0'], spokenItemCount: 1 }),
+    };
+    const delivered: Array<{ sources: readonly string[]; spokenItemCount: number; terminal: string }> = [];
+    for (const rendered of ['Hi Dan.', 'Hi Dan, the mortgage lock']) {
+      const ctrl = createVoiceStartupGreeting({
+        enabled: true,
+        continuity: { prepareVoiceStartupGreeting: async () => plan },
+        language: 'en',
+        signal: new AbortController().signal,
+        canSpeak: () => true,
+        speak: () => true,
+        onDelivered: ({ sources, spokenItemCount, terminal }) => delivered.push({ sources, spokenItemCount, terminal }),
+      });
+      ctrl.onSessionStarted('voice-prov');
+      await settle(liveSockets);
+      expect(ctrl.onRenderedSpeech('voice-prov', rendered, 'cancelled')).toBe(true);
+    }
+    expect(delivered).toEqual([
+      { sources: [], spokenItemCount: 0, terminal: 'cancelled' },
+      { sources: ['vault_p0'], spokenItemCount: 1, terminal: 'cancelled' },
+    ]);
+  });
+
   it('cancels startup greeting immediately when the owner speaks first even if non-abortable reads never resolve', async () => {
     const never = <T>() => new Promise<T>(() => {});
     const hangingContinuity = createOwnerGreetingContinuity({

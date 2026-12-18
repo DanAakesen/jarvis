@@ -1401,6 +1401,30 @@ describe('owner shared greeting and continuity', () => {
     }
   });
 
+  it('attributes only the sources whose own content the rendered opening carried, not a salutation cut off before the item (EN & DA)', async () => {
+    const cases = [
+      { language: 'en', line: '- Refinance the mortgage rate lock with Nordea before next quarter', said: 'and the mortgage rate lock needs attention' },
+      { language: 'da', line: '- Tjek realkreditlån omlægning hos Totalkredit før fristen', said: 'og realkreditlån omlægningen haster' },
+    ] as const;
+    for (const { language, line, said } of cases) {
+      const vault = createVaultPiContext({
+        mapFiles: async () => [{ path: 'p0.md', blobSha: `sha-prov-${language}`, title: 'P0', updatedAt: NOW }],
+        searchByPath: async (path) => path === 'p0.md' ? [{ path: 'p0.md', heading: 'Now', content: line }] : [],
+      });
+      const prepare = async () => createOwnerGreetingContinuity({
+        timeZone: 'Europe/Copenhagen', now: () => NOW, vaultPriorities: (signal) => vault.read(signal, { curatedMap: false }),
+      }).prepareVoiceStartupGreeting({ sessionId: `prov-${language}`, language, signal: new AbortController().signal });
+      const planned = await prepare();
+      expect(planned.spokenSources).toEqual(['vault_p0']);
+      const salutation = planned.brief!.salutation;
+      expect(salutation).toMatch(/Dan$/u);
+      // Cut off after the greeting: the planned source was never said.
+      expect((await prepare()).confirmRendered('s', `${salutation}.`)).toEqual({ sources: [], spokenItemCount: 0 });
+      // Cut off part-way through the item: the source is attributed from the words that were rendered.
+      expect((await prepare()).confirmRendered('s', `${salutation}, ${said}`)).toEqual({ sources: ['vault_p0'], spokenItemCount: 1 });
+    }
+  });
+
   it('speaks a natural summary of open priorities and never a raw heading, a title-only line or a finished item (EN & DA, #2611)', async () => {
     const sections = {
       en: [

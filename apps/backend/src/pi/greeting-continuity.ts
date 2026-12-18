@@ -68,8 +68,16 @@ export interface VoiceStartupGreetingPlan {
   /** Where the spoken items came from (for example `vault_p0`, `calendar`): kinds only, never content. */
   readonly spokenSources?: readonly string[];
   readonly fingerprints: readonly string[];
-  /** Records continuity only when GPT-Realtime actually rendered spoken output. */
-  confirmRendered(sessionId: string | undefined, renderedText: string): void;
+  /**
+   * Records continuity only when GPT-Realtime actually rendered spoken output. Returns the sources and number of spoken items
+   * whose own content appears in what was rendered, so a cut-off opening that got no further than the salutation names none.
+   */
+  confirmRendered(sessionId: string | undefined, renderedText: string): GreetingRenderedEvidence | void;
+}
+
+export interface GreetingRenderedEvidence {
+  readonly sources: readonly string[];
+  readonly spokenItemCount: number;
 }
 
 export interface PiContinuityLocalState {
@@ -169,6 +177,11 @@ function distinctiveTokens(text: string): string[] {
 function fingerprintOf(text: string): string {
   return distinctiveTokens(text).slice(0, 6).join(' ');
 }
+
+/** Words of the spoken salutations (English and Danish): they say nothing about which source an opening drew on. */
+const SALUTATION_TOKENS: ReadonlySet<string> = new Set(
+  ['Good morning Dan', 'Good evening Dan', 'Godmorgen Dan', 'Godaften Dan'].flatMap(distinctiveTokens),
+);
 
 const WEEKDAY_MARKER_MAP: Readonly<Record<string, string>> = {
   monday: 'mon', mandag: 'mon',
@@ -1449,12 +1462,15 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         fingerprints,
         confirmRendered: (deliveredSessionId, renderedText) => {
           const clean = sanitizePlainText(renderedText);
-          if (!clean || hasCredentialMarker(clean)) return;
+          if (!clean || hasCredentialMarker(clean)) return { sources: [], spokenItemCount: 0 };
           const renderedAt = now().getTime();
           const sid = deliveredSessionId ?? input.sessionId;
           const renderedTokens = new Set(distinctiveTokens(clean));
+          // An item counts as said only when a word of its own content was actually rendered; a greeting word shared with the
+          // salutation never counts, so an opening cut off after "Good morning" confirms no source.
           const confirmedItems = activeBuilt.spokenItems.filter((item) =>
-            item.fingerprint.split(' ').some((token) => renderedTokens.has(token)),
+            [...item.fingerprint.split(' '), ...distinctiveTokens(item.text)]
+              .some((token) => token && !SALUTATION_TOKENS.has(token) && renderedTokens.has(token)),
           );
           const confirmedFingerprints = [
             ...confirmedItems.map((item) => item.fingerprint),
@@ -1471,6 +1487,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
           if (sid) {
             recentDirectVoice = { at: renderedAt, sessionId: sid, text: clean };
           }
+          return { sources: [...new Set(confirmedItems.map((item) => item.source))], spokenItemCount: confirmedItems.length };
         },
       };
     },

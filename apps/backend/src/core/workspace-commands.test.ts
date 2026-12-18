@@ -84,6 +84,55 @@ describe('a workspace command that may already have been applied', () => {
     broker.connect(owner, () => false);
     expect(await failure(broker.execute(owner, layout(), new AbortController().signal))).toMatchObject({ dispatchState: 'not_sent', dispatchReason: 'frame_rejected' });
   });
+
+  describe('sent to every device', () => {
+    /** Two tabs, both sent the same all-target command; `received` counts the frames each was given. */
+    function twoTabs() {
+      const broker = new WorkspaceCommandBroker();
+      const received: Record<'a' | 'b', string[]> = { a: [], b: [] };
+      const connect = (name: 'a' | 'b') => broker.connect(owner, (event, data) => { if (event === 'workspace-command') received[name].push(data.command.commandId); return true; });
+      const a = connect('a');
+      const b = connect('b');
+      const command = { commandId: randomUUID(), operation: 'navigate', page: 'home', target: 'all' } as const;
+      const pending = failure(broker.execute(owner, command, new AbortController().signal));
+      return { broker, a, b, command, pending, received };
+    }
+    const refuse = (t: ReturnType<typeof twoTabs>, tab: { sessionId: string }, text: string) =>
+      t.broker.acknowledge(owner, tab.sessionId, t.command.commandId, false, text, 'refused');
+
+    it.each(['refusal first', 'disconnect first'])('is uncertain when one device refused and the other went away unanswered (%s)', async (order) => {
+      const t = twoTabs();
+      if (order === 'refusal first') { refuse(t, t.a, 'Tab A private refusal text'); t.b.close(); } else { t.b.close(); refuse(t, t.a, 'Tab A private refusal text'); }
+      const error = await t.pending;
+      expect(error).toBeInstanceOf(ToolFailure);
+      expect(error).toMatchObject({ dispatchState: 'uncertain', dispatchReason: 'disconnected_before_ack', outcomeUnknown: true });
+      expect(error.message).not.toMatch(/private refusal text/u);
+      expect(t.received).toEqual({ a: [t.command.commandId], b: [t.command.commandId] });
+      // A replay of the same command returns the settled uncertainty and sends nothing again.
+      await expect(failure(t.broker.execute(owner, t.command, new AbortController().signal))).resolves.toMatchObject({ dispatchState: 'uncertain' });
+      expect(t.received).toEqual({ a: [t.command.commandId], b: [t.command.commandId] });
+      t.broker.dispose();
+    });
+
+    it('keeps a refusal a device already acknowledged when that device disconnects later', async () => {
+      const t = twoTabs();
+      refuse(t, t.a, 'Target unavailable');
+      t.a.close();
+      refuse(t, t.b, 'Target unavailable too');
+      const error = await t.pending;
+      expect(error).toMatchObject({ name: 'ToolRefusal' });
+      expect(error).not.toMatchObject({ outcomeUnknown: true });
+      t.broker.dispose();
+    });
+
+    it('stays a definite refusal when every device refused', async () => {
+      const t = twoTabs();
+      refuse(t, t.a, 'No');
+      refuse(t, t.b, 'No');
+      expect(await t.pending).toMatchObject({ name: 'ToolRefusal', dispatchState: 'sent_refused', dispatchReason: 'client_refused' });
+      t.broker.dispose();
+    });
+  });
 });
 
 describe('an operation on one existing window with no authenticated origin', () => {
@@ -688,6 +737,34 @@ describe('the PI fallback of a Windows turn sees the originating screen and may 
       ...snapshotOf('tasks', 'notes', rail), windows: [{ viewId: 'weather_1', title: 'Weather', front: true }],
     } as never, clientId);
     expect(broker.windowsScreen(origin)).toMatch(/shows its tasks screen now[\s\S]*viewId=weather_1 open front/u);
+    broker.dispose();
+  });
+
+  it.each([['open first', false], ['minimised first', true]])('treats a viewId listed twice with conflicting state as unknown for PI and Jev whatever the order (%s)', async (_name, minimisedFirst) => {
+    const { createWorkspaceReflexTargets } = await import('./reflex.js');
+    const { workspaceContext } = await import('./workspace-context.js');
+    const broker = new WorkspaceCommandBroker();
+    const clientId = randomUUID();
+    const tab = broker.connect(owner, () => true, false, clientId);
+    const origin = { clientId, ownerId: owner, surface: 'desktop' as const };
+    const pair = [{ viewId: 'dup_1', title: 'Plan', front: true }, { viewId: 'dup_1', title: 'Plan', state: 'minimised' }];
+    const snapshot = {
+      windows: [...(minimisedFirst ? pair.reverse() : pair), { viewId: 'weather_1', title: 'Weather' }],
+      contextPanelOpen: false, device: { kind: 'desktop' }, view: { page: 'home', focusedViewId: 'dup_1' },
+    } as never;
+    broker.updateSnapshot(owner, tab.sessionId, snapshot, clientId);
+    const note = broker.windowsScreen(origin)!;
+    expect(note).toContain('viewId=weather_1 open');
+    expect(note).not.toContain('viewId=dup_1');
+    expect(note).not.toMatch(/focused[;.]/u);
+    expect(note).toContain('reported more than once');
+    expect(note).toContain('which visual has focus is unknown');
+    const targets = createWorkspaceReflexTargets({ name: 'workspace_command' } as never, snapshot, { windows: true });
+    expect(targets.some((target) => target.description?.includes('dup_1'))).toBe(false);
+    expect(targets.some((target) => target.description?.includes('weather_1'))).toBe(true);
+    const context = workspaceContext(snapshot);
+    expect(context).toContain('[viewId=dup_1] (listed more than once; state and focus unknown, not a target)');
+    expect(context).not.toMatch(/dup_1\] \(focused\)/u);
     broker.dispose();
   });
 

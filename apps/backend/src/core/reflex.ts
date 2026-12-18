@@ -4,7 +4,7 @@ import { workspaceSettingsSections, type JarvisToolCallStatus, type WorkspaceSna
 import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
 import { declaredEffectOf, dispatchFieldsOf, effectOf, ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
 import { isWorkspaceFastPathOperation, maxWindowsScreenControls } from './workspace-commands.js';
-import { quotedTitle, windowFactsText, workspaceWindowFacts } from './workspace-context.js';
+import { ambiguousViewIds, quotedTitle, windowFactsText, workspaceWindowFacts } from './workspace-context.js';
 import { runFastPathToolCall } from './tool-origin.js';
 import { startWorkPresentation } from './work-presentation.js';
 import {
@@ -3311,7 +3311,10 @@ export function createWorkspaceReflexTargets(
     });
   };
   const windowFacts = workspaceWindowFacts(snapshot);
+  const ambiguousViews = ambiguousViewIds(snapshot);
   for (const { viewId, title } of snapshot.windows.slice(0, 32)) {
+    // A view id listed twice cannot be told apart, so neither entry is offered as a target.
+    if (ambiguousViews.has(viewId)) continue;
     const displayTitle = title.trim() || viewId;
     // The app's live state, so a reference to the current window can be resolved; the title is untrusted screen text.
     const status = windowFactsText(windowFacts.get(viewId));

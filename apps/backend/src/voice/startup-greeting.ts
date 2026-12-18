@@ -139,19 +139,17 @@ export function createVoiceStartupGreeting(options: {
       awaitingRenderPlan = null;
       const trimmed = renderedText.trim();
       if (!trimmed) return false;
-      plan.confirmRendered(sessionId, trimmed);
-      options.onDelivered?.({
-        text: trimmed,
-        sources: plan.spokenSources ?? [],
-        spokenItemCount: plan.spokenItemCount,
-        terminal,
-      });
+      const evidence = plan.confirmRendered(sessionId, trimmed);
+      // Only what the rendered words carry is attributed; the plan's own sources are what was intended, not what was said.
+      const sources = evidence ? evidence.sources : [];
+      const spokenItemCount = evidence ? evidence.spokenItemCount : 0;
+      options.onDelivered?.({ text: trimmed, sources, spokenItemCount, terminal });
       options.log?.('voice.startup_greeting_rendered', {
         language: options.language,
         terminal,
         freshness: plan.freshness,
         deduped: plan.deduped,
-        spokenItemCount: plan.spokenItemCount,
+        spokenItemCount,
         textLength: trimmed.length,
       });
       return true;
