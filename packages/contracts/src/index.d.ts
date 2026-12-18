@@ -1954,3 +1954,83 @@ export const uiNavigationFixtures: Readonly<{
     unverified: Readonly<UiNavigationReceipt>;
   }>;
 }>;
+
+export interface MailAddress { email: string; name?: string }
+export interface MailSelection { accountId: string; threadId: string; messageId: string; revision: string }
+export interface MailStatus {
+  accountId: string | null;
+  state: 'ready' | 'reconnect' | 'unavailable' | 'not_connected';
+  capabilities: Record<'read' | 'modify' | 'labels' | 'drafts' | 'send' | 'attachments' | 'assist', boolean>;
+  undoSeconds: number;
+  syncCursor: string | null;
+}
+export interface MailLabelInput { name: string }
+export interface MailLabel extends MailLabelInput { id: string; type: 'system' | 'user'; unread: number | null; revision: string }
+export interface MailAttachment { id: string; name: string; mimeType: string; size: number }
+export interface MailUpload { name: string; mimeType: string; base64: string }
+interface MailEnvelope extends Omit<MailSelection, 'accountId'> {
+  subject: string; from: MailAddress; at: string; labelIds: string[];
+}
+export interface MailThread extends MailEnvelope {
+  snippet: string; unread: boolean; starred: boolean; important: boolean;
+  hasAttachments: boolean; count: number; draftId?: string;
+}
+export interface MailMessage extends MailEnvelope {
+  to: MailAddress[]; cc: MailAddress[]; replyTo: MailAddress[]; text: string; html?: string; attachments: MailAttachment[];
+}
+export interface MailDetail { thread: MailThread; messages: MailMessage[] }
+export interface MailThreadsQuery {
+  folder: 'inbox'|'starred'|'sent'|'drafts'|'archive'|'spam'|'trash'|'label'|'needs_reply'|'waiting';
+  labelId?: string; q?: string; cursor?: string; limit: number;
+}
+export interface MailHomeQuery { filter: 'needs_reply'|'all'|'unread'|'waiting'; cursor?: string; limit: number }
+export interface MailPage { items: MailThread[]; nextCursor: string | null; syncCursor: string | null; stale: boolean; fetchedAt: string }
+export interface MailChanges { changedThreadIds: string[]; removedThreadIds: string[]; syncCursor: string; resetRequired: boolean }
+interface MailTarget { threadId: string; messageId?: string }
+export interface MailActions {
+  items: (MailTarget & { expectedRevision: string })[];
+  action: 'read'|'unread'|'star'|'unstar'|'important'|'unimportant'|'archive'|'inbox'|'spam'|'unspam'|'trash'|'restore'|'add_label'|'remove_label';
+  labelId?: string;
+}
+export interface MailActionResults {
+  results: (MailTarget & {status: 'applied'|'unchanged'|'conflict'|'failed'|'uncertain'; error?: string; revision?: string})[];
+}
+interface MailSource { mode: 'compose'|'reply'|'reply_all'|'forward'; threadId?: string; messageId?: string }
+export interface MailDraft extends MailSource {
+  draftId: string; revision: string; to: MailAddress[]; cc: MailAddress[]; bcc: MailAddress[];
+  subject: string; text: string; html?: string; attachments: MailAttachment[]; recipientReviewRequired?: true;
+}
+export type MailAttachmentRef = {uploadId: string} | {attachmentId: string};
+export interface MailDraftPatch {
+  to?: MailAddress[]; cc?: MailAddress[]; bcc?: MailAddress[]; subject?: string;
+  text?: string; html?: string | null; attachments?: MailAttachmentRef[];
+}
+export interface MailDraftCreate extends MailSource, MailDraftPatch { html?: string }
+export interface MailReceipt {
+  sendId: string; status: 'queued'|'cancelled'|'sending'|'sent'|'failed'|'uncertain'; cancelUntil: string; messageId?: string;
+}
+export interface MailDeleted { id: string; deleted: true }
+export interface MailError { error: string; message: string; retryAfterSeconds?: number; outcomeUnknown?: boolean }
+export const mailIdSchema: ZodType<string>;
+export const mailAddressSchema: ZodType<MailAddress>;
+export const mailSelectionSchema: ZodType<MailSelection>;
+export const mailStatusSchema: ZodType<MailStatus>;
+export const mailLabelInputSchema: ZodType<MailLabelInput>;
+export const mailLabelSchema: ZodType<MailLabel>;
+export const mailAttachmentSchema: ZodType<MailAttachment>;
+export const mailUploadSchema: ZodType<MailUpload>;
+export const mailThreadSchema: ZodType<MailThread>;
+export const mailMessageSchema: ZodType<MailMessage>;
+export const mailDetailSchema: ZodType<MailDetail>;
+export const mailThreadsQuerySchema: ZodType<MailThreadsQuery>;
+export const mailHomeQuerySchema: ZodType<MailHomeQuery>;
+export const mailPageSchema: ZodType<MailPage>;
+export const mailChangesSchema: ZodType<MailChanges>;
+export const mailActionsSchema: ZodType<MailActions>;
+export const mailActionResultsSchema: ZodType<MailActionResults>;
+export const mailDraftCreateSchema: ZodType<MailDraftCreate>;
+export const mailDraftPatchSchema: ZodType<MailDraftPatch>;
+export const mailDraftSchema: ZodType<MailDraft>;
+export const mailReceiptSchema: ZodType<MailReceipt>;
+export const mailDeletedSchema: ZodType<MailDeleted>;
+export const mailErrorSchema: ZodType<MailError>;

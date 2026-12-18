@@ -1,0 +1,21 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as wire from './index.js';
+
+test('Mail golden turn, unsafe recipient inference and manual correction', () => {
+  const selection = { accountId: 'account1', threadId: 't1', messageId: 'm1', revision: 'r1' };
+  const draft = { draftId: 'd1', revision: 'v1', threadId: 't1', messageId: 'm1', mode: 'reply_all',
+    to: [], cc: [], bcc: [], subject: 'Re: Visit', text: '', attachments: [] };
+  const flagged = { ...draft, recipientReviewRequired: true };
+  const correction = { to: [{ email: 'friend@example.org' }], cc: [], html: null };
+  const corrected = { ...draft, revision: 'v2', to: correction.to };
+  const receipt = { sendId: 's1', status: 'queued', cancelUntil: '2026-01-01T12:00:10.000Z' };
+  for (const [schema, value] of [[wire.mailSelectionSchema, selection], [wire.mailDraftSchema, flagged],
+    [wire.mailDraftPatchSchema, correction], [wire.mailDraftSchema, corrected], [wire.mailReceiptSchema, receipt]]) {
+    assert.deepEqual(schema.parse(value), value);
+  }
+  assert.equal(wire.mailHomeQuerySchema.parse({}).filter, 'needs_reply');
+  assert.equal(wire.mailDraftPatchSchema.safeParse({ messageId: 'other' }).success, false);
+  assert.equal(wire.mailSelectionSchema.safeParse({ ...selection, text: 'not trusted' }).success, false);
+  assert.equal(wire.mailDraftCreateSchema.safeParse({ mode: 'compose', subject: 'Hi\r\nBcc: x@example.org' }).success, false);
+});
