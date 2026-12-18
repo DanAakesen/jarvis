@@ -97,7 +97,7 @@ describe('real SQL Server migration contract', () => {
           { metric: 'input_tokens', quantity: 100_000, cost_status: 'unverified', cost_dkk: WATCH_FRAME_PENDING_COST_DKK },
           { metric: 'output_tokens', quantity: 2_000, cost_status: 'unverified', cost_dkk: null },
         ]);
-      expect(await store.readWatchBudget(at)).toEqual({ usedDkk: WATCH_FRAME_PENDING_COST_DKK });
+      expect(await store.readWatchBudget(at)).toBe(WATCH_FRAME_PENDING_COST_DKK);
       expect(await createUsageStore(pool).totalCostDkk!(at, new Date(at.getTime() + 1000))).toBe(0);
     } finally {
       await pool.request().batch('DROP TABLE dbo.usage, dbo.jarvis_sessions, dbo.sandbox_sessions, dbo.tasks;');
