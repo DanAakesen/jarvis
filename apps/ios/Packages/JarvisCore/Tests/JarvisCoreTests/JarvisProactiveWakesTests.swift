@@ -1123,32 +1123,27 @@ final class JarvisProactiveWakesTests: XCTestCase {
         XCTAssertEqual(model.visibleOpenItems.map(\.id), [work2.id])
     }
 
-    private func guardedPriority(_ version: Int) throws -> JarvisProactivePriority {
-        let json = #"{"text":"Family first, then work travel and deadlines","version":\#(version)}"#
-        return try JSONDecoder().decode(JarvisProactivePriority.self, from: Data(json.utf8))
-    }
-
-    func testOrdinarySaveResponseNeverOverwritesTheManagedXAllowanceOrANewerPriority() throws {
+    func testOrdinarySaveResponseNeverOverwritesTheManagedXAllowanceAndNoWriteCarriesPriority() throws {
         let rev1 = String(repeating: "1", count: 64)
         let rev2 = String(repeating: "2", count: 64)
-        let before = JarvisProactiveConfig(
-            revision: rev1, eventPriority: try guardedPriority(3), xDailyPostCap: 10
-        )
+        // The server may still send a priority field; it is accepted and ignored.
+        let json = #"{"paused":false,"monthlyBudgetDkk":50,"backgroundTurnsPerDay":10,"sources":[],"categories":[],"suggestionScope":"personal","newsFeeds":[],"preferences":[],"revision":"\#(rev1)","xDailyPostCap":10,"eventPriority":{"text":"Family first","version":3}}"#
+        let before = try JSONDecoder().decode(JarvisProactiveConfig.self, from: Data(json.utf8))
+        XCTAssertEqual(before.xDailyPostCap, 10)
+
         var editor = JarvisProactiveSettingsEditor(settings: before)
         editor.draft.budgetText = "60"
         let patch = try XCTUnwrap(editor.beginSave())
         XCTAssertEqual(patch.monthlyBudgetDkk, 60)
+        let body = String(decoding: try JSONEncoder().encode(patch), as: UTF8.self)
+        XCTAssertFalse(body.lowercased().contains("priority"), "an ordinary write never sends a priority")
 
-        // A priority save and an allowance save finish while the ordinary save is in flight.
-        editor.adoptGuarded(priority: try guardedPriority(4), xCap: 20)
-        // The ordinary response omits the X fields and still carries the older priority.
-        editor.saveSucceeded(JarvisProactiveConfig(
-            monthlyBudgetDkk: 60, revision: rev2, eventPriority: try guardedPriority(3)
-        ))
+        // An allowance save finishes while the ordinary save is in flight; the ordinary response omits the X fields.
+        editor.adoptGuarded(xCap: 20)
+        editor.saveSucceeded(JarvisProactiveConfig(monthlyBudgetDkk: 60, revision: rev2))
 
         XCTAssertEqual(editor.saved.revision, rev2)
         XCTAssertEqual(editor.saved.xDailyPostCap, 20, "the response carries no allowance, so the newer one stays")
-        XCTAssertEqual(editor.saved.eventPriority?.version, 4, "a late older priority never replaces a newer one")
         XCTAssertEqual(editor.state, .saved)
     }
 

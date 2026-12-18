@@ -57,14 +57,12 @@ public final class JarvisProactiveSettingsModel {
     public typealias BackgroundLoader = @Sendable () async throws -> PiBrainStatus
     public typealias WakeSetter = @Sendable (Bool) async throws -> PiBrainStatus
     public typealias CheckRunner = @Sendable () async throws -> Void
-    public typealias PrioritySaver = @Sendable (String, Int?) async throws -> JarvisPriorityWrite
     public typealias XCapSaver = @Sendable (Int, Int) async throws -> JarvisXAllowanceWrite
     public typealias Sleeper = @Sendable (Duration) async throws -> Void
 
     public private(set) var loadState: LoadState = .idle
-    /// In-place saves for the two revision-guarded settings. Reading adopts a value and never writes.
+    /// In-place save for the revision-guarded X allowance. Reading adopts a value and never writes.
     public let xCapField = JarvisGuardedAutosave<Int, Int>()
-    public let priorityField = JarvisGuardedAutosave<String, Int>()
     public private(set) var editor: JarvisProactiveSettingsEditor?
     public private(set) var conflict: SettingsConflict?
     public private(set) var status: JarvisProactiveStatus?
@@ -120,7 +118,6 @@ public final class JarvisProactiveSettingsModel {
     @ObservationIgnored private var backgroundLoader: BackgroundLoader?
     @ObservationIgnored private var wakeSetter: WakeSetter?
     @ObservationIgnored private var checkRunner: CheckRunner?
-    @ObservationIgnored private var prioritySaver: PrioritySaver?
     @ObservationIgnored private var xCapSaver: XCapSaver?
     @ObservationIgnored private let debounceDuration: Duration
     @ObservationIgnored private let sleeper: Sleeper
@@ -168,10 +165,6 @@ public final class JarvisProactiveSettingsModel {
             guard let self else { throw CancellationError() }
             return try await self.writeXCap(cap, expected)
         }
-        priorityField.bind { [weak self] text, version in
-            guard let self else { throw CancellationError() }
-            return try await self.writePriority(text, version)
-        }
     }
 
     public convenience init(
@@ -198,10 +191,8 @@ public final class JarvisProactiveSettingsModel {
             backgroundLoader = { @Sendable in try await client.backgroundStatus() }
             wakeSetter = { @Sendable enabled in try await client.setBackgroundEnabled(enabled) }
             checkRunner = { @Sendable in try await client.checkNow() }
-            prioritySaver = { @Sendable text, version in try await client.updateEventPriority(text: text, expectedVersion: version) }
             xCapSaver = { @Sendable cap, expected in try await client.updateXDailyPostCap(cap, expected: expected) }
         } else {
-            prioritySaver = nil
             xCapSaver = nil
             settingsLoader = nil
             settingsSaver = nil
@@ -254,36 +245,11 @@ public final class JarvisProactiveSettingsModel {
         stagedBudgetText = nil
         stagedBudgetRevision = nil
         xCapField.reset()
-        priorityField.reset()
     }
 
-    // MARK: Guarded single-field saves (priority text, X allowance)
+    // MARK: Guarded single-field save (X allowance)
 
-    public var displayedPriorityText: String { priorityField.displayed ?? "" }
     public var displayedXCap: Int? { xCapField.displayed }
-
-    /// Typing only stages the text; `commitPriority()` sends it when the field is left.
-    public func editPriority(_ raw: String) {
-        guard canEdit else { return }
-        priorityField.edit(raw, timing: .staged)
-    }
-
-    public static func isValidPriority(_ raw: String) -> Bool {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return JarvisProactivePriority.textLength.contains(text.count)
-            && !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) && $0 != "\n" })
-    }
-
-    /// Sends the staged text unless it is too short or long; an invalid draft stays on screen and is never sent.
-    @discardableResult
-    public func commitPriority() -> Bool {
-        guard canEdit, let raw = priorityField.draft else { return true }
-        guard Self.isValidPriority(raw) else { return false }
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text != raw { priorityField.edit(text, timing: .staged) }
-        priorityField.commit()
-        return true
-    }
 
     /// A stepper: rapid taps become one write after a short pause. A value outside 0...1000 is refused.
     @discardableResult
@@ -316,28 +282,6 @@ public final class JarvisProactiveSettingsModel {
         }
     }
 
-    private func writePriority(_ text: String, _ version: Int) async throws -> JarvisGuardedWrite<String, Int> {
-        guard let prioritySaver else { throw JarvisClientError.invalidBaseURL }
-        let session = sessionGeneration
-        do {
-            let result = try await prioritySaver(text, version)
-            guard session == sessionGeneration else { throw CancellationError() }
-            switch result {
-            case .saved(let priority):
-                editor?.adoptGuarded(priority: priority)
-                return .saved(.init(value: priority.text, revision: priority.version))
-            case .conflict:
-                let latest = await refreshAfterConflict(session)
-                guard session == sessionGeneration else { throw CancellationError() }
-                guard let priority = latest?.eventPriority else { return .conflict(nil) }
-                return .conflict(.init(value: priority.text, revision: priority.version))
-            }
-        } catch {
-            if session == sessionGeneration, !(error is CancellationError) { noteError(error) }
-            throw error
-        }
-    }
-
     /// After a 409: read the newer settings so the owner can compare. The owner's draft is never written over it.
     private func refreshAfterConflict(_ session: Int) async -> JarvisProactiveConfig? {
         guard let settingsLoader, let latest = try? await settingsLoader(), session == sessionGeneration else { return nil }
@@ -349,9 +293,6 @@ public final class JarvisProactiveSettingsModel {
     /// Hands the server's guarded values to the in-place saves. Never writes.
     private func syncGuarded() {
         if let cap = editor?.saved.xDailyPostCap { xCapField.adopt(.init(value: cap, revision: cap)) }
-        if let priority = editor?.saved.eventPriority {
-            priorityField.adopt(.init(value: priority.text, revision: priority.version))
-        }
     }
 
     // MARK: Stale-read guard
@@ -361,8 +302,8 @@ public final class JarvisProactiveSettingsModel {
             sessionGeneration: sessionGeneration,
             completedSaves: completedSaves,
             savingAtStart: savingInFlight,
-            guardedWrites: xCapField.writeCount + priorityField.writeCount,
-            guardedSavingAtStart: xCapField.isSaving || priorityField.isSaving
+            guardedWrites: xCapField.writeCount,
+            guardedSavingAtStart: xCapField.isSaving
         )
     }
 
@@ -374,8 +315,8 @@ public final class JarvisProactiveSettingsModel {
               !savingInFlight,
               ticket.completedSaves == completedSaves,
               !ticket.guardedSavingAtStart,
-              !(xCapField.isSaving || priorityField.isSaving),
-              ticket.guardedWrites == xCapField.writeCount + priorityField.writeCount else {
+              !xCapField.isSaving,
+              ticket.guardedWrites == xCapField.writeCount else {
             return false
         }
         onSettingsApplied?(settings)
@@ -394,9 +335,7 @@ public final class JarvisProactiveSettingsModel {
                 debounceTask?.cancel()
                 debounceTask = nil
                 conflict = SettingsConflict(latest: settings, fields: clashes)
-                editor?.adoptGuarded(
-                    priority: settings.eventPriority, xCap: settings.xDailyPostCap, xPosts: settings.xDailyPosts
-                )
+                editor?.adoptGuarded(xCap: settings.xDailyPostCap, xPosts: settings.xDailyPosts)
             }
         } else {
             conflict = nil
@@ -709,9 +648,7 @@ public final class JarvisProactiveSettingsModel {
                             if let clashes = editor?.conflicts(with: latest), !clashes.isEmpty {
                                 // The same setting changed elsewhere: stop here and let the owner pick; no silent rebase.
                                 conflict = SettingsConflict(latest: latest, fields: clashes)
-                                editor?.adoptGuarded(
-                                    priority: latest.eventPriority, xCap: latest.xDailyPostCap, xPosts: latest.xDailyPosts
-                                )
+                                editor?.adoptGuarded(xCap: latest.xDailyPostCap, xPosts: latest.xDailyPosts)
                                 syncGuarded()
                                 editor?.saveFailed(error)
                                 break

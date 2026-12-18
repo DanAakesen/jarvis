@@ -17,17 +17,13 @@ private enum JarvisProactiveOwnerCopy {
     static let removeDigest = "Remove this digest time"
     static let xTitle = "X post allowance"
     static let xNote = "How many posts from watched accounts Jarvis may read per UTC day. 0 pauses reading until the next day."
-    static let priorityTitle = "Priority instructions"
-    static let priorityNote = "What Jarvis should always treat as important. It reads this before it decides what to tell you."
-    static let priorityError = "Use 20 to 4,000 characters."
 }
 
 /// The proactive options that live on the Proactive Settings tab next to the budget: daily limits and what has
-/// been used today, briefing and digest times, repository events, the X post allowance and the priority text.
+/// been used today, briefing and digest times, repository events and the X post allowance.
 /// Opening the tab never writes. Limits, times and repository events follow the page's draft and its save; the X
-/// allowance and the priority text save in place the same way (the allowance when its field is left, the priority
-/// text when it is left) and keep what the owner typed when a save fails or the value changed elsewhere. All of
-/// them are shared with Windows and Chat.
+/// allowance saves in place when its field is left and keeps what the owner typed when a save fails or the value
+/// changed elsewhere. All of them are shared with Windows and Chat.
 struct JarvisProactiveOwnerSettingsPanels: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -48,7 +44,6 @@ struct JarvisProactiveOwnerSettingsPanels: View {
             if hasLimits { limitsPanel.jarvisTypeBoundary() }
             if draft?.briefingMorning != nil { schedulePanel.jarvisTypeBoundary() }
             if model.editor?.saved.xDailyPostCap != nil { xAllowancePanel.jarvisTypeBoundary() }
-            if model.editor?.saved.eventPriority != nil { priorityPanel.jarvisTypeBoundary() }
         }
         .task { await owner?.loadLimits() }
     }
@@ -224,32 +219,6 @@ struct JarvisProactiveOwnerSettingsPanels: View {
         var note = "Today (UTC): \(received) read of \(posts.cap)"
         if posts.pausedByCap { note += ". Paused until the day changes" }
         return note
-    }
-
-    // MARK: Priority instructions
-
-    private var priorityPanel: some View {
-        let field = model.priorityField
-        let text = model.displayedPriorityText
-        let invalid = field.draft != nil && !JarvisProactiveSettingsModel.isValidPriority(text)
-        return JarvisSettingsGroupPanel(title: JarvisProactiveOwnerCopy.priorityTitle, note: JarvisProactiveOwnerCopy.priorityNote) {
-            VStack(alignment: .leading, spacing: 0) {
-                JarvisSettingsTextRow(
-                    title: JarvisProactiveOwnerCopy.priorityTitle, text: text,
-                    limit: JarvisProactivePriority.textLength.upperBound, multiline: true,
-                    error: invalid ? JarvisProactiveOwnerCopy.priorityError : nil,
-                    isUnsaved: field.isUnsaved, isDisabled: !canEdit, showsDivider: false,
-                    identifier: "settings.proactive.priority",
-                    onChange: { model.editPriority($0) },
-                    onCommit: { model.commitPriority() }
-                )
-                JarvisAutosaveLine(
-                    field: field,
-                    conflictMessage: "The priority text changed elsewhere. Yours is kept.",
-                    identifier: "settings.proactive.priority"
-                )
-            }
-        }
     }
 }
 

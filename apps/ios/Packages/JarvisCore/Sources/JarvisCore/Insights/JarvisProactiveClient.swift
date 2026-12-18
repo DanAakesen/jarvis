@@ -374,15 +374,6 @@ public struct JarvisProactiveSchedule: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey { case briefingTimes, digestTimes }
 }
 
-/// The owner-editable priority text, versioned. A save names the version it was based on.
-public struct JarvisProactivePriority: Decodable, Equatable, Sendable {
-    public let text: String
-    public let version: Int
-    public let updatedAt: String?
-
-    public static let textLength = 20...4_000
-}
-
 /// What the stream counted today against the owner's X post allowance; `received` is nil when it could not be read.
 public struct JarvisXDailyPosts: Decodable, Equatable, Sendable {
     public let utcDay: String?
@@ -390,11 +381,6 @@ public struct JarvisXDailyPosts: Decodable, Equatable, Sendable {
     public let cap: Int
     public let remaining: Int?
     public let pausedByCap: Bool
-}
-
-public enum JarvisPriorityWrite: Equatable, Sendable {
-    case saved(JarvisProactivePriority)
-    case conflict
 }
 
 public enum JarvisXAllowance {
@@ -423,8 +409,7 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
     public let dailyXWatchChecksLimit: Int?
     public let repositoryEvents: Bool?
     public let schedule: JarvisProactiveSchedule?
-    /// Read-only here: saved by their own guarded writes (`JarvisProactiveClient.updateEventPriority` and `updateXDailyPostCap`).
-    public internal(set) var eventPriority: JarvisProactivePriority?
+    /// Read-only here: saved by its own guarded write (`JarvisProactiveClient.updateXDailyPostCap`).
     public internal(set) var xDailyPostCap: Int?
     public internal(set) var xDailyPosts: JarvisXDailyPosts?
 
@@ -432,7 +417,7 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
         case paused, monthlyBudgetDkk, monthlyBudgetMaxDkk, backgroundTurnsPerDay
         case sources, categories, suggestionScope, newsFeeds, brainInstructions, revision, preferences
         case dailyOutreachLimit, dailyXWatchChecksLimit, repositoryEvents, schedule
-        case eventPriority, xDailyPostCap, xDailyPosts
+        case xDailyPostCap, xDailyPosts
     }
 
     public init(
@@ -451,7 +436,6 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
         dailyXWatchChecksLimit: Int? = nil,
         repositoryEvents: Bool? = nil,
         schedule: JarvisProactiveSchedule? = nil,
-        eventPriority: JarvisProactivePriority? = nil,
         xDailyPostCap: Int? = nil,
         xDailyPosts: JarvisXDailyPosts? = nil
     ) {
@@ -459,7 +443,6 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
         self.dailyXWatchChecksLimit = dailyXWatchChecksLimit
         self.repositoryEvents = repositoryEvents
         self.schedule = schedule
-        self.eventPriority = eventPriority
         self.xDailyPostCap = xDailyPostCap
         self.xDailyPosts = xDailyPosts
         self.paused = paused
@@ -494,7 +477,6 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
         dailyXWatchChecksLimit = try? container.decodeIfPresent(Int.self, forKey: .dailyXWatchChecksLimit)
         repositoryEvents = try? container.decodeIfPresent(Bool.self, forKey: .repositoryEvents)
         schedule = (try? container.decodeIfPresent(JarvisProactiveSchedule.self, forKey: .schedule)).flatMap { $0.isValid ? $0 : nil }
-        eventPriority = try? container.decodeIfPresent(JarvisProactivePriority.self, forKey: .eventPriority)
         xDailyPostCap = try? container.decodeIfPresent(Int.self, forKey: .xDailyPostCap)
         xDailyPosts = try? container.decodeIfPresent(JarvisXDailyPosts.self, forKey: .xDailyPosts)
     }
@@ -799,30 +781,16 @@ public struct JarvisProactiveSettingsEditor: Equatable, Sendable {
         state = (merged == JarvisProactiveSettingsDraft(settings)) ? .saved : .idle
     }
 
-    /// The ordinary settings write does not own the X allowance or the priority text: its response omits the
-    /// allowance and may carry an older priority than a guarded write has since saved. Both stay as held.
+    /// The ordinary settings write does not own the X allowance: its response omits it, so the held allowance stays.
     private func carryingGuarded(_ settings: JarvisProactiveConfig) -> JarvisProactiveConfig {
-        var adopted = keepingNewerPriority(settings)
+        var adopted = settings
         adopted.xDailyPostCap = saved.xDailyPostCap
         adopted.xDailyPosts = saved.xDailyPosts
         return adopted
     }
 
-    private func keepingNewerPriority(_ settings: JarvisProactiveConfig) -> JarvisProactiveConfig {
-        var adopted = settings
-        if let held = saved.eventPriority, (settings.eventPriority?.version ?? Int.min) < held.version {
-            adopted.eventPriority = held
-        }
-        return adopted
-    }
-
-    /// Adopts the result of a guarded priority or X allowance write without touching the draft.
-    public mutating func adoptGuarded(
-        priority: JarvisProactivePriority? = nil,
-        xCap: Int? = nil,
-        xPosts: JarvisXDailyPosts? = nil
-    ) {
-        if let priority, priority.version >= (saved.eventPriority?.version ?? Int.min) { saved.eventPriority = priority }
+    /// Adopts the result of a guarded X allowance write without touching the draft.
+    public mutating func adoptGuarded(xCap: Int? = nil, xPosts: JarvisXDailyPosts? = nil) {
         if let xCap {
             saved.xDailyPostCap = xCap
             saved.xDailyPosts = xPosts
@@ -854,7 +822,7 @@ public struct JarvisProactiveSettingsEditor: Equatable, Sendable {
     public mutating func rebase(onto settings: JarvisProactiveConfig, yielding: [JarvisProactiveSettingsField] = []) {
         let prior = JarvisProactiveSettingsDraft(saved)
         let merged = Self.merge(draft: draft, since: prior, onto: settings, yielding: Set(yielding))
-        saved = keepingNewerPriority(settings)
+        saved = settings
         draft = merged
         if case .failed(.conflict) = state { state = .idle }
     }
@@ -1375,28 +1343,6 @@ public final class JarvisProactiveClient: Sendable {
         let value: JarvisProactiveConfig = try decode(response)
         guard value.isValid else { throw JarvisInsightsError.invalidResponse }
         return value
-    }
-
-    /// Saves the priority text on its own (the backend rejects it mixed with other settings). A stale version is
-    /// `.conflict`; the caller reloads and keeps the owner's text.
-    public func updateEventPriority(text: String, expectedVersion: Int?) async throws -> JarvisPriorityWrite {
-        let length = text.count
-        guard JarvisProactivePriority.textLength.contains(length) else { throw JarvisInsightsError.invalidRequest }
-        struct Inner: Encodable { let text: String; let expectedVersion: Int? }
-        struct Body: Encodable { let eventPriority: Inner }
-        let response = try await client.performAuthenticatedRequest(
-            method: .patch,
-            path: ["proactive", "settings"],
-            body: try JSONEncoder().encode(Body(eventPriority: Inner(text: text, expectedVersion: expectedVersion))),
-            idempotent: false,
-            additionalSuccessStatuses: [409]
-        )
-        if response.statusCode == 409 { return .conflict }
-        struct Reply: Decodable { let eventPriority: JarvisProactivePriority }
-        guard response.statusCode == 200, let value = try? JSONDecoder().decode(Reply.self, from: response.body) else {
-            throw JarvisInsightsError.invalidResponse
-        }
-        return .saved(value.eventPriority)
     }
 
     /// Saves the shared daily X post allowance on its own, guarded by the value the owner saw.
