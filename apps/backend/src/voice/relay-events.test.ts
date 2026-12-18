@@ -1688,6 +1688,67 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       expect(piInputs[1]?.voiceConversationContext).toContain('Your flight to Aarhus is at 08:30.');
     });
 
+    it('stores and shows a direct reply after the owner words it answers when the reply completes before the MAI final', async () => {
+      const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+      const piInputs: ConversationAgentInput[] = [];
+      const relay = await startRelay(
+        storeFor('3001', writes),
+        { async *stream(input) { piInputs.push(input); yield 'Done.'; } },
+      );
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_one' });
+      await relay.commitTurn('item_one');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_one' } });
+      relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_one', transcript: 'I like the blue one.' });
+      relay.sendUpstream({ type: 'response.done', response: { id: 'resp_one', status: 'completed' } });
+      await settle(liveSockets);
+      // Waiting for the final holds the reply back instead of storing it first.
+      expect(writes).toHaveLength(0);
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Which colour do you like?' });
+      await until(() => writes.length === 2, 'both rows stored');
+      expect(writes.map(w => `${w.role}:${w.text}`)).toEqual(['dan:Which colour do you like?', 'jarvis:I like the blue one.']);
+
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_two' });
+      await relay.commitTurn('item_two');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Show me that one.' });
+      relay.sendUpstream(completedToolResponse('call_two', VOICE_TOOL_ASK_JARVIS, { request: 'Show me green' }, 'resp_two'));
+      await until(() => piInputs.length === 1, 'PI turn');
+      expect(piInputs[0]?.text).toBe('Show me that one.');
+      expect(piInputs[0]?.voiceConversationContext).toBe('Dan: Which colour do you like?\nJarvis: I like the blue one.');
+      expect(writes.filter(w => w.role === 'dan').map(w => w.text)).toEqual(['Which colour do you like?', 'Show me that one.']);
+      expect(writes.filter(w => w.role === 'jarvis')).toHaveLength(1);
+    });
+
+    it('stores a reply after a bounded wait when its owner final never arrives, and orders a late final before it without duplicates', async () => {
+      const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+      const piInputs: ConversationAgentInput[] = [];
+      const relay = await startRelay(
+        storeFor('3002', writes),
+        { async *stream(input) { piInputs.push(input); yield 'Done.'; } },
+      );
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_one' });
+      await relay.commitTurn('item_one');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_one' } });
+      relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_one', transcript: 'I like the blue one.' });
+      relay.sendUpstream({ type: 'response.done', response: { id: 'resp_one', status: 'completed' } });
+      await until(() => writes.length === 1, 'reply stored after the bounded wait');
+      expect(writes[0]).toMatchObject({ role: 'jarvis', text: 'I like the blue one.' });
+
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Which colour do you like?' });
+      await until(() => writes.length === 2, 'late owner final stored');
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_two' });
+      await relay.commitTurn('item_two');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Show me that one.' });
+      relay.sendUpstream(completedToolResponse('call_two', VOICE_TOOL_ASK_JARVIS, { request: 'Show me green' }, 'resp_two'));
+      await until(() => piInputs.length === 1, 'PI turn');
+      expect(piInputs[0]?.voiceConversationContext).toBe('Dan: Which colour do you like?\nJarvis: I like the blue one.');
+      expect(writes.filter(w => w.text === 'I like the blue one.')).toHaveLength(1);
+      expect(writes.filter(w => w.text === 'Which colour do you like?')).toHaveLength(1);
+    });
+
     it('never splits output responses or writes duplicate SQL rows across >600ms speech pauses', async () => {
       const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
       const relay = await startRelay(

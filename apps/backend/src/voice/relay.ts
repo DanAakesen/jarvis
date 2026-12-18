@@ -139,6 +139,8 @@ interface ActiveToolBatch {
 interface VoiceHistoryEntry {
   readonly id: string;
   readonly role: 'dan' | 'jarvis';
+  /** The owner utterance this reply answers, so a late owner transcript is ordered before it. */
+  readonly answersId?: string;
   text: string;
 }
 
@@ -450,7 +452,7 @@ function registerVoiceRoute(
     const termination = new VoiceTerminationStateMachine();
     let terminalTeardownStarted = false;
 
-    const recordVoiceHistory = (role: 'dan' | 'jarvis', id: string, text: string) => {
+    const recordVoiceHistory = (role: 'dan' | 'jarvis', id: string, text: string, answersId?: string) => {
       const trimmed = text.trim();
       if (!trimmed) return;
       const existing = voiceHistory.find(entry => entry.id === id && entry.role === role);
@@ -458,7 +460,10 @@ function registerVoiceRoute(
         existing.text = trimmed;
         return;
       }
-      voiceHistory.push({ id, role, text: trimmed });
+      const entry: VoiceHistoryEntry = { id, role, text: trimmed, ...(answersId ? { answersId } : {}) };
+      const answeredAt = role === 'dan' ? voiceHistory.findIndex(other => other.answersId === id) : -1;
+      if (answeredAt >= 0) voiceHistory.splice(answeredAt, 0, entry);
+      else voiceHistory.push(entry);
       while (voiceHistory.length > MAX_VOICE_HISTORY_ENTRIES) voiceHistory.shift();
     };
 
@@ -851,7 +856,7 @@ function registerVoiceRoute(
       if (activeOutput === group) activeOutput = undefined;
       if (terminal === 'completed' && group.answers) group.answers.answered = true;
       if (terminal === 'completed' && group.text.trim()) {
-        recordVoiceHistory('jarvis', group.id, group.text);
+        recordVoiceHistory('jarvis', group.id, group.text, group.answers?.id);
       }
       refreshActivity('response_completed');
       if (termination.isActive && !controller.signal.aborted) {
@@ -1212,9 +1217,30 @@ function registerVoiceRoute(
       return persistence;
     };
 
+    // A direct reply can finish before MAI finalises the words it answers. The reply is stored and shown after them, for at most one bounded wait and never on the audio path.
+    const awaitOwnerFinal = (owner: InputGroup): Promise<void> => {
+      if (
+        owner.transcriptionFinalized || owner.transcriptionFailed || owner.persisted || owner.persistence ||
+        !maiTranscription || !maiTranscription.isAvailable()
+      ) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        const done = () => {
+          clock.clearTimeout(timer);
+          const idx = owner.transcriptionWaiters.indexOf(done);
+          if (idx >= 0) owner.transcriptionWaiters.splice(idx, 1);
+          resolve();
+        };
+        const timer = clock.setTimeout(done, TOOL_TRANSCRIPT_WAIT_MS);
+        timer.unref();
+        owner.transcriptionWaiters.push(done);
+      });
+    };
+
     const settleOwnerTurnBefore = async (output: OutputGroup): Promise<void> => {
       const owner = output.answers;
       if (!owner) return;
+      if (owner.persisted) return;
+      await awaitOwnerFinal(owner);
       if (owner.persisted) return;
       if (owner.persistence) {
         await owner.persistence.catch(() => undefined);
