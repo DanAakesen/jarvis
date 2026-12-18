@@ -1393,6 +1393,65 @@ describe('owner shared greeting and continuity', () => {
     }
   });
 
+  it('speaks a natural summary of open priorities and never a raw heading, a title-only line or a finished item (EN & DA, #2611)', async () => {
+    const sections = {
+      en: [
+        { heading: 'P0 — Current priorities', content: [
+          '**Active**',
+          'Open items:',
+          '- [x] Decided to move the dentist visit to Friday',
+          '- ~~Pay the kindergarten invoice~~',
+          '- ✅ Booked the flights to Aarhus',
+          '- Refinance the mortgage rate lock with Nordea before next quarter',
+        ].join('\n') },
+        { heading: 'Finished decisions', content: '' },
+        { heading: '~~Old plan~~', content: '- Replace the old laptop in autumn' },
+      ],
+      da: [
+        { heading: 'P0 — Aktuelle prioriteter', content: [
+          '**Aktive**',
+          'Åbne punkter:',
+          '- [x] Besluttet at flytte tandlægen til fredag',
+          '- ~~Betal børnehavefakturaen~~',
+          '- ✅ Bestilt flybilletter til Aarhus',
+          '- Tjek realkreditlån omlægning hos Totalkredit før fristen',
+        ].join('\n') },
+        { heading: 'Afsluttede beslutninger', content: '' },
+      ],
+    } as const;
+    for (const language of ['en', 'da'] as const) {
+      const vault = createVaultPiContext({
+        mapFiles: async () => [{ path: 'p0.md', blobSha: `sha-natural-${language}`, title: 'P0', updatedAt: NOW }],
+        searchByPath: async (path) => path === 'p0.md' ? sections[language].map(section => ({ path: 'p0.md', ...section })) : [],
+      });
+      const continuity = createOwnerGreetingContinuity({
+        timeZone: 'Europe/Copenhagen',
+        now: () => NOW,
+        vaultPriorities: (signal) => vault.read(signal, { curatedMap: false }),
+      });
+      const plan = await continuity.prepareVoiceStartupGreeting({
+        sessionId: `natural-${language}`, language, signal: new AbortController().signal,
+      });
+      const spoken = `${plan.text} ${plan.carPlayText}`.toLowerCase();
+      expect(spoken).toContain(language === 'en' ? 'mortgage' : 'realkredit');
+      for (const unwanted of ['current priorities', 'aktuelle prioriteter', 'p0', 'finished decisions', 'afsluttede', 'active', 'aktive', 'open items', 'åbne punkter',
+        'dentist', 'tandlægen', 'kindergarten', 'børnehave', 'flights', 'flybilletter', 'old laptop']) {
+        expect(spoken).not.toContain(unwanted);
+      }
+      expect(plan.spokenSources).toEqual(expect.arrayContaining([expect.any(String)]));
+    }
+
+    // Nothing open to say leaves the neutral fallback rather than a heading.
+    const emptyVault = createVaultPiContext({
+      mapFiles: async () => [{ path: 'p0.md', blobSha: 'sha-heading-only', title: 'P0', updatedAt: NOW }],
+      searchByPath: async (path) => path === 'p0.md' ? [{ path: 'p0.md', heading: 'Current priorities', content: '' }] : [],
+    });
+    const none = await createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen', now: () => NOW, vaultPriorities: (signal) => emptyVault.read(signal, { curatedMap: false }),
+    }).prepareVoiceStartupGreeting({ sessionId: 'heading-only', language: 'en', signal: new AbortController().signal });
+    expect(`${none.text} ${none.carPlayText}`.toLowerCase()).not.toContain('current priorities');
+  });
+
   it('gives interactive PI candidates across all sources, suppresses by linked evidence/materialHash, reopens on EN/DA decisions & next steps, and allows Voice silence', async () => {
     // 1. Multi-source candidate selection preserves items across every available source before PI selection.
     const candidates = selectMultiSourceCandidates([

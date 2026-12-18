@@ -101,6 +101,15 @@ export const controlWindowsTool: RegisteredTool = {
       : undefined;
     const ownerRequest = messageId ? windowsOwnerRequestForMessage(request.server.ownerObjectId, messageId) : undefined;
     if (request.jarvisPi !== 'turn' || !origin || !messageId || !ownerRequest || origin.ownerId !== request.server.ownerObjectId) {
+      // Which binding piece was missing, never content: a refusal here is otherwise indistinguishable from a wrong surface.
+      request.log.warn({
+        event: 'windows.control_refused',
+        piTurn: request.jarvisPi === 'turn',
+        originBound: Boolean(origin),
+        messageIdValid: Boolean(messageId),
+        ownerRequestBound: Boolean(ownerRequest),
+        ownerMatches: origin ? origin.ownerId === request.server.ownerObjectId : false,
+      }, 'control_windows refused before dispatch');
       throw new ToolRefusal(
         'Windows control is only available on an authenticated connected Windows session. Nothing was changed.',
       );

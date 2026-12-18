@@ -339,6 +339,18 @@ describe('voice startup greeting and direct-speech continuity', () => {
     });
     expect(afterRenderChat.notes.join('\n')).toContain('already greeted Dan on voice');
 
+    // Realtime then learns, by a mutable session.update (not a model call), that the delivered opening was composed by the backend.
+    await advanceUntil(
+      () => enabled.upstreamEvents.some((e) => e.type === 'session.update'
+        && String((e.session as { instructions?: string } | undefined)?.instructions ?? '').includes('opening line this session was composed by Jarvis')),
+      'greeting provenance session.update',
+    );
+    const provenance = enabled.upstreamEvents.filter((e) => e.type === 'session.update').at(-1)!.session as Record<string, unknown>;
+    expect(provenance.audio).toBeUndefined();
+    expect(String(provenance.instructions)).toContain('not a live finding');
+    expect(String(provenance.instructions)).not.toContain('Design review at 10:00');
+    expect(enabled.upstreamEvents.filter((e) => e.type === 'response.create').length).toBe(announcementEvents(enabled.upstreamEvents).length);
+
     // Failed upstream send must also leave continuity untouched.
     const failedContinuity = createOwnerGreetingContinuity({
       timeZone: 'Europe/Copenhagen',

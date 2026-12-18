@@ -1,6 +1,14 @@
 import type { ConversationLanguage } from '../core/conversation-store.js';
 import type { OwnerGreetingContinuity, VoiceStartupGreetingPlan } from '../pi/greeting-continuity.js';
 
+export interface VoiceStartupGreetingDelivery {
+  /** What the opening rendered, as the transcript recorded it (possibly cut short when terminal is cancelled). */
+  readonly text: string;
+  readonly sources: readonly string[];
+  readonly spokenItemCount: number;
+  readonly terminal: 'completed' | 'cancelled';
+}
+
 export interface VoiceStartupGreetingController {
   /** Called immediately when GPT-Realtime 2.1 confirms `session.updated`. Never blocks or introduces artificial delay. */
   onSessionStarted(sessionId?: string): void;
@@ -33,6 +41,8 @@ export function createVoiceStartupGreeting(options: {
   /** Sends commentary upstream and returns true only if all frames were accepted for transmission. */
   readonly speak: (text: string) => boolean;
   readonly log?: (event: string, fields: Record<string, unknown>) => void;
+  /** Told once what the opening actually said and where it came from, after its rendered transcript arrived. */
+  readonly onDelivered?: (delivery: VoiceStartupGreetingDelivery) => void;
 }): VoiceStartupGreetingController {
   if (!options.enabled || !options.continuity) {
     return {
@@ -129,6 +139,12 @@ export function createVoiceStartupGreeting(options: {
       const trimmed = renderedText.trim();
       if (!trimmed) return false;
       plan.confirmRendered(sessionId, trimmed);
+      options.onDelivered?.({
+        text: trimmed,
+        sources: plan.spokenSources ?? [],
+        spokenItemCount: plan.spokenItemCount,
+        terminal,
+      });
       options.log?.('voice.startup_greeting_rendered', {
         language: options.language,
         terminal,

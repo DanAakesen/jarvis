@@ -133,6 +133,16 @@ export function sharedVoiceTab(origin: WindowsTurnOrigin | undefined) {
   return { screenDescription: 'The owner shared the originating internal browser tab.',
     windowsTab: { id: origin.tabId, grant: origin.grant } };
 }
+/**
+ * The authenticated owner request a Windows turn acts under: the caller's own request, narrowed to the one shared internal
+ * browser tab when the origin names one. Never builds authority; it only wraps a request the caller already authenticated.
+ */
+export function windowsTurnRequest(request: FastifyRequest, origin: WindowsTurnOrigin): FastifyRequest {
+  const shared = sharedVoiceTab(origin);
+  return shared
+    ? Object.assign(Object.create(request) as FastifyRequest, { requireSharedScreenContext: true, sharedScreenContext: shared })
+    : request;
+}
 export function windowsPresentation(surface: WindowsSurface, tabShared = false): string {
   const sharedBrowser = surface === 'browser' && tabShared;
   const location = surface === 'widget' ? 'compact Windows widget' :

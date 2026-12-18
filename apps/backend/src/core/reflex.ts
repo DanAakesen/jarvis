@@ -39,7 +39,7 @@ import {
 } from './decision-provider.js';
 import { withConfirmationTurn } from './owner-interactions.js';
 import type { WindowsVoiceControlTimingHooks } from '../voice/windows-control-timing.js';
-import { sharedVoiceTab, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { windowsTurn, windowsTurnRequest, type WindowsTurnOrigin } from './windows-origin.js';
 import type { WindowsControlV2Binding } from './workspace-control-v2.js';
 import {
   DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES,
@@ -4077,10 +4077,7 @@ export function startWindowsVoiceFastPath(
   options: WindowsVoiceFastPathOptions = {},
 ): Promise<WindowsFastPathOutcome> {
   const finish = registerChatReflex(messageId, text);
-  const shared = sharedVoiceTab(origin);
-  const turnRequest = shared
-    ? Object.assign(Object.create(request) as FastifyRequest, { requireSharedScreenContext: true, sharedScreenContext: shared })
-    : request;
+  const turnRequest = windowsTurnRequest(request, origin);
   const source: 'voice-partial' | 'voice-final' = options.mode === 'partial' ? 'voice-partial' : 'voice-final';
   let dispatchStarted = false;
   const run = windowsTurn.run(origin, () => runReflexTurn(turnRequest, classifier, text, messageId, signal, {

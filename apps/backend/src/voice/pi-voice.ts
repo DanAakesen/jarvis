@@ -1,4 +1,5 @@
-import { bindWindowsTurn, blockWindowsActionsForTurn, releaseWindowsTurn, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import { bindWindowsTurn, blockWindowsActionsForTurn, releaseWindowsTurn, windowsTurnRequest, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import type { FastifyRequest } from 'fastify';
 import { randomUUID } from 'node:crypto';
 import { failureCopy } from '@jarvis/contracts';
 import { PiGatewayError } from '../pi/errors.js';
@@ -27,6 +28,11 @@ export interface PiVoiceTurn {
   readonly voiceConversationContext?: string | undefined;
   readonly voiceSurface?: 'carplay';
   readonly windowsOrigin?: WindowsTurnOrigin;
+  /**
+   * The authenticated owner request of this Voice connection. Only it lets `control_windows` act for a Windows-origin PI turn;
+   * without it the tool refuses before dispatch. Bound for this message only and released when the turn ends.
+   */
+  readonly windowsOwnerRequest?: FastifyRequest;
   /** When set, Windows/browser/PC action tools are hard-blocked server-side for this PI turn. */
   readonly windowsActionsBlocked?: { readonly ownerId: string; readonly reason: string };
   /** The originating Windows screen and its visible controls when the turn started (see WorkspaceCommandBroker.windowsScreen). */
@@ -61,6 +67,8 @@ export interface PiVoiceTurnLog {
   readonly transcriptToFirstTextMs: number | null;
   readonly transcriptToDoneMs: number;
   readonly acknowledged: boolean;
+  /** Whether this turn's Windows origin carried the authenticated Voice owner request `control_windows` needs. */
+  readonly windowsBinding?: 'authenticated' | 'origin_only';
 }
 
 export interface PiVoiceTurnsOptions {
@@ -233,6 +241,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       transcriptToFirstTextMs: firstTextMs,
       transcriptToDoneMs: Math.round(now() - turn.startedAt),
       acknowledged,
+      ...(turn.windowsOrigin ? { windowsBinding: turn.windowsOwnerRequest ? 'authenticated' as const : 'origin_only' as const } : {}),
     });
     return {
       outcome,
@@ -252,7 +261,11 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     if (turn.windowsActionsBlocked) {
       blockWindowsActionsForTurn(turn.messageId, turn.windowsActionsBlocked.ownerId, turn.windowsActionsBlocked.reason);
     } else if (turn.windowsOrigin) {
-      bindWindowsTurn(turn.messageId, turn.windowsOrigin);
+      bindWindowsTurn(
+        turn.messageId,
+        turn.windowsOrigin,
+        turn.windowsOwnerRequest ? windowsTurnRequest(turn.windowsOwnerRequest, turn.windowsOrigin) : undefined,
+      );
     }
     return execute(turn, controller, speakResult).finally(() => {
       if (turn.windowsActionsBlocked || turn.windowsOrigin) releaseWindowsTurn(turn.messageId);

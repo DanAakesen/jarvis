@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { isWindowsActionsBlockedForMessage, sharedVoiceTab, windowsOriginForMessage, withVoiceTab } from '../core/windows-origin.js';
+import type { FastifyRequest } from 'fastify';
+import { isWindowsActionsBlockedForMessage, sharedVoiceTab, windowsOriginForMessage, windowsOwnerRequestForMessage, withVoiceTab } from '../core/windows-origin.js';
 import { failureCopy } from '@jarvis/contracts';
 import { describe, expect, it } from 'vitest';
 import type { ConversationAgentChunk, ConversationAgentInput } from '../core/chat-agent.js';
@@ -67,6 +68,32 @@ describe('PI voice turns', () => {
     expect(blockedReason).toBe('decision_timeout');
     expect(originWhileBlocked).toBeUndefined();
     expect(isWindowsActionsBlockedForMessage('owner', '43')).toBeUndefined();
+  });
+  it('binds the authenticated Voice request to the PI turn so control_windows is authorised, scoped to the owner and message, and released after the turn', async () => {
+    const origin = { surface: 'desktop' as const, clientId: randomUUID(), ownerId: 'owner' };
+    const request = { id: 'upgrade-request' } as unknown as FastifyRequest;
+    const seen: Array<{ owner?: FastifyRequest; other?: FastifyRequest; wrongMessage?: FastifyRequest }> = [];
+    const { turns, logs, settled } = setup({ async *stream(input) {
+      seen.push({
+        owner: windowsOwnerRequestForMessage('owner', input.messageId),
+        other: windowsOwnerRequestForMessage('other', input.messageId),
+        wrongMessage: windowsOwnerRequestForMessage('owner', 'another-message'),
+      });
+      yield 'Closed.';
+    } });
+    turns.start({ ...turn, windowsOrigin: origin, windowsOwnerRequest: request });
+    await settled();
+    expect(seen).toEqual([{ owner: request, other: undefined, wrongMessage: undefined }]);
+    expect(logs[0]).toMatchObject({ windowsBinding: 'authenticated' });
+    expect(windowsOwnerRequestForMessage('owner', turn.messageId)).toBeUndefined();
+
+    // Without the request the origin still routes, but no tool can claim owner authority.
+    const originOnly: Array<FastifyRequest | undefined> = [];
+    const second = setup({ async *stream(input) { originOnly.push(windowsOwnerRequestForMessage('owner', input.messageId)); yield 'Ok.'; } });
+    second.turns.start({ ...turn, messageId: '44', windowsOrigin: origin });
+    await second.settled();
+    expect(originOnly).toEqual([undefined]);
+    expect(second.logs[0]).toMatchObject({ windowsBinding: 'origin_only' });
   });
   it('speaks the Windows fast path answer without starting PI, and otherwise tells PI what was already done', async () => {
     const inputs: ConversationAgentInput[] = [];

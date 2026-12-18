@@ -51,6 +51,8 @@ export interface VoiceStartupGreetingPlan {
   readonly freshness: GreetingFreshness;
   readonly deduped: boolean;
   readonly spokenItemCount: number;
+  /** Where the spoken items came from (for example `vault_p0`, `calendar`): kinds only, never content. */
+  readonly spokenSources?: readonly string[];
   readonly fingerprints: readonly string[];
   /** Records continuity only when GPT-Realtime actually rendered spoken output. */
   confirmRendered(sessionId: string | undefined, renderedText: string): void;
@@ -474,6 +476,11 @@ function inspectRefs(
   return { allFresh, hasExpiredOrStale };
 }
 
+// A finished item is not a priority: checked boxes, struck-through text and check-mark glyphs.
+const COMPLETED_LINE_PATTERN = /^(?:[-*•+]\s*)?\[[xX]\]|~~[^~]+~~|[✅✔✓☑]/u;
+// A line that only titles what follows (all bold, or ending in a colon) is structure, not something to say.
+const TITLE_ONLY_LINE_PATTERN = /^(?:[-*•+]\s*|\d+[.)]\s*)?(?:\*\*[^*]+\*\*|__[^_]+__)\s*:?$|^[^\n]{1,80}:$/u;
+
 export function extractPrioritySummaries(
   vaultContext: string | undefined,
   maxItems = MAX_PRIORITY_ITEMS,
@@ -485,8 +492,9 @@ export function extractPrioritySummaries(
 
   for (let sectionIndex = 0; sectionIndex < sections.length; sectionIndex += 1) {
     const section = sections[sectionIndex]!;
-    const raw = section.content || section.heading;
-    const rawLines = raw
+    // A section without body text has nothing to say; its heading is a title, never an item.
+    if (!section.content?.trim() || COMPLETED_LINE_PATTERN.test(section.heading.trim())) continue;
+    const rawLines = section.content
       .split(/\r?\n/u)
       .filter((line) => {
         const trimmed = line.trim();
@@ -494,13 +502,12 @@ export function extractPrioritySummaries(
       });
     const topLevelLines = rawLines.filter((line) => !/^(?:\t|\s{2,})/u.test(line));
     const candidateLines = topLevelLines.length > 0 ? topLevelLines : rawLines;
-    const sectionHeading = sanitizePlainText(section.heading);
     const extracted: { sectionIndex: number; lineIndex: number; label: string; fingerprint: string }[] = [];
 
     for (let lineIndex = 0; lineIndex < candidateLines.length; lineIndex += 1) {
-      const stripped = candidateLines[lineIndex]!
-        .trim()
-        .replace(/^(?:[-*•]\s*(?:\[[ xX]\]\s*)?|\d+[.)]\s*)/u, '');
+      const line = candidateLines[lineIndex]!.trim();
+      if (COMPLETED_LINE_PATTERN.test(line) || TITLE_ONLY_LINE_PATTERN.test(line)) continue;
+      const stripped = line.replace(/^(?:[-*•]\s*(?:\[[ xX]\]\s*)?|\d+[.)]\s*)/u, '');
       const cleaned = sanitizePlainText(stripped);
       if (
         cleaned.length < 6 ||
@@ -508,10 +515,7 @@ export function extractPrioritySummaries(
         CREDENTIAL_ALOUD_PATTERN.test(cleaned) ||
         INJECTION_LIKE_PATTERN.test(cleaned)
       ) continue;
-      const includeHeading = sectionHeading.length > 0 &&
-        sectionHeading.toLowerCase() !== 'p0' &&
-        !cleaned.toLowerCase().startsWith(sectionHeading.toLowerCase());
-      const label = (includeHeading ? `${sectionHeading}: ${cleaned}` : cleaned).slice(0, 120);
+      const label = cleaned.slice(0, 120);
       const fingerprint = fingerprintOf(label) || label.toLowerCase();
       if (seenFingerprints.has(fingerprint)) continue;
       seenFingerprints.add(fingerprint);
@@ -1424,6 +1428,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         freshness,
         deduped: recentlyGreetedWithoutNewHighlights || (items.some((item) => item.aloudSafe) && aloudUnmentioned.length === 0),
         spokenItemCount: activeBuilt.spokenItems.length,
+        spokenSources: [...new Set(activeBuilt.spokenItems.map((item) => item.source))],
         fingerprints,
         confirmRendered: (deliveredSessionId, renderedText) => {
           const clean = sanitizePlainText(renderedText);

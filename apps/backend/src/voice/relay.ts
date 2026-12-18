@@ -48,6 +48,7 @@ import {
   MAI_TRANSCRIPTION_SCOPE,
   parseVoiceEvent,
   RealtimeUsageTracker,
+  type RealtimeStartupGreetingNote,
   settleVoiceSessionCreation,
   validPcm24Base64,
   VOICE_SAMPLE_RATE,
@@ -615,6 +616,9 @@ function registerVoiceRoute(
       return checked;
     };
 
+    // What Realtime may truthfully say about its own opening line; set once the greeting has rendered.
+    let startupGreetingNote: RealtimeStartupGreetingNote | undefined;
+
     const syncRealtimeSessionConfig = (force = false): void => {
       if (!sessionCreated || controller.signal.aborted || !termination.isActive) return;
       const windowsControlAvailable = Boolean(windowsOrigin);
@@ -636,7 +640,10 @@ function registerVoiceRoute(
       const proactiveRevision = proactiveText
         ? createHash('sha256').update(proactiveText).digest('hex').slice(0, 16)
         : 'none';
-      const key = `${carPlay ? 'carplay' : 'std'}:${windowsControlAvailable ? 'win' : 'nowin'}:${uiCapKey}:${proactiveRevision}`;
+      const greetingKey = startupGreetingNote
+        ? `${startupGreetingNote.completed ? 'done' : 'cut'}:${startupGreetingNote.sources.join(',')}`
+        : 'nogreet';
+      const key = `${carPlay ? 'carplay' : 'std'}:${windowsControlAvailable ? 'win' : 'nowin'}:${uiCapKey}:${proactiveRevision}:${greetingKey}`;
       if (!force && key === lastSessionConfigKey) return;
       lastSessionConfigKey = key;
       const options = {
@@ -647,6 +654,7 @@ function registerVoiceRoute(
         ...(uiNavigationCapabilities ? { uiNavigationCapabilities } : {}),
         voiceSettings: toRealtimeVoiceSettings(resolvedVoiceSettings.effective),
         ...(proactiveText ? { proactiveContext: proactiveText } : {}),
+        ...(startupGreetingNote ? { startupGreeting: startupGreetingNote } : {}),
       };
       if (!initialSessionUpdateSent) {
         initialSessionUpdateSent = true;
@@ -994,6 +1002,10 @@ function registerVoiceRoute(
           !(statusAnnouncer?.hasPending() ?? false) && !currentInput && !latestInput && termination.isActive,
         speak: (text) => sendAnnouncement(text, 'greeting'),
         log: (event, fields) => log.info({ ...fields, channel: 'voice' }, event),
+        onDelivered: ({ sources, terminal }) => {
+          startupGreetingNote = { sources, completed: terminal === 'completed' };
+          syncRealtimeSessionConfig();
+        },
       });
 
     // Instantiated once persisted voice settings load before upstream connects; no-op until then.
@@ -1876,7 +1888,7 @@ function registerVoiceRoute(
             sessionId: message.sessionId,
             delegationId: call.callId,
             ...(ownerGroup.carPlay ? { voiceSurface: 'carplay' as const } : {}),
-            ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin } : {}),
+            ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin, windowsOwnerRequest: request } : {}),
             ...(screenNote ? { windowsScreen: screenNote } : {}),
             ...(uiNavigationContext ? { uiNavigationContext } : {}),
             ...(earlierAnswer ? { fastPath: { note: earlierAnswer } } : {}),
@@ -1917,7 +1929,22 @@ function registerVoiceRoute(
 
     const dispatchCompletedResponseToolCalls = (event: Record<string, unknown>): void => {
       const extracted = extractCompletedResponseFunctionCalls(event);
-      if (extracted.status !== 'completed' || extracted.calls.length === 0) return;
+      if (extracted.status !== 'completed') return;
+      if (extracted.calls.length === 0) {
+        const binding = extracted.responseId ? responseBindings.get(extracted.responseId) : undefined;
+        if (binding?.kind === 'owner_turn' && !binding.cancelled) {
+          // Whether Realtime had a tool it could have used and answered in speech instead (flags only, no content).
+          log.info({
+            channel: 'voice',
+            language,
+            toolCalls: 0,
+            windowsControlAvailable: Boolean(windowsOrigin),
+            uiNavigationAvailable: Boolean(getActiveUiNavSession()),
+            greetingNoteApplied: startupGreetingNote !== undefined,
+          }, 'voice.owner_turn_answered_without_tool');
+        }
+        return;
+      }
 
       // Reject cancelled, stale-epoch, or announcement responses BEFORE consuming queues or dispatching tools.
       // Only a response the relay itself bound at response.created may execute. An unknown or unbound completion is rejected
@@ -2182,6 +2209,14 @@ function registerVoiceRoute(
               cancelled: resumeEpoch !== bargeInEpoch,
             });
           } else if (pendingAnnouncementSource !== null) {
+            if (unansweredInputQueue.length > 0) {
+              // An owner turn is waiting while this response binds as a spoken announcement: its tool calls would be dropped.
+              log.warn({
+                channel: 'voice',
+                announcementSource: pendingAnnouncementSource,
+                waitingOwnerInputs: unansweredInputQueue.length,
+              }, 'voice.owner_input_waiting_on_announcement_binding');
+            }
             recordResponseBinding({
               responseId,
               epoch: bargeInEpoch,

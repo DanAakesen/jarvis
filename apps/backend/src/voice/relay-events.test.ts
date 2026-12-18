@@ -21,7 +21,7 @@ import {
   type ReflexDecisionRequestShape,
 } from '../core/windows-app-decision.js';
 import { lookupSequentialWindowsAppDecisionOutcome } from '../core/windows-app-decision-adapter.js';
-import { windowsOriginForMessage, windowsTurn, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import { windowsOriginForMessage, windowsOwnerRequestForMessage, windowsTurn, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { workspaceCommandTool } from '../core/workspace-commands.js';
 import type { BackendModule } from '../modules.js';
 import type { WorkspaceCommand, WorkspaceSnapshot } from '@jarvis/contracts';
@@ -900,6 +900,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
     it('handles Windows context handshake, next-utterance updates, immediate grant revocation, refused updates, and never leaks grants (#2553)', async () => {
       const inputs: ConversationAgentInput[] = [];
       const bound: Array<WindowsTurnOrigin | undefined> = [];
+      const ownerRequests: Array<Record<string, unknown> | undefined> = [];
       const logs: string[] = [];
       const relay = await startRelay(
         storeFor('721'),
@@ -907,6 +908,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
           async *stream(input) {
             inputs.push(input);
             bound.push(windowsOriginForMessage(relay.owner, input.messageId));
+            ownerRequests.push(windowsOwnerRequestForMessage(relay.owner, input.messageId) as unknown as Record<string, unknown> | undefined);
             yield 'Done.';
           },
         },
@@ -969,6 +971,8 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       const shared = await askTurn('shared');
       expect(shared.input).toMatchObject({ windowsSurface: 'browser', windowsVoiceTabShared: true });
       expect(shared.origin).toMatchObject({ clientId: lease, surface: 'browser', tabId: first, grant });
+      // The PI turn acts under the real authenticated Voice request, narrowed to the one shared tab (#2611).
+      expect(ownerRequests[0]).toMatchObject({ requireSharedScreenContext: true, sharedScreenContext: { windowsTab: { id: first, grant } } });
       expect(shared.input.windowsScreen).toContain('shows its tasks screen now');
       expect(shared.input.windowsScreen).toContain('"Go to Proactive page in Jarvis" ref=p1');
 
@@ -1011,6 +1015,8 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       const unshared = await askTurn('unshared');
       expect(unshared.input.windowsVoiceTabShared).toBeUndefined();
       expect(unshared.origin).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: second });
+      expect(ownerRequests.at(-1)).toBeDefined();
+      expect(ownerRequests.at(-1)?.sharedScreenContext).toBeUndefined();
 
       // Refused updates revoke the active grant and never apply.
       expect(await update(4, tab(first), third)).toEqual(result(4, true));

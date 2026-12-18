@@ -115,6 +115,26 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
     expect(buildRealtimeTools({ windowsControlAvailable: true, phoneMode: true })).toEqual([]);
   });
 
+  it('routes Jarvis actions and follow-ups to tools, tells Realtime truthfully where a delivered opening came from, and never offers either to phone calls (#2611)', () => {
+    const base = { language: 'en' as const, windowsControlAvailable: true };
+    const plain = buildRealtimeInstructions(base);
+    expect(plain).toContain(`Acting in Jarvis is a tool call`);
+    expect(plain).toContain('closing or focusing a visual');
+    expect(plain).not.toContain('opening line this session');
+
+    const delivered = buildRealtimeInstructions({ ...base, startupGreeting: { sources: ['vault_p0', 'calendar'], completed: true } });
+    expect(delivered).toContain('Dan’s own priorities note, his calendar');
+    expect(delivered).toContain('not a live finding');
+    expect(delivered).not.toContain('cut it short');
+    const cut = buildRealtimeInstructions({ ...base, startupGreeting: { sources: [], completed: false } });
+    expect(cut).toContain('Jarvis’s stored context and recent activity');
+    expect(cut).toContain('cut it short');
+
+    const phone = buildRealtimeInstructions({ ...base, phoneMode: true, startupGreeting: { sources: ['calendar'], completed: true } });
+    expect(phone).not.toContain('Acting in Jarvis is a tool call');
+    expect(phone).not.toContain('opening line this session');
+  });
+
   it('allows authorized owner private topics aloud across Windows, iPhone, CarPlay, and proactive follow-ups while keeping CarPlay brevity and credential redaction (#2611)', () => {
     const windowsInstructions = buildRealtimeInstructions({
       language: 'en',
