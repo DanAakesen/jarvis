@@ -47,6 +47,7 @@ public final class JarvisFactoryProjectDefaultsModel {
     public var maximumRulesLength = 4_000
 
     @ObservationIgnored private let saver: Saver
+    @ObservationIgnored private var completedWrites = 0
     @ObservationIgnored private let makeField: @MainActor () -> Field
 
     public init(
@@ -61,13 +62,21 @@ public final class JarvisFactoryProjectDefaultsModel {
         self.saver = saver
     }
 
-    /// Takes a project list read from the server. Never writes.
-    public func adopt(_ list: [FactoryProject]) {
+    /// Marks the start of a project-list read. A write that finishes after this makes the read older than the server.
+    public func beginRead() -> Int { completedWrites }
+
+    /// Takes a project list read from the server. Never writes. A read that began before a write finished, or that
+    /// lands while a save is in flight, is older than that write and is dropped.
+    @discardableResult
+    public func adopt(_ list: [FactoryProject], since ticket: Int? = nil) -> Bool {
+        if let ticket, ticket != completedWrites { return false }
+        if ticket != nil, fields.values.contains(where: \.isSaving) { return false }
         projects = list.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         for project in list {
             let field = fields[project.id] ?? newField(for: project.id)
             field.adopt(.init(value: JarvisProjectDefaultsValues(project), revision: JarvisProjectDefaultsValues(project)))
         }
+        return true
     }
 
     public func field(for id: String) -> Field? { fields[id] }
@@ -121,6 +130,7 @@ public final class JarvisFactoryProjectDefaultsModel {
         let rules: String?? = values.rules != base.rules ? .some(values.rules.isEmpty ? nil : values.rules) : nil
         guard sandbox != nil || rules != nil else { return .saved(.init(value: values, revision: values)) }
         let saved = try await saver(id, sandbox, rules, maximumRulesLength)
+        completedWrites += 1
         if let index = projects.firstIndex(where: { $0.id == saved.id }) { projects[index] = saved }
         let next = JarvisProjectDefaultsValues(saved)
         return .saved(.init(value: next, revision: next))

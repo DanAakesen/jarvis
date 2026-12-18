@@ -41,6 +41,7 @@ struct JarvisProactiveArea: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.jarvisOwnerControls) private var owner
 
     @State private var filter: JarvisProactiveFilter = .all
     @State private var status: JarvisInsightsLoad<JarvisProactiveStatus> = .loading
@@ -915,6 +916,7 @@ struct JarvisProactiveArea: View {
         defer { isRefreshing = false }
         if selectedTab == .settings {
             await settingsModel.load(force: true)
+            await owner?.loadLimits()
         }
         await refreshAll()
     }

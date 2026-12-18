@@ -80,7 +80,10 @@ public final class JarvisProviderUsageStore {
         adopt(client)
         let generation = ownerGeneration
         var slot = azure[key] ?? Slot()
-        guard !slot.isLoading, Self.needsRead(slot, lifetime: JarvisUsageFreshness.azureLifetime, force: force, now: now)
+        guard !slot.isLoading else { return }
+        // A figure for a window the day has moved past is dropped, not kept on screen until the cache lifetime ends.
+        if let held = slot.value, !held.isCurrent(now: now) { slot = Slot() }
+        guard Self.needsRead(slot, lifetime: JarvisUsageFreshness.azureLifetime, force: force, now: now)
         else { return }
         slot.isLoading = true
         azure[key] = slot
@@ -132,7 +135,11 @@ public final class JarvisProviderUsageStore {
             github.receivedAt = Date()
             github.failure = nil
             github.throttledUntil = nil
-            if case .unavailable = fresh { github.failedAt = Date() } else { github.failedAt = nil }
+            // The provider's own stale flag counts like a failed refresh: the page waits before asking again.
+            switch fresh {
+            case .unavailable, .ok(_, _, true, _): github.failedAt = Date()
+            default: github.failedAt = nil
+            }
         case .failure(let error) where error is CancellationError:
             break
         case .failure(let error):

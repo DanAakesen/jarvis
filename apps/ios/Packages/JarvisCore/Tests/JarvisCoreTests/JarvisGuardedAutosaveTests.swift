@@ -70,6 +70,27 @@ final class JarvisGuardedAutosaveTests: XCTestCase {
         XCTAssertEqual(field.saved?.revision, 3)
     }
 
+    func testAReversalWhileSavingKeepsOnlyMyChangeOnTopOfWhatTheServerReturned() async {
+        let probe = WriteProbe()
+        let gate = Gate()
+        // The server normalised my 7 to 8 when it saved.
+        probe.responses = [{ _, revision in
+            await gate.wait()
+            return .saved(.init(value: 8, revision: revision + 1))
+        }]
+        let field = Field(sleeper: { _ in }, merge: { draft, from, to in draft == from ? to : draft })
+        field.bind { try await probe.write($0, $1) }
+        field.adopt(.init(value: 5, revision: 1))
+        field.edit(7, timing: .now)
+        await until { gate.isWaiting }
+        field.edit(5, timing: .now)
+        gate.open()
+        await field.settle()
+        XCTAssertEqual(probe.calls, [.init(value: 7, revision: 1), .init(value: 5, revision: 2)], "the reversal is sent on the returned revision")
+        XCTAssertEqual(field.saved?.value, 5)
+        XCTAssertNil(field.draft)
+    }
+
     func testAReadFinishingWhileSavingIsDropped() async {
         let probe = WriteProbe()
         let gate = Gate()

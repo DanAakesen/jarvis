@@ -954,6 +954,8 @@ struct JarvisFloatingBarMenu<MenuContent: View>: View {
     var showsTitle = false
     var isActive = false
     var identifier = ""
+    /// Spoken name when it differs from the visible title, so an icon-only menu still says what it holds.
+    var accessibilityTitle: String?
     @ViewBuilder let content: () -> MenuContent
     @Environment(\.jarvisDesign) private var design
 
@@ -981,7 +983,7 @@ struct JarvisFloatingBarMenu<MenuContent: View>: View {
             .frame(minHeight: JarvisShellMetrics.touch)
             .contentShape(Rectangle())
         }
-        .accessibilityLabel(title)
+        .accessibilityLabel(accessibilityTitle ?? title)
         .accessibilityIdentifier(identifier)
     }
 }

@@ -1123,6 +1123,150 @@ final class JarvisProactiveWakesTests: XCTestCase {
         XCTAssertEqual(model.visibleOpenItems.map(\.id), [work2.id])
     }
 
+    private func guardedPriority(_ version: Int) throws -> JarvisProactivePriority {
+        let json = #"{"text":"Family first, then work travel and deadlines","version":\#(version)}"#
+        return try JSONDecoder().decode(JarvisProactivePriority.self, from: Data(json.utf8))
+    }
+
+    func testOrdinarySaveResponseNeverOverwritesTheManagedXAllowanceOrANewerPriority() throws {
+        let rev1 = String(repeating: "1", count: 64)
+        let rev2 = String(repeating: "2", count: 64)
+        let before = JarvisProactiveConfig(
+            revision: rev1, eventPriority: try guardedPriority(3), xDailyPostCap: 10
+        )
+        var editor = JarvisProactiveSettingsEditor(settings: before)
+        editor.draft.budgetText = "60"
+        let patch = try XCTUnwrap(editor.beginSave())
+        XCTAssertEqual(patch.monthlyBudgetDkk, 60)
+
+        // A priority save and an allowance save finish while the ordinary save is in flight.
+        editor.adoptGuarded(priority: try guardedPriority(4), xCap: 20)
+        // The ordinary response omits the X fields and still carries the older priority.
+        editor.saveSucceeded(JarvisProactiveConfig(
+            monthlyBudgetDkk: 60, revision: rev2, eventPriority: try guardedPriority(3)
+        ))
+
+        XCTAssertEqual(editor.saved.revision, rev2)
+        XCTAssertEqual(editor.saved.xDailyPostCap, 20, "the response carries no allowance, so the newer one stays")
+        XCTAssertEqual(editor.saved.eventPriority?.version, 4, "a late older priority never replaces a newer one")
+        XCTAssertEqual(editor.state, .saved)
+    }
+
+    @MainActor
+    func testRefreshDuringDebounceWithTheSameLimitChangedElsewhereStopsTheSaveAndAsksFirst() async throws {
+        let rev1 = String(repeating: "a", count: 64)
+        let rev2 = String(repeating: "b", count: 64)
+        let server = FakeProactiveSettingsServer(config: makeConfig(revision: rev1, enabledSources: []))
+        let model = JarvisProactiveSettingsModel(
+            debounceDuration: .zero,
+            loadSettings: { try await server.load() },
+            saveSettings: { try await server.save($0) },
+            sleep: { _ in }
+        )
+        await model.load()
+
+        // Mine: budget 70 and the X source on. Elsewhere: budget 80 (same limit) and news on (independent).
+        model.edit { $0.budgetText = "70" }
+        model.edit { setProactiveSource(&$0, .x, enabled: true) }
+        let remote = makeConfig(revision: rev2, monthlyBudgetDkk: 80, enabledSources: [.news])
+        XCTAssertTrue(model.receiveSettings(remote, since: model.beginRead()))
+        await model.settle()
+
+        let patches = await server.patches
+        XCTAssertTrue(patches.isEmpty, "the pending save must be stopped, not rebased silently")
+        XCTAssertEqual(model.conflict?.fields, [.budget])
+        XCTAssertEqual(model.draft?.budget, 70, "the draft is kept")
+        XCTAssertEqual(model.draft?.sources.first { $0.id == .x }?.enabled, true)
+        XCTAssertEqual(model.editor?.saved.revision, rev1, "nothing is adopted until the owner chooses")
+    }
+
+    @MainActor
+    func testKeepMineSavesTheDraftAndUseLatestTakesTheNewerValueButKeepsIndependentEdits() async throws {
+        let rev1 = String(repeating: "a", count: 64)
+        let rev2 = String(repeating: "b", count: 64)
+        for keepMine in [true, false] {
+            let server = FakeProactiveSettingsServer(config: makeConfig(revision: rev1, enabledSources: []))
+            let model = JarvisProactiveSettingsModel(
+                debounceDuration: .zero,
+                loadSettings: { try await server.load() },
+                saveSettings: { try await server.save($0) },
+                sleep: { _ in }
+            )
+            await model.load()
+            model.edit { $0.budgetText = "70" }
+            model.edit { setProactiveSource(&$0, .x, enabled: true) }
+            let remote = makeConfig(revision: rev2, monthlyBudgetDkk: 80, enabledSources: [.news])
+            XCTAssertTrue(model.receiveSettings(remote, since: model.beginRead()))
+            XCTAssertEqual(model.conflict?.fields, [.budget])
+            // Only now (awaiting earlier would let the debounce send) does the server hold the other device's state.
+            await server.setServerConfig(remote)
+
+            if keepMine { model.keepMine() } else { model.useLatest() }
+            await model.settle()
+
+            XCTAssertNil(model.conflict)
+            let patches = await server.patches
+            XCTAssertEqual(patches.count, 1)
+            XCTAssertEqual(patches[0].expectedRevision, rev2)
+            XCTAssertEqual(patches[0].sources?.map { "\($0.id.rawValue)=\($0.enabled)" }, ["x=true"], "the independent edit is saved")
+            XCTAssertEqual(patches[0].monthlyBudgetDkk, keepMine ? 70 : nil)
+            XCTAssertEqual(model.draft?.budget, keepMine ? 70 : 80)
+            XCTAssertEqual(model.draft?.sources.first { $0.id == .news }?.enabled, true, "the other device's change is adopted")
+        }
+    }
+
+    @MainActor
+    func testAConflictingSaveRejectionOffersTheChoiceInsteadOfRebasingSilently() async throws {
+        let rev1 = String(repeating: "a", count: 64)
+        let rev2 = String(repeating: "c", count: 64)
+        let server = FakeProactiveSettingsServer(config: makeConfig(revision: rev1, enabledSources: []))
+        let model = JarvisProactiveSettingsModel(
+            debounceDuration: .zero,
+            loadSettings: { try await server.load() },
+            saveSettings: { try await server.save($0) },
+            sleep: { _ in }
+        )
+        await model.load()
+        await server.setServerConfig(makeConfig(revision: rev2, monthlyBudgetDkk: 80, enabledSources: []))
+
+        model.edit { $0.budgetText = "70" }
+        await model.settle()
+
+        var patches = await server.patches
+        XCTAssertEqual(patches.count, 1)
+        XCTAssertEqual(model.conflict?.fields, [.budget])
+        XCTAssertEqual(model.draft?.budget, 70)
+        model.retry()
+        await model.settle()
+        patches = await server.patches
+        XCTAssertEqual(patches.count, 1, "nothing is sent until the owner chooses")
+
+        model.useLatest()
+        await model.settle()
+        patches = await server.patches
+        XCTAssertEqual(patches.count, 1)
+        XCTAssertEqual(model.draft?.budget, 80)
+        XCTAssertNil(model.conflict)
+    }
+
+    func testBriefingTimesMustBeStrictlyOrderedAndTheDraftSaysSo() {
+        let schedule = JarvisProactiveSchedule(
+            briefingTimes: .init(morning: "07:00", evening: "18:00"), digestTimes: ["09:00"]
+        )
+        let settings = JarvisProactiveConfig(schedule: schedule)
+        var draft = JarvisProactiveSettingsDraft(settings)
+        XCTAssertTrue(draft.isValid)
+        draft.briefingMorning = "19:00"
+        XCTAssertEqual(draft.issues, [.briefingOrder])
+        XCTAssertNil(draft.patch(from: settings))
+        draft.briefingMorning = "18:00"
+        XCTAssertEqual(draft.issues, [.briefingOrder], "equal times are refused too")
+        draft.briefingMorning = "06:30"
+        XCTAssertTrue(draft.isValid)
+        XCTAssertEqual(draft.patch(from: settings)?.schedule?.briefingTimes?.morning, "06:30")
+        XCTAssertFalse(JarvisProactiveSchedule.isValidBriefingOrder(morning: "19:00", evening: "18:00"))
+    }
+
     private func makeConfig(
         revision: String,
         monthlyBudgetDkk: Int = 50,

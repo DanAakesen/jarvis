@@ -44,6 +44,18 @@ public enum JarvisUsagePeriod: String, CaseIterable, Identifiable, Sendable {
         case .all: .usageRangeAll
         }
     }
+
+    /// The cache key of the report for this period at `now`: a calendar month for the two month periods, and the exact
+    /// day for a period that rolls with it (today, 7, 30 and 90 days), so yesterday's seven days never stand in for
+    /// today's. "All" has no window to date.
+    public func reportScope(now: Date) -> String {
+        if self == .all { return "dated-all" }
+        let day = String(now.ISO8601Format().prefix(10))
+        switch self {
+        case .currentMonth, .lastMonth: return "\(rawValue)-\(day.prefix(7))"
+        default: return "\(rawValue)-\(day)"
+        }
+    }
 }
 
 public enum JarvisUsageBucketKind: Equatable, Sendable {

@@ -256,6 +256,66 @@ final class JarvisUsageProvidersTests: XCTestCase {
 
     // MARK: The provider store drops a read that ends for another account
 
+    func testARollingPeriodIsCachedPerDayAndAMonthPerMonth() throws {
+        let monday = try XCTUnwrap(JarvisUsageDates.instant("2026-12-14T09:00:00Z"))
+        let tuesday = monday.addingTimeInterval(24 * 3600)
+        XCTAssertNotEqual(JarvisUsagePeriod.sevenDays.reportScope(now: monday), JarvisUsagePeriod.sevenDays.reportScope(now: tuesday))
+        XCTAssertNotEqual(JarvisUsagePeriod.today.reportScope(now: monday), JarvisUsagePeriod.today.reportScope(now: tuesday))
+        XCTAssertEqual(JarvisUsagePeriod.currentMonth.reportScope(now: monday), JarvisUsagePeriod.currentMonth.reportScope(now: tuesday))
+        XCTAssertNotEqual(JarvisUsagePeriod.currentMonth.reportScope(now: monday), JarvisUsagePeriod.lastMonth.reportScope(now: monday))
+        XCTAssertEqual(JarvisUsagePeriod.all.reportScope(now: monday), JarvisUsagePeriod.all.reportScope(now: tuesday))
+    }
+
+    @MainActor
+    func testARollingReadFromAnotherDayIsReadAgainNotShownAndAnOldGitHubFigureWaitsBeforeAsking() async throws {
+        let store = JarvisProviderUsageStore()
+        let (account, gate) = try makeGatedClient()
+        let key = JarvisProviderUsageStore.AzureKey(period: .sevenDays, groupBy: "service")
+        let day = try XCTUnwrap(JarvisUsageDates.instant("2026-12-13T11:00:00Z"))
+        let body = azureJSON(period: "7d", bill: billJSON(total: 50))
+
+        let first = startAzureRead(store, key, account, now: day)
+        try await waitForRead(on: gate)
+        await gate.release(.success(HTTPResponse(statusCode: 200, body: Data(body.utf8))))
+        await first.value
+        XCTAssertEqual(store.azureSlot(key, for: account).value?.bill.value?.total, 50)
+
+        let later = day.addingTimeInterval(24 * 3600)
+        let second = startAzureRead(store, key, account, now: later, force: false)
+        try await waitForRead(on: gate)
+        let whileLoading = store.azureSlot(key, for: account)
+        XCTAssertNil(whileLoading.value, "yesterday's seven days are not today's")
+        XCTAssertTrue(whileLoading.isLoading)
+        await gate.release(.failure(CancellationError()))
+        await second.value
+
+        let providerStale = #"{"status":"unavailable","reason":"GitHub is limiting requests.","checkedAt":"x"}"#
+        let github = startGitHubRead(store, account, now: day)
+        try await waitForRead(on: gate)
+        await gate.release(.success(HTTPResponse(statusCode: 200, body: Data(providerStale.utf8))))
+        await github.value
+        XCTAssertNotNil(store.githubSlot(for: account).failedAt, "a provider that could not refresh makes the page wait")
+    }
+
+    @MainActor
+    func testAProviderOutageStaysRetryableAndAMissingRouteReadsAsNotThereYet() async throws {
+        let store = JarvisProviderUsageStore()
+        let (account, gate) = try makeGatedClient()
+        let key = JarvisProviderUsageStore.AzureKey(period: .currentMonth, groupBy: "service")
+
+        let outage = startAzureRead(store, key, account)
+        try await waitForRead(on: gate)
+        await gate.release(.success(HTTPResponse(statusCode: 503)))
+        await outage.value
+        XCTAssertEqual(store.azureSlot(key, for: account).failure, .offline, "a 503 keeps Retry")
+
+        let missing = startAzureRead(store, key, account)
+        try await waitForRead(on: gate)
+        await gate.release(.success(HTTPResponse(statusCode: 404)))
+        await missing.value
+        XCTAssertEqual(store.azureSlot(key, for: account).failure, .unavailable)
+    }
+
     @MainActor
     private func lateAzureRead(ending outcome: Result<HTTPResponse, Error>) async throws {
         let store = JarvisProviderUsageStore()
@@ -376,14 +436,17 @@ private func waitForRead(on gate: GatedTransport) async throws {
 /// Free functions, so the reads that run in the background capture neither the test case nor anything else but the store.
 @MainActor
 private func startAzureRead(
-    _ store: JarvisProviderUsageStore, _ key: JarvisProviderUsageStore.AzureKey, _ client: JarvisUsageClient
+    _ store: JarvisProviderUsageStore, _ key: JarvisProviderUsageStore.AzureKey, _ client: JarvisUsageClient,
+    now: Date = Date(), force: Bool = true
 ) -> Task<Void, Never> {
-    Task { await store.loadAzure(key, client: client, force: true) }
+    Task { await store.loadAzure(key, client: client, force: force, now: now) }
 }
 
 @MainActor
-private func startGitHubRead(_ store: JarvisProviderUsageStore, _ client: JarvisUsageClient) -> Task<Void, Never> {
-    Task { await store.loadGitHub(client: client, force: true) }
+private func startGitHubRead(
+    _ store: JarvisProviderUsageStore, _ client: JarvisUsageClient, now: Date = Date()
+) -> Task<Void, Never> {
+    Task { await store.loadGitHub(client: client, force: true, now: now) }
 }
 
 /// Holds each request until the test lets it end, so a read can finish after the account has changed.

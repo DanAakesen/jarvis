@@ -304,6 +304,7 @@ public enum JarvisInsightsLocalizationKey: String, CaseIterable, Sendable {
     case editorIssueBrainInstructions = "insights.editorIssueBrainInstructions"
     case editorIssueDailyLimit = "insights.editorIssueDailyLimit"
     case editorIssueScheduleTime = "insights.editorIssueScheduleTime"
+    case editorIssueBriefingOrder = "insights.editorIssueBriefingOrder"
     case editorGuidance = "insights.editorGuidance"
     case editorPreferencesHint = "insights.editorPreferencesHint"
     case editorRoutineHint = "insights.editorRoutineHint"

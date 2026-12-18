@@ -130,7 +130,8 @@ struct JarvisFactoryProjectDefaultsPanel: View {
         defer { loading = false }
         let model = ensureModel(for: client)
         do {
-            model.adopt(try await client.projects())
+            let ticket = model.beginRead()
+            model.adopt(try await client.projects(), since: ticket)
             hasLoaded = true
             loadFailed = false
             refreshFailed = false

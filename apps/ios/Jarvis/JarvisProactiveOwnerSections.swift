@@ -247,8 +247,8 @@ struct JarvisProactiveWatchesSection: View {
         if let coverage = watch.coverage {
             if let gap = coverage.gap, !gap.isEmpty {
                 result.append(("Coverage gap: \(gap)", .warn))
-            } else if coverage.verified == true {
-                result.append(("Coverage confirmed", .ok))
+            } else if let confirmed = JarvisOwnerCopy.iso(coverage.verifiedAt, language: language) {
+                result.append(("Picture checked \(confirmed)", .ok))
             } else {
                 result.append(("Coverage not confirmed", .neutral))
             }

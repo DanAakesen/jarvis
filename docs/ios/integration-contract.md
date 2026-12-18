@@ -523,7 +523,7 @@ Opening a proactive notification calls `POST /proactive/items/:id/conversation` 
 
 ### Owner controls on iPhone
 
-Every control below sits on an existing page; none has a page of its own, none reads by writing, and a failed or conflicting save keeps the draft with a "Keep mine" / "Use latest" choice. Each section reads its own route, so a server without it shows "Not on this server yet" there only. A failed refresh keeps the last good value, dimmed, with the time it was read. The routes are those of backend `d7840e6f8`; whether that build is deployed is not verified from the client.
+Every control below sits on an existing page; none has a page of its own, none reads by writing, and a failed or conflicting save keeps the draft with a "Keep mine" / "Use latest" choice. Each section reads its own route, so a server without it shows "Not on this server yet" there only. A failed refresh keeps the last good value, dimmed, with the time it was read. The routes are those of backend `d7840e6f8`; whether that build is deployed is not verified from the client. A 404 on a read means the route is missing ("Not on this server yet"); a 503 is a recoverable outage and keeps Retry. The ordinary `PATCH /proactive/settings` omits the X allowance and priority (separate PATCHes with their own expected values), briefing times must satisfy `morning < evening`, and watch coverage `verified` is an ISO timestamp.
 
 | Control | Place | Route |
 |---|---|---|
@@ -533,7 +533,7 @@ Every control below sits on an existing page; none has a page of its own, none r
 | Outreach history and feedback | Proactive → Log | `GET /proactive/outreach`, `POST /proactive/outreach/:id/feedback` `{rating, note ≤ 400}` |
 | Inbox follow-ups | Proactive → Log | `GET /inbox/status`, read-only: the server has no write route for the ceiling or nudges yet |
 | Daily outreach and X-check limits, briefing and digest times, X post allowance, priority instructions | Proactive → Settings | `GET /proactive/limits`; `PATCH /proactive/settings` with `briefingTimes`, `digestTimes`, `xDailyPostCap` + `expectedXDailyPostCap` (0 to 1000) or `eventPriority {text, expectedVersion}` |
-| Monthly PI budget | Settings → Models | `GET` and `PATCH /settings/pi-budget` `{monthlyCapDkk: 10…1000 \| null, expectedRevision}` |
+| Monthly PI budget | Settings → Models | `GET` and `PATCH /settings/pi-budget` `{monthlyCapDkk: 10…1000 (at most two decimals) \| null, expectedRevision}` |
 | Spend per surface | Usage → Tasks and agents | `GET /pi/status` `spending` |
 | Voice on this iPhone, startup greeting | Settings → Models → Voice role | `GET` and `PATCH /settings/voice?scope=iphone` with `expectedRevision`; Windows keeps its own scope |
 | Conversation memory status | Settings → Memory | `GET /conversation/summary` |

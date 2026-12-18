@@ -9,6 +9,8 @@ struct JarvisUsageSurfaceSpendPanel: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisOwnerControls) private var owner
     let language: JarvisAppLanguage
+    /// The period picked for the Tasks report. The spend is always one calendar month, so a different pick is said aloud.
+    var viewedPeriod: JarvisUsagePeriod = .currentMonth
 
     var body: some View {
         if let owner {
@@ -16,11 +18,36 @@ struct JarvisUsageSurfaceSpendPanel: View {
         }
     }
 
+    /// "2026-05" as "May 2026", the month the server counted; nil when it sent none or one that cannot be read.
+    static func monthLabel(_ period: String?, language: JarvisAppLanguage) -> String? {
+        guard let period else { return nil }
+        let parts = period.split(separator: "-")
+        guard parts.count == 2, let year = Int(parts[0]), let month = Int(parts[1]), (1...12).contains(month) else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+        guard let date = calendar.date(from: DateComponents(year: year, month: month, day: 1)) else { return nil }
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.locale = language.locale
+        formatter.setLocalizedDateFormatFromTemplate("LLLL yyyy")
+        return formatter.string(from: date)
+    }
+
     @ViewBuilder
     private func content(_ owner: JarvisOwnerControlsModel) -> some View {
         if let breakdown = owner.spending.value {
-            JarvisPanel(title: "PI spend by surface") {
+            let month = Self.monthLabel(breakdown.period, language: language)
+            JarvisPanel(title: month.map { "PI spend by surface, \($0)" } ?? "PI spend by surface") {
                 VStack(alignment: .leading, spacing: 0) {
+                    if viewedPeriod != .currentMonth, let month {
+                        Text("Spend is counted per calendar month. This shows \(month), whichever period is picked above.")
+                            .font(JarvisFont.font(size: 12))
+                            .foregroundStyle(design.palette.inkMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .jarvisPadding(.vertical, .small)
+                            .accessibilityIdentifier("usage.surfaces.month")
+                    }
                     if let failure = owner.spending.failure {
                         JarvisOwnerStaleLine(
                             failure: failure, loadedAt: owner.spending.loadedAt, language: language,

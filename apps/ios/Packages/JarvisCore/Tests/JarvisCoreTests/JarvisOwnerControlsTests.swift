@@ -8,9 +8,11 @@ final class JarvisOwnerControlsTests: XCTestCase {
     func testWatchesKeepUnknownCoverageAndLastToldHonest() throws {
         let json = """
         {"asOf":"2026-05-02T10:00:00Z","priorityCoverageStatus":"partial","derived":[
-          {"id":"w1","title":"Dell XPS price","coverage":{"url":"https://example.test/x","verified":true},
+          {"id":"w1","title":"Dell XPS price","coverage":{"url":"https://example.test/x","verified":"2026-05-02T09:30:00Z"},
            "lastTold":{"at":"2026-05-01T08:00:00Z","kind":"push"},"looksToday":3},
           {"id":"w2","title":"No data","coverage":"web"},
+          {"id":"w3","title":"Gap wins","coverage":{"url":"https://example.test/y","verified":"2026-05-02T09:30:00Z","gap":"page blocked"}},
+          {"id":"w4","title":"Old flag","coverage":{"url":"https://example.test/z","verified":true}},
           {"id":"bad"}],
          "priorities":[
           {"section":"Now","text":"Covered","coverageStatus":"covered"},
@@ -21,12 +23,15 @@ final class JarvisOwnerControlsTests: XCTestCase {
          "totals":{"activeCount":2}}
         """
         let snapshot = try JSONDecoder().decode(JarvisWatchesSnapshot.self, from: Data(json.utf8))
-        XCTAssertEqual(snapshot.derived.map(\.id), ["w1", "w2"], "a malformed row is dropped, not fatal")
+        XCTAssertEqual(snapshot.derived.map(\.id), ["w1", "w2", "w3", "w4"], "a malformed row is dropped, not fatal")
         XCTAssertEqual(snapshot.derived.first?.lastTold?.at, "2026-05-01T08:00:00Z")
-        XCTAssertEqual(snapshot.derived.first?.coverage?.verified, true)
-        XCTAssertEqual(snapshot.derived.last?.coverage?.text, "web")
-        XCTAssertNil(snapshot.derived.last?.lastTold)
-        XCTAssertNil(snapshot.derived.last?.looksToday, "missing counts stay nil, not 0")
+        XCTAssertEqual(snapshot.derived.first?.coverage?.verifiedAt, "2026-05-02T09:30:00Z")
+        XCTAssertEqual(snapshot.derived.first?.coverage?.isConfirmed, true)
+        XCTAssertEqual(snapshot.derived[2].coverage?.isConfirmed, false, "a recorded gap wins over a verified time")
+        XCTAssertNil(snapshot.derived[3].coverage?.verifiedAt, "a bare true is not a timestamp")
+        XCTAssertEqual(snapshot.derived[1].coverage?.text, "web")
+        XCTAssertNil(snapshot.derived[1].lastTold)
+        XCTAssertNil(snapshot.derived[1].looksToday, "missing counts stay nil, not 0")
         XCTAssertEqual(snapshot.uncoveredCount, 1)
         XCTAssertEqual(snapshot.unknownCount, 3, "unknown, unrecognised and missing coverage never count as a gap")
         XCTAssertNil(snapshot.totals?.looksToday)
@@ -150,14 +155,23 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertEqual(after.count, 2)
     }
 
-    func testMissingRoutesReadAsUnavailableNotEmpty() async throws {
-        let transport = OwnerFakeTransport([("GET", "/api/proactive/reminders", 503, Data(#"{"error":"reminders_unavailable"}"#.utf8))])
+    func testMissingRoutesReadAsUnavailableButA503StaysRetryable() async throws {
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/proactive/reminders", 404, Data(#"{"error":"not_found"}"#.utf8)),
+            ("GET", "/api/proactive/outreach", 503, Data(#"{"error":"outreach_unavailable"}"#.utf8)),
+        ])
         let client = JarvisOwnerControlsClient(client: try makeClient(transport))
         do {
             _ = try await client.reminders()
             XCTFail("expected unavailable")
         } catch {
             XCTAssertEqual(JarvisInsightsFailure(error), JarvisInsightsFailure.unavailable)
+        }
+        do {
+            _ = try await client.outreach()
+            XCTFail("expected a failure")
+        } catch {
+            XCTAssertEqual(JarvisInsightsFailure(error), JarvisInsightsFailure.offline, "a 503 is retryable, never a missing route")
         }
     }
 
@@ -234,6 +248,32 @@ final class JarvisOwnerControlsTests: XCTestCase {
         model.budgetField.discard()
         XCTAssertEqual(model.displayedBudget, 150)
         XCTAssertFalse(model.budgetField.isUnsaved)
+    }
+
+    @MainActor
+    func testFractionalBudgetCapDecodesEditsAndPatchesWithoutTruncation() async throws {
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/settings/pi-budget", 200, budgetJSON(cap: 125.5, revision: "r1")),
+            ("PATCH", "/api/settings/pi-budget", 200, budgetJSON(cap: 130.25, revision: "r2")),
+        ])
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(transport)))
+        await model.loadPiBudget()
+        XCTAssertEqual(model.piBudget.value?.effectiveCapDkk, 125.5, "decoded, not truncated to 125")
+        XCTAssertEqual(model.displayedBudget, 125.5)
+        XCTAssertEqual(JarvisPiBudget.display(125.5), "125.50")
+        XCTAssertEqual(JarvisPiBudget.display(120), "120")
+
+        XCTAssertFalse(model.editBudget(.custom(130.255)), "three decimals are refused")
+        XCTAssertFalse(model.editBudget(.custom(1000.01)))
+        XCTAssertFalse(model.editBudget(.custom(.nan)))
+        XCTAssertNil(model.budgetField.draft)
+
+        XCTAssertTrue(model.editBudget(.custom(130.25), timing: .now))
+        await model.budgetField.settle()
+        let requests = await transport.requests
+        let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(requests[1].body)) as? [String: Any])
+        XCTAssertEqual(object["monthlyCapDkk"] as? Double, 130.25)
+        XCTAssertEqual(model.piBudget.value?.effectiveCapDkk, 130.25)
     }
 
     @MainActor
@@ -434,6 +474,39 @@ final class JarvisOwnerControlsTests: XCTestCase {
     }
 
     @MainActor
+    func testFactorySandboxReversedWhileSavingIsSentAfterItAndAProjectReadFromBeforeTheWriteIsDropped() async throws {
+        let server = FactoryServerDouble()
+        let model = JarvisFactoryProjectDefaultsModel(saver: { id, sandbox, rules, _ in try await server.patch(id, sandbox, rules) })
+        let original = try factoryProject(id: "7", name: "Jarvis", sandbox: "1x2", rules: nil)
+        model.adopt([original])
+        let staleTicket = model.beginRead()
+
+        await server.holdNextPatch()
+        model.editSandbox("7", "2x4")
+        for _ in 0..<2_000 {
+            if await server.isHolding { break }
+            await Task.yield()
+        }
+        let holding = await server.isHolding
+        XCTAssertTrue(holding, "the first write never reached the server")
+        model.editSandbox("7", "1x2")
+        XCTAssertEqual(model.displayed(for: "7")?.sandbox, "1x2")
+        await server.release()
+        await settleAll(model)
+
+        var calls = await server.calls
+        XCTAssertEqual(calls.map(\.sandbox), ["2x4", "1x2"], "the reversal is sent after the save in flight")
+        XCTAssertNil(calls[1].rules, "only what changed since the sent snapshot goes out")
+        XCTAssertEqual(model.displayed(for: "7")?.sandbox, "1x2", "the last choice wins")
+
+        XCTAssertFalse(model.adopt([original], since: staleTicket), "a list read before a finished write is older than it")
+        XCTAssertEqual(model.displayed(for: "7")?.sandbox, "1x2")
+        XCTAssertTrue(model.adopt([original], since: model.beginRead()))
+        calls = await server.calls
+        XCTAssertEqual(calls.count, 2, "adopting a read never writes")
+    }
+
+    @MainActor
     private func settleAll(_ model: JarvisFactoryProjectDefaultsModel) async {
         for field in model.fields.values { await field.settle() }
     }
@@ -455,7 +528,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         """.utf8)
     }
 
-    private func budgetJSON(cap: Int, revision: String) -> Data {
+    private func budgetJSON(cap: Double, revision: String) -> Data {
         Data("""
         {"effectiveCapDkk":\(cap),"defaultCapDkk":100,"overrideCapDkk":\(cap == 100 ? "null" : String(cap)),"overridden":\(cap != 100),
          "revision":"\(revision)","bounds":{"minimumDkk":10,"maximumDkk":1000}}
@@ -508,9 +581,26 @@ private actor FactoryServerDouble {
     private(set) var calls: [Call] = []
     private var sandbox: String? = "1x2"
     private var rules: String?
+    private var holdsNext = false
+    private var held: CheckedContinuation<Void, Never>?
+    private(set) var isHolding = false
 
-    func patch(_ id: String, _ newSandbox: String?, _ newRules: String??) throws -> FactoryProject {
+    /// The next patch waits (after it is recorded) until `release()`.
+    func holdNextPatch() { holdsNext = true }
+
+    func release() {
+        isHolding = false
+        held?.resume()
+        held = nil
+    }
+
+    func patch(_ id: String, _ newSandbox: String?, _ newRules: String??) async throws -> FactoryProject {
         calls.append(Call(id: id, sandbox: newSandbox, rules: newRules))
+        if holdsNext {
+            holdsNext = false
+            isHolding = true
+            await withCheckedContinuation { held = $0 }
+        }
         if let newSandbox { sandbox = newSandbox }
         if let newRules { rules = newRules }
         return try JSONDecoder().decode(

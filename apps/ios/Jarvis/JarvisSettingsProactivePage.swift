@@ -82,6 +82,40 @@ struct JarvisProactiveSettingsTabView: View {
     // MARK: Status
 
     @ViewBuilder private var statusLine: some View {
+        if let conflict = model.conflict {
+            JarvisOwnerStaleNotice(
+                message: "Changed elsewhere while you were editing: \(conflictNames(conflict.fields)). Your values are kept and not saved yet.",
+                identifier: "settings.proactive.conflict",
+                onKeep: { model.keepMine() },
+                onUseLatest: { model.useLatest() }
+            )
+        } else {
+            statusMarks
+        }
+    }
+
+    private func conflictNames(_ fields: [JarvisProactiveSettingsField]) -> String {
+        fields.map { field -> String in
+            switch field {
+            case .budget: text(.editorBudget)
+            case .turns: text(.editorBackgroundTurns)
+            case .scope: text(.editorScope)
+            case .feeds: text(.editorFeeds)
+            case .brainInstructions: text(.editorBrainInstructions)
+            case .outreachLimit: "Messages Jarvis starts"
+            case .xChecksLimit: "X checks"
+            case .repositoryEvents: "GitHub repository events"
+            case .morning: "Morning briefing"
+            case .evening: "Evening briefing"
+            case .digestTimes: "Digest times"
+            case .source(let id): text(id.localizationKey)
+            case .category(let id): text(id.localizationKey)
+            }
+        }
+        .joined(separator: ", ")
+    }
+
+    @ViewBuilder private var statusMarks: some View {
         let palette = design.palette
         HStack(spacing: theme.spacing.small) {
             if let accessFailure = model.accessFailure {

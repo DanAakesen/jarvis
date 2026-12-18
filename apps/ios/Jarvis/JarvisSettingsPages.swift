@@ -128,6 +128,7 @@ struct JarvisSettingsModelsPage: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisOwnerControls) private var owner
 
     let model: JarvisSettingsSaveModel
     let language: JarvisAppLanguage
@@ -445,6 +446,8 @@ struct JarvisSettingsModelsPage: View {
             onEnsureSettingsFresh: onEnsureSettingsFresh
         )
         _ = await (piRefresh, deploymentsRefresh)
+        await owner?.loadPiBudget()
+        await owner?.loadVoice()
     }
 
     private func refreshDeferredIfNeeded() async {

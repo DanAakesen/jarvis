@@ -44,6 +44,13 @@ public final class JarvisProactiveSettingsModel {
         fileprivate let guardedSavingAtStart: Bool
     }
 
+    /// Settings the owner changed here that were changed to something else elsewhere. The draft is kept and nothing
+    /// is saved until the owner picks `keepMine()` or `useLatest()`.
+    public struct SettingsConflict: Equatable, Sendable {
+        public let latest: JarvisProactiveConfig
+        public let fields: [JarvisProactiveSettingsField]
+    }
+
     public typealias SettingsLoader = @Sendable () async throws -> JarvisProactiveConfig
     public typealias SettingsSaver = @Sendable (JarvisProactiveSettingsPatch) async throws -> JarvisProactiveConfig
     public typealias StatusLoader = @Sendable () async throws -> JarvisProactiveStatus
@@ -59,6 +66,7 @@ public final class JarvisProactiveSettingsModel {
     public let xCapField = JarvisGuardedAutosave<Int, Int>()
     public let priorityField = JarvisGuardedAutosave<String, Int>()
     public private(set) var editor: JarvisProactiveSettingsEditor?
+    public private(set) var conflict: SettingsConflict?
     public private(set) var status: JarvisProactiveStatus?
     public private(set) var background: PiBrainStatus?
     public private(set) var readOnly = false
@@ -233,6 +241,7 @@ public final class JarvisProactiveSettingsModel {
         flushRequested = false
         loadState = .idle
         editor = nil
+        conflict = nil
         status = nil
         background = nil
         readOnly = false
@@ -375,9 +384,22 @@ public final class JarvisProactiveSettingsModel {
             accessFailure = nil
         }
         if var current = editor, current.isDirty {
-            current.rebase(onto: settings)
-            editor = current
+            let clashes = current.conflicts(with: settings)
+            if clashes.isEmpty {
+                current.rebase(onto: settings)
+                editor = current
+                conflict = nil
+            } else {
+                // The same setting changed here and elsewhere: keep the draft, stop the pending save and ask.
+                debounceTask?.cancel()
+                debounceTask = nil
+                conflict = SettingsConflict(latest: settings, fields: clashes)
+                editor?.adoptGuarded(
+                    priority: settings.eventPriority, xCap: settings.xDailyPostCap, xPosts: settings.xDailyPosts
+                )
+            }
         } else {
+            conflict = nil
             editor = JarvisProactiveSettingsEditor(settings: settings)
         }
         syncGuarded()
@@ -570,7 +592,7 @@ public final class JarvisProactiveSettingsModel {
     public func retry() {
         debounceTask?.cancel()
         debounceTask = nil
-        guard !readOnly, settingsSaver != nil, var current = editor, current.canRetry else { return }
+        guard !readOnly, conflict == nil, settingsSaver != nil, var current = editor, current.canRetry else { return }
         current.clearFailure()
         editor = current
         if savingInFlight {
@@ -578,6 +600,28 @@ public final class JarvisProactiveSettingsModel {
         } else {
             startDrainIfNeeded()
         }
+    }
+
+    /// Resolves a clash by keeping the owner's values for the clashing settings, then saves. Settings changed
+    /// elsewhere that the owner did not touch are adopted.
+    public func keepMine() {
+        guard let pending = conflict, var current = editor else { return }
+        current.rebase(onto: pending.latest)
+        editor = current
+        conflict = nil
+        syncGuarded()
+        startDrainIfNeeded()
+    }
+
+    /// Resolves a clash by taking the newer values for the clashing settings. The owner's other edits are kept and
+    /// saved; nothing is written for the clashing ones.
+    public func useLatest() {
+        guard let pending = conflict, var current = editor else { return }
+        current.rebase(onto: pending.latest, yielding: pending.fields)
+        editor = current
+        conflict = nil
+        syncGuarded()
+        startDrainIfNeeded()
     }
 
     /// Waits for any debounced or in-flight save to settle (for deterministic tests).
@@ -591,7 +635,7 @@ public final class JarvisProactiveSettingsModel {
     private func scheduleCommit() {
         debounceTask?.cancel()
         debounceTask = nil
-        guard !readOnly, !textFocused, let current = editor, current.canConfirm, !current.isFailed else { return }
+        guard !readOnly, conflict == nil, !textFocused, let current = editor, current.canConfirm, !current.isFailed else { return }
         let duration = debounceDuration
         let sleep = sleeper
         let session = sessionGeneration
@@ -604,7 +648,7 @@ public final class JarvisProactiveSettingsModel {
     }
 
     private func startDrainIfNeeded() {
-        guard !readOnly, !savingInFlight, settingsSaver != nil else { return }
+        guard !readOnly, conflict == nil, !savingInFlight, settingsSaver != nil else { return }
         guard let current = editor, current.canConfirm, !current.isFailed else { return }
         savingInFlight = true
         saveRunID += 1
@@ -662,6 +706,16 @@ public final class JarvisProactiveSettingsModel {
                             let latest = try await settingsLoader()
                             guard !Task.isCancelled, session == sessionGeneration else { return }
                             onSettingsApplied?(latest)
+                            if let clashes = editor?.conflicts(with: latest), !clashes.isEmpty {
+                                // The same setting changed elsewhere: stop here and let the owner pick; no silent rebase.
+                                conflict = SettingsConflict(latest: latest, fields: clashes)
+                                editor?.adoptGuarded(
+                                    priority: latest.eventPriority, xCap: latest.xDailyPostCap, xPosts: latest.xDailyPosts
+                                )
+                                syncGuarded()
+                                editor?.saveFailed(error)
+                                break
+                            }
                             editor?.rebase(onto: latest)
                             syncGuarded()
                             if editor?.draft.isValid == true, editor?.hasPendingPatch == false {

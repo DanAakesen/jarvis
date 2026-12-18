@@ -68,21 +68,22 @@ struct JarvisOwnerPiBudgetPanel: View {
         let isCustom = field.displayed != .standard
         JarvisSettingsNumberRow(
             title: JarvisOwnerSettingsCopy.capRow,
-            note: "\(budget.range.lowerBound)–\(budget.range.upperBound) DKK. Default \(budget.defaultCapDkk) DKK"
+            note: "\(JarvisPiBudget.display(budget.range.lowerBound))–\(JarvisPiBudget.display(budget.range.upperBound)) DKK. Default \(JarvisPiBudget.display(budget.defaultCapDkk)) DKK"
                 + (isCustom ? ". Custom cap in use." : ". Default in use."),
-            value: owner.displayedBudget.map { .integer($0) },
-            range: Double(budget.range.lowerBound)...Double(budget.range.upperBound),
+            value: owner.displayedBudget.map { .number($0) },
+            range: budget.range,
+            isInteger: false,
             isUnsaved: field.isUnsaved, isDisabled: readOnly, showsDivider: false,
             identifier: "settings.piBudget.cap",
             onChange: { value in
-                if let whole = value.integerValue { owner.editBudget(.custom(whole)) }
+                if let amount = value.numberValue { owner.editBudget(.custom(amount)) }
             },
             onCommit: { field.commit() },
             onInvalid: { field.discard() }
         )
         JarvisAutosaveLine(
             field: field,
-            conflictMessage: "The budget changed elsewhere (now \(budget.effectiveCapDkk) DKK). Your value is kept.",
+            conflictMessage: "The budget changed elsewhere (now \(JarvisPiBudget.display(budget.effectiveCapDkk)) DKK). Your value is kept.",
             identifier: "settings.piBudget.cap"
         )
         if isCustom {

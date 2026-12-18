@@ -9,21 +9,26 @@ import Foundation
 
 public struct JarvisWatchCoverage: Decodable, Equatable, Sendable {
     public let text: String?
-    public let verified: Bool?
+    /// When the server last confirmed the watched page (an ISO timestamp), nil when it sent none. Not a flag.
+    public let verifiedAt: String?
     public let gap: String?
+
+    /// A gap always wins: a watch with a recorded gap is never shown as confirmed, whatever else was sent.
+    public var isConfirmed: Bool { verifiedAt != nil && (gap ?? "").isEmpty }
 
     private enum CodingKeys: String, CodingKey { case url, verified, gap }
 
     public init(from decoder: Decoder) throws {
         if let plain = try? decoder.singleValueContainer().decode(String.self) {
             text = plain
-            verified = nil
+            verifiedAt = nil
             gap = nil
             return
         }
         let container = try decoder.container(keyedBy: CodingKeys.self)
         text = try? container.decodeIfPresent(String.self, forKey: .url)
-        verified = try? container.decodeIfPresent(Bool.self, forKey: .verified)
+        let stamp = try? container.decodeIfPresent(String.self, forKey: .verified)
+        verifiedAt = stamp.flatMap { $0.isEmpty ? nil : $0 }
         gap = try? container.decodeIfPresent(String.self, forKey: .gap)
     }
 }
@@ -412,13 +417,14 @@ public struct JarvisPiBudget: Decodable, Equatable, Sendable {
         public let verified: Bool?
     }
 
-    public let effectiveCapDkk: Int
-    public let defaultCapDkk: Int
-    public let overrideCapDkk: Int?
+    /// DKK with up to two decimals: the backend accepts 125.50.
+    public let effectiveCapDkk: Double
+    public let defaultCapDkk: Double
+    public let overrideCapDkk: Double?
     public let overridden: Bool
     public let revision: String
-    public let minimumDkk: Int
-    public let maximumDkk: Int
+    public let minimumDkk: Double
+    public let maximumDkk: Double
     /// `nil` when the ledger could not be read: never shown as zero spent.
     public let spend: Spend?
 
@@ -430,18 +436,32 @@ public struct JarvisPiBudget: Decodable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        effectiveCapDkk = try c.decode(Int.self, forKey: .effectiveCapDkk)
-        defaultCapDkk = try c.decode(Int.self, forKey: .defaultCapDkk)
-        overrideCapDkk = (try? c.decodeIfPresent(Int.self, forKey: .overrideCapDkk)) ?? nil
+        effectiveCapDkk = try c.decode(Double.self, forKey: .effectiveCapDkk)
+        defaultCapDkk = try c.decode(Double.self, forKey: .defaultCapDkk)
+        overrideCapDkk = (try? c.decodeIfPresent(Double.self, forKey: .overrideCapDkk)) ?? nil
         overridden = (try? c.decodeIfPresent(Bool.self, forKey: .overridden)) ?? (overrideCapDkk != nil)
         revision = try c.decode(String.self, forKey: .revision)
         let b = try c.nestedContainer(keyedBy: BoundsKeys.self, forKey: .bounds)
-        minimumDkk = try b.decode(Int.self, forKey: .minimumDkk)
-        maximumDkk = try b.decode(Int.self, forKey: .maximumDkk)
+        minimumDkk = try b.decode(Double.self, forKey: .minimumDkk)
+        maximumDkk = try b.decode(Double.self, forKey: .maximumDkk)
         spend = (try? c.decodeIfPresent(Spend.self, forKey: .spend)) ?? nil
     }
 
-    public var range: ClosedRange<Int> { minimumDkk...max(minimumDkk, maximumDkk) }
+    public var range: ClosedRange<Double> { minimumDkk...max(minimumDkk, maximumDkk) }
+
+    /// A cap the backend accepts: finite, inside the bounds and at most two decimals. Returns it rounded to cents.
+    public func validCap(_ value: Double) -> Double? {
+        guard value.isFinite else { return nil }
+        let cents = (value * 100).rounded()
+        guard abs(value * 100 - cents) < 1e-6 else { return nil }
+        let normalized = cents / 100
+        return range.contains(normalized) ? normalized : nil
+    }
+
+    /// "125.50" or "100": whole amounts stay whole.
+    public static func display(_ dkk: Double) -> String {
+        dkk.rounded() == dkk ? String(Int(dkk)) : String(format: "%.2f", dkk)
+    }
 }
 
 public enum JarvisPiBudgetWrite: Equatable, Sendable {
@@ -545,7 +565,7 @@ public enum JarvisVoiceSettingsWrite: Equatable, Sendable {
 
 /// The monthly PI cap the owner is choosing: their own amount, or the standard one from the server.
 public enum JarvisBudgetCap: Equatable, Sendable {
-    case custom(Int)
+    case custom(Double)
     case standard
 }
 
@@ -744,9 +764,9 @@ public final class JarvisOwnerControlsClient: Sendable {
     }
 
     /// `monthlyCapDkk == nil` resets to the default cap. A stale revision is `.conflict` with the newest values.
-    public func updatePiBudget(monthlyCapDkk: Int?, expectedRevision: String) async throws -> JarvisPiBudgetWrite {
+    public func updatePiBudget(monthlyCapDkk: Double?, expectedRevision: String) async throws -> JarvisPiBudgetWrite {
         struct Body: Encodable {
-            let monthlyCapDkk: Int?
+            let monthlyCapDkk: Double?
             let expectedRevision: String
             func encode(to encoder: Encoder) throws {
                 var c = encoder.container(keyedBy: Keys.self)
@@ -790,16 +810,17 @@ public final class JarvisOwnerControlsClient: Sendable {
         return .saved(try decode(response))
     }
 
-    // 404 and 503 mean "this backend does not offer it (yet)": shown as unavailable, never as an empty list.
+    // 404 means "this backend does not offer it (yet)": shown as unavailable, never as an empty list. A 503 is a
+    // recoverable server state: it surfaces as the retryable "offline" failure, never as a missing route.
     private func get<Value: Decodable>(_ path: [String], query: [URLQueryItem] = []) async throws -> Value {
         let response = try await client.performAuthenticatedRequest(
             method: .get,
             path: path,
             queryItems: query,
             idempotent: true,
-            additionalSuccessStatuses: [404, 503]
+            additionalSuccessStatuses: [404]
         )
-        if response.statusCode == 404 || response.statusCode == 503 { throw JarvisClientError.httpStatus(404) }
+        if response.statusCode == 404 { throw JarvisClientError.httpStatus(404) }
         return try decode(response)
     }
 

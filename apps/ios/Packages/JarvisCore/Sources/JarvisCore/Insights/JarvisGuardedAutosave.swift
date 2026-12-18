@@ -233,6 +233,18 @@ public final class JarvisGuardedAutosave<Value: Equatable & Sendable, Revision: 
                         draft = nil
                         draftBase = nil
                         status = .saved
+                    } else if let held = draft {
+                        // Edits made while this save was in flight (a reversal included) are kept; what they
+                        // did not change follows the values the server returned.
+                        let rebased = merge(held, sent, snapshot.value)
+                        if rebased == snapshot.value {
+                            clearDraft()
+                            status = .saved
+                        } else {
+                            draft = rebased
+                            draftBase = snapshot.revision
+                            status = .idle
+                        }
                     } else {
                         draftBase = snapshot.revision
                         status = .idle

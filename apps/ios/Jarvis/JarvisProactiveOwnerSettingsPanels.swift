@@ -9,7 +9,7 @@ private enum JarvisProactiveOwnerCopy {
     static let repositoryEvents = "GitHub repository events"
     static let repositoryEventsNote = "Let activity in your repositories wake Jarvis. Off by default."
     static let scheduleTitle = "Briefing times"
-    static let scheduleNote = "Copenhagen time. The morning and evening briefings and each digest run at these times."
+    static let scheduleNote = "Copenhagen time. The morning and evening briefings and each digest run at these times. The morning briefing must be earlier than the evening one."
     static let morning = "Morning briefing"
     static let evening = "Evening briefing"
     static let digest = "Digest"
@@ -107,7 +107,7 @@ struct JarvisProactiveOwnerSettingsPanels: View {
 
     private var schedulePanel: some View {
         let digests = draft?.digestTimes ?? []
-        let issue = draft?.issues.contains(.invalidScheduleTime) == true
+        let scheduleIssues = [JarvisProactiveIssue.invalidScheduleTime, .briefingOrder].filter { draft?.issues.contains($0) == true }
         return JarvisSettingsGroupPanel(title: JarvisProactiveOwnerCopy.scheduleTitle, note: JarvisProactiveOwnerCopy.scheduleNote) {
             VStack(alignment: .leading, spacing: 0) {
                 timeRow(JarvisProactiveOwnerCopy.morning, value: draft?.briefingMorning, unsaved: isUnsaved(\.briefingMorning),
@@ -135,12 +135,13 @@ struct JarvisProactiveOwnerSettingsPanels: View {
                         identifier: "settings.proactive.digest.add"
                     ) { addDigest() }
                 }
-                if issue {
-                    Text(jarvisInsightsText(JarvisProactiveIssue.invalidScheduleTime.localizationKey, language))
+                ForEach(scheduleIssues, id: \.localizationKey) { issue in
+                    Text(jarvisInsightsText(issue.localizationKey, language))
                         .font(JarvisFont.font(size: 12))
                         .foregroundStyle(design.palette.critical)
                         .jarvisPadding(.horizontal, .large)
                         .jarvisPadding(.bottom, .small)
+                        .accessibilityIdentifier("settings.proactive.\(issue == .briefingOrder ? "briefingOrder" : "scheduleTime").issue")
                 }
             }
         }

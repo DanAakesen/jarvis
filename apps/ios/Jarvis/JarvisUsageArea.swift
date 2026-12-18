@@ -30,7 +30,7 @@ struct JarvisUsageArea: View {
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-
+    @Environment(\.jarvisOwnerControls) private var owner
     @State private var tab: Tab = .azure
     @State private var azurePeriod: JarvisUsagePeriod = .currentMonth
     @State private var azureGroupBy = "service"
@@ -56,9 +56,7 @@ struct JarvisUsageArea: View {
 
     private var now: Date { fixedNow ?? Date() }
 
-    private var reportScope: String {
-        period == .all ? "dated-all" : "\(period.rawValue)-\(now.ISO8601Format().prefix(7))"
-    }
+    private var reportScope: String { period.reportScope(now: now) }
 
     private var summary: JarvisUsageSummary? {
         if case .loaded(let value) = load, loadedScope == reportScope, value.period == period {
@@ -184,7 +182,16 @@ struct JarvisUsageArea: View {
         }
     }
 
+    /// The bar with the period named beside its icon when there is room, and the icon alone when there is not (375 pt
+    /// and narrower, or accessibility text sizes). The icon-only menu still speaks the period.
     private var floatingBar: some View {
+        ViewThatFits(in: .horizontal) {
+            if !dynamicTypeSize.isAccessibilitySize { floatingBarContent(showsPeriodTitle: true) }
+            floatingBarContent(showsPeriodTitle: false)
+        }
+    }
+
+    private func floatingBarContent(showsPeriodTitle: Bool) -> some View {
         JarvisFloatingBar(isHug: true) {
             JarvisFloatingBarTabs(
                 title: JarvisDestination.usage.localizedTitle(language: language),
@@ -203,9 +210,10 @@ struct JarvisUsageArea: View {
                 JarvisFloatingBarMenu(
                     title: periodShortLabel(azurePeriod),
                     systemImage: "calendar",
-                    showsTitle: true,
+                    showsTitle: showsPeriodTitle,
                     isActive: azurePeriod != .currentMonth,
-                    identifier: "usage.azure.period"
+                    identifier: "usage.azure.period",
+                    accessibilityTitle: periodSpokenLabel(azurePeriod)
                 ) {
                     Picker(text(.usageRangeLabel), selection: $azurePeriod) {
                         ForEach(JarvisUsageClient.azurePeriods) { option in
@@ -214,7 +222,7 @@ struct JarvisUsageArea: View {
                     }
                 }
             } else {
-                periodMenu
+                periodMenu(showsTitle: showsPeriodTitle)
             }
             JarvisFloatingBarButton(
                 title: text(.refresh),
@@ -228,13 +236,18 @@ struct JarvisUsageArea: View {
         .jarvisPadding(.bottom, .small)
     }
 
-    private var periodMenu: some View {
+    private func periodSpokenLabel(_ period: JarvisUsagePeriod) -> String {
+        "\(text(.usageRangeLabel)): \(periodFullLabel(period))"
+    }
+
+    private func periodMenu(showsTitle: Bool) -> some View {
         JarvisFloatingBarMenu(
             title: periodShortLabel(period),
             systemImage: "calendar",
-            showsTitle: true,
+            showsTitle: showsTitle,
             isActive: period != .default,
-            identifier: "usage.period"
+            identifier: "usage.period",
+            accessibilityTitle: periodSpokenLabel(period)
         ) {
             Picker(text(.usageRangeLabel), selection: $period) {
                 ForEach(JarvisUsagePeriod.designSelectablePeriods) { option in
@@ -300,7 +313,7 @@ struct JarvisUsageArea: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("usage.tasks.estimate")
                 overviewBody(summary).jarvisTypeBoundary()
-                JarvisUsageSurfaceSpendPanel(language: language).jarvisTypeBoundary()
+                JarvisUsageSurfaceSpendPanel(language: language, viewedPeriod: period).jarvisTypeBoundary()
                 if !summary.isEmpty {
                     breakdownBody(summary).jarvisTypeBoundary()
                 }
@@ -356,6 +369,7 @@ struct JarvisUsageArea: View {
             reloadProviders()
         case .tasks:
             triggerReload(force: true)
+            Task { await owner?.loadSpending() }
         case .github:
             reloadProviders()
             proactiveReloadToken += 1

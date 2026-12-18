@@ -360,8 +360,14 @@ public struct JarvisProactiveSchedule: Codable, Equatable, Sendable {
             && zip(values, values.dropFirst()).allSatisfy { $0 < $1 }
     }
 
+    /// The morning briefing is strictly before the evening one; equal or reversed times are refused by the server.
+    public static func isValidBriefingOrder(morning: String, evening: String) -> Bool {
+        guard let first = minutes(morning), let second = minutes(evening) else { return false }
+        return first < second
+    }
+
     public var isValid: Bool {
-        Self.isValidTime(briefingTimes.morning) && Self.isValidTime(briefingTimes.evening)
+        Self.isValidBriefingOrder(morning: briefingTimes.morning, evening: briefingTimes.evening)
             && Self.isValidDigestList(digestTimes)
     }
 
@@ -592,6 +598,7 @@ public enum JarvisProactiveIssue: Equatable, Sendable {
     case tooManyPreferences
     case dailyLimitOutOfRange
     case invalidScheduleTime
+    case briefingOrder
 
     public var localizationKey: JarvisInsightsLocalizationKey {
         switch self {
@@ -601,6 +608,7 @@ public enum JarvisProactiveIssue: Equatable, Sendable {
         case .tooManyPreferences: .editorIssuePreferences
         case .dailyLimitOutOfRange: .editorIssueDailyLimit
         case .invalidScheduleTime: .editorIssueScheduleTime
+        case .briefingOrder: .editorIssueBriefingOrder
         }
     }
 }
@@ -691,8 +699,11 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
         if !limits.allSatisfy({ Self.dailyLimitRange.contains($0) }) { result.append(.dailyLimitOutOfRange) }
         let briefings = [briefingMorning, briefingEvening].compactMap { $0 }
         let digestValid = digestTimes.map(JarvisProactiveSchedule.isValidDigestList) ?? true
-        if !briefings.allSatisfy(JarvisProactiveSchedule.isValidTime) || !digestValid {
-            result.append(.invalidScheduleTime)
+        let briefingsValid = briefings.allSatisfy(JarvisProactiveSchedule.isValidTime)
+        if !briefingsValid || !digestValid { result.append(.invalidScheduleTime) }
+        if briefingsValid, let morning = briefingMorning, let evening = briefingEvening,
+           !JarvisProactiveSchedule.isValidBriefingOrder(morning: morning, evening: evening) {
+            result.append(.briefingOrder)
         }
         return result
     }
@@ -781,11 +792,28 @@ public struct JarvisProactiveSettingsEditor: Equatable, Sendable {
     /// Adopts the server's saved response and rebases only edits made since `beginSave()` captured the sent snapshot.
     public mutating func saveSucceeded(_ settings: JarvisProactiveConfig) {
         let baseline = sentDraft ?? JarvisProactiveSettingsDraft(saved)
-        let merged = Self.merge(draft: draft, since: baseline, onto: settings)
+        let merged = Self.merge(draft: draft, since: baseline, onto: settings, yielding: [])
         sentDraft = nil
-        saved = settings
+        saved = carryingGuarded(settings)
         draft = merged
         state = (merged == JarvisProactiveSettingsDraft(settings)) ? .saved : .idle
+    }
+
+    /// The ordinary settings write does not own the X allowance or the priority text: its response omits the
+    /// allowance and may carry an older priority than a guarded write has since saved. Both stay as held.
+    private func carryingGuarded(_ settings: JarvisProactiveConfig) -> JarvisProactiveConfig {
+        var adopted = keepingNewerPriority(settings)
+        adopted.xDailyPostCap = saved.xDailyPostCap
+        adopted.xDailyPosts = saved.xDailyPosts
+        return adopted
+    }
+
+    private func keepingNewerPriority(_ settings: JarvisProactiveConfig) -> JarvisProactiveConfig {
+        var adopted = settings
+        if let held = saved.eventPriority, (settings.eventPriority?.version ?? Int.min) < held.version {
+            adopted.eventPriority = held
+        }
+        return adopted
     }
 
     /// Adopts the result of a guarded priority or X allowance write without touching the draft.
@@ -794,7 +822,7 @@ public struct JarvisProactiveSettingsEditor: Equatable, Sendable {
         xCap: Int? = nil,
         xPosts: JarvisXDailyPosts? = nil
     ) {
-        if let priority { saved.eventPriority = priority }
+        if let priority, priority.version >= (saved.eventPriority?.version ?? Int.min) { saved.eventPriority = priority }
         if let xCap {
             saved.xDailyPostCap = xCap
             saved.xDailyPosts = xPosts
@@ -811,11 +839,22 @@ public struct JarvisProactiveSettingsEditor: Equatable, Sendable {
         if case .failed = state { state = .idle }
     }
 
-    /// After a conflict or reload: adopt the newer saved values and revision while keeping unsaved edits.
-    public mutating func rebase(onto settings: JarvisProactiveConfig) {
+    /// The settings the owner changed here that someone else changed to a different value since `saved` was read.
+    /// Edits to other fields never conflict; they merge.
+    public func conflicts(with settings: JarvisProactiveConfig) -> [JarvisProactiveSettingsField] {
         let prior = JarvisProactiveSettingsDraft(saved)
-        let merged = Self.merge(draft: draft, since: prior, onto: settings)
-        saved = settings
+        let remote = JarvisProactiveSettingsDraft(settings)
+        let mine = Set(Self.differences(prior, draft))
+        let theirs = Set(Self.differences(prior, remote))
+        return Self.differences(draft, remote).filter { mine.contains($0) && theirs.contains($0) }
+    }
+
+    /// After a conflict or reload: adopt the newer saved values and revision while keeping unsaved edits. A field
+    /// listed in `yielding` takes the newer value instead of the owner's; every other edit is kept.
+    public mutating func rebase(onto settings: JarvisProactiveConfig, yielding: [JarvisProactiveSettingsField] = []) {
+        let prior = JarvisProactiveSettingsDraft(saved)
+        let merged = Self.merge(draft: draft, since: prior, onto: settings, yielding: Set(yielding))
+        saved = keepingNewerPriority(settings)
         draft = merged
         if case .failed(.conflict) = state { state = .idle }
     }
@@ -826,43 +865,75 @@ public struct JarvisProactiveSettingsEditor: Equatable, Sendable {
         state = .idle
     }
 
+    /// The fields whose values differ, in a fixed order.
+    private static func differences(
+        _ lhs: JarvisProactiveSettingsDraft, _ rhs: JarvisProactiveSettingsDraft
+    ) -> [JarvisProactiveSettingsField] {
+        var result: [JarvisProactiveSettingsField] = []
+        if lhs.budgetText != rhs.budgetText { result.append(.budget) }
+        if lhs.backgroundTurnsPerDay != rhs.backgroundTurnsPerDay { result.append(.turns) }
+        if lhs.scope != rhs.scope { result.append(.scope) }
+        if lhs.feedsText != rhs.feedsText { result.append(.feeds) }
+        if lhs.brainInstructions != rhs.brainInstructions { result.append(.brainInstructions) }
+        if lhs.dailyOutreachLimit != rhs.dailyOutreachLimit { result.append(.outreachLimit) }
+        if lhs.dailyXWatchChecksLimit != rhs.dailyXWatchChecksLimit { result.append(.xChecksLimit) }
+        if lhs.repositoryEvents != rhs.repositoryEvents { result.append(.repositoryEvents) }
+        if lhs.briefingMorning != rhs.briefingMorning { result.append(.morning) }
+        if lhs.briefingEvening != rhs.briefingEvening { result.append(.evening) }
+        if lhs.digestTimes != rhs.digestTimes { result.append(.digestTimes) }
+        for source in JarvisProactiveSourceID.allCases
+        where lhs.sources.first(where: { $0.id == source }) != rhs.sources.first(where: { $0.id == source }) {
+            result.append(.source(source))
+        }
+        for category in JarvisProactiveCategory.allCases
+        where lhs.categories.first(where: { $0.id == category }) != rhs.categories.first(where: { $0.id == category }) {
+            result.append(.category(category))
+        }
+        return result
+    }
+
     private static func merge(
         draft: JarvisProactiveSettingsDraft,
         since baseline: JarvisProactiveSettingsDraft,
-        onto settings: JarvisProactiveConfig
+        onto settings: JarvisProactiveConfig,
+        yielding: Set<JarvisProactiveSettingsField>
     ) -> JarvisProactiveSettingsDraft {
         var merged = JarvisProactiveSettingsDraft(settings)
-        if draft.budgetText != baseline.budgetText { merged.budgetText = draft.budgetText }
-        if draft.backgroundTurnsPerDay != baseline.backgroundTurnsPerDay {
-            merged.backgroundTurnsPerDay = draft.backgroundTurnsPerDay
-        }
-        if draft.scope != baseline.scope { merged.scope = draft.scope }
-        if draft.feedsText != baseline.feedsText { merged.feedsText = draft.feedsText }
-        if draft.brainInstructions != baseline.brainInstructions { merged.brainInstructions = draft.brainInstructions }
-        if draft.dailyOutreachLimit != baseline.dailyOutreachLimit { merged.dailyOutreachLimit = draft.dailyOutreachLimit }
-        if draft.dailyXWatchChecksLimit != baseline.dailyXWatchChecksLimit {
-            merged.dailyXWatchChecksLimit = draft.dailyXWatchChecksLimit
-        }
-        if draft.repositoryEvents != baseline.repositoryEvents { merged.repositoryEvents = draft.repositoryEvents }
-        if draft.briefingMorning != baseline.briefingMorning { merged.briefingMorning = draft.briefingMorning }
-        if draft.briefingEvening != baseline.briefingEvening { merged.briefingEvening = draft.briefingEvening }
-        if draft.digestTimes != baseline.digestTimes { merged.digestTimes = draft.digestTimes }
+        let edited = Set(differences(baseline, draft)).subtracting(yielding)
+        if edited.contains(.budget) { merged.budgetText = draft.budgetText }
+        if edited.contains(.turns) { merged.backgroundTurnsPerDay = draft.backgroundTurnsPerDay }
+        if edited.contains(.scope) { merged.scope = draft.scope }
+        if edited.contains(.feeds) { merged.feedsText = draft.feedsText }
+        if edited.contains(.brainInstructions) { merged.brainInstructions = draft.brainInstructions }
+        if edited.contains(.outreachLimit) { merged.dailyOutreachLimit = draft.dailyOutreachLimit }
+        if edited.contains(.xChecksLimit) { merged.dailyXWatchChecksLimit = draft.dailyXWatchChecksLimit }
+        if edited.contains(.repositoryEvents) { merged.repositoryEvents = draft.repositoryEvents }
+        if edited.contains(.morning) { merged.briefingMorning = draft.briefingMorning }
+        if edited.contains(.evening) { merged.briefingEvening = draft.briefingEvening }
+        if edited.contains(.digestTimes) { merged.digestTimes = draft.digestTimes }
         for index in merged.sources.indices {
             let id = merged.sources[index].id
-            if let edited = draft.sources.first(where: { $0.id == id }),
-               edited != baseline.sources.first(where: { $0.id == id }) {
-                merged.sources[index] = edited
+            if edited.contains(.source(id)), let mine = draft.sources.first(where: { $0.id == id }) {
+                merged.sources[index] = mine
             }
         }
         for index in merged.categories.indices {
             let id = merged.categories[index].id
-            if let edited = draft.categories.first(where: { $0.id == id }),
-               edited != baseline.categories.first(where: { $0.id == id }) {
-                merged.categories[index] = edited
+            if edited.contains(.category(id)), let mine = draft.categories.first(where: { $0.id == id }) {
+                merged.categories[index] = mine
             }
         }
         return merged
     }
+}
+
+/// One setting of the Proactive Settings draft, named so a clash with a remote change can be listed.
+public enum JarvisProactiveSettingsField: Hashable, Sendable {
+    case budget, turns, scope, feeds, brainInstructions
+    case outreachLimit, xChecksLimit, repositoryEvents
+    case morning, evening, digestTimes
+    case source(JarvisProactiveSourceID)
+    case category(JarvisProactiveCategory)
 }
 
 public enum JarvisProactiveStatusLine: Equatable, Sendable {

@@ -141,7 +141,7 @@ public final class JarvisOwnerControlsModel {
     // MARK: PI monthly budget (saved in place, shared with Windows and Chat)
 
     /// The cap on screen: the owner's draft while typing, else what is saved.
-    public var displayedBudget: Int? {
+    public var displayedBudget: Double? {
         switch budgetField.displayed {
         case .custom(let value): value
         case .standard: piBudget.value?.defaultCapDkk
@@ -149,11 +149,16 @@ public final class JarvisOwnerControlsModel {
         }
     }
 
-    /// Stages a cap. A value outside the server's range is refused and nothing is staged.
+    /// Stages a cap. A value outside the server's range, or with more than two decimals, is refused and nothing is
+    /// staged. A fractional amount such as 125.50 is kept exactly.
     @discardableResult
     public func editBudget(_ cap: JarvisBudgetCap, timing: JarvisAutosaveTiming = .staged) -> Bool {
         guard let saved = piBudget.value else { return false }
-        if case .custom(let value) = cap, !saved.range.contains(value) { return false }
+        var cap = cap
+        if case .custom(let value) = cap {
+            guard let valid = saved.validCap(value) else { return false }
+            cap = .custom(valid)
+        }
         budgetField.edit(cap, timing: timing)
         return true
     }
@@ -161,7 +166,7 @@ public final class JarvisOwnerControlsModel {
     private func writeBudget(_ cap: JarvisBudgetCap, _ revision: String) async throws -> JarvisGuardedWrite<JarvisBudgetCap, String> {
         guard let client else { throw JarvisClientError.invalidBaseURL }
         let started = generation
-        let dkk: Int? = if case .custom(let value) = cap { value } else { nil }
+        let dkk: Double? = if case .custom(let value) = cap { value } else { nil }
         let result = try await client.updatePiBudget(monthlyCapDkk: dkk, expectedRevision: revision)
         guard started == generation else { throw CancellationError() }
         switch result {
