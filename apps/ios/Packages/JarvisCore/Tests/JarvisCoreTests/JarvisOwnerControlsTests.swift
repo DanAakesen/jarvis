@@ -229,6 +229,60 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertTrue(model.isVoiceStale)
     }
 
+    // MARK: Quiet diagnostics, schedule helpers and Factory defaults
+
+    func testQuietDiagnosticIsDeliveredOnlyWhenTheServerConfirmedIt() throws {
+        func decode(_ json: String) throws -> PiBrainStatus.QuietDiagnostic {
+            try JSONDecoder().decode(PiBrainStatus.QuietDiagnostic.self, from: Data(json.utf8))
+        }
+        XCTAssertTrue(try decode(#"{"status":"delivered","deliveryConfirmed":true}"#).isDelivered)
+        XCTAssertFalse(try decode(#"{"status":"delivered"}"#).isDelivered, "a missing confirmation is not a delivery")
+        XCTAssertFalse(try decode(#"{"status":"delivered","deliveryConfirmed":"yes"}"#).isDelivered)
+        let odd = try decode(#"{"status":7,"sourceHealth":{"failed":["mail"],"stale":"x"}}"#)
+        XCTAssertEqual(odd.status, "unknown")
+        XCTAssertFalse(odd.isDelivered)
+        XCTAssertEqual(odd.sourceHealth?.failed, ["mail"])
+        XCTAssertEqual(odd.sourceHealth?.stale, [], "a malformed list is empty, not fatal")
+    }
+
+    func testBriefingScheduleHelpersStayInsideTheDay() {
+        XCTAssertEqual(JarvisProactiveSchedule.minutes("07:30"), 450)
+        XCTAssertNil(JarvisProactiveSchedule.minutes("24:00"))
+        XCTAssertEqual(JarvisProactiveSchedule.time(minutes: 450), "07:30")
+        XCTAssertEqual(JarvisProactiveSchedule.time(minutes: 5_000), "23:59", "clamped to the last minute")
+        XCTAssertEqual(JarvisProactiveSchedule.nextDigestTime(after: ["09:00", "12:15"]), "13:15")
+        XCTAssertEqual(JarvisProactiveSchedule.nextDigestTime(after: ["23:30"]), "23:59")
+        XCTAssertNil(JarvisProactiveSchedule.nextDigestTime(after: ["23:59"]), "no slot is left after 23:59")
+        XCTAssertNil(JarvisProactiveSchedule.nextDigestTime(after: ["08:00", "09:00", "10:00", "11:00", "12:00", "13:00"]))
+    }
+
+    func testFactoryProjectDefaultsPatchSendsOnlyChangedKeysAndExplicitNullClears() async throws {
+        let project = #"""
+        {"id":"7","name":"Jarvis","repo":"a/b","default_branch":"main","default_agent":"codex","policy":"deliver_pr"}
+        """#
+        let transport = OwnerFakeTransport([
+            ("PATCH", "/api/factory/projects/7", 200, Data(project.utf8)),
+            ("PATCH", "/api/factory/projects/7", 200, Data(project.utf8)),
+        ])
+        let factory = JarvisFactoryClient(client: try makeClient(transport))
+        let saved = try await factory.updateProjectDefaults(projectId: "7", sandboxSize: "2x4")
+        XCTAssertNil(saved.mergeRules, "an older backend that sends no defaults decodes with nil, not a made-up value")
+        XCTAssertNil(saved.sandboxSize)
+        _ = try await factory.updateProjectDefaults(projectId: "7", mergeRules: .some(nil))
+        let requests = await transport.requests
+        let first = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(requests[0].body)) as? [String: Any])
+        XCTAssertEqual(Set(first.keys), ["sandbox_size"], "merge rules are left alone when not edited")
+        let second = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(requests[1].body)) as? [String: Any])
+        XCTAssertEqual(Set(second.keys), ["merge_rules"])
+        XCTAssertTrue(second["merge_rules"] is NSNull, "clearing sends an explicit null")
+        do {
+            _ = try await factory.updateProjectDefaults(projectId: "7", sandboxSize: "9x9")
+            XCTFail("an unknown size must be rejected before any request")
+        } catch {}
+        let after = await transport.requests
+        XCTAssertEqual(after.count, 2)
+    }
+
     // MARK: Helpers
 
     private func voiceSettings() throws -> JarvisVoiceSettings {
