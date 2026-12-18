@@ -272,6 +272,8 @@
 "insights.editorRemoveFeed" = "Remove feed";
 "insights.editorBrainInstructions" = "Advanced: review routine";
 "insights.editorIssueBrainInstructions" = "Enter instructions of up to 16,000 characters.";
+"insights.editorIssueDailyLimit" = "Daily limits must be 0–24";
+"insights.editorIssueScheduleTime" = "Use times like 07:30. Digest times: 1–6, in order.";
 "insights.editorGuidance" = "My preferences";
 "insights.editorPreferencesHint" = "What should Jarvis follow? Keep current priorities in your vault’s p0.md.";
 "insights.editorRoutineHint" = "How Jarvis should review a change and decide whether to tell you.";

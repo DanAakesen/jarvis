@@ -1,0 +1,743 @@
+import Foundation
+
+// Owner controls that live inside existing pages: PI watches, spending, the conversation summary, Inbox follow-ups,
+// reminders, outreach history, the PI monthly budget and this iPhone's voice settings. Every model decodes
+// leniently: a missing or malformed value is nil ("not offered" or "unknown"), never zero, so a screen cannot show
+// a number the backend did not send. Reads never write.
+
+// MARK: - Watches
+
+public struct JarvisWatchCoverage: Decodable, Equatable, Sendable {
+    public let text: String?
+    public let verified: Bool?
+    public let gap: String?
+
+    private enum CodingKeys: String, CodingKey { case url, verified, gap }
+
+    public init(from decoder: Decoder) throws {
+        if let plain = try? decoder.singleValueContainer().decode(String.self) {
+            text = plain
+            verified = nil
+            gap = nil
+            return
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        text = try? container.decodeIfPresent(String.self, forKey: .url)
+        verified = try? container.decodeIfPresent(Bool.self, forKey: .verified)
+        gap = try? container.decodeIfPresent(String.self, forKey: .gap)
+    }
+}
+
+public struct JarvisLastTold: Decodable, Equatable, Sendable {
+    public let at: String
+    public let kind: String?
+    public let messageId: String?
+    public let link: String?
+}
+
+public struct JarvisDerivedWatch: Decodable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let title: String
+    public let why: String?
+    public let change: String?
+    public let stop: String?
+    public let address: String?
+    public let checkedAt: String?
+    public let nextCheckAt: String?
+    public let coverage: JarvisWatchCoverage?
+    public let lastTold: JarvisLastTold?
+    public let looksToday: Int?
+    public let costMonthDkk: Double?
+}
+
+public struct JarvisStandingWatch: Decodable, Equatable, Sendable, Identifiable {
+    public let name: String
+    public let title: String
+    public let excerpt: String?
+    public let nextLook: String?
+    public let lastLook: String?
+    public let looksToday: Int?
+    public let costMonthDkk: Double?
+    public var id: String { name }
+}
+
+public struct JarvisStoppedWatch: Decodable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let title: String
+    public let closedAt: String?
+    public let reason: String?
+    public let byOwner: Bool?
+}
+
+public enum JarvisPriorityCoverage: String, Equatable, Sendable {
+    case covered, uncovered, unknown
+}
+
+public struct JarvisWatchPriority: Decodable, Equatable, Sendable, Identifiable {
+    public let section: String?
+    public let text: String
+    public let coverageStatus: String?
+    public let covered: Bool?
+    public var id: String { "\(section ?? "")|\(text)" }
+
+    /// A priority is "uncovered" only when the backend says so; anything unclear stays "unknown".
+    public var coverage: JarvisPriorityCoverage {
+        switch coverageStatus {
+        case "covered": .covered
+        case "uncovered": .uncovered
+        default: .unknown
+        }
+    }
+}
+
+public struct JarvisWatchTotals: Decodable, Equatable, Sendable {
+    public let activeCount: Int?
+    public let uncoveredPriorityCount: Int?
+    public let unknownPriorityCount: Int?
+    public let looksToday: Int?
+    public let costTodayDkk: Double?
+    public let costMonthDkk: Double?
+}
+
+public struct JarvisWatchesSnapshot: Decodable, Equatable, Sendable {
+    public let asOf: String?
+    public let paused: Bool?
+    public let priorityCoverageStatus: String?
+    public let pictureUnavailable: Bool?
+    public let standingUnavailable: Bool?
+    public let prioritiesUnavailable: Bool?
+    public let costBasis: String?
+    public let derived: [JarvisDerivedWatch]
+    public let standing: [JarvisStandingWatch]
+    public let stopped: [JarvisStoppedWatch]
+    public let priorities: [JarvisWatchPriority]
+    public let totals: JarvisWatchTotals?
+
+    private enum CodingKeys: String, CodingKey {
+        case asOf, paused, priorityCoverageStatus, pictureUnavailable, standingUnavailable, prioritiesUnavailable
+        case costBasis, derived, standing, stopped, priorities, totals
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        asOf = try? c.decodeIfPresent(String.self, forKey: .asOf)
+        paused = try? c.decodeIfPresent(Bool.self, forKey: .paused)
+        priorityCoverageStatus = try? c.decodeIfPresent(String.self, forKey: .priorityCoverageStatus)
+        pictureUnavailable = try? c.decodeIfPresent(Bool.self, forKey: .pictureUnavailable)
+        standingUnavailable = try? c.decodeIfPresent(Bool.self, forKey: .standingUnavailable)
+        prioritiesUnavailable = try? c.decodeIfPresent(Bool.self, forKey: .prioritiesUnavailable)
+        costBasis = try? c.decodeIfPresent(String.self, forKey: .costBasis)
+        derived = (try? c.decodeIfPresent(JarvisLossyArray<JarvisDerivedWatch>.self, forKey: .derived))?.elements ?? []
+        standing = (try? c.decodeIfPresent(JarvisLossyArray<JarvisStandingWatch>.self, forKey: .standing))?.elements ?? []
+        stopped = (try? c.decodeIfPresent(JarvisLossyArray<JarvisStoppedWatch>.self, forKey: .stopped))?.elements ?? []
+        priorities = (try? c.decodeIfPresent(JarvisLossyArray<JarvisWatchPriority>.self, forKey: .priorities))?.elements ?? []
+        totals = try? c.decodeIfPresent(JarvisWatchTotals.self, forKey: .totals)
+    }
+
+    public var uncoveredCount: Int { priorities.filter { $0.coverage == .uncovered }.count }
+    public var unknownCount: Int { priorities.filter { $0.coverage == .unknown }.count }
+    /// True when the backend could not read the picture, so "no watches" would be a guess.
+    public var isIncomplete: Bool { pictureUnavailable == true || standingUnavailable == true }
+}
+
+// MARK: - Spending
+
+public struct JarvisSpendSurface: Decodable, Equatable, Sendable {
+    public let spentDkk: Double?
+    public let turns: Int?
+    public let wakes: Int?
+    public let entries: Int?
+    public let unverifiedTurns: Int?
+    public let unverifiedEntries: Int?
+    public let conservativeCapReserveDkk: Double?
+    public let verified: Bool?
+    public let basis: String?
+    public let note: String?
+
+    public var unverifiedCount: Int? { unverifiedTurns ?? unverifiedEntries }
+}
+
+public struct JarvisSpendingBreakdown: Decodable, Equatable, Sendable {
+    public static let surfaceOrder = ["pi", "proactive", "realtime", "mai"]
+
+    public let period: String?
+    public let effectiveCapDkk: Double?
+    public let defaultCapDkk: Double?
+    public let capOverridden: Bool?
+    public let overlapNote: String?
+    public let surfaces: [String: JarvisSpendSurface]
+
+    private enum CodingKeys: String, CodingKey {
+        case period, effectiveCapDkk, defaultCapDkk, capOverridden, overlapNote, surfaces
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        period = try? c.decodeIfPresent(String.self, forKey: .period)
+        effectiveCapDkk = try? c.decodeIfPresent(Double.self, forKey: .effectiveCapDkk)
+        defaultCapDkk = try? c.decodeIfPresent(Double.self, forKey: .defaultCapDkk)
+        capOverridden = try? c.decodeIfPresent(Bool.self, forKey: .capOverridden)
+        overlapNote = try? c.decodeIfPresent(String.self, forKey: .overlapNote)
+        var out: [String: JarvisSpendSurface] = [:]
+        if let raw = try? c.decodeIfPresent([String: JarvisLossyOne<JarvisSpendSurface>].self, forKey: .surfaces) {
+            for (key, value) in raw { if let surface = value.value { out[key] = surface } }
+        }
+        surfaces = out
+    }
+
+    /// Only the surfaces the backend sent, in a fixed order.
+    public var orderedSurfaces: [(key: String, surface: JarvisSpendSurface)] {
+        Self.surfaceOrder.compactMap { key in surfaces[key].map { (key, $0) } }
+    }
+}
+
+/// One value that may fail to decode without failing its container.
+struct JarvisLossyOne<Value: Decodable>: Decodable {
+    let value: Value?
+    init(from decoder: Decoder) throws { value = try? Value(from: decoder) }
+}
+
+// MARK: - Conversation memory summary status
+
+public struct JarvisConversationSummaryStatus: Decodable, Equatable, Sendable {
+    public enum State: String, Equatable, Sendable { case empty, current, outdated, unverified, unavailable }
+
+    public struct Budget: Decodable, Equatable, Sendable {
+        public let limit: Int?
+        public let usedLast24h: Int?
+    }
+
+    public let stateRaw: String?
+    public let updatedAt: String?
+    public let latestMessageAt: String?
+    public let freshnessVerified: Bool?
+    public let budget: Budget?
+    public let hasSummary: Bool
+
+    /// An unknown or missing state is never shown as "current".
+    public var state: State { stateRaw.flatMap(State.init(rawValue:)) ?? .unverified }
+
+    private enum CodingKeys: String, CodingKey {
+        case summary, state, updatedAt, latestMessageAt, freshnessVerified, budget
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        stateRaw = try? c.decodeIfPresent(String.self, forKey: .state)
+        updatedAt = try? c.decodeIfPresent(String.self, forKey: .updatedAt)
+        latestMessageAt = try? c.decodeIfPresent(String.self, forKey: .latestMessageAt)
+        freshnessVerified = try? c.decodeIfPresent(Bool.self, forKey: .freshnessVerified)
+        budget = try? c.decodeIfPresent(Budget.self, forKey: .budget)
+        hasSummary = ((try? c.decodeIfPresent(String.self, forKey: .summary)) ?? nil).map { !$0.isEmpty } ?? false
+    }
+}
+
+// MARK: - Inbox follow-ups
+
+public struct JarvisInboxStatus: Decodable, Equatable, Sendable {
+    public struct Items: Decodable, Equatable, Sendable {
+        public let live: Int?
+        public let nudgedLast7Days: Int?
+        public let thumbsUp: Int?
+        public let thumbsDown: Int?
+    }
+
+    public struct Spend: Decodable, Equatable, Sendable {
+        public let dailyCeiling: Double?
+        public let today: Double?
+        public let last30Days: Double?
+        public let basis: String?
+    }
+
+    public struct Resurfaced: Decodable, Equatable, Sendable, Identifiable {
+        public let itemId: String
+        public let path: String
+        public let lastNudgedAt: String
+        public let lastFeedback: String?
+        public var id: String { itemId }
+    }
+
+    public struct Rating: Decodable, Equatable, Sendable, Identifiable {
+        public let itemId: String
+        public let path: String
+        public let rating: String
+        public let ratedAt: String
+        public var id: String { itemId }
+    }
+
+    public let nudgesEnabled: Bool?
+    public let items: Items?
+    public let spend: Spend?
+    public let resurfaced: [Resurfaced]
+    public let recentRatings: [Rating]
+    public let lastAuditDay: String?
+    public let lastWeeklyReviewDay: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case nudgesEnabled, items, spend, activity, lastAuditDay, lastWeeklyReviewDay
+    }
+
+    private enum ActivityKeys: String, CodingKey { case resurfaced, recentRatings }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        nudgesEnabled = try? c.decodeIfPresent(Bool.self, forKey: .nudgesEnabled)
+        items = try? c.decodeIfPresent(Items.self, forKey: .items)
+        spend = try? c.decodeIfPresent(Spend.self, forKey: .spend)
+        lastAuditDay = try? c.decodeIfPresent(String.self, forKey: .lastAuditDay)
+        lastWeeklyReviewDay = try? c.decodeIfPresent(String.self, forKey: .lastWeeklyReviewDay)
+        if let a = try? c.nestedContainer(keyedBy: ActivityKeys.self, forKey: .activity) {
+            resurfaced = (try? a.decodeIfPresent(JarvisLossyArray<Resurfaced>.self, forKey: .resurfaced))?.elements ?? []
+            recentRatings = (try? a.decodeIfPresent(JarvisLossyArray<Rating>.self, forKey: .recentRatings))?.elements ?? []
+        } else {
+            resurfaced = []
+            recentRatings = []
+        }
+    }
+}
+
+// MARK: - Reminders
+
+public struct JarvisReminder: Decodable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let revision: String
+    public let title: String
+    public let state: String
+    public let fireAt: String?
+    public let localTime: String?
+    public let cadence: String?
+    public let recurring: Bool
+    public let untilTaskDone: Bool
+    public let nextOccurrenceAt: String?
+    public let deliveryStatus: String?
+    public let sendAttempts: Int?
+    public let canCancel: Bool
+    public let requiresSeriesConfirmation: Bool
+    public let supportedScopes: [String]
+    public let reason: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, revision, title, state, schedule, delivery, cancelGuard, reason
+    }
+
+    private enum ScheduleKeys: String, CodingKey {
+        case fireAt, localTime, cadence, recurring, untilTaskDone, nextOccurrenceAt
+    }
+
+    private enum DeliveryKeys: String, CodingKey { case status, sendAttempts }
+    private enum GuardKeys: String, CodingKey { case canCancel, requiresSeriesConfirmation, supportedScopes }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        revision = try c.decode(String.self, forKey: .revision)
+        title = try c.decode(String.self, forKey: .title)
+        state = try c.decode(String.self, forKey: .state)
+        reason = (try? c.decodeIfPresent(String.self, forKey: .reason)) ?? nil
+        let s = try? c.nestedContainer(keyedBy: ScheduleKeys.self, forKey: .schedule)
+        fireAt = (try? s?.decodeIfPresent(String.self, forKey: .fireAt)) ?? nil
+        localTime = (try? s?.decodeIfPresent(String.self, forKey: .localTime)) ?? nil
+        cadence = (try? s?.decodeIfPresent(String.self, forKey: .cadence)) ?? nil
+        recurring = ((try? s?.decodeIfPresent(Bool.self, forKey: .recurring)) ?? nil) ?? false
+        untilTaskDone = ((try? s?.decodeIfPresent(Bool.self, forKey: .untilTaskDone)) ?? nil) ?? false
+        nextOccurrenceAt = (try? s?.decodeIfPresent(String.self, forKey: .nextOccurrenceAt)) ?? nil
+        let d = try? c.nestedContainer(keyedBy: DeliveryKeys.self, forKey: .delivery)
+        deliveryStatus = (try? d?.decodeIfPresent(String.self, forKey: .status)) ?? nil
+        sendAttempts = (try? d?.decodeIfPresent(Int.self, forKey: .sendAttempts)) ?? nil
+        let g = try? c.nestedContainer(keyedBy: GuardKeys.self, forKey: .cancelGuard)
+        // Without a guard the app cannot know cancelling is safe, so it never offers it.
+        canCancel = ((try? g?.decodeIfPresent(Bool.self, forKey: .canCancel)) ?? nil) ?? false
+        requiresSeriesConfirmation = ((try? g?.decodeIfPresent(Bool.self, forKey: .requiresSeriesConfirmation)) ?? nil) ?? false
+        supportedScopes = ((try? g?.decodeIfPresent([String].self, forKey: .supportedScopes)) ?? nil) ?? []
+    }
+
+    public var isActive: Bool { ["scheduled", "sending", "retrying"].contains(state) }
+}
+
+public struct JarvisReminderList: Decodable, Equatable, Sendable {
+    public let available: Bool
+    public let reminders: [JarvisReminder]
+
+    public init(available: Bool, reminders: [JarvisReminder]) {
+        self.available = available
+        self.reminders = reminders
+    }
+
+    private enum CodingKeys: String, CodingKey { case available, reminders }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        available = (try? c.decodeIfPresent(Bool.self, forKey: .available)) ?? true
+        reminders = (try? c.decodeIfPresent(JarvisLossyArray<JarvisReminder>.self, forKey: .reminders))?.elements ?? []
+    }
+}
+
+public enum JarvisReminderCancelScope: String, Sendable { case single, series }
+
+public enum JarvisReminderCancelResult: Equatable, Sendable {
+    case cancelled(JarvisReminder?)
+    /// The reminder changed or cannot be cancelled any more; the newest copy (when sent) replaces the listed one.
+    case rejected(code: String, current: JarvisReminder?)
+}
+
+// MARK: - Outreach history
+
+public struct JarvisOutreachRecord: Decodable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let title: String
+    public let body: String?
+    public let why: String?
+    public let category: String?
+    public let tier: String?
+    public let pushedAt: String?
+    public let createdAt: String
+    public let rating: String?
+    public let ratingNote: String?
+
+    public static let noteLimit = 400
+
+    public var isRated: Bool { rating == "up" || rating == "down" }
+}
+
+// MARK: - PI monthly budget
+
+public struct JarvisPiBudget: Decodable, Equatable, Sendable {
+    public struct Spend: Decodable, Equatable, Sendable {
+        public let period: String?
+        public let spentDkk: Double?
+        public let conservativeReserveDkk: Double?
+        public let remainingDkk: Double?
+        public let turns: Int?
+        public let unverifiedTurns: Int?
+        public let verified: Bool?
+    }
+
+    public let effectiveCapDkk: Int
+    public let defaultCapDkk: Int
+    public let overrideCapDkk: Int?
+    public let overridden: Bool
+    public let revision: String
+    public let minimumDkk: Int
+    public let maximumDkk: Int
+    /// `nil` when the ledger could not be read: never shown as zero spent.
+    public let spend: Spend?
+
+    private enum CodingKeys: String, CodingKey {
+        case effectiveCapDkk, defaultCapDkk, overrideCapDkk, overridden, revision, bounds, spend
+    }
+
+    private enum BoundsKeys: String, CodingKey { case minimumDkk, maximumDkk }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        effectiveCapDkk = try c.decode(Int.self, forKey: .effectiveCapDkk)
+        defaultCapDkk = try c.decode(Int.self, forKey: .defaultCapDkk)
+        overrideCapDkk = (try? c.decodeIfPresent(Int.self, forKey: .overrideCapDkk)) ?? nil
+        overridden = (try? c.decodeIfPresent(Bool.self, forKey: .overridden)) ?? (overrideCapDkk != nil)
+        revision = try c.decode(String.self, forKey: .revision)
+        let b = try c.nestedContainer(keyedBy: BoundsKeys.self, forKey: .bounds)
+        minimumDkk = try b.decode(Int.self, forKey: .minimumDkk)
+        maximumDkk = try b.decode(Int.self, forKey: .maximumDkk)
+        spend = (try? c.decodeIfPresent(Spend.self, forKey: .spend)) ?? nil
+    }
+
+    public var range: ClosedRange<Int> { minimumDkk...max(minimumDkk, maximumDkk) }
+}
+
+public enum JarvisPiBudgetWrite: Equatable, Sendable {
+    case saved(JarvisPiBudget)
+    case conflict(JarvisPiBudget?)
+}
+
+// MARK: - Voice settings (this iPhone, scope=iphone, contract v1)
+
+public struct JarvisVoiceSettings: Decodable, Equatable, Sendable {
+    public let revision: String
+    public let voice: String
+    public let turnDetectionEagerness: String
+    public let startupGreetingEnabled: Bool
+    public let noiseReduction: String
+    public let interruptResponse: Bool
+    public let speed: Double
+    public let voices: [String]
+    public let eagernessChoices: [String]
+    public let noiseReductionChoices: [String]
+    public let speedRange: ClosedRange<Double>
+    public let speedStep: Double
+
+    private enum CodingKeys: String, CodingKey {
+        case revision, voice, turnDetectionEagerness, startupGreetingEnabled, noiseReduction, interruptResponse
+        case speed, options
+    }
+
+    private enum OptionKeys: String, CodingKey { case voices, turnDetectionEagerness, noiseReduction, speed }
+    private struct SpeedBounds: Decodable { let min: Double; let max: Double; let step: Double }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        revision = try c.decode(String.self, forKey: .revision)
+        voice = try c.decode(String.self, forKey: .voice)
+        turnDetectionEagerness = try c.decode(String.self, forKey: .turnDetectionEagerness)
+        startupGreetingEnabled = try c.decode(Bool.self, forKey: .startupGreetingEnabled)
+        noiseReduction = try c.decode(String.self, forKey: .noiseReduction)
+        interruptResponse = try c.decode(Bool.self, forKey: .interruptResponse)
+        speed = try c.decode(Double.self, forKey: .speed)
+        let o = try? c.nestedContainer(keyedBy: OptionKeys.self, forKey: .options)
+        voices = ((try? o?.decodeIfPresent([String].self, forKey: .voices)) ?? nil) ?? Self.fallbackVoices
+        eagernessChoices = ((try? o?.decodeIfPresent([String].self, forKey: .turnDetectionEagerness)) ?? nil)
+            ?? ["auto", "low", "medium", "high"]
+        noiseReductionChoices = ((try? o?.decodeIfPresent([String].self, forKey: .noiseReduction)) ?? nil)
+            ?? ["near_field", "far_field", "off"]
+        let bounds = ((try? o?.decodeIfPresent(SpeedBounds.self, forKey: .speed)) ?? nil)
+        speedRange = bounds.map { $0.min...max($0.min, $0.max) } ?? 0.25...1.5
+        speedStep = bounds?.step ?? 0.05
+    }
+
+    static let fallbackVoices = ["cedar", "marin", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"]
+}
+
+/// Changed fields only: the iPhone sends exactly what the owner edited, never the whole form.
+public struct JarvisVoiceSettingsPatch: Equatable, Sendable {
+    public var voice: String?
+    public var turnDetectionEagerness: String?
+    public var startupGreetingEnabled: Bool?
+    public var noiseReduction: String?
+    public var interruptResponse: Bool?
+    public var speed: Double?
+
+    public init() {}
+
+    public var isEmpty: Bool {
+        voice == nil && turnDetectionEagerness == nil && startupGreetingEnabled == nil && noiseReduction == nil
+            && interruptResponse == nil && speed == nil
+    }
+
+    /// Drops every edit that equals the saved value, so only real changes are ever sent.
+    public func normalized(against saved: JarvisVoiceSettings) -> JarvisVoiceSettingsPatch {
+        var patch = self
+        if patch.voice == saved.voice { patch.voice = nil }
+        if patch.turnDetectionEagerness == saved.turnDetectionEagerness { patch.turnDetectionEagerness = nil }
+        if patch.startupGreetingEnabled == saved.startupGreetingEnabled { patch.startupGreetingEnabled = nil }
+        if patch.noiseReduction == saved.noiseReduction { patch.noiseReduction = nil }
+        if patch.interruptResponse == saved.interruptResponse { patch.interruptResponse = nil }
+        if let speed = patch.speed, abs(speed - saved.speed) <= 0.0001 { patch.speed = nil }
+        return patch
+    }
+
+    func body(expectedRevision: String) -> [String: JarvisJSONValue] {
+        var body: [String: JarvisJSONValue] = [
+            "scope": .string("iphone"), "expectedRevision": .string(expectedRevision),
+        ]
+        if let voice { body["voice"] = .string(voice) }
+        if let turnDetectionEagerness { body["turnDetectionEagerness"] = .string(turnDetectionEagerness) }
+        if let startupGreetingEnabled { body["startupGreetingEnabled"] = .bool(startupGreetingEnabled) }
+        if let noiseReduction { body["noiseReduction"] = .string(noiseReduction) }
+        if let interruptResponse { body["interruptResponse"] = .bool(interruptResponse) }
+        if let speed { body["speed"] = .number(speed) }
+        return body
+    }
+}
+
+public enum JarvisVoiceSettingsWrite: Equatable, Sendable {
+    case saved(JarvisVoiceSettings)
+    case conflict(JarvisVoiceSettings?)
+}
+
+/// A tiny encodable JSON value for request bodies that mix types.
+enum JarvisJSONValue: Encodable, Equatable, Sendable {
+    case string(String)
+    case bool(Bool)
+    case number(Double)
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .string(let value): try container.encode(value)
+        case .bool(let value): try container.encode(value)
+        case .number(let value): try container.encode(value)
+        }
+    }
+}
+
+// MARK: - Daily limit usage
+
+public struct JarvisDailyLimitUsage: Decodable, Equatable, Sendable {
+    public struct Stream: Decodable, Equatable, Sendable {
+        public let used: Int?
+        public let limit: Int?
+        public let remaining: Int?
+        public let disabledByLimit: Bool?
+    }
+
+    public let outreach: Stream?
+    public let xWatchChecks: Stream?
+}
+
+public struct JarvisDailyLimits: Decodable, Equatable, Sendable {
+    public let resetAt: String?
+    public let usage: JarvisDailyLimitUsage?
+}
+
+// MARK: - Client
+
+public final class JarvisOwnerControlsClient: Sendable {
+    private let client: JarvisClient
+    static let responseLimit = 1_000_000
+
+    public init(client: JarvisClient) {
+        self.client = client
+    }
+
+    public func watches() async throws -> JarvisWatchesSnapshot {
+        try await get(["pi", "watches"])
+    }
+
+    public func spending() async throws -> JarvisSpendingBreakdown? {
+        struct Envelope: Decodable { let spending: JarvisSpendingBreakdown? }
+        let envelope: Envelope = try await get(["pi", "status"])
+        return envelope.spending
+    }
+
+    /// Reads the saved summary only. It never asks the backend to write a new one.
+    public func conversationSummary() async throws -> JarvisConversationSummaryStatus {
+        try await get(["conversation", "summary"])
+    }
+
+    public func inboxStatus() async throws -> JarvisInboxStatus {
+        try await get(["inbox", "status"])
+    }
+
+    public func dailyLimits() async throws -> JarvisDailyLimits {
+        try await get(["proactive", "limits"])
+    }
+
+    public func reminders() async throws -> JarvisReminderList {
+        try await get(["proactive", "reminders"])
+    }
+
+    public func cancelReminder(
+        _ reminder: JarvisReminder,
+        scope: JarvisReminderCancelScope
+    ) async throws -> JarvisReminderCancelResult {
+        guard reminder.canCancel, reminder.supportedScopes.contains(scope.rawValue),
+              let id = reminder.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed), !reminder.id.contains("/") else {
+            throw JarvisInsightsError.invalidRequest
+        }
+        struct Body: Encodable { let expectedRevision: String; let scope: String; let confirmSeries: Bool? }
+        let body = Body(
+            expectedRevision: reminder.revision,
+            scope: scope.rawValue,
+            confirmSeries: scope == .series ? true : nil
+        )
+        let response = try await client.performAuthenticatedRequest(
+            method: .post,
+            path: ["proactive", "reminders", id, "cancel"],
+            body: try JSONEncoder().encode(body),
+            idempotent: false,
+            additionalSuccessStatuses: [409]
+        )
+        struct Reply: Decodable { let error: String?; let reminder: JarvisReminder? }
+        let reply = try? JSONDecoder().decode(Reply.self, from: response.body)
+        if response.statusCode == 409 {
+            return .rejected(code: reply?.error ?? "reminder_changed", current: reply?.reminder)
+        }
+        guard response.statusCode == 200 else { throw JarvisInsightsError.invalidResponse }
+        return .cancelled(reply?.reminder)
+    }
+
+    public func outreach(limit: Int = 20) async throws -> [JarvisOutreachRecord] {
+        guard (1...50).contains(limit) else { throw JarvisInsightsError.invalidRequest }
+        struct Envelope: Decodable { let outreach: JarvisLossyArray<JarvisOutreachRecord> }
+        let envelope: Envelope = try await get(["proactive", "outreach"], query: [URLQueryItem(name: "limit", value: String(limit))])
+        return envelope.outreach.elements
+    }
+
+    /// Rates one outreach message. Sending the same rating again is harmless on the backend.
+    public func rateOutreach(id: String, up: Bool, note: String?) async throws -> JarvisOutreachRecord {
+        guard let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed), !id.contains("/") else {
+            throw JarvisInsightsError.invalidRequest
+        }
+        let trimmed = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmed, trimmed.count > JarvisOutreachRecord.noteLimit { throw JarvisInsightsError.invalidRequest }
+        struct Body: Encodable { let rating: String; let note: String? }
+        let response = try await client.performAuthenticatedRequest(
+            method: .post,
+            path: ["proactive", "outreach", encoded, "feedback"],
+            body: try JSONEncoder().encode(Body(rating: up ? "up" : "down", note: (trimmed?.isEmpty ?? true) ? nil : trimmed)),
+            idempotent: true
+        )
+        return try decode(response)
+    }
+
+    public func piBudget() async throws -> JarvisPiBudget {
+        try await get(["settings", "pi-budget"])
+    }
+
+    /// `monthlyCapDkk == nil` resets to the default cap. A stale revision is `.conflict` with the newest values.
+    public func updatePiBudget(monthlyCapDkk: Int?, expectedRevision: String) async throws -> JarvisPiBudgetWrite {
+        struct Body: Encodable {
+            let monthlyCapDkk: Int?
+            let expectedRevision: String
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: Keys.self)
+                if let monthlyCapDkk { try c.encode(monthlyCapDkk, forKey: .monthlyCapDkk) } else { try c.encodeNil(forKey: .monthlyCapDkk) }
+                try c.encode(expectedRevision, forKey: .expectedRevision)
+            }
+            enum Keys: String, CodingKey { case monthlyCapDkk, expectedRevision }
+        }
+        let response = try await client.performAuthenticatedRequest(
+            method: .patch,
+            path: ["settings", "pi-budget"],
+            body: try JSONEncoder().encode(Body(monthlyCapDkk: monthlyCapDkk, expectedRevision: expectedRevision)),
+            idempotent: false,
+            additionalSuccessStatuses: [409]
+        )
+        if response.statusCode == 409 {
+            struct Conflict: Decodable { let current: JarvisPiBudget? }
+            return .conflict((try? JSONDecoder().decode(Conflict.self, from: response.body))?.current)
+        }
+        return .saved(try decode(response))
+    }
+
+    public func voiceSettings() async throws -> JarvisVoiceSettings {
+        try await get(["settings", "voice"], query: [URLQueryItem(name: "scope", value: "iphone")])
+    }
+
+    public func updateVoiceSettings(_ patch: JarvisVoiceSettingsPatch, expectedRevision: String) async throws -> JarvisVoiceSettingsWrite {
+        guard !patch.isEmpty else { throw JarvisInsightsError.invalidRequest }
+        let response = try await client.performAuthenticatedRequest(
+            method: .patch,
+            path: ["settings", "voice"],
+            queryItems: [URLQueryItem(name: "scope", value: "iphone")],
+            body: try JSONEncoder().encode(patch.body(expectedRevision: expectedRevision)),
+            idempotent: false,
+            additionalSuccessStatuses: [409]
+        )
+        if response.statusCode == 409 {
+            struct Conflict: Decodable { let current: JarvisVoiceSettings? }
+            return .conflict((try? JSONDecoder().decode(Conflict.self, from: response.body))?.current)
+        }
+        return .saved(try decode(response))
+    }
+
+    // 404 and 503 mean "this backend does not offer it (yet)": shown as unavailable, never as an empty list.
+    private func get<Value: Decodable>(_ path: [String], query: [URLQueryItem] = []) async throws -> Value {
+        let response = try await client.performAuthenticatedRequest(
+            method: .get,
+            path: path,
+            queryItems: query,
+            idempotent: true,
+            additionalSuccessStatuses: [404, 503]
+        )
+        if response.statusCode == 404 || response.statusCode == 503 { throw JarvisClientError.httpStatus(404) }
+        return try decode(response)
+    }
+
+    private func decode<Value: Decodable>(_ response: HTTPResponse) throws -> Value {
+        guard response.statusCode == 200, response.body.count <= Self.responseLimit,
+              let value = try? JSONDecoder().decode(Value.self, from: response.body) else {
+            throw JarvisInsightsError.invalidResponse
+        }
+        return value
+    }
+}

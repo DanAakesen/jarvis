@@ -36,6 +36,17 @@ public final class JarvisProactiveSettingsModel {
         case unavailable
     }
 
+    public enum GuardedOutcome: Equatable, Sendable {
+        case saved
+        case unchanged
+        case invalid
+        /// Changed elsewhere: the owner's staged value is kept next to the newer saved one.
+        case conflict
+        case readOnly
+        case unavailable
+        case failed(JarvisInsightsFailure)
+    }
+
     public struct ReadTicket: Sendable {
         fileprivate let sessionGeneration: Int
         fileprivate let completedSaves: Int
@@ -48,9 +59,17 @@ public final class JarvisProactiveSettingsModel {
     public typealias BackgroundLoader = @Sendable () async throws -> PiBrainStatus
     public typealias WakeSetter = @Sendable (Bool) async throws -> PiBrainStatus
     public typealias CheckRunner = @Sendable () async throws -> Void
+    public typealias PrioritySaver = @Sendable (String, Int?) async throws -> JarvisPriorityWrite
+    public typealias XCapSaver = @Sendable (Int, Int) async throws -> JarvisXAllowanceWrite
     public typealias Sleeper = @Sendable (Duration) async throws -> Void
 
     public private(set) var loadState: LoadState = .idle
+    public private(set) var stagedPriorityText: String?
+    public private(set) var stagedPriorityBase: Int?
+    public private(set) var stagedXCap: Int?
+    public private(set) var stagedXCapBase: Int?
+    public private(set) var guardedSaving = false
+    public private(set) var guardedFailure: JarvisInsightsFailure?
     public private(set) var editor: JarvisProactiveSettingsEditor?
     public private(set) var status: JarvisProactiveStatus?
     public private(set) var background: PiBrainStatus?
@@ -105,6 +124,8 @@ public final class JarvisProactiveSettingsModel {
     @ObservationIgnored private var backgroundLoader: BackgroundLoader?
     @ObservationIgnored private var wakeSetter: WakeSetter?
     @ObservationIgnored private var checkRunner: CheckRunner?
+    @ObservationIgnored private var prioritySaver: PrioritySaver?
+    @ObservationIgnored private var xCapSaver: XCapSaver?
     @ObservationIgnored private let debounceDuration: Duration
     @ObservationIgnored private let sleeper: Sleeper
     @ObservationIgnored private var onSettingsApplied: (@MainActor (JarvisProactiveConfig) -> Void)?
@@ -173,7 +194,11 @@ public final class JarvisProactiveSettingsModel {
             backgroundLoader = { @Sendable in try await client.backgroundStatus() }
             wakeSetter = { @Sendable enabled in try await client.setBackgroundEnabled(enabled) }
             checkRunner = { @Sendable in try await client.checkNow() }
+            prioritySaver = { @Sendable text, version in try await client.updateEventPriority(text: text, expectedVersion: version) }
+            xCapSaver = { @Sendable cap, expected in try await client.updateXDailyPostCap(cap, expected: expected) }
         } else {
+            prioritySaver = nil
+            xCapSaver = nil
             settingsLoader = nil
             settingsSaver = nil
             statusLoader = nil
@@ -223,6 +248,137 @@ public final class JarvisProactiveSettingsModel {
         checkFailed = false
         stagedBudgetText = nil
         stagedBudgetRevision = nil
+        stagedPriorityText = nil
+        stagedPriorityBase = nil
+        stagedXCap = nil
+        stagedXCapBase = nil
+        guardedSaving = false
+        guardedFailure = nil
+    }
+
+    // MARK: Guarded single-field writes (priority text, X allowance)
+
+    public var displayedPriorityText: String { stagedPriorityText ?? editor?.saved.eventPriority?.text ?? "" }
+    public var displayedXCap: Int? { stagedXCap ?? editor?.saved.xDailyPostCap }
+
+    public var isPriorityStale: Bool {
+        guard stagedPriorityText != nil, let version = editor?.saved.eventPriority?.version else { return false }
+        return stagedPriorityBase != version
+    }
+
+    public var isXCapStale: Bool {
+        guard stagedXCap != nil, let cap = editor?.saved.xDailyPostCap else { return false }
+        return stagedXCapBase != cap
+    }
+
+    public var isPriorityDirty: Bool {
+        guard let staged = stagedPriorityText else { return false }
+        return staged != editor?.saved.eventPriority?.text
+    }
+
+    public var isXCapDirty: Bool {
+        guard let staged = stagedXCap else { return false }
+        return staged != editor?.saved.xDailyPostCap
+    }
+
+    /// Staging never writes; only `commitStagedPriority()` does.
+    public func stagePriorityText(_ raw: String) {
+        guard canEdit, let priority = editor?.saved.eventPriority else { return }
+        if stagedPriorityText == nil { stagedPriorityBase = priority.version }
+        stagedPriorityText = raw
+        guardedFailure = nil
+    }
+
+    public func stageXCap(_ cap: Int) {
+        guard canEdit, let saved = editor?.saved.xDailyPostCap else { return }
+        if stagedXCap == nil { stagedXCapBase = saved }
+        stagedXCap = cap
+        guardedFailure = nil
+    }
+
+    public func discardStagedPriority() { stagedPriorityText = nil; stagedPriorityBase = nil }
+    public func discardStagedXCap() { stagedXCap = nil; stagedXCapBase = nil }
+
+    /// After "changed elsewhere": keep the owner's text and base it on the newer saved version.
+    public func keepMyPriority() {
+        guard stagedPriorityText != nil else { return }
+        stagedPriorityBase = editor?.saved.eventPriority?.version
+    }
+
+    public func keepMyXCap() {
+        guard stagedXCap != nil else { return }
+        stagedXCapBase = editor?.saved.xDailyPostCap
+    }
+
+    @discardableResult
+    public func commitStagedPriority() async -> GuardedOutcome {
+        guard let prioritySaver, let saved = editor?.saved.eventPriority else { return .unavailable }
+        guard !readOnly else { return .readOnly }
+        guard let raw = stagedPriorityText else { return .unchanged }
+        guard !guardedSaving, !isPriorityStale else { return .conflict }
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard JarvisProactivePriority.textLength.contains(text.count),
+              !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) && $0 != "\n" }) else {
+            return .invalid
+        }
+        guard text != saved.text else { discardStagedPriority(); return .unchanged }
+        let generation = sessionGeneration
+        guardedSaving = true
+        guardedFailure = nil
+        defer { guardedSaving = false }
+        do {
+            let result = try await prioritySaver(text, saved.version)
+            guard generation == sessionGeneration else { return .unavailable }
+            switch result {
+            case .saved(let priority):
+                editor?.adoptGuarded(priority: priority)
+                discardStagedPriority()
+                return .saved
+            case .conflict:
+                await load(force: true)
+                return .conflict
+            }
+        } catch {
+            guard generation == sessionGeneration else { return .unavailable }
+            let failure = JarvisInsightsFailure(error)
+            guardedFailure = failure
+            onFailure?(error)
+            return .failed(failure)
+        }
+    }
+
+    @discardableResult
+    public func commitStagedXCap() async -> GuardedOutcome {
+        guard let xCapSaver, let saved = editor?.saved.xDailyPostCap else { return .unavailable }
+        guard !readOnly else { return .readOnly }
+        guard let staged = stagedXCap else { return .unchanged }
+        guard !guardedSaving, !isXCapStale else { return .conflict }
+        guard JarvisXAllowance.range.contains(staged) else { return .invalid }
+        guard staged != saved else { discardStagedXCap(); return .unchanged }
+        let generation = sessionGeneration
+        guardedSaving = true
+        guardedFailure = nil
+        defer { guardedSaving = false }
+        do {
+            let result = try await xCapSaver(staged, saved)
+            guard generation == sessionGeneration else { return .unavailable }
+            switch result {
+            case .saved(let cap, let posts):
+                editor?.adoptGuarded(xCap: cap, xPosts: posts)
+                discardStagedXCap()
+                return .saved
+            case .conflict(let current):
+                if let current { editor?.adoptGuarded(xCap: current, xPosts: editor?.saved.xDailyPosts) }
+                await load(force: true)
+                return .conflict
+            }
+        } catch {
+            guard generation == sessionGeneration else { return .unavailable }
+            let failure = JarvisInsightsFailure(error)
+            guardedFailure = failure
+            onFailure?(error)
+            return .failed(failure)
+        }
     }
 
     // MARK: Stale-read guard

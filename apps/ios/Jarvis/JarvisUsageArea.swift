@@ -32,7 +32,7 @@ struct JarvisUsageArea: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var tab: Tab = .azure
-    @State private var azurePeriod: JarvisUsagePeriod = .thirtyDays
+    @State private var azurePeriod: JarvisUsagePeriod = .currentMonth
     @State private var azureGroupBy = "service"
     @State private var providers = JarvisProviderUsageStore()
     @State private var providerReloadToken = 0
@@ -141,6 +141,11 @@ struct JarvisUsageArea: View {
         .task(id: "\(tab.rawValue)-\(azurePeriod.rawValue)-\(azureGroupBy)-\(providerReloadToken)") {
             await loadProviders()
         }
+        .onChange(of: client.map { ObjectIdentifier($0) }) { _, _ in
+            // Another signed-in client: what was read for the last one is not shown, and the tab reads again.
+            if let client { providers.adopt(client) }
+            providerReloadToken += 1
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active, let loadedScope, loadedScope != reportScope {
                 reloadToken += 1
@@ -185,7 +190,9 @@ struct JarvisUsageArea: View {
                 title: JarvisDestination.usage.localizedTitle(language: language),
                 items: [
                     JarvisTabItem(tag: Tab.azure, title: "Azure"),
-                    JarvisTabItem(tag: Tab.tasks, title: "Tasks and agents"),
+                    // A short title keeps all three tabs, the period and the refresh in one bar at the largest text size:
+                    // a longer one pushed GitHub into a clipped scroll.
+                    JarvisTabItem(tag: Tab.tasks, title: "Tasks"),
                     JarvisTabItem(tag: Tab.github, title: "GitHub"),
                 ],
                 selection: $tab,
@@ -197,7 +204,7 @@ struct JarvisUsageArea: View {
                     title: periodShortLabel(azurePeriod),
                     systemImage: "calendar",
                     showsTitle: true,
-                    isActive: azurePeriod != .thirtyDays,
+                    isActive: azurePeriod != .currentMonth,
                     identifier: "usage.azure.period"
                 ) {
                     Picker(text(.usageRangeLabel), selection: $azurePeriod) {
@@ -286,6 +293,11 @@ struct JarvisUsageArea: View {
                     )
                     .accessibilityIdentifier("usage.refreshFailed")
                 }
+                Text("Estimates at list prices, counted by Jarvis. The Azure tab holds the bill.")
+                    .jarvisType(.caption)
+                    .foregroundStyle(design.palette.inkFaint)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("usage.tasks.estimate")
                 overviewBody(summary).jarvisTypeBoundary()
                 if !summary.isEmpty {
                     breakdownBody(summary).jarvisTypeBoundary()

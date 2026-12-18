@@ -896,10 +896,11 @@ public final class JarvisUsageClient: Sendable {
     }
 
     /// One read of the Azure or GitHub usage routes. A server without the route answers 404, which the page reads as
-    /// "not on this server yet".
+    /// "not on this server yet". The read is not retried here: both providers throttle, the server keeps its own
+    /// back-off, and the page decides when to ask again (`JarvisUsageReadPolicy`).
     func providerRead(_ path: [String], query: [URLQueryItem]) async throws -> Data {
         let response = try await client.performAuthenticatedRequest(
-            method: .get, path: path, queryItems: query, headers: ["Cache-Control": "no-store"], idempotent: true
+            method: .get, path: path, queryItems: query, headers: ["Cache-Control": "no-store"], idempotent: false
         )
         guard response.statusCode == 200, response.body.count <= Self.responseLimit else {
             throw JarvisInsightsError.invalidResponse

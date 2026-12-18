@@ -310,6 +310,78 @@ public struct JarvisProactiveToggle<ID: Codable & Hashable & Sendable>: Codable,
     }
 }
 
+/// Briefing and digest times, Danish local time, as `HH:MM`.
+public struct JarvisProactiveSchedule: Codable, Equatable, Sendable {
+    public struct Briefing: Codable, Equatable, Sendable {
+        public var morning: String
+        public var evening: String
+
+        public init(morning: String, evening: String) {
+            self.morning = morning
+            self.evening = evening
+        }
+    }
+
+    public var briefingTimes: Briefing
+    public var digestTimes: [String]
+
+    public init(briefingTimes: Briefing, digestTimes: [String]) {
+        self.briefingTimes = briefingTimes
+        self.digestTimes = digestTimes
+    }
+
+    public static let digestCountRange = 1...6
+
+    public static func isValidTime(_ value: String) -> Bool {
+        value.range(of: "^([01][0-9]|2[0-3]):[0-5][0-9]$", options: .regularExpression) != nil
+    }
+
+    /// One to six strictly increasing times.
+    public static func isValidDigestList(_ values: [String]) -> Bool {
+        digestCountRange.contains(values.count) && values.allSatisfy(isValidTime)
+            && zip(values, values.dropFirst()).allSatisfy { $0 < $1 }
+    }
+
+    public var isValid: Bool {
+        Self.isValidTime(briefingTimes.morning) && Self.isValidTime(briefingTimes.evening)
+            && Self.isValidDigestList(digestTimes)
+    }
+
+    private enum CodingKeys: String, CodingKey { case briefingTimes, digestTimes }
+}
+
+/// The owner-editable priority text, versioned. A save names the version it was based on.
+public struct JarvisProactivePriority: Decodable, Equatable, Sendable {
+    public let text: String
+    public let version: Int
+    public let updatedAt: String?
+
+    public static let textLength = 20...4_000
+}
+
+/// What the stream counted today against the owner's X post allowance; `received` is nil when it could not be read.
+public struct JarvisXDailyPosts: Decodable, Equatable, Sendable {
+    public let utcDay: String?
+    public let received: Int?
+    public let cap: Int
+    public let remaining: Int?
+    public let pausedByCap: Bool
+}
+
+public enum JarvisPriorityWrite: Equatable, Sendable {
+    case saved(JarvisProactivePriority)
+    case conflict
+}
+
+public enum JarvisXAllowance {
+    public static let range = 0...1_000
+}
+
+public enum JarvisXAllowanceWrite: Equatable, Sendable {
+    case saved(cap: Int, posts: JarvisXDailyPosts?)
+    case conflict(currentCap: Int?)
+}
+
 public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
     public let paused: Bool
     public let monthlyBudgetDkk: Int
@@ -322,10 +394,21 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
     public let brainInstructions: String?
     public let revision: String
     public let preferences: [String]
+    /// Owner controls the deployed backend may not send yet. `nil` means "not offered", never zero or off.
+    public let dailyOutreachLimit: Int?
+    public let dailyXWatchChecksLimit: Int?
+    public let repositoryEvents: Bool?
+    public let schedule: JarvisProactiveSchedule?
+    /// Read-only here: saved by their own guarded writes (`JarvisProactiveClient.updateEventPriority` and `updateXDailyPostCap`).
+    public internal(set) var eventPriority: JarvisProactivePriority?
+    public internal(set) var xDailyPostCap: Int?
+    public internal(set) var xDailyPosts: JarvisXDailyPosts?
 
     private enum CodingKeys: String, CodingKey {
         case paused, monthlyBudgetDkk, monthlyBudgetMaxDkk, backgroundTurnsPerDay
         case sources, categories, suggestionScope, newsFeeds, brainInstructions, revision, preferences
+        case dailyOutreachLimit, dailyXWatchChecksLimit, repositoryEvents, schedule
+        case eventPriority, xDailyPostCap, xDailyPosts
     }
 
     public init(
@@ -339,8 +422,22 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
         newsFeeds: [String] = [],
         brainInstructions: String? = nil,
         revision: String = String(repeating: "a", count: 64),
-        preferences: [String] = []
+        preferences: [String] = [],
+        dailyOutreachLimit: Int? = nil,
+        dailyXWatchChecksLimit: Int? = nil,
+        repositoryEvents: Bool? = nil,
+        schedule: JarvisProactiveSchedule? = nil,
+        eventPriority: JarvisProactivePriority? = nil,
+        xDailyPostCap: Int? = nil,
+        xDailyPosts: JarvisXDailyPosts? = nil
     ) {
+        self.dailyOutreachLimit = dailyOutreachLimit
+        self.dailyXWatchChecksLimit = dailyXWatchChecksLimit
+        self.repositoryEvents = repositoryEvents
+        self.schedule = schedule
+        self.eventPriority = eventPriority
+        self.xDailyPostCap = xDailyPostCap
+        self.xDailyPosts = xDailyPosts
         self.paused = paused
         self.monthlyBudgetDkk = monthlyBudgetDkk
         self.monthlyBudgetMaxDkk = monthlyBudgetMaxDkk
@@ -368,6 +465,14 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
         brainInstructions = try container.decodeIfPresent(String.self, forKey: .brainInstructions)
         revision = try container.decode(String.self, forKey: .revision)
         preferences = try container.decode([String].self, forKey: .preferences)
+        // Optional owner controls decode leniently: a malformed one is "not offered", not a failed settings read.
+        dailyOutreachLimit = try? container.decodeIfPresent(Int.self, forKey: .dailyOutreachLimit)
+        dailyXWatchChecksLimit = try? container.decodeIfPresent(Int.self, forKey: .dailyXWatchChecksLimit)
+        repositoryEvents = try? container.decodeIfPresent(Bool.self, forKey: .repositoryEvents)
+        schedule = (try? container.decodeIfPresent(JarvisProactiveSchedule.self, forKey: .schedule)).flatMap { $0.isValid ? $0 : nil }
+        eventPriority = try? container.decodeIfPresent(JarvisProactivePriority.self, forKey: .eventPriority)
+        xDailyPostCap = try? container.decodeIfPresent(Int.self, forKey: .xDailyPostCap)
+        xDailyPosts = try? container.decodeIfPresent(JarvisXDailyPosts.self, forKey: .xDailyPosts)
     }
 
     var isValid: Bool {
@@ -397,6 +502,17 @@ public enum JarvisProactiveLimits {
     public static let backgroundTurnsRange = 1...30
 }
 
+/// Only the schedule parts that changed.
+public struct JarvisProactiveSchedulePatch: Encodable, Equatable, Sendable {
+    public var briefingTimes: JarvisProactiveSchedule.Briefing?
+    public var digestTimes: [String]?
+
+    public init(briefingTimes: JarvisProactiveSchedule.Briefing? = nil, digestTimes: [String]? = nil) {
+        self.briefingTimes = briefingTimes
+        self.digestTimes = digestTimes
+    }
+}
+
 /// Only the fields that changed. Fields left `nil` are not sent, so the backend keeps its values.
 public struct JarvisProactiveSettingsPatch: Encodable, Equatable, Sendable {
     public var paused: Bool?
@@ -407,6 +523,10 @@ public struct JarvisProactiveSettingsPatch: Encodable, Equatable, Sendable {
     public var suggestionScope: JarvisProactiveScope?
     public var newsFeeds: [String]?
     public var brainInstructions: String?
+    public var dailyOutreachLimit: Int?
+    public var dailyXWatchChecksLimit: Int?
+    public var repositoryEvents: Bool?
+    public var schedule: JarvisProactiveSchedulePatch?
     public let expectedRevision: String
 
     public init(
@@ -418,8 +538,16 @@ public struct JarvisProactiveSettingsPatch: Encodable, Equatable, Sendable {
         suggestionScope: JarvisProactiveScope? = nil,
         newsFeeds: [String]? = nil,
         brainInstructions: String? = nil,
+        dailyOutreachLimit: Int? = nil,
+        dailyXWatchChecksLimit: Int? = nil,
+        repositoryEvents: Bool? = nil,
+        schedule: JarvisProactiveSchedulePatch? = nil,
         expectedRevision: String
     ) {
+        self.dailyOutreachLimit = dailyOutreachLimit
+        self.dailyXWatchChecksLimit = dailyXWatchChecksLimit
+        self.repositoryEvents = repositoryEvents
+        self.schedule = schedule
         self.paused = paused
         self.monthlyBudgetDkk = monthlyBudgetDkk
         self.backgroundTurnsPerDay = backgroundTurnsPerDay
@@ -434,6 +562,7 @@ public struct JarvisProactiveSettingsPatch: Encodable, Equatable, Sendable {
     public var isEmpty: Bool {
         paused == nil && monthlyBudgetDkk == nil && sources == nil && categories == nil
             && backgroundTurnsPerDay == nil && suggestionScope == nil && newsFeeds == nil && brainInstructions == nil
+            && dailyOutreachLimit == nil && dailyXWatchChecksLimit == nil && repositoryEvents == nil && schedule == nil
     }
 }
 
@@ -443,6 +572,8 @@ public enum JarvisProactiveIssue: Equatable, Sendable {
     case invalidFeed
     case tooManyFeeds
     case tooManyPreferences
+    case dailyLimitOutOfRange
+    case invalidScheduleTime
 
     public var localizationKey: JarvisInsightsLocalizationKey {
         switch self {
@@ -450,6 +581,8 @@ public enum JarvisProactiveIssue: Equatable, Sendable {
         case .invalidBrainInstructions: .editorIssueBrainInstructions
         case .invalidFeed, .tooManyFeeds: .editorIssueFeeds
         case .tooManyPreferences: .editorIssuePreferences
+        case .dailyLimitOutOfRange: .editorIssueDailyLimit
+        case .invalidScheduleTime: .editorIssueScheduleTime
         }
     }
 }
@@ -465,8 +598,23 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
     public var feedsText: String
     public var brainInstructions: String?
     public var preferences: [String]
+    /// `nil` while the backend does not offer the control; a control is never invented.
+    public var dailyOutreachLimit: Int?
+    public var dailyXWatchChecksLimit: Int?
+    public var repositoryEvents: Bool?
+    public var briefingMorning: String?
+    public var briefingEvening: String?
+    public var digestTimes: [String]?
+
+    public static let dailyLimitRange = 0...24
 
     public init(_ settings: JarvisProactiveConfig) {
+        dailyOutreachLimit = settings.dailyOutreachLimit
+        dailyXWatchChecksLimit = settings.dailyXWatchChecksLimit
+        repositoryEvents = settings.repositoryEvents
+        briefingMorning = settings.schedule?.briefingTimes.morning
+        briefingEvening = settings.schedule?.briefingTimes.evening
+        digestTimes = settings.schedule?.digestTimes
         budgetText = String(settings.monthlyBudgetDkk)
         monthlyBudgetMaxDkk = settings.monthlyBudgetMaxDkk
         backgroundTurnsPerDay = settings.backgroundTurnsPerDay
@@ -521,6 +669,13 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
         if feeds.count > JarvisProactiveLimits.feedCount { result.append(.tooManyFeeds) }
         if !feeds.allSatisfy(Self.isValidFeed) { result.append(.invalidFeed) }
         if preferences.count > JarvisProactiveLimits.preferenceCount { result.append(.tooManyPreferences) }
+        let limits = [dailyOutreachLimit, dailyXWatchChecksLimit].compactMap { $0 }
+        if !limits.allSatisfy({ Self.dailyLimitRange.contains($0) }) { result.append(.dailyLimitOutOfRange) }
+        let briefings = [briefingMorning, briefingEvening].compactMap { $0 }
+        let digestValid = digestTimes.map(JarvisProactiveSchedule.isValidDigestList) ?? true
+        if !briefings.allSatisfy(JarvisProactiveSchedule.isValidTime) || !digestValid {
+            result.append(.invalidScheduleTime)
+        }
         return result
     }
 
@@ -545,6 +700,18 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
         if scope != settings.suggestionScope { patch.suggestionScope = scope }
         if feeds != settings.newsFeeds { patch.newsFeeds = feeds }
         if brainInstructions != settings.brainInstructions { patch.brainInstructions = brainInstructions }
+        if let limit = dailyOutreachLimit, limit != settings.dailyOutreachLimit { patch.dailyOutreachLimit = limit }
+        if let limit = dailyXWatchChecksLimit, limit != settings.dailyXWatchChecksLimit {
+            patch.dailyXWatchChecksLimit = limit
+        }
+        if let enabled = repositoryEvents, enabled != settings.repositoryEvents { patch.repositoryEvents = enabled }
+        var schedule = JarvisProactiveSchedulePatch()
+        if let morning = briefingMorning, let evening = briefingEvening,
+           morning != settings.schedule?.briefingTimes.morning || evening != settings.schedule?.briefingTimes.evening {
+            schedule.briefingTimes = .init(morning: morning, evening: evening)
+        }
+        if let digestTimes, digestTimes != settings.schedule?.digestTimes { schedule.digestTimes = digestTimes }
+        if schedule != JarvisProactiveSchedulePatch() { patch.schedule = schedule }
         return patch
     }
 }
@@ -603,6 +770,19 @@ public struct JarvisProactiveSettingsEditor: Equatable, Sendable {
         state = (merged == JarvisProactiveSettingsDraft(settings)) ? .saved : .idle
     }
 
+    /// Adopts the result of a guarded priority or X allowance write without touching the draft.
+    public mutating func adoptGuarded(
+        priority: JarvisProactivePriority? = nil,
+        xCap: Int? = nil,
+        xPosts: JarvisXDailyPosts? = nil
+    ) {
+        if let priority { saved.eventPriority = priority }
+        if let xCap {
+            saved.xDailyPostCap = xCap
+            saved.xDailyPosts = xPosts
+        }
+    }
+
     public mutating func saveFailed(_ error: Error) {
         sentDraft = nil
         state = .failed(JarvisInsightsFailure(error))
@@ -641,6 +821,14 @@ public struct JarvisProactiveSettingsEditor: Equatable, Sendable {
         if draft.scope != baseline.scope { merged.scope = draft.scope }
         if draft.feedsText != baseline.feedsText { merged.feedsText = draft.feedsText }
         if draft.brainInstructions != baseline.brainInstructions { merged.brainInstructions = draft.brainInstructions }
+        if draft.dailyOutreachLimit != baseline.dailyOutreachLimit { merged.dailyOutreachLimit = draft.dailyOutreachLimit }
+        if draft.dailyXWatchChecksLimit != baseline.dailyXWatchChecksLimit {
+            merged.dailyXWatchChecksLimit = draft.dailyXWatchChecksLimit
+        }
+        if draft.repositoryEvents != baseline.repositoryEvents { merged.repositoryEvents = draft.repositoryEvents }
+        if draft.briefingMorning != baseline.briefingMorning { merged.briefingMorning = draft.briefingMorning }
+        if draft.briefingEvening != baseline.briefingEvening { merged.briefingEvening = draft.briefingEvening }
+        if draft.digestTimes != baseline.digestTimes { merged.digestTimes = draft.digestTimes }
         for index in merged.sources.indices {
             let id = merged.sources[index].id
             if let edited = draft.sources.first(where: { $0.id == id }),
@@ -1098,6 +1286,54 @@ public final class JarvisProactiveClient: Sendable {
         let value: JarvisProactiveConfig = try decode(response)
         guard value.isValid else { throw JarvisInsightsError.invalidResponse }
         return value
+    }
+
+    /// Saves the priority text on its own (the backend rejects it mixed with other settings). A stale version is
+    /// `.conflict`; the caller reloads and keeps the owner's text.
+    public func updateEventPriority(text: String, expectedVersion: Int?) async throws -> JarvisPriorityWrite {
+        let length = text.count
+        guard JarvisProactivePriority.textLength.contains(length) else { throw JarvisInsightsError.invalidRequest }
+        struct Inner: Encodable { let text: String; let expectedVersion: Int? }
+        struct Body: Encodable { let eventPriority: Inner }
+        let response = try await client.performAuthenticatedRequest(
+            method: .patch,
+            path: ["proactive", "settings"],
+            body: try JSONEncoder().encode(Body(eventPriority: Inner(text: text, expectedVersion: expectedVersion))),
+            idempotent: false,
+            additionalSuccessStatuses: [409]
+        )
+        if response.statusCode == 409 { return .conflict }
+        struct Reply: Decodable { let eventPriority: JarvisProactivePriority }
+        guard response.statusCode == 200, let value = try? JSONDecoder().decode(Reply.self, from: response.body) else {
+            throw JarvisInsightsError.invalidResponse
+        }
+        return .saved(value.eventPriority)
+    }
+
+    /// Saves the shared daily X post allowance on its own, guarded by the value the owner saw.
+    public func updateXDailyPostCap(_ cap: Int, expected: Int) async throws -> JarvisXAllowanceWrite {
+        guard JarvisXAllowance.range.contains(cap), JarvisXAllowance.range.contains(expected) else {
+            throw JarvisInsightsError.invalidRequest
+        }
+        struct Body: Encodable { let xDailyPostCap: Int; let expectedXDailyPostCap: Int }
+        let response = try await client.performAuthenticatedRequest(
+            method: .patch,
+            path: ["proactive", "settings"],
+            body: try JSONEncoder().encode(Body(xDailyPostCap: cap, expectedXDailyPostCap: expected)),
+            idempotent: false,
+            additionalSuccessStatuses: [409]
+        )
+        if response.statusCode == 409 {
+            struct Conflict: Decodable { struct Current: Decodable { let xDailyPostCap: Int }; let current: Current }
+            let current = (try? JSONDecoder().decode(Conflict.self, from: response.body))?.current.xDailyPostCap
+            return .conflict(currentCap: current)
+        }
+        struct Reply: Decodable { let xDailyPostCap: Int; let xDailyPosts: JarvisXDailyPosts? }
+        guard response.statusCode == 200, let value = try? JSONDecoder().decode(Reply.self, from: response.body),
+              JarvisXAllowance.range.contains(value.xDailyPostCap) else {
+            throw JarvisInsightsError.invalidResponse
+        }
+        return .saved(cap: value.xDailyPostCap, posts: value.xDailyPosts)
     }
 
     public func apply(_ action: JarvisProactiveItemAction, to itemID: String) async throws -> JarvisProactiveItem {

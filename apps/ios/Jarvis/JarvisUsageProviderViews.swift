@@ -4,6 +4,11 @@ import SwiftUI
 /// What the Azure and GitHub tabs of Usage (#2300) have read, kept by the page so switching tabs does not read again.
 /// Each figure loads on its own, apart from the `/usage` report: a server without the routes shows that on these two
 /// tabs only, and Tasks and agents keeps working.
+///
+/// What is held belongs to one signed-in client: a different one empties the store, so a figure is never shown under
+/// another account. When a read cannot give the bill, the budget or the subscription, the last good one for the same
+/// period and grouping stays on screen with its own read time (`JarvisAzureUsage.carryingLastGood`). After a failure
+/// the page waits (`JarvisUsageReadPolicy`) instead of asking a throttled provider on every tab switch.
 @MainActor @Observable
 final class JarvisProviderUsageStore {
     struct Slot<Value> {
@@ -11,6 +16,9 @@ final class JarvisProviderUsageStore {
         var receivedAt: Date?
         /// The last read failed. With a value, that value is the one shown, marked as old.
         var failure: JarvisInsightsFailure?
+        var failedAt: Date?
+        /// A provider asked to be left alone until then.
+        var throttledUntil: Date?
         var isLoading = false
     }
 
@@ -21,48 +29,74 @@ final class JarvisProviderUsageStore {
 
     var azure: [AzureKey: Slot<JarvisAzureUsage>] = [:]
     var github = Slot<JarvisUsagePart<JarvisGitHubUsage>>()
+    private var owner: ObjectIdentifier?
+
+    /// Forgets everything when the signed-in client is not the one the figures were read with.
+    func adopt(_ client: JarvisUsageClient) {
+        let identity = ObjectIdentifier(client)
+        guard owner != identity else { return }
+        owner = identity
+        azure = [:]
+        github = Slot()
+    }
 
     func loadAzure(_ key: AzureKey, client: JarvisUsageClient, force: Bool, now: Date = Date()) async {
+        adopt(client)
         var slot = azure[key] ?? Slot()
-        guard !slot.isLoading, force || Self.needsRead(slot, lifetime: JarvisUsageFreshness.azureLifetime, now: now)
+        guard !slot.isLoading, Self.needsRead(slot, lifetime: JarvisUsageFreshness.azureLifetime, force: force, now: now)
         else { return }
         slot.isLoading = true
         azure[key] = slot
         do {
-            let usage = try await client.azure(period: key.period, groupBy: key.groupBy)
+            let fresh = try await client.azure(period: key.period, groupBy: key.groupBy)
+            let held = azure.values.compactMap(\.value)
+            let usage = fresh.carryingLastGood(from: held)
             slot.value = usage
             slot.receivedAt = Date()
             slot.failure = nil
+            slot.throttledUntil = nil
+            slot.failedAt = fresh.hasUnreadPart || fresh.hasStalePart ? Date() : nil
+        } catch is CancellationError {
         } catch {
             slot.failure = JarvisInsightsFailure(error)
+            slot.failedAt = Date()
+            slot.throttledUntil = JarvisUsageReadPolicy.throttledUntil(after: error, now: Date())
         }
         slot.isLoading = false
         azure[key] = slot
     }
 
     func loadGitHub(client: JarvisUsageClient, force: Bool, now: Date = Date()) async {
+        adopt(client)
         guard !github.isLoading,
-              force || Self.needsRead(github, lifetime: JarvisUsageFreshness.githubLifetime, now: now)
+              Self.needsRead(github, lifetime: JarvisUsageFreshness.githubLifetime, force: force, now: now)
         else { return }
         github.isLoading = true
         do {
-            let part = try await client.github()
-            github.value = part
+            let fresh = try await client.github()
+            github.value = fresh.carryingLastGood(github.value)
             github.receivedAt = Date()
             github.failure = nil
+            github.throttledUntil = nil
+            if case .unavailable = fresh { github.failedAt = Date() } else { github.failedAt = nil }
+        } catch is CancellationError {
         } catch {
             github.failure = JarvisInsightsFailure(error)
+            github.failedAt = Date()
+            github.throttledUntil = JarvisUsageReadPolicy.throttledUntil(after: error, now: Date())
         }
         github.isLoading = false
     }
 
-    /// Read again when nothing is held, the last read failed, or what is held is older than the server's cache.
-    private static func needsRead<Value>(_ slot: Slot<Value>, lifetime: TimeInterval, now: Date) -> Bool {
-        guard slot.value != nil, slot.failure == nil, let receivedAt = slot.receivedAt else { return true }
-        return now.timeIntervalSince(receivedAt) > lifetime
+    private static func needsRead<Value>(
+        _ slot: Slot<Value>, lifetime: TimeInterval, force: Bool, now: Date
+    ) -> Bool {
+        JarvisUsageReadPolicy.needsRead(
+            hasValue: slot.value != nil, receivedAt: slot.receivedAt, failedAt: slot.failedAt,
+            throttledUntil: slot.throttledUntil, lifetime: lifetime, force: force, now: now
+        )
     }
 }
-
 /// Wording and number shapes shared by the Azure and GitHub tabs.
 struct JarvisProviderUsageFormat {
     let language: JarvisAppLanguage
@@ -80,6 +114,11 @@ struct JarvisProviderUsageFormat {
         formatter.maximumFractionDigits = abs(value) >= 1000 ? 0 : 2
         formatter.minimumFractionDigits = abs(value) >= 1000 ? 0 : 2
         return formatter.string(from: NSNumber(value: value)) ?? String(format: "%.2f", value)
+    }
+
+    /// A cost with its sign: credits and refunds are negative, and a negative is shown with a minus.
+    func signedMoney(_ value: Double, currency: String?) -> String {
+        value < 0 ? "−" + money(abs(value), currency: currency) : money(value, currency: currency)
     }
 
     func number(_ value: Double) -> String {
@@ -252,6 +291,10 @@ struct JarvisAzureUsageTab: View {
                     JarvisUsageRefreshBanner(failure: failure, onRetry: onRetry)
                 }
                 JarvisAzureBillPanel(part: usage.bill, format: format, onRetry: onRetry).jarvisTypeBoundary()
+                if let subscription = usage.subscription {
+                    JarvisAzureSubscriptionPanel(part: subscription, format: format, onRetry: onRetry)
+                        .jarvisTypeBoundary()
+                }
                 JarvisAzureBudgetPanel(part: usage.budget, format: format, onRetry: onRetry).jarvisTypeBoundary()
                 JarvisAzureGroupsPanel(
                     part: usage.bill, groupBy: usage.groupBy, format: format, onGroupBy: onGroupBy
@@ -291,10 +334,14 @@ struct JarvisAzureBillPanel: View {
                 let isOld = format.isOld(fetchedAt: fetchedAt, stale: stale, lifetime: JarvisUsageFreshness.azureLifetime)
                 JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     billHeadline(bill)
+                    billNotes(bill)
                     if bill.daily.contains(where: { $0.total > 0 }) {
                         billChart(bill)
                     } else {
                         JarvisEmptyState(title: "Nothing billed", message: "Azure has no cost for these days.")
+                    }
+                    if let breakdown = bill.breakdown?.value {
+                        breakdownRows(breakdown, currency: bill.currency ?? breakdown.currency)
                     }
                     JarvisUsageReadLine(fetchedAt: fetchedAt, isOld: isOld, refreshError: refreshError, format: format)
                 }
@@ -315,6 +362,8 @@ struct JarvisAzureBillPanel: View {
         var caption = "\(format.day(bill.from)) – \(format.day(bill.to))"
         if let change = bill.change {
             caption += " · \(change >= 0 ? "+" : "−")\(format.percent(abs(change))) against the \(bill.days) days before"
+        } else if !bill.hasComparison {
+            caption += " · no comparison: the \(bill.days) days before could not be read"
         } else if bill.previous != nil {
             caption += " · nothing billed the \(bill.days) days before"
         }
@@ -330,6 +379,61 @@ struct JarvisAzureBillPanel: View {
                 .jarvisType(.caption)
                 .foregroundStyle(palette.inkMuted)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// What the figure covers, and why it may still move. The subscription is a separate panel and never part of it.
+    @ViewBuilder
+    private func billNotes(_ bill: JarvisAzureBill) -> some View {
+        let palette = design.palette
+        let scope = bill.scope.map { "\($0) · " } ?? ""
+        let basis = bill.basis == "ActualCost" ? "actual cost" : bill.basis ?? "cost"
+        Text(scope + basis)
+            .jarvisType(.caption)
+            .foregroundStyle(palette.inkMuted)
+            .accessibilityIdentifier("usage.azure.scope")
+        if bill.delayed == true {
+            Text("Azure is behind: the last days are not posted yet, so this figure will grow.")
+                .jarvisType(.caption)
+                .foregroundStyle(palette.caution)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if bill.partial == true {
+            Text("The period is not over: the figure is what has been posted so far.")
+                .jarvisType(.caption)
+                .foregroundStyle(palette.inkFaint)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// The bill by workload. A credit or refund is a negative cost and is shown as one, not as a smaller bill.
+    @ViewBuilder
+    private func breakdownRows(_ breakdown: JarvisAzureBreakdown, currency: String?) -> some View {
+        if !breakdown.categories.isEmpty {
+            JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                Text("By workload")
+                    .jarvisType(.caption)
+                    .foregroundStyle(design.palette.inkMuted)
+                ForEach(breakdown.categories) { category in
+                    JarvisKeyValueRow(
+                        label: Self.categoryTitle(category.key),
+                        value: format.signedMoney(category.cost, currency: currency)
+                            + (category.cost < 0 ? " credit" : "")
+                    )
+                }
+            }
+            .accessibilityIdentifier("usage.azure.breakdown")
+        }
+    }
+
+    private static func categoryTitle(_ key: String) -> String {
+        switch key {
+        case "infrastructure": "Infrastructure"
+        case "models": "Models"
+        case "voice": "Voice"
+        case "factory": "Factory"
+        case "shared": "Shared"
+        case "unclassified": "Not classified"
+        default: key.prefix(1).uppercased() + key.dropFirst()
         }
     }
 
@@ -368,6 +472,53 @@ struct JarvisAzureBillPanel: View {
     private func seriesColors(count: Int) -> [Color] {
         let palette = design.palette
         return Array([palette.data1, palette.data2, palette.data3, palette.data4, palette.inkFaint].prefix(max(count, 1)))
+    }
+}
+
+/// The whole subscription for the period, beside the resource-group bill and never added to it.
+struct JarvisAzureSubscriptionPanel: View {
+    let part: JarvisUsagePart<JarvisAzureTotal>
+    let format: JarvisProviderUsageFormat
+    let onRetry: () -> Void
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        JarvisPanel(title: "Whole subscription") {
+            switch part {
+            case .ok(let total, let fetchedAt, let stale, let refreshError):
+                let isOld = format.isOld(fetchedAt: fetchedAt, stale: stale, lifetime: JarvisUsageFreshness.azureLifetime)
+                JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                    Text(format.money(total.total, currency: total.currency))
+                        .jarvisType(.numLG)
+                        .foregroundStyle(design.palette.ink)
+                        .accessibilityIdentifier("usage.azure.subscription.total")
+                    Text(caption(total))
+                        .jarvisType(.caption)
+                        .foregroundStyle(total.delayed ? design.palette.caution : design.palette.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    JarvisUsageReadLine(fetchedAt: fetchedAt, isOld: isOld, refreshError: refreshError, format: format)
+                }
+                .jarvisStale(isOld)
+            case .notConnected(let reason):
+                JarvisUsagePartNotice(subject: "The subscription", kind: .notConnected(reason))
+            case .unavailable(let reason):
+                JarvisUsagePartNotice(subject: "The subscription", kind: .unavailable(reason), onRetry: onRetry)
+            case .unknown:
+                JarvisUsagePartNotice(subject: "The subscription", kind: .unknownState)
+            }
+        }
+        .accessibilityIdentifier("usage.azure.subscription")
+    }
+
+    private func caption(_ total: JarvisAzureTotal) -> String {
+        var text = "\(format.day(total.from)) – \(format.day(total.to)) · all resource groups, not only rg-jarvis"
+        if let billedThrough = total.billedThrough { text += " · billed through \(format.day(billedThrough))" }
+        if total.delayed {
+            text += " · Azure is behind, so this will grow"
+        } else if total.partial {
+            text += " · not complete yet"
+        }
+        return text
     }
 }
 
