@@ -164,36 +164,105 @@ final class JarvisOwnerControlsTests: XCTestCase {
     // MARK: Store keeps the owner's edit on conflict and failure, and the last good value on a failed read
 
     @MainActor
-    func testBudgetConflictKeepsMyValueAndFlagsStale() async throws {
+    func testBudgetSavesInPlaceOnlyWhenCommittedAndLoadingNeverWrites() async throws {
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/settings/pi-budget", 200, budgetJSON(cap: 100, revision: "r1")),
+            ("PATCH", "/api/settings/pi-budget", 200, budgetJSON(cap: 120, revision: "r2")),
+        ])
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(transport)))
+        await model.loadPiBudget()
+        await model.budgetField.settle()
+        var requests = await transport.requests
+        XCTAssertEqual(requests.count, 1, "reading the budget sends no write")
+
+        XCTAssertTrue(model.editBudget(.custom(12)))
+        XCTAssertTrue(model.editBudget(.custom(120)))
+        await model.budgetField.settle()
+        requests = await transport.requests
+        XCTAssertEqual(requests.count, 1, "typing is staged until the field is left")
+        XCTAssertEqual(model.displayedBudget, 120)
+
+        model.budgetField.commit()
+        await model.budgetField.settle()
+        requests = await transport.requests
+        XCTAssertEqual(requests.count, 2)
+        let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(requests[1].body)) as? [String: Any])
+        XCTAssertEqual(object["monthlyCapDkk"] as? Int, 120, "only the last value is sent")
+        XCTAssertEqual(object["expectedRevision"] as? String, "r1")
+        XCTAssertEqual(model.budgetField.status, .saved)
+        XCTAssertEqual(model.piBudget.value?.effectiveCapDkk, 120)
+    }
+
+    @MainActor
+    func testBudgetConflictKeepsMyValueUntilKeepMineAndNeverOverwritesOnItsOwn() async throws {
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/settings/pi-budget", 200, budgetJSON(cap: 100, revision: "r1")),
+            ("PATCH", "/api/settings/pi-budget", 409, Data(#"{"error":"changed","current":"#.utf8 + budgetJSON(cap: 150, revision: "r2") + Data("}".utf8))),
+            ("PATCH", "/api/settings/pi-budget", 200, budgetJSON(cap: 120, revision: "r3")),
+        ])
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(transport)))
+        await model.loadPiBudget()
+        model.editBudget(.custom(120), timing: .now)
+        await model.budgetField.settle()
+        XCTAssertEqual(model.budgetField.status, .conflict)
+        XCTAssertEqual(model.displayedBudget, 120, "my edit survives the conflict")
+        XCTAssertEqual(model.piBudget.value?.effectiveCapDkk, 150, "the newer saved value is known")
+        model.editBudget(.custom(130), timing: .now)
+        await model.budgetField.settle()
+        var requests = await transport.requests
+        XCTAssertEqual(requests.count, 2, "no write until I choose Keep mine")
+
+        model.budgetField.keepMine()
+        await model.budgetField.settle()
+        requests = await transport.requests
+        XCTAssertEqual(requests.count, 3)
+        let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(requests[2].body)) as? [String: Any])
+        XCTAssertEqual(object["expectedRevision"] as? String, "r2", "Keep mine writes over the newer revision, on purpose")
+        XCTAssertEqual(object["monthlyCapDkk"] as? Int, 130)
+    }
+
+    @MainActor
+    func testBudgetUseLatestDropsMyValue() async throws {
         let transport = OwnerFakeTransport([
             ("GET", "/api/settings/pi-budget", 200, budgetJSON(cap: 100, revision: "r1")),
             ("PATCH", "/api/settings/pi-budget", 409, Data(#"{"error":"changed","current":"#.utf8 + budgetJSON(cap: 150, revision: "r2") + Data("}".utf8))),
         ])
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(transport)))
         await model.loadPiBudget()
-        model.stageBudget(.set(120))
-        let outcome = await model.commitBudget()
-        XCTAssertEqual(outcome, .conflict)
-        XCTAssertEqual(model.displayedBudget, 120, "my edit survives the conflict")
-        XCTAssertTrue(model.isBudgetStale, "the saved value changed under me")
-        XCTAssertEqual(model.piBudget.value?.effectiveCapDkk, 150)
-        let blocked = await model.commitBudget()
-        XCTAssertEqual(blocked, .conflict, "no write until I confirm against the new value")
-        model.keepMyBudget()
-        XCTAssertFalse(model.isBudgetStale)
+        model.editBudget(.custom(120), timing: .now)
+        await model.budgetField.settle()
+        model.budgetField.discard()
+        XCTAssertEqual(model.displayedBudget, 150)
+        XCTAssertFalse(model.budgetField.isUnsaved)
     }
 
     @MainActor
-    func testBudgetOutOfRangeIsRejectedWithoutARequest() async throws {
+    func testBudgetOutOfRangeIsRefusedAndNeverStaged() async throws {
         let transport = OwnerFakeTransport([("GET", "/api/settings/pi-budget", 200, budgetJSON(cap: 100, revision: "r1"))])
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(transport)))
         await model.loadPiBudget()
-        model.stageBudget(.set(5000))
-        let outcome = await model.commitBudget()
-        XCTAssertEqual(outcome, .invalid)
+        XCTAssertFalse(model.editBudget(.custom(5000)))
+        XCTAssertFalse(model.editBudget(.custom(5)))
+        XCTAssertNil(model.budgetField.draft)
+        XCTAssertEqual(model.displayedBudget, 100)
         let requests = await transport.requests
         XCTAssertEqual(requests.count, 1)
-        XCTAssertEqual(model.displayedBudget, 5000)
+    }
+
+    @MainActor
+    func testBudgetResetToStandardSendsExplicitNull() async throws {
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/settings/pi-budget", 200, budgetJSON(cap: 150, revision: "r1")),
+            ("PATCH", "/api/settings/pi-budget", 200, budgetJSON(cap: 100, revision: "r2")),
+        ])
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(transport)))
+        await model.loadPiBudget()
+        model.editBudget(.standard, timing: .now)
+        await model.budgetField.settle()
+        let requests = await transport.requests
+        let text = String(decoding: try XCTUnwrap(requests.last?.body), as: UTF8.self)
+        XCTAssertTrue(text.contains(#""monthlyCapDkk":null"#), text)
+        XCTAssertEqual(model.budgetField.status, .saved)
     }
 
     @MainActor
@@ -220,13 +289,18 @@ final class JarvisOwnerControlsTests: XCTestCase {
         ])
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(transport)))
         await model.loadVoice()
+        await model.voiceField.settle()
         model.editVoice { $0.startupGreetingEnabled = false }
         model.editVoice { $0.speed = 0.9 }
-        let outcome = await model.commitVoice()
-        XCTAssertEqual(outcome, .conflict)
-        XCTAssertNil(model.voiceEdit.startupGreetingEnabled, "the other device already saved the same value")
-        XCTAssertEqual(model.voiceEdit.speed, 0.9)
-        XCTAssertTrue(model.isVoiceStale)
+        await model.voiceField.settle()
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 2, "one read, and one write for both quick changes")
+        let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(requests[1].body)) as? [String: Any])
+        XCTAssertEqual(Set(object.keys), ["scope", "expectedRevision", "startupGreetingEnabled", "speed"])
+        XCTAssertEqual(model.voiceField.status, .conflict)
+        XCTAssertEqual(model.voiceField.draft?.speed, 0.9, "my change is kept")
+        XCTAssertEqual(model.voiceField.draft?.startupGreetingEnabled, false)
+        XCTAssertEqual(model.voiceField.saved?.revision, "r2")
     }
 
     // MARK: Quiet diagnostics, schedule helpers and Factory defaults
@@ -283,6 +357,91 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertEqual(after.count, 2)
     }
 
+    // MARK: Factory project defaults save in place
+
+    @MainActor
+    func testFactoryDefaultsSandboxSavesAtOnceAndRulesWaitForCommit() async throws {
+        let server = FactoryServerDouble()
+        let model = JarvisFactoryProjectDefaultsModel(saver: { id, sandbox, rules, _ in try await server.patch(id, sandbox, rules) })
+        model.adopt([try factoryProject(id: "7", name: "Jarvis", sandbox: "1x2", rules: nil)])
+        await settleAll(model)
+        var calls = await server.calls
+        XCTAssertTrue(calls.isEmpty, "adopting a list never writes")
+
+        model.editSandbox("7", "2x4")
+        await settleAll(model)
+        calls = await server.calls
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls[0].sandbox, "2x4")
+        XCTAssertNil(calls[0].rules, "merge rules are left alone when only the size changed")
+
+        model.editRules("7", "Squash only")
+        await settleAll(model)
+        calls = await server.calls
+        XCTAssertEqual(calls.count, 1, "typed rules are staged until the field is left")
+        model.commitRules("7")
+        await settleAll(model)
+        calls = await server.calls
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertNil(calls[1].sandbox)
+        XCTAssertEqual(calls[1].rules, .some("Squash only"))
+        XCTAssertEqual(model.field(for: "7")?.status, .saved)
+    }
+
+    @MainActor
+    func testFactoryDefaultsClearingRulesSendsNullAndTooLongRulesAreNeverSent() async throws {
+        let server = FactoryServerDouble()
+        let model = JarvisFactoryProjectDefaultsModel(maximumRulesLength: 10, saver: { id, sandbox, rules, _ in try await server.patch(id, sandbox, rules) })
+        model.adopt([try factoryProject(id: "7", name: "Jarvis", sandbox: "1x2", rules: "Old rule")])
+        model.editRules("7", "This is far too long")
+        XCTAssertTrue(model.rulesTooLong("7"))
+        model.commitRules("7")
+        await settleAll(model)
+        var calls = await server.calls
+        XCTAssertTrue(calls.isEmpty)
+        XCTAssertEqual(model.displayed(for: "7")?.rules, "This is far too long", "the draft stays on screen")
+
+        model.editRules("7", "   ")
+        model.commitRules("7")
+        await settleAll(model)
+        calls = await server.calls
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls[0].rules, .some(nil), "blank rules clear with an explicit null")
+    }
+
+    @MainActor
+    func testFactoryDefaultsChangedElsewhereKeepsMyEditUntilIChoose() async throws {
+        let server = FactoryServerDouble()
+        let model = JarvisFactoryProjectDefaultsModel(saver: { id, sandbox, rules, _ in try await server.patch(id, sandbox, rules) })
+        model.adopt([try factoryProject(id: "7", name: "Jarvis", sandbox: "1x2", rules: nil)])
+        model.editRules("7", "Mine")
+        model.adopt([try factoryProject(id: "7", name: "Jarvis", sandbox: "2x4", rules: "Theirs")])
+        let field = try XCTUnwrap(model.field(for: "7"))
+        XCTAssertEqual(field.status, .conflict)
+        XCTAssertEqual(model.displayed(for: "7")?.rules, "Mine", "the field I changed keeps my text")
+        XCTAssertEqual(model.displayed(for: "7")?.sandbox, "2x4", "the field I did not change follows the newer value")
+        model.commitRules("7")
+        await settleAll(model)
+        var calls = await server.calls
+        XCTAssertTrue(calls.isEmpty, "a conflict is never written over automatically")
+
+        field.keepMine()
+        await settleAll(model)
+        calls = await server.calls
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls[0].rules, .some("Mine"))
+        XCTAssertNil(calls[0].sandbox, "only my change is sent")
+    }
+
+    @MainActor
+    private func settleAll(_ model: JarvisFactoryProjectDefaultsModel) async {
+        for field in model.fields.values { await field.settle() }
+    }
+
+    private func factoryProject(id: String, name: String, sandbox: String?, rules: String?) throws -> FactoryProject {
+        try JSONDecoder().decode(FactoryProject.self, from: factoryProjectJSON(id: id, name: name, sandbox: sandbox, rules: rules))
+    }
+
     // MARK: Helpers
 
     private func voiceSettings() throws -> JarvisVoiceSettings {
@@ -321,6 +480,32 @@ final class JarvisOwnerControlsTests: XCTestCase {
             transport: transport,
             tokenStore: OwnerTokenStore(),
             accessTokenProvider: OwnerTokenProvider()
+        )
+    }
+}
+
+private func factoryProjectJSON(id: String, name: String, sandbox: String?, rules: String?) -> Data {
+    var object: [String: Any] = [
+        "id": id, "name": name, "repo": "a/b", "default_branch": "main", "default_agent": "codex", "policy": "deliver_pr",
+    ]
+    if let sandbox { object["sandbox_size"] = sandbox }
+    if let rules { object["merge_rules"] = rules }
+    return (try? JSONSerialization.data(withJSONObject: object)) ?? Data()
+}
+
+/// Stands in for the Factory PATCH: remembers what each call sent and answers with the project as the server now has it.
+private actor FactoryServerDouble {
+    struct Call: Equatable { let id: String; let sandbox: String?; let rules: String?? }
+    private(set) var calls: [Call] = []
+    private var sandbox: String? = "1x2"
+    private var rules: String?
+
+    func patch(_ id: String, _ newSandbox: String?, _ newRules: String??) throws -> FactoryProject {
+        calls.append(Call(id: id, sandbox: newSandbox, rules: newRules))
+        if let newSandbox { sandbox = newSandbox }
+        if let newRules { rules = newRules }
+        return try JSONDecoder().decode(
+            FactoryProject.self, from: factoryProjectJSON(id: id, name: "Jarvis", sandbox: sandbox, rules: rules)
         )
     }
 }

@@ -15,8 +15,8 @@ public struct JarvisOwnerSlot<Value: Equatable & Sendable>: Equatable, Sendable 
 }
 
 /// The store behind the owner controls that sit inside existing pages (Proactive, Status, Settings).
-/// Reads never write. Writes are explicit single-field commits guarded by the revision the owner saw; a conflict
-/// or failure keeps the owner's edit.
+/// Reads never write. Revision-guarded settings (PI budget, iPhone voice) save in place through
+/// `JarvisGuardedAutosave`; a conflict or failure keeps the owner's draft.
 @MainActor @Observable
 public final class JarvisOwnerControlsModel {
     public enum WriteOutcome: Equatable, Sendable {
@@ -26,11 +26,6 @@ public final class JarvisOwnerControlsModel {
         case conflict
         case unavailable
         case failed(JarvisInsightsFailure)
-    }
-
-    public enum BudgetEdit: Equatable, Sendable {
-        case set(Int)
-        case reset
     }
 
     public private(set) var watches = JarvisOwnerSlot<JarvisWatchesSnapshot>()
@@ -43,12 +38,13 @@ public final class JarvisOwnerControlsModel {
     public private(set) var piBudget = JarvisOwnerSlot<JarvisPiBudget>()
     public private(set) var voice = JarvisOwnerSlot<JarvisVoiceSettings>()
 
-    public private(set) var budgetEdit: BudgetEdit?
-    public private(set) var budgetBaseRevision: String?
-    public private(set) var voiceEdit = JarvisVoiceSettingsPatch()
-    public private(set) var voiceBaseRevision: String?
+    /// In-place saves for the two revision-guarded settings. Reading adopts a value and never writes.
+    public let budgetField = JarvisGuardedAutosave<JarvisBudgetCap, String>()
+    public let voiceField = JarvisGuardedAutosave<JarvisVoiceValues, String>(
+        merge: { JarvisVoiceValues.merged(draft: $0, from: $1, onto: $2) }
+    )
+
     public private(set) var writing = false
-    public private(set) var writeFailure: JarvisInsightsFailure?
     public private(set) var reminderMessage: [String: String] = [:]
     public private(set) var ratingFailure: String?
 
@@ -60,6 +56,14 @@ public final class JarvisOwnerControlsModel {
     public init(client: JarvisOwnerControlsClient? = nil, now: @escaping @Sendable () -> Date = { Date() }) {
         self.client = client
         self.now = now
+        budgetField.bind { [weak self] cap, revision in
+            guard let self else { throw CancellationError() }
+            return try await self.writeBudget(cap, revision)
+        }
+        voiceField.bind { [weak self] values, revision in
+            guard let self else { throw CancellationError() }
+            return try await self.writeVoice(values, revision)
+        }
     }
 
     public func bind(client: JarvisOwnerControlsClient?, onFailure: (@MainActor (Error) -> Void)? = nil) {
@@ -72,15 +76,15 @@ public final class JarvisOwnerControlsModel {
         generation += 1
         watches = .init(); spending = .init(); summary = .init(); inbox = .init(); limits = .init()
         reminders = .init(); outreach = .init(); piBudget = .init(); voice = .init()
-        budgetEdit = nil; budgetBaseRevision = nil
-        voiceEdit = JarvisVoiceSettingsPatch(); voiceBaseRevision = nil
-        writing = false; writeFailure = nil; reminderMessage = [:]; ratingFailure = nil
+        budgetField.reset(); voiceField.reset()
+        writing = false; reminderMessage = [:]; ratingFailure = nil
     }
 
     // MARK: Reads (never write)
 
     private func run<Value: Equatable & Sendable>(
         _ slot: ReferenceWritableKeyPath<JarvisOwnerControlsModel, JarvisOwnerSlot<Value>>,
+        accepting: (@MainActor (Value) -> Bool)? = nil,
         _ fetch: @Sendable (JarvisOwnerControlsClient) async throws -> Value?
     ) async {
         guard let client else {
@@ -94,6 +98,8 @@ public final class JarvisOwnerControlsModel {
         do {
             let value = try await fetch(client)
             guard started == generation else { return }
+            // A read that began before a save finished is older than that save and is dropped.
+            if let value, let accepting, !accepting(value) { return }
             if let value { self[keyPath: slot].value = value }
             self[keyPath: slot].failure = value == nil ? .unavailable : nil
             if value != nil { self[keyPath: slot].loadedAt = now() }
@@ -113,147 +119,105 @@ public final class JarvisOwnerControlsModel {
     public func loadOutreach() async { await run(\.outreach) { try await $0.outreach() } }
 
     public func loadPiBudget() async {
-        await run(\.piBudget) { try await $0.piBudget() }
-        if budgetEdit == nil { budgetBaseRevision = nil }
+        let field = budgetField
+        let ticket = field.writeCount
+        await run(\.piBudget, accepting: { next in
+            guard field.writeCount == ticket, !field.isSaving else { return false }
+            field.adopt(.init(value: next.capValue, revision: next.revision))
+            return true
+        }) { try await $0.piBudget() }
     }
 
     public func loadVoice() async {
-        await run(\.voice) { try await $0.voiceSettings() }
-        if voiceEdit.isEmpty { voiceBaseRevision = nil }
+        let field = voiceField
+        let ticket = field.writeCount
+        await run(\.voice, accepting: { next in
+            guard field.writeCount == ticket, !field.isSaving else { return false }
+            field.adopt(.init(value: JarvisVoiceValues(next), revision: next.revision))
+            return true
+        }) { try await $0.voiceSettings() }
     }
 
-    // MARK: PI monthly budget
+    // MARK: PI monthly budget (saved in place, shared with Windows and Chat)
 
+    /// The cap on screen: the owner's draft while typing, else what is saved.
     public var displayedBudget: Int? {
-        switch budgetEdit {
-        case .set(let value): value
-        case .reset: piBudget.value?.defaultCapDkk
-        case nil: piBudget.value?.effectiveCapDkk
+        switch budgetField.displayed {
+        case .custom(let value): value
+        case .standard: piBudget.value?.defaultCapDkk
+        case nil: nil
         }
     }
 
-    public var isBudgetStale: Bool {
-        guard budgetEdit != nil, let revision = piBudget.value?.revision else { return false }
-        return budgetBaseRevision != revision
-    }
-
-    public var isBudgetDirty: Bool {
-        guard let edit = budgetEdit, let saved = piBudget.value else { return false }
-        switch edit {
-        case .set(let value): return value != saved.effectiveCapDkk || !saved.overridden
-        case .reset: return saved.overridden
-        }
-    }
-
-    public func stageBudget(_ edit: BudgetEdit) {
-        guard let saved = piBudget.value else { return }
-        if budgetEdit == nil { budgetBaseRevision = saved.revision }
-        budgetEdit = edit
-        writeFailure = nil
-    }
-
-    public func discardBudget() { budgetEdit = nil; budgetBaseRevision = nil; writeFailure = nil }
-
-    /// "Changed elsewhere": keep my value, based on what is saved now.
-    public func keepMyBudget() { if budgetEdit != nil { budgetBaseRevision = piBudget.value?.revision } }
-
+    /// Stages a cap. A value outside the server's range is refused and nothing is staged.
     @discardableResult
-    public func commitBudget() async -> WriteOutcome {
-        guard let client, let saved = piBudget.value else { return .unavailable }
-        guard let edit = budgetEdit else { return .unchanged }
-        guard !writing, !isBudgetStale else { return .conflict }
-        let cap: Int?
-        switch edit {
-        case .set(let value):
-            guard saved.range.contains(value) else { return .invalid }
-            cap = value
-        case .reset:
-            cap = nil
-        }
-        guard isBudgetDirty else { discardBudget(); return .unchanged }
+    public func editBudget(_ cap: JarvisBudgetCap, timing: JarvisAutosaveTiming = .staged) -> Bool {
+        guard let saved = piBudget.value else { return false }
+        if case .custom(let value) = cap, !saved.range.contains(value) { return false }
+        budgetField.edit(cap, timing: timing)
+        return true
+    }
+
+    private func writeBudget(_ cap: JarvisBudgetCap, _ revision: String) async throws -> JarvisGuardedWrite<JarvisBudgetCap, String> {
+        guard let client else { throw JarvisClientError.invalidBaseURL }
         let started = generation
-        writing = true
-        writeFailure = nil
-        defer { writing = false }
-        do {
-            switch try await client.updatePiBudget(monthlyCapDkk: cap, expectedRevision: saved.revision) {
-            case .saved(let next):
-                guard started == generation else { return .unavailable }
-                piBudget.value = next
-                piBudget.failure = nil
-                piBudget.loadedAt = now()
-                discardBudget()
-                return .saved
-            case .conflict(let current):
-                guard started == generation else { return .unavailable }
-                if let current { piBudget.value = current } else { await loadPiBudget() }
-                return .conflict
-            }
-        } catch {
-            guard started == generation else { return .unavailable }
-            let failure = JarvisInsightsFailure(error)
-            writeFailure = failure
-            onFailure?(error)
-            return .failed(failure)
+        let dkk: Int? = if case .custom(let value) = cap { value } else { nil }
+        let result = try await client.updatePiBudget(monthlyCapDkk: dkk, expectedRevision: revision)
+        guard started == generation else { throw CancellationError() }
+        switch result {
+        case .saved(let next):
+            applyBudget(next)
+            return .saved(.init(value: next.capValue, revision: next.revision))
+        case .conflict(let current):
+            let latest: JarvisPiBudget?
+            if let current { latest = current } else { latest = try? await client.piBudget() }
+            guard started == generation else { throw CancellationError() }
+            if let latest { applyBudget(latest) }
+            return .conflict(latest.map { .init(value: $0.capValue, revision: $0.revision) })
         }
     }
 
-    // MARK: Voice (this iPhone)
-
-    public var isVoiceStale: Bool {
-        guard !voiceEdit.isEmpty, let revision = voice.value?.revision else { return false }
-        return voiceBaseRevision != revision
+    private func applyBudget(_ next: JarvisPiBudget) {
+        piBudget.value = next
+        piBudget.failure = nil
+        piBudget.loadedAt = now()
     }
 
-    public func editVoice(_ mutation: (inout JarvisVoiceSettingsPatch) -> Void) {
-        guard let saved = voice.value else { return }
-        if voiceEdit.isEmpty { voiceBaseRevision = saved.revision }
-        var next = voiceEdit
-        mutation(&next)
-        voiceEdit = next.normalized(against: saved)
-        if voiceEdit.isEmpty { voiceBaseRevision = nil }
-        writeFailure = nil
+    // MARK: Voice (this iPhone only; Windows keeps its own)
+
+    /// Changes the displayed voice form. Dropdowns and switches save at once, the slider when it is released.
+    public func editVoice(timing: JarvisAutosaveTiming = .now, _ mutation: (inout JarvisVoiceValues) -> Void) {
+        guard var values = voiceField.displayed else { return }
+        mutation(&values)
+        values.speed = JarvisVoiceValues.quantized(values.speed)
+        voiceField.edit(values, timing: timing)
     }
 
-    public func discardVoice() { voiceEdit = JarvisVoiceSettingsPatch(); voiceBaseRevision = nil; writeFailure = nil }
-    public func keepMyVoice() { if !voiceEdit.isEmpty { voiceBaseRevision = voice.value?.revision } }
-
-    @discardableResult
-    public func commitVoice() async -> WriteOutcome {
-        guard let client, let saved = voice.value else { return .unavailable }
-        guard !voiceEdit.isEmpty else { return .unchanged }
-        guard !writing, !isVoiceStale else { return .conflict }
+    private func writeVoice(_ values: JarvisVoiceValues, _ revision: String) async throws -> JarvisGuardedWrite<JarvisVoiceValues, String> {
+        guard let client else { throw JarvisClientError.invalidBaseURL }
         let started = generation
-        writing = true
-        writeFailure = nil
-        defer { writing = false }
-        do {
-            switch try await client.updateVoiceSettings(voiceEdit, expectedRevision: saved.revision) {
-            case .saved(let next):
-                guard started == generation else { return .unavailable }
-                voice.value = next
-                voice.failure = nil
-                voice.loadedAt = now()
-                discardVoice()
-                return .saved
-            case .conflict(let current):
-                guard started == generation else { return .unavailable }
-                if let current {
-                    voice.value = current
-                    voiceEdit = voiceEdit.normalized(against: current)
-                    if voiceEdit.isEmpty { voiceBaseRevision = nil }
-                } else {
-                    await loadVoice()
-                }
-                return .conflict
-            }
-        } catch {
-            guard started == generation else { return .unavailable }
-            let failure = JarvisInsightsFailure(error)
-            writeFailure = failure
-            onFailure?(error)
-            return .failed(failure)
+        guard let base = voiceField.saved?.value else { throw JarvisClientError.invalidBaseURL }
+        let patch = values.patch(against: base)
+        guard !patch.isEmpty else { return .saved(.init(value: base, revision: revision)) }
+        let result = try await client.updateVoiceSettings(patch, expectedRevision: revision)
+        guard started == generation else { throw CancellationError() }
+        switch result {
+        case .saved(let next):
+            applyVoice(next)
+            return .saved(.init(value: JarvisVoiceValues(next), revision: next.revision))
+        case .conflict(let current):
+            let latest: JarvisVoiceSettings?
+            if let current { latest = current } else { latest = try? await client.voiceSettings() }
+            guard started == generation else { throw CancellationError() }
+            if let latest { applyVoice(latest) }
+            return .conflict(latest.map { .init(value: JarvisVoiceValues($0), revision: $0.revision) })
         }
+    }
+
+    private func applyVoice(_ next: JarvisVoiceSettings) {
+        voice.value = next
+        voice.failure = nil
+        voice.loadedAt = now()
     }
 
     // MARK: Reminders

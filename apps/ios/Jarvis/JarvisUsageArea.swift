@@ -299,6 +299,7 @@ struct JarvisUsageArea: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("usage.tasks.estimate")
                 overviewBody(summary).jarvisTypeBoundary()
+                JarvisUsageSurfaceSpendPanel(language: language).jarvisTypeBoundary()
                 if !summary.isEmpty {
                     breakdownBody(summary).jarvisTypeBoundary()
                 }

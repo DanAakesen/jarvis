@@ -35,45 +35,74 @@ struct JarvisOwnerStaleNotice: View {
     }
 }
 
-/// Save and Reset for one explicit-save field, with the reason a save did not happen under them.
-struct JarvisOwnerSaveBar: View {
+/// The status under an in-place setting, in place of a Save button: Saving, Saved at a time, "Not saved" with
+/// Retry and a way back to the saved value, and when the server changed meanwhile the draft is kept and the owner
+/// chooses "Keep mine" or "Use latest". Nothing here writes until the owner presses one of those.
+struct JarvisAutosaveLine<Value: Equatable & Sendable, Revision: Equatable & Sendable>: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
-    var saveTitle = "Save"
-    let isDirty: Bool
-    let canSave: Bool
-    let isSaving: Bool
-    var message: String?
-    var isBadMessage = true
+    let field: JarvisGuardedAutosave<Value, Revision>
+    let conflictMessage: String
     let identifier: String
-    let onSave: () -> Void
-    let onReset: () -> Void
+    var onDiscard: () -> Void = {}
 
     var body: some View {
-        VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-            HStack(spacing: theme.spacing.small) {
-                Button(isSaving ? "Saving" : saveTitle, action: onSave)
-                    .buttonStyle(JarvisDesignButtonStyle(.primary, isSmall: true))
-                    .disabled(!canSave || isSaving)
-                    .accessibilityIdentifier("\(identifier).save")
-                if isDirty {
-                    Button(JarvisSettingsCopy.reset, action: onReset)
-                        .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
-                        .disabled(isSaving)
-                        .accessibilityIdentifier("\(identifier).reset")
+        let palette = design.palette
+        switch field.status {
+        case .conflict:
+            JarvisOwnerStaleNotice(
+                message: conflictMessage,
+                identifier: "\(identifier).conflict",
+                onKeep: { field.keepMine() },
+                onUseLatest: { field.discard(); onDiscard() }
+            )
+        case .saving:
+            line { Text(JarvisSettingsCopy.saving).foregroundStyle(palette.inkMuted) }
+                .accessibilityIdentifier("\(identifier).saving")
+        case .notSaved(let failure):
+            line {
+                JarvisStatusMark(kind: .critical, title: JarvisOwnerAutosaveCopy.notSaved(failure))
+                Button(JarvisSettingsCopy.retry) { field.retry() }
+                    .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+                    .accessibilityIdentifier("\(identifier).retry")
+                Button("Use saved value") { field.discard(); onDiscard() }
+                    .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+                    .accessibilityIdentifier("\(identifier).discard")
+            }
+        case .saved:
+            if let date = field.savedAt {
+                line {
+                    Text("\(JarvisSettingsCopy.savedChange) \(date.formatted(date: .omitted, time: .shortened))")
+                        .foregroundStyle(palette.inkMuted)
                 }
-                Spacer(minLength: 0)
+                .accessibilityIdentifier("\(identifier).saved")
             }
-            if let message {
-                Text(message)
-                    .font(JarvisFont.font(size: 12))
-                    .foregroundStyle(isBadMessage ? design.palette.critical : design.palette.inkMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+        case .idle:
+            EmptyView()
         }
+    }
+
+    private func line<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(spacing: theme.spacing.small) {
+            content()
+            Spacer(minLength: 0)
+        }
+        .font(JarvisFont.font(size: 12))
         .jarvisPadding(.horizontal, .large)
-        .jarvisPadding(.vertical, .small)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .jarvisPadding(.vertical, .xSmall)
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.updatesFrequently)
+    }
+}
+
+enum JarvisOwnerAutosaveCopy {
+    /// A rejected value is told apart from an offline one; either way the draft stays on screen.
+    static func notSaved(_ failure: JarvisInsightsFailure) -> String {
+        switch failure {
+        case .offline, .timedOut: "Not saved yet. Your change is kept."
+        case .signInRequired: "Not saved. Sign in again. Your change is kept."
+        default: "Not saved. Your change is kept."
+        }
     }
 }
 

@@ -3,15 +3,14 @@ import SwiftUI
 
 private enum JarvisOwnerSettingsCopy {
     static let budgetTitle = "PI monthly budget"
-    static let budgetNote = "What PI may spend in a month, in DKK. It stops asking the model when the cap is reached. Saving changes the cap for the rest of this month too."
+    static let budgetNote = "Shared with Windows and Chat. What PI may spend in a month, in DKK. It stops asking the model when the cap is reached. A new cap applies to the rest of this month too. Spend per surface is in Usage > Tasks and agents."
     static let capRow = "Monthly cap"
     static let useDefault = "Use default"
     static let spendTitle = "Spent this month"
     static let remaining = "Left under the cap"
     static let reserve = "Held for unconfirmed turns"
-    static let surfacesTitle = "Where it went"
-    static let voiceTitle = "Voice on this iPhone"
-    static let voiceNote = "Applies to the next voice session on this iPhone. The Windows app keeps its own voice settings."
+    static let iPhoneTitle = "This iPhone"
+    static let iPhoneNote = "Saved as you change them and used by the next voice session on this iPhone. The Windows app keeps its own voice settings. The model and reasoning above are shared."
     static let voice = "Voice"
     static let speed = "Speed"
     static let eagerness = "Turn taking"
@@ -21,30 +20,19 @@ private enum JarvisOwnerSettingsCopy {
     static let greeting = "Greeting when a call starts"
     static let greetingNote = "Jarvis says a short hello when a voice session begins. Off keeps it silent until you speak."
     static let memoryTitle = "Conversation memory"
-    static let capError = "Use a whole number of DKK"
 }
 
-/// Settings > Models, under the PI model: the monthly PI budget with this month's spend, and what each surface used.
-/// Reading never writes. The cap is an explicit Save that keeps the typed number on a failed save or a change made
-/// elsewhere.
+/// Settings > Models, under the PI model: the monthly PI budget with this month's spend. Reading never writes. A typed
+/// cap is saved when the field is left, "Use default" at once, and a failed save or a change made elsewhere keeps what
+/// was typed: "Keep mine" or "Use latest" is the owner's choice. Spend per surface is read in Usage > Tasks and agents.
 struct JarvisOwnerPiBudgetPanel: View {
-    @Environment(\.jarvisDesign) private var design
-    @Environment(\.jarvisTheme) private var theme
     @Environment(\.jarvisOwnerControls) private var owner
     let language: JarvisAppLanguage
     var readOnly = false
 
-    @State private var capText: String?
-    @State private var outcome: JarvisOwnerControlsModel.WriteOutcome?
-    @FocusState private var focused: Bool
-
     var body: some View {
         if let owner {
-            panel(owner)
-                .task {
-                    await owner.loadPiBudget()
-                    await owner.loadSpending()
-                }
+            panel(owner).task { await owner.loadPiBudget() }
         }
     }
 
@@ -68,133 +56,47 @@ struct JarvisOwnerPiBudgetPanel: View {
                         identifier: "settings.piBudget"
                     ) { Task { await owner.loadPiBudget() } }
                 }
-                surfaceRows(owner)
             }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("settings.piBudget.panel")
     }
 
-    // MARK: Cap
-
-    private var capBinding: Binding<String> {
-        Binding(
-            get: { capText ?? owner?.displayedBudget.map(String.init) ?? "" },
-            set: { raw in
-                capText = raw
-                guard let owner, let value = Int(raw), owner.piBudget.value?.range.contains(value) == true else { return }
-                owner.stageBudget(.set(value))
-            }
-        )
-    }
-
-    private func capInvalid(_ budget: JarvisPiBudget) -> Bool {
-        guard let capText else { return false }
-        guard let value = Int(capText) else { return true }
-        return !budget.range.contains(value)
-    }
-
     @ViewBuilder
     private func capRows(_ owner: JarvisOwnerControlsModel, _ budget: JarvisPiBudget) -> some View {
-        let invalid = capInvalid(budget)
-        let stale = owner.isBudgetStale
-        let dirty = owner.isBudgetDirty || invalid
-        let canEdit = !readOnly
-        JarvisSettingsRow(
+        let field = owner.budgetField
+        let isCustom = field.displayed != .standard
+        JarvisSettingsNumberRow(
             title: JarvisOwnerSettingsCopy.capRow,
             note: "\(budget.range.lowerBound)–\(budget.range.upperBound) DKK. Default \(budget.defaultCapDkk) DKK"
-                + (budget.overridden ? ". Custom cap in use." : ". Default in use."),
-            isUnsaved: dirty, showsDivider: false
-        ) {
-            JarvisSettingsTextEntry(
-                text: capBinding, placeholder: String(budget.defaultCapDkk), hasError: invalid || stale,
-                identifier: "settings.piBudget.cap", focus: $focused
-            )
-            .keyboardType(.numberPad)
-            .multilineTextAlignment(.trailing)
-            .monospacedDigit()
-            .frame(maxWidth: JarvisSettingsLayout.hexWidth)
-            .disabled(!canEdit)
-            .onSubmit { focused = false }
-        }
-        if stale {
-            JarvisOwnerStaleNotice(
-                message: "The budget changed elsewhere (now \(budget.effectiveCapDkk) DKK). Your value is kept.",
-                identifier: "settings.piBudget.cap.stale",
-                onKeep: { owner.keepMyBudget() },
-                onUseLatest: { capText = nil; owner.discardBudget() }
-            )
-        } else if invalid {
-            Text("Use a whole number from \(budget.range.lowerBound) to \(budget.range.upperBound).")
-                .font(JarvisFont.font(size: 12))
-                .foregroundStyle(design.palette.critical)
-                .jarvisPadding(.horizontal, .large)
-                .jarvisPadding(.bottom, .small)
-        }
-        HStack(spacing: theme.spacing.small) {
-            Button("Save") { Task { await commit(owner) } }
-                .buttonStyle(JarvisDesignButtonStyle(.primary, isSmall: true))
-                .disabled(!canEdit || !owner.isBudgetDirty || invalid || stale || owner.writing)
-                .accessibilityIdentifier("settings.piBudget.save")
-            if budget.overridden, owner.budgetEdit != .reset {
-                Button(JarvisOwnerSettingsCopy.useDefault) {
-                    capText = nil
-                    owner.stageBudget(.reset)
-                }
-                .buttonStyle(JarvisDesignButtonStyle(.standard, isSmall: true))
-                .disabled(!canEdit || owner.writing)
-                .accessibilityIdentifier("settings.piBudget.default")
+                + (isCustom ? ". Custom cap in use." : ". Default in use."),
+            value: owner.displayedBudget.map { .integer($0) },
+            range: Double(budget.range.lowerBound)...Double(budget.range.upperBound),
+            isUnsaved: field.isUnsaved, isDisabled: readOnly, showsDivider: false,
+            identifier: "settings.piBudget.cap",
+            onChange: { value in
+                if let whole = value.integerValue { owner.editBudget(.custom(whole)) }
+            },
+            onCommit: { field.commit() },
+            onInvalid: { field.discard() }
+        )
+        JarvisAutosaveLine(
+            field: field,
+            conflictMessage: "The budget changed elsewhere (now \(budget.effectiveCapDkk) DKK). Your value is kept.",
+            identifier: "settings.piBudget.cap"
+        )
+        if isCustom {
+            HStack(spacing: 8) {
+                Button(JarvisOwnerSettingsCopy.useDefault) { owner.editBudget(.standard, timing: .now) }
+                    .buttonStyle(JarvisDesignButtonStyle(.standard, isSmall: true))
+                    .disabled(readOnly || field.isConflict)
+                    .accessibilityIdentifier("settings.piBudget.default")
+                Spacer(minLength: 0)
             }
-            if owner.budgetEdit != nil || invalid {
-                Button(JarvisSettingsCopy.reset) {
-                    capText = nil
-                    outcome = nil
-                    owner.discardBudget()
-                }
-                .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
-                .disabled(owner.writing)
-                .accessibilityIdentifier("settings.piBudget.reset")
-            }
-            Spacer(minLength: 0)
-        }
-        .jarvisPadding(.horizontal, .large)
-        .jarvisPadding(.vertical, .small)
-        if owner.budgetEdit == .reset {
-            Text("Saving returns the cap to the default of \(budget.defaultCapDkk) DKK.")
-                .font(JarvisFont.font(size: 12))
-                .foregroundStyle(design.palette.inkMuted)
-                .jarvisPadding(.horizontal, .large)
-                .jarvisPadding(.bottom, .small)
-        }
-        if let message = outcomeMessage(owner) {
-            Text(message.text)
-                .font(JarvisFont.font(size: 12))
-                .foregroundStyle(message.isBad ? design.palette.critical : design.palette.inkMuted)
-                .fixedSize(horizontal: false, vertical: true)
-                .jarvisPadding(.horizontal, .large)
-                .jarvisPadding(.bottom, .small)
-                .accessibilityIdentifier("settings.piBudget.outcome")
+            .jarvisPadding(.horizontal, .large)
+            .jarvisPadding(.vertical, .small)
         }
     }
-
-    private func commit(_ owner: JarvisOwnerControlsModel) async {
-        focused = false
-        let result = await owner.commitBudget()
-        outcome = result
-        if result == .saved || result == .unchanged { capText = nil }
-    }
-
-    private func outcomeMessage(_ owner: JarvisOwnerControlsModel) -> (text: String, isBad: Bool)? {
-        switch outcome {
-        case .saved: return ("Saved.", false)
-        case .failed(let failure): return (JarvisOwnerCopy.failure(failure, language: language) + " Your number is kept.", true)
-        case .invalid: return ("That number cannot be saved.", true)
-        case .unavailable: return ("Not available from this server.", true)
-        case .conflict, .unchanged, nil: return nil
-        }
-    }
-
-    // MARK: Spend
 
     @ViewBuilder
     private func spendRows(_ budget: JarvisPiBudget) -> some View {
@@ -211,172 +113,106 @@ struct JarvisOwnerPiBudgetPanel: View {
         }
     }
 
-    @ViewBuilder
-    private func surfaceRows(_ owner: JarvisOwnerControlsModel) -> some View {
-        if let breakdown = owner.spending.value {
-            JarvisDivider()
-            Text(JarvisOwnerSettingsCopy.surfacesTitle)
-                .font(JarvisFont.font(size: 12, weight: .semibold))
-                .foregroundStyle(design.palette.inkMuted)
-                .jarvisPadding(.horizontal, .large)
-                .jarvisPadding(.top, .small)
-            if let failure = owner.spending.failure {
-                JarvisOwnerStaleLine(failure: failure, loadedAt: owner.spending.loadedAt, language: language,
-                                     identifier: "settings.piBudget.spend.stale") { Task { await owner.loadSpending() } }
-            }
-            ForEach(Array(breakdown.orderedSurfaces.enumerated()), id: \.element.key) { index, entry in
-                JarvisKeyValueRow(
-                    label: surfaceTitle(entry.key),
-                    value: surfaceValue(entry.surface),
-                    isMono: true, showsTopDivider: index > 0
-                )
-            }
-            if let note = breakdown.overlapNote {
-                Text(note)
-                    .font(JarvisFont.font(size: 12))
-                    .foregroundStyle(design.palette.inkMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .jarvisPadding(.horizontal, .large)
-                    .jarvisPadding(.vertical, .small)
-            }
-        } else if owner.spending.failure != nil, owner.spending.failure != .unavailable {
-            JarvisOwnerStaleLine(failure: owner.spending.failure ?? .failed, loadedAt: nil, language: language,
-                                 identifier: "settings.piBudget.spend.error") { Task { await owner.loadSpending() } }
-        }
-    }
-
-    private func surfaceTitle(_ key: String) -> String {
-        switch key {
-        case "pi": "PI chat"
-        case "proactive": "Proactive"
-        case "realtime": "Voice (Realtime)"
-        case "mai": "MAI"
-        default: key.capitalized
-        }
-    }
-
-    /// Spend per surface as the server counted it. A surface with no amount says so; it is never shown as 0 DKK.
-    private func surfaceValue(_ surface: JarvisSpendSurface) -> String {
-        guard surface.spentDkk != nil else { return "Not counted" }
-        var value = dkk(surface.spentDkk)
-        if surface.verified == false { value += " · estimate" }
-        if let unverified = surface.unverifiedCount, unverified > 0 { value += " · \(unverified) unconfirmed" }
-        return value
-    }
-
     private func dkk(_ value: Double?) -> String {
         guard let value else { return "Not available" }
         return value.formatted(.number.precision(.fractionLength(0...2))) + " DKK"
     }
 }
 
-/// Settings > Models: the voice options for this iPhone (contract v1, `scope=iphone`), including the greeting. Edits
-/// are staged and saved with the explicit Save; a failed save or a change made elsewhere keeps what was chosen.
-struct JarvisOwnerVoicePanel: View {
+/// Settings > Models > Voice role: the voice options for this iPhone (contract v1, `scope=iphone`), including the
+/// greeting, inside the existing Voice role panel under its shared model and reasoning. Dropdowns and switches save at
+/// once, the slider when released; rapid changes are one write at a time and the last choice wins. A failed save or a
+/// change made elsewhere keeps what was chosen.
+struct JarvisOwnerVoiceRows: View {
     @Environment(\.jarvisDesign) private var design
-    @Environment(\.jarvisTheme) private var theme
     @Environment(\.jarvisOwnerControls) private var owner
     let language: JarvisAppLanguage
     var readOnly = false
 
-    @State private var outcome: JarvisOwnerControlsModel.WriteOutcome?
-
     var body: some View {
         if let owner {
-            panel(owner).task { await owner.loadVoice() }
+            rows(owner).task { await owner.loadVoice() }
         }
-    }
-
-    private func panel(_ owner: JarvisOwnerControlsModel) -> some View {
-        JarvisSettingsGroupPanel(title: JarvisOwnerSettingsCopy.voiceTitle, note: JarvisOwnerSettingsCopy.voiceNote) {
-            VStack(alignment: .leading, spacing: 0) {
-                if let saved = owner.voice.value {
-                    if let failure = owner.voice.failure {
-                        JarvisOwnerStaleLine(failure: failure, loadedAt: owner.voice.loadedAt, language: language,
-                                             identifier: "settings.voice.stale") { Task { await owner.loadVoice() } }
-                    }
-                    rows(owner, saved)
-                } else {
-                    JarvisOwnerSlotPlaceholder(
-                        isLoading: owner.voice.isLoading || owner.voice.failure == nil,
-                        failure: owner.voice.failure, loadingTitle: "Reading the voice settings",
-                        failureTitle: "Could not read the voice settings", language: language,
-                        identifier: "settings.voice"
-                    ) { Task { await owner.loadVoice() } }
-                }
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("settings.voice.panel")
     }
 
     @ViewBuilder
-    private func rows(_ owner: JarvisOwnerControlsModel, _ saved: JarvisVoiceSettings) -> some View {
-        let edit = owner.voiceEdit
-        let disabled = readOnly || owner.writing
+    private func rows(_ owner: JarvisOwnerControlsModel) -> some View {
+        JarvisDivider()
+        VStack(alignment: .leading, spacing: 2) {
+            Text(JarvisOwnerSettingsCopy.iPhoneTitle)
+                .font(JarvisFont.font(size: 12, weight: .semibold))
+                .foregroundStyle(design.palette.inkMuted)
+            Text(JarvisOwnerSettingsCopy.iPhoneNote)
+                .font(JarvisFont.font(size: 12))
+                .foregroundStyle(design.palette.inkFaint)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .jarvisPadding(.horizontal, .large)
+        .jarvisPadding(.vertical, .small)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        if let saved = owner.voice.value, let shown = owner.voiceField.displayed {
+            if let failure = owner.voice.failure {
+                JarvisOwnerStaleLine(failure: failure, loadedAt: owner.voice.loadedAt, language: language,
+                                     identifier: "settings.voice.stale") { Task { await owner.loadVoice() } }
+            }
+            fields(owner, saved, shown)
+            JarvisAutosaveLine(
+                field: owner.voiceField,
+                conflictMessage: "Voice settings changed elsewhere. Your choices are kept.",
+                identifier: "settings.voice"
+            )
+        } else {
+            JarvisOwnerSlotPlaceholder(
+                isLoading: owner.voice.isLoading || owner.voice.failure == nil,
+                failure: owner.voice.failure, loadingTitle: "Reading the voice settings",
+                failureTitle: "Could not read the voice settings", language: language,
+                identifier: "settings.voice"
+            ) { Task { await owner.loadVoice() } }
+        }
+    }
+
+    @ViewBuilder
+    private func fields(_ owner: JarvisOwnerControlsModel, _ saved: JarvisVoiceSettings, _ shown: JarvisVoiceValues) -> some View {
+        let base = owner.voiceField.saved?.value
         JarvisSettingsDropdownRow(
             title: JarvisOwnerSettingsCopy.voice,
             options: saved.voices.map { .init(id: $0, title: $0.capitalized) },
-            selection: edit.voice ?? saved.voice, isUnsaved: edit.voice != nil, isDisabled: disabled,
+            selection: shown.voice, isUnsaved: base.map { $0.voice != shown.voice } ?? false, isDisabled: readOnly,
             showsDivider: false, identifier: "settings.voice.voice"
         ) { value in owner.editVoice { $0.voice = value } }
         JarvisSettingsSliderRow(
-            title: JarvisOwnerSettingsCopy.speed, value: edit.speed ?? saved.speed, range: saved.speedRange,
-            step: saved.speedStep, fractionDigits: 2, isUnsaved: edit.speed != nil, isDisabled: disabled,
-            identifier: "settings.voice.speed"
+            title: JarvisOwnerSettingsCopy.speed, value: shown.speed, range: saved.speedRange,
+            step: saved.speedStep, fractionDigits: 2, isUnsaved: base.map { $0.speed != shown.speed } ?? false,
+            isDisabled: readOnly, identifier: "settings.voice.speed"
         ) { value in owner.editVoice { $0.speed = (value / saved.speedStep).rounded() * saved.speedStep } }
         JarvisSettingsDropdownRow(
             title: JarvisOwnerSettingsCopy.eagerness,
             options: saved.eagernessChoices.map { .init(id: $0, title: jarvisSettingsOptionTitle($0, language: language)) },
-            selection: edit.turnDetectionEagerness ?? saved.turnDetectionEagerness,
-            isUnsaved: edit.turnDetectionEagerness != nil, isDisabled: disabled, identifier: "settings.voice.eagerness"
+            selection: shown.turnDetectionEagerness,
+            isUnsaved: base.map { $0.turnDetectionEagerness != shown.turnDetectionEagerness } ?? false,
+            isDisabled: readOnly, identifier: "settings.voice.eagerness"
         ) { value in owner.editVoice { $0.turnDetectionEagerness = value } }
         JarvisSettingsDropdownRow(
             title: JarvisOwnerSettingsCopy.noise,
             options: saved.noiseReductionChoices.map { .init(id: $0, title: jarvisSettingsOptionTitle($0, language: language)) },
-            selection: edit.noiseReduction ?? saved.noiseReduction,
-            isUnsaved: edit.noiseReduction != nil, isDisabled: disabled, identifier: "settings.voice.noise"
+            selection: shown.noiseReduction,
+            isUnsaved: base.map { $0.noiseReduction != shown.noiseReduction } ?? false,
+            isDisabled: readOnly, identifier: "settings.voice.noise"
         ) { value in owner.editVoice { $0.noiseReduction = value } }
         JarvisSettingsSwitchRow(
             title: JarvisOwnerSettingsCopy.interrupt, note: JarvisOwnerSettingsCopy.interruptNote,
-            isOn: Binding(get: { edit.interruptResponse ?? saved.interruptResponse },
+            isOn: Binding(get: { shown.interruptResponse },
                           set: { value in owner.editVoice { $0.interruptResponse = value } }),
-            isUnsaved: edit.interruptResponse != nil, isDisabled: disabled, identifier: "settings.voice.interrupt"
+            isUnsaved: base.map { $0.interruptResponse != shown.interruptResponse } ?? false,
+            isDisabled: readOnly, identifier: "settings.voice.interrupt"
         )
         JarvisSettingsSwitchRow(
             title: JarvisOwnerSettingsCopy.greeting, note: JarvisOwnerSettingsCopy.greetingNote,
-            isOn: Binding(get: { edit.startupGreetingEnabled ?? saved.startupGreetingEnabled },
+            isOn: Binding(get: { shown.startupGreetingEnabled },
                           set: { value in owner.editVoice { $0.startupGreetingEnabled = value } }),
-            isUnsaved: edit.startupGreetingEnabled != nil, isDisabled: disabled, identifier: "settings.voice.greeting"
+            isUnsaved: base.map { $0.startupGreetingEnabled != shown.startupGreetingEnabled } ?? false,
+            isDisabled: readOnly, identifier: "settings.voice.greeting"
         )
-        if owner.isVoiceStale {
-            JarvisOwnerStaleNotice(
-                message: "Voice settings changed elsewhere. Your choices are kept.",
-                identifier: "settings.voice.changed",
-                onKeep: { owner.keepMyVoice() },
-                onUseLatest: { owner.discardVoice() }
-            )
-        }
-        JarvisOwnerSaveBar(
-            isDirty: !edit.isEmpty,
-            canSave: !readOnly && !edit.isEmpty && !owner.isVoiceStale,
-            isSaving: owner.writing,
-            message: message(owner)?.text, isBadMessage: message(owner)?.isBad ?? false,
-            identifier: "settings.voice",
-            onSave: { Task { outcome = await owner.commitVoice() } },
-            onReset: { outcome = nil; owner.discardVoice() }
-        )
-        .overlay(alignment: .top) { JarvisDivider() }
-    }
-
-    private func message(_ owner: JarvisOwnerControlsModel) -> (text: String, isBad: Bool)? {
-        switch outcome {
-        case .saved: return ("Saved. It applies to the next voice session.", false)
-        case .failed(let failure): return (JarvisOwnerCopy.failure(failure, language: language) + " Your choices are kept.", true)
-        case .invalid: return ("Those settings cannot be saved.", true)
-        case .unavailable: return ("Not available from this server.", true)
-        case .conflict, .unchanged, nil: return nil
-        }
     }
 }
 

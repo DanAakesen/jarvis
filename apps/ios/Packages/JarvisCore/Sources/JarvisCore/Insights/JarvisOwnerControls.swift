@@ -543,6 +543,76 @@ public enum JarvisVoiceSettingsWrite: Equatable, Sendable {
     case conflict(JarvisVoiceSettings?)
 }
 
+/// The monthly PI cap the owner is choosing: their own amount, or the standard one from the server.
+public enum JarvisBudgetCap: Equatable, Sendable {
+    case custom(Int)
+    case standard
+}
+
+extension JarvisPiBudget {
+    public var capValue: JarvisBudgetCap { overridden ? .custom(effectiveCapDkk) : .standard }
+}
+
+/// The whole voice form as one comparable value; the patch sent to the server holds only the fields that differ.
+public struct JarvisVoiceValues: Equatable, Sendable {
+    public var voice: String
+    public var turnDetectionEagerness: String
+    public var startupGreetingEnabled: Bool
+    public var noiseReduction: String
+    public var interruptResponse: Bool
+    public var speed: Double
+
+    public init(
+        voice: String, turnDetectionEagerness: String, startupGreetingEnabled: Bool,
+        noiseReduction: String, interruptResponse: Bool, speed: Double
+    ) {
+        self.voice = voice
+        self.turnDetectionEagerness = turnDetectionEagerness
+        self.startupGreetingEnabled = startupGreetingEnabled
+        self.noiseReduction = noiseReduction
+        self.interruptResponse = interruptResponse
+        self.speed = Self.quantized(speed)
+    }
+
+    public init(_ settings: JarvisVoiceSettings) {
+        self.init(
+            voice: settings.voice, turnDetectionEagerness: settings.turnDetectionEagerness,
+            startupGreetingEnabled: settings.startupGreetingEnabled, noiseReduction: settings.noiseReduction,
+            interruptResponse: settings.interruptResponse, speed: settings.speed
+        )
+    }
+
+    /// Speed compares to four places, so a slider value and the saved value are equal when they should be.
+    public static func quantized(_ speed: Double) -> Double { (speed * 10_000).rounded() / 10_000 }
+
+    /// Only the fields that differ from `saved`.
+    public func patch(against saved: JarvisVoiceValues) -> JarvisVoiceSettingsPatch {
+        var patch = JarvisVoiceSettingsPatch()
+        if voice != saved.voice { patch.voice = voice }
+        if turnDetectionEagerness != saved.turnDetectionEagerness { patch.turnDetectionEagerness = turnDetectionEagerness }
+        if startupGreetingEnabled != saved.startupGreetingEnabled { patch.startupGreetingEnabled = startupGreetingEnabled }
+        if noiseReduction != saved.noiseReduction { patch.noiseReduction = noiseReduction }
+        if interruptResponse != saved.interruptResponse { patch.interruptResponse = interruptResponse }
+        if speed != saved.speed { patch.speed = speed }
+        return patch
+    }
+
+    /// Rebases a draft built on `from` onto `to`: a field the owner did not change follows the newer value.
+    public static func merged(draft: JarvisVoiceValues, from: JarvisVoiceValues, onto next: JarvisVoiceValues) -> JarvisVoiceValues {
+        JarvisVoiceValues(
+            voice: draft.voice == from.voice ? next.voice : draft.voice,
+            turnDetectionEagerness: draft.turnDetectionEagerness == from.turnDetectionEagerness
+                ? next.turnDetectionEagerness : draft.turnDetectionEagerness,
+            startupGreetingEnabled: draft.startupGreetingEnabled == from.startupGreetingEnabled
+                ? next.startupGreetingEnabled : draft.startupGreetingEnabled,
+            noiseReduction: draft.noiseReduction == from.noiseReduction ? next.noiseReduction : draft.noiseReduction,
+            interruptResponse: draft.interruptResponse == from.interruptResponse
+                ? next.interruptResponse : draft.interruptResponse,
+            speed: draft.speed == from.speed ? next.speed : draft.speed
+        )
+    }
+}
+
 /// A tiny encodable JSON value for request bodies that mix types.
 enum JarvisJSONValue: Encodable, Equatable, Sendable {
     case string(String)

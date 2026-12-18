@@ -362,8 +362,6 @@ struct JarvisSettingsModelsPage: View {
         .jarvisTypeBoundary()
         JarvisOwnerPiBudgetPanel(language: language, readOnly: model.readOnly)
             .jarvisTypeBoundary()
-        JarvisOwnerVoicePanel(language: language, readOnly: model.readOnly)
-            .jarvisTypeBoundary()
         if model.response == nil {
             JarvisLoadingView(title: JarvisSettingsCopy.loading, size: .inline)
         } else {
@@ -418,6 +416,10 @@ struct JarvisSettingsModelsPage: View {
                         if let runtime = model.runtimeRole(role) {
                             JarvisRuntimeRoleStatusRow(role: role, runtime: runtime)
                         }
+                    }
+                    if role == "voice" {
+                        JarvisOwnerVoiceRows(language: language, readOnly: model.readOnly)
+                            .jarvisTypeBoundary()
                     }
                 }
             }

@@ -20,14 +20,14 @@ private enum JarvisProactiveOwnerCopy {
     static let priorityTitle = "Priority instructions"
     static let priorityNote = "What Jarvis should always treat as important. It reads this before it decides what to tell you."
     static let priorityError = "Use 20 to 4,000 characters."
-    static let capError = "Use a whole number from 0 to 1,000."
 }
 
 /// The proactive options that live on the Proactive Settings tab next to the budget: daily limits and what has
 /// been used today, briefing and digest times, repository events, the X post allowance and the priority text.
-/// Opening the tab never writes. Limits, times and repository events follow the page's draft and its save;
-/// the X allowance and the priority text are explicit Save fields that keep what the owner typed when a save fails
-/// or the value changed elsewhere.
+/// Opening the tab never writes. Limits, times and repository events follow the page's draft and its save; the X
+/// allowance and the priority text save in place the same way (the allowance when its field is left, the priority
+/// text when it is left) and keep what the owner typed when a save fails or the value changed elsewhere. All of
+/// them are shared with Windows and Chat.
 struct JarvisProactiveOwnerSettingsPanels: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -35,13 +35,6 @@ struct JarvisProactiveOwnerSettingsPanels: View {
 
     let model: JarvisProactiveSettingsModel
     let language: JarvisAppLanguage
-
-    @State private var capText: String?
-    @State private var lastGuarded: Guarded?
-    @State private var guardedOutcome: JarvisProactiveSettingsModel.GuardedOutcome?
-    @FocusState private var capFocused: Bool
-
-    private enum Guarded { case priority, xCap }
 
     private var draft: JarvisProactiveSettingsDraft? { model.draft }
     private var canEdit: Bool { model.canEdit }
@@ -198,63 +191,27 @@ struct JarvisProactiveOwnerSettingsPanels: View {
 
     // MARK: X post allowance
 
-    private var capBinding: Binding<String> {
-        Binding(
-            get: { capText ?? model.displayedXCap.map(String.init) ?? "" },
-            set: { raw in
-                capText = raw
-                if let value = Int(raw), JarvisXAllowance.range.contains(value) { model.stageXCap(value) }
-            }
-        )
-    }
-
-    private var capInvalid: Bool {
-        guard let capText else { return false }
-        guard let value = Int(capText) else { return true }
-        return !JarvisXAllowance.range.contains(value)
-    }
-
     private var xAllowancePanel: some View {
         let posts = model.editor?.saved.xDailyPosts
-        let stale = model.isXCapStale
-        let dirty = model.isXCapDirty || capInvalid
+        let cap = model.xCapField
         return JarvisSettingsGroupPanel(title: JarvisProactiveOwnerCopy.xTitle, note: JarvisProactiveOwnerCopy.xNote) {
             VStack(alignment: .leading, spacing: 0) {
-                JarvisSettingsRow(title: "Posts per day", note: postsNote(posts), isUnsaved: dirty, showsDivider: false) {
-                    JarvisSettingsTextEntry(
-                        text: capBinding, placeholder: "0", hasError: capInvalid || stale,
-                        identifier: "settings.proactive.xDailyPostCap", focus: $capFocused
-                    )
-                    .keyboardType(.numberPad)
-                    .multilineTextAlignment(.trailing)
-                    .monospacedDigit()
-                    .frame(maxWidth: JarvisSettingsLayout.hexWidth)
-                    .disabled(!canEdit)
-                    .onSubmit { capFocused = false }
-                }
-                if stale {
-                    JarvisOwnerStaleNotice(
-                        message: "The allowance changed elsewhere. Your number is kept; the latest is \(model.editor?.saved.xDailyPostCap.map(String.init) ?? "unknown").",
-                        identifier: "settings.proactive.xDailyPostCap.stale",
-                        onKeep: { model.keepMyXCap() },
-                        onUseLatest: { capText = nil; model.discardStagedXCap() }
-                    )
-                } else if capInvalid {
-                    Text(JarvisProactiveOwnerCopy.capError)
-                        .font(JarvisFont.font(size: 12))
-                        .foregroundStyle(design.palette.critical)
-                        .jarvisPadding(.horizontal, .large)
-                        .jarvisPadding(.bottom, .small)
-                }
-                JarvisOwnerSaveBar(
-                    isDirty: dirty,
-                    canSave: canEdit && model.isXCapDirty && !capInvalid && !stale,
-                    isSaving: model.guardedSaving,
-                    message: guardedMessage(.xCap),
-                    isBadMessage: guardedIsBad(.xCap),
+                JarvisSettingsNumberRow(
+                    title: "Posts per day", note: postsNote(posts),
+                    value: model.displayedXCap.map { .integer($0) },
+                    range: Double(JarvisXAllowance.range.lowerBound)...Double(JarvisXAllowance.range.upperBound),
+                    isUnsaved: cap.isUnsaved, isDisabled: !canEdit, showsDivider: false,
                     identifier: "settings.proactive.xDailyPostCap",
-                    onSave: { Task { await commitCap() } },
-                    onReset: { capText = nil; model.discardStagedXCap(); guardedOutcome = nil }
+                    onChange: { value in
+                        if let whole = value.integerValue { model.editXCap(whole, timing: .staged) }
+                    },
+                    onCommit: { cap.commit() },
+                    onInvalid: { cap.discard() }
+                )
+                JarvisAutosaveLine(
+                    field: cap,
+                    conflictMessage: "The allowance changed elsewhere (now \(model.editor?.saved.xDailyPostCap.map(String.init) ?? "unknown")). Your number is kept.",
+                    identifier: "settings.proactive.xDailyPostCap"
                 )
             }
         }
@@ -268,75 +225,30 @@ struct JarvisProactiveOwnerSettingsPanels: View {
         return note
     }
 
-    private func commitCap() async {
-        capFocused = false
-        lastGuarded = .xCap
-        let outcome = await model.commitStagedXCap()
-        guardedOutcome = outcome
-        if outcome == .saved || outcome == .unchanged { capText = nil }
-    }
-
     // MARK: Priority instructions
 
     private var priorityPanel: some View {
+        let field = model.priorityField
         let text = model.displayedPriorityText
-        let length = text.trimmingCharacters(in: .whitespacesAndNewlines).count
-        let tooShortOrLong = model.stagedPriorityText != nil && !JarvisProactivePriority.textLength.contains(length)
-        let stale = model.isPriorityStale
+        let invalid = field.draft != nil && !JarvisProactiveSettingsModel.isValidPriority(text)
         return JarvisSettingsGroupPanel(title: JarvisProactiveOwnerCopy.priorityTitle, note: JarvisProactiveOwnerCopy.priorityNote) {
             VStack(alignment: .leading, spacing: 0) {
                 JarvisSettingsTextRow(
                     title: JarvisProactiveOwnerCopy.priorityTitle, text: text,
                     limit: JarvisProactivePriority.textLength.upperBound, multiline: true,
-                    error: tooShortOrLong ? JarvisProactiveOwnerCopy.priorityError : nil,
-                    isUnsaved: model.isPriorityDirty, isDisabled: !canEdit, showsDivider: false,
+                    error: invalid ? JarvisProactiveOwnerCopy.priorityError : nil,
+                    isUnsaved: field.isUnsaved, isDisabled: !canEdit, showsDivider: false,
                     identifier: "settings.proactive.priority",
-                    onChange: { model.stagePriorityText($0) }
+                    onChange: { model.editPriority($0) },
+                    onCommit: { model.commitPriority() }
                 )
-                if stale {
-                    JarvisOwnerStaleNotice(
-                        message: "The priority text changed elsewhere. Yours is kept.",
-                        identifier: "settings.proactive.priority.stale",
-                        onKeep: { model.keepMyPriority() },
-                        onUseLatest: { model.discardStagedPriority() }
-                    )
-                }
-                JarvisOwnerSaveBar(
-                    isDirty: model.isPriorityDirty,
-                    canSave: canEdit && model.isPriorityDirty && !tooShortOrLong && !stale,
-                    isSaving: model.guardedSaving,
-                    message: guardedMessage(.priority),
-                    isBadMessage: guardedIsBad(.priority),
-                    identifier: "settings.proactive.priority",
-                    onSave: { Task { await commitPriority() } },
-                    onReset: { model.discardStagedPriority(); guardedOutcome = nil }
+                JarvisAutosaveLine(
+                    field: field,
+                    conflictMessage: "The priority text changed elsewhere. Yours is kept.",
+                    identifier: "settings.proactive.priority"
                 )
             }
         }
-    }
-
-    private func commitPriority() async {
-        lastGuarded = .priority
-        guardedOutcome = await model.commitStagedPriority()
-    }
-
-    // MARK: Outcomes
-
-    private func guardedMessage(_ which: Guarded) -> String? {
-        guard lastGuarded == which, let outcome = guardedOutcome else { return nil }
-        switch outcome {
-        case .saved: return "Saved."
-        case .unchanged, .conflict: return nil
-        case .invalid: return "That value cannot be saved."
-        case .readOnly: return JarvisSettingsLocalization.string(.readOnly, language: language)
-        case .unavailable: return "Not available from this server."
-        case .failed(let failure): return JarvisOwnerCopy.failure(failure, language: language) + " Your text is kept."
-        }
-    }
-
-    private func guardedIsBad(_ which: Guarded) -> Bool {
-        guard lastGuarded == which, let outcome = guardedOutcome else { return false }
-        return outcome != .saved
     }
 }
 

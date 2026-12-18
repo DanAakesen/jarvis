@@ -533,8 +533,9 @@ Every control below sits on an existing page; none has a page of its own, none r
 | Outreach history and feedback | Proactive → Log | `GET /proactive/outreach`, `POST /proactive/outreach/:id/feedback` `{rating, note ≤ 400}` |
 | Inbox follow-ups | Proactive → Log | `GET /inbox/status`, read-only: the server has no write route for the ceiling or nudges yet |
 | Daily outreach and X-check limits, briefing and digest times, X post allowance, priority instructions | Proactive → Settings | `GET /proactive/limits`; `PATCH /proactive/settings` with `briefingTimes`, `digestTimes`, `xDailyPostCap` + `expectedXDailyPostCap` (0 to 1000) or `eventPriority {text, expectedVersion}` |
-| Monthly PI budget and spend per surface | Settings → Models | `GET` and `PATCH /settings/pi-budget` `{monthlyCapDkk: 10…1000 \| null, expectedRevision}`, `GET /pi/status` `spending` |
-| Voice on this iPhone, startup greeting | Settings → Models | `GET` and `PATCH /settings/voice?scope=iphone` with `expectedRevision`; Windows keeps its own scope |
+| Monthly PI budget | Settings → Models | `GET` and `PATCH /settings/pi-budget` `{monthlyCapDkk: 10…1000 \| null, expectedRevision}` |
+| Spend per surface | Usage → Tasks and agents | `GET /pi/status` `spending` |
+| Voice on this iPhone, startup greeting | Settings → Models → Voice role | `GET` and `PATCH /settings/voice?scope=iphone` with `expectedRevision`; Windows keeps its own scope |
 | Conversation memory status | Settings → Memory | `GET /conversation/summary` |
 | Calendar defaults | Settings → Jarvis → Calendar | `PATCH /settings` `{calendar}` |
 | Factory project defaults | Settings → Factory | `GET /factory/projects/defaults-options`, `PATCH /factory/projects/:id` `{sandbox_size?, merge_rules? \| null}`; the PATCH has no revision, so the client only compares the values it loaded |
