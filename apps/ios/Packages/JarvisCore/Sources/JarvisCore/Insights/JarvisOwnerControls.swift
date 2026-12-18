@@ -162,10 +162,24 @@ public struct JarvisSpendSurface: Decodable, Equatable, Sendable {
     public var unverifiedCount: Int? { unverifiedTurns ?? unverifiedEntries }
 }
 
+/// The calendar month one ledger is counted in, and the zone whose midnight starts it.
+public struct JarvisSpendPeriod: Decodable, Equatable, Sendable {
+    public let key: String
+    public let timeZone: String?
+
+    /// "Copenhagen" for "Europe/Copenhagen"; "UTC" stays as is.
+    public var zoneName: String? {
+        guard let timeZone, !timeZone.isEmpty else { return nil }
+        return timeZone.split(separator: "/").last.map { $0.replacingOccurrences(of: "_", with: " ") }
+    }
+}
+
 public struct JarvisSpendingBreakdown: Decodable, Equatable, Sendable {
     public static let surfaceOrder = ["pi", "proactive", "realtime", "mai"]
 
     public let period: String?
+    /// Each ledger's own month: `pi` (PI chat), `usage` (Voice) and `proactive` (Copenhagen month). Absent on an older server.
+    public let periods: [String: JarvisSpendPeriod]
     public let effectiveCapDkk: Double?
     public let defaultCapDkk: Double?
     public let capOverridden: Bool?
@@ -173,12 +187,17 @@ public struct JarvisSpendingBreakdown: Decodable, Equatable, Sendable {
     public let surfaces: [String: JarvisSpendSurface]
 
     private enum CodingKeys: String, CodingKey {
-        case period, effectiveCapDkk, defaultCapDkk, capOverridden, overlapNote, surfaces
+        case period, periods, effectiveCapDkk, defaultCapDkk, capOverridden, overlapNote, surfaces
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         period = try? c.decodeIfPresent(String.self, forKey: .period)
+        var ledgers: [String: JarvisSpendPeriod] = [:]
+        if let raw = try? c.decodeIfPresent([String: JarvisLossyOne<JarvisSpendPeriod>].self, forKey: .periods) {
+            for (key, value) in raw { if let period = value.value { ledgers[key] = period } }
+        }
+        periods = ledgers
         effectiveCapDkk = try? c.decodeIfPresent(Double.self, forKey: .effectiveCapDkk)
         defaultCapDkk = try? c.decodeIfPresent(Double.self, forKey: .defaultCapDkk)
         capOverridden = try? c.decodeIfPresent(Bool.self, forKey: .capOverridden)
@@ -193,6 +212,21 @@ public struct JarvisSpendingBreakdown: Decodable, Equatable, Sendable {
     /// Only the surfaces the backend sent, in a fixed order.
     public var orderedSurfaces: [(key: String, surface: JarvisSpendSurface)] {
         Self.surfaceOrder.compactMap { key in surfaces[key].map { (key, $0) } }
+    }
+
+    /// The month a surface was counted in. Without `periods` every surface falls back to `period` and no zone is claimed.
+    public func period(forSurface key: String) -> JarvisSpendPeriod? {
+        let ledger = key == "proactive" ? "proactive" : (key == "pi" ? "pi" : "usage")
+        if let own = periods[ledger] { return own }
+        return period.map { JarvisSpendPeriod(key: $0, timeZone: nil) }
+    }
+
+    /// The month every shown surface agrees on; nil when they sit in different months (a month boundary that has
+    /// passed in Copenhagen but not yet in UTC), so no single month may be claimed for the panel.
+    public var commonPeriodKey: String? {
+        let keys = Set(orderedSurfaces.compactMap { period(forSurface: $0.key)?.key })
+        if keys.isEmpty { return period }
+        return keys.count == 1 ? keys.first : nil
     }
 }
 

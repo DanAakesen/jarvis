@@ -37,10 +37,21 @@ struct JarvisUsageSurfaceSpendPanel: View {
     @ViewBuilder
     private func content(_ owner: JarvisOwnerControlsModel) -> some View {
         if let breakdown = owner.spending.value {
-            let month = Self.monthLabel(breakdown.period, language: language)
+            // The ledgers can sit in different months for a few hours at a month boundary (Proactive counts the
+            // Copenhagen month, PI chat and Voice the UTC month); then no single month is claimed for the panel.
+            let common = breakdown.commonPeriodKey
+            let month = Self.monthLabel(common, language: language)
+            let mixed = common == nil
             JarvisPanel(title: month.map { "PI spend by surface, \($0)" } ?? "PI spend by surface") {
                 VStack(alignment: .leading, spacing: 0) {
-                    if viewedPeriod != .currentMonth, let month {
+                    if mixed {
+                        Text("Spend is counted per calendar month, so each row names its own month. This does not follow the period picked above.")
+                            .font(JarvisFont.font(size: 12))
+                            .foregroundStyle(design.palette.inkMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .jarvisPadding(.vertical, .small)
+                            .accessibilityIdentifier("usage.surfaces.month")
+                    } else if viewedPeriod != .currentMonth, let month {
                         Text("Spend is counted per calendar month. This shows \(month), whichever period is picked above.")
                             .font(JarvisFont.font(size: 12))
                             .foregroundStyle(design.palette.inkMuted)
@@ -56,7 +67,9 @@ struct JarvisUsageSurfaceSpendPanel: View {
                     }
                     ForEach(Array(breakdown.orderedSurfaces.enumerated()), id: \.element.key) { index, entry in
                         JarvisKeyValueRow(
-                            label: Self.title(entry.key), value: Self.value(entry.surface),
+                            label: Self.title(entry.key)
+                                + (mixed ? Self.periodSuffix(breakdown.period(forSurface: entry.key), language: language) : ""),
+                            value: Self.value(entry.surface),
                             isMono: true, showsTopDivider: index > 0
                         )
                     }
@@ -77,6 +90,12 @@ struct JarvisUsageSurfaceSpendPanel: View {
                 ) { Task { await owner.loadSpending() } }
             }
         }
+    }
+
+    /// " · December 2026, Copenhagen" for a row whose month differs from the others.
+    static func periodSuffix(_ period: JarvisSpendPeriod?, language: JarvisAppLanguage) -> String {
+        guard let period, let month = monthLabel(period.key, language: language) else { return "" }
+        return " · " + month + (period.zoneName.map { ", \($0)" } ?? "")
     }
 
     static func title(_ key: String) -> String {

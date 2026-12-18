@@ -50,6 +50,39 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertNil(spending.surfaces["realtime"]?.spentDkk, "unreadable spend is nil, never 0")
         XCTAssertEqual(spending.surfaces["pi"]?.unverifiedCount, 1)
         XCTAssertEqual(spending.surfaces["mai"]?.spentDkk, 0.0, "a real zero stays a zero")
+        XCTAssertTrue(spending.periods.isEmpty, "an older server without periods still decodes")
+        XCTAssertEqual(spending.commonPeriodKey, "2026-05")
+        XCTAssertEqual(spending.period(forSurface: "proactive"), JarvisSpendPeriod(key: "2026-05", timeZone: nil))
+    }
+
+    func testSpendingNamesEachLedgersOwnMonthWhenTheBoundaryHasPassedInCopenhagenOnly() throws {
+        // The shape the backend returns at 2026-11-30T23:30Z (status-spending.test.ts).
+        let json = """
+        {"spending":{"period":"2026-11","periods":{
+          "pi":{"key":"2026-11","timeZone":"UTC"},
+          "usage":{"key":"2026-11","timeZone":"UTC"},
+          "proactive":{"key":"2026-12","timeZone":"Europe/Copenhagen"}},
+         "surfaces":{"pi":{"spentDkk":1},"proactive":{"spentDkk":3},"realtime":{"spentDkk":2},"mai":{"spentDkk":0.5}}}}
+        """
+        struct Envelope: Decodable { let spending: JarvisSpendingBreakdown }
+        let spending = try JSONDecoder().decode(Envelope.self, from: Data(json.utf8)).spending
+        XCTAssertNil(spending.commonPeriodKey, "no single month may be claimed for the panel")
+        XCTAssertEqual(spending.period(forSurface: "pi")?.key, "2026-11")
+        XCTAssertEqual(spending.period(forSurface: "realtime")?.key, "2026-11", "Voice follows the usage ledger")
+        XCTAssertEqual(spending.period(forSurface: "mai")?.zoneName, "UTC")
+        XCTAssertEqual(spending.period(forSurface: "proactive")?.key, "2026-12")
+        XCTAssertEqual(spending.period(forSurface: "proactive")?.zoneName, "Copenhagen")
+    }
+
+    func testSpendingWithOneSharedMonthKeepsASingleLabel() throws {
+        let json = """
+        {"spending":{"period":"2026-11","periods":{"pi":{"key":"2026-11","timeZone":"UTC"},
+          "usage":{"key":"2026-11","timeZone":"UTC"},"proactive":{"key":"2026-11","timeZone":"Europe/Copenhagen"}},
+         "surfaces":{"pi":{"spentDkk":1},"proactive":{"spentDkk":3}}}}
+        """
+        struct Envelope: Decodable { let spending: JarvisSpendingBreakdown }
+        let spending = try JSONDecoder().decode(Envelope.self, from: Data(json.utf8)).spending
+        XCTAssertEqual(spending.commonPeriodKey, "2026-11")
     }
 
     func testConversationSummaryUnknownStateIsUnverified() throws {

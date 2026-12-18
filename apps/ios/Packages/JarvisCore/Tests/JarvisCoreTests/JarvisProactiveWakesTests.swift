@@ -1244,6 +1244,60 @@ final class JarvisProactiveWakesTests: XCTestCase {
         XCTAssertNil(model.conflict)
     }
 
+    @MainActor
+    func testAnAllowanceConflictRefreshNeverLetsAStagedLimitBeWrittenOverANewerRevisionSilently() async throws {
+        let rev1 = String(repeating: "a", count: 64)
+        let rev2 = String(repeating: "b", count: 64)
+        for overlap in [true, false] {
+            let first = JarvisProactiveConfig(revision: rev1, dailyOutreachLimit: 4, xDailyPostCap: 10)
+            let server = FakeProactiveSettingsServer(config: first)
+            let model = JarvisProactiveSettingsModel(
+                debounceDuration: .seconds(3600),
+                loadSettings: { try await server.load() },
+                saveSettings: { try await server.save($0) },
+                saveXAllowance: { _, _ in .conflict(currentCap: 12) },
+                sleep: { _ in try await Task.sleep(for: .seconds(3600)) }
+            )
+            await model.load()
+
+            // Mine: daily limit 4 -> 5, still waiting for its pause. Elsewhere: the limit (overlap) or only the news
+            // feeds (disjoint) changed, and the allowance went to 12.
+            model.edit { $0.dailyOutreachLimit = 5 }
+            let remote = JarvisProactiveConfig(
+                newsFeeds: overlap ? [] : ["https://example.com/feed"], revision: rev2,
+                dailyOutreachLimit: overlap ? 6 : 4, xDailyPostCap: 12
+            )
+            await server.setServerConfig(remote)
+            XCTAssertTrue(model.editXCap(15, timing: .staged))
+            model.xCapField.commit()
+            await model.xCapField.settle()
+
+            let patches = await server.patches
+            XCTAssertTrue(patches.isEmpty, "the staged limit is never sent by the allowance refresh")
+            XCTAssertEqual(model.draft?.dailyOutreachLimit, 5, "the draft is kept")
+            XCTAssertEqual(model.editor?.saved.xDailyPostCap, 12)
+            if overlap {
+                XCTAssertEqual(model.conflict?.fields, [.outreachLimit], "the same limit changed elsewhere: ask")
+                XCTAssertEqual(model.editor?.saved.revision, rev1, "nothing is rebased until the owner chooses")
+                await model.settle()
+                let after = await server.patches
+                XCTAssertTrue(after.isEmpty, "the pending save was stopped")
+                model.keepMine()
+                await model.settle()
+                let sent = await server.patches
+                XCTAssertEqual(sent.count, 1)
+                XCTAssertEqual(sent.first?.expectedRevision, rev2)
+                XCTAssertEqual(sent.first?.dailyOutreachLimit, 5)
+            } else {
+                XCTAssertNil(model.conflict, "a disjoint change merges")
+                XCTAssertEqual(model.editor?.saved.revision, rev2)
+                XCTAssertEqual(model.draft?.dailyOutreachLimit, 5)
+                XCTAssertEqual(model.draft?.feedsText.contains("example.com"), true, "the other device's change is adopted")
+            }
+            model.resetSession()
+        }
+    }
+
     func testBriefingTimesMustBeStrictlyOrderedAndTheDraftSaysSo() {
         let schedule = JarvisProactiveSchedule(
             briefingTimes: .init(morning: "07:00", evening: "18:00"), digestTimes: ["09:00"]

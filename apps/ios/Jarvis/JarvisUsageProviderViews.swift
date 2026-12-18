@@ -594,7 +594,7 @@ struct JarvisGitHubUsageSection: View {
     @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
-        let slot = store.githubSlot(for: client)
+        let slot = store.githubSlot(for: client, now: format.now)
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if let part = slot.value {
                 if let failure = slot.failure {

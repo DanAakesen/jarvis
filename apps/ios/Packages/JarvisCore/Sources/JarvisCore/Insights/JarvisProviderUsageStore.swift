@@ -42,7 +42,10 @@ public final class JarvisProviderUsageStore {
     /// cancellation), so a late answer for one account never lands on, or clears the loading state of, another.
     private var ownerGeneration = 0
 
-    public init() {}
+    /// When a read ended. Injected so a test can end one after midnight UTC.
+    private let clock: @MainActor () -> Date
+
+    public init(clock: @escaping @MainActor () -> Date = { Date() }) { self.clock = clock }
 
     /// Forgets everything when the signed-in client is not the one the figures were read with.
     public func adopt(_ client: JarvisUsageClient) {
@@ -63,6 +66,17 @@ public final class JarvisProviderUsageStore {
     public func githubSlot(for client: JarvisUsageClient?) -> Slot<JarvisUsagePart<JarvisGitHubUsage>> {
         guard let client, owner == ObjectIdentifier(client) else { return Slot() }
         return github
+    }
+
+    /// What the GitHub tab and its header draw: a figure for a month that has ended is never drawn, so just after
+    /// midnight UTC on the 1st the page shows loading (or the failure) until the new month's read lands.
+    public func githubSlot(for client: JarvisUsageClient?, now: Date) -> Slot<JarvisUsagePart<JarvisGitHubUsage>> {
+        var slot = githubSlot(for: client)
+        if let held = slot.value, !held.isCurrent(now: now) {
+            slot.value = nil
+            slot.receivedAt = nil
+        }
+        return slot
     }
 
     /// What the Azure tab draws, and the one thing its header and bill both read. A read the day (or month) has moved
@@ -130,8 +144,15 @@ public final class JarvisProviderUsageStore {
     public func loadGitHub(client: JarvisUsageClient, force: Bool, now: Date = Date()) async {
         adopt(client)
         let generation = ownerGeneration
-        guard !github.isLoading,
-              Self.needsRead(github, lifetime: JarvisUsageFreshness.githubLifetime, force: force, now: now)
+        guard !github.isLoading else { return }
+        // A figure for a month that has ended is dropped, never reused or carried. The failure, its cooldown and a
+        // provider's wait stay, so a throttled provider is not asked just because the month turned.
+        if let held = github.value, !held.isCurrent(now: now) {
+            github.value = nil
+            github.receivedAt = nil
+            if github.failure == nil { github.failedAt = nil }
+        }
+        guard Self.needsRead(github, lifetime: JarvisUsageFreshness.githubLifetime, force: force, now: now)
         else { return }
         github.isLoading = true
         let outcome: Result<JarvisUsagePart<JarvisGitHubUsage>, Error>
@@ -142,23 +163,29 @@ public final class JarvisProviderUsageStore {
         }
         guard generation == ownerGeneration else { return }
         github.isLoading = false
+        // The answer may land after midnight UTC on the 1st: what was held for the month that ended is not carried.
+        let completed = clock()
+        if let held = github.value, !held.isCurrent(now: completed) {
+            github.value = nil
+            github.receivedAt = nil
+        }
         switch outcome {
         case .success(let fresh):
             github.value = fresh.carryingLastGood(github.value)
-            github.receivedAt = Date()
+            github.receivedAt = completed
             github.failure = nil
             github.throttledUntil = nil
             // The provider's own stale flag counts like a failed refresh: the page waits before asking again.
             switch fresh {
-            case .unavailable, .ok(_, _, true, _): github.failedAt = Date()
+            case .unavailable, .ok(_, _, true, _): github.failedAt = completed
             default: github.failedAt = nil
             }
         case .failure(let error) where error is CancellationError:
             break
         case .failure(let error):
             github.failure = JarvisInsightsFailure(error)
-            github.failedAt = Date()
-            github.throttledUntil = JarvisUsageReadPolicy.throttledUntil(after: error, now: Date())
+            github.failedAt = completed
+            github.throttledUntil = JarvisUsageReadPolicy.throttledUntil(after: error, now: completed)
         }
     }
 

@@ -145,6 +145,7 @@ public final class JarvisProactiveSettingsModel {
         loadBackground: BackgroundLoader? = nil,
         setWake: WakeSetter? = nil,
         checkNow: CheckRunner? = nil,
+        saveXAllowance: XCapSaver? = nil,
         sleep: @escaping Sleeper = { try await Task.sleep(for: $0) },
         onSettingsApplied: (@MainActor (JarvisProactiveConfig) -> Void)? = nil,
         onSettingsChanged: (@MainActor () async -> Void)? = nil,
@@ -157,6 +158,7 @@ public final class JarvisProactiveSettingsModel {
         self.backgroundLoader = loadBackground
         self.wakeSetter = setWake
         self.checkRunner = checkNow
+        self.xCapSaver = saveXAllowance
         self.sleeper = sleep
         self.onSettingsApplied = onSettingsApplied
         self.onSettingsChanged = onSettingsChanged
@@ -270,7 +272,10 @@ public final class JarvisProactiveSettingsModel {
                 editor?.adoptGuarded(xCap: saved, xPosts: posts)
                 return .saved(.init(value: saved, revision: saved))
             case .conflict(let current):
-                if let current { editor?.adoptGuarded(xCap: current, xPosts: editor?.saved.xDailyPosts) }
+                if let current {
+                    let posts = editor?.saved.xDailyPosts
+                    editor?.adoptGuarded(xCap: current, xPosts: posts)
+                }
                 let latest = await refreshAfterConflict(session)
                 guard session == sessionGeneration else { throw CancellationError() }
                 guard let value = current ?? latest?.xDailyPostCap else { return .conflict(nil) }
@@ -282,12 +287,45 @@ public final class JarvisProactiveSettingsModel {
         }
     }
 
-    /// After a 409: read the newer settings so the owner can compare. The owner's draft is never written over it.
+    /// After a 409: read the newer settings so the owner can compare. The owner's draft is never silently written
+    /// over it: a clash with the draft stops the pending save and asks (Keep mine / Use latest), and independent
+    /// changes merge, the same as a refresh.
     private func refreshAfterConflict(_ session: Int) async -> JarvisProactiveConfig? {
         guard let settingsLoader, let latest = try? await settingsLoader(), session == sessionGeneration else { return nil }
         onSettingsApplied?(latest)
-        editor?.rebase(onto: latest)
+        foldIn(latest, replacingCleanEditor: false)
         return latest
+    }
+
+    /// Folds newer server settings into the editor. A clean editor takes them; edits to other settings merge; the
+    /// same setting changed here and elsewhere keeps the draft, cancels the pending save and raises `conflict`.
+    private func foldIn(_ settings: JarvisProactiveConfig, replacingCleanEditor: Bool) {
+        guard var current = editor else {
+            conflict = nil
+            editor = JarvisProactiveSettingsEditor(settings: settings)
+            return
+        }
+        guard current.isDirty else {
+            conflict = nil
+            if replacingCleanEditor {
+                editor = JarvisProactiveSettingsEditor(settings: settings)
+            } else {
+                current.rebase(onto: settings)
+                editor = current
+            }
+            return
+        }
+        let clashes = current.conflicts(with: settings)
+        if clashes.isEmpty {
+            current.rebase(onto: settings)
+            editor = current
+            conflict = nil
+        } else {
+            debounceTask?.cancel()
+            debounceTask = nil
+            conflict = SettingsConflict(latest: settings, fields: clashes)
+            editor?.adoptGuarded(xCap: settings.xDailyPostCap, xPosts: settings.xDailyPosts)
+        }
     }
 
     /// Hands the server's guarded values to the in-place saves. Never writes.
@@ -324,23 +362,7 @@ public final class JarvisProactiveSettingsModel {
             readOnly = false
             accessFailure = nil
         }
-        if var current = editor, current.isDirty {
-            let clashes = current.conflicts(with: settings)
-            if clashes.isEmpty {
-                current.rebase(onto: settings)
-                editor = current
-                conflict = nil
-            } else {
-                // The same setting changed here and elsewhere: keep the draft, stop the pending save and ask.
-                debounceTask?.cancel()
-                debounceTask = nil
-                conflict = SettingsConflict(latest: settings, fields: clashes)
-                editor?.adoptGuarded(xCap: settings.xDailyPostCap, xPosts: settings.xDailyPosts)
-            }
-        } else {
-            conflict = nil
-            editor = JarvisProactiveSettingsEditor(settings: settings)
-        }
+        foldIn(settings, replacingCleanEditor: true)
         syncGuarded()
         loadState = .loaded
         return true
@@ -621,6 +643,7 @@ public final class JarvisProactiveSettingsModel {
                 let bypassFocus = flushRequested
                 flushRequested = false
                 guard var current = editor,
+                      conflict == nil,
                       !current.isFailed,
                       (!textFocused || bypassFocus),
                       let patch = current.beginSave() else {

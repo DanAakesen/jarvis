@@ -1515,6 +1515,8 @@ final class JarvisNavigationUITests: XCTestCase {
             attachTree("missing-calendar.editor-open")
             return XCTFail("Tapping an event must still open its editor")
         }
+        XCTAssertTrue(element("calendar.editor.delete").exists, "An existing event keeps its Delete control")
+        XCTAssertFalse(app.staticTexts["Kept on this phone, waiting to be sent"].exists, "An untouched existing event has no kept tag")
         guard dismissCalendarEditor(in: "calendar.days", step: "checkup", failureMessage: "Event editor did not close on Done") else {
             return
         }
@@ -1528,28 +1530,59 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertFalse(element("calendar.editor").exists, "Moving an event must not open the editor on release")
         XCTAssertEqual(heads.firstMatch.identifier, initialFirstDay, "Vertical move drag must not page sideways")
 
-        // 4. Holding an empty slot still opens new-event creation.
-        if let createPoint = emptyGridPoint(avoiding: dayEvents, scrollFrame: scrollFrame, minY: scrollFrame.minY + 60, maxY: safeBottom - 40) {
-            point(createPoint.x, createPoint.y).press(forDuration: 0.6)
-            guard element("calendar.editor").waitForExistence(timeout: 5) else {
-                attachTree("missing-calendar.editor-create")
-                return XCTFail("Holding an empty slot must open new-event creation")
-            }
-            // A new event offers Discard changes and Done only: no Close, no "Kept on this phone" tag.
-            let discardNew = element("calendar.editor.discard")
-            XCTAssertTrue(discardNew.waitForExistence(timeout: 3), "A new event offers Discard changes")
-            XCTAssertEqual(discardNew.label, "Discard changes", "A new event's discard button is labelled Discard changes")
-            XCTAssertFalse(element("calendar.editor.keep").exists, "A new event has no Close button")
-            XCTAssertFalse(app.staticTexts["Kept on this phone, waiting to be sent"].exists, "A new event shows no kept tag")
-            guard dismissCalendarEditor(
-                in: "calendar.days",
-                preferring: "calendar.editor.discard",
-                step: "new-event",
-                failureMessage: "New-event editor did not dismiss"
-            ) else {
-                return
-            }
+        // 4. Holding an empty slot still opens new-event creation, which must always run (never skipped when no slot is found).
+        guard let createPoint = emptyGridPoint(
+            avoiding: dayEvents, scrollFrame: scrollFrame, minY: scrollFrame.minY + 60, maxY: safeBottom - 40
+        ) ?? emptyGridPoint(avoiding: dayEvents, scrollFrame: scrollFrame, minY: scrollFrame.minY + 40, maxY: safeBottom - 20) else {
+            attachTree("missing-calendar.editor-create-slot")
+            return XCTFail("Could not locate an empty slot to hold for new-event creation")
         }
+        point(createPoint.x, createPoint.y).press(forDuration: 0.6)
+        guard element("calendar.editor").waitForExistence(timeout: 5) else {
+            attachTree("missing-calendar.editor-create")
+            return XCTFail("Holding an empty slot must open new-event creation")
+        }
+        // Untouched, a new event offers Discard changes and Done only: no Close, no "Kept on this phone" tag.
+        let discardNew = element("calendar.editor.discard")
+        XCTAssertTrue(discardNew.waitForExistence(timeout: 3), "A new event offers Discard changes")
+        XCTAssertEqual(discardNew.label, "Discard changes", "A new event's discard button is labelled Discard changes")
+        XCTAssertTrue(element("calendar.editor.done").exists, "A new event offers Done")
+        XCTAssertFalse(element("calendar.editor.keep").exists, "A new event has no Close button")
+        XCTAssertFalse(app.staticTexts["Kept on this phone, waiting to be sent"].exists, "A new event shows no kept tag")
+
+        // Editing stores a draft on this phone: the footer swaps to the stored-draft button but keeps the same two exits.
+        let newTitle = element("calendar.editor.title")
+        XCTAssertTrue(newTitle.waitForExistence(timeout: 3), "A new event has a title field")
+        newTitle.tap()
+        newTitle.typeText("Draft check")
+        let discardDraft = element("calendar.editor.discardDraft")
+        guard discardDraft.waitForExistence(timeout: 5) else {
+            attachTree("missing-calendar.editor.discardDraft")
+            return XCTFail("Editing a new event must store a draft and offer Discard changes")
+        }
+        XCTAssertEqual(discardDraft.label, "Discard changes", "A stored new draft is discarded with Discard changes")
+        XCTAssertTrue(element("calendar.editor.done").exists, "A stored new draft still offers Done")
+        XCTAssertFalse(element("calendar.editor.keep").exists, "A new event with a stored draft has no Close button")
+        XCTAssertFalse(app.staticTexts["Kept on this phone, waiting to be sent"].exists, "A new event with a stored draft shows no kept tag")
+
+        // Discard asks first, then closes the editor without saving anything to the (synthetic) calendar.
+        discardDraft.tap()
+        let confirmation = app.staticTexts["Discard the unsaved changes?"]
+        guard confirmation.waitForExistence(timeout: 5) else {
+            attachTree("missing-calendar.editor-discard-confirmation")
+            return XCTFail("Discarding a stored draft must ask for confirmation")
+        }
+        XCTAssertTrue(element("calendar.editor").exists, "The editor stays open while the confirmation is shown")
+        let confirmButtons = app.buttons.matching(NSPredicate(format: "label == 'Discard changes'"))
+        guard let confirm = confirmButtons.allElementsBoundByIndex.last(where: { $0.exists && $0.isHittable }) else {
+            attachTree("missing-calendar.editor-discard-confirm-button")
+            return XCTFail("The discard confirmation must offer Discard changes")
+        }
+        confirm.tap()
+        XCTAssertTrue(
+            waitUntil(timeout: 5) { !self.element("calendar.editor").exists },
+            "Confirming the discard must close the new-event editor"
+        )
 
         // 5. Horizontal paging + read-only event (Company update, Wed) + overlapping events (Market / Swim class, Sat).
         let bounds = app.frame

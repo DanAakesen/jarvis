@@ -379,6 +379,23 @@ public struct JarvisGitHubUsage: Decodable, Equatable, Sendable {
     public let storage: Storage?
     public let billedUsd: Double?
     public let includedNote: String?
+
+    /// Whether this read is for the calendar month that is current at `now`. The server counts GitHub per UTC month
+    /// (its cache is keyed to it), so a figure read before midnight UTC on the last day is old news after it.
+    public func isCurrent(now: Date) -> Bool {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+        let parts = calendar.dateComponents([.year, .month], from: now)
+        guard let year = parts.year, let monthNumber = parts.month else { return false }
+        return month == String(format: "%04d-%02d", year, monthNumber)
+    }
+}
+
+public extension JarvisUsagePart where Value == JarvisGitHubUsage {
+    /// A figure from a month that has ended is not current; a part without figures (not connected, unavailable) has no month.
+    func isCurrent(now: Date) -> Bool {
+        value?.isCurrent(now: now) ?? true
+    }
 }
 
 /// A use against its limit: the share of the limit used, or nil when the limit is not known (no bar is drawn then).
