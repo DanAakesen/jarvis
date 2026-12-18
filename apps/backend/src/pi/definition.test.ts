@@ -42,6 +42,7 @@ describe('PI instructions', () => {
     const seed = readFileSync(new URL('../../../../agents/pi/' + voice.instructionsFile, import.meta.url), 'utf8');
     expect(seed).toContain('ask_jarvis');
     expect(seed).toContain('requests to show, draw or make an on-screen visual');
+    expect(seed).toContain('the Windows app');
     expect(seed).toContain('follow-ups such as “one more”');
     expect(seed).toContain('in words calls for a spoken description');
     expect(seed).not.toContain('Do not add advice or a second interpretation');
@@ -54,6 +55,13 @@ describe('PI instructions', () => {
     expect(instructions).not.toContain('list_capabilities');
     expect(instructions).toContain('capability overview');
     expect(instructions).toMatch(/capability overview[^\n]*`find_tools`/u);
+  });
+
+  it('seeds Voice visuals for the device Dan speaks on, not the phone only, outside the protected block', () => {
+    const afterKeep = instructions.split('KEEP THIS BLOCK: backend tool contract (end)')[1] ?? '';
+    expect(afterKeep).toContain('the screen of the device Dan is speaking on');
+    expect(afterKeep).toContain('in the Windows app a window in that app');
+    expect(afterKeep).not.toContain('Dan has his phone in front of him');
   });
 });
 

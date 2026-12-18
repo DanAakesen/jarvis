@@ -165,6 +165,20 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
     expect(iphoneCarPlayInstructions).not.toContain('sensitive identifiers');
   });
 
+  it('routes a requested visual to ask_jarvis on iPhone, CarPlay and Windows in the assembled Realtime prompt without forcing the phone (#2611)', () => {
+    const windows = buildRealtimeInstructions({ language: 'en', windowsControlAvailable: true, carPlay: false });
+    const iphone = buildRealtimeInstructions({ language: 'en', windowsControlAvailable: false, carPlay: false });
+    for (const prompt of [windows, iphone]) {
+      expect(prompt).toContain('On iPhone, CarPlay and the Windows app, use `ask_jarvis` for requests to show, draw or make an on-screen visual');
+      expect(prompt).toContain('lands on the screen of the device Dan is speaking on');
+      expect(prompt).not.toContain('On iPhone and CarPlay');
+      expect(prompt).not.toMatch(/phone (screen|panel)/iu);
+    }
+    // The surface-specific suffix still decides whether the desktop tool exists, with no extra gate on visuals.
+    expect(windows).toContain(`call ${VOICE_TOOL_CONTROL_WINDOWS} only for explicit Windows desktop or shared browser tab actions`);
+    expect(iphone).toContain('This surface has no Windows desktop or browser control tool');
+  });
+
   it('scopes navigate_jarvis_ui Realtime instructions and tool schema by negotiated fill_draft, undo_draft, and allowlisted editable fields', () => {
     const navOnlyInstructions = buildRealtimeInstructions({
       language: 'en',
