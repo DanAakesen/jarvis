@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-18 · Keep Windows Mail cancellation independent of Gmail ([#2621](https://github.com/DanAakesen/jarvis/pull/2621))
+
+SQL holds each queued send for ten seconds. The owner can cancel or recover a receipt through Jarvis even when Gmail is unavailable. A worker claims a due send once and checks the account and draft revision before dispatch. If delivery is uncertain, check Gmail before taking further action. Never resend automatically.
+
+Bind Chat and Voice to the selected message and its revision. Keep the reply source separate from the saved draft. Gmail credential expiry asks the owner to reconnect Google while leaving the Jarvis session intact.
+
 ### 2026-12-18 · Separate Azure billing from usage estimates ([#2618](https://github.com/DanAakesen/jarvis/pull/2618))
 
 Use month-to-date Azure ActualCost for `rg-jarvis` as the default bill. Label the subscription separately. Share cached reads with the morning report and retain the current bill when a comparison, budget or breakdown fails. Mark older figures as stale.
