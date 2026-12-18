@@ -40,7 +40,7 @@ describe('standing watches in the vault', () => {
     expect(await reborn.nextDueAt(signal)).toEqual(new Date(t.clock.t.getTime() + hours(1)));
   });
 
-  it('rescores a saved owner correction once and ignores subsequent looks and deadline changes', async () => {
+  it('keeps owner corrections across cadence updates and ignores routine looks and deadline changes', async () => {
     const t = setup();
     const queue = memoryQueue();
     const scorer = createFakeScorer();
@@ -56,10 +56,16 @@ describe('standing watches in the vault', () => {
     await t.watches.update({ name: 'Build', change: 'Track stable releases only' }, signal);
     expect(await screen()).toMatchObject({ scoredByModel: 1 });
     expect(scorer.calls[1]?.context).toContain('Track stable releases only');
+    await t.watches.update({ name: 'Build', change: 'Every hour' }, signal);
+    expect(await screen()).toMatchObject({ scoredByModel: 1 });
+    const updated = scorer.calls[2]!.context;
+    expect(updated).toContain('Every hour');
+    expect(updated).toContain('Track stable releases only');
+    expect(updated.indexOf('Every hour')).toBeLessThan(updated.indexOf('Track stable releases only'));
     await t.watches.look({ name: 'Build', result: 'changed: unrelated', nextLook: new Date(t.clock.t.getTime() + hours(1)) }, t.run(), signal);
     expect(await screen()).toMatchObject({ scoredByModel: 0 });
-    expect(scorer.calls).toHaveLength(2);
-    expect((await t.make().ranking('P0', signal)).text).toBe(scorer.calls[1]?.context);
+    expect(scorer.calls).toHaveLength(3);
+    expect((await t.make().ranking('P0', signal)).text).toBe(updated);
   });
 
   it('invalidates ranking on a visible standing watch edit but ignores routine looks and the next deadline', async () => {
