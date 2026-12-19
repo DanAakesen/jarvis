@@ -196,7 +196,8 @@ import { createSqlOperationalDocuments } from './database/operational-documents.
 import { createInboxIndex } from './inbox/item-index.js';
 import { createInboxIndexStore } from './database/inbox-index-store.js';
 import { BudgetCheckError, createArmBudgetReader, startBudgetAlertMonitor } from './operations/budget-alert.js';
-import { AzureUsageError, createAzureCostReader } from './operations/azure-cost.js';
+import { createAzureUsageStore } from './database/azure-usage-store.js';
+import { AzureUsageError, createAzureCostReader, createAzureQuotaFetch } from './operations/azure-cost.js';
 import { createGitHubBillingReader } from './operations/github-billing.js';
 import { createUsageBilling } from './core/usage-billing.js';
 import { createGoogleApiClient, type GoogleApiClient } from './google/api-client.js';
@@ -1652,16 +1653,11 @@ try {
   });
   modules.push(createMailModule(rawGoogleApiClient, database ? sqlMailStore(database.pool) : undefined, !!piGateway));
   const budgetAlertStore = alertActivityStore;
-  const budgetReader = database && credential && config.monthlyBudgetResourceId
-    ? createArmBudgetReader({
-      resourceId: config.monthlyBudgetResourceId,
-      getToken: async (scope, signal) => {
-        const token = await credential.getToken(scope, { abortSignal: signal });
-        if (!token) throw new Error('Azure budget identity unavailable');
-        return token.token;
-      },
-    })
-    : undefined;
+  const azureUsageStore = database ? createAzureUsageStore(database.pool, config.auth.ownerObjectId) : undefined;
+  const onUsageStorageError = () => logger.warn({
+    kind: 'internal', reason: 'cache_storage', part: 'cache',
+  }, 'usage.billing_refresh_failed');
+  const quotaFetch = createAzureQuotaFetch(fetch, azureUsageStore, onUsageStorageError);
   const modelDeploymentWorkflow = config.foundryAccountResourceId && credential && settingsStore && ownerInteractions
     ? createModelDeploymentWorkflow({
       catalogue: modelCatalogue,
@@ -1968,8 +1964,14 @@ try {
   const usageBillingGroup = process.env['JARVIS_BILLING_RESOURCE_GROUP'];
   const usageTimeZone = config.googleTimeZone ?? 'Europe/Copenhagen';
   const usageBilling = createUsageBilling({
+    ...(azureUsageStore ? { store: azureUsageStore } : {}),
+    onStorageError: onUsageStorageError,
     timeZone: usageTimeZone,
     azure: createAzureCostReader({
+      quotaFetch,
+      onOptionalThrottle: (part, error) => logger.warn({
+        ...safeErrorFields(error), part, reason: error.reason,
+      }, 'usage.billing_refresh_failed'),
       ...(credential && usageBillingSubscription && usageBillingGroup ? {
         billScope: '/subscriptions/' + encodeURIComponent(usageBillingSubscription) +
           '/resourceGroups/' + encodeURIComponent(usageBillingGroup),
@@ -1994,6 +1996,18 @@ try {
       }, 'usage.billing_refresh_failed');
     },
   });
+  const budgetReader = database && credential && config.monthlyBudgetResourceId
+    ? createArmBudgetReader({
+      quotaFetch,
+      onAccessDenied: usageBilling.revokeAzureAccess,
+      resourceId: config.monthlyBudgetResourceId,
+      getToken: async (scope, signal) => {
+        const token = await credential.getToken(scope, { abortSignal: signal });
+        if (!token) throw new Error('Azure budget identity unavailable');
+        return token.token;
+      },
+    })
+    : undefined;
   const app = buildApp(config, logger, {
     piAuth,
     piBudgetSettings,

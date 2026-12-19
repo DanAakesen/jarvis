@@ -4,6 +4,7 @@ import sql from 'mssql';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { loadDatabaseConfig } from './config.js';
 import { applyMigrations, readMigrations } from './migrations.js';
+import { createAzureUsageStore } from './azure-usage-store.js';
 import { createConversationStore } from './conversation-store.js';
 import { createApprovalNotificationStore } from './approval-notification-store.js';
 import { createReplyNotificationStore } from './reply-notification-store.js';
@@ -60,6 +61,58 @@ describePiActionReceiptContract('SQL Server', owner => ({
     conversations: createConversationStore(pool) as PiActionReceiptConversations,
   }),
 }));
+
+describe('Azure Usage cache', () => {
+  it('grants one bounded refresh per owner and ignores release by an expired holder', async () => {
+    const owner = randomUUID();
+    const a = createAzureUsageStore(pool, owner);
+    const b = createAzureUsageStore(pool, owner);
+    const other = createAzureUsageStore(pool, randomUUID());
+    const scope = 'ab'.repeat(32);
+    const key = 'bill:current_month:service';
+    const signal = new AbortController().signal;
+    const holders = await Promise.all([a.claim(scope, key, signal), b.claim(scope, key, signal)]);
+    expect(holders.filter(Boolean)).toHaveLength(1);
+    expect(await other.claim(scope, key, signal)).toBeTypeOf('function');
+    await pool.request().input('owner', sql.UniqueIdentifier, owner).query(
+      'UPDATE dbo.azure_usage_refresh SET expires_at=DATEADD(second,-1,SYSUTCDATETIME()) WHERE owner_object_id=@owner');
+    const replacement = await b.claim(scope, key, signal);
+    expect(replacement).toBeTypeOf('function');
+    await holders.find(Boolean)!();
+    expect(await a.claim(scope, key, signal)).toBeUndefined();
+    await replacement!();
+    expect(await a.claim(scope, key, signal)).toBeTypeOf('function');
+    await expect(a.claim(scope, 'budget', AbortSignal.abort())).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(a.read(scope, key, AbortSignal.abort())).rejects.toMatchObject({ name: 'AbortError' });
+    await a.write(scope, 'denied', 1_800_000_000_000, null);
+    expect(await b.revocations(signal)).toEqual([{ scope, part: 'denied', at: 1_800_000_000_000 }]);
+    expect(await other.revocations(signal)).toEqual([]);
+  });
+
+  it('orders concurrent replacements, isolates owners and scopes and fences delayed writes after revocation', async () => {
+    const owner = randomUUID();
+    const first = createAzureUsageStore(pool, owner);
+    const second = createAzureUsageStore(pool, owner);
+    const scope = 'ab'.repeat(32);
+    const key = 'bill:current_month:service';
+    await Promise.all([
+      first.write(scope, key, 1_800_000_000_100, '{"total":1}'),
+      second.write(scope, key, 1_800_000_000_200, '{"total":2}'),
+    ]);
+    await first.write(scope, key, 1_800_000_000_100, '{"total":3}');
+    expect(await second.read(scope, key)).toEqual({ version: 1_800_000_000_200, payload: '{"total":2}' });
+    expect(await createAzureUsageStore(pool, randomUUID()).read(scope, key)).toBeUndefined();
+    expect(await first.read('cd'.repeat(32), key)).toBeUndefined();
+    await first.write(scope, 'denied', 1_800_000_000_400, null);
+    await second.write(scope, key, 1_800_000_000_300, '{"total":4}');
+    expect(await first.read(scope, key)).toBeUndefined();
+    await first.write(scope, key, 1_800_000_000_500, '{"total":5}');
+    expect((await second.read(scope, key))?.payload).toBe('{"total":5}');
+    await first.write(scope, 'wait', 1_800_000_000_600, null);
+    await second.write(scope, 'wait', 1_800_000_000_550, null);
+    expect((await first.read(scope, 'wait'))?.version).toBe(1_800_000_000_600);
+  });
+});
 
 describe('durable mail dispatch', () => {
   it('claims a due send exactly once when the connection inherits SERIALIZABLE', async () => {

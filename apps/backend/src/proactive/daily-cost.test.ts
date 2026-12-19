@@ -32,12 +32,17 @@ describe('daily Azure cost report', () => {
 
   it('keeps a stale shared read unsettled until one recovery without any direct ARM calls', async () => {
     let stale = true;
-    const t = setup({ readCost: async key => ({
-      from: '2026-11-01', to: '2026-11-29', billedThrough: '2026-11-28', currency: 'DKK', total: key === 'group' ? 12 : 25,
-      status: 'ok', fetchedAt: '2026-11-29T11:00:00Z', partial: true, delayed: false, stale: key === 'group' && stale,
-    }) });
+    const calls: string[] = [];
+    const t = setup({ readCost: async key => {
+      calls.push(key);
+      return {
+        from: '2026-11-01', to: '2026-11-29', billedThrough: '2026-11-28', currency: 'DKK', total: key === 'group' ? 12 : 25,
+        status: 'ok', fetchedAt: '2026-11-29T11:00:00Z', partial: true, delayed: false, stale: key === 'group' && stale,
+      };
+    } });
     t.time.value = '2026-11-29T11:00:00Z';
     await t.report.tick();
+    expect(calls).toEqual(['group', 'subscription']);
     expect(t.deliver.mock.calls[0]?.[1].kind).toBe('fallback');
     expect(t.deliver.mock.calls[0]?.[1].text).toMatch(/last known DKK\s12\.00/u);
     stale = false;

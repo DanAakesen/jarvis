@@ -492,7 +492,8 @@ export function createDailyCostReport(options: DailyCostOptions) {
 
     const queryCheckMs = currentNow().getTime();
     const unsettled = scopeOrder.filter((key) => !scopes[key].settled);
-    const dueScopes = unsettled.filter((key) =>
+    // With the shared Usage reader, give the primary bill first use of the quota. Keep message ordering.
+    const dueScopes = (options.readCost ? unsettled.reverse() : unsettled).filter((key) =>
       scopes[key].attempts < maxAttemptsPerDay &&
       queryCheckMs >= sharedCooldownUntil &&
       queryCheckMs >= scopes[key].nextAttemptAt);

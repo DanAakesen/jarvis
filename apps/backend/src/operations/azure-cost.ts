@@ -1,4 +1,6 @@
-import { UsageNotConnected } from './usage-cache.js';
+import { createHash } from 'node:crypto';
+import type { AzureUsageStore } from './azure-usage-history.js';
+import { costDependency, observedAt, UsageNotConnected } from './usage-cache.js';
 
 // Azure Cost Management, shared by the daily cost push, the budget alert and the Usage routes (#2300).
 const costApi = 'https://management.azure.com';
@@ -100,15 +102,19 @@ export interface AzureCostReaderOptions {
   timeZone: string;
   getToken(signal: AbortSignal): Promise<string>;
   fetcher?: typeof fetch;
+  quotaFetch?: AzureQuotaFetch;
+  onOptionalThrottle?: (part: 'forecast' | 'budget_actual', error: AzureUsageError) => void;
 }
 
 export interface AzureCostReader {
   readonly scope?: string;
+  readonly resources?: { billScope?: string; budgetResourceId?: string };
   bill(period: AzureUsagePeriod, grouping: AzureCostGrouping, now: Date, signal: AbortSignal): Promise<AzureBill & { groupKeys: string[] }>;
   subscription(period: AzureUsagePeriod, now: Date, signal: AbortSignal): Promise<AzureTotal>;
   detail(period: AzureUsagePeriod, now: Date, signal: AbortSignal): Promise<AzureBreakdown & { daily: Map<string, number> }>;
   previous(period: AzureUsagePeriod, grouping: AzureCostGrouping, now: Date, signal: AbortSignal): Promise<Comparison>;
-  budget(now: Date, signal: AbortSignal): Promise<AzureBudget>;
+  budget(now: Date, signal: AbortSignal, current?: (AzureBill & { fetchedAt: string }) | null,
+    revokeCost?: (domain: string) => Promise<void>): Promise<AzureBudget>;
 }
 
 // Money is summed in millionths of the currency unit so float noise never reaches the totals.
@@ -182,7 +188,7 @@ const costAccessReason = 'Jarvis’s Azure identity may not read cost data here 
  * period, whose currency differs or is missing, or whose amount is not a number.
  */
 export const azureUsageFailures = [
-  'token', 'budget_read', 'budget_response', 'budget_unsupported',
+  'cache_storage', 'cost_cooldown', 'budget_cooldown', 'token', 'budget_read', 'budget_response', 'budget_unsupported',
   'cost_query', 'cost_response', 'cost_paged', 'cost_columns',
   'unexpected_date', 'unexpected_currency', 'unexpected_amount',
 ] as const;
@@ -363,26 +369,99 @@ interface Comparison {
   costs: Map<string, number>;
 }
 
-export function createAzureCostReader(options: AzureCostReaderOptions): AzureCostReader {
-  // A shared quota applies across views and scopes, including queued refreshes.
+export function azureScopeKey(...parts: string[]) {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+export function azureAccessDomain(kind: 'budget' | 'group' | 'subscription', id: string, timeZone: string) {
+  return azureScopeKey('azure-actual-v1', kind, id.toLowerCase(), timeZone);
+}
+
+export type AzureQuotaFetch = typeof fetch & { checkCost(scope: string, signal?: AbortSignal): Promise<void> };
+
+/** One transport for Usage, the morning report and the independent alert check. A Cost Management wait is not
+ * a refusal from Microsoft.Consumption. Explicit consumption waits also apply to budget resource reads. */
+export function createAzureQuotaFetch(fetcher: typeof fetch = fetch, store?: AzureUsageStore,
+  onStorageError?: () => void): AzureQuotaFetch {
   const blocked = new Map<string, number>();
-  const fetcher: typeof fetch = async (url, init) => {
-    const scope = String(url).split('/providers/Microsoft.CostManagement/')[0]!;
-    const until = Math.max(blocked.get(scope) ?? 0, blocked.get('*') ?? 0);
-    if (until > Date.now()) throw new AzureUsageError('cost_query', { statusCode: 429, retryAfterMs: until - Date.now() });
-    const response = await (options.fetcher ?? fetch)(url, init);
-    if (response.status === 429 || (response.status === 503 && azureRetryAfterMs(response))) {
-      blocked.set(azureRetryScope(response) === 'entity' ? scope : '*', Date.now() + Math.max(300_000, azureRetryAfterMs(response) ?? 0));
+  // Another revision or the alert monitor can extend a wait after this instance first used the scope.
+  async function restore(key: string, signal?: AbortSignal) {
+    if (!store) return;
+    try {
+      const row = await store.read(key, 'wait', signal);
+      if (row && row.version <= Date.now() + maxRetryAfterMs) {
+        blocked.set(key, Math.max(blocked.get(key) ?? 0, row.version));
+      }
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      onStorageError?.();
+      throw new AzureUsageError('cache_storage');
+    }
+  }
+  async function block(key: string, until: number) {
+    if ((blocked.get(key) ?? 0) >= until) return;
+    blocked.set(key, until);
+    await store?.write(key, 'wait', until, null).catch(() => { onStorageError?.(); });
+  }
+  async function check(path: string, budget: boolean, signal?: AbortSignal) {
+    const provider = budget ? 'consumption' : 'costmanagement';
+    const shared = azureScopeKey(provider);
+    const entity = azureScopeKey(provider, path.split('/providers/')[0]!);
+    await Promise.all([restore(shared, signal), restore(entity, signal)]);
+    const until = Math.max(blocked.get(entity) ?? 0, blocked.get(shared) ?? 0);
+    const remaining = until - Date.now();
+    if (remaining > 0) throw new AzureUsageError(budget ? 'budget_cooldown' : 'cost_cooldown',
+      { statusCode: 429, retryAfterMs: remaining });
+    return { entity, shared };
+  }
+  const request: typeof fetch = async (url, init) => {
+    const path = new URL(String(url)).pathname.toLowerCase();
+    const budget = path.includes('/providers/microsoft.consumption/');
+    const { entity, shared } = await check(path, budget, init?.signal ?? undefined);
+    init?.signal?.throwIfAborted();
+    const response = await fetcher(url, init);
+    const at = Date.now();
+    const wait = azureRetryAfterMs(response, at);
+    if (response.status === 429 || (response.status === 503 && wait)) {
+      const duration = (name: string) => parseRetryAfterHeader(name, response.headers.get(name), at);
+      const entityWait = duration('x-ms-ratelimit-microsoft.costmanagement-entity-retry-after');
+      const consumptionWait = duration('x-ms-ratelimit-microsoft.consumption-retry-after');
+      const writes: Promise<void>[] = [];
+      // An entity may have a longer deadline than the tenant. Do not copy it to unrelated scopes.
+      if (entityWait !== undefined) writes.push(block(entity, at + Math.max(300_000, entityWait)));
+      if (duration('retry-after') !== undefined || azureRetryScope(response, at) === 'shared') {
+        const sharedWait = Math.max(300_000, duration('retry-after') ?? 0,
+          ...costManagementSharedRetryHeaders.map(header => duration(header) ?? 0));
+        writes.push(block(shared, at + sharedWait));
+      }
+      if (!budget && consumptionWait) writes.push(block(azureScopeKey('consumption'), at + consumptionWait));
+      await Promise.all(writes);
     }
     return response;
   };
+  return Object.assign(request, { async checkCost(scope: string, signal?: AbortSignal) { await check(scope.toLowerCase(), false, signal); } });
+}
+
+export function createAzureCostReader(options: AzureCostReaderOptions): AzureCostReader {
+  const fetcher = options.quotaFetch ?? createAzureQuotaFetch(options.fetcher);
   if (options.budgetResourceId !== undefined && !budgetResourceIdPattern.test(options.budgetResourceId)) {
     throw new Error('Invalid Azure budget resource ID');
   }
 
   async function token(signal: AbortSignal) {
-    const value = await azureStep('token', 'auth', signal, () => options.getToken(signal));
-    if (!value.trim() || /[\r\n]/u.test(value)) throw new AzureUsageError('token', { kind: 'auth' });
+    let value: string;
+    try {
+      value = await options.getToken(signal);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      const status = object(error) ? error.statusCode : undefined;
+      if ((error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) ||
+          (typeof status === 'number' && (status === 408 || status === 429 || status >= 500))) {
+        throw new AzureUsageError('token', { kind: 'transport', cause: error });
+      }
+      throw new UsageNotConnected('Azure billing identity is unavailable.');
+    }
+    if (!value.trim() || /[\r\n]/u.test(value)) throw new UsageNotConnected('Azure billing identity is unavailable.');
     return value;
   }
 
@@ -423,6 +502,10 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
   }
 
   return {
+    resources: {
+      ...(options.billScope ? { billScope: options.billScope } : {}),
+      ...(options.budgetResourceId ? { budgetResourceId: options.budgetResourceId } : {}),
+    },
     scope: options.billScope?.split('/').at(-1) ?? 'rg-jarvis',
     async subscription(period, now, signal) {
       const { rows, ...range } = await dailyRows(period, now, signal, false);
@@ -511,7 +594,7 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
       };
     },
 
-    async budget(now, signal) {
+    async budget(now, signal, current, revokeCost) {
       const resourceId = options.budgetResourceId;
       if (!resourceId) throw new UsageNotConnected('No Azure budget is set up on this server.');
       const accessToken = await token(signal);
@@ -537,7 +620,7 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
       const period = object(properties.timePeriod) ? properties.timePeriod : {};
       const starts = Date.parse(String(period.startDate));
       const ends = period.endDate == null ? Infinity : Date.parse(String(period.endDate));
-      if (!(starts <= Date.parse(today)) || !(Date.parse(from) <= ends)) {
+      if (!(starts <= now.getTime() && now.getTime() <= ends && Date.parse(from) <= ends)) {
         throw new UsageNotConnected('The Azure budget does not cover this month.');
       }
       const alertPercents = object(properties.notifications)
@@ -546,22 +629,86 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
             typeof notification.threshold === 'number' && Number.isFinite(notification.threshold) ? [notification.threshold] : []))]
           .sort((a, b) => a - b)
         : [];
+      if (properties.filter != null && !object(properties.filter)) throw new AzureUsageError('budget_unsupported');
       const filter = object(properties.filter) ? properties.filter : undefined;
       const scope = resourceId.slice(0, resourceId.toLowerCase().indexOf('/providers/'));
-      const actual = await readCost(scope, from, today, accessToken, signal, 'Daily', undefined, filter);
-      if (actual.some(row => row.day === null)) throw new AzureUsageError('cost_columns');
-      if (actual.some(row => row.currency !== currency)) throw new AzureUsageError('unexpected_currency');
+      const domain = azureAccessDomain('group', scope, options.timeZone);
       const spentByDay = new Map<string, number>();
-      for (const row of actual) spentByDay.set(row.day!, (spentByDay.get(row.day!) ?? 0) + row.cost);
-      const billedThrough = [...spentByDay.keys()].sort().at(-1) ?? null;
-      const spent = actual.reduce((sum, row) => sum + row.cost, 0);
-      const forecastFrom = billedThrough ? addDays(billedThrough, 1) : from;
+      let billedThrough: string;
+      let spent: number;
+      const reported = object(properties.currentSpend) ? properties.currentSpend.amount : undefined;
+      const month = today.slice(0, 7);
+      const sameGroup = scope.toLowerCase() === options.billScope?.toLowerCase() && !Object.keys(filter ?? {}).length;
+      const matching = current && current.from === from && current.to === today && sameGroup;
+      const resourceSpend = typeof reported === 'number' && Number.isFinite(reported) && month === now.toISOString().slice(0, 7)
+        ? micro(reported) : undefined;
+      const alertFor = (value: number, forecast: AzureBudget['forecast']): AzureBudgetAlert => {
+        const used = value / micro(amount) * 100;
+        return used >= 100 ? 'over_budget' : alertPercents.length && used >= alertPercents[0]! ? 'threshold_reached'
+          : forecast.status === 'ok' && forecast.total > amount ? 'forecast_over' : 'none';
+      };
+      const withoutCoverage = (): AzureBudget => {
+        if (resourceSpend === undefined) throw new AzureUsageError('cost_response');
+        const forecast = { status: 'unavailable', reason: 'Azure did not return daily cost coverage.' } as const;
+        return { month, currency, amount, spent: money(resourceSpend), billedThrough: null, alertPercents,
+          alert: alertFor(resourceSpend, forecast), forecast };
+      };
+      if (current === null) {
+        if (resourceSpend !== undefined) return withoutCoverage();
+        if (sameGroup) {
+          // A second query against the same failed group is not an independent source of budget spend.
+          await fetcher.checkCost(scope, signal);
+          throw new AzureUsageError('budget_response');
+        }
+      }
+      if (matching) {
+        // A bill pads unposted days with zeroes. Only an actual dated row establishes coverage.
+        if (!current.billedThrough) return withoutCoverage();
+        if (current.currency !== currency) throw new AzureUsageError('unexpected_currency');
+        billedThrough = current.billedThrough;
+        spent = micro(current.total);
+        for (const day of current.daily) spentByDay.set(day.date, micro(day.total));
+      } else {
+        // Consumption supplies a real amount, but no daily coverage. Never infer a posting date or combine
+        // this amount with a forecast. At a local/UTC month boundary its period is ambiguous.
+        try {
+          const costSignal = resourceSpend === undefined ? signal : AbortSignal.any([signal, AbortSignal.timeout(2_000)]);
+          const actual = await readCost(scope, from, today, accessToken, costSignal, 'Daily', undefined, filter);
+          if (!actual.length) return withoutCoverage();
+          if (actual.some(row => row.day === null)) throw new AzureUsageError('cost_columns');
+          if (actual.some(row => row.currency !== currency)) throw new AzureUsageError('unexpected_currency');
+          for (const row of actual) spentByDay.set(row.day!, (spentByDay.get(row.day!) ?? 0) + row.cost);
+          billedThrough = [...spentByDay.keys()].sort().at(-1)!;
+          spent = actual.reduce((sum, row) => sum + row.cost, 0);
+        } catch (error) {
+          if (signal.aborted || (error instanceof AzureUsageError && error.kind === 'protocol')) throw error;
+          if (error instanceof UsageNotConnected) {
+            // Permission to query actuals is separate from the successful Consumption GET.
+            if (resourceSpend === undefined) throw new UsageNotConnected(error.reason, domain);
+            await revokeCost?.(domain);
+          }
+          if (resourceSpend === undefined) throw error;
+          if (error instanceof AzureUsageError && error.statusCode === 429) options.onOptionalThrottle?.('budget_actual', error);
+          return withoutCoverage();
+        }
+      }
+      const forecastFrom = addDays(billedThrough, 1);
       const forecastTo = monthEnd(today);
       let forecast: AzureBudget['forecast'];
+      const forecastTimeout = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          forecastTimeout.abort();
+          reject(new AzureUsageError('cost_response'));
+        }, 1_500);
+      });
       try {
         const forecastByDay = forecastFrom > forecastTo
           ? new Map<string, number>()
-          : await readForecast(scope, forecastFrom, forecastTo, accessToken, signal, currency, filter);
+          : await Promise.race([deadline, readForecast(scope, forecastFrom, forecastTo, accessToken,
+            AbortSignal.any([signal, forecastTimeout.signal]), currency, filter)]);
+        if (forecastFrom <= forecastTo && !forecastByDay.size) throw new AzureUsageError('cost_response');
         let running = 0;
         let reachedOn: string | null = null;
         const timeline = [...spentByDay, ...forecastByDay].sort(([a], [b]) => a.localeCompare(b));
@@ -569,18 +716,21 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
           running += cost;
           if (reachedOn === null && running >= micro(amount)) reachedOn = day;
         }
-        forecast = { status: 'ok', total: money(running), reachedOn };
+        forecast = { status: 'ok', total: money(spent + [...forecastByDay.values()].reduce((a, b) => a + b, 0)), reachedOn };
       } catch (error) {
         if (signal.aborted) throw error;
+        if (error instanceof AzureUsageError && error.statusCode === 429) options.onOptionalThrottle?.('forecast', error);
         forecast = error instanceof UsageNotConnected
           ? { status: 'not_connected', reason: error.reason }
           : { status: 'unavailable', reason: 'Azure did not return a forecast just now.' };
+      } finally { clearTimeout(timer); }
+      const budget = { month, currency, amount, spent: money(spent), billedThrough, alertPercents, alert: alertFor(spent, forecast), forecast };
+      // Persist the permission dependency, including filtered actuals. Consumption-only spend has none.
+      Object.defineProperty(budget, costDependency, { value: domain });
+      if (matching) {
+        Object.defineProperty(budget, observedAt, { value: Date.parse(current.fetchedAt) });
       }
-      const used = spent / micro(amount) * 100;
-      const alert: AzureBudgetAlert = used >= 100 ? 'over_budget'
-        : alertPercents.length && used >= alertPercents[0]! ? 'threshold_reached'
-          : forecast.status === 'ok' && forecast.total > amount ? 'forecast_over' : 'none';
-      return { month: today.slice(0, 7), currency, amount, spent: money(spent), billedThrough, alertPercents, alert, forecast };
+      return budget;
     },
   };
 
