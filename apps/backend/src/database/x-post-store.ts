@@ -59,7 +59,7 @@ export function createXPostStore(pool: sql.ConnectionPool): XPostDeliveryStore &
       if (!ids.length) return;
       const payload = notice && { title: notice.title, author: notice.author, createdAt: notice.createdAt, push: notice.push,
         watchIds: notice.watchIds, reset: notice.reset, priority: notice.priority, watchRevision: notice.watchRevision,
-        confirmedReset: Boolean(notice.resetFact),
+        ...(notice.resetFact ? { confirmedReset: true } : {}),
         ...(notice.semanticReviewCandidate ? { semanticReviewCandidate: true } : {}) };
       await pool.request().input('day', sql.Char(10), receivedAt.toISOString().slice(0, 10))
         .input('post', sql.VarChar(20), postId).input('watches', sql.NVarChar(sql.MAX), JSON.stringify(ids))
