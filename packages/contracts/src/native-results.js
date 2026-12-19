@@ -22,6 +22,7 @@ export const nativeResultLimits = Object.freeze({
   maxScheduleTimeZoneLength: 64,
 });
 
+const workspaceViewIdPattern = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/u;
 const uuidV4Pattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const hex64Pattern = /^[0-9a-f]{64}$/u;
 const datePattern = /^\d{4}-\d{2}-\d{2}$/u;
@@ -104,6 +105,7 @@ export function isNativeResultScheduleEvent(value) {
 /** The schedule fields without their envelope, shared by the archived nativeResults entry and the live Voice window. */
 export function isNativeResultScheduleData(value) {
   if (!isObject(value) ||
+      (value.viewId !== undefined && (typeof value.viewId !== 'string' || !workspaceViewIdPattern.test(value.viewId))) ||
       !isIanaTimeZone(value.timeZone) ||
       typeof value.complete !== 'boolean' ||
       !isObject(value.range) || !onlyKeys(value.range, ['start', 'end']) ||
@@ -153,7 +155,7 @@ export function isNativeResult(value) {
       return true;
     }
     case 'calendar-schedule':
-      return onlyKeys(value, ['version', 'blockId', 'kind', 'timeZone', 'range', 'complete', 'events']) &&
+      return onlyKeys(value, ['version', 'blockId', 'kind', 'viewId', 'timeZone', 'range', 'complete', 'events']) &&
         isNativeResultScheduleData(value);
     case 'training': {
       if (!onlyKeys(value, ['version', 'blockId', 'kind', 'startDate', 'endDate'])) return false;
@@ -189,14 +191,20 @@ function isEligibleBlock(block) {
   return true;
 }
 
+/** The schedule of an archived Voice window names its live window (viewId); an inline Chat schedule never does. */
+function linksMatchBlockType(item, blockType) {
+  if (item.kind !== 'calendar-schedule') return true;
+  return (blockType === 'voice-window') === (item.viewId !== undefined);
+}
+
 function eligibleBlockIds(blocks) {
-  if (!Array.isArray(blocks) || blocks.length === 0) return new Set();
+  if (!Array.isArray(blocks) || blocks.length === 0) return new Map();
   const counts = new Map();
-  const eligible = new Set();
+  const eligible = new Map();
   for (const block of blocks) {
     if (!isObject(block) || typeof block.id !== 'string' || !uuidV4Pattern.test(block.id)) continue;
     counts.set(block.id, (counts.get(block.id) ?? 0) + 1);
-    if (isEligibleBlock(block)) eligible.add(block.id);
+    if (isEligibleBlock(block)) eligible.set(block.id, block.type);
   }
   for (const [id, count] of counts) {
     if (count !== 1) eligible.delete(id);
@@ -217,7 +225,7 @@ export function isNativeResults(value, blocks) {
   for (const item of value) {
     if (!isNativeResult(item)) return false;
     if (seen.has(item.blockId)) return false;
-    if (allowedIds !== null && !allowedIds.has(item.blockId)) return false;
+    if (allowedIds !== null && (!allowedIds.has(item.blockId) || !linksMatchBlockType(item, allowedIds.get(item.blockId)))) return false;
     seen.add(item.blockId);
   }
   return true;
@@ -244,7 +252,7 @@ export function filterNativeResultsForBlocks(value, blocks) {
   const kept = [];
   for (const item of value) {
     if (!isNativeResult(item)) continue;
-    if (!allowedIds.has(item.blockId)) continue;
+    if (!allowedIds.has(item.blockId) || !linksMatchBlockType(item, allowedIds.get(item.blockId))) continue;
     if (blockIdCounts.get(item.blockId) !== 1) continue;
     kept.push(item);
   }
@@ -255,6 +263,7 @@ const blockIdSchema = Object.freeze({
   type: 'string',
   pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
 });
+const workspaceViewIdSchema = Object.freeze({ type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_-]{0,63}$' });
 const hex64Schema = Object.freeze({ type: 'string', pattern: '^[0-9a-f]{64}$' });
 const isoDateSchema = Object.freeze({ type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' });
 const instantSchema = Object.freeze({
@@ -311,6 +320,7 @@ export const nativeResultSchema = Object.freeze({
         version: { type: 'integer', const: nativeResultVersion },
         blockId: blockIdSchema,
         kind: { type: 'string', const: 'calendar-schedule' },
+        viewId: workspaceViewIdSchema,
         timeZone: { type: 'string', minLength: 1, maxLength: nativeResultLimits.maxScheduleTimeZoneLength },
         range: {
           type: 'object',
@@ -381,12 +391,14 @@ export const nativeResultSchema = Object.freeze({
 });
 
 const scheduleSchemaBranch = nativeResultSchema.oneOf.find((branch) => branch.properties.kind.const === 'calendar-schedule');
-/** The live Voice window carries the schedule fields without the envelope (`version`, `blockId`, `kind`). */
+
+/** The live Voice window carries the schedule fields without the envelope, and always names itself in `viewId`, which must equal the workspace command's `viewId`. */
 export const nativeResultScheduleDataSchema = Object.freeze({
   type: 'object',
   additionalProperties: false,
-  required: ['timeZone', 'range', 'complete', 'events'],
+  required: ['viewId', 'timeZone', 'range', 'complete', 'events'],
   properties: Object.freeze({
+    viewId: scheduleSchemaBranch.properties.viewId,
     timeZone: scheduleSchemaBranch.properties.timeZone,
     range: scheduleSchemaBranch.properties.range,
     complete: scheduleSchemaBranch.properties.complete,

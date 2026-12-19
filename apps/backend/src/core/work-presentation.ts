@@ -374,7 +374,7 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
       // A read has one presentation: the calendar visual when Dan asked to see it, and nothing otherwise.
       if (nativeCalendar?.payload.kind === 'calendar-schedule' && isGeneratedView(nativeCalendar.fallbackView)) {
         recordCalendar(nativeCalendar.fallbackView);
-        void archiveVoiceWindow({ app, turnId }, viewId, nativeCalendar.fallbackView, nativeCalendar.payload).catch(() => {});
+        void archiveVoiceWindow({ app, turnId }, viewId, nativeCalendar.fallbackView, { ...nativeCalendar.payload, viewId }).catch(() => {});
       }
       return;
     }
@@ -469,13 +469,14 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
   const presentCalendarSchedule = (value: Record<string, unknown>, nativeCalendar: VoiceCalendarArchiveInput | undefined) => {
     archiveVoiceCalendar(value, nativeCalendar);
     if (surface !== 'voice' || nativeCalendar?.payload.kind !== 'calendar-schedule' || !isGeneratedView(nativeCalendar.fallbackView)) return;
+    const viewId = `google-${turnId}`;
     const { timeZone, range, complete, events } = nativeCalendar.payload;
-    const data = { timeZone, range, complete, events };
+    const data = { viewId, timeZone, range, complete, events };
     const updatedAt = new Date().toISOString();
     const source: GeneratedViewSource = data.complete
       ? { id: 'now', status: 'complete', updatedAt }
       : { id: 'now', status: 'partial', updatedAt, reason: incompleteNotes.moreEvents };
-    showView(`google-${turnId}`, {
+    showView(viewId, {
       version: 1, title: nativeCalendar.fallbackView.title, renderer: 'calendar-schedule', source, data,
     }, null, true);
   };

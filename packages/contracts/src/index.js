@@ -1223,7 +1223,8 @@ function validData(renderer, data, trustedBlobHost) {
     case 'map':
       return isAppleMapsView(data);
     case 'calendar-schedule':
-      return Object.keys(data).every((key) => ['timeZone', 'range', 'complete', 'events'].includes(key)) && isScheduleData(data);
+      return Object.keys(data).every((key) => ['viewId', 'timeZone', 'range', 'complete', 'events'].includes(key)) &&
+        typeof data.viewId === 'string' && isScheduleData(data);
     case 'detail':
       return Object.keys(data).every((key) => key === 'fields') && Array.isArray(data.fields) &&
         data.fields.length <= 100 && data.fields.every((field) => isObject(field) &&
@@ -1631,7 +1632,8 @@ export function isWorkspaceCommand(value, options = {}) {
     case 'update':
       return hasOnly('viewId', 'view') &&
         typeof value.viewId === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(value.viewId) &&
-        isGeneratedView(value.view, options);
+        isGeneratedView(value.view, options) &&
+        (value.view.renderer !== 'calendar-schedule' || value.view.data.viewId === value.viewId);
     case 'show':
     case 'close':
     case 'minimise':

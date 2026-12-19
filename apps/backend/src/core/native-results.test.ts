@@ -1601,6 +1601,7 @@ describe('server-derived nativeResults (#2588)', () => {
       version: 1,
       blockId: saved[0]!.block.id,
       kind: 'calendar-schedule',
+      viewId: 'google-401',
       timeZone: 'Europe/Copenhagen',
       range: { start: '2026-12-14T23:00:00.000Z', end: '2026-12-15T23:00:00.000Z' },
       complete: true,
@@ -1630,10 +1631,11 @@ describe('server-derived nativeResults (#2588)', () => {
     expect(workspaceDelivered.every((command) => 'target' in command && command.target === 'desktop')).toBe(true);
     expect(workspaceDelivered[0]).toMatchObject({
       viewId: 'google-402',
-      view: { renderer: 'calendar-schedule', data: { complete: true, events: [{ eventId: 'ev-pi-voice', title: 'PI Voice dentist' }] } },
+      view: { renderer: 'calendar-schedule', data: { viewId: 'google-402', complete: true, events: [{ eventId: 'ev-pi-voice', title: 'PI Voice dentist' }] } },
     });
     expect(saved[1]!.nativeResult).toMatchObject({
       kind: 'calendar-schedule',
+      viewId: 'google-402',
       events: [{ eventId: 'ev-pi-voice', calendarId: 'primary', readOnly: false, title: 'PI Voice dentist' }],
     });
 

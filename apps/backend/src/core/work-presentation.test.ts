@@ -98,11 +98,11 @@ describe('calendar visual of an explicit show request in Voice', () => {
     expect(create.viewId).toBe('google-turn-a');
     expect(create.view).toMatchObject({
       renderer: 'calendar-schedule', source: { status: 'complete' },
-      data: { timeZone: 'Europe/Copenhagen', complete: true, range: payload(true).range, events },
+      data: { viewId: 'google-turn-a', timeZone: 'Europe/Copenhagen', complete: true, range: payload(true).range, events },
     });
     expect(JSON.stringify(create.view)).not.toContain('"kind"');
     await vi.waitFor(() => expect(saved).toHaveLength(1));
-    expect(saved[0]![4]).toMatchObject({ kind: 'calendar-schedule', timeZone: 'Europe/Copenhagen', events });
+    expect(saved[0]![4]).toMatchObject({ kind: 'calendar-schedule', viewId: 'google-turn-a', timeZone: 'Europe/Copenhagen', events });
     expect(saved[0]![3]).toMatchObject({ type: 'voice-window' });
   });
 

@@ -191,8 +191,10 @@ describe('calendar-schedule nativeResults', () => {
     assert.equal(isNativeResult({ ...schedule, complete: 'yes' }), false);
   });
 
-  it('is also the data of a server-only live window that a model can never author', () => {
-    const data = { timeZone: schedule.timeZone, range: schedule.range, complete: schedule.complete, events: schedule.events };
+  it('is also the data of a server-only live window that names itself and that a model can never author', () => {
+    const data = {
+      viewId: 'google-turn', timeZone: schedule.timeZone, range: schedule.range, complete: schedule.complete, events: schedule.events,
+    };
     const view = {
       version: 1, title: 'Next week', renderer: 'calendar-schedule',
       source: { id: 'now', status: 'complete', updatedAt: '2026-12-14T18:42:00.000Z' }, data,
@@ -200,12 +202,30 @@ describe('calendar-schedule nativeResults', () => {
     const create = { commandId: '55555555-5555-4555-8555-555555555555', operation: 'create', viewId: 'google-turn', target: 'desktop', view };
     assert.equal(isGeneratedView(view), true);
     assert.equal(isWorkspaceCommand(create), true);
+    assert.equal(isWorkspaceCommand({ ...create, operation: 'update' }), true);
+    // The data's viewId must be the command's viewId.
+    assert.equal(isWorkspaceCommand({ ...create, viewId: 'google-other' }), false);
+    assert.equal(isGeneratedView({ ...view, data: { ...data, viewId: undefined } }), false);
+    assert.equal(isGeneratedView({ ...view, data: { ...data, viewId: '1bad' } }), false);
     assert.equal(isWorkspaceModelCommand(create), false);
     assert.equal(isGeneratedView({ ...view, data: { ...data, extra: 1 } }), false);
     assert.equal(isGeneratedView({ ...view, data: { ...data, events: [] } }), false);
     assert.equal(isGeneratedView({ ...view, data: { ...data, range: { start: 'x', end: 'y' } } }), false);
     assert.equal(chatBlockViewRenderers.includes('calendar-schedule'), false);
     assert.equal(JSON.stringify(workspaceCommandSchema).includes('calendar-schedule'), false);
+  });
+
+  it('links an archived Voice window to its live window by viewId, and an inline Chat schedule never has one', () => {
+    const linked = { ...schedule, blockId: voiceId, viewId: 'google-turn' };
+    assert.equal(isNativeResult(linked), true);
+    assert.equal(isNativeResult({ ...linked, viewId: '1bad' }), false);
+    assert.equal(isNativeResults([linked], blocks), true);
+    // Voice window without the link, or an inline view with one, is refused.
+    assert.equal(isNativeResults([{ ...schedule, blockId: voiceId }], blocks), false);
+    assert.equal(isNativeResults([{ ...schedule, viewId: 'google-turn' }], blocks), false);
+    assert.equal(isNativeResults([schedule], blocks), true);
+    assert.deepEqual(filterNativeResultsForBlocks([{ ...schedule, blockId: voiceId }, linked], blocks), undefined);
+    assert.deepEqual(filterNativeResultsForBlocks([schedule], blocks), [schedule]);
   });
 
   it('is dropped per entry by a client that only knows the older kinds', () => {

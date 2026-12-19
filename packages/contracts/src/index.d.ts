@@ -614,7 +614,7 @@ export function isAppleMapsView(value: unknown): value is AppleMapsViewData;
 
 export type GeneratedView =
   | (GeneratedViewBase & { renderer: 'map'; data: AppleMapsViewData })
-  | (GeneratedViewBase & { renderer: 'calendar-schedule'; data: NativeResultScheduleData })
+  | (GeneratedViewBase & { renderer: 'calendar-schedule'; data: NativeResultScheduleData & { viewId: string } })
   | (GeneratedViewBase & {
     renderer: 'table';
     data: { columns: string[]; rows: (string | number | boolean | null)[][] };
@@ -1171,6 +1171,11 @@ export interface NativeResultScheduleEvent extends NativeResultCalendarEvent {
   location?: string;
 }
 export interface NativeResultScheduleData {
+  /**
+   * Live link, same as the workspace window's viewId. Required in the live window's data (and equal to the command's
+   * viewId); on an archived entry it is required for a `voice-window` block and forbidden for any other block.
+   */
+  viewId?: string;
   timeZone: string;
   /** Half-open UTC window. */
   range: { start: string; end: string };
