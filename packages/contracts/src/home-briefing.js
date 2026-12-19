@@ -34,3 +34,21 @@ export const homeBriefingConflictSchema = z.strictObject({
 export const homeBriefingVoiceStatusSchema = z.strictObject({
   type: z.literal('jarvis.voice.home_briefing'), status: z.enum(['bound', 'stale', 'unavailable']),
 });
+const dkk = z.number().finite().min(0).max(1000);
+export const homeBriefingStatusSchema = z.strictObject({
+  assessment: z.enum(['never', 'ready', 'empty', 'expired', 'dismissed']),
+  run: z.enum(['idle', 'queued', 'running', 'failed', 'paused', 'budget', 'unavailable']),
+  generatedAt: instant.nullable(),
+  retryAfterSeconds: z.number().int().nonnegative().nullable(),
+  revision: token,
+  monthlyCeilingDkk: dkk.nullable(),
+  spentDkk: z.number().finite().min(0).nullable(),
+  reservedDkk: z.number().finite().min(0).nullable(),
+});
+export const homeBriefingSettingsPatchSchema = z.strictObject({
+  expectedRevision: token,
+  monthlyCeilingDkk: dkk.refine(value => Math.round(value * 1e4) / 1e4 === value).nullable(),
+});
+export const homeBriefingSettingsConflictSchema = z.strictObject({
+  error: z.literal('stale_settings'), current: homeBriefingStatusSchema,
+});
