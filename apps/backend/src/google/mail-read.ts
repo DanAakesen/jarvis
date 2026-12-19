@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { mailIdSchema, type MailThread, type MailThreadsQuery, type MailPage, type MailLabel, type MailChanges,
+import { mailIdSchema, type MailThread, type MailThreadsQuery, type MailLabel, type MailChanges,
   type MailActions, type MailActionResults } from '@jarvis/contracts';
 import { boundedMap, check, cursor, digest, fault, MiB, opaque, resume, type Mailbox } from './mail-session.js';
 import { envelope, gmailMessage, header, parts, readMessage, type RawMessage } from './mail-mime.js';
@@ -16,7 +16,7 @@ async function thread(box: Mailbox, id: string, full = false) {
   check(result.id === id && entries.every(m => m.threadId === id));
   return entries;
 }
-function summarize(box: Mailbox, entries: RawMessage[], draftId?: string): MailThread {
+export function summarize(box: Mailbox, entries: RawMessage[], draftId?: string): MailThread {
   const last = entries.at(-1)!;
   const labels = [...new Set(entries.flatMap(m => m.labelIds))];
   const { messageId, threadId, at, subject, from } = envelope(last, box);
@@ -44,33 +44,6 @@ export function matchesView(box: Mailbox, entries: RawMessage[], folder: MailThr
     ['','no'].includes(header(last.payload,'auto-submitted').toLowerCase()) &&
     (last.labelIds.includes('IMPORTANT') || /[?？]/u.test(last.snippet + mail.subject) || entries.some(m => m.labelIds.includes('SENT')));
 }
-export async function listThreads(box: Mailbox, q: MailThreadsQuery): Promise<MailPage> {
-  const scope = digest(box.accountId,q.folder,q.labelId,q.q);
-  const drafts = q.folder === 'drafts';
-  const label = q.folder === 'label' ? q.labelId : q.folder === 'needs_reply' ? 'INBOX' :
-    q.folder === 'waiting' ? 'SENT' : drafts || q.folder === 'archive' ? undefined : q.folder.toUpperCase();
-  const params = new URLSearchParams({ maxResults: String(q.limit) });
-  if (q.cursor) params.set('pageToken',resume(scope,q.cursor));
-  if (label) params.set('labelIds',label);
-  if (q.folder === 'spam' || q.folder === 'trash') params.set('includeSpamTrash','true');
-  const search = [q.folder === 'archive' ? '-in:inbox -in:trash -in:spam -is:draft -in:sent' : '', q.q].filter(Boolean).join(' ');
-  if (search) params.set('q',search);
-  const listing = await box.call((drafts ? '/drafts?' : '/threads?') + params);
-  const rows = z.array(z.object({ id: mailIdSchema, message: z.object({ threadId: mailIdSchema, id: mailIdSchema }).optional() }))
-    .max(q.limit).parse(listing[drafts ? 'drafts' : 'threads'] ?? []);
-  const items = await boundedMap(rows, async row => {
-    if (drafts) {
-      check(row.message,503,'incomplete_content');
-      return summarize(box, [await message(box,row.message.id)], row.id);
-    }
-    const entries = await thread(box, row.id);
-    return matchesView(box, entries, q.folder) ? summarize(box,entries) : undefined;
-  });
-  return { items: items.filter((i): i is MailThread => !!i),
-    nextCursor: listing.nextPageToken ? cursor(scope,z.string().parse(listing.nextPageToken)) : null,
-    syncCursor: box.syncCursor, stale: false, fetchedAt: new Date().toISOString() };
-}
-
 export async function changes(box: Mailbox, since: string): Promise<MailChanges> {
   const start = resume(box.accountId,since);
   const reset = { changedThreadIds: [], removedThreadIds: [], syncCursor: box.syncCursor, resetRequired: true };

@@ -5,7 +5,8 @@ import { mailActionsSchema, mailDraftCreateSchema, mailDraftPatchSchema, mailHom
 import type { BackendModule } from '../modules.js';
 import type { GoogleApiClient } from './api-client.js';
 import { check, digest, fault, mailStatus, MailFault, MiB, openMailbox, type Mailbox } from './mail-session.js';
-import { actions, changes, detail, label, labels, listThreads, message, userLabel } from './mail-read.js';
+import { actions, changes, detail, label, labels, message, userLabel } from './mail-read.js';
+import { createMailList, type MailListMetrics } from './mail-list.js';
 import { bytes, parts } from './mail-mime.js';
 import { canSend, dispatch, fileLimit, getDraft, saveDraft } from './mail-drafts.js';
 import { replay, type MailStore } from './mail-store.js';
@@ -24,12 +25,6 @@ const keyParam = (req: FastifyRequest) => input(keySchema,lookup(req));
 async function read(box: Mailbox, path: string, req: FastifyRequest, reply: FastifyReply, store?: MailStore) {
   switch (path) {
     case '/labels': return labels(box);
-    case '/home': {
-      const {filter,...q} = input(mailHomeQuerySchema,req.query);
-      if (filter === 'all' || filter === 'unread') return listThreads(box,{...q,folder:'inbox',...(filter === 'unread' ? {q:'is:unread'} : {})});
-      return listThreads(box,{...q,folder:filter});
-    }
-    case '/threads': return listThreads(box,input(mailThreadsQuerySchema,req.query));
     case '/threads/:id': return detail(box,lookup(req),input(z.strictObject({messageId:mailIdSchema.optional()}),req.query).messageId);
     case '/changes': return changes(box,input(z.strictObject({cursor:mailIdSchema}),req.query).cursor);
     case '/messages/:messageId/attachments/:id': {
@@ -139,7 +134,7 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
       const status = (e as {statusCode?:number}).statusCode;
       const err = status === 413 ? new MailFault(413,'too_large') : status === 400 ? new MailFault(400,'invalid_request') : fault(e);
       reply.code(err.code).send({error:err.reason,message:err.unknown ? 'Outcome unknown. Check Gmail before trying again.' :
-        err.reason.replaceAll('_',' '),...(err.unknown ? {outcomeUnknown:true} : {}),...(err.code === 429 ? {retryAfterSeconds:30} : {})});
+        err.reason.replaceAll('_',' '),...(err.unknown ? {outcomeUnknown:true} : {}),...(err.code === 429 ? {retryAfterSeconds:err.retryAfterSeconds} : {})});
     });
     app.get('/mail/status',async () => {
       if (!google) return mailStatus(undefined,false,false,'not_connected');
@@ -166,7 +161,17 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
       const {account,store:queue} = await localQueue(req,store);
       return mutate(undefined,account,'/sends/:id/cancel',req,queue);
     });
-    for (const path of ['/labels','/threads','/threads/:id','/changes','/home','/messages/:messageId/attachments/:id','/drafts/:id']) {
+    const listThreads = createMailList(google,owner);
+    for (const path of ['/threads','/home']) app.get('/mail' + path,async req => {
+      const account = input(mailIdSchema,req.headers['x-jarvis-mail-account']);
+      const signal = AbortSignal.any([req.signal,AbortSignal.timeout(90_000)]);
+      const report = (metrics: MailListMetrics) => req.log.info(metrics,'mail.list');
+      if (path === '/threads') return listThreads(input(mailThreadsQuerySchema,req.query),account,signal,report);
+      const {filter,...q} = input(mailHomeQuerySchema,req.query);
+      return listThreads({...q,folder:filter === 'all' || filter === 'unread' ? 'inbox' : filter,
+        ...(filter === 'unread' ? {q:'is:unread'} : {})},account,signal,report);
+    });
+    for (const path of ['/labels','/threads/:id','/changes','/messages/:messageId/attachments/:id','/drafts/:id']) {
       app.get('/mail' + path,async (req,reply) => {
         const box = await openMailbox(google,owner,AbortSignal.any([req.signal,AbortSignal.timeout(90_000)]),
           input(mailIdSchema,req.headers['x-jarvis-mail-account']));

@@ -131,6 +131,7 @@ const events = new Set([
   'server.listening', 'server.stopping', 'server.stopped', 'server.failed',
   'database.ready', 'database.not_configured',
   'telemetry.stdout_only', 'telemetry.export_failed',
+  'mail.list',
   'sandbox_heartbeat.decision', 'task_reconciliation.decision', 'voice.reflex_metrics',
   'voice.partials_unavailable', 'chat.latency', 'chat.agent_session', 'memory.embedding', 'vault.index', 'vault.write',
   'vault.title_backfill',
@@ -356,6 +357,24 @@ function safeBoardDuration(value: unknown): value is number {
 }
 
 function safeFields(input: Record<string, unknown>, historical = false): Record<string, unknown> {
+  if (input.msg === 'mail.list') {
+    const fields: Record<string, unknown> = {};
+    if (typeof input.stage === 'string' && ['session','cooldown','profile','list','thread','draft','complete'].includes(input.stage)) {
+      fields.stage = input.stage;
+    }
+    if (typeof input.reason === 'string' && ['ok','cancelled','rate-limit','quota','throttled','insufficient-scope','api-disabled',
+      'forbidden','credentials-expired','unavailable','not-found','rejected','too-large','invalid-response','permission',
+      'account_changed','not_connected','missing','incomplete_content','invalid_sender','stale_cursor','conflict','too_large'].includes(input.reason)) {
+      fields.reason = input.reason;
+    }
+    for (const key of ['durationMs','profileMs','listMs','rows','hydrated','reused','vanished']) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= (key.endsWith('Ms') ? 600_000 : 200)) {
+        fields[key] = value;
+      }
+    }
+    return fields;
+  }
   // Why Windows or Voice routing went the way it did (#2611): booleans, one closed source and a bounded count; never an id, text or tab.
   if (input.msg === 'windows.control_refused') {
     const fields: Record<string, unknown> = {};

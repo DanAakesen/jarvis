@@ -18,6 +18,21 @@ vi.mock('applicationinsights', () => ({
 }));
 
 describe('structured log export', () => {
+  it('exports only fixed Mail list stages, reasons and bounded counters to stdout, telemetry and historical logs', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({logLevel:'info'},sink,output);
+    const expected = {stage:'thread',reason:'rate-limit',rows:30,hydrated:4,vanished:1,reused:0,profileMs:100,listMs:100,durationMs:300};
+    const privateFields = {accountId:'private',query:'private',headers:'private',subject:'private',err:'private',threadId:'private'};
+    logger.info({...privateFields,...expected},'mail.list');
+    logger.info({...privateFields,stage:'private',reason:['quota','private'],rows:201,profileMs:-1,hydrated:0.5,listMs:600001},'mail.list');
+    expect(safeHistoricalLogFields({...expected,...privateFields,msg:'mail.list'})).toEqual(expected);
+    expect(JSON.parse(records[0]!)).toEqual({...expected,msg:'mail.list',service:'jarvis-backend',time:expect.any(Number),level:30});
+    expect(JSON.parse(records[1]!)).toEqual({msg:'mail.list',service:'jarvis-backend',time:expect.any(Number),level:30});
+    expect(sink.trackTrace.mock.calls[0]![0].properties).toEqual({service:'jarvis-backend',...expected});
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
+  });
   it('exports only allowlisted Watch transcription stages and timings', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
