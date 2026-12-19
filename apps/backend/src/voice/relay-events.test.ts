@@ -3636,6 +3636,152 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
         expect(writes.filter(w => w.role === 'jarvis').map(w => w.text)).toEqual(['Noon.']);
         expect(responseCreates(relay)).toHaveLength(2);
       });
+
+      describe('when the provider starts a response of its own around the relay\'s create', () => {
+        type Relay = Awaited<ReturnType<typeof startRelay>>;
+        const tagOf = (relay: Relay, index: number) =>
+          (responseCreates(relay)[index]!.response as { metadata: { jarvis_create: string } }).metadata.jarvis_create;
+        const createdFor = (relay: Relay, index: number, id: string) =>
+          relay.sendUpstream({ type: 'response.created', response: { id, metadata: { jarvis_create: tagOf(relay, index) } } });
+        const targetedCancels = (relay: Relay) =>
+          cancelsSent(relay).filter(e => typeof e.response_id === 'string');
+        const audioReply = (relay: Relay, id: string, transcript: string, tagIndex?: number) => {
+          if (tagIndex === undefined) relay.sendUpstream({ type: 'response.created', response: { id } });
+          else createdFor(relay, tagIndex, id);
+          relay.sendUpstream({ type: 'response.output_audio.delta', response_id: id, delta: Buffer.alloc(64, 3).toString('base64') });
+          relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: id, transcript });
+          relay.sendUpstream({ type: 'response.done', response: { id, status: 'completed' } });
+        };
+        // A typed turn whose tool batch completed: the resume create (index 1) is on the wire, its response not yet created.
+        const startWithResumeInFlight = async (
+          sessionId: string,
+          writes: Array<{ id: string; role: string; text: string; model: string | null }>,
+          logs?: string[],
+        ) => {
+          const relay = await startRelay(storeFor(sessionId, writes), {
+            async *stream() { yield 'Added.'; },
+          }, logs, { headers: windowsHeaders });
+          sendTyped(relay, inputTextId(), 'Add milk to my list');
+          await until(() => receipts(relay).length === 1, 'first receipt');
+          createdFor(relay, 0, 'resp_tool');
+          relay.sendUpstream(completedToolResponse('call_x', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_tool'));
+          await until(() => responseCreates(relay).length === 2, 'tool resume create sent');
+          return relay;
+        };
+
+        it('keeps the speech response that was created before an interrupted resume, cancelling only the resume by ID', async () => {
+          const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+          const relay = await startWithResumeInFlight('801', writes);
+          relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+          await speakTurn(relay, 'item_cut', 'No, add eggs');
+          // The provider's own response to the new speech is created first and carries no tag of ours.
+          relay.sendUpstream({ type: 'response.created', response: { id: 'resp_speech' } });
+          createdFor(relay, 1, 'resp_resume');
+          await until(() => targetedCancels(relay).length === 1, 'resume cancelled by id');
+          expect(targetedCancels(relay)[0]).toMatchObject({ type: 'response.cancel', response_id: 'resp_resume' });
+          expect(cancelsSent(relay)).toHaveLength(1);
+
+          relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_resume', delta: Buffer.alloc(64, 5).toString('base64') });
+          relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_resume', transcript: 'Stale milk answer' });
+          relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_speech', delta: Buffer.alloc(64, 3).toString('base64') });
+          relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_speech', transcript: 'Eggs added.' });
+          relay.sendUpstream({ type: 'response.done', response: { id: 'resp_speech', status: 'completed' } });
+          await until(() => writes.some(w => w.text === 'Eggs added.'), 'speech reply saved');
+          // Delayed and duplicate terminals of the cancelled resume change nothing.
+          relay.sendUpstream({ type: 'response.cancelled', response: { id: 'resp_resume' } });
+          relay.sendUpstream({ type: 'response.done', response: { id: 'resp_resume', status: 'cancelled' } });
+          relay.sendUpstream({ type: 'response.done', response: { id: 'resp_resume', status: 'cancelled' } });
+          await settle(liveSockets);
+          expect(responseCreates(relay)).toHaveLength(2);
+          expect(writes.filter(w => w.role === 'jarvis').map(w => w.text)).toEqual(['Eggs added.']);
+
+          await speakTurn(relay, 'item_next', 'And bread');
+          audioReply(relay, 'resp_bread', 'Bread noted.');
+          await until(() => writes.some(w => w.text === 'Bread noted.'), 'next spoken reply saved');
+          expect(writes.filter(w => w.role === 'dan').map(w => w.text)).toEqual(['Add milk to my list', 'No, add eggs', 'And bread']);
+          expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+        });
+
+        it('does not let a refused cancel of the orphan clear the speech response that is active', async () => {
+          const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+          const relay = await startWithResumeInFlight('802', writes);
+          relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+          await speakTurn(relay, 'item_cut', 'No, add eggs');
+          relay.sendUpstream({ type: 'response.created', response: { id: 'resp_speech' } });
+          createdFor(relay, 1, 'resp_resume');
+          await until(() => targetedCancels(relay).length === 1, 'resume cancelled by id');
+          relay.upstreamSockets[0]!.send(JSON.stringify({
+            type: 'error',
+            error: {
+              type: 'invalid_request_error', code: 'response_cancel_not_active', message: 'No active response',
+              event_id: targetedCancels(relay)[0]!.event_id,
+            },
+          }));
+          await settle(liveSockets);
+          expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+
+          // Speech is still the active response: Dan's typed Send cancels it, so the relay never forgot it.
+          sendTyped(relay, inputTextId(), 'Stop, add bread');
+          await until(() => cancelsSent(relay).length === 2, 'speech cancelled by the typed Send');
+          expect(cancelsSent(relay)[1]).toEqual({ type: 'response.cancel' });
+          expect(responseCreates(relay)).toHaveLength(2);
+        });
+
+        it('sends a resume the provider refused as a second response again once its own response ends, once', async () => {
+          const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+          const relay = await startWithResumeInFlight('803', writes);
+          relay.sendUpstream({ type: 'response.created', response: { id: 'resp_vad' } });
+          relay.upstreamSockets[0]!.send(JSON.stringify({
+            type: 'error',
+            error: {
+              type: 'invalid_request_error', code: 'conversation_already_has_active_response',
+              message: 'Active response in progress', event_id: tagOf(relay, 1),
+            },
+          }));
+          await settle(liveSockets);
+          expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+          expect(responseCreates(relay)).toHaveLength(2);
+          relay.sendUpstream({ type: 'response.done', response: { id: 'resp_vad', status: 'completed' } });
+          await until(() => responseCreates(relay).length === 3, 'resume sent again after the provider response ended');
+          expect(tagOf(relay, 2)).not.toBe(tagOf(relay, 1));
+          audioReply(relay, 'resp_resume', 'Milk added.', 2);
+          await until(() => writes.some(w => w.text === 'Milk added.'), 'resume reply saved');
+          expect(writes.filter(w => w.role === 'jarvis').map(w => w.text)).toEqual(['Milk added.']);
+          expect(cancelsSent(relay)).toHaveLength(0);
+        });
+
+        it('cancels a response created after the 10 second watchdog by ID, without binding it or holding back what follows', async () => {
+          const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+          const logs: string[] = [];
+          const relay = await startWithResumeInFlight('804', writes, logs);
+          clock.runTo(clock.now() + 10_100);
+          await settle(liveSockets);
+          expect(logs.join('\n')).toContain('voice.response_create_unanswered');
+
+          // Nothing is outstanding any more, so Dan's typed reply goes out at once.
+          sendTyped(relay, inputTextId(), 'Add eggs');
+          await until(() => responseCreates(relay).length === 3, 'typed create sent after the watchdog');
+          createdFor(relay, 1, 'resp_late');
+          await until(() => targetedCancels(relay).length === 1, 'late response cancelled by id');
+          expect(targetedCancels(relay)[0]).toMatchObject({ response_id: 'resp_late' });
+          relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_late', delta: Buffer.alloc(64, 5).toString('base64') });
+          relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_late', transcript: 'Late stale answer' });
+          relay.sendUpstream({ type: 'response.done', response: { id: 'resp_late', status: 'cancelled' } });
+          relay.sendUpstream({ type: 'response.done', response: { id: 'resp_late', status: 'cancelled' } });
+          await settle(liveSockets);
+          expect(responseCreates(relay)).toHaveLength(3);
+
+          audioReply(relay, 'resp_eggs', 'Eggs added.', 2);
+          await until(() => writes.some(w => w.text === 'Eggs added.'), 'typed reply saved');
+          expect(writes.filter(w => w.role === 'jarvis').map(w => w.text)).toEqual(['Eggs added.']);
+
+          relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+          await speakTurn(relay, 'item_after', 'And bread?');
+          audioReply(relay, 'resp_bread', 'Bread noted.');
+          await until(() => writes.some(w => w.text === 'Bread noted.'), 'spoken follow-up saved');
+          expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+        });
+      });
     });
 
     it('Home restricted frames never take a typed turn, even with an origin and a mail selection', async () => {

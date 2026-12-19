@@ -218,6 +218,46 @@ function safeFailure(error: unknown): string {
 const ERROR_TOKEN_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/u;
 const ERROR_PARAM_PATTERN = /^[A-Za-z0-9_.[\]-]{1,120}$/u;
 
+/** Metadata key on every response.create the relay sends; the provider echoes it on that response's response.created. */
+const CREATE_TAG_KEY = 'jarvis_create';
+const MAX_REMEMBERED_TOKENS = 32;
+
+interface CreateFlight {
+  token: string;
+  send: SendResponseCreate;
+  stale: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+  /** Clears the state armed for this create when it is abandoned without a response. */
+  onAbandon?: () => void;
+}
+
+type SendResponseCreate = (flight: CreateFlight) => boolean;
+
+function rememberToken(tokens: Set<string>, token: string): void {
+  if (tokens.size >= MAX_REMEMBERED_TOKENS) {
+    const oldest = tokens.values().next().value;
+    if (oldest) tokens.delete(oldest);
+  }
+  tokens.add(token);
+}
+
+/** The relay's create tag echoed on a response.created, if the provider returned one. */
+function createdTag(event: Record<string, unknown>): string | undefined {
+  const response = event.response;
+  if (typeof response !== 'object' || response === null || Array.isArray(response)) return undefined;
+  const metadata = (response as Record<string, unknown>).metadata;
+  if (typeof metadata !== 'object' || metadata === null || Array.isArray(metadata)) return undefined;
+  const tag = (metadata as Record<string, unknown>)[CREATE_TAG_KEY];
+  return typeof tag === 'string' && tag.length > 0 && tag.length <= 128 ? tag : undefined;
+}
+
+/** The ID of the client event an upstream error answers, if the provider returned one. */
+function upstreamErrorEventId(event: Record<string, unknown>): string | undefined {
+  const body = typeof event.error === 'object' && event.error !== null && !Array.isArray(event.error)
+    ? event.error as Record<string, unknown> : event;
+  return typeof body.event_id === 'string' && body.event_id.length <= 128 ? body.event_id : undefined;
+}
+
 /** The upstream error's type, code and param as short tokens; its message can echo Dan's words and is never logged. */
 function upstreamErrorFields(event: Record<string, unknown>): Record<string, string> {
   const body = typeof event.error === 'object' && event.error !== null && !Array.isArray(event.error)
@@ -456,9 +496,17 @@ function registerVoiceRoute(
     let pendingToolResumeOwner: InputGroup | undefined;
     let pendingToolResumeEpoch: number | undefined;
     // A send returns false when it decided not to (or could not) put a response.create on the wire.
-    const pendingResponseCreates: Array<() => boolean> = [];
+    const pendingResponseCreates: SendResponseCreate[] = [];
     // The one response.create sent whose response.created has not arrived yet; `stale` once Dan interrupted meanwhile.
-    let createInFlight: { stale: boolean; timer?: ReturnType<typeof setTimeout> } | undefined;
+    let createInFlight: CreateFlight | undefined;
+    // Tags of creates given up on (watchdog expiry): a response created for one later is an orphan to cancel.
+    const abandonedCreateTokens = new Set<string>();
+    // True once the provider has echoed a create's metadata tag; an untagged response.created is then provider-initiated.
+    let createTagEchoed = false;
+    let createTagMissingLogged = false;
+    // Targeted cancels sent for orphan responses, so their not-active errors never clear the active response.
+    const orphanCancelEventIds = new Set<string>();
+    const retriedResponseCreates = new WeakSet<SendResponseCreate>();
     let pendingAnnouncementSource: 'greeting' | 'status' | null = null;
     let pendingAnnouncementTimer: ReturnType<typeof setTimeout> | undefined;
     let openedOutputGroups = 0;
@@ -837,10 +885,10 @@ function registerVoiceRoute(
 
     // At most one response.create is outstanding: the provider rejects a second one, and a response created for an
     // earlier create must never be bound to a later one.
-    const dispatchResponseCreate = (send: () => boolean): void => {
-      const flight: { stale: boolean; timer?: ReturnType<typeof setTimeout> } = { stale: false };
+    const dispatchResponseCreate = (send: SendResponseCreate): void => {
+      const flight: CreateFlight = { token: `jv_${randomUUID().replaceAll('-', '')}`, send, stale: false };
       createInFlight = flight;
-      if (!send()) {
+      if (!send(flight)) {
         if (createInFlight === flight) createInFlight = undefined;
         return;
       }
@@ -848,13 +896,33 @@ function registerVoiceRoute(
       flight.timer = clock.setTimeout(() => {
         if (createInFlight !== flight) return;
         createInFlight = undefined;
+        rememberToken(abandonedCreateTokens, flight.token);
+        flight.onAbandon?.();
         log.warn({ channel: 'voice', language }, 'voice.response_create_unanswered');
         flushNextResponseCreate();
       }, VOICE_REPLY_WAIT_MS);
       flight.timer.unref();
     };
 
-    const enqueueResponseCreate = (send: () => boolean): void => {
+    /** Tags the create so its response.created can be told apart from a response the provider started itself. */
+    const tagResponseCreate = (event: Record<string, unknown>, flight: CreateFlight): Record<string, unknown> => {
+      const response = typeof event.response === 'object' && event.response !== null && !Array.isArray(event.response)
+        ? event.response as Record<string, unknown> : {};
+      return {
+        ...event,
+        event_id: flight.token,
+        response: { ...response, metadata: { [CREATE_TAG_KEY]: flight.token } },
+      };
+    };
+
+    /** Cancels one named response, so an orphan never takes down the response Dan is hearing. */
+    const cancelResponseById = (responseId: string): void => {
+      const eventId = `jv_${randomUUID().replaceAll('-', '')}`;
+      rememberToken(orphanCancelEventIds, eventId);
+      sendUpstream({ type: 'response.cancel', response_id: responseId, event_id: eventId });
+    };
+
+    const enqueueResponseCreate = (send: SendResponseCreate): void => {
       if (controller.signal.aborted || !termination.isActive || !providerReady) return;
       if (!activeResponseId && !createInFlight) {
         dispatchResponseCreate(send);
@@ -1085,8 +1153,8 @@ function registerVoiceRoute(
     const sendAnnouncement = (text: string, source: 'greeting' | 'status', brief?: SpokenGreetingBrief): boolean => {
       if (!providerReady || controller.signal.aborted || !termination.isActive || !text.trim()) return false;
       armPendingAnnouncementWait(source);
-      enqueueResponseCreate(() => {
-        if (!sendUpstream(buildSpokenAnnouncementEvent(text, brief))) return false;
+      enqueueResponseCreate((flight) => {
+        if (!sendUpstream(tagResponseCreate(buildSpokenAnnouncementEvent(text, brief), flight))) return false;
         refreshActivity('announcement_sent');
         return true;
       });
@@ -1814,7 +1882,7 @@ function registerVoiceRoute(
       // The item joins the conversation now so a later spoken turn is aware of it even if the reply is superseded;
       // the response waits for any cancelled response to finish.
       if (!sendUpstream(itemCreate!)) return;
-      enqueueResponseCreate(() => sendUpstream(responseCreate!));
+      enqueueResponseCreate((flight) => sendUpstream(tagResponseCreate(responseCreate!, flight)));
       log.info({ outcome: 'accepted', textLength: text.length, channel: 'voice', language }, 'voice.typed_input');
       persistOwnerGroup(group, 'typed_input').then((message) => {
         typedTurns.get(clientMessageId)!.messageId = message.id;
@@ -1874,21 +1942,24 @@ function registerVoiceRoute(
       if (controller.signal.aborted || !termination.isActive || !providerReady || batch.epoch !== bargeInEpoch) {
         return;
       }
-      enqueueResponseCreate(() => {
+      enqueueResponseCreate((flight) => {
         if (batch.epoch !== bargeInEpoch) return false;
         // Armed when the create goes out, so an earlier in-flight create cannot claim this resume's owner.
-        pendingToolResponseCallId = primaryCallId;
-        pendingToolResumeOwner = batch.owner;
-        pendingToolResumeEpoch = batch.epoch;
-        const sent = sendUpstream({
-          type: 'response.create',
-          response: { output_modalities: ['audio'] },
-        });
-        if (!sent) {
+        const clearResume = () => {
+          if (pendingToolResponseCallId !== primaryCallId) return;
           pendingToolResponseCallId = null;
           pendingToolResumeOwner = undefined;
           pendingToolResumeEpoch = undefined;
-        }
+        };
+        pendingToolResponseCallId = primaryCallId;
+        pendingToolResumeOwner = batch.owner;
+        pendingToolResumeEpoch = batch.epoch;
+        flight.onAbandon = clearResume;
+        const sent = sendUpstream(tagResponseCreate({
+          type: 'response.create',
+          response: { output_modalities: ['audio'] },
+        }, flight));
+        if (!sent) clearResume();
         return sent;
       });
     };
@@ -2528,20 +2599,63 @@ function registerVoiceRoute(
 
       if (type === 'response.created') {
         const responseId = extractResponseId(event) ?? `resp_${randomUUID().replaceAll('-', '')}`;
-        activeResponseId = responseId;
-        responseCancelSentForId = undefined;
-        const createdFor = createInFlight;
-        createInFlight = undefined;
-        if (createdFor?.timer) clock.clearTimeout(createdFor.timer);
-        if (createdFor?.stale && !responseBindings.has(responseId)) {
-          // Dan interrupted after this response.create was sent: it answers nobody, so it binds to no owner or tool resume.
+        const tag = createdTag(event);
+        const flight = createInFlight;
+        const ownFlight = tag !== undefined && flight !== undefined && tag === flight.token;
+        if (tag !== undefined) {
+          createTagEchoed = true;
+        } else if (flight && !createTagEchoed && !createTagMissingLogged) {
+          // Until a tag has been echoed once, an untagged response.created cannot be told from the create's own.
+          createTagMissingLogged = true;
+          log.warn({ channel: 'voice', language }, 'voice.response_metadata_not_echoed');
+        }
+        if (tag !== undefined && !ownFlight) {
+          // A create the relay gave up on (or no longer knows) answered late: it answers nobody and must not touch
+          // the response now active or the creates still to come.
           markResponseCancelled(responseId);
-          responseCancelSentForId = responseId;
-          sendUpstream({ type: 'response.cancel' });
+          if (!activeResponseId) {
+            activeResponseId = responseId;
+            responseCancelSentForId = responseId;
+          }
+          cancelResponseById(responseId);
           return;
         }
+        // With echo proven, a response without our tag was started by the provider (speech) and owns no create.
+        const providerInitiated = tag === undefined && createTagEchoed;
+        if (!providerInitiated) {
+          createInFlight = undefined;
+          if (flight?.timer) clock.clearTimeout(flight.timer);
+        }
+        const speechActive = activeResponseId !== undefined && activeResponseId !== responseId &&
+          responseCancelSentForId !== activeResponseId;
+        if (ownFlight && speechActive && !flight.stale && !responseBindings.has(responseId)) {
+          // The provider started a response of its own before ours: ours is cancelled by ID so it cannot take down
+          // the speech, and goes again once that response is over.
+          markResponseCancelled(responseId);
+          cancelResponseById(responseId);
+          flight.onAbandon?.();
+          if (!retriedResponseCreates.has(flight.send)) {
+            retriedResponseCreates.add(flight.send);
+            pendingResponseCreates.unshift(flight.send);
+          }
+          return;
+        }
+        if (flight?.stale && !providerInitiated && !responseBindings.has(responseId)) {
+          // Dan interrupted after this response.create was sent: it answers nobody, so it binds to no owner or tool resume.
+          markResponseCancelled(responseId);
+          if (speechActive) {
+            cancelResponseById(responseId);
+          } else {
+            activeResponseId = responseId;
+            responseCancelSentForId = responseId;
+            sendUpstream({ type: 'response.cancel' });
+          }
+          return;
+        }
+        activeResponseId = responseId;
+        responseCancelSentForId = undefined;
         if (!responseBindings.has(responseId)) {
-          if (pendingToolResumeOwner) {
+          if (!providerInitiated && pendingToolResumeOwner) {
             const resumeOwner = pendingToolResumeOwner;
             const resumeEpoch = pendingToolResumeEpoch ?? bargeInEpoch;
             pendingToolResumeOwner = undefined;
@@ -2553,7 +2667,7 @@ function registerVoiceRoute(
               kind: 'tool_resume',
               cancelled: resumeEpoch !== bargeInEpoch,
             });
-          } else if (pendingAnnouncementSource !== null) {
+          } else if (!providerInitiated && pendingAnnouncementSource !== null) {
             if (unansweredInputQueue.length > 0) {
               // An owner turn is waiting while this response binds as a spoken announcement: its tool calls would be dropped.
               log.warn({
@@ -2737,10 +2851,36 @@ function registerVoiceRoute(
 
       if (type === 'error') {
         const fields = upstreamErrorFields(event);
+        const errorEventId = upstreamErrorEventId(event);
         if (fields.errorCode === 'response_cancel_not_active') {
+          // An orphan's cancel can find nothing to cancel: that says nothing about the response now active.
+          const orphanCancel = errorEventId !== undefined
+            ? orphanCancelEventIds.delete(errorEventId)
+            : orphanCancelEventIds.size > 0 && orphanCancelEventIds.delete(orphanCancelEventIds.values().next().value!);
+          if (orphanCancel) return;
           activeResponseId = undefined;
           responseCancelSentForId = undefined;
           flushNextResponseCreate();
+          return;
+        }
+        const rejectedFlight = createInFlight;
+        if (
+          fields.errorCode === 'conversation_already_has_active_response' &&
+          rejectedFlight &&
+          (errorEventId === undefined || errorEventId === rejectedFlight.token)
+        ) {
+          // The provider started a response of its own before this create arrived and refused it: drop the create's
+          // claim and send it again once that response is over, once.
+          createInFlight = undefined;
+          if (rejectedFlight.timer) clock.clearTimeout(rejectedFlight.timer);
+          rejectedFlight.onAbandon?.();
+          if (!rejectedFlight.stale && !retriedResponseCreates.has(rejectedFlight.send)) {
+            retriedResponseCreates.add(rejectedFlight.send);
+            pendingResponseCreates.unshift(rejectedFlight.send);
+          } else if (!rejectedFlight.stale) {
+            log.warn({ failure: 'provider_error', ...fields, language }, 'voice.upstream_event_error');
+          }
+          // The response that made the provider refuse is ending or ending soon; its terminal event flushes the queue.
           return;
         }
         log.warn({ failure: 'provider_error', ...fields, language }, 'voice.upstream_event_error');
