@@ -76,6 +76,40 @@ function overlapsMail(copy: string, source: string) {
   }
   return false;
 }
+
+function containsIdentifier(text: string, normalized: string, id: string) {
+  const token = normalizeEvidence(id);
+  if (!token) return false;
+  if ((' ' + normalized + ' ').includes(' ' + token + ' ')) return true;
+  // Provider identifiers can be quoted without their namespace, including mixed-case Gmail IDs.
+  const opaque = id.slice(id.lastIndexOf(':') + 1);
+  return opaque.length >= 8 && (/^gmail-(?:message|thread):/iu.test(id) || /\d/u.test(opaque)) &&
+    text.toLowerCase().includes(opaque.toLowerCase());
+}
+
+// Scheduled mail and coming-up previews are JSON even when no mail receipt fits the compact situation.
+// Match the quoted fields independently of surrounding punctuation, adjacent records and unrelated wake instructions.
+function wakeCorrespondence(wake: string) {
+  const passages: string[] = [];
+  const identifiers: string[] = [];
+  for (const line of wake.split('\n')) {
+    if (/^(?:Mail:|Subject:|From |Inbox )| \| mail:/iu.test(line)) passages.push(normalizeEvidence(line));
+    for (const match of line.matchAll(/"(subject|snippet|messageId|threadId)"\s*:\s*("(?:[^"\\]|\\.)*")/gu)) {
+      let value: string;
+      try { value = JSON.parse(match[2]!) as string; } catch { continue; }
+      if (match[1] === 'subject' || match[1] === 'snippet') passages.push(normalizeEvidence(value));
+      else identifiers.push(value);
+    }
+  }
+  return (headline: string, body: string) => {
+    const text = headline + ' ' + body;
+    const copy = normalizeEvidence(text);
+    return identifiers.some(id => containsIdentifier(text, copy, id)) ||
+      [normalizeEvidence(headline), normalizeEvidence(body), copy].some(part =>
+        passages.some(passage => overlapsMail(part, passage)));
+  };
+}
+
 function material(state: NonNullable<PiSituationView['state']>, id: string, hash: string) {
   const facts = state.facts.filter(f => f.refIds.includes(id)).map(f => [f.id, f.text]);
   const followUps = state.followUps.filter(f => f.refIds.includes(id));
@@ -103,11 +137,9 @@ function stampsFor(view: PiSituationView, settings: ProactiveSettings, entry: Om
     ...state.refs.flatMap(r => [r.id, r.identity, r.materialHash]),
     ...state.facts.map(f => f.id), ...state.followUps.map(f => f.id),
   ];
-  if (identifiers.some(id => id && (text.includes(id) || (' ' + normalized + ' ').includes(' ' + normalizeEvidence(id) + ' ')))) return;
+  if (identifiers.some(id => id && containsIdentifier(text, normalized, id))) return;
   // A copied subject remains private even if the draft cites a different source.
-  for (const policy of view.evidence?.values() ?? []) {
-    if (policy.subject && copiesSubject(normalized, policy.subject)) return;
-  }
+  if (view.evidence && copiesSubject(normalized, view.evidence.values())) return;
   const opposite = settings.suggestionScope === 'all' ? undefined : settings.suggestionScope === 'personal' ? 'work' : 'personal';
   if (opposite && suggestionScopeWord(text, opposite)) return;
   const sources = refIds.map(id => state.refs.find(r => r.id === id)?.source);
@@ -210,7 +242,7 @@ export function createHomeBriefing(options: Options) {
     const preference = await options.preference();
     signal.throwIfAborted();
     const prior = snap.entries.map(({ item, refIds }) => [refIds[0], item.headline, item.feedback]);
-    const wake = view.state?.refs.some(r => r.source === 'mail') ? normalizeEvidence(wakeText) : '';
+    const copiesWakeMail = wakeCorrespondence(wakeText);
     let staged: Entry[] | undefined;
     return {
       prompt: JSON.stringify({ style: hasCredentialMarker(preference) ? '' : preference.slice(0, 300), prior }),
@@ -222,7 +254,7 @@ export function createHomeBriefing(options: Options) {
           const item = homeBriefingItemSchema.safeParse({ ...copy, id: randomUUID(), revision: randomUUID(), feedback: null });
           if (!item.success) return false;
           // Catch pasted correspondence in the supplied wake without reading or retaining another copy of a mailbox.
-          if (wake && [copy.headline, copy.body].some(line => overlapsMail(normalizeEvidence(line), wake))) return false;
+          if (copiesWakeMail(copy.headline, copy.body)) return false;
           const data = { item: item.data, refIds, category, scope };
           const stamps = stampsFor(view, settings, data, at.getTime());
           if (!stamps || suppressed(state, { ...data, stamps }) ||

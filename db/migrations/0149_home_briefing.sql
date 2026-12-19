@@ -5,4 +5,4 @@ CREATE TABLE dbo.home_briefing (
 );
 ALTER TABLE dbo.pi_situation_ref_authority ADD
   evidence_scope varchar(8) NULL,
-  mail_subject_fingerprint varchar(70) NULL;
+  mail_subject_fingerprint varchar(1024) NULL;

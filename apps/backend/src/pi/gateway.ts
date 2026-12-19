@@ -1370,9 +1370,17 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     eventId: string,
     pricingModel: string | null,
     costVerified: boolean,
+    afterLedger?: () => void,
   ): Promise<void> {
     const signal = AbortSignal.timeout(10_000);
-    await options.store.recordTurn(turn, signal).catch(() => log('pi.turn_record_failed', { kind: turn.kind }));
+    try {
+      await untilAborted(() => options.store.recordTurn(turn, signal), signal);
+    } catch {
+      log('pi.turn_record_failed', { kind: turn.kind });
+    } finally {
+      // The next owner turn checks this ledger. Usage export and scratch cleanup do not own the lock.
+      afterLedger?.();
+    }
     if (usage && (usage.inputTokens > 0 || usage.outputTokens > 0)) {
       await options.recordUsage?.({
         model: pricingModel ?? turn.model,
@@ -1786,8 +1794,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         }
         options.registry.close(grant.turn);
       }
-      releaseTurn();
-      if (scratch) await cleanupScratchConversation(scratch, 'briefing');
+      let cleanup: Promise<void> | undefined;
       const totalMs = Math.round(performance.now() - started);
       // A turn that ended before the provider reported usage still spent money once the model had started. Charge a
       // conservative estimate (the measured fixed prompt plus what streamed) so the monthly stop cannot be dodged.
@@ -1818,8 +1825,11 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
               : grant.actions.count > 0 ? 'action' : 'silence'
             : 'failed',
         } : {}),
-      }, billed, `pi:${input.messageId}:${now().getTime()}`, turnSelection.underlyingModel, costVerified);
-      await failedActivation;
+      }, billed, `pi:${input.messageId}:${now().getTime()}`, turnSelection.underlyingModel, costVerified, () => {
+        releaseTurn();
+        if (scratch) cleanup = cleanupScratchConversation(scratch, 'briefing');
+      });
+      await Promise.all([failedActivation, cleanup]);
       const azureCalls = { attempts: grant?.azure.attempts ?? 0, ok: 0, refused: grant?.azure.undiscoveredRefusals ?? 0, error: 0 };
       for (const result of grant?.results ?? []) {
         if (result.tool.startsWith(azureToolPrefix)) azureCalls[result.outcome] += 1;
@@ -1967,6 +1977,13 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const verifiedCost = billed ? verifiedPiCostDkk(billed, turnSelection.underlyingModel) : 0;
     const costVerified = verifiedCost !== null;
     const costDkk = verifiedCost ?? 0;
+    if (assessment && grant && outcome === 'ok' && !signal.aborted) {
+      const publication = assessment;
+      const writeSignal = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
+      const result = await untilAborted(() => publication.publish(writeSignal), writeSignal).catch(() => 'unavailable');
+      if (result === 'published') grant.actions.count += 1;
+      log('pi.home_briefing', { activationId: input.runId, outcome: result });
+    }
     if (!rehearsal) await record({
       kind: 'brain', messageId: null, model: turnSelection.model, inputTokens: billed?.inputTokens ?? 0, cachedTokens: billed?.cachedTokens ?? 0,
       outputTokens: billed?.outputTokens ?? 0, costDkk, costStatus: costVerified ? 'verified' : 'unverified', firstTextMs, totalMs, outcome,
@@ -1986,12 +2003,6 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
           : 'failed',
       } : {}),
     }, billed, `pi:brain:${input.runId}`, turnSelection.underlyingModel, costVerified);
-    if (assessment && outcome === 'ok' && !signal.aborted) {
-      const publication = assessment;
-      const writeSignal = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
-      const result = await untilAborted(() => publication.publish(writeSignal), writeSignal).catch(() => 'unavailable');
-      log('pi.home_briefing', { activationId: input.runId, outcome: result });
-    }
     const fields = {
       configuredModel: turnSelection.model, configuredEffort: turnSelection.effort,
       stage: trace.stage, round: trace.round, attempt: trace.attempt, headersReceived: trace.headersReceived,

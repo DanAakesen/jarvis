@@ -2,6 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
+import { readMailSinceLook } from '../pi/brain/coming-up.js';
+import { createMailSource } from '../proactive/sources/mail.js';
+import type { GoogleApiClient } from '../google/api-client.js';
 import { createMemoryProactiveStore } from '../proactive/store.js';
 import { createMemoryPiSituationStore, createPiSituationService } from '../pi/situation.js';
 import { registerBriefingRoutes } from './briefing-routes.js';
@@ -122,6 +125,67 @@ it('rejects normalized wrapped mail subjects, copied spans, source identifiers a
   const wake = (await service.prepare(view, false, signal, 'Mail: From Fixture | ' + subject + ' — other details'))!;
   expect(wake.stage({ items: [{ ...draft, body: 'Notice your MEDICAL appointment at NORTH this week.' }] })).toBe(false);
   expect(wake.stage({ items: [draft] })).toBe(true);
+});
+
+it.each(['scheduled', 'calendar', 'mixed', 'mail'])('protects structured mail even with delimiters and %s evidence', async mode => {
+  const { situation, service, item, proactive, set, observe } = await fixture();
+  const now = new Date('2026-07-14T05:32:00Z');
+  set(now.toISOString());
+  const id = '85c240fa6453b962';
+  const subject = 'Confirmation | "North" ] Clinic | your medical appointment is on Thursday';
+  const google: GoogleApiClient = {
+    async request(_api, path) {
+      if (path.startsWith('/users/me/messages?')) return { messages: [{ id }] };
+      return { id, internalDate: String(now.getTime()), payload: { headers: [
+        { name: 'From', value: 'Scheduling | Clinic <desk@example.invalid>' },
+        { name: 'Subject', value: subject }, { name: 'Date', value: now.toUTCString() },
+      ] } };
+    },
+  };
+  if (mode === 'scheduled') await observe('');
+  else {
+    const read = await createMailSource(google).read({ now, settings: await proactive.settings.read(), signal });
+    expect(read.facts[0]?.text).toContain('Scheduling | Clinic | ' + subject);
+    await situation.observe('mail', read, signal);
+  }
+  const observedAt = now.toISOString();
+  await situation.observe('calendar', { source: 'calendar', state: 'ok', reason: null, observedAt,
+    facts: [{ ref: 'event:opening-42', kind: 'event', text: 'Walk at the park', label: 'Walk', observedAt }] }, signal);
+  const view = await situation.read(signal);
+  const mail = view.state!.refs.find(r => r.source === 'mail');
+  const event = view.state!.refs.find(r => r.source === 'calendar')!;
+  expect(!!mail).toBe(mode !== 'scheduled');
+  const refIds = mode === 'mixed' ? [event.id, mail!.id] : mode === 'mail' ? [mail!.id] : [event.id];
+  const draft = { ...item, refIds };
+  const data = mode === 'scheduled' ? await readMailSinceLook(google, now, signal) : '';
+  const safe = 'The trail stretches north from the park this Thursday.';
+  const wake = (await service.prepare(view, false, signal, data + '\nCalendar for Thursday: ' + safe))!;
+  for (const body of [subject, 'See | ' + subject + ' | Confirm?', 'Try YOUR medical appointment is on Thursday again.']) {
+    expect(wake.stage({ items: [{ ...draft, body }] }), body).toBe(false);
+  }
+  expect(wake.stage({ items: [{ ...draft, headline: subject, highlights: ['North'] }] })).toBe(false);
+  if (mail) {
+    for (const value of [id, id.toUpperCase(), mail.identity, mail.id.split(':')[1]!]) {
+      expect(wake.stage({ items: [{ ...draft, body: 'Do you recognize ' + value + '?' }] }), value).toBe(false);
+    }
+  }
+  expect(wake.stage({ items: [{ ...draft, body: safe }] })).toBe(true);
+  expect(await wake.publish(signal)).toBe('published');
+  expect((await service.read(signal)).items[0]?.body).toBe(safe);
+});
+
+it('guards mail preview snippets, event IDs and short subjects independently of the cited evidence', async () => {
+  const { situation, service, item } = await fixture();
+  const snippet = 'Your laboratory results have arrived at the medical center.';
+  const data = 'Coming up in mail: ' + JSON.stringify([{ subject: 'Test | booking', snippet, threadId: '4ed6cba556571084' }]) +
+    '\n- event | mail:message.new | observed now | From Fixture | Subject: Some complete detailed provider update' +
+    ' detail=' + JSON.stringify({ messageId: '4ed6cba556571085' });
+  const assessment = (await service.prepare(await situation.read(signal), false, signal, data))!;
+  for (const body of ['See Test | booking next week.', 'Your laboratory results have arrived here.', 'Some complete detailed provider update',
+    'Look at 4ed6cba556571084', 'Look at 4ed6cba556571085']) {
+    expect(assessment.stage({ items: [{ ...item, body }] }), body).toBe(false);
+  }
+  expect(assessment.stage({ items: [{ ...item, body: 'Your booking could fit a different route.' }] })).toBe(true);
 });
 
 it.each(['explicit', 'inferred'] as const)('uses %s work evidence even when PI declares neutral copy personal', async source => {

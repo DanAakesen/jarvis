@@ -104,12 +104,12 @@ function setupWith(options: {
   });
   apps.push(app);
   let id = 0;
-  async function tool(name: string, args: Record<string, unknown>) {
+  async function tool(name: string, args: Record<string, unknown>, callId?: string) {
     id += 1;
     const response = await app.inject({
       method: 'POST', url: '/pi/mcp', remoteAddress: '10.0.0.9',
       headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18', authorization: bearer(`jp.${secret}`) },
-      payload: { jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } },
+      payload: { jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args, ...(callId ? { _meta: { call_id: callId } } : {}) } },
     });
     const line = response.body.split('\n').find((candidate) => candidate.startsWith('data:'))!;
     const text = JSON.parse(line.slice(5)).result.content[0].text as string;
@@ -168,7 +168,10 @@ function setupWith(options: {
 }
 
 describe('a brain wake over the Jarvis MCP server', () => {
-  it('publishes a verified Home item only from an admitted scratch conversation through the real MCP door', async () => {
+  it.each([
+    ['published', false, 1], ['superseded', false, 0], ['unavailable', false, 0],
+    ['published', true, 2], ['superseded', true, 1],
+  ] as const)('counts only committed Home changes through the MCP door (%s, other action %s)', async (result, note, actionCount) => {
     const { registry, tool, proactive, pushes } = setup();
     const owner = config.auth.ownerObjectId;
     const now = () => new Date('2026-07-14T05:30:00Z');
@@ -178,16 +181,22 @@ describe('a brain wake over the Jarvis MCP server', () => {
       facts: [{ ref: 'event:opening-42', label: 'Trail', kind: 'event', text: 'Trail opening', observedAt }] }, live());
     const ref = (await situation.read(live())).state!.refs[0]!;
     let row: Awaited<ReturnType<BriefingStore['read']>> = null;
+    const store = createMemoryPiStore(now);
+    const save = vi.fn(async (_: string | null, state: NonNullable<typeof row>['state']) => {
+      if (result === 'unavailable') throw new Error('fixture write failed');
+      row = { state, revision: 'r' };
+      return true;
+    });
     const briefing = createHomeBriefing({ situation, now, settings: () => proactive.settings.read(),
       preference: async () => 'Brief sentences', budget: async () => 'ok',
-      store: { read: async () => row, save: async (_, state) => { row = { state, revision: 'r' }; return true; } } });
+      store: { read: async () => row, save } });
     const recordUsage = vi.fn(async () => {});
     const logs: unknown[] = [];
     const stage = vi.fn();
     const gateway = createPiGateway({
       owner, now, registry, activations: createPiActivationService({ registry, situation }),
       projectEndpoint: 'https://fixture.invalid', agentName: 'fixture', monthlyCapDkk: 20,
-      store: createMemoryPiStore(now), context: async () => 'Soul', timeZone: 'Europe/Copenhagen',
+      store, context: async () => 'Soul', timeZone: 'Europe/Copenhagen',
       getToken: async () => 'fixture', recordUsage, log: (event, fields) => logs.push([event, fields]),
       fetcher: async (url, init) => {
         if (init?.method === 'DELETE') return new Response(null, { status: 204 });
@@ -200,12 +209,22 @@ describe('a brain wake over the Jarvis MCP server', () => {
           expect(prompt).toContain(ref.id);
           const name = 'stage_home_briefing';
           await tool('find_tools', { turn, query: name });
-          const answer = await tool('call_tool', { turn, name, arguments: { items: [{
+          const args = { turn, name, arguments: { items: [{
             refIds: [ref.id], category: 'suggestion', scope: 'personal', headline: 'A new trail opens',
             body: 'Private fixture suggestion.', highlights: ['trail'], expiresAt: '2026-07-14T12:00:00Z',
-          }] } });
+          }] } };
+          const answer = await tool('call_tool', args, 'stage-1');
           stage(answer.outcome);
+          expect(await tool('call_tool', args, 'stage-1')).toMatchObject({ outcome: 'ok', duplicate: true });
+          expect(registry.resolve(turn)!.actions.count).toBe(0);
           expect(await briefing.read(live())).toMatchObject({ state: 'empty' });
+          if (note) {
+            await tool('find_tools', { turn, query: 'pi_note' });
+            const write = { turn, name: 'pi_note', arguments: { name: 'Observation', text: 'Synthetic note.' } };
+            expect(await tool('call_tool', write, 'note-1')).toMatchObject({ outcome: 'ok' });
+            expect(await tool('call_tool', write, 'note-1')).toMatchObject({ outcome: 'ok', duplicate: true });
+          }
+          if (result === 'superseded') await proactive.settings.patch({ paused: true });
         } else expect(prompt).not.toContain('stage_home_briefing');
         const done = { type: 'response.completed', response: { status: 'completed',
           usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens: 20 } } };
@@ -218,7 +237,12 @@ describe('a brain wake over the Jarvis MCP server', () => {
     expect(row).toBeNull();
     expect((await gateway.runBrain({ ...input, runId: crypto.randomUUID() }, live())).ok).toBe(true);
     expect(stage).toHaveBeenCalledWith('ok');
-    expect((await briefing.read(live())).items).toMatchObject([{ body: 'Private fixture suggestion.' }]);
+    expect(save).toHaveBeenCalledTimes(result === 'superseded' ? 0 : 1);
+    expect(store.turns).toMatchObject([{ actionCount, activationResult: actionCount ? 'action' : 'silence' }]);
+    expect(logs).toContainEqual(['pi.brain_run', expect.objectContaining({ actionCount })]);
+    expect(logs).toContainEqual(['pi.home_briefing', expect.objectContaining({ outcome: result })]);
+    if (result === 'published') expect((await briefing.read(live())).items).toMatchObject([{ body: 'Private fixture suggestion.' }]);
+    else expect(row).toBeNull();
     expect(pushes).toEqual([]);
     expect(recordUsage).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(logs)).not.toContain('Private fixture');

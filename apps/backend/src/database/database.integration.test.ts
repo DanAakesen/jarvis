@@ -1368,7 +1368,7 @@ describe('real SQL Server migration contract', () => {
           facts: [{ ref: 'gmail-message:fixture', kind: 'mail', label: 'Mail', text: 'From Fixture | A client invoice for May', observedAt }],
         }, signal);
         const evidence = await evidenceService().read(signal);
-        expect([...evidence.evidence!.values()]).toEqual([{ scope: 'work', subject: expect.stringMatching(/^\d+:[a-f0-9]{64}$/u) }]);
+        expect([...evidence.evidence!.values()]).toEqual([{ scope: 'work', subject: expect.stringMatching(/^20:[a-f0-9]{16}(?:,[a-f0-9]{16})*$/u) }]);
         expect(JSON.stringify(evidence.state)).not.toContain('A client invoice for May');
         // The observation commits an outbox row even when there are no follow-up actions.
         await expect(createProactiveEventStore(pool, evidenceOwner).reconcileSituationOutbox(at, signal))

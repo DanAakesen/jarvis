@@ -126,7 +126,7 @@ describe('Home selection isolation', () => {
 
   it.each(['origin', 'permission'] as const)('checks %s again after acquiring the response token', async invalid => {
     let count = 0;
-    const { gateway, calls, registry } = setup([], { getToken: async () => { count++; return 'token'; } });
+    const { gateway, calls, registry, store, usage, run } = setup([ok], { getToken: async () => { count++; return 'token'; } });
     const reject = vi.fn();
     const homeBriefing = briefingTurn(ref, {
       resolve: async () => count >= 2 && invalid === 'permission' ? 'stale' : item,
@@ -136,6 +136,87 @@ describe('Home selection isolation', () => {
     expect(calls.map(c => c.method)).toEqual(['POST', 'DELETE']);
     expect(reject).toHaveBeenCalledOnce();
     expect(registry.size).toBe(0);
+    expect(store.turns).toMatchObject([{ costDkk: 0, inputTokens: 0, outputTokens: 0 }]);
+    expect(usage).toEqual([]);
+    await expect(run('Next')).resolves.toEqual(['Published reply']);
+  });
+
+  it('rechecks dismissal after a 429 without charging for an unsent retry', async () => {
+    let dismissed = false;
+    const { gateway, registry, calls, store, run, usage } = setup([
+      () => { dismissed = true; return new Response(null, { status: 429 }); }, ok,
+    ]);
+    const homeBriefing = briefingTurn(ref, { resolve: async () => dismissed ? 'stale' : item }, () => true);
+    await expect(gateway.stream({ messageId: '2', sessionId: '2', text: 'Explain', homeBriefing }, '', signal).next())
+      .rejects.toThrow('stale_briefing');
+    expect(calls.filter(c => c.url.includes('/responses'))).toHaveLength(1);
+    expect(calls.filter(c => c.method === 'DELETE')).toHaveLength(1);
+    expect(registry.size).toBe(0);
+    expect(store.turns).toMatchObject([{ costDkk: 0, inputTokens: 0, outputTokens: 0 }]);
+    expect(usage).toEqual([]);
+    await expect(run('Next')).resolves.toEqual(['Published reply']);
+  });
+
+  it('settles selected spend under the owner lock and allows budget checks during bounded cleanup', async () => {
+    vi.useFakeTimers();
+    try {
+      const { gateway, store, run, calls, usage, setCleanup } = setup([() => sse(delta('Done'), completed(10000, 0, 100))]);
+      await store.recordTurn({ kind: 'chat', messageId: null, model: 'm', inputTokens: 1, cachedTokens: 0,
+        outputTokens: 1, costDkk: 0.999, firstTextMs: 1, totalMs: 1, outcome: 'ok' }, signal);
+      const commit = Promise.withResolvers<void>();
+      const record = store.recordTurn.bind(store);
+      vi.spyOn(store, 'recordTurn').mockImplementationOnce(async (turn, deadline) => {
+        await commit.promise;
+        await record(turn, deadline);
+      });
+      const cleanup = vi.fn((cleanupSignal: AbortSignal) => {
+        expect(cleanupSignal.aborted).toBe(false);
+        return new Promise<Response>(() => {});
+      });
+      setCleanup(cleanup);
+      const homeBriefing = briefingTurn(ref, { resolve: async () => item }, () => true);
+      const selected = gateway.stream({ messageId: '2', sessionId: '2', text: 'Explain', homeBriefing }, '', signal);
+      await selected.next();
+      const finished = selected.next();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store.recordTurn).toHaveBeenCalledOnce();
+      const next = expect(run('Next')).rejects.toMatchObject({ code: 'pi_budget_exhausted' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls.filter(c => c.url.includes('/responses'))).toHaveLength(1);
+      expect(cleanup).not.toHaveBeenCalled();
+      commit.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      await next;
+      expect(store.turns).toHaveLength(2);
+      expect(store.turns[1]!.costDkk).toBeGreaterThan(0.001);
+      expect(usage).toHaveLength(1);
+      expect(cleanup).toHaveBeenCalledOnce();
+      expect(cleanup.mock.calls[0]![0].aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(cleanup.mock.calls[0]![0].aborted).toBe(true);
+      await expect(finished).resolves.toMatchObject({ done: true });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['cancel', 'provider failure', 'ledger failure'])('releases the owner lock after selected %s', async mode => {
+    const { gateway, store, run, registry, calls } = setup([
+      mode === 'provider failure' ? () => new Response(null, { status: 400 }) : ok, ok,
+    ]);
+    const controller = new AbortController();
+    const homeBriefing = briefingTurn(ref, { resolve: async () => item }, () => true);
+    if (mode === 'ledger failure') vi.spyOn(store, 'recordTurn').mockRejectedValueOnce(new Error('offline'));
+    const selected = gateway.stream({ messageId: '2', sessionId: '2', text: 'Explain', homeBriefing }, '', controller.signal);
+    if (mode === 'provider failure') await expect(selected.next()).rejects.toBeDefined();
+    else {
+      await selected.next();
+      if (mode === 'cancel') {
+        controller.abort();
+        await selected.return(undefined);
+      } else await selected.next();
+    }
+    expect(registry.size).toBe(0);
+    expect(calls.filter(c => c.method === 'DELETE')).toHaveLength(1);
+    await expect(run('Next')).resolves.toEqual(['Published reply']);
   });
 
   it('isolates the selected prose while bridging actual same-channel replies between three sessions', async () => {

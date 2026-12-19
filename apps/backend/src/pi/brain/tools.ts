@@ -709,7 +709,7 @@ export function createBrainTools(options: {
       if (brain.rehearsal || !brain.stageBriefing?.(input)) {
         throw new ToolRefusal('No open Home assessment or invalid, duplicate, dismissed or unverified items. Nothing staged.');
       }
-      return { staged: true };
+      return { staged: true, changed: false };
     },
   });
   return tools;
