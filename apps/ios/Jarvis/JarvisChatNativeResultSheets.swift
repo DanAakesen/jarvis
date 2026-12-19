@@ -1139,16 +1139,40 @@ struct JarvisChatCostResultSheet: View {
             .accessibilityIdentifier("chat.native.cost.usage.error")
         case .loaded(let summary):
             if summary.isEmpty {
-                JarvisPanel {
-                    JarvisEmptyState(
-                        title: "No usage recorded",
-                        message: "No Jarvis usage entries were recorded in this period."
-                    )
+                JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+                    costsWithheldBanner(summary)
+                    JarvisPanel {
+                        if summary.costsWithheld {
+                            JarvisEmptyState(title: insightsText(.usageCostsWithheldNoActivity))
+                        } else {
+                            JarvisEmptyState(
+                                title: "No usage recorded",
+                                message: "No Jarvis usage entries were recorded in this period."
+                            )
+                        }
+                    }
                 }
             } else {
                 usageSummaryPanels(summary)
             }
         }
+    }
+
+    /// Why no cost is shown when the stored estimates cannot be vouched for; nothing when costs are shown.
+    @ViewBuilder
+    private func costsWithheldBanner(_ summary: JarvisUsageSummary) -> some View {
+        if let key = summary.costsWithheldNoteKey {
+            JarvisStatusBanner(
+                systemImage: "info.circle",
+                title: insightsText(.usageCostsWithheldTitle),
+                message: insightsText(key)
+            )
+            .accessibilityIdentifier("chat.native.cost.usage.costNote")
+        }
+    }
+
+    private func insightsText(_ key: JarvisInsightsLocalizationKey) -> String {
+        JarvisInsightsLocalization.string(key, language: language)
     }
 
     private func usageSummaryPanels(_ summary: JarvisUsageSummary) -> some View {
@@ -1174,6 +1198,8 @@ struct JarvisChatCostResultSheet: View {
         let totals = summary.totals(in: selectedBucket)
 
         return JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+            costsWithheldBanner(summary)
+            if !summary.costsWithheld {
             JarvisPanel {
                 JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     HStack(alignment: .top, spacing: theme.spacing.small) {
@@ -1227,6 +1253,7 @@ struct JarvisChatCostResultSheet: View {
                     }
                 }
             }
+            }
 
             JarvisPanel(title: "Breakdown") {
                 JarvisThemeVStack(alignment: .leading, spacing: .medium) {
@@ -1241,21 +1268,41 @@ struct JarvisChatCostResultSheet: View {
                     if slices.isEmpty {
                         JarvisEmptyState(
                             title: "No breakdown available",
-                            message: currency == .usd && !summary.hasUsdCosts
+                            message: summary.usesCost && currency == .usd && !summary.hasUsdCosts
                                 ? "Switch to DKK to view the breakdown for this period."
                                 : "No entries match this breakdown."
                         )
                     } else {
                         JarvisThemeVStack(alignment: .leading, spacing: .small) {
-                            ForEach(Array(slices.enumerated()), id: \.element.id) { index, slice in
+                            let measured = slices.filter(\.hasValue)
+                            ForEach(Array(measured.enumerated()), id: \.element.id) { index, slice in
                                 JarvisShareBarRow(
                                     title: slice.name ?? slice.id,
-                                    note: "\(slice.share)%",
-                                    value: formatAmount(slice.value, usesCost: summary.usesCost),
-                                    share: Double(slice.share) / 100.0,
+                                    note: [
+                                        slice.shareText,
+                                        summary.breakdownMeasure == .tokens
+                                            ? String(format: insightsText(.usageRecordsCount), slice.records) : nil,
+                                    ].compactMap { $0 }.joined(separator: " · "),
+                                    value: summary.breakdownMeasure == .tokens
+                                        ? String(format: insightsText(.usageTokensValue), formatCompact(slice.value))
+                                        : formatAmount(slice.value, usesCost: summary.usesCost),
+                                    share: slice.fraction ?? 0,
                                     tint: index == 0 ? palette.accent : nil
                                 )
                             }
+                            ForEach(slices.filter { !$0.hasValue }) { slice in
+                                JarvisKeyValueRow(
+                                    label: slice.name ?? slice.id,
+                                    value: "\(insightsText(.usageNoTokensReported)) · "
+                                        + String(format: insightsText(.usageRecordsCount), slice.records),
+                                    isMono: true,
+                                    showsTopDivider: true
+                                )
+                            }
+                            Text(insightsText(summary.breakdownMeasure == .tokens ? .usageShareOfTokens : .usageShareOfCost))
+                                .jarvisType(.caption)
+                                .foregroundStyle(palette.inkFaint)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
@@ -1265,10 +1312,12 @@ struct JarvisChatCostResultSheet: View {
                 JarvisPanel(title: "By model", isFlush: true) {
                     JarvisOpsTable(
                         leadingHeader: "Model",
-                        columnHeaders: ["Tokens", currency.code],
-                        rows: models.map { row in
-                            let tokenTotal = row.inputTokens + row.outputTokens
-                            let tokenCell = tokenTotal > 0 ? formatCompact(tokenTotal) : "–"
+                        columnHeaders: summary.costsWithheld ? ["Tokens"] : ["Tokens", currency.code],
+                        rows: models.map { row -> JarvisOpsTableRow in
+                            let tokenCell = row.hasTokens ? formatCompact(row.inputTokens + row.outputTokens) : "–"
+                            if summary.costsWithheld {
+                                return JarvisOpsTableRow(id: row.id, leading: row.model, columns: [tokenCell])
+                            }
                             let costCell = row.cost(in: currency).map { formatAmount($0, usesCost: true) } ?? "–"
                             return JarvisOpsTableRow(id: row.id, leading: row.model, columns: [tokenCell, costCell])
                         },
@@ -1364,24 +1413,22 @@ struct JarvisChatCostResultSheet: View {
     }
 
     private func formatCompact(_ value: Double) -> String {
-        if value >= 1_000_000 {
-            return "\((value / 1_000_000).formatted(.number.precision(.fractionLength(1)).locale(language.locale)))M"
-        }
-        if value >= 1_000 {
-            return "\((value / 1_000).formatted(.number.precision(.fractionLength(1)).locale(language.locale)))k"
-        }
-        return value.formatted(.number.precision(.fractionLength(0)).locale(language.locale))
+        JarvisUsageCount.compact(value, locale: language.locale)
+    }
+
+    private func formatExact(_ value: Double) -> String {
+        value.formatted(.number.precision(.fractionLength(0)).locale(language.locale))
     }
 
     private func resourceSummaryRows(_ totals: JarvisUsageTotals) -> [(String, String)] {
         var rows: [(String, String)] = []
         if totals.tokens > 0 { rows.append(("Tokens", formatCompact(totals.tokens))) }
-        if totals.turns > 0 { rows.append(("Turns", formatCompact(totals.turns))) }
+        if totals.turns > 0 { rows.append(("Turns", formatExact(totals.turns))) }
         if totals.sandboxMinutes > 0 {
             let minutes = totals.sandboxMinutes.formatted(.number.precision(.fractionLength(1)).locale(language.locale))
             rows.append(("Sandbox", "\(minutes) min"))
         }
-        if totals.premiumRequests > 0 { rows.append(("Premium requests", formatCompact(totals.premiumRequests))) }
+        if totals.premiumRequests > 0 { rows.append(("Premium requests", formatExact(totals.premiumRequests))) }
         return rows
     }
 }

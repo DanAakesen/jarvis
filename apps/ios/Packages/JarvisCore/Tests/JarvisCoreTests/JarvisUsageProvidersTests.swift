@@ -159,6 +159,57 @@ final class JarvisUsageProvidersTests: XCTestCase {
         XCTAssertEqual(real.bill, .notConnected(reason: "No Azure access."))
     }
 
+    func testTheOverviewKeepsTheSubscriptionAndTheBudgetAsSeparateScopesWithTheirOwnStates() throws {
+        let subscription = #"{"status":"ok","fetchedAt":"2026-12-19T08:00:00Z","stale":false,"from":"2026-12-01","#
+            + #""to":"2026-12-19","currency":"DKK","billedThrough":"2026-12-18","total":468.88,"partial":true,"#
+            + #""delayed":false}"#
+        let budget = #"{"status":"ok","fetchedAt":"2026-12-19T08:05:00Z","stale":false,"currency":"DKK","#
+            + #""month":"2026-12","amount":600,"spent":465.77,"billedThrough":"2026-12-18","alert":"none","#
+            + #""alertPercents":[80,100],"forecast":{"status":"missing","reason":"Azure has no forecast yet."}}"#
+        let usage = try decode(azureJSON(
+            period: "7d", today: "2026-12-19", subscription: subscription,
+            bill: billJSON(total: 90), budget: budget
+        ))
+
+        // The two figures differ in scope, and the page never makes one out of them.
+        let total = try XCTUnwrap(usage.subscription?.value)
+        let spend = try XCTUnwrap(usage.budget.value)
+        XCTAssertEqual(total.total, 468.88)
+        XCTAssertEqual([total.from, total.to], ["2026-12-01", "2026-12-19"])
+        XCTAssertEqual(spend.spent, 465.77)
+        XCTAssertEqual(spend.amount, 600)
+        XCTAssertEqual(spend.month, "2026-12")
+        XCTAssertEqual(spend.forecast, .missing(reason: "Azure has no forecast yet."))
+
+        // One part that does not answer leaves the other as read, and each keeps its own read time and reason.
+        let heldSubscription = try decode(azureJSON(
+            period: "7d", today: "2026-12-19", subscription: subscription, budget: budget
+        ))
+        let subscriptionDown = #"{"status":"unavailable","reason":"Cost query throttled.","checkedAt":"x"}"#
+        let next = try decode(azureJSON(
+            period: "7d", today: "2026-12-19", subscription: subscriptionDown,
+            budget: budgetJSON(spent: 470, fetchedAt: "2026-12-19T09:00:00Z")
+        )).carryingLastGood(from: [heldSubscription])
+        guard case .ok(let held, let readAt, let stale, let reason)? = next.subscription else {
+            return XCTFail("the subscription read earlier stays")
+        }
+        XCTAssertEqual(held.total, 468.88)
+        XCTAssertEqual(readAt, "2026-12-19T08:00:00Z")
+        XCTAssertTrue(stale)
+        XCTAssertEqual(reason, "Cost query throttled.")
+        guard case .ok(let freshBudget, let budgetReadAt, let budgetStale, _) = next.budget else {
+            return XCTFail("the budget answered")
+        }
+        XCTAssertEqual(freshBudget.spent, 470)
+        XCTAssertEqual(budgetReadAt, "2026-12-19T09:00:00Z")
+        XCTAssertFalse(budgetStale)
+
+        // An older server sends no subscription: there is nothing to draw for it, and the budget still stands.
+        let older = try decode(azureJSON(today: "2026-12-19", bill: billJSON(total: 90), budget: budget))
+        XCTAssertNil(older.subscription)
+        XCTAssertEqual(older.budget.value?.spent, 465.77)
+    }
+
     func testGitHubKeepsItsLastGoodFigureAfterAThrottledRead() throws {
         let ok = #"{"status":"ok","fetchedAt":"2026-12-13T09:00:00Z","stale":false,"month":"2026-12","#
             + #""resetsOn":"2027-01-01","plan":null,"premiumRequests":null,"actionsCompute":null,"#
@@ -172,6 +223,71 @@ final class JarvisUsageProvidersTests: XCTestCase {
         XCTAssertTrue(stale)
         XCTAssertEqual(reason, "GitHub is limiting requests.")
         XCTAssertEqual(down.carryingLastGood(nil), down)
+    }
+
+    private func githubUsage(_ body: String) throws -> JarvisGitHubUsage {
+        let json = #"{"status":"ok","fetchedAt":"2026-12-13T09:00:00Z","stale":false,"month":"2026-12","#
+            + #""resetsOn":"2027-01-01","plan":"free","includedNote":"x",\#(body)}"#
+        let part = try JSONDecoder().decode(JarvisUsagePart<JarvisGitHubUsage>.self, from: Data(json.utf8))
+        return try XCTUnwrap(part.value)
+    }
+
+    func testGitHubShowsBillableUsageFirstAndAggregateUsageWithoutAnAllowanceOrAnOverage() throws {
+        // The figures that read as a US$1,211 overage of a $12 allowance and 41.8 GB of 0.5 while GitHub billed $0.
+        let usage = try githubUsage(
+            #""premiumRequests":null,"actionsMinutes":{"used":48000,"byRunner":[]},"#
+                + #""actionsCompute":{"usedUsd":1211,"included":{"amount":12,"source":"published_plan","plan":"free"}},"#
+                + #""storage":{"averageGb":41.8,"included":{"amount":0.5,"source":"published_plan","plan":"free"}},"#
+                + #""billedUsd":0"#
+        )
+        let model = JarvisGitHubLimitsModel(usage)
+        XCTAssertEqual(model.billableUsage, .amount(0))
+        XCTAssertEqual(model.rows, [
+            .actions(beforeDiscountsUsd: 1211, minutes: 48000),
+            .storage(averageGb: 41.8)
+        ])
+        XCTAssertTrue(model.hasAggregateUsage)
+        // The wording is exposure to date, after discounts and without subscriptions, never a payment status.
+        let words = [
+            JarvisGitHubLimitsModel.billableTitle, JarvisGitHubLimitsModel.billableScope,
+            JarvisGitHubLimitsModel.billableNotReported
+        ].joined(separator: " ").lowercased()
+        XCTAssertEqual(JarvisGitHubLimitsModel.billableTitle, "Billable usage so far")
+        XCTAssertEqual(JarvisGitHubLimitsModel.billableScope, "After discounts · excludes subscriptions")
+        for forbidden in ["billed this", "paid", "invoice", "owe"] { XCTAssertFalse(words.contains(forbidden)) }
+    }
+
+    func testGitHubNeverTurnsAFigureItDidNotReceiveIntoZero() throws {
+        let unreported = JarvisGitHubLimitsModel(try githubUsage(
+            #""premiumRequests":null,"actionsCompute":null,"storage":{"averageGb":null,"included":null}"#
+        ))
+        XCTAssertEqual(unreported.billableUsage, .notReported)
+        XCTAssertEqual(unreported.rows, [.storage(averageGb: nil)])
+
+        let none = JarvisGitHubLimitsModel(try githubUsage(
+            #""premiumRequests":null,"actionsCompute":null,"storage":null,"billedUsd":7.5"#
+        ))
+        XCTAssertEqual(none.billableUsage, .amount(7.5))
+        XCTAssertTrue(none.rows.isEmpty)
+        XCTAssertFalse(none.hasAggregateUsage)
+
+        let minutesOnly = JarvisGitHubLimitsModel(try githubUsage(
+            #""premiumRequests":null,"actionsMinutes":{"used":120,"byRunner":[]},"actionsCompute":null,"storage":null"#
+        ))
+        XCTAssertEqual(minutesOnly.rows, [.actions(beforeDiscountsUsd: nil, minutes: 120)])
+    }
+
+    func testGitHubKeepsAPremiumRequestLimitOnlyWhenItIsKnown() throws {
+        let known = JarvisGitHubLimitsModel(try githubUsage(
+            #""premiumRequests":{"used":42,"included":{"amount":300,"source":"server_setting"},"daily":[]},"#
+                + #""actionsCompute":null,"storage":null,"billedUsd":0"#
+        ))
+        guard case .premiumRequests(let used, let included)? = known.rows.first else {
+            return XCTFail("premium requests row")
+        }
+        XCTAssertEqual(used, 42)
+        XCTAssertEqual(included?.amount, 300)
+        XCTAssertFalse(known.hasAggregateUsage)
     }
 
     func testAFailedReadIsNotRepeatedUntilTheCooldownAndAProviderWaitIsHonoured() {

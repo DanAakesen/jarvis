@@ -209,6 +209,17 @@ public struct JarvisSpendingBreakdown: Decodable, Equatable, Sendable {
         surfaces = out
     }
 
+    /// Voice (Realtime) and MAI are summed by the server from the same `/usage` entries as the Tasks report, so they
+    /// carry the same stored estimates. PI chat and Proactive come from their own turn ledgers, which the monthly
+    /// caps count against, and stay as the server counted them.
+    public static let usageLedgerSurfaces: Set<String> = ["realtime", "mai"]
+
+    /// Whether a surface's amount may be shown. A usage-ledger surface follows the Tasks report: while the server
+    /// does not vouch for its stored costs (`JarvisUsagePricing.vouchesForHistory`) the amount is withheld.
+    public static func showsAmount(forSurface key: String, usageCostsVouched: Bool) -> Bool {
+        usageCostsVouched || !usageLedgerSurfaces.contains(key)
+    }
+
     /// Only the surfaces the backend sent, in a fixed order.
     public var orderedSurfaces: [(key: String, surface: JarvisSpendSurface)] {
         Self.surfaceOrder.compactMap { key in surfaces[key].map { (key, $0) } }

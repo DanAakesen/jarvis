@@ -174,8 +174,9 @@ struct JarvisUsageRefreshBanner: View {
 
 // MARK: Azure
 
-/// The Azure tab: the bill for the period against the period before, the month against the budget, and where the
-/// money went. Money is in the bill's own currency; nothing is converted.
+/// The Azure tab: the overview of the whole subscription and the month against the budget, then the `rg-jarvis` bill
+/// for the period against the period before, and where the money went. Money is in each part's own currency; nothing
+/// is converted.
 struct JarvisAzureUsageTab: View {
     let store: JarvisProviderUsageStore
     let client: JarvisUsageClient?
@@ -194,17 +195,15 @@ struct JarvisAzureUsageTab: View {
                 if let failure = slot.failure {
                     JarvisUsageRefreshBanner(failure: failure, onRetry: onRetry)
                 }
+                JarvisAzureOverviewPanel(
+                    subscription: usage.subscription, budget: usage.budget, format: format, onRetry: onRetry
+                ).jarvisTypeBoundary()
                 JarvisAzureBillPanel(part: usage.bill, format: format, onRetry: onRetry).jarvisTypeBoundary()
-                if let subscription = usage.subscription {
-                    JarvisAzureSubscriptionPanel(part: subscription, format: format, onRetry: onRetry)
-                        .jarvisTypeBoundary()
-                }
-                JarvisAzureBudgetPanel(part: usage.budget, format: format, onRetry: onRetry).jarvisTypeBoundary()
                 JarvisAzureGroupsPanel(
                     part: usage.bill, groupBy: usage.groupBy, format: format, onGroupBy: onGroupBy
                 ).jarvisTypeBoundary()
             } else if let failure = slot.failure {
-                JarvisPanel(title: "Azure bill") {
+                JarvisPanel(title: "Azure usage") {
                     JarvisUsagePartNotice(
                         subject: "Azure usage",
                         kind: failure == .unavailable ? .missingRoute : .failed(failure),
@@ -212,7 +211,7 @@ struct JarvisAzureUsageTab: View {
                     )
                 }
             } else {
-                JarvisPanel(title: "Azure bill") {
+                JarvisPanel(title: "Azure usage") {
                     JarvisThemeVStack(alignment: .leading, spacing: .small) {
                         JarvisSkeletonLine(width: theme.spacing.large * 8)
                         JarvisSkeletonLine(height: theme.spacing.large * 5)
@@ -232,7 +231,7 @@ struct JarvisAzureBillPanel: View {
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
-        JarvisPanel(title: "Azure bill") {
+        JarvisPanel(title: part.value?.scope.map { "\($0) bill" } ?? "Azure bill") {
             switch part {
             case .ok(let bill, let fetchedAt, let stale, let refreshError):
                 let isOld = format.isOld(fetchedAt: fetchedAt, stale: stale, lifetime: JarvisUsageFreshness.azureLifetime)
@@ -379,15 +378,56 @@ struct JarvisAzureBillPanel: View {
     }
 }
 
-/// The whole subscription for the period, beside the resource-group bill and never added to it.
-struct JarvisAzureSubscriptionPanel: View {
-    let part: JarvisUsagePart<JarvisAzureTotal>
+/// The first Azure card: the whole subscription for the period and the month against the budget, as a general
+/// overview. They are two scopes with their own period, read time, currency and state, so each keeps its own heading,
+/// notice, old-figure mark and retry, and the card never adds or compares them. The `rg-jarvis` bill follows below.
+struct JarvisAzureOverviewPanel: View {
+    let subscription: JarvisUsagePart<JarvisAzureTotal>?
+    let budget: JarvisUsagePart<JarvisAzureBudget>
     let format: JarvisProviderUsageFormat
     let onRetry: () -> Void
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        JarvisPanel(title: "Whole subscription") {
+        JarvisPanel(title: "Azure overview") {
+            if let subscription {
+                subscriptionSection(subscription)
+                JarvisDivider()
+            }
+            budgetSection
+            if subscription != nil {
+                Text("Two separate figures with their own scope and period: they are not added together or compared.")
+                    .jarvisType(.caption)
+                    .foregroundStyle(design.palette.inkFaint)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("usage.azure.overview.scopes")
+            }
+        }
+        .accessibilityIdentifier("usage.azure.overview")
+    }
+
+    private func heading(_ title: String, scope: String? = nil) -> some View {
+        JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
+            Text(title)
+                .jarvisType(.subheading)
+                .foregroundStyle(design.palette.ink)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+            if let scope {
+                Text(scope)
+                    .jarvisType(.caption)
+                    .foregroundStyle(design.palette.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    // MARK: Whole subscription
+
+    private func subscriptionSection(_ part: JarvisUsagePart<JarvisAzureTotal>) -> some View {
+        JarvisThemeVStack(alignment: .leading, spacing: .small) {
+            heading("Whole subscription", scope: "All resource groups, not only rg-jarvis")
             switch part {
             case .ok(let total, let fetchedAt, let stale, let refreshError):
                 let isOld = format.isOld(fetchedAt: fetchedAt, stale: stale, lifetime: JarvisUsageFreshness.azureLifetime)
@@ -396,7 +436,7 @@ struct JarvisAzureSubscriptionPanel: View {
                         .jarvisType(.numLG)
                         .foregroundStyle(design.palette.ink)
                         .accessibilityIdentifier("usage.azure.subscription.total")
-                    Text(caption(total))
+                    Text(subscriptionCaption(total))
                         .jarvisType(.caption)
                         .foregroundStyle(total.delayed ? design.palette.caution : design.palette.inkMuted)
                         .fixedSize(horizontal: false, vertical: true)
@@ -411,11 +451,12 @@ struct JarvisAzureSubscriptionPanel: View {
                 JarvisUsagePartNotice(subject: "The subscription", kind: .unknownState)
             }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("usage.azure.subscription")
     }
 
-    private func caption(_ total: JarvisAzureTotal) -> String {
-        var text = "\(format.day(total.from)) – \(format.day(total.to)) · all resource groups, not only rg-jarvis"
+    private func subscriptionCaption(_ total: JarvisAzureTotal) -> String {
+        var text = "\(format.day(total.from)) – \(format.day(total.to))"
         if let billedThrough = total.billedThrough { text += " · billed through \(format.day(billedThrough))" }
         if total.delayed {
             text += " · Azure is behind, so this will grow"
@@ -424,66 +465,84 @@ struct JarvisAzureSubscriptionPanel: View {
         }
         return text
     }
-}
 
-struct JarvisAzureBudgetPanel: View {
-    let part: JarvisUsagePart<JarvisAzureBudget>
-    let format: JarvisProviderUsageFormat
-    let onRetry: () -> Void
-    @Environment(\.jarvisDesign) private var design
+    // MARK: Budget
 
-    var body: some View {
-        let title = part.value.map { "\(format.month($0.month)) against the budget" } ?? "Budget"
-        JarvisPanel(title: title) {
-            switch part {
+    private var budgetSection: some View {
+        JarvisThemeVStack(alignment: .leading, spacing: .small) {
+            switch budget {
             case .ok(let budget, let fetchedAt, let stale, let refreshError):
                 let isOld = format.isOld(fetchedAt: fetchedAt, stale: stale, lifetime: JarvisUsageFreshness.azureLifetime)
-                JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+                heading("\(format.month(budget.month)) against the budget", scope: budgetPeriod(budget))
+                JarvisThemeVStack(alignment: .leading, spacing: .small) {
                     meters(budget)
                     alertLine(budget)
                     JarvisUsageReadLine(fetchedAt: fetchedAt, isOld: isOld, refreshError: refreshError, format: format)
                 }
                 .jarvisStale(isOld)
             case .notConnected(let reason):
+                heading("Budget")
                 JarvisUsagePartNotice(subject: "The Azure budget", kind: .notConnected(reason))
             case .unavailable(let reason):
+                heading("Budget")
                 JarvisUsagePartNotice(subject: "The Azure budget", kind: .unavailable(reason), onRetry: onRetry)
             case .unknown:
+                heading("Budget")
                 JarvisUsagePartNotice(subject: "The Azure budget", kind: .unknownState)
             }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("usage.azure.budget")
+    }
+
+    /// The budget always covers the current month, whatever period the bill below is read for.
+    private func budgetPeriod(_ budget: JarvisAzureBudget) -> String {
+        var text = "Month to date"
+        if let billedThrough = budget.billedThrough { text += " · billed through \(format.day(billedThrough))" }
+        return text
     }
 
     @ViewBuilder
     private func meters(_ budget: JarvisAzureBudget) -> some View {
         let projected = forecastTotal(budget)
         let top = max(budget.amount, budget.spent, projected ?? 0)
-        let goalText = "of \(format.money(budget.amount, currency: budget.currency))"
-        JarvisBulletMeter(
-            name: "Billed",
-            value: budget.spent,
-            goal: budget.amount,
-            maximum: top,
-            valueText: format.money(budget.spent, currency: budget.currency),
-            goalText: goalText,
-            color: color(for: budget.alert)
-        )
-        switch budget.forecast {
-        case .ok(let total, _):
+        let amount = format.money(budget.amount, currency: budget.currency)
+        if dynamicTypeSize.isAccessibilitySize {
+            // A meter keeps its figures on one line; at accessibility sizes they go to rows that wrap instead.
+            JarvisKeyValueRow(label: "Billed", value: "\(format.money(budget.spent, currency: budget.currency)) of \(amount)")
+            if let projected {
+                JarvisKeyValueRow(label: "Forecast", value: "\(format.money(projected, currency: budget.currency)) of \(amount)")
+            }
+        } else {
             JarvisBulletMeter(
-                name: "Forecast",
-                value: total,
+                name: "Billed",
+                value: budget.spent,
                 goal: budget.amount,
                 maximum: top,
-                valueText: format.money(total, currency: budget.currency),
-                goalText: goalText,
-                color: total > budget.amount ? design.palette.caution : design.palette.inkMuted
+                valueText: format.money(budget.spent, currency: budget.currency),
+                goalText: amount,
+                color: color(for: budget.alert)
             )
-        case .missing(let reason):
-            JarvisKeyValueRow(label: "Forecast", value: reason.isEmpty ? "Not available" : "Not available: \(reason)")
-        case nil:
-            EmptyView()
+            if let projected {
+                JarvisBulletMeter(
+                    name: "Forecast",
+                    value: projected,
+                    goal: budget.amount,
+                    maximum: top,
+                    valueText: format.money(projected, currency: budget.currency),
+                    goalText: amount,
+                    color: projected > budget.amount ? design.palette.caution : design.palette.inkMuted
+                )
+            }
+        }
+        if case .missing(let reason) = budget.forecast {
+            // One quiet line: the budget and what was billed stay complete without a forecast.
+            let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            Text(trimmed.isEmpty ? "No forecast yet" : "No forecast: \(trimmed)")
+                .jarvisType(.caption)
+                .foregroundStyle(design.palette.inkFaint)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("usage.azure.budget.forecastMissing")
         }
     }
 
@@ -492,7 +551,17 @@ struct JarvisAzureBudgetPanel: View {
         return total
     }
 
+    @ViewBuilder
     private func alertLine(_ budget: JarvisAzureBudget) -> some View {
+        if let text = alertText(budget) {
+            Text(text)
+                .jarvisType(.caption)
+                .foregroundStyle(design.palette.inkMuted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func alertText(_ budget: JarvisAzureBudget) -> String? {
         var parts: [String] = []
         switch budget.alert {
         case .none: parts.append("Within the budget")
@@ -507,13 +576,7 @@ struct JarvisAzureBudgetPanel: View {
         if !budget.alertPercents.isEmpty {
             parts.append("alerts at " + budget.alertPercents.map { "\(format.number($0))%" }.joined(separator: ", "))
         }
-        if let billedThrough = budget.billedThrough {
-            parts.append("billed through \(format.day(billedThrough))")
-        }
-        return Text(parts.joined(separator: " · "))
-            .jarvisType(.caption)
-            .foregroundStyle(design.palette.inkMuted)
-            .fixedSize(horizontal: false, vertical: true)
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private func color(for alert: JarvisAzureBudget.Alert) -> Color {
@@ -625,7 +688,7 @@ struct JarvisGitHubUsageSection: View {
             } else if let failure = slot.failure {
                 githubPanel(failure == .unavailable ? .missingRoute : .failed(failure))
             } else {
-                JarvisPanel(title: "GitHub limits") {
+                JarvisPanel(title: "GitHub this month") {
                     JarvisThemeVStack(alignment: .leading, spacing: .small) {
                         JarvisSkeletonLine(width: theme.spacing.large * 10)
                         JarvisSkeletonLine()
@@ -642,7 +705,7 @@ struct JarvisGitHubUsageSection: View {
         case .unavailable, .failed: true
         default: false
         }
-        return JarvisPanel(title: "GitHub limits") {
+        return JarvisPanel(title: "GitHub this month") {
             JarvisUsagePartNotice(subject: "GitHub usage", kind: kind, onRetry: canRetry ? onRetry : nil)
         }
     }
@@ -653,71 +716,127 @@ struct JarvisGitHubLimitsPanel: View {
     let read: JarvisUsageReadLine
     let format: JarvisProviderUsageFormat
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         let subtitle = [usage.plan.map { "\($0) plan" }, usage.resetsOn.map { "resets \(format.day($0))" }]
             .compactMap { $0 }.joined(separator: " · ")
-        JarvisPanel(title: "GitHub limits", subtitle: subtitle.isEmpty ? nil : subtitle) {
-            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-                if let premium = usage.premiumRequests {
-                    limit("Copilot premium requests", used: premium.used, included: premium.included, unit: format.number)
-                }
-                if let compute = usage.actionsCompute {
-                    limit("Actions", used: compute.usedUsd, included: compute.included) { format.money($0, currency: "USD") }
-                } else if let minutes = usage.actionsMinutes {
-                    JarvisKeyValueRow(label: "Actions", value: "\(format.number(minutes.used)) min used", isMono: true)
-                }
-                if let storage = usage.storage {
-                    if let average = storage.averageGb {
-                        limit("Storage", used: average, included: storage.included) { "\(format.number($0)) GB" }
-                    } else {
-                        JarvisKeyValueRow(label: "Storage", value: "Unknown", isMono: true)
+        JarvisPanel(title: "GitHub this month", subtitle: subtitle.isEmpty ? nil : subtitle) {
+            let model = JarvisGitHubLimitsModel(usage)
+            billableUsage(model.billableUsage)
+            if model.rows.isEmpty {
+                JarvisEmptyState(title: "No GitHub usage this month")
+            } else {
+                JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                    ForEach(model.rows) { row in
+                        rowView(row)
                     }
                 }
-                if let billed = usage.billedUsd {
-                    JarvisKeyValueRow(label: "Billed this month", value: format.money(billed, currency: "USD"), isMono: true)
-                }
-                if usage.premiumRequests == nil, usage.actionsCompute == nil, usage.actionsMinutes == nil,
-                   usage.storage == nil {
-                    JarvisEmptyState(title: "No GitHub usage this month")
-                }
-                if let note = usage.includedNote, hasUnknownLimit {
-                    Text(note)
+                if model.hasAggregateUsage {
+                    Text("Usage counts every repository, public ones included, before included amounts and discounts. It is separate from the billable usage above and not subtracted from it.")
                         .jarvisType(.caption)
                         .foregroundStyle(design.palette.inkFaint)
                         .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("usage.github.usageNote")
                 }
-                read
             }
+            read
         }
         .accessibilityIdentifier("usage.github.limits")
     }
 
-    private var hasUnknownLimit: Bool {
-        (usage.premiumRequests.map { $0.included == nil } ?? false)
-            || (usage.actionsCompute.map { $0.included == nil } ?? false)
-            || (usage.storage.map { $0.included == nil } ?? false)
+    /// What may be billed so far this month, first: after discounts, across all metered products, without
+    /// subscriptions. It is exposure to date, not a payment status or an invoice forecast. A missing figure is said to
+    /// be missing, never shown as zero.
+    private func billableUsage(_ value: JarvisGitHubLimitsModel.BillableUsage) -> some View {
+        let palette = design.palette
+        let amount: String
+        let note: String
+        switch value {
+        case .amount(let usd):
+            amount = format.money(usd, currency: "USD")
+            note = "\(format.month(usage.month)) · \(JarvisGitHubLimitsModel.billableScope)"
+        case .notReported:
+            amount = "Not reported"
+            note = JarvisGitHubLimitsModel.billableNotReported
+        }
+        return JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+            Text(JarvisGitHubLimitsModel.billableTitle)
+                .jarvisType(.caption)
+                .foregroundStyle(palette.inkMuted)
+            Text(amount)
+                .jarvisType(.numLG)
+                .foregroundStyle(palette.ink)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("usage.github.billable.amount")
+            Text(note)
+                .jarvisType(.caption)
+                .foregroundStyle(palette.inkMuted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("usage.github.billable")
     }
 
-    /// A bar only when the server knows the limit; otherwise what was used, with the limit called unknown.
     @ViewBuilder
-    private func limit(
-        _ name: String, used: Double, included: JarvisGitHubUsage.Included?, unit: @escaping (Double) -> String
-    ) -> some View {
-        if let included, let share = JarvisUsageLimit.share(used: used, of: included.amount) {
-            JarvisBulletMeter(
-                name: name,
-                value: used,
-                goal: included.amount,
-                maximum: max(included.amount, used),
-                valueText: unit(used),
-                goalText: format.included(included, unit: unit),
-                color: share >= 1 ? design.palette.critical : (share >= 0.8 ? design.palette.caution : design.palette.accent)
+    private func rowView(_ row: JarvisGitHubLimitsModel.Row) -> some View {
+        switch row {
+        case .premiumRequests(let used, let included):
+            premiumRequests(used: used, included: included)
+        case .actions(let beforeDiscountsUsd, let minutes):
+            if let beforeDiscountsUsd {
+                JarvisKeyValueRow(
+                    label: "Actions before discounts", value: format.money(beforeDiscountsUsd, currency: "USD"), isMono: true
+                )
+            }
+            if let minutes {
+                JarvisKeyValueRow(label: "Actions minutes", value: "\(format.number(minutes)) min", isMono: true)
+            }
+        case .storage(let averageGb):
+            JarvisKeyValueRow(
+                label: "Storage usage",
+                value: averageGb.map { "\(format.number($0)) GB average" } ?? "Not reported",
+                isMono: true
             )
+        }
+    }
+
+    /// A bar only when the server knows the limit; otherwise what was used, with the limit called unknown. The limit's
+    /// source is its own line, so the meter keeps to short figures.
+    @ViewBuilder
+    private func premiumRequests(used: Double, included: JarvisGitHubUsage.Included?) -> some View {
+        let name = "Copilot premium requests"
+        if let included, let share = JarvisUsageLimit.share(used: used, of: included.amount) {
+            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                if dynamicTypeSize.isAccessibilitySize {
+                    JarvisKeyValueRow(
+                        label: name, value: "\(format.number(used)) of \(format.number(included.amount))", isMono: true
+                    )
+                } else {
+                    Text(name).jarvisType(.caption).foregroundStyle(design.palette.inkMuted)
+                    JarvisBulletMeter(
+                        name: "Used",
+                        value: used,
+                        goal: included.amount,
+                        maximum: max(included.amount, used),
+                        valueText: format.number(used),
+                        goalText: format.number(included.amount),
+                        color: share >= 1 ? design.palette.critical : (share >= 0.8 ? design.palette.caution : design.palette.accent)
+                    )
+                }
+                Text(format.included(included, unit: format.number))
+                    .jarvisType(.caption)
+                    .foregroundStyle(design.palette.inkFaint)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         } else if let included {
-            JarvisKeyValueRow(label: name, value: "\(unit(used)) used · none included (\(included.isPublishedPlan ? "published plan" : "server setting"))", isMono: true)
+            JarvisKeyValueRow(
+                label: name,
+                value: "\(format.number(used)) used · none included (\(included.isPublishedPlan ? "published plan" : "server setting"))",
+                isMono: true
+            )
         } else {
-            JarvisKeyValueRow(label: name, value: "\(unit(used)) used · limit unknown", isMono: true)
+            JarvisKeyValueRow(label: name, value: "\(format.number(used)) used · limit unknown", isMono: true)
         }
     }
 }

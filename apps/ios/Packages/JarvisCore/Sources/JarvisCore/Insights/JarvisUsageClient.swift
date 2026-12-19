@@ -198,6 +198,39 @@ public struct JarvisUsageCostTotal: Codable, Equatable, Sendable {
     }
 }
 
+/// How the server priced the report (`pricing` on `GET /usage`). Every field is optional and kept as the server's own
+/// word: an older server sends none, and a newer word is ignored rather than failing the whole report.
+public struct JarvisUsagePricing: Codable, Equatable, Sendable {
+    public static let estimateBasis = "estimate"
+    public static let cachedInputCaveat = "may_include_full_rate_cached_input"
+    /// The one `historicalEstimates` word that says no stored estimate counts cached input at the full rate. The
+    /// server sends only the caveat today, so costs stay hidden until it sends this.
+    public static let verifiedHistory = "none"
+
+    public let basis: String?
+    public let historicalEstimates: String?
+    public let unverifiedCosts: String?
+
+    public init(basis: String? = nil, historicalEstimates: String? = nil, unverifiedCosts: String? = nil) {
+        self.basis = basis
+        self.historicalEstimates = historicalEstimates
+        self.unverifiedCosts = unverifiedCosts
+    }
+
+    /// Whether the server vouches for the stored costs. A missing statement, the cached-input caveat and any word
+    /// not known here all leave the reliability unknown, so no money total may be drawn from them.
+    public var vouchesForHistory: Bool { historicalEstimates == Self.verifiedHistory }
+
+    private enum CodingKeys: String, CodingKey { case basis, historicalEstimates, unverifiedCosts }
+
+    public init(from decoder: Decoder) throws {
+        let container = try? decoder.container(keyedBy: CodingKeys.self)
+        basis = (try? container?.decodeIfPresent(String.self, forKey: .basis)) ?? nil
+        historicalEstimates = (try? container?.decodeIfPresent(String.self, forKey: .historicalEstimates)) ?? nil
+        unverifiedCosts = (try? container?.decodeIfPresent(String.self, forKey: .unverifiedCosts)) ?? nil
+    }
+}
+
 public struct JarvisUsageReport: Codable, Equatable, Sendable {
     public let period: String
     public let from: String?
@@ -212,6 +245,7 @@ public struct JarvisUsageReport: Codable, Equatable, Sendable {
     public let toolCalls: [JarvisUsageToolCount]?
     public let healthCostTotals: [JarvisUsageCostTotal]?
     public let monthlyCostTotals: [JarvisUsageCostTotal]?
+    public let pricing: JarvisUsagePricing?
 
     public init(
         period: String,
@@ -225,7 +259,8 @@ public struct JarvisUsageReport: Codable, Equatable, Sendable {
         healthToolUsage: JarvisUsageDailyTools? = nil,
         toolCalls: [JarvisUsageToolCount]? = nil,
         healthCostTotals: [JarvisUsageCostTotal]? = nil,
-        monthlyCostTotals: [JarvisUsageCostTotal]? = nil
+        monthlyCostTotals: [JarvisUsageCostTotal]? = nil,
+        pricing: JarvisUsagePricing? = nil
     ) {
         self.period = period
         self.from = from
@@ -239,6 +274,7 @@ public struct JarvisUsageReport: Codable, Equatable, Sendable {
         self.toolCalls = toolCalls
         self.healthCostTotals = healthCostTotals
         self.monthlyCostTotals = monthlyCostTotals
+        self.pricing = pricing
     }
 
     static let agents: Set<String> = ["codex", "copilot", "jarvis"]
@@ -301,9 +337,48 @@ public struct JarvisUsageSlice: Equatable, Identifiable, Sendable {
     public let id: String
     /// The name stored with the data (a project name); `nil` means the screen supplies a localized name for `id`.
     public let name: String?
+    /// Cost when the report's costs are shown, otherwise the observed input plus output tokens.
     public let value: Double
-    /// Whole percent. Shares of one split always add up to 100.
-    public let share: Int
+    /// How many usage records fed this group.
+    public let records: Int
+    /// False when no record of the group reported the measure (no tokens): the group is listed, never counted as 0.
+    public let hasValue: Bool
+    /// Exact share of the measured total (cost total, or tokens reported by every group); nil without a measure.
+    public let fraction: Double?
+
+    /// The share as text. A small positive share never reads "0%" and a partial one never reads "100%".
+    public var shareText: String? { fraction.map(Self.shareText) }
+
+    public static func shareText(_ fraction: Double) -> String {
+        let percent = fraction * 100
+        if percent <= 0 { return "0%" }
+        if percent < 1 { return "<1%" }
+        if percent >= 100 { return "100%" }
+        if percent >= 99 { return ">99%" }
+        return "\(Int(percent.rounded()))%"
+    }
+}
+
+public enum JarvisUsageBreakdownMeasure: Equatable, Sendable {
+    case cost
+    /// Observed input plus output tokens, the only unit every group can be compared in once costs are withheld.
+    case tokens
+}
+
+public enum JarvisUsageCount {
+    /// Counts under 10,000 are shown exactly; larger ones with one decimal in k or M. The unit is chosen after
+    /// rounding, so 999,960 reads "1.0M", never "1000.0k". Callers sum raw counts first and format last.
+    public static func compact(_ value: Double, locale: Locale = .current) -> String {
+        func number(_ amount: Double, _ digits: Int) -> String {
+            amount.formatted(.number.precision(.fractionLength(digits)).locale(locale))
+        }
+        let sign: Double = value < 0 ? -1 : 1
+        let magnitude = abs(value)
+        if magnitude < 10_000 { return number(sign * magnitude, 0) }
+        let thousands = (magnitude / 1_000 * 10).rounded() / 10
+        if thousands < 1_000 { return number(sign * thousands, 1) + "k" }
+        return number(sign * (magnitude / 1_000_000 * 10).rounded() / 10, 1) + "M"
+    }
 }
 
 public struct JarvisUsageTaskRank: Equatable, Identifiable, Sendable {
@@ -313,6 +388,7 @@ public struct JarvisUsageTaskRank: Equatable, Identifiable, Sendable {
     public let source: String
     public let value: Double
     public let hasValue: Bool
+    public let records: Int
 
     public init(
         id: String,
@@ -320,8 +396,10 @@ public struct JarvisUsageTaskRank: Equatable, Identifiable, Sendable {
         title: String?,
         source: String,
         value: Double,
-        hasValue: Bool = true
+        hasValue: Bool = true,
+        records: Int = 0
     ) {
+        self.records = records
         self.id = id
         self.taskId = taskId
         self.title = title
@@ -347,6 +425,8 @@ public struct JarvisUsageModelRow: Equatable, Identifiable, Sendable {
     public let costUsd: Double
     public let hasDkk: Bool
     public let hasUsd: Bool
+    /// Whether any record of the model reported input or output tokens; false is "not reported", never 0.
+    public var hasTokens = false
 
     public func cost(in currency: JarvisUsageCurrency) -> Double? {
         switch currency {
@@ -397,8 +477,15 @@ public struct JarvisUsageSummary: Equatable, Sendable {
     public let entries: [JarvisUsageEntry]
     public let truncated: Bool
     public let totalEntries: String
+    /// Whether money is drawn from this report at all. False for a token-only report and when the costs are withheld
+    /// (`costsWithheld`); every total, bucket, slice and rank then counts records and every model row has no cost.
     public let usesCost: Bool
+    /// The report carries costs but the server does not vouch for them (they may count cached input at full price,
+    /// or nothing says how reliable they are), so none is shown: no total, chart, currency, rank or model amount.
+    public let costsWithheld: Bool
     public let hasEstimates: Bool
+    /// The backend's own statement of how the costs were priced; nil from an older server.
+    public let pricing: JarvisUsagePricing?
     public let totalValue: Double
     public let totalUsdCost: Double?
     public let buckets: [JarvisUsageBucket]
@@ -420,11 +507,14 @@ public struct JarvisUsageSummary: Equatable, Sendable {
         truncated = report.truncated
         totalEntries = report.totalEntries
         let costTotals = period == .all ? report.monthlyCostTotals : report.healthCostTotals
-        let usesCost = report.entries.contains { $0.costDkk != nil }
+        let reportsCost = report.entries.contains { $0.costDkk != nil }
             || costTotals?.contains { $0.dkk > 0 || $0.estimatedEntries > 0 } == true
+        costsWithheld = reportsCost && report.pricing?.vouchesForHistory != true
+        let usesCost = reportsCost && !costsWithheld
         self.usesCost = usesCost
         hasEstimates = costTotals?.contains { $0.estimatedEntries > 0 } == true
             || report.entries.contains { $0.costDkk != nil && ($0.estimated || $0.costStatus == "estimated") }
+        pricing = report.pricing
         let pricedTotals = usesCost && costTotals?.isEmpty == false ? costTotals : nil
         totalValue = pricedTotals?.reduce(0) { $0 + $1.dkk }
             ?? report.entries.reduce(0) { $0 + Self.measure($1, usesCost: usesCost) }
@@ -438,7 +528,7 @@ public struct JarvisUsageSummary: Equatable, Sendable {
                 report: report, entryDays: entryDays, period: period, usesCost: true, costTotals: pricedTotals,
                 currency: .usd
             )
-        } else if !report.truncated,
+        } else if usesCost, !report.truncated,
                   report.entries.contains(where: { $0.costUsd != nil }),
                   report.entries.allSatisfy({ $0.costDkk == nil || $0.costUsd != nil }) {
             totalUsdCost = report.entries.reduce(0) { $0 + ($1.costUsd ?? 0) }
@@ -458,7 +548,28 @@ public struct JarvisUsageSummary: Equatable, Sendable {
         codexResearchCalls = report.codexToolCallsToday.map { $0.reduce(0) { $0 + (Int($1.count) ?? 0) } }
     }
 
+    /// Nothing observed to show. Costs that are withheld never count as activity: with no records, the page says the
+    /// details are missing instead of a total it cannot vouch for.
     public var isEmpty: Bool { entries.isEmpty && totalValue == 0 }
+
+    /// Whether the spend shown is a list-price estimate: the server says so, or a record or day total is marked
+    /// estimated (an older server). Token-only reports show no cost, so they are never called estimated.
+    public var showsEstimatedCost: Bool {
+        usesCost && (pricing?.basis == JarvisUsagePricing.estimateBasis || hasEstimates)
+    }
+
+    /// The one note above a shown estimate. Nil when no cost is shown.
+    public var estimateNoteKey: JarvisInsightsLocalizationKey? {
+        showsEstimatedCost ? .usageEstimateNote : nil
+    }
+
+    /// Why the costs are not shown: the server's own caveat when it sent one, otherwise that nothing vouches for them.
+    /// Nil when costs are shown or the report has none.
+    public var costsWithheldNoteKey: JarvisInsightsLocalizationKey? {
+        guard costsWithheld else { return nil }
+        return pricing?.historicalEstimates == JarvisUsagePricing.cachedInputCaveat
+            ? .usageCostsWithheldCachedInput : .usageCostsWithheldUnverified
+    }
 
     /// True when the report supplies complete USD totals — either from backend `healthCostTotals` /
     /// `monthlyCostTotals` (`usd` field) or from an untruncated entry list where every priced entry carries `costUsd`.
@@ -510,6 +621,7 @@ public struct JarvisUsageSummary: Equatable, Sendable {
     }
 
     public func sourceBuckets(currency: JarvisUsageCurrency) -> [JarvisUsageSourceBucket] {
+        let currency = usesCost ? currency : .dkk
         let usdByKey = Dictionary(uniqueKeysWithValues: usdBuckets.map { ($0.startKey, $0.value) })
         return buckets.map { bucket in
             let list = entries(in: bucket)
@@ -549,6 +661,7 @@ public struct JarvisUsageSummary: Equatable, Sendable {
             var usd: Double = 0
             var hasDkk = false
             var hasUsd = false
+            var hasTokens = false
         }
         var rows: [String: Accumulator] = [:]
         for entry in entries(in: bucket) {
@@ -556,16 +669,19 @@ public struct JarvisUsageSummary: Equatable, Sendable {
                 continue
             }
             var acc = rows[model] ?? Accumulator()
-            if entry.metric == "input_tokens" { acc.input += entry.quantity }
-            if entry.metric == "output_tokens" { acc.output += entry.quantity }
-            if let dkk = entry.costDkk { acc.dkk += dkk; acc.hasDkk = true }
-            if let usd = entry.costUsd { acc.usd += usd; acc.hasUsd = true }
+            if entry.metric == "input_tokens" { acc.input += entry.quantity; acc.hasTokens = true }
+            if entry.metric == "output_tokens" { acc.output += entry.quantity; acc.hasTokens = true }
+            if usesCost {
+                if let dkk = entry.costDkk { acc.dkk += dkk; acc.hasDkk = true }
+                if let usd = entry.costUsd { acc.usd += usd; acc.hasUsd = true }
+            }
             rows[model] = acc
         }
         return rows.map { model, acc in
             JarvisUsageModelRow(
                 id: model, model: model, inputTokens: acc.input, outputTokens: acc.output,
-                costDkk: acc.dkk, costUsd: acc.usd, hasDkk: acc.hasDkk, hasUsd: acc.hasUsd
+                costDkk: acc.dkk, costUsd: acc.usd, hasDkk: acc.hasDkk, hasUsd: acc.hasUsd,
+                hasTokens: acc.hasTokens
             )
         }
         .sorted {
@@ -576,13 +692,16 @@ public struct JarvisUsageSummary: Equatable, Sendable {
         }
     }
 
+    /// The measure a breakdown is split by: cost when the report's costs are shown, otherwise observed tokens.
+    public var breakdownMeasure: JarvisUsageBreakdownMeasure { usesCost ? .cost : .tokens }
+
     public func breakdownSlices(
         tab: JarvisUsageBreakdownTab,
         currency: JarvisUsageCurrency,
         in bucket: JarvisUsageBucket? = nil
     ) -> [JarvisUsageSlice] {
-        var totals: [String: (name: String?, value: Double)] = [:]
-        let measureUSD = currency == .usd && hasUsdCosts
+        let measureUSD = currency == .usd && hasUsdCosts && usesCost
+        var groups: [String: SliceAccumulator] = [:]
         for entry in entries(in: bucket) {
             let key: String
             let name: String?
@@ -602,20 +721,55 @@ public struct JarvisUsageSummary: Equatable, Sendable {
                 key = entry.agent
                 name = nil
             }
-            let amount: Double = measureUSD ? (entry.costUsd ?? 0) : Self.measure(entry, usesCost: usesCost)
-            var current = totals[key] ?? (name, 0)
-            current.value += amount
-            totals[key] = current
+            var group = groups[key] ?? SliceAccumulator(name: name)
+            group.add(entry, usesCost: usesCost, measureUSD: measureUSD)
+            groups[key] = group
         }
-        let ordered = totals
-            .filter { $0.value.value > 0 }
-            .sorted { ($0.value.value, $1.key) > ($1.value.value, $0.key) }
-        let shares = Self.shares(ordered.map(\.value.value))
-        return ordered.enumerated().map { index, item in
-            JarvisUsageSlice(id: item.key, name: item.value.name, value: item.value.value, share: shares[index])
+        return Self.makeSlices(groups, usesCost: usesCost)
+    }
+
+    private struct SliceAccumulator {
+        var name: String?
+        var value: Double = 0
+        var records = 0
+        var hasTokens = false
+
+        mutating func add(_ entry: JarvisUsageEntry, usesCost: Bool, measureUSD: Bool) {
+            records += 1
+            if usesCost {
+                value += measureUSD ? (entry.costUsd ?? 0) : (entry.costDkk ?? 0)
+            } else if entry.metric == "input_tokens" || entry.metric == "output_tokens" {
+                value += entry.quantity
+                hasTokens = true
+            }
         }
     }
 
+    /// Cost mode lists the groups that cost something, largest first. Token mode lists every group with a record:
+    /// groups that reported tokens first, largest first, then the ones that reported none, which are never given a
+    /// value or a share. Shares are exact fractions of the total of the measure; rounding is left to `shareText`.
+    private static func makeSlices(_ groups: [String: SliceAccumulator], usesCost: Bool) -> [JarvisUsageSlice] {
+        let candidates = groups.filter { usesCost ? $0.value.value > 0 : true }
+        let measured = candidates.values.filter { usesCost || $0.hasTokens }
+        let total = measured.reduce(0) { $0 + $1.value }
+        return candidates
+            .sorted { left, right in
+                let leftHas = usesCost || left.value.hasTokens
+                let rightHas = usesCost || right.value.hasTokens
+                if leftHas != rightHas { return leftHas }
+                if left.value.value != right.value.value { return left.value.value > right.value.value }
+                if left.value.records != right.value.records { return left.value.records > right.value.records }
+                return left.key < right.key
+            }
+            .map { key, group in
+                let hasValue = usesCost || group.hasTokens
+                return JarvisUsageSlice(
+                    id: key, name: group.name, value: hasValue ? group.value : 0,
+                    records: group.records, hasValue: hasValue,
+                    fraction: hasValue && total > 0 ? min(1, group.value / total) : nil
+                )
+            }
+    }
     private static func featureName(forRole role: String) -> String {
         switch role {
         case "chat": "Chat"
@@ -674,7 +828,7 @@ public struct JarvisUsageSummary: Equatable, Sendable {
     // MARK: Breakdown
 
     public func slices(by groupBy: JarvisUsageGroupBy, in bucket: JarvisUsageBucket? = nil) -> [JarvisUsageSlice] {
-        var totals: [String: (name: String?, value: Double)] = [:]
+        var groups: [String: SliceAccumulator] = [:]
         for entry in entries(in: bucket) {
             let key: String
             let name: String?
@@ -689,40 +843,12 @@ public struct JarvisUsageSummary: Equatable, Sendable {
                 key = entry.source
                 name = nil
             }
-            var current = totals[key] ?? (name, 0)
-            current.value += Self.measure(entry, usesCost: usesCost)
-            totals[key] = current
+            var group = groups[key] ?? SliceAccumulator(name: name)
+            group.add(entry, usesCost: usesCost, measureUSD: false)
+            groups[key] = group
         }
-        let ordered = totals
-            .filter { $0.value.value > 0 }
-            .sorted { ($0.value.value, $1.key) > ($1.value.value, $0.key) }
-        let shares = Self.shares(ordered.map(\.value.value))
-        return ordered.enumerated().map { index, item in
-            JarvisUsageSlice(id: item.key, name: item.value.name, value: item.value.value, share: shares[index])
-        }
+        return Self.makeSlices(groups, usesCost: usesCost)
     }
-
-    /// Whole-percent shares that add up to exactly 100 (largest remainder), in the order given.
-    public static func shares(_ values: [Double]) -> [Int] {
-        let total = values.reduce(0, +)
-        guard total > 0, !values.isEmpty else { return values.map { _ in 0 } }
-        let exact = values.map { $0 / total * 100 }
-        var result = exact.map { Int($0.rounded(.down)) }
-        var remaining = 100 - result.reduce(0, +)
-        let order = exact.indices.sorted {
-            let left = exact[$0] - Double(result[$0])
-            let right = exact[$1] - Double(result[$1])
-            return left == right ? $0 < $1 : left > right
-        }
-        var cursor = 0
-        while remaining > 0, !order.isEmpty {
-            result[order[cursor % order.count]] += 1
-            remaining -= 1
-            cursor += 1
-        }
-        return result
-    }
-
     // MARK: Top tasks
 
     public func topTasks(in bucket: JarvisUsageBucket? = nil) -> [JarvisUsageTaskRank] {
@@ -743,12 +869,20 @@ public struct JarvisUsageSummary: Equatable, Sendable {
             var hasUsd = false
             var missingUsdForPricedEntry = false
             var hasAnyActivity = false
+            var tokens: Double = 0
+            var hasTokens = false
+            var records = 0
         }
         var accs: [String: Accumulator] = [:]
         for entry in entries(in: bucket) {
             let key = entry.taskId ?? "\(entry.source)-activity"
             var acc = accs[key] ?? Accumulator(taskId: entry.taskId, title: entry.taskTitle, source: entry.source)
             if acc.title == nil { acc.title = entry.taskTitle }
+            acc.records += 1
+            if entry.metric == "input_tokens" || entry.metric == "output_tokens" {
+                acc.tokens += entry.quantity
+                acc.hasTokens = true
+            }
             let dkk = Self.measure(entry, usesCost: usesCost)
             acc.dkkValue += dkk
             if let usd = entry.costUsd {
@@ -765,6 +899,13 @@ public struct JarvisUsageSummary: Equatable, Sendable {
         let useUsd = currency == .usd && usesCost
         let ranked: [JarvisUsageTaskRank] = accs.compactMap { key, acc in
             guard acc.hasAnyActivity else { return nil }
+            // Without shown costs a task is ranked by the tokens it reported; one that reported none is listed last.
+            if !usesCost {
+                return JarvisUsageTaskRank(
+                    id: key, taskId: acc.taskId, title: acc.title, source: acc.source,
+                    value: acc.tokens, hasValue: acc.hasTokens, records: acc.records
+                )
+            }
             if useUsd {
                 if acc.hasUsd && !acc.missingUsdForPricedEntry {
                     guard acc.usdValue > 0 else { return nil }
