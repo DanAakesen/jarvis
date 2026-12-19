@@ -59,6 +59,7 @@ export interface SourceFact {
   identity?: string;
   taskScope?: 'personal' | 'work';
   projectRelated?: boolean;
+  mailSubjectFingerprint?: string;
   kind: 'todo' | 'event' | 'mail' | 'weather' | 'factory' | 'news' | 'travel' | 'health' | 'nutrition' | 'note' | 'memory' | 'commitment' | 'location';
   label: string;
   text: string;

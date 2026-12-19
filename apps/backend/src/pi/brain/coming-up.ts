@@ -2,6 +2,7 @@ import { hasCredentialMarker } from '../../core/memory-policy.js';
 import type { SettingsStore } from '../../core/settings.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
 import { readWorkMirrorSettings } from '../../google/calendar-mirror.js';
+import type { BriefingEvidence } from '../../home/briefing-evidence.js';
 import { gmailHeaders, travelLegIds } from '../../google/tools.js';
 import { calendarDiscovery, readCalendarEvents, type CalendarEvent } from '../../proactive/sources/calendar-reader.js';
 import { decodeHeaderWords, senderName } from '../../proactive/sources/mail.js';
@@ -145,7 +146,7 @@ type MailResult =
   | { readonly state: 'rows'; readonly text: string }
   | { readonly state: 'none' | 'unavailable'; readonly text: string };
 
-async function readComingUpMail(google: GoogleApiClient, dates: readonly string[], signal: AbortSignal): Promise<MailResult> {
+async function readComingUpMail(google: GoogleApiClient, dates: readonly string[], signal: AbortSignal, briefing?: BriefingEvidence): Promise<MailResult> {
   const days = dates.join(', ');
   try {
     const session = await google.openReadSession?.('gmail', signal);
@@ -170,6 +171,10 @@ async function readComingUpMail(google: GoogleApiClient, dates: readonly string[
       const subject = cleanSourceText(decodeHeaderWords(headers.subject ?? '(no subject)'), 160);
       const snippet = cleanSourceText(decodeEntities(typeof message.snippet === 'string' ? message.snippet : ''), SNIPPET_CHARACTERS);
       if ([from, subject, snippet].some(hasCredentialMarker)) return undefined;
+      briefing?.identifier(id);
+      briefing?.identifier(threadId);
+      briefing?.correspondence(subject);
+      briefing?.correspondence(snippet);
       const received = Number(message.internalDate);
       return {
         threadId, mentions: key, ...(short ? { matchedBy: 'short numeric date' as const } : {}), from, subject,
@@ -207,7 +212,7 @@ export const MAIL_SINCE_LOOK_MAX_HOURS = 24;
  * and social tabs. An event wake about such a mail now stays quiet unless it acted or the mail needs Dan, so this is where the rest
  * is picked up. What a wake already told him is in Already told; the look names what is worth knowing and skips the rest.
  */
-export async function readMailSinceLook(google: GoogleApiClient, since: Date, signal: AbortSignal): Promise<string> {
+export async function readMailSinceLook(google: GoogleApiClient, since: Date, signal: AbortSignal, briefing?: BriefingEvidence): Promise<string> {
   const from = since.toISOString();
   try {
     const session = await google.openReadSession?.('gmail', signal);
@@ -230,6 +235,8 @@ export async function readMailSinceLook(google: GoogleApiClient, since: Date, si
       const sender = senderName(headers.from ?? '') ?? 'unknown sender';
       const subject = cleanSourceText(decodeHeaderWords(headers.subject ?? '(no subject)'), 160);
       if (hasCredentialMarker(sender) || hasCredentialMarker(subject)) return undefined;
+      briefing?.identifier(id);
+      briefing?.correspondence(subject);
       const arrived = Number(message.internalDate);
       return { from: sender, subject, arrived: Number.isFinite(arrived) && arrived > 0 ? new Date(arrived).toISOString() : null };
     }));
@@ -287,6 +294,7 @@ async function readComingUpCalendar(
   dates: readonly string[],
   signal: AbortSignal,
   settingsStore?: SettingsStore,
+  briefing?: BriefingEvidence,
 ) {
   const days = dates.join(', ');
   try {
@@ -309,6 +317,7 @@ async function readComingUpCalendar(
         ...(event.free ? { free: true } : {}), ...(event.response ? { response: event.response } : {}),
         ...(event.id && blocks.has(event.id) ? { travelBlock: true } : event.id && legs.has(event.id) ? { travel: legs.get(event.id) } : {}),
       }));
+    for (const row of rows.slice(0, MAX_CALENDAR_ROWS)) briefing?.identifier(row.ref);
     if (!events.length) return { ok: true, text: `Calendar for ${days} (whole days): no events.` };
     return {
       ok: true,
@@ -328,11 +337,11 @@ async function readComingUpCalendar(
  * the calendar the wake is told that the comparison could not be made.
  */
 export async function readComingUp(google: GoogleApiClient, now: Date, signal: AbortSignal,
-  sources: { readonly calendar: boolean; readonly mail: boolean }, settingsStore?: SettingsStore): Promise<string[]> {
+  sources: { readonly calendar: boolean; readonly mail: boolean }, settingsStore?: SettingsStore, briefing?: BriefingEvidence): Promise<string[]> {
   const dates = comingUpDates(now);
   const [calendar, mail] = await Promise.all([
-    sources.calendar ? calendarDiscovery.run(calendarDiscovery.getStore() ?? {}, readComingUpCalendar, google, now, dates, signal, settingsStore) : undefined,
-    sources.mail ? readComingUpMail(google, dates, signal) : undefined,
+    sources.calendar ? calendarDiscovery.run(calendarDiscovery.getStore() ?? {}, readComingUpCalendar, google, now, dates, signal, settingsStore, briefing) : undefined,
+    sources.mail ? readComingUpMail(google, dates, signal, briefing) : undefined,
   ]);
   const compare = mail?.state !== 'rows' ? []
     : calendar?.ok ? [mailCalendarCheck]

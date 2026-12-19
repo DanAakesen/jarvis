@@ -1,3 +1,5 @@
+import { z } from 'zod';
+import { briefingSubmission } from '../../home/briefing.js';
 import type { FastifyRequest } from 'fastify';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
 import { InboxError, appendTrail, noteId } from '../../inbox/note.js';
@@ -695,5 +697,20 @@ export function createBrainTools(options: {
       },
     });
   }
+  const schema = z.toJSONSchema(briefingSubmission, { target: 'draft-7' });
+  tools.push({
+    name: 'stage_home_briefing',
+    sensitive: true,
+    description: 'Stage a complete Windows Home briefing only when invited by this wake. Cite every supporting current situation ref id, primary first. Use UTC Z expiry within 24 hours. An empty array clears the feed. No messages or actions.',
+    execution: { defaultEffect: 'action' },
+    inputSchema: { type: 'object', properties: schema.properties, required: ['items'], additionalProperties: false },
+    execute: async (input, request) => {
+      const brain = wake(registry, request).brain!;
+      if (brain.rehearsal || !brain.stageBriefing?.(input)) {
+        throw new ToolRefusal('No open Home assessment or invalid, duplicate, dismissed or unverified items. Nothing staged.');
+      }
+      return { staged: true, changed: false };
+    },
+  });
   return tools;
 }

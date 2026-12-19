@@ -135,7 +135,7 @@ export function createMcpClient(options: {
       }
       const grant = registry.open({
         ownerObjectId: owner, sessionId: options.sessionId, messageId, signal: controller.signal,
-        ...(turnOptions.wake ? { brain: { runId: 'conformance-wake', sent: [], wrote: [], looked: [] } } : {}),
+        ...(turnOptions.wake ? { brain: { runId: 'conformance-wake', stageBriefing: (input: unknown) => (input as {items: unknown[]}).items.length === 0, sent: [], wrote: [], looked: [] } } : {}),
         ...(turnOptions.activation ? { activation: turnOptions.activation } : {}),
       });
       return { grant, close() {

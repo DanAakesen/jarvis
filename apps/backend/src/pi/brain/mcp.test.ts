@@ -7,7 +7,13 @@ import type { JarvisTool } from '../../core/tool-registry.js';
 import { createPiArea } from '../area.js';
 import type { RemoteMcpBridge } from '../remote-mcp.js';
 import { createPiRoutes } from '../routes.js';
-import type { PiSituationService } from '../situation.js';
+import { createMemoryPiSituationStore, createPiSituationService, type PiSituationService } from '../situation.js';
+import { createPiActivationService } from '../activation.js';
+import { createPiGateway } from '../gateway.js';
+import { createMemoryPiStore } from '../store.js';
+import { BriefingEvidence } from '../../home/briefing-evidence.js';
+import { formatWake } from './wake.js';
+import { createHomeBriefing, type BriefingStore } from '../../home/briefing.js';
 import { createPiTurnRegistry } from '../turns.js';
 import { memoryConversations, memoryVault } from './brain.testkit.js';
 import { BrainCommsRefusal, createBrainComms } from './comms.js';
@@ -100,12 +106,12 @@ function setupWith(options: {
   });
   apps.push(app);
   let id = 0;
-  async function tool(name: string, args: Record<string, unknown>) {
+  async function tool(name: string, args: Record<string, unknown>, callId?: string) {
     id += 1;
     const response = await app.inject({
       method: 'POST', url: '/pi/mcp', remoteAddress: '10.0.0.9',
       headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18', authorization: bearer(`jp.${secret}`) },
-      payload: { jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } },
+      payload: { jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args, ...(callId ? { _meta: { call_id: callId } } : {}) } },
     });
     const line = response.body.split('\n').find((candidate) => candidate.startsWith('data:'))!;
     const text = JSON.parse(line.slice(5)).result.content[0].text as string;
@@ -164,6 +170,132 @@ function setupWith(options: {
 }
 
 describe('a brain wake over the Jarvis MCP server', () => {
+  it.each([
+    ['published', false, 1, 'ok'], ['superseded', false, 0, 'pause'], ['unavailable', false, 0, 'error'],
+    ['published', true, 2, 'ok'], ['superseded', true, 1, 'pause'],
+    ['published', false, 1, 'late'], ['published', true, 2, 'late'],
+    ['published', false, 1, 'lost-ack'], ['published', true, 2, 'lost-ack'],
+    ['unavailable', false, 0, 'cancel'], ['unavailable', true, 1, 'cancel'],
+    ['skipped', false, 0, 'before'], ['skipped', true, 1, 'before'],
+    ['superseded', true, 1, 'competing'],
+  ] as const)('counts only committed Home changes through the MCP door (%s, note %s, actions %i, %s)', async (result, note, actionCount, mode) => {
+    const { registry, tool, proactive, pushes } = setup();
+    const owner = config.auth.ownerObjectId;
+    const now = () => new Date('2026-07-14T05:30:00Z');
+    const situation = createPiSituationService({ owner, proactive, now, store: createMemoryPiSituationStore(), sources: [] });
+    const observedAt = now().toISOString();
+    await situation.observe('calendar', { source: 'calendar', state: 'ok', reason: null, observedAt,
+      facts: [{ ref: 'event:opening-42', label: 'Trail', kind: 'event', text: 'Trail opening', observedAt }] }, live());
+    const ref = (await situation.read(live())).state!.refs[0]!;
+    let row: Awaited<ReturnType<BriefingStore['read']>> = null;
+    const store = createMemoryPiStore(now);
+    const controller = new AbortController();
+    const dispatched = Promise.withResolvers<AbortSignal>();
+    const settle = Promise.withResolvers<void>();
+    const save = vi.fn<BriefingStore['save']>(async (_, state, signal) => {
+      if (mode === 'error') throw new Error('fixture write failed');
+      if (mode === 'late' || mode === 'cancel' || mode === 'lost-ack') {
+        dispatched.resolve(signal!);
+        await settle.promise;
+        if (mode === 'cancel') signal!.throwIfAborted();
+      }
+      if (mode === 'competing') {
+        row = { state: { ...state, entries: [], assessmentId: 'other' }, revision: 'other' };
+        throw new Error('competing publication');
+      }
+      row = { state, revision: 'r' };
+      if (mode === 'lost-ack') throw new Error('lost acknowledgement');
+      return true;
+    });
+    const briefing = createHomeBriefing({ situation, now, settings: () => proactive.settings.read(),
+      preference: async () => 'Brief sentences', budget: async () => 'ok',
+      store: { read: async () => row, save } });
+    const recordUsage = vi.fn(async () => {});
+    const logs: unknown[] = [];
+    const stage = vi.fn();
+    const gateway = createPiGateway({
+      owner, now, registry, activations: createPiActivationService({ registry, situation }),
+      projectEndpoint: 'https://fixture.invalid', agentName: 'fixture', monthlyCapDkk: 20,
+      store, context: async () => 'Soul', timeZone: 'Europe/Copenhagen',
+      getToken: async () => 'fixture', recordUsage, log: (event, fields) => logs.push([event, fields]),
+      fetcher: async (url, init) => {
+        if (init?.method === 'DELETE') {
+          if (mode === 'before' && stage.mock.calls.length) controller.abort();
+          return new Response(null, { status: 204 });
+        }
+        if (String(url).includes('/conversations')) return Response.json({ id: 'conv_1' });
+        const prompt = JSON.parse(String(init?.body)).input[0].content as string;
+        const turn = /\[Turn (jt-[A-Za-z0-9_-]+)/u.exec(prompt)![1]!;
+        if (!registry.resolve(turn)!.brain!.rehearsal) {
+          expect(prompt).toContain('stage_home_briefing');
+          expect(prompt).toContain('Brief sentences');
+          expect(prompt).toContain(ref.id);
+          const name = 'stage_home_briefing';
+          await tool('find_tools', { turn, query: name });
+          const args = { turn, name, arguments: { items: [{
+            refIds: [ref.id], category: 'suggestion', scope: 'personal', headline: 'A new trail opens',
+            body: 'Private fixture suggestion.', highlights: ['trail'], expiresAt: '2026-07-14T12:00:00Z',
+          }] } };
+          if (mode === 'ok' && !note) {
+            for (const body of ['See Biopsy test results before your walk.', 'Remember Bring ID before leaving.', 'Record 8cf3581e5d449bff']) {
+              const copied = { ...args, arguments: { items: [{ ...args.arguments.items[0], body }] } };
+              expect(await tool('call_tool', copied)).toMatchObject({ outcome: 'refused' });
+            }
+          }
+          const answer = await tool('call_tool', args, 'stage-1');
+          stage(answer.outcome);
+          expect(await tool('call_tool', args, 'stage-1')).toMatchObject({ outcome: 'ok', duplicate: true });
+          expect(registry.resolve(turn)!.actions.count).toBe(0);
+          expect(await briefing.read(live())).toMatchObject({ state: 'empty' });
+          if (note) {
+            await tool('find_tools', { turn, query: 'pi_note' });
+            const write = { turn, name: 'pi_note', arguments: { name: 'Observation', text: 'Synthetic note.' } };
+            expect(await tool('call_tool', write, 'note-1')).toMatchObject({ outcome: 'ok' });
+            expect(await tool('call_tool', write, 'note-1')).toMatchObject({ outcome: 'ok', duplicate: true });
+          }
+          if (mode === 'pause') await proactive.settings.patch({ paused: true });
+        } else expect(prompt).not.toContain('stage_home_briefing');
+        const done = { type: 'response.completed', response: { status: 'completed',
+          usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens: 20 } } };
+        return new Response('event: response.completed\ndata: ' + JSON.stringify(done) + '\n\n',
+          { headers: { 'content-type': 'text/event-stream' } });
+      },
+    });
+    const changes = [{ id: crypto.randomUUID(), source: 'mail', kind: 'message.new', occurredAt: now(), receivedAt: now(),
+      attempts: 1, summary: 'Inbox new: Notice', dedupeKey: 'fixture', detail: { messageId: '8cf3581e5d449bff',
+        content: 'From: Scheduling | Clinic | Subject: Biopsy test results | Snippet: Bring ID' } }];
+    const runId = crypto.randomUUID();
+    const activationType = note ? 'event' as const : 'scheduled' as const;
+    const input = { runId, changes, activationType, briefing, briefingEvidence: new BriefingEvidence(),
+      body: formatWake({ runId, activationType, now: now(), timeZone: 'Europe/Copenhagen', events: changes }) };
+    expect((await gateway.rehearseBrain!(input, live())).ok).toBe(true);
+    expect(row).toBeNull();
+    const running = gateway.runBrain({ ...input, runId: crypto.randomUUID() }, controller.signal);
+    if (mode === 'late' || mode === 'cancel' || mode === 'lost-ack') {
+      const write = await Promise.race([dispatched.promise, running.then(() => { throw new Error('missing save'); })]);
+      if (mode === 'late') await new Promise<void>(resolve => write.addEventListener('abort', () => resolve(), { once: true }));
+      else controller.abort();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(write.aborted).toBe(true);
+      expect(store.turns).toEqual([]);
+      expect(recordUsage).not.toHaveBeenCalled();
+      expect(logs).not.toContainEqual(['pi.home_briefing', expect.anything()]);
+      settle.resolve();
+    }
+    expect((await running).ok).toBe(true);
+    expect(stage).toHaveBeenCalledWith('ok');
+    expect(save).toHaveBeenCalledTimes(mode === 'pause' || mode === 'before' ? 0 : 1);
+    expect(store.turns).toMatchObject([{ actionCount, activationResult: actionCount ? 'action' : 'silence' }]);
+    expect(logs).toContainEqual(['pi.brain_run', expect.objectContaining({ actionCount })]);
+    expect(logs).toContainEqual(['pi.home_briefing', expect.objectContaining({ outcome: result })]);
+    if (result === 'published') expect((await briefing.read(live())).items).toMatchObject([{ body: 'Private fixture suggestion.' }]);
+    else if (mode === 'competing') expect(row).toMatchObject({ state: { assessmentId: 'other' } });
+    else expect(row).toBeNull();
+    expect(pushes).toEqual([]);
+    expect(recordUsage).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(logs)).not.toMatch(/Private fixture|Biopsy test results|8cf3581e5d449bff/u);
+  }, 15_000);
+
   it('finds the chat tools and its own tools, and runs one without any owner message', async () => {
     const { tool, wake } = setup();
     const grant = wake();

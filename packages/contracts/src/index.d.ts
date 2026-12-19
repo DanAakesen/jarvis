@@ -2046,3 +2046,25 @@ export interface MailSendEvent { accountId: string; receipt: MailReceipt }
 export const mailSendEventSchema: ZodType<MailSendEvent>;
 export const mailQueuedSchema: ZodType<{receipts: MailReceipt[]}>;
 export const mailSendLookupSchema: ZodType<{receipt: MailReceipt | null}>;
+
+export interface HomeBriefingRef { id: string; revision: string }
+export interface HomeBriefingItem extends HomeBriefingRef {
+  headline: string; body: string; highlights: string[]; expiresAt: string; feedback: 'up' | 'down' | null;
+}
+export interface HomeBriefing {
+  state: 'ready' | 'empty' | 'unavailable'; generatedAt: string | null; items: HomeBriefingItem[];
+}
+export interface HomeBriefingFeedback { expectedRevision: string; action: 'up' | 'down' | 'dismiss' }
+export interface HomeBriefingRefresh {
+  outcome: 'queued' | 'coalesced' | 'cooldown' | 'paused' | 'budget' | 'unavailable';
+  retryAfterSeconds: number | null; current: HomeBriefing;
+}
+export interface HomeBriefingConflict { error: 'stale_briefing'; current: HomeBriefing }
+export interface HomeBriefingVoiceStatus { type: 'jarvis.voice.home_briefing'; status: 'bound' | 'stale' | 'unavailable' }
+export declare const homeBriefingSchema: ZodType<HomeBriefing>;
+export declare const homeBriefingRefSchema: ZodType<HomeBriefingRef>;
+export declare const homeBriefingItemSchema: ZodType<HomeBriefingItem>;
+export declare const homeBriefingFeedbackSchema: ZodType<HomeBriefingFeedback>;
+export declare const homeBriefingRefreshSchema: ZodType<HomeBriefingRefresh>;
+export declare const homeBriefingConflictSchema: ZodType<HomeBriefingConflict>;
+export declare const homeBriefingVoiceStatusSchema: ZodType<HomeBriefingVoiceStatus>;

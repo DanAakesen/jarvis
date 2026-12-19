@@ -18,6 +18,8 @@ Edit `p0.md` in the Vault to change your personal priorities. Chat, Voice and pr
 
 ## Home brief
 
+Windows Home can show up to seven short personal messages PI prepares during eligible background reviews. It can stay empty. Refresh requests another assessment on an eligible review. Rate or dismiss an item without changing its source, or choose it for one Chat or Voice follow-up. Calendar keeps its separate summary.
+
 Set the Home brief instruction (up to 2,000 characters) and the maximum number of visible lines (1 to 6) in the Instructions settings on iPhone and web, or ask Jarvis in Chat or Voice to change them. The instruction guides only the Home brief and does not change Chat, Voice, identity or permissions.
 
 # Features

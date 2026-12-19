@@ -837,6 +837,7 @@ describe('real SQL Server migration contract', () => {
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0142_proactive_wake_log.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0145_proactive_schedule.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0146_proactive_daily_limits.sql', import.meta.url), 'utf8'));
+      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0149_home_briefing.sql', import.meta.url), 'utf8'));
       const signal = new AbortController().signal;
       const store = createPiStore(pool);
       const owner = randomUUID();
@@ -1363,6 +1364,22 @@ describe('real SQL Server migration contract', () => {
         expect(await situations.read(owner, signal)).toMatchObject({
           revision: 2, hash: stored.hash, lastActivation: { id: activation.id, type: 'event' },
         });
+
+        const evidenceOwner = randomUUID();
+        const evidenceStore = createProactiveStore(pool, evidenceOwner);
+        const evidenceService = () => createPiSituationService({
+          owner: evidenceOwner, store: createPiSituationStore(pool), proactive: evidenceStore, sources: [], now: () => at,
+        });
+        const observedAt = at.toISOString();
+        await evidenceService().observe('mail', { source: 'mail', state: 'ok', reason: null, observedAt,
+          facts: [{ ref: 'gmail-message:fixture', kind: 'mail', label: 'Mail', text: 'From Fixture | A client invoice for May', observedAt }],
+        }, signal);
+        const evidence = await evidenceService().read(signal);
+        expect([...evidence.evidence!.values()]).toEqual([{ scope: 'work', subject: expect.stringMatching(/^20:[a-f0-9]{16}(?:,[a-f0-9]{16})*$/u) }]);
+        expect(JSON.stringify(evidence.state)).not.toContain('A client invoice for May');
+        // The observation commits an outbox row even when there are no follow-up actions.
+        await expect(createProactiveEventStore(pool, evidenceOwner).reconcileSituationOutbox(at, signal))
+          .resolves.toMatchObject({ pending: false });
 
         const boundedOwner = randomUUID();
         const boundedProactive = createProactiveStore(pool, boundedOwner);
@@ -2241,6 +2258,7 @@ describe('real SQL Server migration contract', () => {
           catch (error) { throw new Error(`Database rollback ${name} failed`, { cause: error }); }
         };
         await pool.request().batch('DELETE FROM dbo.pi_situation_ref_authority;');
+        await rollback('0149', await readFile(new URL('../../../../db/migrations/down/0149_home_briefing.sql', import.meta.url), 'utf8'));
         await rollback('0146', await readFile(new URL('../../../../db/migrations/down/0146_proactive_daily_limits.sql', import.meta.url), 'utf8'));
         await rollback('0145', await readFile(new URL('../../../../db/migrations/down/0145_proactive_schedule.sql', import.meta.url), 'utf8'));
         await rollback('0142', await readFile(new URL('../../../../db/migrations/down/0142_proactive_wake_log.sql', import.meta.url), 'utf8'));

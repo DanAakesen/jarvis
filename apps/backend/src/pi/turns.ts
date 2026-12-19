@@ -22,6 +22,7 @@ export type MessageNeed = (typeof messageNeeds)[number];
 
 /** What the brain did in one wake, recorded by the tools themselves (never taken from model text). */
 export interface PiBrainRun {
+  stageBriefing?: (input: unknown) => boolean;
   readonly startJob?: ReturnType<typeof import('./brain/job.js').jobQueue> | undefined;
   readonly reviewWatches?: boolean;
   readonly mailContext?: boolean;

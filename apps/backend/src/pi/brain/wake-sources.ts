@@ -10,6 +10,7 @@ import {
   parseMarkdownToVaultPriorityHits,
   selectVaultPriorityPage,
 } from '../vault-context.js';
+import type { BriefingEvidence } from '../../home/briefing-evidence.js';
 import { readComingUp, readMailSinceLook } from './coming-up.js';
 
 type Vault = Pick<ReturnType<typeof createGitHubVaultClient>, 'read'>;
@@ -70,7 +71,8 @@ function selectRelevantTasksBeyondSample(
  * a scheduled look (`mailSince`) the mail that arrived since the previous look.
  */
 export async function readWakeSources(sources: readonly ProactiveSource[], context: SourceContext, vault?: Vault,
-  recordPriority?: (evidence: PiProactiveEvidence) => void, google?: GoogleApiClient, settingsStore?: SettingsStore): Promise<string[]> {
+  recordPriority?: (evidence: PiProactiveEvidence) => void, google?: GoogleApiClient, settingsStore?: SettingsStore,
+  briefing?: BriefingEvidence): Promise<string[]> {
   if (!context.admittedWake || context.settings.paused) return [];
   const allowed = context.settings.sources;
   const sections = await Promise.all([
@@ -89,6 +91,7 @@ export async function readWakeSources(sources: readonly ProactiveSource[], conte
         const stamp = context.now.toISOString();
         const evidence: PiProactiveEvidence = { source: 'notes', ref: 'p0:' + note.sha, identity: 'vault:p0.md',
           label: 'Current Vault priorities', observedAt: stamp, verifiedAt: stamp };
+        briefing?.identifier(evidence.ref);
         recordPriority?.({ ...evidence, materialHash: note.sha, origin: 'direct' });
         const payload = JSON.stringify(selectedPage.sections.map(({ heading, content }) => ({ heading, content })));
         const pageLabel = selectedPage.pageCount > 1
@@ -101,10 +104,10 @@ export async function readWakeSources(sources: readonly ProactiveSource[], conte
     })(),
     // The whole-days calendar replaces the calendar sample; the mail section and the comparison follow it.
     google && (allowed.calendar || allowed.mail)
-      ? readComingUp(google, context.now, context.signal, { calendar: allowed.calendar, mail: allowed.mail }, settingsStore).then(parts => parts.join('\n'))
+      ? readComingUp(google, context.now, context.signal, { calendar: allowed.calendar, mail: allowed.mail }, settingsStore, briefing).then(parts => parts.join('\n'))
       : '',
     // A scheduled look also lists the mail since the previous look, which event wakes now mostly leave quiet.
-    google && allowed.mail && context.mailSince ? readMailSinceLook(google, context.mailSince, context.signal) : '',
+    google && allowed.mail && context.mailSince ? readMailSinceLook(google, context.mailSince, context.signal, briefing) : '',
     ...sources.filter(s => allowed[s.id] && ['calendar', 'factory', 'location', 'notes', 'todos'].includes(s.id) &&
       !(google && s.id === 'calendar')).map(async source => {
       const taskGuidance = source.id === 'todos' ? taskFollowUpGuidance : '';
@@ -145,6 +148,7 @@ export async function readWakeSources(sources: readonly ProactiveSource[], conte
             ...(recordPriority ? { evidence } : {}),
           };
         });
+        for (const row of [...rows, ...extraRows]) briefing?.identifier(row.ref);
         const extraLine = extraRows.length
           ? `Relevant open Vault tasks beyond sample for current events (source data): ${JSON.stringify(extraRows)}`
           : '';
