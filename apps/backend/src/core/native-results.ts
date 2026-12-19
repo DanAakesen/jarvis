@@ -1010,11 +1010,14 @@ export class NativeResultBuffer {
     const results: NativeResult[] = [];
     const usedBlockIds = new Set<string>();
     const validationOptions = input.app ? generatedViewValidationOptions(input.app) : {};
+    const isSchedule = (candidate: (typeof entry.candidates)[number]) => candidate.payload.kind === 'calendar-schedule';
+    // The visual Dan asked to see is never the one to give way to the caps below.
+    const reservedForSchedules = entry.candidates.filter((candidate) => isSchedule(candidate) && candidate.fallback).length;
 
     // 1. Bind explicit server-owned windows (e.g. `health_show` workouts) only when the exact delivered
     //    block data is still present and eligible (never after replacement by another view/HTML/image).
     for (const block of finalBlocks) {
-      if (results.length >= nativeResultLimits.resultsPerMessage) break;
+      if (results.length >= nativeResultLimits.resultsPerMessage - reservedForSchedules) break;
       if (block.type !== 'view' || !block.windowId || usedBlockIds.has(block.id)) continue;
       const binding = entry.windowBindings.get(block.windowId);
       if (!binding || binding.boundBlockData !== block.data || !validPayload(binding.payload)) continue;
@@ -1024,17 +1027,27 @@ export class NativeResultBuffer {
     }
 
     // 2. Append trusted server-owned fallback views for remaining verified tool candidates without
-    //    heuristically attaching them to model-authored blocks.
-    for (const candidate of entry.candidates) {
+    //    heuristically attaching them to model-authored blocks. A schedule goes first, and when the reply already
+    //    holds the most blocks it replaces the newest model-authored view block rather than vanishing silently.
+    const ordered = [...entry.candidates.filter(isSchedule), ...entry.candidates.filter((candidate) => !isSchedule(candidate))];
+    for (const candidate of ordered) {
       if (results.length >= nativeResultLimits.resultsPerMessage) break;
-      if (!validPayload(candidate.payload)) continue;
-      if (candidate.fallback && finalBlocks.length < chatBlockLimits.blocksPerMessage) {
-        const fallbackBlock = buildFallbackBlock(candidate.fallback, now);
-        if (isChatBlock(fallbackBlock, validationOptions)) {
-          finalBlocks.push(fallbackBlock);
-          usedBlockIds.add(fallbackBlock.id);
-          results.push({ version: nativeResultVersion, blockId: fallbackBlock.id, ...candidate.payload });
+      if (!validPayload(candidate.payload) || !candidate.fallback) continue;
+      if (finalBlocks.length >= chatBlockLimits.blocksPerMessage && isSchedule(candidate)) {
+        let evictable = finalBlocks.length - 1;
+        while (evictable >= 0) {
+          const block = finalBlocks[evictable]!;
+          if (block.type === 'view' && !block.windowId && !usedBlockIds.has(block.id)) break;
+          evictable--;
         }
+        if (evictable >= 0) finalBlocks.splice(evictable, 1);
+      }
+      if (finalBlocks.length >= chatBlockLimits.blocksPerMessage) continue;
+      const fallbackBlock = buildFallbackBlock(candidate.fallback, now);
+      if (isChatBlock(fallbackBlock, validationOptions)) {
+        finalBlocks.push(fallbackBlock);
+        usedBlockIds.add(fallbackBlock.id);
+        results.push({ version: nativeResultVersion, blockId: fallbackBlock.id, ...candidate.payload });
       }
     }
 

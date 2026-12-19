@@ -1375,6 +1375,36 @@ describe('server-derived nativeResults (#2588)', () => {
       expect(reply.blocks).toHaveLength(1);
     });
 
+    it('Chat: the schedule survives a reply already at the 8-block limit, and nothing else is dropped while there is room', async () => {
+      const filler = (count: number) => Array.from({ length: count }, (_, index) => modelList(`Note ${index + 1}`, [`Unrelated item ${index + 1}`]));
+
+      const full = setupChatApp(async function* (server, turnId) {
+        for (const block of filler(8)) expect(server.chatBlocks.add('7', block)).toBe(true);
+        await server.inject({
+          method: 'POST', url: '/tools/calendar_list_events', payload: { ...week, present: 'visual' }, headers: authHeaders(turnId),
+        });
+        yield 'Here is the week.';
+      }, [googleWith(weekItems)]);
+      const fullDone = (await full.runTurn('Show me my calendar for the next week.')).find((frame) => frame.name === 'done')!;
+      const fullBlocks = fullDone.data.blocks as ChatBlock[];
+      const fullResults = fullDone.data.nativeResults as NativeResult[];
+      expect(fullBlocks).toHaveLength(8);
+      expect(fullBlocks.slice(0, 7).map((block) => block.title)).toEqual(filler(7).map((block) => block.title));
+      expect(fullBlocks[7]!.title).toBe('Calendar events');
+      expect(fullResults).toMatchObject([{ kind: 'calendar-schedule', blockId: fullBlocks[7]!.id }]);
+      expect(fullResults.every((result, index) => isNativeResult(result, fullBlocks.find((block) => block.id === result.blockId)) && index === 0)).toBe(true);
+
+      const room = setupChatApp(async function* (server, turnId) {
+        for (const block of filler(5)) server.chatBlocks.add('7', block);
+        await server.inject({
+          method: 'POST', url: '/tools/calendar_list_events', payload: { ...week, present: 'visual' }, headers: authHeaders(turnId),
+        });
+        yield 'Here is the week.';
+      }, [googleWith(weekItems)]);
+      const roomDone = (await room.runTurn('Show me my calendar for the next week.')).find((frame) => frame.name === 'done')!;
+      expect((roomDone.data.blocks as ChatBlock[]).map((block) => block.title)).toEqual([...filler(5).map((block) => block.title), 'Calendar events']);
+    });
+
     it('Chat: a streaming failure leaves no staged visual behind', async () => {
       let failedTurn = '';
       const { app, runTurn } = setupChatApp(async function* (server, turnId) {
