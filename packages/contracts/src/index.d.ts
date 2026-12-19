@@ -7,6 +7,11 @@ export interface XWatch {
   delivery: 'inbox' | 'push';
   enabled: boolean;
 }
+export type SourcePriority = 'critical' | 'high' | 'normal';
+export interface NewsFeedItem { url: string; priority: SourcePriority }
+export interface PrioritizedXWatch extends XWatch { priority: SourcePriority }
+export function isSourcePriority(value: unknown): value is SourcePriority;
+export function normalizePrioritizedXWatches(value: unknown): PrioritizedXWatch[] | null;
 export interface XWatchlist { watches: XWatch[] }
 export const defaultTiboResetWatch: Readonly<XWatch>;
 export function normalizeXWatchHandle(input: string): string | null;
