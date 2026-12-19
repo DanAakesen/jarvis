@@ -571,7 +571,7 @@ describe('direct X reset watch', () => {
   });
 
   describe('concurrent catch-up at the daily cap', () => {
-    function race(onCandidate?: (id: string) => Promise<void>, lease?: Options['lease']) {
+    function race(onCandidate?: (id: string) => Promise<void>, lease?: Options['lease'], canBill = () => true) {
       vi.useFakeTimers();
       vi.setSystemTime(new Date('2026-12-12T23:58:00Z'));
       const gap = '2026-12-12T23:50:00Z';
@@ -584,6 +584,7 @@ describe('direct X reset watch', () => {
       const deliver = vi.fn();
       const log = vi.fn();
       const billingOnly: string[] = [];
+      let releasePage!: () => void;
       const searches: AbortSignal[] = [];
       let streamSignal: AbortSignal | undefined;
       let paused = false;
@@ -593,7 +594,10 @@ describe('direct X reset watch', () => {
         token: async () => 'test', log, deliver,
         checkpoint: { read: async () => saved, write: async state => { saved = state; } },
         dailyCap: { limit: async () => 10, receivedToday: async day => day === '2026-12-12' ? 8 : 0 },
-        recordExpandedReads: async ids => { billingOnly.push(...ids); },
+        recordExpandedReads: async ids => {
+          if (!canBill()) throw new Error('storage offline');
+          billingOnly.push(...ids);
+        },
         fetcher: async (url, init) => {
           const path = (url as URL).pathname;
           if (path.endsWith('/stream')) streamSignal = init!.signal!;
@@ -604,12 +608,15 @@ describe('direct X reset watch', () => {
           if (searches.length !== 2) return Response.json({ data: [
             { ...post.data, id: '501', author_id: '44', text: 'Foundry news', created_at: gap },
           ] });
-          return new Promise<Response>((_, reject) => {
+          return new Promise<Response>((resolve, reject) => {
+            releasePage = () => resolve(Response.json({ data: [
+              { ...post.data, id: '502', author_id: '44', text: 'Foundry news', created_at: gap },
+            ] }));
             signal.addEventListener('abort', () => reject(signal.reason), { once: true });
           });
         },
       });
-      return { stream, gap, deliver, billingOnly, log, searches, saved: () => saved,
+      return { stream, gap, deliver, billingOnly, log, searches, secondPage: () => releasePage(), saved: () => saved,
         live: (id: string) => provider.emit(id, 'Foundry news'), disconnected: () => streamSignal?.aborted,
         pause: async () => { paused = true; await stream.refresh(); } };
     }
@@ -619,7 +626,7 @@ describe('direct X reset watch', () => {
       await vi.advanceTimersByTimeAsync(11_020);
       expect(t.searches).toHaveLength(2);
       expect(t.stream.dailyPosts()?.received).toBe(9);
-      if (replay) t.live('501');
+      if (replay) { t.live('501'); t.live('501'); }
       t.live('502');
       await vi.advanceTimersByTimeAsync(30_000);
       expect(t.searches[1]?.aborted).toBe(true);
@@ -630,6 +637,74 @@ describe('direct X reset watch', () => {
       expect(t.stream.dailyPosts()?.received).toBe(10);
       expect(t.stream.status().reason).toBe('daily_cap_reached');
       expect(t.saved().gapStartedAt).toBeNull();
+    });
+
+    it.each([false, true])('keeps an overlapping failed live write recoverable at the cap, live first=%s', async liveFirst => {
+      // The live replay owns 501. Its fourth storage attempt fails 80 ms before
+      // catch-up's fourth attempt succeeds for 502. Billing shares the outage.
+      let recoveredAt = Infinity;
+      const available = () => Date.now() >= recoveredAt;
+      const store = vi.fn(async () => { if (!available()) throw new Error('storage offline'); });
+      const t = race(store, undefined, available);
+      await vi.advanceTimersByTimeAsync(liveFirst ? 10_980 : 11_020);
+      t.live('501');
+      recoveredAt = Date.now() + 7_040;
+      await vi.advanceTimersByTimeAsync(80);
+      expect(t.searches).toHaveLength(2);
+      t.secondPage();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(t.disconnected()).toBe(true);
+      expect(t.stream.dailyPosts()?.received).toBe(10);
+      await vi.advanceTimersByTimeAsync(7_050);
+      expect(store.mock.calls).toHaveLength(8);
+      expect(t.deliver.mock.calls.map(([notice]) => notice.id)).toEqual(['502']);
+      expect(t.billingOnly).toEqual(['501']);
+      expect(t.saved().gapStartedAt).toBe(t.gap);
+      expect(t.log).toHaveBeenCalledWith('catchup_aborted', expect.objectContaining({ matched: 1 }));
+      expect(t.stream.status().reason).toBe('daily_cap_reached');
+      await vi.advanceTimersByTimeAsync(101_000);
+      expect(t.searches).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(22_000);
+      expect(t.deliver.mock.calls.map(([notice]) => notice.id)).toEqual(['502', '501']);
+      expect(t.saved().gapStartedAt).toBeNull();
+      expect(t.stream.dailyPosts()?.received).toBe(1);
+    });
+
+    it.each([false, true])('waits for the overlapping live write when recovery finishes first, fails=%s', async fails => {
+      const t = race(async id => {
+        if (id === '501' && (fails || Date.now() < Date.parse('2026-12-12T23:58:12Z'))) throw new Error('storage offline');
+      });
+      await vi.advanceTimersByTimeAsync(11_020);
+      t.live('501');
+      await vi.advanceTimersByTimeAsync(80);
+      t.secondPage();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(t.disconnected()).toBe(true);
+      expect(t.saved().gapStartedAt).toBe(t.gap);
+      expect(t.deliver.mock.calls.map(([notice]) => notice.id)).toEqual(['502']);
+      await vi.advanceTimersByTimeAsync(7_000);
+      expect(t.saved().gapStartedAt).toBe(fails ? t.gap : null);
+      expect(t.billingOnly).toEqual(fails ? ['501'] : []);
+      expect(t.deliver.mock.calls.map(([notice]) => notice.id)).toEqual(fails ? ['502'] : ['502', '501']);
+      expect(t.stream.dailyPosts()?.received).toBe(10);
+      expect(t.searches).toHaveLength(2);
+    });
+
+    it('cancels the live replay retry on pause even when the provider is already capped', async () => {
+      const t = race(async id => {
+        if (id === '501' && Date.now() < Date.parse('2026-12-12T23:58:12Z')) throw new Error('offline');
+      });
+      await vi.advanceTimersByTimeAsync(11_020);
+      t.live('501');
+      await vi.advanceTimersByTimeAsync(80);
+      t.secondPage();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(t.disconnected()).toBe(true);
+      await t.pause();
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(t.deliver.mock.calls.map(([notice]) => notice.id)).toEqual(['502']);
+      expect(t.billingOnly).toEqual(['501']);
+      expect(t.searches).toHaveLength(2);
     });
 
     it('stops live reads while the cap-reaching recovery delivery is still in progress', async () => {

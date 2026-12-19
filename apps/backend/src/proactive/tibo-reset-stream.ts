@@ -447,48 +447,48 @@ async function deliverWatchPost(
   data: StreamTweet,
   expansions: Expansions,
   candidates: WatchRule[],
-  daily: DailyCount,
   signal: AbortSignal,
-  shutdown: AbortSignal,
-  now: () => Date,
-  billedAt?: Date,
-  onMatch?: () => void,
+  receivedAt: Date,
 ): Promise<Delivery> {
   const watchIds = [...new Set(candidates.flatMap(rule => rule.criteria.map(item => item.watch.id)))];
   if (!watchIds.length) return 'unmatched';
   const liveText = data.text;
   const quoted = extractQuotedPost(data.referenced_tweets, expansions);
-  const receivedAt = billedAt ?? now();
   const notice = noticeFor(data, candidates);
-  // Finish an already received event even if watch settings change during its delivery.
   let retryMs = 1000;
   for (;;) {
-    shutdown.throwIfAborted();
+    signal.throwIfAborted();
     try {
-      await options.receive(data.id, watchIds, receivedAt, notice, shutdown, liveText, quoted?.text);
+      await options.receive(data.id, watchIds, receivedAt, notice, signal, liveText, quoted?.text);
       break;
     } catch {
-      shutdown.throwIfAborted();
+      signal.throwIfAborted();
       if (retryMs > 4_000) throw new StreamError('delivery_failed', X_CATCHUP_MIN_GAP_MS);
       options.log('delivery_retry', { delayMs: retryMs });
-      await wait(retryMs, shutdown);
+      await wait(retryMs, signal);
       retryMs *= 2;
     }
   }
-  if (notice) {
-    onMatch?.();
-    options.log(notice.reset ? 'received_reset' : 'received_post');
-  }
+  if (notice) options.log(notice.reset ? 'received_reset' : 'received_post');
+  return notice ? 'eligible' : 'filtered';
+}
+
+// Only the result of the storage write determines whether a replay has a receipt.
+// Counting a successfully stored live post can independently stop the provider.
+type LiveWrite = { at: Date; stored: Promise<boolean> };
+
+async function countLivePost(
+  options: Options, data: StreamTweet, expansions: Expansions, receivedAt: Date,
+  daily: DailyCount, signal: AbortSignal, shutdown: AbortSignal,
+) {
   // referenced_tweets.id also expands replied_to parents; bill every returned included ID, malformed entries too,
   // even though only valid quoted text goes to PI.
-  if (billedAt) return notice ? 'eligible' : 'filtered';
   const expandedIds = [...new Set(expansions.billedIds.filter(id => id !== data.id))];
   if (expandedIds.length && options.recordExpandedReads) {
     await options.recordExpandedReads(expandedIds, receivedAt, shutdown).catch(() => {});
   }
   signal.throwIfAborted();
   await daily.received(expandedIds.length ? [data.id, ...expandedIds] : [data.id], signal);
-  return notice ? 'eligible' : 'filtered';
 }
 
 interface CatchupPlan {
@@ -507,7 +507,7 @@ async function runGapCatchup(
   fetcher: typeof fetch,
   headers: Record<string, string>,
   daily: DailyCount,
-  seenOnStream: Set<string>,
+  liveWrites: ReadonlyMap<string, LiveWrite>,
   seenInCatchup: Set<string>,
   cap: AbortController,
   signal: AbortSignal,
@@ -541,15 +541,17 @@ async function runGapCatchup(
   const pending = new Map<string, Candidate>();
   async function flush(onlyResets: boolean) {
     for (const [id, candidate] of pending) {
-      if (seenOnStream.has(id)) { pending.delete(id); continue; }
+      // A live replay owns this write, but may still be retrying. Settle the
+      // independent rows first so their bounded retries can run concurrently.
+      if (liveWrites.has(id)) continue;
       if (signal.aborted || shutdown.aborted || aborted) { aborted = true; break; }
       // The verified reset is the sole authority for that alert, independent of other rules.
       if (onlyResets && !noticeFor(candidate.row, candidate.rules)?.reset) continue;
       seenInCatchup.add(id);
       try {
         const matchedRules = rules.filter(rule => candidate.rules.includes(rule));
-        await deliverWatchPost(options, candidate.row, candidate.included, matchedRules,
-          daily, signal, signal, now, candidate.at, () => { matched++; });
+        const outcome = await deliverWatchPost(options, candidate.row, candidate.included, matchedRules, signal, candidate.at);
+        if (outcome === 'eligible') matched++;
         pending.delete(id);
       } catch {
         seenInCatchup.delete(id);
@@ -629,7 +631,7 @@ async function runGapCatchup(
     const chronological = [...rows].reverse();
     const candidateIds = chronological
       .map(row => row.id)
-      .filter(id => !seenOnStream.has(id) && !seenInCatchup.has(id) && !pending.has(id));
+      .filter(id => !liveWrites.has(id) && !seenInCatchup.has(id) && !pending.has(id));
 
     if (candidateIds.length && options.alreadyRead) {
       try {
@@ -643,7 +645,7 @@ async function runGapCatchup(
     if (!aborted) {
       let left = daily.remaining() ?? X_CATCHUP_MAX_POSTS;
       for (const row of chronological) {
-        if (seenOnStream.has(row.id) || seenInCatchup.has(row.id) || known.has(row.id)) continue;
+        if (liveWrites.has(row.id) || seenInCatchup.has(row.id) || known.has(row.id)) continue;
         const prior = pending.get(row.id);
         if (prior) {
           if (!prior.rules.includes(rule)) prior.rules.push(rule);
@@ -663,7 +665,7 @@ async function runGapCatchup(
     // X billed every post and expanded tweet returned on this page, including posts skipped by caps or aborts.
     const alreadyCountedToday = sinceUtcDay === utcDay(pageReceivedAt) ? known : undefined;
     const billedIds = allPageIds.filter(id => !alreadyCountedToday?.has(id));
-    const unrecorded = billedIds.filter(id => !pending.has(id) && !seenInCatchup.has(id) && !seenOnStream.has(id));
+    const unrecorded = billedIds.filter(id => !pending.has(id) && !seenInCatchup.has(id) && !liveWrites.has(id));
     if (unrecorded.length && options.recordExpandedReads) {
       await options.recordExpandedReads(unrecorded, pageReceivedAt, shutdown).catch(() => {});
     }
@@ -682,7 +684,17 @@ async function runGapCatchup(
   // A failed later search cannot erase a successful earlier lookup. An aborted delivery
   // remains eligible for retry, with a billing-only receipt for every unprocessed ID.
   await flush(false);
-  for (const [id, { at }] of pending) {
+  // Include live-first overlaps too, which never entered pending. Snapshot the
+  // writes at the end of this pass so later traffic cannot extend the checkpoint.
+  const unprocessed = new Map([...pending].map(([id, candidate]) => [id, candidate.at]));
+  for (const [id, write] of [...liveWrites]) {
+    if (await write.stored) unprocessed.delete(id);
+    else {
+      aborted = true;
+      unprocessed.set(id, write.at);
+    }
+  }
+  for (const [id, at] of unprocessed) {
     await options.recordExpandedReads?.([id], at, shutdown).catch(() => {});
   }
 
@@ -744,7 +756,7 @@ async function readStream(
       return;
     }
     const connectedAt = now();
-    const seenOnStream = new Set<string>();
+    const liveWrites = new Map<string, LiveWrite>();
     const seenInCatchup = new Set<string>();
     const catchupPlan = await hooks.onConnected(connectedAt, response.status);
     let catchupActive = Boolean(catchupPlan);
@@ -760,7 +772,7 @@ async function readStream(
             fetcher,
             headers,
             daily,
-            seenOnStream,
+            liveWrites,
             seenInCatchup,
             cap,
             active,
@@ -770,7 +782,7 @@ async function readStream(
           await catchupPlan.finish(result.aborted || active.aborted);
         } finally {
           catchupActive = false;
-          seenOnStream.clear();
+          liveWrites.clear();
         }
       })()
       : undefined;
@@ -841,12 +853,17 @@ async function readStream(
           if (data.noteFallback) counts.noteFallback += 1;
           const candidates = matching_rules.flatMap(match => rules.get(match.id) ?? []);
           if (!candidates.length) { counts.unmatched += 1; continue; }
-          if (seenInCatchup.has(data.id)) { counts.duplicates += 1; continue; }
-          if (catchupActive) seenOnStream.add(data.id);
+          if (seenInCatchup.has(data.id) || liveWrites.has(data.id)) { counts.duplicates += 1; continue; }
           const expansions = readExpansions(includes);
           counts.dropped += expansions.dropped;
           counts.noteFallback += expansions.noteFallback;
-          const outcome = await deliverWatchPost(options, data, expansions, candidates, daily, signal, shutdown, now);
+          const at = now();
+          // While recovery owns the checkpoint, a replay observes the same owner
+          // cancellation as its recovered counterpart, independently of the read cap.
+          const write = deliverWatchPost(options, data, expansions, candidates, catchupActive ? active : shutdown, at);
+          if (catchupActive) liveWrites.set(data.id, { at, stored: write.then(() => true, () => false) });
+          const outcome = await write;
+          await countLivePost(options, data, expansions, at, daily, signal, shutdown);
           counts[outcome] += 1;
         }
         if (pending.length > 128 * 1024) throw new StreamError('provider_error');
@@ -860,6 +877,9 @@ async function readStream(
       }
     } catch (cause) {
       if (cause instanceof StreamError && cause.state === 'daily_cap') cap.abort(cause);
+      // A cap still owns the provider backoff. Report a simultaneous failed
+      // write separately, and let recovery retain its checkpoint and bill the ID.
+      if (cap.signal.aborted && cause instanceof StreamError && cause.state === 'delivery_failed') options.log('delivery_failed');
       throw cap.signal.reason ?? cause;
     } finally {
       clearTimeout(timer);
