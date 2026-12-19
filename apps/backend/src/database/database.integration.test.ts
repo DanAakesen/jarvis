@@ -82,6 +82,10 @@ async function homeGenerationScenario() {
     failed_basis: 'char(64) null', day_key: 'char(10) null', runs_today: 'int',
   });
   expect((await schema('proactive_spend')).kind).toBe('varchar(16)');
+  const kindConstraint = await pool.request().query<{ definition: string }>(
+    "SELECT definition FROM sys.check_constraints WHERE name = 'CK_proactive_spend_kind' AND parent_object_id = OBJECT_ID(N'dbo.proactive_spend')");
+  expect(kindConstraint.recordset).toHaveLength(1);
+  expect(kindConstraint.recordset[0]!.definition).toContain("'home'");
 
   const fresh = async (monthlyBudgetDkk: number) => {
     const owner = randomUUID();
@@ -2427,6 +2431,9 @@ describe('real SQL Server migration contract', () => {
           try { await pool.request().batch(script); }
           catch (error) { throw new Error(`Database rollback ${name} failed`, { cause: error }); }
         };
+        // Home spend and settings must be gone before 0151 rolls back: its down script refuses to drop them.
+        await pool.request().batch(
+          "DELETE FROM dbo.proactive_spend WHERE kind = 'home'; DELETE FROM dbo.home_briefing_settings;");
         await pool.request().batch('DELETE FROM dbo.pi_situation_ref_authority;');
         await rollback('0151', await readFile(new URL('../../../../db/migrations/down/0151_home_briefing_generation.sql', import.meta.url), 'utf8'));
         await rollback('0149', await readFile(new URL('../../../../db/migrations/down/0149_home_briefing.sql', import.meta.url), 'utf8'));
