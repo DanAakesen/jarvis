@@ -23,7 +23,7 @@ describe('structured log export', () => {
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
     const sink = { ...sdk, trackTrace: vi.fn() };
     const logger = createLogger({logLevel:'info'},sink,output);
-    const expected = {stage:'thread',reason:'rate-limit',rows:30,hydrated:4,vanished:1,reused:0,profileMs:100,listMs:100,durationMs:300};
+    const expected = {stage:'thread',reason:'rate-limit',rows:30,hydrated:4,vanished:1,reused:0,profileMs:100,listMs:100,durationMs:300,calls:35,units:1211,budget:true};
     const privateFields = {accountId:'private',query:'private',headers:'private',subject:'private',err:'private',threadId:'private'};
     logger.info({...privateFields,...expected},'mail.list');
     logger.info({...privateFields,stage:'private',reason:['quota','private'],rows:201,profileMs:-1,hydrated:0.5,listMs:600001},'mail.list');
@@ -32,6 +32,16 @@ describe('structured log export', () => {
     expect(JSON.parse(records[1]!)).toEqual({msg:'mail.list',service:'jarvis-backend',time:expect.any(Number),level:30});
     expect(sink.trackTrace.mock.calls[0]![0].properties).toEqual({service:'jarvis-backend',...expected});
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
+  });
+  it('exports only the closed source, reason and bounded counters of a Mail detail read', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({logLevel:'info'},{ ...sdk, trackTrace: vi.fn() },output);
+    const expected = {reason:'throttled',source:'shared',durationMs:120,calls:3,units:122,budget:false};
+    logger.info({...expected,accountId:'private',threadId:'private',messageId:'private',subject:'private',rows:7},'mail.detail');
+    logger.info({reason:'private',source:'private',units:1e6,calls:-1,budget:'yes',durationMs:600001},'mail.detail');
+    expect(JSON.parse(records[0]!)).toEqual({...expected,msg:'mail.detail',service:'jarvis-backend',time:expect.any(Number),level:30});
+    expect(JSON.parse(records[1]!)).toEqual({msg:'mail.detail',service:'jarvis-backend',time:expect.any(Number),level:30});
   });
   it('exports only allowlisted Watch transcription stages and timings', () => {
     const records: string[] = [];

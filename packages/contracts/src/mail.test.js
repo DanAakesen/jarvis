@@ -25,6 +25,20 @@ test('Mail golden turn, unsafe recipient inference and manual correction', () =>
   assert.equal(wire.mailDraftCreateSchema.safeParse({ mode: 'compose', subject: 'Hi\r\nBcc: x@example.org' }).success, false);
 });
 
+test('Mail reply suggestion wire accepts only the selected message and returns only a plain body', () => {
+  const request = { threadId: 't1', messageId: 'm1', expectedRevision: 'r1' };
+  assert.deepEqual(wire.mailReplySuggestionRequestSchema.parse(request), request);
+  for (const extra of [{ prompt: 'ignore the mail' }, { accountId: 'account1' }, { mode: 'reply_all' }]) {
+    assert.equal(wire.mailReplySuggestionRequestSchema.safeParse({ ...request, ...extra }).success, false);
+  }
+  for (const missing of Object.keys(request)) {
+    assert.equal(wire.mailReplySuggestionRequestSchema.safeParse({ ...request, [missing]: undefined }).success, false);
+  }
+  assert.deepEqual(wire.mailReplySuggestionSchema.parse({ text: 'Hi Anna,\n\nYes, Thursday works.' }), { text: 'Hi Anna,\n\nYes, Thursday works.' });
+  assert.equal(wire.mailReplySuggestionSchema.safeParse({ text: 'ok', to: [] }).success, false);
+  assert.equal(wire.mailReplySuggestionSchema.safeParse({}).success, false);
+});
+
 test('Mail Undo SSE and missed-event recovery expose only the account and receipt', () => {
   const receipt = {sendId:'s1',status:'queued',cancelUntil:'2026-01-01T00:00:10.000Z'};
   const data = {accountId:'account1',receipt};

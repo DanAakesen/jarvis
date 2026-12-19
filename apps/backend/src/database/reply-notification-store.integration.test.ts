@@ -166,6 +166,30 @@ describe('durable mail dispatch', () => {
     expect(await restarted.reserve(accountId,randomUUID(),revision,resource)).toBe(false);
     expect(await restarted.sends(accountId)).toEqual([]);
   });
+
+  it('releases a reserved key after a throttle so it can reserve again, and never touches completed, queued or other accounts rows',async () => {
+    const store = sqlMailStore(pool);
+    const accountId = '1'.repeat(64), other = '2'.repeat(64), resource = '3'.repeat(64), revision = '4'.repeat(64);
+    const key = randomUUID();
+    expect(await store.reserve(accountId,key,revision,resource)).toBe(true);
+    // The resource lock serializes one suggestion per message until the reservation ends.
+    expect(await store.reserve(accountId,randomUUID(),revision,resource)).toBe(false);
+    await store.release(other,key);
+    expect(await store.find(accountId,key)).toEqual({fingerprint:revision});
+    await store.release(accountId,key);
+    expect(await store.find(accountId,key)).toBeUndefined();
+    expect(await store.reserve(accountId,key,revision,resource)).toBe(true);
+    await store.complete(accountId,key,{value:{text:'synthetic'}});
+    await store.release(accountId,key);
+    expect(await store.find(accountId,key)).toEqual({fingerprint:revision,replay:{value:{text:'synthetic'}}});
+    // The completed key no longer holds the resource, and a queued send survives a release of its own key.
+    const send = {accountId,key:randomUUID(),draftId:'draft',revision};
+    expect(await store.reserve(accountId,send.key,revision,resource)).toBe(true);
+    const queued = await store.enqueue(send);
+    await store.release(accountId,send.key);
+    expect((await store.find(accountId,send.key))?.receipt).toEqual(queued);
+    expect((await store.sends(accountId))[0]).toEqual(queued);
+  });
 });
 
 describe('durable reply notification store', () => {

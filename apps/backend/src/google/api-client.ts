@@ -66,6 +66,8 @@ export class GoogleApiError extends Error {
     readonly kind: 'throttled' | 'unavailable' | 'forbidden' | 'not-found' | 'rejected' | 'uncertain' | 'credentials-expired',
     readonly statusCode?: number,
     readonly reason?: GoogleApiErrorReason,
+    /** Seconds Google asked us to wait, from a throttle's Retry-After header, bounded to 1-300. */
+    readonly retryAfterSeconds?: number,
   ) {
     super('Google API request failed');
     this.name = 'GoogleApiError';
@@ -156,13 +158,21 @@ async function forbiddenReason(response: Response, gmail: boolean): Promise<Goog
   return undefined;
 }
 
-function requestError(statusCode: number, write: boolean, reason?: GoogleApiErrorReason): GoogleApiError {
+/** Retry-After as whole seconds (delta or HTTP date), or undefined when absent or unusable. */
+function retryAfter(response: Response, now = Date.now()): number | undefined {
+  const value = response.headers.get('retry-after')?.trim();
+  if (!value) return undefined;
+  const seconds = /^\d{1,9}$/u.test(value) ? Number(value) : (Date.parse(value) - now) / 1000;
+  return Number.isFinite(seconds) ? Math.min(300, Math.max(1, Math.ceil(seconds))) : undefined;
+}
+
+function requestError(statusCode: number, write: boolean, reason?: GoogleApiErrorReason, retryAfterSeconds?: number): GoogleApiError {
   if (write && statusCode >= 500) return new GoogleApiError('uncertain', statusCode);
   if (statusCode === 401) return new GoogleApiError('credentials-expired', statusCode);
-  if (statusCode === 403 && (reason === 'rate-limit' || reason === 'quota')) return new GoogleApiError('throttled', statusCode, reason);
+  if (statusCode === 403 && (reason === 'rate-limit' || reason === 'quota')) return new GoogleApiError('throttled', statusCode, reason, retryAfterSeconds);
   if (statusCode === 403) return new GoogleApiError('forbidden', statusCode, reason);
   if (statusCode === 404) return new GoogleApiError('not-found', statusCode);
-  if (statusCode === 429) return new GoogleApiError('throttled', statusCode);
+  if (statusCode === 429) return new GoogleApiError('throttled', statusCode, undefined, retryAfterSeconds);
   if (statusCode >= 500) return new GoogleApiError('unavailable', statusCode);
   return new GoogleApiError('rejected', statusCode);
 }
@@ -200,8 +210,9 @@ export function createGoogleApiClient({
   /** A failed answer as an error, with the 403 reason read first. The body is always released. */
   async function failedResponse(response: Response, write: boolean, gmail = false): Promise<GoogleApiError> {
     const reason = response.status === 403 ? await forbiddenReason(response, gmail) : undefined;
+    const wait = retryAfter(response);
     await response.body?.cancel().catch(() => undefined);
-    return requestError(response.status, write, reason);
+    return requestError(response.status, write, reason, wait);
   }
 
   async function request(api: GoogleApi, path: string, options: GoogleApiRequest, boundToken?: string): Promise<Record<string, unknown>> {

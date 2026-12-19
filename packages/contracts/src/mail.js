@@ -60,6 +60,8 @@ export const mailDraftSchema = z.strictObject({ ...source, ...content, draftId: 
   subject: header, recipientReviewRequired: z.literal(true).optional(), mailSelection: mailSelectionSchema.optional() });
 export const mailReceiptSchema = z.strictObject({ sendId: id, status: z.enum(['queued','cancelled','sending','sent','failed','uncertain']),
   cancelUntil: stamp, messageId: id.optional() });
+export const mailReplySuggestionRequestSchema = z.strictObject({ threadId: id, messageId: id, expectedRevision: id });
+export const mailReplySuggestionSchema = z.strictObject({ text: z.string().max(20000) });
 export const mailDeletedSchema = z.strictObject({ id, deleted: z.literal(true) });
 export const mailErrorSchema = z.strictObject({ error: z.string(), message: z.string(),
   retryAfterSeconds: z.int().nonnegative().optional(), outcomeUnknown: z.boolean().optional() });

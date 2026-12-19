@@ -910,6 +910,11 @@ describe('the receipts the Google tools declare', () => {
     expect(outcome).toEqual({ kind: 'unchanged' });
     expect(writes(calls)).toHaveLength(0);
   });
+
+  it('archives an unread mail without touching its read status', async () => {
+    const archived = await outcomeOf('mail_archive', { messageId: 'mail-1' }, { events: [mail(['INBOX', 'UNREAD'])] });
+    expect(writes(archived.calls).map(call => call.body)).toEqual([{ removeLabelIds: ['INBOX'] }]);
+  });
 });
 
 describe('travel calendar buffers', () => {
