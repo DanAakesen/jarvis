@@ -3,9 +3,10 @@ import { mailIdSchema, type MailStatus } from '@jarvis/contracts';
 import { GoogleApiError, type GmailSession, type GoogleApiClient } from './api-client.js';
 
 export const undoSeconds = 10;
+export const throttleSeconds = 30;
 export const MiB = 1024 * 1024;
 export class MailFault extends Error {
-  constructor(readonly code: number, readonly reason: string, readonly unknown = false) { super(reason); }
+  constructor(readonly code: number, readonly reason: string, readonly unknown = false, readonly retryAfterSeconds = throttleSeconds) { super(reason); }
 }
 export function check(ok: unknown, code = 409, reason = 'conflict'): asserts ok {
   if (!ok) throw new MailFault(code, reason);
@@ -50,7 +51,9 @@ export interface Mailbox extends GmailSession {
 }
 export async function openMailbox(google: GoogleApiClient | undefined, owner: string, signal: AbortSignal, expected?: string): Promise<Mailbox> {
   check(google?.openGmailSession, 503, 'not_connected');
-  const session = await google.openGmailSession(signal);
+  return bindMailbox(await google.openGmailSession(signal), owner, expected);
+}
+export async function bindMailbox(session: GmailSession, owner: string, expected?: string): Promise<Mailbox> {
   const profile = await session.call('/profile?fields=emailAddress,historyId');
   check(typeof profile.emailAddress === 'string' && profile.emailAddress.includes('@'), 503, 'unavailable');
   const email = profile.emailAddress.toLowerCase();
@@ -74,7 +77,12 @@ export async function boundedMap<T,U>(items: T[], fn: (item: T) => Promise<U>) {
   await Promise.all(Array.from({ length: Math.min(4, items.length) }, async () => {
     while (index < items.length) {
       const i = index++;
-      results[i] = await fn(items[i]!);
+      try { results[i] = await fn(items[i]!); }
+      catch (error) {
+        // Promise.all rejects immediately, but its sibling workers keep running.
+        index = items.length;
+        throw error;
+      }
     }
   }));
   return results;
