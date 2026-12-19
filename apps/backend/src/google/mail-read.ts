@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { mailIdSchema, type MailThread, type MailThreadsQuery, type MailLabel, type MailChanges,
   type MailActions, type MailActionResults } from '@jarvis/contracts';
 import { boundedMap, check, cursor, digest, fault, MiB, opaque, resume, type Mailbox } from './mail-session.js';
-import { envelope, gmailMessage, header, parts, readMessage, type RawMessage } from './mail-mime.js';
+import { envelope, gmailMessage, parts, readMessage, type RawMessage } from './mail-mime.js';
 
 export async function message(box: Mailbox, id: string) {
   const raw = gmailMessage.parse(await box.call('/messages/' + opaque(id) + '?format=full', { maxResponseBytes: 32 * MiB }));
@@ -31,18 +31,13 @@ export async function detail(box: Mailbox, id: string, focus?: string) {
   return { thread: summarize(box, entries), messages: await boundedMap(entries, m => readMessage(box, m)) };
 }
 
-// Deliberately conservative, model-free views. Ignore drafts, bulk announcements and automated mail.
+// Deliberately conservative, model-free views. Waiting is decided from conversation direction alone.
+// Needs reply needs the message text too, so it lives in mail-needs-reply.ts.
 export function matchesView(box: Mailbox, entries: RawMessage[], folder: MailThreadsQuery['folder']) {
-  if (folder !== 'needs_reply' && folder !== 'waiting') return true;
+  if (folder !== 'waiting') return true;
   const last = entries.filter(m => !m.labelIds.includes('DRAFT')).at(-1);
   if (!last || last.labelIds.some(l => ['TRASH','SPAM','CATEGORY_PROMOTIONS','CATEGORY_SOCIAL','CATEGORY_FORUMS'].includes(l))) return false;
-  const mail = envelope(last, box);
-  if (folder === 'waiting') return last.labelIds.includes('SENT') && mail.to.some(a => a.email.toLowerCase() !== box.email);
-  return last.labelIds.includes('INBOX') && !last.labelIds.includes('SENT') && mail.from.email.toLowerCase() !== box.email &&
-    !/no[-_.]?reply|do[-_.]?not[-_.]?reply/iu.test(mail.from.email) && !header(last.payload,'list-unsubscribe') &&
-    !header(last.payload,'list-id') && !/bulk|list|junk/iu.test(header(last.payload,'precedence')) &&
-    ['','no'].includes(header(last.payload,'auto-submitted').toLowerCase()) &&
-    (last.labelIds.includes('IMPORTANT') || /[?？]/u.test(last.snippet + mail.subject) || entries.some(m => m.labelIds.includes('SENT')));
+  return last.labelIds.includes('SENT') && envelope(last, box).to.some(a => a.email.toLowerCase() !== box.email);
 }
 export async function changes(box: Mailbox, since: string): Promise<MailChanges> {
   const start = resume(box.accountId,since);

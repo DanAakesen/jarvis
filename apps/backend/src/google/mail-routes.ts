@@ -1,15 +1,18 @@
 import type { FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { mailActionsSchema, mailDraftCreateSchema, mailDraftPatchSchema, mailHomeQuerySchema, mailIdSchema,
-  mailLabelInputSchema, mailThreadsQuerySchema, mailUploadSchema } from '@jarvis/contracts';
+  mailLabelInputSchema, mailReplySuggestionRequestSchema, mailThreadsQuerySchema, mailUploadSchema,
+  type MailReplySuggestion } from '@jarvis/contracts';
 import type { BackendModule } from '../modules.js';
 import type { GoogleApiClient } from './api-client.js';
 import { check, digest, fault, mailStatus, MailFault, MiB, openMailbox, type Mailbox } from './mail-session.js';
 import { actions, changes, detail, label, labels, message, userLabel } from './mail-read.js';
 import { createMailList, type MailListMetrics } from './mail-list.js';
+import { createCooldown } from './mail-throttle.js';
+import { createReplySuggester, type ReplySuggestionPorts } from './mail-reply-suggestion.js';
 import { bytes, parts } from './mail-mime.js';
 import { canSend, dispatch, fileLimit, getDraft, saveDraft } from './mail-drafts.js';
-import { replay, type MailStore } from './mail-store.js';
+import { replay, type MailStore, type Operation } from './mail-store.js';
 
 const keySchema = z.uuid().transform(v => v.toLowerCase());
 function input<T>(schema: z.ZodType<T>, value: unknown): T {
@@ -48,6 +51,14 @@ async function localQueue(req: FastifyRequest, store?: MailStore) {
   const account = input(mailIdSchema,req.headers['x-jarvis-mail-account']);
   check(await store.ownsAccount(req.server.ownerObjectId,account),409,'account_changed');
   return {account,store};
+}
+
+// A suggestion is never a send receipt. An unfinished duplicate is busy, not an unknown outcome.
+function cachedSuggestion(op: Operation, fingerprint: string) {
+  check(op.fingerprint === fingerprint,409,'key_reused');
+  check(op.replay,409,'busy');
+  if (op.replay.error) throw new MailFault(op.replay.error.code,op.replay.error.reason,false);
+  return op.replay.value;
 }
 
 async function mutate(box: Mailbox | undefined, account: string, path: string, req: FastifyRequest, store: MailStore) {
@@ -115,7 +126,9 @@ async function mutate(box: Mailbox | undefined, account: string, path: string, r
   return value;
 }
 
-export function createMailModule(google: GoogleApiClient | undefined, store: MailStore | undefined, assist: boolean): BackendModule {
+export function createMailModule(google: GoogleApiClient | undefined, store: MailStore | undefined, assist: boolean,
+  suggestions?: ReplySuggestionPorts, tuning: { readonly readGapMs?: number } = {}): BackendModule {
+  const suggester = suggestions && createReplySuggester(suggestions);
   return {id:'mail', tools:[],
     registerServices:app => {
       if (store) store.notify = (accountId,receipt) => {
@@ -133,6 +146,7 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
     app.setErrorHandler((e,_req,reply) => {
       const status = (e as {statusCode?:number}).statusCode;
       const err = status === 413 ? new MailFault(413,'too_large') : status === 400 ? new MailFault(400,'invalid_request') : fault(e);
+      if (err.code === 429) reply.header('Retry-After',String(err.retryAfterSeconds));
       reply.code(err.code).send({error:err.reason,message:err.unknown ? 'Outcome unknown. Check Gmail before trying again.' :
         err.reason.replaceAll('_',' '),...(err.unknown ? {outcomeUnknown:true} : {}),...(err.code === 429 ? {retryAfterSeconds:err.retryAfterSeconds} : {})});
     });
@@ -161,7 +175,12 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
       const {account,store:queue} = await localQueue(req,store);
       return mutate(undefined,account,'/sends/:id/cancel',req,queue);
     });
-    const listThreads = createMailList(google,owner);
+    const cooldown = createCooldown(owner);
+    // Lists fan out into many Gmail calls, so they wait out a throttle. Every read still pauses the lists when Google throttles it.
+    const guarded = async <T>(account: string, work: () => Promise<T>) => {
+      try { return await work(); } catch (error) { throw cooldown.trip(account,error); }
+    };
+    const listThreads = createMailList(google,owner,cooldown,tuning.readGapMs);
     for (const path of ['/threads','/home']) app.get('/mail' + path,async req => {
       const account = input(mailIdSchema,req.headers['x-jarvis-mail-account']);
       const signal = AbortSignal.any([req.signal,AbortSignal.timeout(90_000)]);
@@ -173,11 +192,52 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
     });
     for (const path of ['/labels','/threads/:id','/changes','/messages/:messageId/attachments/:id','/drafts/:id']) {
       app.get('/mail' + path,async (req,reply) => {
-        const box = await openMailbox(google,owner,AbortSignal.any([req.signal,AbortSignal.timeout(90_000)]),
-          input(mailIdSchema,req.headers['x-jarvis-mail-account']));
-        return read(box,path,req,reply,store);
+        const account = input(mailIdSchema,req.headers['x-jarvis-mail-account']);
+        return guarded(account,async () => {
+          const box = await openMailbox(google,owner,AbortSignal.any([req.signal,AbortSignal.timeout(90_000)]),account);
+          return read(box,path,req,reply,store);
+        });
       });
     }
+    app.post('/mail/reply-suggestion',async req => {
+      check(store && suggester,503,'unavailable');
+      const account = input(mailIdSchema,req.headers['x-jarvis-mail-account']);
+      const key = input(keySchema,req.headers['idempotency-key']);
+      const body = input(mailReplySuggestionRequestSchema,req.body);
+      const fingerprint = digest(req.method,'/reply-suggestion',body);
+      check(await store.ownsAccount(owner,account),409,'account_changed');
+      const existing = await store.find(account,key);
+      if (existing) return cachedSuggestion(existing,fingerprint);
+      suggester.admit();
+      const started = Date.now();
+      const signal = AbortSignal.any([req.signal,AbortSignal.timeout(60_000)]);
+      let outcome = 'ok';
+      try {
+        return await guarded(account,async () => {
+          const box = await openMailbox(google,owner,signal,account);
+          if (!await store.reserve(account,key,fingerprint,digest('reply-suggestion',body.messageId))) {
+            const raced = await store.find(account,key);
+            check(raced,409,'busy');
+            return cachedSuggestion(raced,fingerprint);
+          }
+          let value: MailReplySuggestion;
+          try { value = await suggester.suggest(box,body,signal); }
+          catch (e) {
+            const error = fault(e);
+            await store.complete(account,key,{value:null,error:{code:error.code,reason:error.reason,unknown:false}}).catch(() => undefined);
+            throw e;
+          }
+          // A suggestion that cannot be stored is still the answer to this request. The key then simply has no replay.
+          await store.complete(account,key,{value}).catch(() => undefined);
+          return value;
+        });
+      } catch (error) {
+        outcome = fault(error).reason;
+        throw error;
+      } finally {
+        req.log.info({reason:outcome,durationMs:Date.now() - started},'mail.reply_suggestion');
+      }
+    });
     for (const [method,paths] of [
       ['POST',['/labels','/actions','/drafts','/attachments','/drafts/:id/send']],
       ['PATCH',['/labels/:id','/drafts/:id']],['DELETE',['/labels/:id','/drafts/:id']],

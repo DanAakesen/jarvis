@@ -1651,7 +1651,24 @@ try {
     }),
     proactive: proactiveToolsModule,
   });
-  modules.push(createMailModule(rawGoogleApiClient, database ? sqlMailStore(database.pool) : undefined, !!piGateway));
+  modules.push(createMailModule(rawGoogleApiClient, database ? sqlMailStore(database.pool) : undefined, !!piGateway,
+    approvalEndpoint && credential && usageStore?.recordFoundryUsage ? {
+      model: createFoundryJsonCompletion({
+        endpoint: approvalEndpoint, scope: FOUNDRY_SCOPE, maxContentBytes: 16 * 1024,
+        getToken: async (scope, signal) => {
+          const token = await credential.getToken(scope, { abortSignal: signal });
+          if (!token) throw new Error('Mail reply suggestion model unavailable');
+          return token.token;
+        },
+        selectModel: async () => {
+          const selected = chooseApprovalModel(await modelCatalogue.read(), routineModel);
+          return selected ? { ...selected, maxCompletionTokens: 2048 } : undefined;
+        },
+        recordUsage: usage => usageStore.recordFoundryUsage!(usage),
+        onFailure: onFoundryJsonFailure,
+      }),
+      ...(settingsStore ? { ownerContext: async () => buildPiOwnerContext(await readSettings(settingsStore)) } : {}),
+    } : undefined));
   const budgetAlertStore = alertActivityStore;
   const azureUsageStore = database ? createAzureUsageStore(database.pool, config.auth.ownerObjectId) : undefined;
   const onUsageStorageError = () => logger.warn({

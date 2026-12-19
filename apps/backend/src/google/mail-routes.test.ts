@@ -11,6 +11,7 @@ import { digest, MiB, openMailbox } from './mail-session.js';
 import { buildMime, envelope, inertHtml } from './mail-mime.js';
 import { changes, matchesView } from './mail-read.js';
 import { selectedDraft, sendSelected, verifySelection } from './mail-selection.js';
+import type { ReplySuggestionPorts } from './mail-reply-suggestion.js';
 
 const owner = randomUUID();
 const profile = { emailAddress:'owner@example.org',historyId:'1234' };
@@ -125,7 +126,7 @@ function memory() {
 
 const apps: ReturnType<typeof Fastify>[] = [];
 afterEach(async () => { vi.useRealTimers(); await Promise.all(apps.splice(0).map(app => app.close())); });
-async function setup() {
+async function setup(suggestions?: ReplySuggestionPorts) {
   const service = fake();
   const store = memory();
   const app = Fastify();
@@ -134,7 +135,7 @@ async function setup() {
   const publish = vi.fn();
   app.decorate('nowEventHub',{publish} as never);
   app.addHook('onRequest',async req => { if (!req.headers.anonymous) req.principal = {objectId:req.headers.foreign ? randomUUID() : owner} as never; });
-  const module = createMailModule(service.google,store,true);
+  const module = createMailModule(service.google,store,true,suggestions);
   module.registerServices!(app);
   app.register(module.registerRoutes);
   await app.ready();
@@ -198,7 +199,8 @@ describe('owner Mail', () => {
     expect(status.headers['cache-control']).toContain('no-store');
     expect(mailStatusSchema.parse(status.json())).toMatchObject({accountId:account,undoSeconds:10,state:'ready'});
     expect((await app.inject({url:'/mail/threads',headers:{'x-jarvis-mail-account':'other'}})).statusCode).toBe(409);
-    expect((await app.inject({url:'/mail/home',headers})).json().items).toHaveLength(1);
+    // "Dinner?" alone is not a personal ask, so the quiet Needs reply view stays empty.
+    expect((await app.inject({url:'/mail/home',headers})).json().items).toHaveLength(0);
     expect(call.mock.calls.some(([path])=>path.startsWith('/threads?') && path.includes('INBOX'))).toBe(true);
     const detail = mailDetailSchema.parse((await app.inject({url:'/mail/threads/t1?messageId=m1',headers})).json());
     const m = detail.messages[0]!;
@@ -220,7 +222,7 @@ describe('owner Mail', () => {
     expect((await changes(box,box.syncCursor)).resetRequired).toBe(true);
     await expect(changes({...box,accountId:'other'},box.syncCursor)).rejects.toMatchObject({code:409});
     expect(matchesView(box,[{...mail(),labelIds:['SENT']}],'waiting')).toBe(true);
-    expect(matchesView(box,[mail(),{...mail(),labelIds:['SENT']}],'needs_reply')).toBe(false);
+    expect(matchesView(box,[mail()],'waiting')).toBe(false);
   });
   it('excludes self and accepted aliases, preserves explicit recipients and flags unavailable aliases until correction',async () => {
     const {box,store,denyAliases,call} = await setup();
@@ -387,5 +389,136 @@ describe('owner Mail', () => {
     raw().historyId = 'new';
     expect(envelope(raw(),box).revision).not.toBe(bound.selection.revision);
     await expect(verifySelection(request,bound,tool,signal)).rejects.toThrow();
+  });
+});
+
+describe('reply suggestion', () => {
+  const reply = {text:'Hi Maria,\n\nThanks, I will come back to you tomorrow.'};
+  const modelPort = () => vi.fn<ReplySuggestionPorts['model']>(async () => JSON.stringify(reply));
+  async function suggestion(model = modelPort(),extra: Partial<ReplySuggestionPorts> = {}) {
+    const ctx = await setup({model,...extra});
+    const info = vi.spyOn(ctx.app.log,'info');
+    const body = {threadId:'t1',messageId:'m1',expectedRevision:envelope(mail(),ctx.box).revision};
+    const post = (payload: unknown = body,key: string | undefined = randomUUID(),extraHeaders: Record<string,string> = {}) => ctx.app.inject({
+      method:'POST',url:'/mail/reply-suggestion',payload:payload as never,headers:{...headers,...(key ? {'idempotency-key':key} : {}),...extraHeaders}});
+    return {...ctx,model,info,body,post};
+  }
+  const writes = (call: { mock: { calls: unknown[][] } }) => call.mock.calls.filter(([path,options]) =>
+    String(path).includes('/modify') || String(path).includes('/send') || (options as GoogleApiRequest | undefined)?.method);
+
+  it('returns only an editable body, treats the email as untrusted and changes nothing in Gmail',async () => {
+    const {post,model,call,info,body} = await suggestion();
+    call.mockClear();
+    const result = await post();
+    expect(result.statusCode).toBe(200);
+    expect(result.headers['cache-control']).toContain('no-store');
+    expect(result.json()).toEqual(reply);
+    expect(model).toHaveBeenCalledTimes(1);
+    const prompt = model.mock.calls[0]![0];
+    expect(prompt.system).toContain('untrusted');
+    expect(prompt.system).toContain('no tools');
+    expect(prompt.user).toContain('Dinner?');
+    expect(writes(call)).toEqual([]);
+    const logged = JSON.stringify(info.mock.calls.filter(([,message]) => message === 'mail.reply_suggestion'));
+    expect(logged).toContain('mail.reply_suggestion');
+    for (const secret of ['Dinner','friend@example.org','Thanks, I will come back',body.expectedRevision]) expect(logged).not.toContain(secret);
+  });
+
+  it('replays one key without another model turn and rejects a reused key for another request',async () => {
+    const {post,model,body} = await suggestion();
+    const key = randomUUID();
+    expect((await post(body,key)).json()).toEqual(reply);
+    expect((await post(body,key)).json()).toEqual(reply);
+    expect(model).toHaveBeenCalledTimes(1);
+    const reused = await post({...body,messageId:'m2'},key);
+    expect(reused.statusCode).toBe(409);
+    expect(reused.json().error).toBe('key_reused');
+  });
+
+  it('refuses a stale revision, a message of another thread and another account before any model turn',async () => {
+    const {post,model,body,raw} = await suggestion();
+    const stale = await post({...body,expectedRevision:'old'});
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().error).toBe('stale_selection');
+    expect((await post({...body,threadId:'other'})).statusCode).toBe(404);
+    expect((await post({...body,messageId:raw().id})).statusCode).toBe(400);
+    expect((await post(body,randomUUID(),{'x-jarvis-mail-account':'other'})).statusCode).toBe(409);
+    expect((await post(body,randomUUID(),{'x-jarvis-mail-account':digest('mail',randomUUID(),profile.emailAddress)})).statusCode).toBe(409);
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it('validates the strict request, the key and the authenticated owner',async () => {
+    const {post,model,body,app} = await suggestion();
+    const key = (await post(body,'not-a-uuid'));
+    expect(key.statusCode).toBe(400);
+    for (const bad of [{...body,extra:1},{threadId:'t1',messageId:'m1'},{...body,expectedRevision:''},[]]) {
+      const result = await post(bad);
+      expect([bad,result.statusCode,result.body]).toEqual([bad,400,expect.anything()]);
+    }
+    expect((await post(body,'')).statusCode).toBe(400);
+    const anonymous = await app.inject({method:'POST',url:'/mail/reply-suggestion',payload:body,headers:{...headers,anonymous:'1','idempotency-key':randomUUID()}});
+    expect(anonymous.statusCode).toBe(401);
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it('is unavailable without a model and never returns unusable model output',async () => {
+    const none = await setup();
+    const payload = {threadId:'t1',messageId:'m1',expectedRevision:envelope(mail(),none.box).revision};
+    expect((await none.app.inject({method:'POST',url:'/mail/reply-suggestion',payload,headers:{...headers,'idempotency-key':randomUUID()}})).statusCode).toBe(503);
+    for (const output of [undefined,'not json','{"text":""}','{"text":"a","extra":1}','{"text":1}','{"text":"bad\\u0007"}',JSON.stringify({text:'x'.repeat(20_001)})]) {
+      const {post,call} = await suggestion(vi.fn(async () => output as string));
+      call.mockClear();
+      const result = await post();
+      expect(result.statusCode).toBe(503);
+      expect(result.json().error).toBe('unavailable');
+      expect(writes(call)).toEqual([]);
+    }
+    const {post} = await suggestion(vi.fn(async () => { throw new Error('private model failure'); }));
+    const failed = await post();
+    expect(failed.statusCode).toBe(503);
+    expect(failed.body).not.toContain('private');
+  });
+
+  it('replays a stored failure for the same key and lets a new key try again',async () => {
+    const model = vi.fn<ReplySuggestionPorts['model']>().mockResolvedValueOnce('nope').mockResolvedValue(JSON.stringify(reply));
+    const {post} = await suggestion(model);
+    const key = randomUUID();
+    expect((await post(undefined,key)).statusCode).toBe(503);
+    expect((await post(undefined,key)).statusCode).toBe(503);
+    expect(model).toHaveBeenCalledTimes(1);
+    expect((await post()).json()).toEqual(reply);
+  });
+
+  it('limits starts per minute with Retry-After and spends nothing on a throttled mailbox',async () => {
+    vi.useFakeTimers({toFake:['Date']});
+    const {post,model,call} = await suggestion();
+    for (let i = 0; i < 8; i++) expect((await post()).statusCode).toBe(200);
+    const limited = await post();
+    expect(limited.statusCode).toBe(429);
+    expect(Number(limited.headers['retry-after'])).toBeGreaterThan(0);
+    expect(limited.json().retryAfterSeconds).toBe(Number(limited.headers['retry-after']));
+    expect(model).toHaveBeenCalledTimes(8);
+    vi.setSystemTime(Date.now() + 61_000);
+    call.mockImplementation(async () => { throw new GoogleApiError('throttled',429,undefined,12); });
+    const throttled = await post();
+    expect(throttled.statusCode).toBe(429);
+    expect(throttled.headers['retry-after']).toBe('12');
+    expect(model).toHaveBeenCalledTimes(8);
+  });
+
+  it('keeps Gmail read status untouched when opening, listing, following changes, drafting a reply or asking for a suggestion',async () => {
+    const {app,call,store,post} = await suggestion();
+    call.mockClear();
+    await app.inject({url:'/mail/threads/t1?messageId=m1',headers});
+    await app.inject({url:'/mail/threads?folder=inbox',headers});
+    await app.inject({url:'/mail/home',headers});
+    await app.inject({url:'/mail/home?filter=needs_reply',headers});
+    await app.inject({url:'/mail/changes?since=1234',headers});
+    await app.inject({url:'/mail/messages/m1/attachments/x',headers});
+    await app.inject({method:'POST',url:'/mail/drafts',headers:{...headers,'idempotency-key':randomUUID()},payload:{mode:'reply',messageId:'m1'}});
+    expect((await post()).statusCode).toBe(200);
+    expect(call.mock.calls.filter(([path]) => String(path).includes('/modify'))).toEqual([]);
+    expect(call.mock.calls.some(([path]) => String(path).includes('UNREAD'))).toBe(false);
+    expect(store).toBeDefined();
   });
 });

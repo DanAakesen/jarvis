@@ -23,7 +23,7 @@ export function fault(error: unknown) {
       case 'forbidden': return new MailFault(403, 'permission');
       case 'credentials-expired': return new MailFault(403, 'reconnect');
       case 'not-found': return new MailFault(404, 'missing');
-      case 'throttled': return new MailFault(429, 'throttled');
+      case 'throttled': return new MailFault(429, 'throttled', false, error.retryAfterSeconds ?? throttleSeconds);
       case 'uncertain': return new MailFault(503, 'uncertain', true);
       case 'rejected': return new MailFault(error.statusCode === 412 ? 409 : 400, 'rejected');
     }
