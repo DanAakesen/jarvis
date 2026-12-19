@@ -333,11 +333,13 @@ struct JarvisUsageArea: View {
                     )
                     .accessibilityIdentifier("usage.refreshFailed")
                 }
-                Text("Estimates at list prices, counted by Jarvis. The Azure tab holds the bill.")
-                    .jarvisType(.caption)
-                    .foregroundStyle(design.palette.inkFaint)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("usage.tasks.estimate")
+                if let noteKey = summary.estimateNoteKey {
+                    Text(text(noteKey))
+                        .jarvisType(.caption)
+                        .foregroundStyle(design.palette.inkFaint)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("usage.tasks.estimate")
+                }
                 overviewBody(summary).jarvisTypeBoundary()
                 JarvisUsageSurfaceSpendPanel(language: language, viewedPeriod: period).jarvisTypeBoundary()
                 if !summary.isEmpty {
@@ -500,6 +502,7 @@ struct JarvisUsageArea: View {
                             .jarvisType(.caption)
                             .foregroundStyle(palette.inkMuted)
                     }
+                    .accessibilityElement(children: .combine)
                     Spacer(minLength: theme.spacing.small)
                     if summary.usesCost {
                         HStack(spacing: theme.spacing.xSmall) {
@@ -561,19 +564,10 @@ struct JarvisUsageArea: View {
                     }
                 }
 
-                if summary.hasEstimates || summary.truncated {
-                    JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                        if summary.hasEstimates {
-                            Text(text(.usageIncludesEstimatedCosts))
-                                .jarvisType(.caption)
-                                .foregroundStyle(palette.inkFaint)
-                        }
-                        if summary.truncated {
-                            Text(formatted(.usageShowingLatestTruncated, summary.entries.count, summary.totalEntries))
-                                .jarvisType(.caption)
-                                .foregroundStyle(palette.inkFaint)
-                        }
-                    }
+                if summary.truncated {
+                    Text(formatted(.usageShowingLatestTruncated, summary.entries.count, summary.totalEntries))
+                        .jarvisType(.caption)
+                        .foregroundStyle(palette.inkFaint)
                 }
             }
         }
@@ -1083,14 +1077,15 @@ struct JarvisUsageArea: View {
             let count = summary.value(in: selectedBucket)
             return ("\(formatWhole(count)) \(text(.usageRecords))", formatted(.usageNoCostReported, rangeCaption))
         }
+        let caption = summary.showsEstimatedCost ? formatted(.usageEstimatedCaption, rangeCaption) : rangeCaption
         if currency == .usd {
             if let usd = summary.value(in: selectedBucket, currency: .usd) {
-                return (formatCurrency(usd, currency: .usd), rangeCaption)
+                return (formatCurrency(usd, currency: .usd), caption)
             }
-            return ("—", rangeCaption)
+            return ("—", caption)
         }
         let dkk = summary.value(in: selectedBucket)
-        return (formatCurrency(dkk, currency: .dkk), rangeCaption)
+        return (formatCurrency(dkk, currency: .dkk), caption)
     }
 
     private func orderedSources(in buckets: [JarvisUsageSourceBucket]) -> [String] {

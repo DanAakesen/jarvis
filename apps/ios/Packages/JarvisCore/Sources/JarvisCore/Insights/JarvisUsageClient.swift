@@ -198,6 +198,32 @@ public struct JarvisUsageCostTotal: Codable, Equatable, Sendable {
     }
 }
 
+/// How the server priced the report (`pricing` on `GET /usage`). Every field is optional and kept as the server's own
+/// word: an older server sends none, and a newer word is ignored rather than failing the whole report.
+public struct JarvisUsagePricing: Codable, Equatable, Sendable {
+    public static let estimateBasis = "estimate"
+    public static let cachedInputCaveat = "may_include_full_rate_cached_input"
+
+    public let basis: String?
+    public let historicalEstimates: String?
+    public let unverifiedCosts: String?
+
+    public init(basis: String? = nil, historicalEstimates: String? = nil, unverifiedCosts: String? = nil) {
+        self.basis = basis
+        self.historicalEstimates = historicalEstimates
+        self.unverifiedCosts = unverifiedCosts
+    }
+
+    private enum CodingKeys: String, CodingKey { case basis, historicalEstimates, unverifiedCosts }
+
+    public init(from decoder: Decoder) throws {
+        let container = try? decoder.container(keyedBy: CodingKeys.self)
+        basis = (try? container?.decodeIfPresent(String.self, forKey: .basis)) ?? nil
+        historicalEstimates = (try? container?.decodeIfPresent(String.self, forKey: .historicalEstimates)) ?? nil
+        unverifiedCosts = (try? container?.decodeIfPresent(String.self, forKey: .unverifiedCosts)) ?? nil
+    }
+}
+
 public struct JarvisUsageReport: Codable, Equatable, Sendable {
     public let period: String
     public let from: String?
@@ -212,6 +238,7 @@ public struct JarvisUsageReport: Codable, Equatable, Sendable {
     public let toolCalls: [JarvisUsageToolCount]?
     public let healthCostTotals: [JarvisUsageCostTotal]?
     public let monthlyCostTotals: [JarvisUsageCostTotal]?
+    public let pricing: JarvisUsagePricing?
 
     public init(
         period: String,
@@ -225,7 +252,8 @@ public struct JarvisUsageReport: Codable, Equatable, Sendable {
         healthToolUsage: JarvisUsageDailyTools? = nil,
         toolCalls: [JarvisUsageToolCount]? = nil,
         healthCostTotals: [JarvisUsageCostTotal]? = nil,
-        monthlyCostTotals: [JarvisUsageCostTotal]? = nil
+        monthlyCostTotals: [JarvisUsageCostTotal]? = nil,
+        pricing: JarvisUsagePricing? = nil
     ) {
         self.period = period
         self.from = from
@@ -239,6 +267,7 @@ public struct JarvisUsageReport: Codable, Equatable, Sendable {
         self.toolCalls = toolCalls
         self.healthCostTotals = healthCostTotals
         self.monthlyCostTotals = monthlyCostTotals
+        self.pricing = pricing
     }
 
     static let agents: Set<String> = ["codex", "copilot", "jarvis"]
@@ -399,6 +428,8 @@ public struct JarvisUsageSummary: Equatable, Sendable {
     public let totalEntries: String
     public let usesCost: Bool
     public let hasEstimates: Bool
+    /// The backend's own statement of how the costs were priced; nil from an older server.
+    public let pricing: JarvisUsagePricing?
     public let totalValue: Double
     public let totalUsdCost: Double?
     public let buckets: [JarvisUsageBucket]
@@ -425,6 +456,7 @@ public struct JarvisUsageSummary: Equatable, Sendable {
         self.usesCost = usesCost
         hasEstimates = costTotals?.contains { $0.estimatedEntries > 0 } == true
             || report.entries.contains { $0.costDkk != nil && ($0.estimated || $0.costStatus == "estimated") }
+        pricing = report.pricing
         let pricedTotals = usesCost && costTotals?.isEmpty == false ? costTotals : nil
         totalValue = pricedTotals?.reduce(0) { $0 + $1.dkk }
             ?? report.entries.reduce(0) { $0 + Self.measure($1, usesCost: usesCost) }
@@ -459,6 +491,20 @@ public struct JarvisUsageSummary: Equatable, Sendable {
     }
 
     public var isEmpty: Bool { entries.isEmpty && totalValue == 0 }
+
+    /// Whether the spend shown is a list-price estimate: the server says so, or a record or day total is marked
+    /// estimated (an older server). Token-only reports show no cost, so they are never called estimated.
+    public var showsEstimatedCost: Bool {
+        usesCost && (pricing?.basis == JarvisUsagePricing.estimateBasis || hasEstimates)
+    }
+
+    /// The one note above the spend: the server's caveat that older estimates may count cached input at full price
+    /// is folded into the same sentence, never added as a second line. Nil when there is no cost to explain.
+    public var estimateNoteKey: JarvisInsightsLocalizationKey? {
+        guard usesCost else { return nil }
+        return pricing?.historicalEstimates == JarvisUsagePricing.cachedInputCaveat
+            ? .usageEstimateNoteCachedInput : .usageEstimateNote
+    }
 
     /// True when the report supplies complete USD totals — either from backend `healthCostTotals` /
     /// `monthlyCostTotals` (`usd` field) or from an untruncated entry list where every priced entry carries `costUsd`.

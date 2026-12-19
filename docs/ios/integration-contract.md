@@ -490,7 +490,7 @@ The [Gym chat tools](../../apps/backend/src/health/tools/gym.ts) (`gym_sessions`
 
 ## 14. Usage, Status and Proactive
 
-`GET /usage?period=` uses `healthCostTotals` for daily costs in `current_month` or `last_month` (UTC), and `monthlyCostTotals` for `all`. Show the cutoff and distinguish truncated details and list-price model estimates. A bar scopes the breakdown to its interval; expired snapshots wait for refresh.
+`GET /usage?period=` uses `healthCostTotals` for daily costs in `current_month` or `last_month` (UTC), and `monthlyCostTotals` for `all`. Show the cutoff and distinguish truncated details and list-price model estimates. The report also carries `pricing: {basis, historicalEstimates, unverifiedCosts}` (optional; an older server sends none, and an unknown or malformed value is ignored). The Tasks headline reads "Estimated" whenever a cost is shown and `basis` is `estimate` or a record or day total is marked estimated, and one note above the spend says the figures are list-price estimates; when `historicalEstimates` is `may_include_full_rate_cached_input` that same note adds "Older estimates may count cached input at full price. See Azure for billed usage." A token-only report shows neither. A bar scopes the breakdown to its interval; expired snapshots wait for refresh.
 
 ### Azure bill and GitHub limits
 

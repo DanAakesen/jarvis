@@ -19,6 +19,72 @@ final class UsageCostChartTests: XCTestCase {
         XCTAssertEqual(summary.totalValue, 4)
     }
 
+    private func decodeReport(pricing: String?, costs: Bool = true) throws -> JarvisUsageReport {
+        var json = #"{"period":"current_month","from":"2026-12-01T00:00:00.000Z","to":"2026-12-19T09:00:00.000Z","#
+            + #""entries":[],"totalEntries":"0","truncated":false,"toolCalls":[],"codexToolCallsToday":null"#
+        if costs {
+            json += #","healthCostTotals":[{"period":"2026-12-19","dkk":704.2,"estimatedEntries":0}]"#
+        }
+        if let pricing { json += #","pricing":\#(pricing)"# }
+        return try JSONDecoder().decode(JarvisUsageReport.self, from: Data((json + "}").utf8))
+    }
+
+    func testTheServersPricingStatementDecodesAndNamesTheSpendAsAnEstimateWithOneNote() throws {
+        // The wire of GET /usage on main: basis, historicalEstimates and unverifiedCosts.
+        let report = try decodeReport(pricing:
+            #"{"basis":"estimate","historicalEstimates":"may_include_full_rate_cached_input","unverifiedCosts":"excluded"}"#)
+        XCTAssertEqual(report.pricing?.basis, "estimate")
+        XCTAssertEqual(report.pricing?.historicalEstimates, "may_include_full_rate_cached_input")
+        let summary = JarvisUsageSummary(report: report, period: .currentMonth)
+        XCTAssertEqual(summary.totalValue, 704.2, accuracy: 0.001)
+        XCTAssertTrue(summary.showsEstimatedCost, "an estimate is named even when no record is marked estimated")
+        XCTAssertEqual(summary.estimateNoteKey, .usageEstimateNoteCachedInput)
+        XCTAssertEqual(
+            JarvisInsightsLocalization.format(.usageEstimatedCaption, language: .en, "This month"),
+            "Estimated · This month"
+        )
+        let note = JarvisInsightsLocalization.string(.usageEstimateNoteCachedInput, language: .en)
+        XCTAssertTrue(note.contains("Older estimates may count cached input at full price. See Azure for billed usage."))
+
+        // The report survives the cache round trip with the statement intact.
+        let again = try JSONDecoder().decode(JarvisUsageReport.self, from: JSONEncoder().encode(report))
+        XCTAssertEqual(again.pricing, report.pricing)
+    }
+
+    func testAnOlderServerAndAnUnknownPricingWordKeepTheReportReadable() throws {
+        let older = JarvisUsageSummary(report: try decodeReport(pricing: nil), period: .currentMonth)
+        XCTAssertNil(older.pricing)
+        XCTAssertFalse(older.showsEstimatedCost, "nothing says these costs are estimates")
+        XCTAssertEqual(older.estimateNoteKey, .usageEstimateNote)
+
+        for odd in [#"{"basis":"actual","historicalEstimates":"corrected"}"#, #""estimate""#, "null", "{}"] {
+            let report = try decodeReport(pricing: odd)
+            let summary = JarvisUsageSummary(report: report, period: .currentMonth)
+            XCTAssertEqual(summary.totalValue, 704.2, accuracy: 0.001, odd)
+            XCTAssertFalse(summary.showsEstimatedCost, odd)
+            XCTAssertEqual(summary.estimateNoteKey, .usageEstimateNote, odd)
+        }
+
+        // A day total marked estimated is an estimate even from a server that sends no pricing.
+        let flagged = JarvisUsageReport(period: "current_month", from: nil, to: "2026-12-19T09:00:00Z",
+            entries: [], totalEntries: "0", healthCostTotals: [.init(period: "2026-12-19", dkk: 3, estimatedEntries: 2)])
+        XCTAssertTrue(JarvisUsageSummary(report: flagged, period: .currentMonth).showsEstimatedCost)
+    }
+
+    func testATokenOnlyReportIsNeverCalledEstimatedAndCarriesNoPricingNote() throws {
+        let report = try decodeReport(
+            pricing: #"{"basis":"estimate","historicalEstimates":"may_include_full_rate_cached_input"}"#, costs: false)
+        let tokens = JarvisUsageEntry(agent: "jarvis", source: "jarvis_model", metric: "input_tokens",
+            quantity: 1200, costDkk: nil, at: "2026-12-19T08:00:00Z")
+        let summary = JarvisUsageSummary(
+            report: JarvisUsageReport(period: report.period, from: report.from, to: report.to,
+                entries: [tokens], totalEntries: "1", pricing: report.pricing),
+            period: .currentMonth)
+        XCTAssertFalse(summary.usesCost)
+        XCTAssertFalse(summary.showsEstimatedCost)
+        XCTAssertNil(summary.estimateNoteKey)
+    }
+
     func testLastMonthFillsEveryDayOfLeapFebruary() {
         let report = JarvisUsageReport(period: "last_month", from: "2024-02-01T00:00:00Z",
             to: "2024-02-29T23:59:59.999Z", entries: [], totalEntries: "2", healthCostTotals: [
