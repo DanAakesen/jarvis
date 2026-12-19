@@ -157,6 +157,74 @@ describe('Mail reader under Gmail quota', () => {
     expect(info).toHaveBeenCalledWith(expect.objectContaining({reason:'throttled',budget:false}),'mail.detail');
   });
 
+  describe('production incident shape: list of 30, list of 25 five seconds later, then the reader', () => {
+    const at = (start: number, seconds: number) => vi.setSystemTime(start + seconds * 1000);
+    const secondPage = (state: Awaited<ReturnType<typeof fixture>>['state']) => {
+      state.rows = Array.from({length:25},(_,i) => ({id:'t' + (100 + i),historyId:'1'}));
+    };
+    // The old reader spent 10 + 120 per thread, so these two pages alone were 6,620 units against 6,000 a minute.
+    const oldUnits = (10 + 30 * 120) + (10 + 25 * 120);
+
+    it('costs 2,222 units with no Gmail throttle at all and leaves the reader its reserve',async () => {
+      vi.useFakeTimers({toFake:['Date']});
+      const start = Date.now();
+      const {get,spent,calls,state} = await fixture(30,createQuota());
+      expect((await get('/mail/threads')).statusCode).toBe(200);
+      expect(spent()).toBe(1 + 10 + 30 * 40);
+      at(start,5);
+      secondPage(state);
+      const second = await get('/mail/threads');
+      expect(second.statusCode).toBe(200);
+      expect(mailPageSchema.parse(second.json()).items).toHaveLength(25);
+      expect(spent()).toBe(1211 + 1 + 10 + 25 * 40);
+      expect(spent()).toBeLessThan(oldUnits / 2.5);
+      for (const [seconds,id] of [[8,'t0'],[9,'t100']] as const) {
+        at(start,seconds);
+        expect((await get('/mail/threads/' + id)).statusCode).toBe(200);
+      }
+      // Two pages, two opens at 121 units each. The reader still has at least its 1,800-unit reserve of the 4,800 budget.
+      expect(spent()).toBe(2222 + 2 * 121);
+      expect(4800 - spent()).toBeGreaterThanOrEqual(1800);
+      expect(calls.some(url => url.searchParams.get('format') === 'full' && gmailPath(url).startsWith('/threads/t')))
+        .toBe(true);
+    });
+
+    it('answers a Google throttle at the thread stage with no Gmail call for the list at +1s and both opens at +3s and +4s, then reads again',async () => {
+      vi.useFakeTimers({toFake:['Date']});
+      const start = Date.now();
+      const {get,spent,calls,state,info} = await fixture(30,createQuota());
+      expect((await get('/mail/threads')).statusCode).toBe(200);
+      at(start,5);
+      secondPage(state);
+      let threadReads = 0;
+      // Something outside this replica has used the user's minute, so Google refuses the eleventh thread read.
+      state.intercept = async path => /^\/threads\/t1\d\d$/u.test(path) && ++threadReads > 10
+        ? new Response(null,{status:429,headers:{'retry-after':'12'}}) : undefined;
+      const limited = await get('/mail/threads');
+      expect(limited.statusCode).toBe(429);
+      expect(limited.headers['retry-after']).toBe('12');
+      expect(info).toHaveBeenCalledWith(expect.objectContaining({reason:'throttled',budget:false}),'mail.list');
+      state.intercept = async () => undefined;
+      const frozen = calls.length;
+      const unitsAtThrottle = spent();
+      // Local cooldown one second later, then the reader at +3s and +4s: all answered here, none reaching Gmail.
+      for (const [seconds,url,wait] of [[6,'/mail/threads','11'],[8,'/mail/threads/t0','9'],[9,'/mail/threads/t0','8']] as const) {
+        at(start,seconds);
+        const paused = await get(url);
+        expect(paused.statusCode).toBe(429);
+        expect(paused.headers['retry-after']).toBe(wait);
+        expect(paused.json()).toMatchObject({error:'throttled',retryAfterSeconds:Number(wait)});
+      }
+      expect(calls).toHaveLength(frozen);
+      expect(spent()).toBe(unitsAtThrottle);
+      // Neither pause is our own budget, and the budget still holds more than the reader's reserve.
+      expect(4800 - spent()).toBeGreaterThanOrEqual(1800);
+      at(start,18);
+      expect((await get('/mail/threads/t0')).statusCode).toBe(200);
+      expect(spent()).toBe(unitsAtThrottle + 121);
+    });
+  });
+
   it('serves a thread from one Gmail read for identical concurrent opens and a short while after, and never past a change',async () => {
     const {get,calls,state,sources,info} = await fixture(3);
     const gate = Promise.withResolvers<void>();
