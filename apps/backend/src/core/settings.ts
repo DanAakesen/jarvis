@@ -1476,7 +1476,9 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       app.codexModelCatalogue,
       wantsFreshModelCatalogue(request) ? { fresh: true } : undefined,
     );
-    return clientSettings(await readSettings(app.settingsStore, catalogue), catalogue, wantsPriorities(request));
+    const prioritized = wantsPriorities(request);
+    const response = await clientSettings(await readSettings(app.settingsStore, catalogue), catalogue, prioritized);
+    return prioritized ? { ...response, watchPriorities: 1 } : response;
   });
 
   app.get('/settings/profile-history', async (request, reply) => {

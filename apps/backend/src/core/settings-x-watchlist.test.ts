@@ -43,10 +43,14 @@ describe('global X settings', () => {
       method: 'PATCH', url: '/settings', headers, payload: { settings: { xWatchlist: { watches } }, expectedXWatches },
     });
     try {
-      const defaults = (await get('/settings')).json().settings.xWatchlist.watches;
+      const plain = (await get('/settings')).json();
+      expect(plain).not.toHaveProperty('watchPriorities');
+      const defaults = plain.settings.xWatchlist.watches;
       expect(defaults).toEqual([defaultTiboResetWatch]);
       const url = '/settings?watchPriorities=1';
-      const ranked = (await get(url)).json().settings.xWatchlist.watches;
+      const response = (await get(url)).json();
+      expect(response.watchPriorities).toBe(1);
+      const ranked = response.settings.xWatchlist.watches;
       expect(ranked).toEqual([{ ...defaultTiboResetWatch, priority: 'critical' }]);
       const edit = (watches: unknown, expectedXWatches?: unknown) => app.inject({
         method: 'PATCH', url, headers, payload: { settings: { xWatchlist: { watches } }, expectedXWatches },
@@ -56,7 +60,9 @@ describe('global X settings', () => {
       expect((await edit(defaults, ranked)).statusCode).toBe(400);
       expect((await edit(high, defaults)).statusCode).toBe(400);
       expect((await save(high, defaults)).statusCode).toBe(400);
-      expect((await edit(high, ranked)).json().settings.xWatchlist.watches).toEqual(high);
+      const changed = (await edit(high, ranked)).json();
+      expect(changed).not.toHaveProperty('watchPriorities');
+      expect(changed.settings.xWatchlist.watches).toEqual(high);
       expect((await edit([], ranked)).statusCode).toBe(409);
       const old = (await get('/settings')).json().settings.xWatchlist.watches;
       expect(normalizeXWatches(old)).toEqual(defaults);
@@ -75,8 +81,15 @@ describe('global X settings', () => {
       expect((await save([], defaults)).statusCode).toBe(409);
       expect((await app.inject({ method: 'GET', url: '/settings/x-usage' })).statusCode).toBe(401);
       expect((await get('/settings/x-usage')).json().watches).toEqual([{ id: 'first', postReads: 1, estimatedUsd: 0.005 }]);
-      expect((await save([], saved)).statusCode).toBe(200);
-      expect((await get('/settings')).json().settings.xWatchlist.watches).toEqual([]);
+      const cleared = await save([], saved);
+      expect(cleared.statusCode).toBe(200);
+      expect(cleared.json()).not.toHaveProperty('watchPriorities');
+      const empty = (await get('/settings')).json();
+      expect(empty).not.toHaveProperty('watchPriorities');
+      expect(empty.settings.xWatchlist.watches).toEqual([]);
+      expect((await get(url)).json()).toMatchObject({ watchPriorities: 1, settings: { xWatchlist: { watches: [] } } });
+      expect((await edit([], [])).json()).not.toHaveProperty('watchPriorities');
+      expect((await app.inject({ method: 'GET', url })).json()).not.toHaveProperty('watchPriorities');
     } finally { await app.close(); }
   });
 });
