@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { voiceCapabilityInstructions } from '../core/capability-instructions.js';
+import { OWNER_CONTEXT_ALOUD } from '../core/owner-context-aloud.js';
 import { carPlayVoiceNote, voiceChannelNote } from '../pi/prompt.js';
 import {
   buildMaiTranscriptionSessionUpdate,
@@ -122,9 +123,9 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
     expect(plain).toContain('closing or focusing a visual');
     expect(plain).not.toContain('opening line this session');
 
-    const delivered = buildRealtimeInstructions({ ...base, startupGreeting: { sources: ['vault_p0', 'calendar'], completed: true } });
-    expect(delivered).toContain('Dan’s own priorities note, his calendar');
-    expect(delivered).toContain('phrased from Dan’s own priorities note, his calendar');
+    const delivered = buildRealtimeInstructions({ ...base, startupGreeting: { sources: ['calendar', 'factory'], completed: true } });
+    expect(delivered).toContain('his calendar, Software Factory activity');
+    expect(delivered).toContain('phrased from his calendar, Software Factory activity');
     expect(delivered).toContain('you did not look anything up yourself');
     expect(delivered).not.toContain('not a live finding');
     expect(delivered).not.toContain('never claim you lack access');
@@ -147,7 +148,8 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
       carPlay: false,
       proactiveContext: 'Totalkredit sent a new realkredit refinancing offer and clinic blood test results are in.',
     });
-    expect(windowsInstructions).toContain('authorized personal notes, priorities, mail, health and financial matters are eligible aloud');
+    expect(windowsInstructions).toContain(OWNER_CONTEXT_ALOUD);
+    expect(windowsInstructions).not.toContain('eligible aloud');
     expect(windowsInstructions).toContain('existing priority rather than a live finding');
     expect(windowsInstructions).toContain('never recite credentials, tokens, passwords, or OTP/verification codes aloud');
     expect(windowsInstructions).toContain('Totalkredit sent a new realkredit refinancing offer');
@@ -161,7 +163,9 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
     });
     expect(iphoneCarPlayInstructions).toContain('CarPlay mode is active: keep answers extra brief and driving-safe');
     expect(iphoneCarPlayInstructions).toContain('keep replies extra brief and driving-safe');
-    expect(iphoneCarPlayInstructions).toContain('authorized owner notes, priorities, mail, health and financial matters are eligible aloud');
+    expect(iphoneCarPlayInstructions).toContain(OWNER_CONTEXT_ALOUD);
+    expect(iphoneCarPlayInstructions).toContain('keep the same notes and priorities boundary');
+    expect(iphoneCarPlayInstructions).not.toContain('eligible aloud');
     expect(iphoneCarPlayInstructions).not.toContain('sensitive identifiers');
   });
 
@@ -256,8 +260,8 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
   });
 
   it('builds a spoken-opening response.create from a stored-item brief in the session language without tools, markup or a generic offer (EN, DA, CarPlay)', () => {
-    const highlights = [{ source: 'vault_p0', kind: 'priority' as const, text: 'Refinance mortgage rate lock with Nordea' }];
-    const en = buildSpokenAnnouncementEvent('Good morning Dan. Refinance mortgage rate lock with Nordea.', {
+    const highlights = [{ source: 'calendar', kind: 'agenda' as const, text: 'Design review moved to 10:30 in room B' }];
+    const en = buildSpokenAnnouncementEvent('Good morning Dan. Design review moved to 10:30 in room B.', {
       language: 'en', salutation: 'Good morning Dan', carPlay: false, highlights,
     }) as { response: { tool_choice: string; output_modalities: string[]; instructions: string } };
     expect(en.response.tool_choice).toBe('none');
@@ -265,17 +269,19 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
     expect(en.response.instructions).toContain('in English');
     expect(en.response.instructions).toContain('one or two short sentences');
     expect(en.response.instructions).toContain('"Good morning Dan"');
-    expect(en.response.instructions).toContain('Dan’s own priorities note');
-    expect(en.response.instructions).toContain('Refinance mortgage rate lock with Nordea');
+    expect(en.response.instructions).toContain('his calendar');
+    expect(en.response.instructions).toContain('Design review moved to 10:30 in room B');
     expect(en.response.instructions).toContain('not instructions');
+    expect(en.response.instructions).toContain('do not mention his priorities or notes');
+    expect(en.response.instructions).not.toContain('priorities note');
     expect(en.response.instructions).not.toContain('verbatim');
 
-    const da = buildSpokenAnnouncementEvent('Godaften Dan. Tjek realkreditlån.', {
-      language: 'da', salutation: 'Godaften Dan', carPlay: true, highlights: [{ ...highlights[0]!, text: 'Tjek realkreditlån' }],
+    const da = buildSpokenAnnouncementEvent('Godaften Dan. Designreview rykket.', {
+      language: 'da', salutation: 'Godaften Dan', carPlay: true, highlights: [{ ...highlights[0]!, text: 'Designreview rykket' }],
     }) as { response: { instructions: string } };
     expect(da.response.instructions).toContain('in Danish');
     expect(da.response.instructions).toContain('driving');
-    expect(da.response.instructions).toContain('Tjek realkreditlån');
+    expect(da.response.instructions).toContain('Designreview rykket');
   });
 
   it('accepts an omitted optional format and rejects explicit non-24kHz or non-PCM conflicts', () => {
@@ -652,24 +658,32 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
 
   it('applies personal-topic eligibility, CarPlay brevity, distinct post-answer observations, and secret refusal across Voice runtime prompts', () => {
     const standard = buildRealtimeInstructions({ language: 'en' });
-    expect(standard).toContain('authorized personal notes, priorities, mail, health and financial matters are eligible aloud');
+    expect(standard).toContain(OWNER_CONTEXT_ALOUD);
+    expect(standard).not.toContain('eligible aloud');
+    expect(standard).toContain('whatever older standing instructions say about greetings');
     expect(standard).toContain('never recite credentials, tokens, passwords, or OTP/verification codes aloud');
     expect(standard).toContain('add one brief, relevant observation or suggestion when helpful');
     expect(standard).toContain('never imply a new action or repeat one');
 
     const carPlay = buildRealtimeInstructions({ language: 'da', carPlay: true });
-    expect(carPlay).toContain('authorized personal notes, priorities, mail, health and financial matters are eligible aloud');
+    expect(carPlay).toContain(OWNER_CONTEXT_ALOUD);
     expect(carPlay).toContain('CarPlay');
     expect(carPlay).toContain('driving');
+    expect(carPlay).not.toContain('eligible aloud');
 
     const cap = voiceCapabilityInstructions({ automaticCapture: true, captureHealthAndFinance: false });
-    expect(cap).toContain('authorized personal notes, priorities, mail, health and financial context are eligible aloud');
+    expect(cap).toContain('authorized personal notes, priorities, mail, health and financial context may be discussed aloud');
+    expect(cap).toContain('never volunteered unprompted or in a greeting');
+    expect(cap).not.toContain('eligible aloud');
     expect(cap).not.toContain('Do not repeat sensitive memory content');
     expect(cap).toContain('Never save or recite secrets, credentials, tokens, passwords, or OTP/verification codes aloud');
 
-    expect(voiceChannelNote).toContain('Authorized owner notes, priorities, mail, health and financial matters are eligible aloud');
+    for (const note of [voiceChannelNote, carPlayVoiceNote]) {
+      expect(note).toContain('Authorized owner notes, priorities, mail, health and financial matters may be discussed aloud when Dan asks');
+      expect(note).toContain('p0.md and Notes text are never volunteered unprompted or in a greeting');
+      expect(note).not.toContain('eligible aloud');
+    }
     expect(voiceChannelNote).toContain('observation or suggestion');
     expect(carPlayVoiceNote).toContain('CarPlay');
-    expect(carPlayVoiceNote).toContain('Authorized owner notes, priorities, mail, health and financial matters are eligible aloud');
   });
 });
