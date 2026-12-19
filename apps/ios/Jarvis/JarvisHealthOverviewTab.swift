@@ -44,6 +44,8 @@ struct JarvisHealthOverviewTab: View {
         // Its own type (#2454): the panel appears in both branches below, and seven cards made one type too large.
         let panel = JarvisPanel(title: title, subtitle: subtitle, accessory: accessory, content: content)
             .jarvisStale(dimmed)
+            // The loading rule (#2424): the thin accent line while a refresh fetches over the dimmed numbers.
+            .overlay(alignment: .top) { if dimmed && (snapshot.isRefreshing || data.loading) { JarvisRefreshLine() } }
             .jarvisTypeBoundary()
         let identifier = "health.overview.\(id ?? tab.rawValue)"
         if failed {

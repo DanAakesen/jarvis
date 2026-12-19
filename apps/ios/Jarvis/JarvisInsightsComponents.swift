@@ -158,7 +158,10 @@ struct JarvisStateView: View {
 
     var body: some View {
         VStack(spacing: spacing ?? theme.spacing.medium) {
-            if isLoading {
+            if isLoading && loadingSize == .area {
+                // The loading rule (#2424): shaped placeholders, no "Loading" text row; the title is read by VoiceOver.
+                JarvisLoadingPlaceholder(shape: .rows(3), label: title)
+            } else if isLoading {
                 JarvisLoadingView(title: loadingTitleInside ? title : nil, size: loadingSize)
                     .accessibilityHidden(!loadingTitleInside)
                 if !loadingTitleInside {

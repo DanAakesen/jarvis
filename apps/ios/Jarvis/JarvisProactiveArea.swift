@@ -62,6 +62,7 @@ struct JarvisProactiveArea: View {
     @State private var checkFeedback: CheckFeedback?
     @State private var togglingPause = false
     @State private var reloadToken = 0
+    @State private var wakesToken = 0
     @State private var showsXWatches = false
 
     private var now: Date { fixedNow ?? Date() }
@@ -723,6 +724,10 @@ struct JarvisProactiveArea: View {
             checksSection
                 .jarvisTypeBoundary()
                 .jarvisStale(isStale)
+            if let client {
+                JarvisProactiveWakesSection(client: client, reloadToken: wakesToken, language: language)
+                    .jarvisTypeBoundary()
+            }
             if let loadedStatus {
                 sourcesSection(loadedStatus.sources)
                     .jarvisTypeBoundary()
@@ -875,6 +880,7 @@ struct JarvisProactiveArea: View {
         if tab == .checks || runsLoaded {
             await loadRuns(client, force: true)
         }
+        wakesToken += 1
     }
 
     private func loadAll(_ client: JarvisProactiveClient, force: Bool) async {
@@ -1015,6 +1021,7 @@ struct JarvisProactiveArea: View {
             if tab == .checks || runsLoaded {
                 await loadRuns(client, force: true)
             }
+            wakesToken += 1
         } catch {
             checkFeedback = .failed
         }
