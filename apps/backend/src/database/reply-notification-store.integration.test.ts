@@ -46,7 +46,7 @@ it('persists one Home assessment per owner and serializes concurrent refresh and
   const empty = { entries: [], pending: false, requestedAt: 0, dismissed: [], generatedAt: null };
   expect((await Promise.all([first.save(null, empty), second.save(null, empty)])).sort()).toEqual([false, true]);
   const stored = (await first.read())!;
-  const voted = { ...empty, dismissed: [{ primary: 'fixture', evidence: 'synthetic' }] };
+  const voted = { ...empty, dismissed: [{ copy: 'fixture', evidence: 'synthetic' }] };
   const writes = await Promise.all([first.save(stored.revision, voted), second.save(stored.revision, voted)]);
   expect(writes.sort()).toEqual([false, true]);
   expect((await sqlBriefingStore(pool, owner).read())?.state).toEqual(voted);

@@ -1001,7 +1001,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
   }
   if (input.msg === 'pi.conversation_cleanup_failed') {
     return {
-      ...(input.kind === 'brain' || input.kind === 'smoke' ? { kind: input.kind } : {}),
+      ...(input.kind === 'brain' || input.kind === 'smoke' || input.kind === 'briefing' ? { kind: input.kind } : {}),
       ...(input.reason === 'timeout' || input.reason === 'request_failed' ? { reason: input.reason } : {}),
     };
   }

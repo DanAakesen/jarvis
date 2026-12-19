@@ -70,7 +70,7 @@ export interface ConversationAgentInput {
     readonly context: string;
   }[];
   readonly reflexNote?: string;
-  readonly homeBriefing?: { headline: string; body: string };
+  readonly homeBriefing?: import('../home/briefing.js').BriefingTurn;
   readonly proactiveContext?: string;
   readonly steering?: boolean;
   readonly onVisualResult?: (result: ConversationVisualResult) => void;

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { evidencePolicy, type EvidencePolicy } from '../proactive/evidence-policy.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
 import type { ProactiveStore } from '../proactive/store.js';
 import type { EventQueueStore } from '../proactive/events/event-queue.js';
@@ -97,6 +98,7 @@ export type PiSituationState = z.infer<typeof schema>;
 export type PiSituationAuthorityRef = PiSituationState['refs'][number] & {
   readonly verifiedAt: string;
   readonly receiptId?: string;
+  readonly evidence?: EvidencePolicy;
   readonly activatedAt: string | null;
   readonly invalidatedAt: string | null;
   readonly staleReason: string | null;
@@ -219,6 +221,8 @@ export interface PiSituationStore {
 }
 
 export interface PiSituationView {
+  /** Kept outside model-editable state and the compact prompt. */
+  readonly evidence?: ReadonlyMap<string, EvidencePolicy>;
   readonly state: PiSituationState | null;
   readonly revision: number;
   readonly hash: string | null;
@@ -758,8 +762,14 @@ export function createPiSituationService(options: {
     const missingSources = states.filter(({ state: value }) => value === 'missing').map(({ id: value }) => value);
     const disabledSources = states.filter(({ state: value }) => value === 'disabled').map(({ id: value }) => value);
     const freshSources = states.filter(({ state: value }) => value === 'fresh').map(({ id: value }) => value);
+    const visibleReceipts = new Set(state.refs.map(authorityKey));
+    const evidence = new Map<string, EvidencePolicy>();
+    for (const receipt of record?.authoritativeRefs ?? []) {
+      if (receipt.evidence && receipt.activatedAt && !receipt.invalidatedAt &&
+          visibleReceipts.has(authorityKey(receipt))) evidence.set(receipt.id, receipt.evidence);
+    }
     return {
-      state,
+      state, evidence,
       revision: record?.revision ?? 1,
       hash: record?.hash ?? null,
       policyRevision: proactiveSettingsRevision(settings),
@@ -1132,6 +1142,7 @@ export function createPiSituationService(options: {
       source,
       identity,
       label: fact.label.slice(0, 160),
+      evidence: evidencePolicy(source, fact),
       observedAt: fact.observedAt,
       expiresAt: null,
       materialHash,

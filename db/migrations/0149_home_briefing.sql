@@ -3,3 +3,6 @@ CREATE TABLE dbo.home_briefing (
   revision uniqueidentifier NOT NULL,
   state_json nvarchar(max) NOT NULL CHECK (ISJSON(state_json) = 1 AND DATALENGTH(state_json) <= 131072)
 );
+ALTER TABLE dbo.pi_situation_ref_authority ADD
+  evidence_scope varchar(8) NULL,
+  mail_subject_fingerprint varchar(70) NULL;

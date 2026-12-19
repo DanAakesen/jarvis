@@ -103,6 +103,83 @@ it('keeps a second item with a different primary when its supporting evidence wa
   expect(result).toMatchObject({ items: [other] });
 });
 
+it('rejects normalized wrapped mail subjects, copied spans, source identifiers and contradictory scope', async () => {
+  const { situation, service, item, proactive } = await fixture();
+  const observedAt = '2026-07-14T05:30:00Z';
+  const identity = 'gmail-message:85c240fa6453b962';
+  const subject = 'Confirmation of your medical appointment at North Clinic';
+  await proactive.settings.patch({ suggestionScope: 'personal' });
+  await situation.observe('mail', { source: 'mail', state: 'ok', reason: null, observedAt,
+    facts: [{ ref: identity, identity, kind: 'mail', label: 'Mail', text: 'From Fixture | ' + subject, observedAt }] }, signal);
+  const view = await situation.read(signal);
+  const ref = view.state!.refs.find(r => r.identity === identity)!;
+  const draft = { ...item, refIds: [ref.id] };
+  const withoutText = (await service.prepare(view, false, signal))!;
+  for (const body of ['See CONFIRMATION of your medical appointment — at North Clinic today.', 'Look at ' + ref.id,
+    'Follow ' + identity, 'A client invoice is due today.', 'A family event and an office meeting.']) {
+    expect(withoutText.stage({ items: [{ ...draft, body }] }), body).toBe(false);
+  }
+  const wake = (await service.prepare(view, false, signal, 'Mail: From Fixture | ' + subject + ' — other details'))!;
+  expect(wake.stage({ items: [{ ...draft, body: 'Notice your MEDICAL appointment at NORTH this week.' }] })).toBe(false);
+  expect(wake.stage({ items: [draft] })).toBe(true);
+});
+
+it.each(['explicit', 'inferred'] as const)('uses %s work evidence even when PI declares neutral copy personal', async source => {
+  const { situation, service, item, proactive } = await fixture();
+  const observedAt = '2026-07-14T05:30:00Z';
+  await situation.observe('todos', { source: 'todos', state: 'ok', reason: null, observedAt,
+    facts: [{ ref: 'task:17', kind: 'todo', label: 'Todo list', observedAt,
+      ...(source === 'explicit' ? { taskScope: 'work' as const, text: 'Plan next week' } : { text: 'Review the client invoice' }) }] }, signal);
+  const view = await situation.read(signal);
+  const draft = { ...item, refIds: [view.state!.refs.find(r => r.source === 'todos')!.id] };
+  await proactive.settings.patch({ suggestionScope: 'all' });
+  const assessment = (await service.prepare(view, false, signal))!;
+  expect(assessment.stage({ items: [draft] })).toBe(true);
+  await assessment.publish(signal);
+  expect((await service.read(signal)).items).toHaveLength(1);
+  await proactive.settings.patch({ suggestionScope: 'personal' });
+  expect((await service.read(signal)).items).toEqual([]);
+  await service.refresh(signal);
+  expect((await service.prepare(view, false, signal))!.stage({ items: [draft] })).toBe(false);
+});
+
+it('binds votes to equivalent copy and the whole evidence set and preserves dismissal across added or reordered support', async () => {
+  const { situation, prepare, service, item, set, create } = await fixture();
+  const observedAt = '2026-07-14T05:30:00Z';
+  await situation.observe('calendar', { source: 'calendar', state: 'ok', reason: null, observedAt,
+    facts: [1, 2].map(n => ({ ref: 'event:' + n, kind: 'event', text: 'Meet at ' + n, label: 'Meeting', observedAt })) }, signal);
+  const [b, c] = (await situation.read(signal)).state!.refs.filter(ref => ref.source === 'calendar').map(ref => ref.id);
+  const a = item.refIds[0]!;
+  const assess = async (refIds: string[], body = item.body) => {
+    const wake = (await prepare(true))!;
+    expect(wake.stage({ items: [{ ...item, refIds, body }] })).toBe(true);
+    await wake.publish(signal);
+    return (await service.read(signal)).items[0]!;
+  };
+  const first = await assess([a, b!]);
+  await service.feedback(first.id, { expectedRevision: first.revision, action: 'down' }, signal);
+  await service.refresh(signal);
+  const reordered = await assess([b!, a]);
+  expect(reordered).toMatchObject({ id: first.id, feedback: 'down' });
+  await service.feedback(reordered.id, { expectedRevision: reordered.revision, action: 'dismiss' }, signal);
+  set('2026-07-14T05:46:00Z');
+  const wake = (await create().prepare(await situation.read(signal), true, signal))!;
+  expect(wake.stage({ items: [{ ...item, refIds: [b!, a, c!] }] })).toBe(false);
+  const other = await assess([a, c!], 'A shorter route could work for the group.');
+  expect(other.id).not.toBe(first.id);
+  expect(other.feedback).toBeNull();
+  await service.feedback(other.id, { expectedRevision: other.revision, action: 'up' }, signal);
+  await service.refresh(signal);
+  const changedEvidence = await assess([a, b!], other.body);
+  expect(changedEvidence.id).not.toBe(other.id);
+  expect(changedEvidence.feedback).toBeNull();
+  await service.feedback(changedEvidence.id, { expectedRevision: changedEvidence.revision, action: 'down' }, signal);
+  set('2026-07-14T06:02:00Z');
+  const changedCopy = await assess([a, b!], 'The riverside section is open this week.');
+  expect(changedCopy.id).not.toBe(changedEvidence.id);
+  expect(changedCopy.feedback).toBeNull();
+});
+
 it('refuses invented references, copied labels, invalid highlights and duplicates, and discards a correction during composition', async () => {
   const { prepare, item, observe, service, set } = await fixture();
   const wake = (await prepare())!;

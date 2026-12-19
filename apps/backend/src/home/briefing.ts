@@ -6,7 +6,8 @@ import {
 } from '@jarvis/contracts';
 import { hasCredentialMarker } from '../core/memory-policy.js';
 import type { PiSituationService, PiSituationView } from '../pi/situation.js';
-import { findingAllowed, hasTravelEvidence, proactiveEvidenceSourcesAllowed } from '../proactive/policy.js';
+import { copiesSubject, normalizeEvidence } from '../proactive/evidence-policy.js';
+import { findingAllowed, hasTravelEvidence, proactiveEvidenceSourcesAllowed, suggestionScopeWord } from '../proactive/policy.js';
 import { dayKey, localTimeLabel } from '../proactive/time.js';
 import { findingCategories, type ProactiveSettings } from '../proactive/types.js';
 
@@ -28,7 +29,7 @@ type Document = {
   pending: boolean;
   requestedAt: number;
   entries: Entry[];
-  dismissed: { primary: string; evidence: string }[];
+  dismissed: { copy: string; evidence: string }[];
 };
 export interface BriefingStore {
   read(): Promise<{ revision: string; state: Document } | null>;
@@ -52,15 +53,29 @@ const minute = 60_000;
 const maxAge = 24 * 60 * minute;
 export const unavailableBriefing: HomeBriefing = { state: 'unavailable', generatedAt: null, items: [] };
 const digest = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
-const copyKey = (item: HomeBriefingItem) => digest([item.headline.toLowerCase(), item.body.toLowerCase()]);
+const copyKey = (item: HomeBriefingItem) => digest(normalizeEvidence(item.headline + ' ' + item.body));
 const financialDetail = /(?:\p{Sc}\s*\d|\d[\d.,]*\s*(?:\p{Sc}|dkk|usd|eur|kr\b)|\b(?:dkk|usd|eur|kr)\s*\d)/iu;
 const privateCopy = /https?:\/\/|<[^>]+>|\*\*|`|\[[^\]]+\]\(|\S+@\S+\.\S+|^(?:from|subject|fra|emne):/iu;
 
 const evidenceKey = (stamps: string[]) => digest([...stamps].sort());
-const suppressed = (state: Document, stamps: string[]) => {
-  const key = evidenceKey(stamps);
-  return state.dismissed.some(d => d.primary === stamps[0] || d.evidence === key);
+const identity = (entry: Entry) => digest([copyKey(entry.item), evidenceKey(entry.stamps), entry.scope, entry.category]);
+const dismissalFor = (entry: Entry) => ({
+  copy: copyKey(entry.item), evidence: digest([evidenceKey(entry.stamps), normalizeEvidence(entry.item.body)]),
+});
+const suppressed = (state: Document, entry: Entry) => {
+  const key = dismissalFor(entry);
+  return state.dismissed.some(d => d.copy === key.copy || d.evidence === key.evidence);
 };
+
+// Check either direction, including a quotation inside original prose. The candidate is bounded to 521 characters.
+function overlapsMail(copy: string, source: string) {
+  if (source.length < 12 || copy.length < 12) return false;
+  if (copy.includes(source) || source.includes(copy)) return true;
+  for (let i = 0; i + 24 <= copy.length; i++) {
+    if (source.includes(copy.slice(i, i + 24))) return true;
+  }
+  return false;
+}
 function material(state: NonNullable<PiSituationView['state']>, id: string, hash: string) {
   const facts = state.facts.filter(f => f.refIds.includes(id)).map(f => [f.id, f.text]);
   const followUps = state.followUps.filter(f => f.refIds.includes(id));
@@ -83,6 +98,18 @@ function stampsFor(view: PiSituationView, settings: ProactiveSettings, entry: Om
   const text = item.headline + ' ' + item.body;
   if (hasCredentialMarker(text) || privateCopy.test(text) || financialDetail.test(item.headline) ||
       !findingAllowed(settings, category, scope, hasTravelEvidence(text, []) ? ['travel'] : [])) return;
+  const normalized = normalizeEvidence(text);
+  const identifiers = [
+    ...state.refs.flatMap(r => [r.id, r.identity, r.materialHash]),
+    ...state.facts.map(f => f.id), ...state.followUps.map(f => f.id),
+  ];
+  if (identifiers.some(id => id && (text.includes(id) || (' ' + normalized + ' ').includes(' ' + normalizeEvidence(id) + ' ')))) return;
+  // A copied subject remains private even if the draft cites a different source.
+  for (const policy of view.evidence?.values() ?? []) {
+    if (policy.subject && copiesSubject(normalized, policy.subject)) return;
+  }
+  const opposite = settings.suggestionScope === 'all' ? undefined : settings.suggestionScope === 'personal' ? 'work' : 'personal';
+  if (opposite && suggestionScopeWord(text, opposite)) return;
   const sources = refIds.map(id => state.refs.find(r => r.id === id)?.source);
   if ((sources.includes('weather') || category === 'weather') &&
       (!sources.includes('weather') || !sources.includes('calendar') || !settings.categories.weather)) return;
@@ -93,7 +120,13 @@ function stampsFor(view: PiSituationView, settings: ProactiveSettings, entry: Om
         !proactiveEvidenceSourcesAllowed(settings, [ref.source]) ||
         !(Date.parse(ref.verifiedAt) <= at && Date.parse(ref.verifiedAt) > at - maxAge) ||
         (ref.expiresAt && Date.parse(ref.expiresAt) <= at)) return;
-    if (ref.source === 'mail' && ref.label.length >= 12 && text.toLowerCase().includes(ref.label.toLowerCase())) return;
+    const policy = view.evidence?.get(id);
+    // Pre-migration receipts acquire policy metadata on their next normal observation.
+    if (view.evidence && !policy && (ref.source === 'mail' || opposite)) return;
+    const facts = state.facts.filter(f => f.refIds.includes(id)).map(f => f.text);
+    if (opposite && (policy?.scope === opposite || policy?.scope === 'mixed' ||
+        suggestionScopeWord([ref.label, ref.identity, ...facts].join(' '), opposite))) return;
+    if (ref.source === 'mail' && [ref.label, ...facts].some(value => overlapsMail(normalized, normalizeEvidence(value)))) return;
     if (['health', 'nutrition'].includes(ref.source) && /\d/u.test(item.headline)) return;
     stamps.push(material(state, id, ref.materialHash));
   }
@@ -112,7 +145,7 @@ export function createHomeBriefing(options: Options) {
     const valid = (entry: Entry) => {
       const stamps = stampsFor(view, settings, entry, at);
       return stamps && stamps.every((value, i) => value === entry.stamps[i]) &&
-        !suppressed(state, entry.stamps);
+        !suppressed(state, entry);
     };
     const entries = state.entries.filter(valid);
     const current = homeBriefingSchema.parse({
@@ -140,7 +173,7 @@ export function createHomeBriefing(options: Options) {
       const next = { ...snap.state, entries: snap.entries };
       if (input.action === 'dismiss') {
         next.entries = snap.entries.filter(e => e !== target);
-        const dismissal = { primary: target.stamps[0]!, evidence: evidenceKey(target.stamps) };
+        const dismissal = dismissalFor(target);
         next.dismissed = [...next.dismissed, dismissal].slice(-256);
       } else {
         target.item = { ...target.item, feedback: input.action, revision: randomUUID() };
@@ -177,15 +210,10 @@ export function createHomeBriefing(options: Options) {
     const preference = await options.preference();
     signal.throwIfAborted();
     const prior = snap.entries.map(({ item, refIds }) => [refIds[0], item.headline, item.feedback]);
-    const source = view.state;
-    const dismissed = source?.refs.flatMap(ref => {
-      if (!ref.materialHash || !settings.sources[ref.source]) return [];
-      const key = material(source, ref.id, ref.materialHash);
-      return state.dismissed.some(d => d.primary === key) ? [ref.id] : [];
-    }).slice(0, 7);
+    const wake = view.state?.refs.some(r => r.source === 'mail') ? normalizeEvidence(wakeText) : '';
     let staged: Entry[] | undefined;
     return {
-      prompt: JSON.stringify({ style: hasCredentialMarker(preference) ? '' : preference.slice(0, 300), prior, dismissed }),
+      prompt: JSON.stringify({ style: hasCredentialMarker(preference) ? '' : preference.slice(0, 300), prior }),
       stage(input) {
         const parsed = briefingSubmission.safeParse(input);
         if (!parsed.success || staged) return false;
@@ -194,13 +222,11 @@ export function createHomeBriefing(options: Options) {
           const item = homeBriefingItemSchema.safeParse({ ...copy, id: randomUUID(), revision: randomUUID(), feedback: null });
           if (!item.success) return false;
           // Catch pasted correspondence in the supplied wake without reading or retaining another copy of a mailbox.
-          if (refIds.some(id => view.state?.refs.some(r => r.id === id && r.source === 'mail')) &&
-              [copy.headline, copy.body].some(line => line.length >= 24 && wakeText.includes(line))) return false;
+          if (wake && [copy.headline, copy.body].some(line => overlapsMail(normalizeEvidence(line), wake))) return false;
           const data = { item: item.data, refIds, category, scope };
           const stamps = stampsFor(view, settings, data, at.getTime());
-          if (!stamps || suppressed(state, stamps) ||
-              entries.some(e => e.stamps[0] === stamps[0] || evidenceKey(e.stamps) === evidenceKey(stamps) ||
-                copyKey(e.item) === copyKey(data.item))) return false;
+          if (!stamps || suppressed(state, { ...data, stamps }) ||
+              entries.some(e => evidenceKey(e.stamps) === evidenceKey(stamps) || copyKey(e.item) === copyKey(data.item))) return false;
           entries.push({ ...data, stamps });
         }
         staged = entries;
@@ -212,11 +238,10 @@ export function createHomeBriefing(options: Options) {
           const latest = await snapshot(publicationSignal);
           if (!latest || latest.state.assessmentId !== state.assessmentId || !staged.every(latest.valid)) return 'superseded';
           const entries = staged.map(entry => {
-            const prior = latest.entries.find(e => e.stamps[0] === entry.stamps[0]);
+            const prior = latest.entries.find(e => identity(e) === identity(entry));
             if (!prior) return entry;
             const same = prior.item.headline === entry.item.headline && prior.item.body === entry.item.body &&
-              prior.item.expiresAt === entry.item.expiresAt && digest(prior.item.highlights) === digest(entry.item.highlights) &&
-              digest(prior.stamps) === digest(entry.stamps);
+              prior.item.expiresAt === entry.item.expiresAt && digest(prior.item.highlights) === digest(entry.item.highlights);
             return { ...entry, item: { ...entry.item, id: prior.item.id, feedback: prior.item.feedback,
               revision: same ? prior.item.revision : entry.item.revision } };
           });
@@ -230,3 +255,27 @@ export function createHomeBriefing(options: Options) {
   return { read, resolve, feedback, refresh, prepare };
 }
 export type HomeBriefingService = ReturnType<typeof createHomeBriefing>;
+
+export class BriefingTurnError extends Error {
+  constructor(readonly status: 'stale' | 'unavailable') {
+    super(status === 'stale' ? 'stale_briefing' : 'briefing_unavailable');
+  }
+}
+
+// Keep the opaque selection in the request closure. Never serialize it into conversation history or tool context.
+export function briefingTurn(
+  ref: HomeBriefingRef, service: Pick<HomeBriefingService, 'resolve'>, currentOrigin: () => boolean,
+  reject?: (status: 'stale' | 'unavailable') => void,
+) {
+  return {
+    async resolve(signal: AbortSignal) {
+      const item = await service.resolve(ref, AbortSignal.any([signal, AbortSignal.timeout(5000)])).catch(() => 'unavailable' as const);
+      signal.throwIfAborted();
+      if (typeof item !== 'string' && currentOrigin()) return item;
+      const status = typeof item === 'string' ? item : 'unavailable';
+      reject?.(status);
+      throw new BriefingTurnError(status);
+    },
+  };
+}
+export type BriefingTurn = ReturnType<typeof briefingTurn>;

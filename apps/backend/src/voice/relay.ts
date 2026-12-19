@@ -1,3 +1,4 @@
+import { briefingTurn, type BriefingTurn } from '../home/briefing.js';
 import { homeBriefingRefSchema, type HomeBriefingRef, mailSelectionSchema } from '@jarvis/contracts';
 import type { MailSnapshot } from '../google/mail-selection.js';
 import { WindowsVoiceVision } from './windows-vision.js';
@@ -1979,17 +1980,18 @@ function registerVoiceRoute(
           if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
             return;
           }
-          let homeBriefing: { headline: string; body: string } | undefined;
+          let homeBriefing: BriefingTurn | undefined;
           if (ownerGroup.briefing) {
             const { ref, origin, bound } = ownerGroup.briefing;
             if (!await bound || signal.aborted) return;
             const item = await app.homeBriefing?.resolve(ref, AbortSignal.any([captureSignal, AbortSignal.timeout(5000)]))
               .catch(() => undefined);
             if (captureSignal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) return;
-            if (!dispatchOrigin || !app.workspaceCommands.resolveWindowsContextUpdate(dispatchOrigin, origin) ||
+            if (!app.homeBriefing || !dispatchOrigin || !app.workspaceCommands.resolveWindowsContextUpdate(dispatchOrigin, origin) ||
                 !item || item === 'unavailable') return rejectBriefing('unavailable');
             if (item === 'stale') return rejectBriefing('stale');
-            homeBriefing = item;
+            homeBriefing = briefingTurn(ref, app.homeBriefing, () => termination.isActive && batch.epoch === bargeInEpoch &&
+              !!app.workspaceCommands.resolveWindowsContextUpdate(dispatchOrigin, origin), rejectBriefing);
             requireBriefingTurn = false;
             syncRealtimeSessionConfig();
           }
@@ -2232,7 +2234,8 @@ function registerVoiceRoute(
           } else {
             startupGreeting.onSessionStarted(sessionId);
           }
-          piTurns.warm();
+          // A selected turn uses its own conversation. Warming the shared one would be a separate model call.
+          if (!optedIn) piTurns.warm();
         }
         return;
       }

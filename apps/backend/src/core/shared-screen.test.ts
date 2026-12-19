@@ -184,7 +184,8 @@ describe('the chat route keeps the page Dan shares for the turn of that message'
     const homeBriefingRef = { id: 'opaque', revision: 'r1' };
     const body = { withWindowsBrowserOrigin: true, homeBriefingRef };
     const seen = await chatTurn(body);
-    expect(seen[0]?.agentInput.homeBriefing).toEqual({ headline: 'A new trail', body: 'It opens tomorrow.' });
+    expect(JSON.stringify(seen)).not.toContain('A new trail');
+    expect(await seen[0]?.agentInput.homeBriefing?.resolve(AbortSignal.timeout(1000))).toEqual({ headline: 'A new trail', body: 'It opens tomorrow.' });
     expect(JSON.stringify(seen)).not.toContain('opaque');
     await chatTurn({ homeBriefingRef }, 400);
     await chatTurn({ ...body, mailSelection: {} }, 400);

@@ -7,6 +7,7 @@ import { createPiVoiceTurns, PI_VOICE_TURN_DEADLINE_MS } from '../voice/pi-voice
 import { buildPiContext, buildPiEnvironment } from './context.js';
 import { failureCopy } from '@jarvis/contracts';
 import { PiGatewayError } from './errors.js';
+import { briefingTurn, type HomeBriefingService } from '../home/briefing.js';
 import { personalContextNote } from './prompt.js';
 import { createPiGateway, createUnconfiguredPiAgent, type PiToolActivity } from './gateway.js';
 import { createOwnerGreetingContinuity } from './greeting-continuity.js';
@@ -96,6 +97,86 @@ function setup(replies: Array<(call: Call, signal: AbortSignal) => Response | Pr
     setSituation: (text: string) => { situationText = text; },
   };
 }
+
+describe('Home selection isolation', () => {
+  const ref = { id: 'opaque-id', revision: 'r1' };
+  const item = { headline: 'Private selected lead', body: 'Private background' };
+  const signal = new AbortController().signal;
+  const ok = () => sse(delta('Published reply'), completed(1, 0, 1));
+
+  it.each(['chat', 'voice'] as const)('rejects a selection dismissed while %s waited for the owner lock', async channel => {
+    const { gateway, calls } = setup([ok]);
+    const busy = gateway.stream({ messageId: '1', sessionId: '1', text: 'Earlier' }, '', signal);
+    await busy.next();
+    let dismissed = false;
+    const resolve = vi.fn(async () => dismissed ? 'stale' as const : item);
+    const reject = vi.fn();
+    const homeBriefing = briefingTurn(ref, { resolve }, () => true, reject);
+    const queued = gateway.stream({ channel, messageId: '2', sessionId: '2', text: 'Explain', homeBriefing }, '', signal).next();
+    await Promise.resolve();
+    expect(resolve).not.toHaveBeenCalled();
+    dismissed = true;
+    const result = expect(queued).rejects.toThrow('stale_briefing');
+    await busy.next();
+    await result;
+    expect(reject).toHaveBeenCalledWith('stale');
+    expect(calls.filter(c => c.url.includes('/responses'))).toHaveLength(1);
+    expect(JSON.stringify(calls)).not.toContain(item.headline);
+  });
+
+  it.each(['origin', 'permission'] as const)('checks %s again after acquiring the response token', async invalid => {
+    let count = 0;
+    const { gateway, calls, registry } = setup([], { getToken: async () => { count++; return 'token'; } });
+    const reject = vi.fn();
+    const homeBriefing = briefingTurn(ref, {
+      resolve: async () => count >= 2 && invalid === 'permission' ? 'stale' : item,
+    }, () => count < 2 || invalid !== 'origin', reject);
+    await expect(gateway.stream({ messageId: '1', sessionId: '1', text: 'Explain', homeBriefing }, '', signal).next())
+      .rejects.toThrow(invalid === 'origin' ? 'briefing_unavailable' : 'stale_briefing');
+    expect(calls.map(c => c.method)).toEqual(['POST', 'DELETE']);
+    expect(reject).toHaveBeenCalledOnce();
+    expect(registry.size).toBe(0);
+  });
+
+  it('isolates the selected prose while bridging actual same-channel replies between three sessions', async () => {
+    let previous = '';
+    const greetingContinuity = createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen',
+      now: () => new Date('2026-11-15T16:00:00Z'),
+      conversationStore: { getHistory: async () => ({ nextCursor: null, messages: previous ? [{
+        id: '7', sessionId: '1', channel: 'chat', language: 'en', interrupted: false, voiceMinutes: null,
+        toolCalls: [], attachments: [], at: new Date('2026-11-15T15:59:59Z'), role: 'jarvis', text: previous, model: null,
+      }] : [] }) },
+    });
+    const { gateway, run, calls } = setup([ok, ok, ok], { greetingContinuity });
+    await run('Earlier');
+    previous = 'Earlier reply';
+    const homeBriefing = briefingTurn(ref, { resolve: async () => item }, () => true);
+    for await (const chunk of gateway.stream({ messageId: '2', sessionId: '2', text: 'Explain', homeBriefing }, '', signal)) {
+      previous = String(chunk);
+    }
+    for await (const chunk of gateway.stream({ messageId: '3', sessionId: '3', text: 'More' }, '', signal)) {
+      expect(chunk).toBe('Published reply');
+    }
+    const responses = calls.filter(c => c.url.includes('/responses')).map(c => c.body!);
+    expect(responses.map(r => r.conversation)).toEqual(['conv_1', 'conv_2', 'conv_1']);
+    expect(calls.find(c => c.method === 'DELETE')?.url).toContain('/conversations/conv_2?');
+    expect(JSON.stringify(responses[1])).toContain('Earlier reply');
+    expect(JSON.stringify(responses[1])).toContain(item.headline);
+    expect(JSON.stringify(responses[2])).toContain('Published reply');
+    expect(JSON.stringify(responses[2])).not.toContain(item.headline);
+    expect(JSON.stringify(responses[2])).not.toContain('CONTEXT BLOCK');
+    expect(JSON.stringify(calls)).not.toContain(ref.id);
+  });
+
+  it('recognizes a scheduled watch without events as a change', async () => {
+    const { gateway } = setup([ok]);
+    const prepare = vi.fn(async () => undefined);
+    const briefing = { prepare } as unknown as HomeBriefingService;
+    await gateway.runBrain({ runId: 'scheduled', body: 'Fixture', activationSource: 'timer', dueWatch: true, changes: [], briefing }, signal);
+    expect(prepare).toHaveBeenCalledWith(expect.anything(), true, expect.anything(), 'Fixture');
+  });
+});
 
 describe('PI gateway', () => {
   it('puts the environment note on a smoke turn only when asked, so measured turns stay comparable', () => {

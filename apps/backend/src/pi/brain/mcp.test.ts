@@ -175,7 +175,7 @@ describe('a brain wake over the Jarvis MCP server', () => {
     const situation = createPiSituationService({ owner, proactive, now, store: createMemoryPiSituationStore(), sources: [] });
     const observedAt = now().toISOString();
     await situation.observe('calendar', { source: 'calendar', state: 'ok', reason: null, observedAt,
-      facts: [{ ref: 'trail', label: 'Trail', kind: 'event', text: 'Trail opening', observedAt }] }, live());
+      facts: [{ ref: 'event:opening-42', label: 'Trail', kind: 'event', text: 'Trail opening', observedAt }] }, live());
     const ref = (await situation.read(live())).state!.refs[0]!;
     let row: Awaited<ReturnType<BriefingStore['read']>> = null;
     const briefing = createHomeBriefing({ situation, now, settings: () => proactive.settings.read(),

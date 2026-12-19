@@ -30,7 +30,7 @@ export interface PiVoiceTurn {
   readonly voiceSurface?: 'carplay';
   readonly windowsOrigin?: WindowsTurnOrigin;
   readonly mail?: MailSnapshot;
-  readonly homeBriefing?: { headline: string; body: string };
+  readonly homeBriefing?: import('../home/briefing.js').BriefingTurn;
   /**
    * The authenticated owner request of this Voice connection. Only it lets `control_windows` act for a Windows-origin PI turn;
    * without it the tool refuses before dispatch. Bound for this message only and released when the turn ends.

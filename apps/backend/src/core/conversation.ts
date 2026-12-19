@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { RecoverableChat } from './recoverable-chat.js';
 import { draftOwner, draftRevisionSchema, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
 import { registerSseShutdown } from './sse.js';
+import { briefingTurn, BriefingTurnError, type BriefingTurn } from '../home/briefing.js';
 import { homeBriefingRefSchema, type HomeBriefingRef, mailSelectionSchema, type MailSelection } from '@jarvis/contracts';
 import { mailNote } from '../google/mail-selection.js';
 import { bindWindowsTurn, releaseWindowsTurn, windowsOriginSchema, type WindowsOriginInput, type WindowsTurnOrigin } from './windows-origin.js';
@@ -634,13 +635,14 @@ return {
       // Isolated runtime tests keep their session's selected runtime, independent of the normal chat default.
       // A turn on PI never falls back: an unconfigured PI ends the turn with its own honest error.
       const piRequested = !session.runtimeTest;
-      let homeBriefing: { headline: string; body: string } | undefined;
+      let homeBriefing: BriefingTurn | undefined;
       if (request.body.homeBriefingRef) {
         if (!owner || !origin || !piRequested) return reply.code(400).send({ error: 'invalid_briefing_request' });
         const item = await app.homeBriefing?.resolve(request.body.homeBriefingRef, AbortSignal.timeout(5000)).catch(() => undefined);
         if (item === 'stale') return reply.code(409).send({ error: 'stale_briefing' });
-        if (!item || item === 'unavailable' || !app.piAgent) return reply.code(503).send({ error: 'briefing_unavailable' });
-        homeBriefing = item;
+        if (!app.homeBriefing || !item || item === 'unavailable' || !app.piAgent) return reply.code(503).send({ error: 'briefing_unavailable' });
+        homeBriefing = briefingTurn(request.body.homeBriefingRef, app.homeBriefing,
+          () => !!app.workspaceCommands.resolveWindowsContextUpdate(origin, request.body.windowsOrigin));
       }
       const selection = request.body.mailSelection;
       if (selection && (!owner || !piRequested || !app.mailService || !origin || !mailSelectionSchema.safeParse(selection).success)) {
@@ -1224,6 +1226,10 @@ return {
               'conversation.reply_failed',
             );
             publishActivity('failed');
+            if (error instanceof BriefingTurnError) {
+              yield streamEvent('error', { error: 'The selected Home item is no longer available.', code: error.message });
+              return;
+            }
             if (error instanceof PiGatewayError) {
               yield streamEvent('error', { error: error.userMessage, code: error.code });
               return;

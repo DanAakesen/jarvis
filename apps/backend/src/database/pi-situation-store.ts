@@ -45,6 +45,8 @@ interface AuthorityRow {
   observed_at: Date | string;
   expires_at: Date | string | null;
   material_hash: string | null;
+  evidence_scope: NonNullable<PiSituationAuthorityRef['evidence']>['scope'] | null;
+  mail_subject_fingerprint: string | null;
   verified_at: Date | string;
   activated_at: Date | string | null;
   invalidated_at: Date | string | null;
@@ -61,6 +63,9 @@ function authorityRef(row: AuthorityRow): PiSituationAuthorityRef {
     label: row.label,
     observedAt: date(row.observed_at).toISOString(),
     expiresAt: row.expires_at ? date(row.expires_at).toISOString() : null,
+    ...(row.evidence_scope ? { evidence: {
+      scope: row.evidence_scope, ...(row.mail_subject_fingerprint ? { subject: row.mail_subject_fingerprint } : {}),
+    } } : {}),
     ...(row.material_hash ? { materialHash: row.material_hash.trim() } : {}),
     verifiedAt: date(row.verified_at).toISOString(),
     receiptId: row.receipt_id.toLowerCase(),
@@ -140,7 +145,7 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
     as_of_at, updated_at FROM dbo.pi_situational_state`;
   const authoritySelect = `SELECT authority.receipt_id, authority.source_id, authority.ref_id,
       authority.provider_identity,
-      authority.label, authority.observed_at, authority.expires_at, authority.material_hash,
+      authority.label, authority.evidence_scope, authority.mail_subject_fingerprint, authority.observed_at, authority.expires_at, authority.material_hash,
       authority.verified_at, authority.activated_at, authority.invalidated_at, authority.stale_reason
     FROM dbo.pi_situation_ref_authority AS authority WITH (UPDLOCK, HOLDLOCK)
     WHERE authority.owner_object_id = @owner`;
@@ -455,6 +460,8 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
             .input('ref', sql.NVarChar(120), ref.id)
             .input('identity', sql.NVarChar(240), ref.identity)
             .input('label', sql.NVarChar(160), ref.label)
+            .input('scope', sql.VarChar(8), ref.evidence?.scope ?? null)
+            .input('subject', sql.VarChar(70), ref.evidence?.subject ?? null)
             .input('observedAt', sql.DateTime2, new Date(ref.observedAt))
             .input('expiresAt', sql.DateTime2, ref.expiresAt ? new Date(ref.expiresAt) : null)
             .input('materialHash', sql.Char(64), ref.materialHash ?? null)
@@ -468,11 +475,11 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
                 AND activated_at IS NOT NULL AND invalidated_at IS NULL;
 
               INSERT dbo.pi_situation_ref_authority (
-                receipt_id, owner_object_id, source_id, ref_id, provider_identity, label,
+                receipt_id, owner_object_id, source_id, ref_id, provider_identity, label, evidence_scope, mail_subject_fingerprint,
                 observed_at, expires_at, material_hash, verified_at,
                 activated_at, invalidated_at, stale_reason
               ) VALUES (
-                @receiptId, @owner, @source, @ref, @identity, @label,
+                @receiptId, @owner, @source, @ref, @identity, @label, @scope, @subject,
                 @observedAt, @expiresAt, @materialHash, @verifiedAt,
                 @activatedAt, NULL, NULL
               );
@@ -499,16 +506,17 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
               AND target.activated_at IS NOT NULL
               AND target.invalidated_at IS NULL
                     WHEN MATCHED AND @verifiedAt >= target.verified_at THEN UPDATE SET
-              provider_identity = @identity, label = @label, observed_at = @observedAt,
+              provider_identity = @identity, label = @label, evidence_scope = @scope, mail_subject_fingerprint = @subject,
+              observed_at = @observedAt,
               expires_at = @expiresAt, material_hash = @materialHash, verified_at = @verifiedAt,
               activated_at = @activatedAt,
               stale_reason = NULL
             WHEN NOT MATCHED THEN INSERT (
-              receipt_id, owner_object_id, source_id, ref_id, provider_identity, label,
+              receipt_id, owner_object_id, source_id, ref_id, provider_identity, label, evidence_scope, mail_subject_fingerprint,
               observed_at, expires_at, material_hash, verified_at,
               activated_at, invalidated_at, stale_reason
             ) VALUES (
-              @receiptId, @owner, @source, @ref, @identity, @label,
+              @receiptId, @owner, @source, @ref, @identity, @label, @scope, @subject,
               @observedAt, @expiresAt, @materialHash, @verifiedAt,
               @activatedAt, NULL, NULL
             );
@@ -869,6 +877,8 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
           .input('ref', sql.NVarChar(120), ref.id)
           .input('identity', sql.NVarChar(240), ref.identity)
           .input('label', sql.NVarChar(160), ref.label)
+          .input('scope', sql.VarChar(8), ref.evidence?.scope ?? null)
+          .input('subject', sql.VarChar(70), ref.evidence?.subject ?? null)
           .input('observedAt', sql.DateTime2, new Date(ref.observedAt))
           .input('expiresAt', sql.DateTime2, ref.expiresAt ? new Date(ref.expiresAt) : null)
           .input('materialHash', sql.Char(64), ref.materialHash ?? null)
@@ -886,11 +896,11 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
           AND target.activated_at IS NULL
           AND target.invalidated_at IS NULL
           WHEN NOT MATCHED THEN INSERT (
-          receipt_id, owner_object_id, source_id, ref_id, provider_identity, label,
+          receipt_id, owner_object_id, source_id, ref_id, provider_identity, label, evidence_scope, mail_subject_fingerprint,
           observed_at, expires_at, material_hash, verified_at,
           activated_at, invalidated_at, stale_reason
           ) VALUES (
-          @receiptId, @owner, @source, @ref, @identity, @label,
+          @receiptId, @owner, @source, @ref, @identity, @label, @scope, @subject,
           @observedAt, @expiresAt, @materialHash, @verifiedAt,
           NULL, NULL, NULL
           );`);

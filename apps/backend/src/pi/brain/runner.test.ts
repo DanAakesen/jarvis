@@ -2324,6 +2324,18 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       expect(t.brain.nextDueAt).toEqual(due);
     });
 
+    it('passes a scheduled due watch to Home even when no events were folded', async () => {
+      const t = setup({ start: '2026-11-16T17:00:00Z', extras: {
+        nextDueAt: async () => null, sections: async () => ({ sections: [], lines: [], due: ['fixture'] }),
+        afterRun: async () => {},
+      } });
+      await t.ready;
+      const run = vi.spyOn(t.gateway, 'runBrain');
+      const claim = await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: t.now() });
+      await t.brain.runScheduled(claim!, signal());
+      expect(run.mock.calls[0]?.[0]).toMatchObject({ activationSource: 'timer', dueWatch: true, changes: [] });
+    });
+
     it('folds background events that wait into a scheduled run, owner events first', async () => {
       const t = setup({ start: '2026-11-16T16:50:00Z' });
       for (let n = 0; n < 35; n += 1) await t.enqueue(noise(n, t.now()));

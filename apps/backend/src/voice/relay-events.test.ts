@@ -901,10 +901,12 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       expect(JSON.stringify(winRelay.upstreamEvents)).not.toContain(connection.sessionId);
     });
 
-    it.each(['bound', 'stale', 'unavailable'])('Home Voice validates before the first PI turn and uses the MAI final (%s)', async status => {
+    it.each(['bound', 'stale', 'unavailable', 'late dismissal'])('Home Voice validates before the first PI turn and uses the MAI final (%s)', async status => {
       const inputs: ConversationAgentInput[] = [];
       const logs: string[] = [];
-      const relay = await startRelay(storeFor('721'), { async *stream(input) {
+      const warm = vi.fn(async () => {});
+      const relay = await startRelay(storeFor('721'), { warm, async *stream(input) {
+        if (input.homeBriefing) expect(await input.homeBriefing.resolve(AbortSignal.timeout(1000))).toEqual(item);
         inputs.push(input);
         yield 'Done.';
       } }, logs, { headers: { 'x-jarvis-voice-scope': 'windows', 'x-jarvis-home-briefing': '1' } });
@@ -916,6 +918,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         expect(ref).toEqual(homeBriefingRef);
         reads++;
         if (reads > 1 && status === 'unavailable') throw new Error('offline');
+        if (reads > 2 && status === 'late dismissal') return 'stale';
         return reads > 1 && status === 'stale' ? 'stale' : item;
       } };
       const lease = crypto.randomUUID();
@@ -935,15 +938,18 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       await ask('first');
       if (status === 'bound') {
         await until(() => inputs.length === 1, 'PI');
-        expect(inputs[0]).toMatchObject({ homeBriefing: item, text: 'Tell me more first' });
+        expect(inputs[0]).toMatchObject({ text: 'Tell me more first' });
+        expect(JSON.stringify(inputs[0])).not.toContain(item.headline);
+        expect(inputs[0]?.homeBriefing).toBeDefined();
         await ask('second');
         await until(() => inputs.length === 2, 'next PI');
         expect(inputs[1]?.homeBriefing).toBeUndefined();
       } else {
-        await until(() => received(status), 'stopped follow-up');
+        await until(() => received(status === 'late dismissal' ? 'stale' : status), 'stopped follow-up');
         expect(inputs).toEqual([]);
       }
-      expect(reads).toBe(2);
+      expect(warm).not.toHaveBeenCalled();
+      expect(reads).toBe(status === 'bound' || status === 'late dismissal' ? 3 : 2);
       const wire = JSON.stringify([logs, relay.upstreamEvents, relay.maiEvents]);
       expect(wire).not.toContain(homeBriefingRef.id);
       expect(wire).not.toContain(item.headline);
