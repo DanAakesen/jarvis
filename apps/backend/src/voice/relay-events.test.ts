@@ -3446,6 +3446,61 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       expect(JSON.stringify([logs, relay.upstreamEvents, relay.maiEvents])).not.toContain(mailSelection.messageId);
     });
 
+    it('revokes the typed-first tab grant when the next context update drops it, before any later dispatch', async () => {
+      const relay = await startRelay(storeFor('792'), { async *stream() { yield 'unused'; } }, undefined, { headers: windowsHeaders });
+      const lease = crypto.randomUUID();
+      const tabId = 'web-' + crypto.randomUUID();
+      const grant = crypto.randomUUID();
+      const connection = relay.broker.connect(relay.owner, () => true, false, lease);
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+        device: { kind: 'desktop' }, windows: [{ viewId: tabId, title: 'Start' }], contextPanelOpen: false,
+      }, lease);
+      relay.broker.windowsBrowser.connect(relay.owner, connection.sessionId, () => true);
+      const id = sendBound(relay, { sessionId: connection.sessionId, surface: 'browser', tabId }, 'What is on this page?', {
+        windowsTabGrant: grant,
+      });
+      await until(() => receipts(relay).some(r => r.clientMessageId === id), 'receipt');
+      expect(receipts(relay)[0]).toMatchObject({ status: 'accepted' });
+      expect(relay.broker.windowsBrowser.isRevoked(grant)).toBe(false);
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.windows.context', revision: 1, windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' },
+      }));
+      await until(() => relay.received.some(e => e.type === 'jarvis.voice.windows.context.result' && e.revision === 1), 'ack');
+      expect(relay.broker.windowsBrowser.isRevoked(grant)).toBe(true);
+      expect(JSON.stringify(relay.upstreamEvents)).not.toContain(grant);
+    });
+
+    it('after a rejected first typed binding, the first audio still binds the origin and selection once', async () => {
+      const bound: Array<WindowsTurnOrigin | undefined> = [];
+      const relay = await startRelay(storeFor('793'), {
+        async *stream(input) { bound.push(windowsOriginForMessage(relay.owner, input.messageId)); yield 'Done.'; },
+      }, undefined, { headers: windowsHeaders, interruptResponse: false });
+      relay.app.mailService = { google: {} as never };
+      const windowsOrigin = connectDesktop(relay);
+      sendTyped(relay, inputTextId(), 'First, unbound');
+      await until(() => receipts(relay).length === 1, 'first receipt');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_open' } });
+      const rejectedId = sendBound(relay, windowsOrigin, 'Too early', { mailSelection });
+      await until(() => receipts(relay).length === 2, 'busy receipt');
+      expect(receipts(relay)[1]).toMatchObject({ clientMessageId: rejectedId, status: 'rejected', reason: 'busy' });
+      relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_open', transcript: 'Ok.' });
+      relay.sendUpstream({ type: 'response.done', response: { id: 'resp_open', status: 'completed' } });
+      await settle(liveSockets);
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append', audio: 'AAE=', windowsOrigin, mailSelection, timingVersion: 1,
+      }));
+      await until(() => relay.upstreamEvents.some(e => e.type === 'input_audio_buffer.append'), 'first audio');
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_bound' });
+      await relay.commitTurn('item_bound');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Summarise it' });
+      relay.sendUpstream(completedToolResponse('call_bound', VOICE_TOOL_ASK_JARVIS, { request: 'x' }));
+      await until(() => bound.length === 1, 'spoken PI turn');
+      expect(bound[0]?.mail?.selection).toEqual(mailSelection);
+      expect(typedItems(relay)).toHaveLength(1);
+    });
+
     it('keeps the binding after a busy rejection and consumes it only on the accepted turn', async () => {
       const relay = await startRelay(storeFor('755'), { async *stream() { yield 'unused'; } }, undefined, {
         headers: windowsHeaders, interruptResponse: false,
