@@ -1129,7 +1129,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (input.msg === 'budget_alert.check_failed' && budgetCheckAttempts(input.attempts)) fields.attempts = input.attempts;
     if (input.msg === 'usage.billing_refresh_failed') {
       // Which Usage part failed, the period, the Azure step (#2546) and whether the owner still saw the last answer.
-      if (['bill', 'budget', 'github', 'subscription', 'detail', 'previous'].includes(String(input.part))) fields.part = input.part;
+      if (['bill', 'budget', 'github', 'subscription', 'detail', 'previous', 'cache', 'forecast', 'budget_actual'].includes(String(input.part))) fields.part = input.part;
       if ((azureUsagePeriods as readonly unknown[]).includes(input.period)) fields.period = input.period;
       if ((azureUsageFailures as readonly unknown[]).includes(input.reason)) fields.reason = input.reason;
       if (input.served === 'stale' || input.served === 'none') fields.served = input.served;

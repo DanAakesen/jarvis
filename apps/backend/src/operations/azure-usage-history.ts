@@ -1,0 +1,102 @@
+import { z } from 'zod';
+import { addDays, azureScopeKey, usagePeriodDays, type AzureUsagePeriod } from './azure-cost.js';
+import type { UsageHistory } from './usage-cache.js';
+
+/** Bound to the authenticated owner by the SQL adapter. No access tokens, raw responses or errors. */
+export interface AzureUsageStore {
+  read(scope: string, part: string): Promise<{ version: number; payload: string | null } | undefined>;
+  write(scope: string, part: string, version: number, payload: string | null): Promise<void>;
+}
+
+const date = z.iso.date();
+const currency = z.string().regex(/^[A-Z]{3}$/u);
+const range = { from: date, to: date, currency: currency.nullable(), billedThrough: date.nullable() };
+const pairs = z.array(z.tuple([z.string(), z.int()])).transform(rows => new Map(rows));
+const schemas = {
+  bill: z.object({
+    ...range, days: z.int().min(1).max(90), total: z.number(), previous: z.null(), previousAvailable: z.literal(false),
+    groups: z.array(z.object({ name: z.string(), cost: z.number(), previousCost: z.literal(0) })).max(50),
+    groupCount: z.int().nonnegative(), groupKeys: z.array(z.string()).max(50), series: z.array(z.string()).max(6),
+    daily: z.array(z.object({ date, complete: z.boolean(), total: z.number(), costs: z.array(z.number()) })).max(90),
+  }).refine(bill => bill.groupKeys.length === bill.groups.length && bill.daily.length === bill.days &&
+    bill.daily.at(-1)?.date === bill.to && bill.daily.every((d, i) =>
+      d.date === addDays(bill.from, i) && d.costs.length === bill.series.length)),
+  subscription: z.object({ ...range, partial: z.boolean(), delayed: z.boolean(), total: z.number() }),
+  detail: z.object({ ...range, daily: pairs, categories: z.array(z.object({
+    key: z.enum(['infrastructure', 'models', 'voice', 'factory', 'shared', 'unclassified']), cost: z.number(),
+  })).length(6) }),
+  previous: z.object({ from: date, to: date, currency: currency.nullable(), total: z.number(), costs: pairs }),
+  budget: z.object({
+    month: z.string(), currency, amount: z.number().positive(), spent: z.number(), billedThrough: date.nullable(),
+    alertPercents: z.array(z.number()), alert: z.enum(['none', 'threshold_reached', 'over_budget', 'forecast_over']),
+    forecast: z.union([z.object({ status: z.literal('ok'), total: z.number(), reachedOn: date.nullable() }),
+      z.object({ status: z.enum(['unavailable', 'not_connected']), reason: z.string() })]),
+  }),
+};
+
+const envelope = z.object({
+  slot: z.string(), scope: z.string(), day: date, at: z.int().positive(), currency: currency.nullable(), value: z.unknown(),
+});
+
+/** Dates are part of the validated envelope, not unbounded daily rows. Only an expanding month may reuse a shorter
+ * range, always stale with the original dates. An equal-length rolling window or comparison must match exactly. */
+export function createAzureUsageHistory(store: AzureUsageStore, timeZone: string,
+  config: { billScope?: string; budgetResourceId?: string }): UsageHistory {
+  function domain(key: string) {
+    const kind = key.startsWith('budget:') ? 'budget' : key.startsWith('subscription:') ? 'subscription' : 'group';
+    const id = kind === 'budget' ? config.budgetResourceId : config.billScope;
+    return id ? azureScopeKey('azure-actual-v1', kind, id.toLowerCase(), timeZone) : '';
+  }
+  function address(key: string) {
+    const split = key.lastIndexOf(':');
+    const optional = key.startsWith('detail:') || key.startsWith('previous:');
+    return { scope: domain(key), slot: key.slice(0, split), day: key.slice(split + 1), optional };
+  }
+  return {
+    // An optional dimension or comparison can be unavailable even while Azure authorizes the main bill.
+    domain(key) {
+      const { scope, slot, optional } = address(key);
+      return optional ? scope + ':' + slot : scope;
+    },
+    async restore(key) {
+      const { scope, slot, day } = address(key);
+      if (!scope) return;
+      const row = await store.read(scope, slot);
+      if (!row?.payload) return;
+      const saved = envelope.parse(JSON.parse(row.payload));
+      if (saved.scope !== scope || saved.slot !== slot || saved.day > day) return;
+      const [part, period] = slot.split(':') as [keyof typeof schemas, AzureUsagePeriod];
+      const value = schemas[part].parse(saved.value);
+      if (value.currency !== saved.currency) return;
+      let olderRange: boolean;
+      if ('month' in value) {
+        if (value.month !== day.slice(0, 7) || value.month !== saved.day.slice(0, 7) ||
+            (value.billedThrough && (value.billedThrough.slice(0, 7) !== value.month || value.billedThrough > saved.day))) return;
+        olderRange = saved.day !== day;
+      } else {
+        const original = usagePeriodDays(period, saved.day);
+        const wanted = usagePeriodDays(period, day);
+        const range = part === 'previous' ? original.previous : original;
+        const target = part === 'previous' ? wanted.previous : wanted;
+        if (value.from !== range.from || value.to !== range.to || value.from !== target.from) return;
+        olderRange = value.to !== target.to;
+        if (olderRange && (period !== 'current_month' || part === 'previous')) return;
+        if ('billedThrough' in value && value.billedThrough &&
+            (value.billedThrough < value.from || value.billedThrough > value.to)) return;
+      }
+      return { value, at: saved.at, olderRange };
+    },
+    async save(key, { value, at }, started) {
+      const { scope, slot, day } = address(key);
+      if (!scope || !('currency' in value)) return;
+      const payload = JSON.stringify({ scope, slot, day, at, currency: value.currency, value },
+        (_, item: unknown) => item instanceof Map ? [...item] : item);
+      if (payload.length > 524_288) throw new Error('Azure usage snapshot too large');
+      await store.write(scope, slot, started, payload);
+    },
+    async revoke(key, at) {
+      const { scope, slot, optional } = address(key);
+      if (scope) await store.write(scope, optional ? slot : 'denied', at, null);
+    },
+  };
+}

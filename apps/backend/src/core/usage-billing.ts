@@ -1,8 +1,9 @@
 import type { FastifyInstance } from 'fastify';
 import {
-  azureCostGroupings, azureUsagePeriods, localDay, postingStatus, type AzureTotal, type AzureBreakdown,
+  azureCostGroupings, azureUsagePeriods, localDay, postingStatus, usagePeriodDays, type AzureTotal, type AzureBreakdown,
   type AzureBill, type AzureBudget, type AzureCostGrouping, type AzureCostReader, type AzureUsagePeriod,
 } from '../operations/azure-cost.js';
+import { createAzureUsageHistory, type AzureUsageStore } from '../operations/azure-usage-history.js';
 import type { GitHubBillingReader, GitHubUsage } from '../operations/github-billing.js';
 import { createUsageCache, type UsageCacheOptions, type UsagePart } from '../operations/usage-cache.js';
 
@@ -33,6 +34,8 @@ export const githubUsageCache = { ttlMs: 15 * minute, retryAfterFailureMs: 5 * m
 
 export function createUsageBilling(options: {
   azure: AzureCostReader;
+  store?: AzureUsageStore;
+  onStorageError?: () => void;
   github: GitHubBillingReader;
   timeZone: string;
   now?: () => Date;
@@ -44,6 +47,12 @@ export function createUsageBilling(options: {
   const clock = () => now().getTime();
   const azure = createUsageCache({
     ...azureUsageCache, now: clock, onRefreshFailed: options.onRefreshFailed,
+    ...(options.store && options.azure.resources ? {
+      history: createAzureUsageHistory(options.store, options.timeZone, options.azure.resources),
+    } : {}),
+    onStorageError: options.onStorageError,
+    staleWaitMs: 750, maxThrottleWaitMs: 24 * 60 * minute,
+    lane: key => key.startsWith('bill:') ? 'primary' : key.startsWith('budget:') ? 'budget' : 'optional',
     unavailableReason: 'Azure did not answer just now. Try again in a few minutes.',
     throttledReason: 'Azure is limiting cost queries just now. Try again in a few minutes.',
   });
@@ -65,7 +74,12 @@ export function createUsageBilling(options: {
       const at = now();
       const today = localDay(at, options.timeZone);
       const current = await readBill(period, groupBy, at);
-      // Queue optional reads behind the bill. A slow optional provider cannot consume the whole client deadline.
+      const expected = usagePeriodDays(period, today);
+      const coverage = (value: Pick<AzureTotal, 'to' | 'billedThrough'>) => ({
+        ...postingStatus(value.to, value.billedThrough, at),
+        ...(value.to < expected.to ? { partial: true } : {}),
+      });
+      // Consumption can answer independently even when the subscription hangs or Cost Management throttles.
       const until = Date.now() + 6_000;
       const optional = async <T extends object>(read: Promise<UsagePart<T>>): Promise<UsagePart<T>> => {
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -76,10 +90,16 @@ export function createUsageBilling(options: {
         } finally { clearTimeout(timer); }
       };
       const subscriptionRead = optional(readSubscription(period, at));
-      const budgetRead = optional(azure.read(`budget:${today}`, signal => options.azure.budget(at, signal)));
-      const base = { period, groupBy, timeZone: options.timeZone, today, subscription: await subscriptionRead, budget: await budgetRead };
+      const budgetRead = optional(azure.read(`budget:${today}`, signal =>
+        options.azure.budget(at, signal, current.status === 'ok' && !current.stale ? current : null)));
+      const subscription = await subscriptionRead;
+      const base = { period, groupBy, timeZone: options.timeZone, today, budget: await budgetRead,
+        subscription: subscription.status === 'ok'
+          ? { ...subscription, ...coverage(subscription) } : subscription };
       if (current.status !== 'ok') return { ...base, bill: current };
-      const detail = await optional(azure.read(`detail:${period}:${today}`, signal => options.azure.detail(period, at, signal)));
+      // A new detail query cannot describe an old bill. Restore matching detail without spending more quota.
+      const detail = await optional(azure.read(`detail:${period}:${today}`, signal => options.azure.detail(period, at, signal),
+        current.stale || !current.currency || Date.now() >= until ? 'cached' : false));
       let breakdown: UsagePart<AzureBreakdown> = missing(at);
       if (detail.status !== 'ok') breakdown = detail;
       else if (detail.currency === current.currency && detail.billedThrough === current.billedThrough &&
@@ -87,20 +107,24 @@ export function createUsageBilling(options: {
           Math.abs([...detail.daily.values()].reduce((sum, value) => sum + value, 0) / 1e6 - current.total) <= 0.0001 &&
           current.daily.every(day => Math.abs((detail.daily.get(day.date) ?? 0) / 1e6 - day.total) <= 0.0001)) {
         // Only combine matching daily snapshots. Put the rounding residual into the unattributed bucket.
-        const { from, to, currency, billedThrough, categories, fetchedAt, refreshError } = detail;
+        const { from, to, currency, billedThrough, categories, fetchedAt } = detail;
+        const refreshError = detail.refreshError ?? current.refreshError;
         const assigned = categories.reduce((sum, item) => sum + (item.key === 'unclassified' ? 0 : Math.round(item.cost * 1e4)), 0);
         breakdown = { status: 'ok', from, to, currency, billedThrough, fetchedAt,
           ...(refreshError ? { refreshError } : {}), stale: current.stale || detail.stale, categories: categories.map(item =>
           item.key === 'unclassified' ? { ...item, cost: (Math.round(current.total * 1e4) - assigned) / 1e4 } : item) };
       }
-      const comparison = await optional(azure.read(`previous:${period}:${groupBy}:${today}`,
-        signal => options.azure.previous(period, groupBy, at, signal)));
-      const previous = comparison.status === 'ok' && !comparison.stale && comparison.currency && comparison.currency === current.currency
+      const comparison = current.stale || !current.currency || Date.now() >= until ? missing(at)
+        : await optional(azure.read(`previous:${period}:${groupBy}:${today}`,
+          signal => options.azure.previous(period, groupBy, at, signal)));
+      const previous = comparison.status === 'ok' && !comparison.stale && comparison.currency && comparison.currency === current.currency &&
+        current.from === expected.from && current.to === expected.to &&
+        comparison.from === expected.previous.from && comparison.to === expected.previous.to
         ? comparison : null;
       const { groupKeys, ...bill } = current;
       return { ...base, bill: {
         ...bill, scope: options.azure.scope ?? 'rg-jarvis', basis: 'ActualCost' as const, breakdown,
-        ...postingStatus(current.to, current.billedThrough, at),
+        ...coverage(current),
         previousAvailable: !!previous,
         previous: previous && { from: previous.from, to: previous.to, total: previous.total },
         groups: previous ? current.groups.map((group, index) => ({
