@@ -3054,6 +3054,69 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
     expect(logs.join('')).not.toContain('What is next on my list');
   });
 
+  it('journey: spoken plan, mute, typed constraint, explicit unmute, spoken follow-up uses the constraint in one session', async () => {
+    const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+    const logs: string[] = [];
+    const piInputs: ConversationAgentInput[] = [];
+    const relay = await startRelay(storeFor('790', writes), {
+      async *stream(input) { piInputs.push(input); yield 'Moved to Thursday.'; },
+    }, logs, { headers: windowsHeaders });
+    const published = () => logs.flatMap(c => c.split('\n').filter(Boolean))
+      .map(line => JSON.parse(line) as Record<string, unknown>)
+      .filter(record => record.msg === 'voice.activity_published')
+      .map(record => `${record.state}:${record.reason}`);
+    const typedText = 'Keep it under two hours and not on Friday.';
+
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    await speakTurn(relay, 'item_plan', 'Plan a team offsite next week');
+    speakReply(relay, 'resp_plan', 'Proposed Friday, three hours.');
+    await until(() => writes.length === 2, 'plan turn saved');
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.muted' }));
+    const micActivations = published().filter(entry => entry === 'listening:microphone_active').length;
+    const appendsBeforeTyped = relay.upstreamEvents.filter(e => e.type === 'input_audio_buffer.append').length;
+    const updatesBeforeTyped = sessionUpdates(relay.upstreamEvents).length;
+
+    sendTyped(relay, inputTextId(), typedText);
+    await until(() => receipts(relay).length === 1, 'typed receipt');
+    speakReply(relay, 'resp_ack', 'Understood, no Friday and under two hours.');
+    await until(() => writes.length === 4, 'typed turn and reply saved');
+    expect(published().filter(entry => entry === 'listening:microphone_active')).toHaveLength(micActivations);
+    expect(relay.upstreamEvents.filter(e => e.type === 'input_audio_buffer.append')).toHaveLength(appendsBeforeTyped);
+    expect(sessionUpdates(relay.upstreamEvents)).toHaveLength(updatesBeforeTyped);
+
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    await speakTurn(relay, 'item_follow', 'Go ahead and book it');
+    relay.sendUpstream(completedToolResponse('call_book', VOICE_TOOL_ASK_JARVIS, { request: 'book it' }));
+    await until(() => piInputs.length === 1, 'follow-up PI turn');
+
+    expect(relay.upstreamSockets).toHaveLength(1);
+    expect(relay.maiSockets).toHaveLength(1);
+    expect(relay.upstreamEvents.some(e => e.type === 'conversation.item.delete' || e.type === 'conversation.item.truncate')).toBe(false);
+    expect(typedItems(relay)).toHaveLength(1);
+    expect(piInputs[0]!.text).toBe('Go ahead and book it');
+    expect(piInputs[0]!.voiceConversationContext).toContain(`Dan: ${typedText}`);
+    expect(piInputs[0]!.voiceConversationContext).toContain('Jarvis: Understood, no Friday and under two hours.');
+    expect(piInputs[0]!.voiceConversationContext).toContain('Dan: Plan a team offsite next week');
+    const typedMessageId = (receipts(relay)[0] as { messageId: string }).messageId;
+    expect(windowsOriginForMessage(relay.owner, typedMessageId)).toBeUndefined();
+    expect(windowsOriginForMessage(relay.owner, piInputs[0]!.messageId)).toBeUndefined();
+    expect(writes.filter(w => w.role === 'dan').map(w => w.text)).toEqual([
+      'Plan a team offsite next week', typedText, 'Go ahead and book it',
+    ]);
+    expect(new Set(writes.map(w => w.id)).size).toBe(writes.length);
+    expect(logs.join('')).not.toContain('two hours');
+  });
+
+  it('closes a muted microphone that sends audio after a typed turn instead of starting it', async () => {
+    const relay = await startRelay(storeFor('791'), { async *stream() { yield 'unused'; } }, undefined, { headers: windowsHeaders });
+    sendTyped(relay, inputTextId(), 'Note this while muted');
+    await until(() => receipts(relay).length === 1, 'typed receipt');
+    const closed = new Promise<number>(resolve => relay.browser.once('close', code => resolve(code)));
+    relay.browser.send(JSON.stringify({ type: 'jarvis.voice.input_audio.append', audio: Buffer.alloc(320, 7).toString('base64') }));
+    expect(await closed).toBe(1008);
+    expect(relay.upstreamEvents.some(e => e.type === 'input_audio_buffer.append')).toBe(false);
+  });
+
   it('gives PI the exact typed request with the same single saved message and no duplicate side effects', async () => {
     const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
     const piInputs: ConversationAgentInput[] = [];
