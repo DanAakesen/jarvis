@@ -76,7 +76,7 @@ describe('arguments generated from the schema', () => {
 });
 
 describe('a wake-only tool in a chat turn', () => {
-  it.each(['message_dan', 'pi_note', 'inbox_trail', 'watch_look'])('%s is not offered, and the door refuses it even if the model names it', async (name) => {
+  it.each(['stage_home_briefing', 'message_dan', 'pi_note', 'inbox_trail', 'watch_look'])('%s is not offered, and the door refuses it even if the model names it', async (name) => {
     const ran = () => world.recorded.filter((entry) => entry.tool === name).length;
     const files = () => [...fixtures.brain.vault.files.keys()].sort();
     const before = { ran: ran(), pushes: fixtures.brain.pushes.length, files: files() };

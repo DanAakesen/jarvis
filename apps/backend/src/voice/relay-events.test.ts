@@ -901,6 +901,54 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       expect(JSON.stringify(winRelay.upstreamEvents)).not.toContain(connection.sessionId);
     });
 
+    it.each(['bound', 'stale', 'unavailable'])('Home Voice validates before the first PI turn and uses the MAI final (%s)', async status => {
+      const inputs: ConversationAgentInput[] = [];
+      const logs: string[] = [];
+      const relay = await startRelay(storeFor('721'), { async *stream(input) {
+        inputs.push(input);
+        yield 'Done.';
+      } }, logs, { headers: { 'x-jarvis-voice-scope': 'windows', 'x-jarvis-home-briefing': '1' } });
+      expect(relay.received.find(e => e.type === 'jarvis.session.ready')).toMatchObject({ homeBriefingVersion: 1 });
+      const homeBriefingRef = { id: 'syntheticPrivateBriefing', revision: 'r1' };
+      const item = { headline: 'Private trail', body: 'It opens tomorrow.' };
+      let reads = 0;
+      relay.app.homeBriefing = { resolve: async ref => {
+        expect(ref).toEqual(homeBriefingRef);
+        reads++;
+        if (reads > 1 && status === 'unavailable') throw new Error('offline');
+        return reads > 1 && status === 'stale' ? 'stale' : item;
+      } };
+      const lease = crypto.randomUUID();
+      const connection = relay.broker.connect(relay.owner, () => true, false, lease);
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId, { device: { kind: 'desktop' }, windows: [], contextPanelOpen: true }, lease);
+      const windowsOrigin = { sessionId: connection.sessionId, surface: 'desktop' };
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.browser.send(JSON.stringify({ type: 'jarvis.voice.input_audio.append', audio: 'AAE=', windowsOrigin, homeBriefingRef }));
+      const received = (value: string) => relay.received.some(e => e.type === 'jarvis.voice.home_briefing' && e.status === value);
+      await until(() => received('bound'), 'first audio');
+      const ask = async (id: string) => {
+        relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_' + id });
+        await relay.commitTurn('item_' + id);
+        relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Tell me more ' + id });
+        relay.sendUpstream(completedToolResponse(id, VOICE_TOOL_ASK_JARVIS, { request: 'Paraphrase' }));
+      };
+      await ask('first');
+      if (status === 'bound') {
+        await until(() => inputs.length === 1, 'PI');
+        expect(inputs[0]).toMatchObject({ homeBriefing: item, text: 'Tell me more first' });
+        await ask('second');
+        await until(() => inputs.length === 2, 'next PI');
+        expect(inputs[1]?.homeBriefing).toBeUndefined();
+      } else {
+        await until(() => received(status), 'stopped follow-up');
+        expect(inputs).toEqual([]);
+      }
+      expect(reads).toBe(2);
+      const wire = JSON.stringify([logs, relay.upstreamEvents, relay.maiEvents]);
+      expect(wire).not.toContain(homeBriefingRef.id);
+      expect(wire).not.toContain(item.headline);
+    });
+
     it('pins mail to the spoken turn, clears it on a newer revision and never forwards selection to audio or logs',async () => {
       const bound: Array<WindowsTurnOrigin | undefined> = [];
       const logs:string[] = [];

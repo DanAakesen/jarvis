@@ -2,7 +2,7 @@
  * The tools that exist only for a background wake: speak to Dan, keep notes, add to an inbox trail and record a look at a
  * watch. Chat and voice never see them. A wake otherwise has the same tools as chat.
  */
-export const brainOnlyTools: ReadonlySet<string> = new Set(['message_dan', 'pi_note', 'inbox_trail', 'watch_look']);
+export const brainOnlyTools: ReadonlySet<string> = new Set(['stage_home_briefing', 'message_dan', 'pi_note', 'inbox_trail', 'watch_look']);
 const interactiveOnlyTools: ReadonlySet<string> = new Set([
   'update_profile', 'vault_write',
   'vault_task_complete', 'vault_task_edit', 'inbox_capture', 'inbox_close',

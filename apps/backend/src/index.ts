@@ -271,6 +271,10 @@ import { createXStreamSource, searchRecentX } from './proactive/sources/x.js';
 import { readLooseEnds, readWakeSources } from './pi/brain/wake-sources.js';
 import { buildSourceRegistry } from './proactive/sources/registry.js';
 import type { ProactiveSource } from './proactive/types.js';
+import { sqlBriefingStore } from './database/home-briefing-store.js';
+import { createHomeBriefing } from './home/briefing.js';
+import { registerBriefingRoutes } from './home/briefing-routes.js';
+import { canRunWithinBudget, effectiveProactiveBudget } from './proactive/budget.js';
 import { registerHomeBriefRoutes } from './home/brief.js';
 import { createProactiveStore } from './database/proactive-store.js';
 import { createProactiveOutreachStore } from './database/proactive-outreach-store.js';
@@ -1469,6 +1473,23 @@ try {
   const currentPiWakePreflightDkk = () => verifiedPiWakePreflightDkk(
     piGateway?.activePricingModel ? piGateway.activePricingModel() : piGateway?.activeModel?.(),
   );
+  const briefing = config.proactiveEnabled && database && piGateway && piStore && proactiveStore && piSituationService &&
+    brainComms && piArea && settingsStore ? createHomeBriefing({
+      store: sqlBriefingStore(database.pool, config.auth.ownerObjectId),
+      situation: piSituationService,
+      settings: async signal => (await piStore.readBrainSwitch(config.auth.ownerObjectId, signal)).enabled
+        ? proactiveStore.settings.read() : null,
+      preference: async () => (await readSettings(settingsStore)).homeBrief.instruction,
+      now: () => new Date(),
+      async budget(settings, at) {
+        const estimate = currentPiWakePreflightDkk();
+        const slots = await brainHandle?.status();
+        if (estimate === null || !slots?.day) return 'unavailable';
+        const limit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
+        const spent = await proactiveStore.spend.monthTotal(monthKey(at));
+        return slots.remaining && !slots.day.spent && limit > 0 && canRunWithinBudget(limit, spent, estimate) ? 'ok' : 'budget';
+      },
+    }) : undefined;
   const brainControl = piGateway && piStore && brainComms && proactiveStore && piSituationService
     ? createBrainControl({
       owner: config.auth.ownerObjectId,
@@ -2538,7 +2559,7 @@ try {
     ...(piGateway && piStore && brainComms && piArea && proactiveStore ? {
       brain: (queue, afterScheduledWake) => {
         brainHandle = createBrain({
-          afterScheduledWake, queue, gateway: piGateway, proactive: proactiveStore, piStore, comms: brainComms,
+          briefing, afterScheduledWake, queue, gateway: piGateway, proactive: proactiveStore, piStore, comms: brainComms,
           ...(piActionReceipts ? { actionReceipts: piActionReceipts } : {}),
           ...(runReflection ? { runReflection } : {}),
           ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}),
@@ -2580,6 +2601,7 @@ try {
   });
   // Switching event alerts on (Settings or update_settings in Chat) plans them at once instead of at the next interval.
   app.nowEventHub.subscribe((event) => { if (event.type === 'settings_changed') triggerEventAlertPlanning(); });
+  registerBriefingRoutes(app, config.auth.ownerObjectId, briefing);
   if (settingsStore) registerHomeBriefRoutes(app, {
     ownerObjectId: config.auth.ownerObjectId,
     settingsStore,

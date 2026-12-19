@@ -30,6 +30,7 @@ export interface PiVoiceTurn {
   readonly voiceSurface?: 'carplay';
   readonly windowsOrigin?: WindowsTurnOrigin;
   readonly mail?: MailSnapshot;
+  readonly homeBriefing?: { headline: string; body: string };
   /**
    * The authenticated owner request of this Voice connection. Only it lets `control_windows` act for a Windows-origin PI turn;
    * without it the tool refuses before dispatch. Bound for this message only and released when the turn ends.
@@ -188,6 +189,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
             ? { windowsScreen:[turn.windowsScreen,turn.mail ? mailNote : undefined].filter(Boolean).join('\n') } : {}),
           ...(turn.uiNavigationContext ? { uiNavigationContext: turn.uiNavigationContext } : {}),
           ...(fastPathNote ? { fastPathNote } : {}),
+          ...(turn.homeBriefing ? { homeBriefing: turn.homeBriefing } : {}),
           ...(turn.proactiveContext ? { proactiveContext: turn.proactiveContext } : {}),
           ...(turn.voiceConversationContext ? { voiceConversationContext: turn.voiceConversationContext } : {}),
           ...(options.tool || turn.uiNavigationContext ? { onToolActivity } : {}),

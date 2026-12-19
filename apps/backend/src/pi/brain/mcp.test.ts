@@ -7,7 +7,11 @@ import type { JarvisTool } from '../../core/tool-registry.js';
 import { createPiArea } from '../area.js';
 import type { RemoteMcpBridge } from '../remote-mcp.js';
 import { createPiRoutes } from '../routes.js';
-import type { PiSituationService } from '../situation.js';
+import { createMemoryPiSituationStore, createPiSituationService, type PiSituationService } from '../situation.js';
+import { createPiActivationService } from '../activation.js';
+import { createPiGateway } from '../gateway.js';
+import { createMemoryPiStore } from '../store.js';
+import { createHomeBriefing, type BriefingStore } from '../../home/briefing.js';
 import { createPiTurnRegistry } from '../turns.js';
 import { memoryConversations, memoryVault } from './brain.testkit.js';
 import { BrainCommsRefusal, createBrainComms } from './comms.js';
@@ -164,6 +168,62 @@ function setupWith(options: {
 }
 
 describe('a brain wake over the Jarvis MCP server', () => {
+  it('publishes a verified Home item only from an admitted scratch conversation through the real MCP door', async () => {
+    const { registry, tool, proactive, pushes } = setup();
+    const owner = config.auth.ownerObjectId;
+    const now = () => new Date('2026-07-14T05:30:00Z');
+    const situation = createPiSituationService({ owner, proactive, now, store: createMemoryPiSituationStore(), sources: [] });
+    const observedAt = now().toISOString();
+    await situation.observe('calendar', { source: 'calendar', state: 'ok', reason: null, observedAt,
+      facts: [{ ref: 'trail', label: 'Trail', kind: 'event', text: 'Trail opening', observedAt }] }, live());
+    const ref = (await situation.read(live())).state!.refs[0]!;
+    let row: Awaited<ReturnType<BriefingStore['read']>> = null;
+    const briefing = createHomeBriefing({ situation, now, settings: () => proactive.settings.read(),
+      preference: async () => 'Brief sentences', budget: async () => 'ok',
+      store: { read: async () => row, save: async (_, state) => { row = { state, revision: 'r' }; return true; } } });
+    const recordUsage = vi.fn(async () => {});
+    const logs: unknown[] = [];
+    const stage = vi.fn();
+    const gateway = createPiGateway({
+      owner, now, registry, activations: createPiActivationService({ registry, situation }),
+      projectEndpoint: 'https://fixture.invalid', agentName: 'fixture', monthlyCapDkk: 20,
+      store: createMemoryPiStore(now), context: async () => 'Soul', timeZone: 'Europe/Copenhagen',
+      getToken: async () => 'fixture', recordUsage, log: (event, fields) => logs.push([event, fields]),
+      fetcher: async (url, init) => {
+        if (init?.method === 'DELETE') return new Response(null, { status: 204 });
+        if (String(url).includes('/conversations')) return Response.json({ id: 'conv_1' });
+        const prompt = JSON.parse(String(init?.body)).input[0].content as string;
+        const turn = /\[Turn (jt-[A-Za-z0-9_-]+)/u.exec(prompt)![1]!;
+        if (!registry.resolve(turn)!.brain!.rehearsal) {
+          expect(prompt).toContain('stage_home_briefing');
+          expect(prompt).toContain('Brief sentences');
+          expect(prompt).toContain(ref.id);
+          const name = 'stage_home_briefing';
+          await tool('find_tools', { turn, query: name });
+          const answer = await tool('call_tool', { turn, name, arguments: { items: [{
+            refIds: [ref.id], category: 'suggestion', scope: 'personal', headline: 'A new trail opens',
+            body: 'Private fixture suggestion.', highlights: ['trail'], expiresAt: '2026-07-14T12:00:00Z',
+          }] } });
+          stage(answer.outcome);
+          expect(await briefing.read(live())).toMatchObject({ state: 'empty' });
+        } else expect(prompt).not.toContain('stage_home_briefing');
+        const done = { type: 'response.completed', response: { status: 'completed',
+          usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens: 20 } } };
+        return new Response('event: response.completed\ndata: ' + JSON.stringify(done) + '\n\n',
+          { headers: { 'content-type': 'text/event-stream' } });
+      },
+    });
+    const input = { runId: crypto.randomUUID(), body: 'Scheduled wake', activationType: 'scheduled' as const, briefing };
+    expect((await gateway.rehearseBrain!(input, live())).ok).toBe(true);
+    expect(row).toBeNull();
+    expect((await gateway.runBrain({ ...input, runId: crypto.randomUUID() }, live())).ok).toBe(true);
+    expect(stage).toHaveBeenCalledWith('ok');
+    expect((await briefing.read(live())).items).toMatchObject([{ body: 'Private fixture suggestion.' }]);
+    expect(pushes).toEqual([]);
+    expect(recordUsage).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(logs)).not.toContain('Private fixture');
+  });
+
   it('finds the chat tools and its own tools, and runs one without any owner message', async () => {
     const { tool, wake } = setup();
     const grant = wake();

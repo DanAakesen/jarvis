@@ -70,6 +70,7 @@ export interface ConversationAgentInput {
     readonly context: string;
   }[];
   readonly reflexNote?: string;
+  readonly homeBriefing?: { headline: string; body: string };
   readonly proactiveContext?: string;
   readonly steering?: boolean;
   readonly onVisualResult?: (result: ConversationVisualResult) => void;
