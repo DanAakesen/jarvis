@@ -2018,6 +2018,9 @@ export interface MailReceipt {
   sendId: string; status: 'queued'|'cancelled'|'sending'|'sent'|'failed'|'uncertain'; cancelUntil: string; messageId?: string;
 }
 export interface MailDeleted { id: string; deleted: true }
+export interface MailReplySuggestionRequest { threadId: string; messageId: string; expectedRevision: string }
+/** Plain editable body for the normal Reply editor: no recipients, subject, quote or signature. */
+export interface MailReplySuggestion { text: string }
 export interface MailError { error: string; message: string; retryAfterSeconds?: number; outcomeUnknown?: boolean }
 export const mailIdSchema: ZodType<string>;
 export const mailAddressSchema: ZodType<MailAddress>;
@@ -2041,6 +2044,8 @@ export const mailDraftPatchSchema: ZodType<MailDraftPatch>;
 export const mailDraftSchema: ZodType<MailDraft>;
 export const mailReceiptSchema: ZodType<MailReceipt>;
 export const mailDeletedSchema: ZodType<MailDeleted>;
+export const mailReplySuggestionRequestSchema: ZodType<MailReplySuggestionRequest>;
+export const mailReplySuggestionSchema: ZodType<MailReplySuggestion>;
 export const mailErrorSchema: ZodType<MailError>;
 export interface MailSendEvent { accountId: string; receipt: MailReceipt }
 export const mailSendEventSchema: ZodType<MailSendEvent>;
