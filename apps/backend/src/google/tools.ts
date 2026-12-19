@@ -9,7 +9,8 @@ import { isDeepStrictEqual } from 'node:util';
 import type { FastifyRequest } from 'fastify';
 import type { NativeResultCalendarEvent } from '@jarvis/contracts';
 import {
-  calendarVisualAttachedNote, presentInputSchema, readVerifiedCalendarIdentity, stageDeletedCalendarEvent,
+  calendarNoVisualNote, calendarPartialVisualNote, calendarVisualAttachedNote, presentInputSchema, readVerifiedCalendarIdentity,
+  scheduleGapReason, stageDeletedCalendarEvent,
   stageVerifiedCalendarEvents, stageVerifiedCalendarSchedule, wantsVisualPresentation,
   type CalendarFallbackItem, type VerifiedScheduleEntry,
 } from '../core/native-results.js';
@@ -654,6 +655,9 @@ function eventSummary(event: Record<string, unknown>, timeZone: string) {
   };
 }
 
+/** Shown to the model on a read some calendar could not answer, so an empty slot is never called free. */
+const unreadableCalendarWarning = 'Some calendars could not be read, so events may be missing. Do not say a day or slot is free; say the answer is partial.';
+
 interface StagedCalendarEntry {
   readonly identity: NativeResultCalendarEvent;
   readonly fallbackItem: CalendarFallbackItem;
@@ -707,14 +711,32 @@ function nativeScheduleEntryFromRead(
 function stageCalendarVisual(
   input: unknown,
   entries: readonly (VerifiedScheduleEntry | undefined)[],
-  options: { readonly title: string; readonly timeZone: string; readonly range: { readonly start: Date; readonly end: Date }; readonly complete: boolean },
-): { readonly presentation: string } | Record<string, never> {
+  summaries: readonly Record<string, unknown>[],
+  options: {
+    readonly title: string;
+    readonly timeZone: string;
+    readonly range: { readonly start: Date; readonly end: Date };
+    /** Some calendar could not be read. */
+    readonly unreadable: boolean;
+    /** The read stopped at its row limit although more events exist. */
+    readonly cutOff: boolean;
+  },
+): { readonly presentation: string; readonly notInView?: readonly Record<string, unknown>[] } | Record<string, never> {
   if (!wantsVisualPresentation(input)) return {};
-  const staged = stageVerifiedCalendarSchedule(
-    entries.filter((entry): entry is VerifiedScheduleEntry => entry !== undefined),
-    { title: options.title, timeZone: options.timeZone, rangeStart: options.range.start, rangeEnd: options.range.end, complete: options.complete },
-  );
-  return staged ? { presentation: calendarVisualAttachedNote } : {};
+  const verified = entries.filter((entry): entry is VerifiedScheduleEntry => entry !== undefined);
+  // An event without a verified identity cannot be opened, and a view that silently leaves it out would read as a free slot.
+  const notInView = summaries.filter((_, index) => entries[index] === undefined);
+  if (entries.length === 0) return {};
+  const staged = stageVerifiedCalendarSchedule(verified, {
+    title: options.title, timeZone: options.timeZone, rangeStart: options.range.start, rangeEnd: options.range.end,
+    complete: !options.unreadable && !options.cutOff, unreadable: options.unreadable, cutOff: options.cutOff, omitted: notInView.length,
+  });
+  if (!staged) return { presentation: calendarNoVisualNote };
+  if (staged.complete) return { presentation: calendarVisualAttachedNote };
+  return {
+    presentation: calendarPartialVisualNote(staged.incompleteReason ?? scheduleGapReason({}), notInView.length > 0),
+    ...(notInView.length > 0 ? { notInView } : {}),
+  };
 }
 
 function nativePrimaryCalendarWriteItem(
@@ -1048,9 +1070,14 @@ export function createGoogleModule(
           const visual = stageCalendarVisual(
             input,
             shown.map((e, index) => nativeScheduleEntryFromRead(e, summaries[index]!)),
-            { title: 'Today’s calendar', timeZone, range: { start, end }, complete: complete !== false && events.length <= 50 },
+            summaries,
+            { title: 'Today’s calendar', timeZone, range: { start, end }, unreadable: complete === false, cutOff: events.length > 50 },
           );
-          return { timeZone, events: summaries, truncated: events.length > 50, ...visual };
+          return {
+            timeZone, events: summaries, truncated: events.length > 50,
+            ...(complete === false ? { partial: true, warning: unreadableCalendarWarning } : {}),
+            ...visual,
+          };
         } catch (error) { googleFailure(error); }
       },
     },
@@ -1118,13 +1145,14 @@ export function createGoogleModule(
           const visual = stageCalendarVisual(
             input,
             scheduled,
-            { title: query ? `Calendar: ${query}` : 'Calendar events', timeZone, range: { start, end }, complete: !truncated && result.complete },
+            events,
+            { title: query ? `Calendar: ${query}` : 'Calendar events', timeZone, range: { start, end }, unreadable: !result.complete, cutOff: truncated },
           );
           return {
             timeZone,
             events,
             truncated,
-            ...(result.complete ? {} : { partial: true }),
+            ...(result.complete ? {} : { partial: true, warning: unreadableCalendarWarning }),
             ...visual,
           };
         } catch (error) { googleFailure(error); }

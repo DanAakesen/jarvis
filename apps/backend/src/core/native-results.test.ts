@@ -1406,6 +1406,125 @@ describe('server-derived nativeResults (#2588)', () => {
       expect((roomDone.data.blocks as ChatBlock[]).map((block) => block.title)).toEqual([...filler(5).map((block) => block.title), 'Calendar events']);
     });
 
+    describe('a partial read is never presented as the whole schedule', () => {
+      const familyEvent = { id: 'ev-family', etag: '"9"', summary: 'Family dinner',
+        start: { dateTime: '2026-12-14T18:00:00+01:00' }, end: { dateTime: '2026-12-14T19:00:00+01:00' } };
+      const primaryEvent = { id: 'ev-primary', etag: '"8"', summary: 'Standup',
+        start: { dateTime: '2026-12-14T09:00:00+01:00' }, end: { dateTime: '2026-12-14T09:30:00+01:00' } };
+      // `secondary`: its events carry no verifiable role (unverified), or the whole calendar cannot be read (forbidden).
+      const twoCalendars = (secondary: 'unverified' | 'forbidden', primaryRole = 'owner'): BackendModule => {
+        const client: GoogleApiClient = {
+          isConnected: () => true,
+          request: async (_service, path) => {
+            if (path.startsWith('/users/me/calendarList')) {
+              return { items: [
+                { id: 'dan@gmail.com', primary: true, accessRole: 'owner' },
+                { id: 'family@group.calendar.google.com', accessRole: 'reader', dataOwner: 'dan@gmail.com' },
+              ] };
+            }
+            if (path.includes('/calendars/primary/events?')) return { accessRole: primaryRole, items: [primaryEvent] };
+            if (path.includes('family%40group.calendar.google.com/events?')) {
+              if (secondary === 'forbidden') throw new GoogleApiError('forbidden', 403);
+              return { accessRole: 'unknown-role', items: [familyEvent] };
+            }
+            return { items: [] };
+          },
+        };
+        return {
+          id: 'test-two-calendars',
+          registerRoutes: async () => {},
+          tools: createGoogleModule(client, {
+            timeZone: 'Europe/Copenhagen',
+            now: () => new Date('2026-12-14T07:00:00Z'),
+          }).tools.filter((tool) => tool.name.startsWith('calendar_')),
+        };
+      };
+      const reads = [['calendar_list_events', week], ['calendar_today_agenda', {}]] as const;
+      const readOnce = async (module: BackendModule, tool: string, payload: Record<string, unknown>) => {
+        let result: Record<string, unknown> & { events: { subject: string }[]; notInView: { subject: string }[]; presentation?: string; partial?: boolean; warning?: string } = { events: [], notInView: [] };
+        const { runTurn } = setupChatApp(async function* (server, turnId) {
+          const read = await server.inject({ method: 'POST', url: `/tools/${tool}`, payload, headers: authHeaders(turnId) });
+          result = read.json().result;
+          yield 'Here it is.';
+        }, [module]);
+        const done = (await runTurn('Show my week')).find((frame) => frame.name === 'done')!;
+        return { result, blocks: (done.data.blocks ?? []) as ChatBlock[], nativeResults: done.data.nativeResults as NativeResult[] | undefined };
+      };
+
+      for (const [tool, base] of reads) {
+        it(`${tool}: a mix of verified and unverified events attaches the verified ones as a partial view and lists the rest in text`, async () => {
+          const { result, blocks, nativeResults } = await readOnce(twoCalendars('unverified'), tool, { ...base, present: 'visual' });
+          expect(result.events.map((event: { subject: string }) => event.subject)).toEqual(['Standup', 'Family dinner']);
+          expect(result.notInView.map((event: { subject: string }) => event.subject)).toEqual(['Family dinner']);
+          expect(result.presentation).toEqual(expect.stringContaining('partial'));
+          expect(result.presentation).not.toEqual(expect.stringContaining('exactly these events'));
+          expect(nativeResults).toMatchObject([{ kind: 'calendar-schedule', complete: false, events: [{ eventId: 'ev-primary' }] }]);
+          expect(nativeResults![0]).toMatchObject({ events: expect.not.arrayContaining([expect.objectContaining({ eventId: 'ev-family' })]) });
+          const reason = '1 event is not shown because it cannot be opened reliably.';
+          expect(blocks[0]!.source).toMatchObject({ status: 'partial', reason });
+          expect(blocks[0]!.type === 'view' && 'view' in blocks[0]!.data && blocks[0]!.data.view.source).toMatchObject({ status: 'partial', reason });
+        });
+
+        it(`${tool}: when no event can be verified no view is attached and the model is told to answer in text`, async () => {
+          const { result, blocks, nativeResults } = await readOnce(twoCalendars('unverified', 'unknown-role'), tool, { ...base, present: 'visual' });
+          expect(result.events).toHaveLength(2);
+          expect(result.presentation).toEqual(expect.stringContaining('No calendar view was attached'));
+          expect(result.presentation).not.toEqual(expect.stringContaining('is attached below'));
+          expect(blocks).toEqual([]);
+          expect(nativeResults).toBeUndefined();
+        });
+
+        it(`${tool}: an unreadable calendar marks the read partial for the model, the live data and the replay`, async () => {
+          const visual = await readOnce(twoCalendars('forbidden'), tool, { ...base, present: 'visual' });
+          expect(visual.result).toMatchObject({ partial: true, warning: expect.stringContaining('Do not say a day or slot is free') });
+          expect(visual.result.presentation).toEqual(expect.stringContaining('Some calendars could not be read'));
+          expect(visual.nativeResults).toMatchObject([{ kind: 'calendar-schedule', complete: false, events: [{ eventId: 'ev-primary' }] }]);
+          expect(visual.blocks[0]!.source).toMatchObject({ status: 'partial', reason: expect.stringContaining('could not be read') });
+
+          const plain = await readOnce(twoCalendars('forbidden'), tool, base);
+          expect(plain.result).toMatchObject({ partial: true, warning: expect.stringContaining('may be missing') });
+          expect(plain.result.presentation).toBeUndefined();
+          expect(plain.nativeResults).toBeUndefined();
+        });
+      }
+
+      it('a full read with only verified events keeps the complete wording and an unmarked source', async () => {
+        const { result, blocks, nativeResults } = await readOnce(googleWith(weekItems), 'calendar_list_events', { ...week, present: 'visual' });
+        expect(result.presentation).toEqual(expect.stringContaining('exactly these events'));
+        expect(result.notInView).toBeUndefined();
+        expect(nativeResults).toMatchObject([{ complete: true }]);
+        expect(blocks[0]!.source.status).toBeUndefined();
+      });
+    });
+
+    it('Chat: at the 8-block limit the schedule replaces a model forecast but never a block Jarvis owns', async () => {
+      const forecast = (day: number): ChatBlock => ({
+        version: 1, id: randomUUID(), type: 'forecast', title: `Forecast ${day}`, summary: `Rain on day ${day}.`,
+        source: { label: 'Weather', issuedAt: '2026-12-14T08:00:00Z' },
+        data: { place: 'Copenhagen', date: `2026-12-${14 + day}`, conditions: 'Rain', symbol: 'rain', highC: 5, lowC: 2 },
+      });
+      const owned = (index: number): ChatBlock => ({ ...modelList(`Window ${index}`, [`Item ${index}`]), windowId: `window-${index}` } as ChatBlock);
+      const run = async (blocks: ChatBlock[]) => {
+        const { runTurn } = setupChatApp(async function* (server, turnId) {
+          for (const block of blocks) expect(server.chatBlocks.add('7', block)).toBe(true);
+          await server.inject({
+            method: 'POST', url: '/tools/calendar_list_events', payload: { ...week, present: 'visual' }, headers: authHeaders(turnId),
+          });
+          yield 'Here is the week.';
+        }, [googleWith(weekItems)]);
+        const done = (await runTurn('Show me my calendar for the next week.')).find((frame) => frame.name === 'done')!;
+        return { blocks: done.data.blocks as ChatBlock[], nativeResults: done.data.nativeResults as NativeResult[] | undefined };
+      };
+
+      const forecasts = await run(Array.from({ length: 8 }, (_, index) => forecast(index + 1)));
+      expect(forecasts.blocks.map((block) => block.title)).toEqual([...Array.from({ length: 7 }, (_, index) => `Forecast ${index + 1}`), 'Calendar events']);
+      expect(forecasts.nativeResults).toMatchObject([{ kind: 'calendar-schedule' }]);
+
+      const ownedOnly = await run(Array.from({ length: 8 }, (_, index) => owned(index + 1)));
+      expect(ownedOnly.blocks.map((block) => block.title)).toEqual(Array.from({ length: 8 }, (_, index) => `Window ${index + 1}`));
+      expect(ownedOnly.nativeResults).toBeUndefined();
+    });
+
     it('Chat: a streaming failure leaves no staged visual behind', async () => {
       let failedTurn = '';
       const { app, runTurn } = setupChatApp(async function* (server, turnId) {

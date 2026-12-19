@@ -482,7 +482,7 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
     const updatedAt = new Date().toISOString();
     const source: GeneratedViewSource = data.complete
       ? { id: 'now', status: 'complete', updatedAt }
-      : { id: 'now', status: 'partial', updatedAt, reason: incompleteNotes.moreEvents };
+      : { id: 'now', status: 'partial', updatedAt, reason: nativeCalendar.incompleteReason ?? incompleteNotes.moreEvents };
     // The origin also scopes the open-or-update check to that app's own snapshot and routes both commands to its connection.
     windowsTurn.run(windowsRequester, () => showView(viewId, {
       version: 1, title: nativeCalendar.fallbackView.title, renderer: 'calendar-schedule', source, data,

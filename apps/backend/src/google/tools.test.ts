@@ -267,8 +267,7 @@ describe('personal calendar coverage', () => {
           });
         }
         const agenda = await degradedList.call('calendar_today_agenda', {});
-        expect(agenda).toMatchObject({ outcome: 'ok', result: { events: primaryEvents.map(e => ({ id: e.id })), truncated: false } });
-        expect('partial' in (agenda.result as Json)).toBe(false);
+        expect(agenda).toMatchObject({ outcome: 'ok', result: { events: primaryEvents.map(e => ({ id: e.id })), truncated: false, partial: true } });
         expect(await degradedList.call('calendar_find_free_slots', slot)).toMatchObject({
           outcome: 'error', result: { error: expect.stringContaining('incomplete') },
         });
@@ -283,7 +282,7 @@ describe('personal calendar coverage', () => {
     });
     expect(await secondaryEmpty.call('calendar_list_events', range)).toEqual({
       outcome: 'ok',
-      result: { timeZone: 'Europe/Copenhagen', events: [], truncated: false, partial: true },
+      result: { timeZone: 'Europe/Copenhagen', events: [], truncated: false, partial: true, warning: expect.any(String) },
     });
 
     const secondaryNonEmpty = tools({
@@ -303,7 +302,7 @@ describe('personal calendar coverage', () => {
     });
     expect(await providerDown.call('calendar_list_events', range)).toEqual({
       outcome: 'ok',
-      result: { timeZone: 'Europe/Copenhagen', events: [], truncated: false, partial: true },
+      result: { timeZone: 'Europe/Copenhagen', events: [], truncated: false, partial: true, warning: expect.any(String) },
     });
 
     const providerIncomplete = tools({
@@ -3297,7 +3296,10 @@ describe('iCloud in the owner Calendar API', () => {
       });
       expect(writes(calls)).toEqual([]);
       state.down = true;
-      expect(await call('calendar_today_agenda', {})).toEqual(await tools().call('calendar_today_agenda', {}));
+      const { partial, warning, ...agenda } = (await call('calendar_today_agenda', {})).result as Json;
+      expect(partial).toBe(true);
+      expect(warning).toEqual(expect.any(String));
+      expect(agenda).toEqual((await tools().call('calendar_today_agenda', {})).result);
       expect(await call('calendar_create_event', { ...booking, subject: 'Missing' }, null, 'wake')).toMatchObject({ result: { status: 'completed' } });
     });
     expect(state.discoveries).toBe(1);
