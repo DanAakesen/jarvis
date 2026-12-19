@@ -11,7 +11,6 @@ import { INSTRUCTION_LIKE_PATTERN, parseVaultPriorities } from './vault-context.
 type PiSituationRef = NonNullable<PiSituationView['state']>['refs'][number];
 
 const DEDUP_WINDOW_MS = 45 * 60_000;
-const PRIORITY_RECENT_COVERAGE_MS = 6 * 60 * 60_000;
 export const MAX_PRIORITY_ITEMS = 12;
 const RECENT_GREETING_QUIET_MS = 5 * 60_000;
 const CONTINUITY_WINDOW_MS = 45 * 60_000;
@@ -65,7 +64,7 @@ export interface VoiceStartupGreetingPlan {
   readonly freshness: GreetingFreshness;
   readonly deduped: boolean;
   readonly spokenItemCount: number;
-  /** Where the spoken items came from (for example `vault_p0`, `calendar`): kinds only, never content. */
+  /** Where the spoken items came from (for example `calendar`, `factory`): kinds only, never content. */
   readonly spokenSources?: readonly string[];
   readonly fingerprints: readonly string[];
   /**
@@ -365,7 +364,7 @@ function hasNewSubstanceMarker(
 }
 
 function overlapsRecentMentions(
-  item: Pick<GreetingBriefingItem, 'text' | 'fingerprint' | 'source' | 'evidenceRefs'>,
+  item: Pick<GreetingBriefingItem, 'text' | 'evidenceRefs'>,
   recentMentions: readonly RecentMentionSignature[],
 ): boolean {
   const tokens = distinctiveTokens(item.text);
@@ -403,8 +402,7 @@ function overlapsRecentMentions(
 
   // 2. Substance-based lexical check against what Dan actually heard or read across Chat and Voice.
   if (tokens.length === 0) return false;
-  const baseThreshold = tokens.length === 1 ? 1 : Math.max(2, Math.ceil(tokens.length * 0.5));
-  const threshold = item.source === 'vault_p0' ? Math.min(3, baseThreshold) : baseThreshold;
+  const threshold = tokens.length === 1 ? 1 : Math.max(2, Math.ceil(tokens.length * 0.5));
   for (const mention of recentMentions) {
     let hits = 0;
     for (const token of tokens) {
@@ -640,90 +638,15 @@ function tokenOverlapCount(tokens: readonly string[], reference: ReadonlySet<str
   return matches;
 }
 
-function collectActivePiSituationTokens(
-  view: PiSituationView | null,
-  nowFeed: NowFeedSnapshot | null,
-  recentOwnerTexts: readonly string[] | undefined,
-  nowMs: number,
-): ReadonlySet<string> {
-  const tokens = new Set<string>();
-  const addText = (raw: string | null | undefined) => {
-    if (!raw) return;
-    const clean = sanitizePlainText(raw);
-    if (!clean || hasCredentialMarker(clean) || CREDENTIAL_ALOUD_PATTERN.test(clean)) return;
-    for (const token of distinctiveTokens(clean)) tokens.add(token);
-  };
-
-  const state = view?.state;
-  if (view && state) {
-    const disabledSet = new Set(view.disabledSources);
-    const allowedFreshSet = new Set(view.freshSources.filter((source) => !disabledSet.has(source)));
-    const refsById = new Map<string, PiSituationRef>(state.refs.map((ref) => [ref.id, ref]));
-
-    if (state.summary.trim() && state.summaryRefIds.length > 0) {
-      const check = inspectRefs(state.summaryRefIds, refsById, allowedFreshSet, disabledSet, nowMs);
-      if (check.allFresh) addText(state.summary);
-    }
-    for (const followUp of state.followUps) {
-      if (followUp.refIds.length > 0) {
-        const check = inspectRefs(followUp.refIds, refsById, allowedFreshSet, disabledSet, nowMs);
-        if (!check.allFresh) continue;
-      } else if (allowedFreshSet.size === 0 || disabledSet.size > 0 || view.staleSources.length > 0 || view.missingSources.length > 0) {
-        continue;
-      }
-      addText(followUp.text);
-    }
-    for (const fact of state.facts) {
-      if (disabledSet.has(fact.source) || fact.stale || !allowedFreshSet.has(fact.source)) continue;
-      const expiresMs = parseTimestampMs(fact.expiresAt);
-      if (expiresMs !== null && expiresMs <= nowMs) continue;
-      if (fact.refIds.length > 0) {
-        const check = inspectRefs(fact.refIds, refsById, allowedFreshSet, disabledSet, nowMs);
-        if (!check.allFresh) continue;
-      }
-      addText(fact.text);
-    }
-    for (const ref of state.refs) {
-      if (disabledSet.has(ref.source) || !allowedFreshSet.has(ref.source)) continue;
-      const expiresMs = parseTimestampMs(ref.expiresAt);
-      if (expiresMs !== null && expiresMs <= nowMs) continue;
-      addText(ref.label);
-    }
-  }
-
-  if (nowFeed) {
-    for (const task of nowFeed.running.slice(0, 4)) {
-      if (!isWithinRecencyWindow(task.startedAt, nowMs, NOW_ACTIVITY_FRESH_MS)) continue;
-      addText(task.project ? `${task.project} ${task.title}` : task.title);
-    }
-    for (const activity of nowFeed.items.slice(0, 6)) {
-      if (activity.category === 'credential') continue;
-      if (!isWithinRecencyWindow(activity.at, nowMs, NOW_ACTIVITY_FRESH_MS)) continue;
-      addText(activity.title);
-    }
-  }
-
-  for (const ownerText of recentOwnerTexts ?? []) addText(ownerText);
-  return tokens;
-}
-
 function rankItemsByPiRelevance(
   items: readonly GreetingBriefingItem[],
   context: {
-    readonly situation: PiSituationView | null;
-    readonly nowFeed: NowFeedSnapshot | null;
     readonly priorities: readonly string[];
     readonly recentOwnerTexts?: readonly string[] | undefined;
     readonly nowMs: number;
   },
 ): GreetingBriefingItem[] {
   if (items.length <= 1) return [...items];
-  const situationTokens = collectActivePiSituationTokens(
-    context.situation,
-    context.nowFeed,
-    context.recentOwnerTexts,
-    context.nowMs,
-  );
   const priorityTokens = new Set<string>();
   for (const priority of context.priorities) {
     for (const token of distinctiveTokens(priority)) priorityTokens.add(token);
@@ -737,9 +660,6 @@ function rankItemsByPiRelevance(
 
   const scoreItem = (item: GreetingBriefingItem): number => {
     const tokens = distinctiveTokens(item.text);
-    if (item.source === 'vault_p0') {
-      return tokenOverlapCount(tokens, situationTokens) + tokenOverlapCount(tokens, ownerTokens);
-    }
     let score = tokenOverlapCount(tokens, priorityTokens) * 2 + tokenOverlapCount(tokens, ownerTokens);
     if (item.source === 'follow_up' && item.observedAt) {
       const dueMs = parseTimestampMs(item.observedAt);
@@ -751,8 +671,7 @@ function rankItemsByPiRelevance(
   };
 
   // One ranking across every item, scored from PI's own signals. Nothing orders by source or category: on a tie, items
-  // keep their order within their own source (p0.md keeps its section balance), then a stable fingerprint decides between
-  // sources, so neither live feeds nor standing priorities win by default.
+  // keep their order within their own source, then a stable fingerprint decides between sources, so no feed wins by default.
   const seenPerSource = new Map<string, number>();
   const ranked = items.map((item, index) => {
     const rankInSource = seenPerSource.get(item.source) ?? 0;
@@ -797,6 +716,12 @@ export function selectBriefingItems(input: {
       .filter((ref): ref is PiSituationRef => Boolean(ref))
       .map((ref) => ({ identity: ref.identity, materialHash: ref.materialHash ?? null }))
   );
+  // A projection of Dan's own notes (a watch or working fact drawn from p0.md or another note) restates what he wrote.
+  // It is standing context, not a development, so it never opens a greeting, whatever it says.
+  const isNoteProjection = (refIds: readonly string[], refsById: ReadonlyMap<string, PiSituationRef>): boolean => {
+    const refs = refIds.map((refId) => refsById.get(refId)).filter((ref): ref is PiSituationRef => Boolean(ref));
+    return refs.length > 0 && refs.every((ref) => ref.source === 'notes');
+  };
   if (view && state) {
     const disabledSet = new Set(view.disabledSources);
     const allowedFreshSet = new Set(view.freshSources.filter((source) => !disabledSet.has(source)));
@@ -805,6 +730,7 @@ export function selectBriefingItems(input: {
     for (const followUp of state.followUps) {
       if (!followUp.text.trim()) continue;
       if (followUp.refIds.length > 0) {
+        if (isNoteProjection(followUp.refIds, refsById)) continue;
         const refCheck = inspectRefs(followUp.refIds, refsById, allowedFreshSet, disabledSet, nowMs);
         if (!refCheck.allFresh) {
           if (refCheck.hasExpiredOrStale) hasStaleItems = true;
@@ -848,6 +774,7 @@ export function selectBriefingItems(input: {
     }> = [];
     for (const [index, fact] of state.facts.entries()) {
       if (disabledSet.has(fact.source)) continue;
+      if (fact.source === 'notes' || isNoteProjection(fact.refIds, refsById)) continue;
       if (fact.stale || !allowedFreshSet.has(fact.source)) {
         hasStaleItems = true;
         continue;
@@ -883,7 +810,8 @@ export function selectBriefingItems(input: {
     );
     for (const entry of eligibleFacts) push(entry.item);
 
-    if (items.length === 0 && state.summary.trim() && allowedFreshSet.size > 0 && state.summaryRefIds.length > 0) {
+    if (items.length === 0 && state.summary.trim() && allowedFreshSet.size > 0 && state.summaryRefIds.length > 0 &&
+      !isNoteProjection(state.summaryRefIds, refsById)) {
       const refCheck = inspectRefs(state.summaryRefIds, refsById, allowedFreshSet, disabledSet, nowMs);
       if (refCheck.allFresh) {
         push({
@@ -954,31 +882,19 @@ export function selectBriefingItems(input: {
     }
   }
 
+  // p0.md only ranks the live developments above. It is never a candidate itself: standing priorities, editing guidance
+  // and decisions in it are not news, so a greeting with no fresh development stays a brief hello.
   const priorities = view?.disabledSources.includes('notes') ? [] : extractPrioritySummaries(input.vaultContext);
-  for (let index = 0; index < priorities.length; index += 1) {
-    const priorityText = priorities[index]!;
-    push({
-      id: index === 0 ? 'vault:p0' : `vault:p0:${index}`,
-      kind: 'priority',
-      source: 'vault_p0',
-      text: priorityText,
-      aloudSafe: isAloudSafeText(priorityText),
-      observedAt: null,
-    });
-  }
 
-  // Rank eligible live and standing items using PI's already-maintained local signals
-  // (situation context, Now activity, standing priorities, and imminent follow-ups) without
-  // extra model calls; ties preserve natural recency and section-balanced p0.md order.
+  // Rank eligible live items using PI's already-maintained local signals (situation context, Now activity, standing
+  // priorities, and imminent follow-ups) without extra model calls; ties preserve natural recency.
   const rankedItems = rankItemsByPiRelevance(items, {
-    situation: input.situation,
-    nowFeed: input.nowFeed,
     priorities,
     recentOwnerTexts: input.recentOwnerTexts,
     nowMs,
   });
 
-  const hasFreshLiveItems = rankedItems.some((item) => item.source !== 'vault_p0');
+  const hasFreshLiveItems = rankedItems.length > 0;
   const hasFreshSituation = Boolean(
     view &&
     view.freshSources.some((source) => !view.disabledSources.includes(source)) &&
@@ -1114,7 +1030,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
   const mentions: SurfaceMention[] = [];
 
   const prune = (nowMs: number) => {
-    while (mentions.length > 0 && nowMs - mentions[0]!.at > PRIORITY_RECENT_COVERAGE_MS) {
+    while (mentions.length > 0 && nowMs - mentions[0]!.at > DEDUP_WINDOW_MS) {
       mentions.shift();
     }
     if (lastGreeting && nowMs - lastGreeting.at > DEDUP_WINDOW_MS) {
@@ -1305,11 +1221,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
     });
 
     const recentMentions = recentMentionsFrom(local.history, nowMs, DEDUP_WINDOW_MS);
-    const priorityRecentMentions = recentMentionsFrom(local.history, nowMs, PRIORITY_RECENT_COVERAGE_MS);
-    const freshUnmentioned = items.filter((item) => !overlapsRecentMentions(
-      item,
-      item.source === 'vault_p0' ? priorityRecentMentions : recentMentions,
-    ));
+    const freshUnmentioned = items.filter((item) => !overlapsRecentMentions(item, recentMentions));
 
     const hasPrecedingJarvisInSameSession = Boolean(
       latestJarvis &&
@@ -1349,20 +1261,11 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         lines.push(`- Cross-surface dedup: Jarvis already greeted Dan on ${recentGreetingRecord.channel} (${mins} min ago); do not repeat the same greeting or facts.`);
       }
       if (displayItems.length > 0) {
-        const hasOnlyP0 = displayItems.every((item) => item.source === 'vault_p0');
-        const hasAnyP0 = displayItems.some((item) => item.source === 'vault_p0');
-        lines.push(`- Highlights across available sources (live freshness: ${freshness}; ordered by PI relevance across timely evidence and standing priorities with no fixed category order):`);
+        lines.push(`- Highlights across available sources (live freshness: ${freshness}; ordered by PI relevance across timely evidence with no fixed category order):`);
         for (const item of displayItems) {
-          const tag = item.source === 'vault_p0' ? 'existing_priority/vault_p0' : `${item.kind}/${item.source}`;
-          lines.push(`  - [${tag}] ${JSON.stringify(item.text)}`);
+          lines.push(`  - [${item.kind}/${item.source}] ${JSON.stringify(item.text)}`);
         }
-        if (hasAnyP0) {
-          lines.push('- Existing priorities: any [existing_priority/vault_p0] item is an existing standing priority from Dan’s p0.md, NOT a live finding or new event — frame it as an existing priority rather than news.');
-        }
-        if (hasOnlyP0 && freshness !== 'fresh') {
-          lines.push('- Note: live situational feeds are unavailable or stale; do not invent calendar, mail or live updates. You may reference one uncovered existing Vault priority above only if it suggests a worthwhile next step.');
-        }
-        lines.push('- If Dan is just greeting: reply briefly in his language (English or Danish), prefer meaningful new evidence or an uncovered existing priority with a worthwhile next step (at most one highlight above, or stay brief/silent with no filler if nothing useful qualifies), and never fabricate urgency.');
+        lines.push('- If Dan is just greeting: reply briefly in his language (English or Danish) and mention at most one highlight above, only if it is a meaningful new development; otherwise stay brief with no filler, and never fabricate urgency.');
       } else if (suppressedByRecentCoverage) {
         lines.push('- Fresh highlights were already covered recently across Chat/Voice; if Dan is just greeting, keep it brief and neutral (or silent where nothing useful qualifies) with no filler without repeating them.');
       } else if (freshness !== 'fresh') {
@@ -1371,12 +1274,15 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         const detail = [stale, missing].filter(Boolean).join('; ') || 'unavailable';
         lines.push(`- Freshness: no fresh situational highlights (${detail}). If Dan is just greeting, give a brief neutral greeting in his language (e.g. ready when he is) without inventing facts, citing stale items, or pushing the agenda back on Dan.`);
       } else {
-        lines.push('- Fresh highlights were already covered recently across Chat/Voice; if Dan is just greeting, keep it brief and neutral (or silent where nothing useful qualifies) with no filler without repeating them.');
+        lines.push('- No new development to mention. If Dan is just greeting, give a brief neutral greeting in his language without inventing facts or pushing the agenda or his priorities back on him.');
+      }
+      if (input.vaultContext) {
+        lines.push('- Dan’s p0.md in this turn ranks his priorities and answers direct questions about them or about what to work on. It is never a greeting topic: do not mention, paraphrase or hint at its content, its editing guidance, its decisions or any suggestion drawn from it when Dan is just greeting.');
       }
       if (input.channel === 'voice') {
         lines.push(input.carPlay
-          ? '- Spoken brevity (CarPlay): keep any greeting to one short driving-safe sentence; authorized owner notes, priorities, mail, health and financial matters are eligible aloud, but never recite credentials, tokens, passwords, or OTP/verification codes aloud.'
-          : '- Spoken brevity (Voice): keep any greeting short and natural; authorized owner notes, priorities, mail, health and financial matters are eligible aloud, but never recite credentials, tokens, passwords, or OTP/verification codes aloud.');
+          ? '- Spoken brevity (CarPlay): keep any greeting to one short driving-safe sentence, and never recite credentials, tokens, passwords, or OTP/verification codes aloud.'
+          : '- Spoken brevity (Voice): keep any greeting short and natural, and never recite credentials, tokens, passwords, or OTP/verification codes aloud.');
       }
       notes.push(lines.join('\n'));
     }
@@ -1411,12 +1317,8 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         now: currentNow,
       });
       const recentMentions = recentMentionsFrom(local.history, nowMs);
-      const priorityRecentMentions = recentMentionsFrom(local.history, nowMs, PRIORITY_RECENT_COVERAGE_MS);
       const aloudUnmentioned = items.filter(
-        (item) => item.aloudSafe && !overlapsRecentMentions(
-          item,
-          item.source === 'vault_p0' ? priorityRecentMentions : recentMentions,
-        ),
+        (item) => item.aloudSafe && !overlapsRecentMentions(item, recentMentions),
       );
 
       const recentJarvisInHistory = [...local.history]

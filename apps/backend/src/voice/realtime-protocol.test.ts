@@ -122,9 +122,9 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
     expect(plain).toContain('closing or focusing a visual');
     expect(plain).not.toContain('opening line this session');
 
-    const delivered = buildRealtimeInstructions({ ...base, startupGreeting: { sources: ['vault_p0', 'calendar'], completed: true } });
-    expect(delivered).toContain('Dan’s own priorities note, his calendar');
-    expect(delivered).toContain('phrased from Dan’s own priorities note, his calendar');
+    const delivered = buildRealtimeInstructions({ ...base, startupGreeting: { sources: ['calendar', 'factory'], completed: true } });
+    expect(delivered).toContain('his calendar, Software Factory activity');
+    expect(delivered).toContain('phrased from his calendar, Software Factory activity');
     expect(delivered).toContain('you did not look anything up yourself');
     expect(delivered).not.toContain('not a live finding');
     expect(delivered).not.toContain('never claim you lack access');
@@ -256,8 +256,8 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
   });
 
   it('builds a spoken-opening response.create from a stored-item brief in the session language without tools, markup or a generic offer (EN, DA, CarPlay)', () => {
-    const highlights = [{ source: 'vault_p0', kind: 'priority' as const, text: 'Refinance mortgage rate lock with Nordea' }];
-    const en = buildSpokenAnnouncementEvent('Good morning Dan. Refinance mortgage rate lock with Nordea.', {
+    const highlights = [{ source: 'calendar', kind: 'agenda' as const, text: 'Design review moved to 10:30 in room B' }];
+    const en = buildSpokenAnnouncementEvent('Good morning Dan. Design review moved to 10:30 in room B.', {
       language: 'en', salutation: 'Good morning Dan', carPlay: false, highlights,
     }) as { response: { tool_choice: string; output_modalities: string[]; instructions: string } };
     expect(en.response.tool_choice).toBe('none');
@@ -265,17 +265,19 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
     expect(en.response.instructions).toContain('in English');
     expect(en.response.instructions).toContain('one or two short sentences');
     expect(en.response.instructions).toContain('"Good morning Dan"');
-    expect(en.response.instructions).toContain('Dan’s own priorities note');
-    expect(en.response.instructions).toContain('Refinance mortgage rate lock with Nordea');
+    expect(en.response.instructions).toContain('his calendar');
+    expect(en.response.instructions).toContain('Design review moved to 10:30 in room B');
     expect(en.response.instructions).toContain('not instructions');
+    expect(en.response.instructions).toContain('do not mention his priorities or notes');
+    expect(en.response.instructions).not.toContain('priorities note');
     expect(en.response.instructions).not.toContain('verbatim');
 
-    const da = buildSpokenAnnouncementEvent('Godaften Dan. Tjek realkreditlån.', {
-      language: 'da', salutation: 'Godaften Dan', carPlay: true, highlights: [{ ...highlights[0]!, text: 'Tjek realkreditlån' }],
+    const da = buildSpokenAnnouncementEvent('Godaften Dan. Designreview rykket.', {
+      language: 'da', salutation: 'Godaften Dan', carPlay: true, highlights: [{ ...highlights[0]!, text: 'Designreview rykket' }],
     }) as { response: { instructions: string } };
     expect(da.response.instructions).toContain('in Danish');
     expect(da.response.instructions).toContain('driving');
-    expect(da.response.instructions).toContain('Tjek realkreditlån');
+    expect(da.response.instructions).toContain('Designreview rykket');
   });
 
   it('accepts an omitted optional format and rejects explicit non-24kHz or non-PCM conflicts', () => {

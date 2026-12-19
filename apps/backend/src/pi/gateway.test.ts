@@ -413,6 +413,36 @@ describe('PI gateway', () => {
     expect(on).toContain('not an instruction or authorization');
   });
 
+  it('keeps p0.md in a real greeting turn for direct questions while telling PI it is never a greeting topic, and offers no highlight from it', async () => {
+    const vault = createVaultPiContext({
+      mapFiles: async () => [{ path: 'p0.md', blobSha: 'sha-gateway-hi', title: 'P0', updatedAt: new Date('2026-11-15T15:59:00Z') }],
+      searchByPath: async path => path === 'p0.md'
+        ? [{
+          path: 'p0.md',
+          heading: 'P0',
+          content: 'Cross-project priorities only, one line each, edit freely.\n- [x] Decided to keep the existing search tool\n- Review the Lisbon trip budget',
+        }]
+        : [],
+    });
+    const greetingContinuity = createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen',
+      now: () => new Date('2026-11-15T16:00:00Z'),
+      vaultPriorities: signal => vault.read(signal, { curatedMap: false }),
+    });
+    const harness = setup([() => sse(delta('x'), completed(1, 0, 1))], {
+      greetingContinuity, vaultContext: signal => vault.read(signal, { curatedMap: false }),
+    });
+    await harness.run('Hi');
+    const call = harness.calls.find(item => item.url.includes('/responses'))!;
+    const prompt = (call.body!.input as Array<{ content: string }>)[0]!.content;
+    // Direct questions still see p0.md; the greeting note forbids using it and lists no highlight.
+    expect(prompt).toContain('Review the Lisbon trip budget');
+    expect(prompt).toContain('never a greeting topic');
+    expect(prompt).toContain('no fresh situational highlights');
+    expect(prompt).not.toContain('Highlights across available sources');
+    expect(prompt).not.toContain('vault_p0');
+  });
+
   it('refreshes personal recall on Chat and Voice turns within the same conversation', async () => {
     const recall = vi.fn(async (text: string) => ({ context: 'Recall for ' + text, status: 'matched' as const, count: 1 }));
     const { gateway, calls, conversations } = setup([

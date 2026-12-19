@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { VaultGraphFile, VaultSearchHit } from '../database/memory-store.js';
 import { createPiArea } from './area.js';
 import { memoryVault } from './brain/brain.testkit.js';
-import { selectBriefingItems } from './greeting-continuity.js';
+import { extractPrioritySummaries, selectBriefingItems } from './greeting-continuity.js';
 import { createMemoryPiStore } from './store.js';
 import {
   createVaultPiContext,
@@ -137,10 +137,11 @@ describe('shared PI Vault context', () => {
     expect(sections.reduce((sum, section) => sum + section.content.length, 0)).toBeLessThanOrEqual(P0_MAX_CHARACTERS);
     expect(rendered).not.toContain('sk-secret1234567890');
 
-    // Greeting priority extraction reaches the late heading despite the long opening section.
-    const greeting = selectBriefingItems({ situation: null, nowFeed: null, vaultContext: rendered, now: at });
-    expect(greeting.items.some(item => item.kind === 'priority' && item.text.includes('Late priority marker 6B'))).toBe(true);
-    expect(greeting.items.some(item => item.kind === 'priority' && item.text.includes('Fifth priority renew annual certification'))).toBe(true);
+    // The late heading stays reachable for ranking, while p0.md itself is never a greeting candidate.
+    const rankingSummaries = extractPrioritySummaries(rendered, 40).join('\n');
+    expect(rankingSummaries).toContain('Late priority marker 6B');
+    expect(rankingSummaries).toContain('Fifth priority renew annual certification');
+    expect(selectBriefingItems({ situation: null, nowFeed: null, vaultContext: rendered, now: at }).items).toEqual([]);
 
     // Priority scoring formatter shares the same sanitized per-section bound and fits inside watches.ranking().
     const rankingPriorities = formatVaultPrioritiesForRanking(hits);
