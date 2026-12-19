@@ -3750,6 +3750,32 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
           expect(cancelsSent(relay)).toHaveLength(0);
         });
 
+        it('still dispatches the tool call of a provider-initiated speech response created while a resume create is unanswered', async () => {
+          const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+          const piInputs: ConversationAgentInput[] = [];
+          const relay = await startRelay(storeFor('805', writes), {
+            async *stream(input) { piInputs.push(input); yield 'Added.'; },
+          }, undefined, { headers: windowsHeaders });
+          sendTyped(relay, inputTextId(), 'Add milk to my list');
+          await until(() => receipts(relay).length === 1, 'first receipt');
+          createdFor(relay, 0, 'resp_tool');
+          relay.sendUpstream(completedToolResponse('call_x', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_tool'));
+          await until(() => responseCreates(relay).length === 2, 'tool resume create sent');
+          await until(() => piInputs.length === 1, 'first PI turn');
+
+          relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+          await speakTurn(relay, 'item_cut', 'Also add eggs');
+          // The provider answers the new speech itself and calls the tool, before it has acknowledged the resume create.
+          relay.sendUpstream({ type: 'response.created', response: { id: 'resp_speech' } });
+          relay.sendUpstream(completedToolResponse('call_y', VOICE_TOOL_ASK_JARVIS, { request: 'eggs' }, 'resp_speech'));
+          await until(() => piInputs.length === 2, 'speech tool call reached PI');
+          await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_y'), 'speech tool output');
+          createdFor(relay, 1, 'resp_resume');
+          expect(targetedCancels(relay).filter(c => c.response_id === 'resp_speech')).toHaveLength(0);
+          expect(functionOutputs(relay.upstreamEvents).filter(o => o.callId === 'call_y')).toHaveLength(1);
+          expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+        });
+
         it('cancels a response created after the 10 second watchdog by ID, without binding it or holding back what follows', async () => {
           const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
           const logs: string[] = [];
