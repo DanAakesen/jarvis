@@ -413,6 +413,8 @@ describe('conversation blocks in the message store', () => {
     ]);
     expect([first.status, retry.status].sort()).toEqual(['existing', 'stored']);
     expect(retry.message?.id).toBe(first.message?.id);
+    expect(await store.hasProactiveRun!(owner, runId)).toBe(true);
+    expect(await store.hasProactiveRun!(randomUUID(), runId)).toBe(false);
     const duplicate = await store.addProactiveMessage!({
       ...input,
       runId: randomUUID(),

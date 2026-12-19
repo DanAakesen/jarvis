@@ -14,7 +14,7 @@ const scheduled = /^(?:scheduled|planned|set|coming|arriving|landing|lands?|roll
 const completed = /^(?:done|completed?|live|confirmed|finished|rolled out|here)(?: now)?$/iu;
 const allowance = String.raw`(?:(?:all|the|your|our|everyone['’]s|codex|usage|weekly|daily|rate) )*(?:limits?|quotas?|codex usage)`;
 const restored = new RegExp(String.raw`^${allowance} (?:have |are |were |will |been |being |be )*(?:reset|restored|refreshed|back to 100%|back at 100%)(?= |$)`, 'iu');
-const resetting = new RegExp(String.raw`^(?:(?:today|tomorrow|tonight)[, :—-]+)?we(?:['’]ve|['’]ll| are| will| have| just)? reset(?:ting)? (?:${allowance}|again)(?= |$)`, 'iu');
+const resetting = new RegExp(String.raw`^(?:(?:today|tomorrow|tonight)[, :—-]+)?we(?:['’]ve|['’]ll|['’]re| are| will| have| just)? reset(?:ting)? (?:${allowance}|again)(?= |$)`, 'iu');
 const day = /^(?:today|tomorrow|tonight|now|by end of day|on (?:mon|tues|wednes|thurs|fri|satur|sun)day)$/iu;
 const clock = /^(?:(today|tomorrow)\s*[,—–-]?\s*)?(?:(at|around|about|by|before)\s+)?(\d{1,2})(?::([0-5]\d))?\s*([ap]\.?m\.?)?\s*(PST|PDT|PT|Pacific(?: time)?)(?:\s+(today|tomorrow))?$/iu;
 const uncertain = /\b(?:no|not|never|cancelled|canceled|delayed|postponed|retracted|might|maybe|if|could|would|hope|rumou?rs?)\b|n['’]t\b|\?/iu;

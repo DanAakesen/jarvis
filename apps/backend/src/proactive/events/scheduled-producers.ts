@@ -158,14 +158,15 @@ export function createSourceChangePoller(options: {
     }
     for (const article of batch.articles) {
       const dedupeKey = 'news:article:' + article.key;
-      if (seen.has(dedupeKey)) continue;
+      const coverage = dedupeKey + ':' + [...article.feeds].sort().join(',');
+      if (seen.has(coverage)) continue;
       await options.sink.enqueue({
         source: 'news', kind: 'observation.changed', dedupeKey, material: article.key,
         summary: 'News article', occurredAt: article.publishedAt, baseline: !article.feeds.some(key => knownFeeds.has(key)),
         signals: { importance: article.priority },
         detail: { content: article.content, feedKeys: article.feeds },
       });
-      seen.add(dedupeKey);
+      seen.add(coverage);
       if (seen.size > MAX_SEEN) seen.delete(seen.values().next().value as string);
     }
     for (const key of batch.feeds) {

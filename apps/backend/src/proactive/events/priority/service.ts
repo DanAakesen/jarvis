@@ -29,12 +29,13 @@ const SCORER_BACKOFF_MS = 5 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
 const MAX_REASONS = 3;
 
-type ScreeningQueue = Pick<EventQueueStore, 'peekWindow' | 'recordScores' | 'outcomeStats' | 'settle'>;
+type ScreeningQueue = Pick<EventQueueStore, 'peekWindow' | 'sourceReferences' | 'invalidateImportance' | 'recordScores' | 'outcomeStats' | 'settle'>;
 type SpendRecord = Parameters<ProactiveSpendStore['record']>[0];
 
 export interface RankingContext {
   readonly text: string;
   readonly fingerprint?: string;
+  readonly defer?: boolean;
   readonly receipt?: 'x:chat_saved' | 'x:inbox_only';
   readonly unavailable?: boolean;
   readonly related: (event: QueuedEvent) => number[];
@@ -46,13 +47,14 @@ export type SourceInput = {
   readonly importance?: EventSignals['importance'];
   /** Short-lived evidence used only for the existing scorer call, never put on the event. */
   readonly content?: string | undefined;
+  readonly defer?: boolean;
   readonly receipt?: 'x:chat_saved' | 'x:inbox_only';
   readonly unavailable?: 'source disabled' | 'source changed' | 'unread:text_unavailable';
 };
 
 export interface PriorityServiceOptions {
   /** Read current importance and live evidence without copying transient content onto the queue. */
-  readonly sourceInputs?: ((events: readonly QueuedEvent[]) => Promise<Map<string, SourceInput>>) | undefined;
+  readonly sourceInputs?: ((events: readonly Pick<QueuedEvent, 'id' | 'source' | 'kind' | 'detail'>[], metadataOnly?: boolean) => Promise<Map<string, SourceInput>>) | undefined;
   readonly context?: ((signal: AbortSignal) => Promise<RankingContext>) | undefined;
   readonly queue: ScreeningQueue;
   readonly policies: PriorityPolicyStore;
@@ -310,21 +312,36 @@ export function createPriorityService(options: PriorityServiceOptions) {
       }
       // The marker excludes both legacy hex stamps and unstamped rows, even with no personal context.
       const prefix = picture && rankingPrefix(picture);
-      if (prefix && due.length === SCREEN_WINDOW) due = await queue.peekWindow(now, SCREEN_WINDOW, policy, prefix);
+      if (due.length === SCREEN_WINDOW) {
+        // Only a full window can hide an edited source. Read references without summaries or evidence,
+        // invalidate changed stamps, then let the existing claim order select the bounded batch.
+        if (options.sourceInputs) {
+          const references = await queue.sourceReferences(now);
+          const current = await options.sourceInputs(references, true);
+          const changes = references.flatMap(({ id, signals }) => {
+            const importance = current.get(id)?.importance;
+            return importance && importance !== signals?.importance ? [{ id, importance }] : [];
+          });
+          if (changes.length) await queue.invalidateImportance(changes);
+        }
+        due = await queue.peekWindow(now, SCREEN_WINDOW, policy, prefix ?? null);
+      }
       const sources = (due.length && options.sourceInputs) ? await options.sourceInputs(due) : new Map<string, SourceInput>();
       const unavailable: { id: string; outcome: string }[] = [];
       // Recovery and server-only settlement need no score. Do not pass an old urgency reason to admission.
       const fixed: QueuedEvent[] = [];
       const window: QueuedEvent[] = [];
+      let deferredReads = 0;
       for (const event of due) {
+        const source = sources.get(event.id);
+        if (source?.defer) { deferredReads++; continue; }
+        if (source?.unavailable && !(source.unavailable === 'unread:text_unavailable' && event.heldOutreach)) {
+          unavailable.push({ id: event.id, outcome: source.unavailable });
+          continue;
+        }
         if (event.kind === 'action.resume' || reviewExhausted(event, now) || picture?.sourceEnabled?.(event) === false) {
           fixed.push({ ...event, priority: undefined });
         } else {
-          const source = sources.get(event.id);
-          if (source?.unavailable && !event.heldOutreach) {
-            unavailable.push({ id: event.id, outcome: source.unavailable });
-            continue;
-          }
           // An edit invalidates only scores that used the old importance. Keep the P0 stamp unchanged.
           window.push(source?.importance && source.importance !== event.signals?.importance
             ? { ...event, signals: { ...event.signals, importance: source.importance }, priority: undefined }
@@ -338,7 +355,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
       if (window.length === 0) {
         return {
           ordered: fixed.slice(0, limit), decisions: new Map(), wake: fixed.length, wait: 0, nextForcedAt: null,
-          closed: 0, collapsed: 0, held: 0, deferred: 0, scoredByModel: 0, scoredByFallback: 0, policyVersion: policy.version,
+          closed: 0, collapsed: 0, held: 0, deferred: deferredReads, scoredByModel: 0, scoredByFallback: 0, policyVersion: policy.version,
         };
       }
       // An outage cannot make an old score order, delay, fold or close an event. Plan from neutral signals
@@ -355,7 +372,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
         return !outcome;
       });
       if (receipts.length) await queue.settle(receipts, now);
-      const deferred = window.length - scored.events.length;
+      const deferred = deferredReads + window.length - scored.events.length;
       const allowWait = Boolean(picture);
       const allowXWatchPromptWake = input.allowXWatchPromptWake === true;
       let plan: QueuePlan = planQueue(plannable, policy, now, {

@@ -2374,7 +2374,8 @@ try {
     }, { enqueue: async event => {
       if (!proactiveEventSink) throw new Error('PI event queue unavailable');
       await proactiveEventSink.enqueue(event);
-    } }, activeXWatches, reason => logger.info({ state: reason }, 'proactive.tibo_stream')),
+    } }, activeXWatches, reason => logger.info({ state: reason }, 'proactive.tibo_stream'),
+    id => conversationStore!.hasProactiveRun!(config.auth.ownerObjectId, 'tibo-reset:' + id)),
     () => logger.warn({ state: 'delivery_retry' }, 'proactive.tibo_stream'));
     const stream = createTiboResetStream({
       getWatchlist: activeXWatches,

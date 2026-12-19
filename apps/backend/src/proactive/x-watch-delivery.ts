@@ -44,12 +44,13 @@ export function createXFindingDelivery(inbox: Pick<InboxStore, 'create'>, index?
 }
 
 export function createXWatchDelivery(
-  inbox: Pick<InboxStore, 'create'>,
+  inbox: Pick<InboxStore, 'create'> & Partial<Pick<InboxStore, 'find'>>,
   index: Pick<InboxIndex, 'complete'> | undefined,
   pushMessage: (id: string, text: string, signal: AbortSignal, title?: string) => Promise<void>,
   review?: ProactiveEventSink,
   readActive?: () => Promise<XWatchlist>,
   onSkipped?: (reason: 'watch_changed' | 'watch_inactive') => void,
+  chatSaved?: (postId: string) => Promise<boolean>,
 ) {
   async function current(received: DeliveryNotice) {
     if (!readActive) return received;
@@ -69,9 +70,17 @@ export function createXWatchDelivery(
     const url = 'https://x.com/i/web/status/' + notice.id;
     let itemDetail: Record<string, string> = {};
     let delivery = notice.push ? 'push' : 'inbox';
-    if (notice.reset) {
+    // A prior attempt may have committed Inbox or Chat before the event enqueue failed.
+    // Reconcile those receipts before letting a downgrade change the post's delivery path.
+    const id = createHash('sha256').update('x-watch-post:' + notice.id).digest('hex').slice(0, 32);
+    const changed = received.reset && (!notice.reset || received.push !== notice.push);
+    const saved = changed && await chatSaved?.(notice.id);
+    const prior = changed && !saved && await inbox.find?.(id, signal);
+    if (saved || prior) {
+      itemDetail = { inboxId: id, ...(prior ? { path: prior.path } : {}) };
+      delivery = saved ? 'already_notified' : 'inbox_only';
+    } else if (notice.reset) {
       // The owner's immediate reset alert contains the derived Copenhagen time and source link.
-      const id = createHash('sha256').update('x-watch-post:' + notice.id).digest('hex').slice(0, 32);
       const text = watchAlertText(notice);
       const { item } = await inbox.create({ id, title: notice.title, fileTitle: 'X post ' + notice.id,
         note: text, source: 'People and topics on X', at: new Date(notice.createdAt) }, signal);
@@ -84,8 +93,8 @@ export function createXWatchDelivery(
       itemDetail = { inboxId: id, path: item.path };
       delivery = push ? 'already_notified' : 'inbox_only';
     }
-    // Posts of the same watch share a group, so a busy day folds into one summary item instead of one wake line each.
-    const group = notice.reset ? undefined : groupKey('x-watch', ...[...new Set(notice.watchIds ?? [])].sort());
+    // PI may share the wake across posts. Each post still receives its own review outcome.
+    const group = itemDetail.inboxId ? undefined : groupKey('x-watch', ...[...new Set(notice.watchIds ?? [])].sort());
     await review?.enqueue({
       source: 'x', kind: 'watch.matched', dedupeKey: 'x:watched-post:' + notice.id, material: notice.id,
       occurredAt: new Date(notice.createdAt), summary: notice.title,

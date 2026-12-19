@@ -213,6 +213,10 @@ export function canForceXWatchPromptWake(
   if (xWatchPromptLimit <= 0) return false;
   if ((status.xWatchPromptUsed ?? 0) >= xWatchPromptLimit) return false;
   if (status.remaining <= X_WATCH_PROMPT_WAKE_TURN_RESERVE) return false;
+  return outsideMorningGuard(at, schedule);
+}
+
+export function outsideMorningGuard(at: Date, schedule?: ProactiveSchedule): boolean {
   const nextSlot = nextSlotAfter(at, schedule);
   // Keep a 2x wake-gap margin so a tick starting just before the window cannot reserve inside the 10m gap and space out the morning briefing.
   if (isMorningSlotKey(nextSlot.key) && nextSlot.at.getTime() - at.getTime() <= MIN_WAKE_GAP_MS * 2) return false;

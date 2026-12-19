@@ -1,5 +1,8 @@
 import { expect, it, vi } from 'vitest';
 import { defaultTiboResetWatch, type PrioritizedXWatch } from '@jarvis/contracts';
+import { createXPostStore } from '../database/x-post-store.js';
+import { groupKey } from './events/priority/signals.js';
+import { rankingPrefix, scoreStamp } from './events/priority/stamp.js';
 import { createInboxStore } from '../inbox/store.js';
 import { memoryConversations, memoryVault } from '../pi/brain/brain.testkit.js';
 import { createBrainComms } from '../pi/brain/comms.js';
@@ -43,6 +46,8 @@ it('verifies the built-in identity, respects exclusions, preserves the expanded 
 
 it.each([
   'Reset landing page is looking great.',
+  'Reset by clicking Settings.',
+  'Reset tomorrow by 4pm PT. Update: cancelled.',
   'Reset on the settings page changes your local preferences.',
   'Reset by clicking the confirmation button.',
   'Reset at the bottom of the form.',
@@ -85,6 +90,7 @@ it.each([
   'Reset tomorrow by 4pm PT. The livestream starts at 11am.',
   'Reset tomorrow by 4pm PT. What do you think of the new model?',
   'We have reset all limits. Happy holidays!',
+  'We’re resetting all Codex usage limits tomorrow at 4pm PT.',
   'Your Codex limits have been reset.', 'We just reset everyone’s limits.', 'The reset is done.',
 ])('keeps verified affirmative announcements on the direct path: %s', text => {
   expect(match([expanded], { ...post, text })).toMatchObject({ reset: true, priority: 'critical' });
@@ -230,4 +236,147 @@ it('admits both important sources to the first scoring batch ahead of an older b
   const result = await service.screen({ now, signal, limit: 2, budgetDkk: 100, turnsAvailable: async () => true });
   expect(scorer.calls[0]?.inputs.slice(0, 2).map(input => input.importance)).toEqual(['critical', 'high']);
   expect(result.ordered.map(event => event.source)).toEqual(['x', 'news']);
+});
+
+it('replays a committed direct receipt after a failed enqueue and a downgrade through the SQL notice codec', async () => {
+  const inbox = createInboxStore({ vault: memoryVault() });
+  const notice = match()!;
+  const fields: Record<string, unknown> = {};
+  const request = {
+    input(name: string, _type: unknown, value: unknown) { fields[name] = value; return this; },
+    async query() { return { recordset: [{ day: '2026-12-19', id: post.id, payload: fields.notice, waitMs: 0 }] }; },
+  };
+  const posts = createXPostStore({ request: () => request } as unknown as Parameters<typeof createXPostStore>[0]);
+  await posts.receive(post.id, notice.watchIds!, now, notice);
+  expect(fields.notice).not.toContain('landing');
+  expect(fields.notice).not.toContain(expanded.interest);
+  let watch = expanded;
+  const enqueue = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue(undefined);
+  const push = vi.fn();
+  const saved = vi.fn(async () => push.mock.calls.length === 1);
+  const deliver = () => createXWatchDelivery(inbox, undefined, push, { enqueue }, async () => ({ watches: [watch] }), undefined, saved);
+  await expect(deliver()((await posts.next())!.notice, signal)).rejects.toThrow('offline');
+  watch = { ...expanded, priority: 'high' };
+  await deliver()((await posts.next())!.notice, signal);
+  expect(saved).toHaveBeenCalledWith(post.id);
+  expect(push).toHaveBeenCalledOnce();
+  expect(enqueue.mock.calls.map(([event]) => event.detail.delivery)).toEqual(['already_notified', 'already_notified']);
+});
+
+it('keeps the surviving exact or person match through a removal or edit, without upgrading a reset', async () => {
+  const person = { ...expanded, id: 'person', interest: 'New models and Foundry' };
+  const topic = { ...person, id: 'topic', handle: null, interest: 'Foundry news', priority: 'normal' as const, delivery: 'inbox' as const };
+  const text = 'Foundry news and new models';
+  const notice = match([topic, person], { ...post, text })!;
+  expect(notice).toMatchObject({ watchIds: ['topic', 'person'], priority: 'critical', reset: false, push: true });
+  const store = createMemoryProactiveStore();
+  await store.settings.patch({ sources: { x: true } });
+  let watches: PrioritizedXWatch[] = [topic, person];
+  const queue = memoryQueue();
+  const read = async () => ({ watches });
+  const deliver = createXWatchDelivery({ create: vi.fn() }, undefined, vi.fn(), {
+    enqueue: async event => { await queue.enqueue(event, now); },
+  }, read);
+  await deliver(notice, signal);
+  const [event] = await queue.peekDue(now, 1);
+  const resolve = createSourceInputs(() => store.settings.read(), read, () => text);
+  watches = [person];
+  expect((await resolve([event!])).get(event!.id)?.importance).toBe('critical');
+  watches = [topic, { ...person, interest: 'Other news' }];
+  const current = (await resolve([event!])).get(event!.id);
+  expect(current?.importance).toBe('normal');
+  expect(current?.content).not.toContain('Other news');
+});
+
+it('uses article identity across polls and restores priority when another publisher recovers', async () => {
+  const store = createMemoryProactiveStore();
+  const feeds = [{ url: 'https://example.test/a', priority: 'normal' as const },
+    { url: 'https://example.test/b', priority: 'critical' as const }];
+  await store.settings.patch({ newsFeedItems: feeds });
+  const queue = memoryQueue();
+  const sink = { enqueue: async (event: ProactiveEventInput) => { await queue.enqueue(event, now); } };
+  const item = (id: string, title: string) => '<item><title>' + title + '</title><guid>' + id + '</guid><link>https://publisher.test/' +
+    id + '</link><pubDate>' + now.toUTCString() + '</pubDate></item>';
+  let step = 0;
+  const source = createNewsSource({ fetchFeed: async url => {
+    if (url.pathname === '/b' && step < 3) throw new Error('unavailable');
+    const contents = step === 0 ? item('first', 'Markets') : item('second', step === 1 ? 'Markets' : 'Renamed');
+    return '<rss><channel>' + contents + '</channel></rss>';
+  } });
+  const make = () => createSourceChangePoller({ sources: [source], settings: () => store.settings.read(), queue, sink, now: () => now,
+    observe: async () => ({ changed: true, baseline: false, admissible: true }) });
+  const poller = make();
+  await poller.poll();
+  step++;
+  await poller.poll();
+  const [article] = await queue.peekDue(now, 10);
+  expect(article?.signals?.importance).toBe('normal');
+  step++;
+  await make().poll();
+  expect((await queue.peekDue(now, 10)).map(event => event.id)).toEqual([article!.id]);
+  step++;
+  await poller.poll();
+  const pending = await queue.peekDue(now, 10);
+  expect(pending).toHaveLength(1);
+  expect(pending[0]).toMatchObject({ id: article!.id, signals: { importance: 'critical' } });
+  expect(pending[0]?.detail.feedKeys).toHaveLength(2);
+  expect(JSON.stringify(pending)).not.toContain('publisher.test');
+});
+
+it('invalidates an edited feed outside a full window before the scorer cutoff', async () => {
+  const queue = memoryQueue();
+  const store = createMemoryProactiveStore();
+  const url = 'https://publisher.test/feed';
+  await store.settings.patch({ newsFeedItems: [{ url, priority: 'critical' }] });
+  const pending = await queue.enqueue({ source: 'news', kind: 'observation.changed', dedupeKey: 'specific-story',
+    signals: { importance: 'normal' }, detail: { feedKeys: [groupKey('news-feed', url)], content: 'Promoted article' },
+    summary: 'News', occurredAt: now }, now);
+  const ids = [pending.id];
+  for (let i = 0; i < SCREEN_WINDOW; i++) ids.push(await arrive(queue, minutesBefore(1, now), 'github', 'push.commits'));
+  await queue.recordScores(ids.map((id, i) => {
+    const priority = { score: i ? 55 : 25, policyVersion: 1, method: 'model' as const, reasons: ['policy_match' as const], scoredAt: now };
+    return { id, priority: { ...priority, contextHash: scoreStamp(rankingPrefix({ text: '' }), priority) } };
+  }));
+  const scorer = createFakeScorer();
+  const service = createPriorityService({ queue, scorer, policies: store.priorities, spend: store.spend,
+    sourceInputs: createSourceInputs(() => store.settings.read(), async () => ({ watches: [] }), () => undefined) });
+  await service.screen({ now, signal, limit: 1, budgetDkk: 100, turnsAvailable: async () => true });
+  expect(scorer.calls.flatMap(call => call.inputs)).toMatchObject([{ importance: 'critical', content: 'Promoted article' }]);
+});
+
+it.each([
+  ['2026-11-16T05:35:00Z', 'wake'], ['2026-11-16T10:00:00Z', 'wait'],
+])('explains the same bounded X opportunity as the plan at %s', async (iso, expected) => {
+  const queue = memoryQueue();
+  const store = createMemoryProactiveStore();
+  const time = new Date(iso);
+  const { id } = await queue.enqueue({ source: 'x', kind: 'watch.matched', dedupeKey: 'test',
+    detail: { delivery: 'inbox' }, signals: { importance: 'normal' }, summary: 'X', occurredAt: time }, time);
+  const service = createPriorityService({ queue, scorer: createFakeScorer(), policies: store.priorities, spend: store.spend });
+  const result = await service.screen({ now: time, signal, limit: 1, budgetDkk: 100, turnsAvailable: async () => true,
+    allowXWatchPromptWake: true });
+  const [explanation] = await explainEvents(queue, store.priorities, { limit: 1 }, time, undefined,
+    async () => ({ text: '', related: () => [] }), async () => true);
+  expect(result.decisions.get(id)?.decision).toBe(expected);
+  expect(explanation?.nextStep).toBe(expected);
+  expect(explanation?.waitUntil).toBe(result.nextForcedAt?.toISOString() ?? null);
+});
+
+it('settles removed held sources ahead of scoring and defers unverifiable watches', async () => {
+  const queue = memoryQueue();
+  const store = createMemoryProactiveStore();
+  await store.settings.patch({ sources: { x: true, news: true } });
+  const news = await queue.enqueue({ source: 'news', kind: 'observation.changed', dedupeKey: 'deleted-feed',
+    detail: { feedKeys: ['removed'], content: 'private feed' }, summary: 'News', occurredAt: now }, now);
+  const x = await queue.enqueue({ source: 'x', kind: 'watch.matched', dedupeKey: 'post', summary: 'X', occurredAt: now,
+    detail: { watchIds: ['disconnected'], postId: '4', delivery: 'push' } }, now);
+  await queue.retryLater([news.id, x.id], now, undefined, 'review pending');
+  const scorer = createFakeScorer();
+  const service = createPriorityService({ queue, scorer, policies: store.priorities, spend: store.spend,
+    sourceInputs: createSourceInputs(() => store.settings.read(), async () => { throw new Error('unavailable'); }, () => 'raw') });
+  const result = await service.screen({ now, signal, limit: 3, budgetDkk: 100, turnsAvailable: async () => true });
+  expect(result).toMatchObject({ ordered: [], deferred: 1 });
+  expect(scorer.calls).toHaveLength(0);
+  expect(await queue.explain({ eventId: news.id, limit: 1 })).toMatchObject([{ outcome: 'source disabled' }]);
+  expect(await queue.explain({ eventId: x.id, limit: 1 })).toMatchObject([{ processedAt: null }]);
 });

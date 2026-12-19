@@ -123,6 +123,7 @@ export async function explainEvents(
   now: Date,
   schedule?: ProactiveSchedule,
   context?: PriorityServiceOptions['context'],
+  promptAvailable?: () => Promise<boolean>,
 ): Promise<DecisionExplanation[]> {
   const records = await queue.explain(query);
   const current = records.length > 0 ? await readCurrent(policies) : undefined;
@@ -132,6 +133,8 @@ export async function explainEvents(
     const picture = await context(AbortSignal.timeout(5_000)).catch(() => undefined);
     if (picture && !picture.unavailable) prefix = rankingPrefix(picture);
   }
+  const allowPrompt = promptAvailable && records.some(record => !record.processedAt && record.source === 'x' && record.kind === 'watch.matched')
+    ? await promptAvailable().catch(() => false) : false;
   const explanations: DecisionExplanation[] = [];
   for (const record of records) {
     const state = stateOf(record);
@@ -144,6 +147,7 @@ export async function explainEvents(
     const below = state === 'waiting' && effective !== null && current !== undefined && effective < current.floorScore;
     const candidate: CloseCandidate | undefined = applicable && record.priority ? {
       id: record.id, source: record.source, kind: record.kind, receivedAt: record.receivedAt,
+      ...(record.occurredAt ? { occurredAt: record.occurredAt } : {}),
       signals: {
         ...(record.subjectAt ? { subjectAt: record.subjectAt } : {}),
         ...(record.ownerDirect === null ? {} : { ownerDirect: record.ownerDirect }),
@@ -154,7 +158,7 @@ export async function explainEvents(
     } : undefined;
     const block = below && current && candidate ? closeBlock(candidate, current, now, undefined, schedule) : undefined;
     const decision = state === 'waiting' && current && candidate && !(below && !block)
-      ? wakeDecision(candidate, current, now) : undefined;
+      ? wakeDecision(candidate, current, now, undefined, allowPrompt, true, schedule) : undefined;
     const step: NextStep | null = state !== 'waiting' || !current || !candidate ? null
       : below && !block ? 'close' : decision!.decision;
     const waitUntil = step !== 'wait' ? null : decision?.forcedAt ?? nextSlotAfter(now, schedule).at;

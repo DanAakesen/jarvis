@@ -40,6 +40,14 @@ function cleanTitle(value: string): string {
     .trim();
 }
 
+// Prefer the article URL across publishers, then the publisher's stable identifier. Only
+// identifier-less items use the title. Store the digest, never the URL or GUID, on the PI queue.
+function storyKey(item: ParsedNewsItem, hostname: string): string {
+  if (item.link) return groupKey('news-link', item.link)!;
+  if (item.identity) return groupKey('news-id', hostname, item.identity)!;
+  return groupKey('news-story', cleanTitle(item.title).toLowerCase())!;
+}
+
 function truncate(value: string, limit: number): string {
   let result = value.slice(0, limit);
   if (/[\uD800-\uDBFF]$/u.test(result)) result = result.slice(0, -1);
@@ -115,10 +123,9 @@ export function createNewsSource(
             .filter(({ publishedAt }) => publishedAt.getTime() >= oldestAllowed)
             .sort((left, right) => right.publishedAt.getTime() - left.publishedAt.getTime())
             .filter(item => {
-              const title = cleanTitle(item.title).toLowerCase();
-              if (!title || seen.has(title) || (item.link && seen.has(item.link))) return false;
-              seen.add(title);
-              if (item.link) seen.add(item.link);
+              const key = storyKey(item, feed.hostname);
+              if (!cleanTitle(item.title) || seen.has(key)) return false;
+              seen.add(key);
               return true;
             })
             .slice(0, MAX_ITEMS_PER_FEED)
@@ -132,13 +139,13 @@ export function createNewsSource(
 
         // One candidate per syndicated story. Merge all supporting feeds before limiting the situation snapshot.
         const articles = new Map<string, NewsArticle>();
-        const byLink = new Map<string, NewsArticle>();
         const facts: SourceFact[] = [];
         for (const item of items) {
           const title = cleanTitle(item.title);
           const normalizedTitle = title.replace(/\s+/gu, ' ').toLowerCase();
           if (!title) continue;
-          const existing = articles.get(normalizedTitle) ?? (item.link ? byLink.get(item.link) : undefined);
+          const key = storyKey(item, item.hostname);
+          const existing = articles.get(key);
           if (existing) {
             existing.priority = strongestPriority([existing.priority, item.priority]);
             if (!existing.feeds.includes(item.feedKey)) existing.feeds.push(item.feedKey);
@@ -147,11 +154,10 @@ export function createNewsSource(
           const content = eventContent(title, item.hostname, item.excerpt);
           if (!content) continue;
           const article: NewsArticle = {
-            key: groupKey('news-story', normalizedTitle)!, feeds: [item.feedKey], priority: item.priority,
+            key, feeds: [item.feedKey], priority: item.priority,
             content, publishedAt: item.publishedAt,
           };
-          articles.set(normalizedTitle, article);
-          if (item.link) byLink.set(item.link, article);
+          articles.set(key, article);
           if (facts.length >= MAX_ITEMS_TOTAL) continue;
 
           const titleLimit = Math.min(200, Math.max(0, 297 - item.hostname.length));

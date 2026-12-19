@@ -63,15 +63,30 @@ export interface WatchNotice {
 }
 
 // An opaque revision lets a delayed worker refuse stale authority without saving the interest or post.
-export function watchRevision(watches: XWatch[]): string {
+function legacyRevision(watches: XWatch[]): string {
   return createHash('sha256').update(JSON.stringify(watches.map(({ id, handle, interest }) =>
     [id, handle, interest]).sort())).digest('hex');
 }
 
-// Check identity and interest before filtering disabled rows. A remaining match still owns its own delivery.
+// Position follows watchIds. Ten base64url characters per fingerprint keep 50 maximum-length
+// IDs and their edit markers within the 4 KiB event detail bound. IDs are checked independently.
+function editMarker(watch: XWatch) {
+  return Buffer.from(legacyRevision([watch]), 'hex').toString('base64url').slice(0, 10);
+}
+export function watchRevision(watches: XWatch[]): string {
+  return watches.length === 1 ? legacyRevision(watches) : 'v2:' + watches.map(editMarker).join('');
+}
+
 export function currentMatches(watches: XWatch[], ids: unknown, revision: unknown): XWatch[] | null {
   const matches = watches.filter(watch => Array.isArray(ids) && ids.includes(watch.id));
-  if (revision && revision !== watchRevision(matches)) return null;
+  if (typeof revision === 'string' && revision.startsWith('v2:') && Array.isArray(ids)) {
+    const current = matches.filter(watch => {
+      const start = 3 + ids.indexOf(watch.id) * 10;
+      return editMarker(watch) === revision.slice(start, start + 10);
+    });
+    return current.length ? current.filter(watch => watch.enabled) : null;
+  }
+  if (revision && revision !== legacyRevision(matches)) return null;
   return matches.filter(watch => watch.enabled);
 }
 
@@ -100,11 +115,9 @@ export function matchWatchPost(post: WatchPost, rules: WatchRule[]): WatchNotice
       else reviewCandidates.set(watch.id, watch);
     }
   }
-  // Only the reset alert is delivered at once; an exact topic match goes to PI as before. Every person post is a candidate
-  // for PI's relevance decision. Candidates go to PI only when no watch has already matched locally, and PI never overrides
-  // an owner's explicit exclusion.
-  const semanticReviewCandidate = !resetText && watches.size === 0 && reviewCandidates.size > 0;
-  const matched = [...(resetText ? resets : semanticReviewCandidate ? reviewCandidates : watches).values()];
+  // One PI decision covers all eligible subscriptions. Only the verified reset owns a direct alert.
+  const semanticReviewCandidate = !resetText && reviewCandidates.size > 0;
+  const matched = [...(resetText ? resets : new Map([...watches, ...reviewCandidates])).values()];
   if (!matched.length) return null;
   const author = matched.find(watch => watch.handle)?.handle ?? (post.authorId === tiboId ? defaultTiboResetWatch.handle : null);
   const priority = strongestPriority(matched.map(watchPriority));

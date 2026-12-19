@@ -343,7 +343,7 @@ describe('direct X reset watch', () => {
     expect(onCandidate.mock.calls.map(([id, watches]) => [id, watches])).toEqual([
       ['103', ['person', 'topic']], ['104', ['person', 'topic']],
     ]);
-    expect(deliver.mock.calls[0]?.[0]).toMatchObject({ id: '104', watchIds: ['topic'], push: true });
+    expect(deliver.mock.calls[0]?.[0]).toMatchObject({ id: '104', watchIds: ['topic', 'person'], push: true });
     await watcher.refresh();
     expect(provider.calls).toHaveLength(3);
     settings = { watches: [] };

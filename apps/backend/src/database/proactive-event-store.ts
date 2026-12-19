@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
 import {
-  normalizeEvent,
+  normalizeEvent, mergedNewsSupport,
   digestDecision,
   backgroundOutreachDecision,
   quietOutcomes,
@@ -152,23 +152,31 @@ async function enqueueInTransaction(
   owner: string,
   input: Parameters<EventQueueStore['enqueue']>[0],
   now: Date,
-): Promise<{ id: string; inserted: boolean }> {
+): Promise<{ id: string; inserted: boolean; updated?: boolean }> {
   const event = normalizeEvent(input);
   const id = randomUUID();
   const lock = await new sql.Request(transaction)
     .input('owner', sql.UniqueIdentifier, owner)
     .input('identity', sql.NVarChar(200), event.identity)
-    .query<{ id: string; material_hash: string | null }>(`DECLARE @lockResult int;
+    .query<{ id: string; material_hash: string | null; detail_json: string }>(`DECLARE @lockResult int;
       DECLARE @resource nvarchar(255) =
         CONCAT(N'jarvis.proactive.event:', LOWER(CONVERT(nvarchar(36), @owner)), N':', @identity);
       EXEC @lockResult = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive',
         @LockOwner = 'Transaction', @LockTimeout = 10000;
       IF @lockResult < 0 THROW 51001, 'Could not acquire proactive event identity lock', 1;
-      SELECT id, material_hash FROM dbo.proactive_events WITH (UPDLOCK, HOLDLOCK)
+      SELECT id, material_hash, CASE WHEN source=N'news' THEN detail_json END AS detail_json
+        FROM dbo.proactive_events WITH (UPDLOCK, HOLDLOCK)
         WHERE owner_object_id = @owner AND identity_key = @identity AND processed_at IS NULL;`);
   const active = lock.recordset[0];
   if (active?.material_hash?.trim() === event.materialHash) {
-    return { id: active.id.toLowerCase(), inserted: false };
+    const merged = event.source === 'news' && mergedNewsSupport(JSON.parse(active.detail_json), event);
+    if (!merged) return { id: active.id.toLowerCase(), inserted: false };
+    await new sql.Request(transaction).input('owner', sql.UniqueIdentifier, owner)
+      .input('id', sql.UniqueIdentifier, active.id).input('detail', sql.NVarChar(sql.MAX), JSON.stringify(merged))
+      .input('importance', sql.VarChar(16), event.signals?.importance ?? null)
+      .query(`UPDATE dbo.proactive_events SET detail_json=@detail, signal_importance=@importance, priority_context=NULL
+        WHERE owner_object_id=@owner AND id=@id AND processed_at IS NULL;`);
+    return { id: active.id.toLowerCase(), inserted: false, updated: true };
   }
   const existing = await new sql.Request(transaction)
     .input('owner', sql.UniqueIdentifier, owner)
@@ -735,6 +743,29 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       }
     },
 
+    async sourceReferences(now) {
+      const { recordset } = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner).input('now', sql.DateTime2, now)
+        .query<{ id: string; source: string; kind: string; importance: EventImportance; feeds: string | null;
+          watches: string | null; revision: string | null; delivery: string | null }>(`SELECT id, source, kind,
+            signal_importance AS importance, JSON_QUERY(detail_json,'$.feedKeys') AS feeds,
+            JSON_QUERY(detail_json,'$.watchIds') AS watches, JSON_VALUE(detail_json,'$.watchRevision') AS revision,
+            JSON_VALUE(detail_json,'$.delivery') AS delivery
+          FROM dbo.proactive_events WHERE owner_object_id = @owner AND ${dueClause}
+            AND ((source='news' AND kind='observation.changed') OR (source='x' AND kind='watch.matched'));`);
+      return recordset.map(row => ({ id: row.id.toLowerCase(), source: row.source, kind: row.kind,
+        signals: { importance: row.importance }, detail: { feedKeys: row.feeds && JSON.parse(row.feeds),
+          watchIds: row.watches && JSON.parse(row.watches), watchRevision: row.revision, delivery: row.delivery } }));
+    },
+    async invalidateImportance(changes) {
+      if (!changes.length) return;
+      await pool.request().input('owner', sql.UniqueIdentifier, owner)
+        .input('changes', sql.NVarChar(sql.MAX), JSON.stringify(changes))
+        .query(`UPDATE e SET signal_importance = c.importance, priority_context = NULL
+          FROM dbo.proactive_events AS e INNER JOIN OPENJSON(@changes) WITH
+            (id uniqueidentifier '$.id', importance varchar(16) '$.importance') AS c ON c.id=e.id
+          WHERE e.owner_object_id=@owner AND e.processed_at IS NULL;`);
+    },
     // The claim order is the decayed score, computed here from the stored score and the two timestamps, so a high score
     // that has aged cannot crowd out a newer event. The shape matches `decayFactor` in priority/scoring.ts; the same
     // elapsed time, half-life and cap apply. Unscored rows rank first so the next screening scores them.
@@ -869,20 +900,20 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         .input('owner', sql.UniqueIdentifier, owner).input('limit', sql.Int, limit)
         .input('id', sql.UniqueIdentifier, eventId ?? null).input('since', sql.DateTime2, since ?? null)
         .query<{
-          id: string; source: string; kind: string; received_at: Date | string; processed_at: Date | string | null;
+          id: string; source: string; kind: string; occurred_at: Date | string; received_at: Date | string; processed_at: Date | string | null;
           outcome: string | null; priority_context: string | null; priority_score: number | null; priority_reasons: string | null;
           priority_policy_version: number | null; priority_method: ScoreMethod | null;
           priority_scored_at: Date | string | null; burst_count: number; collapsed_into: string | null;
           priority_protected: boolean; signal_subject_at: Date | string | null; signal_owner_direct: boolean | null;
           signal_importance: EventImportance | null; signal_group: string | null; attempts: number;
-        }>(`SELECT TOP (@limit) id, source, kind, received_at, processed_at, outcome, priority_context, priority_score, priority_reasons,
+        }>(`SELECT TOP (@limit) id, source, kind, occurred_at, received_at, processed_at, outcome, priority_context, priority_score, priority_reasons,
             priority_policy_version, priority_method, priority_scored_at, burst_count, collapsed_into, priority_protected,
             signal_subject_at, signal_owner_direct, signal_importance, signal_group, attempts
           FROM dbo.proactive_events
           WHERE owner_object_id = @owner AND (@id IS NULL OR id = @id) AND (@since IS NULL OR received_at >= @since)
           ORDER BY received_at DESC, id;`);
       return recordset.map((row): EventPriorityRecord => ({
-        id: row.id.toLowerCase(), source: row.source, kind: row.kind, receivedAt: date(row.received_at),
+        occurredAt: date(row.occurred_at), id: row.id.toLowerCase(), source: row.source, kind: row.kind, receivedAt: date(row.received_at),
         processedAt: row.processed_at ? date(row.processed_at) : null, outcome: row.outcome,
         priority: priorityOf(row) ?? null, collapsedCount: row.burst_count,
         collapsedInto: row.collapsed_into?.toLowerCase() ?? null, protected: row.priority_protected,

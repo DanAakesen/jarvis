@@ -213,6 +213,8 @@ export interface ConversationStore {
   }): Promise<AddProactiveMessageResult>;
   /** Count of ordinary proactive outreach messages stored since `dayStart` (exempting subscriptions, legacy notices, and action receipts). */
   countProactiveMessagesSince?(ownerObjectId: string, dayStart: Date): Promise<number>;
+  /** Durable receipt for a subscription whose queue acknowledgement may have failed. */
+  hasProactiveRun?(ownerObjectId: string, runId: string): Promise<boolean>;
   setVisualContext?(input: {
     readonly sessionId: string;
     readonly messageId: string;

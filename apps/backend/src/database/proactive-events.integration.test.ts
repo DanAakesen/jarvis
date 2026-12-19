@@ -102,6 +102,26 @@ const event = (key: string, extra: Record<string, unknown> = {}) => ({
 describe('proactive event queue on SQL Server', () => {
   const queue = createProactiveEventStore(pool, owner);
 
+  it('merges pending news support, invalidates the score and exposes only IDs for priority refresh', async () => {
+    const isolated = createProactiveEventStore(pool, randomUUID());
+    const story = { source: 'news', kind: 'observation.changed', dedupeKey: 'news:article:one', material: 'one',
+      summary: 'Article', occurredAt: now, detail: { content: 'Synthetic headline', feedKeys: ['a'] },
+      signals: { importance: 'normal' as const } };
+    const { id } = await isolated.enqueue(story, now);
+    const priority = { score: 25, reasons: ['policy_match'], policyVersion: 1, method: 'model', scoredAt: now } as const;
+    const contextHash = scoreStamp(rankingPrefix({ text: '' }), priority);
+    await isolated.recordScores([{ id, priority: { ...priority, contextHash } }]);
+    expect(await isolated.enqueue({ ...story, detail: { ...story.detail, feedKeys: ['b'] },
+      signals: { importance: 'critical' } }, now)).toMatchObject({ id, inserted: false, updated: true });
+    const references = await isolated.sourceReferences(now);
+    expect(references).toMatchObject([{ id, signals: { importance: 'critical' }, detail: { feedKeys: ['b', 'a'] } }]);
+    expect(JSON.stringify(references)).not.toContain('Synthetic headline');
+    await isolated.invalidateImportance([{ id, importance: 'high' }]);
+    const [row] = await isolated.explain({ eventId: id, limit: 1 });
+    expect(row?.importance).toBe('high');
+    expect(row?.priority?.contextHash).toBeUndefined();
+  });
+
   it('projects score stamps and validates the whole stamp before applying the SQL row limit', async () => {
     const isolated = createProactiveEventStore(pool, randomUUID());
     const first = await isolated.enqueue(event('first'), now);

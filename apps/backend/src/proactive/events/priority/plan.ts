@@ -1,4 +1,5 @@
-import { MIN_WAKE_GAP_MS } from '../../../pi/activation-slots.js';
+import { LIVE_X_TEXT_LIFETIME_MS } from '../../x-live-context.js';
+import { MIN_WAKE_GAP_MS, outsideMorningGuard } from '../../../pi/activation-slots.js';
 import { MAX_EVENT_ATTEMPTS } from '../rules.js';
 import { nextSlotAfter } from '../../time.js';
 import type { ProactiveSchedule } from '../../types.js';
@@ -82,7 +83,7 @@ export type CloseBlock =
 
 export type CloseCandidate = Pick<QueuedEvent,
   'id' | 'source' | 'kind' | 'receivedAt' | 'signals' | 'priority' | 'priorityProtected' | 'attempts' | 'collapsedCount'> &
-  Partial<Pick<QueuedEvent, 'detail'>>;
+  Partial<Pick<QueuedEvent, 'detail' | 'occurredAt'>>;
 
 /** It concerns the owner directly, belongs to the owner class or its source marked it critical or high. */
 function concernsOwner(event: CloseCandidate): boolean {
@@ -137,6 +138,7 @@ export function wakeDecision(
   unsaved: ReadonlySet<string> = new Set(),
   allowXWatchPromptWake = false,
   allowWait = true,
+  schedule?: ProactiveSchedule,
 ): WakeDecision {
   // A delivery receipt is context only, however important the original event was.
   if (event.detail?.delivery === 'already_notified' || event.detail?.delivery === 'inbox_only') return { decision: 'wait' };
@@ -147,7 +149,11 @@ export function wakeDecision(
     // posts never extend it. A more important change can take the whole batch sooner.
     if (event.signals?.importance === 'normal' && event.attempts === 0) {
       const forcedAt = new Date(event.receivedAt.getTime() + MIN_WAKE_GAP_MS);
-      if (forcedAt > now) return { decision: 'wait', forcedAt };
+      // A delayed enqueue has less live time left. Posting time is a conservative lower bound on
+      // receipt by the stream. Take this opportunity if waiting would hit expiry or the morning guard.
+      const earliest = Math.min(event.receivedAt.getTime(), event.occurredAt?.getTime() ?? Infinity);
+      if (forcedAt > now && forcedAt.getTime() < earliest + LIVE_X_TEXT_LIFETIME_MS &&
+          outsideMorningGuard(forcedAt, schedule)) return { decision: 'wait', forcedAt };
     }
     return { decision: 'wake' };
   }
@@ -231,6 +237,6 @@ export function planQueue(events: readonly QueuedEvent[], policy: PlanPolicy, no
   const ordered = survivors.filter(({ id }) => !folded.has(id)).map((event) => leads.get(event.id) ?? event).sort(order);
   const allowXWatchPromptWake = options.allowXWatchPromptWake ?? false;
   const decisions = new Map(ordered.map((event): [string, WakeDecision] =>
-    [event.id, wakeDecision(event, policy, now, unsaved, allowXWatchPromptWake, allowWait)]));
+    [event.id, wakeDecision(event, policy, now, unsaved, allowXWatchPromptWake, allowWait, options.schedule)]));
   return { ordered, closed, collapsed, effective, decisions };
 }
