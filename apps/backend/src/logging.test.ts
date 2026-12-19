@@ -1449,11 +1449,14 @@ describe('structured log export', () => {
       kind: 'http', statusCode: 429, part: 'bill', period: '30d', reason: 'cost_query', served: 'none',
       amount: 123, currency: 'XXX', scope: '/subscriptions/secret', message: 'secret',
     }, 'usage.billing_refresh_failed');
+    logger.warn({ kind: 'http', statusCode: 429, part: 'subscription', reason: 'cost_cooldown', served: 'stale',
+      scope: 'secret', amount: 123 }, 'usage.billing_refresh_failed');
     logger.warn({ kind: 'internal', part: 'secret', period: 'secret', reason: 'cost_query: secret', served: 'secret' },
       'usage.billing_refresh_failed');
     const base = { level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'usage.billing_refresh_failed' };
     expect(records.map(record => JSON.parse(record) as unknown)).toEqual([
       { ...base, kind: 'http', statusCode: 429, part: 'bill', period: '30d', reason: 'cost_query', served: 'none' },
+      { ...base, kind: 'http', statusCode: 429, part: 'subscription', reason: 'cost_cooldown', served: 'stale' },
       { ...base, kind: 'internal' },
     ]);
     expect(records.join('')).not.toMatch(/secret|123|XXX/u);
