@@ -159,10 +159,11 @@ it.each([false, true])('screens each new story and live post together before cut
   await store.settings.patch({ sources: { x: true }, newsFeedItems: feeds });
   const queue = memoryQueue();
   const sink = { enqueue: async (event: ProactiveEventInput) => { await queue.enqueue(event, now); } };
-  const article = (title: string) => '<item><title>' + title + '</title><description>Summary for PI</description><pubDate>' +
-    now.toUTCString() + '</pubDate></item>';
+  const article = (title: string, at = now) => '<item><title>' + title + '</title><description>Summary for PI</description><pubDate>' +
+    at.toUTCString() + '</pubDate></item>';
   let fresh = false;
-  const source = createNewsSource({ fetchFeed: async url => '<rss><channel>' + article('Old headline') +
+  const outsideWindow = new Date(now.getTime() - 72 * 3_600_000);
+  const source = createNewsSource({ fetchFeed: async url => '<rss><channel>' + article('Old headline', outsideWindow) +
     (fresh ? article('Syndicated story') + (url.pathname === '/a' ? article('Normal headline') : '') : '') + '</channel></rss>' });
   const poll = () => createSourceChangePoller({ sources: [source], settings: () => store.settings.read(), queue, sink, now: () => now,
     observe: async () => ({ changed: true, baseline: false, admissible: true }) }).poll();
@@ -302,12 +303,13 @@ it('uses article identity across polls and restores priority when another publis
   await store.settings.patch({ newsFeedItems: feeds });
   const queue = memoryQueue();
   const sink = { enqueue: async (event: ProactiveEventInput) => { await queue.enqueue(event, now); } };
-  const item = (id: string, title: string) => '<item><title>' + title + '</title><guid>' + id + '</guid><link>https://publisher.test/' +
-    id + '</link><pubDate>' + now.toUTCString() + '</pubDate></item>';
+  const item = (id: string, title: string, at = now) => '<item><title>' + title + '</title><guid>' + id + '</guid><link>https://publisher.test/' +
+    id + '</link><pubDate>' + at.toUTCString() + '</pubDate></item>';
   let step = 0;
   const source = createNewsSource({ fetchFeed: async url => {
     if (url.pathname === '/b' && step < 3) throw new Error('unavailable');
-    const contents = step === 0 ? item('first', 'Markets') : item('second', step === 1 ? 'Markets' : 'Renamed');
+    const contents = step === 0 ? item('first', 'Markets', new Date(now.getTime() - 72 * 3_600_000))
+      : item('second', step === 1 ? 'Markets' : 'Renamed');
     return '<rss><channel>' + contents + '</channel></rss>';
   } });
   const make = () => createSourceChangePoller({ sources: [source], settings: () => store.settings.read(), queue, sink, now: () => now,
@@ -328,6 +330,88 @@ it('uses article identity across polls and restores priority when another publis
   expect(pending[0]).toMatchObject({ id: article!.id, signals: { importance: 'critical' } });
   expect(pending[0]?.detail.feedKeys).toHaveLength(2);
   expect(JSON.stringify(pending)).not.toContain('publisher.test');
+});
+
+function newsPollSetup(feedUrls: string[], articlesFor: (url: URL) => Array<{ id: string; at: Date }>) {
+  const store = createMemoryProactiveStore();
+  const queue = memoryQueue();
+  const sink = { enqueue: async (event: ProactiveEventInput) => { await queue.enqueue(event, now); } };
+  const source = createNewsSource({ fetchFeed: async url => '<rss><channel>' + articlesFor(url).map(({ id, at }) =>
+    '<item><title>Story ' + id + '</title><guid>' + id + '</guid><link>https://publisher.test/' + id + '</link><pubDate>' +
+    at.toUTCString() + '</pubDate></item>').join('') + '</channel></rss>' });
+  const ready = store.settings.patch({ newsFeedItems: feedUrls.map(url => ({ url, priority: 'normal' as const })) });
+  const make = () => createSourceChangePoller({ sources: [source], settings: () => store.settings.read(), queue, sink, now: () => now,
+    observe: async () => ({ changed: true, baseline: false, admissible: true }) });
+  return { store, queue, make, ready };
+}
+const hoursBefore = (hours: number) => new Date(now.getTime() - hours * 3_600_000);
+
+it('queues unseen news from the last 48 hours on the first read, keeping publication and discovery times, and drops older news', async () => {
+  const t = newsPollSetup(['https://example.test/a'], () => [
+    { id: 'recent', at: hoursBefore(1) }, { id: 'thirty', at: hoursBefore(30) },
+    { id: 'edge', at: hoursBefore(47) }, { id: 'old', at: hoursBefore(49) },
+  ]);
+  await t.ready;
+  await t.make().poll();
+  const pending = await t.queue.peekDue(now, 10);
+  expect(pending.map(event => event.occurredAt.toISOString()).sort()).toEqual(
+    [hoursBefore(47), hoursBefore(30), hoursBefore(1)].map(at => at.toISOString()).sort());
+  expect(pending.every(event => event.receivedAt.getTime() === now.getTime() && event.source === 'news')).toBe(true);
+  expect(JSON.stringify(pending)).not.toContain('Story old');
+  expect((await t.queue.explain({ limit: 10 })).some(row => row.outcome === 'baseline')).toBe(false);
+});
+
+it('queues a story once across repeated polls, a restart and a second feed, and never revives a reviewed one', async () => {
+  const feeds = ['https://example.test/a', 'https://example.test/b'];
+  const t = newsPollSetup(feeds, () => [{ id: 'same', at: hoursBefore(30) }]);
+  await t.ready;
+  const poller = t.make();
+  await poller.poll();
+  await poller.poll();
+  await t.make().poll();
+  const [only, ...rest] = await t.queue.peekDue(now, 10);
+  expect(rest).toEqual([]);
+  expect(only?.detail.feedKeys).toHaveLength(2);
+
+  await t.queue.claimIds(now, [only!.id], 1000);
+  await t.queue.settle([{ id: only!.id, outcome: 'done' }], now);
+  await t.make().poll();
+  await poller.poll();
+  expect(await t.queue.peekDue(now, 10)).toEqual([]);
+});
+
+it('recovers a story that was closed as stale after a restart while it is still inside the window, and does so once', async () => {
+  const t = newsPollSetup(['https://example.test/a'], () => [{ id: 'late', at: hoursBefore(30) }]);
+  await t.ready;
+  await t.make().poll();
+  const [row] = await t.queue.peekDue(now, 10);
+  await t.queue.claimIds(now, [row!.id], 1000);
+  await t.queue.settle([{ id: row!.id, outcome: 'stale', reopenable: true }], now);
+  expect(await t.queue.peekDue(now, 10)).toEqual([]);
+  const restarted = t.make();
+  await restarted.poll();
+  await restarted.poll();
+  const pending = await t.queue.peekDue(now, 10);
+  expect(pending).toHaveLength(1);
+  expect(pending[0]?.occurredAt).toEqual(hoursBefore(30));
+});
+
+it('feeds at most twelve unseen articles per poll, newest first, and the rest on later polls', async () => {
+  const feeds = ['a', 'b', 'c'].map(name => 'https://example.test/' + name);
+  const t = newsPollSetup(feeds, url => Array.from({ length: 8 }, (_, index) => ({ id: url.pathname.slice(1) + index, at: hoursBefore(1 + index) })));
+  await t.ready;
+  const poller = t.make();
+  const counts: number[] = [];
+  for (let poll = 0; poll < 4; poll++) {
+    await poller.poll();
+    counts.push((await t.queue.peekDue(now, 100)).length);
+  }
+  expect(counts).toEqual([12, 24, 24, 24]);
+  const first = newsPollSetup(feeds, url => Array.from({ length: 8 }, (_, index) => ({ id: url.pathname.slice(1) + index, at: hoursBefore(1 + index) })));
+  await first.ready;
+  await first.make().poll();
+  const hours = (await first.queue.peekDue(now, 100)).map(event => (now.getTime() - event.occurredAt.getTime()) / 3_600_000);
+  expect(Math.max(...hours)).toBeLessThanOrEqual(4);
 });
 
 it('fits ten escaped excerpts and the score marker within a queue row, with verifiable attribution', () => {

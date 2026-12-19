@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
 import { feedItems, strongestPriority } from '../source-priority.js';
 import { eventContent } from '../events/content.js';
+import { NEWS_EVENT_MAX_AGE_MS } from '../events/types.js';
 import { groupKey } from '../events/priority/signals.js';
 import type { NewsArticle, ProactiveSource, SourceFact, SourceContext } from '../types.js';
 import { NewsFetchError, fetchFeedText, type NewsFetchFailure } from './safe-fetch.js';
 import { parseFeed, type ParsedNewsItem } from './news-parse.js';
 import { validateFeedUrl } from './news-url.js';
 
-export const NEWS_MAX_AGE_HOURS = 48;
+export const NEWS_MAX_AGE_HOURS = NEWS_EVENT_MAX_AGE_MS / (60 * 60_000);
 const MAX_FEEDS = 10;
 const MAX_ITEMS_PER_FEED = 8;
 const MAX_ITEMS_TOTAL = 30;

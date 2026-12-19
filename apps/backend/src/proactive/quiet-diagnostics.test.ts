@@ -169,6 +169,11 @@ describe('quiet diagnostics (Item 2)', () => {
       state: 'closed_below_floor', outcome: 'priority_below_floor', nextStep: null, why: 'Below floor.',
     })).toEqual({ quietReason: 'filtered', deliveryConfirmed: false });
 
+    for (const outcome of ['stale', 'baseline']) {
+      expect(classifyEventExplainQuietDiagnostic({
+        state: 'closed_other', outcome, nextStep: null, why: 'Not reviewed.',
+      })).toEqual({ quietReason: 'filtered', deliveryConfirmed: false });
+    }
     expect(classifyEventExplainQuietDiagnostic({
       state: 'waiting', outcome: 'background_outreach:held:delivery_error:timeout', nextStep: 'wake', why: 'Waiting.',
     })).toEqual({ quietReason: 'failed_delivery', deliveryConfirmed: false });

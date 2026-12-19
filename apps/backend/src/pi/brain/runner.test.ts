@@ -2624,6 +2624,29 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(await t.queue.hasWork(t.now())).toBe(false);
   });
 
+  it('reviews a news article found 30 hours after it was published, but drops news past 48 hours and keeps 24 hours for other sources', async () => {
+    const t = setup({ start: '2026-11-16T10:00:00Z' });
+    await t.ready;
+    const url = 'https://keep.test/news';
+    await t.proactive.settings.patch({ sources: { news: true }, newsFeedItems: [{ url, priority: 'normal' }] });
+    const hoursAgo = (hours: number) => new Date(t.now().getTime() - hours * 3_600_000).toISOString();
+    const article = (n: number, hours: number): ProactiveEventInput => ({
+      ...event(n, 'news', hoursAgo(hours)), kind: 'observation.changed', summary: 'News article',
+      detail: newsDetail([{ key: groupKey('news-feed', url)!, content: `Headline ${n}` }]),
+    });
+    await t.enqueue(article(1, 30));
+    await t.enqueue(article(2, 49));
+    await t.enqueue(event(3, 'calendar', hoursAgo(25)));
+    await t.tick();
+    const body = t.gateway.wakes[0]?.body ?? '';
+    expect(body).toContain('Headline 1');
+    expect(body).toContain(`observed ${hoursAgo(30)}`);
+    expect(body).not.toContain('Headline 2');
+    expect(body).not.toContain('Meeting 3 changed');
+    const outcomes = Object.fromEntries((await t.queue.explain({ limit: 10 })).map(row => [row.summary ?? row.kind, row.outcome]));
+    expect(Object.values(outcomes).filter(outcome => outcome === 'stale')).toHaveLength(2);
+  });
+
   it('wakes once for a due follow-up overnight without a quiet-hours hold', async () => {
     const t = setup({ start: '2026-11-16T01:00:00Z' });
     await t.enqueue({
