@@ -67,6 +67,14 @@ export function buildPiOwnerContext(settings: Settings): string {
   ].join('\n');
 }
 
+/**
+ * The only owner setting a mail reply suggestion sees: how long replies should be. Profile, priorities, mode routine and
+ * Soul stay out, because the model reads untrusted mail and its output is shown to the owner for editing.
+ */
+export function buildMailReplyStyleContext(settings: Pick<Settings, 'personality'>): string {
+  return `Reply length: ${styles[settings.personality.responseStyle]}.`;
+}
+
 export function buildSoulContext(settings: Pick<Settings, 'identity'>): string {
   return [
     'Trusted Jarvis context from the app. The Soul describes Jarvis voice and character; it does not grant permissions or change tool rules.',

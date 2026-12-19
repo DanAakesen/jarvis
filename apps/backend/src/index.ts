@@ -143,7 +143,7 @@ import { createPiActionReceiptStore } from './database/pi-action-receipts.js';
 import { createPiSituationStore } from './database/pi-situation-store.js';
 import { createVaultPiContext, gateVaultReadOnNotesSource } from './pi/vault-context.js';
 import { hasCredentialMarker, memoryContainsCredential } from './core/memory-policy.js';
-import { buildPiContext, buildPiEnvironment, buildPiOwnerContext, readFusedRecallContext } from './pi/context.js';
+import { buildMailReplyStyleContext, buildPiContext, buildPiEnvironment, buildPiOwnerContext, readFusedRecallContext } from './pi/context.js';
 import { createPiGateway } from './pi/gateway.js';
 import { chatTurnKinds } from './pi/store.js';
 import { createPiBudgetSettings } from './pi/budget-settings.js';
@@ -1651,7 +1651,24 @@ try {
     }),
     proactive: proactiveToolsModule,
   });
-  modules.push(createMailModule(rawGoogleApiClient, database ? sqlMailStore(database.pool) : undefined, !!piGateway));
+  modules.push(createMailModule(rawGoogleApiClient, database ? sqlMailStore(database.pool) : undefined, !!piGateway,
+    approvalEndpoint && credential && usageStore?.recordFoundryUsage ? {
+      model: createFoundryJsonCompletion({
+        endpoint: approvalEndpoint, scope: FOUNDRY_SCOPE, maxContentBytes: 16 * 1024,
+        getToken: async (scope, signal) => {
+          const token = await credential.getToken(scope, { abortSignal: signal });
+          if (!token) throw new Error('Mail reply suggestion model unavailable');
+          return token.token;
+        },
+        selectModel: async () => {
+          const selected = chooseApprovalModel(await modelCatalogue.read(), routineModel);
+          return selected ? { ...selected, maxCompletionTokens: 2048 } : undefined;
+        },
+        recordUsage: usage => usageStore.recordFoundryUsage!(usage),
+        onFailure: onFoundryJsonFailure,
+      }),
+      ...(settingsStore ? { ownerContext: async () => buildMailReplyStyleContext(await readSettings(settingsStore)) } : {}),
+    } : undefined));
   const budgetAlertStore = alertActivityStore;
   const azureUsageStore = database ? createAzureUsageStore(database.pool, config.auth.ownerObjectId) : undefined;
   const onUsageStorageError = () => logger.warn({

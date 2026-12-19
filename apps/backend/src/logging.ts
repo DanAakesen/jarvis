@@ -131,7 +131,7 @@ const events = new Set([
   'server.listening', 'server.stopping', 'server.stopped', 'server.failed',
   'database.ready', 'database.not_configured',
   'telemetry.stdout_only', 'telemetry.export_failed',
-  'mail.list',
+  'mail.list', 'mail.detail',
   'sandbox_heartbeat.decision', 'task_reconciliation.decision', 'voice.reflex_metrics',
   'voice.partials_unavailable', 'chat.latency', 'chat.agent_session', 'memory.embedding', 'vault.index', 'vault.write',
   'vault.title_backfill',
@@ -357,25 +357,32 @@ function safeBoardDuration(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 60_000;
 }
 
+const mailReasons = ['ok','cancelled','rate-limit','quota','throttled','insufficient-scope','api-disabled',
+  'forbidden','credentials-expired','unavailable','not-found','rejected','too-large','invalid-response','permission',
+  'account_changed','not_connected','missing','incomplete_content','invalid_sender','stale_cursor','conflict','too_large'];
+
+// Mail list and thread detail diagnostics: closed reason and source values, bounded counts, one boolean. Never an id, address or text.
+function safeMailFields(input: Record<string, unknown>, counts: readonly string[]) {
+  const fields: Record<string, unknown> = {};
+  if (typeof input.stage === 'string' && ['session','cooldown','profile','list','thread','draft','complete'].includes(input.stage)) {
+    fields.stage = input.stage;
+  }
+  if (typeof input.reason === 'string' && mailReasons.includes(input.reason)) fields.reason = input.reason;
+  if (typeof input.source === 'string' && ['hit','shared','miss'].includes(input.source)) fields.source = input.source;
+  if (typeof input.budget === 'boolean') fields.budget = input.budget;
+  for (const key of counts) {
+    const value = input[key];
+    const max = key.endsWith('Ms') ? 600_000 : key === 'units' ? 100_000 : key === 'calls' ? 1_000 : 200;
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= max) fields[key] = value;
+  }
+  return fields;
+}
+
 function safeFields(input: Record<string, unknown>, historical = false): Record<string, unknown> {
   if (input.msg === 'mail.list') {
-    const fields: Record<string, unknown> = {};
-    if (typeof input.stage === 'string' && ['session','cooldown','profile','list','thread','draft','complete'].includes(input.stage)) {
-      fields.stage = input.stage;
-    }
-    if (typeof input.reason === 'string' && ['ok','cancelled','rate-limit','quota','throttled','insufficient-scope','api-disabled',
-      'forbidden','credentials-expired','unavailable','not-found','rejected','too-large','invalid-response','permission',
-      'account_changed','not_connected','missing','incomplete_content','invalid_sender','stale_cursor','conflict','too_large'].includes(input.reason)) {
-      fields.reason = input.reason;
-    }
-    for (const key of ['durationMs','profileMs','listMs','rows','hydrated','reused','vanished']) {
-      const value = input[key];
-      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= (key.endsWith('Ms') ? 600_000 : 200)) {
-        fields[key] = value;
-      }
-    }
-    return fields;
+    return safeMailFields(input, ['durationMs','profileMs','listMs','rows','hydrated','reused','vanished','calls','units']);
   }
+  if (input.msg === 'mail.detail') return safeMailFields(input, ['durationMs','calls','units']);
   // Why Windows or Voice routing went the way it did (#2611): booleans, one closed source and a bounded count; never an id, text or tab.
   if (input.msg === 'windows.control_refused') {
     const fields: Record<string, unknown> = {};

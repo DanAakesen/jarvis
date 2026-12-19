@@ -2,20 +2,35 @@ import { z } from 'zod';
 import { mailIdSchema, type MailThread, type MailThreadsQuery, type MailLabel, type MailChanges,
   type MailActions, type MailActionResults } from '@jarvis/contracts';
 import { boundedMap, check, cursor, digest, fault, MiB, opaque, resume, type Mailbox } from './mail-session.js';
-import { envelope, gmailMessage, header, parts, readMessage, type RawMessage } from './mail-mime.js';
+import { envelope, gmailMessage, parts, readMessage, type RawMessage } from './mail-mime.js';
 
 export async function message(box: Mailbox, id: string) {
   const raw = gmailMessage.parse(await box.call('/messages/' + opaque(id) + '?format=full', { maxResponseBytes: 32 * MiB }));
   check(raw.id === id);
   return raw;
 }
-async function thread(box: Mailbox, id: string, full = false) {
-  const fields = full ? '' : '&fields=id,messages(id,threadId,historyId,labelIds,internalDate,snippet,payload(headers,mimeType,filename,parts))';
-  const result = await box.call('/threads/' + opaque(id) + '?format=full' + fields, { maxResponseBytes: 32 * MiB });
+// Everything a list row, a view test or an action precondition reads, without bodies or MIME parts: Gmail bills
+// threads.get 40 units for metadata and 120 for full (messages.get 20 and 60), whatever `fields` trims.
+const metadataHeaders = ['From','To','Cc','Reply-To','Subject','List-Unsubscribe','List-Id','Feedback-ID','X-Campaign','X-CampaignID',
+  'X-Mailgun-Sid','X-SG-EID','X-MC-User','Precedence','Auto-Submitted'];
+const summaryQuery = '?format=metadata&' + metadataHeaders.map(name => 'metadataHeaders=' + name).join('&') + '&fields=';
+const summaryFields = 'id,threadId,historyId,labelIds,internalDate,snippet,payload(mimeType,headers)';
+export async function summaryMessage(box: Mailbox, id: string) {
+  const raw = gmailMessage.parse(await box.call('/messages/' + opaque(id) + summaryQuery + summaryFields, { maxResponseBytes: 8 * MiB }));
+  check(raw.id === id);
+  return raw;
+}
+export async function readThread(box: Mailbox, id: string, mode: 'detail' | 'summary' = 'detail') {
+  const result = mode === 'detail'
+    ? await box.call('/threads/' + opaque(id) + '?format=full', { maxResponseBytes: 32 * MiB })
+    : await box.call('/threads/' + opaque(id) + summaryQuery + 'id,historyId,messages(' + summaryFields + ')', { maxResponseBytes: 8 * MiB });
   const entries = z.array(gmailMessage).min(1).parse(result.messages);
   check(result.id === id && entries.every(m => m.threadId === id));
-  return entries;
+  return { entries, history: typeof result.historyId === 'string' ? result.historyId : undefined };
 }
+const thread = async (box: Mailbox, id: string) => (await readThread(box,id,'summary')).entries;
+// A list row comes from format=metadata, which has no MIME tree. A multipart/mixed top level is how mail clients attach files.
+const attached = (m: RawMessage) => parts(m).files.length > 0 || (!m.payload.parts && /^multipart\/mixed\b/iu.test(m.payload.mimeType ?? ''));
 export function summarize(box: Mailbox, entries: RawMessage[], draftId?: string): MailThread {
   const last = entries.at(-1)!;
   const labels = [...new Set(entries.flatMap(m => m.labelIds))];
@@ -23,26 +38,23 @@ export function summarize(box: Mailbox, entries: RawMessage[], draftId?: string)
   return { messageId, threadId, at, subject, from, snippet: last.snippet, labelIds: labels,
     revision: digest(box.accountId, threadId, entries.map(m => [m.id, m.historyId, [...m.labelIds].sort()])),
     unread: labels.includes('UNREAD'), important: labels.includes('IMPORTANT'), starred: labels.includes('STARRED'),
-    hasAttachments: entries.some(m => parts(m).files.length > 0), count: entries.length, ...(draftId ? { draftId } : {}) };
+    hasAttachments: entries.some(attached), count: entries.length, ...(draftId ? { draftId } : {}) };
 }
-export async function detail(box: Mailbox, id: string, focus?: string) {
-  const entries = await thread(box, id, true);
+/** The thread detail and Gmail's history ID for the thread, which tells a later list when the detail is out of date. */
+export async function detailRead(box: Mailbox, id: string, focus?: string) {
+  const { entries, history } = await readThread(box, id);
   check(!focus || entries.some(m => m.id === focus),404,'missing');
-  return { thread: summarize(box, entries), messages: await boundedMap(entries, m => readMessage(box, m)) };
+  return { history, body: { thread: summarize(box, entries), messages: await boundedMap(entries, m => readMessage(box, m)) } };
 }
+export const detail = async (box: Mailbox, id: string, focus?: string) => (await detailRead(box, id, focus)).body;
 
-// Deliberately conservative, model-free views. Ignore drafts, bulk announcements and automated mail.
+// Deliberately conservative, model-free views. Waiting is decided from conversation direction alone.
+// Needs reply needs the message text too, so it lives in mail-needs-reply.ts.
 export function matchesView(box: Mailbox, entries: RawMessage[], folder: MailThreadsQuery['folder']) {
-  if (folder !== 'needs_reply' && folder !== 'waiting') return true;
+  if (folder !== 'waiting') return true;
   const last = entries.filter(m => !m.labelIds.includes('DRAFT')).at(-1);
   if (!last || last.labelIds.some(l => ['TRASH','SPAM','CATEGORY_PROMOTIONS','CATEGORY_SOCIAL','CATEGORY_FORUMS'].includes(l))) return false;
-  const mail = envelope(last, box);
-  if (folder === 'waiting') return last.labelIds.includes('SENT') && mail.to.some(a => a.email.toLowerCase() !== box.email);
-  return last.labelIds.includes('INBOX') && !last.labelIds.includes('SENT') && mail.from.email.toLowerCase() !== box.email &&
-    !/no[-_.]?reply|do[-_.]?not[-_.]?reply/iu.test(mail.from.email) && !header(last.payload,'list-unsubscribe') &&
-    !header(last.payload,'list-id') && !/bulk|list|junk/iu.test(header(last.payload,'precedence')) &&
-    ['','no'].includes(header(last.payload,'auto-submitted').toLowerCase()) &&
-    (last.labelIds.includes('IMPORTANT') || /[?？]/u.test(last.snippet + mail.subject) || entries.some(m => m.labelIds.includes('SENT')));
+  return last.labelIds.includes('SENT') && envelope(last, box).to.some(a => a.email.toLowerCase() !== box.email);
 }
 export async function changes(box: Mailbox, since: string): Promise<MailChanges> {
   const start = resume(box.accountId,since);
@@ -102,7 +114,7 @@ export async function actions(box: Mailbox, input: MailActions): Promise<MailAct
     let wrote = false;
     try {
       const { messageId, threadId } = target;
-      const entries = messageId ? [await message(box,messageId)] : await thread(box,threadId);
+      const entries = messageId ? [await summaryMessage(box,messageId)] : await thread(box,threadId);
       const current = messageId ? envelope(entries[0]!,box) : summarize(box, entries);
       check(current.threadId === threadId && current.revision === expectedRevision);
       check(!entries.some(m => m.labelIds.includes('DRAFT')),409,'draft_present');

@@ -21,7 +21,7 @@ function row(id: string, historyId?: string) {
       parts:[{mimeType:'multipart/related',parts:[{mimeType:'text/html',body:{size:42}},
         {mimeType:'application/pdf',filename:'private.pdf',body:{size:512}}]}]}}]};
 }
-async function fixture(count = 30) {
+async function fixture(count = 30, readGapMs = 0) {
   const calls: URL[] = [];
   const state = {
     email, token:'synthetic', historyId:'1000',
@@ -48,7 +48,7 @@ async function fixture(count = 30) {
   apps.push(app);
   app.decorate('ownerObjectId',owner);
   app.addHook('onRequest',async req => { req.principal = {objectId:owner} as never; });
-  app.register(createMailModule(google,undefined,false).registerRoutes);
+  app.register(createMailModule(google,undefined,false,undefined,{readGapMs}).registerRoutes);
   await app.ready();
   const page = (url = '/mail/threads', address = email) => app.inject({url,headers:{'x-jarvis-mail-account':account(address)}});
   return {app,google,calls,state,page,info};
@@ -70,8 +70,8 @@ it('measures repeated default pages including profile verification and listing',
   }
   expect(await measure()).toEqual({calls:32,elapsed:1000});
   expect(await measure()).toEqual({calls:2,elapsed:200});
-  expect(info).toHaveBeenLastCalledWith({stage:'complete',reason:'ok',rows:30,hydrated:0,reused:30,vanished:0,
-    durationMs:200,profileMs:100,listMs:100},'mail.list');
+  expect(info).toHaveBeenLastCalledWith({stage:'complete',reason:'ok',rows:30,hydrated:0,reused:30,vanished:0,shared:false,
+    durationMs:200,profileMs:100,listMs:100,calls:2,units:11,budget:false},'mail.list');
   state.rows[0]!.historyId = '401';
   expect(await measure()).toEqual({calls:3,elapsed:300});
 });
@@ -149,12 +149,103 @@ it('stops issuing row work on terminal error, aborts peers, and cools down only 
   expect(calls).toHaveLength(6);
   expect((await page('/mail/threads','other@example.org')).statusCode).toBe(409);
   expect(calls).toHaveLength(7);
+  // The pause belongs to the mailbox, not the token, so a fresh credential cannot start a retry storm.
   state.token = 'new-token';
-  expect((await page()).statusCode).toBe(200);
+  expect((await page()).statusCode).toBe(429);
+  expect(calls).toHaveLength(7);
   state.token = 'synthetic';
   vi.setSystemTime(Date.now()+19_000);
   expect((await page()).statusCode).toBe(200);
-  expect(calls).toHaveLength(71);
+  expect(calls).toHaveLength(39);
+});
+
+it('waits out the Retry-After Google sent, in the body, the header and for every list route',async () => {
+  const {state,calls,page} = await fixture(2);
+  vi.useFakeTimers({toFake:['Date']});
+  state.intercept = async path => path === '/threads' ? new Response(null,{status:429,headers:{'retry-after':'7'}}) : undefined;
+  const first = await page();
+  expect(first.statusCode).toBe(429);
+  expect(first.headers['retry-after']).toBe('7');
+  expect(first.json()).toEqual({error:'throttled',message:'throttled',retryAfterSeconds:7});
+  state.intercept = async () => undefined;
+  const paused = await page('/mail/home?filter=needs_reply');
+  expect(paused.statusCode).toBe(429);
+  expect(paused.headers['retry-after']).toBe('7');
+  expect(calls).toHaveLength(2);
+  vi.setSystemTime(Date.now()+7_000);
+  expect((await page()).statusCode).toBe(200);
+});
+
+it('lets one running page serve identical callers and stops upstream work when all of them leave',async () => {
+  const {google,state,calls} = await fixture(2);
+  const list = createMailList(google,owner,undefined,0);
+  const gate = Promise.withResolvers<void>();
+  let upstream: AbortSignal | undefined;
+  state.intercept = async (path,signal) => {
+    if (!path.startsWith('/threads/')) return undefined;
+    upstream = signal;
+    await gate.promise;
+    return undefined;
+  };
+  const report = vi.fn();
+  const read = (signal = new AbortController().signal) => list({folder:'inbox',limit:30},account(),signal,report);
+  const [one,two] = [read(),read()];
+  await vi.waitFor(() => expect(upstream).toBeDefined());
+  gate.resolve();
+  expect((await one).items).toHaveLength(2);
+  expect((await two).items).toHaveLength(2);
+  // One profile, one listing and two thread reads for both callers.
+  expect(calls).toHaveLength(4);
+  expect(report).toHaveBeenCalledWith(expect.objectContaining({shared:true}));
+
+  calls.length = 0;
+  upstream = undefined;
+  const hold = Promise.withResolvers<void>();
+  state.rows[0]!.historyId = '90';
+  state.rows[1]!.historyId = '91';
+  state.intercept = async (path,signal) => {
+    if (!path.startsWith('/threads/')) return undefined;
+    upstream = signal;
+    await Promise.race([hold.promise,new Promise((_,reject) => signal.addEventListener('abort',() => reject(signal.reason),{once:true}))]);
+    return undefined;
+  };
+  const [a,b] = [new AbortController(),new AbortController()];
+  const pending = [read(a.signal),read(b.signal)].map(p => p.catch(() => 'cancelled'));
+  await vi.waitFor(() => expect(upstream).toBeDefined());
+  a.abort();
+  expect(upstream!.aborted).toBe(false);
+  b.abort();
+  expect(await Promise.all(pending)).toEqual(['cancelled','cancelled']);
+  await vi.waitFor(() => expect(upstream!.aborted).toBe(true));
+});
+
+it('starts a fresh page for the next identical request while the abandoned run is still unwinding upstream',async () => {
+  const {google,state,calls} = await fixture(2);
+  const list = createMailList(google,owner,undefined,0);
+  const slow = Promise.withResolvers<void>();
+  let held = 0;
+  // Upstream ignores the abort until released, like a request that is slow to notice cancellation.
+  state.intercept = async path => {
+    if (!path.startsWith('/threads/') || held++ > 1) return undefined;
+    await slow.promise;
+    return new Response(null,{status:503});
+  };
+  const report = vi.fn();
+  const read = (signal: AbortSignal) => list({folder:'inbox',limit:30},account(),signal,report);
+  const leaving = new AbortController();
+  const abandoned = read(leaving.signal).catch(() => 'cancelled');
+  await vi.waitFor(() => expect(held).toBe(2));
+  leaving.abort();
+  expect(await abandoned).toBe('cancelled');
+  const next = await read(new AbortController().signal);
+  expect(next.items).toHaveLength(2);
+  expect(report).toHaveBeenLastCalledWith(expect.objectContaining({shared:false,reason:'ok'}));
+  // Two profile and listing calls plus the abandoned and the fresh thread reads.
+  expect(calls.filter(url => url.pathname.endsWith('/profile'))).toHaveLength(2);
+  slow.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  // The old run's unwinding does not disturb a request that starts afterwards.
+  expect((await read(new AbortController().signal)).items).toHaveLength(2);
 });
 
 it('backs off on profile 429 and keeps status and unrelated detail reads independent',async () => {
@@ -166,8 +257,12 @@ it('backs off on profile 429 and keeps status and unrelated detail reads indepen
   expect(info).toHaveBeenCalledWith(expect.objectContaining({stage:'profile',reason:'throttled'}),'mail.list');
   expect(info).toHaveBeenCalledWith(expect.objectContaining({stage:'cooldown',reason:'throttled'}),'mail.list');
   expect((await app.inject('/mail/status')).json().state).toBe('unavailable');
+  // The reader honours the pause too, without calling Gmail.
   state.intercept = async path => path === '/threads/t0' ? new Response(null,{status:404}) : undefined;
-  expect((await app.inject({url:'/mail/threads/t0',headers})).statusCode).toBe(404);
+  const reader = await app.inject({url:'/mail/threads/t0',headers});
+  expect(reader.statusCode).toBe(429);
+  expect(Number(reader.headers['retry-after'])).toBeGreaterThan(0);
+  expect(calls).toHaveLength(2);
 });
 
 it('validates every account, listing, revision and expiry before reuse, including filtered views',async () => {
@@ -198,34 +293,33 @@ it('validates every account, listing, revision and expiry before reuse, includin
     expect((await page()).statusCode).toBe(200);
     expect(calls.splice(0)).toHaveLength(4);
   }
-  vi.setSystemTime(Date.now()+60_000);
+  vi.setSystemTime(Date.now()+600_000);
   expect((await page()).statusCode).toBe(200);
   expect(calls).toHaveLength(5);
 });
 
-it('keeps caller cancellation independent, including concurrent reads of identical pages',async () => {
+it('keeps caller cancellation independent while identical callers share one page',async () => {
   const {google,state,calls} = await fixture(1);
-  const list = createMailList(google,owner);
+  const list = createMailList(google,owner,undefined,0);
   const first = new AbortController(), second = new AbortController();
-  const bothStarted = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
   const complete = Promise.withResolvers<void>();
-  let started = 0;
   state.intercept = async (path,signal) => {
     if (!path.startsWith('/threads/')) return undefined;
-    if (++started === 2) bothStarted.resolve();
+    started.resolve();
     await Promise.race([complete.promise,new Promise((_,reject) => signal.addEventListener('abort',() => reject(signal.reason),{once:true}))]);
     return undefined;
   };
   const report = vi.fn();
   const read = (signal:AbortSignal) => list({folder:'inbox',limit:30},account(),signal,report);
   const cancelled = read(first.signal), survivor = read(second.signal);
-  await bothStarted.promise;
+  await started.promise;
   first.abort();
   await expect(cancelled).rejects.toThrow();
-  expect(report).toHaveBeenCalledWith(expect.objectContaining({stage:'thread',reason:'cancelled'}));
+  expect(report).toHaveBeenCalledWith(expect.objectContaining({reason:'cancelled'}));
   complete.resolve();
   expect((await survivor).items).toHaveLength(1);
-  expect(calls.splice(0)).toHaveLength(6);
+  expect(calls.splice(0)).toHaveLength(3);
   expect((await read(second.signal)).items).toHaveLength(1);
   expect(calls).toHaveLength(2);
 });
@@ -244,11 +338,80 @@ it('cannot use a cached summary to authorize a stale action',async () => {
 it('expires an idle page with one cleanup timer and releases the timer',async () => {
   const {google} = await fixture();
   vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']});
-  const list = createMailList(google,owner);
+  const list = createMailList(google,owner,undefined,0);
   await list({folder:'inbox',limit:30},account(),new AbortController().signal,() => {});
   expect(vi.getTimerCount()).toBe(1);
-  await vi.advanceTimersByTimeAsync(60_000);
+  await vi.advanceTimersByTimeAsync(600_000);
   expect(vi.getTimerCount()).toBe(0);
+});
+
+it('spaces thread reads across the mailbox so a cold page cannot burst through the Gmail quota',async () => {
+  const {state,calls,page} = await fixture(10,50);
+  vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']});
+  const starts: number[] = [];
+  state.intercept = async path => { if (path.startsWith('/threads/')) starts.push(Date.now()); return undefined; };
+  const result = page();
+  await vi.advanceTimersByTimeAsync(2000);
+  expect((await result).statusCode).toBe(200);
+  expect(calls).toHaveLength(12);
+  expect(starts).toHaveLength(10);
+  expect(starts.slice(1).every((at,i) => at - starts[i]! >= 50)).toBe(true);
+});
+
+it('does not keep a Needs reply decision made without the send-as aliases',async () => {
+  const {state,page} = await fixture(1);
+  const alias = 'dan.alias@firma.example';
+  const thread = {id:'t0',historyId:'2',messages:[{id:'mt0',threadId:'t0',historyId:'2',internalDate:'1000',snippet:'',labelIds:['INBOX'],
+    payload:{mimeType:'text/plain',body:{data:Buffer.from('Can you send me the signed contract before Friday?').toString('base64url'),size:50},
+      headers:[{name:'From',value:alias},{name:'To',value:email},{name:'Subject',value:'Contract'}]}}]};
+  let aliases: Response | undefined = new Response(null,{status:500});
+  state.rows[0]!.historyId = '2';
+  state.intercept = async path => {
+    if (path === '/threads/t0') return Response.json(thread);
+    if (path === '/messages/mt0') return Response.json(thread.messages[0]);
+    if (path === '/settings/sendAs') {
+      const answer = aliases;
+      aliases = undefined;
+      return answer ?? Response.json({sendAs:[{sendAsEmail:email,isPrimary:true},{sendAsEmail:alias,verificationStatus:'accepted'}]});
+    }
+    return undefined;
+  };
+  const ids = async () => mailPageSchema.parse((await page('/mail/threads?folder=needs_reply')).json()).items.map(item => item.threadId);
+  // The alias is unknown while the lookup fails, so the thread shows. That answer must not outlive the request.
+  expect(await ids()).toEqual(['t0']);
+  expect(await ids()).toEqual([]);
+});
+
+it('lists only threads whose latest incoming mail personally asks the owner, in English and Danish, for Mail and Home alike',async () => {
+  const {state,calls,page} = await fixture(7);
+  const text = (data: string) => ({mimeType:'text/plain',body:{data:Buffer.from(data).toString('base64url'),size:data.length}});
+  const mail = (id: string,from: string,subject: string,body: string,labels = ['INBOX'],to = email) => ({id:'m' + id,threadId:id.slice(0,2),historyId:'1',
+    internalDate:'1000',snippet:'',labelIds:labels,payload:{...text(body),headers:[{name:'From',value:from},{name:'To',value:to},{name:'Subject',value:subject}]}});
+  const threads: Record<string,ReturnType<typeof mail>[]> = {
+    t0:[mail('t0','Maria <maria@firma.example>','Contract','Hi Dan,\nCan you send me the signed contract before Friday?')],
+    t1:[mail('t1','Kasper <kasper@firma.example>','Tilbud','Hej Dan,\nHvad synes du om tilbuddet?')],
+    t2:[mail('t2','Shop <orders@shop.example>','Your receipt','Thanks for your order. Order number 44. Questions? Reply to this email.')],
+    t3:[mail('t3','News <news@paper.example>','Weekly','Can you believe these prices? Unsubscribe here.')],
+    t4:[mail('t4','Maria <maria@firma.example>','Plan','Can you send the plan?'),mail('t4b',email,'Re: Plan','Sent.',['SENT'],'maria@firma.example')],
+    t5:[mail('t5','Maria <maria@firma.example>','Re: Plan','Thanks!\n\nOn Mon, Dan wrote:\n> Can you send the plan?')],
+    t6:[mail('t6','Maria <maria@firma.example>','Note','Dinner?')],
+  };
+  state.intercept = async path => {
+    const id = /^\/threads\/(t\d)$/u.exec(path)?.[1];
+    if (id) return Response.json({id,historyId:'2',messages:threads[id]});
+    const single = /^\/messages\/m(t\d)(b?)$/u.exec(path);
+    if (single) return Response.json(threads[single[1]!]!.find(m => m.id === 'm' + single[1] + single[2]) ?? threads[single[1]!]![0]);
+    if (path === '/settings/sendAs') return Response.json({sendAs:[{sendAsEmail:email,isPrimary:true}]});
+    return undefined;
+  };
+  for (const url of ['/mail/threads?folder=needs_reply','/mail/home?filter=needs_reply']) {
+    const result = await page(url);
+    expect([url,result.statusCode,result.statusCode === 200 ? '' : result.body]).toEqual([url,200,'']);
+    expect(mailPageSchema.parse(result.json()).items.map(item => item.threadId)).toEqual(['t0','t1']);
+  }
+  const query = calls.map(url => url.searchParams.get('q')).find(Boolean)!;
+  expect(query).toContain('-category:promotions');
+  expect(calls.some(url => url.pathname.includes('/modify'))).toBe(false);
 });
 
 it('stops starting detail reads when a thread disappears even without history IDs',async () => {
@@ -293,7 +456,7 @@ it('reconciles one vanished row against a fresh listing and never masks persiste
   expect(calls).toHaveLength(2);
 });
 
-it('requests nested attachment metadata without body bytes on threads and drafts',async () => {
+it('requests metadata-format reads without MIME parts or bodies on threads and drafts',async () => {
   const {state,calls,page} = await fixture(1);
   expect((await page()).json().items[0].hasAttachments).toBe(true);
   state.intercept = async path => {
@@ -303,23 +466,28 @@ it('requests nested attachment metadata without body bytes on threads and drafts
   };
   expect((await page('/mail/threads?folder=drafts')).json().items[0]).toMatchObject({draftId:'d',hasAttachments:true});
   for (const index of [2,5]) {
+    expect(calls[index]!.searchParams.get('format')).toBe('metadata');
     const fields = calls[index]!.searchParams.get('fields')!;
-    expect(fields).toContain('body(size),parts(mimeType,filename,headers,body(size),parts(');
-    expect(fields).not.toMatch(/data|attachmentId|\bparts(?!\()|\bbody(?!\(size\))/u);
+    expect(fields).toContain('payload(mimeType,headers)');
+    expect(fields).not.toMatch(/data|attachmentId|\bparts\b|\bbody\b/u);
+    expect(calls[index]!.searchParams.getAll('metadataHeaders')).toContain('Subject');
   }
 });
 
-it('detects disposition-only attachments, excludes ordinary text, and refuses truncated trees',async () => {
+it('estimates list attachments from the top-level type of a metadata row and keeps ordinary mail clean',async () => {
   const {state,page} = await fixture(1);
-  let part:unknown = {mimeType:'text/plain',body:{size:2}};
+  let type = 'text/plain';
   state.intercept = async path => {
     if (path !== '/threads/t0') return undefined;
     const result = row('t0');
-    return Response.json({...result,messages:[{...result.messages[0],payload:{...result.messages[0]!.payload,parts:[part]}}]});
+    const message = result.messages[0]!;
+    return Response.json({...result,messages:[{...message,payload:{mimeType:type,headers:message.payload.headers}}]});
   };
   expect((await page()).json().items[0].hasAttachments).toBe(false);
-  part = {mimeType:'text/plain',headers:[{name:'Content-Disposition',value:'attachment'}],body:{size:0}};
+  type = 'multipart/alternative';
+  state.rows[0]!.historyId = '2';
+  expect((await page()).json().items[0].hasAttachments).toBe(false);
+  type = 'multipart/mixed';
+  state.rows[0]!.historyId = '3';
   expect((await page()).json().items[0].hasAttachments).toBe(true);
-  for (let i=0;i<32;i++) part = {mimeType:'multipart/mixed',parts:[part]};
-  expect((await page()).statusCode).toBe(413);
 });
