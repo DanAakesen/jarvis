@@ -1639,15 +1639,30 @@ function registerVoiceRoute(
       };
       if (optedIn) return receipt('unavailable');
       const rawText = event.text;
+      const awaitingReceipt = typedTurns.get(clientMessageId)?.messageId === undefined && typedTurns.has(clientMessageId);
       if (
         typeof rawText !== 'string' || rawText.length > voiceInputTextMaxChars || /\p{Surrogate}/u.test(rawText) ||
         !rawText.trim() || !Object.keys(event).every(key => TYPED_EVENT_KEYS.has(key))
-      ) return receipt('invalid');
+      ) {
+        if (awaitingReceipt) {
+          closeSession(1008, 'Invalid voice event');
+          return;
+        }
+        return receipt('invalid');
+      }
       const text = rawText.trim();
       const hash = createHash('sha256').update(text).digest('hex');
       const known = typedTurns.get(clientMessageId);
       if (known) {
-        if (known.hash !== hash) return receipt('conflict');
+        if (known.hash !== hash) {
+          // While the first turn is still being saved its receipt is pending for this id; a rejection under the
+          // same id could be taken for that receipt, so the outcome is left unknown by closing the call.
+          if (known.messageId === undefined) {
+            closeSession(1008, 'Invalid voice event');
+            return;
+          }
+          return receipt('conflict');
+        }
         // A duplicate of a turn still being saved is dropped: the original receipt follows.
         if (known.messageId !== undefined) {
           sendClient({

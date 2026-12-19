@@ -3162,6 +3162,30 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
     expect(receipts(relay)).toEqual([]);
   });
 
+  it('leaves the outcome unknown instead of rejecting when an id still waiting for its receipt is reused', async () => {
+    const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>(resolve => { releaseSave = resolve; });
+    const base = storeFor('749', writes);
+    const store = { ...base, addMessage: async (input: Parameters<ConversationStore['addMessage']>[0]) => {
+      await saveGate;
+      return base.addMessage(input);
+    } } as unknown as ConversationStore;
+    const relay = await startRelay(store, { async *stream() { yield 'unused'; } }, undefined, { headers: windowsHeaders });
+    const id = inputTextId();
+    sendTyped(relay, id, 'First wording');
+    await until(() => typedItems(relay).length === 1, 'forwarded to Realtime');
+    const closed = new Promise<number>(resolve => relay.browser.once('close', code => resolve(code)));
+    sendTyped(relay, id, 'Different wording');
+    await new Promise(resolve => setTimeout(resolve, 150)); // the close waits for the save, so nothing signals the second event
+    releaseSave();
+    expect(await closed).toBe(1008);
+    await until(() => writes.some(w => w.role === 'dan'), 'saved once');
+    expect(writes.filter(w => w.role === 'dan').map(w => w.text)).toEqual(['First wording']);
+    expect(typedItems(relay)).toHaveLength(1);
+    expect(receipts(relay).every(r => r.status === 'accepted')).toBe(true);
+  });
+
   it('settles an interrupted typed turn once and allows the next typed turn', async () => {
     const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
     const relay = await startRelay(storeFor('748', writes), { async *stream() { yield 'unused'; } }, undefined, {
