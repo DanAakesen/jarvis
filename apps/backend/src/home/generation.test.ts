@@ -289,3 +289,135 @@ it('serves status and settings on the strict routes without a model call', async
     expect((await app.inject({ method: 'POST', url: '/home/briefing/refresh', headers, payload: { force: true } })).statusCode).toBe(400);
   } finally { await app.close(); }
 });
+
+const emptyReply = () => ({ text: JSON.stringify({ items: [] }), dispatched: true,
+  usage: { inputTokens: 5000, outputTokens: 500, costDkk: 0.02 } }) as Awaited<ReturnType<HomeModel['complete']>>;
+
+async function refreshWith(f: Awaited<ReturnType<typeof fixture>>, calls: number) {
+  expect((await f.briefing.refresh(signal)).outcome).toBe('queued');
+  await vi.waitFor(() => expect(f.model.complete).toHaveBeenCalledTimes(calls));
+  await vi.waitFor(async () => expect(await f.briefing.inspect(signal)).toMatchObject({ queued: false }));
+}
+
+it('keeps a still-valid briefing through an empty assessment, advancing only generatedAt and never moving backwards', async () => {
+  const f = await fixture();
+  const generator = f.generator();
+  await generator.tick();
+  const before = await f.briefing.read(signal);
+  f.advance(20 * minute);
+  f.model.complete.mockImplementation(async () => emptyReply());
+  await refreshWith(f, 2);
+  const after = await f.briefing.read(signal);
+  expect(after.items).toEqual(before.items);
+  expect(Date.parse(after.generatedAt!)).toBeGreaterThan(Date.parse(before.generatedAt!));
+  expect(await generator.status(signal)).toMatchObject({ assessment: 'ready', run: 'idle', generatedAt: after.generatedAt });
+
+  // A replica whose clock lags still moves generatedAt strictly forward.
+  f.advance(20 * minute);
+  f.model.complete.mockImplementationOnce(async () => {
+    f.set('2026-12-19T05:40:00Z');
+    return emptyReply();
+  });
+  await refreshWith(f, 3);
+  const skewed = await f.briefing.read(signal);
+  expect(Date.parse(skewed.generatedAt!)).toBeGreaterThan(Date.parse(after.generatedAt!));
+  expect(skewed.items).toEqual(before.items);
+
+  // A failure or a skip leaves generatedAt alone.
+  f.set('2026-12-19T07:00:00Z');
+  f.model.complete.mockResolvedValue({ dispatched: true });
+  await refreshWith(f, 4);
+  expect((await f.briefing.read(signal)).generatedAt).toBe(skewed.generatedAt);
+  expect(await generator.status(signal)).toMatchObject({ assessment: 'ready', run: 'failed' });
+  expect((await f.briefing.read(signal)).items).toEqual(before.items);
+});
+
+it('publishes an empty assessment when nothing valid remains and respects a dismissal or revocation made mid-run', async () => {
+  const f = await fixture();
+  const generator = f.generator();
+  await generator.tick();
+  f.advance(20 * minute);
+  const [item] = (await f.briefing.read(signal)).items;
+  f.model.complete.mockImplementationOnce(async () => {
+    await f.briefing.feedback(item!.id, { expectedRevision: item!.revision, action: 'dismiss' }, signal);
+    return emptyReply();
+  });
+  await refreshWith(f, 2);
+  expect((await f.briefing.read(signal)).items).toEqual([]);
+  expect(await generator.status(signal)).toMatchObject({ assessment: 'empty', run: 'idle' });
+
+  const g = await fixture();
+  const second = g.generator();
+  await second.tick();
+  g.advance(20 * minute);
+  g.model.complete.mockImplementationOnce(async () => {
+    await g.proactive.settings.patch({ sources: { mail: false } });
+    return emptyReply();
+  });
+  await refreshWith(g, 2);
+  await g.proactive.settings.patch({ sources: { mail: true } });
+  expect((await g.briefing.read(signal)).items).toEqual([]);
+});
+
+it('plans one bounded assessment before the last valid item lapses and keeps serving it when budget refuses', async () => {
+  const f = await fixture();
+  const generator = f.generator();
+  await generator.tick();
+  const [item] = (await f.briefing.read(signal)).items;
+  f.set('2026-12-19T10:50:00Z');
+  expect((await generator.tick()).result).toBe('skipped');
+
+  const current = (await f.backend.peek('2026-12', signal)).settings.revision;
+  await f.backend.patchSettings(current, 0, signal);
+  f.set('2026-12-19T11:05:00Z');
+  expect(await generator.tick()).toEqual({ result: 'refused', reason: 'disabled' });
+  expect((await f.briefing.read(signal)).items).toEqual([item]);
+  expect(await generator.status(signal)).toMatchObject({ assessment: 'ready', run: 'budget' });
+  expect(f.model.complete).toHaveBeenCalledTimes(1);
+
+  await f.backend.patchSettings((await f.backend.peek('2026-12', signal)).settings.revision, null, signal);
+  f.advance(11 * minute);
+  expect(await generator.tick()).toMatchObject({ result: 'published', trigger: 'scheduled' });
+  expect(f.model.complete).toHaveBeenCalledTimes(2);
+  f.advance(minute);
+  expect((await generator.tick()).result).toBe('skipped');
+  expect(f.model.complete).toHaveBeenCalledTimes(2);
+});
+
+it('orders run states: pause over budget, a running run over its own reservation, unserviceable requests as unavailable', async () => {
+  const f = await fixture();
+  const generator = f.generator();
+  let release!: () => void;
+  f.model.complete.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve(f.reply()); }));
+  await f.backend.patchSettings((await f.backend.peek('2026-12', signal)).settings.revision, 0.05, signal);
+  const running = generator.tick();
+  await vi.waitFor(() => expect(f.model.complete).toHaveBeenCalledTimes(1));
+  // The ceiling equals the worst case, so the run's own reservation leaves no room, yet it is running.
+  expect(await generator.status(signal)).toMatchObject({ run: 'running', reservedDkk: 0.05 });
+  await f.proactive.settings.patch({ paused: true });
+  expect(await generator.status(signal)).toMatchObject({ run: 'paused' });
+  release();
+  expect(await running).toMatchObject({ result: 'superseded' });
+  expect((await f.briefing.read(signal)).items).toEqual([]);
+  expect(await f.home()).toBeCloseTo(0.02, 4);
+  await f.proactive.settings.patch({ paused: false });
+  expect((await f.briefing.inspect(signal)).generatedAt).toBeNull();
+
+  const g = await fixture();
+  const idle = g.generator();
+  g.advance(minute);
+  await g.proactive.sources.upsert({ id: 'mail', label: 'Mail', enabled: true, state: 'stale', reason: 'source_stale',
+    observedAt: '2026-12-19T05:30:00Z' });
+  expect((await g.briefing.refresh(signal)).outcome).toBe('queued');
+  expect(await idle.status(signal)).toMatchObject({ run: 'unavailable', assessment: 'never' });
+  expect(g.model.complete).not.toHaveBeenCalled();
+
+  const h = await fixture();
+  const reader = h.generator();
+  await reader.tick();
+  expect(await reader.status(signal)).toMatchObject({ run: 'idle', assessment: 'ready' });
+  const read = vi.spyOn(h.store, 'read').mockRejectedValue(new Error('sql down'));
+  expect(await reader.status(signal)).toMatchObject({ run: 'unavailable', assessment: 'ready', spentDkk: null });
+  read.mockRestore();
+  expect(await reader.status(signal)).toMatchObject({ run: 'idle', spentDkk: 0.02 });
+});

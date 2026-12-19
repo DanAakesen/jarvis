@@ -355,5 +355,6 @@ it('uses Copenhagen windows across summer time and checks budget, pause, cooldow
   const late = (await prepare())!;
   expect(late.stage({ items: [] })).toBe(true);
   await late.publish(signal);
-  expect((await service.read(signal)).items).toEqual([]);
+  // An empty assessment keeps the item that is still valid.
+  expect((await service.read(signal)).items).toHaveLength(1);
 });

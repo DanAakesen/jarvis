@@ -290,6 +290,7 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
   let faultUntil = 0;
   let lastLogged = '';
   let last: HomeTickResult | undefined;
+  let lastStatus: HomeBriefingStatus | undefined;
 
   const note = (fields: Record<string, unknown>, level: 'info' | 'warn' = 'info') => {
     const key = JSON.stringify(fields);
@@ -414,8 +415,11 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
       ({ ...base, run, retryAfterSeconds });
     if (inspection.blocked) return status(inspection.blocked);
     const atMs = at.getTime();
+    // Pause outranks everything, including a run that was already admitted: its result will not be published.
+    if (ledger.paused) return status('paused');
+    // An admitted run is running even when its own reservation is what exhausts the budget.
     if (state.runId && state.leaseUntil !== null && state.leaseUntil > atMs) return status('running');
-    if (modelMissing && inspection.queued) return status('unavailable');
+    if (inspection.waiting || (modelMissing && inspection.queued)) return status('unavailable');
     const refusal = admit({ run: state, settings, ledger, at, manual: inspection.queued, worstCaseDkk: lastWorstCase });
     if (refusal?.reason === 'paused') return status('paused');
     if (refusal?.reason === 'backoff') {
@@ -448,8 +452,16 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
     },
     async status(signal: AbortSignal): Promise<HomeBriefingStatus> {
       const at = now();
-      const [inspection, peek] = await Promise.all([briefing.inspect(signal), store.peek(monthKey(at), signal)]);
-      return describe(inspection, peek, at);
+      try {
+        const [inspection, peek] = await Promise.all([briefing.inspect(signal), store.peek(monthKey(at), signal)]);
+        const described = describe(inspection, peek, at);
+        lastStatus = described;
+        return described;
+      } catch (error) {
+        // State could not be read: say so with what was last known on this replica, never a guess of "never".
+        if (!lastStatus) throw error;
+        return { ...lastStatus, run: 'unavailable', retryAfterSeconds: null, monthlyCeilingDkk: null, spentDkk: null, reservedDkk: null };
+      }
     },
     async patchSettings(expectedRevision: string, monthlyCeilingDkk: number | null, signal: AbortSignal) {
       const result = await store.patchSettings(expectedRevision, monthlyCeilingDkk, signal);

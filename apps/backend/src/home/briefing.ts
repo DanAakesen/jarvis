@@ -126,8 +126,12 @@ export type BriefingInspection = {
   blocked?: 'paused' | 'unavailable';
   generatedAt: string | null;
   queued: boolean;
+  /** A request is pending but no source is fresh, so nothing can serve it yet. */
+  waiting: boolean;
 };
 const maxPromptChars = 16_000;
+// How long before the last valid item lapses a replacement is planned.
+const expiryLead = 30 * 60_000;
 
 const oppositeScope = (settings: ProactiveSettings) =>
   settings.suggestionScope === 'all' ? undefined : settings.suggestionScope === 'personal' ? 'work' : 'personal';
@@ -213,7 +217,7 @@ export function createHomeBriefing(options: Options) {
     const current = homeBriefingSchema.parse({
       state: entries.length ? 'ready' : 'empty', generatedAt: state.generatedAt, items: entries.map(e => e.item),
     });
-    return { current, state, entries, settings, valid, save: (next: Document) => {
+    return { current, state, entries, settings, valid, view, save: (next: Document) => {
       signal.throwIfAborted();
       return store.save(row?.revision ?? null, next, signal);
     } };
@@ -315,7 +319,8 @@ export function createHomeBriefing(options: Options) {
           });
           if (publicationSignal.aborted) return 'skipped';
           if (!latest || latest.state.assessmentId !== state.assessmentId || !staged.every(latest.valid)) return 'superseded';
-          const entries = staged.map(entry => {
+          // An empty assessment keeps whatever is still valid at this moment, at its original expiry and with its feedback.
+          const entries = !staged.length ? latest.entries : staged.map(entry => {
             const prior = latest.entries.find(e => identity(e) === identity(entry));
             if (!prior) return entry;
             const same = prior.item.headline === entry.item.headline && prior.item.body === entry.item.body &&
@@ -326,7 +331,10 @@ export function createHomeBriefing(options: Options) {
           try {
             const kept: Document = { ...latest.state };
             delete kept.closed;
-            if (await latest.save({ ...kept, entries, assessmentId, generatedAt: now().toISOString(), basis,
+            // Accepted assessments move generatedAt strictly forward, even across replicas with skewed clocks.
+            const previousAt = latest.state.generatedAt ? Date.parse(latest.state.generatedAt) : 0;
+            const generatedAt = new Date(Math.max(now().getTime(), previousAt + 1)).toISOString();
+            if (await latest.save({ ...kept, entries, assessmentId, generatedAt, basis,
               pending: latest.state.pending && latest.state.requestedAt !== state.requestedAt })) return 'published';
           } catch (error) {
             // Cancellation or a lost acknowledgement may race a committed CAS. Never retry an ambiguous write.
@@ -358,11 +366,14 @@ export function createHomeBriefing(options: Options) {
     const manual = state.pending && atMs - state.requestedAt < maxAge;
     const due = localTimeLabel(at) >= '06:00' && (!previous || windowKey(previous) !== windowKey(at));
     const changed = state.basis !== basis;
+    const latestExpiry = Math.max(0, ...snap.entries.map(e => Date.parse(e.item.expiresAt)));
     const trigger: BriefingTrigger | undefined = manual ? 'manual'
       : !previous ? 'never'
       : due && (changed || (!snap.entries.length && state.entries.length)) ? 'scheduled'
       // Everything published has expired or gone stale: renew it within the hour rather than at the next morning window.
       : !snap.entries.length && state.entries.length && atMs - previous.getTime() >= 60 * minute ? 'scheduled'
+      // Assess once, before the last valid item lapses. An accepted assessment moves generatedAt past the window, so this cannot repeat.
+      : snap.entries.length && latestExpiry - atMs <= expiryLead && previous.getTime() < latestExpiry - expiryLead ? 'scheduled'
       : state.basis !== undefined && changed && atMs - previous.getTime() >= 15 * minute ? 'material'
       : undefined;
     if (!trigger) return { kind: 'skip', reason: 'idle' };
@@ -398,11 +409,15 @@ export function createHomeBriefing(options: Options) {
     const snap = blocked ? undefined : await snapshot(signal);
     const live = snap ? snap.entries.length : (state?.entries.filter(e => Date.parse(e.item.expiresAt) > at).length ?? 0);
     const assessment = !state || state.generatedAt === null ? 'never' as const
+      : live ? 'ready' as const
       : !state.entries.length ? (state.closed ? 'dismissed' as const : 'empty' as const)
-      : live ? 'ready' as const : 'expired' as const;
+      : 'expired' as const;
+    const pending = !!state && state.pending && at - state.requestedAt < maxAge;
+    // A request only counts as queued while a run could still serve it; without fresh sources it waits unserved.
+    const fresh = !!snap && snap.view.freshSources.length > 0;
     return {
       assessment, ...(blocked ? { blocked } : {}), generatedAt: state?.generatedAt ?? null,
-      queued: !!state && state.pending && at - state.requestedAt < maxAge,
+      queued: pending && (blocked ? true : fresh), waiting: pending && !blocked && !fresh,
     };
   }
   // A failed manual request must not linger as pending, which would look like a retry loop.
