@@ -121,7 +121,7 @@ describe('the trusted PI owner context', () => {
     expect(context).toContain('keep CarPlay replies extra brief and driving-safe');
     expect(context).toContain('existing p0.md priority as an existing priority rather than a live finding');
     expect(context).toContain('never recite independent credentials (tokens, passwords, passcodes, API keys, OTP or verification codes) aloud');
-    expect(context).toContain('are never a greeting topic');
+    expect(context).toContain('are never a greeting topic: do not mention, paraphrase or hint at them, their editing guidance or their decisions when he only greets');
     expect(context).not.toContain('standing p0.md priorities (no fixed category order)');
   });
 });

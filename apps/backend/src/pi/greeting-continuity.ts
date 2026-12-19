@@ -717,12 +717,11 @@ export function selectBriefingItems(input: {
       .filter((ref): ref is PiSituationRef => Boolean(ref))
       .map((ref) => ({ identity: ref.identity, materialHash: ref.materialHash ?? null }))
   );
-  // A projection of Dan's own notes (a watch or working fact drawn from p0.md or another note) restates what he wrote.
-  // It is standing context, not a development, so it never opens a greeting, whatever it says.
-  const isNoteProjection = (refIds: readonly string[], refsById: ReadonlyMap<string, PiSituationRef>): boolean => {
-    const refs = refIds.map((refId) => refsById.get(refId)).filter((ref): ref is PiSituationRef => Boolean(ref));
-    return refs.length > 0 && refs.every((ref) => ref.source === 'notes');
-  };
+  // Dan's own notes (a watch or working fact drawn from p0.md or another note) are standing context, not a development.
+  // Free text over refs cannot say which words came from Notes, so any Notes ref among them keeps the item out of every
+  // unsolicited greeting, whatever it says; separate items over live refs only are unaffected.
+  const touchesNotes = (refIds: readonly string[], refsById: ReadonlyMap<string, PiSituationRef>): boolean =>
+    refIds.some((refId) => refsById.get(refId)?.source === 'notes');
   if (view && state) {
     const disabledSet = new Set(view.disabledSources);
     const allowedFreshSet = new Set(view.freshSources.filter((source) => !disabledSet.has(source)));
@@ -731,7 +730,7 @@ export function selectBriefingItems(input: {
     for (const followUp of state.followUps) {
       if (!followUp.text.trim()) continue;
       if (followUp.refIds.length > 0) {
-        if (isNoteProjection(followUp.refIds, refsById)) continue;
+        if (touchesNotes(followUp.refIds, refsById)) continue;
         const refCheck = inspectRefs(followUp.refIds, refsById, allowedFreshSet, disabledSet, nowMs);
         if (!refCheck.allFresh) {
           if (refCheck.hasExpiredOrStale) hasStaleItems = true;
@@ -775,7 +774,7 @@ export function selectBriefingItems(input: {
     }> = [];
     for (const [index, fact] of state.facts.entries()) {
       if (disabledSet.has(fact.source)) continue;
-      if (fact.source === 'notes' || isNoteProjection(fact.refIds, refsById)) continue;
+      if (fact.source === 'notes' || touchesNotes(fact.refIds, refsById)) continue;
       if (fact.stale || !allowedFreshSet.has(fact.source)) {
         hasStaleItems = true;
         continue;
@@ -811,9 +810,8 @@ export function selectBriefingItems(input: {
     );
     for (const entry of eligibleFacts) push(entry.item);
 
-    // A summary is free text over several refs, so a Notes ref among them means it may restate Dan's own notes without
-    // anything that tells the notes apart from a live development; facts and follow-ups carry their own text and stay.
-    const summaryTouchesNotes = state.summaryRefIds.some((refId) => refsById.get(refId)?.source === 'notes');
+    // A summary is free text over several refs, like any other item.
+    const summaryTouchesNotes = touchesNotes(state.summaryRefIds, refsById);
     if (items.length === 0 && state.summary.trim() && allowedFreshSet.size > 0 && state.summaryRefIds.length > 0 &&
       !summaryTouchesNotes) {
       const refCheck = inspectRefs(state.summaryRefIds, refsById, allowedFreshSet, disabledSet, nowMs);

@@ -1665,13 +1665,28 @@ describe('owner shared greeting and continuity', () => {
     expect(selectBriefingItems({
       situation: withState({ summary: 'Design review at 10:00 and a private mail follow-up', summaryRefIds: ['ref-cal-1', 'ref-mail-1'] }), nowFeed: null, now: NOW,
     }).items.map((item) => item.source)).toEqual(['situation']);
-    // An item-level follow-up has its own text and a live ref, so a Notes ref beside it does not hide a real alert.
-    const alert = selectBriefingItems({
-      situation: withState({ followUps: [{ id: 'fu-mixed', refIds: ['ref-note-1', 'ref-cal-1'], text: 'Design review moved to 11:00', dueAt: null }] }),
-      nowFeed: null,
-      now: NOW,
-    });
+    // A follow-up or fact over a Notes ref and a live ref carries free text that may restate Dan's notes, so it is dropped too;
+    // a separate item over live refs only still reaches the greeting.
+    const mixedState = {
+      followUps: [
+        { id: 'fu-mixed', refIds: ['ref-note-1', 'ref-cal-1'], text: 'Keep watching release updates for the search tool', dueAt: null },
+        { id: 'fu-live', refIds: ['ref-cal-1'], text: 'Design review moved to 11:00', dueAt: null },
+      ],
+      facts: [{
+        id: 'fact-mixed', source: 'calendar' as const, refIds: ['ref-note-1', 'ref-cal-1'], text: 'Search tool choice already made',
+        observedAt: '2026-04-15T07:00:00Z', expiresAt: '2026-04-16T07:00:00Z', stale: false,
+      }],
+    };
+    const alert = selectBriefingItems({ situation: withState(mixedState), nowFeed: null, now: NOW });
     expect(alert.items.map((item) => item.text)).toEqual(['Design review moved to 11:00']);
+
+    // The spoken brief built from that state carries only the live alert.
+    const spoken = createOwnerGreetingContinuity({ timeZone: 'Europe/Copenhagen', now: () => NOW }).buildPiTurnNotes({
+      channel: 'voice', sessionId: 'mixed-voice', messageId: 'm-mixed', situation: withState(mixedState),
+    }).notes.join('\n');
+    expect(spoken).toContain('Design review moved to 11:00');
+    expect(spoken).not.toContain('release updates');
+    expect(spoken).not.toContain('Search tool choice');
 
     // Every assembled opening note carries the boundary, with or without p0.md in the turn, on Chat, Voice and CarPlay.
     const continuity = createOwnerGreetingContinuity({ timeZone: 'Europe/Copenhagen', now: () => NOW });
