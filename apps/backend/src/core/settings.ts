@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
-import { defaultTiboResetWatch, normalizeXWatches, type XWatch, type XWatchlist } from '@jarvis/contracts';
+import { legacyWatches, prioritizedWatches, storedWatches } from '../proactive/source-priority.js';
+import { defaultTiboResetWatch, normalizePrioritizedXWatches, normalizeXWatches, type XWatch, type XWatchlist } from '@jarvis/contracts';
 import { canMatchXInterest } from '../proactive/x-watch-interest.js';
 import { JARVIS_REPOSITORY, projectContext } from '../factory/project-context.js';
 import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from './capability-instructions.js';
@@ -393,7 +394,7 @@ function validSetting(
 ): boolean {
   if (area === 'identity') return key === 'description' && validProfileText(value);
   if (area === 'aboutMe') return key === 'text' ? validProfileText(value) : key === 'interview' && typeof value === 'boolean';
-  if (area === 'xWatchlist') return key === 'watches' && normalizeXWatches(value) !== null;
+  if (area === 'xWatchlist') return key === 'watches' && storedWatches(value) !== null;
   if (area === 'homeBrief') {
     if (key === 'instruction') return validInstruction(value);
     if (key === 'maxVisibleLines') return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 6;
@@ -1101,7 +1102,7 @@ export function validateSettingsPatch(
     };
   }
   if (patch.xWatchlist?.watches) {
-    const watches = normalizeXWatches(patch.xWatchlist.watches);
+    const watches = storedWatches(patch.xWatchlist.watches);
     if (!watches || watches.some(watch => !canMatchXInterest(watch.interest))) return null;
     patch.xWatchlist = { watches };
   }
@@ -1452,10 +1453,15 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
   // Keep the retired values on this HTTP boundary only, never in the store or PI tools.
   // When live ARM confirms the effective configured transcription deployment, surface it here as a
   // read-only active assignment (single active deployment option, never faked in fallback and never editable).
-  async function clientSettings(settings: Settings, catalogue: ModelCatalogue) {
+  function wantsPriorities(request: { query: unknown }) {
+    return isObject(request.query) && request.query.watchPriorities === '1';
+  }
+
+  async function clientSettings(settings: Settings, catalogue: ModelCatalogue, prioritized: boolean) {
+    const watches = (prioritized ? prioritizedWatches : legacyWatches)(settings.xWatchlist.watches);
     const runtimeAssignments = app.runtimeModelAssignments?.() ?? {};
     return {
-      ...buildClientSettingsResponse(settings, catalogue, runtimeAssignments),
+      ...buildClientSettingsResponse({ ...settings, xWatchlist: { watches } }, catalogue, runtimeAssignments),
       credentials: await app.credentialStatusStore?.list() ?? [],
     };
   }
@@ -1470,7 +1476,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       app.codexModelCatalogue,
       wantsFreshModelCatalogue(request) ? { fresh: true } : undefined,
     );
-    return clientSettings(await readSettings(app.settingsStore, catalogue), catalogue);
+    return clientSettings(await readSettings(app.settingsStore, catalogue), catalogue, wantsPriorities(request));
   });
 
   app.get('/settings/profile-history', async (request, reply) => {
@@ -1580,8 +1586,10 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       const raw = request.body as { settings?: { xWatchlist?: unknown }; expectedXWatches?: unknown } | undefined;
       if (raw?.settings?.xWatchlist !== undefined || raw?.expectedXWatches !== undefined) {
         const area = raw.settings?.xWatchlist;
-        const watches = isObject(area) && Object.keys(area).length === 1 ? normalizeXWatches(area.watches) : null;
-        if (!watches || (raw.expectedXWatches !== undefined && !normalizeXWatches(raw.expectedXWatches))) {
+        const optedIn = wantsPriorities(request);
+        const normalize = optedIn ? normalizePrioritizedXWatches : normalizeXWatches;
+        const watches = isObject(area) && Object.keys(area).length === 1 ? normalize(area.watches) : null;
+        if (!watches || ((optedIn || raw.expectedXWatches !== undefined) && !normalize(raw.expectedXWatches))) {
           return reply.code(400).send({ error: 'Enter a valid X handle for each person and describe what to look for.' });
         }
         if (watches.some(watch => !canMatchXInterest(watch.interest))) {
@@ -1679,7 +1687,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
         if (!Object.keys(input.roles).length) delete input.roles;
       }
       if (legacy && !Object.keys(input).length) {
-        if (!body.initializeAppearance) return clientSettings(current, catalogue);
+        if (!body.initializeAppearance) return clientSettings(current, catalogue, wantsPriorities(request));
         body.settings = undefined;
       }
     }
@@ -1693,14 +1701,24 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
         // and never triggers retroactive work; the settled marker commits with the address.
         ? planWorkMirrorDefaultsWithoutBackfill(patch.calendar.workMirrorEmail)
         : undefined;
-      await app.settingsStore.write(patch, body.initializeAppearance, normalizeXWatches(body.expectedXWatches) ?? undefined, undefined, internalWrites);
+      // Compare the client's own representation, then guard the complete stored snapshot under the SQL write lock.
+      const prior = current.xWatchlist.watches;
+      if (patch.xWatchlist?.watches) {
+        const optedIn = wantsPriorities(request);
+        const visible = optedIn ? prioritizedWatches(prior) : legacyWatches(prior);
+        if (body.expectedXWatches && JSON.stringify(storedWatches(body.expectedXWatches)) !== JSON.stringify(visible)) {
+          throw new XWatchlistConflict();
+        }
+        if (!optedIn) patch.xWatchlist.watches = prioritizedWatches(patch.xWatchlist.watches, prior);
+      }
+      await app.settingsStore.write(patch, body.initializeAppearance, patch.xWatchlist ? prior : undefined, undefined, internalWrites);
     } catch (error) {
       if (error instanceof XWatchlistConflict) return reply.code(409).send({ error: 'Your X settings changed on another device. Refresh and try again.' });
       throw error;
     }
     publishSettingsChanged(app);
     if (embeddingModelChanged) await app.onEmbeddingModelChanged?.(app.backgroundJobs);
-    return clientSettings(await readSettings(app.settingsStore, catalogue), catalogue);
+    return clientSettings(await readSettings(app.settingsStore, catalogue), catalogue, wantsPriorities(request));
   });
 }
 

@@ -64,6 +64,7 @@ export interface BrainControl {
 }
 
 export function createBrainControl(options: {
+  readonly onSwitchChanged?: () => void;
   readonly owner: string;
   readonly store: Pick<PiStore, 'readBrainSwitch' | 'writeBrainSwitch' | 'spendSince' | 'lastTurn' | 'messagesSince'> & Partial<Pick<PiStore, 'recentTurns'>>;
   readonly proactive: Pick<ProactiveStore, 'settings' | 'spend'> & Partial<Pick<ProactiveStore, 'sources'>>;
@@ -190,6 +191,7 @@ export function createBrainControl(options: {
     read,
     async write(enabled, signal) {
       await options.store.writeBrainSwitch(options.owner, enabled, options.now(), signal);
+      options.onSwitchChanged?.();
       if (enabled) options.brain()?.wake();
       return read(signal);
     },

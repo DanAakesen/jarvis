@@ -149,6 +149,35 @@ export function createSourceChangePoller(options: {
   let polling: Promise<void> | undefined;
   let stopped = false;
 
+  // One processed marker per successful feed, including empty feeds. A restart can discover new articles
+  // without replaying the initial page, and a new URL on a known host gets its own baseline.
+  const knownFeeds = new Set<string>();
+  async function collectNews(batch: NonNullable<SourceResult['newsBatch']>, now: Date) {
+    for (const key of batch.feeds) {
+      if (!knownFeeds.has(key) && await options.queue.hasSource('news', 'feed.' + key)) knownFeeds.add(key);
+    }
+    for (const article of batch.articles) {
+      const dedupeKey = 'news:article:' + article.key;
+      if (seen.has(dedupeKey)) continue;
+      await options.sink.enqueue({
+        source: 'news', kind: 'observation.changed', dedupeKey, material: article.key,
+        summary: 'News article', occurredAt: article.publishedAt, baseline: !article.feeds.some(key => knownFeeds.has(key)),
+        signals: { importance: article.priority },
+        detail: { content: article.content, feedKeys: article.feeds },
+      });
+      seen.add(dedupeKey);
+      if (seen.size > MAX_SEEN) seen.delete(seen.values().next().value as string);
+    }
+    for (const key of batch.feeds) {
+      if (knownFeeds.has(key)) continue;
+      await options.sink.enqueue({
+        source: 'news', kind: 'feed.' + key, dedupeKey: 'news:feed:' + key,
+        summary: 'News feed initialised.', occurredAt: now, baseline: true,
+      });
+      knownFeeds.add(key);
+    }
+  }
+
   async function pollSource(source: ProactiveSource, settings: ProactiveSettings) {
     const timeout = AbortSignal.any([controller.signal, AbortSignal.timeout(SOURCE_TIMEOUT_MS)]);
     const now = options.now();
@@ -166,6 +195,8 @@ export function createSourceChangePoller(options: {
       };
       options.logger?.warn?.({ reason: result.reason ?? 'read_failed', source: source.id }, 'proactive.event_source');
     }
+    const newsBatch = result.newsBatch;
+    if (newsBatch) { result = { ...result }; delete result.newsBatch; }
     let observation: Awaited<ReturnType<NonNullable<typeof options.observe>>> | undefined;
     if (options.observe) {
       try {
@@ -181,6 +212,10 @@ export function createSourceChangePoller(options: {
       }
     }
     if (observation?.admissible === false) return;
+    if (source.id === 'news' && newsBatch && observation) {
+      await collectNews(newsBatch, now);
+      return;
+    }
     if (source.id === 'calendar' && result.state === 'ok' && settings.sources.weather && options.observe) {
       const weather = options.sources.find(entry => entry.id === 'weather');
       if (weather) {

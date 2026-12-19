@@ -1,4 +1,4 @@
-import { defaultTiboResetWatch, type XWatch } from '@jarvis/contracts';
+import { normalizeXWatches, defaultTiboResetWatch, type XWatch } from '@jarvis/contracts';
 import { describe, expect, it } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
@@ -45,6 +45,28 @@ describe('global X settings', () => {
     try {
       const defaults = (await get('/settings')).json().settings.xWatchlist.watches;
       expect(defaults).toEqual([defaultTiboResetWatch]);
+      const url = '/settings?watchPriorities=1';
+      const ranked = (await get(url)).json().settings.xWatchlist.watches;
+      expect(ranked).toEqual([{ ...defaultTiboResetWatch, priority: 'critical' }]);
+      const edit = (watches: unknown, expectedXWatches?: unknown) => app.inject({
+        method: 'PATCH', url, headers, payload: { settings: { xWatchlist: { watches } }, expectedXWatches },
+      });
+      const high = [{ ...ranked[0], priority: 'high' }];
+      expect((await edit(high)).statusCode).toBe(400);
+      expect((await edit(defaults, ranked)).statusCode).toBe(400);
+      expect((await edit(high, defaults)).statusCode).toBe(400);
+      expect((await save(high, defaults)).statusCode).toBe(400);
+      expect((await edit(high, ranked)).json().settings.xWatchlist.watches).toEqual(high);
+      expect((await edit([], ranked)).statusCode).toBe(409);
+      const old = (await get('/settings')).json().settings.xWatchlist.watches;
+      expect(normalizeXWatches(old)).toEqual(defaults);
+      const expanded = { ...old[0], interest: 'Codex resets and other launches' };
+      const legacyEdit = await save([person, expanded], defaults);
+      expect(normalizeXWatches(legacyEdit.json().settings.xWatchlist.watches)).toHaveLength(2);
+      expect((await get(url)).json().settings.xWatchlist.watches).toEqual([
+        { ...person, handle: 'example', priority: 'normal' }, { ...expanded, priority: 'high' },
+      ]);
+      expect((await save(defaults, legacyEdit.json().settings.xWatchlist.watches)).statusCode).toBe(200);
       const interest = Array.from({ length: 20 }, () => 'Codex pricing changes').join('\n');
       const topic: XWatch = { ...person, id: 'second', handle: null, interest, enabled: false, delivery: 'push' };
       expect((await save([person, topic], defaults)).statusCode).toBe(200);

@@ -110,7 +110,7 @@ import { createGithubWebhookModule } from './github/webhook.js';
 import { isVaultDefaultBranchPush } from './github/webhook-mapping.js';
 import { vaultChangeEvent } from './proactive/events/digest.js';
 import { alertEvent, githubEvent, workerEvent } from './proactive/events/producers.js';
-import { eventContent as boundedEventContent } from './proactive/events/content.js';
+import { createSourceInputs } from './proactive/source-inputs.js';
 import { createPriorityService } from './proactive/events/priority/service.js';
 import { createFoundryPriorityScorer } from './proactive/events/priority/model-scorer.js';
 import type { ProactiveEventSink } from './proactive/events/types.js';
@@ -698,6 +698,14 @@ try {
       ? createProactiveStore(database.pool, config.auth.ownerObjectId, () => announceSharedMessage())
       : createMemoryProactiveStore(config.auth.ownerObjectId)
     : undefined;
+  const activeXWatches = proactiveStore && readXWatchlist ? async () => {
+    const settings = await proactiveStore.settings.read();
+    if (settings.paused || !settings.sources.x || !piStore ||
+        !(await piStore.readBrainSwitch(config.auth.ownerObjectId, AbortSignal.timeout(5_000))).enabled) {
+      return { watches: [] };
+    }
+    return readXWatchlist();
+  } : undefined;
   let piSources: readonly ProactiveSource[] = [];
   const piSituationService = database && piStore && proactiveStore
     ? createPiSituationService({
@@ -1480,6 +1488,7 @@ try {
       ...(reflectionCursor ? { lastReflection: reflectionCursor.lastReview } : {}),
       now: () => new Date(),
       brain: () => brainHandle,
+      onSwitchChanged: () => { void xStream?.refresh(); },
     })
     : undefined;
   const liveXContext = createLiveXContext();
@@ -1505,7 +1514,7 @@ try {
         proactive: proactiveStore,
         area: piArea,
         inbox: inboxStore,
-        ...(inboxStore ? { deliverXFinding: createXFindingDelivery(inboxStore, inboxIndex, readXWatchlist, liveXContext.textUnavailable) } : {}),
+        ...(inboxStore ? { deliverXFinding: createXFindingDelivery(inboxStore, inboxIndex, activeXWatches, liveXContext.textUnavailable) } : {}),
         ...(piSituationService ? { situation: piSituationService } : {}),
         ...(piActionReceipts ? { actionReceipts: piActionReceipts } : {}),
         now: () => new Date(),
@@ -2356,7 +2365,7 @@ try {
     : undefined;
   let xStatus: ReturnType<typeof createTiboResetStream>['status'] | undefined;
   let xDailyPosts: ReturnType<typeof createTiboResetStream>['dailyPosts'] | undefined;
-  if (config.proactiveEnabled && inboxStore && settingsStore && readXWatchlist && chatDelivery && xPosts && database && proactiveStore) {
+  if (config.proactiveEnabled && inboxStore && settingsStore && activeXWatches && chatDelivery && xPosts && database && proactiveStore) {
     const streamStore = createXStreamStore(database.pool);
     const posts = xPosts;
     const delivery = createXDeliveryWorker(posts, createXWatchDelivery(inboxStore, inboxIndex, async (id, text, signal, title) => {
@@ -2365,9 +2374,10 @@ try {
     }, { enqueue: async event => {
       if (!proactiveEventSink) throw new Error('PI event queue unavailable');
       await proactiveEventSink.enqueue(event);
-    } }), () => logger.warn({ state: 'delivery_retry' }, 'proactive.tibo_stream'));
+    } }, activeXWatches, reason => logger.info({ state: reason }, 'proactive.tibo_stream')),
+    () => logger.warn({ state: 'delivery_retry' }, 'proactive.tibo_stream'));
     const stream = createTiboResetStream({
-      getWatchlist: readXWatchlist,
+      getWatchlist: activeXWatches,
       receive: async (postId, watchIds, receivedAt, notice, _signal, liveText, quotedText) => {
         if (notice?.semanticReviewCandidate) {
           liveXContext.offer(postId, liveText, quotedText);
@@ -2377,7 +2387,7 @@ try {
           delivery.wake();
           return;
         }
-        if (notice) liveXContext.offer(postId, liveText, quotedText);
+        if (notice && !notice.reset) liveXContext.offer(postId, liveText, quotedText);
         await posts.receive(postId, watchIds, receivedAt, notice);
         if (notice) delivery.wake();
       },
@@ -2401,8 +2411,9 @@ try {
       log: (state, fields) => logger.info({ state, ...fields }, 'proactive.tibo_stream'),
     });
     const unsubscribe = nowEventHub.subscribe(event => { if (event.type === 'settings_changed') void stream.refresh(); });
+    const unsubscribePolicy = proactiveStore.settings.subscribePreferencesChanged(() => { void stream.refresh(); });
     // Shutdown and requested handover both close the reader before releasing the lease.
-    const stopStream = async () => { unsubscribe(); await stream.stop(); };
+    const stopStream = async () => { unsubscribe(); unsubscribePolicy(); await stream.stop(); };
     app.shutdownConnections.add(stopStream);
     if (config.keyVaultUri || process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']) {
       xStatus = stream.status;
@@ -2451,7 +2462,7 @@ try {
   const brainContext: BrainContextReaders = {
     readWakeSources: (context, recordPriority) => readWakeSources(piSources, context, vaultClient, recordPriority, googleApiClient, settingsStore),
     takeLiveSourceContext: liveXContext.take,
-    ...(readXWatchlist ? { readXWatchlist } : {}),
+    ...(activeXWatches ? { readXWatchlist: activeXWatches } : {}),
     ...(config.inboxEnabled && inboxIndex ? { readLooseEnds: (signal: AbortSignal) => readLooseEnds(inboxIndex, signal) } : {}),
     // The wake reads p0.md directly (readWakeSources), so the indexed copy keeps only the Vault maps.
     ...(vaultPiContext ? { readIndexedContext: (signal: AbortSignal) => vaultPiContext.read(signal, { priorities: false, curatedMap: false }) } : {}),
@@ -2467,6 +2478,9 @@ try {
   const rankingContext = async (signal: AbortSignal) => readEventRankingContext(
     (await proactiveStore?.settings.read())?.sources.notes === true, vaultIndexStore, watches, signal,
   );
+  const sourceInputs = proactiveStore && readXWatchlist
+    ? createSourceInputs(() => proactiveStore.settings.read(), readXWatchlist, liveXContext.scoringText)
+    : undefined;
   const priorityScorer = createFoundryPriorityScorer({
     modelCatalogue,
     getCredentialToken: async (scope, signal) => {
@@ -2483,7 +2497,7 @@ try {
       ...sqlRehearsalSources(database.pool, config.auth.ownerObjectId, proactiveStore),
       owner: config.auth.ownerObjectId, timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
       // The live X text is peeked, never taken: a rehearsal must not change what the real review of that post records.
-      scorer: priorityScorer, rankingContext, wake: piGateway.rehearseBrain,
+      scorer: priorityScorer, rankingContext, sourceInputs, wake: piGateway.rehearseBrain,
       wakePreflightDkk: currentPiWakePreflightDkk,
       context: { ...brainContext, takeLiveSourceContext: liveXContext.peek, ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}) },
       brainBusy: () => heldBrain?.busy ?? false,
@@ -2558,8 +2572,7 @@ try {
           priority: createPriorityService({
             queue, policies: proactiveStore.priorities, spend: proactiveStore.spend,
             scorer: priorityScorer, context: rankingContext,
-            transientContent: event => event.source === 'x' && typeof event.detail.postId === 'string'
-              ? boundedEventContent(liveXContext.scoringText(event.detail.postId)) : undefined,
+            sourceInputs,
             log: (level, fields) => logger[level](fields, 'pi.priority'),
           }),
         });

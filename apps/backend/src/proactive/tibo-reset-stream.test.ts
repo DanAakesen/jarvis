@@ -305,6 +305,27 @@ describe('direct X reset watch', () => {
     expect(provider.feeds).toHaveLength(3);
   });
 
+  it('uses disjoint expanded rules for originals, quotes and reset replies and never alerts on the quoted author', async () => {
+    const provider = fakeProvider();
+    const log = vi.fn();
+    const deliver = vi.fn();
+    const watch = { ...defaultTiboResetWatch, interest: 'Codex resets and new model announcements' };
+    start({ getWatchlist: async () => ({ watches: [watch] }), token: async () => 'test', fetcher: provider.fetcher, deliver, log });
+    await vi.waitFor(() => expect(provider.feeds).toHaveLength(1));
+    const reply = provider.remote().find(item => item.value.endsWith(' is:reply'))!;
+    const original = provider.remote().find(item => item.value === personRule('thsottiaux'))!;
+    const send = (id: string, type: string, text: string) => provider.feeds[0]!.enqueue(new TextEncoder().encode(JSON.stringify({
+      data: { ...post.data, id, text, referenced_tweets: [{ type, id: '98' }] },
+      includes: { tweets: [{ id: '98', text: post.data.text }] },
+      matching_rules: [{ id: type === 'replied_to' ? reply.id : original.id }],
+    }) + '\n'));
+    send('501', 'replied_to', 'Reset landing tomorrow by 4pm PST.');
+    send('502', 'quoted', 'Today we ship a new model.');
+    send('503', 'quoted', 'Global reset tomorrow at 3pm PT.');
+    await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(3));
+    expect(deliver.mock.calls.map(([notice]) => [notice.id, notice.reset])).toEqual([['501', true], ['502', false], ['503', true]]);
+  });
+
   it('groups overlapping watches, counts candidates before relevance, and refreshes only after relevant changes', async () => {
     const person = { id: 'person', handle: 'example', interest: 'Azure outages but not maintenance', enabled: true, delivery: 'inbox' as const };
     const topic = { ...person, id: 'topic', handle: null, delivery: 'push' as const };

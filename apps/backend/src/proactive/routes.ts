@@ -1,5 +1,7 @@
+import { feedItems } from './source-priority.js';
+import { validateFeedUrl } from './sources/news-url.js';
 import {
-  backgroundTurnAllowance, isProactiveBriefingTimes, isProactiveDigestTimes, proactiveDailyLimitBounds,
+  backgroundTurnAllowance, isSourcePriority, isProactiveBriefingTimes, isProactiveDigestTimes, proactiveDailyLimitBounds,
   proactiveScheduleDefaults, xDailyPostCapBounds,
 } from '@jarvis/contracts';
 import { defaultBrainInstructions, maxBrainInstructionLength } from './brain-instructions.js';
@@ -104,7 +106,7 @@ async function parseSettingsPatch(
   }
   if (Object.keys(body).some((key) =>
     !['paused', 'monthlyBudgetDkk', 'backgroundTurnsPerDay', 'dailyOutreachLimit', 'dailyXWatchChecksLimit',
-      'sources', 'repositoryEvents', 'categories', 'suggestionScope', 'newsFeeds', 'brainInstructions',
+      'sources', 'repositoryEvents', 'categories', 'suggestionScope', 'newsFeeds', 'newsFeedItems', 'brainInstructions',
       'schedule', 'expectedRevision'].includes(key))) {
     return undefined;
   }
@@ -186,6 +188,20 @@ async function parseSettingsPatch(
       return undefined;
     }
     patch.suggestionScope = body.suggestionScope;
+  }
+  if (Object.hasOwn(body, 'newsFeedItems')) {
+    if (typeof body.expectedRevision !== 'string' || Object.hasOwn(body, 'newsFeeds') ||
+        !Array.isArray(body.newsFeedItems) || body.newsFeedItems.length > 10) return undefined;
+    const seen = new Set<string>();
+    patch.newsFeedItems = [];
+    for (const item of body.newsFeedItems) {
+      if (!item || typeof item !== 'object' || Array.isArray(item) || Object.keys(item).length !== 2 ||
+          !validUrl(item.url) || !isSourcePriority(item.priority)) return undefined;
+      const url = validateFeedUrl(item.url)?.href;
+      if (!url || url.length > 300 || seen.has(url)) return undefined;
+      seen.add(url);
+      patch.newsFeedItems.push({ url, priority: item.priority });
+    }
   }
   if (Object.hasOwn(body, 'newsFeeds')) {
     if (!Array.isArray(body.newsFeeds) || body.newsFeeds.length > 10 || !body.newsFeeds.every(validUrl)) return undefined;
@@ -331,6 +347,7 @@ function responseSettings(settings: Awaited<ReturnType<ProactiveStore['settings'
     categories: findingCategories.map((id) => ({ id, enabled: settings.categories[id] })),
     suggestionScope: settings.suggestionScope,
     newsFeeds: settings.newsFeeds,
+    newsFeedItems: feedItems(settings),
     schedule: {
       timeZone: proactiveScheduleDefaults.timeZone,
       ...effectiveProactiveSchedule(settings.schedule),

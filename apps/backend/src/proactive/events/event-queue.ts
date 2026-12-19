@@ -222,7 +222,7 @@ export interface PriorityQueueStore {
    */
   peekWindow(now: Date, limit: number, decay: { readonly targetMinutes: number; readonly halfLifeMinutes: number }, contextPrefix: string | null): Promise<QueuedEvent[]>;
   /** Stores scores on events that are still waiting. */
-  recordScores(scores: readonly { readonly id: string; readonly priority: EventPriority }[]): Promise<void>;
+  recordScores(scores: readonly { readonly id: string; readonly priority: EventPriority; readonly importance?: EventSignals['importance'] }[]): Promise<void>;
   /** Claims exactly these events when they are still due, in the order given. */
   claimIds(now: Date, ids: readonly string[], leaseMs: number): Promise<QueuedEvent[]>;
   /** How events of each class ended since `since`, keyed by `source:kind`. */
@@ -599,9 +599,12 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
         .slice(0, limit).map(({ row }) => view(row));
     },
     async recordScores(scores) {
-      for (const { id, priority } of scores) {
+      for (const { id, priority, importance } of scores) {
         const row = rows.get(id);
-        if (row && row.processedAt === null) row.priority = priority;
+        if (row && row.processedAt === null) {
+          row.priority = priority;
+          if (importance) row.signals = { ...row.signals, importance };
+        }
       }
     },
     async claimIds(now, ids, leaseMs) {

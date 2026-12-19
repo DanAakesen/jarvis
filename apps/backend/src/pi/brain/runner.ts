@@ -1,6 +1,7 @@
 import { jobQueue } from './job.js';
 import { isWatchChange, picturePath, type WatchPicture } from '../watch/picture.js';
 import { randomUUID } from 'node:crypto';
+import { currentMatches } from '../../proactive/x-watch-rules.js';
 import type { XWatchlist } from '@jarvis/contracts';
 import {
   budgetState, canRunWithinBudget, effectiveProactiveBudget,
@@ -649,8 +650,8 @@ export function createBrain(options: BrainOptions) {
       return;
     }
     // The owner's current choice decides: a watch turned off or set to Inbox since the post arrived gets no push.
-    const pushed = (event: QueuedEvent) => watches.some(watch => watch.enabled && watch.delivery === 'push' &&
-      Array.isArray(event.detail.watchIds) && event.detail.watchIds.includes(watch.id));
+    const pushed = (event: QueuedEvent) => currentMatches(watches, event.detail.watchIds, event.detail.watchRevision)
+      ?.some(watch => watch.delivery === 'push') === true;
     await settle(pending.filter(event => !pushed(event)), 'unread:text_unavailable');
     pending = pending.filter(pushed);
     // One message holds what fits; the rest follow on the next try. Post order fixes the text and the message's run, so a retry of a

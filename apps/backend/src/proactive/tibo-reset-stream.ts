@@ -3,6 +3,7 @@ import type { XWatchlist } from '@jarvis/contracts';
 import { sqlErrorFields, type SqlErrorFields } from '../database/sql-error.js';
 import { readBoundedJson } from './sources/bounded-json.js';
 import type { SourceStatus } from './types.js';
+import { isResetWatch } from './source-priority.js';
 import { desiredWatchRules, managedTag, matchWatchPost, type WatchNotice, type WatchRule } from './x-watch-rules.js';
 
 const streamUrl = 'https://api.x.com/2/tweets/search/stream';
@@ -449,11 +450,12 @@ async function deliverWatchPost(
   const liveText = data.text;
   const quoted = extractQuotedPost(data.referenced_tweets, expansions);
   const receivedAt = now();
-  const personOnly = candidates.every(rule => rule.criteria.every(item => item.mode === 'person'));
-  const excludedRef = data.referenced_tweets?.some(ref => ref.type === 'retweeted' || (personOnly && ref.type === 'replied_to')) ?? false;
+  const reply = data.referenced_tweets?.some(ref => ref.type === 'replied_to');
+  const eligible = reply ? candidates.map(rule => ({ ...rule, criteria: rule.criteria.filter(item => item.mode !== 'person') })) : candidates;
+  const excludedRef = data.referenced_tweets?.some(ref => ref.type === 'retweeted') ?? false;
   const notice = excludedRef ? null : matchWatchPost({
     id: data.id, authorId: data.author_id, text: liveText, createdAt: data.created_at,
-  }, candidates);
+  }, eligible);
   // Finish an already received event even if watch settings change during its delivery.
   let retryMs = 1000;
   for (;;) {
@@ -527,7 +529,10 @@ async function runGapCatchup(
   let truncated = windowTruncated || rules.length > X_CATCHUP_MAX_QUERIES;
   let hitDailyCap: StreamError | undefined;
 
-  for (const rule of rules.slice(0, X_CATCHUP_MAX_QUERIES)) {
+  // Query both verified reset criteria before a competing topic can consume the post ID.
+  const includesReset = (rule: WatchRule) => rule.criteria.some(item => isResetWatch(item.watch));
+  const ordered = [...rules].sort((a, b) => Number(includesReset(b)) - Number(includesReset(a)));
+  for (const rule of ordered.slice(0, X_CATCHUP_MAX_QUERIES)) {
     if (signal.aborted || shutdown.aborted) { aborted = true; break; }
     if (processedPosts >= X_CATCHUP_MAX_POSTS) { truncated = true; break; }
     const remaining = daily.remaining();

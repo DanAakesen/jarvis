@@ -56,6 +56,7 @@ export interface RehearsalOptions {
   readonly proactive: Pick<ProactiveStore, 'settings' | 'items' | 'spend' | 'runs'>;
   /** Read-only: a missing policy is not stored. */
   readonly policies: PriorityPolicyStore;
+  readonly sourceInputs?: PriorityServiceOptions['sourceInputs'];
   readonly rankingContext?: PriorityServiceOptions['context'];
   readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns' | 'recentOutreach'>>;
   /** The production turn count, spacing and recovery figures as of `at` (read-only). */
@@ -194,7 +195,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   let screening: ScreenResult | undefined;
   const service = createPriorityService({
     queue, scorer: options.scorer, spend,
-    policies: options.policies, context: options.rankingContext,
+    policies: options.policies, context: options.rankingContext, sourceInputs: options.sourceInputs,
     log: (level, fields) => note(`pi.priority.${level}`)(fields),
   });
   const slotStatus = async (): Promise<PiBackgroundSlotStatus> => {

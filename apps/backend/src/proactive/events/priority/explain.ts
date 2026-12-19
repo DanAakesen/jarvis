@@ -28,6 +28,7 @@ export interface DecisionExplanation {
   readonly state: DecisionState;
   readonly outcome: string | null;
   readonly score: number | null;
+  readonly importance: EventPriorityRecord['importance'];
   /** The score after waiting: what the claim order and the floor use now. */
   readonly effectiveScore: number | null;
   readonly reasons: readonly PriorityReason[];
@@ -56,6 +57,7 @@ function stateOf(record: EventPriorityRecord): DecisionState {
   if (record.processedAt === null) return 'waiting';
   if (record.outcome === PRIORITY_FLOOR_OUTCOME) return 'closed_below_floor';
   if (record.collapsedInto !== null || record.outcome?.startsWith(COLLAPSED_OUTCOME_PREFIX)) return 'collapsed';
+  if (record.outcome === 'x:chat_saved' || record.outcome === 'x:inbox_only') return 'handled';
   return ['background_outreach:', 'digest ', 'quiet_after_hold:', 'held_notice_sent:'].some(prefix => record.outcome?.startsWith(prefix))
     ? 'handled' : 'closed_other';
 }
@@ -101,7 +103,10 @@ function sentence(
       return `${scored} It is still waiting.${next}`;
     case 'closed_below_floor': return `${scored} Its score fell below the floor, so it was closed without a turn.`;
     case 'collapsed': return `${scored} It was folded into a similar event instead of getting a turn of its own.`;
-    case 'handled': return `${scored} It was part of a turn.`;
+    case 'handled':
+      if (record.outcome === 'x:chat_saved') return 'The alert was saved to Inbox and Chat. Device delivery is unconfirmed.';
+      if (record.outcome === 'x:inbox_only') return 'The alert was saved to Inbox only.';
+      return `${scored} It was part of a turn.`;
     case 'closed_other': return `${scored} It was closed with: ${record.outcome ?? 'no outcome'}.`;
   }
 }
@@ -158,7 +163,7 @@ export async function explainEvents(
     explanations.push({
       id: record.id, source: record.source, kind: record.kind, receivedAt: record.receivedAt.toISOString(),
       state, outcome: record.outcome,
-      score: record.priority?.score ?? null,
+      score: record.priority?.score ?? null, importance: record.importance,
       effectiveScore: effective === null ? null : Math.round(effective),
       reasons: record.priority?.reasons ?? [],
       policyVersion: record.priority?.policyVersion ?? null,

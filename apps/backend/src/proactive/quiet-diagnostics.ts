@@ -363,7 +363,8 @@ export function classifyEventExplainQuietDiagnostic(
   const outcome = explanation.outcome ?? '';
 
   if (explanation.state === 'handled') {
-    if (outcome === 'background_outreach:sent' || outcome === 'digest sent outreach') {
+    if (outcome === 'x:inbox_only') return { quietReason: null, deliveryConfirmed: false };
+    if (outcome === 'x:chat_saved' || outcome === 'background_outreach:sent' || outcome === 'digest sent outreach') {
       return { quietReason: null, deliveryConfirmed: true };
     }
     if (outcome.startsWith('held_notice_sent:delivery_error')) {

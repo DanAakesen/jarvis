@@ -1,4 +1,8 @@
-import type { ProactiveSource, SourceFact, SourceContext } from '../types.js';
+import { createHash } from 'node:crypto';
+import { feedItems, strongestPriority } from '../source-priority.js';
+import { eventContent } from '../events/content.js';
+import { groupKey } from '../events/priority/signals.js';
+import type { NewsArticle, ProactiveSource, SourceFact, SourceContext } from '../types.js';
 import { NewsFetchError, fetchFeedText, type NewsFetchFailure } from './safe-fetch.js';
 import { parseFeed, type ParsedNewsItem } from './news-parse.js';
 import { validateFeedUrl } from './news-url.js';
@@ -21,6 +25,7 @@ class InvalidFeedError extends Error {
 
 interface FeedItems {
   hostname: string;
+  key: string;
   items: ParsedNewsItem[];
 }
 
@@ -70,13 +75,14 @@ export function createNewsSource(
           return { source: 'news', state: 'unavailable', reason: 'no_feeds', facts: [], observedAt: checkedAt };
         }
 
+        const feeds = feedItems(context.settings, configuredFeeds);
         const results = await Promise.allSettled(configuredFeeds.map(async (value): Promise<FeedItems> => {
           const url = typeof value === 'string' ? validateFeedUrl(value) : null;
           if (!url) throw new NewsFetchError('read_failed');
           const xml = await fetchFeed(url, { signal: context.signal });
           const items = parseFeed(xml, context.now);
           if (items === null) throw new InvalidFeedError();
-          return { hostname: url.hostname, items };
+          return { hostname: url.hostname, key: groupKey('news-feed', url.href)!, items };
         }));
 
         const successfulFeeds: { feedIndex: number; feed: FeedItems }[] = [];
@@ -103,25 +109,50 @@ export function createNewsSource(
         }
 
         const oldestAllowed = context.now.getTime() - NEWS_MAX_AGE_HOURS * 60 * 60_000;
-        const items = successfulFeeds.flatMap(({ feedIndex, feed }) =>
-          feed.items
+        const items = successfulFeeds.flatMap(({ feedIndex, feed }) => {
+          const seen = new Set<string>();
+          return feed.items
             .filter(({ publishedAt }) => publishedAt.getTime() >= oldestAllowed)
             .sort((left, right) => right.publishedAt.getTime() - left.publishedAt.getTime())
+            .filter(item => {
+              const title = cleanTitle(item.title).toLowerCase();
+              if (!title || seen.has(title) || (item.link && seen.has(item.link))) return false;
+              seen.add(title);
+              if (item.link) seen.add(item.link);
+              return true;
+            })
             .slice(0, MAX_ITEMS_PER_FEED)
-            .map((item, itemIndex) => ({ ...item, feedIndex, itemIndex, hostname: feed.hostname })));
+            .map((item, itemIndex) => ({ ...item, feedIndex, itemIndex, hostname: feed.hostname, feedKey: feed.key, priority: feeds[feedIndex]!.priority }));
+        });
 
         items.sort((left, right) =>
           right.publishedAt.getTime() - left.publishedAt.getTime() ||
           left.feedIndex - right.feedIndex ||
           left.itemIndex - right.itemIndex);
 
-        const seenTitles = new Set<string>();
+        // One candidate per syndicated story. Merge all supporting feeds before limiting the situation snapshot.
+        const articles = new Map<string, NewsArticle>();
+        const byLink = new Map<string, NewsArticle>();
         const facts: SourceFact[] = [];
         for (const item of items) {
           const title = cleanTitle(item.title);
           const normalizedTitle = title.replace(/\s+/gu, ' ').toLowerCase();
-          if (!title || seenTitles.has(normalizedTitle)) continue;
-          seenTitles.add(normalizedTitle);
+          if (!title) continue;
+          const existing = articles.get(normalizedTitle) ?? (item.link ? byLink.get(item.link) : undefined);
+          if (existing) {
+            existing.priority = strongestPriority([existing.priority, item.priority]);
+            if (!existing.feeds.includes(item.feedKey)) existing.feeds.push(item.feedKey);
+            continue;
+          }
+          const content = eventContent(title, item.hostname, item.excerpt);
+          if (!content) continue;
+          const article: NewsArticle = {
+            key: groupKey('news-story', normalizedTitle)!, feeds: [item.feedKey], priority: item.priority,
+            content, publishedAt: item.publishedAt,
+          };
+          articles.set(normalizedTitle, article);
+          if (item.link) byLink.set(item.link, article);
+          if (facts.length >= MAX_ITEMS_TOTAL) continue;
 
           const titleLimit = Math.min(200, Math.max(0, 297 - item.hostname.length));
           const identity = item.identity
@@ -137,7 +168,6 @@ export function createNewsSource(
             observedAt: item.publishedAt.toISOString(),
             text: `${truncate(title, titleLimit)} (${item.hostname})`,
           });
-          if (facts.length >= MAX_ITEMS_TOTAL) break;
         }
 
         return {
@@ -145,6 +175,7 @@ export function createNewsSource(
           state: 'ok',
           reason: failedFeeds.length > 0 ? 'some_feeds_failed' : null,
           facts,
+          newsBatch: { feeds: successfulFeeds.map(({ feed }) => feed.key), articles: [...articles.values()] },
           observedAt: checkedAt,
         };
       } catch {
@@ -153,4 +184,3 @@ export function createNewsSource(
     },
   };
 }
-import { createHash } from 'node:crypto';

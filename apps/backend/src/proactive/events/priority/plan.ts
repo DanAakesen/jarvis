@@ -1,3 +1,4 @@
+import { MIN_WAKE_GAP_MS } from '../../../pi/activation-slots.js';
 import { MAX_EVENT_ATTEMPTS } from '../rules.js';
 import { nextSlotAfter } from '../../time.js';
 import type { ProactiveSchedule } from '../../types.js';
@@ -111,7 +112,7 @@ export function closeBlock(
   unsaved: ReadonlySet<string> = new Set(),
   schedule?: ProactiveSchedule,
 ): CloseBlock | undefined {
-  if (event.priorityProtected === true || isPromptXWatchEvent(event) || (event.kind === 'watch.changed' && event.attempts > 0)) return 'protected';
+  if (event.priorityProtected === true || (isPromptXWatchEvent(event) && event.signals?.importance !== 'normal') || (event.kind === 'watch.changed' && event.attempts > 0)) return 'protected';
   if (event.priority?.method !== 'model' || unsaved.has(event.id)) return 'no_model_score';
   if (awaitsFirstPresentation(event)) return 'awaiting_presentation';
   const subjectAt = event.signals?.subjectAt;
@@ -135,10 +136,19 @@ export function wakeDecision(
   now: Date,
   unsaved: ReadonlySet<string> = new Set(),
   allowXWatchPromptWake = false,
+  allowWait = true,
 ): WakeDecision {
+  // A delivery receipt is context only, however important the original event was.
+  if (event.detail?.delivery === 'already_notified' || event.detail?.delivery === 'inbox_only') return { decision: 'wait' };
   if (event.kind === 'watch.changed' && event.attempts >= MAX_EVENT_ATTEMPTS) return { decision: 'wait' };
-  if (!restsOnStoredModelScore(event, unsaved) || event.priority!.score >= policy.wakeScore ||
-    (allowXWatchPromptWake && isPromptXWatchEvent(event))) {
+  if (!allowWait || !restsOnStoredModelScore(event, unsaved) || event.priority!.score >= policy.wakeScore) return { decision: 'wake' };
+  if (allowXWatchPromptWake && isPromptXWatchEvent(event)) {
+    // Let routine matches share one permitted prompt check. The first arrival owns the deadline, so later
+    // posts never extend it. A more important change can take the whole batch sooner.
+    if (event.signals?.importance === 'normal' && event.attempts === 0) {
+      const forcedAt = new Date(event.receivedAt.getTime() + MIN_WAKE_GAP_MS);
+      if (forcedAt > now) return { decision: 'wait', forcedAt };
+    }
     return { decision: 'wake' };
   }
   if (!concernsOwner(event)) return { decision: 'wait' };
@@ -221,6 +231,6 @@ export function planQueue(events: readonly QueuedEvent[], policy: PlanPolicy, no
   const ordered = survivors.filter(({ id }) => !folded.has(id)).map((event) => leads.get(event.id) ?? event).sort(order);
   const allowXWatchPromptWake = options.allowXWatchPromptWake ?? false;
   const decisions = new Map(ordered.map((event): [string, WakeDecision] =>
-    [event.id, allowWait ? wakeDecision(event, policy, now, unsaved, allowXWatchPromptWake) : { decision: 'wake' }]));
+    [event.id, wakeDecision(event, policy, now, unsaved, allowXWatchPromptWake, allowWait)]));
   return { ordered, closed, collapsed, effective, decisions };
 }

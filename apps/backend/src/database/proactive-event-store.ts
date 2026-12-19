@@ -772,12 +772,12 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
 
     async recordScores(scores) {
       const groups = new Map<number, { at: Date; items: object[] }>();
-      for (const { id, priority } of scores) {
+      for (const { id, priority, importance } of scores) {
         const key = priority.scoredAt.getTime();
         const group = groups.get(key) ?? { at: priority.scoredAt, items: [] };
         group.items.push({
           id, score: Math.min(100, Math.max(0, Math.round(priority.score))), reasons: priority.reasons.join(','),
-          version: priority.policyVersion, method: priority.method, picture: priority.contextHash,
+          version: priority.policyVersion, method: priority.method, picture: priority.contextHash, importance,
         });
         groups.set(key, group);
       }
@@ -786,12 +786,12 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('owner', sql.UniqueIdentifier, owner)
           .input('at', sql.DateTime2, at)
           .input('scores', sql.NVarChar(sql.MAX), JSON.stringify(items))
-          .query(`UPDATE e SET priority_score = s.score, priority_reasons = s.reasons,
+          .query(`UPDATE e SET signal_importance = COALESCE(s.importance, e.signal_importance), priority_score = s.score, priority_reasons = s.reasons,
               priority_context = s.picture, priority_policy_version = s.version, priority_method = s.method, priority_scored_at = @at
             FROM dbo.proactive_events AS e
             INNER JOIN OPENJSON(@scores) WITH (
               id uniqueidentifier '$.id', score int '$.score', reasons varchar(120) '$.reasons',
-              version int '$.version', method varchar(8) '$.method', picture char(64) '$.picture'
+              version int '$.version', method varchar(8) '$.method', picture char(64) '$.picture', importance varchar(16) '$.importance'
             ) AS s ON s.id = e.id
             WHERE e.owner_object_id = @owner AND e.processed_at IS NULL;`);
       }

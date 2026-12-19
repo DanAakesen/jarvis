@@ -58,7 +58,8 @@ export function createXPostStore(pool: sql.ConnectionPool): XPostDeliveryStore &
       const ids = [...new Set(watchIds)];
       if (!ids.length) return;
       const payload = notice && { title: notice.title, author: notice.author, createdAt: notice.createdAt, push: notice.push,
-        watchIds: notice.watchIds, reset: notice.reset,
+        watchIds: notice.watchIds, reset: notice.reset, priority: notice.priority, watchRevision: notice.watchRevision,
+        confirmedReset: Boolean(notice.resetFact),
         ...(notice.semanticReviewCandidate ? { semanticReviewCandidate: true } : {}) };
       await pool.request().input('day', sql.Char(10), receivedAt.toISOString().slice(0, 10))
         .input('post', sql.VarChar(20), postId).input('watches', sql.NVarChar(sql.MAX), JSON.stringify(ids))
@@ -77,11 +78,15 @@ export function createXPostStore(pool: sql.ConnectionPool): XPostDeliveryStore &
         `DECLARE @now datetime2(3) = SYSUTCDATETIME();
          SELECT TOP (1) CONVERT(char(10),utc_day,23) AS day, post_id AS id, pending_notice AS payload,
           CASE WHEN retry_at>@now THEN DATEDIFF(millisecond,@now,retry_at) ELSE 0 END AS waitMs
-         FROM dbo.x_watch_reads WHERE retry_at IS NOT NULL ORDER BY retry_at,utc_day,post_id;`);
+         FROM dbo.x_watch_reads WHERE retry_at IS NOT NULL
+         ORDER BY CASE WHEN retry_at<=@now AND JSON_VALUE(pending_notice,'$.reset')='true' THEN 0 ELSE 1 END,
+           retry_at,utc_day,post_id;`);
       const row = result.recordset[0];
       if (!row) return null;
-      const { title, author, createdAt, push, watchIds, reset, semanticReviewCandidate } = JSON.parse(row.payload);
+      const { title, author, createdAt, push, watchIds, reset, priority, confirmedReset, watchRevision, semanticReviewCandidate } = JSON.parse(row.payload);
       return { day: row.day, waitMs: row.waitMs, notice: { id: row.id, title, author, createdAt, push, watchIds,
+        ...(priority ? { priority } : {}), ...(watchRevision ? { watchRevision } : {}),
+        ...(confirmedReset ? { resetFact: title } : {}),
         reset: reset ?? /^Codex reset(?: update| ·)/u.test(title),
         ...(semanticReviewCandidate === true ? { semanticReviewCandidate: true } : {}) } };
     },
