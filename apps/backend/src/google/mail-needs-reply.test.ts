@@ -29,8 +29,24 @@ describe('asks the owner for something', () => {
     ['Danish company request', 'Kære Dan, du bedes bekræfte din adresse, så vi kan afslutte sagen.'],
     ['Danish availability', 'Har du mulighed for at ringe til mig i morgen?'],
     ['Danish time', 'Hvornår kan du aflevere tallene?'],
+    ['English formal request', 'Dear Dan, we kindly ask you to submit the signed agreement by Friday.'],
+    ['English direct need', 'Hello Dan, we need you to confirm the booking before noon.'],
+    ['Danish formal request', 'Kære Dan, vi beder dig indsende det underskrevne bilag inden fredag.'],
+    ['Danish duty', 'Hej Dan, du skal bekræfte tidspunktet i dag.'],
+    ['Danish proposal opinion', 'Hej Dan, her er vores forslag. Hvad siger du til forslaget?'],
+    ['Danish ordinary sentence with a quote word', 'Den nye kontrakt, som Peter skrev i går, ligger vedlagt. Kan du bekræfte den?'],
   ])('%s', (_name, body) => {
     expect(asksReader('Quick one', body)).toBe(true);
+  });
+
+  it.each([
+    ['English marketing question', 'Do you want to save more? Our new plan is here.'],
+    ['Danish marketing question', 'Har du hørt om vores nye app? Download den i dag.'],
+    ['order notice with a rating ask', 'Din ordre er afsendt. Kan du bedømme os?'],
+    ['standard payment request', 'We kindly ask you to pay the invoice within 14 days.'],
+    ['Danish payment request', 'Vi beder dig betale fakturaen inden fristen.'],
+  ])('ignores %s without a marketing header', (_name, body) => {
+    expect(asksReader('Update', body)).toBe(false);
   });
 
   it.each([
@@ -62,6 +78,7 @@ describe('asks the owner for something', () => {
     expect(asksReader('Re: Plan', 'Tak, det er klaret.\n\nDen 3. jun. 2024 kl. 10.00 skrev Maria:\n> Kan du sende kontrakten?')).toBe(false);
     expect(asksReader('Fwd: Plan', 'FYI\n\n---------- Forwarded message ---------\nCan you send me the contract?')).toBe(false);
     expect(ownText('Thanks\n> Can you help?\n> please reply')).toBe('Thanks');
+    expect(ownText('Den nye kontrakt, som Peter skrev i går, ligger vedlagt.')).toContain('ligger vedlagt');
   });
 
   it('holds standard notices to a direct ask but accepts one', () => {

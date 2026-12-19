@@ -219,6 +219,35 @@ it('lets one running page serve identical callers and stops upstream work when a
   await vi.waitFor(() => expect(upstream!.aborted).toBe(true));
 });
 
+it('starts a fresh page for the next identical request while the abandoned run is still unwinding upstream',async () => {
+  const {google,state,calls} = await fixture(2);
+  const list = createMailList(google,owner,undefined,0);
+  const slow = Promise.withResolvers<void>();
+  let held = 0;
+  // Upstream ignores the abort until released, like a request that is slow to notice cancellation.
+  state.intercept = async path => {
+    if (!path.startsWith('/threads/') || held++ > 1) return undefined;
+    await slow.promise;
+    return new Response(null,{status:503});
+  };
+  const report = vi.fn();
+  const read = (signal: AbortSignal) => list({folder:'inbox',limit:30},account(),signal,report);
+  const leaving = new AbortController();
+  const abandoned = read(leaving.signal).catch(() => 'cancelled');
+  await vi.waitFor(() => expect(held).toBe(2));
+  leaving.abort();
+  expect(await abandoned).toBe('cancelled');
+  const next = await read(new AbortController().signal);
+  expect(next.items).toHaveLength(2);
+  expect(report).toHaveBeenLastCalledWith(expect.objectContaining({shared:false,reason:'ok'}));
+  // Two profile and listing calls plus the abandoned and the fresh thread reads.
+  expect(calls.filter(url => url.pathname.endsWith('/profile'))).toHaveLength(2);
+  slow.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  // The old run's unwinding does not disturb a request that starts afterwards.
+  expect((await read(new AbortController().signal)).items).toHaveLength(2);
+});
+
 it('backs off on profile 429 and keeps status and unrelated detail reads independent',async () => {
   const {app,state,calls,page,info} = await fixture(1);
   state.intercept = async () => new Response(null,{status:429});
@@ -327,6 +356,30 @@ it('spaces thread reads across the mailbox so a cold page cannot burst through t
   expect(calls).toHaveLength(12);
   expect(starts).toHaveLength(10);
   expect(starts.slice(1).every((at,i) => at - starts[i]! >= 50)).toBe(true);
+});
+
+it('does not keep a Needs reply decision made without the send-as aliases',async () => {
+  const {state,page} = await fixture(1);
+  const alias = 'dan.alias@firma.example';
+  const thread = {id:'t0',historyId:'2',messages:[{id:'mt0',threadId:'t0',historyId:'2',internalDate:'1000',snippet:'',labelIds:['INBOX'],
+    payload:{mimeType:'text/plain',body:{data:Buffer.from('Can you send me the signed contract before Friday?').toString('base64url'),size:50},
+      headers:[{name:'From',value:alias},{name:'To',value:email},{name:'Subject',value:'Contract'}]}}]};
+  let aliases: Response | undefined = new Response(null,{status:500});
+  state.rows[0]!.historyId = '2';
+  state.intercept = async path => {
+    if (path === '/threads/t0') return Response.json(thread);
+    if (path === '/messages/mt0') return Response.json(thread.messages[0]);
+    if (path === '/settings/sendAs') {
+      const answer = aliases;
+      aliases = undefined;
+      return answer ?? Response.json({sendAs:[{sendAsEmail:email,isPrimary:true},{sendAsEmail:alias,verificationStatus:'accepted'}]});
+    }
+    return undefined;
+  };
+  const ids = async () => mailPageSchema.parse((await page('/mail/threads?folder=needs_reply')).json()).items.map(item => item.threadId);
+  // The alias is unknown while the lookup fails, so the thread shows. That answer must not outlive the request.
+  expect(await ids()).toEqual(['t0']);
+  expect(await ids()).toEqual([]);
 });
 
 it('lists only threads whose latest incoming mail personally asks the owner, in English and Danish, for Mail and Home alike',async () => {

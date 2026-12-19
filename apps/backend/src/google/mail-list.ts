@@ -90,10 +90,10 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
   // The history ID in the key proves the thread is unchanged, so a summary stays valid until Gmail reports a change.
   const summaryTtl = 10 * 60_000;
 
-  /** The owner's own addresses: primary and accepted send-as aliases. A failed lookup falls back to the primary address, but a throttle stops the page. */
+  /** The owner's own addresses: primary and accepted send-as aliases. A failed lookup falls back to the primary address and is not `complete`, but a throttle stops the page. */
   async function ownAddresses(box: Mailbox, active: AbortSignal) {
     const cached = own.get(box.accountId);
-    if (cached && cached.expires > Date.now()) return cached.addresses;
+    if (cached && cached.expires > Date.now()) return {addresses:cached.addresses,complete:true};
     const addresses = new Set([box.email]);
     try {
       const result = await box.call('/settings/sendAs?fields=sendAs(sendAsEmail,isPrimary,verificationStatus)');
@@ -103,11 +103,11 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
     } catch (error) {
       active.throwIfAborted();
       if (error instanceof GoogleApiError && error.kind === 'throttled') throw error;
-      return addresses;
+      return {addresses,complete:false};
     }
     if (own.size >= 16) own.delete(own.keys().next().value!);
     own.set(box.accountId,{addresses,expires:Date.now() + summaryTtl});
-    return addresses;
+    return {addresses,complete:true};
   }
 
   async function loadPage(session: Mailbox, q: MailThreadsQuery, active: AbortSignal, metrics: MailListMetrics) {
@@ -116,7 +116,8 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
     const drafts = q.folder === 'drafts';
     const view = q.folder === 'needs_reply' || q.folder === 'waiting' ? q.folder : 'all';
     const target = (row: Row) => drafts ? row.message?.id : row.id;
-    const aliases = q.folder === 'needs_reply' ? await ownAddresses(box,active) : new Set<string>();
+    const known = q.folder === 'needs_reply' ? await ownAddresses(box,active) : {addresses:new Set<string>(),complete:true};
+    const aliases = known.addresses;
     let missing: string | undefined;
 
     async function readRow(row: Row) {
@@ -138,7 +139,8 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
         return undefined;
       }
       active.throwIfAborted();
-      if (key && result.historyId === row.historyId && (!result.item || Buffer.byteLength(JSON.stringify(result.item)) <= 16_384)) {
+      // A summary decided without the aliases is never kept: the next request asks for the aliases again.
+      if (key && known.complete && result.historyId === row.historyId && (!result.item || Buffer.byteLength(JSON.stringify(result.item)) <= 16_384)) {
         if (summaries.size >= 512) summaries.delete(summaries.keys().next().value!);
         summaries.set(key,{item:result.item,expires:Date.now()+summaryTtl});
         if (!expiry) pruneSummaries();
@@ -171,7 +173,10 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
   function start(key: string, q: MailThreadsQuery, expected: string): Run {
     const stop = new AbortController();
     const metrics = emptyMetrics('session');
-    const promise = (async () => {
+    const entry = {promise:undefined as never as Promise<MailPage>,stop,metrics,callers:0};
+    // Registered before the run starts, so a failure that happens at once still removes its own entry.
+    running.set(key,entry);
+    entry.promise = (async () => {
       try {
         check(google?.openGmailSession,503,'not_connected');
         const session = quota.meter(await google.openGmailSession(stop.signal),'list',metrics);
@@ -186,9 +191,7 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
         if (running.get(key)?.stop === stop) running.delete(key);
       }
     })();
-    promise.catch(() => undefined);
-    const entry = {promise,stop,metrics,callers:0};
-    running.set(key,entry);
+    entry.promise.catch(() => undefined);
     return entry;
   }
 
@@ -202,11 +205,20 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
     try {
       cooldown.check(expected);
       const key = digest(expected,q);
-      shared = running.has(key);
-      run = running.get(key) ?? start(key,q,expected);
-      run.callers++;
-      try { return await Promise.race([run.promise,aborted(signal)]); }
-      finally { if (!--run.callers) run.stop.abort(); }
+      let joined = running.get(key);
+      // A run that is stopping must never serve a new request, whatever is still unwinding upstream.
+      if (joined?.stop.signal.aborted) { running.delete(key); joined = undefined; }
+      shared = !!joined;
+      const current = run = joined ?? start(key,q,expected);
+      current.callers++;
+      try { return await Promise.race([current.promise,aborted(signal)]); }
+      finally {
+        if (!--current.callers) {
+          // The last caller leaves: the run leaves the registry first, then stops, so the next identical request starts fresh.
+          if (running.get(key) === current) running.delete(key);
+          current.stop.abort();
+        }
+      }
     } catch (error) {
       failure = error;
       throw error;

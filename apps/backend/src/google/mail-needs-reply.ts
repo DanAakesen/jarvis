@@ -30,7 +30,8 @@ export function replyCandidate(box: Mailbox, entries: RawMessage[], own: Readonl
 
 const quoteStart = [
   /(^|\n)[ \t]*on [^\n]{0,200}(\n[^\n]{0,120})?\bwrote\s*:/iu,
-  /(^|\n)[ \t]*den [^\n]{0,200}(\n[^\n]{0,120})?\bskrev\b/iu,
+  // A Danish quote header has a date and ends in a colon. An ordinary sentence that starts with "Den" and says "skrev" is not one.
+  /(^|\n)[ \t]*den [^\n]{0,120}\d[^\n]{0,120}\bskrev\b[^\n]{0,160}(\n[^\n]{0,120})?:[ \t]*(?=\n|$)/iu,
   /(^|\n)[ \t]*-{2,}[ \t]*(original message|forwarded message|oprindelig(?:e)? besked|videresendt besked)/iu,
   /(^|\n)[ \t]*(from|fra|von|de)[ \t]*:[^\n]*\n[ \t]*(sent|sendt|date|dato|to|til|subject|emne)[ \t]*:/iu,
   /(^|\n)-- ?\n/u,
@@ -65,18 +66,30 @@ const boilerplate = /if you (have|need|want|would like|require|'d like) (any|mor
 // A direct ask of the reader: second person, English or Danish. Soft forms are polite requests or open-ended asks.
 const strong = [
   /\b(?:can|could|would|will) you (?:please |kindly |possibly )?(?!believe|imagine|afford|ever|really|like|rather|want)\w+/iu,
-  /\bwhat do you think\b|\bwhat are your thoughts\b|\bwhat'?s your (?:take|view|opinion|preference|availability)\b|\bwhich (?:one )?do you prefer\b/iu,
+  /\bwhat do you (?:think|say)\b|\bwhat are your thoughts\b|\bwhat'?s your (?:take|view|opinion|preference|availability)\b|\bwhich (?:one )?do you prefer\b/iu,
   /\bi (?:need|would like|'d like|want) you to\b|\bi need your (?:approval|input|decision|sign[- ]?off|feedback|confirmation|help|answer|reply|response)\b/iu,
   /\b(?:still )?(?:waiting|awaiting) (?:for|on) your\b|\bneed to hear from you\b/iu,
   /\bwhen (?:can|could|will|are) you\b/iu,
-  /\bkan du\b|\bkunne du\b|\bvil du\b|\bhvad (?:synes|mener|tænker) du\b|\bmå jeg bede (?:dig|om)\b|\bhar du mulighed for\b|\bpasser det dig\b|\bhvornår (?:kan|kunne|har|passer) (?:du|det)\b/iu,
+  /\bkan du\b(?! lide| forestille)|\bkunne du\b|\bvil du\b|\bhvad (?:synes|mener|tænker|siger) du\b|\bmå jeg bede (?:dig|om)\b|\bhar du mulighed for\b|\bpasser det dig\b|\bhvornår (?:kan|kunne|har|passer) (?:du|det)\b/iu,
   /\b[Kk](?:an|unne) I\b/u,
   /\bjeg har brug for (?:din|dit|dine|at du)\b|\bjeg (?:skal|vil) bede dig\b/iu,
 ];
 const question = [
-  /\bare you (?:able|available|free|coming|joining|going|up for)\b|\bdo you (?:have|know|want|need|think|prefer|mind|agree|remember|still)\b|\bis it possible\b|\bany chance\b/iu,
+  /\bare you (?:able|available|free|coming|joining|going|up for)\b|\bdo you (?:have|know|think|prefer|mind|agree|remember|still)\b|\bdo you (?:want|need) (?:me|us) to\b|\bis it possible\b|\bany chance\b/iu,
   /\b(?:[Hh]ar|[Ee]r|[Vv]ed|[Ss]kal) (?:[Dd]u|I)\b|\b[Ss]kal vi\b/u,
 ];
+// "We ask you to", "we need you to", "du skal": a company or a person who needs something done by the reader. These are
+// standard notices when they are about money, so they are checked with the notice rules and never for payments.
+const directive = [
+  /\bwe (?:(?:kindly|politely|respectfully|hereby) )?(?:ask|request|require|need|expect|would like|'d like) (?:that )?you (?:to |please )?\w+/iu,
+  /\byou (?:are (?:required|requested|asked) to|must|need to|have to) (?:please )?(?:confirm|submit|send|provide|upload|sign|approve|reply|respond|review|complete|decide|choose|call|contact|answer|return|supply|fill|attend|book|schedule|check|let)\b/iu,
+  /\bvi (?:beder|anmoder|opfordrer|har brug for at) (?:dig|jer|du)\b|\bvi (?:skal|må) bede (?:dig|jer)\b/iu,
+  /\bdu (?:skal|må|bedes|er nødt til at) (?:venligst |lige )?(?:bekræfte|indsende|svare|sende|godkende|underskrive|vælge|ringe|uploade|oplyse|returnere|aflevere|udfylde|give|træffe|beslutte|kontakte|gennemgå|tjekke|booke|melde)\b/iu,
+];
+const payment = /\b(?:pay(?:ment|ing)?|settle|remit\w*|overdue|due date|bank transfer|betal\w*|forfald\w*|bankoverførsel|kontooverførsel)\b/iu;
+// Asking for a rating or pitching something is never a request for the owner's answer.
+const pitch = /\b(?:bedøm\w*|anmeld\w*|rate (?:us|your|this)|review (?:us|your (?:purchase|order|experience))|leave (?:a )?(?:review|feedback)|give us (?:your )?feedback|giv (?:os )?feedback|tell us what you think|fortæl os|tak for at du handlede)\b/iu;
+const promo = /\b(?:our|vores) (?:new|latest|newest|best|app|offers?|deals?|tilbud|nye|seneste|nyhed(?:er)?|service|products?|produkter?|webshop|shop|kampagne|campaign|platform|medlemskab|membership)\b|\b(?:save|spar|sparer?)\b|\b(?:heard|hørt|tried|prøvet) (?:about|of|om)\b/iu;
 const soft = [
   /\b(?:please|kindly) (?:send|share|confirm|reply|respond|review|sign|approve|check|call|advise|provide|forward|update|let (?:me|us)|get back|join|give|tell|take a look|look at|come|schedule|book|attend|help|remind|revert|add|fill|complete|return|submit|arrange|decide|answer|read|bring)\b/iu,
   /\blet (?:me|us) know\b|\bget back to (?:me|us)\b|\bwould appreciate (?:your|it if you)\b/iu,
@@ -91,9 +104,10 @@ export function asksReader(subject: string, text: string, formalSender = false):
   const notice = formalSender || transactional.test(subject + '\n' + own.slice(0, 1_500));
   return own.split(/(?<=[.!?？;:])\s+|\n+/u).slice(0, 80).some(sentence => {
     const line = sentence.trim().slice(0, 400);
-    if (!line || boilerplate.test(line)) return false;
+    if (!line || boilerplate.test(line) || pitch.test(line)) return false;
     const asks = /[?？]$/u.test(line);
-    return strong.some(p => p.test(line)) || (asks && question.some(p => p.test(line))) || (!notice && soft.some(p => p.test(line)));
+    return strong.some(p => p.test(line)) || (asks && !promo.test(line) && question.some(p => p.test(line))) ||
+      (!notice && (soft.some(p => p.test(line)) || (!payment.test(line) && directive.some(p => p.test(line)))));
   });
 }
 

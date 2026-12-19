@@ -324,6 +324,23 @@ describe('thread detail cache', () => {
     expect(cache.size).toBe(1);
   });
 
+  it('never lets a stopping read serve the next open or lets its unwinding evict the replacement',async () => {
+    const cache = createDetailCache<string>();
+    const never = new AbortController().signal;
+    const unwind = Promise.withResolvers<void>();
+    const leaving = new AbortController();
+    // Gmail is slow to notice the abort: the old read is still running when the next open arrives.
+    const old = cache.load('k','a','t',leaving.signal,async () => { await unwind.promise; throw new Error('aborted upstream'); });
+    old.catch(() => undefined);
+    leaving.abort();
+    await expect(old).rejects.toBeDefined();
+    const next = cache.load('k','a','t',never,read('fresh'));
+    expect(await next).toEqual({value:'fresh',source:'miss'});
+    unwind.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(await cache.load('k','a','t',never,read('other'))).toEqual({value:'fresh',source:'hit'});
+  });
+
   it('never caches or joins a read that started before a write cleared it',async () => {
     const cache = createDetailCache<string>();
     const signal = new AbortController().signal;

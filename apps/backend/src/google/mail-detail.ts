@@ -32,6 +32,8 @@ export function createDetailCache<T>(ttlMs = 15_000, capacity = 16) {
       signal.throwIfAborted();
       prune();
       let entry = entries.get(key);
+      // A read that is stopping never serves a new open, whatever is still unwinding upstream.
+      if (entry && entry.stop.signal.aborted) { drop(key,entry); entry = undefined; }
       const source: DetailSource = entry ? (finished(entry) ? 'hit' : 'shared') : 'miss';
       if (!entry) {
         const stop = new AbortController();
