@@ -509,10 +509,14 @@ async function runGapCatchup(
   daily: DailyCount,
   seenOnStream: Set<string>,
   seenInCatchup: Set<string>,
+  cap: AbortController,
   signal: AbortSignal,
   shutdown: AbortSignal,
   now: () => Date,
-): Promise<{ hitDailyCap?: StreamError; aborted?: boolean }> {
+): Promise<{ aborted: boolean }> {
+  // The cap stops provider traffic in both directions. Work already admitted is still
+  // subject to connection loss, owner settings, shutdown and lease cancellation.
+  const reads = AbortSignal.any([signal, cap.signal]);
   const sinceUtcDay = utcDay(new Date(startTime.getTime() - 60 * 60_000));
   const startIso = isoSeconds(startTime);
   let processedPosts = 0;
@@ -526,11 +530,10 @@ async function runGapCatchup(
   // Recent search lags the live stream. Keep reading live while the last second of the gap indexes.
   const endTime = new Date(Math.ceil(connectedAt.getTime() / 1000) * 1000);
   options.log('catchup_started');
-  await wait(11_000, signal);
+  await wait(11_000, reads);
   let failed = false;
   let aborted = false;
   let truncated = windowTruncated || rules.length > X_CATCHUP_MAX_QUERIES;
-  let hitDailyCap: StreamError | undefined;
 
   // The provider searches one rule per request. A later page may supply a stronger match
   // for the same ID. Keep at most one pass of candidates in memory and charge each page at once.
@@ -546,7 +549,7 @@ async function runGapCatchup(
       try {
         const matchedRules = rules.filter(rule => candidate.rules.includes(rule));
         await deliverWatchPost(options, candidate.row, candidate.included, matchedRules,
-          daily, signal, shutdown, now, candidate.at, () => { matched++; });
+          daily, signal, signal, now, candidate.at, () => { matched++; });
         pending.delete(id);
       } catch {
         seenInCatchup.delete(id);
@@ -562,6 +565,7 @@ async function runGapCatchup(
   const ordered = [...rules].sort((a, b) => rank(b) - rank(a));
   for (const rule of ordered.slice(0, X_CATCHUP_MAX_QUERIES)) {
     if (aborted || signal.aborted || shutdown.aborted) { aborted = true; break; }
+    if (cap.signal.aborted) break;
     if (processedPosts >= X_CATCHUP_MAX_POSTS) { truncated = true; break; }
     const remaining = daily.remaining();
     if (remaining !== null && remaining <= 0) break;
@@ -579,7 +583,7 @@ async function runGapCatchup(
     try {
       const response = await fetcher(url, {
         headers,
-        signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+        signal: AbortSignal.any([reads, AbortSignal.timeout(15_000)]),
         redirect: 'error',
       });
       await checkStatus(response, 'recent');
@@ -592,7 +596,7 @@ async function runGapCatchup(
     } catch (cause) {
       if (cause instanceof StreamError) failure = cause.fields;
       if (signal.aborted || shutdown.aborted) aborted = true;
-      else failed = true;
+      else if (!cap.signal.aborted) failed = true;
       break;
     }
 
@@ -667,11 +671,11 @@ async function runGapCatchup(
       try {
         await daily.received(billedIds, shutdown);
       } catch (cause) {
-        if (cause instanceof StreamError && cause.state === 'daily_cap') hitDailyCap ??= cause;
+        if (cause instanceof StreamError && cause.state === 'daily_cap') cap.abort(cause);
       }
     }
 
-    if (hitDailyCap || aborted || failed) break;
+    if (cap.signal.aborted || aborted || failed) break;
     if (rule.criteria.some(item => isResetWatch(item.watch))) await flush(true);
   }
 
@@ -684,18 +688,11 @@ async function runGapCatchup(
 
   const counts = { queries, returned, processed: processedPosts, matched, ...(rejected ? { rejected } : {}), ...(dropped ? { dropped } : {}),
     ...(noteFallback ? { noteFallback } : {}) };
-  if (hitDailyCap) {
-    options.log('catchup_cap', counts);
-    if (truncated) options.log('catchup_truncated');
-    return { hitDailyCap, aborted };
-  }
-  if (aborted) {
-    options.log('catchup_aborted', counts);
-    return { aborted: true };
-  }
   if (truncated) options.log('catchup_truncated');
-  options.log(failed ? 'catchup_failed' : 'catchup_completed', { ...counts, ...failure });
-  return {};
+  if (aborted) options.log('catchup_aborted', counts);
+  else if (cap.signal.aborted) options.log('catchup_cap', counts);
+  else options.log(failed ? 'catchup_failed' : 'catchup_completed', { ...counts, ...failure });
+  return { aborted };
 }
 
 interface ReadStreamHooks {
@@ -729,7 +726,9 @@ async function readStream(
   url.searchParams.set('tweet.fields', tweetFields);
   url.searchParams.set('expansions', tweetExpansions);
   const idle = new AbortController();
-  const connection = AbortSignal.any([signal, idle.signal]);
+  const cap = new AbortController();
+  const active = AbortSignal.any([signal, idle.signal]);
+  const connection = AbortSignal.any([active, cap.signal]);
   // X sends a blank line every 20 seconds. Allow transmission jitter on the next heartbeat.
   let timer: NodeJS.Timeout | undefined;
   let timedOut = false;
@@ -749,7 +748,6 @@ async function readStream(
     const seenInCatchup = new Set<string>();
     const catchupPlan = await hooks.onConnected(connectedAt, response.status);
     let catchupActive = Boolean(catchupPlan);
-    let catchupCapError: StreamError | undefined;
     const catchupTask = catchupPlan
       ? (async () => {
         try {
@@ -764,15 +762,12 @@ async function readStream(
             daily,
             seenOnStream,
             seenInCatchup,
-            connection,
+            cap,
+            active,
             shutdown,
             now,
           );
-          await catchupPlan.finish(Boolean(result.aborted) || shutdown.aborted);
-          if (result.hitDailyCap) {
-            catchupCapError = result.hitDailyCap;
-            idle.abort();
-          }
+          await catchupPlan.finish(result.aborted || active.aborted);
         } finally {
           catchupActive = false;
           seenOnStream.clear();
@@ -794,10 +789,10 @@ async function readStream(
       let pending = '';
       const decoder = new TextDecoder('utf-8', { fatal: true });
       for (;;) {
-        if (connection.aborted) throw catchupCapError ?? new StreamError('disconnected');
+        if (connection.aborted) throw cap.signal.reason ?? new StreamError('disconnected');
         const { value, done } = await reader.read();
         clearTimeout(timer);
-        if (catchupCapError) throw catchupCapError;
+        cap.signal.throwIfAborted();
         if (done) throw new StreamError('disconnected');
         try {
           pending += decoder.decode(value, { stream: true });
@@ -807,6 +802,7 @@ async function readStream(
         }
         let end: number;
         while ((end = pending.indexOf('\n')) >= 0) {
+          cap.signal.throwIfAborted();
           const line = pending.slice(0, end).trim();
           pending = pending.slice(end + 1);
           if (!line) { counts.keepalives += 1; continue; }
@@ -863,14 +859,17 @@ async function readStream(
         arm();
       }
     } catch (cause) {
-      if (catchupCapError) throw catchupCapError;
-      throw cause;
+      if (cause instanceof StreamError && cause.state === 'daily_cap') cap.abort(cause);
+      throw cap.signal.reason ?? cause;
     } finally {
+      clearTimeout(timer);
       connection.removeEventListener('abort', cancel);
       await reader.cancel().catch(() => {});
       options.log('closed', snapshot());
       reader.releaseLock();
-      idle.abort();
+      // A real disconnect cancels recovery. A cap only cancels the outstanding provider
+      // request, so the existing delivery retries can settle before the checkpoint is saved.
+      if (!cap.signal.aborted) idle.abort();
       await catchupTask?.catch(() => {});
     }
   } catch (cause) {
@@ -1095,7 +1094,9 @@ export function createTiboResetStream(options: Options) {
         if (limited) retryUntil = now().getTime() + delayMs;
         if (error.state === 'daily_cap') {
           hasConnected = false;
-          await saveCheckpoint({ lastConnectedAt: null, gapStartedAt: null }, signal);
+          // Successful recovery cleared its gap. Keep an unresolved one across the cap
+          // so an interrupted or failed write can be retried on the next permitted connection.
+          await saveCheckpoint({ lastConnectedAt: activeGapStartedAt ? lastConnectedAt : null, gapStartedAt: activeGapStartedAt }, signal);
         } else {
           // A silent socket may have stopped delivering long before the read failed.
           const lostTraffic = ['heartbeat_timeout', 'disconnected', 'delivery_failed'].includes(error.state);

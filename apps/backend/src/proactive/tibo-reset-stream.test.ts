@@ -570,6 +570,140 @@ describe('direct X reset watch', () => {
     expect(stream.dailyPosts()?.received).toBe(5);
   });
 
+  describe('concurrent catch-up at the daily cap', () => {
+    function race(onCandidate?: (id: string) => Promise<void>, lease?: Options['lease']) {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-12T23:58:00Z'));
+      const gap = '2026-12-12T23:50:00Z';
+      let saved: XStreamCheckpoint = { lastConnectedAt: gap, gapStartedAt: gap };
+      const watches = [
+        { id: 'account', handle: 'sampleacct', enabled: true, interest: 'Service updates', priority: 'critical', delivery: 'push' },
+        { id: 'topic', handle: null, enabled: true, interest: 'Foundry news', priority: 'normal', delivery: 'inbox' },
+      ] as const;
+      const provider = fakeProvider();
+      const deliver = vi.fn();
+      const log = vi.fn();
+      const billingOnly: string[] = [];
+      const searches: AbortSignal[] = [];
+      let streamSignal: AbortSignal | undefined;
+      let paused = false;
+      const stream = start({
+        ...(lease ? { lease } : {}), ...(onCandidate ? { onCandidate } : {}),
+        getWatchlist: async () => ({ watches: paused ? [] : [...watches] }),
+        token: async () => 'test', log, deliver,
+        checkpoint: { read: async () => saved, write: async state => { saved = state; } },
+        dailyCap: { limit: async () => 10, receivedToday: async day => day === '2026-12-12' ? 8 : 0 },
+        recordExpandedReads: async ids => { billingOnly.push(...ids); },
+        fetcher: async (url, init) => {
+          const path = (url as URL).pathname;
+          if (path.endsWith('/stream')) streamSignal = init!.signal!;
+          if (!path.endsWith('/recent')) return provider.fetcher(url, init);
+          const signal = init!.signal!;
+          searches.push(signal);
+          if (searches.length > 3) return Response.json({ meta: { result_count: 0 } });
+          if (searches.length !== 2) return Response.json({ data: [
+            { ...post.data, id: '501', author_id: '44', text: 'Foundry news', created_at: gap },
+          ] });
+          return new Promise<Response>((_, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
+        },
+      });
+      return { stream, gap, deliver, billingOnly, log, searches, saved: () => saved,
+        live: (id: string) => provider.emit(id, 'Foundry news'), disconnected: () => streamSignal?.aborted,
+        pause: async () => { paused = true; await stream.refresh(); } };
+    }
+
+    it.each([false, true])('settles every admitted ID once when live cancels the second query, replay=%s', async replay => {
+      const t = race();
+      await vi.advanceTimersByTimeAsync(11_020);
+      expect(t.searches).toHaveLength(2);
+      expect(t.stream.dailyPosts()?.received).toBe(9);
+      if (replay) t.live('501');
+      t.live('502');
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(t.searches[1]?.aborted).toBe(true);
+      expect(t.searches).toHaveLength(2);
+      expect(t.deliver.mock.calls.map(([notice]) => notice.id).sort()).toEqual(['501', '502']);
+      expect(t.deliver.mock.calls.find(([notice]) => notice.id === '501')?.[0]).toMatchObject({ priority: 'critical', push: true });
+      expect(t.billingOnly).toEqual([]);
+      expect(t.stream.dailyPosts()?.received).toBe(10);
+      expect(t.stream.status().reason).toBe('daily_cap_reached');
+      expect(t.saved().gapStartedAt).toBeNull();
+    });
+
+    it('stops live reads while the cap-reaching recovery delivery is still in progress', async () => {
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const t = race(async id => { if (id === '501') await gate; });
+      await vi.advanceTimersByTimeAsync(1);
+      t.live('502');
+      await vi.advanceTimersByTimeAsync(11_020);
+      const disconnected = t.disconnected();
+      release();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(disconnected).toBe(true);
+      expect(t.searches).toHaveLength(1);
+      expect(t.deliver.mock.calls.map(([notice]) => notice.id)).toEqual(['502', '501']);
+      expect(t.billingOnly).toEqual([]);
+      expect(t.stream.dailyPosts()?.received).toBe(10);
+      expect(t.stream.status().reason).toBe('daily_cap_reached');
+    });
+
+    it('keeps the gap for a billed candidate whose bounded storage retries fail at the cap', async () => {
+      let offline = true;
+      const store = vi.fn(async (id: string) => { if (offline && id === '501') throw new Error('unavailable'); });
+      const t = race(store);
+      await vi.advanceTimersByTimeAsync(11_020);
+      t.live('502');
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(store.mock.calls.filter(([id]) => id === '501')).toHaveLength(4);
+      expect(t.billingOnly).toEqual(['501']);
+      expect(t.deliver.mock.calls.map(([notice]) => notice.id)).toEqual(['502']);
+      expect(t.saved().gapStartedAt).toBe(t.gap);
+      expect(t.stream.status().reason).toBe('daily_cap_reached');
+      expect(t.stream.dailyPosts()?.received).toBe(10);
+      expect(t.searches).toHaveLength(2);
+      expect(t.log).toHaveBeenCalledWith('catchup_aborted', expect.objectContaining({ matched: 0 }));
+      offline = false;
+      await vi.advanceTimersByTimeAsync(78_000);
+      expect(t.searches).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(22_000);
+      expect(t.deliver.mock.calls.map(([notice]) => notice.id)).toEqual(['502', '501']);
+      expect(t.saved().gapStartedAt).toBeNull();
+      expect(t.stream.dailyPosts()).toEqual({ utcDay: '2026-12-13', received: 1, cap: 10 });
+    });
+
+    it('honors a pause during storage retry even after the cap has closed the provider', async () => {
+      const store = vi.fn(async (id: string) => { if (id === '501') throw new Error('unavailable'); });
+      const t = race(store);
+      await vi.advanceTimersByTimeAsync(11_020);
+      t.live('502');
+      await vi.advanceTimersByTimeAsync(50);
+      expect(t.disconnected()).toBe(true);
+      await t.pause();
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(store.mock.calls.filter(([id]) => id === '501')).toHaveLength(1);
+      expect(t.billingOnly).toEqual(['501']);
+      expect(t.deliver.mock.calls.map(([notice]) => notice.id)).toEqual(['502']);
+      expect(t.searches).toHaveLength(2);
+    });
+
+    it.each(['stop', 'pause', 'lease'])('does not deliver the pending match across %s cancellation', async mode => {
+      const t = race(undefined, mode === 'lease' ? {
+        claim: async () => true, renew: async () => Date.now() < Date.parse('2026-12-12T23:58:15Z'), release: async () => {},
+      } : undefined);
+      await vi.advanceTimersByTimeAsync(11_020);
+      if (mode === 'stop') await t.stream.stop();
+      if (mode === 'pause') await t.pause();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(t.searches[1]?.aborted).toBe(true);
+      expect(t.deliver).not.toHaveBeenCalled();
+      expect(t.billingOnly).toEqual(['501']);
+      if (mode !== 'pause') expect(t.saved().gapStartedAt).toBe(t.gap);
+    });
+  });
+
   it('uses the last available search on the stronger rule and never invents an unqueried match', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-12T12:00:00Z'));
