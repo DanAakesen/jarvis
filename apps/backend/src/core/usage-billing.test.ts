@@ -278,19 +278,22 @@ describe('Azure scope reconciliation', () => {
     vi.setSystemTime(now());
     const scope = '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-jarvis';
     const limited = () => new Response('private', { status: 429, headers: { 'Retry-After': '600' } });
+    const resource = () => Response.json({ properties: {
+      amount: 100, category: 'Cost', timeGrain: 'Monthly', timePeriod: { startDate: '2026-01-01T00:00:00Z' },
+      currentSpend: { unit: 'DKK' },
+    } });
     const fetcher = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(limited())
+      .mockResolvedValueOnce(resource()) // No currentSpend amount and no available cost query.
       .mockResolvedValueOnce(cost(['ServiceName'], [[42, 'Compute']]))
       .mockResolvedValueOnce(cost([], [[90]]))
-      .mockResolvedValueOnce(Response.json({ properties: {
-        amount: 100, category: 'Cost', timeGrain: 'Monthly', timePeriod: { startDate: '2026-01-01T00:00:00Z' },
-        currentSpend: { unit: 'DKK' },
-      } }))
+      .mockResolvedValueOnce(resource())
       .mockResolvedValueOnce(cost([], [[30]]))
       .mockResolvedValueOnce(new Response(null, { status: 204 }))
       .mockResolvedValueOnce(cost(['ResourceId', 'Meter'], [[42, 'sample', 'Compute']]))
       .mockResolvedValueOnce(limited()) // Previous period only.
-      .mockResolvedValueOnce(limited()); // Next hourly refresh.
+      .mockResolvedValueOnce(limited()) // Next hourly refresh.
+      .mockResolvedValueOnce(resource());
     const azure = createAzureCostReader({ billScope: scope, budgetResourceId: scope + '/providers/Microsoft.Consumption/budgets/monthly',
       timeZone: 'Europe/Copenhagen', getToken: async () => 'fixture', fetcher });
     const usage = createUsageBilling({ azure, github: {} as GitHubBillingReader, timeZone: 'Europe/Copenhagen' });
@@ -305,7 +308,8 @@ describe('Azure scope reconciliation', () => {
       expect(await read()).toMatchObject({ period: '30d', groupBy: 'service', bill: unavailable, budget: unavailable });
       vi.setSystemTime(Date.now() + 9 * minute);
       await Promise.all([read(), read(), read()]);
-      expect(fetcher).toHaveBeenCalledOnce();
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(String(fetcher.mock.calls[1]?.[0])).toContain('Microsoft.Consumption');
       vi.setSystemTime(Date.now() + 2 * minute);
       const fetchedAt = new Date().toISOString();
       const good = await read();
@@ -315,29 +319,33 @@ describe('Azure scope reconciliation', () => {
           total: 42, previous: null, previousAvailable: false },
         budget: { status: 'ok', stale: false, fetchedAt, amount: 100, spent: 30 },
       });
-      expect(fetcher).toHaveBeenCalledTimes(8);
+      expect(fetcher).toHaveBeenCalledTimes(9);
       vi.setSystemTime(Date.now() + 61 * minute);
       await read();
       await new Promise(resolve => setImmediate(resolve));
       const stale = { status: 'ok', stale: true, fetchedAt, refreshError: expect.stringContaining('limiting cost queries') };
       expect(await read()).toMatchObject({ period: '30d', bill: { ...stale, total: 42 }, budget: { ...stale, spent: 30 } });
-      expect(fetcher).toHaveBeenCalledTimes(9);
+      expect(fetcher).toHaveBeenCalledTimes(11);
     } finally { await app.close(); await usage.close(); vi.useRealTimers(); }
   });
 
-  it('keeps the 30d bill when the budget itself triggers a shared throttle before comparison', async () => {
+  it('keeps the 30d bill and comparison when only Consumption throttles', async () => {
     const scope = '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-jarvis';
     const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(cost(['ServiceName'], [[42, 'Compute']]))
-      .mockResolvedValueOnce(cost([], [[90]])).mockResolvedValueOnce(new Response(null, { status: 429 }));
+      .mockResolvedValueOnce(cost([], [[90]])).mockResolvedValueOnce(new Response(null, { status: 429 }))
+      .mockResolvedValueOnce(cost(['ResourceId', 'Meter'], [[42, 'sample', 'Compute']]))
+      .mockResolvedValueOnce(Response.json({ properties: {
+        columns: ['PreTaxCost', 'ServiceName', 'Currency'].map(name => ({ name })), rows: [[9, 'Compute', 'DKK']],
+      } }));
     const azure = createAzureCostReader({ billScope: scope, budgetResourceId: scope + '/providers/Microsoft.Consumption/budgets/monthly',
       timeZone: 'Europe/Copenhagen', getToken: async () => 'fixture', fetcher });
     const usage = createUsageBilling({ azure, github: {} as GitHubBillingReader, timeZone: 'Europe/Copenhagen', now });
     try {
       expect(await usage.azure('30d', 'service')).toMatchObject({
-        period: '30d', bill: { status: 'ok', total: 42, previous: null, previousAvailable: false },
+        period: '30d', bill: { status: 'ok', total: 42, previous: { total: 9 }, previousAvailable: true },
         budget: { status: 'unavailable' },
       });
-      expect(fetcher).toHaveBeenCalledTimes(3);
+      expect(fetcher).toHaveBeenCalledTimes(5);
     } finally { await usage.close(); }
   });
 
