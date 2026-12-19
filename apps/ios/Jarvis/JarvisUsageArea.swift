@@ -669,8 +669,7 @@ struct JarvisUsageArea: View {
 
     private func modelsPanel(_ rows: [JarvisUsageModelRow], showsCost: Bool) -> some View {
         let tableRows = rows.map { row -> JarvisOpsTableRow in
-            let tokenTotal = row.inputTokens + row.outputTokens
-            let tokenCell = tokenTotal > 0 ? formatCompactCount(tokenTotal) : "—"
+            let tokenCell = row.hasTokens ? formatCompactCount(row.inputTokens + row.outputTokens) : "—"
             guard showsCost else { return JarvisOpsTableRow(id: row.id, leading: row.model, columns: [tokenCell]) }
             let costCell: String
             if let cost = row.cost(in: currency) {
@@ -754,15 +753,11 @@ struct JarvisUsageArea: View {
                         )
                     } else {
                         JarvisThemeVStack(alignment: .leading, spacing: .small) {
-                            ForEach(Array(slices.enumerated()), id: \.element.id) { index, slice in
-                                JarvisShareBarRow(
-                                    title: sliceTitle(slice),
-                                    note: "\(slice.share)%",
-                                    value: formatSliceValue(slice.value, summary: summary),
-                                    share: Double(slice.share) / 100.0,
-                                    tint: index == 0 ? design.palette.accent : nil
-                                )
-                            }
+                            sliceRows(slices, summary: summary)
+                            Text(text(summary.breakdownMeasure == .tokens ? .usageShareOfTokens : .usageShareOfCost))
+                                .jarvisType(.caption)
+                                .foregroundStyle(design.palette.inkFaint)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
@@ -780,6 +775,34 @@ struct JarvisUsageArea: View {
         .jarvisStale(isStale)
     }
 
+    /// Groups that reported the measure get a bar and an exact-fraction share; groups that reported none are listed
+    /// without a bar or a share, so a missing measure is never drawn as zero.
+    @ViewBuilder
+    private func sliceRows(_ slices: [JarvisUsageSlice], summary: JarvisUsageSummary) -> some View {
+        let measured = slices.filter(\.hasValue)
+        let unmeasured = slices.filter { !$0.hasValue }
+        ForEach(Array(measured.enumerated()), id: \.element.id) { index, slice in
+            JarvisShareBarRow(
+                title: sliceTitle(slice),
+                note: [
+                    slice.shareText,
+                    summary.breakdownMeasure == .tokens ? formatted(.usageRecordsCount, slice.records) : nil,
+                ].compactMap { $0 }.joined(separator: " · "),
+                value: formatSliceValue(slice.value, summary: summary),
+                share: slice.fraction ?? 0,
+                tint: index == 0 ? design.palette.accent : nil
+            )
+        }
+        ForEach(unmeasured) { slice in
+            JarvisKeyValueRow(
+                label: sliceTitle(slice),
+                value: "\(text(.usageNoTokensReported)) · \(formatted(.usageRecordsCount, slice.records))",
+                isMono: true,
+                showsTopDivider: true
+            )
+        }
+    }
+
     private func topTasksPanel(_ tasks: [JarvisUsageTaskRank], summary: JarvisUsageSummary) -> some View {
         let visible = showAllTasks ? tasks : Array(tasks.prefix(JarvisUsageSummary.topTaskLimit))
         return JarvisPanel(title: text(.usageTopTasks), isFlush: true) {
@@ -787,12 +810,14 @@ struct JarvisUsageArea: View {
                 ForEach(Array(visible.enumerated()), id: \.element.id) { index, task in
                     JarvisOpsRow(
                         title: task.title ?? sourceTitle(task.source),
-                        note: sourceTitle(task.source),
-                        trailing: task.hasValue
-                            ? (summary.costsWithheld
-                                ? formatted(.usageRecordsCount, Int(task.value))
-                                : formatAmount(task.value, usesCost: summary.usesCost))
-                            : "—",
+                        note: summary.usesCost
+                            ? sourceTitle(task.source)
+                            : "\(sourceTitle(task.source)) · \(formatted(.usageRecordsCount, task.records))",
+                        trailing: summary.usesCost
+                            ? (task.hasValue ? formatAmount(task.value, usesCost: true) : "—")
+                            : (task.hasValue
+                                ? formatted(.usageTokensValue, formatCompactCount(task.value))
+                                : text(.usageNoTokensReported)),
                         isTrailingMono: true,
                         showsTopDivider: index > 0
                     )
@@ -1183,7 +1208,7 @@ struct JarvisUsageArea: View {
 
     private func formatSliceValue(_ value: Double, summary: JarvisUsageSummary) -> String {
         guard summary.usesCost else {
-            return summary.costsWithheld ? formatted(.usageRecordsCount, Int(value)) : "\(formatWhole(value))"
+            return formatted(.usageTokensValue, formatCompactCount(value))
         }
         if currency == .usd && summary.hasUsdCosts {
             return formatCurrency(value, currency: .usd)
@@ -1269,13 +1294,7 @@ struct JarvisUsageArea: View {
     }
 
     private func formatCompactCount(_ value: Double) -> String {
-        if value >= 1_000_000 {
-            return String(format: "%.1fM", value / 1_000_000)
-        }
-        if value >= 1_000 {
-            return String(format: "%.1fk", value / 1_000)
-        }
-        return formatWhole(value)
+        JarvisUsageCount.compact(value, locale: language.locale)
     }
 
     private func failureTitle(_ failure: JarvisInsightsFailure) -> String {

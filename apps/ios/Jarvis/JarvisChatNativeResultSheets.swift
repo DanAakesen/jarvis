@@ -1274,17 +1274,35 @@ struct JarvisChatCostResultSheet: View {
                         )
                     } else {
                         JarvisThemeVStack(alignment: .leading, spacing: .small) {
-                            ForEach(Array(slices.enumerated()), id: \.element.id) { index, slice in
+                            let measured = slices.filter(\.hasValue)
+                            ForEach(Array(measured.enumerated()), id: \.element.id) { index, slice in
                                 JarvisShareBarRow(
                                     title: slice.name ?? slice.id,
-                                    note: "\(slice.share)%",
-                                    value: summary.costsWithheld
-                                        ? String(format: insightsText(.usageRecordsCount), Int(slice.value))
+                                    note: [
+                                        slice.shareText,
+                                        summary.breakdownMeasure == .tokens
+                                            ? String(format: insightsText(.usageRecordsCount), slice.records) : nil,
+                                    ].compactMap { $0 }.joined(separator: " · "),
+                                    value: summary.breakdownMeasure == .tokens
+                                        ? String(format: insightsText(.usageTokensValue), formatCompact(slice.value))
                                         : formatAmount(slice.value, usesCost: summary.usesCost),
-                                    share: Double(slice.share) / 100.0,
+                                    share: slice.fraction ?? 0,
                                     tint: index == 0 ? palette.accent : nil
                                 )
                             }
+                            ForEach(slices.filter { !$0.hasValue }) { slice in
+                                JarvisKeyValueRow(
+                                    label: slice.name ?? slice.id,
+                                    value: "\(insightsText(.usageNoTokensReported)) · "
+                                        + String(format: insightsText(.usageRecordsCount), slice.records),
+                                    isMono: true,
+                                    showsTopDivider: true
+                                )
+                            }
+                            Text(insightsText(summary.breakdownMeasure == .tokens ? .usageShareOfTokens : .usageShareOfCost))
+                                .jarvisType(.caption)
+                                .foregroundStyle(palette.inkFaint)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
@@ -1296,8 +1314,7 @@ struct JarvisChatCostResultSheet: View {
                         leadingHeader: "Model",
                         columnHeaders: summary.costsWithheld ? ["Tokens"] : ["Tokens", currency.code],
                         rows: models.map { row -> JarvisOpsTableRow in
-                            let tokenTotal = row.inputTokens + row.outputTokens
-                            let tokenCell = tokenTotal > 0 ? formatCompact(tokenTotal) : "–"
+                            let tokenCell = row.hasTokens ? formatCompact(row.inputTokens + row.outputTokens) : "–"
                             if summary.costsWithheld {
                                 return JarvisOpsTableRow(id: row.id, leading: row.model, columns: [tokenCell])
                             }
@@ -1396,24 +1413,22 @@ struct JarvisChatCostResultSheet: View {
     }
 
     private func formatCompact(_ value: Double) -> String {
-        if value >= 1_000_000 {
-            return "\((value / 1_000_000).formatted(.number.precision(.fractionLength(1)).locale(language.locale)))M"
-        }
-        if value >= 1_000 {
-            return "\((value / 1_000).formatted(.number.precision(.fractionLength(1)).locale(language.locale)))k"
-        }
-        return value.formatted(.number.precision(.fractionLength(0)).locale(language.locale))
+        JarvisUsageCount.compact(value, locale: language.locale)
+    }
+
+    private func formatExact(_ value: Double) -> String {
+        value.formatted(.number.precision(.fractionLength(0)).locale(language.locale))
     }
 
     private func resourceSummaryRows(_ totals: JarvisUsageTotals) -> [(String, String)] {
         var rows: [(String, String)] = []
         if totals.tokens > 0 { rows.append(("Tokens", formatCompact(totals.tokens))) }
-        if totals.turns > 0 { rows.append(("Turns", formatCompact(totals.turns))) }
+        if totals.turns > 0 { rows.append(("Turns", formatExact(totals.turns))) }
         if totals.sandboxMinutes > 0 {
             let minutes = totals.sandboxMinutes.formatted(.number.precision(.fractionLength(1)).locale(language.locale))
             rows.append(("Sandbox", "\(minutes) min"))
         }
-        if totals.premiumRequests > 0 { rows.append(("Premium requests", formatCompact(totals.premiumRequests))) }
+        if totals.premiumRequests > 0 { rows.append(("Premium requests", formatExact(totals.premiumRequests))) }
         return rows
     }
 }

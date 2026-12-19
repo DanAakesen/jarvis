@@ -479,6 +479,10 @@
 "insights.usageCostsWithheldUnverified" = "These costs cannot be verified here. See Azure for billed usage.";
 "insights.usageCostsWithheldNoActivity" = "No activity details came with this report.";
 "insights.usageSurfaceWithheld" = "Not shown · see Azure";
+"insights.usageShareOfTokens" = "Shares are of the tokens reported in this view. A row with no tokens reported has no share; that does not mean it was unused.";
+"insights.usageShareOfCost" = "Shares are of the cost total in this view.";
+"insights.usageNoTokensReported" = "No tokens reported";
+"insights.usageTokensValue" = "%@ tokens";
 "insights.usageBreakdownSwitchDkk" = "Switch to DKK to view breakdown shares for this period.";
 "insights.usageCodexWebResearch" = "Codex web research";
 "insights.usageSandboxTime" = "Sandbox time";

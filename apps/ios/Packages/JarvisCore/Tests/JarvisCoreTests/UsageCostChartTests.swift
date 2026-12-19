@@ -118,10 +118,96 @@ final class UsageCostChartTests: XCTestCase {
 
         for currency in JarvisUsageCurrency.allCases {
             XCTAssertEqual(summary.sourceBuckets(currency: currency).map(\.total).reduce(0, +), 2, "\(currency)")
-            XCTAssertEqual(summary.breakdownSlices(tab: .feature, currency: currency, in: nil).map(\.value).reduce(0, +), 2)
-            XCTAssertEqual(summary.topTasks(currency: currency, in: nil, limit: nil).map(\.value).reduce(0, +), 2)
+            let slices = summary.breakdownSlices(tab: .feature, currency: currency, in: nil)
+            XCTAssertEqual(slices.map(\.value).reduce(0, +), 1500, "observed tokens, never the 12.5 DKK of the entries")
+            XCTAssertEqual(slices.map(\.records).reduce(0, +), 2)
+            XCTAssertEqual(summary.topTasks(currency: currency, in: nil, limit: nil).map(\.value).reduce(0, +), 1500)
         }
         XCTAssertNil(summary.value(in: nil, currency: .usd))
+    }
+
+    private func screenshotReport(pricing: JarvisUsagePricing?) -> JarvisUsageReport {
+        // Chat 701 DKK (Terra 699), Voice 3.17 DKK with no tokens, Vision 0.06 DKK, and an explicit zero for Embeddings.
+        let entries = [
+            JarvisUsageEntry(taskId: "a", taskTitle: "Chat", agent: "jarvis", source: "jarvis_model", metric: "input_tokens",
+                quantity: 1000, costDkk: 699, role: "chat", model: "terra", at: "2026-12-18T08:00:00Z"),
+            JarvisUsageEntry(taskId: "a", taskTitle: "Chat", agent: "jarvis", source: "jarvis_model", metric: "output_tokens",
+                quantity: 10, costDkk: 2, role: "chat", model: "small", at: "2026-12-18T09:00:00Z"),
+            JarvisUsageEntry(agent: "jarvis", source: "voice", metric: "minutes",
+                quantity: 12, costDkk: 3.17, role: "voice", model: "transcribe", at: "2026-12-18T10:00:00Z"),
+            JarvisUsageEntry(agent: "jarvis", source: "jarvis_model", metric: "input_tokens",
+                quantity: 5, costDkk: 0.06, role: "vision", model: "vision-x", at: "2026-12-18T11:00:00Z"),
+            JarvisUsageEntry(agent: "jarvis", source: "jarvis_model", metric: "input_tokens",
+                quantity: 0, role: "embeddings", model: "embed", at: "2026-12-18T12:00:00Z"),
+        ]
+        return JarvisUsageReport(period: "current_month", from: "2026-12-01T00:00:00Z", to: "2026-12-19T09:00:00Z",
+            entries: entries, totalEntries: "5",
+            healthCostTotals: [.init(period: "2026-12-18", dkk: 704.23, estimatedEntries: 0)], pricing: pricing)
+    }
+
+    func testWithheldBreakdownRanksByReportedTokensAndNeverCallsATokenlessRowUnused() {
+        let caveat = JarvisUsagePricing(basis: "estimate", historicalEstimates: JarvisUsagePricing.cachedInputCaveat)
+        let summary = JarvisUsageSummary(report: screenshotReport(pricing: caveat), period: .currentMonth)
+        XCTAssertEqual(summary.breakdownMeasure, .tokens)
+
+        for tab in JarvisUsageBreakdownTab.allCases {
+            let slices = summary.breakdownSlices(tab: tab, currency: .dkk, in: nil)
+            XCTAssertFalse(slices.contains { $0.value == 701 || $0.value == 699 || $0.value == 3.17 }, "no DKK amount: \(tab)")
+        }
+        let features = summary.breakdownSlices(tab: .feature, currency: .dkk, in: nil)
+        XCTAssertEqual(features.map(\.id), ["role:chat", "role:vision", "role:embeddings", "role:voice"])
+        XCTAssertEqual(features.map(\.value), [1010, 5, 0, 0])
+        XCTAssertEqual(features.map(\.records), [2, 1, 1, 1])
+        XCTAssertEqual(features.map(\.hasValue), [true, true, true, false], "no tokens reported is not zero tokens")
+        XCTAssertEqual(features.map(\.shareText), [">99%", "<1%", "0%", nil])
+        XCTAssertNil(features[3].fraction)
+
+        let models = summary.modelRows(in: nil)
+        XCTAssertEqual(models.first?.model, "terra")
+        XCTAssertEqual(models.first(where: { $0.model == "transcribe" })?.hasTokens, false)
+        XCTAssertEqual(models.first(where: { $0.model == "embed" })?.hasTokens, true)
+
+        let tasks = summary.topTasks(currency: .dkk, in: nil, limit: nil)
+        XCTAssertEqual(tasks.first?.value, 1010)
+        XCTAssertEqual(tasks.first?.records, 2)
+        XCTAssertEqual(tasks.filter { !$0.hasValue }.count, 1, "the voice activity is listed with no tokens, not dropped")
+    }
+
+    func testVouchedSharesNeverRoundASmallPositiveToZeroOrADominantPartTo100() throws {
+        let summary = JarvisUsageSummary(report: screenshotReport(pricing: nil).vouched(), period: .currentMonth)
+        XCTAssertEqual(summary.breakdownMeasure, .cost)
+        let features = summary.breakdownSlices(tab: .feature, currency: .dkk, in: nil)
+        XCTAssertEqual(features.map(\.id), ["role:chat", "role:voice", "role:vision"])
+        XCTAssertEqual(features.map(\.value), [701, 3.17, 0.06])
+        XCTAssertEqual(features.map(\.shareText), [">99%", "<1%", "<1%"])
+        XCTAssertEqual(try XCTUnwrap(features[0].fraction), 701 / 704.23, accuracy: 0.000001)
+        XCTAssertEqual(summary.modelRows(in: nil).first?.model, "terra")
+        XCTAssertEqual(summary.modelRows(in: nil).first?.costDkk, 699)
+
+        XCTAssertEqual(JarvisUsageSlice.shareText(0), "0%")
+        XCTAssertEqual(JarvisUsageSlice.shareText(0.00009), "<1%")
+        XCTAssertEqual(JarvisUsageSlice.shareText(0.0125), "1%")
+        XCTAssertEqual(JarvisUsageSlice.shareText(0.5), "50%")
+        XCTAssertEqual(JarvisUsageSlice.shareText(0.9899), "99%")
+        XCTAssertEqual(JarvisUsageSlice.shareText(0.9951), ">99%")
+        XCTAssertEqual(JarvisUsageSlice.shareText(1), "100%")
+    }
+
+    func testTokenTotalsAreRawSumsAndCompactCountsRoundOnlyAtTheEnd() {
+        let caveat = JarvisUsagePricing(basis: "estimate", historicalEstimates: JarvisUsagePricing.cachedInputCaveat)
+        let summary = JarvisUsageSummary(report: screenshotReport(pricing: caveat), period: .currentMonth)
+        let totals = summary.tokenTotals(in: nil)
+        XCTAssertEqual(totals.inputTokens, 1005)
+        XCTAssertEqual(totals.outputTokens, 10)
+        XCTAssertEqual(totals.totalTokens, 1015)
+        XCTAssertEqual(summary.totals(in: nil).tokens, 1015)
+        XCTAssertEqual(summary.totals(in: nil).sandboxMinutes, 12, "recorded minutes are kept without costs")
+
+        let en = Locale(identifier: "en_US")
+        XCTAssertEqual(JarvisUsageCount.compact(9_999, locale: en), "9,999")
+        XCTAssertEqual(JarvisUsageCount.compact(12_345, locale: en), "12.3k")
+        XCTAssertEqual(JarvisUsageCount.compact(999_960, locale: en), "1.0M")
+        XCTAssertEqual(JarvisUsageCount.compact(999_940, locale: en), "999.9k")
     }
 
     func testVoiceAndMaiSurfaceAmountsFollowTheUsageHistoryWhilePiAndProactiveStay() {
