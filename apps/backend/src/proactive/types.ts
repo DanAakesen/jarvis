@@ -1,3 +1,5 @@
+import type { NewsFeedItem, SourcePriority } from '@jarvis/contracts';
+
 export const sourceIds = ['todos', 'calendar', 'mail', 'weather', 'factory', 'news', 'travel', 'x', 'health', 'nutrition', 'notes', 'memory', 'location'] as const;
 export type SourceId = typeof sourceIds[number];
 export const findingCategories = [
@@ -73,7 +75,16 @@ export interface SourceFact {
   highPriority?: boolean;
 }
 
+export interface NewsArticle {
+  key: string;
+  evidence: { key: string; content: string }[];
+  priority: SourcePriority;
+  publishedAt: Date;
+}
+
 export interface SourceResult {
+  /** Poll input before the smaller situation snapshot limit. Never a second fetch. */
+  newsBatch?: { feeds: string[]; articles: NewsArticle[] };
   source: SourceId;
   state: 'ok' | 'unavailable';
   reason: string | null;
@@ -104,6 +115,7 @@ export interface ProactiveSettings {
   categories: Record<FindingCategory, boolean>;
   suggestionScope: SuggestionScopePreference;
   newsFeeds: string[];
+  newsFeedItems?: NewsFeedItem[];
   brainInstructions?: string;
   schedule?: ProactiveSchedule;
 }

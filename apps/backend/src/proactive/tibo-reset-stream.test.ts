@@ -305,6 +305,27 @@ describe('direct X reset watch', () => {
     expect(provider.feeds).toHaveLength(3);
   });
 
+  it('uses disjoint expanded rules for originals, quotes and reset replies and never alerts on the quoted author', async () => {
+    const provider = fakeProvider();
+    const log = vi.fn();
+    const deliver = vi.fn();
+    const watch = { ...defaultTiboResetWatch, interest: 'Codex resets and new model announcements' };
+    start({ getWatchlist: async () => ({ watches: [watch] }), token: async () => 'test', fetcher: provider.fetcher, deliver, log });
+    await vi.waitFor(() => expect(provider.feeds).toHaveLength(1));
+    const reply = provider.remote().find(item => item.value.endsWith(' is:reply'))!;
+    const original = provider.remote().find(item => item.value === personRule('thsottiaux'))!;
+    const send = (id: string, type: string, text: string) => provider.feeds[0]!.enqueue(new TextEncoder().encode(JSON.stringify({
+      data: { ...post.data, id, text, referenced_tweets: [{ type, id: '98' }] },
+      includes: { tweets: [{ id: '98', text: post.data.text }] },
+      matching_rules: [{ id: type === 'replied_to' ? reply.id : original.id }],
+    }) + '\n'));
+    send('501', 'replied_to', 'Reset landing tomorrow by 4pm PST.');
+    send('502', 'quoted', 'Today we ship a new model.');
+    send('503', 'quoted', 'Global reset tomorrow at 3pm PT.');
+    await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(3));
+    expect(deliver.mock.calls.map(([notice]) => [notice.id, notice.reset])).toEqual([['501', true], ['502', false], ['503', true]]);
+  });
+
   it('groups overlapping watches, counts candidates before relevance, and refreshes only after relevant changes', async () => {
     const person = { id: 'person', handle: 'example', interest: 'Azure outages but not maintenance', enabled: true, delivery: 'inbox' as const };
     const topic = { ...person, id: 'topic', handle: null, delivery: 'push' as const };
@@ -322,7 +343,7 @@ describe('direct X reset watch', () => {
     expect(onCandidate.mock.calls.map(([id, watches]) => [id, watches])).toEqual([
       ['103', ['person', 'topic']], ['104', ['person', 'topic']],
     ]);
-    expect(deliver.mock.calls[0]?.[0]).toMatchObject({ id: '104', watchIds: ['topic'], push: true });
+    expect(deliver.mock.calls[0]?.[0]).toMatchObject({ id: '104', watchIds: ['topic', 'person'], push: true });
     await watcher.refresh();
     expect(provider.calls).toHaveLength(3);
     settings = { watches: [] };
@@ -331,6 +352,22 @@ describe('direct X reset watch', () => {
     expect(provider.remote()).toEqual([]);
     expect(provider.calls.filter(call => !call.url.pathname.endsWith('/rules'))).toHaveLength(1);
   });
+
+  it.each([{ enabled: false, cap: 100 }, { enabled: true, cap: 0 }])(
+    'keeps the expanded reset stream closed for enabled=$enabled and cap=$cap', async ({ enabled, cap }) => {
+      vi.useFakeTimers();
+      const provider = fakeProvider();
+      const deliver = vi.fn();
+      const log = vi.fn();
+      const watch = { ...defaultTiboResetWatch, interest: 'Codex resets and all new model releases', enabled };
+      start({ getWatchlist: async () => ({ watches: [watch] }), token: async () => 'test', fetcher: provider.fetcher, deliver, log,
+        dailyCap: { limit: async () => cap, receivedToday: async () => 0 } });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(log).toHaveBeenCalledWith(enabled ? 'daily_cap' : 'idle');
+      expect(provider.calls.every(call => call.url.pathname.endsWith('/rules'))).toBe(true);
+      expect(provider.feeds).toHaveLength(0);
+      expect(deliver).not.toHaveBeenCalled();
+    });
 
   it('stops consuming at the daily cap, says so, and reconnects on the next UTC day', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
@@ -498,6 +535,298 @@ describe('direct X reset watch', () => {
     expect(log.mock.calls.filter(([state]) => state === 'catchup_truncated')).toHaveLength(1);
     expect(log).toHaveBeenCalledWith('catchup_completed', { queries: 1, returned: 4, processed: 3, matched: 1 });
     expect(saved.at(-1)?.gapStartedAt).toBeNull();
+  });
+
+  it.each([false, true])('combines overlapping reconnect matches exactly once like live, topic first=%s', async topicFirst => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-12T12:00:00Z'));
+    const person = { id: 'account', handle: 'sampleacct', enabled: true, interest: 'Service updates', priority: 'critical', delivery: 'push' } as const;
+    const topic = { ...person, id: 'topic', handle: null, interest: 'Foundry news', priority: 'normal', delivery: 'inbox' } as const;
+    const watches = topicFirst ? [topic, person] : [person, topic];
+    const provider = fakeProvider();
+    const deliver = vi.fn();
+    const extra = vi.fn(async () => {});
+    const gap = '2026-12-12T11:50:00Z';
+    const row = { ...post.data, id: '501', author_id: '44', text: 'Foundry news', created_at: gap };
+    let queries = 0;
+    const stream = start({
+      getWatchlist: async () => ({ watches }), token: async () => 'test', log: vi.fn(), deliver,
+      checkpoint: { read: async () => ({ lastConnectedAt: gap, gapStartedAt: gap }), write: async () => {} },
+      dailyCap: { limit: async () => 4, receivedToday: async () => 1 },
+      recordExpandedReads: extra,
+      fetcher: async (url, init) => (url as URL).pathname.endsWith('/recent')
+        ? Response.json({ data: ++queries === 1 ? [row] : [{ ...row, id: '503' }, { ...row, id: '502' }, row] })
+        : provider.fetcher(url, init),
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    provider.emit('500', row.text);
+    await vi.advanceTimersByTimeAsync(11_020);
+    expect(queries).toBe(2);
+    expect(deliver.mock.calls.map(([notice]) => notice.id)).toEqual(['500', '501', '502']);
+    const [live, recovered] = deliver.mock.calls.map(([notice]) => notice);
+    expect(live).toMatchObject({ priority: 'critical', push: true, watchIds: expect.arrayContaining(['account', 'topic']) });
+    expect(recovered).toEqual({ ...live, id: '501', createdAt: gap });
+    expect(extra).toHaveBeenCalledExactlyOnceWith(['503'], expect.any(Date), expect.any(AbortSignal));
+    expect(stream.dailyPosts()?.received).toBe(5);
+  });
+
+  describe('concurrent catch-up at the daily cap', () => {
+    function race(onCandidate?: (id: string) => Promise<void>, lease?: Options['lease'], canBill = () => true) {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-12T23:58:00Z'));
+      const gap = '2026-12-12T23:50:00Z';
+      let saved: XStreamCheckpoint = { lastConnectedAt: gap, gapStartedAt: gap };
+      const watches = [
+        { id: 'account', handle: 'sampleacct', enabled: true, interest: 'Service updates', priority: 'critical', delivery: 'push' },
+        { id: 'topic', handle: null, enabled: true, interest: 'Foundry news', priority: 'normal', delivery: 'inbox' },
+      ] as const;
+      const provider = fakeProvider();
+      const deliver = vi.fn();
+      const log = vi.fn();
+      const billingOnly: string[] = [];
+      let releasePage!: () => void;
+      const searches: AbortSignal[] = [];
+      let streamSignal: AbortSignal | undefined;
+      let paused = false;
+      const stream = start({
+        ...(lease ? { lease } : {}), ...(onCandidate ? { onCandidate } : {}),
+        getWatchlist: async () => ({ watches: paused ? [] : [...watches] }),
+        token: async () => 'test', log, deliver,
+        checkpoint: { read: async () => saved, write: async state => { saved = state; } },
+        dailyCap: { limit: async () => 10, receivedToday: async day => day === '2026-12-12' ? 8 : 0 },
+        recordExpandedReads: async ids => {
+          if (!canBill()) throw new Error('storage offline');
+          billingOnly.push(...ids);
+        },
+        fetcher: async (url, init) => {
+          const path = (url as URL).pathname;
+          if (path.endsWith('/stream')) streamSignal = init!.signal!;
+          if (!path.endsWith('/recent')) return provider.fetcher(url, init);
+          const signal = init!.signal!;
+          searches.push(signal);
+          if (searches.length > 3) return Response.json({ meta: { result_count: 0 } });
+          if (searches.length !== 2) return Response.json({ data: [
+            { ...post.data, id: '501', author_id: '44', text: 'Foundry news', created_at: gap },
+          ] });
+          return new Promise<Response>((resolve, reject) => {
+            releasePage = () => resolve(Response.json({ data: [
+              { ...post.data, id: '502', author_id: '44', text: 'Foundry news', created_at: gap },
+            ] }));
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
+        },
+      });
+      return { stream, gap, deliver, billingOnly, log, searches, secondPage: () => releasePage(), saved: () => saved,
+        live: (id: string) => provider.emit(id, 'Foundry news'), disconnected: () => streamSignal?.aborted,
+        pause: async () => { paused = true; await stream.refresh(); } };
+    }
+
+    it.each([false, true])('settles every admitted ID once when live cancels the second query, replay=%s', async replay => {
+      const t = race();
+      await vi.advanceTimersByTimeAsync(11_020);
+      expect(t.searches).toHaveLength(2);
+      expect(t.stream.dailyPosts()?.received).toBe(9);
+      if (replay) { t.live('501'); t.live('501'); }
+      t.live('502');
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(t.searches[1]?.aborted).toBe(true);
+      expect(t.searches).toHaveLength(2);
+      expect(t.deliver.mock.calls.map(([notice]) => notice.id).sort()).toEqual(['501', '502']);
+      expect(t.deliver.mock.calls.find(([notice]) => notice.id === '501')?.[0]).toMatchObject({ priority: 'critical', push: true });
+      expect(t.billingOnly).toEqual([]);
+      expect(t.stream.dailyPosts()?.received).toBe(10);
+      expect(t.stream.status().reason).toBe('daily_cap_reached');
+      expect(t.saved().gapStartedAt).toBeNull();
+    });
+
+    it.each([false, true])('keeps an overlapping failed live write recoverable at the cap, live first=%s', async liveFirst => {
+      // The live replay owns 501. Its fourth storage attempt fails 80 ms before
+      // catch-up's fourth attempt succeeds for 502. Billing shares the outage.
+      let recoveredAt = Infinity;
+      const available = () => Date.now() >= recoveredAt;
+      const store = vi.fn(async () => { if (!available()) throw new Error('storage offline'); });
+      const t = race(store, undefined, available);
+      await vi.advanceTimersByTimeAsync(liveFirst ? 10_980 : 11_020);
+      t.live('501');
+      recoveredAt = Date.now() + 7_040;
+      await vi.advanceTimersByTimeAsync(80);
+      expect(t.searches).toHaveLength(2);
+      t.secondPage();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(t.disconnected()).toBe(true);
+      expect(t.stream.dailyPosts()?.received).toBe(10);
+      await vi.advanceTimersByTimeAsync(7_050);
+      expect(store.mock.calls).toHaveLength(8);
+      expect(t.deliver.mock.calls.map(([notice]) => notice.id)).toEqual(['502']);
+      expect(t.billingOnly).toEqual(['501']);
+      expect(t.saved().gapStartedAt).toBe(t.gap);
+      expect(t.log).toHaveBeenCalledWith('catchup_aborted', expect.objectContaining({ matched: 1 }));
+      expect(t.stream.status().reason).toBe('daily_cap_reached');
+      await vi.advanceTimersByTimeAsync(101_000);
+      expect(t.searches).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(22_000);
+      expect(t.deliver.mock.calls.map(([notice]) => notice.id)).toEqual(['502', '501']);
+      expect(t.saved().gapStartedAt).toBeNull();
+      expect(t.stream.dailyPosts()?.received).toBe(1);
+    });
+
+    it.each([false, true])('waits for the overlapping live write when recovery finishes first, fails=%s', async fails => {
+      const t = race(async id => {
+        if (id === '501' && (fails || Date.now() < Date.parse('2026-12-12T23:58:12Z'))) throw new Error('storage offline');
+      });
+      await vi.advanceTimersByTimeAsync(11_020);
+      t.live('501');
+      await vi.advanceTimersByTimeAsync(80);
+      t.secondPage();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(t.disconnected()).toBe(true);
+      expect(t.saved().gapStartedAt).toBe(t.gap);
+      expect(t.deliver.mock.calls.map(([notice]) => notice.id)).toEqual(['502']);
+      await vi.advanceTimersByTimeAsync(7_000);
+      expect(t.saved().gapStartedAt).toBe(fails ? t.gap : null);
+      expect(t.billingOnly).toEqual(fails ? ['501'] : []);
+      expect(t.deliver.mock.calls.map(([notice]) => notice.id)).toEqual(fails ? ['502'] : ['502', '501']);
+      expect(t.stream.dailyPosts()?.received).toBe(10);
+      expect(t.searches).toHaveLength(2);
+    });
+
+    it('cancels the live replay retry on pause even when the provider is already capped', async () => {
+      const t = race(async id => {
+        if (id === '501' && Date.now() < Date.parse('2026-12-12T23:58:12Z')) throw new Error('offline');
+      });
+      await vi.advanceTimersByTimeAsync(11_020);
+      t.live('501');
+      await vi.advanceTimersByTimeAsync(80);
+      t.secondPage();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(t.disconnected()).toBe(true);
+      await t.pause();
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(t.deliver.mock.calls.map(([notice]) => notice.id)).toEqual(['502']);
+      expect(t.billingOnly).toEqual(['501']);
+      expect(t.searches).toHaveLength(2);
+    });
+
+    it('stops live reads while the cap-reaching recovery delivery is still in progress', async () => {
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const t = race(async id => { if (id === '501') await gate; });
+      await vi.advanceTimersByTimeAsync(1);
+      t.live('502');
+      await vi.advanceTimersByTimeAsync(11_020);
+      const disconnected = t.disconnected();
+      release();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(disconnected).toBe(true);
+      expect(t.searches).toHaveLength(1);
+      expect(t.deliver.mock.calls.map(([notice]) => notice.id)).toEqual(['502', '501']);
+      expect(t.billingOnly).toEqual([]);
+      expect(t.stream.dailyPosts()?.received).toBe(10);
+      expect(t.stream.status().reason).toBe('daily_cap_reached');
+    });
+
+    it('keeps the gap for a billed candidate whose bounded storage retries fail at the cap', async () => {
+      let offline = true;
+      const store = vi.fn(async (id: string) => { if (offline && id === '501') throw new Error('unavailable'); });
+      const t = race(store);
+      await vi.advanceTimersByTimeAsync(11_020);
+      t.live('502');
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(store.mock.calls.filter(([id]) => id === '501')).toHaveLength(4);
+      expect(t.billingOnly).toEqual(['501']);
+      expect(t.deliver.mock.calls.map(([notice]) => notice.id)).toEqual(['502']);
+      expect(t.saved().gapStartedAt).toBe(t.gap);
+      expect(t.stream.status().reason).toBe('daily_cap_reached');
+      expect(t.stream.dailyPosts()?.received).toBe(10);
+      expect(t.searches).toHaveLength(2);
+      expect(t.log).toHaveBeenCalledWith('catchup_aborted', expect.objectContaining({ matched: 0 }));
+      offline = false;
+      await vi.advanceTimersByTimeAsync(78_000);
+      expect(t.searches).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(22_000);
+      expect(t.deliver.mock.calls.map(([notice]) => notice.id)).toEqual(['502', '501']);
+      expect(t.saved().gapStartedAt).toBeNull();
+      expect(t.stream.dailyPosts()).toEqual({ utcDay: '2026-12-13', received: 1, cap: 10 });
+    });
+
+    it('honors a pause during storage retry even after the cap has closed the provider', async () => {
+      const store = vi.fn(async (id: string) => { if (id === '501') throw new Error('unavailable'); });
+      const t = race(store);
+      await vi.advanceTimersByTimeAsync(11_020);
+      t.live('502');
+      await vi.advanceTimersByTimeAsync(50);
+      expect(t.disconnected()).toBe(true);
+      await t.pause();
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(store.mock.calls.filter(([id]) => id === '501')).toHaveLength(1);
+      expect(t.billingOnly).toEqual(['501']);
+      expect(t.deliver.mock.calls.map(([notice]) => notice.id)).toEqual(['502']);
+      expect(t.searches).toHaveLength(2);
+    });
+
+    it.each(['stop', 'pause', 'lease'])('does not deliver the pending match across %s cancellation', async mode => {
+      const t = race(undefined, mode === 'lease' ? {
+        claim: async () => true, renew: async () => Date.now() < Date.parse('2026-12-12T23:58:15Z'), release: async () => {},
+      } : undefined);
+      await vi.advanceTimersByTimeAsync(11_020);
+      if (mode === 'stop') await t.stream.stop();
+      if (mode === 'pause') await t.pause();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(t.searches[1]?.aborted).toBe(true);
+      expect(t.deliver).not.toHaveBeenCalled();
+      expect(t.billingOnly).toEqual(['501']);
+      if (mode !== 'pause') expect(t.saved().gapStartedAt).toBe(t.gap);
+    });
+  });
+
+  it('uses the last available search on the stronger rule and never invents an unqueried match', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-12T12:00:00Z'));
+    const gap = '2026-12-12T11:50:00Z';
+    const provider = fakeProvider();
+    const deliver = vi.fn();
+    const queries: string[] = [];
+    const watches = [
+      { id: 'topic', handle: null, interest: 'Foundry news', priority: 'normal', delivery: 'inbox', enabled: true },
+      { id: 'person', handle: 'sample', interest: 'Model news', priority: 'critical', delivery: 'push', enabled: true },
+    ] as const;
+    start({
+      getWatchlist: async () => ({ watches: [...watches] }), token: async () => 'test', log: vi.fn(), deliver,
+      checkpoint: { read: async () => ({ lastConnectedAt: gap, gapStartedAt: gap }), write: async () => {} },
+      dailyCap: { limit: async () => 10, receivedToday: async () => 9 },
+      fetcher: async (url, init) => {
+        if (!(url as URL).pathname.endsWith('/recent')) return provider.fetcher(url, init);
+        queries.push((url as URL).searchParams.get('query')!);
+        return Response.json({ data: [{ ...post.data, text: 'Foundry news' }] });
+      },
+    });
+    await vi.advanceTimersByTimeAsync(11_020);
+    expect(queries).toEqual([personRule('sample')]);
+    expect(deliver.mock.calls[0]?.[0]).toMatchObject({ priority: 'critical', push: true, watchIds: ['person'] });
+  });
+
+  it('retains the first verified match when the second reconnect search fails', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-12T12:00:00Z'));
+    const gap = '2026-12-12T11:50:00Z';
+    const provider = fakeProvider();
+    const deliver = vi.fn();
+    const log = vi.fn();
+    let searches = 0;
+    const watches = ['first', 'second'].map(id => ({ id, handle: id, interest: 'Model news', enabled: true, delivery: 'push' as const }));
+    const stream = start({
+      getWatchlist: async () => ({ watches }), token: async () => 'test', log, deliver,
+      checkpoint: { read: async () => ({ lastConnectedAt: gap, gapStartedAt: gap }), write: async () => {} },
+      dailyCap: { limit: async () => 5, receivedToday: async () => 0 },
+      fetcher: async (url, init) => (url as URL).pathname.endsWith('/recent')
+        ? (++searches === 1 ? Response.json({ data: [post.data] }) : new Response(null, { status: 500 }))
+        : provider.fetcher(url, init),
+    });
+    await vi.advanceTimersByTimeAsync(11_020);
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(deliver.mock.calls[0]?.[0].watchIds).toEqual(['first']);
+    expect(stream.dailyPosts()?.received).toBe(1);
+    expect(log).toHaveBeenCalledWith('catchup_failed', expect.objectContaining({ queries: 2, matched: 1 }));
   });
 
   it('stops catch-up at daily and per-pass caps while still recording and counting every billed post returned on the page', async () => {

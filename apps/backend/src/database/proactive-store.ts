@@ -1,3 +1,4 @@
+import { storedFeeds, updateFeeds } from '../proactive/source-priority.js';
 import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { randomUUID } from 'node:crypto';
 import sql from 'mssql';
@@ -225,7 +226,7 @@ export function proactiveSettingsFromRow(
     categories: parseCategories(row.categories_json, defaults.categories),
     suggestionScope: row.suggestion_scope === 'personal' || row.suggestion_scope === 'work' || row.suggestion_scope === 'all'
       ? row.suggestion_scope : defaults.suggestionScope,
-    newsFeeds: parseJson<string[]>(row.news_feeds_json, [...defaults.newsFeeds]),
+    ...storedFeeds(parseJson<unknown>(row.news_feeds_json, null), defaults.newsFeeds),
     ...(row.brain_instructions == null ? {} : { brainInstructions: row.brain_instructions }),
     ...(schedule ? { schedule } : {}),
   };
@@ -331,7 +332,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             ...restPatch,
             sources: { ...current.sources, ...patch.sources },
             categories: { ...current.categories, ...patch.categories },
-            newsFeeds: patch.newsFeeds === undefined ? current.newsFeeds : patch.newsFeeds,
+            ...updateFeeds(current, patch),
             ...(nextSchedule ? { schedule: nextSchedule } : {}),
           };
           if (!nextSchedule) delete updated.schedule;
@@ -351,7 +352,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             }))
             .input('categories', sql.NVarChar(sql.MAX), JSON.stringify(updated.categories))
             .input('suggestionScope', sql.NVarChar(16), updated.suggestionScope)
-            .input('feeds', sql.NVarChar(sql.MAX), JSON.stringify(updated.newsFeeds))
+            .input('feeds', sql.NVarChar(sql.MAX), JSON.stringify(updated.newsFeedItems?.some(item => item.priority !== 'normal') ? updated.newsFeedItems : updated.newsFeeds))
             .input('brain', sql.NVarChar(sql.MAX), updated.brainInstructions ?? null)
             .input('schedule', sql.NVarChar(sql.MAX), updated.schedule ? JSON.stringify(updated.schedule) : null)
             .query(`MERGE dbo.proactive_settings WITH (HOLDLOCK) AS target
@@ -408,7 +409,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
                   AND authority.invalidated_at IS NULL;`);
           }
           await transaction.commit();
-          if (current.paused !== updated.paused ||
+          if (patch.newsFeedItems || patch.newsFeeds || current.paused !== updated.paused ||
               current.backgroundTurnsPerDay !== updated.backgroundTurnsPerDay ||
               effectiveDailyOutreachLimit(current) !== effectiveDailyOutreachLimit(updated) ||
               effectiveDailyXWatchChecksLimit(current) !== effectiveDailyXWatchChecksLimit(updated) ||

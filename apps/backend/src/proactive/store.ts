@@ -1,3 +1,4 @@
+import { updateFeeds } from './source-priority.js';
 import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { randomUUID } from 'node:crypto';
 import { briefingSlotAliases, copenhagenDayStart, effectiveProactiveSchedule, isDefaultProactiveSchedule } from './time.js';
@@ -66,7 +67,7 @@ export type ProactiveSchedulePatch = Partial<Pick<ProactiveSchedule, 'briefingTi
 
 export type ProactiveSettingsPatch = Partial<Pick<ProactiveSettings,
   'paused' | 'monthlyBudgetDkk' | 'backgroundTurnsPerDay' | 'dailyOutreachLimit' | 'dailyXWatchChecksLimit' |
-  'newsFeeds' | 'brainInstructions' | 'repositoryEvents'
+  'newsFeeds' | 'newsFeedItems' | 'brainInstructions' | 'repositoryEvents'
 >> & {
   sources?: Partial<Record<SourceId, boolean>>;
   categories?: Partial<Record<FindingCategory, boolean>>;
@@ -209,7 +210,7 @@ export function createMemoryProactiveStore(
     const schedule = copySchedule(settings.schedule);
     return {
       ...settings, sources: { ...settings.sources }, categories: { ...settings.categories },
-      newsFeeds: [...settings.newsFeeds],
+      ...(settings.newsFeedItems ? updateFeeds(settings, {}) : { newsFeeds: [...settings.newsFeeds] }),
       ...(schedule ? { schedule } : {}),
       ...(settings.dailyOutreachLimit === undefined ? {} : { dailyOutreachLimit: effectiveDailyOutreachLimit(settings) }),
       ...(settings.dailyXWatchChecksLimit === undefined ? {} : { dailyXWatchChecksLimit: effectiveDailyXWatchChecksLimit(settings) }),
@@ -251,7 +252,7 @@ export function createMemoryProactiveStore(
           ...restPatch,
           sources: { ...settings.sources, ...patch.sources },
           categories: { ...settings.categories, ...patch.categories },
-          newsFeeds: patch.newsFeeds === undefined ? [...settings.newsFeeds] : [...patch.newsFeeds],
+          ...updateFeeds(settings, patch),
           ...(nextSchedule ? { schedule: nextSchedule } : {}),
         };
         if (!nextSchedule) delete settings.schedule;
@@ -277,7 +278,7 @@ export function createMemoryProactiveStore(
             });
           }
         }
-        if (previousPaused !== settings.paused ||
+        if (patch.newsFeedItems || patch.newsFeeds || previousPaused !== settings.paused ||
             previousTurns !== clamped().backgroundTurnsPerDay ||
             previousOutreachLimit !== effectiveDailyOutreachLimit(settings) ||
             previousXWatchLimit !== effectiveDailyXWatchChecksLimit(settings) ||

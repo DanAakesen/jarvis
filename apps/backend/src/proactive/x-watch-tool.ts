@@ -3,6 +3,7 @@ import { normalizeXWatches, type XWatch } from '@jarvis/contracts';
 import { isPiCall } from '../core/pi-authority.js';
 import { publishSettingsChanged, readSettings, XWatchlistConflict } from '../core/settings.js';
 import { ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
+import { prioritizedWatches } from './source-priority.js';
 import { canMatchXInterest } from './x-watch-interest.js';
 
 const description = 'Use list to read the people and topics Dan follows on X. Use add when he asks to monitor a person or topic. ' +
@@ -52,7 +53,9 @@ export const proactiveXWatchTool: JarvisTool = {
       if (existing) return { status: 'already_exists', watch: existing };
       if (watches.length >= 50) throw new ToolRefusal('The X list is full. Remove one of its 50 entries before adding another.');
       try {
-        await store.write({ xWatchlist: { watches: [...watches, candidate] } }, undefined, watches);
+        const next = [...watches, candidate];
+        const rows = watches.some(watch => 'priority' in watch) ? prioritizedWatches(next, watches) : next;
+        await store.write({ xWatchlist: { watches: rows } }, undefined, watches);
       } catch (error) {
         if (error instanceof XWatchlistConflict) continue;
         throw error;

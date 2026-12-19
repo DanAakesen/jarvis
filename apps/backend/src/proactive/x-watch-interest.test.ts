@@ -26,9 +26,9 @@ describe('X interest matching', () => {
     ];
     const rules = [...desiredWatchRules({ watches }).values()];
     const post = { id: '111', text: 'Foundry added mobile handoffs today.', authorId: '44', createdAt: '2026-01-03T10:00:00Z' };
-    // An exact topic match takes precedence over a person candidate for the same post, as before.
-    expect(matchWatchPost(post, rules)).toMatchObject({ watchIds: ['topic'], push: true });
-    expect(matchWatchPost(post, rules)?.semanticReviewCandidate).toBeUndefined();
+    // One review retains the topic and the person subscription, each with its own authority.
+    expect(matchWatchPost(post, rules)).toMatchObject({ watchIds: ['topic', 'person'], push: true });
+    expect(matchWatchPost(post, rules)?.semanticReviewCandidate).toBe(true);
     expect(matchWatchPost({ ...post, text: 'The cafeteria is open.' }, [])).toBeNull();
     const excluded = compileWatchInterests('"red, green", Foundry but not pricing');
     expect(excluded).toHaveLength(2);

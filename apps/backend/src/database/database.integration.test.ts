@@ -384,6 +384,13 @@ describe('real SQL Server migration contract', () => {
       { id: 'beta', postReads: 1, estimatedUsd: 0.0025 },
       { id: 'research:recent', postReads: 1, estimatedUsd: 0.005 },
     ]);
+    // A verified reset under a lower priority keeps its fact for PI without requesting a direct alert.
+    const reset = { ...notice, id: '127', title: 'Codex reset update', resetFact: 'Codex reset update',
+      watchIds: ['alpha'], priority: 'high' as const, watchRevision: 'a'.repeat(64) };
+    await events.receive(reset.id, reset.watchIds, at, reset);
+    const restarted = await createXPostStore(pool).next();
+    expect(restarted?.notice).toMatchObject(reset);
+    await events.acknowledge(restarted!);
   });
   it('serializes concurrent backend replicas and applies the same migration exactly once', async () => {
     const other = new sql.ConnectionPool({ ...configuration, database });

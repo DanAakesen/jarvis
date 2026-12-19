@@ -2757,12 +2757,25 @@ export function normalizeXWatchHandle(input) {
 }
 
 export function normalizeXWatches(value) {
+  return normalizeWatchRows(value, false);
+}
+
+export function isSourcePriority(value) {
+  return value === 'critical' || value === 'high' || value === 'normal';
+}
+
+export function normalizePrioritizedXWatches(value) {
+  return normalizeWatchRows(value, true);
+}
+
+function normalizeWatchRows(value, prioritized) {
   if (!Array.isArray(value) || value.length > 50) return null;
   const watches = [];
   const ids = new Set();
   for (const entry of value) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry) ||
-        Object.keys(entry).some(key => !['id', 'handle', 'interest', 'delivery', 'enabled'].includes(key)) ||
+        Object.keys(entry).some(key => !(prioritized && key === 'priority') && !['id', 'handle', 'interest', 'delivery', 'enabled'].includes(key)) ||
+        (prioritized && !isSourcePriority(entry.priority)) ||
         typeof entry.id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(entry.id) ||
         typeof entry.enabled !== 'boolean' || !['inbox', 'push'].includes(entry.delivery) ||
         typeof entry.interest !== 'string' || /\p{Cc}/u.test(entry.interest.replace(/[\t\r\n]/gu, ''))) return null;
@@ -2771,7 +2784,8 @@ export function normalizeXWatches(value) {
     const interest = entry.interest.replace(/\r\n?/gu, '\n').trim().replace(/[^\S\n]+/gu, ' ');
     if (ids.has(id) || (entry.handle !== null && !handle) || !/[\p{L}\p{N}]/u.test(interest)) return null;
     ids.add(id);
-    watches.push({ id, handle, interest, delivery: entry.delivery, enabled: entry.enabled });
+    watches.push({ id, handle, interest, delivery: entry.delivery, enabled: entry.enabled,
+      ...(prioritized ? { priority: entry.priority } : {}) });
   }
   return watches;
 }

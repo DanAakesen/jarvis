@@ -1,3 +1,4 @@
+import { proactiveSettingsFromRow } from '../../database/proactive-store.js';
 import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { createProactiveScheduler } from '../scheduler.js';
@@ -37,6 +38,38 @@ async function build(caller: string | null = OWNER, xStatus?: ProactiveRouteOpti
   }, NOW);
   return { app, store, outreach, item, record };
 }
+
+it('round trips feed importance through legacy writes, revision conflicts and SQL row reload', async () => {
+  const { app } = await build();
+  const url = '/proactive/settings';
+  const save = (payload: Record<string, unknown>) => app.inject({ method: 'PATCH', url, payload });
+  try {
+    const initial = (await app.inject({ method: 'GET', url })).json();
+    expect(initial.newsFeedItems).toEqual(initial.newsFeeds.map((url: string) => ({ url, priority: 'normal' })));
+    const a = 'https://example.test/one';
+    const b = 'https://example.test/two';
+    const newsFeedItems = [{ url: a, priority: 'critical' }, { url: b, priority: 'high' }];
+    const expectedRevision = initial.revision;
+    for (const payload of [{ newsFeedItems }, { newsFeeds: [], newsFeedItems, expectedRevision },
+      { newsFeedItems: [newsFeedItems[0], { url: a + '#other', priority: 'high' }], expectedRevision },
+      { newsFeedItems: [{ url: a, priority: 'urgent' }], expectedRevision },
+      { newsFeedItems: [{ url: 'https://127.0.0.1/rss', priority: 'critical' }], expectedRevision }]) {
+      expect((await save(payload)).statusCode).toBe(400);
+    }
+    const saved = (await save({ newsFeedItems, expectedRevision })).json();
+    expect(saved).toMatchObject({ newsFeedItems, newsFeeds: [a, b], sources: initial.sources, categories: initial.categories });
+    const updated = (await save({ newsFeedItems: [newsFeedItems[0], { url: b, priority: 'normal' }],
+      expectedRevision: saved.revision })).json();
+    expect(updated.revision).not.toBe(saved.revision);
+    expect((await save({ newsFeedItems, expectedRevision: saved.revision })).statusCode).toBe(409);
+    const legacy = (await save({ newsFeeds: [b, a.replace('example', 'EXAMPLE'), a + '?new'] })).json();
+    expect(legacy.newsFeedItems.map((item: { priority: string }) => item.priority)).toEqual(['normal', 'critical', 'normal']);
+    const row = { paused: false, monthly_budget_dkk: 50, background_turns_per_day: 10, sources_json: '{}',
+      categories_json: null, suggestion_scope: null, brain_instructions: null, news_feeds_json: JSON.stringify(newsFeedItems) };
+    expect(proactiveSettingsFromRow(row)).toMatchObject({ newsFeeds: [a, b], newsFeedItems });
+    expect(proactiveSettingsFromRow({ ...row, news_feeds_json: JSON.stringify([b]) }).newsFeeds).toEqual([b]);
+  } finally { await app.close(); }
+});
 
 it('can start and run the brain when follow-up reconciliation temporarily fails', async () => {
   const start = vi.fn(async () => {});

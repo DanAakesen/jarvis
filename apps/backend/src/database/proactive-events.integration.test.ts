@@ -8,6 +8,12 @@ import { createProactiveEventStore } from './proactive-event-store.js';
 import { createGoogleChangeStore } from './google-change-store.js';
 import { createProactiveOutreachStore } from './proactive-outreach-store.js';
 import { createNowCardChannel, createPushChannel } from '../proactive/events/channels.js';
+import { createSourceInputs } from '../proactive/source-inputs.js';
+import { watchRevision } from '../proactive/x-watch-rules.js';
+import { newsDetail } from '../proactive/events/news-evidence.js';
+import { createFakeScorer } from '../proactive/events/priority/priority.testkit.js';
+import { groupKey } from '../proactive/events/priority/signals.js';
+import { createPriorityService, SCREEN_WINDOW } from '../proactive/events/priority/service.js';
 import { rankingPrefix, scoreStamp } from '../proactive/events/priority/stamp.js';
 import { createEventPipeline } from '../proactive/events/pipeline.js';
 import { createMemoryProactiveStore } from '../proactive/store.js';
@@ -101,6 +107,63 @@ const event = (key: string, extra: Record<string, unknown> = {}) => ({
 
 describe('proactive event queue on SQL Server', () => {
   const queue = createProactiveEventStore(pool, owner);
+
+  it('merges pending news support, invalidates the score and exposes only IDs for priority refresh', async () => {
+    const isolated = createProactiveEventStore(pool, randomUUID());
+    const story = { source: 'news', kind: 'observation.changed', dedupeKey: 'news:article:one', material: 'one',
+      summary: 'Article', occurredAt: now, detail: { content: 'Synthetic headline', feedKeys: ['a'] },
+      signals: { importance: 'normal' as const } };
+    const { id } = await isolated.enqueue(story, now);
+    const priority = { score: 25, reasons: ['policy_match'], policyVersion: 1, method: 'model', scoredAt: now } as const;
+    const contextHash = scoreStamp(rankingPrefix({ text: '' }), priority);
+    await isolated.recordScores([{ id, priority: { ...priority, contextHash } }]);
+    expect(await isolated.enqueue({ ...story, detail: { ...story.detail, feedKeys: ['b'] },
+      signals: { importance: 'critical' } }, now)).toMatchObject({ id, inserted: false, updated: true });
+    const references = await isolated.sourceReferences(now);
+    expect(references).toMatchObject([{ id, signals: { importance: 'critical' }, detail: { feedKeys: ['b', 'a'] } }]);
+    expect(JSON.stringify(references)).not.toContain('Synthetic headline');
+    await isolated.invalidateImportance([{ id, importance: 'high' }]);
+    const [row] = await isolated.explain({ eventId: id, limit: 1 });
+    expect(row?.importance).toBe('high');
+    expect(row?.priority?.contextHash).toBeUndefined();
+  });
+
+  it('rescans changed evidence at equal importance before SQL TOP, without selecting content for the backlog', async () => {
+    const ownerId = randomUUID();
+    const isolated = createProactiveEventStore(pool, ownerId);
+    const store = createMemoryProactiveStore();
+    const feeds = ['first', 'second'].map(host => ({ url: 'https://' + host + '.test/rss', priority: 'high' as const }));
+    await store.settings.patch({ sources: { x: true }, newsFeedItems: feeds });
+    const watches = ['Foundry', 'GitHub'].map(interest => ({ id: interest.toLowerCase(), handle: 'sample', interest,
+      priority: 'high' as const, delivery: 'inbox' as const, enabled: true }));
+    await isolated.enqueue({ ...event('watch'), source: 'x', kind: 'watch.matched', detail: { postId: '44', delivery: 'inbox',
+      watchIds: watches.map(watch => watch.id), watchRevision: watchRevision(watches) } }, now);
+    await isolated.enqueue({ ...event('story'), source: 'news', kind: 'observation.changed',
+      detail: newsDetail(feeds.map(({ url }, i) => ({ key: groupKey('news-feed', url)!, content: 'Headline ' + i }))) }, now);
+    const scorer = createFakeScorer();
+    const screen = () => createPriorityService({ queue: isolated, policies: store.priorities, spend: store.spend, scorer,
+      sourceInputs: createSourceInputs(() => store.settings.read(), async () => ({ watches }), () => 'Transient text') })
+      .screen({ now, limit: 2, budgetDkk: 100, signal: AbortSignal.timeout(10_000), turnsAvailable: async () => true });
+    await screen();
+    const references = await isolated.sourceReferences(now);
+    expect(references).toHaveLength(2);
+    for (const row of references) expect(row.detail.scoreSource).toMatch(/^[a-f0-9]{32}$/u);
+    expect(JSON.stringify(references)).not.toMatch(/Foundry|GitHub|Headline|Transient text/);
+    const ids = Array.from({ length: SCREEN_WINDOW }, () => randomUUID());
+    await pool.request().input('owner', sql.UniqueIdentifier, ownerId).input('now', sql.DateTime2, now)
+      .input('ids', sql.NVarChar(sql.MAX), JSON.stringify(ids))
+      .query(`INSERT dbo.proactive_events (id, owner_object_id, source, kind, dedupe_key, summary, detail_json, occurred_at, received_at)
+        SELECT CONVERT(uniqueidentifier, value), @owner, 'github', 'push.commits', value, 'Change', '{}', @now, @now FROM OPENJSON(@ids);`);
+    const priority = { score: 100, reasons: ['policy_match'], policyVersion: 1, method: 'model', scoredAt: now } as const;
+    const contextHash = scoreStamp(rankingPrefix({ text: '' }), priority);
+    await isolated.recordScores(ids.map(id => ({ id, priority: { ...priority, contextHash } })));
+    await screen();
+    expect(scorer.calls).toHaveLength(1);
+    watches.shift();
+    await store.settings.patch({ newsFeedItems: [feeds[1]!] });
+    await screen();
+    expect(scorer.calls[1]?.inputs.map(input => input.content).sort()).toEqual(['Headline 1', 'Watch: GitHub | Transient text']);
+  });
 
   it('projects score stamps and validates the whole stamp before applying the SQL row limit', async () => {
     const isolated = createProactiveEventStore(pool, randomUUID());

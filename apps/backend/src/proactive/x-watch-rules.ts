@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { defaultTiboResetWatch, type XWatch, type XWatchlist } from '@jarvis/contracts';
+import { defaultTiboResetWatch, type SourcePriority, type XWatch, type XWatchlist } from '@jarvis/contracts';
+import { isResetWatch, watchPriority, strongestPriority } from './source-priority.js';
 import { formatTiboResetPost } from './tibo-reset-message.js';
 import { compileWatchInterests, compileXExclusion } from './x-watch-interest.js';
 
@@ -31,8 +32,14 @@ export function desiredWatchRules(settings: XWatchlist): Map<string, WatchRule> 
   };
   for (const watch of settings.watches) {
     if (!watch.enabled) continue;
-    const tibo = watch.handle === defaultTiboResetWatch.handle && watch.interest.toLowerCase() === defaultTiboResetWatch.interest.toLowerCase();
-    if (tibo) { add(tiboRule, { watch, mode: 'reset', matches: null, excluded: null }); continue; }
+    if (isResetWatch(watch)) {
+      // Keep replies on the existing narrow rule. An expanded subscription also gets originals and quotes.
+      const expanded = watch.interest.toLowerCase() !== defaultTiboResetWatch.interest.toLowerCase();
+      add(expanded ? tiboRule + ' is:reply' : tiboRule, {
+        watch, mode: 'reset', matches: null, excluded: compileXExclusion(watch.interest),
+      });
+      if (!expanded) continue;
+    }
     // One rule per person, whatever the description says: the description is judged by PI after delivery.
     if (watch.handle) { add(personRule(watch.handle), { watch, mode: 'person', matches: null, excluded: compileXExclusion(watch.interest) }); continue; }
     const interests = compileWatchInterests(watch.interest);
@@ -48,45 +55,78 @@ export interface WatchPost { id: string; authorId: string; text: string; created
 export interface WatchNotice {
   id: string; title: string; author?: string; createdAt: string; push: boolean; reset: boolean;
   watchIds?: string[];
+  priority?: SourcePriority;
+  resetFact?: string;
+  watchRevision?: string;
   /** A provider-filtered candidate that needs PI relevance review before any user delivery. */
   semanticReviewCandidate?: boolean;
+}
+
+// An opaque revision lets a delayed worker refuse stale authority without saving the interest or post.
+function legacyRevision(watches: XWatch[]): string {
+  return createHash('sha256').update(JSON.stringify(watches.map(({ id, handle, interest }) =>
+    [id, handle, interest]).sort())).digest('hex');
+}
+
+// Position follows watchIds. Ten base64url characters per fingerprint keep 50 maximum-length
+// IDs and their edit markers within the 4 KiB event detail bound. IDs are checked independently.
+function editMarker(watch: XWatch) {
+  return Buffer.from(legacyRevision([watch]), 'hex').toString('base64url').slice(0, 10);
+}
+export function watchRevision(watches: XWatch[]): string {
+  return watches.length === 1 ? legacyRevision(watches) : 'v2:' + watches.map(editMarker).join('');
+}
+
+export function currentMatches(watches: XWatch[], ids: unknown, revision: unknown): XWatch[] | null {
+  const matches = watches.filter(watch => Array.isArray(ids) && ids.includes(watch.id));
+  if (typeof revision === 'string' && revision.startsWith('v2:') && Array.isArray(ids)) {
+    const current = matches.filter(watch => {
+      const start = 3 + ids.indexOf(watch.id) * 10;
+      return editMarker(watch) === revision.slice(start, start + 10);
+    });
+    return current.length ? current.filter(watch => watch.enabled) : null;
+  }
+  if (revision && revision !== legacyRevision(matches)) return null;
+  return matches.filter(watch => watch.enabled);
 }
 
 export function matchWatchPost(post: WatchPost, rules: WatchRule[]): WatchNotice | null {
   const watches = new Map<string, XWatch>();
   const reviewCandidates = new Map<string, XWatch>();
+  const resets = new Map<string, XWatch>();
   let resetText: string | null = null;
   for (const { criteria } of rules) {
     for (const { watch, mode, matches, excluded } of criteria) {
       if (watch.handle === defaultTiboResetWatch.handle && post.authorId !== tiboId) continue;
-      if (mode === 'person') {
-        if (!excluded?.(post.text)) reviewCandidates.set(watch.id, watch);
+      if (excluded?.(post.text)) continue;
+      if (isResetWatch(watch)) {
+        resetText ??= formatTiboResetPost(post);
+        if (resetText) { resets.set(watch.id, watch); continue; }
+      }
+      if (mode === 'reset') {
+        if (/\b(?:reset(?:s|ting)?|limits?|quotas?)\b/iu.test(post.text)) reviewCandidates.set(watch.id, watch);
         continue;
       }
-      if (mode === 'topic') {
-        if (!matches!(post.text)) {
-          if (!excluded?.(post.text)) reviewCandidates.set(watch.id, watch);
-          continue;
-        }
-      } else {
-        resetText = formatTiboResetPost(post);
-        if (!resetText) continue;
+      if (mode === 'person') {
+        reviewCandidates.set(watch.id, watch);
+        continue;
       }
-      watches.set(watch.id, watch);
+      if (matches?.(post.text)) watches.set(watch.id, watch);
+      else reviewCandidates.set(watch.id, watch);
     }
   }
-  // Only the reset alert is delivered at once; an exact topic match goes to PI as before. Every person post is a candidate
-  // for PI's relevance decision. Candidates go to PI only when no watch has already matched locally, and PI never overrides
-  // an owner's explicit exclusion.
-  const semanticReviewCandidate = watches.size === 0 && reviewCandidates.size > 0;
-  const matched = [...(semanticReviewCandidate ? reviewCandidates : watches).values()];
+  // One PI decision covers all eligible subscriptions. Only the verified reset owns a direct alert.
+  const semanticReviewCandidate = !resetText && reviewCandidates.size > 0;
+  const matched = [...(resetText ? resets : new Map([...watches, ...reviewCandidates])).values()];
   if (!matched.length) return null;
   const author = matched.find(watch => watch.handle)?.handle ?? (post.authorId === tiboId ? defaultTiboResetWatch.handle : null);
+  const priority = strongestPriority(matched.map(watchPriority));
   const title = resetText?.split('\n')[0] ?? (semanticReviewCandidate
     ? (author ? 'Post candidate for @' + author : 'X post candidate')
     : author ? 'Post from @' + author : 'X update');
   return { id: post.id, title, ...(author ? { author } : {}), createdAt: post.createdAt,
-    push: matched.some(watch => watch.delivery === 'push'), reset: !!resetText, watchIds: matched.map(watch => watch.id),
+    push: matched.some(watch => watch.delivery === 'push'), reset: !!resetText && priority === 'critical', priority,
+    ...(resetText ? { resetFact: title } : {}), watchRevision: watchRevision(matched), watchIds: matched.map(watch => watch.id),
     ...(semanticReviewCandidate ? { semanticReviewCandidate: true } : {}) };
 }
 

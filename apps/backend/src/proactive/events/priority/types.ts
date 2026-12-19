@@ -115,6 +115,7 @@ export function collapsedOutcome(leadId: string): string {
 
 /** Everything the explain query may read about an event: no summary and no detail. */
 export interface EventPriorityRecord {
+  readonly occurredAt?: Date;
   readonly id: string;
   readonly source: string;
   readonly kind: string;

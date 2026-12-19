@@ -843,6 +843,14 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       }
     },
 
+    async hasProactiveRun(ownerObjectId, runId) {
+      const result = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, ownerObjectId)
+        .input('run', sql.Char(36), runId)
+        .query('SELECT TOP (1) 1 AS saved FROM dbo.pi_message WHERE owner_object_id = @owner AND run_id = @run;');
+      return result.recordset.length > 0;
+    },
+
     async countProactiveMessagesSince(ownerObjectId, dayStart) {
       const result = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, ownerObjectId)

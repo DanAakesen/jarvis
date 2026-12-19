@@ -28,6 +28,7 @@ export interface DecisionExplanation {
   readonly state: DecisionState;
   readonly outcome: string | null;
   readonly score: number | null;
+  readonly importance: EventPriorityRecord['importance'];
   /** The score after waiting: what the claim order and the floor use now. */
   readonly effectiveScore: number | null;
   readonly reasons: readonly PriorityReason[];
@@ -56,6 +57,7 @@ function stateOf(record: EventPriorityRecord): DecisionState {
   if (record.processedAt === null) return 'waiting';
   if (record.outcome === PRIORITY_FLOOR_OUTCOME) return 'closed_below_floor';
   if (record.collapsedInto !== null || record.outcome?.startsWith(COLLAPSED_OUTCOME_PREFIX)) return 'collapsed';
+  if (record.outcome === 'x:chat_saved' || record.outcome === 'x:inbox_only') return 'handled';
   return ['background_outreach:', 'digest ', 'quiet_after_hold:', 'held_notice_sent:'].some(prefix => record.outcome?.startsWith(prefix))
     ? 'handled' : 'closed_other';
 }
@@ -101,7 +103,10 @@ function sentence(
       return `${scored} It is still waiting.${next}`;
     case 'closed_below_floor': return `${scored} Its score fell below the floor, so it was closed without a turn.`;
     case 'collapsed': return `${scored} It was folded into a similar event instead of getting a turn of its own.`;
-    case 'handled': return `${scored} It was part of a turn.`;
+    case 'handled':
+      if (record.outcome === 'x:chat_saved') return 'The alert was saved to Inbox and Chat. Device delivery is unconfirmed.';
+      if (record.outcome === 'x:inbox_only') return 'The alert was saved to Inbox only.';
+      return `${scored} It was part of a turn.`;
     case 'closed_other': return `${scored} It was closed with: ${record.outcome ?? 'no outcome'}.`;
   }
 }
@@ -118,6 +123,7 @@ export async function explainEvents(
   now: Date,
   schedule?: ProactiveSchedule,
   context?: PriorityServiceOptions['context'],
+  promptAvailable?: () => Promise<boolean>,
 ): Promise<DecisionExplanation[]> {
   const records = await queue.explain(query);
   const current = records.length > 0 ? await readCurrent(policies) : undefined;
@@ -127,6 +133,8 @@ export async function explainEvents(
     const picture = await context(AbortSignal.timeout(5_000)).catch(() => undefined);
     if (picture && !picture.unavailable) prefix = rankingPrefix(picture);
   }
+  const allowPrompt = promptAvailable && records.some(record => !record.processedAt && record.source === 'x' && record.kind === 'watch.matched')
+    ? await promptAvailable().catch(() => false) : false;
   const explanations: DecisionExplanation[] = [];
   for (const record of records) {
     const state = stateOf(record);
@@ -139,6 +147,7 @@ export async function explainEvents(
     const below = state === 'waiting' && effective !== null && current !== undefined && effective < current.floorScore;
     const candidate: CloseCandidate | undefined = applicable && record.priority ? {
       id: record.id, source: record.source, kind: record.kind, receivedAt: record.receivedAt,
+      ...(record.occurredAt ? { occurredAt: record.occurredAt } : {}),
       signals: {
         ...(record.subjectAt ? { subjectAt: record.subjectAt } : {}),
         ...(record.ownerDirect === null ? {} : { ownerDirect: record.ownerDirect }),
@@ -149,7 +158,7 @@ export async function explainEvents(
     } : undefined;
     const block = below && current && candidate ? closeBlock(candidate, current, now, undefined, schedule) : undefined;
     const decision = state === 'waiting' && current && candidate && !(below && !block)
-      ? wakeDecision(candidate, current, now) : undefined;
+      ? wakeDecision(candidate, current, now, undefined, allowPrompt, true, schedule) : undefined;
     const step: NextStep | null = state !== 'waiting' || !current || !candidate ? null
       : below && !block ? 'close' : decision!.decision;
     const waitUntil = step !== 'wait' ? null : decision?.forcedAt ?? nextSlotAfter(now, schedule).at;
@@ -158,7 +167,7 @@ export async function explainEvents(
     explanations.push({
       id: record.id, source: record.source, kind: record.kind, receivedAt: record.receivedAt.toISOString(),
       state, outcome: record.outcome,
-      score: record.priority?.score ?? null,
+      score: record.priority?.score ?? null, importance: record.importance,
       effectiveScore: effective === null ? null : Math.round(effective),
       reasons: record.priority?.reasons ?? [],
       policyVersion: record.priority?.policyVersion ?? null,

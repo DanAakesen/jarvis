@@ -1,5 +1,6 @@
 import sql from 'mssql';
-import { defaultTiboResetWatch, normalizeXWatches } from '@jarvis/contracts';
+import { storedWatches } from '../proactive/source-priority.js';
+import { defaultTiboResetWatch } from '@jarvis/contracts';
 import { databaseReadRequest } from './wake-retry.js';
 import { appearanceStoreKeys, flattenSettings, settingsStoreKeys, xWatchlistStoreKey, InternalSettingConflict, XWatchlistConflict, type ProfileChange, type SettingsPatch, type SettingsStore } from '../core/settings.js';
 
@@ -127,7 +128,7 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
              WHERE scope=N'global' AND [key]=@key;`,
           );
           const row = result.recordset[0];
-          const current = row ? normalizeXWatches(JSON.parse(row.value)) : [defaultTiboResetWatch];
+          const current = row ? storedWatches(JSON.parse(row.value)) : [defaultTiboResetWatch];
           if (JSON.stringify(current) !== JSON.stringify(expectedXWatches)) throw new XWatchlistConflict();
         }
         for (const { key, value } of entries) {
