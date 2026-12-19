@@ -138,7 +138,7 @@ final class UsageCostChartTests: XCTestCase {
             JarvisUsageEntry(agent: "jarvis", source: "jarvis_model", metric: "input_tokens",
                 quantity: 5, costDkk: 0.06, role: "vision", model: "vision-x", at: "2026-12-18T11:00:00Z"),
             JarvisUsageEntry(agent: "jarvis", source: "jarvis_model", metric: "input_tokens",
-                quantity: 0, role: "embeddings", model: "embed", at: "2026-12-18T12:00:00Z"),
+                quantity: 0, costDkk: nil, role: "embeddings", model: "embed", at: "2026-12-18T12:00:00Z"),
         ]
         return JarvisUsageReport(period: "current_month", from: "2026-12-01T00:00:00Z", to: "2026-12-19T09:00:00Z",
             entries: entries, totalEntries: "5",
