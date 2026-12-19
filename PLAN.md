@@ -10,7 +10,7 @@
 | **P1** | Proactive intelligence: Jarvis reaches out when a signal needs attention, with the context that makes it relevant. See [#2182](https://github.com/DanAakesen/jarvis/issues/2182). |
 | **P2** | Polish and everything else. |
 
-**X and News** ([#2628](https://github.com/DanAakesen/jarvis/issues/2628)). Shared PI ranking and immediate Critical reset delivery merged on 19 December. Verify separate feed rows and per-watch importance in Windows. Keep the delivery issue open until a real qualifying reset reaches the phone.
+**X and News** ([#2628](https://github.com/DanAakesen/jarvis/issues/2628), [#2633](https://github.com/DanAakesen/jarvis/issues/2633)). Shared PI ranking, immediate Critical reset delivery and 48-hour News recovery merged on 19 December. Verify separate feed rows and per-watch importance in Windows. Check a newly discovered article after a polling gap. Keep the reset delivery issue open until a real qualifying reset reaches the phone.
 
 **Azure Usage** ([#2617](https://github.com/DanAakesen/jarvis/issues/2617)). The backend restart fix merged on 19 December. Verify that iPhone Usage keeps authorized readings and their original timestamps through a throttled refresh after a backend replacement. A first read without a compatible saved figure can still be unavailable.
 

@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-19 · Review missed News articles on first sync and after gaps ([#2635](https://github.com/DanAakesen/jarvis/pull/2635))
+
+News now uses the feed’s 48-hour discovery window and retains publication time. Other sources keep their 24-hour limit. Each poll admits up to 12 new or updated articles. Duplicate offers after a restart leave room for older unseen articles. Previously closed baseline records stay closed. Explanations for old decisions avoid attributing them to a newer rule that would have admitted the article.
+
+PI scores RSS articles alongside watched X posts when the live post text is available. The same announcement can still have separate X and RSS records. Recent delivery context helps PI avoid repetition, but cannot guarantee a single alert across sources.
+
 ### 2026-12-19 · Rank individual news articles and X posts together in PI ([#2630](https://github.com/DanAakesen/jarvis/pull/2630))
 
 Feed and watch importance (Critical, High or Normal) informs PI’s existing scoring, fallback and scheduling. Vault `p0.md` remains the sole free-text source of personal priorities. Recheck each subscription before delivery. Combine routine X checks and deduplicate matching articles.
