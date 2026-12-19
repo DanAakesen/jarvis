@@ -2,6 +2,9 @@ import { BriefingEvidence } from '../../home/briefing-evidence.js';
 import { jobQueue } from './job.js';
 import { isWatchChange, picturePath, type WatchPicture } from '../watch/picture.js';
 import { randomUUID } from 'node:crypto';
+import { projectSource } from '../../proactive/events/priority/service.js';
+import { sourceEligibility } from '../../proactive/source-inputs.js';
+import { currentMatches, watchRevision } from '../../proactive/x-watch-rules.js';
 import type { XWatchlist } from '@jarvis/contracts';
 import {
   budgetState, canRunWithinBudget, effectiveProactiveBudget,
@@ -343,7 +346,7 @@ export function createBrain(options: BrainOptions) {
     ? options.gateway.activePricingModel()
     : options.gateway.activeModel?.();
 
-  type Screened = { events: QueuedEvent[]; scored: boolean } & Partial<Pick<ScreenResult, 'decisions' | 'nextForcedAt' | 'deferred'>>;
+  type Screened = { events: QueuedEvent[] } & Partial<Pick<ScreenResult, 'decisions' | 'nextForcedAt' | 'deferred'>>;
   const wakesNow = (screened: Screened, event: QueuedEvent) =>
     !(isWatchChange(event) && event.attempts >= MAX_EVENT_ATTEMPTS) && screened.decisions?.get(event.id)?.decision !== 'wait';
   /** The events a wake would take, best first. Without screening, or when it cannot run, the queue's own order applies and every event wakes PI. */
@@ -368,14 +371,40 @@ export function createBrain(options: BrainOptions) {
           now: current, limit: MAX_WAKE_EVENTS, budgetDkk, signal, turnsAvailable, allowXWatchPromptWake,
           ...(schedule ? { schedule } : {}),
         });
-        return { events: ordered, scored: true, decisions, nextForcedAt, deferred };
+        return { events: ordered, decisions, nextForcedAt, deferred };
       } catch {
         signal.throwIfAborted();
         log('warn', { reason: 'priority_unavailable' });
       }
     }
     const due = await queue.peekDue(current, MAX_WAKE_EVENTS);
-    return { events: due.map(event => ({ ...event, priority: undefined })), scored: false };
+    const eligible = await activeEvents(due, current, false);
+    return { events: eligible.map(event => ({ ...event, priority: undefined })) };
+  }
+  // Check again after claim and before any server-generated delivery, including exhausted holds.
+  async function activeEvents(events: QueuedEvent[], at: Date, claimed: boolean, notice = false) {
+    const readWatches = options.readXWatchlist;
+    const inputs = await sourceEligibility(events, () => proactive.settings.read(),
+      readWatches ? () => bounded(readWatches(), diagnosticReadMs) : undefined);
+    const active: QueuedEvent[] = [];
+    for (const event of events) {
+      const input = inputs.get(event.id);
+      if (input?.defer) {
+        const retryAt = new Date(at.getTime() + RETRY_MS);
+        await queue.retryLater([event.id], retryAt, claimed ? 'deferred' : undefined);
+        wake(retryAt);
+      } else if (input?.unavailable || input?.receipt) {
+        await queue.settle([{ id: event.id, outcome: input.unavailable ?? input.receipt! }], at);
+      } else if (notice && input?.matches?.every(watch => watch.delivery !== 'push')) {
+        await queue.settle([{ id: event.id, outcome: event.heldOutreach ?? 'source changed' }], at);
+      } else if (!notice && input?.matches) {
+        const watches = input.matches;
+        active.push({ ...event, signals: { ...event.signals, importance: input.importance },
+          detail: { ...event.detail, watchIds: watches.map(watch => watch.id), watchRevision: watchRevision(watches),
+            delivery: watches.some(watch => watch.delivery === 'push') ? event.detail.delivery : 'inbox' } });
+      } else active.push(projectSource(event, input));
+    }
+    return active;
   }
   function reviewDue(events: readonly QueuedEvent[], extra: WatchContext) {
     return events.some(e => e.source === 'notes' && (e.kind === 'vault.priority_changed' ||
@@ -477,7 +506,9 @@ export function createBrain(options: BrainOptions) {
       settings.sources.x && watchIds.size && options.readXWatchlist
         ? bounded(options.readXWatchlist(), diagnosticReadMs).catch(() => undefined) : undefined,
     ]);
-    const watches = watchlist?.watches.filter(watch => watch.enabled && watchIds.has(watch.id) && !hasCredentialMarker(watch.interest));
+    const active = new Set(watchlist && changes.flatMap(event =>
+      currentMatches(watchlist.watches, event.detail.watchIds, event.detail.watchRevision) ?? []));
+    const watches = watchlist?.watches.filter(watch => active.has(watch) && !hasCredentialMarker(watch.interest));
     return [...looseEnds, ...recall, ...(watches ? ['Current interests and delivery choices for matched X watches: ' + JSON.stringify(watches)] : [])];
   }
 
@@ -595,8 +626,9 @@ export function createBrain(options: BrainOptions) {
     // An X watch match the owner did not choose to have pushed is never pushed by the server either: it settles with its hold.
     const quietX = all.filter(({ event }) => event.source === 'x' && event.detail.delivery !== 'push');
     if (quietX.length) await queue.settle(quietX.map(({ event, held }) => ({ id: event.id, ...(noticeWakeId ? { noticeWakeId } : {}), outcome: backgroundOutreachReceipt('held', held.reason, held.code) })), at);
-    const items = all.filter(item => !quietX.includes(item));
-    const events = items.map(({ event }) => event);
+    const active = await activeEvents(all.filter(item => !quietX.includes(item)).map(item => item.event), at, true, true);
+    const items = all.filter(item => active.some(event => event.id === item.event.id));
+    const events = active;
     if (!events[0]) return;
     let refusal: string | undefined;
     try {
@@ -651,8 +683,8 @@ export function createBrain(options: BrainOptions) {
       return;
     }
     // The owner's current choice decides: a watch turned off or set to Inbox since the post arrived gets no push.
-    const pushed = (event: QueuedEvent) => watches.some(watch => watch.enabled && watch.delivery === 'push' &&
-      Array.isArray(event.detail.watchIds) && event.detail.watchIds.includes(watch.id));
+    const pushed = (event: QueuedEvent) => currentMatches(watches, event.detail.watchIds, event.detail.watchRevision)
+      ?.some(watch => watch.delivery === 'push') === true;
     await settle(pending.filter(event => !pushed(event)), 'unread:text_unavailable');
     pending = pending.filter(pushed);
     // One message holds what fits; the rest follow on the next try. Post order fixes the text and the message's run, so a retry of a
@@ -713,7 +745,7 @@ export function createBrain(options: BrainOptions) {
   async function finishExpiredClaims(events: QueuedEvent[], settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>, at: Date) {
     const pending: QueuedEvent[] = [];
     const unreadX: QueuedEvent[] = [];
-    for (const event of events) {
+    for (const event of await activeEvents(events, at, true)) {
       if (!reviewExhausted(event, at, true)) pending.push(event);
       else if (eventSourceSwitches(event).some(source => !settings.sources[source])) {
         await queue.settle([{ id: event.id, outcome: 'source disabled', reopenable: true }], at);
@@ -787,13 +819,11 @@ export function createBrain(options: BrainOptions) {
     const room = MAX_WAKE_EVENTS - digest.length;
     const taken = new Set(digest.map(({ id }) => id));
     const waiting = room <= 0 ? []
-      : screened.scored
-        ? await queue.claimIds(at, screened.events.filter(({ id }) => !taken.has(id)).slice(0, room).map(({ id }) => id), LEASE_MS)
-        : await queue.claim(at, room, LEASE_MS);
+      : await queue.claimIds(at, screened.events.filter(({ id }) => !taken.has(id)).slice(0, room).map(({ id }) => id), LEASE_MS);
     const survivors: QueuedEvent[] = [];
     const rejected: { id: string; outcome: string; reopenable?: boolean }[] = [];
     for (const entry of await finishExpiredClaims([...digest, ...waiting], settings, at)) {
-      const contextOnly = waiting.includes(entry) ? contextOnlyReason(entry) : undefined;
+      const contextOnly = waiting.some(item => item.id === entry.id) ? contextOnlyReason(entry) : undefined;
       if (contextOnly) rejected.push({ id: entry.id, outcome: contextOnly });
       else if (eventSourceSwitches(entry).some(source => !settings.sources[source])) {
         rejected.push({ id: entry.id, outcome: 'source disabled', reopenable: true });
@@ -1108,6 +1138,7 @@ export function createBrain(options: BrainOptions) {
     if (!Object.values(settings.sources).some(Boolean)) return result('no_sources');
     const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
     const screened = await waiting(current, budgetLimit, signal, settings.schedule);
+    if (screened.deferred && !screened.events.length) wake(new Date(current.getTime() + RETRY_MS));
     const expired = screened.events.filter(event => reviewExhausted(event, current));
     if (expired.length) {
       await finishExpiredClaims(await queue.claimIds(current, expired.map(event => event.id), LEASE_MS), settings, current);
@@ -1409,7 +1440,7 @@ export function createBrain(options: BrainOptions) {
       : undefined;
     // Only a look that will run pays for screening. A sweep takes the digest changes held for it and then the screened queue, closures and waiting events as in an event wake.
     const held = sweep ? await queue.peekDue(current, MAX_WAKE_EVENTS, nextDigestAt(current, settings.schedule)) : [];
-    const screened: Screened = sweep ? await waiting(current, budgetLimit, signal, settings.schedule) : { events: [], scored: false };
+    const screened: Screened = sweep ? await waiting(current, budgetLimit, signal, settings.schedule) : { events: [] };
     const pending = [...held, ...screened.events.filter(({ id }) => !held.some((event) => event.id === id))].slice(0, MAX_WAKE_EVENTS);
     const prepared = await prepareContext(settings, current, pending, signal);
     const watches = settings.sources.notes ? options.extras : undefined;

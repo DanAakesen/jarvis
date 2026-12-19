@@ -8,6 +8,7 @@ import {
 import { dayBudget } from '../budget.js';
 import { monthKey } from '../time.js';
 import { digestWindowAliases } from './digest.js';
+import { mergeNewsEvidence } from './news-evidence.js';
 import { withSafeContent } from './content.js';
 import { normalizeSignals } from './priority/signals.js';
 import { matchesRanking } from './priority/stamp.js';
@@ -215,6 +216,9 @@ export interface EventSettlement {
 
 /** What the priority screening reads and writes. The scheduled sweeps still use `claim`'s owner-first, arrival order. */
 export interface PriorityQueueStore {
+  /** Only source references are needed to invalidate stale rankings before a full window is selected. */
+  sourceReferences(now: Date): Promise<Pick<QueuedEvent, 'id' | 'source' | 'kind' | 'signals' | 'detail'>[]>;
+  invalidateImportance(changes: readonly { id: string; importance: NonNullable<EventSignals['importance']> }[]): Promise<void>;
   /**
    * Due events with their signals and score, in the order the screening will claim them: unscored first, then by decayed
    * score. Decay is computed by the store from the stored score and the timestamps, so the window is the effective order
@@ -222,7 +226,7 @@ export interface PriorityQueueStore {
    */
   peekWindow(now: Date, limit: number, decay: { readonly targetMinutes: number; readonly halfLifeMinutes: number }, contextPrefix: string | null): Promise<QueuedEvent[]>;
   /** Stores scores on events that are still waiting. */
-  recordScores(scores: readonly { readonly id: string; readonly priority: EventPriority }[]): Promise<void>;
+  recordScores(scores: readonly { readonly id: string; readonly priority: EventPriority; readonly importance?: EventSignals['importance']; readonly fingerprint?: string | undefined }[]): Promise<void>;
   /** Claims exactly these events when they are still due, in the order given. */
   claimIds(now: Date, ids: readonly string[], leaseMs: number): Promise<QueuedEvent[]>;
   /** How events of each class ended since `since`, keyed by `source:kind`. */
@@ -303,7 +307,7 @@ export interface EventQueueStore extends PriorityQueueStore {
     readonly changed: boolean;
     readonly pending: boolean;
   }>;
-  enqueue(input: ProactiveEventInput, now: Date): Promise<{ id: string; inserted: boolean }>;
+  enqueue(input: ProactiveEventInput, now: Date): Promise<{ id: string; inserted: boolean; updated?: boolean }>;
   /** Cancels one stable identity without deleting its evidence. */
   cancel(identity: string, now: Date, reason: string): Promise<boolean>;
   /** Closes every unprocessed event of one source without reading it. Idempotent; a closed event is not reopened. */
@@ -431,6 +435,12 @@ function archivedDedupeKey(key: string, generationId: string): string {
     : `sha256:${createHash('sha256').update(archived).digest('hex')}`;
 }
 
+/** A later successful poll may disclose another feed for an already pending story. */
+export function mergedNewsSupport(previous: Record<string, unknown>, event: NormalizedEvent) {
+  if (event.source !== 'news' || !Array.isArray(previous.feedKeys) || !Array.isArray(event.detail.feedKeys)) return;
+  return mergeNewsEvidence(previous, event.detail);
+}
+
 function materialDedupeKey(key: string, materialHash: string): string {
   return `${key.slice(0, 175)}:${materialHash.slice(0, 24)}`;
 }
@@ -485,7 +495,14 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       const event = normalizeEvent(input);
       const active = [...rows.values()].find((row) =>
         row.identity === event.identity && row.processedAt === null);
-      if (active?.materialHash === event.materialHash) return { id: active.id, inserted: false };
+      if (active?.materialHash === event.materialHash) {
+        const merged = mergedNewsSupport(active.detail, event);
+        if (!merged) return { id: active.id, inserted: false };
+        active.detail = merged;
+        if (!('scoreSource' in merged) || active.signals?.importance !== event.signals?.importance) active.priority = undefined;
+        active.signals = event.signals;
+        return { id: active.id, inserted: false, updated: true };
+      }
       const existing = byKey.get(event.dedupeKey);
       const existingRow = existing ? rows.get(existing) : undefined;
       if (existingRow && event.source === 'cost' && event.kind === 'spike.daily') {
@@ -590,6 +607,19 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       }
       return claimed.map(view);
     },
+    async sourceReferences(now) {
+      return [...rows.values()].filter(row => due(row, now) && (row.detail.feedKeys || row.detail.watchIds))
+        .map(({ id, source, kind, signals, priority, detail: { feedKeys, feedVersions, watchIds, watchRevision, delivery, scoreSource } }) =>
+          ({ id, source, kind, signals, detail: { feedKeys, feedVersions, watchIds, watchRevision, delivery, scoreSource, scored: !!priority?.contextHash } }));
+    },
+    async invalidateImportance(changes) {
+      for (const { id, importance } of changes) {
+        const row = rows.get(id);
+        if (!row || row.processedAt) continue;
+        row.signals = { ...row.signals, importance };
+        row.priority = undefined;
+      }
+    },
     async peekWindow(now, limit, decay, contextPrefix) {
       return [...rows.values()].filter((row) => due(row, now))
         .map(row => ({ row, rank: row.priority && matchesRanking(contextPrefix, row.priority)
@@ -599,9 +629,13 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
         .slice(0, limit).map(({ row }) => view(row));
     },
     async recordScores(scores) {
-      for (const { id, priority } of scores) {
+      for (const { id, priority, importance, fingerprint } of scores) {
         const row = rows.get(id);
-        if (row && row.processedAt === null) row.priority = priority;
+        if (row && row.processedAt === null) {
+          row.priority = priority;
+          if (fingerprint) row.detail = { ...row.detail, scoreSource: fingerprint };
+          if (importance) row.signals = { ...row.signals, importance };
+        }
       }
     },
     async claimIds(now, ids, leaseMs) {
@@ -634,7 +668,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
         .sort((left, right) => right.receivedAt.getTime() - left.receivedAt.getTime())
         .slice(0, limit)
         .map((row): EventPriorityRecord => ({
-          id: row.id, source: row.source, kind: row.kind, receivedAt: row.receivedAt, processedAt: row.processedAt,
+          occurredAt: row.occurredAt, id: row.id, source: row.source, kind: row.kind, receivedAt: row.receivedAt, processedAt: row.processedAt,
           outcome: row.outcome, priority: row.priority ?? null, collapsedCount: row.collapsedCount ?? 0,
           collapsedInto: row.collapsedInto, protected: row.priorityProtected === true,
           subjectAt: row.signals?.subjectAt ?? null, ownerDirect: row.signals?.ownerDirect ?? null,

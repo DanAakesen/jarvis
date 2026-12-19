@@ -88,6 +88,7 @@ export function proactiveSettingsRevision(settings: ProactiveSettings): string {
     categories: findingCategories.map((id) => [id, settings.categories[id]]),
     suggestionScope: settings.suggestionScope,
     newsFeeds: settings.newsFeeds,
+    ...(settings.newsFeedItems?.some(item => item.priority !== 'normal') ? { newsFeedItems: settings.newsFeedItems } : {}),
     brainInstructions: settings.brainInstructions ?? defaultBrainInstructions,
     // Only when customized, so owners on default briefing/digest times keep the same revision hash.
     ...(!isDefaultProactiveSchedule(settings.schedule) ? { schedule: settings.schedule } : {}),

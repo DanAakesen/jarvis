@@ -79,6 +79,7 @@ export interface PiProactiveEvidence {
   /** Other names the wake prints for this event (its detail's `ref` and `identity`). A citation may use one in place of `ref` or `identity`; the instants must still match. */
   readonly names?: readonly string[];
   /** Delivery already chosen for this matched X post. Set by the provider event only. */
+  readonly xWatchRevision?: string;
   readonly xDelivery?: 'inbox_only' | 'already_notified' | 'inbox' | 'push';
   readonly xPostId?: string;
   readonly xWatchIds?: readonly string[];

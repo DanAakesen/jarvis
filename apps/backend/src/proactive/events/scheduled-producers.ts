@@ -5,6 +5,7 @@ import type { ProactiveSource, SourceFact, SourceId, SourceResult, SourceStatus 
 import type { ProactiveSettings } from '../types.js';
 import type { EventQueueStore } from './event-queue.js';
 import { contentText, EVENT_CONTENT_KEY, eventContent } from './content.js';
+import { newsDetail } from './news-evidence.js';
 import { digestFact } from './digest.js';
 import { clashEvents, factEvent } from './producers.js';
 import { contextOnlyReason, type ProactiveEventSink } from './types.js';
@@ -149,6 +150,38 @@ export function createSourceChangePoller(options: {
   let polling: Promise<void> | undefined;
   let stopped = false;
 
+  // One processed marker per successful feed, including empty feeds. A restart can discover new articles
+  // without replaying the initial page, and a new URL on a known host gets its own baseline.
+  const knownFeeds = new Set<string>();
+  const newsVersions = new Map<string, string>();
+  async function collectNews(batch: NonNullable<SourceResult['newsBatch']>, now: Date) {
+    for (const key of batch.feeds) {
+      if (!knownFeeds.has(key) && await options.queue.hasSource('news', 'feed.' + key)) knownFeeds.add(key);
+    }
+    for (const article of batch.articles) {
+      const dedupeKey = 'news:article:' + article.key;
+      const detail = newsDetail(article.evidence);
+      const version = [...detail.feedVersions].sort().join(',');
+      if (newsVersions.get(dedupeKey) === version) continue;
+      await options.sink.enqueue({
+        source: 'news', kind: 'observation.changed', dedupeKey, material: article.key,
+        summary: 'News article', occurredAt: article.publishedAt, baseline: !detail.feedKeys.some(key => knownFeeds.has(key)),
+        signals: { importance: article.priority },
+        detail,
+      });
+      newsVersions.set(dedupeKey, version);
+      if (newsVersions.size > MAX_SEEN) newsVersions.delete(newsVersions.keys().next().value!);
+    }
+    for (const key of batch.feeds) {
+      if (knownFeeds.has(key)) continue;
+      await options.sink.enqueue({
+        source: 'news', kind: 'feed.' + key, dedupeKey: 'news:feed:' + key,
+        summary: 'News feed initialised.', occurredAt: now, baseline: true,
+      });
+      knownFeeds.add(key);
+    }
+  }
+
   async function pollSource(source: ProactiveSource, settings: ProactiveSettings) {
     const timeout = AbortSignal.any([controller.signal, AbortSignal.timeout(SOURCE_TIMEOUT_MS)]);
     const now = options.now();
@@ -166,6 +199,8 @@ export function createSourceChangePoller(options: {
       };
       options.logger?.warn?.({ reason: result.reason ?? 'read_failed', source: source.id }, 'proactive.event_source');
     }
+    const newsBatch = result.newsBatch;
+    if (newsBatch) { result = { ...result }; delete result.newsBatch; }
     let observation: Awaited<ReturnType<NonNullable<typeof options.observe>>> | undefined;
     if (options.observe) {
       try {
@@ -181,6 +216,10 @@ export function createSourceChangePoller(options: {
       }
     }
     if (observation?.admissible === false) return;
+    if (source.id === 'news' && newsBatch && observation) {
+      await collectNews(newsBatch, now);
+      return;
+    }
     if (source.id === 'calendar' && result.state === 'ok' && settings.sources.weather && options.observe) {
       const weather = options.sources.find(entry => entry.id === 'weather');
       if (weather) {
@@ -301,6 +340,7 @@ export function createSourceChangePoller(options: {
       if (!settings.sources[source.id]) {
         disabled.add(source.id);
       } else if (disabled.delete(source.id)) {
+        if (source.id === 'news') newsVersions.clear();
         for (const key of seen) {
           if (key.startsWith(`${source.id}:`)) seen.delete(key);
         }

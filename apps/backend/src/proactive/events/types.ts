@@ -94,13 +94,16 @@ export function isOwnerEvent(event: Pick<ProactiveEventInput, 'source' | 'kind' 
   return eventClass(event) === 'owner';
 }
 
-/** Claim order: owner class first, then the order events arrived. Background starvation is bounded by that arrival order. */
+// Break ties before the bounded scoring window, and after PI's score. Keep the owner class first.
+function importanceOrder(event: Pick<QueuedEvent, 'signals'>) {
+  return event.signals?.importance === 'critical' ? 0 : event.signals?.importance === 'high' ? 1 : 2;
+}
 export function compareEventsForClaim(
-  left: Pick<QueuedEvent, 'source' | 'kind' | 'detail' | 'receivedAt'>,
-  right: Pick<QueuedEvent, 'source' | 'kind' | 'detail' | 'receivedAt'>,
+  left: Pick<QueuedEvent, 'source' | 'kind' | 'detail' | 'receivedAt' | 'signals'>,
+  right: Pick<QueuedEvent, 'source' | 'kind' | 'detail' | 'receivedAt' | 'signals'>,
 ): number {
   return Number(!isOwnerEvent(left)) - Number(!isOwnerEvent(right)) ||
-    left.receivedAt.getTime() - right.receivedAt.getTime();
+    importanceOrder(left) - importanceOrder(right) || left.receivedAt.getTime() - right.receivedAt.getTime();
 }
 
 const sqlLiteral = (value: string) => `N'${value.replaceAll("'", "''")}'`;
@@ -124,7 +127,7 @@ export const PROMPT_X_WATCH_EVENT_SQL_PREDICATE =
   `NOT IN (N'already_notified', N'inbox_only'))`;
 
 /** Owner class sorts first. */
-export const EVENT_CLAIM_ORDER_SQL = `CASE WHEN ${OWNER_EVENT_SQL_PREDICATE} THEN 0 ELSE 1 END, received_at, id`;
+export const EVENT_CLAIM_ORDER_SQL = `CASE WHEN ${OWNER_EVENT_SQL_PREDICATE} THEN 0 ELSE 1 END, CASE signal_importance WHEN 'critical' THEN 0 WHEN 'high' THEN 1 ELSE 2 END, received_at, id`;
 
 /** The Proactive source switch that governs a bare event source, if there is one: GitHub and Worker results belong to Factory. */
 export function eventSourceSwitch(source: string): SourceId | undefined {

@@ -100,7 +100,7 @@ export function createLiveXContext(now: () => number = Date.now) {
       if (typeof id !== 'string') continue;
       const semanticReview = event.detail.semanticReviewCandidate === true;
       const entry = live(id);
-      if (semanticReview && mark) {
+      if (mark && (semanticReview || (event.detail.watchRevision && !event.detail.content))) {
         withoutText.delete(id);
         withText.delete(id);
         const marked = entry ? withText : withoutText;

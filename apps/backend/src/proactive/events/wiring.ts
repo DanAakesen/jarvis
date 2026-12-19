@@ -1,3 +1,4 @@
+import { canForceXWatchPromptWake, createPiBackgroundSlotService } from '../../pi/activation-slots.js';
 import type sql from 'mssql';
 import type { FastifyBaseLogger } from 'fastify';
 import type { ActivityAlert } from '../../alerts.js';
@@ -132,7 +133,7 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
         if (event.source === 'github' && repositoryEvents !== true) return;
       }
       const result = await queue.enqueue(event, options.now());
-      if (result.inserted && event.baseline !== true) pipeline.wake();
+      if (result.updated || (result.inserted && event.baseline !== true)) pipeline.wake();
     },
   };
   // Repository events already queued when they are off (a deploy, or the owner switching them off) are closed unread.
@@ -179,8 +180,14 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
   });
   return {
     sink, outreach, runScheduled: pipeline.runScheduled, deferScheduledSlot: pipeline.deferScheduledSlot,
-    explain: async (query) => explainEvents(queue, options.store.priorities, query, options.now(),
-      (await options.store.settings.read()).schedule, options.rankingContext),
+    explain: async (query) => {
+      const now = options.now();
+      const { schedule } = await options.store.settings.read();
+      return explainEvents(queue, options.store.priorities, query, now, schedule, options.rankingContext, async () => {
+        const slots = createPiBackgroundSlotService({ queue, proactive: options.store, now: () => now });
+        return canForceXWatchPromptWake(await slots.status(), now, schedule);
+      });
+    },
     tick: async (signal) => {
       if (closeRepositoryEventsDue) await closeRepositoryEvents();
       try {

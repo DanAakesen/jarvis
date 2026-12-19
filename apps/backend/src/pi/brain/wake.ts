@@ -41,6 +41,7 @@ export function activationEvidence(events: readonly QueuedEvent[]): PiProactiveE
       origin: 'event' as const, materialHash: event.materialHash ?? null,
       ...(names.length > 0 ? { names } : {}),
       ...(event.source === 'x' && event.kind === 'watch.matched' ? {
+        ...(typeof event.detail.watchRevision === 'string' ? { xWatchRevision: event.detail.watchRevision } : {}),
         xDelivery: event.detail.delivery === 'push' || event.detail.delivery === 'inbox' || event.detail.delivery === 'already_notified'
           ? event.detail.delivery : 'inbox_only' as const,
         ...(typeof event.detail.postId === 'string' && /^[1-9]\d{0,19}$/u.test(event.detail.postId) ? { xPostId: event.detail.postId } : {}),
@@ -195,7 +196,14 @@ export function formatWake(input: WakeInput): string {
       // The content summary comes first and as one quoted string, so it reads as text about the event and not as structure.
       const rest = { ...event.detail };
       delete rest[EVENT_CONTENT_KEY];
+      delete rest.watchRevision;
+      delete rest.feedKeys;
+      delete rest.feedEvidence;
+      delete rest.feedVersions;
+      delete rest.scoreSource;
       const content = contentOf(event.detail);
+      const importance = event.signals?.importance;
+      const marker = importance ? ' importance=' + importance : '';
       const said = content ? ` content=${JSON.stringify(content)}` : '';
       const detail = Object.keys(rest).length > 0 ? ` detail=${JSON.stringify(rest)}` : '';
       const folded = event.collapsedCount ? ` | ${event.collapsedCount} similar event${event.collapsedCount === 1 ? '' : 's'} folded into this one` : '';
@@ -203,7 +211,7 @@ export function formatWake(input: WakeInput): string {
       const hold = returnedHold(event.heldOutreach);
       const held = hold ? ` | an earlier wake's message about this event was held by ${hold.code ?? hold.reason}: ${hold.label} Correct it and call message_dan again; if on reflection no message is needed, say so in your closing statement and call nothing (try ${event.attempts} of ${MAX_EVENT_ATTEMPTS}; if message_dan is still refused after that, the server tells the owner itself)` : '';
       const workDeclined = event.source === 'calendar' && event.kind === 'event.work_declined' ? ` | ${workDeclinedRule}` : '';
-      lines.push(`- ${event.id} | ${event.source}:${event.kind} | observed ${event.occurredAt.toISOString()} | verified ${event.receivedAt.toISOString()} (${age(event, input.now)}) | ${oneLine(event.summary, 400)}${folded}${held}${workDeclined}${said}${detail}`);
+      lines.push(`- ${event.id} | ${event.source}:${event.kind} | observed ${event.occurredAt.toISOString()} | verified ${event.receivedAt.toISOString()} (${age(event, input.now)}) | ${oneLine(event.summary, 400)}${folded}${held}${workDeclined}${marker}${said}${detail}`);
     }
   }
   if (events.some(isDigestChange)) {

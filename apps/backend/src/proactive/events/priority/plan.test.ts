@@ -204,6 +204,26 @@ describe('the first look', () => {
     expect(decisionOf(planQueue([plain], policy, NOW, { allowWait: false }), plain.id)).toBe('wake');
   });
 
+  it('coalesces routine posts into the first permitted check and lets urgent ones wake sooner', () => {
+    const post = (importance: 'high' | 'normal', score: number, age: number) => scored(score, {
+      source: 'x', kind: 'watch.matched', receivedAt: minutesBefore(age), detail: { delivery: 'inbox' }, signals: { importance },
+    });
+    const first = post('normal', 25, 9);
+    const second = post('normal', 25, 2);
+    const strong = post('high', 25, 1);
+    const urgent = post('normal', 80, 1);
+    const noise = post('normal', 1, 0);
+    const events = [first, second, strong, urgent, noise];
+    const plan = planQueue(events, policy, NOW, { allowXWatchPromptWake: true });
+    expect(plan.closed.map(entry => entry.id)).toEqual([noise.id]);
+    expect(plan.decisions.get(first.id)).toEqual({ decision: 'wait', forcedAt: minutesAfter(1) });
+    expect(decisionOf(plan, second.id)).toBe('wait');
+    expect(decisionOf(plan, strong.id)).toBe('wake');
+    expect(decisionOf(plan, urgent.id)).toBe('wake');
+    expect(decisionOf(planQueue(events, policy, minutesAfter(1), { allowXWatchPromptWake: true }), first.id)).toBe('wake');
+    expect(decisionOf(planQueue(events, policy, minutesAfter(1)), first.id)).toBe('wait');
+  });
+
   it('wakes PI immediately for a matched X watch candidate only when the X prompt allowance permits it, and never for reset echoes', () => {
     const xCandidate = scored(20, {
       source: 'x', kind: 'watch.matched', receivedAt: minutesBefore(1),

@@ -397,7 +397,8 @@ it('scores transient evidence in memory against the current picture, rescoring o
   const scorer = createFakeScorer();
   let text = 'Waiting for revised capacity';
   const service = createPriorityService({ queue, policies: store.priorities, scorer, spend: store.spend,
-    context: async () => { if (!text) throw new Error('unavailable'); return { text, related: () => [0] }; }, transientContent: () => 'Transient observation' });
+    context: async () => { if (!text) throw new Error('unavailable'); return { text, related: () => [0] }; },
+    sourceInputs: async events => new Map(events.map(event => [event.id, { content: 'Transient observation' }])) });
   await arrive(queue, NOW, 'x', 'watch.matched', { group: 'same' });
   const screen = () => service.screen({ now: NOW, limit: 10, signal: new AbortController().signal,
     budgetDkk: 100, turnsAvailable: async () => true });
