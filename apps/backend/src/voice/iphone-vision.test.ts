@@ -398,6 +398,12 @@ describe('/voice relay iPhone vision integration', () => {
       socket.on('message', data => {
         const parsed = JSON.parse(data.toString()) as Record<string, unknown>;
         upstreamEvents.push(parsed);
+        if (parsed.type === 'response.create') {
+          // The provider answers every response.create the relay sends.
+          const autoId = `resp_auto_${upstreamEvents.length}`;
+          socket.send(JSON.stringify({ type: 'response.created', response: { id: autoId } }));
+          socket.send(JSON.stringify({ type: 'response.done', response: { id: autoId, status: 'completed' } }));
+        }
         if (parsed.type === 'session.update') {
           socket.send(JSON.stringify({
             type: 'session.updated',

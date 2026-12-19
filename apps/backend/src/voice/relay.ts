@@ -455,7 +455,10 @@ function registerVoiceRoute(
     let pendingToolResponseCallId: string | null = null;
     let pendingToolResumeOwner: InputGroup | undefined;
     let pendingToolResumeEpoch: number | undefined;
-    const pendingResponseCreates: Array<() => void> = [];
+    // A send returns false when it decided not to (or could not) put a response.create on the wire.
+    const pendingResponseCreates: Array<() => boolean> = [];
+    // The one response.create sent whose response.created has not arrived yet; `stale` once Dan interrupted meanwhile.
+    let createInFlight: { stale: boolean; timer?: ReturnType<typeof setTimeout> } | undefined;
     let pendingAnnouncementSource: 'greeting' | 'status' | null = null;
     let pendingAnnouncementTimer: ReturnType<typeof setTimeout> | undefined;
     let openedOutputGroups = 0;
@@ -832,19 +835,40 @@ function registerVoiceRoute(
       return false;
     };
 
-    const enqueueResponseCreate = (send: () => void): void => {
+    // At most one response.create is outstanding: the provider rejects a second one, and a response created for an
+    // earlier create must never be bound to a later one.
+    const dispatchResponseCreate = (send: () => boolean): void => {
+      const flight: { stale: boolean; timer?: ReturnType<typeof setTimeout> } = { stale: false };
+      createInFlight = flight;
+      if (!send()) {
+        if (createInFlight === flight) createInFlight = undefined;
+        return;
+      }
+      // A create the provider never answers must not hold every later reply back for the rest of the call.
+      flight.timer = clock.setTimeout(() => {
+        if (createInFlight !== flight) return;
+        createInFlight = undefined;
+        log.warn({ channel: 'voice', language }, 'voice.response_create_unanswered');
+        flushNextResponseCreate();
+      }, VOICE_REPLY_WAIT_MS);
+      flight.timer.unref();
+    };
+
+    const enqueueResponseCreate = (send: () => boolean): void => {
       if (controller.signal.aborted || !termination.isActive || !providerReady) return;
-      if (!activeResponseId) {
-        send();
+      if (!activeResponseId && !createInFlight) {
+        dispatchResponseCreate(send);
       } else {
         pendingResponseCreates.push(send);
       }
     };
 
     const flushNextResponseCreate = (): void => {
-      if (activeResponseId || controller.signal.aborted || !termination.isActive || !providerReady) return;
-      const next = pendingResponseCreates.shift();
-      if (next) next();
+      while (!activeResponseId && !createInFlight && !controller.signal.aborted && termination.isActive && providerReady) {
+        const next = pendingResponseCreates.shift();
+        if (!next) return;
+        dispatchResponseCreate(next);
+      }
     };
 
     const serializePersistence = <T>(operation: () => Promise<T>): Promise<T> => {
@@ -1062,8 +1086,9 @@ function registerVoiceRoute(
       if (!providerReady || controller.signal.aborted || !termination.isActive || !text.trim()) return false;
       armPendingAnnouncementWait(source);
       enqueueResponseCreate(() => {
-        if (!sendUpstream(buildSpokenAnnouncementEvent(text, brief))) return;
+        if (!sendUpstream(buildSpokenAnnouncementEvent(text, brief))) return false;
         refreshActivity('announcement_sent');
+        return true;
       });
       return true;
     };
@@ -1193,6 +1218,7 @@ function registerVoiceRoute(
       activeToolBatch !== undefined ||
       piBusy ||
       pendingAnnouncementSource !== null ||
+      createInFlight !== undefined ||
       pendingResponseCreates.length > 0;
 
     const newInputGroup = (providerItemId?: string): InputGroup => {
@@ -1628,6 +1654,8 @@ function registerVoiceRoute(
       clearPendingAnnouncementWait();
       pendingAnnouncementSource = null;
       pendingResponseCreates.length = 0;
+      // A create already on the wire cannot be recalled: its response is cancelled the moment it is created.
+      if (createInFlight) createInFlight.stale = true;
       pendingToolResponseCallId = null;
       pendingToolResumeOwner = undefined;
       pendingToolResumeEpoch = undefined;
@@ -1647,7 +1675,7 @@ function registerVoiceRoute(
         responseCancelSentForId = activeResponseId;
         sendUpstream({ type: 'response.cancel' });
       }
-      if (interruptedOutput || activeResponseId || interruptedTool) {
+      if (interruptedOutput || activeResponseId || createInFlight || interruptedTool) {
         publishActivity('interrupted', reason);
       }
     };
@@ -1786,7 +1814,7 @@ function registerVoiceRoute(
       // The item joins the conversation now so a later spoken turn is aware of it even if the reply is superseded;
       // the response waits for any cancelled response to finish.
       if (!sendUpstream(itemCreate!)) return;
-      enqueueResponseCreate(() => { sendUpstream(responseCreate!); });
+      enqueueResponseCreate(() => sendUpstream(responseCreate!));
       log.info({ outcome: 'accepted', textLength: text.length, channel: 'voice', language }, 'voice.typed_input');
       persistOwnerGroup(group, 'typed_input').then((message) => {
         typedTurns.get(clientMessageId)!.messageId = message.id;
@@ -1846,15 +1874,22 @@ function registerVoiceRoute(
       if (controller.signal.aborted || !termination.isActive || !providerReady || batch.epoch !== bargeInEpoch) {
         return;
       }
-      pendingToolResponseCallId = primaryCallId;
-      pendingToolResumeOwner = batch.owner;
-      pendingToolResumeEpoch = batch.epoch;
       enqueueResponseCreate(() => {
-        if (batch.epoch !== bargeInEpoch) return;
-        sendUpstream({
+        if (batch.epoch !== bargeInEpoch) return false;
+        // Armed when the create goes out, so an earlier in-flight create cannot claim this resume's owner.
+        pendingToolResponseCallId = primaryCallId;
+        pendingToolResumeOwner = batch.owner;
+        pendingToolResumeEpoch = batch.epoch;
+        const sent = sendUpstream({
           type: 'response.create',
           response: { output_modalities: ['audio'] },
         });
+        if (!sent) {
+          pendingToolResponseCallId = null;
+          pendingToolResumeOwner = undefined;
+          pendingToolResumeEpoch = undefined;
+        }
+        return sent;
       });
     };
 
@@ -2495,6 +2530,16 @@ function registerVoiceRoute(
         const responseId = extractResponseId(event) ?? `resp_${randomUUID().replaceAll('-', '')}`;
         activeResponseId = responseId;
         responseCancelSentForId = undefined;
+        const createdFor = createInFlight;
+        createInFlight = undefined;
+        if (createdFor?.timer) clock.clearTimeout(createdFor.timer);
+        if (createdFor?.stale && !responseBindings.has(responseId)) {
+          // Dan interrupted after this response.create was sent: it answers nobody, so it binds to no owner or tool resume.
+          markResponseCancelled(responseId);
+          responseCancelSentForId = responseId;
+          sendUpstream({ type: 'response.cancel' });
+          return;
+        }
         if (!responseBindings.has(responseId)) {
           if (pendingToolResumeOwner) {
             const resumeOwner = pendingToolResumeOwner;
@@ -2896,7 +2941,8 @@ function registerVoiceRoute(
         closeSession(1008, 'Invalid Home briefing context');
         return;
       }
-      if (optedIn && (event.mailSelection !== undefined || event.type === 'jarvis.voice.windows.context')) {
+      if (optedIn && event.type !== 'jarvis.voice.input_text' &&
+        (event.mailSelection !== undefined || event.type === 'jarvis.voice.windows.context')) {
         return rejectBriefing('unavailable');
       }
       if (event.type === 'jarvis.microphone.active') {
