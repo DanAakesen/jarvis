@@ -20,18 +20,26 @@ const clock = /^(?:(today|tomorrow)\s*[,—–-]?\s*)?(?:(at|around|about|by|bef
 const uncertain = /\b(?:no|not|never|cancelled|canceled|delayed|postponed|retracted|might|maybe|if|could|would|hope|rumou?rs?)\b|n['’]t\b|\?/iu;
 const resetReference = /\b(?:reset(?:s|ting)?|limits?|quotas?|codex usage)\b/iu;
 
-function contradicts(sentence: string): boolean {
-  if (resetReference.test(sentence)) {
-    return /\b(?:no|not|never|cancelled|canceled|delayed|postponed|retracted|correction|retraction)\b|n['’]t\b/iu.test(sentence);
+// After an announcement the subject is implicit until a separate topic is clear. A fragment,
+// edit, second schedule or reference back to the announcement needs PI to resolve its meaning.
+function independentFollowUp(sentence: string): boolean {
+  if (/\b(?:it|this|that|date|time|deadline|schedule|plan|announcement|correction|retraction|instead|actually)\b/iu.test(sentence)) return false;
+  if (sentence.endsWith('?')) {
+    // A question addressed to readers can discuss another object, including resetting their own settings.
+    return /\b(?:you|your|anyone|anybody|everyone|people|folks)\b/iu.test(sentence) &&
+      !/\b(?:the reset|limits?|quotas?|today|tomorrow|tonight)\b/iu.test(sentence);
   }
-  // A retraction can refer back to the event without repeating its name.
-  return /^(?:(?:correction|update|actually)[,: ]+)?(?:(?:it|that|this)(?:['’]s| is| was| has been) )?(?:cancelled|canceled|delayed|postponed|retracted|not (?:happening|today|tomorrow|tonight)|never mind)\b/iu.test(sentence);
+  if (resetReference.test(sentence) || uncertain.test(sentence)) return false;
+  // Another subject's schedule, a pointer to more information or a greeting can stand on its own.
+  return /^(?:our|your|the) [\p{L}-]+ (?:is|are|starts?|begins?) (?:tomorrow|today|tonight|at \d{1,2}(?::[0-5]\d)?(?:[ap]m)?)\b/iu.test(sentence) ||
+    /^(?:more |further )?(?:details|information|context)(?: to follow| coming soon)?[.!]*$/iu.test(sentence) ||
+    /^(?:happy|merry|welcome|congratulations|enjoy) [\p{L}\d .-]+[.!]*$/iu.test(sentence);
 }
 
 // Return only the attached clock, if any. Unrelated dates in a following clause cannot supply it.
 function announcement(sentence: string): RegExpExecArray | true | undefined {
   if (uncertain.test(sentence)) return;
-  const clause = sentence.replace(/^(?:@\w+\s+)+/u, '').split(/\s+and\s+/iu, 1)[0]!.replace(/[.!;,]+$/u, '');
+  const clause = sentence.replace(/^(?:@\w+\s+)+/u, '').replace(/[.!;,]+$/u, '');
   const action = restored.exec(clause) ?? resetting.exec(clause);
   let when: string;
   if (action) {
@@ -69,13 +77,18 @@ export function formatTiboResetPost(post: { id: string; text: string; createdAt:
   const text = post.text.trim().replace(/\s+/gu, ' ');
   const posted = new Date(post.createdAt);
   if (!Number.isFinite(posted.getTime()) || !/^\d+$/.test(post.id)) return null;
-  const sentences = text.split(/(?<=[.!?;])\s+/u);
-  if (sentences.some(contradicts)) return null;
-  const updates = sentences.map(announcement).filter(value => value !== undefined);
-  if (!updates.length) return null;
-  const clocks = updates.filter(value => value !== true);
-  if (clocks.length > 1) return null;
-  const localTime = clocks[0] && announcedTime(clocks[0], posted);
+  const clauses = text.split(/(?<=[.!?;])\s+|\s+and\s+/iu);
+  let update: RegExpExecArray | true | undefined;
+  for (const clause of clauses) {
+    if (update) {
+      if (!independentFollowUp(clause)) return null;
+      continue;
+    }
+    update = announcement(clause);
+    if (!update && resetReference.test(clause)) return null;
+  }
+  if (!update) return null;
+  const localTime = update === true ? undefined : announcedTime(update, posted);
   const headline = localTime ? `Codex reset · ${localTime} Copenhagen time` : 'Codex reset update';
   const source = `Tibo on X · ${danishTime.format(posted)} Copenhagen time\nhttps://x.com/thsottiaux/status/${post.id}`;
   return [headline, source].join('\n');

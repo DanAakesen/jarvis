@@ -54,6 +54,22 @@ it.each([
   'Reset landing tomorrow by 4pm PST. Actually, it is postponed.',
   'Reset tomorrow. Correction: we are not resetting limits.',
   'Reset tomorrow. Correction: not tomorrow.',
+  'Reset tomorrow by 4pm PT. Correction: moved to Monday.',
+  'Reset tomorrow by 4pm PT. Just kidding.',
+  'Reset tomorrow by 4pm PT. Just KIDDING.',
+  'Reset tomorrow by 4pm PT. Moved MONDAY.',
+  'Reset tomorrow by 4pm PT. The plan is off.',
+  'Reset tomorrow by 4pm PT. Disregard that.',
+  'Reset tomorrow by 4pm PT. I take that back.',
+  'Reset tomorrow by 4pm PT. It will actually be Monday.',
+  'Reset tomorrow by 4pm PT. We changed our minds.',
+  'Reset tomorrow by 4pm PT. Monday instead.',
+  'Reset tomorrow by 4pm PT. Update: by 6pm instead.',
+  'Reset tomorrow by 4pm PT. The date has changed.',
+  'Reset tomorrow by 4pm PT. Is that correct?',
+  'Reset tomorrow by 4pm PT and just kidding.',
+  'Reset tomorrow by 4pm PT. Reset on Monday.',
+  'Reset tomorrow by 4pm PT. Did you try the new model? Actually, forget it.',
   'Reset.',
 ])('sends unsupported or contradicted announcements to PI only: %s', text => {
   const rules = desiredWatchRules({ watches: [expanded] });
@@ -65,6 +81,10 @@ it.each([
 it.each([
   post.text, 'Reset landing tomorrow by 4pm PST. Did you try the new model?',
   'Reset landing tomorrow by 4pm PST. Did you reset your API key?',
+  'Reset tomorrow by 4pm PT. Our livestream is tomorrow at 9am.',
+  'Reset tomorrow by 4pm PT. The livestream starts at 11am.',
+  'Reset tomorrow by 4pm PT. What do you think of the new model?',
+  'We have reset all limits. Happy holidays!',
   'Your Codex limits have been reset.', 'We just reset everyone’s limits.', 'The reset is done.',
 ])('keeps verified affirmative announcements on the direct path: %s', text => {
   expect(match([expanded], { ...post, text })).toMatchObject({ reset: true, priority: 'critical' });
