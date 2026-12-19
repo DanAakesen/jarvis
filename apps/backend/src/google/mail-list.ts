@@ -67,6 +67,22 @@ function failureReason(error: unknown) {
 export function createMailList(google: GoogleApiClient | undefined, owner: string) {
   const summaries = new Map<string,{item:MailThread | undefined,expires:number}>();
   const cooldowns = new Map<string,number>();
+  let expiry: NodeJS.Timeout | undefined;
+  function pruneSummaries() {
+    const now = Date.now();
+    let next = Infinity;
+    for (const [key,entry] of summaries) {
+      if (entry.expires <= now) summaries.delete(key);
+      else next = Math.min(next,entry.expires);
+    }
+    if (!expiry && Number.isFinite(next)) {
+      expiry = setTimeout(() => {
+        expiry = undefined;
+        pruneSummaries();
+      },next - now);
+      expiry.unref();
+    }
+  }
   async function loadPage(box: Mailbox, q: MailThreadsQuery, active: AbortSignal, metrics: MailListMetrics) {
     const {scope,path} = listPath(box,q);
     const drafts = q.folder === 'drafts';
@@ -96,6 +112,7 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
       if (key && result.historyId === row.historyId && (!result.item || Buffer.byteLength(JSON.stringify(result.item)) <= 16_384)) {
         if (summaries.size >= 256) summaries.delete(summaries.keys().next().value!);
         summaries.set(key,{item:result.item,expires:Date.now()+60_000});
+        if (!expiry) pruneSummaries();
       }
       return result.item;
     }
@@ -109,7 +126,8 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
       metrics.stage = drafts ? 'draft' : 'thread';
       // A 404 only proves a deletion race when the refreshed page no longer lists that resource.
       check(!missing || !rows.some(row => target(row) === missing),404,'missing');
-      const items = await boundedMap(rows,readRow);
+      // Finish the in-flight reads so a simultaneous permission or quota failure still surfaces.
+      const items = await boundedMap(rows,async row => !pass && missing ? undefined : readRow(row));
       if (!pass && missing) continue;
       const page = {items:items.filter((i): i is MailThread => !!i),
         nextCursor:listing.nextPageToken ? cursor(scope,z.string().parse(listing.nextPageToken)) : null,
@@ -124,7 +142,7 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
     report: (metrics: MailListMetrics) => void): Promise<MailPage> {
     const start = Date.now();
     const metrics: MailListMetrics = {stage:'session',reason:'ok',durationMs:0,profileMs:0,listMs:0,rows:0,hydrated:0,reused:0,vanished:0};
-    for (const [key,entry] of summaries) if (entry.expires <= start) summaries.delete(key);
+    pruneSummaries();
     const stop = new AbortController();
     const active = AbortSignal.any([signal,stop.signal]);
     let credential: string | undefined;

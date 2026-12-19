@@ -241,6 +241,33 @@ it('cannot use a cached summary to authorize a stale action',async () => {
   expect(calls.map(url => url.pathname.split('/users/me')[1])).toEqual(['/profile','/threads/t0']);
 });
 
+it('expires an idle page with one cleanup timer and releases the timer',async () => {
+  const {google} = await fixture();
+  vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']});
+  const list = createMailList(google,owner);
+  await list({folder:'inbox',limit:30},account(),new AbortController().signal,() => {});
+  expect(vi.getTimerCount()).toBe(1);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('stops starting detail reads when a thread disappears even without history IDs',async () => {
+  const {state,calls,page} = await fixture(30);
+  for (const item of state.rows) item.historyId = undefined;
+  state.intercept = async path => {
+    if (path === '/threads/t0') {
+      state.rows.shift();
+      return new Response(null,{status:404});
+    }
+    return undefined;
+  };
+  const result = await page();
+  expect(result.statusCode).toBe(200);
+  expect(result.json().items.map((item:{threadId:string}) => item.threadId)).toEqual(state.rows.map(r => r.id));
+  // Profile, two listings, at most four initial details, then 29 fresh details.
+  expect(calls.length).toBeLessThanOrEqual(36);
+});
+
 it('reconciles one vanished row against a fresh listing and never masks persistent or systemic failures',async () => {
   const {state,calls,page,info} = await fixture(3);
   state.intercept = async path => {
