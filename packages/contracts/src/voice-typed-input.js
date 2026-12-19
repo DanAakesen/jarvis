@@ -1,0 +1,33 @@
+import { z } from 'zod';
+import { mailSelectionSchema } from './mail.js';
+
+export const voiceInputTextMaxChars = 4000;
+export const voiceInputTextRejectionReasons = Object.freeze(['invalid', 'not_ready', 'busy', 'unavailable', 'conflict']);
+
+export const voiceInputTextReadySchema = z.strictObject({
+  type: z.literal('jarvis.voice.input_text.ready'),
+  maxChars: z.literal(voiceInputTextMaxChars),
+  interruptResponse: z.boolean().optional(),
+});
+export const voiceInputTextSchema = z.strictObject({
+  type: z.literal('jarvis.voice.input_text'),
+  clientMessageId: z.uuid(),
+  text: z.string().max(voiceInputTextMaxChars).refine(value => value.trim().length > 0),
+  windowsOrigin: z.looseObject({}).optional(),
+  windowsTabGrant: z.string().optional(),
+  mailSelection: mailSelectionSchema.optional(),
+});
+export const voiceInputTextReceiptSchema = z.discriminatedUnion('status', [
+  z.strictObject({
+    type: z.literal('jarvis.voice.input_text.receipt'),
+    clientMessageId: z.uuid(),
+    status: z.literal('accepted'),
+    messageId: z.string().min(1),
+  }),
+  z.strictObject({
+    type: z.literal('jarvis.voice.input_text.receipt'),
+    clientMessageId: z.uuid(),
+    status: z.literal('rejected'),
+    reason: z.enum(voiceInputTextRejectionReasons),
+  }),
+]);
