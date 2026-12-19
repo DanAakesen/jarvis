@@ -373,6 +373,10 @@ export function azureScopeKey(...parts: string[]) {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
+export function azureAccessDomain(kind: 'budget' | 'group' | 'subscription', id: string, timeZone: string) {
+  return azureScopeKey('azure-actual-v1', kind, id.toLowerCase(), timeZone);
+}
+
 export type AzureQuotaFetch = typeof fetch & { checkCost(scope: string, signal?: AbortSignal): Promise<void> };
 
 /** One transport for Usage, the morning report and the independent alert check. A Cost Management wait is not
@@ -616,7 +620,7 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
       const period = object(properties.timePeriod) ? properties.timePeriod : {};
       const starts = Date.parse(String(period.startDate));
       const ends = period.endDate == null ? Infinity : Date.parse(String(period.endDate));
-      if (!(starts <= Date.parse(today)) || !(Date.parse(today) <= ends)) {
+      if (!(starts <= now.getTime() && now.getTime() <= ends && Date.parse(from) <= ends)) {
         throw new UsageNotConnected('The Azure budget does not cover this month.');
       }
       const alertPercents = object(properties.notifications)
@@ -628,15 +632,14 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
       if (properties.filter != null && !object(properties.filter)) throw new AzureUsageError('budget_unsupported');
       const filter = object(properties.filter) ? properties.filter : undefined;
       const scope = resourceId.slice(0, resourceId.toLowerCase().indexOf('/providers/'));
-      const domain = azureScopeKey('azure-actual-v1', 'group', scope.toLowerCase(), options.timeZone);
+      const domain = azureAccessDomain('group', scope, options.timeZone);
       const spentByDay = new Map<string, number>();
-      let billedThrough: string | null;
+      let billedThrough: string;
       let spent: number;
       const reported = object(properties.currentSpend) ? properties.currentSpend.amount : undefined;
       const month = today.slice(0, 7);
       const sameGroup = scope.toLowerCase() === options.billScope?.toLowerCase() && !Object.keys(filter ?? {}).length;
       const matching = current && current.from === from && current.to === today && sameGroup;
-      if (matching && current.currency && current.currency !== currency) throw new AzureUsageError('unexpected_currency');
       const resourceSpend = typeof reported === 'number' && Number.isFinite(reported) && month === now.toISOString().slice(0, 7)
         ? micro(reported) : undefined;
       const alertFor = (value: number, forecast: AzureBudget['forecast']): AzureBudgetAlert => {
@@ -644,20 +647,24 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
         return used >= 100 ? 'over_budget' : alertPercents.length && used >= alertPercents[0]! ? 'threshold_reached'
           : forecast.status === 'ok' && forecast.total > amount ? 'forecast_over' : 'none';
       };
-      const fromResource = (value: number): AzureBudget => {
+      const withoutCoverage = (): AzureBudget => {
+        if (resourceSpend === undefined) throw new AzureUsageError('cost_response');
         const forecast = { status: 'unavailable', reason: 'Azure did not return daily cost coverage.' } as const;
-        return { month, currency, amount, spent: money(value), billedThrough: null, alertPercents,
-          alert: alertFor(value, forecast), forecast };
+        return { month, currency, amount, spent: money(resourceSpend), billedThrough: null, alertPercents,
+          alert: alertFor(resourceSpend, forecast), forecast };
       };
       if (current === null) {
-        if (resourceSpend !== undefined) return fromResource(resourceSpend);
+        if (resourceSpend !== undefined) return withoutCoverage();
         if (sameGroup) {
           // A second query against the same failed group is not an independent source of budget spend.
           await fetcher.checkCost(scope, signal);
           throw new AzureUsageError('budget_response');
         }
       }
-      if (matching && current.currency === currency) {
+      if (matching) {
+        // A bill pads unposted days with zeroes. Only an actual dated row establishes coverage.
+        if (!current.billedThrough) return withoutCoverage();
+        if (current.currency !== currency) throw new AzureUsageError('unexpected_currency');
         billedThrough = current.billedThrough;
         spent = micro(current.total);
         for (const day of current.daily) spentByDay.set(day.date, micro(day.total));
@@ -667,10 +674,11 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
         try {
           const costSignal = resourceSpend === undefined ? signal : AbortSignal.any([signal, AbortSignal.timeout(2_000)]);
           const actual = await readCost(scope, from, today, accessToken, costSignal, 'Daily', undefined, filter);
+          if (!actual.length) return withoutCoverage();
           if (actual.some(row => row.day === null)) throw new AzureUsageError('cost_columns');
           if (actual.some(row => row.currency !== currency)) throw new AzureUsageError('unexpected_currency');
           for (const row of actual) spentByDay.set(row.day!, (spentByDay.get(row.day!) ?? 0) + row.cost);
-          billedThrough = [...spentByDay.keys()].sort().at(-1) ?? null;
+          billedThrough = [...spentByDay.keys()].sort().at(-1)!;
           spent = actual.reduce((sum, row) => sum + row.cost, 0);
         } catch (error) {
           if (signal.aborted || (error instanceof AzureUsageError && error.kind === 'protocol')) throw error;
@@ -681,10 +689,10 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
           }
           if (resourceSpend === undefined) throw error;
           if (error instanceof AzureUsageError && error.statusCode === 429) options.onOptionalThrottle?.('budget_actual', error);
-          return fromResource(resourceSpend);
+          return withoutCoverage();
         }
       }
-      const forecastFrom = billedThrough ? addDays(billedThrough, 1) : from;
+      const forecastFrom = addDays(billedThrough, 1);
       const forecastTo = monthEnd(today);
       let forecast: AzureBudget['forecast'];
       const forecastTimeout = new AbortController();
@@ -719,7 +727,7 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
       const budget = { month, currency, amount, spent: money(spent), billedThrough, alertPercents, alert: alertFor(spent, forecast), forecast };
       // Persist the permission dependency, including filtered actuals. Consumption-only spend has none.
       Object.defineProperty(budget, costDependency, { value: domain });
-      if (matching && current.currency === currency) {
+      if (matching) {
         Object.defineProperty(budget, observedAt, { value: Date.parse(current.fetchedAt) });
       }
       return budget;

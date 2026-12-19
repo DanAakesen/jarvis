@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import {
-  azureCostGroupings, azureUsagePeriods, localDay, postingStatus, usagePeriodDays, type AzureTotal, type AzureBreakdown,
+  azureAccessDomain, azureCostGroupings, azureUsagePeriods, localDay, postingStatus, usagePeriodDays, type AzureTotal, type AzureBreakdown,
   type AzureBill, type AzureBudget, type AzureCostGrouping, type AzureCostReader, type AzureUsagePeriod,
 } from '../operations/azure-cost.js';
 import { createAzureUsageHistory, type AzureUsageStore } from '../operations/azure-usage-history.js';
@@ -41,6 +41,7 @@ export function createUsageBilling(options: {
   now?: () => Date;
   onRefreshFailed?: UsageCacheOptions['onRefreshFailed'];
 }): UsageBilling & {
+  revokeAzureAccess(kind: 'group' | 'budget', id: string): Promise<void>;
   morning(scope: 'group' | 'subscription', at: Date): Promise<UsagePart<AzureBill> | UsagePart<AzureTotal>>;
 } {
   const now = options.now ?? (() => new Date());
@@ -67,6 +68,7 @@ export function createUsageBilling(options: {
   const missing = (at: Date, reason = 'No matching cost detail is available.') => ({ status: 'unavailable', reason, checkedAt: at.toISOString() } as const);
 
   return {
+    revokeAzureAccess: (kind, id) => azure.revoke(azureAccessDomain(kind, id, options.timeZone)),
     async morning(scope: 'group' | 'subscription', at: Date) {
       await azure.sync();
       const part = scope === 'group' ? await readBill('current_month', 'service', at, true)
@@ -113,11 +115,17 @@ export function createUsageBilling(options: {
         : await optional(azure.read(`previous:${period}:${groupBy}:${today}`,
           signal => options.azure.previous(period, groupBy, at, signal)));
 
-      // No awaits after this check. A denial may have arrived while another part was pending.
-      const checked = await azure.sync();
+      // A replica may have replaced revoked, bill-derived spend with an independent Consumption reading.
+      let checked = await azure.sync();
+      let effectiveBudget = budget;
+      if (budget.status === 'ok' && checked(budget).status !== 'ok') {
+        effectiveBudget = await azure.recoverIndependent<AzureBudget>(budget);
+        checked = await azure.sync();
+      }
+      // No awaits after the final check. A denial may have arrived while another part was pending.
       const current = checked<AzureBill & { groupKeys: string[] }>(billRead);
       const subscription = checked<AzureTotal>(total);
-      const base = { period, groupBy, timeZone: options.timeZone, today, budget: checked<AzureBudget>(budget),
+      const base = { period, groupBy, timeZone: options.timeZone, today, budget: checked<AzureBudget>(effectiveBudget),
         subscription: subscription.status === 'ok'
           ? { ...subscription, ...coverage(subscription) } : subscription };
       if (current.status !== 'ok') return { ...base, bill: current };

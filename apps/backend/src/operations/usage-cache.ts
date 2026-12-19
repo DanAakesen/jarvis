@@ -255,6 +255,17 @@ export function createUsageCache(options: UsageCacheOptions) {
 
   return {
     sync, revoke,
+    // Restore only a newer, independent observation for this exact key. Never start a provider refresh here.
+    async recoverIndependent<T extends object>(part: UsagePart<T>): Promise<UsagePart<T>> {
+      const held = captured.get(part);
+      if (!held || !(costDependency in held.snapshot.value) || !denied(held.key, held.snapshot)) return part;
+      const entry = entries.get(held.key) ?? {};
+      await restore(held.key, entry, lifetime.signal);
+      const replacement = entry.good;
+      if (!replacement || replacement.started <= held.snapshot.started || costDependency in replacement.value ||
+          denied(held.key, replacement)) return part;
+      return view<T>(held.key, entry);
+    },
     following: (part: object) => followers.has(part),
     async read<T extends object>(key: string, load: (signal: AbortSignal) => Promise<T>, mode: boolean | 'cached' = false): Promise<UsagePart<T>> {
       let entry = entries.get(key);

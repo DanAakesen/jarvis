@@ -87,6 +87,7 @@ interface ArmBudgetReaderOptions {
   getToken: (scope: string, signal: AbortSignal) => Promise<string>;
   fetcher?: typeof fetch;
   quotaFetch?: AzureQuotaFetch;
+  onAccessDenied?: (kind: 'group' | 'budget', id: string) => Promise<void>;
 }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -131,12 +132,23 @@ export function createArmBudgetReader({
   resourceId,
   getToken,
   quotaFetch,
+  onAccessDenied,
   fetcher = quotaFetch ?? fetch,
 }: ArmBudgetReaderOptions): BudgetReader {
   if (!budgetResourceIdPattern.test(resourceId)) throw new Error('Invalid Azure budget resource ID');
   const scope = resourceId.slice(0, resourceId.toLowerCase().indexOf('/providers/'));
   const url = new URL(`https://management.azure.com${resourceId}`);
   url.searchParams.set('api-version', apiVersion);
+
+  async function checkAccess(response: Response, reason: 'budget_read' | 'cost_query') {
+    if (response.ok && !response.redirected) return;
+    await response.body?.cancel().catch(() => undefined);
+    if (!response.redirected && [401, 403, 404].includes(response.status)) {
+      if (reason === 'budget_read') await onAccessDenied?.('budget', resourceId);
+      else await onAccessDenied?.('group', scope);
+    }
+    throw refused(reason, response);
+  }
 
   return {
     async read(signal, at) {
@@ -151,10 +163,7 @@ export function createArmBudgetReader({
         redirect: 'error',
         signal: boundedSignal,
       }));
-      if (response.redirected || !response.ok) {
-        await response.body?.cancel().catch(() => undefined);
-        throw refused('budget_read', response);
-      }
+      await checkAccess(response, 'budget_read');
       const result = await step('budget_response', () => readJson(response));
       if (!object(result) || !object(result.properties)) throw new BudgetCheckError('budget_response');
       const properties = result.properties;
@@ -178,10 +187,7 @@ export function createArmBudgetReader({
       const costs = await step('cost_query', () => queryAzureActualCost(scope, from, at.toISOString(), token, fetcher,
         boundedSignal, 'Daily', object(properties.filter) ? properties.filter : undefined));
       if (costs.status === 204) return 'no_costs';
-      if (!costs.ok || costs.redirected) {
-        await costs.body?.cancel().catch(() => undefined);
-        throw refused('cost_query', costs);
-      }
+      await checkAccess(costs, 'cost_query');
       const resultRows = await step('cost_response', () => readJson(costs));
       const data = object(resultRows) ? resultRows.properties : null;
       if (!object(data) || !Array.isArray(data.rows) || !Array.isArray(data.columns)) {

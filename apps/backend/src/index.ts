@@ -1628,17 +1628,6 @@ try {
     kind: 'internal', reason: 'cache_storage', part: 'cache',
   }, 'usage.billing_refresh_failed');
   const quotaFetch = createAzureQuotaFetch(fetch, azureUsageStore, onUsageStorageError);
-  const budgetReader = database && credential && config.monthlyBudgetResourceId
-    ? createArmBudgetReader({
-      quotaFetch,
-      resourceId: config.monthlyBudgetResourceId,
-      getToken: async (scope, signal) => {
-        const token = await credential.getToken(scope, { abortSignal: signal });
-        if (!token) throw new Error('Azure budget identity unavailable');
-        return token.token;
-      },
-    })
-    : undefined;
   const modelDeploymentWorkflow = config.foundryAccountResourceId && credential && settingsStore && ownerInteractions
     ? createModelDeploymentWorkflow({
       catalogue: modelCatalogue,
@@ -1977,6 +1966,18 @@ try {
       }, 'usage.billing_refresh_failed');
     },
   });
+  const budgetReader = database && credential && config.monthlyBudgetResourceId
+    ? createArmBudgetReader({
+      quotaFetch,
+      onAccessDenied: usageBilling.revokeAzureAccess,
+      resourceId: config.monthlyBudgetResourceId,
+      getToken: async (scope, signal) => {
+        const token = await credential.getToken(scope, { abortSignal: signal });
+        if (!token) throw new Error('Azure budget identity unavailable');
+        return token.token;
+      },
+    })
+    : undefined;
   const app = buildApp(config, logger, {
     piAuth,
     piBudgetSettings,

@@ -93,7 +93,9 @@ function server(store: AzureUsageStore, settings: Settings = {}) {
     expect(response.body).not.toMatch(/private|groupKeys|token|costs":\{|"scope_hash"/iu);
     return response.json<AzureUsageResponse>();
   };
-  return { calls, failures, read, stop, usage, quotaFetch };
+  const monitor = createArmBudgetReader({ resourceId: settings.resource ?? resource, quotaFetch,
+    getToken: async () => 'fake', onAccessDenied: usage.revokeAzureAccess });
+  return { calls, failures, read, stop, usage, monitor };
 }
 
 beforeEach(() => {
@@ -199,24 +201,146 @@ describe('Azure Usage across revisions', () => {
     expect(slow.calls).toEqual(['bill', 'subscription', 'budget']);
   });
 
-  it('discards a bill and its derived budget when another replica records a denial during optional work', async () => {
+  it.each([
+    { wait: 'detail', amount: undefined, revoked: false }, { wait: 'detail', amount: 13, revoked: false },
+    { wait: 'previous', amount: 13, revoked: false }, { wait: 'previous', amount: 13, revoked: true },
+  ])('rechecks spend during $wait (Consumption $amount, revoked $revoked)', async ({ wait, amount, revoked }) => {
     const store = memory();
-    let startDetail!: () => void;
-    const started = new Promise<void>(resolve => { startDetail = resolve; });
+    let entered!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
     let finish!: () => void;
     const paused = new Promise<void>(resolve => { finish = resolve; });
     const a = server(store, { respond: async step => {
-      if (step === 'detail') { startDetail(); await paused; }
+      if (step === wait) { entered(); await paused; }
       return undefined;
     } });
     const read = a.read();
     await started;
     advance(1);
-    const b = server(store, { respond: step => step === 'bill' ? new Response(null, { status: 403 }) : undefined });
-    await b.read('?groupBy=meter');
+    const b = server(store, { ...(amount !== undefined && { amount }),
+      respond: step => step === 'bill' ? new Response(null, { status: 403 }) : undefined });
+    const updated = await b.read('?groupBy=meter');
+    if (revoked) {
+      // Consumption access disappears after the replacement read has started, before its result arrives.
+      const original = store.read;
+      store.read = async (scope, part, signal) => {
+        const row = await original(scope, part, signal);
+        if (part === 'budget') {
+          advance(1);
+          await b.usage.revokeAzureAccess('budget', resource);
+        }
+        return row;
+      };
+    }
+    const before = [...a.calls];
     finish();
-    expect(await read).toMatchObject({ bill: { status: 'not_connected' }, budget: { status: 'not_connected' },
-      subscription: { status: 'ok' } });
+    const result = await read;
+    expect(result).toMatchObject({ bill: { status: 'not_connected' }, subscription: { status: 'ok' } });
+    if (amount === undefined || revoked) expect(result.budget.status).toBe('not_connected');
+    else {
+      expect(result.budget).toEqual(updated.budget);
+      expect(result.budget).toMatchObject({ status: 'ok', spent: 13, billedThrough: null, fetchedAt: new Date().toISOString() });
+      expect((await a.read()).budget).toEqual(updated.budget);
+    }
+    expect(a.calls).toEqual(before);
+    expect(b.calls).toEqual(['bill', 'budget']);
+  });
+
+  it.each(['budget', 'actual'] as const)('shares a monitor 403 on %s with warm and replacement Usage readers', async denied => {
+    const store = memory();
+    const warm = server(store, { amount: 13 });
+    const replica = server(store, { amount: 13 });
+    expect((await warm.read()).budget).toMatchObject({ spent: 20 });
+    await replica.read();
+    advance(1);
+    const monitor = server(store, { respond: step => step === denied ? new Response(null, { status: 403 }) : undefined });
+    await expect(monitor.monitor.read(new AbortController().signal, new Date())).rejects.toMatchObject({
+      statusCode: 403, reason: denied === 'actual' ? 'cost_query' : 'budget_read',
+    });
+    expect(monitor.calls).toEqual(denied === 'actual' ? ['budget', 'actual'] : ['budget']);
+    expect(await store.revocations(new AbortController().signal)).toHaveLength(1);
+    advance(1);
+    const cold = server(store, { respond: () => limited() });
+    for (const reader of [warm, replica, cold]) {
+      reader.calls.length = 0;
+      const response = await reader.read();
+      expect(response.subscription).toMatchObject({ status: 'ok', total: 75 });
+      if (denied === 'budget') {
+        expect(response.budget).not.toHaveProperty('spent');
+        expect(response.bill).toMatchObject({ status: 'ok', total: 20 });
+      } else {
+        expect(response.bill).not.toHaveProperty('total');
+        expect(response.budget).toMatchObject({ status: 'ok', spent: 13, billedThrough: null, forecast: { status: 'unavailable' } });
+      }
+    }
+    expect(warm.calls).toEqual(denied === 'actual' ? ['budget'] : []);
+    expect(replica.calls).toEqual([]);
+    expect(cold.calls).toEqual([denied === 'actual' ? 'bill' : 'budget']);
+  });
+
+  it.each([
+    { step: 'actual', status: 204 }, { step: 'actual', status: 200 },
+    { step: 'bill', status: 204 }, { step: 'bill', status: 200 },
+  ])('keeps Consumption spend and skips forecast on $step with empty HTTP $status', async ({ step, status }) => {
+    const store = memory();
+    const query = step === 'actual' ? '?period=30d' : '';
+    const columns = ['PreTaxCost', 'UsageDate', 'ServiceName', 'Currency'].map(name => ({ name }));
+    const respond = (part: Step) => part !== step ? undefined : status === 204 ? new Response(null, { status })
+      : Response.json({ properties: { columns, rows: [] } });
+    const first = server(store, { amount: 113, respond });
+    const result = await first.read(query);
+    expect(result.budget).toMatchObject({ status: 'ok', spent: 113, amount: 100, alert: 'over_budget',
+      billedThrough: null, forecast: { status: 'unavailable' }, fetchedAt: start });
+    expect(first.calls.sort()).toEqual(step === 'actual' ? ['actual', 'bill', 'budget', 'detail', 'previous', 'subscription']
+      : ['bill', 'budget', 'subscription']);
+    const replacement = server(store, { respond: () => limited() });
+    expect((await replacement.read(query)).budget).toEqual(result.budget);
+    expect(replacement.calls).toEqual([]);
+    const missing = server(memory(), { respond });
+    expect((await missing.read(query)).budget).toMatchObject({ status: 'unavailable' });
+    expect(missing.calls).not.toContain('forecast');
+    vi.setSystemTime('2026-12-31T23:15:00Z');
+    const boundary = server(memory(), { amount: 113, respond });
+    expect((await boundary.read(query)).budget).toMatchObject({ status: 'unavailable' });
+    expect(boundary.calls).not.toContain('forecast');
+  });
+
+  it('rejects a saved cost-derived zero with no coverage, even when it includes a forecast', async () => {
+    const store = memory();
+    await server(store).read();
+    const cold = server({ ...store, async read(scope, part, signal) {
+      const row = await store.read(scope, part, signal);
+      if (part !== 'budget' || !row?.payload) return row;
+      const snapshot = JSON.parse(row.payload);
+      Object.assign(snapshot.value, { spent: 0, billedThrough: null });
+      return { ...row, payload: JSON.stringify(snapshot) };
+    } }, { respond: () => limited() });
+    expect((await cold.read()).budget.status).toBe('unavailable');
+    expect(cold.calls).toEqual(['budget']);
+  });
+
+  it.each([
+    { startDate: '2026-12-01T00:00:00Z', endDate: '2026-12-19T09:59:59Z' },
+    { startDate: '2026-12-19T10:00:01Z' },
+  ])('withholds spend outside the budget effective period %j', async timePeriod => {
+    const first = server(memory(), { respond: step => step === 'budget' ? Response.json({ properties: {
+      amount: 100, category: 'Cost', timeGrain: 'Monthly', timePeriod, currentSpend: { unit: 'DKK', amount: 113 },
+    } }) : undefined });
+    expect((await first.read('?period=30d')).budget.status).toBe('not_connected');
+    expect(first.calls).not.toContain('actual');
+    expect(first.calls).not.toContain('forecast');
+  });
+
+  it.each([0, -4])('retains a dated posting of %s and forecasts from its actual coverage', async spent => {
+    const columns = ['PreTaxCost', 'UsageDate', 'ServiceName', 'Currency'].map(name => ({ name }));
+    for (const step of ['bill', 'actual']) {
+      const first = server(memory(), { amount: 113, respond: part => part !== step ? undefined
+        : Response.json({ properties: { columns, rows: [[spent, 20261212, 'Compute', 'DKK']] } }) });
+      const result = await first.read(step === 'actual' ? '?period=30d' : '');
+      expect(result.budget).toMatchObject({ status: 'ok', spent, billedThrough: '2026-12-12', alert: 'none',
+        forecast: { status: 'ok', total: spent + 2 } });
+      expect(first.calls.filter(call => call === 'forecast')).toHaveLength(1);
+    }
   });
 
   it('keeps independently authorized spend when the filtered Cost Management request is denied', async () => {
@@ -292,8 +416,7 @@ describe('Azure Usage across revisions', () => {
     });
     expect(await cold.read()).toEqual(result);
     expect(cold.calls).toEqual(['bill', 'budget']);
-    const monitor = createArmBudgetReader({ resourceId: resource, quotaFetch: cold.quotaFetch, getToken: async () => 'fake' });
-    await expect(monitor.read(new AbortController().signal, new Date())).rejects.toMatchObject({ statusCode: 429, retryAfterMs: 7_200_000 });
+    await expect(cold.monitor.read(new AbortController().signal, new Date())).rejects.toMatchObject({ statusCode: 429, retryAfterMs: 7_200_000 });
     expect(cold.calls).toEqual(['bill', 'budget']);
     expect(cold.failures).toEqual(['bill/cost_query/none', 'subscription/cost_cooldown/none']);
   });
@@ -418,8 +541,7 @@ describe('Azure Usage across revisions', () => {
     const store = memory();
     const first = server(store, { respond: step => step === 'actual'
       ? limited('x-ms-ratelimit-microsoft.consumption-retry-after') : undefined });
-    const monitor = createArmBudgetReader({ resourceId: resource, quotaFetch: first.quotaFetch, getToken: async () => 'fake' });
-    await expect(monitor.read(new AbortController().signal, new Date())).rejects.toMatchObject({ statusCode: 429 });
+    await expect(first.monitor.read(new AbortController().signal, new Date())).rejects.toMatchObject({ statusCode: 429 });
     expect(first.calls).toEqual(['budget', 'actual']);
     const second = server(store);
     expect(await second.read()).toMatchObject({ bill: { status: 'unavailable' }, budget: { status: 'unavailable' } });

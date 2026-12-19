@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { addDays, azureScopeKey, usagePeriodDays, type AzureUsagePeriod } from './azure-cost.js';
+import { addDays, azureAccessDomain, usagePeriodDays, type AzureUsagePeriod } from './azure-cost.js';
 import { costDependency, type UsageHistory } from './usage-cache.js';
 
 /** Bound to the authenticated owner by the SQL adapter. No access tokens, raw responses or errors. */
@@ -48,7 +48,7 @@ export function createAzureUsageHistory(store: AzureUsageStore | undefined, time
   function domain(key: string) {
     const kind = key.startsWith('budget:') ? 'budget' : key.startsWith('subscription:') ? 'subscription' : 'group';
     const id = kind === 'budget' ? config.budgetResourceId : config.billScope;
-    return id ? azureScopeKey('azure-actual-v1', kind, id.toLowerCase(), timeZone) : '';
+    return id ? azureAccessDomain(kind, id, timeZone) : '';
   }
   function address(key: string) {
     const split = key.lastIndexOf(':');
@@ -82,6 +82,8 @@ export function createAzureUsageHistory(store: AzureUsageStore | undefined, time
       if (value.currency !== saved.currency) return;
       let olderRange: boolean;
       if ('month' in value) {
+        // A daily calculation needs a posted date. Only a Consumption reading can stand alone.
+        if (!!saved.dependency !== !!value.billedThrough || (!value.billedThrough && value.forecast.status !== 'unavailable')) return;
         if (value.month !== day.slice(0, 7) || value.month !== saved.day.slice(0, 7) ||
             (value.billedThrough && (value.billedThrough.slice(0, 7) !== value.month || value.billedThrough > saved.day))) return;
         olderRange = saved.day !== day;
