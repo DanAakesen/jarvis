@@ -1,4 +1,4 @@
-import { digest, fault, MailFault, throttleSeconds } from './mail-session.js';
+import { digest, fault, MailFault, ModelLimit, throttleSeconds } from './mail-session.js';
 
 /** A wait that the signal can cut short. Uses the global timer so tests can drive it. */
 function pause(ms: number, signal: AbortSignal) {
@@ -22,7 +22,7 @@ export function createCooldown(owner: string) {
     /** Pauses the mailbox when `error` is a throttle, for the wait Google asked for. Returns the error unchanged. */
     trip(account: string, error: unknown) {
       const failure = fault(error);
-      if (failure.code === 429 && failure.reason === 'throttled') {
+      if (failure.code === 429 && failure.reason === 'throttled' && !(failure instanceof ModelLimit)) {
         if (until.size >= 16) until.delete(until.keys().next().value!);
         until.set(key(account), Date.now() + (failure.retryAfterSeconds || throttleSeconds) * 1000);
       }

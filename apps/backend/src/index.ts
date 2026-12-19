@@ -143,7 +143,7 @@ import { createPiActionReceiptStore } from './database/pi-action-receipts.js';
 import { createPiSituationStore } from './database/pi-situation-store.js';
 import { createVaultPiContext, gateVaultReadOnNotesSource } from './pi/vault-context.js';
 import { hasCredentialMarker, memoryContainsCredential } from './core/memory-policy.js';
-import { buildPiContext, buildPiEnvironment, buildPiOwnerContext, readFusedRecallContext } from './pi/context.js';
+import { buildMailReplyStyleContext, buildPiContext, buildPiEnvironment, buildPiOwnerContext, readFusedRecallContext } from './pi/context.js';
 import { createPiGateway } from './pi/gateway.js';
 import { chatTurnKinds } from './pi/store.js';
 import { createPiBudgetSettings } from './pi/budget-settings.js';
@@ -1667,7 +1667,7 @@ try {
         recordUsage: usage => usageStore.recordFoundryUsage!(usage),
         onFailure: onFoundryJsonFailure,
       }),
-      ...(settingsStore ? { ownerContext: async () => buildPiOwnerContext(await readSettings(settingsStore)) } : {}),
+      ...(settingsStore ? { ownerContext: async () => buildMailReplyStyleContext(await readSettings(settingsStore)) } : {}),
     } : undefined));
   const budgetAlertStore = alertActivityStore;
   const azureUsageStore = database ? createAzureUsageStore(database.pool, config.auth.ownerObjectId) : undefined;

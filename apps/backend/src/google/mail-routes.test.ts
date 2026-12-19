@@ -84,6 +84,7 @@ function memory() {
     async find(_,key) { return ops.get(key); },
     async upload() { throw Error('missing'); },
     async complete(_,key,replay) { locks.delete(key); ops.get(key)!.replay = replay!; },
+    async release(_,key) { locks.delete(key); ops.delete(key); },
     async source(_,id,value) {
       if (value !== undefined) sources.set(id,value);
       return sources.get(id);
@@ -487,6 +488,43 @@ describe('reply suggestion', () => {
     expect((await post(undefined,key)).statusCode).toBe(503);
     expect(model).toHaveBeenCalledTimes(1);
     expect((await post()).json()).toEqual(reply);
+  });
+
+  it('starts exactly eight model turns for simultaneous distinct requests and lets a throttled key retry',async () => {
+    vi.useFakeTimers({toFake:['Date']});
+    let open!: () => void;
+    const gate = new Promise<void>(resolve => { open = resolve; });
+    const model = vi.fn<ReplySuggestionPorts['model']>(async () => { await gate; return JSON.stringify(reply); });
+    const {post,call,box,app} = await suggestion(model);
+    const read = call.getMockImplementation()!;
+    call.mockImplementation(async (path,options) => {
+      const id = /^\/messages\/(c\d+)$/u.exec(path.split('?')[0]!)?.[1];
+      return id ? mail(id) : read(path,options);
+    });
+    const requests = Array.from({length:12},(_,i) => {
+      const id = 'c' + i;
+      const payload = {threadId:'t1',messageId:id,expectedRevision:envelope(mail(id),box).revision};
+      return {payload,key:randomUUID()};
+    });
+    const responses = requests.map(({payload,key}) => post(payload,key));
+    await vi.waitFor(() => expect(model).toHaveBeenCalledTimes(8));
+    open();
+    const results = await Promise.all(responses);
+    expect(model).toHaveBeenCalledTimes(8);
+    expect(results.filter(r => r.statusCode === 200)).toHaveLength(8);
+    const limited = results.filter(r => r.statusCode === 429);
+    expect(limited).toHaveLength(4);
+    for (const r of limited) {
+      expect(Number(r.headers['retry-after'])).toBeGreaterThan(0);
+      expect(r.json().retryAfterSeconds).toBe(Number(r.headers['retry-after']));
+    }
+    // Our own limit is not Gmail's: reads of the mailbox keep working.
+    expect((await app.inject({url:'/mail/threads?folder=inbox',headers})).statusCode).not.toBe(429);
+    const index = results.findIndex(r => r.statusCode === 429);
+    vi.setSystemTime(Date.now() + 61_000);
+    const retried = await post(requests[index]!.payload,requests[index]!.key);
+    expect(retried.statusCode).toBe(200);
+    expect(model).toHaveBeenCalledTimes(9);
   });
 
   it('limits starts per minute with Retry-After and spends nothing on a throttled mailbox',async () => {

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { builtInModeInstructions, defaultSettings } from '../core/settings.js';
-import { buildPiContext, buildPiEnvironment, readFusedRecallContext } from './context.js';
+import { buildMailReplyStyleContext, buildPiContext, buildPiEnvironment, readFusedRecallContext } from './context.js';
 
 const sub = '11111111-2222-4333-8444-555555555555';
 const id = `/subscriptions/${sub}/resourceGroups/rg-jarvis/providers/Microsoft.App/containerApps/ca-jarvis-backend-abc123`;
@@ -111,6 +111,20 @@ describe('the trusted PI owner context', () => {
     expect(withCustomPresent).not.toContain(builtInModeInstructions.present);
     expect(withCustomPresent).not.toContain('Away-only standing text');
     expect(withCustomPresent).not.toContain('Driving-only standing text');
+  });
+
+  it('gives a mail reply suggestion only the reply length, never the profile, priorities, Soul or mode text', () => {
+    const context = buildMailReplyStyleContext({
+      ...defaultSettings,
+      aboutMe: { ...defaultSettings.aboutMe, text: 'Private profile: lives at Example Street 1.' },
+      identity: { ...defaultSettings.identity, description: 'Private soul text.' },
+      personality: {
+        ...defaultSettings.personality,
+        responseStyle: 'detailed',
+        modeInstructions: { ...defaultSettings.personality.modeInstructions, present: 'Private routine: rank travel first.' },
+      },
+    });
+    expect(context).toBe('Reply length: include relevant explanation and context, avoiding repetition.');
   });
 
   it('allows authorized personal notes, P0 priorities, mail, health and financial matters aloud in owner Voice sessions while keeping credential redaction and CarPlay brevity', () => {

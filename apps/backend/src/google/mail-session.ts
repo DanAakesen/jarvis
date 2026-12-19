@@ -8,6 +8,10 @@ export const MiB = 1024 * 1024;
 export class MailFault extends Error {
   constructor(readonly code: number, readonly reason: string, readonly unknown = false, readonly retryAfterSeconds = throttleSeconds) { super(reason); }
 }
+/** Our own model start limit, not Gmail's: it must never pause Mail or Home reads for the account. */
+export class ModelLimit extends MailFault {
+  constructor(retryAfterSeconds: number) { super(429, 'throttled', false, retryAfterSeconds); }
+}
 export function check(ok: unknown, code = 409, reason = 'conflict'): asserts ok {
   if (!ok) throw new MailFault(code, reason);
 }

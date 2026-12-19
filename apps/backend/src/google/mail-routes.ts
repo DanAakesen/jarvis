@@ -224,7 +224,9 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
           try { value = await suggester.suggest(box,body,signal); }
           catch (e) {
             const error = fault(e);
-            await store.complete(account,key,{value:null,error:{code:error.code,reason:error.reason,unknown:false}}).catch(() => undefined);
+            // A throttle did no work. Dropping the reservation lets the same key try again after Retry-After.
+            if (error.code === 429) await store.release(account,key).catch(() => undefined);
+            else await store.complete(account,key,{value:null,error:{code:error.code,reason:error.reason,unknown:false}}).catch(() => undefined);
             throw e;
           }
           // A suggestion that cannot be stored is still the answer to this request. The key then simply has no replay.
