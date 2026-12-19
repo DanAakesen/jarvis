@@ -78,6 +78,24 @@ export function chooseApprovalModel(catalogue: ModelCatalogue, configuredModel: 
   return { model: configuredModel, reasoningEffort, maxCompletionTokens: reasoningEffort === 'none' ? 200 : 1_024 };
 }
 
+/** The exact request body a completion sends, so a caller can measure it before committing to the call. */
+export function foundryJsonRequestBody(
+  selected: ApprovalModelSelection, prompt: ApprovalModelPrompt, responseSchema?: FoundryApprovalModelOptions['responseSchema'],
+): string {
+  return JSON.stringify({
+    model: selected.model,
+    reasoning_effort: selected.reasoningEffort,
+    response_format: responseSchema
+      ? { type: 'json_schema', json_schema: { ...responseSchema, strict: true } }
+      : { type: 'json_object' },
+    max_completion_tokens: selected.maxCompletionTokens,
+    messages: [
+      { role: 'system', content: prompt.system },
+      { role: 'user', content: prompt.user },
+    ],
+  });
+}
+
 function record(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Approval model returned an unexpected shape');
   return value as Record<string, unknown>;
@@ -154,18 +172,7 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
       reportFailure('invalid_model_selection');
       return undefined;
     }
-    const body = JSON.stringify({
-      model: selected.model,
-      reasoning_effort: selected.reasoningEffort,
-      response_format: options.responseSchema
-        ? { type: 'json_schema', json_schema: { ...options.responseSchema, strict: true } }
-        : { type: 'json_object' },
-      max_completion_tokens: selected.maxCompletionTokens,
-      messages: [
-        { role: 'system', content: prompt.system },
-        { role: 'user', content: prompt.user },
-      ],
-    });
+    const body = foundryJsonRequestBody(selected, prompt, options.responseSchema);
     if (Buffer.byteLength(body, 'utf8') > MAX_APPROVAL_REQUEST_BYTES) {
       reportFailure('request_too_large', { model: selected.model });
       return undefined;
