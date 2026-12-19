@@ -388,20 +388,79 @@ describe('Azure Usage across revisions', () => {
     expect(failed.calls).toEqual(['bill', 'budget']);
   });
 
-  it('keeps a failed monitor denial write locally and publishes it on the next access check', async () => {
+  it.each(['budget', 'actual'] as const)('retries a transient %s denial write before immediate replacement', async denied => {
     const store = memory();
     await server(store).read();
     advance(1);
-    let failed = false;
+    const at = Date.now();
+    const attempts: number[] = [];
     const instance = server({ ...store, async write(scope, part, version, payload) {
-      if (!failed && part === 'denied') { failed = true; throw new Error('offline'); }
+      if (part === 'denied' && attempts.push(version) === 1) {
+        advance(1);
+        throw new Error('offline');
+      }
       await store.write(scope, part, version, payload);
-    } }, { respond: step => !failed && step === 'budget' ? new Response(null, { status: 403 }) : limited() });
+    } }, { respond: step => step === denied ? new Response(null, { status: 403 }) : undefined });
     await expect(instance.monitor.read(new AbortController().signal, new Date())).rejects.toMatchObject({ statusCode: 403 });
-    expect(instance.failures).toContain('storage');
+    await instance.stop();
+    expect(attempts).toEqual([at, at]);
+    expect(instance.failures).toEqual(['storage']);
+    expect(instance.calls).toEqual(denied === 'budget' ? ['budget'] : ['budget', 'actual']);
+    const cold = server(store, { respond: () => limited() });
+    expect(await cold.read()).toMatchObject({ budget: { status: 'not_connected' },
+      bill: { status: denied === 'actual' ? 'not_connected' : 'ok' }, subscription: { status: 'ok' } });
+    expect(cold.calls).toEqual(denied === 'actual' ? ['bill', 'budget'] : ['budget']);
+  });
+
+  it('keeps a newer authorized reading when retrying an earlier failed denial write', async () => {
+    const store = memory();
+    const at = Date.now();
+    let attempts = 0;
+    const instance = server({ ...store, async write(scope, part, version, payload) {
+      if (part === 'denied' && ++attempts === 1) {
+        advance(1);
+        await server(store).read();
+        advance(1);
+        throw new Error('offline');
+      }
+      await store.write(scope, part, version, payload);
+    } }, { respond: () => new Response(null, { status: 403 }) });
+    await expect(instance.monitor.read(new AbortController().signal, new Date())).rejects.toMatchObject({ statusCode: 403 });
+    await instance.stop();
+    expect(attempts).toBe(2);
+    expect(await store.revocations(new AbortController().signal)).toMatchObject([{ at }]);
+    const cold = server(store, { respond: () => limited() });
+    expect((await cold.read()).budget).toMatchObject({ status: 'ok', spent: 20 });
+    expect(cold.calls).toEqual([]);
+  });
+
+  it('bounds persistent denial failures, enforces locally and republishes when SQL recovers', async () => {
+    const store = memory();
+    await server(store).read();
+    advance(1);
+    const at = Date.now();
+    let offline = true;
+    const attempts: number[] = [];
+    const instance = server({ ...store, async write(scope, part, version, payload) {
+      if (part === 'denied') {
+        attempts.push(version);
+        if (offline) throw new Error('offline');
+      }
+      await store.write(scope, part, version, payload);
+    } }, { respond: () => new Response(null, { status: 403 }) });
+    await instance.read();
+    await expect(instance.monitor.read(new AbortController().signal, new Date())).rejects.toMatchObject({ statusCode: 403 });
+    expect(attempts).toEqual([at, at]);
+    expect(instance.failures).toEqual(['storage', 'storage']);
     expect((await instance.read()).budget.status).toBe('not_connected');
-    expect((await server(store).read()).budget.status).toBe('not_connected');
-    expect(instance.calls).toEqual(['budget', 'budget']);
+    expect(await store.revocations(new AbortController().signal)).toEqual([]);
+    advance(1);
+    offline = false;
+    expect((await instance.read()).budget.status).toBe('not_connected');
+    expect(instance.calls).toEqual(['budget']);
+    expect(new Set(attempts)).toEqual(new Set([at]));
+    await instance.stop();
+    expect((await server(store, { respond: () => limited() }).read()).budget.status).toBe('not_connected');
   });
 
   it.each([

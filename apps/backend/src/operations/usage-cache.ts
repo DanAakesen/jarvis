@@ -128,15 +128,25 @@ export function createUsageCache(options: UsageCacheOptions) {
   const revokedReason = 'Azure billing access is no longer available for this reading.';
   async function publish(domain: string, at: number) {
     await history?.revoke(domain, at);
-    if (pendingRevocations.get(domain) === at) pendingRevocations.delete(domain);
+    if ((pendingRevocations.get(domain) ?? Infinity) <= at) pendingRevocations.delete(domain);
   }
 
   async function revoke(domain: string, reason = revokedReason) {
     const at = now();
     invalidate(domain, at, reason);
-    // If SQL is briefly unavailable, keep enforcing locally and retry on the next access check.
-    pendingRevocations.set(domain, at);
-    await publish(domain, at).catch(storageError);
+    // A replacement may start before another access check. Retry the bounded SQL write once,
+    // keeping the denial's original version so a later successful read still wins.
+    try {
+      await publish(domain, at);
+    } catch {
+      storageError();
+      try {
+        await publish(domain, at);
+      } catch {
+        storageError();
+        if (revoked.get(domain) === at) pendingRevocations.set(domain, at);
+      }
+    }
   }
 
   async function sync() {
