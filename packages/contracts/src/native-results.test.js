@@ -1,7 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  chatBlockViewRenderers,
   filterNativeResultsForBlocks,
+  isGeneratedView,
+  isWorkspaceCommand,
+  isWorkspaceModelCommand,
+  workspaceCommandSchema,
   isNativeResult,
   isNativeResults,
   nativeResultVersion,
@@ -184,6 +189,23 @@ describe('calendar-schedule nativeResults', () => {
     assert.equal(isNativeResult({ ...schedule, events: [schedule.events[0], schedule.events[0]] }), false);
     assert.equal(isNativeResult({ ...schedule, range: { start: schedule.range.end, end: schedule.range.start } }), false);
     assert.equal(isNativeResult({ ...schedule, complete: 'yes' }), false);
+  });
+
+  it('is also the data of a server-only live window that a model can never author', () => {
+    const data = { timeZone: schedule.timeZone, range: schedule.range, complete: schedule.complete, events: schedule.events };
+    const view = {
+      version: 1, title: 'Next week', renderer: 'calendar-schedule',
+      source: { id: 'now', status: 'complete', updatedAt: '2026-12-14T18:42:00.000Z' }, data,
+    };
+    const create = { commandId: '55555555-5555-4555-8555-555555555555', operation: 'create', viewId: 'google-turn', target: 'desktop', view };
+    assert.equal(isGeneratedView(view), true);
+    assert.equal(isWorkspaceCommand(create), true);
+    assert.equal(isWorkspaceModelCommand(create), false);
+    assert.equal(isGeneratedView({ ...view, data: { ...data, extra: 1 } }), false);
+    assert.equal(isGeneratedView({ ...view, data: { ...data, events: [] } }), false);
+    assert.equal(isGeneratedView({ ...view, data: { ...data, range: { start: 'x', end: 'y' } } }), false);
+    assert.equal(chatBlockViewRenderers.includes('calendar-schedule'), false);
+    assert.equal(JSON.stringify(workspaceCommandSchema).includes('calendar-schedule'), false);
   });
 
   it('is dropped per entry by a client that only knows the older kinds', () => {

@@ -1615,7 +1615,7 @@ describe('server-derived nativeResults (#2588)', () => {
       }],
     });
 
-    // 1b. Real PI Voice (non-CarPlay, connected workspace): archives the one visual and opens no second live text list.
+    // 1b. Real PI Voice (non-CarPlay, connected workspace): archives the one visual and opens it once, for the desktop only.
     workspaceConnected = true;
     const voiceConnected = await app.inject({
       method: 'POST',
@@ -1626,7 +1626,12 @@ describe('server-derived nativeResults (#2588)', () => {
     expect(voiceConnected.statusCode).toBe(200);
     await vi.waitFor(() => expect(saved).toHaveLength(2));
     expect(saved.filter((entry) => entry.turnId === '402')).toHaveLength(1);
-    expect(workspaceDelivered).toHaveLength(0);
+    await vi.waitFor(() => expect(workspaceDelivered.map((command) => command.operation)).toEqual(['create', 'focus']));
+    expect(workspaceDelivered.every((command) => 'target' in command && command.target === 'desktop')).toBe(true);
+    expect(workspaceDelivered[0]).toMatchObject({
+      viewId: 'google-402',
+      view: { renderer: 'calendar-schedule', data: { complete: true, events: [{ eventId: 'ev-pi-voice', title: 'PI Voice dentist' }] } },
+    });
     expect(saved[1]!.nativeResult).toMatchObject({
       kind: 'calendar-schedule',
       events: [{ eventId: 'ev-pi-voice', calendarId: 'primary', readOnly: false, title: 'PI Voice dentist' }],

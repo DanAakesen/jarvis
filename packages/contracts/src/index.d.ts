@@ -492,7 +492,7 @@ export function isPiSettings(value: unknown): value is PiSettings;
 export function isPiSettingsUpdate(value: unknown): value is PiSettingsUpdate;
 export const generatedViewRenderers: readonly [
   'table', 'list', 'detail', 'text', 'timeline', 'chart', 'task-card', 'status', 'image', 'html-app',
-  'knowledge-graph', 'code', 'map',
+  'knowledge-graph', 'code', 'map', 'calendar-schedule',
 ];
 export const htmlArtifactByteLimit: 524288;
 export const generatedViewActionTypes: readonly ['open-route', 'open-link', 'call-tool', 'window'];
@@ -614,6 +614,7 @@ export function isAppleMapsView(value: unknown): value is AppleMapsViewData;
 
 export type GeneratedView =
   | (GeneratedViewBase & { renderer: 'map'; data: AppleMapsViewData })
+  | (GeneratedViewBase & { renderer: 'calendar-schedule'; data: NativeResultScheduleData })
   | (GeneratedViewBase & {
     renderer: 'table';
     data: { columns: string[]; rows: (string | number | boolean | null)[][] };
@@ -1169,16 +1170,19 @@ export interface NativeResultScheduleEvent extends NativeResultCalendarEvent {
   end: string;
   location?: string;
 }
+export interface NativeResultScheduleData {
+  timeZone: string;
+  /** Half-open UTC window. */
+  range: { start: string; end: string };
+  /** False when the week was cut off or the source was partial. */
+  complete: boolean;
+  /** In tool (chronological) order, 1 to 50, no duplicate identity. */
+  events: NativeResultScheduleEvent[];
+}
 export type NativeResultPayload =
   | { kind: 'task'; taskId: string; taskVersion: string; done: boolean }
   | { kind: 'calendar'; events: NativeResultCalendarEvent[] }
-  | {
-      kind: 'calendar-schedule';
-      timeZone: string;
-      range: { start: string; end: string };
-      complete: boolean;
-      events: NativeResultScheduleEvent[];
-    }
+  | ({ kind: 'calendar-schedule' } & NativeResultScheduleData)
   | { kind: 'training'; startDate: string; endDate: string }
   | { kind: 'cost'; source: 'usage'; period: NativeResultCostUsagePeriod }
   | { kind: 'cost'; source: 'azure'; period: NativeResultCostAzurePeriod };
@@ -1187,9 +1191,11 @@ export type NativeResult = NativeResultPayload & {
   blockId: string;
 };
 export const nativeResultSchema: Readonly<Record<string, unknown>>;
+export const nativeResultScheduleDataSchema: Readonly<Record<string, unknown>>;
 export const nativeResultsSchema: Readonly<Record<string, unknown>>;
 export function isNativeResultCalendarEvent(value: unknown): value is NativeResultCalendarEvent;
 export function isNativeResultScheduleEvent(value: unknown): value is NativeResultScheduleEvent;
+export function isNativeResultScheduleData(value: unknown): value is NativeResultScheduleData;
 export function isNativeResult(value: unknown): value is NativeResult;
 export type NativeResultBlockCandidate = Pick<ChatBlock, 'id' | 'type'> & {
   readonly data?: ChatBlock['data'];

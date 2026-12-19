@@ -101,6 +101,30 @@ export function isNativeResultScheduleEvent(value) {
   return start !== null && end !== null && end >= start;
 }
 
+/** The schedule fields without their envelope, shared by the archived nativeResults entry and the live Voice window. */
+export function isNativeResultScheduleData(value) {
+  if (!isObject(value) ||
+      !isIanaTimeZone(value.timeZone) ||
+      typeof value.complete !== 'boolean' ||
+      !isObject(value.range) || !onlyKeys(value.range, ['start', 'end']) ||
+      !Array.isArray(value.events) ||
+      value.events.length < 1 ||
+      value.events.length > nativeResultLimits.calendarEventsPerResult) {
+    return false;
+  }
+  const rangeStart = parseUtcInstantMs(value.range.start);
+  const rangeEnd = parseUtcInstantMs(value.range.end);
+  if (rangeStart === null || rangeEnd === null || rangeEnd <= rangeStart) return false;
+  const seen = new Set();
+  for (const item of value.events) {
+    if (!isNativeResultScheduleEvent(item)) return false;
+    const key = `${item.calendarId}\0${item.eventId}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+  }
+  return true;
+}
+
 export function isNativeResult(value) {
   if (!isObject(value) || value.version !== nativeResultVersion ||
       typeof value.blockId !== 'string' || !uuidV4Pattern.test(value.blockId)) {
@@ -128,28 +152,9 @@ export function isNativeResult(value) {
       }
       return true;
     }
-    case 'calendar-schedule': {
-      if (!onlyKeys(value, ['version', 'blockId', 'kind', 'timeZone', 'range', 'complete', 'events']) ||
-          !isIanaTimeZone(value.timeZone) ||
-          typeof value.complete !== 'boolean' ||
-          !isObject(value.range) || !onlyKeys(value.range, ['start', 'end']) ||
-          !Array.isArray(value.events) ||
-          value.events.length < 1 ||
-          value.events.length > nativeResultLimits.calendarEventsPerResult) {
-        return false;
-      }
-      const rangeStart = parseUtcInstantMs(value.range.start);
-      const rangeEnd = parseUtcInstantMs(value.range.end);
-      if (rangeStart === null || rangeEnd === null || rangeEnd <= rangeStart) return false;
-      const seen = new Set();
-      for (const item of value.events) {
-        if (!isNativeResultScheduleEvent(item)) return false;
-        const key = `${item.calendarId}\0${item.eventId}`;
-        if (seen.has(key)) return false;
-        seen.add(key);
-      }
-      return true;
-    }
+    case 'calendar-schedule':
+      return onlyKeys(value, ['version', 'blockId', 'kind', 'timeZone', 'range', 'complete', 'events']) &&
+        isNativeResultScheduleData(value);
     case 'training': {
       if (!onlyKeys(value, ['version', 'blockId', 'kind', 'startDate', 'endDate'])) return false;
       const startMs = parseIsoDateUtcMs(value.startDate);
@@ -373,6 +378,20 @@ export const nativeResultSchema = Object.freeze({
       },
     },
   ],
+});
+
+const scheduleSchemaBranch = nativeResultSchema.oneOf.find((branch) => branch.properties.kind.const === 'calendar-schedule');
+/** The live Voice window carries the schedule fields without the envelope (`version`, `blockId`, `kind`). */
+export const nativeResultScheduleDataSchema = Object.freeze({
+  type: 'object',
+  additionalProperties: false,
+  required: ['timeZone', 'range', 'complete', 'events'],
+  properties: Object.freeze({
+    timeZone: scheduleSchemaBranch.properties.timeZone,
+    range: scheduleSchemaBranch.properties.range,
+    complete: scheduleSchemaBranch.properties.complete,
+    events: scheduleSchemaBranch.properties.events,
+  }),
 });
 
 export const nativeResultsSchema = Object.freeze({

@@ -426,6 +426,59 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
     return app.workspaceCommands.execute(app.ownerObjectId, command, AbortSignal.timeout(10_000), options)
       .then(() => true, () => false);
   };
+  const turnState = () => {
+    let ownerTurns = turns.get(app.workspaceCommands);
+    if (!ownerTurns) { ownerTurns = new Map(); turns.set(app.workspaceCommands, ownerTurns); }
+    for (const [id, state] of ownerTurns) if (Date.now() - state.at > 600_000) ownerTurns.delete(id);
+    let state = ownerTurns.get(turnId);
+    if (!state) {
+      if (ownerTurns.size >= 128) ownerTurns.delete(ownerTurns.keys().next().value!);
+      state = { at: Date.now(), views: new Map() };
+      ownerTurns.set(turnId, state);
+    }
+    return { ownerTurns, state };
+  };
+  const showView = (viewId: string, view: GeneratedView, archivePayload: VoiceCalendarArchiveInput['payload'] | null = null, desktopOnly = false) => {
+    if (!isGeneratedView(view)) return;
+    if (surface === 'carplay') {
+      void archiveVoiceWindow({ app, turnId }, viewId, view, archivePayload).catch(() => {});
+      return;
+    }
+    const { ownerTurns, state } = turnState();
+    const cached = state.views.has(viewId) ? state : viewId === 'knowledge-graph'
+      ? [...ownerTurns.values()].find((turn) => turn.views.has(viewId)) : undefined;
+    const snapshot = app.workspaceCommands.snapshot(app.ownerObjectId);
+    const existsInSnapshot = snapshot?.windows.some((window) => window.viewId === viewId);
+    const existing = snapshot && snapshot !== cached?.views.get(viewId)
+      ? existsInSnapshot : Boolean(cached) || existsInSnapshot;
+    for (const turn of ownerTurns.values()) turn.views.delete(viewId);
+    state.views.set(viewId, snapshot);
+    const deliverOptions = surface === 'voice' && calendar ? { archiveInVoiceHistory: false } : undefined;
+    void deliver({
+      commandId: randomUUID(), operation: existing ? 'update' : 'create', viewId, view, ...(desktopOnly ? { target: 'desktop' as const } : {}),
+    }, deliverOptions).then((applied) => {
+      if (applied) void deliver({ commandId: randomUUID(), operation: 'focus', viewId, ...(desktopOnly ? { target: 'desktop' as const } : {}) });
+      else state.views.delete(viewId);
+    }).catch(() => {});
+  };
+  /**
+   * The calendar visual of an explicit show request. The archived Chat block keeps the text fallback list and the verified
+   * payload, and the live window is the same payload for the desktop only; a phone without the renderer is never sent it.
+   * It never depends on the work-activity setting, so a slow settings read cannot turn a visual into an archive-only record.
+   */
+  const presentCalendarSchedule = (value: Record<string, unknown>, nativeCalendar: VoiceCalendarArchiveInput | undefined) => {
+    archiveVoiceCalendar(value, nativeCalendar);
+    if (surface !== 'voice' || nativeCalendar?.payload.kind !== 'calendar-schedule' || !isGeneratedView(nativeCalendar.fallbackView)) return;
+    const { timeZone, range, complete, events } = nativeCalendar.payload;
+    const data = { timeZone, range, complete, events };
+    const updatedAt = new Date().toISOString();
+    const source: GeneratedViewSource = data.complete
+      ? { id: 'now', status: 'complete', updatedAt }
+      : { id: 'now', status: 'partial', updatedAt, reason: incompleteNotes.moreEvents };
+    showView(`google-${turnId}`, {
+      version: 1, title: nativeCalendar.fallbackView.title, renderer: 'calendar-schedule', source, data,
+    }, null, true);
+  };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const enabled = Promise.race([
     (app.settingsStore ? readSettings(app.settingsStore) : Promise.resolve(undefined))
@@ -450,41 +503,15 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
       void started.then((show) => {
         if (!show) {
           if (surface === 'voice' && successful && !signal.aborted) {
-            try { archiveVoiceCalendar(object(result), nativeCalendar); } catch { /* Best effort. */ }
+            try {
+              if (calendarReadTools.has(tool)) presentCalendarSchedule(object(result), nativeCalendar);
+              else archiveVoiceCalendar(object(result), nativeCalendar);
+            } catch { /* Best effort. */ }
           }
           return;
         }
         try {
           if (!successful || signal.aborted) return;
-          let ownerTurns = turns.get(app.workspaceCommands);
-          if (!ownerTurns) { ownerTurns = new Map(); turns.set(app.workspaceCommands, ownerTurns); }
-          for (const [id, state] of ownerTurns) if (Date.now() - state.at > 600_000) ownerTurns.delete(id);
-          let state = ownerTurns.get(turnId);
-          if (!state) {
-            if (ownerTurns.size >= 128) ownerTurns.delete(ownerTurns.keys().next().value!);
-            state = { at: Date.now(), views: new Map() };
-            ownerTurns.set(turnId, state);
-          }
-          const showView = (viewId: string, view: GeneratedView, archivePayload: VoiceCalendarArchiveInput['payload'] | null = null) => {
-            if (!isGeneratedView(view)) return;
-            if (surface === 'carplay') {
-              void archiveVoiceWindow({ app, turnId }, viewId, view, archivePayload).catch(() => {});
-              return;
-            }
-            const cached = state.views.has(viewId) ? state : viewId === 'knowledge-graph'
-              ? [...ownerTurns.values()].find((turn) => turn.views.has(viewId)) : undefined;
-            const snapshot = app.workspaceCommands.snapshot(app.ownerObjectId);
-            const existsInSnapshot = snapshot?.windows.some((window) => window.viewId === viewId);
-            const existing = snapshot && snapshot !== cached?.views.get(viewId)
-              ? existsInSnapshot : Boolean(cached) || existsInSnapshot;
-            for (const turn of ownerTurns.values()) turn.views.delete(viewId);
-            state.views.set(viewId, snapshot);
-            const deliverOptions = surface === 'voice' && calendar ? { archiveInVoiceHistory: false } : undefined;
-            void deliver({ commandId: randomUUID(), operation: existing ? 'update' : 'create', viewId, view }, deliverOptions).then((applied) => {
-              if (applied) void deliver({ commandId: randomUUID(), operation: 'focus', viewId });
-              else state.views.delete(viewId);
-            }).catch(() => {});
-          };
           const value = object(result);
           if (vaultTools.has(tool)) {
             const paths = tool === 'vault_read' ? [safeText(value.path, 1024)]
@@ -497,7 +524,7 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
               void deliver({ commandId: randomUUID(), operation: 'navigate', page: 'factory', taskId });
             }
           } else if (calendarReadTools.has(tool)) {
-            archiveVoiceCalendar(value, nativeCalendar);
+            presentCalendarSchedule(value, nativeCalendar);
           } else if (google) {
             const built = buildGoogleView(value);
             if (built) {
