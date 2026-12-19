@@ -152,3 +152,43 @@ describe('nativeResults contract', () => {
     assert.equal(filterNativeResultsForBlocks(nineEntries, nineBlocks), undefined);
   });
 });
+
+describe('calendar-schedule nativeResults', () => {
+  const schedule = {
+    version: 1,
+    blockId: viewId,
+    kind: 'calendar-schedule',
+    timeZone: 'Europe/Copenhagen',
+    range: { start: '2026-12-20T23:00:00.000Z', end: '2026-12-27T23:00:00.000Z' },
+    complete: true,
+    events: [
+      {
+        eventId: 'evt-1', calendarId: 'primary', readOnly: false, title: 'Standup', allDay: false,
+        start: '2026-12-21T08:00:00.000Z', end: '2026-12-21T08:30:00.000Z', location: 'Room 4',
+      },
+      {
+        eventId: 'evt-2', calendarId: 'family', readOnly: true, title: 'Christmas', allDay: true,
+        start: '2026-12-24', end: '2026-12-26',
+      },
+    ],
+  };
+
+  it('accepts timed and exclusive-end all-day events and rejects malformed ones', () => {
+    assert.equal(isNativeResult(schedule), true);
+    const withEvent = (patch) => ({ ...schedule, events: [{ ...schedule.events[1], ...patch }] });
+    assert.equal(isNativeResult(withEvent({ end: '2026-12-24' })), false);
+    assert.equal(isNativeResult(withEvent({ start: '2026-12-24T00:00:00.000Z' })), false);
+    assert.equal(isNativeResult(withEvent({ description: 'private' })), false);
+    assert.equal(isNativeResult({ ...schedule, timeZone: 'Not/AZone' }), false);
+    assert.equal(isNativeResult({ ...schedule, events: [] }), false);
+    assert.equal(isNativeResult({ ...schedule, events: [schedule.events[0], schedule.events[0]] }), false);
+    assert.equal(isNativeResult({ ...schedule, range: { start: schedule.range.end, end: schedule.range.start } }), false);
+    assert.equal(isNativeResult({ ...schedule, complete: 'yes' }), false);
+  });
+
+  it('is dropped per entry by a client that only knows the older kinds', () => {
+    const task = { version: 1, blockId: chartId, kind: 'task', taskId: hexA, taskVersion: hexB, done: false };
+    const older = { ...schedule, kind: 'calendar-schedule-future' };
+    assert.deepEqual(filterNativeResultsForBlocks([older, task], blocks), [task]);
+  });
+});

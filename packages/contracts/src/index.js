@@ -17,7 +17,7 @@ export {
   nativeResultVersion, nativeResultKinds, nativeResultEligibleBlockTypes,
   nativeResultCostSources, nativeResultCostUsagePeriods, nativeResultCostAzurePeriods,
   nativeResultLimits, nativeResultSchema, nativeResultsSchema,
-  isNativeResultCalendarEvent, isNativeResult, isNativeResults, filterNativeResultsForBlocks,
+  isNativeResultCalendarEvent, isNativeResultScheduleEvent, isNativeResult, isNativeResults, filterNativeResultsForBlocks,
 } from './native-results.js';
 export {
   voiceSettingsScopes, voiceSupportedVoices, voiceTurnDetectionEagernessOptions,

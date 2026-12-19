@@ -506,7 +506,7 @@ describe('server-derived nativeResults (#2588)', () => {
       await server.inject({
         method: 'POST',
         url: '/tools/calendar_list_events',
-        payload: { start: '2026-12-15', end: '2026-12-15' },
+        payload: { start: '2026-12-15', end: '2026-12-15', present: 'visual' },
         headers: authHeaders(turnId),
       });
       await server.inject({
@@ -538,8 +538,19 @@ describe('server-derived nativeResults (#2588)', () => {
       {
         version: 1,
         blockId: blocks1[0]!.id,
-        kind: 'calendar',
-        events: [{ eventId: 'ev-secondary', calendarId: 'family@group.calendar.google.com', readOnly: true }],
+        kind: 'calendar-schedule',
+        timeZone: 'Europe/Copenhagen',
+        range: { start: '2026-12-14T23:00:00.000Z', end: '2026-12-15T23:00:00.000Z' },
+        complete: true,
+        events: [{
+          eventId: 'ev-secondary',
+          calendarId: 'family@group.calendar.google.com',
+          readOnly: true,
+          title: 'School concert',
+          allDay: false,
+          start: '2026-12-15T15:00:00.000Z',
+          end: '2026-12-15T16:00:00.000Z',
+        }],
       },
       {
         version: 1,
@@ -619,9 +630,9 @@ describe('server-derived nativeResults (#2588)', () => {
       const committed = nativeResults.recordToolResult({
         ownerId,
         turnId: 'turn-voice-1',
-        toolName: 'calendar_list_events',
+        toolName: 'calendar_create_event',
         toolInput: {},
-        result: { events: [] },
+        result: { status: 'completed', summary: 'Created Dentist.' },
         staged: nativeResultTurn.getStore()!.staged,
       });
       calendarResult = committed.calendarResult;
@@ -629,17 +640,14 @@ describe('server-derived nativeResults (#2588)', () => {
 
     // Phone Voice: live delivery fails, yet verified calendar nativeResult STILL archives to Chat!
     startWorkPresentation(
-      'calendar_list_events',
+      'calendar_create_event',
       {},
       { server: fakeApp } as unknown as FastifyRequest,
       'activity-1',
       'turn-voice-1',
       new AbortController().signal,
       'voice',
-    ).finish({
-      timeZone: 'Europe/Copenhagen',
-      events: [{ subject: 'Dentist', start: '2026-12-15T08:00:00Z', end: '2026-12-15T09:00:00Z' }],
-    }, true, calendarResult);
+    ).finish({ status: 'completed', summary: 'Created Dentist.' }, true, calendarResult);
 
     await vi.waitFor(() => expect(saved).toHaveLength(1));
     expect(commands.map((c) => c.operation)).toEqual(['create']);
@@ -1159,44 +1167,7 @@ describe('server-derived nativeResults (#2588)', () => {
       { eventId: 'ev-b1', calendarId: 'primary', readOnly: false },
     ]);
 
-    const voiceSaved: Array<{ sourceItemId: string; block: ChatBlock; nativeResult?: NativeResult }> = [];
-    const fakeVoiceApp = {
-      ownerObjectId: ownerId,
-      nativeResults: buffer,
-      jarvisActivityHub: { publish: () => {} },
-      nowEventHub: { publish: () => {} },
-      workspaceCommands: { isConnected: () => false, snapshot: () => undefined },
-      conversationStore: {
-        getMessageSessionId: async () => '9',
-        saveVoiceWindow: async (
-          _owner: string,
-          _turnId: string,
-          sourceItemId: string,
-          block: ChatBlock,
-          nativeResult?: NativeResult,
-        ) => {
-          voiceSaved.push({ sourceItemId, block, ...(nativeResult ? { nativeResult } : {}) });
-          return true;
-        },
-      },
-    };
-    const makeEvents = (count: number, prefix: string) => Array.from({ length: count }, (_, i) => ({
-      subject: `${prefix}-${i + 1}`,
-      start: '2026-12-15T08:00:00Z',
-      end: '2026-12-15T09:00:00Z',
-    }));
-
-    startWorkPresentation('calendar_list_events', {}, { server: fakeVoiceApp } as unknown as FastifyRequest, 'a1', 'turn-v-ab', new AbortController().signal, 'voice')
-      .finish({ timeZone: 'UTC', events: makeEvents(2, 'A') }, true, calA);
-    await vi.waitFor(() => expect(voiceSaved).toHaveLength(1));
-    expect(voiceSaved[0]!.nativeResult).toMatchObject({ kind: 'calendar', events: calA!.payload.events });
-
-    startWorkPresentation('calendar_list_events', {}, { server: fakeVoiceApp } as unknown as FastifyRequest, 'a2', 'turn-v-ab', new AbortController().signal, 'voice')
-      .finish({ timeZone: 'UTC', events: makeEvents(3, 'B') }, true, calB);
-    await vi.waitFor(() => expect(voiceSaved).toHaveLength(2));
-    expect(voiceSaved[1]!.nativeResult).toMatchObject({ kind: 'calendar', events: calB!.payload.events });
-
-    // 2. >50 displayed events: left static in BOTH Chat and Voice (no silent truncation mismatch), and clears prior Voice link!
+    // 2. >50 displayed events: left static in Chat (no silent truncation mismatch)
     let over50Result: ReturnType<NativeResultBuffer['recordToolResult']>['calendarResult'];
     nativeResultTurn.run({ ownerId, turnId: 'turn-over-50', staged: [], deletedCalendarEvents: [] }, () => {
       stageVerifiedCalendarEvents(
@@ -1217,42 +1188,153 @@ describe('server-derived nativeResults (#2588)', () => {
     });
     expect(over50Result).toBeUndefined();
     expect(buffer.finalizeChatReply({ ownerId, turnId: 'turn-over-50', blocks: [] }).nativeResults).toBeUndefined();
-
-    // Voice Call 3 with 55 events replaces google-turn-v-ab with a static view (nativeResult cleared).
-    startWorkPresentation('calendar_list_events', {}, { server: fakeVoiceApp } as unknown as FastifyRequest, 'a3', 'turn-v-ab', new AbortController().signal, 'voice')
-      .finish({ timeZone: 'UTC', events: makeEvents(55, 'Over'), truncated: true }, true, over50Result);
-    await vi.waitFor(() => expect(voiceSaved).toHaveLength(3));
-    expect(voiceSaved[2]!.nativeResult).toBeUndefined();
-
-    // 3. Truncated 50-event Voice read renders 49 events + 1 note -> Voice nativeResult slices to exact 49 displayed events.
-    let truncated50Result: ReturnType<NativeResultBuffer['recordToolResult']>['calendarResult'];
-    nativeResultTurn.run({ ownerId, turnId: 'turn-trunc-50', staged: [], deletedCalendarEvents: [] }, () => {
-      stageVerifiedCalendarEvents(
-        Array.from({ length: 50 }, (_, i) => ({
-          identity: { eventId: `ev-t-${i + 1}`, calendarId: 'primary', readOnly: false },
-          item: { title: `Trunc ${i + 1}` },
-        })),
-        { title: 'Today’s calendar', totalDisplayed: 50 },
-      );
-      truncated50Result = buffer.recordToolResult({
-        ownerId,
-        turnId: 'turn-trunc-50',
-        toolName: 'calendar_today',
-        toolInput: {},
-        result: { events: [] },
-        staged: nativeResultTurn.getStore()!.staged,
-      }).calendarResult;
-    });
-    startWorkPresentation('calendar_today', {}, { server: fakeVoiceApp } as unknown as FastifyRequest, 'a4', 'turn-trunc-50', new AbortController().signal, 'voice')
-      .finish({ timeZone: 'UTC', events: makeEvents(50, 'T'), truncated: true }, true, truncated50Result);
-    await vi.waitFor(() => expect(voiceSaved).toHaveLength(4));
-    expect(voiceSaved[3]!.nativeResult?.kind).toBe('calendar');
-    if (voiceSaved[3]!.nativeResult?.kind === 'calendar') {
-      expect(voiceSaved[3]!.nativeResult.events).toHaveLength(49);
-      expect(voiceSaved[3]!.nativeResult.events[48]!.eventId).toBe('ev-t-49');
-    }
   });
 
+  describe('calendar visual for a show-me read', () => {
+    const week = { start: '2026-12-14', end: '2026-12-20' };
+    const googleWith = (items: unknown[], extra: Record<string, unknown> = {}): BackendModule => {
+      const client: GoogleApiClient = {
+        isConnected: () => true,
+        request: async (_service, path) => {
+          if (path.startsWith('/users/me/calendarList')) {
+            return { items: [{ id: 'dan@gmail.com', primary: true, accessRole: 'owner' }] };
+          }
+          if (path.includes('/calendars/primary/events?')) return { accessRole: 'owner', items, ...extra };
+          return { items: [] };
+        },
+      };
+      return {
+        id: 'test-week-calendar',
+        registerRoutes: async () => {},
+        tools: createGoogleModule(client, {
+          timeZone: 'Europe/Copenhagen',
+          now: () => new Date('2026-12-14T07:00:00Z'),
+        }).tools.filter((tool) => tool.name.startsWith('calendar_')),
+      };
+    };
+    const weekItems = [
+      { id: 'ev-sync', etag: '"1"', summary: 'Team sync', location: 'Room 4',
+        start: { dateTime: '2026-12-15T09:00:00+01:00' }, end: { dateTime: '2026-12-15T10:00:00+01:00' } },
+      { id: 'ev-offsite', etag: '"2"', summary: 'Offsite',
+        start: { date: '2026-12-16' }, end: { date: '2026-12-18' } },
+    ];
+    const modelList = (title: string, items: string[]): ChatBlock => ({
+      version: 1,
+      id: randomUUID(),
+      type: 'view',
+      title,
+      source: { label: 'Jarvis', issuedAt: '2026-12-14T08:00:00Z' },
+      data: {
+        view: {
+          version: 1,
+          title,
+          renderer: 'list',
+          data: { items: items.map((item) => ({ title: item })) },
+          source: { id: 'now', status: 'complete', updatedAt: '2026-12-14T08:00:00Z' },
+        },
+      },
+    });
+
+    it('Chat: attaches exactly one calendar-schedule, drops a model-authored repeat of it and keeps unrelated blocks', async () => {
+      let presentation: unknown;
+      const { runTurn } = setupChatApp(async function* (server, turnId) {
+        const read = await server.inject({
+          method: 'POST',
+          url: '/tools/calendar_list_events',
+          payload: { ...week, present: 'visual' },
+          headers: authHeaders(turnId),
+        });
+        presentation = read.json().result.presentation;
+        server.chatBlocks.add('7', modelList('Next week', ['Team sync', 'Offsite']));
+        server.chatBlocks.add('7', modelList('Open tasks', ['Pay electricity bill']));
+        yield 'Tuesday is the busy day.';
+      }, [googleWith(weekItems)]);
+
+      const done = (await runTurn('Show me my calendar for the next week.')).find((frame) => frame.name === 'done')!;
+      const blocks = done.data.blocks as ChatBlock[];
+      const results = done.data.nativeResults as NativeResult[];
+      expect(presentation).toEqual(expect.stringContaining('attached'));
+      expect(blocks.map((block) => block.title)).toEqual(['Open tasks', 'Calendar events']);
+      expect(results).toEqual([{
+        version: 1,
+        blockId: blocks[1]!.id,
+        kind: 'calendar-schedule',
+        timeZone: 'Europe/Copenhagen',
+        range: { start: '2026-12-13T23:00:00.000Z', end: '2026-12-20T23:00:00.000Z' },
+        complete: true,
+        events: [
+          { eventId: 'ev-sync', calendarId: 'primary', readOnly: false, title: 'Team sync', allDay: false,
+            start: '2026-12-15T08:00:00.000Z', end: '2026-12-15T09:00:00.000Z', location: 'Room 4' },
+          { eventId: 'ev-offsite', calendarId: 'primary', readOnly: false, title: 'Offsite', allDay: true,
+            start: '2026-12-16', end: '2026-12-18' },
+        ],
+      }]);
+      expect(isNativeResult(results[0], blocks[1])).toBe(true);
+    });
+
+    it('Chat: plain calendar reads stay text with no block, no native result and no presentation note', async () => {
+      const results: Record<string, unknown>[] = [];
+      const { runTurn } = setupChatApp(async function* (server, turnId) {
+        for (const [tool, payload] of [
+          ['calendar_list_events', week],
+          ['calendar_list_events', { eventId: 'ev-sync' }],
+          ['calendar_today_agenda', {}],
+          ['calendar_next_event', {}],
+        ] as const) {
+          const read = await server.inject({ method: 'POST', url: `/tools/${tool}`, payload, headers: authHeaders(turnId) });
+          expect(read.statusCode).toBe(200);
+          results.push(read.json().result);
+        }
+        yield 'Your next meeting is the team sync at 10:00.';
+      }, [googleWith(weekItems)]);
+
+      const done = (await runTurn('When is my next meeting?')).find((frame) => frame.name === 'done')!;
+      expect(done.data.blocks ?? []).toEqual([]);
+      expect(done.data.nativeResults).toBeUndefined();
+      expect(results.every((result) => result.presentation === undefined)).toBe(true);
+    });
+
+    it('Chat: stages no visual without events and marks a cut-off week incomplete', async () => {
+      const { runTurn: emptyTurn } = setupChatApp(async function* (server, turnId) {
+        const read = await server.inject({
+          method: 'POST', url: '/tools/calendar_list_events', payload: { ...week, present: 'visual' }, headers: authHeaders(turnId),
+        });
+        expect(read.json().result.presentation).toBeUndefined();
+        yield 'Nothing is scheduled.';
+      }, [googleWith([])]);
+      const emptyDone = (await emptyTurn('Show my week')).find((frame) => frame.name === 'done')!;
+      expect(emptyDone.data.blocks ?? []).toEqual([]);
+      expect(emptyDone.data.nativeResults).toBeUndefined();
+
+      const { runTurn: cutTurn } = setupChatApp(async function* (server, turnId) {
+        await server.inject({
+          method: 'POST',
+          url: '/tools/calendar_list_events',
+          payload: { ...week, maxResults: 1, present: 'visual' },
+          headers: authHeaders(turnId),
+        });
+        yield 'More follows.';
+      }, [googleWith(weekItems)]);
+      const cutDone = (await cutTurn('Show my week')).find((frame) => frame.name === 'done')!;
+      expect(cutDone.data.nativeResults).toMatchObject([{ kind: 'calendar-schedule', complete: false, events: [{ eventId: 'ev-sync' }] }]);
+    });
+
+    it('Chat: a streaming failure leaves no staged visual behind', async () => {
+      let failedTurn = '';
+      const { app, runTurn } = setupChatApp(async function* (server, turnId) {
+        failedTurn = turnId;
+        await server.inject({
+          method: 'POST', url: '/tools/calendar_list_events', payload: { ...week, present: 'visual' }, headers: authHeaders(turnId),
+        });
+        yield 'Here is the';
+        throw new Error('model stream dropped');
+      }, [googleWith(weekItems)]);
+
+      await runTurn('Show my week').catch(() => undefined);
+      expect(failedTurn).not.toBe('');
+      expect(app.nativeResults.finalizeChatReply({ ownerId, turnId: failedTurn, blocks: [] })).toEqual({ blocks: [] });
+    });
+  });
   it('SQL persistence hardening: rejects duplicate block UUIDs, HTML/image blocks, competing links, and oversized metadata', async () => {
     const dupId = randomUUID();
     const cleanId = randomUUID();
@@ -1501,7 +1583,7 @@ describe('server-derived nativeResults (#2588)', () => {
       ...extra,
     });
 
-    const listPayload = { start: '2026-12-15', end: '2026-12-15' };
+    const listPayload = { start: '2026-12-15', end: '2026-12-15', present: 'visual' };
 
     // 1a. Real PI Voice (non-CarPlay, disconnected workspace, NO legacy voice-item or phone-session headers):
     // archives matching Voice calendar window + verified calendar native link once via presentation.finish.
@@ -1518,11 +1600,22 @@ describe('server-derived nativeResults (#2588)', () => {
     expect(saved[0]!.nativeResult).toEqual({
       version: 1,
       blockId: saved[0]!.block.id,
-      kind: 'calendar',
-      events: [{ eventId: 'ev-pi-voice', calendarId: 'primary', readOnly: false }],
+      kind: 'calendar-schedule',
+      timeZone: 'Europe/Copenhagen',
+      range: { start: '2026-12-14T23:00:00.000Z', end: '2026-12-15T23:00:00.000Z' },
+      complete: true,
+      events: [{
+        eventId: 'ev-pi-voice',
+        calendarId: 'primary',
+        readOnly: false,
+        title: 'PI Voice dentist',
+        allDay: false,
+        start: '2026-12-15T08:00:00.000Z',
+        end: '2026-12-15T09:00:00.000Z',
+      }],
     });
 
-    // 1b. Real PI Voice (non-CarPlay, connected workspace): delivers live workspace view AND archives once (no duplicates).
+    // 1b. Real PI Voice (non-CarPlay, connected workspace): archives the one visual and opens no second live text list.
     workspaceConnected = true;
     const voiceConnected = await app.inject({
       method: 'POST',
@@ -1532,11 +1625,11 @@ describe('server-derived nativeResults (#2588)', () => {
     });
     expect(voiceConnected.statusCode).toBe(200);
     await vi.waitFor(() => expect(saved).toHaveLength(2));
-    await vi.waitFor(() => expect(workspaceDelivered.some((c) => c.operation === 'create')).toBe(true));
     expect(saved.filter((entry) => entry.turnId === '402')).toHaveLength(1);
+    expect(workspaceDelivered).toHaveLength(0);
     expect(saved[1]!.nativeResult).toMatchObject({
-      kind: 'calendar',
-      events: [{ eventId: 'ev-pi-voice', calendarId: 'primary', readOnly: false }],
+      kind: 'calendar-schedule',
+      events: [{ eventId: 'ev-pi-voice', calendarId: 'primary', readOnly: false, title: 'PI Voice dentist' }],
     });
 
     // 1c. CarPlay PI Voice: preserves CarPlay privacy (zero live workspace delivery) while archiving once.
@@ -1551,7 +1644,7 @@ describe('server-derived nativeResults (#2588)', () => {
     await vi.waitFor(() => expect(saved).toHaveLength(3));
     expect(workspaceDelivered).toHaveLength(deliveredBeforeCarPlay);
     expect(saved[2]!.turnId).toBe('403');
-    expect(saved[2]!.nativeResult).toMatchObject({ kind: 'calendar' });
+    expect(saved[2]!.nativeResult).toMatchObject({ kind: 'calendar-schedule' });
 
     // 1d. Chat turn (x-jarvis-pi: turn without voice channel): no Voice archive or live work presentation; Chat buffer gets link.
     const chatRes = await app.inject({
@@ -1562,7 +1655,7 @@ describe('server-derived nativeResults (#2588)', () => {
     });
     expect(chatRes.statusCode).toBe(200);
     expect(app.nativeResults.finalizeChatReply({ ownerId, turnId: '404', blocks: [] }).nativeResults).toEqual([
-      expect.objectContaining({ kind: 'calendar', events: [{ eventId: 'ev-pi-voice', calendarId: 'primary', readOnly: false }] }),
+      expect.objectContaining({ kind: 'calendar-schedule', events: [expect.objectContaining({ eventId: 'ev-pi-voice', readOnly: false })] }),
     ]);
 
     // 1e. Smoke and brain headers stay gated (no Voice archive, no live workspace delivery, no nativeResults).
@@ -1598,6 +1691,21 @@ describe('server-derived nativeResults (#2588)', () => {
     expect(spoofRes.statusCode).toBe(403);
     expect(saved).toHaveLength(3);
     expect(workspaceDelivered).toHaveLength(deliveredBeforeCarPlay);
+
+    // 1g. A plain read (no present) leaves no Voice window, no live view and no native result.
+    const plainRes = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_list_events',
+      payload: { start: '2026-12-15', end: '2026-12-15' },
+      headers: piVoiceHeaders('408'),
+    });
+    expect(plainRes.statusCode).toBe(200);
+    expect(plainRes.json().result.events).toHaveLength(1);
+    expect(plainRes.json().result.presentation).toBeUndefined();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(saved).toHaveLength(3);
+    expect(workspaceDelivered).toHaveLength(deliveredBeforeCarPlay);
+    expect(app.nativeResults.finalizeChatReply({ ownerId, turnId: '408', blocks: [] }).nativeResults).toBeUndefined();
 
     // 2. Voice archive viewId binding: bounded opaque viewId includes turnId so two turns requesting
     //    the same usage period or changing the same task keep distinct SQL MERGE sourceItemIds, while
@@ -1710,10 +1818,13 @@ describe('server-derived nativeResults (#2588)', () => {
     const nativeCalendar = {
       exactIndexAlignment: true,
       payload: {
-        kind: 'calendar' as const,
+        kind: 'calendar-schedule' as const,
+        timeZone: 'UTC',
+        range: { start: '2026-04-20T00:00:00.000Z', end: '2026-04-21T00:00:00.000Z' },
+        complete: true,
         events: [
-          { eventId: 'ev-1', calendarId: 'primary', readOnly: false },
-          { eventId: 'ev-2', calendarId: 'primary', readOnly: false },
+          { eventId: 'ev-1', calendarId: 'primary', readOnly: false, title: 'Standup', allDay: false, start: '2026-04-20T09:00:00.000Z', end: '2026-04-20T09:30:00.000Z' },
+          { eventId: 'ev-2', calendarId: 'primary', readOnly: false, title: 'Design Review', allDay: false, start: '2026-04-20T13:00:00.000Z', end: '2026-04-20T14:00:00.000Z' },
         ],
       },
       fallbackView: {
@@ -1739,12 +1850,12 @@ describe('server-derived nativeResults (#2588)', () => {
       );
       pres.finish(calendarResult, true, nativeCalendar);
       await vi.waitFor(() => expect(saved).toHaveLength(1));
-      await vi.waitFor(() => expect(dispatched.some((d) => d.operation === 'create' && d.viewId === `google-${turnId}`)).toBe(true));
-      // Allow any microtasks from broker receipt to settle and verify no second/clobbered archive occurred.
+      // Allow any microtasks to settle and verify no second/clobbered archive and no live text list occurred.
       await new Promise((resolve) => setTimeout(resolve, 25));
       expect(saved).toHaveLength(1);
+      expect(dispatched).toHaveLength(0);
       expect(saved[0]!.title).toBe('Calendar');
-      expect(saved[0]!.nativeResult).toMatchObject({ kind: 'calendar', events: nativeCalendar.payload.events });
+      expect(saved[0]!.nativeResult).toMatchObject({ kind: 'calendar-schedule', events: nativeCalendar.payload.events });
 
       // 2. Duplicate PI agenda list for the same events is suppressed at the producer, retaining native links.
       const dupResult = await workspaceCommandTool.execute(

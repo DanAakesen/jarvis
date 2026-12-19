@@ -1135,7 +1135,7 @@ export interface JarvisVoiceWakeEvent {
 }
 
 export const nativeResultVersion: 1;
-export type NativeResultKind = 'task' | 'calendar' | 'training' | 'cost';
+export type NativeResultKind = 'task' | 'calendar' | 'calendar-schedule' | 'training' | 'cost';
 export type NativeResultEligibleBlockType = 'view' | 'chart' | 'voice-window';
 export type NativeResultCostSource = 'usage' | 'azure';
 export type NativeResultCostUsagePeriod = UsagePeriod;
@@ -1151,15 +1151,34 @@ export const nativeResultLimits: Readonly<{
   maxTrainingDays: 366;
   maxEventIdLength: 1024;
   maxCalendarIdLength: 512;
+  maxScheduleTitleLength: 200;
+  maxScheduleLocationLength: 200;
+  maxScheduleTimeZoneLength: 64;
 }>;
 export interface NativeResultCalendarEvent {
   eventId: string;
   calendarId: string;
   readOnly: boolean;
 }
+export interface NativeResultScheduleEvent extends NativeResultCalendarEvent {
+  title: string;
+  allDay: boolean;
+  /** Timed: UTC instant (YYYY-MM-DDTHH:mm:ss.sssZ). All-day: YYYY-MM-DD. */
+  start: string;
+  /** Timed: UTC instant. All-day: exclusive YYYY-MM-DD end. */
+  end: string;
+  location?: string;
+}
 export type NativeResultPayload =
   | { kind: 'task'; taskId: string; taskVersion: string; done: boolean }
   | { kind: 'calendar'; events: NativeResultCalendarEvent[] }
+  | {
+      kind: 'calendar-schedule';
+      timeZone: string;
+      range: { start: string; end: string };
+      complete: boolean;
+      events: NativeResultScheduleEvent[];
+    }
   | { kind: 'training'; startDate: string; endDate: string }
   | { kind: 'cost'; source: 'usage'; period: NativeResultCostUsagePeriod }
   | { kind: 'cost'; source: 'azure'; period: NativeResultCostAzurePeriod };
@@ -1170,6 +1189,7 @@ export type NativeResult = NativeResultPayload & {
 export const nativeResultSchema: Readonly<Record<string, unknown>>;
 export const nativeResultsSchema: Readonly<Record<string, unknown>>;
 export function isNativeResultCalendarEvent(value: unknown): value is NativeResultCalendarEvent;
+export function isNativeResultScheduleEvent(value: unknown): value is NativeResultScheduleEvent;
 export function isNativeResult(value: unknown): value is NativeResult;
 export type NativeResultBlockCandidate = Pick<ChatBlock, 'id' | 'type'> & {
   readonly data?: ChatBlock['data'];

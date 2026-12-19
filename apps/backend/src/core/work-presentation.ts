@@ -303,6 +303,8 @@ export function startWorkPresentation(
   }
 }
 
+const calendarReadTools: ReadonlySet<string> = new Set(['calendar_today_agenda', 'calendar_list_events', 'calendar_next_event']);
+
 interface BuiltGoogleView {
   readonly view: GeneratedView;
   readonly agenda?: {
@@ -317,7 +319,7 @@ function resolveVoiceCalendarPayload(
   built: BuiltGoogleView,
   nativeCalendar: VoiceCalendarArchiveInput | undefined,
 ): VoiceCalendarArchiveInput['payload'] | null {
-  if (!nativeCalendar) return null;
+  if (!nativeCalendar || nativeCalendar.payload.kind !== 'calendar') return null;
   if (built.agenda) {
     const { displayedEvents, sourceEventCount, completeAlignment } = built.agenda;
     const events = nativeCalendar.payload.events;
@@ -368,6 +370,14 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
         app.nativeResults?.recordVoiceCalendarView(app.ownerObjectId, turnId, viewId, titles);
       }
     };
+    if (calendarReadTools.has(tool)) {
+      // A read has one presentation: the calendar visual when Dan asked to see it, and nothing otherwise.
+      if (nativeCalendar?.payload.kind === 'calendar-schedule' && isGeneratedView(nativeCalendar.fallbackView)) {
+        recordCalendar(nativeCalendar.fallbackView);
+        void archiveVoiceWindow({ app, turnId }, viewId, nativeCalendar.fallbackView, nativeCalendar.payload).catch(() => {});
+      }
+      return;
+    }
     const resolved = built ?? buildGoogleView(value);
     if (resolved) {
       if (!isGeneratedView(resolved.view)) return;
@@ -486,6 +496,8 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
             if (typeof taskId === 'string' && /^[1-9]\d{0,18}$/u.test(taskId) && BigInt(taskId) <= 9_223_372_036_854_775_807n) {
               void deliver({ commandId: randomUUID(), operation: 'navigate', page: 'factory', taskId });
             }
+          } else if (calendarReadTools.has(tool)) {
+            archiveVoiceCalendar(value, nativeCalendar);
           } else if (google) {
             const built = buildGoogleView(value);
             if (built) {
