@@ -1319,6 +1319,62 @@ describe('server-derived nativeResults (#2588)', () => {
       expect(cutDone.data.nativeResults).toMatchObject([{ kind: 'calendar-schedule', complete: false, events: [{ eventId: 'ev-sync' }] }]);
     });
 
+    it('Show → open exact event → return: each schedule reference opens its own event and history still returns the one schedule', async () => {
+      const items = [
+        ...weekItems,
+        { id: 'lesson_20261215T120000Z', etag: '"3"', summary: 'Lesson', recurringEventId: 'lesson',
+          start: { dateTime: '2026-12-15T13:00:00+01:00' }, end: { dateTime: '2026-12-15T14:00:00+01:00' } },
+      ];
+      const client: GoogleApiClient = {
+        isConnected: () => true,
+        request: async (_service, path) => {
+          if (path.startsWith('/users/me/calendarList')) return { items: [{ id: 'dan@gmail.com', primary: true, accessRole: 'owner' }] };
+          if (path.includes('/calendars/primary/events?')) return { accessRole: 'owner', items };
+          const single = items.find((item) => path.endsWith(`/calendars/primary/events/${item.id}`));
+          if (single) return single;
+          return { items: [] };
+        },
+      };
+      const real = createGoogleModule(client, { timeZone: 'Europe/Copenhagen', now: () => new Date('2026-12-14T07:00:00Z') });
+      const { app, runTurn } = setupChatApp(async function* (server, turnId) {
+        await server.inject({
+          method: 'POST', url: '/tools/calendar_list_events', payload: { ...week, present: 'visual' }, headers: authHeaders(turnId),
+        });
+        yield 'Tuesday is the busy day.';
+      }, [{ id: 'test-week-routes', tools: real.tools.filter((tool) => tool.name.startsWith('calendar_')), registerRoutes: real.registerRoutes }]);
+
+      const done = (await runTurn('Show me my calendar for the next week.')).find((frame) => frame.name === 'done')!;
+      const results = done.data.nativeResults as Extract<NativeResult, { kind: 'calendar-schedule' }>[];
+      expect(results).toHaveLength(1);
+      expect(results[0]!.events.map((event) => event.eventId)).toEqual(['ev-sync', 'lesson_20261215T120000Z', 'ev-offsite']);
+      expect(done.data.blocks).toHaveLength(1);
+
+      const headers = { authorization: 'Bearer a.b.c' };
+      for (const reference of results[0]!.events) {
+        const detail = await app.inject({
+          method: 'GET',
+          url: `/calendar/events/${reference.eventId}?calendarId=${encodeURIComponent(reference.calendarId)}`,
+          headers,
+        });
+        expect(detail.statusCode, reference.eventId).toBe(200);
+        const { event } = detail.json() as { event: { id: string; subject: string; allDay: boolean; start: string; end: string } };
+        // The exact event, not a lookalike: same identity, title, all-day flag and (exclusive) time span as the schedule shows.
+        expect({ id: event.id, subject: event.subject, allDay: event.allDay, start: event.start, end: event.end }).toEqual({
+          id: reference.eventId, subject: reference.title, allDay: reference.allDay, start: reference.start, end: reference.end,
+        });
+      }
+
+      // An iCloud reference passes the detail route's schema, so it is not refused as malformed (the CalDAV read itself is not exercised).
+      const iCloud = await app.inject({ method: 'GET', url: '/calendar/events/icloud_AAAAAAAAAAAAAAAA__file1?calendarId=icloud%3AAAAAAAAAAAAAAAAA', headers });
+      expect(iCloud.statusCode, iCloud.body).not.toBe(400);
+
+      // Opening events changes nothing: the reply still has the one schedule, once.
+      const history = await app.inject({ method: 'GET', url: '/conversation/history', headers });
+      const reply = (history.json() as { messages: ConversationMessage[] }).messages.find((message) => message.role === 'jarvis')!;
+      expect(reply.nativeResults).toEqual(results);
+      expect(reply.blocks).toHaveLength(1);
+    });
+
     it('Chat: a streaming failure leaves no staged visual behind', async () => {
       let failedTurn = '';
       const { app, runTurn } = setupChatApp(async function* (server, turnId) {
