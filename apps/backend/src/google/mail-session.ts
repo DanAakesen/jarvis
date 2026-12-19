@@ -8,10 +8,16 @@ export const MiB = 1024 * 1024;
 export class MailFault extends Error {
   constructor(readonly code: number, readonly reason: string, readonly unknown = false, readonly retryAfterSeconds = throttleSeconds) { super(reason); }
 }
-/** Our own model start limit, not Gmail's: it must never pause Mail or Home reads for the account. */
-export class ModelLimit extends MailFault {
+/** One of our own limits, not Gmail's: it must never pause Mail or Home reads for the account. */
+export class OwnLimit extends MailFault {
   constructor(retryAfterSeconds: number) { super(429, 'throttled', false, retryAfterSeconds); }
 }
+export class ModelLimit extends OwnLimit {}
+/** Rejects when `signal` aborts, for racing against a shared run. */
+export const aborted = (signal: AbortSignal) => new Promise<never>((_, reject) => {
+  if (signal.aborted) reject(signal.reason);
+  else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+});
 export function check(ok: unknown, code = 409, reason = 'conflict'): asserts ok {
   if (!ok) throw new MailFault(code, reason);
 }

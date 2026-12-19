@@ -5,10 +5,11 @@ import { mailActionsSchema, mailDraftCreateSchema, mailDraftPatchSchema, mailHom
   type MailReplySuggestion } from '@jarvis/contracts';
 import type { BackendModule } from '../modules.js';
 import type { GoogleApiClient } from './api-client.js';
-import { check, digest, fault, mailStatus, MailFault, MiB, openMailbox, type Mailbox } from './mail-session.js';
-import { actions, changes, detail, label, labels, message, userLabel } from './mail-read.js';
+import { check, digest, fault, mailStatus, MailFault, MiB, openMailbox, bindMailbox, type Mailbox } from './mail-session.js';
+import { actions, changes, detailRead, label, labels, message, userLabel } from './mail-read.js';
 import { createMailList, type MailListMetrics } from './mail-list.js';
-import { createCooldown } from './mail-throttle.js';
+import { createCooldown, createQuota, newTally, type Lane, type Quota, type Tally } from './mail-throttle.js';
+import { createDetailCache, type DetailSource } from './mail-detail.js';
 import { createReplySuggester, type ReplySuggestionPorts } from './mail-reply-suggestion.js';
 import { bytes, parts } from './mail-mime.js';
 import { canSend, dispatch, fileLimit, getDraft, saveDraft } from './mail-drafts.js';
@@ -28,7 +29,6 @@ const keyParam = (req: FastifyRequest) => input(keySchema,lookup(req));
 async function read(box: Mailbox, path: string, req: FastifyRequest, reply: FastifyReply, store?: MailStore) {
   switch (path) {
     case '/labels': return labels(box);
-    case '/threads/:id': return detail(box,lookup(req),input(z.strictObject({messageId:mailIdSchema.optional()}),req.query).messageId);
     case '/changes': return changes(box,input(z.strictObject({cursor:mailIdSchema}),req.query).cursor);
     case '/messages/:messageId/attachments/:id': {
       const {messageId,id} = input(z.object({messageId:mailIdSchema,id:mailIdSchema}),req.params);
@@ -127,7 +127,7 @@ async function mutate(box: Mailbox | undefined, account: string, path: string, r
 }
 
 export function createMailModule(google: GoogleApiClient | undefined, store: MailStore | undefined, assist: boolean,
-  suggestions?: ReplySuggestionPorts, tuning: { readonly readGapMs?: number } = {}): BackendModule {
+  suggestions?: ReplySuggestionPorts, tuning: { readonly readGapMs?: number; readonly quota?: Quota } = {}): BackendModule {
   const suggester = suggestions && createReplySuggester(suggestions);
   return {id:'mail', tools:[],
     registerServices:app => {
@@ -176,11 +176,20 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
       return mutate(undefined,account,'/sends/:id/cancel',req,queue);
     });
     const cooldown = createCooldown(owner);
-    // Lists fan out into many Gmail calls, so they wait out a throttle. Every read still pauses the lists when Google throttles it.
+    // One Gmail quota budget and one detail cache per registration, shared by every route below.
+    const quota = tuning.quota ?? createQuota();
+    const details = createDetailCache<unknown>();
+    // The mailbox with every Gmail call charged to `lane`. Status and writes use the `write` lane, which is never refused.
+    const open = async (signal: AbortSignal, account: string | undefined, lane: Lane, tally?: Tally) => {
+      check(google?.openGmailSession,503,'not_connected');
+      return bindMailbox(quota.meter(await google.openGmailSession(signal),lane,tally),owner,account);
+    };
+    // A throttled mailbox stays paused for the wait Google asked for. No read, list or reader, calls Gmail until then.
     const guarded = async <T>(account: string, work: () => Promise<T>) => {
+      cooldown.check(account);
       try { return await work(); } catch (error) { throw cooldown.trip(account,error); }
     };
-    const listThreads = createMailList(google,owner,cooldown,tuning.readGapMs);
+    const listThreads = createMailList(google,owner,cooldown,tuning.readGapMs,{quota,observe:(account,thread,history) => details.observe(account,thread,history)});
     for (const path of ['/threads','/home']) app.get('/mail' + path,async req => {
       const account = input(mailIdSchema,req.headers['x-jarvis-mail-account']);
       const signal = AbortSignal.any([req.signal,AbortSignal.timeout(90_000)]);
@@ -190,13 +199,39 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
       return listThreads({...q,folder:filter === 'all' || filter === 'unread' ? 'inbox' : filter,
         ...(filter === 'unread' ? {q:'is:unread'} : {})},account,signal,report);
     });
-    for (const path of ['/labels','/threads/:id','/changes','/messages/:messageId/attachments/:id','/drafts/:id']) {
+    app.get('/mail/threads/:id',async req => {
+      const account = input(mailIdSchema,req.headers['x-jarvis-mail-account']);
+      const id = lookup(req);
+      const focus = input(z.strictObject({messageId:mailIdSchema.optional()}),req.query).messageId;
+      const signal = AbortSignal.any([req.signal,AbortSignal.timeout(90_000)]);
+      cooldown.check(account);
+      const begin = Date.now();
+      const tally = newTally();
+      let source: DetailSource = 'miss';
+      let outcome = 'ok';
+      try {
+        check(google?.openGmailSession,503,'not_connected');
+        const probe = await google.openGmailSession(signal);
+        const run = async (stop: AbortSignal) => {
+          const {history,body} = await detailRead(await open(AbortSignal.any([stop,AbortSignal.timeout(90_000)]),account,'read',tally),id,focus);
+          return {value:body as unknown,history};
+        };
+        if (!probe.cacheKey) return (await run(signal)).value;
+        const result = await details.load(digest('mail-detail',probe.cacheKey,account,id,focus ?? ''),account,id,signal,run);
+        source = result.source;
+        return result.value;
+      } catch (error) {
+        outcome = fault(error).reason;
+        throw cooldown.trip(account,error);
+      } finally {
+        // Counts and timings only. Never the thread, message, account, subject or address.
+        req.log.info({reason:outcome,source,durationMs:Date.now() - begin,...tally},'mail.detail');
+      }
+    });
+    for (const path of ['/labels','/changes','/messages/:messageId/attachments/:id','/drafts/:id']) {
       app.get('/mail' + path,async (req,reply) => {
         const account = input(mailIdSchema,req.headers['x-jarvis-mail-account']);
-        return guarded(account,async () => {
-          const box = await openMailbox(google,owner,AbortSignal.any([req.signal,AbortSignal.timeout(90_000)]),account);
-          return read(box,path,req,reply,store);
-        });
+        return guarded(account,async () => read(await open(AbortSignal.any([req.signal,AbortSignal.timeout(90_000)]),account,'read'),path,req,reply,store));
       });
     }
     app.post('/mail/reply-suggestion',async req => {
@@ -214,7 +249,7 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
       let outcome = 'ok';
       try {
         return await guarded(account,async () => {
-          const box = await openMailbox(google,owner,signal,account);
+          const box = await open(signal,account,'read');
           if (!await store.reserve(account,key,fingerprint,digest('reply-suggestion',body.messageId))) {
             const raced = await store.find(account,key);
             check(raced,409,'busy');
@@ -252,10 +287,12 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
           const prior = await store.find(account,key);
           if (prior) return replay(prior,digest(req.method,path,req.params,req.headers['if-match'],req.body));
         }
-        const box = await openMailbox(google,owner,AbortSignal.timeout(120_000),input(mailIdSchema,req.headers['x-jarvis-mail-account']));
+        const box = await open(AbortSignal.timeout(120_000),input(mailIdSchema,req.headers['x-jarvis-mail-account']),'write');
         if (path === '/actions' || path.startsWith('/labels')) check(box.modify,403,'permission');
         else check(box.compose,403,'permission');
-        return mutate(box,box.accountId,path,req,store);
+        // A write, even one that fails halfway, may have changed any open thread. Nothing cached before it is served after it.
+        try { return await mutate(box,box.accountId,path,req,store); }
+        finally { details.clear(); }
       }});
     }
     if (google && store) {

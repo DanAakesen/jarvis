@@ -71,7 +71,7 @@ it('measures repeated default pages including profile verification and listing',
   expect(await measure()).toEqual({calls:32,elapsed:1000});
   expect(await measure()).toEqual({calls:2,elapsed:200});
   expect(info).toHaveBeenLastCalledWith({stage:'complete',reason:'ok',rows:30,hydrated:0,reused:30,vanished:0,shared:false,
-    durationMs:200,profileMs:100,listMs:100},'mail.list');
+    durationMs:200,profileMs:100,listMs:100,calls:2,units:11,budget:false},'mail.list');
   state.rows[0]!.historyId = '401';
   expect(await measure()).toEqual({calls:3,elapsed:300});
 });
@@ -228,8 +228,12 @@ it('backs off on profile 429 and keeps status and unrelated detail reads indepen
   expect(info).toHaveBeenCalledWith(expect.objectContaining({stage:'profile',reason:'throttled'}),'mail.list');
   expect(info).toHaveBeenCalledWith(expect.objectContaining({stage:'cooldown',reason:'throttled'}),'mail.list');
   expect((await app.inject('/mail/status')).json().state).toBe('unavailable');
+  // The reader honours the pause too, without calling Gmail.
   state.intercept = async path => path === '/threads/t0' ? new Response(null,{status:404}) : undefined;
-  expect((await app.inject({url:'/mail/threads/t0',headers})).statusCode).toBe(404);
+  const reader = await app.inject({url:'/mail/threads/t0',headers});
+  expect(reader.statusCode).toBe(429);
+  expect(Number(reader.headers['retry-after'])).toBeGreaterThan(0);
+  expect(calls).toHaveLength(2);
 });
 
 it('validates every account, listing, revision and expiry before reuse, including filtered views',async () => {
@@ -399,7 +403,7 @@ it('reconciles one vanished row against a fresh listing and never masks persiste
   expect(calls).toHaveLength(2);
 });
 
-it('requests nested attachment metadata without body bytes on threads and drafts',async () => {
+it('requests metadata-format reads without MIME parts or bodies on threads and drafts',async () => {
   const {state,calls,page} = await fixture(1);
   expect((await page()).json().items[0].hasAttachments).toBe(true);
   state.intercept = async path => {
@@ -409,23 +413,28 @@ it('requests nested attachment metadata without body bytes on threads and drafts
   };
   expect((await page('/mail/threads?folder=drafts')).json().items[0]).toMatchObject({draftId:'d',hasAttachments:true});
   for (const index of [2,5]) {
+    expect(calls[index]!.searchParams.get('format')).toBe('metadata');
     const fields = calls[index]!.searchParams.get('fields')!;
-    expect(fields).toContain('body(size),parts(mimeType,filename,headers,body(size),parts(');
-    expect(fields).not.toMatch(/data|attachmentId|\bparts(?!\()|\bbody(?!\(size\))/u);
+    expect(fields).toContain('payload(mimeType,headers)');
+    expect(fields).not.toMatch(/data|attachmentId|\bparts\b|\bbody\b/u);
+    expect(calls[index]!.searchParams.getAll('metadataHeaders')).toContain('Subject');
   }
 });
 
-it('detects disposition-only attachments, excludes ordinary text, and refuses truncated trees',async () => {
+it('estimates list attachments from the top-level type of a metadata row and keeps ordinary mail clean',async () => {
   const {state,page} = await fixture(1);
-  let part:unknown = {mimeType:'text/plain',body:{size:2}};
+  let type = 'text/plain';
   state.intercept = async path => {
     if (path !== '/threads/t0') return undefined;
     const result = row('t0');
-    return Response.json({...result,messages:[{...result.messages[0],payload:{...result.messages[0]!.payload,parts:[part]}}]});
+    const message = result.messages[0]!;
+    return Response.json({...result,messages:[{...message,payload:{mimeType:type,headers:message.payload.headers}}]});
   };
   expect((await page()).json().items[0].hasAttachments).toBe(false);
-  part = {mimeType:'text/plain',headers:[{name:'Content-Disposition',value:'attachment'}],body:{size:0}};
+  type = 'multipart/alternative';
+  state.rows[0]!.historyId = '2';
+  expect((await page()).json().items[0].hasAttachments).toBe(false);
+  type = 'multipart/mixed';
+  state.rows[0]!.historyId = '3';
   expect((await page()).json().items[0].hasAttachments).toBe(true);
-  for (let i=0;i<32;i++) part = {mimeType:'multipart/mixed',parts:[part]};
-  expect((await page()).statusCode).toBe(413);
 });

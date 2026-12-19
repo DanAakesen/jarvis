@@ -1,26 +1,14 @@
 import { z } from 'zod';
 import { mailIdSchema, type MailPage, type MailThread, type MailThreadsQuery } from '@jarvis/contracts';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
-import { gmailMessage, type RawMessage } from './mail-mime.js';
-import { matchesView, message, summarize } from './mail-read.js';
+import { matchesView, readThread, summarize, summaryMessage, message } from './mail-read.js';
 import { needsReply } from './mail-needs-reply.js';
-import { createCooldown, createLimiter } from './mail-throttle.js';
-import { bindMailbox, boundedMap, check, cursor, digest, MailFault, MiB, resume, type Mailbox } from './mail-session.js';
+import { createCooldown, createLimiter, createQuota, newTally, quotaUnits, type Quota } from './mail-throttle.js';
+import { aborted, bindMailbox, boundedMap, check, cursor, digest, MailFault, resume, type Mailbox } from './mail-session.js';
 
-// Gmail format=metadata omits the MIME tree. Selecting bare parts downloads every nested body.
-// Keep size and disposition at every level, with one extra level to detect truncation.
-const maxDepth = 32;
-let partFields = 'mimeType,filename,headers,body(size),parts(mimeType)';
-for (let i = 0; i < maxDepth; i++) partFields = 'mimeType,filename,headers,body(size),parts(' + partFields + ')';
-const messageFields = 'id,threadId,historyId,labelIds,internalDate,snippet,payload(' + partFields + ')';
 const rowSchema = z.object({ id:mailIdSchema, historyId:z.unknown().optional(),
   message:z.object({ threadId:mailIdSchema, id:mailIdSchema }).optional() });
 type Row = z.infer<typeof rowSchema>;
-function checkDepth(part: RawMessage['payload'], depth = 0) {
-  if (!part.parts?.length) return;
-  check(depth < maxDepth,413,'too_large');
-  for (const child of part.parts) checkDepth(child,depth + 1);
-}
 
 function listPath(box: Mailbox, q: MailThreadsQuery) {
   const scope = digest(box.accountId,q.folder,q.labelId,q.q);
@@ -40,50 +28,49 @@ function listPath(box: Mailbox, q: MailThreadsQuery) {
 }
 
 async function hydrate(box: Mailbox, row: Row, folder: MailThreadsQuery['folder'], own: ReadonlySet<string>) {
-  const options = {maxResponseBytes:32 * MiB};
   if (folder === 'drafts') {
     check(row.message,503,'incomplete_content');
-    const entry = gmailMessage.parse(await box.call('/messages/' + row.message.id + '?format=full&fields=' + messageFields,options));
-    check(entry.id === row.message.id && entry.threadId === row.message.threadId);
-    checkDepth(entry.payload);
+    const entry = await summaryMessage(box,row.message.id);
+    check(entry.threadId === row.message.threadId);
     return {item:summarize(box,[entry],row.id)};
   }
-  const result = await box.call('/threads/' + row.id + '?format=full&fields=id,historyId,messages(' + messageFields + ')',options);
-  const entries = z.array(gmailMessage).min(1).parse(result.messages);
-  check(result.id === row.id && entries.every(m => m.threadId === row.id));
-  for (const entry of entries) checkDepth(entry.payload);
+  const {entries,history} = await readThread(box,row.id,'summary');
+  // Only a candidate that passes the header checks costs a full message read.
   const wanted = folder === 'needs_reply'
     ? await needsReply(box,entries,own,async id => { const raw = await message(box,id); check(raw.threadId === row.id); return raw; })
     : matchesView(box,entries,folder);
-  return {item:wanted ? summarize(box,entries) : undefined, historyId:result.historyId};
+  return {item:wanted ? summarize(box,entries) : undefined, historyId:history};
 }
 
 type Stage = 'session' | 'cooldown' | 'profile' | 'list' | 'thread' | 'draft' | 'complete';
 export interface MailListMetrics {
   stage:Stage; reason:string; durationMs:number; profileMs:number; listMs:number; rows:number;
   hydrated:number; reused:number; vanished:number; shared:boolean;
+  /** Gmail calls this run made and the quota units they cost. `budget` marks a page cut short by our own per-minute budget. */
+  calls:number; units:number; budget:boolean;
 }
 function failureReason(error: unknown) {
   if (error instanceof GoogleApiError) return error.reason ?? error.kind;
   if (error instanceof MailFault) return error.reason;
   return error instanceof z.ZodError ? 'invalid-response' : 'unavailable';
 }
-const aborted = (signal: AbortSignal) => new Promise<never>((_,reject) => {
-  if (signal.aborted) reject(signal.reason);
-  else signal.addEventListener('abort',() => reject(signal.reason),{once:true});
-});
+const emptyMetrics = (stage: Stage): MailListMetrics => ({stage,reason:'ok',durationMs:0,profileMs:0,listMs:0,rows:0,hydrated:0,reused:0,
+  vanished:0,shared:false,...newTally()});
 
 type Run = {promise:Promise<MailPage>,stop:AbortController,metrics:MailListMetrics,callers:number};
 
-// Per route registration. Identical requests share one run, every Gmail read goes through one limiter and a
-// throttle pauses the mailbox for the wait Google asked for, so navigation cannot multiply Gmail calls.
-// Only successfully validated summaries survive a request. No MIME, query, draft or write preconditions.
-export function createMailList(google: GoogleApiClient | undefined, owner: string, cooldown = createCooldown(owner), gapMs = 80) {
+// Per route registration. Identical requests share one run, every Gmail read goes through one limiter and the
+// per-minute quota budget, and a throttle pauses the mailbox for the wait Google asked for, so navigation cannot multiply
+// Gmail calls. Only successfully validated summaries survive a request. No MIME, query, draft or write preconditions.
+export function createMailList(google: GoogleApiClient | undefined, owner: string, cooldown = createCooldown(owner), gapMs = 160,
+  options: {quota?: Quota, observe?: (account: string, thread: string, history: string) => void} = {}) {
+  const quota = options.quota ?? createQuota();
   const summaries = new Map<string,{item:MailThread | undefined,expires:number}>();
   const own = new Map<string,{addresses:Set<string>,expires:number}>();
   const running = new Map<string,Run>();
-  // Gmail allows about 250 quota units a second per user and a thread read costs 10, so starts are spaced across every request.
+  // A thread read is 40 quota units and a message read 20 to 60, so starts are spaced by units across every request.
   const limit = createLimiter(4,gapMs);
+
   let expiry: NodeJS.Timeout | undefined;
   function pruneSummaries() {
     const now = Date.now();
@@ -124,7 +111,7 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
   }
 
   async function loadPage(session: Mailbox, q: MailThreadsQuery, active: AbortSignal, metrics: MailListMetrics) {
-    const box: Mailbox = {...session,call:(path,options) => limit(active,() => session.call(path,options))};
+    const box: Mailbox = {...session,call:(path,options) => limit(active,() => session.call(path,options),quotaUnits(path,options?.method) / 40)};
     const {scope,path} = listPath(box,q);
     const drafts = q.folder === 'drafts';
     const view = q.folder === 'needs_reply' || q.folder === 'waiting' ? q.folder : 'all';
@@ -165,6 +152,7 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
       const listing = await session.call(path).finally(() => { metrics.listMs += Date.now() - listStart; });
       const rows = z.array(rowSchema).max(q.limit).default([]).parse(listing[drafts ? 'drafts' : 'threads']);
       metrics.rows = rows.length;
+      if (!drafts) for (const row of rows) if (typeof row.historyId === 'string') options.observe?.(box.accountId,row.id,row.historyId);
       metrics.stage = drafts ? 'draft' : 'thread';
       // A 404 only proves a deletion race when the refreshed page no longer lists that resource.
       check(!missing || !rows.some(row => target(row) === missing),404,'missing');
@@ -182,11 +170,11 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
 
   function start(key: string, q: MailThreadsQuery, expected: string): Run {
     const stop = new AbortController();
-    const metrics: MailListMetrics = {stage:'session',reason:'ok',durationMs:0,profileMs:0,listMs:0,rows:0,hydrated:0,reused:0,vanished:0,shared:false};
+    const metrics = emptyMetrics('session');
     const promise = (async () => {
       try {
         check(google?.openGmailSession,503,'not_connected');
-        const session = await google.openGmailSession(stop.signal);
+        const session = quota.meter(await google.openGmailSession(stop.signal),'list',metrics);
         metrics.stage = 'profile';
         const profileStart = Date.now();
         const box = await bindMailbox(session,owner,expected).finally(() => { metrics.profileMs = Date.now() - profileStart; });
@@ -223,7 +211,7 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
       failure = error;
       throw error;
     } finally {
-      const metrics = run?.metrics ?? {stage:'cooldown' as const,reason:'ok',durationMs:0,profileMs:0,listMs:0,rows:0,hydrated:0,reused:0,vanished:0,shared:false};
+      const metrics = run?.metrics ?? emptyMetrics('cooldown');
       report({...metrics,shared,durationMs:Date.now() - begin,
         reason:signal.aborted ? 'cancelled' : failure ? failureReason(failure) : metrics.reason});
     }
