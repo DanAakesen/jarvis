@@ -1,4 +1,5 @@
 import { inputCache, type InputCache } from '../core/usage-pricing.js';
+import { OWNER_CONTEXT_ALOUD } from '../core/owner-context-aloud.js';
 import { changeBasis, isWatchChange } from './watch/picture.js';
 import { createHash } from 'node:crypto';
 import { failureCopy } from '@jarvis/contracts';
@@ -1526,7 +1527,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     }
     if (input.proactiveContext) {
       const voiceGuidance = channel === 'voice'
-        ? ` On Voice${carPlay ? '/CarPlay' : ''}, authorized owner notes, priorities, mail, health and financial matters are eligible aloud; use this context to resolve and act on Dan’s reply${carPlay ? ', keeping the spoken reply extra brief and driving-safe' : ''}, clearly distinguish any optional brief observation or suggestion from the confirmed outcome and receipts without implying a new action or repeating one, and never speak credentials, tokens, passwords or OTP codes aloud.`
+        ? ` On Voice${carPlay ? '/CarPlay' : ''}, ${OWNER_CONTEXT_ALOUD}; use this context to resolve and act on Dan’s reply${carPlay ? ', keeping the spoken reply extra brief and driving-safe' : ''}, clearly distinguish any optional brief observation or suggestion from the confirmed outcome and receipts without implying a new action or repeating one, and never speak credentials, tokens, passwords or OTP codes aloud.`
         : '';
       notes.push(`[Jarvis recently told Dan this, and he may be replying to it.${voiceGuidance}]\n${input.proactiveContext}`);
     }

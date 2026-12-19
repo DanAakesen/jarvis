@@ -923,7 +923,7 @@ describe('voice startup greeting and direct-speech continuity', () => {
     expect(harness.receivedPiTurns[0]!.text).toBe('Open the calendar');
   });
 
-  it('delivers actual spoken startup announcements for synthetic EN/DA private P0 (mortgage/realkredit) and mail/health highlights while blocking secrets (#2611)', async () => {
+  it('speaks a fresh private mail highlight at startup, never private P0 (mortgage/realkredit), and blocks secrets (#2611)', async () => {
     const enVault = createVaultPiContext({
       mapFiles: async () => [{ path: 'p0.md', blobSha: 'sha-en-p0', title: 'P0', updatedAt: new Date('2026-04-15T06:00:00Z') }],
       searchByPath: async (path) => path === 'p0.md'
@@ -959,8 +959,8 @@ describe('voice startup greeting and direct-speech continuity', () => {
       'EN private P0 startup announcement',
     );
     const enSpoken = announcementText(announcementEvents(enHarness.upstreamEvents)[0]!);
-    expect(enSpoken).toContain('Refinance mortgage rate lock with Nordea');
-    expect(enSpoken).not.toContain('On your priorities');
+    expect(enSpoken).not.toContain('mortgage');
+    expect(enSpoken).not.toContain('Nordea');
     expect(enSpoken).not.toContain('sk-live-secret999999999');
 
     const daMailHealthSituation: PiSituationView = {
@@ -1037,7 +1037,7 @@ describe('voice startup greeting and direct-speech continuity', () => {
     expect(daSpoken).not.toContain('774411');
   });
 
-  it('speaks ordinary EN/DA action-shaped P0 tasks through the real relay and continuity, drops real EN/DA override attempts and never reads Notes when the source is off (#2611)', async () => {
+  it('keeps ordinary EN/DA action-shaped P0 tasks out of the real relay startup greeting, still reads them for direct questions and never reads Notes when the source is off (#2611)', async () => {
     const cases = [
       {
         language: 'en',
@@ -1094,11 +1094,77 @@ describe('voice startup greeting and direct-speech continuity', () => {
       await waitForSocket(() => announcementEvents(on.upstreamEvents).length > 0, `${item.language} ordinary P0 startup announcement`);
       const text = announcementText(announcementEvents(on.upstreamEvents)[0]!);
       expect(reads).toBeGreaterThan(0);
-      expect(text).toContain(item.spoken);
-      for (const word of item.dropped) expect(text).not.toContain(word);
+      for (const word of [item.spoken, item.also, ...item.dropped]) expect(text.toLowerCase()).not.toContain(word.toLowerCase());
       const raw = await read(new AbortController().signal, { curatedMap: false });
       expect(raw).toContain(item.also);
       for (const word of item.dropped) expect(raw).not.toContain(word);
     }
+  });
+
+  it('never greets with p0.md guidance, a decided tool choice or a standing-interest line across sequential Voice sessions, sends one startup greeting per session, and still speaks a fresh independent update (#2611)', async () => {
+    const guidanceVault = createVaultPiContext({
+      mapFiles: async () => [{ path: 'p0.md', blobSha: 'sha-guidance', title: 'P0', updatedAt: new Date('2026-04-15T06:00:00Z') }],
+      searchByPath: async (path) => path === 'p0.md'
+        ? [{
+          path: 'p0.md',
+          heading: 'P0',
+          content: [
+            'Cross-project priorities only, one line each, edit freely.',
+            '- [x] Decided to keep the existing search tool for the migration',
+            '- Standing interest: stay informed about release updates',
+            '- Review the Lisbon trip budget',
+          ].join('\n'),
+        }]
+        : [],
+    });
+    const notesWatchSituation: PiSituationView = {
+      ...freshSituation(),
+      freshSources: ['notes'],
+      state: {
+        summary: 'Stated · Search tool choice already made — standing interest in release updates',
+        summaryRefIds: ['ref-note-1'],
+        refs: [{
+          id: 'ref-note-1', source: 'notes', identity: 'notes:p0-watch', label: 'p0.md watch',
+          observedAt: '2026-04-15T07:00:00Z', expiresAt: '2026-04-15T12:00:00Z',
+        }],
+        facts: [{
+          id: 'note-1', source: 'notes', refIds: ['ref-note-1'],
+          text: 'Stated · Search tool choice already made — standing interest in release updates',
+          observedAt: '2026-04-15T07:00:00Z', expiresAt: '2026-04-15T12:00:00Z', stale: false,
+        }],
+        followUps: [{ id: 'fu-note-1', refIds: ['ref-note-1'], text: 'Keep watching release updates for the search tool', dueAt: null }],
+      },
+    };
+    let situation: PiSituationView = notesWatchSituation;
+    const continuity = createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen',
+      now: () => new Date('2026-04-15T06:30:00Z'),
+      situation: { read: async () => situation },
+      vaultPriorities: (signal) => guidanceVault.read(signal, { curatedMap: false }),
+    });
+    const leaked = /edit freely|one line each|cross-project|search tool|release updates|standing interest|already made|decided|lisbon|stated/iu;
+
+    for (const scope of ['windows', 'iphone', 'iphone'] as const) {
+      const session = await openVoiceHarness({ continuity, startupGreetingEnabled: true, scope });
+      await waitForSocket(() => announcementEvents(session.upstreamEvents).length > 0, 'brief startup hello');
+      await settle(liveSockets);
+      const announcements = announcementEvents(session.upstreamEvents);
+      expect(announcements).toHaveLength(1);
+      const text = announcementText(announcements[0]!);
+      expect(text).not.toMatch(leaked);
+      expect(text).not.toContain('Items: ');
+      expect(session.upstreamEvents.filter((event) => event.type === 'response.create')).toHaveLength(1);
+    }
+
+    // A fresh, independent development still reaches the next session, attributed to its own source.
+    situation = freshSituation();
+    const fresh = await openVoiceHarness({ continuity, startupGreetingEnabled: true, scope: 'iphone' });
+    await waitForSocket(() => announcementEvents(fresh.upstreamEvents).length > 0, 'fresh update startup greeting');
+    const freshAnnouncements = announcementEvents(fresh.upstreamEvents);
+    expect(freshAnnouncements).toHaveLength(1);
+    const freshText = announcementText(freshAnnouncements[0]!);
+    expect(freshText).toContain('Design review at 10:00');
+    expect(freshText).toContain('his calendar');
+    expect(freshText).not.toMatch(leaked);
   });
 });
