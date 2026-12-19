@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { AzureUsageStore } from './azure-usage-history.js';
-import { observedAt, UsageNotConnected } from './usage-cache.js';
+import { costDependency, observedAt, UsageNotConnected } from './usage-cache.js';
 
 // Azure Cost Management, shared by the daily cost push, the budget alert and the Usage routes (#2300).
 const costApi = 'https://management.azure.com';
@@ -113,7 +113,8 @@ export interface AzureCostReader {
   subscription(period: AzureUsagePeriod, now: Date, signal: AbortSignal): Promise<AzureTotal>;
   detail(period: AzureUsagePeriod, now: Date, signal: AbortSignal): Promise<AzureBreakdown & { daily: Map<string, number> }>;
   previous(period: AzureUsagePeriod, grouping: AzureCostGrouping, now: Date, signal: AbortSignal): Promise<Comparison>;
-  budget(now: Date, signal: AbortSignal, current?: (AzureBill & { fetchedAt: string }) | null): Promise<AzureBudget>;
+  budget(now: Date, signal: AbortSignal, current?: (AzureBill & { fetchedAt: string }) | null,
+    revokeCost?: (domain: string) => Promise<void>): Promise<AzureBudget>;
 }
 
 // Money is summed in millionths of the currency unit so float noise never reaches the totals.
@@ -372,35 +373,37 @@ export function azureScopeKey(...parts: string[]) {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
-export type AzureQuotaFetch = typeof fetch & { checkCost(scope: string): Promise<void> };
+export type AzureQuotaFetch = typeof fetch & { checkCost(scope: string, signal?: AbortSignal): Promise<void> };
 
 /** One transport for Usage, the morning report and the independent alert check. A Cost Management wait is not
  * a refusal from Microsoft.Consumption. Explicit consumption waits also apply to budget resource reads. */
 export function createAzureQuotaFetch(fetcher: typeof fetch = fetch, store?: AzureUsageStore,
   onStorageError?: () => void): AzureQuotaFetch {
   const blocked = new Map<string, number>();
-  const restored = new Map<string, Promise<void>>();
-  const restore = async (key: string) => {
+  // Another revision or the alert monitor can extend a wait after this instance first used the scope.
+  async function restore(key: string, signal?: AbortSignal) {
     if (!store) return;
-    if (!restored.has(key)) {
-      restored.set(key, store.read(key, 'wait').then(row => {
-        if (row && row.version <= Date.now() + maxRetryAfterMs) {
-          blocked.set(key, Math.max(blocked.get(key) ?? 0, row.version));
-        }
-      }).catch(() => { onStorageError?.(); }));
+    try {
+      const row = await store.read(key, 'wait', signal);
+      if (row && row.version <= Date.now() + maxRetryAfterMs) {
+        blocked.set(key, Math.max(blocked.get(key) ?? 0, row.version));
+      }
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      onStorageError?.();
+      throw new AzureUsageError('cache_storage');
     }
-    await restored.get(key);
-  };
+  }
   async function block(key: string, until: number) {
     if ((blocked.get(key) ?? 0) >= until) return;
     blocked.set(key, until);
     await store?.write(key, 'wait', until, null).catch(() => { onStorageError?.(); });
   }
-  async function check(path: string, budget: boolean) {
+  async function check(path: string, budget: boolean, signal?: AbortSignal) {
     const provider = budget ? 'consumption' : 'costmanagement';
     const shared = azureScopeKey(provider);
     const entity = azureScopeKey(provider, path.split('/providers/')[0]!);
-    await Promise.all([restore(shared), restore(entity)]);
+    await Promise.all([restore(shared, signal), restore(entity, signal)]);
     const until = Math.max(blocked.get(entity) ?? 0, blocked.get(shared) ?? 0);
     const remaining = until - Date.now();
     if (remaining > 0) throw new AzureUsageError(budget ? 'budget_cooldown' : 'cost_cooldown',
@@ -410,7 +413,7 @@ export function createAzureQuotaFetch(fetcher: typeof fetch = fetch, store?: Azu
   const request: typeof fetch = async (url, init) => {
     const path = new URL(String(url)).pathname.toLowerCase();
     const budget = path.includes('/providers/microsoft.consumption/');
-    const { entity, shared } = await check(path, budget);
+    const { entity, shared } = await check(path, budget, init?.signal ?? undefined);
     init?.signal?.throwIfAborted();
     const response = await fetcher(url, init);
     const at = Date.now();
@@ -422,7 +425,7 @@ export function createAzureQuotaFetch(fetcher: typeof fetch = fetch, store?: Azu
       const writes: Promise<void>[] = [];
       // An entity may have a longer deadline than the tenant. Do not copy it to unrelated scopes.
       if (entityWait !== undefined) writes.push(block(entity, at + Math.max(300_000, entityWait)));
-      if (azureRetryScope(response, at) === 'shared') {
+      if (duration('retry-after') !== undefined || azureRetryScope(response, at) === 'shared') {
         const sharedWait = Math.max(300_000, duration('retry-after') ?? 0,
           ...costManagementSharedRetryHeaders.map(header => duration(header) ?? 0));
         writes.push(block(shared, at + sharedWait));
@@ -432,7 +435,7 @@ export function createAzureQuotaFetch(fetcher: typeof fetch = fetch, store?: Azu
     }
     return response;
   };
-  return Object.assign(request, { async checkCost(scope: string) { await check(scope.toLowerCase(), false); } });
+  return Object.assign(request, { async checkCost(scope: string, signal?: AbortSignal) { await check(scope.toLowerCase(), false, signal); } });
 }
 
 export function createAzureCostReader(options: AzureCostReaderOptions): AzureCostReader {
@@ -587,7 +590,7 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
       };
     },
 
-    async budget(now, signal, current) {
+    async budget(now, signal, current, revokeCost) {
       const resourceId = options.budgetResourceId;
       if (!resourceId) throw new UsageNotConnected('No Azure budget is set up on this server.');
       const accessToken = await token(signal);
@@ -625,6 +628,7 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
       if (properties.filter != null && !object(properties.filter)) throw new AzureUsageError('budget_unsupported');
       const filter = object(properties.filter) ? properties.filter : undefined;
       const scope = resourceId.slice(0, resourceId.toLowerCase().indexOf('/providers/'));
+      const domain = azureScopeKey('azure-actual-v1', 'group', scope.toLowerCase(), options.timeZone);
       const spentByDay = new Map<string, number>();
       let billedThrough: string | null;
       let spent: number;
@@ -649,7 +653,7 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
         if (resourceSpend !== undefined) return fromResource(resourceSpend);
         if (sameGroup) {
           // A second query against the same failed group is not an independent source of budget spend.
-          await fetcher.checkCost(scope);
+          await fetcher.checkCost(scope, signal);
           throw new AzureUsageError('budget_response');
         }
       }
@@ -669,8 +673,13 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
           billedThrough = [...spentByDay.keys()].sort().at(-1) ?? null;
           spent = actual.reduce((sum, row) => sum + row.cost, 0);
         } catch (error) {
-          if (signal.aborted || resourceSpend === undefined || error instanceof UsageNotConnected ||
-              (error instanceof AzureUsageError && error.kind === 'protocol')) throw error;
+          if (signal.aborted || (error instanceof AzureUsageError && error.kind === 'protocol')) throw error;
+          if (error instanceof UsageNotConnected) {
+            // Permission to query actuals is separate from the successful Consumption GET.
+            if (resourceSpend === undefined) throw new UsageNotConnected(error.reason, domain);
+            await revokeCost?.(domain);
+          }
+          if (resourceSpend === undefined) throw error;
           if (error instanceof AzureUsageError && error.statusCode === 429) options.onOptionalThrottle?.('budget_actual', error);
           return fromResource(resourceSpend);
         }
@@ -708,8 +717,12 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
           : { status: 'unavailable', reason: 'Azure did not return a forecast just now.' };
       } finally { clearTimeout(timer); }
       const budget = { month, currency, amount, spent: money(spent), billedThrough, alertPercents, alert: alertFor(spent, forecast), forecast };
-      // A budget reusing cached daily figures cannot be any fresher than those figures.
-      return matching && current.currency === currency ? { ...budget, [observedAt]: Date.parse(current.fetchedAt) } : budget;
+      // Persist the permission dependency, including filtered actuals. Consumption-only spend has none.
+      Object.defineProperty(budget, costDependency, { value: domain });
+      if (matching && current.currency === currency) {
+        Object.defineProperty(budget, observedAt, { value: Date.parse(current.fetchedAt) });
+      }
+      return budget;
     },
   };
 

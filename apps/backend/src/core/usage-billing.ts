@@ -47,7 +47,7 @@ export function createUsageBilling(options: {
   const clock = () => now().getTime();
   const azure = createUsageCache({
     ...azureUsageCache, now: clock, onRefreshFailed: options.onRefreshFailed,
-    ...(options.store && options.azure.resources ? {
+    ...(options.azure.resources ? {
       history: createAzureUsageHistory(options.store, options.timeZone, options.azure.resources),
     } : {}),
     onStorageError: options.onStorageError,
@@ -62,18 +62,23 @@ export function createUsageBilling(options: {
   });
   const readBill = (period: AzureUsagePeriod, groupBy: AzureCostGrouping, at: Date, fresh = false) =>
     azure.read(`bill:${period}:${groupBy}:${localDay(at, options.timeZone)}`, signal => options.azure.bill(period, groupBy, at, signal), fresh);
-  const readSubscription = (period: AzureUsagePeriod, at: Date, fresh = false) =>
+  const readSubscription = (period: AzureUsagePeriod, at: Date, fresh: boolean | 'cached' = false) =>
     azure.read(`subscription:${period}:${localDay(at, options.timeZone)}`, signal => options.azure.subscription(period, at, signal), fresh);
   const missing = (at: Date, reason = 'No matching cost detail is available.') => ({ status: 'unavailable', reason, checkedAt: at.toISOString() } as const);
 
   return {
     async morning(scope: 'group' | 'subscription', at: Date) {
-      return scope === 'group' ? readBill('current_month', 'service', at, true) : readSubscription('current_month', at, true);
+      await azure.sync();
+      const part = scope === 'group' ? await readBill('current_month', 'service', at, true)
+        : await readSubscription('current_month', at, true);
+      const checked = await azure.sync();
+      return checked<AzureBill | AzureTotal>(part);
     },
     async azure(period, groupBy) {
       const at = now();
       const today = localDay(at, options.timeZone);
-      const current = await readBill(period, groupBy, at);
+      await azure.sync();
+      const billRead = await readBill(period, groupBy, at);
       const expected = usagePeriodDays(period, today);
       const coverage = (value: Pick<AzureTotal, 'to' | 'billedThrough'>) => ({
         ...postingStatus(value.to, value.billedThrough, at),
@@ -89,17 +94,34 @@ export function createUsageBilling(options: {
           })]);
         } finally { clearTimeout(timer); }
       };
-      const subscriptionRead = optional(readSubscription(period, at));
+      // A slow primary on another replica must not trigger a competing set of optional calls here.
+      const mode = azure.following(billRead) ? 'cached' : false;
+      const subscriptionRead = optional(readSubscription(period, at, mode));
       const budgetRead = optional(azure.read(`budget:${today}`, signal =>
-        options.azure.budget(at, signal, current.status === 'ok' && !current.stale ? current : null)));
-      const subscription = await subscriptionRead;
-      const base = { period, groupBy, timeZone: options.timeZone, today, budget: await budgetRead,
+        options.azure.budget(at, signal, billRead.status === 'ok' && !billRead.stale ? billRead : null, azure.revoke), mode));
+      const [total, budget] = await Promise.all([subscriptionRead, budgetRead]);
+      // A new detail query cannot describe an old bill. Restore matching detail without spending more quota.
+      const canQueryDetail = async () => {
+        if (billRead.status !== 'ok' || billRead.stale || !billRead.currency || Date.now() >= until) return false;
+        const authorized = await azure.sync();
+        return authorized(billRead).status === 'ok' && Date.now() < until;
+      };
+      const detailRead = billRead.status !== 'ok' ? missing(at)
+        : await optional(azure.read(`detail:${period}:${today}`, signal => options.azure.detail(period, at, signal),
+          await canQueryDetail() ? false : 'cached'));
+      const comparisonRead = !(await canQueryDetail()) ? missing(at)
+        : await optional(azure.read(`previous:${period}:${groupBy}:${today}`,
+          signal => options.azure.previous(period, groupBy, at, signal)));
+
+      // No awaits after this check. A denial may have arrived while another part was pending.
+      const checked = await azure.sync();
+      const current = checked<AzureBill & { groupKeys: string[] }>(billRead);
+      const subscription = checked<AzureTotal>(total);
+      const base = { period, groupBy, timeZone: options.timeZone, today, budget: checked<AzureBudget>(budget),
         subscription: subscription.status === 'ok'
           ? { ...subscription, ...coverage(subscription) } : subscription };
       if (current.status !== 'ok') return { ...base, bill: current };
-      // A new detail query cannot describe an old bill. Restore matching detail without spending more quota.
-      const detail = await optional(azure.read(`detail:${period}:${today}`, signal => options.azure.detail(period, at, signal),
-        current.stale || !current.currency || Date.now() >= until ? 'cached' : false));
+      const detail = checked<AzureBreakdown & { daily: Map<string, number> }>(detailRead);
       let breakdown: UsagePart<AzureBreakdown> = missing(at);
       if (detail.status !== 'ok') breakdown = detail;
       else if (detail.currency === current.currency && detail.billedThrough === current.billedThrough &&
@@ -114,9 +136,7 @@ export function createUsageBilling(options: {
           ...(refreshError ? { refreshError } : {}), stale: current.stale || detail.stale, categories: categories.map(item =>
           item.key === 'unclassified' ? { ...item, cost: (Math.round(current.total * 1e4) - assigned) / 1e4 } : item) };
       }
-      const comparison = current.stale || !current.currency || Date.now() >= until ? missing(at)
-        : await optional(azure.read(`previous:${period}:${groupBy}:${today}`,
-          signal => options.azure.previous(period, groupBy, at, signal)));
+      const comparison = checked<Awaited<ReturnType<AzureCostReader['previous']>>>(comparisonRead);
       const previous = comparison.status === 'ok' && !comparison.stale && comparison.currency && comparison.currency === current.currency &&
         current.from === expected.from && current.to === expected.to &&
         comparison.from === expected.previous.from && comparison.to === expected.previous.to

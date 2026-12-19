@@ -1,10 +1,12 @@
 import { z } from 'zod';
 import { addDays, azureScopeKey, usagePeriodDays, type AzureUsagePeriod } from './azure-cost.js';
-import type { UsageHistory } from './usage-cache.js';
+import { costDependency, type UsageHistory } from './usage-cache.js';
 
 /** Bound to the authenticated owner by the SQL adapter. No access tokens, raw responses or errors. */
 export interface AzureUsageStore {
-  read(scope: string, part: string): Promise<{ version: number; payload: string | null } | undefined>;
+  claim(scope: string, part: string, signal: AbortSignal): Promise<(() => Promise<void>) | undefined>;
+  revocations(signal: AbortSignal): Promise<{ scope: string; part: string; at: number }[]>;
+  read(scope: string, part: string, signal?: AbortSignal): Promise<{ version: number; payload: string | null } | undefined>;
   write(scope: string, part: string, version: number, payload: string | null): Promise<void>;
 }
 
@@ -35,12 +37,13 @@ const schemas = {
 };
 
 const envelope = z.object({
+  dependency: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
   slot: z.string(), scope: z.string(), day: date, at: z.int().positive(), currency: currency.nullable(), value: z.unknown(),
 });
 
 /** Dates are part of the validated envelope, not unbounded daily rows. Only an expanding month may reuse a shorter
  * range, always stale with the original dates. An equal-length rolling window or comparison must match exactly. */
-export function createAzureUsageHistory(store: AzureUsageStore, timeZone: string,
+export function createAzureUsageHistory(store: AzureUsageStore | undefined, timeZone: string,
   config: { billScope?: string; budgetResourceId?: string }): UsageHistory {
   function domain(key: string) {
     const kind = key.startsWith('budget:') ? 'budget' : key.startsWith('subscription:') ? 'subscription' : 'group';
@@ -58,10 +61,19 @@ export function createAzureUsageHistory(store: AzureUsageStore, timeZone: string
       const { scope, slot, optional } = address(key);
       return optional ? scope + ':' + slot : scope;
     },
-    async restore(key) {
+    async revocations(signal) {
+      const rows = await store?.revocations(signal) ?? [];
+      return rows.map(({ scope, part, at }) => ({ domain: part === 'denied' ? scope : scope + ':' + part, at }));
+    },
+    async claim(key, signal) {
+      const { scope, slot } = address(key);
+      if (!store || !scope) return null;
+      return store.claim(scope, slot, signal);
+    },
+    async restore(key, signal) {
       const { scope, slot, day } = address(key);
       if (!scope) return;
-      const row = await store.read(scope, slot);
+      const row = await store?.read(scope, slot, signal);
       if (!row?.payload) return;
       const saved = envelope.parse(JSON.parse(row.payload));
       if (saved.scope !== scope || saved.slot !== slot || saved.day > day) return;
@@ -84,19 +96,22 @@ export function createAzureUsageHistory(store: AzureUsageStore, timeZone: string
         if ('billedThrough' in value && value.billedThrough &&
             (value.billedThrough < value.from || value.billedThrough > value.to)) return;
       }
-      return { value, at: saved.at, olderRange };
+      if (saved.dependency) Object.defineProperty(value, costDependency, { value: saved.dependency });
+      return { value, at: saved.at, started: row.version, olderRange };
     },
     async save(key, { value, at }, started) {
       const { scope, slot, day } = address(key);
-      if (!scope || !('currency' in value)) return;
-      const payload = JSON.stringify({ scope, slot, day, at, currency: value.currency, value },
+      if (!store || !scope || !('currency' in value)) return;
+      const payload = JSON.stringify({ scope, slot, day, at, currency: value.currency, value,
+        dependency: costDependency in value ? value[costDependency] : undefined },
         (_, item: unknown) => item instanceof Map ? [...item] : item);
       if (payload.length > 524_288) throw new Error('Azure usage snapshot too large');
       await store.write(scope, slot, started, payload);
     },
-    async revoke(key, at) {
-      const { scope, slot, optional } = address(key);
-      if (scope) await store.write(scope, optional ? slot : 'denied', at, null);
+    async revoke(domain, at) {
+      if (!domain) return;
+      const [scope, ...slot] = domain.split(':');
+      if (scope) await store?.write(scope, slot.join(':') || 'denied', at, null);
     },
   };
 }

@@ -46,6 +46,32 @@ describePiActionReceiptContract('SQL Server', owner => ({
 }));
 
 describe('Azure Usage cache', () => {
+  it('grants one bounded refresh per owner and ignores release by an expired holder', async () => {
+    const owner = randomUUID();
+    const a = createAzureUsageStore(pool, owner);
+    const b = createAzureUsageStore(pool, owner);
+    const other = createAzureUsageStore(pool, randomUUID());
+    const scope = 'ab'.repeat(32);
+    const key = 'bill:current_month:service';
+    const signal = new AbortController().signal;
+    const holders = await Promise.all([a.claim(scope, key, signal), b.claim(scope, key, signal)]);
+    expect(holders.filter(Boolean)).toHaveLength(1);
+    expect(await other.claim(scope, key, signal)).toBeTypeOf('function');
+    await pool.request().input('owner', sql.UniqueIdentifier, owner).query(
+      'UPDATE dbo.azure_usage_refresh SET expires_at=DATEADD(second,-1,SYSUTCDATETIME()) WHERE owner_object_id=@owner');
+    const replacement = await b.claim(scope, key, signal);
+    expect(replacement).toBeTypeOf('function');
+    await holders.find(Boolean)!();
+    expect(await a.claim(scope, key, signal)).toBeUndefined();
+    await replacement!();
+    expect(await a.claim(scope, key, signal)).toBeTypeOf('function');
+    await expect(a.claim(scope, 'budget', AbortSignal.abort())).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(a.read(scope, key, AbortSignal.abort())).rejects.toMatchObject({ name: 'AbortError' });
+    await a.write(scope, 'denied', 1_800_000_000_000, null);
+    expect(await b.revocations(signal)).toEqual([{ scope, part: 'denied', at: 1_800_000_000_000 }]);
+    expect(await other.revocations(signal)).toEqual([]);
+  });
+
   it('orders concurrent replacements, isolates owners and scopes and fences delayed writes after revocation', async () => {
     const owner = randomUUID();
     const first = createAzureUsageStore(pool, owner);

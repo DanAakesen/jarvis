@@ -143,7 +143,7 @@ export function createArmBudgetReader({
       const timeout = AbortSignal.timeout(requestTimeoutMs);
       const boundedSignal = AbortSignal.any([signal, timeout]);
       // An alert always requires a fresh UTC cost query. Skip even the resource GET while that query is blocked.
-      if (quotaFetch) await step('cost_query', () => quotaFetch.checkCost(scope));
+      if (quotaFetch) await step('cost_query', () => quotaFetch.checkCost(scope, boundedSignal));
       const token = await step('token', () => getToken(armScope, boundedSignal));
       if (!token.trim() || /[\r\n]/u.test(token)) throw new BudgetCheckError('token');
       const response = await step('budget_read', () => fetcher(url, {

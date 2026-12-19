@@ -14,7 +14,18 @@ const advance = (minutes: number) => vi.setSystemTime(Date.now() + minutes * 60_
 
 function memory() {
   const rows = new Map<string, { version: number; payload: string | null }>();
+  const leases = new Set<string>();
   const store: AzureUsageStore = {
+    async claim(scope, part, signal) {
+      signal.throwIfAborted();
+      if (leases.has(scope + part)) return;
+      leases.add(scope + part);
+      return async () => { leases.delete(scope + part); };
+    },
+    async revocations() {
+      return [...rows].flatMap(([key, row]) => row.payload === null && !key.endsWith('wait')
+        ? [{ scope: key.slice(0, 64), part: key.slice(64), at: row.version }] : []);
+    },
     async read(scope, part) {
       const row = rows.get(scope + part);
       if (row && row.version > (rows.get(scope + 'denied')?.version ?? 0)) return row;
@@ -30,7 +41,7 @@ type Step = 'bill' | 'subscription' | 'budget' | 'actual' | 'detail' | 'previous
 type Settings = {
   scope?: string; resource?: string; zone?: string; amount?: number; currency?: string; filter?: object;
   token?: () => Promise<string>;
-  respond?: (step: Step, signal: AbortSignal) => Response | Promise<Response> | undefined;
+  respond?: (step: Step, signal: AbortSignal) => Response | Promise<Response | undefined> | undefined;
 };
 
 const close: (() => Promise<void>)[] = [];
@@ -95,6 +106,145 @@ afterEach(async () => {
 });
 
 describe('Azure Usage across revisions', () => {
+  it('coalesces simultaneous cold replicas, including optional reads, over one owner store', async () => {
+    const store = memory();
+    const a = server(store);
+    const b = server(store);
+    const [left, right] = await Promise.all([a.read(), b.read()]);
+    expect(left).toEqual(right);
+    expect(left).toMatchObject({ bill: { total: 20, previousAvailable: true }, subscription: { total: 75 }, budget: { spent: 20 } });
+    expect([...a.calls, ...b.calls].sort()).toEqual(['bill', 'budget', 'detail', 'forecast', 'previous', 'subscription']);
+  });
+
+  it('stops waiting for a slow replica without racing its optional calls', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    vi.setSystemTime(start);
+    const store = memory();
+    const leader = server(store, { respond: async step => {
+      if (step === 'bill') await new Promise(resolve => setTimeout(resolve, 2_000));
+      return undefined;
+    } });
+    const follower = server(store);
+    const first = leader.usage.azure('current_month', 'service');
+    await vi.advanceTimersByTimeAsync(1);
+    const next = follower.usage.azure('current_month', 'service');
+    await vi.advanceTimersByTimeAsync(1_600);
+    expect((await next).bill.status).toBe('unavailable');
+    expect(follower.calls).toEqual([]);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(await follower.usage.azure('current_month', 'service')).toEqual(await first);
+    expect(leader.calls).toHaveLength(6);
+    expect(follower.calls).toEqual([]);
+  });
+
+  it('observes a longer generic wait alongside an entity limit on warm and replaced instances', async () => {
+    const store = memory();
+    const warm = server(store);
+    await warm.read();
+    const other = server(store, { respond: step => step === 'bill' ? new Response(null, { status: 429, headers: {
+      'retry-after': '7200', 'x-ms-ratelimit-microsoft.costmanagement-entity-retry-after': '60',
+    } }) : undefined });
+    await other.read('?period=7d');
+    advance(6);
+    warm.calls.length = 0;
+    const replaced = server(store);
+    for (const instance of [warm, replaced]) {
+      expect(await instance.read('?period=30d')).toMatchObject({
+        bill: { status: 'unavailable' }, subscription: { status: 'unavailable' }, budget: { spent: 20 },
+      });
+      expect(instance.calls).toEqual([]);
+    }
+    const isolated = server(memory());
+    expect((await isolated.read('?period=30d')).bill.status).toBe('ok');
+    advance(115);
+    expect((await warm.read('?period=30d')).bill.status).toBe('ok');
+  });
+
+  it('rechecks warm cached permissions across replicas while preserving independent Consumption spend', async () => {
+    const store = memory();
+    const warm = server(store, { amount: 13 });
+    expect((await warm.read()).budget).toMatchObject({ spent: 20 });
+    advance(1);
+    const other = server(store, { respond: step => step === 'bill' ? new Response(null, { status: 403 }) : undefined, amount: 13 });
+    expect((await other.read('?groupBy=meter')).bill.status).toBe('not_connected');
+    warm.calls.length = 0;
+    expect(await warm.read()).toMatchObject({ bill: { status: 'not_connected' },
+      subscription: { status: 'ok', total: 75 }, budget: { status: 'ok', spent: 13, billedThrough: null } });
+    expect(warm.calls).toEqual([]);
+    expect(await warm.usage.morning('group', new Date())).toMatchObject({ status: 'not_connected' });
+    expect((await server(memory()).read()).bill.status).toBe('ok');
+  });
+
+  it.each([undefined, 13])('drops a bill denied after stale capture and returns only independent spend (%s)', async amount => {
+    const store = memory();
+    await server(store).read();
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    vi.setSystemTime(Date.parse(start) + 61 * 60_000);
+    const slow = server(store, { amount, respond: async step => {
+      if (step === 'bill') {
+        await new Promise(resolve => setTimeout(resolve, 900));
+        return new Response(null, { status: 403 });
+      }
+      if (step === 'budget') await new Promise(resolve => setTimeout(resolve, 450));
+      return undefined;
+    } });
+    const read = slow.usage.azure('current_month', 'service');
+    await vi.advanceTimersByTimeAsync(1_210);
+    const answer = await read;
+    expect(answer.bill.status).toBe('not_connected');
+    expect(answer.bill).not.toHaveProperty('total');
+    expect(answer.subscription).toMatchObject({ status: 'ok', total: 75 });
+    if (amount === undefined) expect(answer.budget.status).not.toBe('ok');
+    else expect(answer.budget).toMatchObject({ status: 'ok', spent: amount, billedThrough: null });
+    expect(slow.calls).toEqual(['bill', 'subscription', 'budget']);
+  });
+
+  it('discards a bill and its derived budget when another replica records a denial during optional work', async () => {
+    const store = memory();
+    let startDetail!: () => void;
+    const started = new Promise<void>(resolve => { startDetail = resolve; });
+    let finish!: () => void;
+    const paused = new Promise<void>(resolve => { finish = resolve; });
+    const a = server(store, { respond: async step => {
+      if (step === 'detail') { startDetail(); await paused; }
+      return undefined;
+    } });
+    const read = a.read();
+    await started;
+    advance(1);
+    const b = server(store, { respond: step => step === 'bill' ? new Response(null, { status: 403 }) : undefined });
+    await b.read('?groupBy=meter');
+    finish();
+    expect(await read).toMatchObject({ bill: { status: 'not_connected' }, budget: { status: 'not_connected' },
+      subscription: { status: 'ok' } });
+  });
+
+  it('keeps independently authorized spend when the filtered Cost Management request is denied', async () => {
+    const store = memory();
+    const first = server(store, { filter: { dimensions: { name: 'ServiceName' } }, amount: 17,
+      respond: step => step === 'actual' ? new Response(null, { status: 403 }) : undefined });
+    expect(await first.read()).toMatchObject({
+      bill: { status: 'not_connected' }, subscription: { status: 'ok' }, budget: { status: 'ok', spent: 17, billedThrough: null },
+    });
+    expect(first.calls.sort()).toEqual(['actual', 'bill', 'budget', 'subscription']);
+    advance(1);
+    const cold = server(store, { respond: () => limited() });
+    expect(await cold.read()).toMatchObject({ bill: { status: 'unavailable' }, budget: { status: 'ok', spent: 17 } });
+    expect(cold.calls).toEqual(['bill']);
+  });
+
+  it('cancels a waiting replica without allowing a duplicate call or releasing another lease', async () => {
+    const store = memory();
+    let claimStarted!: () => void;
+    const waiting = new Promise<void>(resolve => { claimStarted = resolve; });
+    const follower = server({ ...store, async claim() { claimStarted(); return undefined; } });
+    const result = follower.usage.morning('group', new Date());
+    await waiting;
+    await follower.usage.close();
+    expect((await result).status).toBe('unavailable');
+    expect(follower.calls).toEqual([]);
+  });
+
   it('coalesces reads, restores both maps, replays a shared quota without probing and recovers after the provider wait', async () => {
     const store = memory();
     const first = server(store);
@@ -279,6 +429,7 @@ describe('Azure Usage across revisions', () => {
 
   it('rejects invalid snapshots and keeps the live result available when storage fails', async () => {
     const broken = server({
+      ...memory(),
       async read() { return { version: 1, payload: '{"private":"broken"}' }; },
       async write() { throw new Error('private'); },
     });
