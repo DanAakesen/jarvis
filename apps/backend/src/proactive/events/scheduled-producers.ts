@@ -5,6 +5,7 @@ import type { ProactiveSource, SourceFact, SourceId, SourceResult, SourceStatus 
 import type { ProactiveSettings } from '../types.js';
 import type { EventQueueStore } from './event-queue.js';
 import { contentText, EVENT_CONTENT_KEY, eventContent } from './content.js';
+import { newsDetail } from './news-evidence.js';
 import { digestFact } from './digest.js';
 import { clashEvents, factEvent } from './producers.js';
 import { contextOnlyReason, type ProactiveEventSink } from './types.js';
@@ -152,22 +153,24 @@ export function createSourceChangePoller(options: {
   // One processed marker per successful feed, including empty feeds. A restart can discover new articles
   // without replaying the initial page, and a new URL on a known host gets its own baseline.
   const knownFeeds = new Set<string>();
+  const newsVersions = new Map<string, string>();
   async function collectNews(batch: NonNullable<SourceResult['newsBatch']>, now: Date) {
     for (const key of batch.feeds) {
       if (!knownFeeds.has(key) && await options.queue.hasSource('news', 'feed.' + key)) knownFeeds.add(key);
     }
     for (const article of batch.articles) {
       const dedupeKey = 'news:article:' + article.key;
-      const coverage = dedupeKey + ':' + [...article.feeds].sort().join(',');
-      if (seen.has(coverage)) continue;
+      const detail = newsDetail(article.evidence);
+      const version = [...detail.feedVersions].sort().join(',');
+      if (newsVersions.get(dedupeKey) === version) continue;
       await options.sink.enqueue({
         source: 'news', kind: 'observation.changed', dedupeKey, material: article.key,
-        summary: 'News article', occurredAt: article.publishedAt, baseline: !article.feeds.some(key => knownFeeds.has(key)),
+        summary: 'News article', occurredAt: article.publishedAt, baseline: !detail.feedKeys.some(key => knownFeeds.has(key)),
         signals: { importance: article.priority },
-        detail: { content: article.content, feedKeys: article.feeds },
+        detail,
       });
-      seen.add(coverage);
-      if (seen.size > MAX_SEEN) seen.delete(seen.values().next().value as string);
+      newsVersions.set(dedupeKey, version);
+      if (newsVersions.size > MAX_SEEN) newsVersions.delete(newsVersions.keys().next().value!);
     }
     for (const key of batch.feeds) {
       if (knownFeeds.has(key)) continue;
@@ -337,6 +340,7 @@ export function createSourceChangePoller(options: {
       if (!settings.sources[source.id]) {
         disabled.add(source.id);
       } else if (disabled.delete(source.id)) {
+        if (source.id === 'news') newsVersions.clear();
         for (const key of seen) {
           if (key.startsWith(`${source.id}:`)) seen.delete(key);
         }

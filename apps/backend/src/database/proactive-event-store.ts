@@ -174,7 +174,9 @@ async function enqueueInTransaction(
     await new sql.Request(transaction).input('owner', sql.UniqueIdentifier, owner)
       .input('id', sql.UniqueIdentifier, active.id).input('detail', sql.NVarChar(sql.MAX), JSON.stringify(merged))
       .input('importance', sql.VarChar(16), event.signals?.importance ?? null)
-      .query(`UPDATE dbo.proactive_events SET detail_json=@detail, signal_importance=@importance, priority_context=NULL
+      .input('keepScore', sql.Bit, 'scoreSource' in merged)
+      .query(`UPDATE dbo.proactive_events SET detail_json=@detail, signal_importance=@importance,
+          priority_context=CASE WHEN @keepScore=1 AND signal_importance=@importance THEN priority_context END
         WHERE owner_object_id=@owner AND id=@id AND processed_at IS NULL;`);
     return { id: active.id.toLowerCase(), inserted: false, updated: true };
   }
@@ -747,14 +749,18 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner).input('now', sql.DateTime2, now)
         .query<{ id: string; source: string; kind: string; importance: EventImportance; feeds: string | null;
+          versions: string | null; scoreSource: string | null; scored: boolean;
           watches: string | null; revision: string | null; delivery: string | null }>(`SELECT id, source, kind,
             signal_importance AS importance, JSON_QUERY(detail_json,'$.feedKeys') AS feeds,
+            JSON_QUERY(detail_json,'$.feedVersions') AS versions, JSON_VALUE(detail_json,'$.scoreSource') AS scoreSource,
+            CAST(IIF(priority_context IS NULL, 0, 1) AS bit) AS scored,
             JSON_QUERY(detail_json,'$.watchIds') AS watches, JSON_VALUE(detail_json,'$.watchRevision') AS revision,
             JSON_VALUE(detail_json,'$.delivery') AS delivery
           FROM dbo.proactive_events WHERE owner_object_id = @owner AND ${dueClause}
             AND ((source='news' AND kind='observation.changed') OR (source='x' AND kind='watch.matched'));`);
       return recordset.map(row => ({ id: row.id.toLowerCase(), source: row.source, kind: row.kind,
         signals: { importance: row.importance }, detail: { feedKeys: row.feeds && JSON.parse(row.feeds),
+          feedVersions: row.versions && JSON.parse(row.versions), scoreSource: row.scoreSource, scored: row.scored,
           watchIds: row.watches && JSON.parse(row.watches), watchRevision: row.revision, delivery: row.delivery } }));
     },
     async invalidateImportance(changes) {
@@ -803,12 +809,12 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
 
     async recordScores(scores) {
       const groups = new Map<number, { at: Date; items: object[] }>();
-      for (const { id, priority, importance } of scores) {
+      for (const { id, priority, importance, fingerprint } of scores) {
         const key = priority.scoredAt.getTime();
         const group = groups.get(key) ?? { at: priority.scoredAt, items: [] };
         group.items.push({
           id, score: Math.min(100, Math.max(0, Math.round(priority.score))), reasons: priority.reasons.join(','),
-          version: priority.policyVersion, method: priority.method, picture: priority.contextHash, importance,
+          version: priority.policyVersion, method: priority.method, picture: priority.contextHash, importance, fingerprint,
         });
         groups.set(key, group);
       }
@@ -818,11 +824,13 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('at', sql.DateTime2, at)
           .input('scores', sql.NVarChar(sql.MAX), JSON.stringify(items))
           .query(`UPDATE e SET signal_importance = COALESCE(s.importance, e.signal_importance), priority_score = s.score, priority_reasons = s.reasons,
+              detail_json = CASE WHEN s.fingerprint IS NULL THEN e.detail_json ELSE JSON_MODIFY(e.detail_json, '$.scoreSource', s.fingerprint) END,
               priority_context = s.picture, priority_policy_version = s.version, priority_method = s.method, priority_scored_at = @at
             FROM dbo.proactive_events AS e
             INNER JOIN OPENJSON(@scores) WITH (
               id uniqueidentifier '$.id', score int '$.score', reasons varchar(120) '$.reasons',
-              version int '$.version', method varchar(8) '$.method', picture char(64) '$.picture', importance varchar(16) '$.importance'
+              version int '$.version', method varchar(8) '$.method', picture char(64) '$.picture', importance varchar(16) '$.importance',
+              fingerprint varchar(32) '$.fingerprint'
             ) AS s ON s.id = e.id
             WHERE e.owner_object_id = @owner AND e.processed_at IS NULL;`);
       }

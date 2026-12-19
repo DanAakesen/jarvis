@@ -13,6 +13,8 @@ import { createLogger } from '../../logging.js';
 import { createPiRoutes } from '../routes.js';
 import { createPiTurnRegistry } from '../turns.js';
 import { digestChange, nextDigestAt, vaultChangeEvent } from '../../proactive/events/digest.js';
+import { newsDetail } from '../../proactive/events/news-evidence.js';
+import { groupKey } from '../../proactive/events/priority/signals.js';
 import { createMemoryEventQueueStore } from '../../proactive/events/event-queue.js';
 import { alertEvent, githubEvent, workerEvent } from '../../proactive/events/producers.js';
 import type { ProactiveEventInput, QueuedEvent } from '../../proactive/events/types.js';
@@ -1099,6 +1101,40 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(sentToDan(t)).toHaveLength(0);
     expect(t.gateway.wakes).toHaveLength(0);
     expect(await t.queue.explain({ limit: 1 })).toMatchObject([{ outcome: 'source disabled' }]);
+  });
+
+  it('rebuilds held news on a fallback wake from the remaining publisher alone', async () => {
+    const t = setup({ priority: { screen: async () => { throw new Error('offline'); } } });
+    await t.ready;
+    const url = 'https://keep.test/news';
+    await t.proactive.settings.patch({ newsFeedItems: [{ url, priority: 'high' }] });
+    const detail = newsDetail([{ key: 'gone', content: 'Removed commentary' },
+      { key: groupKey('news-feed', url)!, content: 'Surviving headline' }]);
+    const row = await t.queue.enqueue({ ...event(610, 'news'), kind: 'observation.changed', summary: 'News article', detail }, t.now());
+    await t.queue.retryLater([row.id], t.now(), undefined, 'background_outreach:held:delivery_error:delivery_failed');
+    t.brain.wake();
+    await t.tick();
+    const body = t.gateway.wakes[0]?.body;
+    expect(body).toContain('importance=high content="Surviving headline"');
+    expect(body).not.toMatch(/Removed commentary|feedVersions|feedEvidence|feedKeys|scoreSource/);
+  });
+
+  it('defers exhausted holds when a legacy shared headline has no verifiable supplier', async () => {
+    const t = setup();
+    await t.ready;
+    const url = 'https://keep.test/news';
+    await t.proactive.settings.patch({ newsFeedItems: [{ url, priority: 'high' }] });
+    const row = await t.queue.enqueue({ ...event(611, 'news'), kind: 'observation.changed',
+      detail: { feedKeys: ['gone', groupKey('news-feed', url)], content: 'Unattributed' } }, t.now());
+    for (let i = 0; i < 4; i++) {
+      await t.queue.claimIds(t.now(), [row.id], 1000);
+      await t.queue.retryLater([row.id], t.now(), undefined, 'background_outreach:held:delivery_error:delivery_failed');
+    }
+    t.brain.wake();
+    await t.tick();
+    expect(sentToDan(t)).toHaveLength(0);
+    expect(t.gateway.wakes).toHaveLength(0);
+    expect(await t.queue.explain({ limit: 1 })).toMatchObject([{ processedAt: null }]);
   });
 
   it('rechecks fallback eligibility when X settings fail without waking on removed news', async () => {

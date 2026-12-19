@@ -76,9 +76,8 @@ export interface SourceFact {
 
 export interface NewsArticle {
   key: string;
-  feeds: string[];
+  evidence: { key: string; content: string }[];
   priority: SourcePriority;
-  content: string;
   publishedAt: Date;
 }
 

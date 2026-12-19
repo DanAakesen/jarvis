@@ -44,6 +44,9 @@ export interface RankingContext {
 }
 
 export type SourceInput = {
+  readonly fingerprint?: string | undefined;
+  /** Current, attributable event detail for both the scorer and the wake. */
+  readonly detail?: QueuedEvent['detail'];
   readonly importance?: EventSignals['importance'];
   /** Short-lived evidence used only for the existing scorer call, never put on the event. */
   readonly content?: string | undefined;
@@ -51,6 +54,15 @@ export type SourceInput = {
   readonly receipt?: 'x:chat_saved' | 'x:inbox_only';
   readonly unavailable?: 'source disabled' | 'source changed' | 'unread:text_unavailable';
 };
+
+/** Project the one verified supplier into PI's ordinary event shape. Live X text stays scorer-only. */
+export function projectSource(event: QueuedEvent, input: SourceInput | undefined): QueuedEvent {
+  if (!input?.importance) return event;
+  const changed = input.importance !== event.signals?.importance ||
+    (input.fingerprint !== undefined && input.fingerprint !== event.detail.scoreSource);
+  return { ...event, detail: input.detail ?? event.detail, signals: { ...event.signals, importance: input.importance },
+    priority: changed ? undefined : event.priority };
+}
 
 export interface PriorityServiceOptions {
   /** Read current importance and live evidence without copying transient content onto the queue. */
@@ -285,7 +297,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
         fallback += batch.length - result.model;
       }
     }
-    const unsaved = await persist([...updated].map(([id, priority]) => ({ id, priority, importance: sources.get(id)?.importance })), now);
+    const unsaved = await persist([...updated].map(([id, priority]) => ({ id, priority, importance: sources.get(id)?.importance, fingerprint: sources.get(id)?.fingerprint })), now);
     // Never close on an obsolete picture while a rescore is pending.
     const events = window
       .filter((event) => (event.priority && current(event.priority)) || updated.has(event.id))
@@ -318,9 +330,11 @@ export function createPriorityService(options: PriorityServiceOptions) {
         if (options.sourceInputs) {
           const references = await queue.sourceReferences(now);
           const current = await options.sourceInputs(references, true);
-          const changes = references.flatMap(({ id, signals }) => {
-            const importance = current.get(id)?.importance;
-            return importance && importance !== signals?.importance ? [{ id, importance }] : [];
+          const changes = references.flatMap(({ id, signals, detail }) => {
+            const source = current.get(id);
+            const importance = source?.importance;
+            const changed = detail.scored && source?.fingerprint && source.fingerprint !== detail.scoreSource;
+            return importance && (importance !== signals?.importance || changed) ? [{ id, importance }] : [];
           });
           if (changes.length) await queue.invalidateImportance(changes);
         }
@@ -339,14 +353,10 @@ export function createPriorityService(options: PriorityServiceOptions) {
           unavailable.push({ id: event.id, outcome: source.unavailable });
           continue;
         }
-        if (event.kind === 'action.resume' || reviewExhausted(event, now) || picture?.sourceEnabled?.(event) === false) {
-          fixed.push({ ...event, priority: undefined });
-        } else {
-          // An edit invalidates only scores that used the old importance. Keep the P0 stamp unchanged.
-          window.push(source?.importance && source.importance !== event.signals?.importance
-            ? { ...event, signals: { ...event.signals, importance: source.importance }, priority: undefined }
-            : event);
-        }
+        const current = projectSource(event, source);
+        if (event.kind === 'action.resume' || reviewExhausted(event, now) || picture?.sourceEnabled?.(current) === false) {
+          fixed.push({ ...current, priority: undefined });
+        } else window.push(current);
       }
       if (unavailable.length) {
         await queue.settle(unavailable, now);

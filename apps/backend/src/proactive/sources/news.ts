@@ -145,18 +145,16 @@ export function createNewsSource(
           const normalizedTitle = title.replace(/\s+/gu, ' ').toLowerCase();
           if (!title) continue;
           const key = storyKey(item, item.hostname);
+          const content = eventContent(title, item.hostname, item.excerpt);
+          if (!content) continue;
+          const evidence = { key: item.feedKey, content };
           const existing = articles.get(key);
           if (existing) {
             existing.priority = strongestPriority([existing.priority, item.priority]);
-            if (!existing.feeds.includes(item.feedKey)) existing.feeds.push(item.feedKey);
+            if (!existing.evidence.some(entry => entry.key === item.feedKey)) existing.evidence.push(evidence);
             continue;
           }
-          const content = eventContent(title, item.hostname, item.excerpt);
-          if (!content) continue;
-          const article: NewsArticle = {
-            key, feeds: [item.feedKey], priority: item.priority,
-            content, publishedAt: item.publishedAt,
-          };
+          const article: NewsArticle = { key, evidence: [evidence], priority: item.priority, publishedAt: item.publishedAt };
           articles.set(key, article);
           if (facts.length >= MAX_ITEMS_TOTAL) continue;
 

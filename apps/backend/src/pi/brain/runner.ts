@@ -1,6 +1,7 @@
 import { jobQueue } from './job.js';
 import { isWatchChange, picturePath, type WatchPicture } from '../watch/picture.js';
 import { randomUUID } from 'node:crypto';
+import { projectSource } from '../../proactive/events/priority/service.js';
 import { sourceEligibility } from '../../proactive/source-inputs.js';
 import { currentMatches, watchRevision } from '../../proactive/x-watch-rules.js';
 import type { XWatchlist } from '@jarvis/contracts';
@@ -399,7 +400,7 @@ export function createBrain(options: BrainOptions) {
         active.push({ ...event, signals: { ...event.signals, importance: input.importance },
           detail: { ...event.detail, watchIds: watches.map(watch => watch.id), watchRevision: watchRevision(watches),
             delivery: watches.some(watch => watch.delivery === 'push') ? event.detail.delivery : 'inbox' } });
-      } else active.push(event);
+      } else active.push(projectSource(event, input));
     }
     return active;
   }
@@ -624,8 +625,8 @@ export function createBrain(options: BrainOptions) {
     const quietX = all.filter(({ event }) => event.source === 'x' && event.detail.delivery !== 'push');
     if (quietX.length) await queue.settle(quietX.map(({ event, held }) => ({ id: event.id, ...(noticeWakeId ? { noticeWakeId } : {}), outcome: backgroundOutreachReceipt('held', held.reason, held.code) })), at);
     const active = await activeEvents(all.filter(item => !quietX.includes(item)).map(item => item.event), at, true, true);
-    const items = all.filter(item => active.includes(item.event));
-    const events = items.map(({ event }) => event);
+    const items = all.filter(item => active.some(event => event.id === item.event.id));
+    const events = active;
     if (!events[0]) return;
     let refusal: string | undefined;
     try {

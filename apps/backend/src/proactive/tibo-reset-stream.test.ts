@@ -537,6 +537,89 @@ describe('direct X reset watch', () => {
     expect(saved.at(-1)?.gapStartedAt).toBeNull();
   });
 
+  it.each([false, true])('combines overlapping reconnect matches exactly once like live, topic first=%s', async topicFirst => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-12T12:00:00Z'));
+    const person = { id: 'account', handle: 'sampleacct', enabled: true, interest: 'Service updates', priority: 'critical', delivery: 'push' } as const;
+    const topic = { ...person, id: 'topic', handle: null, interest: 'Foundry news', priority: 'normal', delivery: 'inbox' } as const;
+    const watches = topicFirst ? [topic, person] : [person, topic];
+    const provider = fakeProvider();
+    const deliver = vi.fn();
+    const extra = vi.fn(async () => {});
+    const gap = '2026-12-12T11:50:00Z';
+    const row = { ...post.data, id: '501', author_id: '44', text: 'Foundry news', created_at: gap };
+    let queries = 0;
+    const stream = start({
+      getWatchlist: async () => ({ watches }), token: async () => 'test', log: vi.fn(), deliver,
+      checkpoint: { read: async () => ({ lastConnectedAt: gap, gapStartedAt: gap }), write: async () => {} },
+      dailyCap: { limit: async () => 4, receivedToday: async () => 1 },
+      recordExpandedReads: extra,
+      fetcher: async (url, init) => (url as URL).pathname.endsWith('/recent')
+        ? Response.json({ data: ++queries === 1 ? [row] : [{ ...row, id: '503' }, { ...row, id: '502' }, row] })
+        : provider.fetcher(url, init),
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    provider.emit('500', row.text);
+    await vi.advanceTimersByTimeAsync(11_020);
+    expect(queries).toBe(2);
+    expect(deliver.mock.calls.map(([notice]) => notice.id)).toEqual(['500', '501', '502']);
+    const [live, recovered] = deliver.mock.calls.map(([notice]) => notice);
+    expect(live).toMatchObject({ priority: 'critical', push: true, watchIds: expect.arrayContaining(['account', 'topic']) });
+    expect(recovered).toEqual({ ...live, id: '501', createdAt: gap });
+    expect(extra).toHaveBeenCalledExactlyOnceWith(['503'], expect.any(Date), expect.any(AbortSignal));
+    expect(stream.dailyPosts()?.received).toBe(5);
+  });
+
+  it('uses the last available search on the stronger rule and never invents an unqueried match', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-12T12:00:00Z'));
+    const gap = '2026-12-12T11:50:00Z';
+    const provider = fakeProvider();
+    const deliver = vi.fn();
+    const queries: string[] = [];
+    const watches = [
+      { id: 'topic', handle: null, interest: 'Foundry news', priority: 'normal', delivery: 'inbox', enabled: true },
+      { id: 'person', handle: 'sample', interest: 'Model news', priority: 'critical', delivery: 'push', enabled: true },
+    ] as const;
+    start({
+      getWatchlist: async () => ({ watches: [...watches] }), token: async () => 'test', log: vi.fn(), deliver,
+      checkpoint: { read: async () => ({ lastConnectedAt: gap, gapStartedAt: gap }), write: async () => {} },
+      dailyCap: { limit: async () => 10, receivedToday: async () => 9 },
+      fetcher: async (url, init) => {
+        if (!(url as URL).pathname.endsWith('/recent')) return provider.fetcher(url, init);
+        queries.push((url as URL).searchParams.get('query')!);
+        return Response.json({ data: [{ ...post.data, text: 'Foundry news' }] });
+      },
+    });
+    await vi.advanceTimersByTimeAsync(11_020);
+    expect(queries).toEqual([personRule('sample')]);
+    expect(deliver.mock.calls[0]?.[0]).toMatchObject({ priority: 'critical', push: true, watchIds: ['person'] });
+  });
+
+  it('retains the first verified match when the second reconnect search fails', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-12T12:00:00Z'));
+    const gap = '2026-12-12T11:50:00Z';
+    const provider = fakeProvider();
+    const deliver = vi.fn();
+    const log = vi.fn();
+    let searches = 0;
+    const watches = ['first', 'second'].map(id => ({ id, handle: id, interest: 'Model news', enabled: true, delivery: 'push' as const }));
+    const stream = start({
+      getWatchlist: async () => ({ watches }), token: async () => 'test', log, deliver,
+      checkpoint: { read: async () => ({ lastConnectedAt: gap, gapStartedAt: gap }), write: async () => {} },
+      dailyCap: { limit: async () => 5, receivedToday: async () => 0 },
+      fetcher: async (url, init) => (url as URL).pathname.endsWith('/recent')
+        ? (++searches === 1 ? Response.json({ data: [post.data] }) : new Response(null, { status: 500 }))
+        : provider.fetcher(url, init),
+    });
+    await vi.advanceTimersByTimeAsync(11_020);
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(deliver.mock.calls[0]?.[0].watchIds).toEqual(['first']);
+    expect(stream.dailyPosts()?.received).toBe(1);
+    expect(log).toHaveBeenCalledWith('catchup_failed', expect.objectContaining({ queries: 2, matched: 1 }));
+  });
+
   it('stops catch-up at daily and per-pass caps while still recording and counting every billed post returned on the page', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     vi.setSystemTime(new Date('2026-12-12T12:00:00Z'));

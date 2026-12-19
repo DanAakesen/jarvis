@@ -3,7 +3,7 @@ import type { XWatchlist } from '@jarvis/contracts';
 import { sqlErrorFields, type SqlErrorFields } from '../database/sql-error.js';
 import { readBoundedJson } from './sources/bounded-json.js';
 import type { SourceStatus } from './types.js';
-import { isResetWatch } from './source-priority.js';
+import { isResetWatch, watchPriority } from './source-priority.js';
 import { desiredWatchRules, managedTag, matchWatchPost, type WatchNotice, type WatchRule } from './x-watch-rules.js';
 
 const streamUrl = 'https://api.x.com/2/tweets/search/stream';
@@ -433,6 +433,15 @@ function isoSeconds(at: Date): string {
 /** How a delivered post ended: stored with an alert notice, stored for billing only, or no watch to store it for. */
 type Delivery = 'eligible' | 'filtered' | 'unmatched';
 
+function noticeFor(data: StreamTweet, candidates: WatchRule[]) {
+  const reply = data.referenced_tweets?.some(ref => ref.type === 'replied_to');
+  const eligible = reply ? candidates.map(rule => ({ ...rule, criteria: rule.criteria.filter(item => item.mode !== 'person') })) : candidates;
+  const excludedRef = data.referenced_tweets?.some(ref => ref.type === 'retweeted') ?? false;
+  return excludedRef ? null : matchWatchPost({
+    id: data.id, authorId: data.author_id, text: data.text, createdAt: data.created_at,
+  }, eligible);
+}
+
 async function deliverWatchPost(
   options: Options,
   data: StreamTweet,
@@ -442,20 +451,15 @@ async function deliverWatchPost(
   signal: AbortSignal,
   shutdown: AbortSignal,
   now: () => Date,
-  countExpanded = true,
+  billedAt?: Date,
   onMatch?: () => void,
 ): Promise<Delivery> {
   const watchIds = [...new Set(candidates.flatMap(rule => rule.criteria.map(item => item.watch.id)))];
   if (!watchIds.length) return 'unmatched';
   const liveText = data.text;
   const quoted = extractQuotedPost(data.referenced_tweets, expansions);
-  const receivedAt = now();
-  const reply = data.referenced_tweets?.some(ref => ref.type === 'replied_to');
-  const eligible = reply ? candidates.map(rule => ({ ...rule, criteria: rule.criteria.filter(item => item.mode !== 'person') })) : candidates;
-  const excludedRef = data.referenced_tweets?.some(ref => ref.type === 'retweeted') ?? false;
-  const notice = excludedRef ? null : matchWatchPost({
-    id: data.id, authorId: data.author_id, text: liveText, createdAt: data.created_at,
-  }, eligible);
+  const receivedAt = billedAt ?? now();
+  const notice = noticeFor(data, candidates);
   // Finish an already received event even if watch settings change during its delivery.
   let retryMs = 1000;
   for (;;) {
@@ -477,9 +481,8 @@ async function deliverWatchPost(
   }
   // referenced_tweets.id also expands replied_to parents; bill every returned included ID, malformed entries too,
   // even though only valid quoted text goes to PI.
-  const expandedIds = countExpanded
-    ? [...new Set(expansions.billedIds.filter(id => id !== data.id))]
-    : [];
+  if (billedAt) return notice ? 'eligible' : 'filtered';
+  const expandedIds = [...new Set(expansions.billedIds.filter(id => id !== data.id))];
   if (expandedIds.length && options.recordExpandedReads) {
     await options.recordExpandedReads(expandedIds, receivedAt, shutdown).catch(() => {});
   }
@@ -529,11 +532,36 @@ async function runGapCatchup(
   let truncated = windowTruncated || rules.length > X_CATCHUP_MAX_QUERIES;
   let hitDailyCap: StreamError | undefined;
 
-  // Query both verified reset criteria before a competing topic can consume the post ID.
-  const includesReset = (rule: WatchRule) => rule.criteria.some(item => isResetWatch(item.watch));
-  const ordered = [...rules].sort((a, b) => Number(includesReset(b)) - Number(includesReset(a)));
+  // The provider searches one rule per request. A later page may supply a stronger match
+  // for the same ID. Keep at most one pass of candidates in memory and charge each page at once.
+  type Candidate = { row: StreamTweet; included: Expansions; rules: WatchRule[]; at: Date };
+  const pending = new Map<string, Candidate>();
+  async function flush(onlyResets: boolean) {
+    for (const [id, candidate] of pending) {
+      if (seenOnStream.has(id)) { pending.delete(id); continue; }
+      if (signal.aborted || shutdown.aborted || aborted) { aborted = true; break; }
+      // The verified reset is the sole authority for that alert, independent of other rules.
+      if (onlyResets && !noticeFor(candidate.row, candidate.rules)?.reset) continue;
+      seenInCatchup.add(id);
+      try {
+        const matchedRules = rules.filter(rule => candidate.rules.includes(rule));
+        await deliverWatchPost(options, candidate.row, candidate.included, matchedRules,
+          daily, signal, shutdown, now, candidate.at, () => { matched++; });
+        pending.delete(id);
+      } catch {
+        seenInCatchup.delete(id);
+        aborted = true;
+        break;
+      }
+    }
+  }
+
+  // With limited credit, search the most important rules first. Never infer unqueried matches.
+  const rank = (rule: WatchRule) => Math.max(...rule.criteria.map(({ watch }) =>
+    isResetWatch(watch) ? 3 : ['normal', 'high', 'critical'].indexOf(watchPriority(watch))));
+  const ordered = [...rules].sort((a, b) => rank(b) - rank(a));
   for (const rule of ordered.slice(0, X_CATCHUP_MAX_QUERIES)) {
-    if (signal.aborted || shutdown.aborted) { aborted = true; break; }
+    if (aborted || signal.aborted || shutdown.aborted) { aborted = true; break; }
     if (processedPosts >= X_CATCHUP_MAX_POSTS) { truncated = true; break; }
     const remaining = daily.remaining();
     if (remaining !== null && remaining <= 0) break;
@@ -591,14 +619,13 @@ async function runGapCatchup(
     if (!allPageIds.length) continue;
 
     const pageReceivedAt = now();
-    const deliveredPrimaryIds = new Set<string>();
     let known = new Set<string>();
 
     // X recent search returns newest-first; reverse to deliver chronologically.
     const chronological = [...rows].reverse();
     const candidateIds = chronological
       .map(row => row.id)
-      .filter(id => !seenOnStream.has(id) && !seenInCatchup.has(id));
+      .filter(id => !seenOnStream.has(id) && !seenInCatchup.has(id) && !pending.has(id));
 
     if (candidateIds.length && options.alreadyRead) {
       try {
@@ -609,41 +636,30 @@ async function runGapCatchup(
       }
     }
 
-    if (!aborted && !failed && candidateIds.length) {
+    if (!aborted) {
+      let left = daily.remaining() ?? X_CATCHUP_MAX_POSTS;
       for (const row of chronological) {
         if (seenOnStream.has(row.id) || seenInCatchup.has(row.id) || known.has(row.id)) continue;
-        if (signal.aborted || shutdown.aborted) { aborted = true; break; }
-        if (processedPosts >= X_CATCHUP_MAX_POSTS) { truncated = true; break; }
-        const left = daily.remaining();
-        if (left !== null && left <= 0) break;
-        seenInCatchup.add(row.id);
-        processedPosts += 1;
-        try {
-          await deliverWatchPost(options, row, included, [rule], daily, signal, shutdown, now, false, () => { matched++; });
-          deliveredPrimaryIds.add(row.id);
-        } catch (cause) {
-          if (cause instanceof StreamError && cause.state === 'daily_cap') {
-            deliveredPrimaryIds.add(row.id);
-            hitDailyCap = cause;
-            break;
-          }
-          if (cause instanceof StreamError && cause.state === 'delivery_failed') {
-            // A billing-only receipt is excluded by knownWatchPostIds. Keep live delivery eligible too.
-            seenInCatchup.delete(row.id);
-            aborted = true;
-            break;
-          }
-          if (signal.aborted || shutdown.aborted) { aborted = true; break; }
-          failed = true;
-          break;
+        const prior = pending.get(row.id);
+        if (prior) {
+          if (!prior.rules.includes(rule)) prior.rules.push(rule);
+          const quote = prior.row.referenced_tweets?.find(ref => ref.type === 'quoted')?.id;
+          if (quote && !prior.included.suspectIds.has(quote) &&
+            (included.suspectIds.has(quote) || !extractQuotedPost(prior.row.referenced_tweets, prior.included))) prior.included = included;
+          continue;
         }
+        if (failed) continue;
+        if (processedPosts >= X_CATCHUP_MAX_POSTS || !left) { truncated = true; continue; }
+        pending.set(row.id, { row, included, rules: [rule], at: pageReceivedAt });
+        processedPosts++;
+        left--;
       }
     }
 
     // X billed every post and expanded tweet returned on this page, including posts skipped by caps or aborts.
     const alreadyCountedToday = sinceUtcDay === utcDay(pageReceivedAt) ? known : undefined;
     const billedIds = allPageIds.filter(id => !alreadyCountedToday?.has(id));
-    const unrecorded = billedIds.filter(id => !deliveredPrimaryIds.has(id));
+    const unrecorded = billedIds.filter(id => !pending.has(id) && !seenInCatchup.has(id) && !seenOnStream.has(id));
     if (unrecorded.length && options.recordExpandedReads) {
       await options.recordExpandedReads(unrecorded, pageReceivedAt, shutdown).catch(() => {});
     }
@@ -656,6 +672,14 @@ async function runGapCatchup(
     }
 
     if (hitDailyCap || aborted || failed) break;
+    if (rule.criteria.some(item => isResetWatch(item.watch))) await flush(true);
+  }
+
+  // A failed later search cannot erase a successful earlier lookup. An aborted delivery
+  // remains eligible for retry, with a billing-only receipt for every unprocessed ID.
+  await flush(false);
+  for (const [id, { at }] of pending) {
+    await options.recordExpandedReads?.([id], at, shutdown).catch(() => {});
   }
 
   const counts = { queries, returned, processed: processedPosts, matched, ...(rejected ? { rejected } : {}), ...(dropped ? { dropped } : {}),
@@ -663,7 +687,7 @@ async function runGapCatchup(
   if (hitDailyCap) {
     options.log('catchup_cap', counts);
     if (truncated) options.log('catchup_truncated');
-    return { hitDailyCap };
+    return { hitDailyCap, aborted };
   }
   if (aborted) {
     options.log('catchup_aborted', counts);

@@ -186,6 +186,9 @@ export function formatWake(input: WakeInput): string {
       delete rest[EVENT_CONTENT_KEY];
       delete rest.watchRevision;
       delete rest.feedKeys;
+      delete rest.feedEvidence;
+      delete rest.feedVersions;
+      delete rest.scoreSource;
       const content = contentOf(event.detail);
       const importance = event.signals?.importance;
       const marker = importance ? ' importance=' + importance : '';
