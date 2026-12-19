@@ -93,7 +93,7 @@ const MAX_RESPONSE_BINDINGS = 1_024;
 type ActivityReason =
   | 'response_started' | 'response_completed' | 'pi_started' | 'pi_finished'
   | 'tool_started' | 'tool_settled' | 'announcement_sent' | 'output_audio'
-  | 'microphone_active' | 'speech_started' | 'speech_stopped'
+  | 'microphone_active' | 'speech_started' | 'speech_stopped' | 'typed_input'
   | 'session_ended' | 'session_failed' | 'session_reconnecting';
 
 interface InputGroup {
@@ -1612,10 +1612,52 @@ function registerVoiceRoute(
       limits.touch();
     };
 
+    // Owner input (speech or typed text) cancels the assistant's response, announcements and tool work.
+    const interruptActiveWork = (reason: 'speech_started' | 'typed_input'): void => {
+      for (const binding of responseBindings.values()) {
+        binding.cancelled = true;
+      }
+      if (activeResponseId) markResponseCancelled(activeResponseId);
+      bargeInEpoch += 1;
+      // Discard pre-barge-in unanswered turns so a late or next response cannot bind an interrupted turn.
+      while (unansweredInputQueue.length > 0 && unansweredInputQueue[0]!.createdEpoch < bargeInEpoch) {
+        const stale = unansweredInputQueue.shift()!;
+        stale.boundToResponse = true;
+      }
+      startupGreeting.cancelPendingSend();
+      clearPendingAnnouncementWait();
+      pendingAnnouncementSource = null;
+      pendingResponseCreates.length = 0;
+      pendingToolResponseCallId = null;
+      pendingToolResumeOwner = undefined;
+      pendingToolResumeEpoch = undefined;
+      const interruptedTool = activeToolBatch !== undefined || piBusy;
+      if (activeToolBatch) {
+        const batch = activeToolBatch;
+        activeToolBatch = undefined;
+        windowsControlTiming.supersedeActive();
+        piTurns.cancel();
+        settleSupersededToolBatch(batch);
+      } else if (piBusy) {
+        piTurns.cancel();
+      }
+      const interruptedOutput = activeOutput !== undefined;
+      if (activeOutput) finishOutputGroup(activeOutput, 'cancelled');
+      if (activeResponseId && responseCancelSentForId !== activeResponseId) {
+        responseCancelSentForId = activeResponseId;
+        sendUpstream({ type: 'response.cancel' });
+      }
+      if (interruptedOutput || activeResponseId || interruptedTool) {
+        publishActivity('interrupted', reason);
+      }
+    };
+
     // Typed owner text (Windows only): one accepted turn per client message ID for this connection.
     const typedTurns = new Map<string, { hash: string; messageId?: string }>();
     const TYPED_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
-    const TYPED_EVENT_KEYS = new Set(['type', 'clientMessageId', 'text', 'windowsOrigin', 'windowsTabGrant']);
+    const TYPED_EVENT_KEYS = new Set(['type', 'clientMessageId', 'text', 'windowsOrigin', 'windowsTabGrant', 'mailSelection']);
+    // True once an accepted typed turn carried the binding; the first audio then must not bind again.
+    let typedBound = false;
 
     const receiveTypedInput = (event: Record<string, unknown>): void => {
       if (voiceScope !== 'windows') {
@@ -1675,16 +1717,24 @@ function registerVoiceRoute(
         return;
       }
       if (!providerReady || !sessionId) return receipt('not_ready');
+      // Active mic speech and turns still waiting for their reply are never discarded by typed text. In-flight
+      // assistant work is cancelled first only when the owner allows interrupting; otherwise the draft is refused.
+      const assistantWork = hasInFlightAssistantWork() || pendingToolResumeOwner !== undefined;
       if (
-        activeResponseId !== undefined || activeOutput !== undefined || activeToolBatch !== undefined || piBusy ||
-        pendingAnnouncementSource !== null || pendingResponseCreates.length > 0 ||
-        pendingToolResumeOwner !== undefined || currentInput !== undefined || unansweredInputQueue.length > 0
+        currentInput !== undefined || unansweredInputQueue.length > 0 ||
+        (assistantWork && !canInterruptActiveResponse())
       ) return receipt('busy');
       if (typedTurns.size >= MAX_TRANSCRIPTS_PER_SESSION) return receipt('unavailable');
       if (event.windowsTabGrant !== undefined && (
         receivedAudio || event.windowsOrigin === undefined || windowsOrigin !== undefined
       )) {
         closeSession(1008, 'Invalid Windows tab context');
+        return;
+      }
+      // The first typed frame is the binding frame only while nothing is bound and no audio has arrived.
+      const bindingFrame = !receivedAudio && !windowsOrigin;
+      if (event.mailSelection !== undefined && (!bindingFrame || event.windowsOrigin === undefined)) {
+        closeSession(1008, 'Invalid Mail context');
         return;
       }
       if (event.windowsOrigin !== undefined && !windowsOrigin) {
@@ -1698,10 +1748,16 @@ function registerVoiceRoute(
         }
         windowsOrigin = bound;
         if (windowsOrigin.grant) windowsGrants.add(windowsOrigin.grant);
+        typedBound = true;
+        if (event.mailSelection !== undefined && !updateMail(event.mailSelection, event.windowsOrigin, false)) {
+          closeSession(1008, 'Invalid Mail context');
+          return;
+        }
         syncRealtimeSessionConfig();
       }
 
       typedTurns.set(clientMessageId, { hash });
+      if (assistantWork) interruptActiveWork('typed_input');
       startupGreeting.cancelPendingSend();
       startupGreeting.onOwnerInput();
       const group: InputGroup = {
@@ -1726,9 +1782,11 @@ function registerVoiceRoute(
       enqueueUnansweredInput(group);
       recordVoiceHistory('dan', group.id, text);
       limits.touch();
-      for (const providerEvent of buildTypedOwnerTextEvents(text)) {
-        if (!sendUpstream(providerEvent)) return;
-      }
+      const [itemCreate, responseCreate] = buildTypedOwnerTextEvents(text);
+      // The item joins the conversation now so a later spoken turn is aware of it even if the reply is superseded;
+      // the response waits for any cancelled response to finish.
+      if (!sendUpstream(itemCreate!)) return;
+      enqueueResponseCreate(() => { sendUpstream(responseCreate!); });
       log.info({ outcome: 'accepted', textLength: text.length, channel: 'voice', language }, 'voice.typed_input');
       persistOwnerGroup(group, 'typed_input').then((message) => {
         typedTurns.get(clientMessageId)!.messageId = message.id;
@@ -2353,7 +2411,11 @@ function registerVoiceRoute(
           });
           refreshActivity('microphone_active');
           if (voiceScope === 'windows' && !optedIn) {
-            sendClient({ type: 'jarvis.voice.input_text.ready', maxChars: voiceInputTextMaxChars });
+            sendClient({
+              type: 'jarvis.voice.input_text.ready',
+              maxChars: voiceInputTextMaxChars,
+              interruptResponse: canInterruptActiveResponse(),
+            });
           }
           if (sessionId && statusAnnouncer) {
             unregisterVisionVoice = visionWatch?.registerVoice(
@@ -2389,42 +2451,7 @@ function registerVoiceRoute(
       if (type === 'input_audio_buffer.speech_started') {
         const allowInterrupt = canInterruptActiveResponse();
         if (allowInterrupt) {
-          for (const binding of responseBindings.values()) {
-            binding.cancelled = true;
-          }
-          if (activeResponseId) markResponseCancelled(activeResponseId);
-          bargeInEpoch += 1;
-          // Discard pre-barge-in unanswered turns so a late or next response cannot bind an interrupted turn.
-          while (unansweredInputQueue.length > 0 && unansweredInputQueue[0]!.createdEpoch < bargeInEpoch) {
-            const stale = unansweredInputQueue.shift()!;
-            stale.boundToResponse = true;
-          }
-          startupGreeting.cancelPendingSend();
-          clearPendingAnnouncementWait();
-          pendingAnnouncementSource = null;
-          pendingResponseCreates.length = 0;
-          pendingToolResponseCallId = null;
-          pendingToolResumeOwner = undefined;
-          pendingToolResumeEpoch = undefined;
-          const interruptedTool = activeToolBatch !== undefined || piBusy;
-          if (activeToolBatch) {
-            const batch = activeToolBatch;
-            activeToolBatch = undefined;
-            windowsControlTiming.supersedeActive();
-            piTurns.cancel();
-            settleSupersededToolBatch(batch);
-          } else if (piBusy) {
-            piTurns.cancel();
-          }
-          const interruptedOutput = activeOutput !== undefined;
-          if (activeOutput) finishOutputGroup(activeOutput, 'cancelled');
-          if (activeResponseId && responseCancelSentForId !== activeResponseId) {
-            responseCancelSentForId = activeResponseId;
-            sendUpstream({ type: 'response.cancel' });
-          }
-          if (interruptedOutput || activeResponseId || interruptedTool) {
-            publishActivity('interrupted', 'speech_started');
-          }
+          interruptActiveWork('speech_started');
         } else {
           startupGreeting.cancelPendingSend();
           if (!hasInFlightAssistantWork()) {
@@ -2893,6 +2920,9 @@ function registerVoiceRoute(
           closeSession(1008, 'Invalid Windows tab context'); return;
         }
         const firstAudio = !receivedAudio;
+        if (firstAudio && typedBound && (event.windowsTabGrant !== undefined || event.mailSelection !== undefined)) {
+          closeSession(1008, 'Invalid Windows tab context'); return;
+        }
         receivedAudio = true;
         if (event.windowsOrigin !== undefined && !windowsOrigin) {
           const bound = withVoiceTab(

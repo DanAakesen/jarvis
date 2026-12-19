@@ -2077,13 +2077,14 @@ export declare const homeBriefingVoiceStatusSchema: ZodType<HomeBriefingVoiceSta
 export declare const voiceInputTextMaxChars: 4000;
 export type VoiceInputTextRejectionReason = 'invalid' | 'not_ready' | 'busy' | 'unavailable' | 'conflict';
 export declare const voiceInputTextRejectionReasons: readonly VoiceInputTextRejectionReason[];
-export interface VoiceInputTextReady { type: 'jarvis.voice.input_text.ready'; maxChars: 4000 }
+export interface VoiceInputTextReady { type: 'jarvis.voice.input_text.ready'; maxChars: 4000; interruptResponse?: boolean }
 export interface VoiceInputText {
   type: 'jarvis.voice.input_text';
   clientMessageId: string;
   text: string;
   windowsOrigin?: Record<string, unknown>;
   windowsTabGrant?: string;
+  mailSelection?: MailSelection;
 }
 export type VoiceInputTextReceipt =
   | { type: 'jarvis.voice.input_text.receipt'; clientMessageId: string; status: 'accepted'; messageId: string }

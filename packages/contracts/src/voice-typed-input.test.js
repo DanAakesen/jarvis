@@ -6,7 +6,14 @@ const clientMessageId = '8f0a8b88-4f0e-4b43-a5a1-1d7c9b6f5e10';
 
 test('Voice typed input wire examples', () => {
   contracts.voiceInputTextReadySchema.parse({ type: 'jarvis.voice.input_text.ready', maxChars: 4000 });
-  contracts.voiceInputTextSchema.parse({ type: 'jarvis.voice.input_text', clientMessageId, text: 'Hej' });
+  contracts.voiceInputTextReadySchema.parse({ type: 'jarvis.voice.input_text.ready', maxChars: 4000, interruptResponse: false });
+  contracts.voiceInputTextSchema.parse({
+    type: 'jarvis.voice.input_text', clientMessageId, text: 'Hej',
+    mailSelection: { accountId: 'a', threadId: 't', messageId: 'm', revision: 'r' },
+  });
+  assert.equal(contracts.voiceInputTextSchema.safeParse({
+    type: 'jarvis.voice.input_text', clientMessageId, text: 'Hej', timingVersion: 1,
+  }).success, false);
   contracts.voiceInputTextSchema.parse({
     type: 'jarvis.voice.input_text', clientMessageId, text: 'x'.repeat(4000),
   });
