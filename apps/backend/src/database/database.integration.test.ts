@@ -1370,6 +1370,9 @@ describe('real SQL Server migration contract', () => {
         const evidence = await evidenceService().read(signal);
         expect([...evidence.evidence!.values()]).toEqual([{ scope: 'work', subject: expect.stringMatching(/^\d+:[a-f0-9]{64}$/u) }]);
         expect(JSON.stringify(evidence.state)).not.toContain('A client invoice for May');
+        // The observation commits an outbox row even when there are no follow-up actions.
+        await expect(createProactiveEventStore(pool, evidenceOwner).reconcileSituationOutbox(at, signal))
+          .resolves.toMatchObject({ pending: false });
 
         const boundedOwner = randomUUID();
         const boundedProactive = createProactiveStore(pool, boundedOwner);
