@@ -1,3 +1,4 @@
+import { BriefingEvidence } from '../../home/briefing-evidence.js';
 import { jobQueue } from './job.js';
 import { isWatchChange, picturePath, type WatchPicture } from '../watch/picture.js';
 import { randomUUID } from 'node:crypto';
@@ -217,7 +218,7 @@ export interface BrainOptions {
   readonly actionReceipts?: PiActionReceiptStore | undefined;
   readonly decisionLog: DecisionLog;
   readonly readWakeSources?: (context: import('../../proactive/types.js').SourceContext,
-    recordPriority?: (evidence: PiProactiveEvidence) => void) => Promise<string[]>;
+    recordPriority?: (evidence: PiProactiveEvidence) => void, briefingEvidence?: BriefingEvidence) => Promise<string[]>;
   readonly readLooseEnds?: (signal: AbortSignal) => Promise<string[]>;
   readonly takeLiveSourceContext?: (events: readonly QueuedEvent[]) => string[];
   readonly isLiveSourceTextUnavailable?: (event: QueuedEvent) => boolean;
@@ -416,7 +417,7 @@ export function createBrain(options: BrainOptions) {
     return texts;
   };
   async function wakeSources(settings: Settings, current: Date, signal: AbortSignal, prepared: Prepared,
-    events: readonly QueuedEvent[], recordPriority?: (evidence: PiProactiveEvidence) => void, mailSince?: Date) {
+    events: readonly QueuedEvent[], briefingEvidence: BriefingEvidence | undefined, recordPriority?: (evidence: PiProactiveEvidence) => void, mailSince?: Date) {
     const same = events.length === prepared.ids.length && events.every(event => prepared.ids.includes(event.id));
     const told = alreadyTold(current, signal);
     const sections = [...prepared.sections, ...(same ? prepared.related : await relatedContext(events, settings, signal))];
@@ -426,7 +427,7 @@ export function createBrain(options: BrainOptions) {
     try {
       return [...sections, ...await options.readWakeSources({ settings, now: current, signal: timeout, admittedWake: true,
         ...(wakeEventTexts.length ? { wakeEventTexts } : {}),
-        ...(mailSince ? { mailSince } : {}) }, recordPriority), ...await told];
+        ...(mailSince ? { mailSince } : {}) }, recordPriority, briefingEvidence), ...await told];
     }
     catch { return [...sections, 'Additional source context unavailable for this turn.', ...await told]; }
   }
@@ -1309,10 +1310,11 @@ export function createBrain(options: BrainOptions) {
     lastWakeAt = current.getTime();
     const reservationMonth = monthKey(reservation.reservedAt);
     const priorityEvidence: PiProactiveEvidence[] = [];
-    const sections = await wakeSources(settings, current, signal, prepared, survivors, evidence => priorityEvidence.push(evidence));
+    const briefingEvidence = options.briefing ? new BriefingEvidence() : undefined;
+    const sections = await wakeSources(settings, current, signal, prepared, survivors, briefingEvidence, evidence => priorityEvidence.push(evidence));
     const reviewWatches = settings.sources.notes && reviewDue(survivors, extra);
     const outcome = await options.gateway.runBrain({
-      briefing: options.briefing, dueWatch: extra.due.length > 0,
+      briefing: options.briefing, briefingEvidence, dueWatch: extra.due.length > 0,
       changes: survivors, reviewWatches, mailContext: settings.sources.mail, startJob: jobQueue(queue, now),
       runId,
       activationType,
@@ -1445,8 +1447,9 @@ export function createBrain(options: BrainOptions) {
       ? bounded(options.readMorningProfileSeed(settings,
         AbortSignal.any([signal, AbortSignal.timeout(diagnosticReadMs)])), diagnosticReadMs).catch(() => '')
       : undefined;
+    const briefingEvidence = options.briefing ? new BriefingEvidence() : undefined;
     const [context, recentMorning, seed] = await Promise.all([
-      wakeSources(settings, current, signal, prepared, folded, undefined, await previousLookStart(current, claim.run.id)), previousCheckIns, profileSeed,
+      wakeSources(settings, current, signal, prepared, folded, briefingEvidence, undefined, await previousLookStart(current, claim.run.id)), previousCheckIns, profileSeed,
     ]);
     const morningHistory = morningCheckIn
       ? recentMorning === undefined
@@ -1455,7 +1458,7 @@ export function createBrain(options: BrainOptions) {
       : [];
     const reviewWatches = settings.sources.notes && (morningCheckIn || reviewDue(folded, extra));
     const outcome = await options.gateway.runBrain({
-      briefing: options.briefing, dueWatch: extra.due.length > 0,
+      briefing: options.briefing, briefingEvidence, dueWatch: extra.due.length > 0,
       changes: folded, reviewWatches, mailContext: settings.sources.mail, startJob: jobQueue(queue, now),
       runId: claim.run.id,
       evidence: [...activationEvidence(folded), ...(extra.evidence ?? [])],

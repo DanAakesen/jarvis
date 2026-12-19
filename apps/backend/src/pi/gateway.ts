@@ -26,6 +26,7 @@ import {
   allTurnKinds, chatTurnKinds, piTurnCostStatus, type PiProactiveEvidence, type PiSpendSummary, type PiStore, type PiStoredTurn, type PiTurnKind, type PiTurnRecord,
 } from './store.js';
 import { briefingInstruction } from './brain/wake.js';
+import { BriefingEvidence } from '../home/briefing-evidence.js';
 import { BriefingTurnError, type BriefingAssessment, type HomeBriefingService } from '../home/briefing.js';
 import type { PiBrainRun, PiRehearsalLog, PiTurnGrant, PiTurnRegistry } from './turns.js';
 import type { PiActivationService } from './activation.js';
@@ -234,6 +235,7 @@ interface PiTurnInput extends ConversationAgentInput {
 
 export interface BrainWakeInput {
   readonly briefing?: HomeBriefingService | undefined;
+  readonly briefingEvidence?: BriefingEvidence | undefined;
   readonly dueWatch?: boolean;
   readonly reviewWatches?: boolean;
   readonly mailContext?: boolean;
@@ -1928,7 +1930,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         const briefing = input.briefing;
         const readSignal = AbortSignal.any([deadline, AbortSignal.timeout(2000)]);
         const changed = !!input.changes?.length || input.dueWatch === true || input.activationSource === 'watch';
-        assessment = await untilAborted(() => briefing.prepare(activation.situation, changed, readSignal, input.body), readSignal).catch(() => {
+        const evidence = input.briefingEvidence ?? BriefingEvidence.fromText(input.body);
+        evidence.include(input.changes ?? [], input.evidence ?? []);
+        assessment = await untilAborted(() => briefing.prepare(activation.situation, changed, readSignal, evidence), readSignal).catch(() => {
           log('pi.home_briefing_unavailable', { stage: 'prepare' });
           return undefined;
         });
@@ -1977,10 +1981,11 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const verifiedCost = billed ? verifiedPiCostDkk(billed, turnSelection.underlyingModel) : 0;
     const costVerified = verifiedCost !== null;
     const costDkk = verifiedCost ?? 0;
-    if (assessment && grant && outcome === 'ok' && !signal.aborted) {
+    if (assessment && grant && outcome === 'ok') {
       const publication = assessment;
       const writeSignal = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
-      const result = await untilAborted(() => publication.publish(writeSignal), writeSignal).catch(() => 'unavailable');
+      // The deadline cancels SQL. Racing a dispatched write here could record silence before its commit.
+      const result = signal.aborted ? 'skipped' : await publication.publish(writeSignal).catch(() => 'unavailable');
       if (result === 'published') grant.actions.count += 1;
       log('pi.home_briefing', { activationId: input.runId, outcome: result });
     }

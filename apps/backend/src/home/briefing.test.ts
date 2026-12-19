@@ -2,7 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
-import { readMailSinceLook } from '../pi/brain/coming-up.js';
+import { BriefingEvidence } from './briefing-evidence.js';
+import { contentField, eventContent } from '../proactive/events/content.js';
+import { activationEvidence, formatWake } from '../pi/brain/wake.js';
+import { readComingUp, readMailSinceLook } from '../pi/brain/coming-up.js';
 import { createMailSource } from '../proactive/sources/mail.js';
 import type { GoogleApiClient } from '../google/api-client.js';
 import { createMemoryProactiveStore } from '../proactive/store.js';
@@ -127,6 +130,56 @@ it('rejects normalized wrapped mail subjects, copied spans, source identifiers a
   expect(wake.stage({ items: [draft] })).toBe(true);
 });
 
+it.each(['event', 'scheduled'] as const)('screens %s mail and preview IDs outside the compact situation', async activationType => {
+  const { situation, service, item, set, observe } = await fixture();
+  const now = new Date('2026-07-14T05:32:00Z');
+  const observedAt = now.toISOString();
+  set(observedAt);
+  await observe('');
+  await situation.observe('calendar', { source: 'calendar', state: 'ok', reason: null, observedAt,
+    facts: [{ ref: 'event:opening-42', kind: 'event', text: 'Walk at the park', label: 'Walk', observedAt }] }, signal);
+  const view = await situation.read(signal);
+  expect(view.state!.refs.map(r => r.source)).toEqual(['calendar']);
+  const draft = { ...item, refIds: [view.state!.refs[0]!.id] };
+  const id = 'abcdefghijklmnopqrstuvwxyz';
+  const threadId = '8cf3581e5d449bff';
+  const google: GoogleApiClient = {
+    async request(api, path) {
+      if (path.startsWith('/users/me/calendarList?')) return { items: [
+        { id: 'owner@example.test', primary: true, accessRole: 'owner' },
+      ] };
+      if (api === 'calendar') return { items: [{ id, summary: 'Synthetic visit',
+        start: { dateTime: '2026-07-15T10:00:00Z' }, end: { dateTime: '2026-07-15T11:00:00Z' } }] };
+      if (path.startsWith('/users/me/messages?')) return { messages: [{ id: 'mail-preview', threadId }] };
+      return { id: 'mail-preview', snippet: 'Pack boots', internalDate: String(now.getTime()),
+        payload: { headers: [{ name: 'Subject', value: 'Gate changed' }] } };
+    },
+  };
+  const events = [{ id: randomUUID(), source: 'mail', kind: 'message.new', occurredAt: now, receivedAt: now,
+    attempts: 1, summary: 'Inbox new: Notice', dedupeKey: 'gmail:fixture',
+    detail: { messageId: '01234fedcba', subject: 'Next steps', snippet: 'Call back',
+      content: eventContent(contentField('From', 'Scheduling | Clinic', 100),
+        contentField('Subject', 'Biopsy test results', 140), contentField('Snippet', 'Bring ID', 400)) } }];
+  const inventory = new BriefingEvidence().include(events, activationEvidence(events));
+  const sections = await readComingUp(google, now, signal, { mail: true, calendar: true }, undefined, inventory);
+  const rendered = [formatWake({ runId: randomUUID(), activationType, now, timeZone: 'Europe/Copenhagen', events }), ...sections].join('\n');
+  expect(rendered).toContain('calendar-event:' + id);
+  expect(rendered).toContain('Pack boots');
+  expect(rendered).toContain('Subject: Biopsy test results | Snippet: Bring ID');
+  expect(JSON.stringify(inventory)).toBe('{}');
+  for (const source of [inventory, rendered]) {
+    const wake = (await service.prepare(view, false, signal, source))!;
+    for (const value of ['calendar-event:' + id, id.toUpperCase(), threadId, 'Gate changed', 'Pack boots',
+      'Biopsy test results', 'BRING ID', 'Next steps', 'Call back', '01234fedcba']) {
+      expect(wake.stage({ items: [{ ...draft, body: 'See ' + value + ' before your walk.' }] }), value).toBe(false);
+    }
+    expect(wake.stage({ items: [{ ...draft, headline: 'Test results', highlights: ['results'] }] })).toBe(false);
+    expect(wake.stage({ items: [draft] })).toBe(true);
+    if (source === rendered) expect(await wake.publish(signal)).toBe('published');
+  }
+  expect((await service.read(signal)).items[0]?.body).toBe(item.body);
+});
+
 it.each(['scheduled', 'calendar', 'mixed', 'mail'])('protects structured mail even with delimiters and %s evidence', async mode => {
   const { situation, service, item, proactive, set, observe } = await fixture();
   const now = new Date('2026-07-14T05:32:00Z');
@@ -157,7 +210,12 @@ it.each(['scheduled', 'calendar', 'mixed', 'mail'])('protects structured mail ev
   expect(!!mail).toBe(mode !== 'scheduled');
   const refIds = mode === 'mixed' ? [event.id, mail!.id] : mode === 'mail' ? [mail!.id] : [event.id];
   const draft = { ...item, refIds };
-  const data = mode === 'scheduled' ? await readMailSinceLook(google, now, signal) : '';
+  const inventory = new BriefingEvidence();
+  const data = mode === 'scheduled' ? await readMailSinceLook(google, now, signal, inventory) : '';
+  if (mode === 'scheduled') {
+    expect(inventory.matches('Trail', 'Medical appointment')).toBe(true);
+    expect(inventory.matches('Trail', 'A different appointment')).toBe(false);
+  }
   const safe = 'The trail stretches north from the park this Thursday.';
   const wake = (await service.prepare(view, false, signal, data + '\nCalendar for Thursday: ' + safe))!;
   for (const body of [subject, 'See | ' + subject + ' | Confirm?', 'Try YOUR medical appointment is on Thursday again.']) {

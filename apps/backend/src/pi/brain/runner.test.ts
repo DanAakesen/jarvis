@@ -56,6 +56,7 @@ function setup(options: {
   /** Spend recorded at the start, so a small cap leaves today's allowance for background wakes already spent. */
   spentTodayDkk?: number;
   logger?: BrainOptions['logger'];
+  briefing?: BrainOptions['briefing'];
   readWakeSources?: BrainOptions['readWakeSources'];
   readLooseEnds?: BrainOptions['readLooseEnds'];
   takeLiveSourceContext?: BrainOptions['takeLiveSourceContext'];
@@ -103,7 +104,7 @@ function setup(options: {
   const brain = createBrain({
     queue, gateway, proactive, piStore, comms, actionReceipts: options.receipts,
     decisionLog: createDecisionLog({ area: createPiArea({ vault }) }), owner, timeZone: 'Europe/Copenhagen', now,
-    afterScheduledWake: options.afterScheduledWake,
+    afterScheduledWake: options.afterScheduledWake, briefing: options.briefing,
     ...(options.extras ? { extras: options.extras } : {}),
     ...(options.readSnoozedIdentities ? { readSnoozedIdentities: options.readSnoozedIdentities } : {}),
     ...(options.priority ? { priority: options.priority } : options.scorer ? {
@@ -2337,9 +2338,11 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     });
 
     it('folds background events that wait into a scheduled run, owner events first', async () => {
-      const t = setup({ start: '2026-11-16T16:50:00Z' });
+      const t = setup({ start: '2026-11-16T16:50:00Z', briefing: {} as BrainOptions['briefing'] });
+      const run = vi.spyOn(t.gateway, 'runBrain');
       for (let n = 0; n < 35; n += 1) await t.enqueue(noise(n, t.now()));
-      await t.enqueue(mail(1, t.now()));
+      const content = 'From: Clinic | Subject: Biopsy test results | Snippet: Bring ID';
+      await t.enqueue({ ...mail(1, t.now()), detail: { content } });
       t.advance(10 * 60_000);
       const evening = await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: t.now() });
       await t.brain.runScheduled(evening!, signal());
@@ -2348,6 +2351,9 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       expect(eventLines(body)).toHaveLength(MAX_WAKE_EVENTS);
       expect(body).toContain('mail:message.new');
       expect(body.match(/github:push/gu)).toHaveLength(MAX_WAKE_EVENTS - 1);
+      expect(run.mock.calls[0]![0]).toMatchObject({
+        briefingEvidence: expect.anything(), changes: expect.arrayContaining([expect.objectContaining({ detail: { content } })]),
+      });
     });
   });
 
@@ -2939,13 +2945,14 @@ describe('seeing the brain: what it logs and reports about itself', () => {
         };
       },
     };
-    const t = setup({ readWakeSources: async (context, record) => {
-      const sections = await readWakeSources([], context, undefined, record, google);
+    const t = setup({ briefing: {} as BrainOptions['briefing'], readWakeSources: async (context, record, evidence) => {
+      const sections = await readWakeSources([], context, undefined, record, google, undefined, evidence);
       expect(sections[0]).toContain('Invented stay');
       expect(sections[0]).toContain('calendar-event:pc_');
       return sections;
     } });
     await t.ready;
+    const runBrain = vi.spyOn(t.gateway, 'runBrain');
     await t.piStore.recordMessage({ ownerObjectId: owner, runId: 'earlier', sessionId: 's', messageId: '1', textHash: 'h', text: 'Invented earlier message' }, t.now(), signal());
     await t.enqueue({ source: 'calendar', kind: 'calendar.clash', dedupeKey: 'calendar:1', summary: 'A clash', occurredAt: t.now() });
     expect((await t.tick()).outcome).toBe('done');
@@ -2954,6 +2961,12 @@ describe('seeing the brain: what it logs and reports about itself', () => {
     t.advance(60 * 60_000);
     await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'manual', slot: null, now: t.now() }))!, signal());
     expect(lists).toBe(3);
+    expect(runBrain).toHaveBeenCalledTimes(3);
+    for (const [wake] of runBrain.mock.calls) {
+      expect(wake.briefingEvidence?.matches('Trip', 'Booking confirmed today')).toBe(true);
+      expect(wake.briefingEvidence?.matches('Trip', 'Invented booking for the next day')).toBe(true);
+      expect(wake.briefingEvidence?.matches('Trip', 'Check your route before leaving.')).toBe(false);
+    }
     expect(t.gateway.wakes.map(({ body }) => /Activation: type=(\w+) source=(\w+)/u.exec(body)?.slice(1).join(' ')))
       .toEqual(['event calendar', 'scheduled timer', 'scheduled manual']);
     for (const { body } of t.gateway.wakes) {

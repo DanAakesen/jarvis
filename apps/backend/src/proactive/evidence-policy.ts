@@ -14,9 +14,9 @@ const fingerprint = (text: string) => createHash('sha256').update(text).digest('
 
 // Every normalized 24-character quotation contains at least one of these 20-character spans.
 // Retain at most 57 fingerprints from the bounded provider subject, never a second copy of its text.
-export function subjectFingerprint(value: string) {
+export function subjectFingerprint(value: string, minimum = 12) {
   const subject = normalizeEvidence(value).slice(0, 300);
-  if (subject.length < 12) return '';
+  if (subject.length < minimum) return '';
   const width = Math.min(20, subject.length);
   const spans: string[] = [];
   for (let i = 0; i + width <= subject.length; i += 5) spans.push(fingerprint(subject.slice(i, i + width)));
@@ -38,7 +38,7 @@ export function copiesSubject(normalized: string, evidence: Iterable<EvidencePol
     if (!subject) continue;
     const [size, hashes] = subject.split(':');
     const width = Number(size);
-    if (!hashes || !Number.isInteger(width) || width < 12 || width > 20) continue;
+    if (!hashes || !Number.isInteger(width) || width < 6 || width > 20) continue;
     const spans = byWidth.get(width) ?? new Set<string>();
     for (const hash of hashes.split(',')) spans.add(hash);
     byWidth.set(width, spans);

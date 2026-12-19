@@ -2,19 +2,29 @@ import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
 import type { BriefingStore } from '../home/briefing.js';
 
+// Cancel pool acquisition and active requests, but await driver settlement. An abort can race an autocommit.
+async function query<T>(request: sql.Request, statement: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const cancel = () => request.cancel();
+  signal?.addEventListener('abort', cancel, { once: true });
+  try { return await request.query<T>(statement); }
+  finally { signal?.removeEventListener('abort', cancel); }
+}
+
 /** One bounded document per owner. A competing writer must re-read feedback and the assessment generation. */
 export function sqlBriefingStore(pool: sql.ConnectionPool, owner: string): BriefingStore {
   const request = (read = false) => (read ? databaseReadRequest(pool) : pool.request()).input('owner', sql.UniqueIdentifier, owner);
   return {
-    async read() {
-      const row = (await request(true).query<{ revision: string; state_json: string }>(
-        'SELECT revision, state_json FROM dbo.home_briefing WHERE owner_object_id = @owner',
+    async read(signal) {
+      const row = (await query<{ revision: string; state_json: string }>(request(true),
+        'SELECT revision, state_json FROM dbo.home_briefing WITH (READCOMMITTEDLOCK) WHERE owner_object_id = @owner', signal,
       )).recordset[0];
       return row ? { revision: row.revision, state: JSON.parse(row.state_json) } : null;
     },
-    async save(expected, state) {
-      const result = await request().input('expected', sql.UniqueIdentifier, expected)
-        .input('state', sql.NVarChar(sql.MAX), JSON.stringify(state)).query(`
+    async save(expected, state, signal) {
+      const write = request().input('expected', sql.UniqueIdentifier, expected)
+        .input('state', sql.NVarChar(sql.MAX), JSON.stringify(state));
+      const result = await query(write, `
           IF @expected IS NULL
             INSERT INTO dbo.home_briefing(owner_object_id, revision, state_json)
               SELECT @owner, NEWID(), @state
@@ -22,7 +32,7 @@ export function sqlBriefingStore(pool: sql.ConnectionPool, owner: string): Brief
           ELSE
             UPDATE dbo.home_briefing SET revision = NEWID(), state_json = @state
               WHERE owner_object_id = @owner AND revision = @expected;
-        `);
+        `, signal);
       return result.rowsAffected[0] === 1;
     },
   };

@@ -4,6 +4,7 @@ import {
   homeBriefingItemSchema, homeBriefingSchema, type HomeBriefing, type HomeBriefingConflict,
   type HomeBriefingFeedback, type HomeBriefingItem, type HomeBriefingRef, type HomeBriefingRefresh,
 } from '@jarvis/contracts';
+import { BriefingEvidence, containsIdentifier } from './briefing-evidence.js';
 import { hasCredentialMarker } from '../core/memory-policy.js';
 import type { PiSituationService, PiSituationView } from '../pi/situation.js';
 import { copiesSubject, normalizeEvidence } from '../proactive/evidence-policy.js';
@@ -32,8 +33,8 @@ type Document = {
   dismissed: { copy: string; evidence: string }[];
 };
 export interface BriefingStore {
-  read(): Promise<{ revision: string; state: Document } | null>;
-  save(expected: string | null, state: Document): Promise<boolean>;
+  read(signal?: AbortSignal): Promise<{ revision: string; state: Document } | null>;
+  save(expected: string | null, state: Document, signal?: AbortSignal): Promise<boolean>;
 }
 export type BriefingAssessment = {
   prompt: string;
@@ -75,39 +76,6 @@ function overlapsMail(copy: string, source: string) {
     if (source.includes(copy.slice(i, i + 24))) return true;
   }
   return false;
-}
-
-function containsIdentifier(text: string, normalized: string, id: string) {
-  const token = normalizeEvidence(id);
-  if (!token) return false;
-  if ((' ' + normalized + ' ').includes(' ' + token + ' ')) return true;
-  // Provider identifiers can be quoted without their namespace, including mixed-case Gmail IDs.
-  const opaque = id.slice(id.lastIndexOf(':') + 1);
-  return opaque.length >= 8 && (/^gmail-(?:message|thread):/iu.test(id) || /\d/u.test(opaque)) &&
-    text.toLowerCase().includes(opaque.toLowerCase());
-}
-
-// Scheduled mail and coming-up previews are JSON even when no mail receipt fits the compact situation.
-// Match the quoted fields independently of surrounding punctuation, adjacent records and unrelated wake instructions.
-function wakeCorrespondence(wake: string) {
-  const passages: string[] = [];
-  const identifiers: string[] = [];
-  for (const line of wake.split('\n')) {
-    if (/^(?:Mail:|Subject:|From |Inbox )| \| mail:/iu.test(line)) passages.push(normalizeEvidence(line));
-    for (const match of line.matchAll(/"(subject|snippet|messageId|threadId)"\s*:\s*("(?:[^"\\]|\\.)*")/gu)) {
-      let value: string;
-      try { value = JSON.parse(match[2]!) as string; } catch { continue; }
-      if (match[1] === 'subject' || match[1] === 'snippet') passages.push(normalizeEvidence(value));
-      else identifiers.push(value);
-    }
-  }
-  return (headline: string, body: string) => {
-    const text = headline + ' ' + body;
-    const copy = normalizeEvidence(text);
-    return identifiers.some(id => containsIdentifier(text, copy, id)) ||
-      [normalizeEvidence(headline), normalizeEvidence(body), copy].some(part =>
-        passages.some(passage => overlapsMail(part, passage)));
-  };
 }
 
 function material(state: NonNullable<PiSituationView['state']>, id: string, hash: string) {
@@ -165,12 +133,24 @@ function stampsFor(view: PiSituationView, settings: ProactiveSettings, entry: Om
   return stamps;
 }
 
+// A read may safely be abandoned. A dispatched write must settle before the wake records its outcome.
+async function boundedRead<T>(signal: AbortSignal, read: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  let stop!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    stop = () => reject(signal.reason);
+    signal.addEventListener('abort', stop, { once: true });
+  });
+  try { return await Promise.race([read(), aborted]); }
+  finally { signal.removeEventListener('abort', stop); }
+}
+
 export function createHomeBriefing(options: Options) {
   const { store, now } = options;
   async function snapshot(signal: AbortSignal, activation?: PiSituationView) {
     const settings = await options.settings(signal);
     if (!settings || settings.paused || !Object.values(settings.sources).some(Boolean)) return;
-    const [row, view] = await Promise.all([store.read(), activation ?? options.situation.read(signal)]);
+    const [row, view] = await Promise.all([store.read(signal), activation ?? options.situation.read(signal)]);
     signal.throwIfAborted();
     const state: Document = row?.state ?? { generatedAt: null, pending: false, requestedAt: 0, entries: [], dismissed: [] };
     const at = now().getTime();
@@ -185,7 +165,7 @@ export function createHomeBriefing(options: Options) {
     });
     return { current, state, entries, settings, valid, save: (next: Document) => {
       signal.throwIfAborted();
-      return store.save(row?.revision ?? null, next);
+      return store.save(row?.revision ?? null, next, signal);
     } };
   }
   async function read(signal: AbortSignal) {
@@ -230,7 +210,7 @@ export function createHomeBriefing(options: Options) {
     }
     throw new Error('briefing_contention');
   }
-  async function prepare(view: PiSituationView, changed: boolean, signal: AbortSignal, wakeText = ''): Promise<BriefingAssessment | undefined> {
+  async function prepare(view: PiSituationView, changed: boolean, signal: AbortSignal, wake: string | BriefingEvidence = ''): Promise<BriefingAssessment | undefined> {
     const snap = await snapshot(signal, view);
     if (!snap) return;
     const { state, settings } = snap;
@@ -242,7 +222,8 @@ export function createHomeBriefing(options: Options) {
     const preference = await options.preference();
     signal.throwIfAborted();
     const prior = snap.entries.map(({ item, refIds }) => [refIds[0], item.headline, item.feedback]);
-    const copiesWakeMail = wakeCorrespondence(wakeText);
+    const evidence = typeof wake === 'string' ? BriefingEvidence.fromText(wake) : wake;
+    const assessmentId = randomUUID();
     let staged: Entry[] | undefined;
     return {
       prompt: JSON.stringify({ style: hasCredentialMarker(preference) ? '' : preference.slice(0, 300), prior }),
@@ -254,7 +235,7 @@ export function createHomeBriefing(options: Options) {
           const item = homeBriefingItemSchema.safeParse({ ...copy, id: randomUUID(), revision: randomUUID(), feedback: null });
           if (!item.success) return false;
           // Catch pasted correspondence in the supplied wake without reading or retaining another copy of a mailbox.
-          if (copiesWakeMail(copy.headline, copy.body)) return false;
+          if (evidence.matches(copy.headline, copy.body)) return false;
           const data = { item: item.data, refIds, category, scope };
           const stamps = stampsFor(view, settings, data, at.getTime());
           if (!stamps || suppressed(state, { ...data, stamps }) ||
@@ -267,7 +248,12 @@ export function createHomeBriefing(options: Options) {
       async publish(publicationSignal) {
         if (!staged) return 'skipped';
         for (let attempt = 0; attempt < 4; attempt++) {
-          const latest = await snapshot(publicationSignal);
+          if (publicationSignal.aborted) return 'skipped';
+          const latest = await boundedRead(publicationSignal, () => snapshot(publicationSignal)).catch(error => {
+            if (publicationSignal.aborted) return null;
+            throw error;
+          });
+          if (publicationSignal.aborted) return 'skipped';
           if (!latest || latest.state.assessmentId !== state.assessmentId || !staged.every(latest.valid)) return 'superseded';
           const entries = staged.map(entry => {
             const prior = latest.entries.find(e => identity(e) === identity(entry));
@@ -277,8 +263,17 @@ export function createHomeBriefing(options: Options) {
             return { ...entry, item: { ...entry.item, id: prior.item.id, feedback: prior.item.feedback,
               revision: same ? prior.item.revision : entry.item.revision } };
           });
-          if (await latest.save({ ...latest.state, entries, assessmentId: randomUUID(), generatedAt: now().toISOString(),
-            pending: latest.state.pending && latest.state.requestedAt !== state.requestedAt })) return 'published';
+          try {
+            if (await latest.save({ ...latest.state, entries, assessmentId, generatedAt: now().toISOString(),
+              pending: latest.state.pending && latest.state.requestedAt !== state.requestedAt })) return 'published';
+          } catch (error) {
+            // Cancellation or a lost acknowledgement may race a committed CAS. Never retry an ambiguous write.
+            const check = AbortSignal.timeout(3000);
+            const observed = await boundedRead(check, () => store.read(check));
+            if (observed?.state.assessmentId === assessmentId) return 'published';
+            if (observed?.state.assessmentId !== state.assessmentId) return 'superseded';
+            throw error;
+          }
         }
         throw new Error('briefing_contention');
       },

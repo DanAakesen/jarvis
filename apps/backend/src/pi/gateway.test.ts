@@ -255,7 +255,7 @@ describe('Home selection isolation', () => {
     const prepare = vi.fn(async () => undefined);
     const briefing = { prepare } as unknown as HomeBriefingService;
     await gateway.runBrain({ runId: 'scheduled', body: 'Fixture', activationSource: 'timer', dueWatch: true, changes: [], briefing }, signal);
-    expect(prepare).toHaveBeenCalledWith(expect.anything(), true, expect.anything(), 'Fixture');
+    expect(prepare).toHaveBeenCalledWith(expect.anything(), true, expect.anything(), expect.anything());
   });
 });
 
