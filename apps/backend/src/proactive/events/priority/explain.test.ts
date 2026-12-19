@@ -44,12 +44,17 @@ describe('explaining a decision', () => {
     const first = await queue.enqueue(news('first', true), NOW);
     const calendar = await queue.enqueue({ ...news('calendar'), source: 'calendar', kind: 'event.created', occurredAt: hoursBefore(30) }, NOW);
     await queue.settle([{ id: calendar.id, outcome: 'stale', reopenable: true }], NOW);
+    // Closed under the earlier 24-hour rule: today's 48-hour window must not be claimed as exceeded.
+    const historical = await queue.enqueue({ ...news('historical'), occurredAt: hoursBefore(30) }, NOW);
+    await queue.settle([{ id: historical.id, outcome: 'stale', reopenable: true }], NOW);
 
     const entries = await explain({ limit: 10 });
     const byId = (id: string) => entries.find(entry => entry.id === id);
     expect(byId(late.id)).toMatchObject({ state: 'closed_other' });
     expect(byId(late.id)!.why).toContain('found 52 hours after it happened, past its 48-hour window');
     expect(byId(calendar.id)!.why).toContain('found 30 hours after it happened, past its 24-hour window');
+    expect(byId(historical.id)!.why).toContain('found 30 hours after it happened and was closed as too old when it was found');
+    expect(byId(historical.id)!.why).not.toContain('48-hour');
     expect(byId(first.id)).toMatchObject({ state: 'closed_other', outcome: 'baseline' });
     expect(byId(first.id)!.why).toBe('It was already there when its source was first read, so it was recorded without a review.');
   });

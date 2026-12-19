@@ -208,7 +208,8 @@ export interface QueuedEvent {
 }
 
 export interface ProactiveEventSink {
-  enqueue(event: ProactiveEventInput): Promise<void>;
+  /** A sink that can tell reports what the queue did; one that cannot returns nothing, and callers must not rely on it. */
+  enqueue(event: ProactiveEventInput): Promise<void | { inserted: boolean; updated?: boolean }>;
 }
 
 export const outreachCategories = [

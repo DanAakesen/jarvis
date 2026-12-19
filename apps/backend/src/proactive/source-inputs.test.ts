@@ -1,4 +1,4 @@
-import { expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { defaultTiboResetWatch, type PrioritizedXWatch } from '@jarvis/contracts';
 import { createXPostStore } from '../database/x-post-store.js';
 import { newsDetail, newsEvidence } from './events/news-evidence.js';
@@ -335,7 +335,7 @@ it('uses article identity across polls and restores priority when another publis
 function newsPollSetup(feedUrls: string[], articlesFor: (url: URL) => Array<{ id: string; at: Date }>) {
   const store = createMemoryProactiveStore();
   const queue = memoryQueue();
-  const sink = { enqueue: async (event: ProactiveEventInput) => { await queue.enqueue(event, now); } };
+  const sink = { enqueue: async (event: ProactiveEventInput) => queue.enqueue(event, now) };
   const source = createNewsSource({ fetchFeed: async url => '<rss><channel>' + articlesFor(url).map(({ id, at }) =>
     '<item><title>Story ' + id + '</title><guid>' + id + '</guid><link>https://publisher.test/' + id + '</link><pubDate>' +
     at.toUTCString() + '</pubDate></item>').join('') + '</channel></rss>' });
@@ -414,38 +414,82 @@ it('feeds at most twelve unseen articles per poll, newest first, and the rest on
   expect(Math.max(...hours)).toBeLessThanOrEqual(4);
 });
 
-it('keeps one announcement from X and from RSS as two separately screened rows, each deduplicated only within its own source', async () => {
-  const store = createMemoryProactiveStore();
+it('does not let already queued stories use up the per-poll cap after a restart', async () => {
+  const feeds = ['a', 'b', 'c'].map(name => 'https://example.test/' + name);
+  const t = newsPollSetup(feeds, url => Array.from({ length: 8 }, (_, index) => ({ id: url.pathname.slice(1) + index, at: hoursBefore(1 + index) })));
+  await t.ready;
+  await t.make().poll();
+  expect(await t.queue.peekDue(now, 100)).toHaveLength(12);
+  // The restarted poller has no memory of them: the newest twelve are offered again and refused as duplicates.
+  await t.make().poll();
+  expect(await t.queue.peekDue(now, 100)).toHaveLength(24);
+});
+
+describe('the same announcement on X and in an RSS feed', () => {
   const watch = { ...expanded, id: 'person', interest: 'Product announcements', priority: 'high' as const, delivery: 'push' as const };
-  const feeds = ['a', 'b'].map(name => ({ url: 'https://example.test/' + name, priority: 'normal' as const }));
-  await store.settings.patch({ sources: { x: true, news: true }, newsFeedItems: feeds });
-  const queue = memoryQueue();
-  const sink = { enqueue: async (event: ProactiveEventInput) => { await queue.enqueue(event, now); } };
   const headline = 'Widget 1.2 is available today';
-  const deliver = createXWatchDelivery({ create: vi.fn() }, undefined, vi.fn(), sink, async () => ({ watches: [watch] }));
-  const notice = match([watch], { ...post, text: headline })!;
-  await deliver(notice, signal);
-  await deliver(notice, signal);
-  const source = createNewsSource({ fetchFeed: async () => '<rss><channel><item><title>' + headline + '</title><link>https://publisher.test/widget</link><pubDate>' +
-    hoursBefore(2).toUTCString() + '</pubDate></item></channel></rss>' });
-  const poller = createSourceChangePoller({ sources: [source], settings: () => store.settings.read(), queue, sink, now: () => now,
-    observe: async () => ({ changed: true, baseline: false, admissible: true }) });
-  await poller.poll();
-  await poller.poll();
+  // Delivers the X post (twice, as a retry would) and polls the same announcement from two feeds twice, then screens both.
+  async function announce(options: { liveText: boolean; text?: string; delivered?: PrioritizedXWatch }) {
+    const store = createMemoryProactiveStore();
+    const feeds = ['a', 'b'].map(name => ({ url: 'https://example.test/' + name, priority: 'normal' as const }));
+    await store.settings.patch({ sources: { x: true, news: true }, newsFeedItems: feeds });
+    const queue = memoryQueue();
+    const sink = { enqueue: async (event: ProactiveEventInput) => { await queue.enqueue(event, now); } };
+    const live = createLiveXContext(() => now.getTime());
+    if (options.liveText) live.offer(post.id, headline);
+    const watches = { watches: [options.delivered ?? watch] };
+    const deliver = createXWatchDelivery(createInboxStore({ vault: memoryVault() }), undefined, vi.fn(), sink, async () => watches);
+    const notice = match([options.delivered ?? watch], { ...post, text: options.text ?? headline })!;
+    await deliver(notice, signal);
+    await deliver(notice, signal);
+    const source = createNewsSource({ fetchFeed: async () => '<rss><channel><item><title>' + headline + '</title><link>https://publisher.test/widget</link><pubDate>' +
+      hoursBefore(2).toUTCString() + '</pubDate></item></channel></rss>' });
+    const poller = createSourceChangePoller({ sources: [source], settings: () => store.settings.read(), queue, sink, now: () => now,
+      observe: async () => ({ changed: true, baseline: false, admissible: true }) });
+    await poller.poll();
+    await poller.poll();
+    const pending = await queue.peekDue(now, 10);
+    const scorer = createFakeScorer({ answer: ({ inputs }) => ({
+      scores: inputs.map(({ ref, importance }) => ({ ref, score: importance === 'high' ? 90 : 60, reasons: ['policy_match'] })),
+    }) });
+    const result = await createPriorityService({ queue, scorer, policies: store.priorities, spend: store.spend,
+      sourceInputs: createSourceInputs(() => store.settings.read(), async () => watches, live.scoringText) })
+      .screen({ now, signal, limit: 10, budgetDkk: 100, turnsAvailable: async () => true });
+    live.clear();
+    return { pending, scorer, ordered: result.ordered, explain: await queue.explain({ limit: 20 }) };
+  }
 
-  const pending = await queue.peekDue(now, 10);
-  expect(pending.map(event => event.source).sort()).toEqual(['news', 'x']);
-  expect(pending.find(event => event.source === 'news')?.detail.feedKeys).toHaveLength(2);
-  expect(pending.every(event => !event.collapsedCount)).toBe(true);
+  it('is two rows, each deduplicated only within its own source, and both are scored and ordered together when the X text is held', async () => {
+    const { pending, scorer, ordered } = await announce({ liveText: true });
+    expect(pending.map(event => event.source).sort()).toEqual(['news', 'x']);
+    expect(pending.find(event => event.source === 'news')?.detail.feedKeys).toHaveLength(2);
+    expect(pending.every(event => !event.collapsedCount)).toBe(true);
+    expect(scorer.calls).toHaveLength(1);
+    const inputs = scorer.calls[0]!.inputs;
+    expect(inputs.map(input => input.importance).sort()).toEqual(['high', 'normal']);
+    expect(inputs.every(input => input.content?.includes(headline))).toBe(true);
+    expect(ordered.map(event => event.source)).toEqual(['x', 'news']);
+    expect(ordered.map(event => event.priority?.score)).toEqual([90, 60]);
+    expect(JSON.stringify(ordered.find(event => event.source === 'x'))).not.toContain(headline);
+  });
 
-  const scorer = createFakeScorer({ answer: ({ inputs }) => ({ scores: inputs.map(({ ref }) => ({ ref, score: 85, reasons: ['policy_match'] })) }) });
-  const { ordered } = await createPriorityService({ queue, scorer, policies: store.priorities, spend: store.spend,
-    sourceInputs: createSourceInputs(() => store.settings.read(), async () => ({ watches: [watch] }), () => undefined) })
-    .screen({ now, signal, limit: 10, budgetDkk: 100, turnsAvailable: async () => true });
-  // A watched X post above normal importance is protected: it wakes PI without a score, so the screen never compares it with the article.
-  expect(scorer.calls[0]?.inputs).toHaveLength(1);
-  expect(ordered.map(event => event.source)).toEqual(['news']);
-  expect(ordered[0]?.signals?.importance).toBe('normal');
+  it('screens only the article when the X text is no longer held, and records the post as unread without guessing from its URL', async () => {
+    const { scorer, ordered, explain } = await announce({ liveText: false });
+    expect(scorer.calls[0]?.inputs).toHaveLength(1);
+    expect(ordered.map(event => event.source)).toEqual(['news']);
+    expect(explain.find(row => row.source === 'x')?.outcome).toBe('unread:text_unavailable');
+    expect(explain.find(row => row.source === 'news')?.outcome).toBeNull();
+  });
+
+  it.each([
+    ['push', 'x:chat_saved'],
+    ['inbox', 'x:inbox_only'],
+  ] as const)('keeps a verified reset echo (%s) as a receipt that never competes with the article', async (delivery, outcome) => {
+    const { scorer, ordered, explain } = await announce({ liveText: false, text: post.text, delivered: { ...expanded, delivery } });
+    expect(ordered.map(event => event.source)).toEqual(['news']);
+    expect(explain.find(row => row.source === 'x')?.outcome).toBe(outcome);
+    expect(scorer.calls[0]?.inputs.some(input => input.importance === 'critical')).toBe(true);
+  });
 });
 
 it('fits ten escaped excerpts and the score marker within a queue row, with verifiable attribution', () => {

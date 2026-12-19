@@ -116,14 +116,19 @@ function sentence(
   }
 }
 
-/** A stale event was found after its age window closed; the age is measured from when it happened to when it was found. */
+/**
+ * A stale event was found after its age window closed; the age is measured from when it happened to when it was found.
+ * The window named here is today's, so it is only claimed when the age exceeds it: a row closed under an earlier,
+ * shorter rule (news at 30 hours, before the 48-hour window) says what was recorded and nothing more.
+ */
 function staleSentence(record: EventPriorityRecord): string {
   const windowHours = Math.round(eventMaxAgeMs(record) / HOUR_MS);
-  const ageHours = record.occurredAt
-    ? Math.round((record.receivedAt.getTime() - record.occurredAt.getTime()) / HOUR_MS) : undefined;
-  return ageHours === undefined
-    ? `It was found after its ${windowHours}-hour window, so it was not reviewed.`
-    : `It was found ${ageHours} hours after it happened, past its ${windowHours}-hour window, so it was not reviewed.`;
+  if (!record.occurredAt) return `It was found after its ${windowHours}-hour window, so it was not reviewed.`;
+  const ageMs = record.receivedAt.getTime() - record.occurredAt.getTime();
+  const ageHours = Math.round(ageMs / HOUR_MS);
+  return ageMs > windowHours * HOUR_MS
+    ? `It was found ${ageHours} hours after it happened, past its ${windowHours}-hour window, so it was not reviewed.`
+    : `It was found ${ageHours} hours after it happened and was closed as too old when it was found, so it was not reviewed.`;
 }
 
 async function readCurrent(policies: Pick<PriorityPolicyStore, 'current'>): Promise<PriorityPolicy | undefined> {

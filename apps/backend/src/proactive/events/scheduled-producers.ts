@@ -154,7 +154,10 @@ export function createSourceChangePoller(options: {
 
   // New articles from the last 48 hours go to PI, newest first and a few per poll, on the first read of a feed, after a gap
   // and after a restart alike. The queue's identity and material check keeps a story that was already queued or reviewed from
-  // coming back, so a restart replays nothing. An article that is left over waits for the next poll while it is in the window.
+  // coming back, so a restart replays nothing. After a restart `newsVersions` is empty, so the newest stories are offered to the
+  // queue again; the sink reports a duplicate as not inserted, and only a story the queue took counts toward the cap, so
+  // those do not hold back older ones. A sink that reports nothing counts every offer. An article that is left over waits for
+  // the next poll while it is in the window.
   const newsVersions = new Map<string, string>();
   async function collectNews(batch: NonNullable<SourceResult['newsBatch']>, now: Date) {
     const oldest = now.getTime() - NEWS_EVENT_MAX_AGE_MS;
@@ -168,13 +171,13 @@ export function createSourceChangePoller(options: {
       const version = [...detail.feedVersions].sort().join(',');
       if (newsVersions.get(dedupeKey) === version) continue;
       if (queued >= MAX_NEWS_PER_POLL) break;
-      await options.sink.enqueue({
+      const result = await options.sink.enqueue({
         source: 'news', kind: 'observation.changed', dedupeKey, material: article.key,
         summary: 'News article', occurredAt: article.publishedAt,
         signals: { importance: article.priority },
         detail,
       });
-      queued += 1;
+      if (!result || result.inserted || result.updated) queued += 1;
       newsVersions.set(dedupeKey, version);
       if (newsVersions.size > MAX_SEEN) newsVersions.delete(newsVersions.keys().next().value!);
     }
