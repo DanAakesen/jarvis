@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-19 · Retain Azure Usage through backend replacement ([#2631](https://github.com/DanAakesen/jarvis/pull/2631))
+
+Migration 0150 keeps successful Azure readings, access denials and quota waits in SQL by owner and scope. Coordinate refreshes across replicas. Keep the original reading time, separate subscription and resource group totals, and preserve independently authorized Consumption data. An empty daily response cannot establish zero spend or support a forecast.
+
+Enforce a denial locally and retry a failed SQL write once with its original timestamp so newer authorization still wins. Subsequent access checks can retry persistence. If the process disappears before SQL accepts any write, the denial can be lost. Offline tests covered throttling, replacement, denial and renewed access.
+
 ### 2026-12-19 · Build the Windows Home briefing during existing PI wakes ([#2629](https://github.com/DanAakesen/jarvis/pull/2629))
 
 PI can publish up to seven useful items during an eligible wake. Morning, midday and afternoon opportunities start at 06:00, 11:00 and 15:00 Copenhagen time. Changes and refresh requests can prompt another assessment after 15 minutes. Reading or rotating the feed makes no model call. The Calendar summary stays separate.

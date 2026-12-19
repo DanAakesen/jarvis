@@ -10,6 +10,8 @@
 | **P1** | Proactive intelligence: Jarvis reaches out when a signal needs attention, with the context that makes it relevant. See [#2182](https://github.com/DanAakesen/jarvis/issues/2182). |
 | **P2** | Polish and everything else. |
 
+**Azure Usage** ([#2617](https://github.com/DanAakesen/jarvis/issues/2617)). The backend restart fix merged on 19 December. Verify that iPhone Usage keeps authorized readings and their original timestamps through a throttled refresh after a backend replacement. A first read without a compatible saved figure can still be unavailable.
+
 **Windows Home briefing** ([#2627](https://github.com/DanAakesen/jarvis/issues/2627)). The backend and shared types merged on 19 December. Check the Windows feed, feedback and explicit Chat and Voice follow-ups with a real briefing. A quiet wake can leave Home empty.
 
 The Jarvis Inbox and PI working records share the existing Azure SQL database. The importer and owner isolation have passed a disposable SQL Server test. Production cutover and cleanup require the deployed importer’s verification receipt. Obsidian’s Personal and Work task lists continue to back the Tasks feature.
