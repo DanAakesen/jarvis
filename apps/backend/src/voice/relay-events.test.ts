@@ -3398,6 +3398,73 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       expect(responseCreates(relay)).toHaveLength(1);
     });
 
+    it('lets speech supersede a typed reply that is still waiting for the cancelled response: no orphaned or replayed answer, no stale mail', async () => {
+      const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+      const logs: string[] = [];
+      const bound: Array<WindowsTurnOrigin | undefined> = [];
+      const relay = await startRelay(storeFor('795', writes), {
+        async *stream(input) { bound.push(windowsOriginForMessage(relay.owner, input.messageId)); yield 'Done.'; },
+      }, logs, { headers: windowsHeaders });
+      relay.app.mailService = { google: {} as never };
+      const lease = crypto.randomUUID();
+      const connection = relay.broker.connect(relay.owner, () => true, false, lease);
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+        device: { kind: 'desktop' }, windows: [], contextPanelOpen: true,
+      }, lease);
+      const windowsOrigin = { sessionId: connection.sessionId, surface: 'desktop' };
+      const selection = { accountId: 'account', threadId: 'thread', messageId: 'syntheticPrivateMailId', revision: 'v1' };
+      const activity = () => logs.flatMap(c => c.split('\n').filter(Boolean))
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+        .filter(record => record.msg === 'voice.activity_published')
+        .map(record => record.state);
+
+      const firstId = inputTextId();
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_text', clientMessageId: firstId, text: 'Summarise this mail', windowsOrigin, mailSelection: selection,
+      }));
+      await until(() => receipts(relay).length === 1, 'first receipt');
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_news' } });
+      relay.sendUpstream({
+        type: 'response.output_audio.delta', response_id: 'resp_news', delta: Buffer.alloc(64, 2).toString('base64'),
+      });
+      await until(() => relay.received.some(e => e.type === 'jarvis.voice.response.started'), 'reply playing');
+      expect(responseCreates(relay)).toHaveLength(1);
+
+      const typedId = inputTextId();
+      sendTyped(relay, typedId, 'Correction: the other one');
+      await until(() => receipts(relay).length === 2, 'typed receipt');
+      expect(receipts(relay)[1]).toMatchObject({ clientMessageId: typedId, status: 'accepted' });
+      expect(responseCreates(relay)).toHaveLength(1);
+
+      // The selection is cleared and Dan interrupts by voice while the typed reply is still deferred.
+      relay.browser.send(JSON.stringify({ type: 'jarvis.voice.windows.context', revision: 1, windowsOrigin, mailSelection: null }));
+      await until(() => relay.received.some(e => e.type === 'jarvis.voice.windows.context.result' && e.applied), 'cleared');
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_cut' });
+      relay.sendUpstream({ type: 'response.done', response: { id: 'resp_news', status: 'cancelled' } }, { unbound: true });
+      await settle(liveSockets);
+      expect(responseCreates(relay)).toHaveLength(1);
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_stopped' });
+      await relay.commitTurn('item_cut');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'No, the other one' });
+      relay.sendUpstream(completedToolResponse('call_cut', VOICE_TOOL_ASK_JARVIS, { request: 'x' }));
+      await until(() => bound.length === 1, 'spoken PI turn');
+      speakReply(relay, 'resp_final', 'Done.');
+      await until(() => writes.some(w => w.text === 'Done.'), 'final reply saved');
+
+      expect(bound[0]?.mail).toBeUndefined();
+      // The second create resumes the spoken turn's tool call; the superseded typed correction never got one.
+      expect(responseCreates(relay)).toHaveLength(2);
+      expect(writes.filter(w => w.role === 'dan').map(w => w.text)).toEqual([
+        'Summarise this mail', 'Correction: the other one', 'No, the other one',
+      ]);
+      expect(typedItems(relay)).toHaveLength(2);
+      expect(relay.received.filter(e => e.type === 'jarvis.voice.response.started')).toHaveLength(2);
+      expect(relay.received.filter(e => e.type === 'jarvis.voice.response.cancelled')).toHaveLength(1);
+      expect(activity().at(-1)).not.toBe('interrupted');
+      expect(JSON.stringify([logs, relay.upstreamEvents, relay.maiEvents])).not.toContain(selection.messageId);
+    });
+
     it('with interruptResponse on, cancels a running tool once without a delayed side effect', async () => {
       const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
       const piInputs: ConversationAgentInput[] = [];
@@ -3617,4 +3684,3 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
     });
   });
 });
-
