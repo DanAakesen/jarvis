@@ -45,6 +45,8 @@ const envelope = z.object({
  * range, always stale with the original dates. An equal-length rolling window or comparison must match exactly. */
 export function createAzureUsageHistory(store: AzureUsageStore | undefined, timeZone: string,
   config: { billScope?: string; budgetResourceId?: string }): UsageHistory {
+  const budgetGroup = config.budgetResourceId?.split(/\/providers\//iu)[0];
+  const budgetDependency = budgetGroup ? azureAccessDomain('group', budgetGroup, timeZone) : undefined;
   function domain(key: string) {
     const kind = key.startsWith('budget:') ? 'budget' : key.startsWith('subscription:') ? 'subscription' : 'group';
     const id = kind === 'budget' ? config.budgetResourceId : config.billScope;
@@ -61,6 +63,7 @@ export function createAzureUsageHistory(store: AzureUsageStore | undefined, time
       const { scope, slot, optional } = address(key);
       return optional ? scope + ':' + slot : scope;
     },
+    possibleDependency: key => key.startsWith('budget:') ? budgetDependency : undefined,
     async revocations(signal) {
       const rows = await store?.revocations(signal) ?? [];
       return rows.map(({ scope, part, at }) => ({ domain: part === 'denied' ? scope : scope + ':' + part, at }));
@@ -83,7 +86,8 @@ export function createAzureUsageHistory(store: AzureUsageStore | undefined, time
       let olderRange: boolean;
       if ('month' in value) {
         // A daily calculation needs a posted date. Only a Consumption reading can stand alone.
-        if (!!saved.dependency !== !!value.billedThrough || (!value.billedThrough && value.forecast.status !== 'unavailable')) return;
+        if (value.billedThrough ? !budgetDependency || saved.dependency !== budgetDependency
+          : saved.dependency || value.forecast.status !== 'unavailable') return;
         if (value.month !== day.slice(0, 7) || value.month !== saved.day.slice(0, 7) ||
             (value.billedThrough && (value.billedThrough.slice(0, 7) !== value.month || value.billedThrough > saved.day))) return;
         olderRange = saved.day !== day;

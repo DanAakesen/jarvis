@@ -530,7 +530,7 @@ The [Gym chat tools](../../apps/backend/src/health/tools/gym.ts) (`gym_sessions`
 Two owner-only, read-only routes for the Azure and GitHub views of Usage on iPhone and Windows. Both answer `200` with `Cache-Control: no-store`; a part that cannot be read is a state inside the body, never an error status (`401` only without sign-in, `400` for an unknown query value). Every part has one of three shapes:
 
 - `{status: 'ok', fetchedAt, stale, refreshError?, ...data}`: `fetchedAt` is when the server read it (show its age). `stale: true` means it covers an earlier day of this month or is older than the cache lifetime (Azure 1 hour, GitHub 15 minutes) and a refresh is running or failed; `refreshError` is a plain sentence when the last refresh failed.
-- `{status: 'not_connected', reason, checkedAt}`: a setting or permission is missing; show `reason` as it is (for example that the identity needs the Cost Management Reader role, or that the GitHub token needs the Plan permission).
+- `{status: 'not_connected', reason, checkedAt}`: a setting or permission is missing or Azure access could not be verified. Show `reason` and never carry a held reading over this status, even from another grouping. A throttle after a known denial keeps this status until a permitted reading is available.
 - `{status: 'unavailable', reason, checkedAt}`: the provider did not answer and there is no earlier answer; try again later.
 
 Money is a number in the part's `currency` (Azure's billing currency, ISO 4217) or in US dollars where the name says `Usd`; the server never converts. Dates are `YYYY-MM-DD`.

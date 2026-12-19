@@ -61,26 +61,31 @@ export function createUsageBilling(options: {
     ...githubUsageCache, now: clock, onRefreshFailed: options.onRefreshFailed,
     unavailableReason: 'GitHub did not answer just now. Try again in a few minutes.',
   });
-  const readBill = (period: AzureUsagePeriod, groupBy: AzureCostGrouping, at: Date, fresh = false) =>
-    azure.read(`bill:${period}:${groupBy}:${localDay(at, options.timeZone)}`, signal => options.azure.bill(period, groupBy, at, signal), fresh);
-  const readSubscription = (period: AzureUsagePeriod, at: Date, fresh: boolean | 'cached' = false) =>
-    azure.read(`subscription:${period}:${localDay(at, options.timeZone)}`, signal => options.azure.subscription(period, at, signal), fresh);
+  const billKey = (period: AzureUsagePeriod, groupBy: AzureCostGrouping, day: string) => `bill:${period}:${groupBy}:${day}`;
+  const subscriptionKey = (period: AzureUsagePeriod, day: string) => `subscription:${period}:${day}`;
   const missing = (at: Date, reason = 'No matching cost detail is available.') => ({ status: 'unavailable', reason, checkedAt: at.toISOString() } as const);
 
   return {
     revokeAzureAccess: (kind, id) => azure.revoke(azureAccessDomain(kind, id, options.timeZone)),
     async morning(scope: 'group' | 'subscription', at: Date) {
       await azure.sync();
-      const part = scope === 'group' ? await readBill('current_month', 'service', at, true)
-        : await readSubscription('current_month', at, true);
+      const day = localDay(at, options.timeZone);
+      const key = scope === 'group' ? billKey('current_month', 'service', day) : subscriptionKey('current_month', day);
+      const part = scope === 'group'
+        ? await azure.read(key, signal => options.azure.bill('current_month', 'service', at, signal), true)
+        : await azure.read(key, signal => options.azure.subscription('current_month', at, signal), true);
       const checked = await azure.sync();
-      return checked<AzureBill | AzureTotal>(part);
+      return checked<AzureBill | AzureTotal>(key, part);
     },
     async azure(period, groupBy) {
       const at = now();
       const today = localDay(at, options.timeZone);
       await azure.sync();
-      const billRead = await readBill(period, groupBy, at);
+      const keys = {
+        bill: billKey(period, groupBy, today), subscription: subscriptionKey(period, today),
+        budget: `budget:${today}`, detail: `detail:${period}:${today}`, previous: `previous:${period}:${groupBy}:${today}`,
+      };
+      const billRead = await azure.read(keys.bill, signal => options.azure.bill(period, groupBy, at, signal));
       const expected = usagePeriodDays(period, today);
       const coverage = (value: Pick<AzureTotal, 'to' | 'billedThrough'>) => ({
         ...postingStatus(value.to, value.billedThrough, at),
@@ -98,38 +103,32 @@ export function createUsageBilling(options: {
       };
       // A slow primary on another replica must not trigger a competing set of optional calls here.
       const mode = azure.following(billRead) ? 'cached' : false;
-      const subscriptionRead = optional(readSubscription(period, at, mode));
-      const budgetRead = optional(azure.read(`budget:${today}`, signal =>
+      const subscriptionRead = optional(azure.read(keys.subscription, signal => options.azure.subscription(period, at, signal), mode));
+      const budgetRead = optional(azure.read(keys.budget, signal =>
         options.azure.budget(at, signal, billRead.status === 'ok' && !billRead.stale ? billRead : null, azure.revoke), mode));
       const [total, budget] = await Promise.all([subscriptionRead, budgetRead]);
       // A new detail query cannot describe an old bill. Restore matching detail without spending more quota.
       const canQueryDetail = async () => {
         if (billRead.status !== 'ok' || billRead.stale || !billRead.currency || Date.now() >= until) return false;
         const authorized = await azure.sync();
-        return authorized(billRead).status === 'ok' && Date.now() < until;
+        return authorized(keys.bill, billRead).status === 'ok' && Date.now() < until;
       };
       const detailRead = billRead.status !== 'ok' ? missing(at)
-        : await optional(azure.read(`detail:${period}:${today}`, signal => options.azure.detail(period, at, signal),
+        : await optional(azure.read(keys.detail, signal => options.azure.detail(period, at, signal),
           await canQueryDetail() ? false : 'cached'));
       const comparisonRead = !(await canQueryDetail()) ? missing(at)
-        : await optional(azure.read(`previous:${period}:${groupBy}:${today}`,
+        : await optional(azure.read(keys.previous,
           signal => options.azure.previous(period, groupBy, at, signal)));
 
-      // A replica may have replaced revoked, bill-derived spend with an independent Consumption reading.
-      let checked = await azure.sync();
-      let effectiveBudget = budget;
-      if (budget.status === 'ok' && checked(budget).status !== 'ok') {
-        effectiveBudget = await azure.recoverIndependent<AzureBudget>(budget);
-        checked = await azure.sync();
-      }
+      const { verify: checked, part: effectiveBudget } = await azure.reconcile<AzureBudget>(keys.budget, budget);
       // No awaits after the final check. A denial may have arrived while another part was pending.
-      const current = checked<AzureBill & { groupKeys: string[] }>(billRead);
-      const subscription = checked<AzureTotal>(total);
-      const base = { period, groupBy, timeZone: options.timeZone, today, budget: checked<AzureBudget>(effectiveBudget),
+      const current = checked<AzureBill & { groupKeys: string[] }>(keys.bill, billRead);
+      const subscription = checked<AzureTotal>(keys.subscription, total);
+      const base = { period, groupBy, timeZone: options.timeZone, today, budget: checked<AzureBudget>(keys.budget, effectiveBudget),
         subscription: subscription.status === 'ok'
           ? { ...subscription, ...coverage(subscription) } : subscription };
       if (current.status !== 'ok') return { ...base, bill: current };
-      const detail = checked<AzureBreakdown & { daily: Map<string, number> }>(detailRead);
+      const detail = checked<AzureBreakdown & { daily: Map<string, number> }>(keys.detail, detailRead);
       let breakdown: UsagePart<AzureBreakdown> = missing(at);
       if (detail.status !== 'ok') breakdown = detail;
       else if (detail.currency === current.currency && detail.billedThrough === current.billedThrough &&
@@ -144,7 +143,7 @@ export function createUsageBilling(options: {
           ...(refreshError ? { refreshError } : {}), stale: current.stale || detail.stale, categories: categories.map(item =>
           item.key === 'unclassified' ? { ...item, cost: (Math.round(current.total * 1e4) - assigned) / 1e4 } : item) };
       }
-      const comparison = checked<Awaited<ReturnType<AzureCostReader['previous']>>>(comparisonRead);
+      const comparison = checked<Awaited<ReturnType<AzureCostReader['previous']>>>(keys.previous, comparisonRead);
       const previous = comparison.status === 'ok' && !comparison.stale && comparison.currency && comparison.currency === current.currency &&
         current.from === expected.from && current.to === expected.to &&
         comparison.from === expected.previous.from && comparison.to === expected.previous.to

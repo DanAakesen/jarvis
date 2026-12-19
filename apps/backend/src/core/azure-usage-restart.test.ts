@@ -266,16 +266,142 @@ describe('Azure Usage across revisions', () => {
       const response = await reader.read();
       expect(response.subscription).toMatchObject({ status: 'ok', total: 75 });
       if (denied === 'budget') {
-        expect(response.budget).not.toHaveProperty('spent');
+        expect(response.budget.status).toBe('not_connected');
         expect(response.bill).toMatchObject({ status: 'ok', total: 20 });
       } else {
-        expect(response.bill).not.toHaveProperty('total');
+        expect(response.bill.status).toBe('not_connected');
         expect(response.budget).toMatchObject({ status: 'ok', spent: 13, billedThrough: null, forecast: { status: 'unavailable' } });
       }
     }
     expect(warm.calls).toEqual(denied === 'actual' ? ['budget'] : []);
     expect(replica.calls).toEqual([]);
     expect(cold.calls).toEqual([denied === 'actual' ? 'bill' : 'budget']);
+  });
+
+  it.each(['budget', 'actual'] as const)('blocks client carry after monitor %s denial, restart and throttle until reauthorized', async denied => {
+    const store = memory();
+    const first = server(store);
+    const good = await first.read();
+    const meter = await first.read('?groupBy=meter');
+    expect(good.budget).toMatchObject({ status: 'ok', spent: 20 });
+    expect(meter.budget).toEqual(good.budget);
+    advance(1);
+    const monitor = server(store, { respond: step => step === denied ? new Response(null, { status: 403 }) : undefined });
+    await expect(monitor.monitor.read(new AbortController().signal, new Date())).rejects.toMatchObject({ statusCode: 403 });
+    await first.stop();
+    await monitor.stop();
+    advance(1);
+    let throttled = true;
+    const cold = server(store, { respond: () => throttled ? limited() : undefined });
+    const blocked = await cold.read();
+    const again = await cold.read();
+    const other = await cold.read('?groupBy=meter');
+    // Clients can carry a budget from another grouping, even when this grouping has never been sampled.
+    const unseen = await cold.read('?groupBy=resource');
+    const rolling = await cold.read('?period=7d');
+    for (const result of [blocked, again, other, unseen, rolling]) {
+      expect(result.budget.status).toBe('not_connected');
+      expect(result.subscription.status).toBe(result === rolling ? 'unavailable' : 'ok');
+      if (denied === 'actual') expect(result.bill.status).toBe('not_connected');
+      else expect(result.bill.status).toBe(result === rolling || result === unseen ? 'unavailable' : 'ok');
+    }
+    expect(cold.calls.sort()).toEqual(['bill', 'budget']);
+    const replacement = server(store, { respond: () => limited() });
+    expect((await replacement.read()).budget.status).toBe('not_connected');
+    expect(replacement.calls).toEqual([]);
+    advance(121);
+    throttled = false;
+    cold.calls.length = 0;
+    const recovered = await cold.read();
+    expect(recovered).toMatchObject({ bill: { status: 'ok', total: 20, stale: false },
+      budget: { status: 'ok', spent: 20, stale: false, fetchedAt: new Date().toISOString() } });
+    expect(cold.calls.sort()).toEqual(['bill', 'budget', 'detail', 'forecast', 'previous', 'subscription']);
+    expect(await server(store, { respond: () => limited() }).read()).toEqual(recovered);
+  });
+
+  it('sees another replica regain access before a warm refusal expires without repeating provider work', async () => {
+    const store = memory();
+    const warm = server(store, { respond: () => new Response(null, { status: 403 }) });
+    expect(await warm.read()).toMatchObject({ bill: { status: 'not_connected' },
+      subscription: { status: 'not_connected' }, budget: { status: 'not_connected' } });
+    advance(1);
+    const good = await server(store).read();
+    expect(good).toMatchObject({ bill: { total: 20 }, subscription: { total: 75 }, budget: { spent: 20 } });
+    warm.calls.length = 0;
+    expect(await warm.read()).toEqual(good);
+    expect(warm.calls).toEqual([]);
+  });
+
+  it('preserves independent stale spend when a filtered actuals query later loses access', async () => {
+    const store = memory();
+    const first = server(store, { amount: 13, respond: step => step === 'bill' ? new Response(null, { status: 503 }) : undefined });
+    expect((await first.read()).budget).toMatchObject({ status: 'ok', spent: 13, billedThrough: null });
+    advance(61);
+    const next = server(store, { filter: { dimensions: { name: 'ServiceName' } },
+      respond: step => step === 'actual' ? new Response(null, { status: 403 }) : undefined });
+    expect(await next.read()).toMatchObject({ bill: { status: 'not_connected' }, subscription: { status: 'ok' },
+      budget: { status: 'ok', spent: 13, stale: true, fetchedAt: start, billedThrough: null } });
+    expect(next.calls.sort()).toEqual(['actual', 'bill', 'budget', 'subscription']);
+  });
+
+  it('uses the budget resource group for a missing reading and leaves unrelated scopes alone', async () => {
+    const store = memory();
+    const separate = scope + '-separate';
+    const monitor = server(store, { respond: step => step === 'actual' ? new Response(null, { status: 403 }) : undefined });
+    await expect(monitor.monitor.read(new AbortController().signal, new Date())).rejects.toMatchObject({ statusCode: 403 });
+    advance(1);
+    const failure = { respond: () => limited() };
+    expect(await server(store, { ...failure, scope: separate }).read()).toMatchObject({
+      bill: { status: 'unavailable' }, subscription: { status: 'unavailable' }, budget: { status: 'not_connected' },
+    });
+    expect(await server(store, { ...failure, resource: resource.replace(scope, separate) }).read()).toMatchObject({
+      bill: { status: 'not_connected' }, subscription: { status: 'unavailable' }, budget: { status: 'unavailable' },
+    });
+    expect((await server(memory(), failure).read()).budget.status).toBe('unavailable');
+  });
+
+  it('checks timeouts against concurrent denials before allowing a client to carry optional parts', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    vi.setSystemTime(start);
+    const store = memory();
+    const slow = server(store, { respond: (step, signal) => step === 'budget' || step === 'subscription'
+      ? new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))) : undefined });
+    const read = slow.usage.azure('current_month', 'service');
+    await vi.advanceTimersByTimeAsync(100);
+    const denied = server(store, { respond: step => step === 'subscription' || step === 'budget'
+      ? new Response(null, { status: 403 }) : undefined });
+    await expect(denied.monitor.read(new AbortController().signal, new Date())).rejects.toMatchObject({ statusCode: 403 });
+    const concurrent = denied.usage.azure('7d', 'meter');
+    await vi.advanceTimersByTimeAsync(6_001);
+    expect((await concurrent).subscription.status).toBe('not_connected');
+    expect(await read).toMatchObject({ bill: { status: 'ok' }, subscription: { status: 'not_connected' },
+      budget: { status: 'not_connected' } });
+    expect(slow.calls).toEqual(['bill', 'subscription', 'budget']);
+  });
+
+  it('withholds missing readings when shared access cannot be verified', async () => {
+    const store = memory();
+    const failed = server({ ...store, async revocations() { throw new Error('offline'); } }, { respond: () => limited() });
+    expect(await failed.read()).toMatchObject({ bill: { status: 'not_connected' },
+      subscription: { status: 'not_connected' }, budget: { status: 'not_connected' } });
+    expect(failed.failures).toContain('storage');
+    expect(failed.calls).toEqual(['bill', 'budget']);
+  });
+
+  it('keeps a failed monitor denial write locally and publishes it on the next access check', async () => {
+    const store = memory();
+    await server(store).read();
+    advance(1);
+    let failed = false;
+    const instance = server({ ...store, async write(scope, part, version, payload) {
+      if (!failed && part === 'denied') { failed = true; throw new Error('offline'); }
+      await store.write(scope, part, version, payload);
+    } }, { respond: step => !failed && step === 'budget' ? new Response(null, { status: 403 }) : limited() });
+    await expect(instance.monitor.read(new AbortController().signal, new Date())).rejects.toMatchObject({ statusCode: 403 });
+    expect(instance.failures).toContain('storage');
+    expect((await instance.read()).budget.status).toBe('not_connected');
+    expect((await server(store).read()).budget.status).toBe('not_connected');
+    expect(instance.calls).toEqual(['budget', 'budget']);
   });
 
   it.each([
@@ -353,7 +479,7 @@ describe('Azure Usage across revisions', () => {
     expect(first.calls.sort()).toEqual(['actual', 'bill', 'budget', 'subscription']);
     advance(1);
     const cold = server(store, { respond: () => limited() });
-    expect(await cold.read()).toMatchObject({ bill: { status: 'unavailable' }, budget: { status: 'ok', spent: 17 } });
+    expect(await cold.read()).toMatchObject({ bill: { status: 'not_connected' }, budget: { status: 'ok', spent: 17 } });
     expect(cold.calls).toEqual(['bill']);
   });
 
@@ -570,7 +696,7 @@ describe('Azure Usage across revisions', () => {
     expect(await denied.read()).toMatchObject({ bill: { status: 'not_connected' },
       subscription: { status: 'not_connected' }, budget: { status: 'not_connected' } });
     advance(1);
-    expect(await server(store, { respond: () => limited() }).read()).toMatchObject({ bill: { status: 'unavailable' },
-      subscription: { status: 'unavailable' }, budget: { status: 'unavailable' } });
+    expect(await server(store, { respond: () => limited() }).read()).toMatchObject({ bill: { status: 'not_connected' },
+      subscription: { status: 'not_connected' }, budget: { status: 'not_connected' } });
   });
 });

@@ -23,6 +23,8 @@ export interface UsageSnapshot {
 
 export interface UsageHistory {
   domain(key: string): string;
+  /** A missing part may cause a client to restore an older, dependent reading. */
+  possibleDependency(key: string): string | undefined;
   revocations(signal: AbortSignal): Promise<{ domain: string; at: number }[]>;
   /** null for a local read, undefined if another replica owns the refresh. */
   claim(key: string, signal: AbortSignal): Promise<(() => Promise<void>) | undefined | null>;
@@ -89,18 +91,22 @@ export function createUsageCache(options: UsageCacheOptions) {
   const history = options.history;
   const lifetime = new AbortController();
   const revoked = new Map<string, number>();
+  const pendingRevocations = new Map<string, number>();
   const followers = new WeakSet<object>();
-  const captured = new WeakMap<object, { key: string; snapshot: UsageSnapshot }>();
+  const captured = new WeakMap<object, UsageSnapshot>();
   const storageError = () => { options.onStorageError?.(); };
   let closed = false;
 
-  function denied(key: string, snapshot: UsageSnapshot) {
+  function denied(key: string, snapshot?: UsageSnapshot) {
     if (!history || !revoked.size) return false;
     const target = history.domain(key);
-    const dependency = costDependency in snapshot.value ? snapshot.value[costDependency] : undefined;
+    // With no observation, we cannot prove what a client still holds or when it was authorized.
+    // A real Consumption-only reading has no dependency, even after a group denial.
+    const dependency = !snapshot ? history.possibleDependency(key)
+      : costDependency in snapshot.value ? snapshot.value[costDependency] : undefined;
     for (const [domain, at] of revoked) {
-      if (at >= snapshot.started && (target === domain || target.startsWith(domain + ':'))) return true;
-      if (domain === dependency && at >= Math.min(snapshot.started, snapshot.at)) return true;
+      if ((!snapshot || at >= snapshot.started) && (target === domain || target.startsWith(domain + ':'))) return true;
+      if (domain === dependency && (!snapshot || at >= Math.min(snapshot.started, snapshot.at))) return true;
     }
     return false;
   }
@@ -120,29 +126,39 @@ export function createUsageCache(options: UsageCacheOptions) {
   }
 
   const revokedReason = 'Azure billing access is no longer available for this reading.';
+  async function publish(domain: string, at: number) {
+    await history?.revoke(domain, at);
+    if (pendingRevocations.get(domain) === at) pendingRevocations.delete(domain);
+  }
+
   async function revoke(domain: string, reason = revokedReason) {
     const at = now();
     invalidate(domain, at, reason);
-    await history?.revoke(domain, at).catch(storageError);
+    // If SQL is briefly unavailable, keep enforcing locally and retry on the next access check.
+    pendingRevocations.set(domain, at);
+    await publish(domain, at).catch(storageError);
   }
 
   async function sync() {
     if (!history || closed) return checked;
     try {
+      if (pendingRevocations.size) {
+        await Promise.all([...pendingRevocations].map(([domain, at]) => publish(domain, at).catch(storageError)));
+      }
       for (const { domain, at } of await history.revocations(lifetime.signal)) invalidate(domain, at, revokedReason);
       return checked;
     } catch {
       storageError();
-      return <T extends object>(part: UsagePart<T>): UsagePart<T> => part.status === 'ok'
-        ? { status: 'not_connected', reason: 'Azure billing access could not be verified.', checkedAt: new Date(now()).toISOString() }
-        : part;
+      // An unavailable response would let the client resurrect a reading we cannot verify.
+      return <T extends object>(_key: string, part: UsagePart<T>): UsagePart<T> => part.status === 'not_connected'
+        ? part : { status: 'not_connected', reason: 'Azure billing access could not be verified.', checkedAt: new Date(now()).toISOString() };
     }
   }
 
   // Check the exact snapshot handed to the caller, even if a refresh replaced or evicted its entry meanwhile.
-  function checked<T extends object>(part: UsagePart<T>): UsagePart<T> {
-    const held = captured.get(part);
-    if (!held || !denied(held.key, held.snapshot)) return part;
+  // Optional timeouts and cold misses have a key but no captured snapshot.
+  function checked<T extends object>(key: string, part: UsagePart<T>): UsagePart<T> {
+    if (part.status === 'not_connected' || !denied(key, captured.get(part))) return part;
     return { status: 'not_connected', reason: revokedReason, checkedAt: new Date(now()).toISOString() };
   }
 
@@ -204,6 +220,12 @@ export function createUsageCache(options: UsageCacheOptions) {
     } catch (error) {
       if (error instanceof UsageNotConnected) {
         if (history) await revoke(error.domain ?? history.domain(key), error.reason);
+        if (error.domain && entry.good && !denied(key, entry.good)) {
+          // A denied cost query cannot revoke an earlier, independent Consumption reading.
+          const at = now();
+          entry.failure = { at, until: at + options.retryAfterFailureMs, throttled: false };
+          return;
+        }
         entry.notConnected = { reason: error.reason, at: now() };
         delete entry.good;
         delete entry.failure;
@@ -233,7 +255,7 @@ export function createUsageCache(options: UsageCacheOptions) {
     lanes.set(lane, refresh);
   }
 
-  function view<T extends object>(key: string, entry: Entry): UsagePart<T> {
+  function view<T extends object>(entry: Entry): UsagePart<T> {
     const at = now();
     const failed = entry.failure?.throttled ? options.throttledReason ?? options.unavailableReason : options.unavailableReason;
     if (entry.good) {
@@ -244,7 +266,7 @@ export function createUsageCache(options: UsageCacheOptions) {
         stale: !!entry.good.olderRange || at - entry.good.at >= options.ttlMs,
         ...(entry.failure && entry.failure.at >= entry.good.at ? { refreshError: failed } : {}),
       };
-      captured.set(part, { key, snapshot: entry.good });
+      captured.set(part, entry.good);
       return part;
     }
     if (entry.notConnected) {
@@ -255,16 +277,19 @@ export function createUsageCache(options: UsageCacheOptions) {
 
   return {
     sync, revoke,
-    // Restore only a newer, independent observation for this exact key. Never start a provider refresh here.
-    async recoverIndependent<T extends object>(part: UsagePart<T>): Promise<UsagePart<T>> {
-      const held = captured.get(part);
-      if (!held || !(costDependency in held.snapshot.value) || !denied(held.key, held.snapshot)) return part;
-      const entry = entries.get(held.key) ?? {};
-      await restore(held.key, entry, lifetime.signal);
+    // While optional work was pending another replica may have saved independent spend, or regained access.
+    // Recheck after the storage read and never start another provider request to fill this gap.
+    async reconcile<T extends object>(key: string, part: UsagePart<T>) {
+      const verify = await sync();
+      const prior = captured.get(part);
+      if (verify !== checked || !denied(key, prior)) return { verify, part };
+      const entry = entries.get(key) ?? {};
+      await restore(key, entry, lifetime.signal);
       const replacement = entry.good;
-      if (!replacement || replacement.started <= held.snapshot.started || costDependency in replacement.value ||
-          denied(held.key, replacement)) return part;
-      return view<T>(held.key, entry);
+      if (replacement && (!prior || replacement.started > prior.started) && !denied(key, replacement)) {
+        part = view<T>(entry);
+      }
+      return { verify: await sync(), part };
     },
     following: (part: object) => followers.has(part),
     async read<T extends object>(key: string, load: (signal: AbortSignal) => Promise<T>, mode: boolean | 'cached' = false): Promise<UsagePart<T>> {
@@ -282,12 +307,16 @@ export function createUsageCache(options: UsageCacheOptions) {
         }
       }
       if (entry.restoring) await entry.restoring;
+      // A warm refusal or cooldown must not hide a later authorized reading on another replica.
+      else if (!entry.good && !entry.refresh && (entry.notConnected || entry.failure) && denied(key)) {
+        await restore(key, entry, lifetime.signal);
+      }
       const at = now();
       const settled = entry.good?.at ?? entry.notConnected?.at;
       const current = !entry.good?.olderRange && settled !== undefined && at - settled < options.ttlMs;
       const coolingDown = entry.failure !== undefined && at < entry.failure.until;
       if (!current && !coolingDown && !closed && mode !== 'cached') startRefresh(key, entry, load);
-      if (mode === 'cached') return view<T>(key, entry);
+      if (mode === 'cached') return checked<T>(key, view<T>(entry));
       if ((mode || settled === undefined) && entry.refresh) await entry.refresh;
       else if (options.staleWaitMs && entry.refresh) {
         // Catch an immediate access denial or throttle without waiting out a slow refresh.
@@ -296,7 +325,7 @@ export function createUsageCache(options: UsageCacheOptions) {
           await Promise.race([entry.refresh, new Promise<void>(resolve => { timer = setTimeout(resolve, options.staleWaitMs); })]);
         } finally { clearTimeout(timer); }
       }
-      const part = view<T>(key, entry);
+      const part = checked<T>(key, view<T>(entry));
       if (entry.following) followers.add(part);
       return part;
     },
