@@ -406,6 +406,7 @@ export function classifyEventExplainQuietDiagnostic(
     return { quietReason: 'delayed', deliveryConfirmed: false };
   }
 
+  if (outcome === 'stale' || outcome === 'baseline') return { quietReason: 'filtered', deliveryConfirmed: false };
   const lowered = `${outcome} ${explanation.why}`.toLowerCase();
   if (lowered.includes('budget')) return { quietReason: 'budget', deliveryConfirmed: false };
   if (lowered.includes('pause')) return { quietReason: 'paused', deliveryConfirmed: false };

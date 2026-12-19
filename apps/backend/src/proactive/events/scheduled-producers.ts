@@ -8,12 +8,14 @@ import { contentText, EVENT_CONTENT_KEY, eventContent } from './content.js';
 import { newsDetail } from './news-evidence.js';
 import { digestFact } from './digest.js';
 import { clashEvents, factEvent } from './producers.js';
-import { contextOnlyReason, type ProactiveEventSink } from './types.js';
+import { contextOnlyReason, NEWS_EVENT_MAX_AGE_MS, type ProactiveEventSink } from './types.js';
 
 const SIX_HOURS_MS = 6 * 60 * 60_000;
 const FIFTEEN_MINUTES_MS = 15 * 60_000;
 const SOURCE_TIMEOUT_MS = 20_000;
 const MAX_SEEN = 2_000;
+/** Bounds the burst when a feed is read for the first time or after a long gap; the scorer and the daily limits bound the rest. */
+const MAX_NEWS_PER_POLL = 12;
 const SPIKE_MIN_DKK = 15;
 const SPIKE_FACTOR = 3;
 const digestObservationSources = new Set<SourceId>(['todos', 'health', 'nutrition']);
@@ -150,35 +152,34 @@ export function createSourceChangePoller(options: {
   let polling: Promise<void> | undefined;
   let stopped = false;
 
-  // One processed marker per successful feed, including empty feeds. A restart can discover new articles
-  // without replaying the initial page, and a new URL on a known host gets its own baseline.
-  const knownFeeds = new Set<string>();
+  // New articles from the last 48 hours go to PI, newest first and a few per poll, on the first read of a feed, after a gap
+  // and after a restart alike. The queue's identity and material check keeps a story that was already queued or reviewed from
+  // coming back, so a restart replays nothing. After a restart `newsVersions` is empty, so the newest stories are offered to the
+  // queue again; the sink reports a duplicate as not inserted, and only a story the queue took counts toward the cap, so
+  // those do not hold back older ones. A sink that reports nothing counts every offer. An article that is left over waits for
+  // the next poll while it is in the window.
   const newsVersions = new Map<string, string>();
   async function collectNews(batch: NonNullable<SourceResult['newsBatch']>, now: Date) {
-    for (const key of batch.feeds) {
-      if (!knownFeeds.has(key) && await options.queue.hasSource('news', 'feed.' + key)) knownFeeds.add(key);
-    }
-    for (const article of batch.articles) {
+    const oldest = now.getTime() - NEWS_EVENT_MAX_AGE_MS;
+    const articles = batch.articles
+      .filter(article => article.publishedAt.getTime() >= oldest)
+      .sort((left, right) => right.publishedAt.getTime() - left.publishedAt.getTime());
+    let queued = 0;
+    for (const article of articles) {
       const dedupeKey = 'news:article:' + article.key;
       const detail = newsDetail(article.evidence);
       const version = [...detail.feedVersions].sort().join(',');
       if (newsVersions.get(dedupeKey) === version) continue;
-      await options.sink.enqueue({
+      if (queued >= MAX_NEWS_PER_POLL) break;
+      const result = await options.sink.enqueue({
         source: 'news', kind: 'observation.changed', dedupeKey, material: article.key,
-        summary: 'News article', occurredAt: article.publishedAt, baseline: !detail.feedKeys.some(key => knownFeeds.has(key)),
+        summary: 'News article', occurredAt: article.publishedAt,
         signals: { importance: article.priority },
         detail,
       });
+      if (!result || result.inserted || result.updated) queued += 1;
       newsVersions.set(dedupeKey, version);
       if (newsVersions.size > MAX_SEEN) newsVersions.delete(newsVersions.keys().next().value!);
-    }
-    for (const key of batch.feeds) {
-      if (knownFeeds.has(key)) continue;
-      await options.sink.enqueue({
-        source: 'news', kind: 'feed.' + key, dedupeKey: 'news:feed:' + key,
-        summary: 'News feed initialised.', occurredAt: now, baseline: true,
-      });
-      knownFeeds.add(key);
     }
   }
 

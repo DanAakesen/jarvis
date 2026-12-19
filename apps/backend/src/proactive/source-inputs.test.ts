@@ -1,4 +1,4 @@
-import { expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { defaultTiboResetWatch, type PrioritizedXWatch } from '@jarvis/contracts';
 import { createXPostStore } from '../database/x-post-store.js';
 import { newsDetail, newsEvidence } from './events/news-evidence.js';
@@ -159,10 +159,11 @@ it.each([false, true])('screens each new story and live post together before cut
   await store.settings.patch({ sources: { x: true }, newsFeedItems: feeds });
   const queue = memoryQueue();
   const sink = { enqueue: async (event: ProactiveEventInput) => { await queue.enqueue(event, now); } };
-  const article = (title: string) => '<item><title>' + title + '</title><description>Summary for PI</description><pubDate>' +
-    now.toUTCString() + '</pubDate></item>';
+  const article = (title: string, at = now) => '<item><title>' + title + '</title><description>Summary for PI</description><pubDate>' +
+    at.toUTCString() + '</pubDate></item>';
   let fresh = false;
-  const source = createNewsSource({ fetchFeed: async url => '<rss><channel>' + article('Old headline') +
+  const outsideWindow = new Date(now.getTime() - 72 * 3_600_000);
+  const source = createNewsSource({ fetchFeed: async url => '<rss><channel>' + article('Old headline', outsideWindow) +
     (fresh ? article('Syndicated story') + (url.pathname === '/a' ? article('Normal headline') : '') : '') + '</channel></rss>' });
   const poll = () => createSourceChangePoller({ sources: [source], settings: () => store.settings.read(), queue, sink, now: () => now,
     observe: async () => ({ changed: true, baseline: false, admissible: true }) }).poll();
@@ -302,12 +303,13 @@ it('uses article identity across polls and restores priority when another publis
   await store.settings.patch({ newsFeedItems: feeds });
   const queue = memoryQueue();
   const sink = { enqueue: async (event: ProactiveEventInput) => { await queue.enqueue(event, now); } };
-  const item = (id: string, title: string) => '<item><title>' + title + '</title><guid>' + id + '</guid><link>https://publisher.test/' +
-    id + '</link><pubDate>' + now.toUTCString() + '</pubDate></item>';
+  const item = (id: string, title: string, at = now) => '<item><title>' + title + '</title><guid>' + id + '</guid><link>https://publisher.test/' +
+    id + '</link><pubDate>' + at.toUTCString() + '</pubDate></item>';
   let step = 0;
   const source = createNewsSource({ fetchFeed: async url => {
     if (url.pathname === '/b' && step < 3) throw new Error('unavailable');
-    const contents = step === 0 ? item('first', 'Markets') : item('second', step === 1 ? 'Markets' : 'Renamed');
+    const contents = step === 0 ? item('first', 'Markets', new Date(now.getTime() - 72 * 3_600_000))
+      : item('second', step === 1 ? 'Markets' : 'Renamed');
     return '<rss><channel>' + contents + '</channel></rss>';
   } });
   const make = () => createSourceChangePoller({ sources: [source], settings: () => store.settings.read(), queue, sink, now: () => now,
@@ -328,6 +330,166 @@ it('uses article identity across polls and restores priority when another publis
   expect(pending[0]).toMatchObject({ id: article!.id, signals: { importance: 'critical' } });
   expect(pending[0]?.detail.feedKeys).toHaveLength(2);
   expect(JSON.stringify(pending)).not.toContain('publisher.test');
+});
+
+function newsPollSetup(feedUrls: string[], articlesFor: (url: URL) => Array<{ id: string; at: Date }>) {
+  const store = createMemoryProactiveStore();
+  const queue = memoryQueue();
+  const sink = { enqueue: async (event: ProactiveEventInput) => queue.enqueue(event, now) };
+  const source = createNewsSource({ fetchFeed: async url => '<rss><channel>' + articlesFor(url).map(({ id, at }) =>
+    '<item><title>Story ' + id + '</title><guid>' + id + '</guid><link>https://publisher.test/' + id + '</link><pubDate>' +
+    at.toUTCString() + '</pubDate></item>').join('') + '</channel></rss>' });
+  const ready = store.settings.patch({ newsFeedItems: feedUrls.map(url => ({ url, priority: 'normal' as const })) });
+  const make = () => createSourceChangePoller({ sources: [source], settings: () => store.settings.read(), queue, sink, now: () => now,
+    observe: async () => ({ changed: true, baseline: false, admissible: true }) });
+  return { store, queue, make, ready };
+}
+const hoursBefore = (hours: number) => new Date(now.getTime() - hours * 3_600_000);
+
+it('queues unseen news from the last 48 hours on the first read, keeping publication and discovery times, and drops older news', async () => {
+  const t = newsPollSetup(['https://example.test/a'], () => [
+    { id: 'recent', at: hoursBefore(1) }, { id: 'thirty', at: hoursBefore(30) },
+    { id: 'edge', at: hoursBefore(47) }, { id: 'old', at: hoursBefore(49) },
+  ]);
+  await t.ready;
+  await t.make().poll();
+  const pending = await t.queue.peekDue(now, 10);
+  expect(pending.map(event => event.occurredAt.toISOString()).sort()).toEqual(
+    [hoursBefore(47), hoursBefore(30), hoursBefore(1)].map(at => at.toISOString()).sort());
+  expect(pending.every(event => event.receivedAt.getTime() === now.getTime() && event.source === 'news')).toBe(true);
+  expect(JSON.stringify(pending)).not.toContain('Story old');
+  expect((await t.queue.explain({ limit: 10 })).some(row => row.outcome === 'baseline')).toBe(false);
+});
+
+it('queues a story once across repeated polls, a restart and a second feed, and never revives a reviewed one', async () => {
+  const feeds = ['https://example.test/a', 'https://example.test/b'];
+  const t = newsPollSetup(feeds, () => [{ id: 'same', at: hoursBefore(30) }]);
+  await t.ready;
+  const poller = t.make();
+  await poller.poll();
+  await poller.poll();
+  await t.make().poll();
+  const [only, ...rest] = await t.queue.peekDue(now, 10);
+  expect(rest).toEqual([]);
+  expect(only?.detail.feedKeys).toHaveLength(2);
+
+  await t.queue.claimIds(now, [only!.id], 1000);
+  await t.queue.settle([{ id: only!.id, outcome: 'done' }], now);
+  await t.make().poll();
+  await poller.poll();
+  expect(await t.queue.peekDue(now, 10)).toEqual([]);
+});
+
+it('recovers a story that was closed as stale after a restart while it is still inside the window, and does so once', async () => {
+  const t = newsPollSetup(['https://example.test/a'], () => [{ id: 'late', at: hoursBefore(30) }]);
+  await t.ready;
+  await t.make().poll();
+  const [row] = await t.queue.peekDue(now, 10);
+  await t.queue.claimIds(now, [row!.id], 1000);
+  await t.queue.settle([{ id: row!.id, outcome: 'stale', reopenable: true }], now);
+  expect(await t.queue.peekDue(now, 10)).toEqual([]);
+  const restarted = t.make();
+  await restarted.poll();
+  await restarted.poll();
+  const pending = await t.queue.peekDue(now, 10);
+  expect(pending).toHaveLength(1);
+  expect(pending[0]?.occurredAt).toEqual(hoursBefore(30));
+});
+
+it('feeds at most twelve unseen articles per poll, newest first, and the rest on later polls', async () => {
+  const feeds = ['a', 'b', 'c'].map(name => 'https://example.test/' + name);
+  const t = newsPollSetup(feeds, url => Array.from({ length: 8 }, (_, index) => ({ id: url.pathname.slice(1) + index, at: hoursBefore(1 + index) })));
+  await t.ready;
+  const poller = t.make();
+  const counts: number[] = [];
+  for (let poll = 0; poll < 4; poll++) {
+    await poller.poll();
+    counts.push((await t.queue.peekDue(now, 100)).length);
+  }
+  expect(counts).toEqual([12, 24, 24, 24]);
+  const first = newsPollSetup(feeds, url => Array.from({ length: 8 }, (_, index) => ({ id: url.pathname.slice(1) + index, at: hoursBefore(1 + index) })));
+  await first.ready;
+  await first.make().poll();
+  const hours = (await first.queue.peekDue(now, 100)).map(event => (now.getTime() - event.occurredAt.getTime()) / 3_600_000);
+  expect(Math.max(...hours)).toBeLessThanOrEqual(4);
+});
+
+it('does not let already queued stories use up the per-poll cap after a restart', async () => {
+  const feeds = ['a', 'b', 'c'].map(name => 'https://example.test/' + name);
+  const t = newsPollSetup(feeds, url => Array.from({ length: 8 }, (_, index) => ({ id: url.pathname.slice(1) + index, at: hoursBefore(1 + index) })));
+  await t.ready;
+  await t.make().poll();
+  expect(await t.queue.peekDue(now, 100)).toHaveLength(12);
+  // The restarted poller has no memory of them: the newest twelve are offered again and refused as duplicates.
+  await t.make().poll();
+  expect(await t.queue.peekDue(now, 100)).toHaveLength(24);
+});
+
+describe('the same announcement on X and in an RSS feed', () => {
+  const watch = { ...expanded, id: 'person', interest: 'Product announcements', priority: 'high' as const, delivery: 'push' as const };
+  const headline = 'Widget 1.2 is available today';
+  // Delivers the X post (twice, as a retry would) and polls the same announcement from two feeds twice, then screens both.
+  async function announce(options: { liveText: boolean; text?: string; delivered?: PrioritizedXWatch }) {
+    const store = createMemoryProactiveStore();
+    const feeds = ['a', 'b'].map(name => ({ url: 'https://example.test/' + name, priority: 'normal' as const }));
+    await store.settings.patch({ sources: { x: true, news: true }, newsFeedItems: feeds });
+    const queue = memoryQueue();
+    const sink = { enqueue: async (event: ProactiveEventInput) => { await queue.enqueue(event, now); } };
+    const live = createLiveXContext(() => now.getTime());
+    if (options.liveText) live.offer(post.id, headline);
+    const watches = { watches: [options.delivered ?? watch] };
+    const deliver = createXWatchDelivery(createInboxStore({ vault: memoryVault() }), undefined, vi.fn(), sink, async () => watches);
+    const notice = match([options.delivered ?? watch], { ...post, text: options.text ?? headline })!;
+    await deliver(notice, signal);
+    await deliver(notice, signal);
+    const source = createNewsSource({ fetchFeed: async () => '<rss><channel><item><title>' + headline + '</title><link>https://publisher.test/widget</link><pubDate>' +
+      hoursBefore(2).toUTCString() + '</pubDate></item></channel></rss>' });
+    const poller = createSourceChangePoller({ sources: [source], settings: () => store.settings.read(), queue, sink, now: () => now,
+      observe: async () => ({ changed: true, baseline: false, admissible: true }) });
+    await poller.poll();
+    await poller.poll();
+    const pending = await queue.peekDue(now, 10);
+    const scorer = createFakeScorer({ answer: ({ inputs }) => ({
+      scores: inputs.map(({ ref, importance }) => ({ ref, score: importance === 'high' ? 90 : 60, reasons: ['policy_match'] })),
+    }) });
+    const result = await createPriorityService({ queue, scorer, policies: store.priorities, spend: store.spend,
+      sourceInputs: createSourceInputs(() => store.settings.read(), async () => watches, live.scoringText) })
+      .screen({ now, signal, limit: 10, budgetDkk: 100, turnsAvailable: async () => true });
+    live.clear();
+    return { pending, scorer, ordered: result.ordered, explain: await queue.explain({ limit: 20 }) };
+  }
+
+  it('is two rows, each deduplicated only within its own source, and both are scored and ordered together when the X text is held', async () => {
+    const { pending, scorer, ordered } = await announce({ liveText: true });
+    expect(pending.map(event => event.source).sort()).toEqual(['news', 'x']);
+    expect(pending.find(event => event.source === 'news')?.detail.feedKeys).toHaveLength(2);
+    expect(pending.every(event => !event.collapsedCount)).toBe(true);
+    expect(scorer.calls).toHaveLength(1);
+    const inputs = scorer.calls[0]!.inputs;
+    expect(inputs.map(input => input.importance).sort()).toEqual(['high', 'normal']);
+    expect(inputs.every(input => input.content?.includes(headline))).toBe(true);
+    expect(ordered.map(event => event.source)).toEqual(['x', 'news']);
+    expect(ordered.map(event => event.priority?.score)).toEqual([90, 60]);
+    expect(JSON.stringify(ordered.find(event => event.source === 'x'))).not.toContain(headline);
+  });
+
+  it('screens only the article when the X text is no longer held, and records the post as unread without guessing from its URL', async () => {
+    const { scorer, ordered, explain } = await announce({ liveText: false });
+    expect(scorer.calls[0]?.inputs).toHaveLength(1);
+    expect(ordered.map(event => event.source)).toEqual(['news']);
+    expect(explain.find(row => row.source === 'x')?.outcome).toBe('unread:text_unavailable');
+    expect(explain.find(row => row.source === 'news')?.outcome).toBeNull();
+  });
+
+  it.each([
+    ['push', 'x:chat_saved'],
+    ['inbox', 'x:inbox_only'],
+  ] as const)('keeps a verified reset echo (%s) as a receipt that never competes with the article', async (delivery, outcome) => {
+    const { scorer, ordered, explain } = await announce({ liveText: false, text: post.text, delivered: { ...expanded, delivery } });
+    expect(ordered.map(event => event.source)).toEqual(['news']);
+    expect(explain.find(row => row.source === 'x')?.outcome).toBe(outcome);
+    expect(scorer.calls[0]?.inputs.some(input => input.importance === 'critical')).toBe(true);
+  });
 });
 
 it('fits ten escaped excerpts and the score marker within a queue row, with verifiable attribution', () => {

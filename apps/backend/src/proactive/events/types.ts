@@ -7,6 +7,16 @@ export type OutreachRating = 'up' | 'down';
 
 export const EVENT_SUMMARY_MAX = 400;
 export const EVENT_DETAIL_MAX_BYTES = 4_096;
+const HOUR_MS = 60 * 60_000;
+export const EVENT_MAX_AGE_MS = 24 * HOUR_MS;
+/** A feed is polled for articles from the last 48 hours, so an article found late in that window is still reviewed. */
+export const NEWS_EVENT_MAX_AGE_MS = 48 * HOUR_MS;
+
+/** How long after the subject happened an event may still be reviewed when it is first found. */
+export function eventMaxAgeMs(event: Pick<ProactiveEventInput, 'source'>): number {
+  return event.source === 'news' ? NEWS_EVENT_MAX_AGE_MS : EVENT_MAX_AGE_MS;
+}
+
 export const EVENT_SOURCE_PATTERN = /^[a-z][a-z0-9_.-]{0,63}$/u;
 export const EVENT_KIND_PATTERN = /^[a-z][a-z0-9_.:-]{0,95}$/u;
 
@@ -198,7 +208,8 @@ export interface QueuedEvent {
 }
 
 export interface ProactiveEventSink {
-  enqueue(event: ProactiveEventInput): Promise<void>;
+  /** A sink that can tell reports what the queue did; one that cannot returns nothing, and callers must not rely on it. */
+  enqueue(event: ProactiveEventInput): Promise<void | { inserted: boolean; updated?: boolean }>;
 }
 
 export const outreachCategories = [

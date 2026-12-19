@@ -19,7 +19,7 @@ import {
 import { MAX_EVENT_ATTEMPTS, X_REVIEW_FAILED, X_UNREAD_NOTICE_PENDING, reviewExhausted } from '../../proactive/events/rules.js';
 import type { PriorityService, ScreenResult } from '../../proactive/events/priority/service.js';
 import {
-  eventSourceSwitches, contextOnlyReason, isDigestChange, isOwnerEvent, isPromptXWatchEvent, type QueuedEvent,
+  eventMaxAgeMs, eventSourceSwitches, contextOnlyReason, isDigestChange, isOwnerEvent, isPromptXWatchEvent, type QueuedEvent,
 } from '../../proactive/events/types.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import { wakeFacts } from '../../proactive/wake-log.js';
@@ -65,6 +65,9 @@ const RETRY_MS = 5 * 60_000;
 /** How soon a tick screens again when scoring left events unscored and everything scored so far only waits. */
 const RESCREEN_MS = 60_000;
 const defaultMaxAgeMs = 24 * HOUR_MS;
+/** True when the event was found after its age window closed: 24 hours after it happened, 48 for a news article. */
+const foundTooLate = (event: Pick<QueuedEvent, 'source' | 'occurredAt' | 'receivedAt'>) =>
+  event.receivedAt.getTime() - event.occurredAt.getTime() > eventMaxAgeMs(event);
 const maxPendingLogs = 24;
 /** A diagnostic read must never hold up a tick, a wake or startup. */
 const diagnosticReadMs = 5_000;
@@ -414,7 +417,7 @@ export function createBrain(options: BrainOptions) {
   async function prepareContext(settings: Settings, current: Date, events: readonly QueuedEvent[], signal: AbortSignal) {
     const enabled = events.filter(event => !contextOnlyReason(event) &&
       eventSourceSwitches(event).every(source => settings.sources[source]) &&
-      event.receivedAt.getTime() - event.occurredAt.getTime() <= defaultMaxAgeMs);
+      !foundTooLate(event));
     const [ownerContext, related, indexed] = await Promise.all([
       options.readOwnerContext ? bounded(options.readOwnerContext(), diagnosticReadMs).catch(() => '') : '',
       relatedContext(enabled, settings, signal),
@@ -828,7 +831,7 @@ export function createBrain(options: BrainOptions) {
       else if (eventSourceSwitches(entry).some(source => !settings.sources[source])) {
         rejected.push({ id: entry.id, outcome: 'source disabled', reopenable: true });
       }
-      else if (entry.receivedAt.getTime() - entry.occurredAt.getTime() > defaultMaxAgeMs) {
+      else if (foundTooLate(entry)) {
         rejected.push({ id: entry.id, outcome: 'stale', reopenable: true });
       } else survivors.push(entry);
     }
@@ -1244,7 +1247,7 @@ export function createBrain(options: BrainOptions) {
       else if (eventSourceSwitches(event).some((source) => !settings.sources[source])) {
         settled.push({ id: event.id, outcome: 'source disabled', reopenable: true });
       }
-      else if (event.receivedAt.getTime() - event.occurredAt.getTime() > defaultMaxAgeMs) {
+      else if (foundTooLate(event)) {
         settled.push({ id: event.id, outcome: 'stale', reopenable: true });
       }
       else if (isDigestChange(event) && !currentDigestWindow) heldDigestIds.push(event.id);

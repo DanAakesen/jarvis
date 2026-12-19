@@ -2,6 +2,7 @@ import type { JarvisQuietReason } from '@jarvis/contracts';
 import { classifyEventExplainQuietDiagnostic } from '../../quiet-diagnostics.js';
 import { nextSlotAfter } from '../../time.js';
 import type { ProactiveSchedule } from '../../types.js';
+import { eventMaxAgeMs } from '../types.js';
 import { closeBlock, wakeDecision, type CloseBlock, type CloseCandidate } from './plan.js';
 import type { PriorityPolicy, PriorityPolicyStore } from './policy.js';
 import type { PriorityServiceOptions } from './service.js';
@@ -13,6 +14,7 @@ import {
 } from './types.js';
 
 const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
 
 export type DecisionState = 'waiting' | 'handled' | 'closed_below_floor' | 'collapsed' | 'closed_other';
 
@@ -107,8 +109,26 @@ function sentence(
       if (record.outcome === 'x:chat_saved') return 'The alert was saved to Inbox and Chat. Device delivery is unconfirmed.';
       if (record.outcome === 'x:inbox_only') return 'The alert was saved to Inbox only.';
       return `${scored} It was part of a turn.`;
-    case 'closed_other': return `${scored} It was closed with: ${record.outcome ?? 'no outcome'}.`;
+    case 'closed_other':
+      if (record.outcome === 'stale') return `${scored} ${staleSentence(record)}`;
+      if (record.outcome === 'baseline') return 'It was already there when its source was first read, so it was recorded without a review.';
+      return `${scored} It was closed with: ${record.outcome ?? 'no outcome'}.`;
   }
+}
+
+/**
+ * A stale event was found after its age window closed; the age is measured from when it happened to when it was found.
+ * The window named here is today's, so it is only claimed when the age exceeds it: a row closed under an earlier,
+ * shorter rule (news at 30 hours, before the 48-hour window) says what was recorded and nothing more.
+ */
+function staleSentence(record: EventPriorityRecord): string {
+  const windowHours = Math.round(eventMaxAgeMs(record) / HOUR_MS);
+  if (!record.occurredAt) return `It was found after its ${windowHours}-hour window, so it was not reviewed.`;
+  const ageMs = record.receivedAt.getTime() - record.occurredAt.getTime();
+  const ageHours = Math.round(ageMs / HOUR_MS);
+  return ageMs > windowHours * HOUR_MS
+    ? `It was found ${ageHours} hours after it happened, past its ${windowHours}-hour window, so it was not reviewed.`
+    : `It was found ${ageHours} hours after it happened and was closed as too old when it was found, so it was not reviewed.`;
 }
 
 async function readCurrent(policies: Pick<PriorityPolicyStore, 'current'>): Promise<PriorityPolicy | undefined> {

@@ -1,4 +1,4 @@
-import { contextOnlyReason, type QueuedEvent } from './types.js';
+import { contextOnlyReason, eventMaxAgeMs, type QueuedEvent } from './types.js';
 
 export interface RuleInput {
   now: Date;
@@ -15,7 +15,6 @@ export interface RuleVerdict {
 
 export const MAX_EVENT_ATTEMPTS = 4;
 const HOUR_MS = 60 * 60_000;
-const DEFAULT_MAX_AGE_MS = 24 * HOUR_MS;
 
 /**
  * What a lost X watch candidate carries while the server's own notice about it waits for another try (#2226). PI cannot read the
@@ -55,7 +54,7 @@ export function applyRules(event: QueuedEvent, input: RuleInput): RuleVerdict {
   const now = input.now.getTime();
   if (event.attempts > MAX_EVENT_ATTEMPTS) return { keep: false, reason: 'gave_up_after_retries' };
   if (!input.sourceEnabled) return { keep: false, reason: 'source_disabled' };
-  if (now - event.occurredAt.getTime() > DEFAULT_MAX_AGE_MS) {
+  if (now - event.occurredAt.getTime() > eventMaxAgeMs(event)) {
     return { keep: false, reason: 'stale' };
   }
   if (event.source === 'calendar') {

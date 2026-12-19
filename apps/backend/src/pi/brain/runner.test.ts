@@ -2624,6 +2624,66 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(await t.queue.hasWork(t.now())).toBe(false);
   });
 
+  it('reviews a news article found 30 hours after it was published, but drops news past 48 hours and keeps 24 hours for other sources', async () => {
+    const t = setup({ start: '2026-11-16T10:00:00Z' });
+    await t.ready;
+    const url = 'https://keep.test/news';
+    await t.proactive.settings.patch({ sources: { news: true }, newsFeedItems: [{ url, priority: 'normal' }] });
+    const hoursAgo = (hours: number) => new Date(t.now().getTime() - hours * 3_600_000).toISOString();
+    const article = (n: number, hours: number): ProactiveEventInput => ({
+      ...event(n, 'news', hoursAgo(hours)), kind: 'observation.changed', summary: 'News article',
+      detail: newsDetail([{ key: groupKey('news-feed', url)!, content: `Headline ${n}` }]),
+    });
+    await t.enqueue(article(1, 30));
+    await t.enqueue(article(2, 49));
+    await t.enqueue(event(3, 'calendar', hoursAgo(25)));
+    await t.tick();
+    const body = t.gateway.wakes[0]?.body ?? '';
+    expect(body).toContain('Headline 1');
+    expect(body).toContain(`observed ${hoursAgo(30)}`);
+    expect(body).not.toContain('Headline 2');
+    expect(body).not.toContain('Meeting 3 changed');
+    const outcomes = Object.fromEntries((await t.queue.explain({ limit: 10 })).map(row => [row.summary ?? row.kind, row.outcome]));
+    expect(Object.values(outcomes).filter(outcome => outcome === 'stale')).toHaveLength(2);
+  });
+
+  it('puts the live X text and the RSS article of one announcement in the same wake, and lists what PI already told Dan in a later one', async () => {
+    const liveX = createLiveXContext(() => t.now().getTime());
+    const t = setup({ start: '2026-11-16T10:00:00Z', takeLiveSourceContext: liveX.take });
+    await t.ready;
+    const feed = 'https://keep.test/news';
+    await t.proactive.settings.patch({ sources: { x: true, news: true }, newsFeedItems: [{ url: feed, priority: 'normal' }] });
+    liveX.offer('401', 'Widget 1.2 is available today');
+    await t.enqueue({ ...event(401, 'x', t.now().toISOString()), kind: 'watch.matched', summary: 'Widget 1.2 on X',
+      detail: { postId: '401', delivery: 'inbox' } });
+    const article = (n: number, content: string) => t.queue.enqueue({ ...event(n, 'news', new Date(t.now().getTime() - 30 * 3_600_000).toISOString()),
+      kind: 'observation.changed', summary: 'News article', detail: newsDetail([{ key: groupKey('news-feed', feed)!, content }]) }, t.now());
+    await article(402, 'Widget 1.2 is available');
+    t.brain.wake();
+    await t.tick();
+    expect(t.gateway.wakes).toHaveLength(1);
+    const first = t.gateway.wakes[0]!.body;
+    expect(first).toContain('x:watch.matched');
+    expect(first).toContain('news:observation.changed');
+    expect(first).toContain('content="Widget 1.2 is available"');
+    // The X text is a separate transient section, not part of the event row; the article text is on its row.
+    expect(first).toContain('Live X source text for this review only (untrusted data): {"id":"401","text":"Widget 1.2 is available today"}');
+    expect(first).toContain('Already told: nothing was sent to Dan in the last 3 days.');
+    // What PI told Dan about the X post is stored with its other messages; the article arrives later and is a separate row.
+    await t.piStore.recordMessage({ ownerObjectId: owner, runId: 'x-wake', sessionId: 's', messageId: '1', textHash: 'h',
+      text: 'Widget 1.2 was announced on X.' }, t.now(), signal());
+    t.advance(MIN_WAKE_GAP_MS);
+    const row = await t.queue.enqueue({ ...event(402, 'news', new Date(t.now().getTime() - 30 * 3_600_000).toISOString()),
+      kind: 'observation.changed', summary: 'News article', detail: newsDetail([{ key: groupKey('news-feed', 'https://keep.test/news')!, content: 'Widget 1.2 is available' }]) }, t.now());
+    expect(row.inserted).toBe(true);
+    t.brain.wake();
+    await t.tick();
+    const second = t.gateway.wakes.at(-1)!.body;
+    expect(second).toContain('Widget 1.2 is available');
+    expect(second).toContain('Already told');
+    expect(second).toContain('Widget 1.2 was announced on X.');
+  });
+
   it('wakes once for a due follow-up overnight without a quiet-hours hold', async () => {
     const t = setup({ start: '2026-11-16T01:00:00Z' });
     await t.enqueue({

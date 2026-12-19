@@ -33,6 +33,32 @@ describe('explaining a decision', () => {
     expect((await explain({ eventId: mail, limit: 1 }))[0]).toMatchObject({ policyVersion: 1, currentPolicyVersion: 2, lateMinutes: 120 });
   });
 
+  it('says plainly why a late article or a first-read item was never reviewed, with a filtered reason and no stale-source label', async () => {
+    const { queue, explain } = await screened();
+    const hoursBefore = (hours: number) => new Date(NOW.getTime() - hours * 3_600_000);
+    const news = (key: string, baseline = false) => ({
+      source: 'news', kind: 'observation.changed', dedupeKey: `news:article:${key}`, summary: 'News article', occurredAt: hoursBefore(52), baseline,
+    });
+    const late = await queue.enqueue(news('late'), NOW);
+    await queue.settle([{ id: late.id, outcome: 'stale', reopenable: true }], NOW);
+    const first = await queue.enqueue(news('first', true), NOW);
+    const calendar = await queue.enqueue({ ...news('calendar'), source: 'calendar', kind: 'event.created', occurredAt: hoursBefore(30) }, NOW);
+    await queue.settle([{ id: calendar.id, outcome: 'stale', reopenable: true }], NOW);
+    // Closed under the earlier 24-hour rule: today's 48-hour window must not be claimed as exceeded.
+    const historical = await queue.enqueue({ ...news('historical'), occurredAt: hoursBefore(30) }, NOW);
+    await queue.settle([{ id: historical.id, outcome: 'stale', reopenable: true }], NOW);
+
+    const entries = await explain({ limit: 10 });
+    const byId = (id: string) => entries.find(entry => entry.id === id);
+    expect(byId(late.id)).toMatchObject({ state: 'closed_other' });
+    expect(byId(late.id)!.why).toContain('found 52 hours after it happened, past its 48-hour window');
+    expect(byId(calendar.id)!.why).toContain('found 30 hours after it happened, past its 24-hour window');
+    expect(byId(historical.id)!.why).toContain('found 30 hours after it happened and was closed as too old when it was found');
+    expect(byId(historical.id)!.why).not.toContain('48-hour');
+    expect(byId(first.id)).toMatchObject({ state: 'closed_other', outcome: 'baseline' });
+    expect(byId(first.id)!.why).toBe('It was already there when its source was first read, so it was recorded without a review.');
+  });
+
   it('says that an event below the floor was closed without a turn, never carries its content, and says which summary a folded event went into', async () => {
     const { queue, run, explain } = await screened();
     const push = await arrive(queue, minutesBefore(10), 'github', 'push.commits');

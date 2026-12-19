@@ -134,6 +134,7 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
       }
       const result = await queue.enqueue(event, options.now());
       if (result.updated || (result.inserted && event.baseline !== true)) pipeline.wake();
+      return result;
     },
   };
   // Repository events already queued when they are off (a deploy, or the owner switching them off) are closed unread.
