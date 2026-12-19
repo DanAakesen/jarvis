@@ -21,6 +21,14 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-19 · Rank individual news articles and X posts together in PI ([#2630](https://github.com/DanAakesen/jarvis/pull/2630))
+
+Feed and watch importance (Critical, High or Normal) informs PI’s existing scoring, fallback and scheduling. Vault `p0.md` remains the sole free-text source of personal priorities. Recheck each subscription before delivery. Combine routine X checks and deduplicate matching articles.
+
+Editing the built-in Tibo watch’s interest had disabled immediate delivery. A confirmed Critical reset now retains that route through interest edits. Lower importance uses ordinary PI review. Pause, source controls, delivery preference and spending limits still apply. A stored Chat receipt cannot prove phone delivery.
+
+At the daily cap, stop provider reads and settle admitted writes before clearing the recovery checkpoint. A failed overlapping write retains the gap and attempts a separate billing receipt. Recovery covers at most four hours.
+
 ### 2026-12-19 · Retain Azure Usage through backend replacement ([#2631](https://github.com/DanAakesen/jarvis/pull/2631))
 
 Migration 0150 keeps successful Azure readings, access denials and quota waits in SQL by owner and scope. Coordinate refreshes across replicas. Keep the original reading time, separate subscription and resource group totals, and preserve independently authorized Consumption data. An empty daily response cannot establish zero spend or support a forecast.
