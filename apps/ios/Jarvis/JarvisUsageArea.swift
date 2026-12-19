@@ -2,9 +2,10 @@ import JarvisCore
 import SwiftUI
 
 /// Usage page in the approved iPhone design (ScreenPhoneUsage): Azure, Tasks and agents, and GitHub tabs plus period
-/// picker and refresh in the bottom floating bar, passive freshness in the header. Azure shows the bill against the
-/// budget (#2300); Tasks and agents is the `/usage` report (spend and token charts, models, breakdown); GitHub holds
-/// every limit in one place (GitHub, Proactive) and what was counted in the period.
+/// picker and refresh in the bottom floating bar, passive freshness in the header. Azure opens on an overview of the
+/// whole subscription and the budget, then the `rg-jarvis` bill (#2300); Tasks and agents is the `/usage` report
+/// (spend and token charts, models, breakdown); GitHub holds what GitHub bills first, then every limit in one place
+/// (GitHub, Proactive) and what was counted in the period.
 struct JarvisUsageArea: View {
     let client: JarvisUsageClient?
     var proactiveClient: JarvisProactiveClient? = nil
@@ -381,7 +382,7 @@ struct JarvisUsageArea: View {
     }
 
     private static func azureFetchedAt(_ usage: JarvisAzureUsage) -> String? {
-        partFetchedAt(usage.bill) ?? partFetchedAt(usage.budget)
+        partFetchedAt(usage.bill) ?? partFetchedAt(usage.budget) ?? usage.subscription.flatMap { partFetchedAt($0) }
     }
 
     private static func partFetchedAt<Value>(_ part: JarvisUsagePart<Value>) -> String? {
