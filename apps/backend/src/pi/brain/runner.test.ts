@@ -2647,6 +2647,28 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(Object.values(outcomes).filter(outcome => outcome === 'stale')).toHaveLength(2);
   });
 
+  it('shows a later RSS article about an announcement PI already told Dan about from X, and leaves the cross-source judgement to PI', async () => {
+    const t = setup({ start: '2026-11-16T10:00:00Z' });
+    await t.ready;
+    await t.proactive.settings.patch({ sources: { x: true, news: true }, newsFeedItems: [{ url: 'https://keep.test/news', priority: 'normal' }] });
+    await t.enqueue({ ...event(401, 'x', t.now().toISOString()), kind: 'watch.matched', summary: 'Widget 1.2 on X',
+      detail: { postId: '401', delivery: 'inbox' } });
+    await t.tick();
+    // What PI told Dan about the X post is stored with its other messages; the article arrives later and is a separate row.
+    await t.piStore.recordMessage({ ownerObjectId: owner, runId: 'x-wake', sessionId: 's', messageId: '1', textHash: 'h',
+      text: 'Widget 1.2 was announced on X.' }, t.now(), signal());
+    t.advance(MIN_WAKE_GAP_MS);
+    const row = await t.queue.enqueue({ ...event(402, 'news', new Date(t.now().getTime() - 30 * 3_600_000).toISOString()),
+      kind: 'observation.changed', summary: 'News article', detail: newsDetail([{ key: groupKey('news-feed', 'https://keep.test/news')!, content: 'Widget 1.2 is available' }]) }, t.now());
+    expect(row.inserted).toBe(true);
+    t.brain.wake();
+    await t.tick();
+    const second = t.gateway.wakes.at(-1)!.body;
+    expect(second).toContain('Widget 1.2 is available');
+    expect(second).toContain('Already told');
+    expect(second).toContain('Widget 1.2 was announced on X.');
+  });
+
   it('wakes once for a due follow-up overnight without a quiet-hours hold', async () => {
     const t = setup({ start: '2026-11-16T01:00:00Z' });
     await t.enqueue({

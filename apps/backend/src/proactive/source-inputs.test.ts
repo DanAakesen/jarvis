@@ -414,6 +414,40 @@ it('feeds at most twelve unseen articles per poll, newest first, and the rest on
   expect(Math.max(...hours)).toBeLessThanOrEqual(4);
 });
 
+it('keeps one announcement from X and from RSS as two separately screened rows, each deduplicated only within its own source', async () => {
+  const store = createMemoryProactiveStore();
+  const watch = { ...expanded, id: 'person', interest: 'Product announcements', priority: 'high' as const, delivery: 'push' as const };
+  const feeds = ['a', 'b'].map(name => ({ url: 'https://example.test/' + name, priority: 'normal' as const }));
+  await store.settings.patch({ sources: { x: true, news: true }, newsFeedItems: feeds });
+  const queue = memoryQueue();
+  const sink = { enqueue: async (event: ProactiveEventInput) => { await queue.enqueue(event, now); } };
+  const headline = 'Widget 1.2 is available today';
+  const deliver = createXWatchDelivery({ create: vi.fn() }, undefined, vi.fn(), sink, async () => ({ watches: [watch] }));
+  const notice = match([watch], { ...post, text: headline })!;
+  await deliver(notice, signal);
+  await deliver(notice, signal);
+  const source = createNewsSource({ fetchFeed: async () => '<rss><channel><item><title>' + headline + '</title><link>https://publisher.test/widget</link><pubDate>' +
+    hoursBefore(2).toUTCString() + '</pubDate></item></channel></rss>' });
+  const poller = createSourceChangePoller({ sources: [source], settings: () => store.settings.read(), queue, sink, now: () => now,
+    observe: async () => ({ changed: true, baseline: false, admissible: true }) });
+  await poller.poll();
+  await poller.poll();
+
+  const pending = await queue.peekDue(now, 10);
+  expect(pending.map(event => event.source).sort()).toEqual(['news', 'x']);
+  expect(pending.find(event => event.source === 'news')?.detail.feedKeys).toHaveLength(2);
+  expect(pending.every(event => !event.collapsedCount)).toBe(true);
+
+  const scorer = createFakeScorer({ answer: ({ inputs }) => ({ scores: inputs.map(({ ref }) => ({ ref, score: 85, reasons: ['policy_match'] })) }) });
+  const { ordered } = await createPriorityService({ queue, scorer, policies: store.priorities, spend: store.spend,
+    sourceInputs: createSourceInputs(() => store.settings.read(), async () => ({ watches: [watch] }), () => undefined) })
+    .screen({ now, signal, limit: 10, budgetDkk: 100, turnsAvailable: async () => true });
+  // A watched X post above normal importance is protected: it wakes PI without a score, so the screen never compares it with the article.
+  expect(scorer.calls[0]?.inputs).toHaveLength(1);
+  expect(ordered.map(event => event.source)).toEqual(['news']);
+  expect(ordered[0]?.signals?.importance).toBe('normal');
+});
+
 it('fits ten escaped excerpts and the score marker within a queue row, with verifiable attribution', () => {
   const entries = Array.from({ length: 10 }, (_, i) => ({
     key: groupKey('feed', i)!, content: 'Feed ' + i + ' ' + '"🚀'.repeat(78),
