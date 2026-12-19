@@ -1966,7 +1966,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       const publication = assessment;
       const writeSignal = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
       const result = await untilAborted(() => publication.publish(writeSignal), writeSignal).catch(() => 'unavailable');
-      log('pi.home_briefing', { activationId: input.runId, result });
+      log('pi.home_briefing', { activationId: input.runId, outcome: result });
     }
     const fields = {
       configuredModel: turnSelection.model, configuredEffort: turnSelection.effort,
