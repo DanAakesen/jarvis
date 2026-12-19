@@ -722,6 +722,9 @@ describe('structured log export', () => {
     ['pi.turn_record_failed', { kind: 'brain' }],
     ['pi.usage_record_failed', { kind: 'warm' }],
     ['pi.situation_stale_failed', { activationId: '11111111-1111-4111-8111-111111111111' }],
+    ['pi.home_briefing_unavailable', { stage: 'prepare' }],
+    ...['published', 'skipped', 'superseded', 'unavailable'].map(outcome =>
+      ['pi.home_briefing', { activationId: '11111111-1111-4111-8111-111111111111', outcome }] as const),
     ['pi.mark_warm_failed', {}],
     ['pi.conversation_cleanup_failed', { kind: 'brain', reason: 'timeout' }],
     ['pi.smoke_failed', { code: 'pi_timeout' }],
@@ -765,6 +768,7 @@ describe('structured log export', () => {
     expect(sink.trackTrace).toHaveBeenLastCalledWith(expect.objectContaining({ message: event, properties: { service: 'jarvis-backend', ...fields } }));
     logger.warn({
       kind: 'private kind', activationId: 'private id', code: 'private code', reason: 'private reason', source: 'Private Source',
+      outcome: 'private outcome', stage: 'private stage',
       classes: 'private,deadline_24h', state: 'private token', runId: 'private run', count: -1, events: 1.5, outreach: Infinity, dropped: Number.NaN,
       outputTokens: 'x', durationMs: -5, rejected_private_path: 1, rejectedOther: 'private value',
     }, event);
@@ -799,6 +803,12 @@ describe('structured log export', () => {
     expect(safeHistoricalLogFields({
       msg: 'pi.situation_stale_failed', activationId,
     })).toEqual({ activationId });
+    expect(safeHistoricalLogFields({
+      msg: 'pi.home_briefing', activationId, outcome: 'published', body: 'private', refIds: ['private'],
+    })).toEqual({ activationId, outcome: 'published' });
+    expect(safeHistoricalLogFields({
+      msg: 'pi.home_briefing_unavailable', stage: 'prepare', activationId, outcome: 'published',
+    })).toEqual({ stage: 'prepare' });
     expect(safeHistoricalLogFields({
       msg: 'proactive.alert', runId, reason: 'daily_cap', classes: 'calendar_clash,deadline_24h', count: 2, durationMs: 12,
     })).toEqual({ reason: 'daily_cap', classes: 'calendar_clash,deadline_24h', count: 2, durationMs: 12 });

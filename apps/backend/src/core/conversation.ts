@@ -4,7 +4,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { RecoverableChat } from './recoverable-chat.js';
 import { draftOwner, draftRevisionSchema, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
 import { registerSseShutdown } from './sse.js';
-import { mailSelectionSchema, type MailSelection } from '@jarvis/contracts';
+import { briefingTurn, BriefingTurnError, type BriefingTurn } from '../home/briefing.js';
+import { homeBriefingRefSchema, type HomeBriefingRef, mailSelectionSchema, type MailSelection } from '@jarvis/contracts';
 import { mailNote } from '../google/mail-selection.js';
 import { bindWindowsTurn, releaseWindowsTurn, windowsOriginSchema, type WindowsOriginInput, type WindowsTurnOrigin } from './windows-origin.js';
 import { forgetSharedScreen, rememberSharedScreen } from './shared-screen.js';
@@ -528,6 +529,7 @@ return {
         engine?: 'pi';
         windowsOrigin?: WindowsOriginInput;
         mailSelection?: MailSelection;
+        homeBriefingRef?: HomeBriefingRef;
         draftRevision?: number;
         attachmentIds?: string[];
         screenContext?: string;
@@ -538,6 +540,10 @@ return {
       preValidation: async (request, reply) => {
         if (rejectCoercedDraftRevision(request, reply)) return reply;
         const body: unknown = request.body;
+        if (body && typeof body === 'object' && 'homeBriefingRef' in body &&
+          (!homeBriefingRefSchema.safeParse(body.homeBriefingRef).success || 'mailSelection' in body || !('windowsOrigin' in body))) {
+          return reply.code(400).send({ error: 'invalid_briefing_request' });
+        }
         if (typeof body !== 'object' || body === null || !Object.hasOwn(body, 'visualContext')) return;
         if (!normalizeVisualContext((body as Record<string, unknown>).visualContext)) {
           return reply.code(400).send({ error: 'Invalid visual context' });
@@ -551,6 +557,8 @@ return {
             text: { type: 'string', minLength: 1, maxLength: 20_000 },
             engine: { type: 'string', enum: ['pi'] },
             windowsOrigin: windowsOriginSchema,
+            homeBriefingRef: { type: 'object', properties: { id: { type: 'string' }, revision: { type: 'string' } },
+              required: ['id', 'revision'], additionalProperties: false },
             mailSelection: { type:'object',required:['accountId','threadId','messageId','revision'],additionalProperties:false,
               properties:Object.fromEntries(['accountId','threadId','messageId','revision'].map(key => [key,{type:'string',maxLength:1024}])) },
             draftRevision: draftRevisionSchema,
@@ -627,6 +635,15 @@ return {
       // Isolated runtime tests keep their session's selected runtime, independent of the normal chat default.
       // A turn on PI never falls back: an unconfigured PI ends the turn with its own honest error.
       const piRequested = !session.runtimeTest;
+      let homeBriefing: BriefingTurn | undefined;
+      if (request.body.homeBriefingRef) {
+        if (!owner || !origin || !piRequested) return reply.code(400).send({ error: 'invalid_briefing_request' });
+        const item = await app.homeBriefing?.resolve(request.body.homeBriefingRef, AbortSignal.timeout(5000)).catch(() => undefined);
+        if (item === 'stale') return reply.code(409).send({ error: 'stale_briefing' });
+        if (!app.homeBriefing || !item || item === 'unavailable' || !app.piAgent) return reply.code(503).send({ error: 'briefing_unavailable' });
+        homeBriefing = briefingTurn(request.body.homeBriefingRef, app.homeBriefing,
+          () => !!app.workspaceCommands.resolveWindowsContextUpdate(origin, request.body.windowsOrigin));
+      }
       const selection = request.body.mailSelection;
       if (selection && (!owner || !piRequested || !app.mailService || !origin || !mailSelectionSchema.safeParse(selection).success)) {
         return reply.code(409).send({ error:'Mail selection unavailable' });
@@ -952,6 +969,7 @@ return {
                   requestId: request.id,
                   agentSessionId,
                   text: turnText,
+                  ...(homeBriefing && !isSteering ? { homeBriefing } : {}),
                   ...(proactiveContext ? { proactiveContext } : {}),
                   turnId: activeTurn.rootMessageId,
                   ...(piRequested ? { sessionId } : {}),
@@ -1208,6 +1226,10 @@ return {
               'conversation.reply_failed',
             );
             publishActivity('failed');
+            if (error instanceof BriefingTurnError) {
+              yield streamEvent('error', { error: 'The selected Home item is no longer available.', code: error.message });
+              return;
+            }
             if (error instanceof PiGatewayError) {
               yield streamEvent('error', { error: error.userMessage, code: error.code });
               return;
