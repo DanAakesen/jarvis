@@ -9,6 +9,7 @@ import { createConversationStore } from './conversation-store.js';
 import { createApprovalNotificationStore } from './approval-notification-store.js';
 import { createReplyNotificationStore } from './reply-notification-store.js';
 import { createPiActionReceiptStore } from './pi-action-receipts.js';
+import { sqlBriefingStore } from './home-briefing-store.js';
 import { sqlMailStore } from '../google/mail-store.js';
 import { createPiStore } from './pi-store.js';
 import { describePiActionReceiptContract, type PiActionReceiptConversations } from './pi-action-receipt-contract.testkit.js';
@@ -36,6 +37,22 @@ afterAll(async () => {
       DROP DATABASE [${database}]; END;`);
   }
   await administrator.close();
+});
+
+it('persists one Home assessment per owner and serializes concurrent refresh and feedback revisions', async () => {
+  const owner = randomUUID();
+  const first = sqlBriefingStore(pool, owner);
+  const second = sqlBriefingStore(pool, owner);
+  const isolated = sqlBriefingStore(pool, randomUUID());
+  const empty = { entries: [], pending: false, requestedAt: 0, dismissed: [], generatedAt: null };
+  expect((await Promise.all([first.save(null, empty), second.save(null, empty)])).sort()).toEqual([false, true]);
+  const stored = (await first.read())!;
+  const voted = { ...empty, dismissed: [{ copy: 'fixture', evidence: 'synthetic' }] };
+  const writes = await Promise.all([first.save(stored.revision, voted), second.save(stored.revision, voted)]);
+  expect(writes.sort()).toEqual([false, true]);
+  expect((await sqlBriefingStore(pool, owner).read())?.state).toEqual(voted);
+  expect(await isolated.read()).toBeNull();
+  expect(await isolated.save(stored.revision, empty)).toBe(false);
 });
 
 describePiActionReceiptContract('SQL Server', owner => ({

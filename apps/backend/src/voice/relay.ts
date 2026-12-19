@@ -1,4 +1,5 @@
-import { mailSelectionSchema } from '@jarvis/contracts';
+import { briefingTurn, type BriefingTurn } from '../home/briefing.js';
+import { homeBriefingRefSchema, type HomeBriefingRef, mailSelectionSchema } from '@jarvis/contracts';
 import type { MailSnapshot } from '../google/mail-selection.js';
 import { WindowsVoiceVision } from './windows-vision.js';
 import {
@@ -101,6 +102,7 @@ interface InputGroup {
   readonly carPlay: boolean;
   readonly windowsOrigin?: WindowsTurnOrigin;
   readonly mail?: MailSnapshot;
+  readonly briefing?: { ref: HomeBriefingRef; origin: unknown; bound: Promise<boolean> };
   text: string;
   lastDeltaAt: number;
   completedSent: boolean;
@@ -320,6 +322,9 @@ function registerVoiceRoute(
       deviceLabel: request.ownerSession?.deviceLabel,
       userAgent: firstHeaderValue(request.headers['user-agent']),
     });
+    const optedIn = request.headers['x-jarvis-home-briefing'] === '1' && voiceScope === 'windows';
+    let requireBriefingTurn = optedIn;
+    let pendingBriefing: InputGroup['briefing'];
     let resolvedVoiceSettings: ResolvedVoiceSettings = resolveVoiceSettings(
       { shared: {}, windows: {}, iphone: {}, updatedAt: null },
       voiceScope,
@@ -584,6 +589,12 @@ function registerVoiceRoute(
       browser.send(serialized, (error) => callback?.(error));
     };
 
+    const rejectBriefing = (status: 'stale' | 'unavailable') => {
+      if (!termination.isActive) return;
+      sendClient({ type: 'jarvis.voice.home_briefing', status });
+      closeSession(1008, 'Home briefing unavailable', false);
+    };
+
     const iphoneVision = vision
       ? new IphoneVoiceVision({
         captioner: vision,
@@ -673,12 +684,13 @@ function registerVoiceRoute(
       const greetingKey = startupGreetingNote
         ? `${startupGreetingNote.completed ? 'done' : 'cut'}:${startupGreetingNote.sources.join(',')}`
         : 'nogreet';
-      const key = `${carPlay ? 'carplay' : 'std'}:${windowsControlAvailable ? 'win' : 'nowin'}:${uiCapKey}:${proactiveRevision}:${greetingKey}`;
+      const key = `${requireBriefingTurn}:${carPlay ? 'carplay' : 'std'}:${windowsControlAvailable ? 'win' : 'nowin'}:${uiCapKey}:${proactiveRevision}:${greetingKey}`;
       if (!force && key === lastSessionConfigKey) return;
       lastSessionConfigKey = key;
       const options = {
         language,
         carPlay,
+        requireBriefingTurn,
         windowsControlAvailable,
         uiNavigationAvailable,
         ...(uiNavigationCapabilities ? { uiNavigationCapabilities } : {}),
@@ -1194,6 +1206,7 @@ function registerVoiceRoute(
         createdEpoch: bargeInEpoch,
         ...(windowsOrigin ? { windowsOrigin } : {}),
         ...(mail ? {mail} : {}),
+        ...(pendingBriefing ? { briefing: pendingBriefing } : {}),
         ...(providerItemId ? { providerItemId } : {}),
         id: `input_${randomUUID().replaceAll('-', '')}`,
         text: '',
@@ -1207,6 +1220,7 @@ function registerVoiceRoute(
         locked: false,
         nextEventSequence: 0,
       };
+      pendingBriefing = undefined;
       currentInput = group;
       latestInput = group;
       if (providerItemId) inputByProviderItemId.set(providerItemId, group);
@@ -1724,6 +1738,7 @@ function registerVoiceRoute(
           return;
         }
         const actualSpeech = hasFinalSpeech ? ownerGroup.text.trim() : '';
+        if (ownerGroup.briefing && (!actualSpeech || !dispatchOrigin)) return rejectBriefing('unavailable');
         if (ownerGroup.mail && (!dispatchOrigin || !ownerGroup.mail.active())) {
           sendFunctionCallOutputOnce(slot,{ok:false,status:'refused',message:'The selected email changed. Select it again.'});
           continue;
@@ -1965,6 +1980,21 @@ function registerVoiceRoute(
           if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
             return;
           }
+          let homeBriefing: BriefingTurn | undefined;
+          if (ownerGroup.briefing) {
+            const { ref, origin, bound } = ownerGroup.briefing;
+            if (!await bound || signal.aborted) return;
+            const item = await app.homeBriefing?.resolve(ref, AbortSignal.any([captureSignal, AbortSignal.timeout(5000)]))
+              .catch(() => undefined);
+            if (captureSignal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) return;
+            if (!app.homeBriefing || !dispatchOrigin || !app.workspaceCommands.resolveWindowsContextUpdate(dispatchOrigin, origin) ||
+                !item || item === 'unavailable') return rejectBriefing('unavailable');
+            if (item === 'stale') return rejectBriefing('stale');
+            homeBriefing = briefingTurn(ref, app.homeBriefing, () => termination.isActive && batch.epoch === bargeInEpoch &&
+              !!app.workspaceCommands.resolveWindowsContextUpdate(dispatchOrigin, origin), rejectBriefing);
+            requireBriefingTurn = false;
+            syncRealtimeSessionConfig();
+          }
           iphoneCapture?.commit();
           const earlierAnswer = takeFastPathAnswer(owner, 'voice', message.sessionId);
           const screenNote = dispatchOrigin ? app.workspaceCommands.windowsScreen(dispatchOrigin) : undefined;
@@ -1981,6 +2011,7 @@ function registerVoiceRoute(
             delegationId: call.callId,
             ...(ownerGroup.carPlay ? { voiceSurface: 'carplay' as const } : {}),
             ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin, windowsOwnerRequest: request } : {}),
+            ...(homeBriefing ? { homeBriefing } : {}),
             ...(ownerGroup.mail ? {mail:ownerGroup.mail} : {}),
             ...(!dispatchOrigin && voiceScope === 'windows' ? { windowsScopeUnbound: { ownerId: owner } } : {}),
             ...(screenNote ? { windowsScreen: screenNote } : {}),
@@ -2024,6 +2055,13 @@ function registerVoiceRoute(
     const dispatchCompletedResponseToolCalls = (event: Record<string, unknown>): void => {
       const extracted = extractCompletedResponseFunctionCalls(event);
       if (extracted.status !== 'completed') return;
+      if (requireBriefingTurn) {
+        const binding = extracted.responseId ? responseBindings.get(extracted.responseId) : undefined;
+        if (binding?.cancelled || binding?.kind === 'announcement') return;
+        const call = extracted.calls[0];
+        if (!binding?.owner?.briefing || extracted.calls.length !== 1 || !call?.valid ||
+            call.name !== VOICE_TOOL_ASK_JARVIS || !call.requestText) return rejectBriefing('unavailable');
+      }
       if (extracted.calls.length === 0) {
         const binding = extracted.responseId ? responseBindings.get(extracted.responseId) : undefined;
         if (binding?.kind === 'owner_turn' && !binding.cancelled) {
@@ -2171,7 +2209,7 @@ function registerVoiceRoute(
           sendClient({
             type: 'jarvis.session.ready',
             windowsVision: true,
-            windowsVoiceContextUpdates: true,
+            ...(optedIn ? { homeBriefingVersion: 1 } : { windowsVoiceContextUpdates: true }),
             ...(windowsControlTimingEnabled ? { timingVersion: WINDOWS_VOICE_CONTROL_TIMING_VERSION } : {}),
             sessionId,
             audio: { format: 'pcm16le', sampleRate: VOICE_SAMPLE_RATE, channels: 1 },
@@ -2186,7 +2224,9 @@ function registerVoiceRoute(
             );
           }
           const flushedStatus = statusAnnouncer?.flush() ?? false;
-          if (maiTranscriptionFailedOnce && !maiUnavailableNoticeSent && !flushedStatus) {
+          if (optedIn) {
+            startupGreeting.cancel();
+          } else if (maiTranscriptionFailedOnce && !maiUnavailableNoticeSent && !flushedStatus) {
             startupGreeting.cancel();
             announceMaiUnavailable();
           } else if (flushedStatus || statusAnnouncer?.hasPending()) {
@@ -2194,7 +2234,8 @@ function registerVoiceRoute(
           } else {
             startupGreeting.onSessionStarted(sessionId);
           }
-          piTurns.warm();
+          // A selected turn uses its own conversation. Warming the shared one would be a separate model call.
+          if (!optedIn) piTurns.warm();
         }
         return;
       }
@@ -2341,6 +2382,7 @@ function registerVoiceRoute(
         return;
       }
 
+      if (requireBriefingTurn && typeof type === 'string' && type.startsWith('response.output_audio')) return;
       if (type === 'response.output_audio_transcript.delta') {
         if (typeof event.delta !== 'string' || event.delta.length > MAX_TRANSCRIPT_CHARACTERS) {
           closeSession(1008, 'Invalid voice output transcript');
@@ -2684,6 +2726,13 @@ function registerVoiceRoute(
         return;
       }
       if (termination.isEnding) return;
+      if (event.homeBriefingRef !== undefined && (!optedIn || receivedAudio || event.type !== 'jarvis.voice.input_audio.append')) {
+        closeSession(1008, 'Invalid Home briefing context');
+        return;
+      }
+      if (optedIn && (event.mailSelection !== undefined || event.type === 'jarvis.voice.windows.context')) {
+        return rejectBriefing('unavailable');
+      }
       if (event.type === 'jarvis.microphone.active') {
         microphoneActive = true;
         microphoneMuted = false;
@@ -2712,10 +2761,23 @@ function registerVoiceRoute(
             event.windowsTabGrant,
           );
           if (!bound || (bound.grant && app.workspaceCommands.windowsBrowser.isRevoked(bound.grant))) {
+            if (optedIn) return rejectBriefing('unavailable');
             closeSession(1008, 'Windows workspace connection changed'); return;
           }
           windowsOrigin = bound;
           if (windowsOrigin.grant) windowsGrants.add(windowsOrigin.grant);
+        }
+        if (firstAudio && optedIn) {
+          const ref = homeBriefingRefSchema.safeParse(event.homeBriefingRef);
+          if (!providerReady || !windowsOrigin || !ref.success || !app.homeBriefing) return rejectBriefing('unavailable');
+          const bound = app.homeBriefing.resolve(ref.data, AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]))
+            .then(item => {
+              if (!termination.isActive) return false;
+              if (typeof item === 'string') { rejectBriefing(item); return false; }
+              sendClient({ type: 'jarvis.voice.home_briefing', status: 'bound' });
+              return true;
+            }).catch(() => { rejectBriefing('unavailable'); return false; });
+          pendingBriefing = { ref: ref.data, origin: event.windowsOrigin, bound };
         }
         if (event.mailSelection !== undefined && (!firstAudio || !updateMail(event.mailSelection,event.windowsOrigin,false))) {
           closeSession(1008,'Invalid Mail context'); return;

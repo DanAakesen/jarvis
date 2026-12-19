@@ -145,6 +145,7 @@ const events = new Set([
   'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'voice.fast_path_turn', 'chat.fast_path_turn', 'pi.turn', 'pi.budget_unreadable', 'pi.budget_cap_unreadable',
   'pi.stream_failed', 'pi.stream_retry', 'pi.stream_cancelled', 'pi.harness_item', 'pi.mcp_list_failed', 'pi.mcp_call_failed', 'pi.mcp_tool',
   'pi.brain', 'pi.brain_tick', 'pi.brain_state', 'pi.brain_run', 'pi.reflection',
+  'pi.home_briefing', 'pi.home_briefing_unavailable',
   'pi.unbacked_action_claim',
   'pi.turn_record_failed', 'pi.usage_record_failed', 'pi.mark_warm_failed', 'pi.situation_stale_failed', 'pi.conversation_cleanup_failed',
   'pi.settings_updated', 'pi.settings_synced', 'pi.settings_sync_failed',
@@ -891,6 +892,17 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (typeof input.host === 'string' && weatherHosts.has(input.host)) fields.host = input.host;
     return fields;
   }
+  if (input.msg === 'pi.home_briefing_unavailable') {
+    return input.stage === 'prepare' ? { stage: input.stage } : {};
+  }
+  if (input.msg === 'pi.home_briefing') {
+    const fields: Record<string, unknown> = {};
+    if (typeof input.activationId === 'string' && uuidShape.test(input.activationId)) fields.activationId = input.activationId;
+    if (typeof input.outcome === 'string' && ['published', 'skipped', 'superseded', 'unavailable'].includes(input.outcome)) {
+      fields.outcome = input.outcome;
+    }
+    return fields;
+  }
   if (input.msg === 'pi.brain_tick' || input.msg === 'pi.brain_state' || input.msg === 'pi.brain' ||
       input.msg === 'pi.brain_run' || input.msg === 'pi.reflection') {
     // The brain's fixed words and numbers: never an event, its summary, a message to Dan, a tool argument, a provider message or the id of what it touched.
@@ -989,7 +1001,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
   }
   if (input.msg === 'pi.conversation_cleanup_failed') {
     return {
-      ...(input.kind === 'brain' || input.kind === 'smoke' ? { kind: input.kind } : {}),
+      ...(input.kind === 'brain' || input.kind === 'smoke' || input.kind === 'briefing' ? { kind: input.kind } : {}),
       ...(input.reason === 'timeout' || input.reason === 'request_failed' ? { reason: input.reason } : {}),
     };
   }

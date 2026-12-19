@@ -86,6 +86,8 @@ export interface PiContinuityLocalState {
 }
 
 export interface PiTurnContinuityInput {
+  /** A temporary provider conversation cannot see the adjacent owner dialogue. */
+  readonly includeRecentDialogue?: boolean;
   readonly channel: 'chat' | 'voice';
   readonly sessionId?: string | undefined;
   readonly messageId: string;
@@ -1262,7 +1264,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
     if (
       hasPrecedingJarvisTurn &&
       !alreadyCoveredByProactiveContext &&
-      (hasDirectVoiceJarvis || hasCrossSurface || hasRecentTools || precedingJarvisAskedQuestion)
+      (input.includeRecentDialogue || hasDirectVoiceJarvis || hasCrossSurface || hasRecentTools || precedingJarvisAskedQuestion)
     ) {
       const voiceGuidance = input.channel === 'voice'
         ? (input.carPlay

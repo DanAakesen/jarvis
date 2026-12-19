@@ -630,6 +630,7 @@ export interface RealtimeStartupGreetingNote {
 }
 
 export interface RealtimeSessionConfigOptions {
+  readonly requireBriefingTurn?: boolean;
   readonly language: 'en' | 'da';
   readonly carPlay?: boolean;
   readonly windowsControlAvailable?: boolean;
@@ -824,7 +825,7 @@ export function buildRealtimeSessionUpdate(options: RealtimeSessionConfigOptions
           ...(speed !== 1 ? { speed } : {}),
         },
       },
-      ...(tools.length > 0 ? { tools, tool_choice: 'auto' } : { tools: [] }),
+      ...(tools.length > 0 ? { tools, tool_choice: options.requireBriefingTurn ? { type: 'function', name: VOICE_TOOL_ASK_JARVIS } : 'auto' } : { tools: [] }),
     },
   };
 }
@@ -869,7 +870,7 @@ export function buildRealtimeSessionMutableUpdate(options: RealtimeSessionConfig
     session: {
       type: 'realtime',
       instructions: buildRealtimeInstructions(options),
-      ...(tools.length > 0 ? { tools, tool_choice: 'auto' } : { tools: [] }),
+      ...(tools.length > 0 ? { tools, tool_choice: options.requireBriefingTurn ? { type: 'function', name: VOICE_TOOL_ASK_JARVIS } : 'auto' } : { tools: [] }),
     },
   };
 }

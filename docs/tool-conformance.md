@@ -21,15 +21,15 @@ and when this file no longer matches the registry.
 
 | What | Count |
 | --- | ---: |
-| Registered tools | 175 |
+| Registered tools | 176 |
 | Visible to chat and voice | 161 |
 | Visible only in an activation turn (situation tools) | 4 |
-| Visible only to a background wake | 4 |
+| Visible only to a background wake | 5 |
 | Legacy confirmation endpoints (HTTP only, not advertised) | 6 |
-| Static contract ok | 175 |
-| Discoverable, top 3 | 169 |
+| Static contract ok | 176 |
+| Discoverable, top 3 | 170 |
 | Discoverable, listed (callable by name) | 0 |
-| Callable: ok | 166 |
+| Callable: ok | 167 |
 | Callable: refusal | 1 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
@@ -215,6 +215,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `situation_lookup` | pi | activation turn | read | ok | "Resolve one source reference from situation_read to a bounded current…" (derived, #2) | ok | 70 |  |
 | `situation_patch` | pi | activation turn | action | ok | "Apply one bounded, evidence-linked patch to the server-initialized PI…" (derived, #1) | ok (2 calls) | 104 |  |
 | `situation_read` | pi | activation turn | read | ok | "Read my compact, owner-scoped PI situational state and its revision, …" (derived, #1) | ok | 16 |  |
+| `stage_home_briefing` | pi | background wake | action | ok | "Stage a complete Windows Home briefing only when invited by this wake" (derived, #1) | ok | 271 |  |
 | `start_issue` | factory | chat and voice | action | ok | "start work on issue 12" (en, #1) | ok (3 calls) | 179 |  |
 | `steer_task` | factory | chat and voice | action | ok | "tell the worker to use the other approach" (en, #1) | ok | 61 |  |
 | `stop_watching_for` | pc | chat and voice | action | ok | "stop looking through the camera" (en, #1) | ok (2 calls) | 29 |  |
