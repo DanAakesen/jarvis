@@ -232,7 +232,7 @@ final class JarvisUsageProvidersTests: XCTestCase {
         return try XCTUnwrap(part.value)
     }
 
-    func testGitHubShowsWhatIsBilledFirstAndAggregateUsageWithoutAnAllowanceOrAnOverage() throws {
+    func testGitHubShowsBillableUsageFirstAndAggregateUsageWithoutAnAllowanceOrAnOverage() throws {
         // The figures that read as a US$1,211 overage of a $12 allowance and 41.8 GB of 0.5 while GitHub billed $0.
         let usage = try githubUsage(
             #""premiumRequests":null,"actionsMinutes":{"used":48000,"byRunner":[]},"#
@@ -241,25 +241,33 @@ final class JarvisUsageProvidersTests: XCTestCase {
                 + #""billedUsd":0"#
         )
         let model = JarvisGitHubLimitsModel(usage)
-        XCTAssertEqual(model.netBilled, .amount(0))
+        XCTAssertEqual(model.billableUsage, .amount(0))
         XCTAssertEqual(model.rows, [
             .actions(beforeDiscountsUsd: 1211, minutes: 48000),
             .storage(averageGb: 41.8)
         ])
         XCTAssertTrue(model.hasAggregateUsage)
+        // The wording is exposure to date, after discounts and without subscriptions, never a payment status.
+        let words = [
+            JarvisGitHubLimitsModel.billableTitle, JarvisGitHubLimitsModel.billableScope,
+            JarvisGitHubLimitsModel.billableNotReported
+        ].joined(separator: " ").lowercased()
+        XCTAssertEqual(JarvisGitHubLimitsModel.billableTitle, "Billable usage so far")
+        XCTAssertEqual(JarvisGitHubLimitsModel.billableScope, "After discounts · excludes subscriptions")
+        for forbidden in ["billed this", "paid", "invoice", "owe"] { XCTAssertFalse(words.contains(forbidden)) }
     }
 
     func testGitHubNeverTurnsAFigureItDidNotReceiveIntoZero() throws {
         let unreported = JarvisGitHubLimitsModel(try githubUsage(
             #""premiumRequests":null,"actionsCompute":null,"storage":{"averageGb":null,"included":null}"#
         ))
-        XCTAssertEqual(unreported.netBilled, .notReported)
+        XCTAssertEqual(unreported.billableUsage, .notReported)
         XCTAssertEqual(unreported.rows, [.storage(averageGb: nil)])
 
         let none = JarvisGitHubLimitsModel(try githubUsage(
             #""premiumRequests":null,"actionsCompute":null,"storage":null,"billedUsd":7.5"#
         ))
-        XCTAssertEqual(none.netBilled, .amount(7.5))
+        XCTAssertEqual(none.billableUsage, .amount(7.5))
         XCTAssertTrue(none.rows.isEmpty)
         XCTAssertFalse(none.hasAggregateUsage)
 

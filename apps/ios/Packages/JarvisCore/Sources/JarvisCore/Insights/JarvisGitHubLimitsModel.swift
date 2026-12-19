@@ -5,10 +5,12 @@ import Foundation
 /// The server's Actions compute is the list price of every minute on the account before discounts, and its storage
 /// is the account's average over the month, so both include public repositories that cost nothing. Weighed against a
 /// plan's included amount they read as an overage that was never billed. They are therefore shown as usage, with no
-/// bar and no allowance. What GitHub charges is `billedUsd`, after included usage and discounts across all products,
-/// and it comes first. A figure the server did not send is told as not reported, never as zero.
+/// bar and no allowance, and never subtracted from or compared with the billable figure. That figure is `billedUsd`,
+/// the month's metered usage after included amounts and discounts across all products (the usage report holds no
+/// subscriptions). It is billable exposure so far, not a payment status or a forecast of the invoice, and it comes
+/// first. A figure the server did not send is told as not reported, never as zero.
 public struct JarvisGitHubLimitsModel: Equatable, Sendable {
-    public enum NetBilled: Equatable, Sendable {
+    public enum BillableUsage: Equatable, Sendable {
         case amount(Double)
         case notReported
     }
@@ -30,11 +32,17 @@ public struct JarvisGitHubLimitsModel: Equatable, Sendable {
         }
     }
 
-    public let netBilled: NetBilled
+    /// The words for the billable figure, kept here so they are checked offline: usage so far this month after
+    /// discounts, never "billed" or "paid", and with what the figure leaves out.
+    public static let billableTitle = "Billable usage so far"
+    public static let billableScope = "After discounts · excludes subscriptions"
+    public static let billableNotReported = "GitHub did not report billable usage, so none is assumed."
+
+    public let billableUsage: BillableUsage
     public let rows: [Row]
 
     public init(_ usage: JarvisGitHubUsage) {
-        netBilled = usage.billedUsd.map(NetBilled.amount) ?? .notReported
+        billableUsage = usage.billedUsd.map(BillableUsage.amount) ?? .notReported
         var rows: [Row] = []
         if let premium = usage.premiumRequests {
             rows.append(.premiumRequests(used: premium.used, included: premium.included))

@@ -723,7 +723,7 @@ struct JarvisGitHubLimitsPanel: View {
             .compactMap { $0 }.joined(separator: " · ")
         JarvisPanel(title: "GitHub this month", subtitle: subtitle.isEmpty ? nil : subtitle) {
             let model = JarvisGitHubLimitsModel(usage)
-            netBilled(model.netBilled)
+            billableUsage(model.billableUsage)
             if model.rows.isEmpty {
                 JarvisEmptyState(title: "No GitHub usage this month")
             } else {
@@ -733,7 +733,7 @@ struct JarvisGitHubLimitsPanel: View {
                     }
                 }
                 if model.hasAggregateUsage {
-                    Text("Usage counts every repository, public ones included, before included amounts and discounts. Only the billed amount above is charged.")
+                    Text("Usage counts every repository, public ones included, before included amounts and discounts. It is separate from the billable usage above and not subtracted from it.")
                         .jarvisType(.caption)
                         .foregroundStyle(design.palette.inkFaint)
                         .fixedSize(horizontal: false, vertical: true)
@@ -745,36 +745,37 @@ struct JarvisGitHubLimitsPanel: View {
         .accessibilityIdentifier("usage.github.limits")
     }
 
-    /// What GitHub charges, first: after included usage and discounts, across all products. A missing figure is said
-    /// to be missing, never shown as zero.
-    private func netBilled(_ value: JarvisGitHubLimitsModel.NetBilled) -> some View {
+    /// What may be billed so far this month, first: after discounts, across all metered products, without
+    /// subscriptions. It is exposure to date, not a payment status or an invoice forecast. A missing figure is said to
+    /// be missing, never shown as zero.
+    private func billableUsage(_ value: JarvisGitHubLimitsModel.BillableUsage) -> some View {
         let palette = design.palette
         let amount: String
         let note: String
         switch value {
         case .amount(let usd):
             amount = format.money(usd, currency: "USD")
-            note = "After included usage and discounts, all GitHub products."
+            note = "\(format.month(usage.month)) · \(JarvisGitHubLimitsModel.billableScope)"
         case .notReported:
             amount = "Not reported"
-            note = "GitHub did not report what is billed, so none is assumed."
+            note = JarvisGitHubLimitsModel.billableNotReported
         }
         return JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-            Text("Billed this month")
+            Text(JarvisGitHubLimitsModel.billableTitle)
                 .jarvisType(.caption)
                 .foregroundStyle(palette.inkMuted)
             Text(amount)
                 .jarvisType(.numLG)
                 .foregroundStyle(palette.ink)
                 .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("usage.github.billed.amount")
+                .accessibilityIdentifier("usage.github.billable.amount")
             Text(note)
                 .jarvisType(.caption)
                 .foregroundStyle(palette.inkMuted)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("usage.github.billed")
+        .accessibilityIdentifier("usage.github.billable")
     }
 
     @ViewBuilder
