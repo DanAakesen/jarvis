@@ -275,9 +275,9 @@ import type { ProactiveSource } from './proactive/types.js';
 import { sqlBriefingStore } from './database/home-briefing-store.js';
 import { createHomeBriefing } from './home/briefing.js';
 import {
-  createHomeGenerationStore, createHomeGenerator, homeResponseSchema, homeSystemPrompt, homeWorstCaseTokens,
-  type HomeGenerator, type HomeModel,
+  createHomeGenerationStore, createHomeGenerator, type HomeGenerator, type HomeModel,
 } from './home/generation.js';
+import { createFoundryHomeModel } from './home/model.js';
 import { createSqlHomeBackend } from './database/home-generation-store.js';
 import { registerBriefingRoutes } from './home/briefing-routes.js';
 import { registerHomeBriefRoutes } from './home/brief.js';
@@ -1488,45 +1488,19 @@ try {
   );
   let homeGenerator: HomeGenerator | undefined;
   const homeUsageRecorder = usageStore?.recordFoundryUsage;
-  const homeModel: HomeModel | undefined = approvalEndpoint && credential && homeUsageRecorder ? {
-    async worstCaseDkk() {
-      const selected = chooseApprovalModel(await modelCatalogue.read(), routineModel);
-      if (!selected) return undefined;
-      return estimateCost(selected.model, homeWorstCaseTokens.input, homeWorstCaseTokens.output).estimatedDkk;
+  const homeModel: HomeModel | undefined = approvalEndpoint && credential && homeUsageRecorder ? createFoundryHomeModel({
+    catalogue: modelCatalogue,
+    configuredModel: routineModel,
+    endpoint: approvalEndpoint,
+    scope: FOUNDRY_SCOPE,
+    getToken: async (scope, abortSignal) => {
+      const token = await credential.getToken(scope, { abortSignal });
+      if (!token) throw new Error('Home identity unavailable');
+      return token.token;
     },
-    async complete(prompt, signal) {
-      const selected = chooseApprovalModel(await modelCatalogue.read(), routineModel);
-      if (!selected) return { dispatched: false };
-      const usage: FoundryModelUsage[] = [];
-      let dispatched = false;
-      const complete = createFoundryJsonCompletion({
-        responseSchema: homeResponseSchema,
-        endpoint: approvalEndpoint, scope: FOUNDRY_SCOPE, maxContentBytes: 16 * 1024,
-        getToken: async (scope, abortSignal) => {
-          const token = await credential.getToken(scope, { abortSignal });
-          if (!token) throw new Error('Home identity unavailable');
-          return token.token;
-        },
-        selectModel: async () => ({ ...selected, maxCompletionTokens: homeWorstCaseTokens.output }),
-        recordUsage: async item => { usage.push(item); await homeUsageRecorder(item).catch(() => undefined); },
-        onFailure: onFoundryJsonFailure,
-        fetcher: (input, init) => { dispatched = true; return fetch(input, init); },
-      });
-      const text = await complete({ system: homeSystemPrompt, user: prompt }, signal);
-      const inputTokens = usage.reduce((sum, item) => sum + item.inputTokens, 0);
-      const outputTokens = usage.reduce((sum, item) => sum + item.outputTokens, 0);
-      return {
-        dispatched,
-        ...(text === undefined ? {} : { text }),
-        ...(usage.length ? {
-          usage: {
-            inputTokens, outputTokens,
-            costDkk: usage.reduce((sum, item) => sum + estimateCost(item.model, item.inputTokens, item.outputTokens, item.cache).estimatedDkk, 0),
-          },
-        } : {}),
-      };
-    },
-  } : undefined;
+    recordUsage: homeUsageRecorder,
+    onFailure: onFoundryJsonFailure,
+  }) : undefined;
   const briefing = config.proactiveEnabled && database && piGateway && piStore && proactiveStore && piSituationService &&
     brainComms && piArea && settingsStore ? createHomeBriefing({
       store: sqlBriefingStore(database.pool, config.auth.ownerObjectId),

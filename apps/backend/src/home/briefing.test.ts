@@ -11,7 +11,7 @@ import type { GoogleApiClient } from '../google/api-client.js';
 import { createMemoryProactiveStore } from '../proactive/store.js';
 import { createMemoryPiSituationStore, createPiSituationService } from '../pi/situation.js';
 import { registerBriefingRoutes } from './briefing-routes.js';
-import { createHomeBriefing, type BriefingStore } from './briefing.js';
+import { createHomeBriefing, homePromptMaxBytes, type BriefingStore } from './briefing.js';
 
 const signal = new AbortController().signal;
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
@@ -357,4 +357,39 @@ it('uses Copenhagen windows across summer time and checks budget, pause, cooldow
   await late.publish(signal);
   // An empty assessment keeps the item that is still valid.
   expect((await service.read(signal)).items).toHaveLength(1);
+});
+
+it('lets a plan be dispatched only while its assessment is still the current one', async () => {
+  const { service, prepare, item, set } = await fixture();
+  const first = (await prepare())!;
+  const second = (await prepare())!;
+  expect(await first.current(signal)).toBe(true);
+  expect(first.stage({ items: [item] })).toBe(true);
+  expect(await first.publish(signal)).toBe('published');
+  // Another replica or PI published after this plan was made: paying for it would duplicate a call.
+  expect(await second.current(signal)).toBe(false);
+
+  set('2026-07-14T09:30:00Z');
+  expect((await service.refresh(signal)).outcome).toBe('queued');
+  const pending = (await prepare(true))!;
+  expect(await pending.current(signal)).toBe(true);
+  const replacing = (await prepare(true))!;
+  expect(replacing.stage({ items: [item] })).toBe(true);
+  expect(await replacing.publish(signal)).toBe('published');
+  expect(await pending.current(signal)).toBe(false);
+});
+
+it('keeps the encoded prompt within its byte bound however wide or escaped the evidence is', async () => {
+  for (const unit of ['漢', '"', 'é']) {
+    const { situation, service } = await fixture();
+    const observedAt = '2026-07-14T05:30:00.000Z';
+    await situation.observe('mail', { source: 'mail', state: 'ok', reason: null, observedAt,
+      facts: Array.from({ length: 60 }, (_, index) => ({ ref: 'message:42', kind: 'mail', label: 'Private trail confirmation', observedAt,
+        text: `${index} ${unit.repeat(300)}` })) }, signal);
+    const plan = await service.plan(signal);
+    expect(plan.kind).toBe('run');
+    if (plan.kind !== 'run') continue;
+    expect(Buffer.byteLength(JSON.stringify(plan.assessment.prompt))).toBeLessThanOrEqual(homePromptMaxBytes);
+    expect(JSON.parse(plan.assessment.prompt).candidates).toHaveLength(1);
+  }
 });

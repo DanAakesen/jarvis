@@ -6,7 +6,7 @@ import { createMemoryProactiveStore } from '../proactive/store.js';
 import { dayBudget } from '../proactive/budget.js';
 import { createMemoryPiSituationStore, createPiSituationService } from '../pi/situation.js';
 import { registerBriefingRoutes } from './briefing-routes.js';
-import { createHomeBriefing, type BriefingStore } from './briefing.js';
+import { createHomeBriefing, homePromptMaxBytes, type BriefingStore } from './briefing.js';
 import {
   createHomeGenerationStore, createHomeGenerator, createMemoryHomeBackend, homeFailureBlock, nilRevision, type HomeModel,
 } from './generation.js';
@@ -46,10 +46,13 @@ async function fixture(start = '2026-12-19T05:30:00Z') {
     onRequested: () => generators[0]?.wake(),
   });
   const reply = () => ({
-    text: JSON.stringify({ items: [{ ...item, expiresAt: new Date(at.getTime() + 6 * 60 * minute).toISOString() }] }), dispatched: true,
+    text: JSON.stringify({ items: [{ ...item, expiresAt: new Date(at.getTime() + 6 * 60 * minute).toISOString() }] }), dispatch: 'sent',
     usage: { inputTokens: 5000, outputTokens: 500, costDkk: 0.02 },
   }) as Awaited<ReturnType<HomeModel['complete']>>;
-  const model = { worstCaseDkk: vi.fn(async () => 0.05), complete: vi.fn(async () => reply()) };
+  const model = {
+    quote: vi.fn<HomeModel['quote']>(async () => ({ worstCaseDkk: 0.05 })),
+    complete: vi.fn<HomeModel['complete']>(async () => reply()),
+  };
   const backend = createMemoryHomeBackend(proactive);
   const spendStore = createHomeGenerationStore(backend);
   const generator = (runId?: () => string) => {
@@ -123,7 +126,7 @@ it('refreshes on a material change, renews after expiry and reports dismissal, e
 
 it('bounds retries with backoff, blocks after repeated failures on one basis and lets a manual request through once', async () => {
   const f = await fixture();
-  f.model.complete.mockResolvedValue({ dispatched: true });
+  f.model.complete.mockResolvedValue({ dispatch: 'sent' });
   const generator = f.generator();
   expect(await generator.tick()).toMatchObject({ result: 'failed', reason: 'no_result' });
   expect(await generator.status(signal)).toMatchObject({ assessment: 'never', run: 'failed', retryAfterSeconds: 900 });
@@ -154,7 +157,7 @@ it('answers a failed manual request through status without leaving it pending or
   const generator = f.generator();
   await generator.tick();
   f.advance(20 * minute);
-  f.model.complete.mockResolvedValue({ dispatched: true });
+  f.model.complete.mockResolvedValue({ dispatch: 'sent' });
   expect((await f.briefing.refresh(signal)).outcome).toBe('queued');
   await vi.waitFor(() => expect(f.model.complete).toHaveBeenCalledTimes(2));
   await vi.waitFor(async () => expect(await f.briefing.inspect(signal)).toMatchObject({ queued: false }));
@@ -169,7 +172,7 @@ it('runs a manual request at once and coalesces it with the automatic trigger', 
   const generator = f.generator();
   let release!: () => void;
   f.model.complete.mockImplementationOnce(() => new Promise(resolve => {
-    release = () => resolve({ text: JSON.stringify({ items: [f.item] }), dispatched: true,
+    release = () => resolve({ text: JSON.stringify({ items: [f.item] }), dispatch: 'sent',
       usage: { inputTokens: 1, outputTokens: 1, costDkk: 0.01 } });
   }));
   const automatic = generator.tick();
@@ -247,7 +250,7 @@ it('drops a result that PI replaced mid-run, but still records what was spent', 
     const wake = (await f.briefing.prepare(view, false, signal))!;
     wake.stage({ items: [f.item] });
     await wake.publish(signal);
-    return { text: JSON.stringify({ items: [f.item] }), dispatched: true,
+    return { text: JSON.stringify({ items: [f.item] }), dispatch: 'sent',
       usage: { inputTokens: 1, outputTokens: 1, costDkk: 0.02 } };
   });
   const outcome = await generator.tick();
@@ -290,7 +293,7 @@ it('serves status and settings on the strict routes without a model call', async
   } finally { await app.close(); }
 });
 
-const emptyReply = () => ({ text: JSON.stringify({ items: [] }), dispatched: true,
+const emptyReply = () => ({ text: JSON.stringify({ items: [] }), dispatch: 'sent',
   usage: { inputTokens: 5000, outputTokens: 500, costDkk: 0.02 } }) as Awaited<ReturnType<HomeModel['complete']>>;
 
 async function refreshWith(f: Awaited<ReturnType<typeof fixture>>, calls: number) {
@@ -325,7 +328,7 @@ it('keeps a still-valid briefing through an empty assessment, advancing only gen
 
   // A failure or a skip leaves generatedAt alone.
   f.set('2026-12-19T07:00:00Z');
-  f.model.complete.mockResolvedValue({ dispatched: true });
+  f.model.complete.mockResolvedValue({ dispatch: 'sent' });
   await refreshWith(f, 4);
   expect((await f.briefing.read(signal)).generatedAt).toBe(skewed.generatedAt);
   expect(await generator.status(signal)).toMatchObject({ assessment: 'ready', run: 'failed' });
@@ -420,4 +423,92 @@ it('orders run states: pause over budget, a running run over its own reservation
   expect(await reader.status(signal)).toMatchObject({ run: 'unavailable', assessment: 'ready', spentDkk: null });
   read.mockRestore();
   expect(await reader.status(signal)).toMatchObject({ run: 'idle', spentDkk: 0.02 });
+});
+
+it('charges nothing and releases the hold when no request left the process', async () => {
+  const f = await fixture();
+  const record = vi.spyOn(f.proactive.spend, 'record');
+  f.model.complete.mockResolvedValue({ dispatch: 'none' });
+  const generator = f.generator();
+  expect(await generator.tick()).toMatchObject({ result: 'failed', reason: 'not_dispatched' });
+  expect(await f.home()).toBe(0);
+  expect(record).not.toHaveBeenCalled();
+  expect(await generator.status(signal)).toMatchObject({ spentDkk: 0, reservedDkk: 0 });
+  // The same holds for a port that threw before sending, once it reports so: the next attempt is only delayed by the backoff.
+  f.advance(16 * minute);
+  f.model.complete.mockImplementation(async () => f.reply());
+  expect(await generator.tick()).toMatchObject({ result: 'published' });
+  expect(await f.home()).toBeCloseTo(0.02, 4);
+});
+
+it('keeps the reservation as the charge, with no invented token counts, when a request may have been sent', async () => {
+  for (const outcome of ['throws', 'unknown', 'sent'] as const) {
+    const f = await fixture();
+    const record = vi.spyOn(f.proactive.spend, 'record');
+    if (outcome === 'throws') f.model.complete.mockRejectedValue(new Error('socket closed'));
+    else f.model.complete.mockResolvedValue({ dispatch: outcome });
+    const generator = f.generator();
+    expect((await generator.tick()).result).toBe('failed');
+    expect(await f.home()).toBeCloseTo(0.05, 4);
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(record.mock.calls[0]![0]).toMatchObject({ inputTokens: 0, outputTokens: 0, estimatedDkk: 0.05, kind: 'home' });
+    expect(await generator.status(signal)).toMatchObject({ spentDkk: 0.05, reservedDkk: 0 });
+  }
+});
+
+it('does not pay for a plan that another replica or PI made obsolete before the claim', async () => {
+  const f = await fixture();
+  const first = f.generator();
+  const stale = await f.briefing.plan(signal);
+  expect(stale.kind).toBe('run');
+  expect(await first.tick()).toEqual({ result: 'published', trigger: 'never' });
+  expect(f.model.complete).toHaveBeenCalledTimes(1);
+  const spent = await f.home();
+
+  // Replica B planned before A published, and only now reaches its claim.
+  const replicaB = createHomeGenerator({ briefing: { ...f.briefing, plan: async () => stale }, store: f.spendStore, model: f.model, now: () => new Date('2026-12-19T05:30:00Z') });
+  const record = vi.spyOn(f.proactive.spend, 'record');
+  expect(await replicaB.tick()).toEqual({ result: 'skipped_stale', trigger: 'never' });
+  expect(f.model.complete).toHaveBeenCalledTimes(1);
+  expect(record).not.toHaveBeenCalled();
+  expect(await f.home()).toBe(spent);
+  expect(await replicaB.status(signal)).toMatchObject({ reservedDkk: 0, assessment: 'ready' });
+  expect(f.model.quote).toHaveBeenCalled();
+});
+
+it('never sends a prompt its model port refuses and answers a manual request through the status', async () => {
+  const f = await fixture();
+  f.model.quote.mockResolvedValue('too_large');
+  const generator = f.generator();
+  expect(await generator.tick()).toEqual({ result: 'skipped', reason: 'prompt_too_large' });
+  expect(f.model.complete).not.toHaveBeenCalled();
+  expect(await f.home()).toBe(0);
+  expect(await generator.status(signal)).toMatchObject({ reservedDkk: 0, spentDkk: 0 });
+  // Held on this basis: the next passes neither quote nor claim again.
+  f.advance(minute);
+  expect(await generator.tick()).toEqual({ result: 'skipped', reason: 'held' });
+});
+
+it('does not treat an unpriced model as free on a cold start, and a first status failure stays an error', async () => {
+  const f = await fixture();
+  await f.proactive.settings.patch({ monthlyBudgetDkk: 40 });
+  // 0.03 DKK is left under the shared cap: less than one worst-case run, more than zero.
+  await f.proactive.spend.record({ runId: randomUUID(), month: '2026-12', inputTokens: 1, outputTokens: 1,
+    estimatedDkk: 39.97, createdAt: new Date('2026-12-19T04:00:00Z') });
+  const cold = f.generator();
+  expect(await cold.admission(new Date('2026-12-19T05:30:00Z'))).toBe('budget');
+  expect(f.model.quote.mock.calls[0]![0]).toHaveLength(homePromptMaxBytes - 2);
+
+  const unknown = await fixture();
+  unknown.model.quote.mockResolvedValue('unavailable');
+  const noModel = unknown.generator();
+  expect(await noModel.admission(new Date('2026-12-19T05:30:00Z'))).toBe('unavailable');
+  expect((await unknown.briefing.refresh(signal)).outcome).not.toBe('queued');
+
+  const failing = await fixture();
+  failing.model.quote.mockRejectedValue(new Error('catalogue down'));
+  const first = failing.generator();
+  expect(await first.admission(new Date('2026-12-19T05:30:00Z'))).toBe('unavailable');
+  vi.spyOn(failing.store, 'read').mockRejectedValue(new Error('sql down'));
+  await expect(first.status(signal)).rejects.toThrow('sql down');
 });

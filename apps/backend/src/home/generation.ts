@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { HomeBriefingStatus } from '@jarvis/contracts';
-import type { BriefingTrigger, HomeBriefingService } from './briefing.js';
+import { homePromptMaxBytes, type BriefingTrigger, type HomeBriefingService } from './briefing.js';
 import { effectiveProactiveBudget } from '../proactive/budget.js';
 import type { ProactiveStore } from '../proactive/store.js';
 import { dayKey, monthKey } from '../proactive/time.js';
@@ -19,8 +19,15 @@ export const nilRevision = '00000000-0000-0000-0000-000000000000';
 export const homeLeaseMs = 5 * 60_000;
 export const homeRunsPerDay = 8;
 export const homeFailureBlock = 3;
-/** Pessimistic bounds of one call. The prompt is capped at 16 KB and the completion at maxOutputTokens. */
-export const homeWorstCaseTokens = { input: 18_000, output: 3_072 } as const;
+/**
+ * Pessimistic bounds of one call. The Home prompt is at most 16 KB once JSON-encoded and the whole request body at most
+ * 20 KB; a token is never shorter than one byte, so the request body's byte length bounds the input tokens whatever the
+ * script (a single large non-ASCII candidate included). The completion is capped at the output tokens.
+ */
+export const homeLimits = { promptBytes: homePromptMaxBytes, requestBytes: 20_000, outputTokens: 3_072 } as const;
+/** The smallest amount the ledger can hold (four decimals). Any real call costs at least this much. */
+const minimumChargeDkk = 0.0001;
+const warmMs = 10 * 60_000;
 
 export type HomeOutcome = 'published' | 'empty' | 'failed' | 'superseded' | 'skipped' | 'reclaimed';
 export type HomeRun = {
@@ -211,16 +218,23 @@ export function createMemoryHomeBackend(proactive: ProactiveStore): HomeBackend 
   };
 }
 
+export type HomeDispatch = 'none' | 'sent' | 'unknown';
 export type HomeModelResult = {
   text?: string;
-  /** True once a request may have left the process. Such a call is billed even when it returns no usable text. */
-  dispatched: boolean;
+  /**
+   * none: nothing left the process, so nothing was billed. sent: a response came back. unknown: a request was started and
+   * its fate is not known (failure or abort after dispatch). Anything but none without observed usage keeps the hold.
+   */
+  dispatch: HomeDispatch;
   usage?: { inputTokens: number; outputTokens: number; costDkk: number };
 };
+/** The price ceiling of one concrete request: the prompt, the output limit and the model it will be sent to. */
+export type HomeQuote = { readonly worstCaseDkk: number };
 export interface HomeModel {
-  /** Undefined when no model is usable. */
-  worstCaseDkk(signal: AbortSignal): Promise<number | undefined>;
-  complete(prompt: string, signal: AbortSignal): Promise<HomeModelResult>;
+  /** unavailable: no usable model. too_large: the encoded request exceeds the bound, so it must not be sent. */
+  quote(prompt: string, signal: AbortSignal): Promise<HomeQuote | 'unavailable' | 'too_large'>;
+  /** Sends exactly what was quoted, to the quoted model. Reports what was dispatched even when it fails. */
+  complete(prompt: string, quote: HomeQuote, signal: AbortSignal): Promise<HomeModelResult>;
 }
 
 type Logger = { info(fields: Record<string, unknown>, message: string): void; warn(fields: Record<string, unknown>, message: string): void };
@@ -283,7 +297,8 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
   let running = false;
   let nudged = false;
   let timer: ReturnType<typeof setInterval> | undefined;
-  let lastWorstCase = 0;
+  // Price ceiling of the largest admissible request; unknown until a model has been asked, never assumed to be zero.
+  let probe: { dkk: number; at: number } | undefined;
   let modelMissing = false;
   // Per replica and in memory only: avoids a locked claim every tick while something known blocks a run.
   let hold: { basis: string; until: number } | undefined;
@@ -298,6 +313,20 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
     lastLogged = key;
     log?.[level](fields, 'home.generation');
   };
+
+  /** Learns what the largest admissible request would cost, so a status or precheck never assumes it is free. */
+  async function warm(signal: AbortSignal): Promise<void> {
+    if (probe && now().getTime() - probe.at < warmMs) return;
+    // A string of one-byte characters has the byte length of the largest encoded prompt.
+    const quote = await model.quote('x'.repeat(homeLimits.promptBytes - 2), signal);
+    if (typeof quote === 'string') {
+      modelMissing = true;
+      probe = undefined;
+      return;
+    }
+    modelMissing = false;
+    probe = { dkk: quote.worstCaseDkk, at: now().getTime() };
+  }
 
   async function run(signal: AbortSignal): Promise<HomeTickResult> {
     const plan = await briefing.plan(signal);
@@ -318,13 +347,20 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
         ? { result: 'empty', trigger: plan.trigger }
         : { result: published === 'superseded' ? 'superseded' : 'skipped_stale', trigger: plan.trigger };
     }
-    const worstCaseDkk = await model.worstCaseDkk(signal);
-    modelMissing = worstCaseDkk === undefined;
-    if (worstCaseDkk === undefined) {
+    const quote = await model.quote(plan.assessment.prompt, signal);
+    modelMissing = quote === 'unavailable';
+    if (quote === 'unavailable') {
       note({ result: 'skipped', reason: 'model_unavailable' }, 'warn');
       return { result: 'skipped', reason: 'model_unavailable' };
     }
-    lastWorstCase = worstCaseDkk;
+    if (quote === 'too_large') {
+      // Never send what the bound does not cover. Nothing is reserved and nothing is spent.
+      hold = { basis: plan.basis, until: at.getTime() + 10 * 60_000 };
+      if (manual) await briefing.clearRequest(plan.requestedAt, signal);
+      note({ result: 'skipped', reason: 'prompt_too_large', trigger: plan.trigger }, 'warn');
+      return { result: 'skipped', reason: 'prompt_too_large' };
+    }
+    const worstCaseDkk = quote.worstCaseDkk;
     const runId = newRunId();
     const claim = await store.claim({ runId, trigger: plan.trigger, basis: plan.basis, now: at, worstCaseDkk }, signal);
     if (!claim.ok) {
@@ -341,27 +377,33 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
     let reason: string;
     let spend: SettleInput['spend'];
     try {
-      const callSignal = AbortSignal.any([signal, AbortSignal.timeout(90_000)]);
-      let result: HomeModelResult;
-      try {
-        result = await model.complete(plan.assessment.prompt, callSignal);
-      } catch {
-        // The request may have been sent. Charge the whole reservation rather than guess it was free.
-        result = { dispatched: true };
-      }
-      if (result.dispatched) {
-        spend = result.usage ?? {
-          inputTokens: homeWorstCaseTokens.input, outputTokens: homeWorstCaseTokens.output, costDkk: worstCaseDkk,
-        };
-      }
-      let parsed: unknown;
-      try { parsed = result.text === undefined ? undefined : JSON.parse(result.text); } catch { parsed = undefined; }
-      if (parsed === undefined) reason = result.dispatched ? 'no_result' : 'not_dispatched';
-      else if (!plan.assessment.stage(parsed)) reason = 'invalid_output';
-      else {
-        const published = await plan.assessment.publish(AbortSignal.timeout(20_000));
-        outcome = published === 'published' ? 'published' : published;
-        reason = published;
+      // The plan may be older than the claim: another replica or PI can have published in between. Check again
+      // under the lease and before any request is made, so a superseded plan never costs a second paid call.
+      if (!await plan.assessment.current(AbortSignal.timeout(20_000))) {
+        outcome = 'skipped';
+        reason = 'stale_before_dispatch';
+      } else {
+        const callSignal = AbortSignal.any([signal, AbortSignal.timeout(90_000)]);
+        let result: HomeModelResult;
+        try {
+          result = await model.complete(plan.assessment.prompt, quote, callSignal);
+        } catch {
+          // A port that throws cannot say what it sent; treat it as possibly sent.
+          result = { dispatch: 'unknown' };
+        }
+        if (result.usage) spend = result.usage;
+        // No usage observed but a request may have been billed: keep the reservation as the charge, without token counts.
+        else if (result.dispatch !== 'none') spend = { inputTokens: 0, outputTokens: 0, costDkk: worstCaseDkk };
+        let parsed: unknown;
+        try { parsed = result.text === undefined ? undefined : JSON.parse(result.text); } catch { parsed = undefined; }
+        if (parsed === undefined) {
+          reason = result.dispatch === 'none' ? 'not_dispatched' : result.dispatch === 'unknown' ? 'dispatch_unknown' : 'no_result';
+        } else if (!plan.assessment.stage(parsed)) reason = 'invalid_output';
+        else {
+          const published = await plan.assessment.publish(AbortSignal.timeout(20_000));
+          outcome = published === 'published' ? 'published' : published;
+          reason = published;
+        }
       }
     } catch {
       reason = 'error';
@@ -419,8 +461,8 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
     if (ledger.paused) return status('paused');
     // An admitted run is running even when its own reservation is what exhausts the budget.
     if (state.runId && state.leaseUntil !== null && state.leaseUntil > atMs) return status('running');
-    if (inspection.waiting || (modelMissing && inspection.queued)) return status('unavailable');
-    const refusal = admit({ run: state, settings, ledger, at, manual: inspection.queued, worstCaseDkk: lastWorstCase });
+    if (inspection.waiting || ((modelMissing || !probe) && inspection.queued)) return status('unavailable');
+    const refusal = admit({ run: state, settings, ledger, at, manual: inspection.queued, worstCaseDkk: probe?.dkk ?? minimumChargeDkk });
     if (refusal?.reason === 'paused') return status('paused');
     if (refusal?.reason === 'backoff') {
       return status('failed', refusal.retryAt === undefined ? null : Math.max(1, Math.ceil((refusal.retryAt - atMs) / 1000)));
@@ -444,15 +486,18 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
     stop() { if (timer) clearInterval(timer); timer = undefined; },
     /** Read-only precheck for a manual request. Never calls a model. */
     async admission(at: Date): Promise<'ok' | 'budget' | 'unavailable'> {
-      if (modelMissing) return 'unavailable';
       const signal = AbortSignal.timeout(5000);
+      // Cold start: ask the model what a run could cost before answering, rather than treating it as free.
+      await warm(signal).catch(() => undefined);
+      if (modelMissing || !probe) return 'unavailable';
       const peek = await store.peek(monthKey(at), signal);
-      const refusal = admit({ run: peek.run, settings: peek.settings, ledger: peek.ledger, at, manual: true, worstCaseDkk: lastWorstCase });
+      const refusal = admit({ run: peek.run, settings: peek.settings, ledger: peek.ledger, at, manual: true, worstCaseDkk: probe.dkk });
       return !refusal || refusal.reason === 'running' || refusal.reason === 'paused' ? 'ok' : 'budget';
     },
     async status(signal: AbortSignal): Promise<HomeBriefingStatus> {
       const at = now();
       try {
+        await warm(signal).catch(() => undefined);
         const [inspection, peek] = await Promise.all([briefing.inspect(signal), store.peek(monthKey(at), signal)]);
         const described = describe(inspection, peek, at);
         lastStatus = described;

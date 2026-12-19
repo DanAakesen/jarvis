@@ -44,6 +44,11 @@ export type BriefingAssessment = {
   prompt: string;
   stage(input: unknown): boolean;
   publish(signal: AbortSignal): Promise<'published' | 'skipped' | 'superseded'>;
+  /**
+   * Whether the stored assessment is still the one this was planned against and a manual request it serves is still
+   * pending. False means another replica or PI has published since, so a paid call would duplicate it.
+   */
+  current(signal: AbortSignal): Promise<boolean>;
   /** Items staged for publication; zero is an intentionally empty assessment. */
   items(): number;
 };
@@ -129,7 +134,9 @@ export type BriefingInspection = {
   /** A request is pending but no source is fresh, so nothing can serve it yet. */
   waiting: boolean;
 };
-const maxPromptChars = 16_000;
+/** Upper bound of the JSON-encoded prompt in bytes. Bytes, not characters: a character can take up to four. */
+export const homePromptMaxBytes = 16_000;
+const encodedBytes = (prompt: string) => Buffer.byteLength(JSON.stringify(prompt), 'utf8');
 // How long before the last valid item lapses a replacement is planned.
 const expiryLead = 30 * 60_000;
 
@@ -347,6 +354,11 @@ export function createHomeBriefing(options: Options) {
         }
         throw new Error('briefing_contention');
       },
+      async current(checkSignal) {
+        const latest = await boundedRead(checkSignal, () => snapshot(checkSignal));
+        if (!latest || latest.state.assessmentId !== state.assessmentId) return false;
+        return !state.pending || (latest.state.pending && latest.state.requestedAt === state.requestedAt);
+      },
       items: () => staged?.length ?? 0,
     };
   }
@@ -390,12 +402,22 @@ export function createHomeBriefing(options: Options) {
     signal.throwIfAborted();
     const prior = snap.entries.map(({ item, refIds }) => [refIds[0], item.headline, item.feedback]);
     const style = hasCredentialMarker(preference) ? '' : preference.slice(0, 300);
-    let kept = candidates;
-    const compose = () => JSON.stringify({
-      now: at.toISOString(), style, prior, summary: view.state?.summary.slice(0, 600) ?? '', candidates: kept,
+    const summary = view.state?.summary.slice(0, 600) ?? '';
+    const compose = (kept: typeof candidates, context = true) => JSON.stringify({
+      now: at.toISOString(), style, prior: context ? prior : [], summary: context ? summary : '', candidates: kept,
     });
-    while (kept.length > 1 && compose().length > maxPromptChars) kept = kept.slice(0, -1);
-    const assessment = build(snap, view, '', compose());
+    const fits = (prompt: string) => encodedBytes(prompt) <= homePromptMaxBytes;
+    let kept = candidates;
+    while (kept.length > 1 && !fits(compose(kept))) kept = kept.slice(0, -1);
+    // One candidate can still be too large (many long non-ASCII facts): shed its detail from the end, then the context.
+    const first = kept[0]!;
+    let prompt = compose(kept);
+    for (let n = Math.max(first.facts.length, first.followUps.length); !fits(prompt) && n > 0; n--) {
+      prompt = compose([{ ...first, facts: first.facts.slice(0, n - 1), followUps: first.followUps.slice(0, n - 1) }]);
+    }
+    // The model port measures the real request and refuses one that still exceeds the bound.
+    if (!fits(prompt)) prompt = compose([{ ...first, facts: [], followUps: [] }], false);
+    const assessment = build(snap, view, '', prompt);
     return { kind: 'run', trigger, basis, requestedAt, assessment };
   }
   /** Read-only state for the status endpoint. Never calls a model. */

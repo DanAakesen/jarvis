@@ -899,8 +899,8 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (word(input.result, ['skipped', 'empty', 'published', 'superseded', 'failed', 'refused', 'lost_lease', 'error'])) fields.result = input.result;
     if (word(input.reason, [
       'unavailable', 'paused', 'idle', 'waiting_for_sources', 'model_unavailable', 'held', 'running', 'disabled', 'backoff',
-      'daily_cap', 'budget', 'ceiling', 'not_dispatched', 'no_result', 'invalid_output', 'error', 'timeout', 'internal',
-      'published', 'superseded', 'skipped',
+      'daily_cap', 'budget', 'ceiling', 'not_dispatched', 'dispatch_unknown', 'no_result', 'invalid_output', 'error', 'timeout',
+      'internal', 'published', 'superseded', 'skipped', 'prompt_too_large', 'stale_before_dispatch',
     ])) fields.reason = input.reason;
     if (word(input.trigger, ['manual', 'never', 'scheduled', 'material'])) fields.trigger = input.trigger;
     if (typeof input.costDkk === 'number' && Number.isFinite(input.costDkk) && input.costDkk >= 0 && input.costDkk <= 1000) {
