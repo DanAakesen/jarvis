@@ -109,10 +109,12 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
   connectTranscription?: VoiceConnectionFactory;
   headers?: Record<string, string>;
   interruptResponse?: boolean;
+  holdReady?: boolean;
 } = {}) {
   const upstream = new WebSocketServer({ port: 0 });
   const upstreamSockets: WebSocket[] = [];
   const upstreamEvents: Record<string, unknown>[] = [];
+  const heldUpdates: Record<string, unknown>[] = [];
   upstream.on('connection', (socket) => {
     upstreamSockets.push(socket);
     liveSockets.push(socket);
@@ -120,6 +122,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
       const parsed = JSON.parse(data.toString()) as Record<string, unknown>;
       upstreamEvents.push(parsed);
       if (parsed.type === 'session.update') {
+        if (extra.holdReady) { heldUpdates.push(parsed); return; }
         socket.send(JSON.stringify({
           type: 'session.updated',
           session: parsed.session,
@@ -222,9 +225,11 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
     maiUpstream.close();
   });
   await until(
-    () => received.some(event => event.type === 'jarvis.session.ready') &&
-      upstreamSockets.length === 1 &&
-      (extra.connectTranscription ? true : maiSockets.length === 1 && maiEvents.some(e => e.type === 'session.update')),
+    () => extra.holdReady
+      ? upstreamSockets.length === 1 && upstreamEvents.some(e => e.type === 'session.update')
+      : received.some(event => event.type === 'jarvis.session.ready') &&
+        upstreamSockets.length === 1 &&
+        (extra.connectTranscription ? true : maiSockets.length === 1 && maiEvents.some(e => e.type === 'session.update')),
     'GPT-Realtime 2.1 + MAI relay readiness',
   );
   // A real provider always sends response.created before response.done; the relay binds an utterance only at response.created.
@@ -263,6 +268,11 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
     browser,
     received,
     upstreamEvents,
+    releaseReady: () => {
+      for (const update of heldUpdates.splice(0)) {
+        upstreamSockets[0]!.send(JSON.stringify({ type: 'session.updated', session: update.session }));
+      }
+    },
     upstreamSockets,
     maiEvents,
     maiSockets,
@@ -3117,6 +3127,30 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
     expect(relay.upstreamEvents.some(e => e.type === 'input_audio_buffer.append')).toBe(false);
   });
 
+  it('answers not_ready before the session is ready without storing or binding, then accepts the same id after ready', async () => {
+    const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+    const relay = await startRelay(storeFor('794', writes), { async *stream() { yield 'unused'; } }, undefined, {
+      headers: windowsHeaders, holdReady: true,
+    });
+    expect(relay.received.some(e => e.type === 'jarvis.voice.input_text.ready')).toBe(false);
+    const id = inputTextId();
+    sendTyped(relay, id, 'Too soon');
+    await until(() => receipts(relay).length === 1, 'not_ready receipt');
+    expect(receipts(relay)[0]).toEqual({
+      type: 'jarvis.voice.input_text.receipt', clientMessageId: id, status: 'rejected', reason: 'not_ready',
+    });
+    expect(typedItems(relay)).toEqual([]);
+    expect(writes).toEqual([]);
+
+    relay.releaseReady();
+    await until(() => relay.received.some(e => e.type === 'jarvis.voice.input_text.ready'), 'ready');
+    sendTyped(relay, id, 'Too soon');
+    await until(() => receipts(relay).length === 2, 'accepted receipt');
+    expect(receipts(relay)[1]).toMatchObject({ clientMessageId: id, status: 'accepted' });
+    expect(typedItems(relay)).toHaveLength(1);
+    expect(writes.filter(w => w.role === 'dan')).toHaveLength(1);
+  });
+
   it('gives PI the exact typed request with the same single saved message and no duplicate side effects', async () => {
     const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
     const piInputs: ConversationAgentInput[] = [];
@@ -3346,6 +3380,15 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       expect(relay.received.some(e => e.type === 'jarvis.voice.response.cancelled')).toBe(true);
       expect(typedItems(relay)).toHaveLength(1);
       expect(responseCreates(relay)).toHaveLength(0);
+
+      const receivedBeforeLate = relay.received.length;
+      relay.sendUpstream({
+        type: 'response.output_audio.delta', response_id: 'resp_news', delta: Buffer.alloc(64, 9).toString('base64'),
+      });
+      relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_news', transcript: 'Late stale words' });
+      await settle(liveSockets);
+      expect(relay.received.slice(receivedBeforeLate)).toEqual([]);
+      expect(writes.some(w => w.text.includes('Late stale'))).toBe(false);
 
       relay.sendUpstream({ type: 'response.done', response: { id: 'resp_news', status: 'cancelled' } });
       await until(() => responseCreates(relay).length === 1, 'reply created after the cancelled response');
