@@ -1086,8 +1086,10 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
               SELECT ISNULL(SUM(reserved_dkk), 0) FROM dbo.proactive_event_batches WITH (UPDLOCK, HOLDLOCK)
                 WHERE owner_object_id = @owner AND month_key = @monthKey AND actual_dkk IS NULL
             ) + (
-              -- An in-flight Home assessment holds its worst case under the same lock until it settles.
-              SELECT ISNULL(SUM(reserved_dkk), 0) FROM dbo.home_briefing_generation WITH (UPDLOCK, HOLDLOCK)
+              -- An in-flight Home assessment holds its worst case under the same lock until it settles. The row is only
+              -- written under this owner's applock, so it is read without hints: a range lock on a missing row would
+              -- reach into other owners' keys and deadlock against their Home runs.
+              SELECT ISNULL(SUM(reserved_dkk), 0) FROM dbo.home_briefing_generation
                 WHERE owner_object_id = @owner AND month_key = @monthKey
             );
             DECLARE @existingPolicy char(64);

@@ -132,13 +132,22 @@ export function createHomeGenerationStore(backend: HomeBackend): HomeGenerationS
     claim: (input, signal) => backend.transact(async tx => {
       const at = input.now.getTime();
       const month = monthKey(input.now);
+      // Lock order, shared with PI wake admission: the cap's tables (settings, batches, spend) before this owner's run row.
+      // The run row is only written under the owner's applock, so reading it first takes no lock.
       let run = await tx.run();
+      const settings = await tx.settings();
+      let ledger = await tx.ledger(month);
       if (run.runId && run.leaseUntil !== null && run.leaseUntil <= at) {
         // The owner of an expired lease died or stalled after reserving. Charge what it held, once, and back off.
+        const charge = run.reservedDkk;
         await tx.recordSpend({
           runId: run.runId, month: run.monthKey ?? month, inputTokens: 0, outputTokens: 0,
-          estimatedDkk: run.reservedDkk, createdAt: input.now,
+          estimatedDkk: charge, createdAt: input.now,
         });
+        // The ledger was read before the charge, so add it when it falls in this month.
+        if ((run.monthKey ?? month) === month) {
+          ledger = { ...ledger, sharedSpentDkk: round4(ledger.sharedSpentDkk + charge), homeSpentDkk: round4(ledger.homeSpentDkk + charge) };
+        }
         const failures = run.failures + 1;
         run = { ...run, runId: null, leaseUntil: null, reservedDkk: 0, outcome: 'reclaimed', outcomeAt: at,
           failures, retryAt: at + backoffMs(failures) };
@@ -146,8 +155,7 @@ export function createHomeGenerationStore(backend: HomeBackend): HomeGenerationS
       }
       const manual = input.trigger === 'manual';
       const refusal = admit({
-        run, settings: await tx.settings(), ledger: await tx.ledger(month), at: input.now, manual,
-        basis: input.basis, worstCaseDkk: input.worstCaseDkk,
+        run, settings, ledger, at: input.now, manual, basis: input.basis, worstCaseDkk: input.worstCaseDkk,
       });
       if (refusal) return { ok: false, reason: refusal.reason, ...(refusal.retryAt === undefined ? {} : { retryAt: refusal.retryAt }) };
       const today = dayKey(input.now);

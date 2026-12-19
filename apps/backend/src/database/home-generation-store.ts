@@ -34,31 +34,33 @@ const settingsFromRow = (row: { revision: string; monthly_ceiling_dkk: number | 
 
 /**
  * The month's figures. Inside the transaction the tables are read under the same hints wake admission uses, so a wake
- * and a Home run cannot both pass the cap on stale totals.
+ * and a Home run cannot both pass the cap on stale totals. The statements run in the order PI wake admission locks
+ * the same tables (settings, batches, spend), because two owners' range locks on neighbouring keys can otherwise
+ * deadlock against each other. Keep this order in step with `reserveBatch`.
  */
 const ledgerQuery = (locked: boolean) => {
   const hint = locked ? ' WITH (UPDLOCK, HOLDLOCK)' : '';
-  return `SELECT
-    (SELECT ISNULL(SUM(COALESCE(b.actual_dkk, s.estimated_dkk)), 0)
-       FROM dbo.proactive_spend s${hint}
-       LEFT JOIN dbo.proactive_event_batches b${hint} ON b.owner_object_id = s.owner_object_id AND b.id = s.run_id
-       WHERE s.owner_object_id = @owner AND s.month_key = @month) AS shared,
-    (SELECT ISNULL(SUM(estimated_dkk), 0) FROM dbo.proactive_spend${hint}
-       WHERE owner_object_id = @owner AND month_key = @month AND kind = 'home') AS home,
-    (SELECT ISNULL(SUM(reserved_dkk), 0) FROM dbo.proactive_event_batches${hint}
-       WHERE owner_object_id = @owner AND month_key = @month AND actual_dkk IS NULL) AS other;
-  SELECT paused, monthly_budget_dkk FROM dbo.proactive_settings${hint} WHERE owner_object_id = @owner;`;
+  return `SELECT paused, monthly_budget_dkk FROM dbo.proactive_settings${hint} WHERE owner_object_id = @owner;
+  SELECT ISNULL(SUM(COALESCE(b.actual_dkk, s.estimated_dkk)), 0) AS shared
+    FROM dbo.proactive_spend s${hint}
+    LEFT JOIN dbo.proactive_event_batches b${hint} ON b.owner_object_id = s.owner_object_id AND b.id = s.run_id
+    WHERE s.owner_object_id = @owner AND s.month_key = @month;
+  SELECT ISNULL(SUM(reserved_dkk), 0) AS other FROM dbo.proactive_event_batches${hint}
+    WHERE owner_object_id = @owner AND month_key = @month AND actual_dkk IS NULL;
+  SELECT ISNULL(SUM(estimated_dkk), 0) AS home FROM dbo.proactive_spend${hint}
+    WHERE owner_object_id = @owner AND month_key = @month AND kind = 'home';`;
 };
 async function readLedger(request: sql.Request, owner: string, month: string, locked: boolean): Promise<HomeLedger> {
   const result = await request.input('owner', sql.UniqueIdentifier, owner).input('month', sql.Char(7), month)
-    .query<{ shared: number; home: number; other: number }>(ledgerQuery(locked));
-  const totals = result.recordsets[0]?.[0] as { shared: number; home: number; other: number } | undefined;
-  const policy = (result.recordsets[1] as unknown as { paused: boolean; monthly_budget_dkk: number }[] | undefined)?.[0];
+    .query(ledgerQuery(locked));
+  const sets = result.recordsets as unknown as Record<string, number | boolean>[][];
+  const policy = sets[0]?.[0] as { paused: boolean; monthly_budget_dkk: number } | undefined;
   const defaults = defaultProactiveSettings();
   return {
     budgetLimitDkk: effectiveProactiveBudget(policy?.monthly_budget_dkk ?? defaults.monthlyBudgetDkk),
     paused: policy?.paused ?? defaults.paused,
-    sharedSpentDkk: Number(totals?.shared ?? 0), homeSpentDkk: Number(totals?.home ?? 0), otherReservedDkk: Number(totals?.other ?? 0),
+    sharedSpentDkk: Number(sets[1]?.[0]?.shared ?? 0), homeSpentDkk: Number(sets[3]?.[0]?.home ?? 0),
+    otherReservedDkk: Number(sets[2]?.[0]?.other ?? 0),
   };
 }
 
@@ -79,13 +81,13 @@ export function createSqlHomeBackend(pool: sql.ConnectionPool, ownerObjectId: st
           DECLARE @resource nvarchar(255) = CONCAT(N'jarvis.pi.background:', LOWER(CONVERT(nvarchar(36), @owner)));
           EXEC @lockResult = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive',
             @LockOwner = 'Transaction', @LockTimeout = 10000;
-          IF @lockResult < 0 THROW 51001, 'Could not acquire PI background slot lock', 1;
-          IF NOT EXISTS (SELECT 1 FROM dbo.home_briefing_generation WITH (UPDLOCK, HOLDLOCK) WHERE owner_object_id = @owner)
-            INSERT dbo.home_briefing_generation (owner_object_id) VALUES (@owner);`);
+          IF @lockResult < 0 THROW 51001, 'Could not acquire PI background slot lock', 1;`);
         const tx: HomeTx = {
+          // No lock hints on the run row: every writer of it holds this owner's applock, and a range lock on a row that
+          // does not exist yet would reach into other owners' keys and deadlock against their wake admission.
           async run() {
             const { recordset } = await request().query<RunRow>(
-              `SELECT ${runColumns} FROM dbo.home_briefing_generation WITH (UPDLOCK, HOLDLOCK) WHERE owner_object_id = @owner;`);
+              `SELECT ${runColumns} FROM dbo.home_briefing_generation WHERE owner_object_id = @owner;`);
             return runFromRow(recordset[0]);
           },
           async saveRun(run) {
@@ -107,7 +109,12 @@ export function createSqlHomeBackend(pool: sql.ConnectionPool, ownerObjectId: st
                   reserved_dkk = @reserved, month_key = @month, attempted_at = @attempted, outcome = @outcome,
                   outcome_at = @outcomeAt, failures = @failures, retry_at = @retry, failed_basis = @basis, day_key = @day,
                   runs_today = @runs
-                WHERE owner_object_id = @owner;`);
+                WHERE owner_object_id = @owner;
+                IF @@ROWCOUNT = 0
+                  INSERT dbo.home_briefing_generation (owner_object_id, run_id, run_trigger, lease_until, reserved_dkk, month_key,
+                    attempted_at, outcome, outcome_at, failures, retry_at, failed_basis, day_key, runs_today)
+                  VALUES (@owner, @runId, @trigger, @lease, @reserved, @month, @attempted, @outcome, @outcomeAt, @failures,
+                    @retry, @basis, @day, @runs);`);
           },
           async settings() {
             const { recordset } = await request().query<{ revision: string; monthly_ceiling_dkk: number | null }>(
