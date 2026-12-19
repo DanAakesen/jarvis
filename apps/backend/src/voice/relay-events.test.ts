@@ -3776,6 +3776,31 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
           expect(relay.browser.readyState).toBe(WebSocket.OPEN);
         });
 
+        it('releases the typed reply when the cancelled stale response never sends a terminal, and ignores that terminal when it finally comes', async () => {
+          const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+          const logs: string[] = [];
+          const relay = await startWithResumeInFlight('806', writes, logs);
+          sendTyped(relay, inputTextId(), 'Actually, add eggs');
+          await until(() => receipts(relay).length === 2, 'typed receipt');
+          createdFor(relay, 1, 'resp_resume');
+          await until(() => cancelsSent(relay).length === 1, 'stale resume cancelled');
+          expect(responseCreates(relay)).toHaveLength(2);
+
+          // No response.done or response.cancelled ever follows: the typed reply must not wait for it forever.
+          clock.runTo(clock.now() + 10_100);
+          await until(() => responseCreates(relay).length === 3, 'typed reply created without the terminal');
+          expect(logs.join('\n')).toContain('voice.response_terminal_missing');
+          audioReply(relay, 'resp_eggs', 'Eggs added.', 2);
+          await until(() => writes.some(w => w.text === 'Eggs added.'), 'typed reply saved');
+
+          // The late terminal of the stale response neither closes the call nor releases or replays anything.
+          relay.sendUpstream({ type: 'response.done', response: { id: 'resp_resume', status: 'cancelled' } });
+          await settle(liveSockets);
+          expect(responseCreates(relay)).toHaveLength(3);
+          expect(writes.filter(w => w.role === 'jarvis').map(w => w.text)).toEqual(['Eggs added.']);
+          expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+        });
+
         it('cancels a response created after the 10 second watchdog by ID, without binding it or holding back what follows', async () => {
           const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
           const logs: string[] = [];

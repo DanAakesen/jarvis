@@ -922,6 +922,22 @@ function registerVoiceRoute(
       sendUpstream({ type: 'response.cancel', response_id: responseId, event_id: eventId });
     };
 
+    /** A cancelled response whose terminal event never comes must not hold every later reply back for the rest of the call. */
+    const armCancelledTerminalWatchdog = (responseId: string): void => {
+      const timer = clock.setTimeout(() => {
+        if (activeResponseId !== responseId) return;
+        markResponseCancelled(responseId);
+        activeResponseId = undefined;
+        responseCancelSentForId = undefined;
+        if (activeOutput && (!activeOutput.providerResponseId || activeOutput.providerResponseId === responseId)) {
+          finishOutputGroup(activeOutput, 'cancelled');
+        }
+        log.warn({ channel: 'voice', language }, 'voice.response_terminal_missing');
+        flushNextResponseCreate();
+      }, VOICE_REPLY_WAIT_MS);
+      timer.unref();
+    };
+
     const enqueueResponseCreate = (send: SendResponseCreate): void => {
       if (controller.signal.aborted || !termination.isActive || !providerReady) return;
       if (!activeResponseId && !createInFlight) {
@@ -1742,6 +1758,7 @@ function registerVoiceRoute(
       if (activeResponseId && responseCancelSentForId !== activeResponseId) {
         responseCancelSentForId = activeResponseId;
         sendUpstream({ type: 'response.cancel' });
+        armCancelledTerminalWatchdog(activeResponseId);
       }
       if (interruptedOutput || activeResponseId || createInFlight || interruptedTool) {
         publishActivity('interrupted', reason);
@@ -2616,6 +2633,7 @@ function registerVoiceRoute(
           if (!activeResponseId) {
             activeResponseId = responseId;
             responseCancelSentForId = responseId;
+            armCancelledTerminalWatchdog(responseId);
           }
           cancelResponseById(responseId);
           return;
@@ -2649,6 +2667,7 @@ function registerVoiceRoute(
             activeResponseId = responseId;
             responseCancelSentForId = responseId;
             sendUpstream({ type: 'response.cancel' });
+            armCancelledTerminalWatchdog(responseId);
           }
           return;
         }
