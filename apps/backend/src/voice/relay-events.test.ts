@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
 import { buildApp, type BuildAppOptions } from '../app.js';
 import { loadConfig } from '../config.js';
+import { OWNER_CONTEXT_ALOUD } from '../core/owner-context-aloud.js';
 import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
 import { coreModule } from '../core/index.js';
 import { createPiAuth } from '../auth/pi-credential.js';
@@ -2190,7 +2191,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       const lateUpdate = sessionUpdates(relay.upstreamEvents).at(-1);
       expect(lateUpdate?.session.audio).toBeUndefined();
       expect(lateUpdate?.session.instructions).toContain('Flight SK123 delayed by 20 minutes and Totalkredit realkredit rate quote arrived.');
-      expect(lateUpdate?.session.instructions).toContain('authorized owner notes, priorities, mail, health and financial matters are eligible aloud');
+      expect(lateUpdate?.session.instructions).toContain(OWNER_CONTEXT_ALOUD);
       expect(lateUpdate?.session.instructions).toContain('without reciting credentials, tokens, passwords, or OTP/verification codes aloud');
 
       // Re-firing with the exact same proactive context does NOT send a duplicate session.update
