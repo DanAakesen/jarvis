@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { OWNER_CONTEXT_ALOUD } from '../core/owner-context-aloud.js';
 import { loadConfig } from '../config.js';
 import type { ConversationHistoryMessage } from '../core/conversation-store.js';
 import type { NowFeedSnapshot } from '../core/now.js';
@@ -538,9 +539,8 @@ describe('owner shared greeting and continuity', () => {
       situation: null,
       localState: { nowFeed: null, history: sameSessionHistory },
     });
-    expect(voiceReply.notes[0]).toContain(
-      'On Voice/CarPlay, keep spoken responses extra brief and driving-safe; authorized owner notes, priorities, mail, health and financial matters are eligible aloud, but never recite credentials, tokens, passwords, or OTP/verification codes aloud.',
-    );
+    expect(voiceReply.notes[0]).toContain(`On Voice/CarPlay, keep spoken responses extra brief and driving-safe; ${OWNER_CONTEXT_ALOUD}. Never recite credentials, tokens, passwords, or OTP/verification codes aloud.`);
+    expect(voiceReply.notes[0]).not.toContain('eligible aloud');
   });
 
   it('uses p0.md only to rank live items: it is never a greeting candidate however it is ordered, sectioned or covered, and a no-news opening stays a filler-free hello (#2579)', async () => {
@@ -1094,7 +1094,8 @@ describe('owner shared greeting and continuity', () => {
     const continuityNote = followUpTurn.notes.find((n) => n.includes('[Conversation continuity across Chat and Voice'))!;
     expect(continuityNote).toContain('Totalkredit sent a new realkredit refinancing quote');
     expect(continuityNote).toContain('clinic blood test results are ready');
-    expect(continuityNote).toContain('authorized owner notes, priorities, mail, health and financial matters are eligible aloud');
+    expect(continuityNote).toContain(OWNER_CONTEXT_ALOUD);
+    expect(continuityNote).not.toContain('eligible aloud');
     expect(isAloudSafeText('Review credit card travel insurance renewal terms')).toBe(true);
     expect(isAloudSafeText('Tjek realkreditlån omlægning hos Totalkredit')).toBe(true);
     expect(isAloudSafeText('Bekræftelseskode 482910')).toBe(false);
@@ -1644,5 +1645,50 @@ describe('owner shared greeting and continuity', () => {
     first.confirmRendered('fresh-1', first.text);
     const repeat = await withFresh.prepareVoiceStartupGreeting({ sessionId: 'fresh-2', language: 'en', signal: new AbortController().signal });
     expect(repeat.text).not.toContain(first.text.replace(/^[^.]*\.\s*/u, '').slice(0, 20));
+  });
+
+  it('drops a free-text summary that mixes a Notes ref with live refs, keeps item-level alerts that cite a Notes ref, and tells PI the p0.md boundary on every opening even with older standing greeting instructions', () => {
+    const noteRef = { id: 'ref-note-1', source: 'notes' as const, identity: 'notes:watch', label: 'p0.md watch', observedAt: '2026-04-15T07:00:00Z', expiresAt: '2026-04-16T07:00:00Z' };
+    const calendarRef = makeSituation().state!.refs[0]!;
+    const mailRef = makeSituation().state!.refs[1]!;
+    const recited = 'Stated · Search tool choice already made — standing interest in release updates; design review at 10:00';
+    const withState = (state: Partial<NonNullable<PiSituationView['state']>>): PiSituationView => makeSituation({
+      freshSources: ['calendar', 'mail', 'notes'],
+      state: { summary: '', summaryRefIds: [], refs: [noteRef, calendarRef, mailRef], facts: [], followUps: [], ...state },
+    });
+
+    // The summary cannot say which words came from Notes, so a Notes ref anywhere in it means it is never offered.
+    expect(selectBriefingItems({
+      situation: withState({ summary: recited, summaryRefIds: ['ref-note-1', 'ref-cal-1'] }), nowFeed: null, now: NOW,
+    }).items).toEqual([]);
+    // The same summary over live refs only still reaches the greeting.
+    expect(selectBriefingItems({
+      situation: withState({ summary: 'Design review at 10:00 and a private mail follow-up', summaryRefIds: ['ref-cal-1', 'ref-mail-1'] }), nowFeed: null, now: NOW,
+    }).items.map((item) => item.source)).toEqual(['situation']);
+    // An item-level follow-up has its own text and a live ref, so a Notes ref beside it does not hide a real alert.
+    const alert = selectBriefingItems({
+      situation: withState({ followUps: [{ id: 'fu-mixed', refIds: ['ref-note-1', 'ref-cal-1'], text: 'Design review moved to 11:00', dueAt: null }] }),
+      nowFeed: null,
+      now: NOW,
+    });
+    expect(alert.items.map((item) => item.text)).toEqual(['Design review moved to 11:00']);
+
+    // Every assembled opening note carries the boundary, with or without p0.md in the turn, on Chat, Voice and CarPlay.
+    const continuity = createOwnerGreetingContinuity({ timeZone: 'Europe/Copenhagen', now: () => NOW });
+    for (const input of [
+      { channel: 'chat' as const },
+      { channel: 'voice' as const },
+      { channel: 'voice' as const, carPlay: true },
+    ]) {
+      for (const vaultContext of [undefined, '[Vault priorities]\n- Review the Lisbon trip budget']) {
+        const note = continuity.buildPiTurnNotes({
+          ...input, sessionId: `boundary-${input.channel}`, messageId: 'm-boundary', situation: makeSituation(), vaultContext,
+        }).notes.find((item) => item.includes('[Shared greeting & fresh briefing context'))!;
+        expect(note).toContain('whatever older standing instructions say about greetings');
+        expect(note).toContain('do not look it up for a greeting');
+        expect(note).not.toContain('Lisbon');
+        expect(note).not.toContain('eligible aloud');
+      }
+    }
   });
 });
