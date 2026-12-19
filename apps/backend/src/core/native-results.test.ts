@@ -35,6 +35,7 @@ import {
   stageVerifiedCalendarEvents,
 } from './native-results.js';
 import { startWorkPresentation } from './work-presentation.js';
+import { bindWindowsTurn, releaseWindowsTurn } from './windows-origin.js';
 import { createConversationStore } from '../database/conversation-store.js';
 import type sql from 'mssql';
 import { ToolFailure } from './tool-registry.js';
@@ -1702,14 +1703,17 @@ describe('server-derived nativeResults (#2588)', () => {
       }],
     });
 
-    // 1b. Real PI Voice (non-CarPlay, connected workspace): archives the one visual and opens it once, for the desktop only.
+    // 1b. Real PI Voice (non-CarPlay, connected workspace) from an authenticated Windows app: archives the one visual and opens
+    // it once, bound to that app.
     workspaceConnected = true;
+    bindWindowsTurn('402', { clientId: randomUUID(), ownerId: app.ownerObjectId, surface: 'desktop' });
     const voiceConnected = await app.inject({
       method: 'POST',
       url: '/tools/calendar_list_events',
       payload: listPayload,
       headers: piVoiceHeaders('402'),
     });
+    releaseWindowsTurn('402');
     expect(voiceConnected.statusCode).toBe(200);
     await vi.waitFor(() => expect(saved).toHaveLength(2));
     expect(saved.filter((entry) => entry.turnId === '402')).toHaveLength(1);
@@ -1738,6 +1742,22 @@ describe('server-derived nativeResults (#2588)', () => {
     expect(workspaceDelivered).toHaveLength(deliveredBeforeCarPlay);
     expect(saved[2]!.turnId).toBe('403');
     expect(saved[2]!.nativeResult).toMatchObject({ kind: 'calendar-schedule' });
+
+    // 1c2. Phone Voice with a desktop connected but no Windows origin: archived with its link, and no desktop is opened.
+    const deliveredBeforePhone = workspaceDelivered.length;
+    const savedBeforePhone = saved.length;
+    const voicePhone = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_list_events',
+      payload: listPayload,
+      headers: piVoiceHeaders('404'),
+    });
+    expect(voicePhone.statusCode).toBe(200);
+    await vi.waitFor(() => expect(saved).toHaveLength(savedBeforePhone + 1));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(workspaceDelivered).toHaveLength(deliveredBeforePhone);
+    expect(saved[savedBeforePhone]!.nativeResult).toMatchObject({ kind: 'calendar-schedule', viewId: 'google-404' });
+    saved.pop(); // keeps the later absolute counts in this test unchanged
 
     // 1d. Chat turn (x-jarvis-pi: turn without voice channel): no Voice archive or live work presentation; Chat buffer gets link.
     const chatRes = await app.inject({

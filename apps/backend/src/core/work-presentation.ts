@@ -7,6 +7,7 @@ import { knowledgeGraphView } from '../vault/index.js';
 import { archiveVoiceWindow } from './chat-blocks.js';
 import { extractCalendarResultTitles, type VoiceCalendarArchiveInput } from './native-results.js';
 import { readSettings } from './settings.js';
+import { windowsTurn } from './windows-origin.js';
 import type { WorkspaceCommandBroker } from './workspace-commands.js';
 
 const turns = new WeakMap<WorkspaceCommandBroker, Map<string, { at: number; views: Map<string, WorkspaceSnapshot | undefined> }>>();
@@ -339,6 +340,9 @@ function resolveVoiceCalendarPayload(
 
 function beginWorkPresentation(tool: string, rawInput: unknown, request: FastifyRequest, activityId: string, turnId: string, signal: AbortSignal, surface: 'voice' | 'carplay') {
   const app = request.server;
+  // Captured now: the tool route runs this inside the turn's authenticated Windows origin, and the result arrives later outside it.
+  const requester = windowsTurn.getStore();
+  const windowsRequester = requester?.ownerId === app.ownerObjectId ? requester : undefined;
   const input = object(rawInput);
   const google = tool.startsWith('calendar_') || tool.startsWith('mail_');
   const calendar = tool.startsWith('calendar_');
@@ -469,6 +473,9 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
   const presentCalendarSchedule = (value: Record<string, unknown>, nativeCalendar: VoiceCalendarArchiveInput | undefined) => {
     archiveVoiceCalendar(value, nativeCalendar);
     if (surface !== 'voice' || nativeCalendar?.payload.kind !== 'calendar-schedule' || !isGeneratedView(nativeCalendar.fallbackView)) return;
+    // Only the authenticated Windows app that asked gets the live window. A phone or other Voice turn has no such origin, and
+    // `target: "desktop"` alone would pick whichever desktop reported last, so it stays archived for replay.
+    if (!windowsRequester) return;
     const viewId = `google-${turnId}`;
     const { timeZone, range, complete, events } = nativeCalendar.payload;
     const data = { viewId, timeZone, range, complete, events };
@@ -476,9 +483,10 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
     const source: GeneratedViewSource = data.complete
       ? { id: 'now', status: 'complete', updatedAt }
       : { id: 'now', status: 'partial', updatedAt, reason: incompleteNotes.moreEvents };
-    showView(viewId, {
+    // The origin also scopes the open-or-update check to that app's own snapshot and routes both commands to its connection.
+    windowsTurn.run(windowsRequester, () => showView(viewId, {
       version: 1, title: nativeCalendar.fallbackView.title, renderer: 'calendar-schedule', source, data,
-    }, null, true);
+    }, null, true));
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const enabled = Promise.race([
