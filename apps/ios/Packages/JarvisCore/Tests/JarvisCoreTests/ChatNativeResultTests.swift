@@ -542,7 +542,7 @@ final class ChatNativeResultTests: XCTestCase {
 
         let report = try await usageClient.report(period: .today)
         XCTAssertTrue(report.isValid)
-        let summary = JarvisUsageSummary(report: report, period: .today)
+        let summary = JarvisUsageSummary(report: report.vouched(), period: .today)
         XCTAssertEqual(summary.buckets.count, 1)
         XCTAssertEqual(summary.buckets.first?.startKey, "2026-04-14")
         XCTAssertEqual(summary.buckets.first?.endKey, "2026-04-14")

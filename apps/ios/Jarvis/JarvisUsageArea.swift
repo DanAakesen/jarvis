@@ -333,7 +333,14 @@ struct JarvisUsageArea: View {
                     )
                     .accessibilityIdentifier("usage.refreshFailed")
                 }
-                if let noteKey = summary.estimateNoteKey {
+                if let withheldKey = summary.costsWithheldNoteKey {
+                    JarvisStatusBanner(
+                        systemImage: "info.circle",
+                        title: text(.usageCostsWithheldTitle),
+                        message: text(withheldKey)
+                    )
+                    .accessibilityIdentifier("usage.tasks.costNote")
+                } else if let noteKey = summary.estimateNoteKey {
                     Text(text(noteKey))
                         .jarvisType(.caption)
                         .foregroundStyle(design.palette.inkFaint)
@@ -341,7 +348,9 @@ struct JarvisUsageArea: View {
                         .accessibilityIdentifier("usage.tasks.estimate")
                 }
                 overviewBody(summary).jarvisTypeBoundary()
-                JarvisUsageSurfaceSpendPanel(language: language, viewedPeriod: period).jarvisTypeBoundary()
+                JarvisUsageSurfaceSpendPanel(
+                    language: language, viewedPeriod: period, usageCostsVouched: summary.pricing?.vouchesForHistory == true
+                ).jarvisTypeBoundary()
                 if !summary.isEmpty {
                     breakdownBody(summary).jarvisTypeBoundary()
                 }
@@ -453,23 +462,29 @@ struct JarvisUsageArea: View {
     private func overviewBody(_ summary: JarvisUsageSummary) -> some View {
         if summary.isEmpty {
             JarvisPanel {
-                JarvisEmptyState(
-                    title: text(.usageNoUsage),
-                    message: text(.usageNoUsageBody)
-                )
+                if summary.costsWithheld {
+                    JarvisEmptyState(title: text(.usageCostsWithheldNoActivity))
+                } else {
+                    JarvisEmptyState(
+                        title: text(.usageNoUsage),
+                        message: text(.usageNoUsageBody)
+                    )
+                }
             }
             .accessibilityIdentifier("usage.empty")
             .jarvisStale(isStale)
         } else {
             JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-                spendHeroPanel(summary).jarvisTypeBoundary()
+                if !summary.costsWithheld {
+                    spendHeroPanel(summary).jarvisTypeBoundary()
+                }
                 let tokenTotals = summary.tokenTotals(in: selectedBucket)
                 if tokenTotals.totalTokens > 0 {
                     tokensPanel(summary, totals: tokenTotals).jarvisTypeBoundary()
                 }
                 let models = summary.modelRows(in: selectedBucket)
                 if !models.isEmpty {
-                    modelsPanel(models).jarvisTypeBoundary()
+                    modelsPanel(models, showsCost: !summary.costsWithheld).jarvisTypeBoundary()
                 }
                 resourcesPanel(summary).jarvisTypeBoundary()
             }
@@ -527,18 +542,7 @@ struct JarvisUsageArea: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if let selectedBucket {
-                    HStack(spacing: theme.spacing.small) {
-                        JarvisInlineTag(title: bucketRangeLabel(selectedBucket), isAccent: true)
-                        Spacer(minLength: 0)
-                        Button(text(.clear)) {
-                            selectedBucketID = nil
-                        }
-                        .jarvisType(.caption)
-                        .foregroundStyle(palette.accentInk)
-                        .buttonStyle(.plain)
-                    }
-                }
+                selectedBucketRow
 
                 if !chartBuckets.isEmpty && maxValue > 0 {
                     JarvisStackedBarChart(
@@ -569,6 +573,23 @@ struct JarvisUsageArea: View {
                         .jarvisType(.caption)
                         .foregroundStyle(palette.inkFaint)
                 }
+            }
+        }
+    }
+
+    /// The picked day or week with the way to clear it; the picker is whichever chart heads the page.
+    @ViewBuilder
+    private var selectedBucketRow: some View {
+        if let selectedBucket {
+            HStack(spacing: theme.spacing.small) {
+                JarvisInlineTag(title: bucketRangeLabel(selectedBucket), isAccent: true)
+                Spacer(minLength: 0)
+                Button(text(.clear)) {
+                    selectedBucketID = nil
+                }
+                .jarvisType(.caption)
+                .foregroundStyle(design.palette.accentInk)
+                .buttonStyle(.plain)
             }
         }
     }
@@ -605,6 +626,9 @@ struct JarvisUsageArea: View {
                         .foregroundStyle(palette.inkMuted)
                 }
 
+                // With the money withheld this chart is the page's picker, so it carries the picked day.
+                if summary.costsWithheld { selectedBucketRow }
+
                 if !chartBuckets.isEmpty && maxTokens > 0 {
                     JarvisStackedBarChart(
                         buckets: chartBuckets,
@@ -620,6 +644,12 @@ struct JarvisUsageArea: View {
                         JarvisLegendItem(id: "input", title: text(.usageInputTokens), value: formatCompactCount(totals.inputTokens), color: palette.accent),
                         JarvisLegendItem(id: "output", title: text(.usageOutputTokens), value: formatCompactCount(totals.outputTokens), color: palette.positive),
                     ])
+                }
+
+                if summary.costsWithheld && summary.truncated {
+                    Text(formatted(.usageShowingLatestTruncated, summary.entries.count, summary.totalEntries))
+                        .jarvisType(.caption)
+                        .foregroundStyle(palette.inkFaint)
                 }
             }
         }
@@ -637,10 +667,11 @@ struct JarvisUsageArea: View {
         }
     }
 
-    private func modelsPanel(_ rows: [JarvisUsageModelRow]) -> some View {
-        let tableRows = rows.map { row in
+    private func modelsPanel(_ rows: [JarvisUsageModelRow], showsCost: Bool) -> some View {
+        let tableRows = rows.map { row -> JarvisOpsTableRow in
             let tokenTotal = row.inputTokens + row.outputTokens
             let tokenCell = tokenTotal > 0 ? formatCompactCount(tokenTotal) : "—"
+            guard showsCost else { return JarvisOpsTableRow(id: row.id, leading: row.model, columns: [tokenCell]) }
             let costCell: String
             if let cost = row.cost(in: currency) {
                 costCell = formatCurrency(cost, currency: currency)
@@ -652,7 +683,7 @@ struct JarvisUsageArea: View {
         return JarvisPanel(title: text(.usageByModel), isFlush: true) {
             JarvisOpsTable(
                 leadingHeader: text(.usageColumnModel),
-                columnHeaders: [text(.usageTokens), currency.code],
+                columnHeaders: showsCost ? [text(.usageTokens), currency.code] : [text(.usageTokens)],
                 rows: tableRows,
                 isLeadingMono: true
             )
@@ -717,7 +748,7 @@ struct JarvisUsageArea: View {
                     if slices.isEmpty {
                         JarvisEmptyState(
                             title: text(.usageBreakdownEmpty),
-                            message: currency == .usd && !summary.hasUsdCosts
+                            message: summary.usesCost && currency == .usd && !summary.hasUsdCosts
                                 ? text(.usageBreakdownSwitchDkk)
                                 : text(.usageBreakdownEmptyDetail)
                         )
@@ -757,7 +788,11 @@ struct JarvisUsageArea: View {
                     JarvisOpsRow(
                         title: task.title ?? sourceTitle(task.source),
                         note: sourceTitle(task.source),
-                        trailing: task.hasValue ? formatAmount(task.value, usesCost: summary.usesCost) : "—",
+                        trailing: task.hasValue
+                            ? (summary.costsWithheld
+                                ? formatted(.usageRecordsCount, Int(task.value))
+                                : formatAmount(task.value, usesCost: summary.usesCost))
+                            : "—",
                         isTrailingMono: true,
                         showsTopDivider: index > 0
                     )
@@ -1147,7 +1182,9 @@ struct JarvisUsageArea: View {
     }
 
     private func formatSliceValue(_ value: Double, summary: JarvisUsageSummary) -> String {
-        guard summary.usesCost else { return "\(formatWhole(value))" }
+        guard summary.usesCost else {
+            return summary.costsWithheld ? formatted(.usageRecordsCount, Int(value)) : "\(formatWhole(value))"
+        }
         if currency == .usd && summary.hasUsdCosts {
             return formatCurrency(value, currency: .usd)
         }

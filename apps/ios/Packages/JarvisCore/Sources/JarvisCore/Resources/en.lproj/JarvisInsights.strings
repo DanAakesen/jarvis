@@ -474,7 +474,11 @@
 "insights.usageNoUsageBody" = "Usage appears here once Jarvis runs models, tools or sandbox tasks in this period.";
 "insights.usageEstimatedCaption" = "Estimated · %@";
 "insights.usageEstimateNote" = "Estimates at list prices, counted by Jarvis. The Azure tab holds the bill.";
-"insights.usageEstimateNoteCachedInput" = "Estimates at list prices, counted by Jarvis. Older estimates may count cached input at full price. See Azure for billed usage.";
+"insights.usageCostsWithheldTitle" = "Cost is not shown";
+"insights.usageCostsWithheldCachedInput" = "Older estimates may count cached input at full price. See Azure for billed usage.";
+"insights.usageCostsWithheldUnverified" = "These costs cannot be verified here. See Azure for billed usage.";
+"insights.usageCostsWithheldNoActivity" = "No activity details came with this report.";
+"insights.usageSurfaceWithheld" = "Not shown · see Azure";
 "insights.usageBreakdownSwitchDkk" = "Switch to DKK to view breakdown shares for this period.";
 "insights.usageCodexWebResearch" = "Codex web research";
 "insights.usageSandboxTime" = "Sandbox time";

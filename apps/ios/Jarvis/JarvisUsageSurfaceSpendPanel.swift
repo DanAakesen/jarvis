@@ -11,6 +11,9 @@ struct JarvisUsageSurfaceSpendPanel: View {
     let language: JarvisAppLanguage
     /// The period picked for the Tasks report. The spend is always one calendar month, so a different pick is said aloud.
     var viewedPeriod: JarvisUsagePeriod = .currentMonth
+    /// Whether the server vouches for the stored usage estimates. Voice and MAI are counted from those same estimates,
+    /// so while this is false their amounts are not shown (PI chat and Proactive come from their own ledgers).
+    let usageCostsVouched: Bool
 
     var body: some View {
         if let owner {
@@ -69,7 +72,9 @@ struct JarvisUsageSurfaceSpendPanel: View {
                         JarvisKeyValueRow(
                             label: Self.title(entry.key)
                                 + (mixed ? Self.periodSuffix(breakdown.period(forSurface: entry.key), language: language) : ""),
-                            value: Self.value(entry.surface),
+                            value: JarvisSpendingBreakdown.showsAmount(forSurface: entry.key, usageCostsVouched: usageCostsVouched)
+                                ? Self.value(entry.surface)
+                                : JarvisInsightsLocalization.string(.usageSurfaceWithheld, language: language),
                             isMono: true, showsTopDivider: index > 0
                         )
                     }

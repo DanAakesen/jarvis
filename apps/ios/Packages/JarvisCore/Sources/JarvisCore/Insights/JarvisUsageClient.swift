@@ -203,6 +203,9 @@ public struct JarvisUsageCostTotal: Codable, Equatable, Sendable {
 public struct JarvisUsagePricing: Codable, Equatable, Sendable {
     public static let estimateBasis = "estimate"
     public static let cachedInputCaveat = "may_include_full_rate_cached_input"
+    /// The one `historicalEstimates` word that says no stored estimate counts cached input at the full rate. The
+    /// server sends only the caveat today, so costs stay hidden until it sends this.
+    public static let verifiedHistory = "none"
 
     public let basis: String?
     public let historicalEstimates: String?
@@ -213,6 +216,10 @@ public struct JarvisUsagePricing: Codable, Equatable, Sendable {
         self.historicalEstimates = historicalEstimates
         self.unverifiedCosts = unverifiedCosts
     }
+
+    /// Whether the server vouches for the stored costs. A missing statement, the cached-input caveat and any word
+    /// not known here all leave the reliability unknown, so no money total may be drawn from them.
+    public var vouchesForHistory: Bool { historicalEstimates == Self.verifiedHistory }
 
     private enum CodingKeys: String, CodingKey { case basis, historicalEstimates, unverifiedCosts }
 
@@ -426,7 +433,12 @@ public struct JarvisUsageSummary: Equatable, Sendable {
     public let entries: [JarvisUsageEntry]
     public let truncated: Bool
     public let totalEntries: String
+    /// Whether money is drawn from this report at all. False for a token-only report and when the costs are withheld
+    /// (`costsWithheld`); every total, bucket, slice and rank then counts records and every model row has no cost.
     public let usesCost: Bool
+    /// The report carries costs but the server does not vouch for them (they may count cached input at full price,
+    /// or nothing says how reliable they are), so none is shown: no total, chart, currency, rank or model amount.
+    public let costsWithheld: Bool
     public let hasEstimates: Bool
     /// The backend's own statement of how the costs were priced; nil from an older server.
     public let pricing: JarvisUsagePricing?
@@ -451,8 +463,10 @@ public struct JarvisUsageSummary: Equatable, Sendable {
         truncated = report.truncated
         totalEntries = report.totalEntries
         let costTotals = period == .all ? report.monthlyCostTotals : report.healthCostTotals
-        let usesCost = report.entries.contains { $0.costDkk != nil }
+        let reportsCost = report.entries.contains { $0.costDkk != nil }
             || costTotals?.contains { $0.dkk > 0 || $0.estimatedEntries > 0 } == true
+        costsWithheld = reportsCost && report.pricing?.vouchesForHistory != true
+        let usesCost = reportsCost && !costsWithheld
         self.usesCost = usesCost
         hasEstimates = costTotals?.contains { $0.estimatedEntries > 0 } == true
             || report.entries.contains { $0.costDkk != nil && ($0.estimated || $0.costStatus == "estimated") }
@@ -470,7 +484,7 @@ public struct JarvisUsageSummary: Equatable, Sendable {
                 report: report, entryDays: entryDays, period: period, usesCost: true, costTotals: pricedTotals,
                 currency: .usd
             )
-        } else if !report.truncated,
+        } else if usesCost, !report.truncated,
                   report.entries.contains(where: { $0.costUsd != nil }),
                   report.entries.allSatisfy({ $0.costDkk == nil || $0.costUsd != nil }) {
             totalUsdCost = report.entries.reduce(0) { $0 + ($1.costUsd ?? 0) }
@@ -490,6 +504,8 @@ public struct JarvisUsageSummary: Equatable, Sendable {
         codexResearchCalls = report.codexToolCallsToday.map { $0.reduce(0) { $0 + (Int($1.count) ?? 0) } }
     }
 
+    /// Nothing observed to show. Costs that are withheld never count as activity: with no records, the page says the
+    /// details are missing instead of a total it cannot vouch for.
     public var isEmpty: Bool { entries.isEmpty && totalValue == 0 }
 
     /// Whether the spend shown is a list-price estimate: the server says so, or a record or day total is marked
@@ -498,12 +514,17 @@ public struct JarvisUsageSummary: Equatable, Sendable {
         usesCost && (pricing?.basis == JarvisUsagePricing.estimateBasis || hasEstimates)
     }
 
-    /// The one note above the spend: the server's caveat that older estimates may count cached input at full price
-    /// is folded into the same sentence, never added as a second line. Nil when there is no cost to explain.
+    /// The one note above a shown estimate. Nil when no cost is shown.
     public var estimateNoteKey: JarvisInsightsLocalizationKey? {
-        guard usesCost else { return nil }
+        showsEstimatedCost ? .usageEstimateNote : nil
+    }
+
+    /// Why the costs are not shown: the server's own caveat when it sent one, otherwise that nothing vouches for them.
+    /// Nil when costs are shown or the report has none.
+    public var costsWithheldNoteKey: JarvisInsightsLocalizationKey? {
+        guard costsWithheld else { return nil }
         return pricing?.historicalEstimates == JarvisUsagePricing.cachedInputCaveat
-            ? .usageEstimateNoteCachedInput : .usageEstimateNote
+            ? .usageCostsWithheldCachedInput : .usageCostsWithheldUnverified
     }
 
     /// True when the report supplies complete USD totals — either from backend `healthCostTotals` /
@@ -556,6 +577,7 @@ public struct JarvisUsageSummary: Equatable, Sendable {
     }
 
     public func sourceBuckets(currency: JarvisUsageCurrency) -> [JarvisUsageSourceBucket] {
+        let currency = usesCost ? currency : .dkk
         let usdByKey = Dictionary(uniqueKeysWithValues: usdBuckets.map { ($0.startKey, $0.value) })
         return buckets.map { bucket in
             let list = entries(in: bucket)
@@ -604,8 +626,10 @@ public struct JarvisUsageSummary: Equatable, Sendable {
             var acc = rows[model] ?? Accumulator()
             if entry.metric == "input_tokens" { acc.input += entry.quantity }
             if entry.metric == "output_tokens" { acc.output += entry.quantity }
-            if let dkk = entry.costDkk { acc.dkk += dkk; acc.hasDkk = true }
-            if let usd = entry.costUsd { acc.usd += usd; acc.hasUsd = true }
+            if usesCost {
+                if let dkk = entry.costDkk { acc.dkk += dkk; acc.hasDkk = true }
+                if let usd = entry.costUsd { acc.usd += usd; acc.hasUsd = true }
+            }
             rows[model] = acc
         }
         return rows.map { model, acc in
@@ -628,7 +652,7 @@ public struct JarvisUsageSummary: Equatable, Sendable {
         in bucket: JarvisUsageBucket? = nil
     ) -> [JarvisUsageSlice] {
         var totals: [String: (name: String?, value: Double)] = [:]
-        let measureUSD = currency == .usd && hasUsdCosts
+        let measureUSD = currency == .usd && hasUsdCosts && usesCost
         for entry in entries(in: bucket) {
             let key: String
             let name: String?
