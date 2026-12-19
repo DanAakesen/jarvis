@@ -2935,3 +2935,291 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
     });
   });
 });
+
+describe('Windows Voice typed input in the live Realtime conversation', () => {
+  const inputTextId = () => crypto.randomUUID();
+  const windowsHeaders = { 'x-jarvis-voice-scope': 'windows' };
+  const receipts = (relay: Awaited<ReturnType<typeof startRelay>>) =>
+    relay.received.filter(e => e.type === 'jarvis.voice.input_text.receipt');
+  const typedItems = (relay: Awaited<ReturnType<typeof startRelay>>) =>
+    relay.upstreamEvents.filter(e => e.type === 'conversation.item.create' &&
+      (e.item as { type?: string } | undefined)?.type === 'message');
+  const responseCreates = (relay: Awaited<ReturnType<typeof startRelay>>) =>
+    relay.upstreamEvents.filter(e => e.type === 'response.create');
+  const sendTyped = (relay: Awaited<ReturnType<typeof startRelay>>, clientMessageId: string, text: string) =>
+    relay.browser.send(JSON.stringify({ type: 'jarvis.voice.input_text', clientMessageId, text }));
+  const speakReply = (relay: Awaited<ReturnType<typeof startRelay>>, id: string, transcript: string) => {
+    relay.sendUpstream({ type: 'response.created', response: { id } });
+    relay.sendUpstream({
+      type: 'response.output_audio.delta',
+      response_id: id,
+      delta: Buffer.alloc(64, 3).toString('base64'),
+    });
+    relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: id, transcript });
+    relay.sendUpstream({ type: 'response.done', response: { id, status: 'completed' } });
+  };
+  const speakTurn = async (relay: Awaited<ReturnType<typeof startRelay>>, itemId: string, transcript: string) => {
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: itemId });
+    await relay.commitTurn(itemId);
+    relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript });
+  };
+
+  it('only Windows Voice advertises and accepts typed input; other scopes keep the unsupported-event close', async () => {
+    const windows = await startRelay(storeFor('740'), { async *stream() { yield 'unused'; } }, undefined, { headers: windowsHeaders });
+    expect(windows.received.filter(e => e.type === 'jarvis.voice.input_text.ready')).toEqual([
+      { type: 'jarvis.voice.input_text.ready', maxChars: 4000 },
+    ]);
+    const iphone = await startRelay(storeFor('741'), { async *stream() { yield 'unused'; } });
+    expect(iphone.received.some(e => e.type === 'jarvis.voice.input_text.ready')).toBe(false);
+    const closed = new Promise<number>(resolve => iphone.browser.once('close', code => resolve(code)));
+    sendTyped(iphone, inputTextId(), 'Hello');
+    expect(await closed).toBe(1008);
+    expect(typedItems(iphone)).toEqual([]);
+
+    const home = await startRelay(storeFor('742'), { async *stream() { yield 'unused'; } }, undefined, {
+      headers: { ...windowsHeaders, 'x-jarvis-home-briefing': '1' },
+    });
+    expect(home.received.some(e => e.type === 'jarvis.voice.input_text.ready')).toBe(false);
+    const id = inputTextId();
+    sendTyped(home, id, 'Hello');
+    await until(() => receipts(home).length === 1, 'home briefing receipt');
+    expect(receipts(home)[0]).toEqual({
+      type: 'jarvis.voice.input_text.receipt', clientMessageId: id, status: 'rejected', reason: 'unavailable',
+    });
+    expect(typedItems(home)).toEqual([]);
+  });
+
+  it('speech, then typed with the mic muted, then speech share one conversation, one reply each and one saved turn each', async () => {
+    const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+    const logs: string[] = [];
+    const piInputs: ConversationAgentInput[] = [];
+    const relay = await startRelay(storeFor('743', writes), {
+      async *stream(input) { piInputs.push(input); yield 'Done.'; },
+    }, logs, { headers: windowsHeaders });
+
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    await speakTurn(relay, 'item_first', 'Hello Jarvis');
+    speakReply(relay, 'resp_first', 'Hi Dan.');
+    await until(() => writes.length === 2, 'spoken turn saved');
+
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.muted' }));
+    const id = inputTextId();
+    sendTyped(relay, id, '  What is next on my list?  ');
+    await until(() => receipts(relay).length === 1, 'typed receipt');
+    expect(typedItems(relay)).toEqual([{
+      type: 'conversation.item.create',
+      item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'What is next on my list?' }] },
+    }]);
+    expect(responseCreates(relay)).toHaveLength(1);
+    expect(writes[2]).toMatchObject({ role: 'dan', text: 'What is next on my list?', model: null });
+    expect(receipts(relay)[0]).toEqual({
+      type: 'jarvis.voice.input_text.receipt', clientMessageId: id, status: 'accepted', messageId: writes[2]!.id,
+    });
+    expect(relay.received.filter(e => String(e.type).startsWith('jarvis.voice.input_transcript'))
+      .map(e => e.transcript)).toEqual(['Hello Jarvis']);
+
+    speakReply(relay, 'resp_typed', 'Buy milk.');
+    await until(() => writes.length === 4, 'typed reply saved');
+    expect(relay.received.filter(e => e.type === 'jarvis.voice.response.started')).toHaveLength(2);
+    expect(writes.map(w => `${w.role}:${w.text}`)).toEqual([
+      'dan:Hello Jarvis', 'jarvis:Hi Dan.', 'dan:What is next on my list?', 'jarvis:Buy milk.',
+    ]);
+
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    await speakTurn(relay, 'item_second', 'And after that?');
+    relay.sendUpstream(completedToolResponse('call_follow', VOICE_TOOL_ASK_JARVIS, { request: 'paraphrase' }));
+    await until(() => piInputs.length === 1, 'spoken follow-up PI turn');
+    expect(piInputs[0]!.text).toBe('And after that?');
+    expect(piInputs[0]!.voiceConversationContext).toContain('Dan: What is next on my list?');
+    expect(piInputs[0]!.voiceConversationContext).toContain('Jarvis: Buy milk.');
+    expect(writes.filter(w => w.role === 'dan').map(w => w.text)).toEqual([
+      'Hello Jarvis', 'What is next on my list?', 'And after that?',
+    ]);
+    expect(logs.join('')).toContain('voice.typed_input');
+    expect(logs.join('')).not.toContain('What is next on my list');
+  });
+
+  it('gives PI the exact typed request with the same single saved message and no duplicate side effects', async () => {
+    const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+    const piInputs: ConversationAgentInput[] = [];
+    const relay = await startRelay(storeFor('744', writes), {
+      async *stream(input) { piInputs.push(input); yield 'Added.'; },
+    }, undefined, { headers: windowsHeaders });
+    sendTyped(relay, inputTextId(), 'Add milk to my shopping list');
+    await until(() => receipts(relay).length === 1, 'typed receipt');
+    relay.sendUpstream({ type: 'response.created', response: { id: 'resp_tool' } });
+    relay.sendUpstream(completedToolResponse('call_typed', VOICE_TOOL_ASK_JARVIS, { request: 'a paraphrase' }, 'resp_tool'));
+    await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_typed'), 'tool output');
+    expect(piInputs).toHaveLength(1);
+    expect(piInputs[0]!.text).toBe('Add milk to my shopping list');
+    expect(piInputs[0]!.messageId).toBe((receipts(relay)[0] as { messageId: string }).messageId);
+    expect(writes.filter(w => w.role === 'dan')).toHaveLength(1);
+  });
+
+  it('validates input, replays an accepted duplicate without side effects and refuses a conflicting reuse', async () => {
+    const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+    const relay = await startRelay(storeFor('745', writes), { async *stream() { yield 'unused'; } }, undefined, {
+      headers: windowsHeaders,
+    });
+    const reasonFor = async (payload: Record<string, unknown>) => {
+      const before = receipts(relay).length;
+      relay.browser.send(JSON.stringify({ type: 'jarvis.voice.input_text', ...payload }));
+      await until(() => receipts(relay).length > before, 'rejection');
+      return (receipts(relay).at(-1) as { reason?: string }).reason;
+    };
+    expect(await reasonFor({ clientMessageId: inputTextId(), text: '  \n ' })).toBe('invalid');
+    expect(await reasonFor({ clientMessageId: inputTextId(), text: 'x'.repeat(4001) })).toBe('invalid');
+    expect(await reasonFor({ clientMessageId: inputTextId(), text: '\ud800' })).toBe('invalid');
+    expect(await reasonFor({ clientMessageId: inputTextId(), text: 'Hello', extra: true })).toBe('invalid');
+    expect(typedItems(relay)).toEqual([]);
+
+    const id = inputTextId();
+    sendTyped(relay, id, 'Hello there');
+    await until(() => receipts(relay).length === 5, 'accepted receipt');
+    const accepted = receipts(relay).at(-1);
+    sendTyped(relay, id.toUpperCase(), 'Hello there');
+    await until(() => receipts(relay).length === 6, 'replayed receipt');
+    expect(receipts(relay).at(-1)).toMatchObject({ status: 'accepted', messageId: (accepted as { messageId: string }).messageId });
+    expect(await reasonFor({ clientMessageId: id, text: 'Something else' })).toBe('conflict');
+    expect(typedItems(relay)).toHaveLength(1);
+    expect(responseCreates(relay)).toHaveLength(1);
+    expect(writes).toHaveLength(1);
+
+    const closed = new Promise<number>(resolve => relay.browser.once('close', code => resolve(code)));
+    relay.browser.send(JSON.stringify({ type: 'jarvis.voice.input_text', clientMessageId: 'not-a-uuid', text: 'Hi' }));
+    expect(await closed).toBe(1008);
+  });
+
+  it('rejects busy before any mutation during a pending, active, spoken or tool turn, then accepts again once idle', async () => {
+    const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+    let releasePi!: () => void;
+    let piStarted = false;
+    const piGate = new Promise<void>(resolve => { releasePi = resolve; });
+    const relay = await startRelay(storeFor('746', writes), {
+      async *stream() { piStarted = true; await piGate; yield 'Done.'; },
+    }, undefined, { headers: windowsHeaders });
+    const expectBusy = async () => {
+      const before = receipts(relay).length;
+      sendTyped(relay, inputTextId(), 'Interrupting text');
+      await until(() => receipts(relay).length > before, 'busy receipt');
+      expect(receipts(relay).at(-1)).toMatchObject({ status: 'rejected', reason: 'busy' });
+    };
+
+    sendTyped(relay, inputTextId(), 'First typed turn');
+    await until(() => receipts(relay).length === 1, 'first receipt');
+    await expectBusy(); // owner turn queued, response not yet created
+    relay.sendUpstream({ type: 'response.created', response: { id: 'resp_busy' } });
+    await expectBusy(); // active response
+    relay.sendUpstream(completedToolResponse('call_busy', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_busy'));
+    await until(() => piStarted, 'tool running');
+    await expectBusy(); // tool running
+    releasePi();
+    await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_busy'), 'tool output');
+    relay.sendUpstream({ type: 'response.created', response: { id: 'resp_resume' } });
+    relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_resume', transcript: 'Done.' });
+    relay.sendUpstream({ type: 'response.done', response: { id: 'resp_resume', status: 'completed' } });
+    await until(() => writes.length === 2, 'turn saved');
+
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_live' });
+    await settle(liveSockets);
+    await expectBusy(); // active mic speech
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_stopped' });
+    await relay.commitTurn('item_live');
+    relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Spoken turn' });
+    await expectBusy(); // spoken turn waiting for its reply
+    expect(typedItems(relay)).toHaveLength(1);
+    expect(writes.filter(w => w.text === 'Interrupting text')).toEqual([]);
+
+    speakReply(relay, 'resp_spoken', 'Okay.');
+    await until(() => writes.length === 4, 'spoken turn saved');
+    const idle = inputTextId();
+    sendTyped(relay, idle, 'Now it is quiet');
+    await until(() => receipts(relay).some(r => r.clientMessageId === idle && r.status === 'accepted'), 'accepted when idle');
+    expect(typedItems(relay)).toHaveLength(2);
+  });
+
+  it('keeps a typed turn saved once when the browser disconnects before the receipt, and never replays it', async () => {
+    const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>(resolve => { releaseSave = resolve; });
+    const base = storeFor('747', writes);
+    const store = { ...base, addMessage: async (input: Parameters<ConversationStore['addMessage']>[0]) => {
+      await saveGate;
+      return base.addMessage(input);
+    } } as unknown as ConversationStore;
+    const relay = await startRelay(store, { async *stream() { yield 'unused'; } }, undefined, { headers: windowsHeaders });
+    const id = inputTextId();
+    sendTyped(relay, id, 'Save me once');
+    sendTyped(relay, id, 'Save me once');
+    await until(() => typedItems(relay).length === 1, 'forwarded to Realtime');
+    relay.browser.terminate();
+    releaseSave();
+    await until(() => writes.length === 1, 'saved after disconnect');
+    await settle(liveSockets);
+    expect(writes).toHaveLength(1);
+    expect(typedItems(relay)).toHaveLength(1);
+    expect(receipts(relay)).toEqual([]);
+  });
+
+  it('settles an interrupted typed turn once and allows the next typed turn', async () => {
+    const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+    const relay = await startRelay(storeFor('748', writes), { async *stream() { yield 'unused'; } }, undefined, {
+      headers: windowsHeaders,
+    });
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    sendTyped(relay, inputTextId(), 'Tell me a long story');
+    await until(() => receipts(relay).length === 1, 'receipt');
+    relay.sendUpstream({ type: 'response.created', response: { id: 'resp_long' } });
+    relay.sendUpstream({
+      type: 'response.output_audio.delta', response_id: 'resp_long', delta: Buffer.alloc(64, 4).toString('base64'),
+    });
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_barge' });
+    await until(() => relay.upstreamEvents.some(e => e.type === 'response.cancel'), 'response cancelled');
+    relay.sendUpstream({ type: 'response.done', response: { id: 'resp_long', status: 'cancelled' } }, { unbound: true });
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_stopped' });
+    await relay.commitTurn('item_barge');
+    relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Never mind' });
+    speakReply(relay, 'resp_next', 'Sure.');
+    await until(() => writes.filter(w => w.role === 'dan').length === 2, 'both owner turns saved');
+    expect(writes.filter(w => w.text === 'Tell me a long story')).toHaveLength(1);
+    const next = inputTextId();
+    sendTyped(relay, next, 'Another one');
+    await until(() => receipts(relay).some(r => r.clientMessageId === next && r.status === 'accepted'), 'next accepted');
+  });
+
+  it('binds the Windows origin from a typed-first call without forwarding the origin or grant upstream', async () => {
+    const relay = await startRelay(storeFor('749'), { async *stream() { yield 'unused'; } }, undefined, { headers: windowsHeaders });
+    const lease = crypto.randomUUID();
+    const connection = relay.broker.connect(relay.owner, () => true, false, lease);
+    relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+      device: { kind: 'desktop' }, windows: [], contextPanelOpen: true,
+    }, lease);
+    const before = sessionUpdates(relay.upstreamEvents).length;
+    const id = inputTextId();
+    relay.browser.send(JSON.stringify({
+      type: 'jarvis.voice.input_text',
+      clientMessageId: id,
+      text: 'Open my notes',
+      windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' },
+    }));
+    await until(() => receipts(relay).length === 1, 'receipt');
+    expect(receipts(relay)[0]).toMatchObject({ status: 'accepted' });
+    expect(sessionUpdates(relay.upstreamEvents).length).toBeGreaterThan(before);
+    expect(sessionUpdates(relay.upstreamEvents).at(-1)?.session.tools?.map(t => t.name))
+      .toEqual([VOICE_TOOL_ASK_JARVIS, VOICE_TOOL_CONTROL_WINDOWS]);
+    expect(JSON.stringify(relay.upstreamEvents)).not.toContain(connection.sessionId);
+
+    const stale = await startRelay(storeFor('750'), { async *stream() { yield 'unused'; } }, undefined, { headers: windowsHeaders });
+    const closed = new Promise<number>(resolve => stale.browser.once('close', code => resolve(code)));
+    stale.browser.send(JSON.stringify({
+      type: 'jarvis.voice.input_text',
+      clientMessageId: inputTextId(),
+      text: 'Open my notes',
+      windowsOrigin: { sessionId: crypto.randomUUID(), surface: 'desktop' },
+    }));
+    expect(await closed).toBe(1008);
+    expect(typedItems(stale)).toEqual([]);
+  });
+});
+

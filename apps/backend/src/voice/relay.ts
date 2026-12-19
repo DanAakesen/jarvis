@@ -1,5 +1,5 @@
 import { briefingTurn, type BriefingTurn } from '../home/briefing.js';
-import { homeBriefingRefSchema, type HomeBriefingRef, mailSelectionSchema } from '@jarvis/contracts';
+import { homeBriefingRefSchema, type HomeBriefingRef, mailSelectionSchema, voiceInputTextMaxChars } from '@jarvis/contracts';
 import type { MailSnapshot } from '../google/mail-selection.js';
 import { WindowsVoiceVision } from './windows-vision.js';
 import {
@@ -39,6 +39,7 @@ import {
   buildRealtimeSessionMutableUpdate,
   buildRealtimeSessionUpdate,
   buildSpokenAnnouncementEvent,
+  buildTypedOwnerTextEvents,
   dataSize,
   decodePcm24Base64,
   endLateVoiceSession,
@@ -112,6 +113,8 @@ interface InputGroup {
   transcriptionWaiters: Array<() => void>;
   boundToResponse: boolean;
   locked: boolean;
+  /** Typed in a Windows Voice session: finalized and persisted at acceptance, never sent to transcription. */
+  readonly typed?: boolean;
   persisted?: ConversationMessage;
   persistence?: Promise<ConversationMessage>;
   answered?: boolean;
@@ -1074,7 +1077,8 @@ function registerVoiceRoute(
         signal: controller.signal,
         canSpeak: () => providerReady && !piBusy && activeToolBatch === undefined &&
           !activeOutput && !activeResponseId && pendingAnnouncementSource === null &&
-          !(statusAnnouncer?.hasPending() ?? false) && !currentInput && !latestInput && termination.isActive,
+          !(statusAnnouncer?.hasPending() ?? false) && !currentInput && !latestInput && termination.isActive &&
+          !unansweredInputQueue.some(group => group.typed),
         speak: (text, brief) => sendAnnouncement(text, 'greeting', brief),
         log: (event, fields) => log.info({ ...fields, channel: 'voice' }, event),
         onDelivered: ({ sources, terminal }) => {
@@ -1239,7 +1243,7 @@ function registerVoiceRoute(
 
     const persistOwnerGroup = (
       group: InputGroup,
-      reason: 'transcription_completed' | 'tool_call' | 'before_output' | 'session_end',
+      reason: 'transcription_completed' | 'tool_call' | 'before_output' | 'session_end' | 'typed_input',
     ): Promise<ConversationMessage> => {
       if (group.persisted) return Promise.resolve(group.persisted);
       if (group.persistence) return group.persistence;
@@ -1606,6 +1610,122 @@ function registerVoiceRoute(
         wakeTranscriptionWaiters(group);
       }
       limits.touch();
+    };
+
+    // Typed owner text (Windows only): one accepted turn per client message ID for this connection.
+    const typedTurns = new Map<string, { hash: string; messageId?: string }>();
+    const TYPED_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+    const TYPED_EVENT_KEYS = new Set(['type', 'clientMessageId', 'text', 'windowsOrigin', 'windowsTabGrant']);
+
+    const receiveTypedInput = (event: Record<string, unknown>): void => {
+      if (voiceScope !== 'windows') {
+        closeSession(1008, 'Unsupported voice event');
+        return;
+      }
+      const rawId = event.clientMessageId;
+      if (typeof rawId !== 'string' || !TYPED_UUID_PATTERN.test(rawId.toLowerCase())) {
+        closeSession(1008, 'Invalid voice event');
+        return;
+      }
+      const clientMessageId = rawId.toLowerCase();
+      const receipt = (reason: 'invalid' | 'not_ready' | 'busy' | 'unavailable' | 'conflict'): void => {
+        log.info({ outcome: reason, channel: 'voice', language }, 'voice.typed_input');
+        sendClient({
+          type: 'jarvis.voice.input_text.receipt',
+          clientMessageId: rawId,
+          status: 'rejected',
+          reason,
+        });
+      };
+      if (optedIn) return receipt('unavailable');
+      const rawText = event.text;
+      if (
+        typeof rawText !== 'string' || rawText.length > voiceInputTextMaxChars || /\p{Surrogate}/u.test(rawText) ||
+        !rawText.trim() || !Object.keys(event).every(key => TYPED_EVENT_KEYS.has(key))
+      ) return receipt('invalid');
+      const text = rawText.trim();
+      const hash = createHash('sha256').update(text).digest('hex');
+      const known = typedTurns.get(clientMessageId);
+      if (known) {
+        if (known.hash !== hash) return receipt('conflict');
+        // A duplicate of a turn still being saved is dropped: the original receipt follows.
+        if (known.messageId !== undefined) {
+          sendClient({
+            type: 'jarvis.voice.input_text.receipt',
+            clientMessageId: rawId,
+            status: 'accepted',
+            messageId: known.messageId,
+          });
+        }
+        return;
+      }
+      if (!providerReady || !sessionId) return receipt('not_ready');
+      if (
+        activeResponseId !== undefined || activeOutput !== undefined || activeToolBatch !== undefined || piBusy ||
+        pendingAnnouncementSource !== null || pendingResponseCreates.length > 0 ||
+        pendingToolResumeOwner !== undefined || currentInput !== undefined || unansweredInputQueue.length > 0
+      ) return receipt('busy');
+      if (typedTurns.size >= MAX_TRANSCRIPTS_PER_SESSION) return receipt('unavailable');
+      if (event.windowsTabGrant !== undefined && (
+        receivedAudio || event.windowsOrigin === undefined || windowsOrigin !== undefined
+      )) {
+        closeSession(1008, 'Invalid Windows tab context');
+        return;
+      }
+      if (event.windowsOrigin !== undefined && !windowsOrigin) {
+        const bound = withVoiceTab(
+          app.workspaceCommands.resolveWindowsOrigin(request.principal!.objectId, event.windowsOrigin),
+          event.windowsTabGrant,
+        );
+        if (!bound || (bound.grant && app.workspaceCommands.windowsBrowser.isRevoked(bound.grant))) {
+          closeSession(1008, 'Windows workspace connection changed');
+          return;
+        }
+        windowsOrigin = bound;
+        if (windowsOrigin.grant) windowsGrants.add(windowsOrigin.grant);
+        syncRealtimeSessionConfig();
+      }
+
+      typedTurns.set(clientMessageId, { hash });
+      startupGreeting.cancelPendingSend();
+      startupGreeting.onOwnerInput();
+      const group: InputGroup = {
+        carPlay,
+        createdEpoch: bargeInEpoch,
+        ...(windowsOrigin ? { windowsOrigin } : {}),
+        ...(mail ? { mail } : {}),
+        id: `input_${randomUUID().replaceAll('-', '')}`,
+        text,
+        lastDeltaAt: clock.now(),
+        completedSent: true,
+        committed: true,
+        transcriptionFinalized: true,
+        transcriptionFailed: false,
+        transcriptionWaiters: [],
+        boundToResponse: false,
+        locked: false,
+        typed: true,
+        nextEventSequence: 0,
+      };
+      latestInput = group;
+      enqueueUnansweredInput(group);
+      recordVoiceHistory('dan', group.id, text);
+      limits.touch();
+      for (const providerEvent of buildTypedOwnerTextEvents(text)) {
+        if (!sendUpstream(providerEvent)) return;
+      }
+      log.info({ outcome: 'accepted', textLength: text.length, channel: 'voice', language }, 'voice.typed_input');
+      persistOwnerGroup(group, 'typed_input').then((message) => {
+        typedTurns.get(clientMessageId)!.messageId = message.id;
+        sendClient({
+          type: 'jarvis.voice.input_text.receipt',
+          clientMessageId: rawId,
+          status: 'accepted',
+          messageId: message.id,
+        });
+      }, () => {
+        closeSession(1011, 'Voice turn could not be saved');
+      });
     };
 
     const sendFunctionCallOutputOnce = (
@@ -2217,6 +2337,9 @@ function registerVoiceRoute(
             voiceSettings: resolvedVoiceSettings.effective,
           });
           refreshActivity('microphone_active');
+          if (voiceScope === 'windows' && !optedIn) {
+            sendClient({ type: 'jarvis.voice.input_text.ready', maxChars: voiceInputTextMaxChars });
+          }
           if (sessionId && statusAnnouncer) {
             unregisterVisionVoice = visionWatch?.registerVoice(
               sessionId,
@@ -2682,6 +2805,7 @@ function registerVoiceRoute(
       nowEvents: app.nowEventHub,
       canSpeak: () => providerReady && termination.isActive && !piBusy && activeToolBatch === undefined &&
         !activeOutput && !activeResponseId && pendingAnnouncementSource === null &&
+        !unansweredInputQueue.some(group => group.typed) &&
         browser.readyState === WebSocket.OPEN && upstream?.readyState === WebSocket.OPEN,
       speak: (text) => {
         startupGreeting.cancel();
@@ -2806,6 +2930,10 @@ function registerVoiceRoute(
       }
       if (event.type === 'jarvis.voice.windows.context') {
         receiveWindowsContext(event);
+        return;
+      }
+      if (event.type === 'jarvis.voice.input_text') {
+        receiveTypedInput(event);
         return;
       }
       if (receiveUiNavigationClientEvent(event)) return;
