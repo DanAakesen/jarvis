@@ -466,11 +466,12 @@ it('releases the hold on an outright provider rejection but keeps it for an unkn
   expect(await f.home()).toBe(0);
   expect(await generator.status(signal)).toMatchObject({ spentDkk: 0, reservedDkk: 0 });
 
-  // A later 5xx-style failure holds the cap but is not shown as billed cost.
+  // A later 5xx-style failure holds the cap but is not shown as billed cost, in status or in the reported total.
   f.advance(16 * minute);
   f.model.complete.mockResolvedValue({ dispatch: 'sent' });
   expect(await generator.tick()).toMatchObject({ result: 'failed', reason: 'no_result' });
   expect(await generator.status(signal)).toMatchObject({ spentDkk: 0, reservedDkk: 0.05 });
+  expect(await f.proactive.spend.monthTotal('2026-12', 'reported')).toBe(0);
 
   // Observed usage after that is spent, and the hold stays separate.
   f.advance(61 * minute);
@@ -478,6 +479,8 @@ it('releases the hold on an outright provider rejection but keeps it for an unkn
   expect(await generator.tick()).toMatchObject({ result: 'published' });
   expect(await generator.status(signal)).toMatchObject({ spentDkk: 0.02, reservedDkk: 0.05 });
   expect(await f.home()).toBeCloseTo(0.07, 4);
+  expect(await f.proactive.spend.monthTotal('2026-12', 'reported')).toBeCloseTo(0.02, 4);
+  expect(await f.proactive.spend.monthTotal('2026-12')).toBeCloseTo(0.07, 4);
 });
 
 it('does not pay for a plan that another replica or PI made obsolete before the claim', async () => {

@@ -929,6 +929,13 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             .input('kind', sql.VarChar(16), input.kind ?? 'turn')
             .input('wake', sql.NVarChar(sql.MAX), input.wake ? JSON.stringify(input.wake) : null)
             .query(`DECLARE @lockResult int;
+              -- The owner's background slot lock comes first, as in wake admission and Home runs. Settlement locks the batch
+              -- row and then the spend rows, the reverse of the order they take them in, so without it a settlement and a
+              -- Home claim for the same owner could each wait on the other.
+              DECLARE @slot nvarchar(255) = CONCAT(N'jarvis.pi.background:', LOWER(CONVERT(nvarchar(36), @owner)));
+              EXEC @lockResult = sys.sp_getapplock @Resource = @slot, @LockMode = 'Exclusive',
+                @LockOwner = 'Transaction', @LockTimeout = 10000;
+              IF @lockResult < 0 THROW 51001, 'Could not acquire PI background slot lock', 1;
               DECLARE @resource nvarchar(255) = CONCAT(
                 N'jarvis.proactive.spend:', LOWER(CONVERT(nvarchar(36), @owner)), N':',
                 LOWER(CONVERT(nvarchar(36), @run))
@@ -937,15 +944,17 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
                 @LockOwner = 'Transaction', @LockTimeout = 10000;
               IF @lockResult < 0 THROW 51001, 'Could not acquire proactive spend lock', 1;
 
-              SELECT id FROM dbo.proactive_event_batches WITH (UPDLOCK, HOLDLOCK)
-                WHERE owner_object_id = @owner AND id = @run;
+              -- One recorder per run holds the lock above, so a plain read finds an earlier recording without range locks,
+              -- which would otherwise span neighbouring owners' spend rows and deadlock with their admission reads.
+              -- The spend row is written before the batch row is locked, the order admission and Home runs read them in.
               IF NOT EXISTS (
-                SELECT 1 FROM dbo.proactive_spend WITH (UPDLOCK, HOLDLOCK)
-                WHERE owner_object_id = @owner AND run_id = @run
+                SELECT 1 FROM dbo.proactive_spend WHERE owner_object_id = @owner AND run_id = @run
               )
                 INSERT dbo.proactive_spend (
                   id, owner_object_id, run_id, month_key, input_tokens, output_tokens, estimated_dkk, created_at, kind
                 ) VALUES (@id, @owner, @run, @month, @inputTokens, @outputTokens, @estimated, @createdAt, @kind);
+              SELECT id FROM dbo.proactive_event_batches WITH (UPDLOCK, HOLDLOCK)
+                WHERE owner_object_id = @owner AND id = @run;
 
               -- The batch settles the reservation once. The spend row remains the reportable estimate.
               -- A later replay cannot replace either the original cost or its cap charge.
@@ -965,7 +974,8 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           .input('month', sql.Char(7), month)
           .query<{ total: number | null }>(view === 'reported'
             ? `SELECT SUM(estimated_dkk) AS total FROM dbo.proactive_spend
-                WHERE owner_object_id = @owner AND month_key = @month;`
+                WHERE owner_object_id = @owner AND month_key = @month
+                  AND NOT (kind = 'home' AND input_tokens = 0 AND output_tokens = 0);`
             : `SELECT SUM(COALESCE(b.actual_dkk, s.estimated_dkk)) AS total FROM dbo.proactive_spend s
                 LEFT JOIN dbo.proactive_event_batches b ON b.owner_object_id = s.owner_object_id AND b.id = s.run_id
                 WHERE s.owner_object_id = @owner AND s.month_key = @month;`);

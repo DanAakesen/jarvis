@@ -144,6 +144,63 @@ async function homeGenerationScenario() {
   expect(homeRace.filter(({ ok }) => ok)).toHaveLength(1);
   expect(homeRace.find(({ ok }) => !ok)).toMatchObject({ reason: 'running' });
 
+  // Settling a PI wake's spend takes the same owner slot lock as admission and Home runs, so it waits for one in flight.
+  const slotted = await fresh(100);
+  expect(await slotted.pi(0.1)).toMatchObject({ allowed: true });
+  const slottedBatch = (await pool.request().input('owner', sql.UniqueIdentifier, slotted.owner)
+    .query<{ id: string }>('SELECT id FROM dbo.proactive_event_batches WHERE owner_object_id = @owner')).recordset[0]!.id;
+  const settleWake = (owner: Awaited<ReturnType<typeof fresh>>, runId: string) => owner.proactive.spend.record({
+    runId, month: '2026-11', inputTokens: 10, outputTokens: 5, estimatedDkk: 0.05, createdAt: at,
+  });
+  const slot = new sql.Transaction(pool);
+  await slot.begin();
+  await new sql.Request(slot).input('owner', sql.UniqueIdentifier, slotted.owner).query(`DECLARE @r int;
+    DECLARE @resource nvarchar(255) = CONCAT(N'jarvis.pi.background:', LOWER(CONVERT(nvarchar(36), @owner)));
+    EXEC @r = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000;`);
+  let settled = false;
+  const waiting = settleWake(slotted, slottedBatch).then(() => { settled = true; });
+  await new Promise(resolve => setTimeout(resolve, 400));
+  expect(settled).toBe(false);
+  await slot.rollback();
+  await waiting;
+  expect(settled).toBe(true);
+
+  // Wake settlement, replayed settlement and a Home run racing for one owner never deadlock. Owners run one after another:
+  // across owners, the near-empty test tables are scanned whole, which range-locks neighbouring owners' rows.
+  for (let round = 0; round < 8; round++) {
+    const racer = await fresh(100);
+    expect(await racer.pi(0.1)).toMatchObject({ allowed: true });
+    const batch = (await pool.request().input('owner', sql.UniqueIdentifier, racer.owner)
+      .query<{ id: string }>('SELECT id FROM dbo.proactive_event_batches WHERE owner_object_id = @owner')).recordset[0]!.id;
+    const runId = randomUUID();
+    await Promise.all([
+      settleWake(racer, batch), settleWake(racer, batch),
+      (async () => {
+        expect(await racer.claim(runId, 0.2)).toEqual({ ok: true });
+        expect(await racer.home.settle({ runId, now: at, outcome: 'published', basis: 'a'.repeat(64),
+          spend: { inputTokens: 1, outputTokens: 1, costDkk: 0.05 } }, signal)).toBe('settled');
+      })(),
+    ]);
+    const stored = await pool.request().input('owner', sql.UniqueIdentifier, racer.owner).query<{ run_id: string; kind: string }>(
+      'SELECT LOWER(CONVERT(char(36), run_id)) AS run_id, kind FROM dbo.proactive_spend WHERE owner_object_id = @owner');
+    expect(stored.recordset.map(row => `${row.kind}:${row.run_id}`).sort())
+      .toEqual([`turn:${batch.toLowerCase()}`, `home:${runId}`].sort());
+    expect(await racer.held()).toBe(0);
+  }
+
+  // A run that died holding its reservation keeps it against PI until a later claim turns it into a hold.
+  const crashed = await fresh(1);
+  const lost = randomUUID();
+  expect(await crashed.claim(lost, 0.6)).toEqual({ ok: true });
+  const afterLease = new Date(at.getTime() + homeLeaseMs + 1_000);
+  expect(await crashed.pi(0.6, afterLease)).toMatchObject({ allowed: false, reason: 'budget_exhausted' });
+  expect(await crashed.held()).toBe(0.6);
+  expect((await crashed.home.peek('2026-11', signal)).run).toMatchObject({ runId: lost, reservedDkk: 0.6 });
+  expect(await crashed.claim(randomUUID(), 0.1, 'manual', afterLease)).toEqual({ ok: true });
+  expect(await crashed.pi(0.6, afterLease)).toMatchObject({ allowed: false, reason: 'budget_exhausted' });
+  expect((await crashed.home.peek('2026-11', signal)).ledger).toMatchObject({ homeSpentDkk: 0.6, homeHeldDkk: 0.6 });
+  expect(await crashed.proactive.spend.monthTotal('2026-11', 'reported')).toBe(0);
+
   // A reclaimed lease charges its reservation once, a late settle is refused, and a replayed spend never doubles.
   const settling = await fresh(10);
   const stale = randomUUID();
@@ -168,6 +225,12 @@ async function homeGenerationScenario() {
   expect(failed.run.retryAt).toBe(later.getTime() + 60 * 60_000);
   expect(failed.run.attemptedAt).toBe(later.getTime());
   expect(failed.ledger).toMatchObject({ homeSpentDkk: 0.5, homeHeldDkk: 0.3, sharedSpentDkk: 0.5, otherReservedDkk: 0 });
+  // A hold counts toward the cap and is not reported spend, so Home's status and the usage view show the same figure.
+  const reported = await settling.proactive.spend.monthTotal('2026-11', 'reported');
+  expect(reported).toBeCloseTo(0.2, 4);
+  expect(await settling.proactive.spend.monthTotal('2026-11')).toBeCloseTo(0.5, 4);
+  expect(failed.ledger.homeSpentDkk - failed.ledger.homeHeldDkk).toBeCloseTo(reported, 4);
+  expect(await settling.proactive.spend.monthTotalOfKind('2026-11', 'home')).toBeCloseTo(0.5, 4);
   expect(await settling.claim(randomUUID(), 0.1, 'scheduled', new Date(later.getTime() + 60_000))).toMatchObject({ ok: false, reason: 'backoff' });
   expect(await settling.claim(randomUUID(), 0.1, 'manual', new Date(later.getTime() + 60_000))).toEqual({ ok: true });
 

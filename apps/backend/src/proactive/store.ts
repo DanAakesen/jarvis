@@ -146,7 +146,10 @@ export interface ProactiveSpendStore {
     kind?: ProactiveSpendKind;
     wake?: WakeFacts;
   }): Promise<void>;
-  /** Everything spent in the month, whatever its kind. This is the figure the monthly cap is checked against. */
+  /**
+   * Everything spent in the month, whatever its kind. This is the figure the monthly cap is checked against. The
+   * `reported` view is observed spend only: it leaves out Home's zero-token holds, which still count toward the cap.
+   */
   monthTotal(month: string, view?: 'reported'): Promise<number>;
   /** The part of the month's spend that one kind accounts for. */
   monthTotalOfKind(month: string, kind: ProactiveSpendKind): Promise<number>;
@@ -200,7 +203,11 @@ export function createMemoryProactiveStore(
   const materials = new Map<string, string>();
   const runs: (RunSummary & { generation: number; leaseUntil: number })[] = [];
   const sources = new Map<SourceId, SourceStatus>();
-  const spend: { capAccountedDkk: number; month: string; estimatedDkk: number; runId: string; kind: ProactiveSpendKind; createdAt: Date }[] = [];
+  const spend: {
+    capAccountedDkk: number; month: string; estimatedDkk: number; runId: string; kind: ProactiveSpendKind; createdAt: Date;
+    /** A Home reservation held for an unknown outcome: it counts toward the cap but is not observed spend. */
+    hold: boolean;
+  }[] = [];
   // Mirrors the SQL row mapper: a stored allowance above the contract maximum is read as the maximum.
   const copySchedule = (schedule: ProactiveSchedule | undefined): ProactiveSchedule | undefined =>
     schedule && !isDefaultProactiveSchedule(schedule)
@@ -540,10 +547,11 @@ export function createMemoryProactiveStore(
           capAccountedDkk: input.capAccountedDkk ?? input.estimatedDkk,
           month: input.month, estimatedDkk: input.estimatedDkk, runId: input.runId, kind: input.kind ?? 'turn',
           createdAt: new Date(input.createdAt),
+          hold: input.kind === 'home' && input.inputTokens === 0 && input.outputTokens === 0,
         });
       },
       async monthTotal(month, view) {
-        return spend.filter(entry => entry.month === month)
+        return spend.filter(entry => entry.month === month && !(view === 'reported' && entry.hold))
           .reduce((total, entry) => total + (view === 'reported' ? entry.estimatedDkk : entry.capAccountedDkk), 0);
       },
       async monthTotalOfKind(month, kind) {
