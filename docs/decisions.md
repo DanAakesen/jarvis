@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-19 · Build the Windows Home briefing during existing PI wakes ([#2629](https://github.com/DanAakesen/jarvis/pull/2629))
+
+PI can publish up to seven useful items during an eligible wake. Morning, midday and afternoon opportunities start at 06:00, 11:00 and 15:00 Copenhagen time. Changes and refresh requests can prompt another assessment after 15 minutes. Reading or rotating the feed makes no model call. The Calendar summary stays separate.
+
+Migration 0149 stores the feed and feedback per owner. Recheck permissions, source revisions and freshness before publication, display and an explicitly selected Chat or Voice follow-up. Items expire within 24 hours. Follow-ups use a temporary provider conversation. Count publication only after a confirmed write or matching readback. Offline checks caught copied source identifiers and substantial excerpts. Short quotations and paraphrases can still escape detection.
+
 ### 2026-12-18 · Keep Windows Mail cancellation independent of Gmail ([#2621](https://github.com/DanAakesen/jarvis/pull/2621))
 
 SQL holds each queued send for ten seconds. The owner can cancel or recover a receipt through Jarvis even when Gmail is unavailable. A worker claims a due send once and checks the account and draft revision before dispatch. If delivery is uncertain, check Gmail before taking further action. Never resend automatically.
