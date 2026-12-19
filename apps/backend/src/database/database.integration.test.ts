@@ -126,7 +126,7 @@ async function homeGenerationScenario() {
   expect(await sequential.homeSpend()).toEqual([{ run_id: firstRun, estimated_dkk: 0.1 }]);
   const afterSettle = await sequential.home.peek('2026-11', signal);
   expect(afterSettle.run).toMatchObject({ runId: null, reservedDkk: 0, outcome: 'published', failures: 0 });
-  expect(afterSettle.ledger).toMatchObject({ budgetLimitDkk: 1, paused: false, homeSpentDkk: 0.1, sharedSpentDkk: 0.1, otherReservedDkk: 0.6 });
+  expect(afterSettle.ledger).toMatchObject({ budgetLimitDkk: 1, paused: false, homeSpentDkk: 0.1, homeHeldDkk: 0, sharedSpentDkk: 0.1, otherReservedDkk: 0.6 });
 
   // Concurrent claimants on one cap: exactly one fits whichever side wins the lock, and never more than the cap is held.
   const outcomes = await Promise.all(Array.from({ length: 6 }, async () => {
@@ -167,7 +167,7 @@ async function homeGenerationScenario() {
   expect(failed.run).toMatchObject({ runId: null, reservedDkk: 0, outcome: 'failed', failures: 2, failedBasis: 'b'.repeat(64) });
   expect(failed.run.retryAt).toBe(later.getTime() + 60 * 60_000);
   expect(failed.run.attemptedAt).toBe(later.getTime());
-  expect(failed.ledger).toMatchObject({ homeSpentDkk: 0.5, sharedSpentDkk: 0.5, otherReservedDkk: 0 });
+  expect(failed.ledger).toMatchObject({ homeSpentDkk: 0.5, homeHeldDkk: 0.3, sharedSpentDkk: 0.5, otherReservedDkk: 0 });
   expect(await settling.claim(randomUUID(), 0.1, 'scheduled', new Date(later.getTime() + 60_000))).toMatchObject({ ok: false, reason: 'backoff' });
   expect(await settling.claim(randomUUID(), 0.1, 'manual', new Date(later.getTime() + 60_000))).toEqual({ ok: true });
 

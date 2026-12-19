@@ -18,6 +18,8 @@ export type FoundryHomeModelOptions = {
   fetcher?: typeof fetch;
 };
 
+const definitiveRejections = new Set([401, 403, 429]);
+
 /**
  * The Foundry transport for Home. A quote pins the model, the output limit and the measured request, and complete sends
  * exactly that: admission and dispatch cannot disagree about the price. It reports what left the process even when the
@@ -54,7 +56,8 @@ export function createFoundryHomeModel(options: FoundryHomeModelOptions): HomeMo
           // From here the request may have reached the service, whatever happens next.
           dispatch = 'unknown';
           const response = await send(input, init);
-          dispatch = 'sent';
+          // The service refuses these before running anything, so no usage is billed. Other failures, 5xx included, may have been.
+          dispatch = definitiveRejections.has(response.status) ? 'rejected' : 'sent';
           return response;
         },
       });

@@ -56,6 +56,11 @@ export type HomeLedger = {
   /** Everything spent this month, whatever its kind. */
   sharedSpentDkk: number;
   homeSpentDkk: number;
+  /**
+   * The part of `homeSpentDkk` that is a hold, not a billed amount: a request whose outcome is unknown is charged at its
+   * reserved worst case with no token counts, so such rows have zero tokens. It counts against the caps, never as cost.
+   */
+  homeHeldDkk: number;
   /** Reservations held by PI batches. Home's own reservation is in the run row. */
   otherReservedDkk: number;
 };
@@ -146,7 +151,10 @@ export function createHomeGenerationStore(backend: HomeBackend): HomeGenerationS
         });
         // The ledger was read before the charge, so add it when it falls in this month.
         if ((run.monthKey ?? month) === month) {
-          ledger = { ...ledger, sharedSpentDkk: round4(ledger.sharedSpentDkk + charge), homeSpentDkk: round4(ledger.homeSpentDkk + charge) };
+          ledger = {
+            ...ledger, sharedSpentDkk: round4(ledger.sharedSpentDkk + charge), homeSpentDkk: round4(ledger.homeSpentDkk + charge),
+            homeHeldDkk: round4(ledger.homeHeldDkk + charge),
+          };
         }
         const failures = run.failures + 1;
         run = { ...run, runId: null, leaseUntil: null, reservedDkk: 0, outcome: 'reclaimed', outcomeAt: at,
@@ -194,11 +202,13 @@ export function createMemoryHomeBackend(proactive: ProactiveStore): HomeBackend 
   let run = idleRun;
   let settings: HomeSettings = { revision: nilRevision, monthlyCeilingDkk: null };
   let queue: Promise<unknown> = Promise.resolve();
+  const held = new Map<string, number>();
   const ledger = async (month: string): Promise<HomeLedger> => {
     const current = await proactive.settings.read();
     return {
       budgetLimitDkk: effectiveProactiveBudget(current.monthlyBudgetDkk), paused: current.paused,
       sharedSpentDkk: await proactive.spend.monthTotal(month), homeSpentDkk: await proactive.spend.monthTotalOfKind(month, 'home'),
+      homeHeldDkk: held.get(month) ?? 0,
       otherReservedDkk: 0,
     };
   };
@@ -214,6 +224,7 @@ export function createMemoryHomeBackend(proactive: ProactiveStore): HomeBackend 
       recordSpend: async spend => {
         if (spent.has(spend.runId)) return;
         spent.add(spend.runId);
+        if (spend.inputTokens === 0 && spend.outputTokens === 0) held.set(spend.month, (held.get(spend.month) ?? 0) + spend.estimatedDkk);
         await proactive.spend.record({ ...spend, kind: 'home' });
       },
     })),
@@ -226,12 +237,14 @@ export function createMemoryHomeBackend(proactive: ProactiveStore): HomeBackend 
   };
 }
 
-export type HomeDispatch = 'none' | 'sent' | 'unknown';
+export type HomeDispatch = 'none' | 'sent' | 'unknown' | 'rejected';
 export type HomeModelResult = {
   text?: string;
   /**
-   * none: nothing left the process, so nothing was billed. sent: a response came back. unknown: a request was started and
-   * its fate is not known (failure or abort after dispatch). Anything but none without observed usage keeps the hold.
+   * none: nothing left the process, so nothing was billed. rejected: the service refused the request outright (401, 403 or
+   * 429) and runs nothing for such a response, so nothing was billed either. sent: a response came back, which may have
+   * been billed. unknown: a request was started and its fate is not known (failure or abort after dispatch). Both sent and
+   * unknown without observed usage keep the hold; none and rejected release it.
    */
   dispatch: HomeDispatch;
   usage?: { inputTokens: number; outputTokens: number; costDkk: number };
@@ -400,12 +413,13 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
           result = { dispatch: 'unknown' };
         }
         if (result.usage) spend = result.usage;
-        // No usage observed but a request may have been billed: keep the reservation as the charge, without token counts.
-        else if (result.dispatch !== 'none') spend = { inputTokens: 0, outputTokens: 0, costDkk: worstCaseDkk };
+        // No usage observed but a request may have been billed: keep the reservation as a hold, without token counts.
+        else if (result.dispatch === 'sent' || result.dispatch === 'unknown') spend = { inputTokens: 0, outputTokens: 0, costDkk: worstCaseDkk };
         let parsed: unknown;
         try { parsed = result.text === undefined ? undefined : JSON.parse(result.text); } catch { parsed = undefined; }
         if (parsed === undefined) {
-          reason = result.dispatch === 'none' ? 'not_dispatched' : result.dispatch === 'unknown' ? 'dispatch_unknown' : 'no_result';
+          reason = result.dispatch === 'none' ? 'not_dispatched' : result.dispatch === 'rejected' ? 'rejected'
+            : result.dispatch === 'unknown' ? 'dispatch_unknown' : 'no_result';
         } else if (!plan.assessment.stage(parsed)) reason = 'invalid_output';
         else {
           const published = await plan.assessment.publish(AbortSignal.timeout(20_000));
@@ -457,9 +471,11 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
     peek: Awaited<ReturnType<HomeGenerationStore['peek']>>, at: Date,
   ): HomeBriefingStatus {
     const { run: state, settings, ledger } = peek;
+    // Only observed usage is spent. A hold for an unknown outcome is shown as reserved: it limits the caps but was not billed.
     const base = {
       assessment: inspection.assessment, generatedAt: inspection.generatedAt, revision: settings.revision,
-      monthlyCeilingDkk: settings.monthlyCeilingDkk, spentDkk: round4(ledger.homeSpentDkk), reservedDkk: round4(state.reservedDkk),
+      monthlyCeilingDkk: settings.monthlyCeilingDkk, spentDkk: round4(Math.max(0, ledger.homeSpentDkk - ledger.homeHeldDkk)),
+      reservedDkk: round4(state.reservedDkk + ledger.homeHeldDkk),
     };
     const status = (run: HomeBriefingStatus['run'], retryAfterSeconds: number | null = null): HomeBriefingStatus =>
       ({ ...base, run, retryAfterSeconds });

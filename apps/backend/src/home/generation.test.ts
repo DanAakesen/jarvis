@@ -143,7 +143,7 @@ it('bounds retries with backoff, blocks after repeated failures on one basis and
   expect(await generator.tick()).toEqual({ result: 'refused', reason: 'backoff' });
   expect(f.model.complete).toHaveBeenCalledTimes(homeFailureBlock);
   expect(await f.home()).toBeCloseTo(0.05 * homeFailureBlock, 4);
-  expect(await generator.status(signal)).toMatchObject({ run: 'failed', spentDkk: 0.15 });
+  expect(await generator.status(signal)).toMatchObject({ run: 'failed', spentDkk: 0, reservedDkk: 0.15 });
 
   f.model.complete.mockImplementation(async () => f.reply());
   expect((await f.briefing.refresh(signal)).outcome).toBe('queued');
@@ -452,8 +452,32 @@ it('keeps the reservation as the charge, with no invented token counts, when a r
     expect(await f.home()).toBeCloseTo(0.05, 4);
     expect(record).toHaveBeenCalledTimes(1);
     expect(record.mock.calls[0]![0]).toMatchObject({ inputTokens: 0, outputTokens: 0, estimatedDkk: 0.05, kind: 'home' });
-    expect(await generator.status(signal)).toMatchObject({ spentDkk: 0.05, reservedDkk: 0 });
+    expect(await generator.status(signal)).toMatchObject({ spentDkk: 0, reservedDkk: 0.05 });
   }
+});
+
+it('releases the hold on an outright provider rejection but keeps it for an unknown outcome and counts observed usage as spent', async () => {
+  const f = await fixture();
+  const record = vi.spyOn(f.proactive.spend, 'record');
+  f.model.complete.mockResolvedValue({ dispatch: 'rejected' });
+  const generator = f.generator();
+  expect(await generator.tick()).toMatchObject({ result: 'failed', reason: 'rejected' });
+  expect(record).not.toHaveBeenCalled();
+  expect(await f.home()).toBe(0);
+  expect(await generator.status(signal)).toMatchObject({ spentDkk: 0, reservedDkk: 0 });
+
+  // A later 5xx-style failure holds the cap but is not shown as billed cost.
+  f.advance(16 * minute);
+  f.model.complete.mockResolvedValue({ dispatch: 'sent' });
+  expect(await generator.tick()).toMatchObject({ result: 'failed', reason: 'no_result' });
+  expect(await generator.status(signal)).toMatchObject({ spentDkk: 0, reservedDkk: 0.05 });
+
+  // Observed usage after that is spent, and the hold stays separate.
+  f.advance(61 * minute);
+  f.model.complete.mockImplementation(async () => f.reply());
+  expect(await generator.tick()).toMatchObject({ result: 'published' });
+  expect(await generator.status(signal)).toMatchObject({ spentDkk: 0.02, reservedDkk: 0.05 });
+  expect(await f.home()).toBeCloseTo(0.07, 4);
 });
 
 it('does not pay for a plan that another replica or PI made obsolete before the claim', async () => {

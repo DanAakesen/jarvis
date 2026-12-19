@@ -68,7 +68,7 @@ it('marks a request as possibly sent once the transport is entered, and keeps us
   expect(await dropped.model.complete('p', await quoted(dropped, 'p'), signal)).toEqual({ dispatch: 'unknown' });
 
   const refused = build({ fetcher: async () => new Response('{}', { status: 429 }) });
-  expect(await refused.model.complete('p', await quoted(refused, 'p'), signal)).toEqual({ dispatch: 'sent' });
+  expect(await refused.model.complete('p', await quoted(refused, 'p'), signal)).toEqual({ dispatch: 'rejected' });
 
   const garbled = build({ fetcher: async () => new Response('not-json', { status: 200 }) });
   expect(await garbled.model.complete('p', await quoted(garbled, 'p'), signal)).toEqual({ dispatch: 'sent' });
@@ -82,6 +82,20 @@ it('marks a request as possibly sent once the transport is entered, and keeps us
   // Usage was recorded and then the answer was unusable: the observed usage is still reported.
   const cut = build({ fetcher: async () => Response.json({ ...usageBody('{}'), choices: [{ finish_reason: 'length', message: { content: '{}' } }] }) });
   expect(await cut.model.complete('p', await quoted(cut, 'p'), signal)).toMatchObject({ dispatch: 'sent', usage: { inputTokens: 900 } });
+});
+
+it('treats an outright 401, 403 or 429 as unbilled, and any other failed response as possibly billed', async () => {
+  for (const status of [401, 403, 429]) {
+    const f = build({ fetcher: async () => new Response('{}', { status }) });
+    expect(await f.model.complete('p', await quoted(f, 'p'), signal)).toEqual({ dispatch: 'rejected' });
+  }
+  for (const status of [400, 408, 500, 502, 503, 504]) {
+    const f = build({ fetcher: async () => new Response('{}', { status }) });
+    expect(await f.model.complete('p', await quoted(f, 'p'), signal)).toEqual({ dispatch: 'sent' });
+  }
+  // A timeout or abort while waiting for the response is unknown, not rejected.
+  const timedOut = build({ fetcher: async () => { throw new DOMException('timed out', 'TimeoutError'); } });
+  expect(await timedOut.model.complete('p', await quoted(timedOut, 'p'), signal)).toEqual({ dispatch: 'unknown' });
 });
 
 it('sends the quoted model and output limit even if the catalogue changes afterwards', async () => {

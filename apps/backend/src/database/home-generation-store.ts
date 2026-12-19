@@ -47,7 +47,9 @@ const ledgerQuery = (locked: boolean) => {
     WHERE s.owner_object_id = @owner AND s.month_key = @month;
   SELECT ISNULL(SUM(reserved_dkk), 0) AS other FROM dbo.proactive_event_batches${hint}
     WHERE owner_object_id = @owner AND month_key = @month AND actual_dkk IS NULL;
-  SELECT ISNULL(SUM(estimated_dkk), 0) AS home FROM dbo.proactive_spend${hint}
+  SELECT ISNULL(SUM(estimated_dkk), 0) AS home,
+      ISNULL(SUM(CASE WHEN input_tokens = 0 AND output_tokens = 0 THEN estimated_dkk ELSE 0 END), 0) AS held
+    FROM dbo.proactive_spend${hint}
     WHERE owner_object_id = @owner AND month_key = @month AND kind = 'home';`;
 };
 async function readLedger(request: sql.Request, owner: string, month: string, locked: boolean): Promise<HomeLedger> {
@@ -60,6 +62,7 @@ async function readLedger(request: sql.Request, owner: string, month: string, lo
     budgetLimitDkk: effectiveProactiveBudget(policy?.monthly_budget_dkk ?? defaults.monthlyBudgetDkk),
     paused: policy?.paused ?? defaults.paused,
     sharedSpentDkk: Number(sets[1]?.[0]?.shared ?? 0), homeSpentDkk: Number(sets[3]?.[0]?.home ?? 0),
+    homeHeldDkk: Number(sets[3]?.[0]?.held ?? 0),
     otherReservedDkk: Number(sets[2]?.[0]?.other ?? 0),
   };
 }
