@@ -45,7 +45,7 @@ describe('Tibo reset alert', () => {
   );
 
   it('keeps long post alerts small and retains the original link', () => {
-    const result = format('Global reset. ' + 'More details. '.repeat(500))!;
+    const result = format('Global reset completed. ' + 'More details. '.repeat(500))!;
     expect(result.length).toBeLessThan(1500);
     expect(result).not.toContain('More details.');
     expect(result).toMatch(/\/status\/123$/);

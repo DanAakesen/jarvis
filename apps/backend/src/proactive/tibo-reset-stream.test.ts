@@ -353,6 +353,22 @@ describe('direct X reset watch', () => {
     expect(provider.calls.filter(call => !call.url.pathname.endsWith('/rules'))).toHaveLength(1);
   });
 
+  it.each([{ enabled: false, cap: 100 }, { enabled: true, cap: 0 }])(
+    'keeps the expanded reset stream closed for enabled=$enabled and cap=$cap', async ({ enabled, cap }) => {
+      vi.useFakeTimers();
+      const provider = fakeProvider();
+      const deliver = vi.fn();
+      const log = vi.fn();
+      const watch = { ...defaultTiboResetWatch, interest: 'Codex resets and all new model releases', enabled };
+      start({ getWatchlist: async () => ({ watches: [watch] }), token: async () => 'test', fetcher: provider.fetcher, deliver, log,
+        dailyCap: { limit: async () => cap, receivedToday: async () => 0 } });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(log).toHaveBeenCalledWith(enabled ? 'daily_cap' : 'idle');
+      expect(provider.calls.every(call => call.url.pathname.endsWith('/rules'))).toBe(true);
+      expect(provider.feeds).toHaveLength(0);
+      expect(deliver).not.toHaveBeenCalled();
+    });
+
   it('stops consuming at the daily cap, says so, and reconnects on the next UTC day', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     vi.setSystemTime(new Date('2026-12-11T23:58:00Z'));

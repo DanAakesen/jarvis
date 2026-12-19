@@ -41,6 +41,35 @@ it('verifies the built-in identity, respects exclusions, preserves the expanded 
   }
 });
 
+it.each([
+  'Reset landing page is looking great.',
+  'Reset on the settings page changes your local preferences.',
+  'Reset by clicking the confirmation button.',
+  'Reset at the bottom of the form.',
+  'Reset scheduled jobs from the console.',
+  'Reset the usage limits in settings.',
+  'The reset is done using a local tool.',
+  'Reset tomorrow by 4pm PT. Correction: no reset tomorrow.',
+  'Global reset tomorrow. The reset has been cancelled.',
+  'Reset landing tomorrow by 4pm PST. Actually, it is postponed.',
+  'Reset tomorrow. Correction: we are not resetting limits.',
+  'Reset tomorrow. Correction: not tomorrow.',
+  'Reset.',
+])('sends unsupported or contradicted announcements to PI only: %s', text => {
+  const rules = desiredWatchRules({ watches: [expanded] });
+  const result = matchWatchPost({ ...post, text }, [rules.get(personRule('thsottiaux'))!]);
+  expect(result).toMatchObject({ reset: false, semanticReviewCandidate: true, watchIds: [expanded.id] });
+  expect(result?.resetFact).toBeUndefined();
+});
+
+it.each([
+  post.text, 'Reset landing tomorrow by 4pm PST. Did you try the new model?',
+  'Reset landing tomorrow by 4pm PST. Did you reset your API key?',
+  'Your Codex limits have been reset.', 'We just reset everyone’s limits.', 'The reset is done.',
+])('keeps verified affirmative announcements on the direct path: %s', text => {
+  expect(match([expanded], { ...post, text })).toMatchObject({ reset: true, priority: 'critical' });
+});
+
 it('sends one derived reset through the Inbox and Chat receipt despite the gap, exhausted checks and competing ordinary work', async () => {
   expect(canForceXWatchPromptWake({ remaining: 20, xWatchPromptUsed: 6 }, now)).toBe(false);
   expect(canForceXWatchPromptWake({ remaining: 20, xWatchPromptUsed: 0 }, now)).toBe(false);
