@@ -3409,6 +3409,24 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       expect(sessionUpdates(relay.upstreamEvents).length).toBeGreaterThan(updates);
     });
 
+    it('refuses a typed turn whose mail selection changed before dispatch, before PI runs', async () => {
+      const piInputs: ConversationAgentInput[] = [];
+      const relay = await startRelay(storeFor('758'), {
+        async *stream(input) { piInputs.push(input); yield 'Done.'; },
+      }, undefined, { headers: windowsHeaders });
+      relay.app.mailService = { google: {} as never };
+      const windowsOrigin = connectDesktop(relay);
+      const id = sendBound(relay, windowsOrigin, 'Reply to this mail', { mailSelection });
+      await until(() => receipts(relay).some(r => r.clientMessageId === id), 'receipt');
+      relay.browser.send(JSON.stringify({ type: 'jarvis.voice.windows.context', revision: 1, windowsOrigin, mailSelection: null }));
+      await until(() => relay.received.some(e => e.type === 'jarvis.voice.windows.context.result' && e.applied), 'cleared');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_stale' } });
+      relay.sendUpstream(completedToolResponse('call_stale', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_stale'));
+      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_stale'), 'tool output');
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_stale')?.payload).toMatchObject({ status: 'refused' });
+      expect(piInputs).toEqual([]);
+    });
+
     it('closes when mail selection arrives after audio already bound the call, or a second binding follows a typed one', async () => {
       const audioFirst = await startRelay(storeFor('756'), { async *stream() { yield 'unused'; } }, undefined, {
         headers: windowsHeaders,
