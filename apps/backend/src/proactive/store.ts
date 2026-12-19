@@ -136,9 +136,9 @@ export interface ProactiveSourceStatusStore {
   list(): Promise<SourceStatus[]>;
   upsert(status: SourceStatus, xStreamHolder?: string): Promise<void>;
 }
-export type ProactiveSpendKind = 'turn' | 'scoring' | 'rehearsal';
+export type ProactiveSpendKind = 'turn' | 'scoring' | 'rehearsal' | 'home';
 export interface ProactiveSpendStore {
-  /** A call without a kind is a model turn. Scoring and rehearsal spend are stored with their own kind but count toward the same monthly cap. */
+  /** A call without a kind is a model turn. Scoring, rehearsal and Home spend are stored with their own kind but count toward the same monthly cap; only turns and scoring count against the daily wake allowance. */
   record(input: {
     runId: string; month: string; inputTokens: number; outputTokens: number; estimatedDkk: number; createdAt: Date;
     /** Total cap charge, including any unpriced usage reserve. Never add this to estimatedDkk. */
@@ -553,7 +553,7 @@ export function createMemoryProactiveStore(
       async dayTotals(month, dayStart) {
         const inMonth = spend.filter((entry) => entry.month === month);
         const sum = (entries: typeof spend) => entries.reduce((total, entry) => total + entry.capAccountedDkk, 0);
-        const today = inMonth.filter(entry => entry.createdAt >= dayStart && entry.kind !== 'rehearsal');
+        const today = inMonth.filter(entry => entry.createdAt >= dayStart && entry.kind !== 'rehearsal' && entry.kind !== 'home');
         const day = sum(today);
         const reportedDay = today.reduce((total, entry) => total + entry.estimatedDkk, 0);
         return {
