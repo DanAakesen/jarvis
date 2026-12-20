@@ -260,7 +260,7 @@ struct JarvisProactiveWatchesSection: View {
         } else {
             result.append(("No message from this watch on record", .neutral))
         }
-        if let next = JarvisOwnerCopy.iso(watch.nextCheckAt, language: language) {
+        if let next = JarvisOwnerCopy.scheduledIso(watch.nextCheckAt, language: language) {
             result.append(("Next check \(next)", .neutral))
         }
         return result.map { (text: $0.0, tone: $0.1) }
@@ -269,7 +269,7 @@ struct JarvisProactiveWatchesSection: View {
     private func standingLines(_ watch: JarvisStandingWatch) -> [(text: String, tone: JarvisStatusDot.Tone)] {
         var result: [(text: String, tone: JarvisStatusDot.Tone)] = []
         if let excerpt = watch.excerpt, !excerpt.isEmpty { result.append((excerpt, .neutral)) }
-        if let next = JarvisOwnerCopy.iso(watch.nextLook, language: language) { result.append(("Next look \(next)", .neutral)) }
+        if let next = JarvisOwnerCopy.scheduledIso(watch.nextLook, language: language) { result.append(("Next look \(next)", .neutral)) }
         return result
     }
 }
@@ -490,7 +490,7 @@ struct JarvisProactiveRemindersSection: View {
     }
 
     private func when(_ reminder: JarvisReminder) -> String? {
-        JarvisOwnerCopy.iso(reminder.nextOccurrenceAt ?? reminder.fireAt, language: language)
+        JarvisOwnerCopy.scheduledIso(reminder.nextOccurrenceAt ?? reminder.fireAt, language: language)
     }
 
     private func lines(_ owner: JarvisOwnerControlsModel, _ reminder: JarvisReminder) -> [(text: String, tone: JarvisStatusDot.Tone)] {
@@ -606,7 +606,7 @@ struct JarvisOutreachRow: View {
 
     var body: some View {
         JarvisOwnerDetailRow(
-            title: record.title, trailing: JarvisOwnerCopy.iso(record.pushedAt ?? record.createdAt, language: language),
+            title: record.title, trailing: record.rowMoment(language: language),
             lines: lines, showsTopDivider: showsTopDivider
         ) {
             VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
@@ -667,7 +667,7 @@ struct JarvisOutreachRow: View {
         result.append((delivery.text, delivery.state == .failed ? .bad : .neutral))
         if record.isRated {
             let verdict = record.rating == "up" ? "Useful" : "Not useful"
-            let when = JarvisOwnerCopy.iso(record.ratedAt, language: language)
+            let when = record.ratedMoment(language: language)
             result.append((["Rated \(verdict)", when].compactMap { $0 }.joined(separator: " · "), .neutral))
         }
         if let note = record.ratingNote, !note.isEmpty { result.append(("Your note: \(note)", .neutral)) }

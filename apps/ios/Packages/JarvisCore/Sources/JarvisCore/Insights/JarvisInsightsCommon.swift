@@ -134,6 +134,35 @@ public enum JarvisInsightsDates {
         return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2], hour: 12))
     }
 
+    /// A moment as the owner's device reads it: the time alone on the calendar's current day, otherwise date and time.
+    /// Pass the device calendar for an event that already happened; Copenhagen is for values the server schedules there.
+    public static func moment(
+        _ date: Date,
+        language: JarvisAppLanguage,
+        calendar: Calendar,
+        now: Date = Date()
+    ) -> String {
+        let sameDay = calendar.isDate(date, inSameDayAs: now)
+        return format(date, language: language, dateStyle: sameDay ? .none : .short, timeStyle: .short, in: calendar)
+    }
+
+    public static func format(
+        _ date: Date,
+        language: JarvisAppLanguage,
+        dateStyle: DateFormatter.Style = .none,
+        timeStyle: DateFormatter.Style = .short,
+        in calendar: Calendar
+    ) -> String {
+        let key = "\(language.locale.identifier)|local|\(dateStyle.rawValue)|\(timeStyle.rawValue)|\(calendar.identifier)|\(calendar.timeZone.identifier)"
+        return formatters.formatter(for: key) { formatter in
+            formatter.locale = language.locale
+            formatter.calendar = calendar
+            formatter.timeZone = calendar.timeZone
+            formatter.dateStyle = dateStyle
+            formatter.timeStyle = timeStyle
+        }.string(from: date)
+    }
+
     public static func format(
         _ date: Date,
         language: JarvisAppLanguage,

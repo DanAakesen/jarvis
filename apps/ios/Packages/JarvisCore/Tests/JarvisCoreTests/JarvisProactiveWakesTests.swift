@@ -272,6 +272,47 @@ final class JarvisProactiveWakesTests: XCTestCase {
         XCTAssertFalse(model.checkFailed)
     }
 
+    @MainActor
+    func testManualCheckHoldsOnlyForAWaitTheServerNamedAndNeverReplays() async {
+        final class Box: @unchecked Sendable {
+            private let lock = NSLock()
+            private var calls = 0
+            private var time = Date(timeIntervalSince1970: 1_000)
+            var count: Int { lock.lock(); defer { lock.unlock() }; return calls }
+            var now: Date { lock.lock(); defer { lock.unlock() }; return time }
+            func call() { lock.lock(); calls += 1; lock.unlock() }
+            func advance(_ seconds: TimeInterval) { lock.lock(); time = time.addingTimeInterval(seconds); lock.unlock() }
+        }
+        func settle(_ model: JarvisProactiveSettingsModel) async {
+            for _ in 0..<200 where model.checking { await Task.yield() }
+        }
+
+        // A 429 without Retry-After: no wait is invented, the owner may tap again at once.
+        let plain = Box()
+        let open = JarvisProactiveSettingsModel(checkNow: { plain.call(); throw JarvisClientError.rateLimited(retryAfter: nil) })
+        open.checkNow()
+        await settle(open)
+        open.checkNow()
+        await settle(open)
+        XCTAssertEqual(plain.count, 2)
+        XCTAssertTrue(open.checkLimited)
+
+        // A 429 that names a wait: nothing is sent until it has passed.
+        let named = Box()
+        let held = JarvisProactiveSettingsModel(checkNow: { named.call(); throw JarvisClientError.rateLimited(retryAfter: .seconds(90)) })
+        held.clock = { named.now }
+        held.checkNow()
+        await settle(held)
+        held.checkNow()
+        await settle(held)
+        XCTAssertEqual(named.count, 1, "the second tap inside the named wait sends nothing")
+        XCTAssertTrue(held.checkLimited)
+        named.advance(91)
+        held.checkNow()
+        await settle(held)
+        XCTAssertEqual(named.count, 2)
+    }
+
     func testEditorSaveSucceededRebasesOnlyEditsAfterSentSnapshot() throws {
         let rev1 = String(repeating: "1", count: 64)
         let rev2 = String(repeating: "2", count: 64)

@@ -673,6 +673,42 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertEqual(JarvisProactiveLogic.todayCount([item], now: now, calendar: phone), 0)
     }
 
+    func testEventTimesFollowTheDeviceAcrossMidnightWhileScheduledOnesStayInCopenhagen() throws {
+        var newYork = Calendar(identifier: .gregorian)
+        newYork.timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        let copenhagen = JarvisInsightsDates.calendar
+        // 23:30 UTC on the 13th is 18:30 in New York and already 00:30 on the 14th in Copenhagen.
+        let created = "2026-12-13T23:30:00Z"
+        let record = JarvisOutreachRecord(
+            id: "m", title: "m", pushedAt: "2026-12-14T06:00:00Z", createdAt: created, ratedAt: "2026-12-14T07:30:00Z"
+        )
+
+        let nextDay = try XCTUnwrap(record.pushedMoment(language: .en, calendar: newYork))
+        XCTAssertTrue(nextDay.contains("Dec") && (nextDay.contains("1:00") || nextDay.contains("01:00")), nextDay)
+        let sameDay = try XCTUnwrap(record.pushedMoment(language: .en, calendar: copenhagen))
+        XCTAssertTrue(sameDay.contains("7:00") || sameDay.contains("07:00"), sameDay)
+        XCTAssertFalse(sameDay.contains("Dec"), "pushed on the day it was created in Copenhagen: a clock time only")
+        XCTAssertEqual(record.rowMoment(language: .en, calendar: newYork), record.pushedMoment(language: .en, calendar: newYork))
+        XCTAssertTrue(try XCTUnwrap(record.ratedMoment(language: .en, calendar: newYork)).contains("Dec"))
+        XCTAssertFalse(try XCTUnwrap(record.ratedMoment(language: .en, calendar: copenhagen)).contains("Dec"))
+        let now = try XCTUnwrap(JarvisInsightsDates.parse(created))
+        XCTAssertEqual(JarvisOutreachFilter.dayGroups([record], now: now, language: .en, calendar: newYork).map(\.id), ["2026-12-13"])
+        XCTAssertEqual(JarvisOutreachFilter.dayGroups([record], now: now, language: .en, calendar: copenhagen).map(\.id), ["2026-12-14"])
+
+        let instant = try XCTUnwrap(JarvisInsightsDates.parse(created))
+        let local = JarvisInsightsDates.format(instant, language: .en, dateStyle: .none, timeStyle: .short, in: newYork)
+        XCTAssertTrue(local.contains("6:30") || local.contains("18:30"), local)
+        let scheduled = JarvisInsightsDates.format(instant, language: .en, dateStyle: .none, timeStyle: .short)
+        XCTAssertTrue(scheduled.contains("12:30") || scheduled.contains("00:30"), scheduled)
+        XCTAssertEqual(
+            JarvisInsightsDates.moment(instant, language: .en, calendar: newYork, now: instant),
+            local, "the same day as the reference reads as a clock time"
+        )
+        XCTAssertNotEqual(
+            JarvisInsightsDates.moment(instant, language: .en, calendar: newYork, now: instant.addingTimeInterval(86_400)), local
+        )
+    }
+
     func testOutreachRowShowsOnlyWhatAddsInformationAndSaysWhatHappenedToThePush() throws {
         let json = #"""
         {"id":"m9","title":"T","body":"Body with the reason inside","why":"reason inside","createdAt":"2026-12-13T07:00:00Z",

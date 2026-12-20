@@ -119,6 +119,9 @@ public final class JarvisProactiveSettingsModel {
     @ObservationIgnored private var backgroundLoader: BackgroundLoader?
     @ObservationIgnored private var wakeSetter: WakeSetter?
     @ObservationIgnored private var checkRunner: CheckRunner?
+    /// Set only when the server named a wait with its 429; a 429 without one holds nothing and invents no wait.
+    @ObservationIgnored private var checkHeldUntil: Date?
+    @ObservationIgnored public var clock: @Sendable () -> Date = { Date() }
     @ObservationIgnored private var xCapSaver: XCapSaver?
     @ObservationIgnored private let debounceDuration: Duration
     @ObservationIgnored private let sleeper: Sleeper
@@ -246,6 +249,7 @@ public final class JarvisProactiveSettingsModel {
         checking = false
         checkFailed = false
         checkLimited = false
+        checkHeldUntil = nil
         stagedBudgetText = nil
         stagedBudgetRevision = nil
         xCapField.reset()
@@ -788,6 +792,8 @@ public final class JarvisProactiveSettingsModel {
 
     public func checkNow() {
         guard let checkRunner, !readOnly, !checking else { return }
+        if let held = checkHeldUntil, clock() < held { return }
+        checkHeldUntil = nil
         checking = true
         checkFailed = false
         checkLimited = false
@@ -817,8 +823,12 @@ public final class JarvisProactiveSettingsModel {
                 await self.onSettingsChanged?()
             } catch {
                 guard !Task.isCancelled, session == self.sessionGeneration else { return }
-                if case JarvisClientError.rateLimited = error {
+                if case JarvisClientError.rateLimited(let wait) = error {
                     self.checkLimited = true
+                    if let wait, wait > .zero {
+                        let seconds = min(3600, Double(wait.components.seconds))
+                        self.checkHeldUntil = self.clock().addingTimeInterval(seconds)
+                    }
                     return
                 }
                 self.noteError(error)

@@ -579,12 +579,26 @@ public struct JarvisOutreachRecord: Decodable, Equatable, Sendable, Identifiable
     /// The push time as it reads next to the message: a clock time on the day the message was created, else the day and
     /// time. Nil when the server sent none or it cannot be read; never a guess.
     public func pushedMoment(language: JarvisAppLanguage, calendar: Calendar = .current) -> String? {
-        guard let value = pushedAt, let pushed = JarvisInsightsDates.parse(value) else { return nil }
+        moment(pushedAt, language: language, calendar: calendar)
+    }
+
+    /// The time the row shows on its right: the push time, else the creation time, in the device's zone.
+    public func rowMoment(language: JarvisAppLanguage, calendar: Calendar = .current) -> String? {
+        moment(pushedAt ?? createdAt, language: language, calendar: calendar)
+    }
+
+    /// When the owner rated it, read like the push time.
+    public func ratedMoment(language: JarvisAppLanguage, calendar: Calendar = .current) -> String? {
+        moment(ratedAt, language: language, calendar: calendar)
+    }
+
+    private func moment(_ value: String?, language: JarvisAppLanguage, calendar: Calendar) -> String? {
+        guard let value, let at = JarvisInsightsDates.parse(value) else { return nil }
         if let created = JarvisInsightsDates.parse(createdAt),
-           JarvisInsightsDates.dayKey(created, in: calendar) == JarvisInsightsDates.dayKey(pushed, in: calendar) {
-            return JarvisInsightsDates.template(pushed, "jmm", language: language, in: calendar)
+           JarvisInsightsDates.dayKey(created, in: calendar) == JarvisInsightsDates.dayKey(at, in: calendar) {
+            return JarvisInsightsDates.template(at, "jmm", language: language, in: calendar)
         }
-        return JarvisInsightsDates.template(pushed, "d MMM jmm", language: language, in: calendar)
+        return JarvisInsightsDates.template(at, "d MMM jmm", language: language, in: calendar)
     }
 }
 

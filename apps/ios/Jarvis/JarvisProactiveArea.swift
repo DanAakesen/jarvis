@@ -78,6 +78,8 @@ struct JarvisProactiveArea: View {
     @State private var actionFailure: String?
     @State private var checkingNow = false
     @State private var checkFeedback: CheckFeedback?
+    /// Only a wait the server named with its 429; without one nothing is held.
+    @State private var checkHeldUntil: Date?
     @State private var togglingPause = false
     @State private var isRefreshing = false
     @State private var reloadToken = 0
@@ -1164,6 +1166,8 @@ struct JarvisProactiveArea: View {
 
     private func checkNow() async {
         guard let client, !checkingNow else { return }
+        if let held = checkHeldUntil, Date() < held { return }
+        checkHeldUntil = nil
         checkingNow = true
         checkFeedback = nil
         defer { checkingNow = false }
@@ -1175,8 +1179,11 @@ struct JarvisProactiveArea: View {
                 await loadRuns(client, force: true)
             }
             wakesToken += 1
-        } catch JarvisClientError.rateLimited {
+        } catch JarvisClientError.rateLimited(let wait) {
             checkFeedback = .limited
+            if let wait, wait > .zero {
+                checkHeldUntil = Date().addingTimeInterval(min(3600, Double(wait.components.seconds)))
+            }
         } catch {
             checkFeedback = .failed
         }
@@ -1338,7 +1345,13 @@ struct JarvisProactiveArea: View {
         String(format: text(key), locale: language.locale, arguments: args)
     }
 
+    /// A time of day on the phone's own clock, so a card reads the same hour as on every other device.
     private func shortTime(_ date: Date) -> String {
+        JarvisInsightsDates.format(date, language: language, dateStyle: .none, timeStyle: .short, in: .current)
+    }
+
+    /// A time the server schedules in Copenhagen stays in Copenhagen.
+    private func scheduledTime(_ date: Date) -> String {
         JarvisInsightsDates.format(date, language: language, dateStyle: .none, timeStyle: .short)
     }
 
@@ -1355,7 +1368,7 @@ struct JarvisProactiveArea: View {
         case .unavailable:
             (text(.unavailable), nil, .neutral)
         case .nextCheck(let next):
-            (text(.proactiveStateActive), formatted(.proactiveNextCheckShort, shortTime(next)), .ok)
+            (text(.proactiveStateActive), formatted(.proactiveNextCheckShort, scheduledTime(next)), .ok)
         case .none:
             (text(.proactiveStateActive), nil, .ok)
         }
@@ -2110,6 +2123,6 @@ private struct JarvisProactiveInboxSection: View {
 
     private func formatTimestamp(_ raw: String?) -> String? {
         guard let raw, let parsed = JarvisInsightsDates.parse(raw) else { return nil }
-        return JarvisInsightsDates.format(parsed, language: language, dateStyle: .short, timeStyle: .short)
+        return JarvisInsightsDates.format(parsed, language: language, dateStyle: .short, timeStyle: .short, in: .current)
     }
 }
