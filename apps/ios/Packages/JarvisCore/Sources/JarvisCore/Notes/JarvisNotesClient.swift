@@ -1640,6 +1640,34 @@ public final class JarvisProactiveInboxModel {
         }
     }
 
+    /// What Windows searches: title, excerpt and path, any case, within the loaded notes of the chosen status.
+    public var searchText = ""
+
+    public var isSearching: Bool { !Self.normalizedQuery(searchText).isEmpty }
+
+    public var searchedOpenItems: [JarvisInboxItem] { search(visibleOpenItems) }
+
+    public var searchedClosedItems: [JarvisInboxItem] { search(closedItems) }
+
+    /// A full page came back, so older notes may exist that a search cannot reach.
+    public static let loadedNotesLimit = 200
+
+    public var openListMayBeTruncated: Bool { items.count >= Self.loadedNotesLimit }
+
+    public var closedListMayBeTruncated: Bool { closedItems.count >= Self.loadedNotesLimit }
+
+    private static func normalizedQuery(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private func search(_ list: [JarvisInboxItem]) -> [JarvisInboxItem] {
+        let query = Self.normalizedQuery(searchText)
+        guard !query.isEmpty else { return list }
+        return list.filter { item in
+            [item.title, item.excerpt, item.path].contains { $0.lowercased().contains(query) }
+        }
+    }
+
     public func isBusy(_ id: String) -> Bool {
         pendingClose?.id == id
             || inFlightCloseIDs.contains(id)

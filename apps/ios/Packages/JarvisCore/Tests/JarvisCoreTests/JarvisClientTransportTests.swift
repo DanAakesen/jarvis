@@ -48,6 +48,38 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(sent.last?["delivery"], .string("inbox"))
     }
 
+    func testXWatchPrioritiesAreOptedInAndNeverSentUnranked() async throws {
+        var watch = JarvisXWatch(id: "fixture", interest: "Release dates")
+        watch.priority = .critical
+        let watchJSON = try JSONSerialization.jsonObject(with: JSONEncoder().encode(watch))
+        let ranked = jsonResponse(status: 200, body: [
+            "settings": ["xWatchlist": ["watches": [watchJSON]]], "options": [:], "credentials": [], "watchPriorities": 1
+        ] as [String: Any])
+        let legacy = jsonResponse(status: 200, body: [
+            "settings": ["xWatchlist": ["watches": [["id": "fixture", "interest": "Release dates", "delivery": "inbox", "enabled": true]]]],
+            "options": [:], "credentials": []
+        ] as [String: Any])
+        let transport = FakeHTTPTransport([.response(ranked), .response(legacy), .response(ranked)])
+        let api = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let rankedRead = try await api.loadRankedXWatchSettings()
+        XCTAssertTrue(rankedRead.ranksXWatches)
+        XCTAssertEqual(try rankedRead.xWatchlist().watches.first?.priority, .critical)
+        let legacyRead = try await api.loadSettings()
+        XCTAssertFalse(legacyRead.ranksXWatches)
+        var unranked = watch
+        unranked.priority = nil
+        do {
+            _ = try await api.saveXWatches([unranked], expected: [watch], ranked: true)
+            XCTFail("A ranked save without a priority must be refused")
+        } catch JarvisSettingsClientError.invalidRequest {}
+        _ = try await api.saveXWatches([watch], expected: [watch], ranked: true)
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertTrue(requests[0].url.absoluteString.contains("watchPriorities=1"))
+        XCTAssertFalse(requests[1].url.absoluteString.contains("watchPriorities"))
+        XCTAssertTrue(requests[2].url.absoluteString.contains("watchPriorities=1"))
+    }
+
     func testXWatchValidationAndRebasePreserveChangesFromOtherDevices() {
         XCTAssertEqual(JarvisXWatch.normalizedHandle(" @Demo_ACCOUNT "), "demo_account")
         XCTAssertNil(JarvisXWatch.normalizedHandle("user name"))

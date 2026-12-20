@@ -99,6 +99,33 @@ final class JarvisProactiveWakesTests: XCTestCase {
     }
 
     @MainActor
+    func testInboxSearchFiltersLoadedNotesAndFlagsAFullPage() async throws {
+        let bills = JarvisInboxItem(id: "77777777", path: "Inbox/Bills.md", title: "Electric Bill", excerpt: "Due Friday")
+        let trip = JarvisInboxItem(id: "88888888", path: "Inbox/Trips/Oslo.md", title: "Weekend", excerpt: "Train tickets")
+        let model = JarvisProactiveInboxModel(
+            undoDuration: .milliseconds(10),
+            loadItems: { _ in [bills, trip] },
+            loadClosedItems: { _ in [] },
+            loadDetail: { _ in throw JarvisClientError.networkFailure },
+            closeItem: { _, _ in throw JarvisClientError.networkFailure },
+            sendFeedback: { _, _, _ in throw JarvisClientError.networkFailure },
+            sleep: { _ in }
+        )
+        await model.loadItems()
+        XCTAssertFalse(model.isSearching)
+        XCTAssertEqual(model.searchedOpenItems.count, 2)
+        model.searchText = "  ELECTRIC "
+        XCTAssertEqual(model.searchedOpenItems.map(\.id), ["77777777"], "title, case-insensitive and trimmed")
+        model.searchText = "tickets"
+        XCTAssertEqual(model.searchedOpenItems.map(\.id), ["88888888"], "excerpt")
+        model.searchText = "oslo"
+        XCTAssertEqual(model.searchedOpenItems.map(\.id), ["88888888"], "path")
+        model.searchText = "nothing"
+        XCTAssertTrue(model.searchedOpenItems.isEmpty)
+        XCTAssertFalse(model.openListMayBeTruncated)
+    }
+
+    @MainActor
     func testInboxNotesThatShareAnIDAreNeverRatedOrClosed() async throws {
         let sha = String(repeating: "a", count: 40)
         let first = JarvisInboxItem(id: "33333333", path: "Inbox/One.md", title: "One", excerpt: "")

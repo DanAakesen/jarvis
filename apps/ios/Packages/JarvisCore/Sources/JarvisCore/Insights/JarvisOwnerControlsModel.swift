@@ -43,6 +43,8 @@ public final class JarvisOwnerControlsModel {
     public let voiceField = JarvisGuardedAutosave<JarvisVoiceValues, String>(
         merge: { JarvisVoiceValues.merged(draft: $0, from: $1, onto: $2) }
     )
+    /// The Home briefing status and its separate monthly ceiling (shown on Proactive → Checks).
+    public let homeBriefing = JarvisHomeBriefingModel()
 
     public private(set) var writing = false
     public private(set) var reminderMessage: [String: String] = [:]
@@ -78,6 +80,7 @@ public final class JarvisOwnerControlsModel {
     public func bind(client: JarvisOwnerControlsClient?, onFailure: (@MainActor (Error) -> Void)? = nil) {
         self.client = client
         self.onFailure = onFailure ?? self.onFailure
+        homeBriefing.bind(client: client, onFailure: onFailure)
     }
 
     /// Sign-out or a new session: nothing from the last owner is kept.
@@ -85,7 +88,7 @@ public final class JarvisOwnerControlsModel {
         generation += 1
         watches = .init(); spending = .init(); summary = .init(); inbox = .init(); limits = .init()
         reminders = .init(); outreach = .init(); piBudget = .init(); voice = .init()
-        budgetField.reset(); voiceField.reset()
+        budgetField.reset(); voiceField.reset(); homeBriefing.reset()
         writing = false; reminderMessage = [:]; ratingFailure = nil
         ratingInFlight = []; outreachConfirmed = [:]; outreachVersion = 0; linkedItemRatingVersion = 0
         outreachReloadQueued = false

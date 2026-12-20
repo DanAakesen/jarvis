@@ -36,6 +36,7 @@ struct JarvisProactiveArea: View {
     private enum CheckFeedback {
         case started
         case failed
+        case limited
     }
 
     @Environment(\.jarvisDesign) private var design
@@ -308,6 +309,12 @@ struct JarvisProactiveArea: View {
                     isBad: true,
                     actionTitle: text(.retry),
                     action: { Task { await checkNow() } }
+                )
+            case .limited:
+                JarvisStatusBanner(
+                    systemImage: "hourglass",
+                    title: "Check limit reached. Try again later.",
+                    isBad: true
                 )
             }
         }
@@ -737,6 +744,8 @@ struct JarvisProactiveArea: View {
                 .jarvisStale(isStale)
             JarvisProactiveWatchesSection(reloadToken: wakesToken, language: language)
                 .jarvisTypeBoundary()
+            JarvisProactiveHomeBriefingSection(reloadToken: wakesToken, language: language)
+                .jarvisTypeBoundary()
             JarvisProactiveRemindersSection(reloadToken: wakesToken, language: language)
                 .jarvisTypeBoundary()
             if let client {
@@ -1090,6 +1099,8 @@ struct JarvisProactiveArea: View {
                 await loadRuns(client, force: true)
             }
             wakesToken += 1
+        } catch JarvisClientError.rateLimited {
+            checkFeedback = .limited
         } catch {
             checkFeedback = .failed
         }
@@ -1535,12 +1546,21 @@ private struct JarvisProactiveInboxSection: View {
 
     var body: some View {
         let visibleOpenItems = model.visibleOpenItems
+        let shownOpenItems = model.searchedOpenItems
+        let shownClosedItems = model.searchedClosedItems
         JarvisThemeVStack(alignment: .leading, spacing: .small) {
             JarvisGroupHeading(
                 title: "Inbox",
                 count: showsClosed
-                    ? (model.closedLoaded ? model.closedItems.count : nil)
-                    : (model.loaded && !model.loadUnavailable ? visibleOpenItems.count : nil)
+                    ? (model.closedLoaded ? shownClosedItems.count : nil)
+                    : (model.loaded && !model.loadUnavailable ? shownOpenItems.count : nil)
+            )
+
+            JarvisSearchField(
+                placeholder: "Search notes",
+                text: Binding(get: { model.searchText }, set: { model.searchText = $0 }),
+                identifier: "proactive.inbox.search",
+                clearTitle: "Clear search"
             )
 
             HStack(spacing: theme.spacing.xSmall) {
@@ -1622,18 +1642,20 @@ private struct JarvisProactiveInboxSection: View {
                     )
                 }
                 .accessibilityIdentifier("proactive.inbox.error")
-            } else if visibleOpenItems.isEmpty {
+            } else if shownOpenItems.isEmpty {
                 JarvisPanel {
                     JarvisEmptyState(
-                        title: "No open Inbox items",
-                        message: model.scope == nil
-                            ? "Open items saved to Inbox appear here."
-                            : "No open items match this scope."
+                        title: model.isSearching ? "No matching Inbox notes" : "No open Inbox items",
+                        message: model.isSearching
+                            ? "Nothing in the loaded open notes matches your search."
+                            : (model.scope == nil
+                                ? "Open items saved to Inbox appear here."
+                                : "No open items match this scope.")
                     )
                 }
                 .accessibilityIdentifier("proactive.inbox.empty")
             } else {
-                ForEach(visibleOpenItems) { item in
+                ForEach(shownOpenItems) { item in
                     if model.expandedID == item.id {
                         openInboxCard(item)
                     } else {
@@ -1641,6 +1663,12 @@ private struct JarvisProactiveInboxSection: View {
                     }
                 }
                 .accessibilityIdentifier("proactive.inbox.list")
+            }
+            if model.isSearching, (showsClosed ? model.closedListMayBeTruncated : model.openListMayBeTruncated) {
+                Text("Filtered from the first \(JarvisProactiveInboxModel.loadedNotesLimit) notes. Older notes are not searched.")
+                    .jarvisType(.caption)
+                    .foregroundStyle(design.palette.inkFaint)
+                    .accessibilityIdentifier("proactive.inbox.truncated")
             }
         }
         .task(id: LoadKey(scope: model.scope, token: refreshToken + localReload, isActive: scenePhase == .active)) {
@@ -1674,13 +1702,17 @@ private struct JarvisProactiveInboxSection: View {
                     }
                 }
                 .accessibilityIdentifier("proactive.inbox.closed.loading")
-            } else if model.closedItems.isEmpty {
+            } else if model.closedItems.isEmpty || model.searchedClosedItems.isEmpty {
                 JarvisPanel {
-                    JarvisEmptyState(title: "No closed notes", message: "Notes you close in Inbox, on any device, show here.")
+                    JarvisEmptyState(
+                        title: model.isSearching && !model.closedItems.isEmpty ? "No matching closed notes" : "No closed notes",
+                        message: model.isSearching && !model.closedItems.isEmpty
+                            ? "Nothing in the loaded closed notes matches your search."
+                            : "Notes you close in Inbox, on any device, show here.")
                 }
                 .accessibilityIdentifier("proactive.inbox.closed.empty")
             } else {
-                ForEach(model.closedItems) { item in
+                ForEach(model.searchedClosedItems) { item in
                     closedCard(item)
                 }
                 .accessibilityIdentifier("proactive.inbox.closed.list")

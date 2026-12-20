@@ -274,6 +274,148 @@ struct JarvisProactiveWatchesSection: View {
     }
 }
 
+// MARK: - Home briefing (Checks)
+
+/// What Jarvis last made for Home and whether it is looking, in the words the Windows app uses. Reload only reads. "Ask
+/// Jarvis to look again" is the one paid action: it is sent once when tapped, never when this tab opens, reloads or
+/// watches, and it waits out the pause the server names. The Home budget is separate from the PI budget: an amount of
+/// its own (0 turns Home's paid looks off) or the existing limits.
+struct JarvisProactiveHomeBriefingSection: View {
+    @Environment(\.jarvisOwnerControls) private var owner
+    let reloadToken: Int
+    let language: JarvisAppLanguage
+
+    var body: some View {
+        if let owner {
+            let model = owner.homeBriefing
+            TimelineView(.periodic(from: .now, by: 5)) { context in
+                section(model, now: context.date)
+            }
+            .task(id: reloadToken) { await model.reload() }
+            .onDisappear { model.stopWatching() }
+        }
+    }
+
+    private func section(_ model: JarvisHomeBriefingModel, now: Date) -> some View {
+        let presentation = model.presentation(now: now) { JarvisOwnerCopy.timestamp($0, language: language) ?? "" }
+        return JarvisThemeVStack(alignment: .leading, spacing: .small) {
+            JarvisGroupHeading(title: "Home briefing", count: nil)
+            JarvisPanel(isFlush: true) {
+                VStack(alignment: .leading, spacing: 0) {
+                    JarvisOwnerDetailRow(title: presentation.headline, lines: lines(presentation)) { EmptyView() }
+                        .jarvisStale(model.failure != nil)
+                    budgetRows(model, presentation)
+                    ceilingRows(model, now: now)
+                    actions(model, presentation, now: now)
+                }
+            }
+            .accessibilityIdentifier("proactive.home.panel")
+        }
+        .accessibilityIdentifier("proactive.home")
+    }
+
+    private func lines(_ presentation: JarvisHomeBriefingPresentation) -> [(text: String, tone: JarvisStatusDot.Tone)] {
+        var result = presentation.lines.map { (text: $0, tone: JarvisStatusDot.Tone.neutral) }
+        result += presentation.run.map { (text: $0, tone: JarvisStatusDot.Tone.accent) }
+        if !presentation.request.isEmpty { result.append((text: presentation.request, tone: .neutral)) }
+        return result
+    }
+
+    @ViewBuilder
+    private func budgetRows(_ model: JarvisHomeBriefingModel, _ presentation: JarvisHomeBriefingPresentation) -> some View {
+        if let budget = presentation.budget {
+            JarvisOwnerDetailRow(
+                title: "Home budget", lines: [(text: budget.ceiling, tone: .neutral)], showsTopDivider: true
+            ) { EmptyView() }
+            JarvisKeyValueRow(label: "Spent this month", value: budget.spent, isMono: true, showsTopDivider: true)
+            JarvisKeyValueRow(label: "Held for looks in progress", value: budget.reserved, isMono: true, showsTopDivider: true)
+        }
+    }
+
+    private func ceilingValue(_ ceiling: JarvisHomeCeiling?) -> JarvisSettingsValue? {
+        guard case .amount(let value)? = ceiling else { return nil }
+        return .number(value)
+    }
+
+    @ViewBuilder
+    private func ceilingRows(_ model: JarvisHomeBriefingModel, now: Date) -> some View {
+        if model.status != nil {
+            let field = model.ceilingField
+            let displayed = field.displayed
+            let range = 0...JarvisHomeCeiling.maximumDkk
+            JarvisSettingsNumberRow(
+                title: "Monthly Home ceiling",
+                note: "0–1000 DKK, up to four decimals. 0 turns Home's own paid looks off. Saved when you leave the field.",
+                value: ceilingValue(displayed),
+                range: range, isInteger: false,
+                isUnsaved: field.isUnsaved, isDisabled: !model.canEditCeiling || model.held,
+                showsDivider: true,
+                identifier: "proactive.home.ceiling",
+                onChange: { value in
+                    if let amount = value.numberValue { model.editCeiling(.amount(amount)) }
+                },
+                onCommit: { field.commit() },
+                onInvalid: { field.discard() }
+            )
+            JarvisAutosaveLine(
+                field: field,
+                conflictMessage: "The Home budget changed elsewhere. Your value is kept.",
+                identifier: "proactive.home.ceiling"
+            )
+            if !model.ceilingNotice.isEmpty {
+                Text(model.ceilingNotice)
+                    .jarvisType(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .jarvisPadding(.horizontal, .large)
+                    .jarvisPadding(.vertical, .small)
+                    .accessibilityIdentifier("proactive.home.ceiling.notice")
+            }
+            if displayed != .inherit {
+                HStack(spacing: 8) {
+                    Button("Use existing limits") { model.editCeiling(.inherit, timing: .now) }
+                        .buttonStyle(JarvisDesignButtonStyle(.standard, isSmall: true))
+                        .disabled(!model.canEditCeiling || field.isConflict)
+                        .accessibilityIdentifier("proactive.home.ceiling.inherit")
+                    Spacer(minLength: 0)
+                }
+                .jarvisPadding(.horizontal, .large)
+                .jarvisPadding(.vertical, .small)
+            }
+        }
+    }
+
+    private func actions(_ model: JarvisHomeBriefingModel, _ presentation: JarvisHomeBriefingPresentation, now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            JarvisDivider()
+            HStack(spacing: 8) {
+                JarvisLabelledButton(
+                    title: "Reload", systemImage: "arrow.clockwise", identifier: "proactive.home.reload",
+                    isBusy: model.loading, isDisabled: !model.canReload, isCompact: true
+                ) { Task { await model.reload() } }
+                JarvisLabelledButton(
+                    title: "Ask Jarvis to look again", systemImage: "sparkles", identifier: "proactive.home.ask",
+                    isBusy: model.refreshing, isDisabled: !presentation.canAsk, isCompact: true
+                ) { Task { await model.askAgain() } }
+                Spacer(minLength: 0)
+            }
+            .jarvisPadding(.horizontal, .large)
+            Text("Reload reads what Jarvis has already made and costs nothing. Asking Jarvis to look again can use the paid model, so it only runs when you tap it.")
+                .jarvisType(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+                .jarvisPadding(.horizontal, .large)
+            if !presentation.askWhy.isEmpty {
+                Text(presentation.askWhy).jarvisType(.caption).jarvisPadding(.horizontal, .large)
+                    .accessibilityIdentifier("proactive.home.ask.why")
+            }
+            if !presentation.reloadWait.isEmpty {
+                Text(presentation.reloadWait).jarvisType(.caption).fixedSize(horizontal: false, vertical: true)
+                    .jarvisPadding(.horizontal, .large)
+            }
+        }
+        .jarvisPadding(.bottom, .medium)
+    }
+}
+
 // MARK: - Reminders (Checks)
 
 /// Reminders Jarvis will fire, with a cancel that is offered only when the server says it is safe, asks first, and

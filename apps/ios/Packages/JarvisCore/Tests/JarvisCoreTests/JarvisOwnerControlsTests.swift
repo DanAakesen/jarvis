@@ -718,6 +718,152 @@ final class JarvisOwnerControlsTests: XCTestCase {
         try JSONDecoder().decode(FactoryProject.self, from: factoryProjectJSON(id: id, name: name, sandbox: sandbox, rules: rules))
     }
 
+    // MARK: Home briefing (free reads, one owner-initiated paid request, separate ceiling)
+
+    private func homeStatusJSON(run: String = "idle", generatedAt: String? = "2027-01-15T08:00:00Z", revision: String = "h1", ceiling: Double? = nil) -> Data {
+        let at = generatedAt.map { "\"\($0)\"" } ?? "null"
+        return Data("""
+        {"assessment":"ready","run":"\(run)","generatedAt":\(at),"retryAfterSeconds":null,"revision":"\(revision)",
+         "monthlyCeilingDkk":\(ceiling.map { String($0) } ?? "null"),"spentDkk":12.5,"reservedDkk":null}
+        """.utf8)
+    }
+
+    private func homeBriefingJSON(count: Int, generatedAt: String? = "2027-01-15T08:00:00Z") -> Data {
+        let items = (0..<count).map { #"{"id":"i\#($0)","revision":"r","headline":"h","body":"b","highlights":[],"expiresAt":"2027-01-16T08:00:00Z","feedback":null}"# }
+        let at = generatedAt.map { "\"\($0)\"" } ?? "null"
+        return Data(#"{"state":"ready","generatedAt":\#(at),"items":[\#(items.joined(separator: ","))]}"#.utf8)
+    }
+
+    private func homeRefreshJSON(outcome: String, count: Int = 1) -> Data {
+        var body = Data(#"{"outcome":"\#(outcome)","retryAfterSeconds":null,"current":"#.utf8)
+        body.append(homeBriefingJSON(count: count))
+        body.append(Data("}".utf8))
+        return body
+    }
+
+    @MainActor
+    private func homeModel(_ transport: OwnerFakeTransport, polls: ActorCounter = ActorCounter()) throws -> JarvisHomeBriefingModel {
+        JarvisHomeBriefingModel(
+            client: JarvisOwnerControlsClient(client: try makeClient(transport)),
+            now: { Date(timeIntervalSince1970: 1_800_000_000) },
+            sleeper: { _ in await polls.add() }
+        )
+    }
+
+    @MainActor
+    func testHomeReloadIsReadOnlyAndAskAgainIsOneUnretriedPostWithACooldown() async throws {
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/home/briefing", 200, homeBriefingJSON(count: 3)),
+            ("GET", "/api/home/briefing/status", 200, homeStatusJSON()),
+            ("POST", "/api/home/briefing/refresh", 503, Data()),
+        ])
+        let model = try homeModel(transport)
+        await model.reload()
+        var requests = await transport.requests
+        XCTAssertEqual(requests.map { $0.method.rawValue.uppercased() }, ["GET", "GET"], "Reload never sends a request that could start a look")
+        XCTAssertEqual(model.messageCount, 3)
+
+        await model.askAgain()
+        requests = await transport.requests
+        XCTAssertEqual(requests.filter { $0.method.rawValue.uppercased() == "POST" }.count, 1)
+        XCTAssertEqual(String(decoding: try XCTUnwrap(requests.last?.body), as: UTF8.self), "{}")
+        XCTAssertEqual(model.lastRefresh?.kind, .refused)
+        XCTAssertFalse(model.canAsk(at: Date(timeIntervalSince1970: 1_800_000_010)), "a failed request is not offered again at once")
+
+        await model.askAgain()
+        requests = await transport.requests
+        XCTAssertEqual(requests.filter { $0.method.rawValue.uppercased() == "POST" }.count, 1, "during the pause nothing is sent")
+        XCTAssertTrue(model.canAsk(at: Date(timeIntervalSince1970: 1_800_000_031)))
+    }
+
+    @MainActor
+    func testHomeWatchReadsAtMostFiveTimesAndOnlyANewerLookCountsAsDone() async throws {
+        let unchanged = homeStatusJSON(run: "queued")
+        let transport = OwnerFakeTransport([
+            ("POST", "/api/home/briefing/refresh", 200, homeRefreshJSON(outcome: "queued")),
+        ] + (0..<8).map { _ in ("GET", "/api/home/briefing/status", 200, unchanged) })
+        let sleeps = ActorCounter()
+        let model = try homeModel(transport, polls: sleeps)
+        await model.askAgain()
+        await model.settleWatch()
+        let statusReads = await transport.requests.filter { $0.url.path.hasSuffix("/status") }.count
+        XCTAssertEqual(statusReads, 5, "a look that never reports back is read five times, then left")
+        XCTAssertEqual(model.watchEnd, .unconfirmed)
+        XCTAssertFalse(model.watching)
+
+        let finished = OwnerFakeTransport([
+            ("POST", "/api/home/briefing/refresh", 200, homeRefreshJSON(outcome: "queued")),
+            ("GET", "/api/home/briefing/status", 200, homeStatusJSON(run: "running")),
+            ("GET", "/api/home/briefing/status", 200, homeStatusJSON(generatedAt: "2027-01-15T09:00:00Z")),
+            ("GET", "/api/home/briefing", 200, homeBriefingJSON(count: 2, generatedAt: "2027-01-15T09:00:00Z")),
+        ])
+        let second = try homeModel(finished)
+        await second.askAgain()
+        await second.settleWatch()
+        XCTAssertEqual(second.watchEnd, .completed)
+        XCTAssertEqual(second.messageCount, 2)
+
+        let settled = OwnerFakeTransport([
+            ("POST", "/api/home/briefing/refresh", 200, homeRefreshJSON(outcome: "coalesced")),
+            ("GET", "/api/home/briefing/status", 200, homeStatusJSON(run: "budget")),
+        ])
+        let third = try homeModel(settled)
+        await third.askAgain()
+        await third.settleWatch()
+        XCTAssertEqual(third.watchEnd, .budget, "a run that stopped without a newer look is reported as stopped")
+    }
+
+    @MainActor
+    func testHomeCeilingSavesInPlaceInheritSendsNullAndAConflictKeepsMyEntry() async throws {
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/home/briefing/status", 200, homeStatusJSON(revision: "h1", ceiling: 20)),
+            ("PATCH", "/api/home/briefing/settings", 200, homeStatusJSON(revision: "h2", ceiling: nil)),
+            ("PATCH", "/api/home/briefing/settings", 409, conflictBody(error: "stale_settings", current: homeStatusJSON(revision: "h3", ceiling: 40))),
+        ])
+        let model = try homeModel(transport)
+        await model.reload()
+        XCTAssertFalse(model.editCeiling(.amount(1000.5)), "more than 1000 DKK is refused")
+        XCTAssertFalse(model.editCeiling(.amount(1.23456)), "more than four decimals is refused")
+        XCTAssertTrue(model.editCeiling(.inherit, timing: .now))
+        await model.ceilingField.settle()
+        let requests = await transport.requests
+        let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(requests.last?.body)) as? [String: Any])
+        XCTAssertTrue(object["monthlyCeilingDkk"] is NSNull, "inherit is an explicit null")
+        XCTAssertEqual(object["expectedRevision"] as? String, "h1")
+        XCTAssertEqual(model.status?.revision, "h2")
+
+        XCTAssertTrue(model.editCeiling(.amount(0), timing: .now))
+        await model.ceilingField.settle()
+        XCTAssertTrue(model.ceilingField.isConflict)
+        XCTAssertEqual(model.ceilingField.displayed, .amount(0), "my entry stays until I choose")
+        XCTAssertEqual(model.status?.monthlyCeilingDkk, 40, "the values shown are the current ones")
+    }
+
+    @MainActor
+    func testHomeRateLimitWithANamedWaitHoldsReloadAndTheCeilingSave() async throws {
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/home/briefing", 200, homeBriefingJSON(count: 1)),
+            ("GET", "/api/home/briefing/status", 429, Data()),
+        ], headers: ["GET /api/home/briefing/status": ["Retry-After": "120"]])
+        let model = try homeModel(transport)
+        await model.reload()
+        XCTAssertFalse(model.canReload, "Jarvis asked the app to wait")
+        await model.reload()
+        let reads = await transport.requests.count
+        XCTAssertEqual(reads, 2, "a held reload sends nothing")
+        XCTAssertFalse(model.canEditCeiling, "no status is known, so the ceiling cannot be edited")
+    }
+
+    func testHomeWordsNeverTurnAnUnknownAmountIntoZero() {
+        XCTAssertEqual(JarvisHomeBriefingWords.dkk(nil), "not known")
+        XCTAssertEqual(JarvisHomeBriefingWords.dkk(0), "0 DKK")
+        XCTAssertEqual(JarvisHomeBriefingWords.dkk(12.5), "12.5 DKK")
+        XCTAssertEqual(JarvisHomeBriefingWords.ceilingLine(nil), "No separate Home ceiling. Home looks stay within Jarvis's existing limits.")
+        XCTAssertEqual(JarvisHomeBriefingWords.ceilingLine(0), "Off. Home makes no paid looks of its own.")
+        XCTAssertEqual(JarvisHomeCeiling.validAmount(0.0001), 0.0001)
+        XCTAssertNil(JarvisHomeCeiling.validAmount(.nan))
+    }
+
     // MARK: Helpers
 
     private func voiceSettings() throws -> JarvisVoiceSettings {
@@ -900,12 +1046,20 @@ private actor OutreachServerDouble: HTTPTransport {
     }
 }
 
+private actor ActorCounter {
+    private(set) var count = 0
+    func add() { count += 1 }
+}
+
 private actor OwnerFakeTransport: HTTPTransport {
     private var routes: [(method: String, path: String, status: Int, body: Data)]
+    private let headers: [String: [String: String]]
     private(set) var requests: [HTTPRequest] = []
 
-    init(_ routes: [(String, String, Int, Data)]) {
+    /// `headers` is keyed by "METHOD /path" and added to every answer for that route.
+    init(_ routes: [(String, String, Int, Data)], headers: [String: [String: String]] = [:]) {
         self.routes = routes.map { (method: $0.0, path: $0.1, status: $0.2, body: $0.3) }
+        self.headers = headers
     }
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
@@ -915,7 +1069,7 @@ private actor OwnerFakeTransport: HTTPTransport {
             return HTTPResponse(statusCode: 404, body: Data())
         }
         let route = routes.remove(at: index)
-        return HTTPResponse(statusCode: route.status, body: route.body)
+        return HTTPResponse(statusCode: route.status, headers: headers["\(method) \(request.url.path)"] ?? [:], body: route.body)
     }
 }
 

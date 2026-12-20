@@ -1235,7 +1235,7 @@ public final class JarvisProactiveClient: Sendable {
     private func fetchItems(state: String, validator: String?) async throws -> JarvisFetchResult<[JarvisProactiveItem]> {
         try await client.conditionalGet(
             path: ["proactive", "items"],
-            queryItems: [URLQueryItem(name: "state", value: state)],
+            queryItems: [URLQueryItem(name: "state", value: state), URLQueryItem(name: "limit", value: "100")],
             validator: validator
         ) {
             let envelope: ItemsEnvelope = try self.decode($0)
@@ -1265,7 +1265,7 @@ public final class JarvisProactiveClient: Sendable {
     private func items(state: String) async throws -> [JarvisProactiveItem] {
         let envelope: ItemsEnvelope = try await get(
             ["proactive", "items"],
-            query: [URLQueryItem(name: "state", value: state)]
+            query: [URLQueryItem(name: "state", value: state), URLQueryItem(name: "limit", value: "100")]
         )
         return Self.usable(envelope.items.elements)
     }
