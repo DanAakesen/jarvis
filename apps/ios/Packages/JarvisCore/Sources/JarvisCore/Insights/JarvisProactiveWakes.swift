@@ -55,6 +55,8 @@ public struct JarvisProactiveWake: Decodable, Equatable, Sendable, Identifiable 
         public let text: String
     }
 
+    public static let listLimit = 50
+
     public let id: String
     /// UTC reservation time, ISO 8601.
     public let at: String
@@ -63,8 +65,11 @@ public struct JarvisProactiveWake: Decodable, Equatable, Sendable, Identifiable 
     public let eventCount: Int
     public let outcomes: [Outcome]
     public let messages: [Message]
+    /// The server's diagnosis of a quiet wake (`no_new_evidence`, `budget` and so on); `nil` for older servers.
+    public let quietReason: String?
+    public let deliveryConfirmed: Bool
 
-    private enum CodingKeys: String, CodingKey { case id, at, trigger, eventCount, outcomes, messages }
+    private enum CodingKeys: String, CodingKey { case id, at, trigger, eventCount, outcomes, messages, quietReason, deliveryConfirmed }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -74,6 +79,25 @@ public struct JarvisProactiveWake: Decodable, Equatable, Sendable, Identifiable 
         eventCount = max(0, (try? container.decodeIfPresent(Int.self, forKey: .eventCount)) ?? 0)
         outcomes = (try? container.decodeIfPresent(JarvisLossyArray<Outcome>.self, forKey: .outcomes))?.elements ?? []
         messages = (try? container.decodeIfPresent(JarvisLossyArray<Message>.self, forKey: .messages))?.elements ?? []
+        quietReason = (try? container.decodeIfPresent(String.self, forKey: .quietReason)) ?? nil
+        deliveryConfirmed = (try? container.decodeIfPresent(Bool.self, forKey: .deliveryConfirmed)) ?? false
+    }
+
+    private static let quietReasonTitles: [String: String] = [
+        "no_new_evidence": "No new evidence", "delayed": "Delayed", "filtered": "Filtered out",
+        "budget": "Held back by the budget", "paused": "Paused", "missing_source": "A source was missing",
+        "stale_source": "A source was out of date", "failed_source": "A source failed",
+        "failed_delivery": "Delivery failed", "unknown": "The reason is unknown",
+    ]
+
+    /// Why a quiet wake stayed quiet, the way Windows words it. Only when no outcome line already says why and nothing
+    /// was delivered; an intended silence needs no explanation.
+    public var quietReasonText: String? {
+        guard let quietReason, quietReason != "intentional_silence", !deliveryConfirmed else { return nil }
+        if let primary = outcomes.first {
+            guard primary.kind == .quiet || primary.kind == .unknown, (primary.reason ?? "").isEmpty else { return nil }
+        }
+        return Self.quietReasonTitles[quietReason]
     }
 
     public var date: Date? { JarvisUsageDates.instant(at) }
@@ -99,7 +123,7 @@ public struct JarvisProactiveWake: Decodable, Equatable, Sendable, Identifiable 
 public extension JarvisProactiveClient {
     /// Recent wakes, newest first. A 404 (a server without the wake log) surfaces as
     /// `JarvisInsightsFailure.unavailable`; one bad row is left out and the rest still show.
-    func wakes(limit: Int = 20) async throws -> [JarvisProactiveWake] {
+    func wakes(limit: Int = JarvisProactiveWake.listLimit) async throws -> [JarvisProactiveWake] {
         guard (1...50).contains(limit) else { throw JarvisInsightsError.invalidRequest }
         let envelope: WakesEnvelope = try await read(
             ["proactive", "wakes"], query: [URLQueryItem(name: "limit", value: String(limit))]

@@ -370,40 +370,85 @@ struct JarvisProactiveRemindersSection: View {
 
 // MARK: - Outreach history and feedback (Log)
 
-/// What Jarvis pushed to Dan, newest first, each with why it was sent and a thumbs-up or thumbs-down plus an
-/// optional note of up to 400 characters. A failed rating keeps the note.
+/// What Jarvis pushed to Dan, newest first, in the same two lists as Windows: messages still to rate and messages
+/// already rated, each count from the server's own rows. Each message shows why it was sent, what happened to the push,
+/// and a thumbs-up or thumbs-down plus an optional note of up to 400 characters. A rating counts only once the server
+/// returns the same message with it; a failed one keeps the note.
 struct JarvisProactiveOutreachSection: View {
+    private struct LoadKey: Hashable {
+        let token: Int
+        let isActive: Bool
+    }
+
     @Environment(\.jarvisOwnerControls) private var owner
+    @Environment(\.scenePhase) private var scenePhase
     let reloadToken: Int
     let language: JarvisAppLanguage
     @State private var showsAll = false
+    @State private var filter: JarvisOutreachFilter = .toReview
 
     var body: some View {
         if let owner {
             JarvisOwnerSlotSection(
-                title: "Messages sent", count: owner.outreach.value?.count, slot: owner.outreach,
+                title: "Messages sent", slot: owner.outreach,
                 language: language, identifier: "proactive.outreach", retry: { Task { await owner.loadOutreach() } }
             ) { records in
-                let visible = showsAll ? records : Array(records.prefix(5))
-                JarvisPanel(isFlush: true) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        if records.isEmpty {
-                            JarvisEmptyState(title: "Nothing sent yet", message: "Messages Jarvis pushes to you show here.")
+                let counts = JarvisOutreachFilter.counts(records)
+                let matching = records.filter { filter.matches($0) }
+                let visible = showsAll ? matching : Array(matching.prefix(5))
+                JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                    HStack(spacing: 8) {
+                        chip(.toReview, title: "To review \(counts.toReview)")
+                        chip(.reviewed, title: "Reviewed \(counts.reviewed)")
+                        Spacer(minLength: 0)
+                    }
+                    JarvisPanel(isFlush: true) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            if matching.isEmpty {
+                                JarvisEmptyState(title: emptyTitle(records), message: emptyMessage(records))
+                            }
+                            ForEach(Array(visible.enumerated()), id: \.element.id) { index, record in
+                                JarvisOutreachRow(record: record, language: language, showsTopDivider: index > 0)
+                            }
+                            if !showsAll, matching.count > 5 {
+                                JarvisOpsRow(
+                                    title: "\(matching.count - 5) more messages", showsChevron: true, showsTopDivider: true,
+                                    identifier: "proactive.outreach.more"
+                                ) { showsAll = true }
+                            }
                         }
-                        ForEach(Array(visible.enumerated()), id: \.element.id) { index, record in
-                            JarvisOutreachRow(record: record, language: language, showsTopDivider: index > 0)
-                        }
-                        if !showsAll, records.count > 5 {
-                            JarvisOpsRow(
-                                title: "\(records.count - 5) more messages", showsChevron: true, showsTopDivider: true,
-                                identifier: "proactive.outreach.more"
-                            ) { showsAll = true }
-                        }
+                    }
+                    if records.count >= JarvisOutreachRecord.listLimit {
+                        Text("Showing the \(records.count) most recent messages from the last 90 days. Older ones are not counted.")
+                            .jarvisType(.caption)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("proactive.outreach.limit")
                     }
                 }
             }
-            .task(id: reloadToken) { await owner.loadOutreach() }
+            .task(id: LoadKey(token: reloadToken, isActive: scenePhase == .active)) {
+                guard scenePhase == .active else { return }
+                await owner.loadOutreach()
+            }
         }
+    }
+
+    private func chip(_ value: JarvisOutreachFilter, title: String) -> some View {
+        JarvisChip(title: title, isOn: filter == value, isLarge: false, identifier: "proactive.outreach.filter.\(value.rawValue)") {
+            filter = value
+            showsAll = false
+        }
+    }
+
+    private func emptyTitle(_ records: [JarvisOutreachRecord]) -> String {
+        if records.isEmpty { return "No messages from the last 90 days." }
+        return filter == .toReview ? "You are caught up." : "You have not rated a message yet."
+    }
+
+    private func emptyMessage(_ records: [JarvisOutreachRecord]) -> String {
+        if records.isEmpty { return "Messages Jarvis pushes to you show here." }
+        return filter == .toReview ? "Every message from the last 90 days has a rating." : "Rated messages show here, from any device."
     }
 }
 
@@ -428,15 +473,16 @@ struct JarvisOutreachRow: View {
         ) {
             VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
                 JarvisFeedbackPair(
-                    selection: selection, isDisabled: saving || owner == nil,
+                    selection: selection, isDisabled: saving || owner == nil || owner?.ratingInFlight.contains(record.id) == true,
                     identifierPrefix: "proactive.outreach.\(record.id)",
                     onUseful: { begin(up: true) }, onWrong: { begin(up: false) }
                 )
                 if noting { noteEditor }
                 if owner?.ratingFailure == record.id {
-                    Text("Could not save your rating. Your note is kept.")
+                    Text("Could not confirm the rating. Your note is kept and the message stays where it is.")
                         .font(JarvisFont.font(size: 12))
                         .foregroundStyle(design.palette.critical)
+                        .accessibilityIdentifier("proactive.outreach.\(record.id).failure")
                 }
             }
         }
@@ -453,29 +499,48 @@ struct JarvisOutreachRow: View {
     private var lines: [(text: String, tone: JarvisStatusDot.Tone)] {
         var result: [(text: String, tone: JarvisStatusDot.Tone)] = []
         if let body = record.body, !body.isEmpty { result.append((body, .neutral)) }
-        if let why = record.why, !why.isEmpty { result.append(("Why: \(why)", .accent)) }
+        if let why = record.reasonToShow { result.append(("Why: \(why)", .accent)) }
+        let pushed = JarvisOwnerCopy.iso(record.pushedAt, language: language)
+        for line in record.deliveryLines(pushedTime: pushed) {
+            result.append((line, line.contains("failed") ? .bad : .neutral))
+        }
+        if record.isRated {
+            let when = JarvisOwnerCopy.iso(record.ratedAt, language: language)
+            result.append((["Rated", when].compactMap { $0 }.joined(separator: " · "), .neutral))
+        }
         if let note = record.ratingNote, !note.isEmpty { result.append(("Your note: \(note)", .neutral)) }
         return result
     }
 
+    private var trimmedNote: String { note.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var problem: JarvisOutreachRecord.NoteProblem? { JarvisOutreachRecord.noteProblem(trimmedNote) }
+    /// Tapping the rating a message already has changes no rating; it only lets the note be edited.
+    private var editsNoteOnly: Bool { record.isRated && (pendingUp ? "up" : "down") == record.rating }
+
     private var noteEditor: some View {
         VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
             JarvisSettingsTextEntry(
-                text: $note, placeholder: "Add a note (optional)", hasError: note.count > JarvisOutreachRecord.noteLimit,
+                text: $note, placeholder: "Add a note (optional)", hasError: problem != nil,
                 identifier: "proactive.outreach.\(record.id).note", focus: $focus
             )
-            Text("\(note.count) of \(JarvisOutreachRecord.noteLimit)")
+            Text(problem == .hiddenCharacter ? "The note has a hidden character. Remove it to save." : "\(note.unicodeScalars.count) of \(JarvisOutreachRecord.noteLimit)")
                 .font(JarvisFont.font(size: 12))
-                .foregroundStyle(note.count > JarvisOutreachRecord.noteLimit ? design.palette.critical : design.palette.inkMuted)
+                .foregroundStyle(problem != nil ? design.palette.critical : design.palette.inkMuted)
                 .monospacedDigit()
             HStack(spacing: theme.spacing.small) {
-                Button(saving ? "Saving" : "Send rating") { Task { await send() } }
+                Button(saving ? "Saving" : (editsNoteOnly ? "Save note" : "Send rating")) { Task { await send() } }
                     .buttonStyle(JarvisDesignButtonStyle(.primary, isSmall: true))
-                    .disabled(saving || note.count > JarvisOutreachRecord.noteLimit)
+                    .disabled(saving || problem != nil || (editsNoteOnly && trimmedNote == (record.ratingNote ?? "")))
                     .accessibilityIdentifier("proactive.outreach.\(record.id).send")
-                Button("Skip note") { Task { note = ""; await send() } }
-                    .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
-                    .disabled(saving)
+                if editsNoteOnly {
+                    Button("Cancel") { noting = false }
+                        .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+                        .disabled(saving)
+                } else {
+                    Button("Skip note") { Task { note = ""; await send() } }
+                        .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+                        .disabled(saving)
+                }
                 Spacer(minLength: 0)
             }
         }
@@ -491,8 +556,7 @@ struct JarvisOutreachRow: View {
         guard let owner else { return }
         saving = true
         defer { saving = false }
-        let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
-        let result = await owner.rateOutreach(record, up: pendingUp, note: trimmed.isEmpty ? nil : trimmed)
+        let result = await owner.rateOutreach(record, up: pendingUp, note: trimmedNote.isEmpty ? nil : trimmedNote)
         if result == .saved { noting = false }
     }
 }

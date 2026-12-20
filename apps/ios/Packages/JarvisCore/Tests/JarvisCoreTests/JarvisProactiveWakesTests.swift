@@ -31,6 +31,101 @@ final class JarvisProactiveWakesTests: XCTestCase {
         XCTAssertEqual(wakes[1].triggerTitle, "Morning")
     }
 
+    func testAQuietWakeSaysWhyOnlyWhenNothingElseDoesAndNothingWasDelivered() throws {
+        let quiet = #"[{"code":"quiet","line":"Nothing worth telling you","count":1}]"#
+        func wake(_ outcomes: String, _ extra: String) throws -> JarvisProactiveWake {
+            let json = """
+            {"id":"w","at":"2026-12-13T08:00:00Z","trigger":"morning","eventCount":1,"outcomes":\(outcomes)\(extra)}
+            """
+            return try JSONDecoder().decode(JarvisProactiveWake.self, from: Data(json.utf8))
+        }
+        XCTAssertEqual(try wake(quiet, #","quietReason":"budget""#).quietReasonText, "Held back by the budget")
+        XCTAssertEqual(try wake("[]", #","quietReason":"no_new_evidence""#).quietReasonText, "No new evidence")
+        XCTAssertNil(try wake(quiet, #","quietReason":"budget","deliveryConfirmed":true"#).quietReasonText)
+        XCTAssertNil(try wake(quiet, #","quietReason":"intentional_silence""#).quietReasonText)
+        XCTAssertNil(try wake(quiet, #","quietReason":"a_code_from_the_future""#).quietReasonText)
+        XCTAssertNil(try wake(quiet, "").quietReasonText)
+        XCTAssertNil(
+            try wake(#"[{"code":"quiet","line":"x","count":1,"reason":"duplicate"}]"#, #","quietReason":"budget""#).quietReasonText,
+            "an outcome line that already gives a reason is not repeated"
+        )
+        XCTAssertNil(try wake(#"[{"code":"acted","line":"x","count":1}]"#, #","quietReason":"budget""#).quietReasonText)
+    }
+
+    @MainActor
+    func testInboxClosedListIsReadOnlyScopedAndDroppedWhenTheScopeChanges() async throws {
+        let open = JarvisInboxItem(id: "11111111", path: "Inbox/Open.md", title: "Open", excerpt: "", closed: false)
+        let closed = JarvisInboxItem(
+            id: "22222222", path: "Inbox/Closed/Done.md", title: "Done", excerpt: "", closed: true, lastFeedback: .up
+        )
+        let gate = AsyncGate()
+        await gate.hold()
+        let model = JarvisProactiveInboxModel(
+            undoDuration: .milliseconds(10),
+            loadItems: { _ in [open] },
+            loadClosedItems: { scope in
+                if scope == nil { return [open, closed] }
+                await gate.enter()
+                return [closed]
+            },
+            loadDetail: { _ in throw JarvisClientError.networkFailure },
+            closeItem: { _, _ in throw JarvisClientError.networkFailure },
+            sendFeedback: { _, _, _ in throw JarvisClientError.networkFailure },
+            sleep: { _ in }
+        )
+        await model.loadClosedItems()
+        XCTAssertEqual(model.closedItems.map(\.id), ["22222222"], "only closed rows, never the open ones")
+        XCTAssertTrue(model.closedLoaded)
+
+        model.scope = .work
+        XCTAssertTrue(model.closedItems.isEmpty)
+        XCTAssertFalse(model.closedLoaded)
+        let slow = Task { @MainActor in await model.loadClosedItems() }
+        await gate.waitForEntry(1)
+        model.scope = .personal
+        await gate.release()
+        await slow.value
+        XCTAssertFalse(model.closedLoaded, "a read for the old scope must not fill the new scope's list")
+        XCTAssertTrue(model.closedItems.isEmpty)
+    }
+
+    @MainActor
+    func testInboxNotesThatShareAnIDAreNeverRatedOrClosed() async throws {
+        let sha = String(repeating: "a", count: 40)
+        let first = JarvisInboxItem(id: "33333333", path: "Inbox/One.md", title: "One", excerpt: "")
+        let twin = JarvisInboxItem(id: "33333333", path: "Inbox/Two.md", title: "Two", excerpt: "")
+        let single = JarvisInboxItem(id: "44444444", path: "Inbox/Solo.md", title: "Solo", excerpt: "")
+        let writes = InboxWriteCounter()
+        let model = JarvisProactiveInboxModel(
+            undoDuration: .milliseconds(10),
+            loadItems: { _ in [first, twin, single] },
+            loadDetail: { id in
+                JarvisInboxItemDetail(summary: id == single.id ? single : first, sha: sha, content: "Body")
+            },
+            closeItem: { _, _ in
+                await writes.record()
+                throw JarvisClientError.networkFailure
+            },
+            sendFeedback: { _, _, _ in
+                await writes.record()
+                throw JarvisClientError.networkFailure
+            },
+            sleep: { _ in }
+        )
+        await model.loadItems()
+        XCTAssertTrue(model.isAmbiguous(first.id))
+        XCTAssertFalse(model.isAmbiguous(single.id))
+        model.openDetail(for: first)
+        model.openDetail(for: single)
+        await model.settle()
+        XCTAssertFalse(model.canClose(first))
+        let rated = await model.sendFeedback(.up, for: first)
+        XCTAssertFalse(rated)
+        XCTAssertTrue(model.canClose(single), "a note with its own ID is unaffected")
+        let count = await writes.count
+        XCTAssertEqual(count, 0, "nothing was sent for the shared ID")
+    }
+
     func testOpeningProactiveSettingsProducesNoAutomaticSaveWhenOffOrPaused() {
         let sources = JarvisProactiveSourceID.allCases.map {
             JarvisProactiveToggle(id: $0, enabled: $0 != .x && $0 != .location)
@@ -1371,6 +1466,11 @@ private actor SleepCounter {
         count += 1
         if count > limit { throw CancellationError() }
     }
+}
+
+private actor InboxWriteCounter {
+    private(set) var count = 0
+    func record() { count += 1 }
 }
 
 private actor AsyncGate {

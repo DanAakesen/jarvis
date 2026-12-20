@@ -136,6 +136,23 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(requests.map(\.url.path), ["/api/inbox/items", "/api/inbox/items"])
         XCTAssertEqual(requests[0].url.query, "limit=200")
         XCTAssertEqual(requests[1].url.query, "limit=200&scope=personal")
+        XCTAssertFalse(requests.contains { $0.url.query?.contains("includeClosed") == true }, "closed notes are asked for only when wanted")
+    }
+
+    func testInboxClosedReadAsksForClosedNotesAndKeepsTheirClosedFlag() async throws {
+        let body: [String: Any] = [
+            "items": [
+                ["id": "11111111", "path": "Inbox/Open.md", "title": "Open", "excerpt": "", "closed": false],
+                ["id": "22222222", "path": "Inbox/Closed/Done.md", "title": "Done", "excerpt": "", "closed": true],
+            ],
+            "truncated": false,
+        ]
+        let transport = FakeHTTPTransport([.response(jsonResponse(status: 200, body: body))])
+        let notes = JarvisNotesClient(client: try makeClient(transport: transport))
+        let items = try await notes.inboxItems(scope: .work, includeClosed: true)
+        XCTAssertEqual(items.map(\.closed), [false, true])
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.first?.url.query, "limit=200&scope=work&includeClosed=true")
     }
 
     func testInboxItemsKeepTheListWhenOneItemIsMalformedOrHasDotsInItsName() async throws {

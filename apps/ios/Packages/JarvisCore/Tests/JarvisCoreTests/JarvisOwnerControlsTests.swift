@@ -376,6 +376,164 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertEqual(model.voiceField.saved?.revision, "r2")
     }
 
+    // MARK: Outreach ratings: one server truth for the phone and Windows
+
+    private var outreachRowsJSON: String {
+        """
+        [{"id":"m1","title":"Dell XPS price dropped","body":"Now 9,999 kr.","why":"You watch this laptop","tier":"push",
+          "createdAt":"2026-12-12T08:00:00Z","pushedAt":"2026-12-12T08:00:05Z","rating":"up","ratingNote":"from windows",
+          "ratedAt":"2026-12-12T09:00:00Z","itemId":"i1","delivery":[{"channel":"push","status":"sent"}]},
+         {"id":"m2","title":"Flight moved","body":"Departs 07:10.","tier":"push","createdAt":"2026-12-13T07:00:00Z","delivery":[]}]
+        """
+    }
+
+    private func unrated(_ id: String) -> JarvisOutreachRecord {
+        JarvisOutreachRecord(id: id, title: "Flight moved", createdAt: "2026-12-13T07:00:00Z")
+    }
+
+    private func waitUntil(_ condition: () async -> Bool) async {
+        for _ in 0..<10_000 {
+            if await condition() { return }
+            await Task.yield()
+        }
+        XCTFail("the condition never became true")
+    }
+
+    @MainActor
+    func testRatingGivenOnWindowsReadsAsReviewedAndAnIphoneChangeReachesTheNextWindowsRead() async throws {
+        let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
+        let client = JarvisOwnerControlsClient(client: try makeClient(server))
+        let model = JarvisOwnerControlsModel(client: client)
+        await model.loadOutreach()
+        let first = try XCTUnwrap(model.outreach.value)
+        let counts = JarvisOutreachFilter.counts(first)
+        XCTAssertEqual(counts.toReview, 1)
+        XCTAssertEqual(counts.reviewed, 1)
+        let fromWindows = try XCTUnwrap(first.first { $0.id == "m1" })
+        XCTAssertTrue(JarvisOutreachFilter.reviewed.matches(fromWindows))
+        XCTAssertEqual(fromWindows.ratingNote, "from windows")
+
+        let outcome = await model.rateOutreach(fromWindows, up: false, note: "  changed my mind  ")
+        XCTAssertEqual(outcome, .saved)
+        let onPhone = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
+        XCTAssertEqual(onPhone.rating, "down")
+        XCTAssertEqual(onPhone.ratingNote, "changed my mind")
+        XCTAssertEqual(model.linkedItemRatingVersion, 1, "the finding behind the message must read again")
+
+        let windowsReload = try await client.outreach()
+        XCTAssertEqual(windowsReload.first { $0.id == "m1" }?.rating, "down")
+        XCTAssertEqual(windowsReload.first { $0.id == "m1" }?.ratingNote, "changed my mind")
+        let findingRating = await server.findingRatings["i1"]
+        XCTAssertEqual(findingRating, "wrong")
+    }
+
+    @MainActor
+    func testAReadThatStartedBeforeASaveNeverUndoesItAndTheListReadsAgain() async throws {
+        let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
+        await server.holdNextList()
+        let reading = Task { @MainActor in await model.loadOutreach() }
+        await waitUntil { await server.listIsHeld }
+        let outcome = await model.rateOutreach(unrated("m2"), up: true, note: nil)
+        XCTAssertEqual(outcome, .saved)
+        await server.releaseList()
+        await reading.value
+        XCTAssertEqual(model.outreach.value?.first { $0.id == "m2" }?.rating, "up", "the older read must not show it unrated")
+        let reads = await server.requests.filter { $0.method.rawValue.uppercased() == "GET" }.count
+        XCTAssertEqual(reads, 2, "the call made during the read runs once more afterwards")
+    }
+
+    @MainActor
+    func testAFailedOrMismatchedSaveChangesNothingAndKeepsTheRowForARetry() async throws {
+        let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
+        await model.loadOutreach()
+        let before = model.outreach.value
+
+        await server.setFailRatings(true)
+        let failed = await model.rateOutreach(unrated("m2"), up: true, note: "keep me")
+        guard case .failed = failed else { return XCTFail("expected a failure, got \(failed)") }
+        XCTAssertEqual(model.ratingFailure, "m2")
+        XCTAssertEqual(model.outreach.value, before)
+        XCTAssertTrue(model.ratingInFlight.isEmpty)
+
+        await server.setFailRatings(false)
+        await server.setEchoRating("down")
+        let mismatched = await model.rateOutreach(unrated("m2"), up: true, note: nil)
+        guard case .failed = mismatched else { return XCTFail("a different rating in the answer is not a save") }
+        XCTAssertEqual(model.outreach.value, before)
+        XCTAssertEqual(model.linkedItemRatingVersion, 0)
+    }
+
+    @MainActor
+    func testASecondRatingForTheSameMessageWaitsAndAnAccountChangeDropsTheOldResult() async throws {
+        let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
+        await model.loadOutreach()
+
+        await server.holdNextRate()
+        let first = Task { @MainActor in await model.rateOutreach(self.unrated("m2"), up: true, note: nil) }
+        await waitUntil { await server.rateIsHeld }
+        XCTAssertEqual(model.ratingInFlight, ["m2"])
+        let second = await model.rateOutreach(unrated("m2"), up: false, note: nil)
+        XCTAssertEqual(second, .conflict)
+        await server.releaseRate()
+        let firstOutcome = await first.value
+        XCTAssertEqual(firstOutcome, .saved)
+        XCTAssertTrue(model.ratingInFlight.isEmpty)
+        let posts = await server.requests.filter { $0.method.rawValue.uppercased() == "POST" }.count
+        XCTAssertEqual(posts, 1)
+
+        // A new account must not see this rating laid over its own list.
+        model.resetSession()
+        await server.clearRating("m2")
+        await model.loadOutreach()
+        XCTAssertNil(model.outreach.value?.first { $0.id == "m2" }?.rating)
+        XCTAssertEqual(model.linkedItemRatingVersion, 0)
+
+        // A save that finishes after the account changed is dropped.
+        await server.holdNextRate()
+        let late = Task { @MainActor in await model.rateOutreach(self.unrated("m2"), up: true, note: nil) }
+        await waitUntil { await server.rateIsHeld }
+        model.resetSession()
+        await server.releaseRate()
+        let lateOutcome = await late.value
+        XCTAssertEqual(lateOutcome, .unavailable)
+        XCTAssertNil(model.outreach.value)
+        XCTAssertTrue(model.ratingInFlight.isEmpty)
+    }
+
+    @MainActor
+    func testANoteTheServerWouldRefuseIsStoppedBeforeAnyRequest() async throws {
+        XCTAssertNil(JarvisOutreachRecord.noteProblem(String(repeating: "😀", count: 400)))
+        XCTAssertEqual(JarvisOutreachRecord.noteProblem(String(repeating: "a", count: 401)), .tooLong)
+        XCTAssertEqual(JarvisOutreachRecord.noteProblem("a\u{200B}b"), .hiddenCharacter)
+        XCTAssertEqual(JarvisOutreachRecord.noteProblem("a\u{0007}"), .hiddenCharacter)
+
+        let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
+        let outcome = await model.rateOutreach(unrated("m2"), up: true, note: "a\u{200B}b")
+        XCTAssertEqual(outcome, .invalid)
+        let requests = await server.requests
+        XCTAssertTrue(requests.isEmpty)
+    }
+
+    func testOutreachRowShowsOnlyWhatAddsInformationAndSaysWhatHappenedToThePush() throws {
+        let json = #"""
+        {"id":"m9","title":"T","body":"Body with the reason inside","why":"reason inside","createdAt":"2026-12-13T07:00:00Z",
+         "itemId":"i9","delivery":[{"channel":"push","status":"failed","reason":"expired token"},{"bad":1},
+         {"channel":"email","status":"skipped"}]}
+        """#
+        let record = try JSONDecoder().decode(JarvisOutreachRecord.self, from: Data(json.utf8))
+        XCTAssertNil(record.reasonToShow, "a reason the body already says is not repeated")
+        XCTAssertEqual(record.deliveryLines(pushedTime: nil), ["Push failed: expired token", "Email skipped"])
+        XCTAssertEqual(unrated("x").deliveryLines(pushedTime: nil), ["No delivery was recorded."])
+        let sent = JarvisOutreachRecord(
+            id: "s", title: "T", createdAt: "2026-12-13T07:00:00Z", delivery: [.init(channel: "push", status: "sent")]
+        )
+        XCTAssertEqual(sent.deliveryLines(pushedTime: "08:00"), ["Push sent at 08:00"])
+    }
+
     // MARK: Quiet diagnostics, schedule helpers and Factory defaults
 
     func testQuietDiagnosticIsDeliveredOnlyWhenTheServerConfirmedIt() throws {
@@ -577,7 +735,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         """
     }
 
-    private func makeClient(_ transport: OwnerFakeTransport) throws -> JarvisClient {
+    private func makeClient(_ transport: any HTTPTransport) throws -> JarvisClient {
         try JarvisClient(
             configuration: JarvisClientConfiguration(
                 baseURL: URL(string: "https://api.example.invalid/api")!,
@@ -639,6 +797,94 @@ private actor FactoryServerDouble {
         return try JSONDecoder().decode(
             FactoryProject.self, from: factoryProjectJSON(id: id, name: "Jarvis", sandbox: sandbox, rules: rules)
         )
+    }
+}
+
+/// Stands in for the outreach routes: one list that every device reads, and a rating write that also moves the rating
+/// of the linked finding, as the backend does. Reads and writes can be held to prove ordering.
+private actor OutreachServerDouble: HTTPTransport {
+    private var rows: [[String: Any]]
+    private(set) var requests: [HTTPRequest] = []
+    private(set) var findingRatings: [String: String] = [:]
+    private var failRatings = false
+    private var echoRating: String?
+    private var holdsList = false
+    private var heldList: CheckedContinuation<Void, Never>?
+    private(set) var listIsHeld = false
+    private var holdsRate = false
+    private var heldRate: CheckedContinuation<Void, Never>?
+    private(set) var rateIsHeld = false
+
+    init(rowsJSON: String) {
+        rows = (try? JSONSerialization.jsonObject(with: Data(rowsJSON.utf8)) as? [[String: Any]]) ?? []
+    }
+
+    func setFailRatings(_ value: Bool) { failRatings = value }
+    func setEchoRating(_ value: String?) { echoRating = value }
+    func holdNextList() { holdsList = true }
+    func holdNextRate() { holdsRate = true }
+
+    func releaseList() {
+        listIsHeld = false
+        heldList?.resume()
+        heldList = nil
+    }
+
+    func releaseRate() {
+        rateIsHeld = false
+        heldRate?.resume()
+        heldRate = nil
+    }
+
+    /// The row as if nobody had rated it, standing in for a different account's data.
+    func clearRating(_ id: String) {
+        guard let index = rows.firstIndex(where: { ($0["id"] as? String) == id }) else { return }
+        rows[index]["rating"] = NSNull()
+        rows[index]["ratingNote"] = NSNull()
+        rows[index]["ratedAt"] = NSNull()
+    }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        requests.append(request)
+        let method = request.method.rawValue.uppercased()
+        let path = request.url.path
+        let base = "/api/proactive/outreach"
+        if method == "GET", path == base {
+            let snapshot = rows
+            if holdsList {
+                holdsList = false
+                listIsHeld = true
+                await withCheckedContinuation { heldList = $0 }
+            }
+            return Self.json(["outreach": snapshot])
+        }
+        if method == "POST", path.hasPrefix(base + "/"), path.hasSuffix("/feedback") {
+            let id = String(path.dropFirst(base.count + 1).dropLast("/feedback".count))
+            if holdsRate {
+                holdsRate = false
+                rateIsHeld = true
+                await withCheckedContinuation { heldRate = $0 }
+            }
+            if failRatings { return HTTPResponse(statusCode: 500, body: Data()) }
+            guard let body = request.body,
+                  let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let rating = object["rating"] as? String,
+                  let index = rows.firstIndex(where: { ($0["id"] as? String) == id }) else {
+                return HTTPResponse(statusCode: 404, body: Data())
+            }
+            rows[index]["rating"] = rating
+            rows[index]["ratingNote"] = object["note"] ?? NSNull()
+            rows[index]["ratedAt"] = "2026-12-13T10:00:00Z"
+            if let item = rows[index]["itemId"] as? String { findingRatings[item] = rating == "up" ? "useful" : "wrong" }
+            var echoed = rows[index]
+            if let echoRating { echoed["rating"] = echoRating }
+            return Self.json(echoed)
+        }
+        return HTTPResponse(statusCode: 404, body: Data())
+    }
+
+    private static func json(_ object: Any) -> HTTPResponse {
+        HTTPResponse(statusCode: 200, body: (try? JSONSerialization.data(withJSONObject: object)) ?? Data())
     }
 }
 

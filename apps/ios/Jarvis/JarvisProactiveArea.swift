@@ -214,6 +214,15 @@ struct JarvisProactiveArea: View {
                 await loadRuns(client, force: false)
             }
         }
+        .onChange(of: owner?.linkedItemRatingVersion) {
+            // A message rated here also moved its finding's rating on the server; read the findings again.
+            guard let client else { return }
+            Task {
+                await JarvisAppCache.invalidate(.proactive, scope: "all-items")
+                await JarvisAppCache.invalidate(.proactive, scope: "items")
+                await loadAll(client, force: true)
+            }
+        }
     }
 
     // MARK: Header & floating bar
@@ -1155,6 +1164,9 @@ struct JarvisProactiveArea: View {
             switch action {
             case .dismiss, .snooze:
                 if expandedID == item.id { expandedID = nil }
+            case .useful, .wrong:
+                // The server also rates the message this finding was sent as; read the list so both devices agree.
+                await owner?.loadOutreach()
             default:
                 break
             }
@@ -1495,6 +1507,7 @@ private struct JarvisProactiveInboxSection: View {
     private struct LoadKey: Hashable {
         let scope: JarvisInboxScope?
         let token: Int
+        let isActive: Bool
     }
 
     let notesClient: JarvisNotesClient
@@ -1503,9 +1516,11 @@ private struct JarvisProactiveInboxSection: View {
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var model: JarvisProactiveInboxModel
     @State private var localReload = 0
+    @State private var showsClosed = false
 
     init(notesClient: JarvisNotesClient, language: JarvisAppLanguage, refreshToken: Int) {
         self.notesClient = notesClient
@@ -1521,7 +1536,22 @@ private struct JarvisProactiveInboxSection: View {
     var body: some View {
         let visibleOpenItems = model.visibleOpenItems
         JarvisThemeVStack(alignment: .leading, spacing: .small) {
-            JarvisGroupHeading(title: "Inbox", count: model.loaded && !model.loadUnavailable ? visibleOpenItems.count : nil)
+            JarvisGroupHeading(
+                title: "Inbox",
+                count: showsClosed
+                    ? (model.closedLoaded ? model.closedItems.count : nil)
+                    : (model.loaded && !model.loadUnavailable ? visibleOpenItems.count : nil)
+            )
+
+            HStack(spacing: theme.spacing.xSmall) {
+                JarvisChip(title: "Open", isOn: !showsClosed, isLarge: false, identifier: "proactive.inbox.status.open") {
+                    showsClosed = false
+                }
+                JarvisChip(title: "Closed", isOn: showsClosed, isLarge: false, identifier: "proactive.inbox.status.closed") {
+                    showsClosed = true
+                }
+                Spacer(minLength: 0)
+            }
 
             HStack(spacing: theme.spacing.xSmall) {
                 JarvisChip(
@@ -1564,7 +1594,9 @@ private struct JarvisProactiveInboxSection: View {
                 .accessibilityIdentifier("proactive.inbox.actionError")
             }
 
-            if !model.loaded && model.loadError == nil && !model.loadUnavailable {
+            if showsClosed {
+                closedList
+            } else if !model.loaded && model.loadError == nil && !model.loadUnavailable {
                 JarvisPanel {
                     JarvisThemeVStack(alignment: .leading, spacing: .small) {
                         JarvisSkeletonLine(width: theme.spacing.large * 8)
@@ -1611,12 +1643,88 @@ private struct JarvisProactiveInboxSection: View {
                 .accessibilityIdentifier("proactive.inbox.list")
             }
         }
-        .task(id: LoadKey(scope: model.scope, token: refreshToken + localReload)) {
+        .task(id: LoadKey(scope: model.scope, token: refreshToken + localReload, isActive: scenePhase == .active)) {
+            guard scenePhase == .active else { return }
             await model.loadItems()
+            if showsClosed { await model.loadClosedItems() }
+        }
+        .task(id: showsClosed) {
+            if showsClosed { await model.loadClosedItems() }
         }
         .onDisappear {
             model.flushPendingCloseNow()
         }
+    }
+
+    private var closedList: some View {
+        JarvisThemeVStack(alignment: .leading, spacing: .small) {
+            if let error = model.closedError, !model.closedLoaded {
+                JarvisPanel {
+                    JarvisFailureNotice(
+                        title: "Could not load closed notes", message: error, actionTitle: text(.retry),
+                        action: { Task { await model.loadClosedItems() } }
+                    )
+                }
+                .accessibilityIdentifier("proactive.inbox.closed.error")
+            } else if !model.closedLoaded {
+                JarvisPanel {
+                    JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                        JarvisSkeletonLine(width: theme.spacing.large * 8)
+                        JarvisSkeletonLine()
+                    }
+                }
+                .accessibilityIdentifier("proactive.inbox.closed.loading")
+            } else if model.closedItems.isEmpty {
+                JarvisPanel {
+                    JarvisEmptyState(title: "No closed notes", message: "Notes you close in Inbox, on any device, show here.")
+                }
+                .accessibilityIdentifier("proactive.inbox.closed.empty")
+            } else {
+                ForEach(model.closedItems) { item in
+                    closedCard(item)
+                }
+                .accessibilityIdentifier("proactive.inbox.closed.list")
+            }
+        }
+    }
+
+    private func closedCard(_ item: JarvisInboxItem) -> some View {
+        let palette = design.palette
+        let dates = dateSummaryParts(for: item)
+        return JarvisPanel {
+            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                Text(item.title)
+                    .jarvisType(.subheading)
+                    .foregroundStyle(palette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !item.excerpt.isEmpty {
+                    Text(item.excerpt)
+                        .jarvisType(.bodySmall)
+                        .foregroundStyle(palette.inkMuted)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if !dates.isEmpty {
+                    Text(dates.joined(separator: " · "))
+                        .jarvisType(.caption)
+                        .foregroundStyle(palette.inkFaint)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: theme.spacing.xSmall) {
+                    JarvisInlineTag(title: "Closed")
+                    if let itemScope = item.scope { JarvisInlineTag(title: scopeLabel(itemScope)) }
+                    if let rating = item.lastFeedback {
+                        JarvisInlineTag(
+                            title: rating == .up ? text(.proactiveUsefulShort) : text(.proactiveNotUsefulShort),
+                            isAccent: rating == .up
+                        )
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .accessibilityIdentifier("proactive.inbox.closed.item.\(item.id)")
     }
 
     private func compactInboxCard(_ item: JarvisInboxItem) -> some View {
@@ -1731,11 +1839,19 @@ private struct JarvisProactiveInboxSection: View {
                     }
                 }
 
+                if model.isAmbiguous(item.id) {
+                    Text("More than one note shares this ID, so rating and closing are off here to avoid changing the wrong one.")
+                        .jarvisType(.caption)
+                        .foregroundStyle(palette.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("proactive.inbox.ambiguous.\(item.id)")
+                }
+
                 HStack(alignment: .center, spacing: theme.spacing.small) {
                     if let detail, !detail.closed, detail.id == item.id, detail.path == item.path {
                         JarvisFeedbackPair(
                             selection: feedbackSelection(for: detail.lastFeedback),
-                            isDisabled: busy,
+                            isDisabled: busy || model.isAmbiguous(item.id),
                             usefulLabel: text(.proactiveUsefulShort),
                             wrongLabel: text(.proactiveNotUsefulShort),
                             identifierPrefix: "proactive.inbox.feedback.\(item.id)",

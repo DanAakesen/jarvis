@@ -47,11 +47,20 @@ public final class JarvisOwnerControlsModel {
     public private(set) var writing = false
     public private(set) var reminderMessage: [String: String] = [:]
     public private(set) var ratingFailure: String?
+    /// Outreach messages with a rating save on the way: a second save for the same message waits until it is done.
+    public private(set) var ratingInFlight: Set<String> = []
+    /// Raised each time a rating the server confirmed also moved a Proactive finding's rating (the message came from
+    /// one), so the findings list reads again instead of showing the older rating.
+    public private(set) var linkedItemRatingVersion = 0
 
     @ObservationIgnored private var client: JarvisOwnerControlsClient?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private var onFailure: (@MainActor (Error) -> Void)?
+    /// Ratings the server confirmed, with when: a list read that began before one is older than it and gets it laid over.
+    @ObservationIgnored private var outreachConfirmed: [String: (record: JarvisOutreachRecord, version: Int)] = [:]
+    @ObservationIgnored private var outreachVersion = 0
+    @ObservationIgnored private var outreachReloadQueued = false
 
     public init(client: JarvisOwnerControlsClient? = nil, now: @escaping @Sendable () -> Date = { Date() }) {
         self.client = client
@@ -78,6 +87,8 @@ public final class JarvisOwnerControlsModel {
         reminders = .init(); outreach = .init(); piBudget = .init(); voice = .init()
         budgetField.reset(); voiceField.reset()
         writing = false; reminderMessage = [:]; ratingFailure = nil
+        ratingInFlight = []; outreachConfirmed = [:]; outreachVersion = 0; linkedItemRatingVersion = 0
+        outreachReloadQueued = false
     }
 
     // MARK: Reads (never write)
@@ -85,6 +96,7 @@ public final class JarvisOwnerControlsModel {
     private func run<Value: Equatable & Sendable>(
         _ slot: ReferenceWritableKeyPath<JarvisOwnerControlsModel, JarvisOwnerSlot<Value>>,
         accepting: (@MainActor (Value) -> Bool)? = nil,
+        transform: (@MainActor (Value) -> Value)? = nil,
         _ fetch: @Sendable (JarvisOwnerControlsClient) async throws -> Value?
     ) async {
         guard let client else {
@@ -100,7 +112,7 @@ public final class JarvisOwnerControlsModel {
             guard started == generation else { return }
             // A read that began before a save finished is older than that save and is dropped.
             if let value, let accepting, !accepting(value) { return }
-            if let value { self[keyPath: slot].value = value }
+            if let value { self[keyPath: slot].value = transform?(value) ?? value }
             self[keyPath: slot].failure = value == nil ? .unavailable : nil
             if value != nil { self[keyPath: slot].loadedAt = now() }
         } catch {
@@ -116,7 +128,22 @@ public final class JarvisOwnerControlsModel {
     public func loadInbox() async { await run(\.inbox) { try await $0.inboxStatus() } }
     public func loadLimits() async { await run(\.limits) { try await $0.dailyLimits() } }
     public func loadReminders() async { await run(\.reminders) { try await $0.reminders() } }
-    public func loadOutreach() async { await run(\.outreach) { try await $0.outreach() } }
+    /// A read that began before a confirmed rating is older than it, so that rating is laid over what it returned. A call
+    /// made while a read is running is not dropped: the read runs once more when the first one is done, so a change made
+    /// meanwhile (on this phone or by the server) is not missed.
+    public func loadOutreach() async {
+        if outreach.isLoading { outreachReloadQueued = true; return }
+        repeat {
+            outreachReloadQueued = false
+            let began = outreachVersion
+            await run(\.outreach, transform: { [self] records in
+                records.map { record in
+                    guard let confirmed = outreachConfirmed[record.id], confirmed.version > began else { return record }
+                    return confirmed.record
+                }
+            }) { try await $0.outreach() }
+        } while outreachReloadQueued
+    }
 
     public func loadPiBudget() async {
         let field = budgetField
@@ -271,21 +298,30 @@ public final class JarvisOwnerControlsModel {
 
     // MARK: Outreach feedback
 
+    /// Saves the rating with its note. `.saved` means the server returned the same message with the rating sent; then
+    /// the list shows that message at once and reads again. Any other answer is `.failed` and changes nothing on screen.
     @discardableResult
     public func rateOutreach(_ record: JarvisOutreachRecord, up: Bool, note: String?) async -> WriteOutcome {
         guard let client else { return .unavailable }
-        if let note, note.trimmingCharacters(in: .whitespacesAndNewlines).count > JarvisOutreachRecord.noteLimit {
+        if let note, JarvisOutreachRecord.noteProblem(note.trimmingCharacters(in: .whitespacesAndNewlines)) != nil {
             return .invalid
         }
+        guard !ratingInFlight.contains(record.id) else { return .conflict }
         let started = generation
         ratingFailure = nil
+        ratingInFlight.insert(record.id)
+        defer { if started == generation { ratingInFlight.remove(record.id) } }
         do {
             let updated = try await client.rateOutreach(id: record.id, up: up, note: note)
             guard started == generation else { return .unavailable }
+            outreachVersion += 1
+            outreachConfirmed[updated.id] = (updated, outreachVersion)
             if var items = outreach.value, let index = items.firstIndex(where: { $0.id == updated.id }) {
                 items[index] = updated
                 outreach.value = items
             }
+            if updated.itemId != nil { linkedItemRatingVersion += 1 }
+            await loadOutreach()
             return .saved
         } catch {
             guard started == generation else { return .unavailable }

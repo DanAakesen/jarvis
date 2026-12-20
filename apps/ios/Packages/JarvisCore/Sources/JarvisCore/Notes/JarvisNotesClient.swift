@@ -568,13 +568,15 @@ public final class JarvisNotesClient: Sendable {
         }
     }
 
-    public func inboxItems(scope: JarvisInboxScope? = nil) async throws -> [JarvisInboxItem] {
+    /// `includeClosed` adds the closed notes (under `Inbox/Closed/`) to the open ones; each carries `closed: true`.
+    public func inboxItems(scope: JarvisInboxScope? = nil, includeClosed: Bool = false) async throws -> [JarvisInboxItem] {
         let response = try await request(
             method: .get,
             path: ["inbox", "items"],
             query: [
                 URLQueryItem(name: "limit", value: "200"),
                 URLQueryItem(name: "scope", value: scope?.rawValue),
+                URLQueryItem(name: "includeClosed", value: includeClosed ? "true" : nil),
             ].filter { $0.value != nil },
             idempotent: true
         )
@@ -1524,6 +1526,7 @@ public final class JarvisProactiveInboxModel {
     }
 
     public typealias ItemsLoader = @Sendable (JarvisInboxScope?) async throws -> [JarvisInboxItem]
+    public typealias ClosedItemsLoader = @Sendable (JarvisInboxScope?) async throws -> [JarvisInboxItem]
     public typealias DetailLoader = @Sendable (String) async throws -> JarvisInboxItemDetail
     public typealias ItemCloser = @Sendable (String, String) async throws -> JarvisInboxItemUpdate
     public typealias FeedbackSender = @Sendable (String, JarvisInboxFeedback, String) async throws -> JarvisInboxItemUpdate
@@ -1533,6 +1536,11 @@ public final class JarvisProactiveInboxModel {
         didSet {
             guard scope != oldValue else { return }
             listGeneration += 1
+            closedGeneration += 1
+            closedItems = []
+            closedLoaded = false
+            closedError = nil
+            isLoadingClosed = false
             expandedID = nil
             items = []
             loaded = false
@@ -1547,6 +1555,11 @@ public final class JarvisProactiveInboxModel {
     public private(set) var isLoadingItems = false
     public private(set) var loadUnavailable = false
     public private(set) var loadError: String?
+    /// Closed notes, read only; the server's `closed` rows for the current scope.
+    public private(set) var closedItems: [JarvisInboxItem] = []
+    public private(set) var closedLoaded = false
+    public private(set) var isLoadingClosed = false
+    public private(set) var closedError: String?
 
     public private(set) var expandedID: String?
     public private(set) var details: [String: JarvisInboxItemDetail] = [:]
@@ -1558,6 +1571,8 @@ public final class JarvisProactiveInboxModel {
     public private(set) var actionError: String?
 
     @ObservationIgnored private let itemsLoader: ItemsLoader
+    @ObservationIgnored private let closedItemsLoader: ClosedItemsLoader?
+    @ObservationIgnored private var closedGeneration = 0
     @ObservationIgnored private let detailLoader: DetailLoader
     @ObservationIgnored private let itemCloser: ItemCloser
     @ObservationIgnored private let feedbackSender: FeedbackSender
@@ -1586,6 +1601,7 @@ public final class JarvisProactiveInboxModel {
     public init(
         undoDuration: Duration = .seconds(5),
         loadItems: @escaping ItemsLoader,
+        loadClosedItems: ClosedItemsLoader? = nil,
         loadDetail: @escaping DetailLoader,
         closeItem: @escaping ItemCloser,
         sendFeedback: @escaping FeedbackSender,
@@ -1593,6 +1609,7 @@ public final class JarvisProactiveInboxModel {
     ) {
         self.undoDuration = undoDuration
         itemsLoader = loadItems
+        closedItemsLoader = loadClosedItems
         detailLoader = loadDetail
         itemCloser = closeItem
         feedbackSender = sendFeedback
@@ -1606,6 +1623,7 @@ public final class JarvisProactiveInboxModel {
         self.init(
             undoDuration: undoDuration,
             loadItems: { scope in try await notesClient.inboxItems(scope: scope) },
+            loadClosedItems: { scope in try await notesClient.inboxItems(scope: scope, includeClosed: true) },
             loadDetail: { id in try await notesClient.inboxItem(id: id) },
             closeItem: { id, expectedSha in try await notesClient.closeInboxItem(id: id, expectedSha: expectedSha) },
             sendFeedback: { id, rating, expectedSha in
@@ -1628,9 +1646,16 @@ public final class JarvisProactiveInboxModel {
             || feedbackInFlightIDs.contains(id)
     }
 
+    /// More than one note in the list has this ID, so a write could change the wrong one. Reading stays possible;
+    /// rating and closing are refused until the list has one note per ID.
+    public func isAmbiguous(_ id: String) -> Bool {
+        items.lazy.filter { $0.id == id }.prefix(2).count > 1
+    }
+
     public func canClose(_ item: JarvisInboxItem) -> Bool {
         guard let detail = details[item.id],
               let liveItem = items.first(where: { $0.id == item.id }),
+              !isAmbiguous(item.id),
               !loadingDetailIDs.contains(item.id),
               !item.closed,
               !liveItem.closed,
@@ -1657,6 +1682,27 @@ public final class JarvisProactiveInboxModel {
 
     public func loadItems() async {
         _ = await loadItemsCore()
+    }
+
+    /// Reads the closed notes for the current scope. Read only: closed notes can be seen, not changed, so a note closed
+    /// on Windows or here can be checked from either device. A scope change while the read runs drops its result.
+    public func loadClosedItems() async {
+        guard let closedItemsLoader else { return }
+        closedGeneration += 1
+        let generation = closedGeneration
+        let requestedScope = scope
+        closedError = nil
+        isLoadingClosed = true
+        defer { if generation == closedGeneration { isLoadingClosed = false } }
+        do {
+            let fetched = try await closedItemsLoader(requestedScope)
+            guard !Task.isCancelled, generation == closedGeneration, scope == requestedScope else { return }
+            closedItems = fetched.filter(\.closed)
+            closedLoaded = true
+        } catch {
+            guard !Task.isCancelled, generation == closedGeneration, scope == requestedScope else { return }
+            closedError = "Unable to load closed Inbox items right now."
+        }
     }
 
     private func loadItemsCore() async -> ListLoadOutcome {
@@ -1856,6 +1902,7 @@ public final class JarvisProactiveInboxModel {
     public func sendFeedback(_ rating: JarvisInboxFeedback, for item: JarvisInboxItem) async -> Bool {
         guard let detail = details[item.id],
               let liveItem = items.first(where: { $0.id == item.id }),
+              !isAmbiguous(item.id),
               !item.closed,
               !liveItem.closed,
               !detail.closed,
