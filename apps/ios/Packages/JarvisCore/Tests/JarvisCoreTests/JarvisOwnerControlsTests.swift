@@ -849,9 +849,9 @@ final class JarvisOwnerControlsTests: XCTestCase {
     }
 
     private func homeBriefingJSON(count: Int, generatedAt: String? = "2027-01-15T08:00:00Z") -> Data {
-        let items = (0..<count).map { #"{"id":"i\#($0)","revision":"r","headline":"h","body":"b","highlights":[],"expiresAt":"2027-01-16T08:00:00Z","feedback":null}"# }
+        let items = (0..<count).map { #"{"id":"i\#($0)","revision":"r","headline":"Today","body":"Nothing else","highlights":["Today"],"expiresAt":"2027-01-16T08:00:00Z","feedback":null}"# }
         let at = generatedAt.map { "\"\($0)\"" } ?? "null"
-        return Data(#"{"state":"ready","generatedAt":\#(at),"items":[\#(items.joined(separator: ","))]}"#.utf8)
+        return Data(#"{"state":"\#(count == 0 ? "empty" : "ready")","generatedAt":\#(at),"items":[\#(items.joined(separator: ","))]}"#.utf8)
     }
 
     private func homeRefreshJSON(outcome: String, count: Int = 1) -> Data {
@@ -864,7 +864,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
     @MainActor
     private func homeModel(_ transport: OwnerFakeTransport, polls: ActorCounter = ActorCounter()) throws -> JarvisHomeBriefingModel {
         JarvisHomeBriefingModel(
-            client: JarvisOwnerControlsClient(client: try makeClient(transport)),
+            client: JarvisHomeBriefingClient(client: try makeClient(transport)),
             now: { Date(timeIntervalSince1970: 1_800_000_000) },
             sleeper: { _ in await polls.add() }
         )
@@ -931,6 +931,28 @@ final class JarvisOwnerControlsTests: XCTestCase {
         await third.askAgain()
         await third.settleWatch()
         XCTAssertEqual(third.watchEnd, .budget, "a run that stopped without a newer look is reported as stopped")
+    }
+
+    @MainActor
+    func testHomeAskAgainKeepsTheOutcomeWhenTheReturnedBriefingFailsTheSharedDecode() async throws {
+        let odd = Data(#"{"outcome":"queued","retryAfterSeconds":null,"current":{"state":"ready","generatedAt":null,"items":[]}}"#.utf8)
+        let transport = OwnerFakeTransport([
+            ("POST", "/api/home/briefing/refresh", 200, odd),
+            ("GET", "/api/home/briefing/status", 200, homeStatusJSON(run: "budget", generatedAt: nil)),
+        ])
+        let model = try homeModel(transport)
+        await model.askAgain()
+        await model.settleWatch()
+        XCTAssertEqual(model.lastRefresh?.kind, .queued, "a request that was sent is reported as sent")
+        XCTAssertNil(model.messageCount, "a briefing that fails the shared decode is not adopted")
+        XCTAssertEqual(model.watchEnd, .budget)
+
+        let invalid = OwnerFakeTransport([("GET", "/api/home/briefing", 200, Data(#"{"state":"ready","generatedAt":null,"items":[]}"#.utf8)),
+                                          ("GET", "/api/home/briefing/status", 200, homeStatusJSON())])
+        let reading = try homeModel(invalid)
+        await reading.reload()
+        XCTAssertEqual(reading.failure, .error)
+        XCTAssertNotNil(reading.status, "the status still shows")
     }
 
     @MainActor

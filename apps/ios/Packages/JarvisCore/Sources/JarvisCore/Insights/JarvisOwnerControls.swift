@@ -997,64 +997,9 @@ public final class JarvisOwnerControlsClient: Sendable {
 
     // MARK: Home briefing
 
-    /// Free read of the briefing already made. Never starts a look.
-    public func homeBriefing() async throws -> JarvisHomeBriefingSummary {
-        try await get(["home", "briefing"])
-    }
-
-    /// Free, owner-only read of the status. Never starts a look and never calls a model.
-    public func homeBriefingStatus() async throws -> JarvisHomeBriefingStatus {
-        let status: JarvisHomeBriefingStatus = try await get(["home", "briefing", "status"])
-        guard status.isValid else { throw JarvisInsightsError.invalidResponse }
-        return status
-    }
-
-    /// The paid action. Sent once with an empty body and never retried, so a silent failure cannot become two requests.
-    public func askHomeBriefingAgain() async throws -> JarvisHomeRefreshResult {
-        let response = try await client.performAuthenticatedRequest(
-            method: .post,
-            path: ["home", "briefing", "refresh"],
-            body: Data("{}".utf8),
-            idempotent: false
-        )
-        return try decode(response)
-    }
-
-    /// `.inherit` shares the existing limits. A stale revision is `.conflict` with the status the server holds now.
-    public func updateHomeCeiling(_ ceiling: JarvisHomeCeiling, expectedRevision: String) async throws -> JarvisHomeCeilingWrite {
-        struct Body: Encodable {
-            let expectedRevision: String
-            let monthlyCeilingDkk: Double?
-            func encode(to encoder: Encoder) throws {
-                var c = encoder.container(keyedBy: Keys.self)
-                try c.encode(expectedRevision, forKey: .expectedRevision)
-                if let monthlyCeilingDkk { try c.encode(monthlyCeilingDkk, forKey: .monthlyCeilingDkk) } else { try c.encodeNil(forKey: .monthlyCeilingDkk) }
-            }
-            enum Keys: String, CodingKey { case expectedRevision, monthlyCeilingDkk }
-        }
-        let amount: Double?
-        switch ceiling {
-        case .inherit: amount = nil
-        case .amount(let value):
-            guard let valid = JarvisHomeCeiling.validAmount(value) else { throw JarvisInsightsError.invalidRequest }
-            amount = valid
-        }
-        let response = try await client.performAuthenticatedRequest(
-            method: .patch,
-            path: ["home", "briefing", "settings"],
-            body: try JSONEncoder().encode(Body(expectedRevision: expectedRevision, monthlyCeilingDkk: amount)),
-            idempotent: false,
-            additionalSuccessStatuses: [409]
-        )
-        if response.statusCode == 409 {
-            struct Conflict: Decodable { let current: JarvisHomeBriefingStatus? }
-            let current = (try? JSONDecoder().decode(Conflict.self, from: response.body))?.current
-            return .conflict(current.flatMap { $0.isValid ? $0 : nil })
-        }
-        let status: JarvisHomeBriefingStatus = try decode(response)
-        guard status.isValid else { throw JarvisInsightsError.invalidResponse }
-        return .saved(status)
-    }
+    /// The status, ceiling and "ask again" requests live on `JarvisHomeBriefingClient` (Home/JarvisHomeBriefingStatus.swift),
+    /// which shares the transport of this client.
+    var homeBriefing: JarvisHomeBriefingClient { JarvisHomeBriefingClient(client: client) }
 
     public func voiceSettings() async throws -> JarvisVoiceSettings {
         try await get(["settings", "voice"], query: [URLQueryItem(name: "scope", value: "iphone")])

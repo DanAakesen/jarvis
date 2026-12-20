@@ -93,7 +93,7 @@ public final class JarvisOwnerControlsModel {
     public func bind(client: JarvisOwnerControlsClient?, onFailure: (@MainActor (Error) -> Void)? = nil) {
         self.client = client
         self.onFailure = onFailure ?? self.onFailure
-        homeBriefing.bind(client: client, onFailure: onFailure)
+        homeBriefing.bind(client: client?.homeBriefing, onFailure: onFailure)
     }
 
     /// Sign-out or a new session: nothing from the last owner is kept.

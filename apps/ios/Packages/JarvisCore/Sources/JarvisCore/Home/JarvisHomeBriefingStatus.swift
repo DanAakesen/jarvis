@@ -54,42 +54,110 @@ public struct JarvisHomeBriefingStatus: Decodable, Equatable, Sendable {
     }
 }
 
-/// The part of `GET /home/briefing` the status needs: how many messages are on Home, and when they were made.
-public struct JarvisHomeBriefingSummary: Decodable, Equatable, Sendable {
-    public let state: String
-    public let generatedAt: String?
-    public let messageCount: Int
-
-    private struct Item: Decodable { let id: String }
-    private enum CodingKeys: String, CodingKey { case state, generatedAt, items }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        state = try c.decode(String.self, forKey: .state)
-        generatedAt = try c.decodeIfPresent(String.self, forKey: .generatedAt)
-        messageCount = try c.decode([Item].self, forKey: .items).count
-    }
-
-    public init(state: String, generatedAt: String?, messageCount: Int) {
-        self.state = state
-        self.generatedAt = generatedAt
-        self.messageCount = messageCount
-    }
-}
-
 public enum JarvisHomeRefreshOutcome: String, Decodable, Equatable, Sendable {
     case queued, coalesced, cooldown, paused, budget, unavailable
 }
 
-public struct JarvisHomeRefreshResult: Decodable, Equatable, Sendable {
+/// The answer to "ask again". `current` is the briefing already on Home, read with the shared `JarvisHomeBriefing.decode`;
+/// it is nil when the server sent one that does not pass, which never hides the outcome of a request that was sent.
+public struct JarvisHomeRefreshResult: Equatable, Sendable {
     public let outcome: JarvisHomeRefreshOutcome
     public let retryAfterSeconds: Int?
-    public let current: JarvisHomeBriefingSummary
+    public let current: JarvisHomeBriefing?
+
+    static func decode(_ data: Data) -> JarvisHomeRefreshResult? {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let word = root["outcome"] as? String, let outcome = JarvisHomeRefreshOutcome(rawValue: word) else { return nil }
+        var wait: Int?
+        switch root["retryAfterSeconds"] {
+        case nil, is NSNull: break
+        case let value as Int where value >= 0: wait = value
+        default: return nil
+        }
+        let current = root["current"].flatMap { try? JSONSerialization.data(withJSONObject: $0) }.flatMap(JarvisHomeBriefing.decode)
+        return JarvisHomeRefreshResult(outcome: outcome, retryAfterSeconds: wait, current: current)
+    }
 }
 
 public enum JarvisHomeCeilingWrite: Equatable, Sendable {
     case saved(JarvisHomeBriefingStatus)
     case conflict(JarvisHomeBriefingStatus?)
+}
+
+// MARK: - Requests
+
+/// The Proactive side of the Home briefing: the status, the separate ceiling and the one paid request. It extends the
+/// shared client, so the briefing itself is read, decoded and shown by the same code as Home and the widgets.
+extension JarvisHomeBriefingClient {
+    private static let statusLimit = 100_000
+
+    /// Free read of the briefing already made, as `read()` returns it; an older server is a 404 here.
+    func currentBriefing() async throws -> JarvisHomeBriefing {
+        switch try await read() {
+        case .briefing(let briefing): return briefing
+        case .olderServer: throw JarvisClientError.httpStatus(404)
+        }
+    }
+
+    /// Free, owner-only read of the status. Never starts a look and never calls a model.
+    func status() async throws -> JarvisHomeBriefingStatus {
+        let response = try await client.performAuthenticatedRequest(method: .get, path: ["home", "briefing", "status"], idempotent: true)
+        return try Self.readStatus(response)
+    }
+
+    /// The paid action. Sent once with an empty body and never retried, so a silent failure cannot become two requests.
+    func askAgain() async throws -> JarvisHomeRefreshResult {
+        let response = try await client.performAuthenticatedRequest(
+            method: .post,
+            path: ["home", "briefing", "refresh"],
+            body: Data("{}".utf8),
+            idempotent: false
+        )
+        guard response.statusCode == 200, response.body.count <= Self.statusLimit,
+              let result = JarvisHomeRefreshResult.decode(response.body) else { throw JarvisClientError.responseDecodingFailure }
+        return result
+    }
+
+    /// `.inherit` shares the existing limits. A stale revision is `.conflict` with the status the server holds now.
+    func updateCeiling(_ ceiling: JarvisHomeCeiling, expectedRevision: String) async throws -> JarvisHomeCeilingWrite {
+        struct Body: Encodable {
+            let expectedRevision: String
+            let monthlyCeilingDkk: Double?
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: Keys.self)
+                try c.encode(expectedRevision, forKey: .expectedRevision)
+                if let monthlyCeilingDkk { try c.encode(monthlyCeilingDkk, forKey: .monthlyCeilingDkk) } else { try c.encodeNil(forKey: .monthlyCeilingDkk) }
+            }
+            enum Keys: String, CodingKey { case expectedRevision, monthlyCeilingDkk }
+        }
+        let amount: Double?
+        switch ceiling {
+        case .inherit: amount = nil
+        case .amount(let value):
+            guard let valid = JarvisHomeCeiling.validAmount(value) else { throw JarvisClientError.invalidRequest }
+            amount = valid
+        }
+        let response = try await client.performAuthenticatedRequest(
+            method: .patch,
+            path: ["home", "briefing", "settings"],
+            body: try JSONEncoder().encode(Body(expectedRevision: expectedRevision, monthlyCeilingDkk: amount)),
+            idempotent: false,
+            additionalSuccessStatuses: [409]
+        )
+        if response.statusCode == 409 {
+            struct Conflict: Decodable { let current: JarvisHomeBriefingStatus? }
+            let current = (try? JSONDecoder().decode(Conflict.self, from: response.body))?.current
+            return .conflict(current.flatMap { $0.isValid ? $0 : nil })
+        }
+        return .saved(try Self.readStatus(response))
+    }
+
+    private static func readStatus(_ response: HTTPResponse) throws -> JarvisHomeBriefingStatus {
+        guard response.statusCode == 200, response.body.count <= statusLimit,
+              let status = try? JSONDecoder().decode(JarvisHomeBriefingStatus.self, from: response.body), status.isValid
+        else { throw JarvisClientError.responseDecodingFailure }
+        return status
+    }
 }
 
 /// `Result(catching:)` for async work.
@@ -209,7 +277,7 @@ public final class JarvisHomeBriefingModel {
     public private(set) var statusFailure: JarvisHomeReadFailure?
     public private(set) var serverState: String?
     public private(set) var messageCount: Int?
-    public private(set) var briefingGeneratedAt: String?
+    public private(set) var briefingGeneratedAt: Date?
     public private(set) var failure: JarvisHomeReadFailure?
     public private(set) var loading = false
     public private(set) var refreshing = false
@@ -224,7 +292,7 @@ public final class JarvisHomeBriefingModel {
     /// The ceiling saves in place like the other settings on the phone; a typed amount waits until the field is left.
     public let ceilingField = JarvisGuardedAutosave<JarvisHomeCeiling, String>()
 
-    @ObservationIgnored private var client: JarvisOwnerControlsClient?
+    @ObservationIgnored private var client: JarvisHomeBriefingClient?
     @ObservationIgnored private var onFailure: (@MainActor (Error) -> Void)?
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private let sleeper: @Sendable (Duration) async throws -> Void
@@ -234,7 +302,7 @@ public final class JarvisHomeBriefingModel {
     @ObservationIgnored private var askTask: Task<Void, Never>?
 
     public init(
-        client: JarvisOwnerControlsClient? = nil,
+        client: JarvisHomeBriefingClient? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
         sleeper: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
@@ -247,7 +315,7 @@ public final class JarvisHomeBriefingModel {
         }
     }
 
-    public func bind(client: JarvisOwnerControlsClient?, onFailure: (@MainActor (Error) -> Void)? = nil) {
+    public func bind(client: JarvisHomeBriefingClient?, onFailure: (@MainActor (Error) -> Void)? = nil) {
         self.client = client
         self.onFailure = onFailure ?? self.onFailure
     }
@@ -297,12 +365,12 @@ public final class JarvisHomeBriefingModel {
         let epoch = statusEpoch
         loading = true
         defer { if started == generation { loading = false } }
-        async let briefing = capture { try await client.homeBriefing() }
-        async let statusRead = capture { try await client.homeBriefingStatus() }
+        async let briefing = capture { try await client.currentBriefing() }
+        async let statusRead = capture { try await client.status() }
         let (briefingResult, statusResult) = await (briefing, statusRead)
         guard started == generation else { return }
         switch briefingResult {
-        case .success(let summary): adopt(summary)
+        case .success(let current): adopt(current)
         case .failure(let error):
             let (kind, transient, wait) = readFailure(error)
             failure = kind
@@ -312,10 +380,10 @@ public final class JarvisHomeBriefingModel {
         if epoch == statusEpoch { _ = apply(statusResult) }
     }
 
-    private func adopt(_ summary: JarvisHomeBriefingSummary) {
-        serverState = summary.state
-        messageCount = summary.messageCount
-        briefingGeneratedAt = summary.generatedAt
+    private func adopt(_ briefing: JarvisHomeBriefing) {
+        serverState = briefing.state.rawValue
+        messageCount = briefing.items.count
+        briefingGeneratedAt = briefing.generatedAt
         failure = nil
     }
 
@@ -328,11 +396,11 @@ public final class JarvisHomeBriefingModel {
     private func apply(_ result: Result<JarvisHomeBriefingStatus, Error>) -> StatusRead {
         switch result {
         case .success(let next):
-            let known = [status?.generatedDate, briefingGeneratedAt.flatMap(JarvisInsightsDates.parse)].compactMap { $0 }.max()
+            let known = [status?.generatedDate, briefingGeneratedAt].compactMap { $0 }.max()
             if let at = next.generatedDate, let known, at < known { return .status(next, stale: true) }
             status = next
             statusFailure = nil
-            if let generated = next.generatedAt, briefingGeneratedAt == nil { briefingGeneratedAt = generated }
+            if briefingGeneratedAt == nil, let generated = next.generatedDate { briefingGeneratedAt = generated }
             adoptCeiling(next)
             return .status(next, stale: false)
         case .failure(let error):
@@ -368,13 +436,12 @@ public final class JarvisHomeBriefingModel {
         var kind: JarvisHomeRequestKind?
         var base: Date?
         do {
-            let result = try await client.askHomeBriefingAgain()
+            let result = try await client.askAgain()
             guard started == generation else { return }
-            adopt(result.current)
+            if let current = result.current { adopt(current) }
             kind = JarvisHomeRequestKind(result.outcome)
             if kind == .queued || kind == .coalesced {
-                base = [result.current.generatedAt, briefingGeneratedAt, status?.generatedAt]
-                    .compactMap { $0.flatMap(JarvisInsightsDates.parse) }.max()
+                base = [result.current?.generatedAt, briefingGeneratedAt, status?.generatedDate].compactMap { $0 }.max()
             }
             let named = result.retryAfterSeconds.map { min(Self.longest, Duration.seconds($0)) }
             wait = max(Self.between, named ?? (kind == .queued || kind == .coalesced ? Self.between : Self.afterFailure))
@@ -446,7 +513,7 @@ public final class JarvisHomeBriefingModel {
             guard let client else { finishWatch(.error); return }
             statusEpoch += 1
             let epoch = statusEpoch
-            let result = await capture { try await client.homeBriefingStatus() }
+            let result = await capture { try await client.status() }
             guard started == generation, epoch == statusEpoch, watching, !Task.isCancelled else { return }
             switch apply(result) {
             case .failed(let kind, let transient, let wait):
@@ -475,7 +542,7 @@ public final class JarvisHomeBriefingModel {
     private func readBriefingAfterLook() async {
         guard let client else { return }
         let started = generation
-        if let summary = try? await client.homeBriefing(), started == generation { adopt(summary) }
+        if let current = try? await client.currentBriefing(), started == generation { adopt(current) }
     }
 
     /// Resolves once an in-progress watch has finished (used by tests).
@@ -513,7 +580,7 @@ public final class JarvisHomeBriefingModel {
         statusEpoch += 1
         let result: JarvisHomeCeilingWrite
         do {
-            result = try await client.updateHomeCeiling(ceiling, expectedRevision: revision)
+            result = try await client.updateCeiling(ceiling, expectedRevision: revision)
         } catch {
             if case .rateLimited(let wait)? = error as? JarvisClientError { hold(retryAfter: wait) }
             throw error
@@ -527,7 +594,7 @@ public final class JarvisHomeBriefingModel {
             return .saved(.init(value: next.ceiling, revision: next.revision))
         case .conflict(let current):
             let latest: JarvisHomeBriefingStatus?
-            if let current { latest = current } else { latest = try? await client.homeBriefingStatus() }
+            if let current { latest = current } else { latest = try? await client.status() }
             guard started == generation else { throw CancellationError() }
             if let latest { status = latest; statusFailure = nil }
             ceilingNotice = "The Home budget was changed somewhere else. Showing the current values. Your entry is still here."
@@ -538,8 +605,7 @@ public final class JarvisHomeBriefingModel {
     // MARK: Words
 
     public func presentation(now date: Date, when: (Date) -> String) -> JarvisHomeBriefingPresentation {
-        let generated = briefingGeneratedAt ?? status?.generatedAt
-        let generatedDate = generated.flatMap(JarvisInsightsDates.parse)
+        let generatedDate = briefingGeneratedAt ?? status?.generatedDate
         let count = messageCount ?? 0
         var lines: [String] = []
         let headline: String
