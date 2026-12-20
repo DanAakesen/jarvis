@@ -239,6 +239,12 @@ final class JarvisChatModel: ObservableObject {
         /// that reply. Without it, a bare 409 included, Retry stays with the owner and opens when the reply has ended.
         var busyRefusal: ChatSteeringContinuationPolicy.BusyRefusal?
     }
+    /// Requests set aside so no later send can overwrite, join or lose them: words handed over from Home or Search
+    /// while a reply runs, and a failed request that only Retry held when a newer turn started. Oldest first, each its
+    /// own message. The recovery store owns them, so they outlive this model when Chat is left and opened again; this is
+    /// what the screen reads. Nothing sends them except an explicit Retry.
+    @Published private(set) var keptRequests: [ChatKeptRequest<PendingDispatchedSubmission>] = []
+    private var localKeptRequests = ChatKeptRequestList<PendingDispatchedSubmission>()
     /// A new frame of the screen being shared right now, or nil when nothing is shared. The screen sets it while a
     /// share is live. A request that carried a frame takes its frame from here when it starts again, never from storage.
     var liveFrame: (() -> PendingVisualFrame?)?
@@ -358,6 +364,7 @@ final class JarvisChatModel: ObservableObject {
         }
         adoptSharedTurnRecovery()
         syncSharedSubmissionState()
+        refreshKeptRequests()
         if fixtureMode && JarvisChatPhotoFixture.isEnabled {
             pendingAttachments = JarvisChatPhotoFixture.pending
             composerDraft.value.replace(with: "Synthetic photo draft")
@@ -1147,9 +1154,10 @@ final class JarvisChatModel: ObservableObject {
     }
 
     /// Words handed over from Home or Search. A draft the owner has not sent is never overwritten and never sent along
-    /// with them: the policy either frees the composer for an at-once send, keeps the draft and sends the words apart,
-    /// or adds the words after the draft without sending. `sendsAtOnce` is false when a plus action opened Chat to
-    /// compose. Returns the placement so the screen can send when it says to.
+    /// with them, and neither is a reply that is running: the policy either frees the composer for an at-once send,
+    /// sends the words apart beside an unsent draft, or, while a reply runs, keeps them as a request of their own for
+    /// Retry. Only a plus action that opened Chat to compose adds its words after the draft, visibly and unsent.
+    /// `sendsAtOnce` is false for that. Returns the placement so the screen can send or keep when it says to.
     @discardableResult
     func placeHandoff(_ text: String, sendsAtOnce: Bool) -> ChatSteeringContinuationPolicy.HandoffPlacement {
         let placement = ChatSteeringContinuationPolicy.handoffPlacement(
@@ -1160,7 +1168,7 @@ final class JarvisChatModel: ObservableObject {
             sendsAtOnce: sendsAtOnce
         )
         switch placement {
-        case .nothingToPlace, .sendApart:
+        case .nothingToPlace, .sendApart, .keepApart:
             break
         case .sendAtOnce:
             composerDraft.value.replace(with: text)
@@ -1172,26 +1180,101 @@ final class JarvisChatModel: ObservableObject {
 
     /// Sends handed-over words as a request of their own beside an unsent draft. The composer text, its attachments
     /// and the shared draft are not touched, so the draft is still there afterwards, and a failed send comes back
-    /// through Retry. When a turn cannot start right now the words are added after the draft instead, never dropped.
+    /// through Retry. When a turn cannot start right now the words are kept as a request of their own instead, never
+    /// added to the draft and never dropped.
     func sendHandoffApart(_ text: String, visualFrame: PendingVisualFrame? = nil) {
         guard isSessionValid, !fixtureTurnUnavailable, !hasActiveSharedPreAckSubmission, !isSending else {
-            holdHandoff(text)
+            keepHandoffApart(text, visualFrame: visualFrame)
             return
         }
         startTurn(text: text, attachments: [], visualFrame: visualFrame, draftRevision: nil)
     }
 
-    /// Keeps handed-over words visible after the draft already in the composer. Nothing is sent.
-    func holdHandoff(_ text: String) {
-        composerDraft.value.replace(with: VoiceTypedHandoff.merge(text, into: composerDraft.value.text))
+    /// Keeps handed-over words as a request of their own. Nothing is sent, and the composer, its attachments, the
+    /// shared draft and any other kept request are not touched. A frame is carried only for its source: Retry takes a
+    /// new frame from that share, never the stored picture.
+    func keepHandoffApart(_ text: String, visualFrame: PendingVisualFrame? = nil) {
+        guard isSessionValid, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        keepRequest(PendingDispatchedSubmission(
+            sessionID: sessionID, text: text, attachments: [], visualFrame: visualFrame,
+            draftRevision: nil, priorServerMessageIDs: []
+        ))
+    }
+
+    private func keepRequest(_ payload: PendingDispatchedSubmission) {
+        if let turnRecovery {
+            _ = turnRecovery.keepRequest(payload, epoch: sessionEpoch)
+        } else {
+            localKeptRequests.keep(payload)
+        }
+        refreshKeptRequests()
+    }
+
+    private func releaseKeptRequest(id: UUID) {
+        if let turnRecovery {
+            _ = turnRecovery.releaseKeptRequest(id: id, epoch: sessionEpoch)
+        } else {
+            localKeptRequests.release(id: id)
+        }
+        refreshKeptRequests()
+    }
+
+    private func refreshKeptRequests() {
+        let current = turnRecovery?.keptRequests(epoch: sessionEpoch) ?? localKeptRequests.requests
+        guard current.map(\.id) != keptRequests.map(\.id) else { return }
+        keptRequests = current
+    }
+
+    /// What Retry would send: the failed request when there is one, otherwise the oldest kept request. Only one at a
+    /// time, so two requests are never joined; the next one comes up when this one is retried or dismissed.
+    private var retryCandidate: FailedTurn? {
+        if let failedTurn { return failedTurn }
+        guard let kept = keptRequests.first?.payload else { return nil }
+        return FailedTurn(text: kept.text, attachments: kept.attachments, visualFrame: kept.visualFrame)
+    }
+
+    var hasRetryCandidate: Bool { retryCandidate != nil }
+
+    /// True when Retry would send a kept request, a message that is apart from the draft and from any failed request.
+    var retryCandidateIsKept: Bool { failedTurn == nil && !keptRequests.isEmpty }
+
+    /// The message Retry would send, shown when the composer does not already carry it, so a request that waits apart
+    /// from the draft is never invisible.
+    var retryPreview: String? {
+        guard isSessionValid, let candidate = retryCandidate else { return nil }
+        if failedTurn != nil, composerCarriesRefusedRequest { return nil }
+        return candidate.text.isEmpty ? nil : candidate.text
+    }
+
+    /// Why a kept request is there, for as long as it is the one Retry would send. It sits beside the notice for the
+    /// reply or the draft and never replaces it.
+    var keptRequestNotice: String? {
+        guard isSessionValid, retryCandidateIsKept else { return nil }
+        return chatCopy(isSending ? .keptRequestWaits : .keptRequestApart)
+    }
+
+    /// Everything the banner above the composer says: the reason that matters most (an error, a notice, or why the draft
+    /// is held), then why Retry waits, then why a request is kept apart. Nil when there is nothing to say.
+    var composerBannerText: String? {
+        let lead = actionError ?? turnNotice ?? busyDraftNotice
+        let kept = keptRequestNotice
+        guard lead != nil || kept != nil else { return nil }
+        return [lead, retryHoldNotice, kept].compactMap { $0 }.joined(separator: " ")
+    }
+
+    /// Drops the oldest kept request when the owner chooses to. A failed request has its own Dismiss.
+    func dismissKeptRequest() {
+        guard failedTurn == nil, let id = keptRequests.first?.id else { return }
+        releaseKeptRequest(id: id)
     }
 
     /// Retry is available once no reply runs, and the refused request stays whole until then. While a reply runs it
     /// waits behind that same reply, once, only when the server confirmed this exact request was refused as busy under
     /// the shared idempotency key. Any other failure, a bare 409 and a lookup that merely found a reply included, waits
-    /// for the reply to end, so a request whose acceptance is unknown is never replayed beside another reply.
+    /// for the reply to end, so a request whose acceptance is unknown is never replayed beside another reply. A kept
+    /// request is never refused, so it always waits for the reply to end.
     var canRetryFailedTurn: Bool {
-        guard isSessionValid, let turn = failedTurn, !hasActiveSharedPreAckSubmission else { return false }
+        guard isSessionValid, let turn = retryCandidate, !hasActiveSharedPreAckSubmission else { return false }
         return retryAvailability(for: turn) != .afterReplyEnds
     }
 
@@ -1201,6 +1284,7 @@ final class JarvisChatModel: ObservableObject {
     }
 
     /// Why Retry is not available yet. It follows the reply, so it is gone the moment the reply ends and Retry opens.
+    /// A kept request says so in its own notice.
     var retryHoldNotice: String? {
         guard isSessionValid, let turn = failedTurn, retryAvailability(for: turn) == .afterReplyEnds else { return nil }
         return chatCopy(.retryWhenReplyEnds)
@@ -1233,12 +1317,26 @@ final class JarvisChatModel: ObservableObject {
         }
     }
 
-    /// Retry consumes the restored text, but leaves a different draft alone.
+    /// What a turn that starts now replaces. Retrying the failed request consumes it, and a kept request is released
+    /// when its own turn starts; any other new turn leaves both alone, apart from a failed request the composer carries.
+    private enum RetrySource {
+        case failedTurn
+        case kept(UUID)
+    }
+
+    /// Retry consumes the restored text, but leaves a different draft alone. It sends exactly one request, the failed
+    /// one or else the oldest kept one, and never a second request along with it.
     func retryFailedTurn() {
-        guard canRetryFailedTurn, let turn = failedTurn else { return }
-        if isSending {
-            queueRetryBehindRunningTurn(turn)
-            return
+        guard canRetryFailedTurn, let turn = retryCandidate else { return }
+        let source: RetrySource
+        if failedTurn == nil, let keptID = keptRequests.first?.id {
+            source = .kept(keptID)
+        } else {
+            source = .failedTurn
+            if isSending {
+                queueRetryBehindRunningTurn(turn)
+                return
+            }
         }
         let frame: PendingVisualFrame?
         switch resolveCarriedFrame(turn.visualFrame) {
@@ -1255,7 +1353,10 @@ final class JarvisChatModel: ObservableObject {
             _ = composerDraft.value.consume()
             draftRevision = composerDraft.value.revision
         }
-        startTurn(text: turn.text, attachments: turn.attachments, visualFrame: frame, draftRevision: draftRevision, submission: submission)
+        startTurn(
+            text: turn.text, attachments: turn.attachments, visualFrame: frame, draftRevision: draftRevision,
+            submission: submission, retrying: source
+        )
     }
 
     /// The owner's Retry while the reply that refused this request still runs. The whole request (text, attachments
@@ -1281,18 +1382,37 @@ final class JarvisChatModel: ObservableObject {
         )
     }
 
+    /// A failed request that only Retry holds (the composer does not carry it) outlives the next turn: sending the
+    /// original draft never costs a hand-off that failed beside it. It is kept as its own request and comes back through
+    /// Retry. A failed request the composer carries is the owner's text again, so the new turn replaces it, and the
+    /// failed request being retried is consumed by that retry. A kept request is released as its turn starts.
+    private func settleFailedRequest(startedBy retrying: RetrySource?) {
+        if case .kept(let id) = retrying { releaseKeptRequest(id: id) }
+        defer { failedTurn = nil }
+        guard retrying == nil, let failed = failedTurn,
+              ChatSteeringContinuationPolicy.failedRequestFate(
+                  restoredIntoComposer: failed.restoredDraftRevision != nil
+              ) == .keepApart else { return }
+        keepRequest(PendingDispatchedSubmission(
+            sessionID: sessionID, text: failed.text, attachments: failed.attachments,
+            visualFrame: failed.visualFrame, draftRevision: nil, priorServerMessageIDs: []
+        ))
+    }
+
     private func startTurn(
         text: String,
         attachments: [PendingChatAttachment],
         visualFrame: PendingVisualFrame?,
         draftRevision: UUID?,
         submission: JarvisSharedChatDraft.Submission? = nil,
-        queuedAfterRefusal: Bool = false
+        queuedAfterRefusal: Bool = false,
+        retrying: RetrySource? = nil
     ) {
         guard isSessionValid, !lifecycle.isSending, !hasActiveSharedPreAckSubmission else {
             sharedDraft?.finish(submission, acceptedRevision: nil)
             return
         }
+        settleFailedRequest(startedBy: retrying)
         replyTarget = nil
         retryReplyTarget = nil
         replyFocusRequest = nil
@@ -1842,6 +1962,7 @@ final class JarvisChatModel: ObservableObject {
             adoptSharedTurnRecovery()
         }
         syncSharedSubmissionState()
+        refreshKeptRequests()
     }
 
     private func handleSessionInvalidation(authFailure: Bool = false) {
@@ -1878,6 +1999,8 @@ final class JarvisChatModel: ObservableObject {
         inFlightUndispatchedSubmission = nil
         activePreAckSubmissionID = nil
         failedTurn = nil
+        localKeptRequests.removeAll()
+        keptRequests = []
         actionError = nil
         turnNotice = nil
         unconfirmedTurnID = nil

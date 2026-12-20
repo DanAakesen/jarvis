@@ -256,6 +256,8 @@ struct JarvisChatScreen: View {
                     sendMessage()
                 case .sendApart:
                     sendHandoffApart(pending.text)
+                case .keepApart:
+                    keepHandoffApart(pending.text)
                 case .nothingToPlace, .holdInComposer:
                     break
                 }
@@ -841,22 +843,18 @@ struct JarvisChatScreen: View {
                 .font(JarvisFont.font(.bodySmall))
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if let feedback = model.actionError ?? model.turnNotice ?? model.busyDraftNotice {
+            if let bannerText = model.composerBannerText {
                 JarvisThemeHStack(spacing: .small) {
-                    Text([feedback, model.retryHoldNotice].compactMap { $0 }.joined(separator: " "))
+                    Text(bannerText)
                         .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
                         .foregroundStyle(model.actionError == nil ? design.palette.inkMuted : design.palette.critical)
                         .accessibilityAddTraits(.isStaticText)
                     Spacer(minLength: 0)
-                    if model.failedTurn != nil {
+                    if model.hasRetryCandidate {
                         JarvisLabelledButton(
                             title: model.retryWaitsForRunningTurn ? copy(.retryAfterReply) : "Retry",
                             isDisabled: !model.canRetryFailedTurn,
-                            accessibilityTitle: model.retryWaitsForRunningTurn
-                                ? "Send the message that was refused after the reply that is running"
-                                : model.retryHoldNotice == nil
-                                    ? "Retry the message that failed"
-                                    : "Retry the message that failed, available when the reply ends"
+                            accessibilityTitle: retryAccessibilityTitle
                         ) { model.retryFailedTurn() }
                     }
                     if let shownReply = model.shownReplyMessageID, model.composerDraft.hasMessage {
@@ -866,19 +864,30 @@ struct JarvisChatScreen: View {
                             accessibilityTitle: "Steer the reply that is running with this message"
                         ) { model.steerReply(shownTurnMessageID: shownReply) }
                     }
-                    if model.actionError != nil || model.turnNotice != nil {
+                    if model.actionError != nil || model.turnNotice != nil || model.retryCandidateIsKept {
                         JarvisLabelledButton(
                             title: "Dismiss",
-                            isDisabled: isTurnBusy,
-                            accessibilityTitle: "Dismiss chat notice"
+                            isDisabled: isTurnBusy && (model.actionError != nil || model.turnNotice != nil),
+                            accessibilityTitle: model.actionError == nil && model.turnNotice == nil
+                                ? "Dismiss the message kept apart from your draft"
+                                : "Dismiss chat notice"
                         ) {
                             if model.actionError != nil { model.dismissActionError() }
-                            else { model.dismissTurnNotice() }
+                            else if model.turnNotice != nil { model.dismissTurnNotice() }
+                            else { model.dismissKeptRequest() }
                         }
                     }
                 }
                 .jarvisPadding(.horizontal, .large)
                 .accessibilityElement(children: .contain)
+                if let preview = model.retryPreview {
+                    Text(preview)
+                        .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
+                        .foregroundStyle(design.palette.inkMuted)
+                        .lineLimit(2)
+                        .jarvisPadding(.horizontal, .large)
+                        .accessibilityLabel("Message Retry sends: \(preview)")
+                }
             }
             if model.shouldShowNowBar {
                 nowBar
@@ -1148,7 +1157,7 @@ struct JarvisChatScreen: View {
         var frame: PendingVisualFrame?
         if let source = liveSource {
             guard let jpeg = screenShareBridge.latestFrame() else {
-                model.holdHandoff(text)
+                keepHandoffApart(text)
                 model.actionError = copy(.screenFrameUnavailable)
                 return
             }
@@ -1156,6 +1165,26 @@ struct JarvisChatScreen: View {
         }
         sendRevision += 1
         model.sendHandoffApart(text, visualFrame: frame)
+    }
+
+    /// Words from Home or Search that arrived while a reply runs, or that could not be sent now, stay a message of
+    /// their own for Retry. Nothing is sent and the draft is untouched. A share that is live is carried by its source
+    /// only: Retry takes a new frame from it, or says the share is gone, and never sends this stored one.
+    private func keepHandoffApart(_ text: String) {
+        let carried = liveSource.map { PendingVisualFrame(source: $0, jpeg: screenShareBridge.latestFrame() ?? Data()) }
+        model.keepHandoffApart(text, visualFrame: carried)
+    }
+
+    private var retryAccessibilityTitle: String {
+        if model.retryWaitsForRunningTurn { return "Send the message that was refused after the reply that is running" }
+        if model.retryCandidateIsKept {
+            return model.canRetryFailedTurn
+                ? "Send the message kept apart from your draft"
+                : "Send the message kept apart from your draft, available when the reply ends"
+        }
+        return model.retryHoldNotice == nil
+            ? "Retry the message that failed"
+            : "Retry the message that failed, available when the reply ends"
     }
 
     /// The live input Jarvis is receiving, if any: a screen share. Live video runs in Voice.

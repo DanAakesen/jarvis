@@ -577,7 +577,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(ChatSteeringContinuationPolicy.FollowUpIntent.steerRunningTurn.queueKind, .steer)
     }
 
-    func testAHandoffNeverOverwritesOrSendsAnUnsentDraftAndAHeldDraftIsSentOnceAfterTheReply() {
+    func testAHandoffNeverOverwritesOrSendsAnUnsentDraftAndIsKeptApartWhileAReplyRuns() {
         typealias Placement = ChatSteeringContinuationPolicy.HandoffPlacement
         func place(
             _ composer: String, _ incoming: String, attachments: Bool = false, running: Bool = false, sends: Bool = true
@@ -599,31 +599,31 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(place("", "What is on tomorrow?", attachments: true), .sendApart)
         XCTAssertEqual(place("What is on tomorrow?", "What is on tomorrow?", attachments: true), .sendApart)
 
-        // While a reply runs nothing is sent: the draft stays first and the words follow it, once, and visible.
-        XCTAssertEqual(place("Call Mette", "What is on tomorrow?", running: true), .holdInComposer("Call Mette\nWhat is on tomorrow?"))
-        XCTAssertEqual(place("Call Mette\nWhat is on tomorrow?", "What is on tomorrow?", running: true), .holdInComposer("Call Mette\nWhat is on tomorrow?"))
-        XCTAssertEqual(place("", "What is on tomorrow?", running: true), .holdInComposer("What is on tomorrow?"))
+        // While a reply runs the words are kept as a request of their own, whatever the composer holds, so the owner's
+        // Send and Steer can never carry them and a second hand-off is never joined to the first.
+        XCTAssertEqual(place("Call Mette", "What is on tomorrow?", running: true), .keepApart)
+        XCTAssertEqual(place("Call Mette\nWhat is on tomorrow?", "What is on tomorrow?", running: true), .keepApart)
+        XCTAssertEqual(place("", "What is on tomorrow?", running: true), .keepApart)
+        XCTAssertEqual(place("Call Mette", "What is on tomorrow?", attachments: true, running: true), .keepApart)
 
-        // A plus action opens Chat to compose, so it never sends and never overwrites, idle or not.
+        // A plus action opens Chat to compose, so it never sends and never overwrites, idle or not: its words are the
+        // start of the message being composed.
         XCTAssertEqual(place("Call Mette", "Photo of lunch", sends: false), .holdInComposer("Call Mette\nPhoto of lunch"))
         XCTAssertEqual(place("", "Photo of lunch", sends: false), .holdInComposer("Photo of lunch"))
+        XCTAssertEqual(place("Call Mette", "Photo of lunch", running: true, sends: false), .holdInComposer("Call Mette\nPhoto of lunch"))
 
         // A hand-off without words changes and sends nothing: it must not erase the draft or send it.
         XCTAssertEqual(place("Call Mette", "  "), .nothingToPlace)
         XCTAssertEqual(place("Call Mette", "", running: true), .nothingToPlace)
         XCTAssertEqual(place("Call Mette", "", sends: false), .nothingToPlace)
 
-        // Dictation that was still listening when Send was held keeps appending to the same draft, and the next send
-        // after the reply takes the text and the transcript together, exactly once.
+        // Dictation that was still listening when Send was held keeps appending to the owner's draft only, and the next
+        // send after the reply takes just that text, exactly once. The kept hand-off is not in it.
         var composer = ComposerDraft(text: "Call Mette")
-        guard case .holdInComposer(let held) = place(composer.text, "What is on tomorrow?", running: true) else {
-            return XCTFail("a hand-off during a reply is held in the composer")
-        }
-        composer.replace(with: held)
+        XCTAssertEqual(place(composer.text, "What is on tomorrow?", running: true), .keepApart)
         composer.appendDictation("and move the lunch")
-        XCTAssertEqual(composer.text, "Call Mette\nWhat is on tomorrow? and move the lunch")
-        let firstSend = composer.consume()
-        XCTAssertEqual(firstSend, "Call Mette\nWhat is on tomorrow? and move the lunch")
+        XCTAssertEqual(composer.text, "Call Mette and move the lunch")
+        XCTAssertEqual(composer.consume(), "Call Mette and move the lunch")
         XCTAssertEqual(composer.consume(), "", "the next send has nothing left to send twice")
         composer.appendDictation("Thanks")
         XCTAssertEqual(composer.consume(), "Thanks")
@@ -633,6 +633,62 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         var kept = ComposerDraft(text: "Call Mette")
         XCTAssertFalse(kept.restore("What is on tomorrow?", revision: kept.revision))
         XCTAssertEqual(kept.text, "Call Mette")
+    }
+
+    @MainActor
+    func testAKeptRequestStaysItsOwnMessageThroughLaterSendsFailuresAndAModelRecreatedOnTheSameSession() throws {
+        struct Request: Equatable { let text: String; let attachmentNames: [String] }
+        let store = ChatTurnRecoveryStore<Request>(initialEpoch: 1)
+        let draft = Request(text: "Call Mette", attachmentNames: ["receipt.jpg"])
+        let first = Request(text: "What is on tomorrow?", attachmentNames: [])
+        let second = Request(text: "Book the dentist", attachmentNames: [])
+
+        // A hand-off kept while a reply runs is its own request, and a second one is kept behind it, never joined.
+        let firstID = try XCTUnwrap(store.keepRequest(first, epoch: 1))
+        XCTAssertNotNil(store.keepRequest(second, epoch: 1))
+        XCTAssertEqual(store.keptRequests(epoch: 1).map(\.payload), [first, second])
+        XCTAssertNil(store.keepRequest(first, id: firstID, epoch: 2), "a stale epoch keeps nothing")
+        store.keepRequest(first, id: firstID, epoch: 1)
+        XCTAssertEqual(store.keptRequests(epoch: 1).count, 2, "the same request is never kept twice")
+
+        // Sending the owner's draft, its failure, a remembered turn and a pending recovery all leave them alone.
+        let sendID = UUID()
+        XCTAssertTrue(store.beginPreAckSubmission(id: sendID, epoch: 1, task: Task<Void, Never> {}))
+        XCTAssertTrue(store.publishPendingSubmission(sessionID: "12", payload: draft, submissionID: sendID, epoch: 1))
+        store.clearPendingSubmission(epoch: 1)
+        let retryID = UUID()
+        XCTAssertTrue(store.beginPreAckSubmission(id: retryID, epoch: 1, task: Task<Void, Never> {}))
+        XCTAssertTrue(store.publishUndispatchedRetry(draft, submissionID: retryID, epoch: 1))
+        store.clearUndispatchedRetry(epoch: 1)
+        store.remember(ActiveChatTurn(sessionId: "12", messageId: "turn-1"), epoch: 1)
+        store.clearRememberedTurn(epoch: 1)
+        XCTAssertEqual(store.keptRequests(epoch: 1).map(\.payload), [first, second])
+
+        // A model recreated on the same session (leaving Chat and coming back) activates the same epoch and finds them.
+        store.activate(epoch: 1)
+        XCTAssertEqual(store.keptRequests(epoch: 1).map(\.payload), [first, second])
+
+        // Retry or Dismiss takes one out exactly once, in order, so it is never sent twice and the other stays.
+        XCTAssertEqual(store.releaseKeptRequest(id: firstID, epoch: 1), first)
+        XCTAssertNil(store.releaseKeptRequest(id: firstID, epoch: 1))
+        XCTAssertEqual(store.keptRequests(epoch: 1).map(\.payload), [second])
+
+        // A new account session or sign-out drops them, and a stale model cannot keep or read any.
+        store.activate(epoch: 2)
+        XCTAssertEqual(store.keptRequests(epoch: 2), [])
+        XCTAssertNil(store.keepRequest(first, epoch: 1))
+        XCTAssertNotNil(store.keepRequest(first, epoch: 2))
+        store.invalidate()
+        XCTAssertEqual(store.keptRequests(epoch: 2), [])
+        XCTAssertNil(store.keepRequest(second, epoch: 2))
+    }
+
+    func testOnlyAFailedRequestThatTheComposerDoesNotHoldIsKeptWhenANewTurnStarts() {
+        typealias Policy = ChatSteeringContinuationPolicy
+        // A failed hand-off beside the owner's draft lives only in Retry: sending the draft must not cost it.
+        XCTAssertEqual(Policy.failedRequestFate(restoredIntoComposer: false), .keepApart)
+        // A failed request that went back into the composer is the owner's text again; the new turn replaces it.
+        XCTAssertEqual(Policy.failedRequestFate(restoredIntoComposer: true), .replaceWithNewTurn)
     }
 
     func testBothDelayedReplaysNeedTheSameTypedBusyConfirmationAndRetryOtherwiseWaitsForTheReplyToEnd() {

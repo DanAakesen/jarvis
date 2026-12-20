@@ -356,10 +356,61 @@ public struct ChatTurnObservationCoordinator: Equatable, Sendable {
     }
 }
 
+/// One request the owner has not sent and Retry still holds: words from Home or Search that arrived while a reply was
+/// running, or a failed request that only Retry carried when a newer turn started.
+public struct ChatKeptRequest<Payload>: Identifiable {
+    public let id: UUID
+    public let payload: Payload
+
+    public init(id: UUID = UUID(), payload: Payload) {
+        self.id = id
+        self.payload = payload
+    }
+}
+
+extension ChatKeptRequest: Equatable where Payload: Equatable {}
+extension ChatKeptRequest: Sendable where Payload: Sendable {}
+
+/// Requests kept apart from the composer, oldest first. Each is its own message: nothing is joined into the draft or
+/// into another request, a later submission never clears them, and only an explicit release (Retry, Dismiss) or the end
+/// of the account session removes one. Nothing here sends: sending is always the owner's Retry.
+public struct ChatKeptRequestList<Payload> {
+    public private(set) var requests: [ChatKeptRequest<Payload>] = []
+
+    public init() {}
+
+    public var first: ChatKeptRequest<Payload>? { requests.first }
+    public var isEmpty: Bool { requests.isEmpty }
+
+    /// Adds a request behind the ones already kept. A request that is already kept (same id) is not added twice.
+    @discardableResult
+    public mutating func keep(_ payload: Payload, id: UUID = UUID()) -> UUID {
+        if !requests.contains(where: { $0.id == id }) {
+            requests.append(ChatKeptRequest(id: id, payload: payload))
+        }
+        return id
+    }
+
+    /// Takes one request out, exactly once: a second release of the same id returns nil, so Retry cannot send it twice.
+    @discardableResult
+    public mutating func release(id: UUID) -> Payload? {
+        guard let index = requests.firstIndex(where: { $0.id == id }) else { return nil }
+        return requests.remove(at: index).payload
+    }
+
+    public mutating func removeAll() {
+        requests.removeAll()
+    }
+}
+
+extension ChatKeptRequestList: Equatable where Payload: Equatable {}
+extension ChatKeptRequestList: Sendable where Payload: Sendable {}
+
 /// Pure epoch-scoped recovery ledger backing `ChatTurnRecoveryStore`.
 /// Synchronously isolates remembered turns, pre-ack handoff tracking, unconfirmed post-dispatch payloads, and
 /// definitely-undispatched retry payloads to the active `sessionEpoch` so model recreation or account switches
-/// never adopt stale data or accept late writes.
+/// never adopt stale data or accept late writes. Kept requests are independent of all of them: a new submission, a
+/// remembered turn or a pending recovery never clears or joins them.
 public struct ChatTurnRecoveryLedger<PendingPayload> {
     public private(set) var activeEpoch: Int
     public private(set) var isInvalidated = false
@@ -369,6 +420,7 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
     public private(set) var undispatchedRetry: PendingPayload?
     public private(set) var undispatchedRetrySubmissionID: UUID?
     public private(set) var preAckSubmissionID: UUID?
+    public private(set) var keptRequests = ChatKeptRequestList<PendingPayload>()
     /// Root messages of the turns this device started. Any other running turn belongs to another device, so a model
     /// recreated mid-turn still tells its own turn from one it only attached to.
     public private(set) var ownedTurnMessageIDs: [String] = []
@@ -400,6 +452,7 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         undispatchedRetry = nil
         undispatchedRetrySubmissionID = nil
         preAckSubmissionID = nil
+        keptRequests.removeAll()
         ownedTurnMessageIDs = []
     }
 
@@ -415,6 +468,7 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         undispatchedRetry = nil
         undispatchedRetrySubmissionID = nil
         preAckSubmissionID = nil
+        keptRequests.removeAll()
         ownedTurnMessageIDs = []
         return true
     }
@@ -428,6 +482,7 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         undispatchedRetry = nil
         undispatchedRetrySubmissionID = nil
         preAckSubmissionID = nil
+        keptRequests.removeAll()
         ownedTurnMessageIDs = []
     }
 
@@ -558,6 +613,19 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         guard isCurrent(epoch: epoch), preAckSubmissionID == id else { return false }
         preAckSubmissionID = nil
         return true
+    }
+
+    /// Keeps a request apart behind the ones already kept. Touches nothing else in the ledger.
+    @discardableResult
+    public mutating func keepRequest(_ payload: PendingPayload, id: UUID = UUID(), epoch: Int) -> UUID? {
+        guard isCurrent(epoch: epoch) else { return nil }
+        return keptRequests.keep(payload, id: id)
+    }
+
+    @discardableResult
+    public mutating func releaseKeptRequest(id: UUID, epoch: Int) -> PendingPayload? {
+        guard isCurrent(epoch: epoch) else { return nil }
+        return keptRequests.release(id: id)
     }
 }
 
@@ -706,6 +774,27 @@ public final class ChatTurnRecoveryStore<PendingPayload> {
 
     public func hasActivePreAckSubmission(epoch: Int) -> Bool {
         ledger.isCurrent(epoch: epoch) && ledger.hasPreAckSubmission
+    }
+
+    /// The requests kept apart from the composer, oldest first. They survive the Chat model being recreated.
+    public func keptRequests(epoch: Int) -> [ChatKeptRequest<PendingPayload>] {
+        guard ledger.isCurrent(epoch: epoch) else { return [] }
+        return ledger.keptRequests.requests
+    }
+
+    @discardableResult
+    public func keepRequest(_ payload: PendingPayload, id: UUID = UUID(), epoch: Int) -> UUID? {
+        guard let kept = ledger.keepRequest(payload, id: id, epoch: epoch) else { return nil }
+        notifyObservers()
+        return kept
+    }
+
+    /// Takes one kept request out, exactly once, for Retry or Dismiss.
+    @discardableResult
+    public func releaseKeptRequest(id: UUID, epoch: Int) -> PendingPayload? {
+        guard let payload = ledger.releaseKeptRequest(id: id, epoch: epoch) else { return nil }
+        notifyObservers()
+        return payload
     }
 
     public func observeStateChanges(_ handler: @escaping @MainActor () -> Void) -> ChatTurnRecoveryObserverToken {
@@ -1117,7 +1206,8 @@ public enum ChatSteeringContinuationPolicy {
     }
 
     /// Where text that Home or Search hands to Chat goes. An unsent draft and its attachments belong to the owner
-    /// and are never overwritten, and a draft is never sent along with words it did not contain.
+    /// and are never overwritten, and a draft is never sent along with words it did not contain, nor are two hand-offs
+    /// ever joined into one message.
     public enum HandoffPlacement: Equatable, Sendable {
         /// The hand-off carried no words. Nothing changes and nothing is sent, least of all the draft already there.
         case nothingToPlace
@@ -1127,9 +1217,13 @@ public enum ChatSteeringContinuationPolicy {
         /// The composer holds an unrelated draft or attachments and no reply runs: the words are sent as a message of
         /// their own and the draft and its attachments stay exactly as they were.
         case sendApart
-        /// Nothing is sent. The composer becomes this text, the draft first and the handed words after it, so both
-        /// are visible and only an explicit Send or Steer sends them. Used while a reply runs and for a plus action
-        /// that opens Chat to compose.
+        /// A reply runs. Nothing is sent and the composer, its attachments and the saved draft are not touched: the
+        /// words are kept as a request of their own, one per hand-off, and the owner's Retry sends exactly that request
+        /// once the reply has ended. Send and Steer of the owner's own draft never include it.
+        case keepApart
+        /// Nothing is sent. A plus action opened Chat to compose, so its words are the start of the message being
+        /// composed: the composer becomes this text, the draft first and the handed words after it, visible, and only
+        /// an explicit Send sends them.
         case holdInComposer(String)
     }
 
@@ -1142,12 +1236,25 @@ public enum ChatSteeringContinuationPolicy {
     ) -> HandoffPlacement {
         let words = incoming.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !words.isEmpty else { return .nothingToPlace }
-        guard sendsAtOnce, !replyRunning else {
-            return .holdInComposer(VoiceTypedHandoff.merge(incoming, into: composerText))
-        }
+        guard sendsAtOnce else { return .holdInComposer(VoiceTypedHandoff.merge(incoming, into: composerText)) }
+        guard !replyRunning else { return .keepApart }
         guard !hasPendingAttachments else { return .sendApart }
         let draft = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         return draft.isEmpty || draft == words ? .sendAtOnce : .sendApart
+    }
+
+    /// What starting a new turn does with a failed request that only Retry still carries.
+    public enum FailedRequestFate: Equatable, Sendable {
+        /// Its words are not in the composer, so nobody else holds them: it is kept apart, still its own request, and
+        /// Retry offers it again after the new turn. Sending the owner's draft never costs a failed hand-off.
+        case keepApart
+        /// Its words went back into the composer, where the owner holds and may have edited them: the new turn is
+        /// that text, so the failed copy is replaced and cannot be sent a second time.
+        case replaceWithNewTurn
+    }
+
+    public static func failedRequestFate(restoredIntoComposer: Bool) -> FailedRequestFate {
+        restoredIntoComposer ? .replaceWithNewTurn : .keepApart
     }
 
     /// Only an explicit follow-up posts to the steering endpoint, and only into the turn the owner was looking at.
