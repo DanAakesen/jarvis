@@ -59,7 +59,25 @@ export type PiEvent =
   | { readonly kind: 'round_calls'; readonly native: number }
   /** One response of the turn completed, with its own usage; `done` carries the sum, so only a failed turn needs these. */
   | { readonly kind: 'round_done'; readonly usage: PiUsage }
-  | { readonly kind: 'done'; readonly usage: PiUsage; readonly responseId: string | null; readonly rounds?: number; readonly answered?: number };
+  | { readonly kind: 'done'; readonly usage: PiUsage; readonly responseId: string | null; readonly rounds?: number; readonly answered?: number; readonly final?: PiFinal };
+
+/**
+ * What the last response of a turn held, as counts and fixed words, never its text: the provider's status and stop reason, how
+ * many items, messages, text parts and refusals the completed output had, which message phases and event types it showed, and
+ * which events gave the reply its text. It is what separates a stream with no text from a stream whose text a parser missed.
+ */
+export interface PiFinal {
+  readonly status: string | null;
+  readonly reason: string | null;
+  readonly outputItems: number | null;
+  readonly messages: number | null;
+  readonly textParts: number | null;
+  readonly refusals: number | null;
+  readonly messagePhases: readonly string[];
+  readonly textFrom: readonly string[];
+  readonly events: readonly string[];
+}
+type PiTextSource = 'stream' | 'text_done' | 'part_done' | 'item_done' | 'final_output';
 
 export interface PiWarmResult {
   readonly state: 'warm' | 'cold';
@@ -419,6 +437,13 @@ const plainId = (value: unknown): string | undefined => typeof value === 'string
 /** An output or content index from an event: a non-negative integer, else nothing. */
 const indexOf = (value: unknown): number | undefined => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 
+/** The `output_text` parts of a message item, by content index. Refusals, reasoning summaries and anything else are not reply text. */
+const textParts = (item: Record<string, unknown>): Array<readonly [number, string]> =>
+  Array.isArray(item.content)
+    ? item.content.flatMap((content: unknown, part): Array<readonly [number, string]> =>
+      isObject(content) && content.type === 'output_text' && typeof content.text === 'string' ? [[part, content.text]] : [])
+    : [];
+
 /** The id a call is resolved by: a function call's `call_id`, an approval request's `id`. */
 const callKey = (item: Record<string, unknown>): string | undefined => {
   const id = plainId(item.type === 'function_call' ? item.call_id : item.id);
@@ -575,6 +600,12 @@ interface StreamPhase {
   eventTypes: string[];
   itemTypes: string[];
   unknownItemTypes: Set<string>;
+  /** What the response showed of its final text; copied onto the `done` event as `PiFinal`. */
+  final: {
+    status: string | null; reason: string | null;
+    outputItems: number | null; messages: number | null; textParts: number | null; refusals: number | null;
+    messagePhases: string[]; textFrom: PiTextSource[];
+  };
 }
 
 interface ResponseTurn {
@@ -691,6 +722,18 @@ async function readDiagnosticBody(response: Response, signal: AbortSignal): Prom
 
 function remember(list: string[], value: string | undefined): void {
   if (value !== undefined && list.length < harnessListLimit && !list.includes(value)) list.push(value);
+}
+
+/** The `pi.turn` fields for the last response's shape: only what was there, as counts and fixed words. */
+function finalFields(final: PiFinal | undefined): Record<string, unknown> {
+  if (!final) return {};
+  const present = (key: string, value: string | number | null) => value === null ? {} : { [key]: value };
+  return {
+    ...present('finalStatus', final.status), ...present('finalReason', final.reason),
+    ...present('finalOutputItems', final.outputItems), ...present('finalMessages', final.messages),
+    ...present('finalTextParts', final.textParts), ...present('finalRefusals', final.refusals),
+    finalMessagePhases: final.messagePhases, finalTextFrom: final.textFrom, finalEvents: final.events,
+  };
 }
 
 /** The harness's own code and HTTP status for a failed item, when it sent short plain ones; never its message. */
@@ -968,10 +1011,12 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     // What done events that name no item gave. The completed output repeats it, so it is matched first, ahead of the deltas not yet matched.
     let unnamedDone = '';
     // What of a part's authoritative text the reply does not hold yet. Nothing when the two disagree: the reply is never corrupted.
-    const unstreamed = (slot: OutputSlot | undefined, part: number, text: string): string => {
+    // `again` is for an event that may only repeat a done event already read (a closed part, a closed item): without a name, that text is already in `unnamedDone`.
+    const unstreamed = (slot: OutputSlot | undefined, part: number, text: string, again = false): string => {
       if (!reconciling || text.length === 0) return '';
       let streamed = slot?.text.get(part);
       if (streamed === undefined) {
+        if (again && !slot && unnamedDone.endsWith(text)) return '';
         if (text.startsWith(unplaced)) { streamed = unplaced; unplaced = ''; }
         else if (unplaced.startsWith(text)) { streamed = text; unplaced = unplaced.slice(text.length); }
         else return '';
@@ -979,6 +1024,13 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       if (!text.startsWith(streamed)) return '';
       if (slot) slot.text.set(part, text); else unnamedDone += text;
       return text.slice(streamed.length);
+    };
+    // Text the reply did not hold, read from the given event, goes out as a delta at the point of the stream where it arrived.
+    const gained = (source: PiTextSource, missing: string): PiEvent[] => {
+      if (missing.length === 0) return [];
+      phase.sawText = true;
+      remember(phase.final.textFrom, source);
+      return [{ kind: 'delta', text: missing }];
     };
     // Output that began after the calls seen so far. Closing an item that opened before a call is not output that follows it.
     const laterOutput = (slot?: OutputSlot) => {
@@ -1035,21 +1087,26 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
           }
           remember(phase.eventTypes, harnessLabel(type));
           if (!isQuietEvent(type, payload)) phase.sawOutput = true;
+          // The text a closing event carries: a finished text part, or a finished content part of that kind.
+          const closedText = type === 'response.output_text.done' ? payload.text
+            : type === 'response.content_part.done' && isObject(payload.part) && payload.part.type === 'output_text' ? payload.part.text : undefined;
           if (type === 'response.created' && isObject(payload.response) && typeof payload.response.id === 'string') {
             phase.responseId = payload.response.id;
           } else if (type === 'response.output_text.delta' && typeof payload.delta === 'string' && payload.delta.length > 0) {
             phase.sawText = true;
+            remember(phase.final.textFrom, 'stream');
             laterOutput();
             const slot = slotFor(payload.item_id, payload.output_index);
             if (slot) { const part = indexOf(payload.content_index) ?? 0; slot.text.set(part, (slot.text.get(part) ?? '') + payload.delta); }
             else if (reconciling) unplaced += payload.delta;
             yield { kind: 'delta', text: payload.delta };
-          } else if (type === 'response.output_text.done' && typeof payload.text === 'string') {
+          } else if (typeof closedText === 'string') {
+            const closedPart = type === 'response.content_part.done';
             const slot = slotFor(payload.item_id, payload.output_index);
-            const missing = unstreamed(slot, indexOf(payload.content_index) ?? 0, payload.text);
+            const missing = unstreamed(slot, indexOf(payload.content_index) ?? 0, closedText, closedPart);
             // A done event that names no item is output after a call only when it brings text: closing what streamed before the call is not.
             if (slot || missing.length > 0) laterOutput(slot);
-            if (missing.length > 0) { phase.sawText = true; yield { kind: 'delta', text: missing }; }
+            yield* gained(closedPart ? 'part_done' : 'text_done', missing);
           } else if (type === 'response.output_item.added' && isObject(payload.item)) {
             const itemType = payload.item.type;
             remember(phase.itemTypes, harnessLabel(itemType));
@@ -1104,7 +1161,13 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
               };
             } else {
               noteResult(calls, item);
-              laterOutput(slotFor(item.id, payload.output_index));
+              const slot = slotFor(item.id, payload.output_index);
+              laterOutput(slot);
+              // A closed message carries its text: it is the only place that has it when the response streamed no text events for it.
+              if (item.type === 'message') {
+                remember(phase.final.messagePhases, harnessLabel(item.phase));
+                for (const [part, text] of textParts(item)) yield* gained('item_done', unstreamed(slot, part, text, true));
+              }
             }
           } else if (type === 'response.mcp_list_tools.failed') {
             yield { kind: 'tools_listed', server: '', tools: 0, failed: true };
@@ -1121,17 +1184,26 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
               unnamedDone = '';
               applyFinalOutput(calls, payload.response.output);
               if (payload.response.output.some(entry => isObject(entry) && typeof entry.type === 'string' && !callItemTypes.has(entry.type))) overflowFollowed = overflowSeen;
+              let messages = 0;
+              let textPartsSeen = 0;
+              let refusals = 0;
               for (const [position, entry] of payload.response.output.entries()) {
                 if (isObject(entry) && entry.type === 'mcp_call') noteMcp(entry, entry.status === 'completed' || entry.output != null);
-                if (!isObject(entry) || entry.type !== 'message' || !Array.isArray(entry.content)) continue;
+                if (!isObject(entry) || entry.type !== 'message') continue;
+                messages += 1;
+                remember(phase.final.messagePhases, harnessLabel(entry.phase));
+                if (!Array.isArray(entry.content)) continue;
+                refusals += entry.content.filter(content => isObject(content) && content.type === 'refusal').length;
                 const slot = slotFor(entry.id, position);
-                for (const [part, content] of entry.content.entries()) {
-                  if (!isObject(content) || content.type !== 'output_text' || typeof content.text !== 'string') continue;
-                  const missing = unstreamed(slot, part, content.text);
-                  if (missing.length > 0) { phase.sawText = true; yield { kind: 'delta', text: missing }; }
+                for (const [part, text] of textParts(entry)) {
+                  if (text.length > 0) textPartsSeen += 1;
+                  yield* gained('final_output', unstreamed(slot, part, text));
                 }
               }
+              Object.assign(phase.final, { outputItems: payload.response.output.length, messages, textParts: textPartsSeen, refusals });
             }
+            phase.final.status = harnessLabel(payload.response.status) ?? null;
+            phase.final.reason = isObject(payload.response.incomplete_details) ? harnessLabel(payload.response.incomplete_details.reason) ?? null : null;
             break;
           } else if (type === 'response.failed' || type === 'response.incomplete' || type === 'error') {
             const { code, error, output } = streamError(payload, type);
@@ -1222,6 +1294,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         trace, requestId: turn?.requestId, round, attempt, startedAt: performance.now(), firstEventMs: null, sawText: false, sawTool: false, sawOutput: false,
         responseId: null, requestSent: false, rejected: false, sendsApproval, unverifiedWork: false, sawHarnessCall: false,
         pendingDoorCalls: new Set(), failure: null, failureFields: {}, eventTypes: [], itemTypes: [], unknownItemTypes: new Set(),
+        final: { status: null, reason: null, outputItems: null, messages: null, textParts: null, refusals: null, messagePhases: [], textFrom: [] },
       };
       if (turn) turn.phase = phase;
       try {
@@ -1302,7 +1375,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       if (native > 0) yield { kind: 'round_calls', native };
       if (owned.length === 0 && !overflow) {
         // A turn without client-owned calls looks exactly as it did before: one `done`, no round events.
-        yield { kind: 'done', usage: { ...total }, responseId: phase.responseId, ...(round > 1 ? { rounds: round, answered } : {}) };
+        yield { kind: 'done', usage: { ...total }, responseId: phase.responseId, final: { ...phase.final, events: [...phase.eventTypes] }, ...(round > 1 ? { rounds: round, answered } : {}) };
         return;
       }
       if (turn?.trace) turn.trace.stage = 'client_calls';
@@ -1641,6 +1714,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const spend = createSpendTracker();
     let clientItems = 0;
     let nativeCalls = 0;
+    let finalShape: PiFinal | undefined;
     let memoryRecall: { count: number; status: string } | undefined;
     let contextAttachmentEvaluated = false;
     let contextAttached = false;
@@ -1801,6 +1875,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
           usage = event.usage;
           rounds = event.rounds ?? rounds;
           clientItems = event.answered ?? clientItems;
+          finalShape = event.final;
         }
       }
       // A completed HTTP response can contain just a tool call and its progress note. Its
@@ -1897,6 +1972,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         ...(costVerified ? { costDkk: billedCostDkk, costStatus: 'verified' } : { costStatus: 'unverified' }),
         activationId: grant?.activation?.id ?? null,
         rounds, clientItems, nativeCalls,
+        ...finalFields(finalShape),
         ...(failure ? { failureKind: failure.kind, ...(failure.detail ? { failureDetail: failure.detail } : {}) } : {}),
         ...(contextAttachmentEvaluated ? { contextAttached, contextResent, ...(conversationPrefix ? { sessionPrefix: conversationPrefix } : {}) } : {}),
         ...(memoryRecall ? { memoryRecall } : {}),
