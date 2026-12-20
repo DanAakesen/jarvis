@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
+  isChatBlock,
   isNowSseEvent,
   isWorkspaceCalendarAvailability,
   isWorkspaceCommand,
@@ -220,6 +222,33 @@ test('a live html-app window frame carries a delivery identity only for create o
     { command: { commandId: 'step', operation: 'voice-window', action: 'next' }, expiresAt, delivery },
   ];
   for (const data of invalid) assert.equal(isNowSseEvent(frame(data)), false, `expected invalid frame: ${JSON.stringify(data)}`);
+});
+
+test('the shared html delivery fixture is accepted by the contract and joins each live frame to its saved block', () => {
+  const fixture = JSON.parse(readFileSync(new URL('./html-delivery.fixtures.json', import.meta.url), 'utf8'));
+  assert.equal(isNowSseEvent({ event: 'workspace-ready', data: fixture.ready.legacy }), true);
+  assert.equal(isNowSseEvent({ event: 'workspace-ready', data: fixture.ready.negotiated }), true);
+  const ids = new Set();
+  const rows = new Set();
+  for (const { name, deliveryId, rowKey, artifactVersion, negotiatedFrame, legacyFrame, historyBlock } of fixture.deliveries) {
+    assert.equal(isNowSseEvent({ event: 'workspace-command', data: negotiatedFrame }), true, name);
+    assert.equal(isNowSseEvent({ event: 'workspace-command', data: legacyFrame }), true, name);
+    assert.deepEqual(Object.keys(legacyFrame).sort(), ['command', 'expiresAt'], name);
+    assert.deepEqual(negotiatedFrame.command, legacyFrame.command, name);
+    assert.deepEqual(negotiatedFrame.delivery, { id: deliveryId, artifactVersion }, name);
+    assert.equal(isChatBlock(historyBlock), true, name);
+    assert.equal(historyBlock.id, negotiatedFrame.delivery.id, name);
+    assert.equal(historyBlock.artifactVersion, artifactVersion, name);
+    assert.equal(historyBlock.data.view.data.artifactId, negotiatedFrame.command.view.data.artifactId, name);
+    ids.add(deliveryId);
+    rows.add(rowKey);
+  }
+  // Four deliveries, four identities and four rows, including a later turn at the same version and a reused window.
+  assert.equal(ids.size, fixture.deliveries.length);
+  assert.equal(rows.size, fixture.deliveries.length);
+  // An older saved row has no version and no identity of its own: it stays a valid block that a client opens as it always did.
+  assert.equal(isChatBlock(fixture.legacyHistoryBlock), true);
+  assert.equal('artifactVersion' in fixture.legacyHistoryBlock, false);
 });
 
 test('v1 controlContext rejects version, extended actions, checked and showData', () => {

@@ -980,7 +980,7 @@ export class WorkspaceCommandBroker {
     const delivery: HtmlDelivery | undefined = voiceTurn && options?.archiveInVoiceHistory !== false &&
       options?.artifactVersion !== undefined && (command.operation === 'create' || command.operation === 'update') &&
       isHtmlAppView(command.view)
-      ? { id: htmlDeliveryId(voiceTurn.app.ownerObjectId, voiceTurn.turnId, command.viewId, options.artifactVersion), artifactVersion: options.artifactVersion }
+      ? { id: htmlDeliveryId(voiceTurn.app.ownerObjectId, voiceTurn.turnId, command.viewId, command.view.data.artifactId, options.artifactVersion), artifactVersion: options.artifactVersion }
       : undefined;
     const frame = JSON.stringify({ command, expiresAt, ...(delivery ? { delivery } : {}) });
     if (Buffer.byteLength(frame) > 300 * 1024) {

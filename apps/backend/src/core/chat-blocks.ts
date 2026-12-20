@@ -15,7 +15,7 @@ import {
   type WorkspaceCommand,
 } from '@jarvis/contracts';
 import { appleMapsGuidance, generatedViewValidationOptions, proseViewGuidance } from './generated-view-validation.js';
-import { htmlDeliveryId, voiceWindowSourceItemId } from './html-delivery.js';
+import { htmlDeliveryId, isHtmlAppView, voiceWindowSourceItemId } from './html-delivery.js';
 import { markTurnVisual, nativeResultTurn, visualAnswerRule } from './native-results.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
 
@@ -169,10 +169,11 @@ export async function archiveVoiceWindow(
   const title = view.title.trim().slice(0, 200) || 'Voice window';
   const sourceItemId = voiceWindowSourceItemId(turnId, viewId, view, artifactVersion);
   const data = savedWindowData(viewId, view);
-  const pinned = artifactVersion !== undefined && 'view' in data && data.view.renderer === 'html-app';
+  const savedView = 'view' in data ? data.view : undefined;
+  const pinned = artifactVersion !== undefined && savedView !== undefined && isHtmlAppView(savedView);
   const block: ChatBlock = {
     version: 1, type: 'voice-window',
-    id: pinned ? htmlDeliveryId(app.ownerObjectId, turnId, viewId, artifactVersion) : randomUUID(),
+    id: pinned ? htmlDeliveryId(app.ownerObjectId, turnId, viewId, savedView.data.artifactId, artifactVersion) : randomUUID(),
     title, summary: title,
     source: { label: 'Voice', issuedAt: new Date().toISOString() }, data,
     ...(pinned ? { artifactVersion } : {}),
