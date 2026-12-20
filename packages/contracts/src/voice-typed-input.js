@@ -8,11 +8,15 @@ export const voiceInputTextReadySchema = z.strictObject({
   type: z.literal('jarvis.voice.input_text.ready'),
   maxChars: z.literal(voiceInputTextMaxChars),
   interruptResponse: z.boolean().optional(),
+  // The relay reads `microphoneSuspended` on a typed frame; a client sends it only after this is advertised.
+  acceptsMicrophoneSuspended: z.boolean().optional(),
 });
 export const voiceInputTextSchema = z.strictObject({
   type: z.literal('jarvis.voice.input_text'),
   clientMessageId: z.uuid(),
   text: z.string().max(voiceInputTextMaxChars).refine(value => value.trim().length > 0),
+  // Capture is paused right now (Maps speech, a system interruption), not muted; waives the live-speech busy for this Send only.
+  microphoneSuspended: z.boolean().optional(),
   windowsOrigin: z.looseObject({}).optional(),
   windowsTabGrant: z.string().optional(),
   mailSelection: mailSelectionSchema.optional(),

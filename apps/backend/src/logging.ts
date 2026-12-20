@@ -1435,8 +1435,11 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       const value = input[key];
       if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= 100) fields[key] = value;
     }
-    // Speech left open that no audio was arriving for when the draft was accepted.
-    if (input.releasedStalledSpeech === true) fields.releasedStalledSpeech = true;
+    // Speech left open that no audio was arriving for when the draft was accepted, and speech still streaming that the
+    // client said its own capture had paused (a Maps readout, a system interruption).
+    for (const key of ['releasedStalledSpeech', 'releasedSuspendedSpeech']) {
+      if (input[key] === true) fields[key] = true;
+    }
   }
   if (input.msg === 'voice.playback_interrupted' || input.msg === 'voice.playback_receipt') {
     // Estimated audio durations and whether the device played anything: never audio, ids or words.

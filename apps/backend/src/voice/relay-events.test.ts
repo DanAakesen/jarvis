@@ -3134,11 +3134,11 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
   it('Windows and iPhone Voice advertise and accept typed input; other scopes keep the unsupported-event close', async () => {
     const windows = await startRelay(storeFor('740'), { async *stream() { yield 'unused'; } }, undefined, { headers: windowsHeaders });
     expect(windows.received.filter(e => e.type === 'jarvis.voice.input_text.ready')).toEqual([
-      { type: 'jarvis.voice.input_text.ready', maxChars: 4000, interruptResponse: true },
+      { type: 'jarvis.voice.input_text.ready', maxChars: 4000, interruptResponse: true, acceptsMicrophoneSuspended: true },
     ]);
     const iphone = await startRelay(storeFor('741'), { async *stream() { yield 'unused'; } }, undefined, { headers: iphoneHeaders });
     expect(iphone.received.filter(e => e.type === 'jarvis.voice.input_text.ready')).toEqual([
-      { type: 'jarvis.voice.input_text.ready', maxChars: 4000, interruptResponse: true },
+      { type: 'jarvis.voice.input_text.ready', maxChars: 4000, interruptResponse: true, acceptsMicrophoneSuspended: true },
     ]);
     const shared = await startRelay(storeFor('741'), { async *stream() { yield 'unused'; } });
     expect(shared.received.some(e => e.type === 'jarvis.voice.input_text.ready')).toBe(false);
@@ -4936,6 +4936,149 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Real words' });
       await asked(relay, 'stuck');
       expect(piInputs.map(input => input.text)).toEqual(['Real words']);
+    });
+
+    const sendWith = async (relay: Relay, text: string, fields: Record<string, unknown>) => {
+      const before = receipts(relay).length;
+      relay.browser.send(JSON.stringify({ type: 'jarvis.voice.input_text', clientMessageId: inputTextId(), text, ...fields }));
+      await until(() => receipts(relay).length > before, 'typed receipt');
+      return receipts(relay).at(-1);
+    };
+    const suspended = { microphoneSuspended: true };
+    const upstreamCancels = (relay: Relay) => relay.upstreamEvents.filter(e => e.type === 'response.cancel');
+
+    it('takes typed text at once while the client says its capture is paused, for that Send only, and still answers speech that commits after it', async () => {
+      const logs: string[] = [];
+      const piInputs: ConversationAgentInput[] = [];
+      const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+      const relay = await start('paused', { logs, writes, pi: { async *stream(input) { piInputs.push(input); yield 'Done.'; } } });
+      micOn(relay);
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_maps' });
+      await settle(liveSockets);
+      await streamFor(relay, 2_000);
+      // A frame still in flight when the pause began is already ahead of the Send on the socket, so it proves nothing later.
+      audioFrame(relay);
+      await settle(liveSockets);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+      expect(await sendWith(relay, 'Count to 10', { microphoneSuspended: false })).toMatchObject({ status: 'rejected', reason: 'busy' });
+      expect(typedItems(relay)).toEqual([]);
+
+      // The Send is on the socket right behind a frame, so the mic still counts as streaming when it is read.
+      audioFrame(relay);
+      expect(await sendWith(relay, 'Count to 10', suspended)).toMatchObject({ status: 'accepted' });
+      expect(typedItems(relay)).toHaveLength(1);
+      expect(responseCreates(relay)).toHaveLength(1);
+      expect(upstreamCancels(relay)).toEqual([]);
+      expect(busyReasons(logs)).toEqual(['mic_input', 'mic_input']);
+      expect(logs.join('')).toContain('"releasedSuspendedSpeech":true');
+      expect(logs.join('')).not.toContain('Count to 10');
+      speakReply(relay, 'resp_typed', 'One, two, three.');
+      await until(() => writes.some(w => w.role === 'jarvis' && w.text === 'One, two, three.'), 'typed reply saved');
+      expect(piInputs).toEqual([]);
+
+      // Capture resumes with the same speech still open: the claim made for the first Send does not carry to the next.
+      audioFrame(relay);
+      await settle(liveSockets);
+      expect(await send(relay, 'Again')).toMatchObject({ status: 'rejected', reason: 'busy' });
+      expect(typedItems(relay)).toHaveLength(1);
+
+      // That speech finally commits: it is heard and answered, after the typed turn.
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_stopped', item_id: 'item_maps' });
+      await relay.commitTurn('item_maps');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Real words' });
+      await asked(relay, 'maps');
+      expect(piInputs.map(input => input.text)).toEqual(['Real words']);
+    });
+
+    it('does not release speech the client has not said is paused, and ignores a claim that is malformed, unknown or replayed', async () => {
+      const logs: string[] = [];
+      const relay = await start('claim_edges', { logs });
+      micOn(relay);
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_live' });
+      await settle(liveSockets);
+      audioFrame(relay);
+      await settle(liveSockets);
+      for (const fields of [{ microphoneSuspended: 'yes' }, { microphoneSuspended: 1 }, { microphoneSuspended: null }, { ...suspended, paused: true }]) {
+        expect(await sendWith(relay, 'Count to 10', fields)).toMatchObject({ status: 'rejected', reason: 'invalid' });
+      }
+      expect(typedItems(relay)).toEqual([]);
+
+      const id = inputTextId();
+      const first = await sendWith(relay, 'Count to 10', { ...suspended, clientMessageId: id });
+      expect(first).toMatchObject({ status: 'accepted' });
+      // A replay of the accepted id makes no second turn, with or without the claim.
+      expect(await sendWith(relay, 'Count to 10', { clientMessageId: id })).toEqual(first);
+      expect(await sendWith(relay, 'Count to 10', { ...suspended, clientMessageId: id })).toEqual(first);
+      expect(typedItems(relay)).toHaveLength(1);
+      expect(responseCreates(relay)).toHaveLength(1);
+      expect(busyReasons(logs)).toEqual([]);
+    });
+
+    it('keeps a committed spoken turn owed its reply out of reach of the claim, until the provider has been quiet for a whole reply wait', async () => {
+      const logs: string[] = [];
+      const relay = await start('owed', { logs });
+      micOn(relay);
+      await speakTurn(relay, 'item_owed', 'Spoken words');
+      audioFrame(relay);
+      await settle(liveSockets);
+      expect(await sendWith(relay, 'Count to 10', suspended)).toMatchObject({ status: 'rejected', reason: 'busy' });
+      expect(typedItems(relay)).toEqual([]);
+      expect(upstreamCancels(relay)).toEqual([]);
+      expect(busyReasons(logs)).toEqual(['unanswered_turn']);
+      await idleFor(10_100);
+      expect(await sendWith(relay, 'Count to 10', suspended)).toMatchObject({ status: 'accepted' });
+      expect(logs.join('')).not.toContain('releasedSuspendedSpeech');
+    });
+
+    it.skipIf(interruptResponse)('never lets the claim cancel or replace a tool or PI run that is still working, and leaves it to finish', async () => {
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const piInputs: ConversationAgentInput[] = [];
+      const logs: string[] = [];
+      const relay = await start('paused_tool', {
+        logs,
+        pi: { async *stream(input) { piInputs.push(input); await gate; yield 'Done.'; } },
+      });
+      micOn(relay);
+      await speakTurn(relay, 'item_slow', 'Do something slow');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_slow' } });
+      relay.sendUpstream(completedToolResponse('call_slow', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_slow'));
+      await until(() => piInputs.length === 1, 'PI run started');
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_maps' });
+      await settle(liveSockets);
+      audioFrame(relay);
+      await settle(liveSockets);
+      expect(await sendWith(relay, 'Never mind', suspended)).toMatchObject({ status: 'rejected', reason: 'busy' });
+      expect(busyReasons(logs)).toEqual(['assistant_work']);
+      expect(typedItems(relay)).toEqual([]);
+      expect(upstreamCancels(relay)).toEqual([]);
+      release();
+      await settle(liveSockets);
+      expect(piInputs.map(input => input.text)).toEqual(['Do something slow']);
+      expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+    });
+
+    it('leaves a manual mute alone, and a reconnect carries no claim into the new call', async () => {
+      const relay = await start('paused_mute');
+      micOn(relay);
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_muted' });
+      await settle(liveSockets);
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.muted' }));
+      await settle(liveSockets);
+      expect(await sendWith(relay, 'Count to 10', suspended)).toMatchObject({ status: 'accepted' });
+      // The claim is not an unmute: the muted mic still may not stream.
+      const closed = new Promise<number>(resolve => relay.browser.once('close', code => resolve(code)));
+      audioFrame(relay);
+      expect(await closed).toBe(1008);
+
+      const again = await start('paused_reconnect');
+      micOn(again);
+      again.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_again' });
+      await settle(liveSockets);
+      audioFrame(again);
+      await settle(liveSockets);
+      expect(await send(again, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+      expect(await sendWith(again, 'Count to 10', suspended)).toMatchObject({ status: 'accepted' });
     });
 
     it('does not lose a long utterance: typed text waits for it, and its late commit and final are answered as usual', async () => {

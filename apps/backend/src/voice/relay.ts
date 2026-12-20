@@ -1445,9 +1445,11 @@ function registerVoiceRoute(
     const speechIsLive = (): boolean =>
       currentInput?.speechOpen === true && clock.now() - micStreamAt < MIC_STREAM_GAP_MS;
     // Why Dan's typed text must wait for his own speech, from lifecycle state alone: his speech is live, or a committed
-    // turn is still owed its reply.
-    const ownerInputBusyReason = (): 'mic_input' | 'unanswered_turn' | undefined =>
-      speechIsLive() ? 'mic_input' :
+    // turn is still owed its reply. A client that says its own capture is paused right now (Maps speech, a system
+    // interruption; not a mute) is streaming no more speech, so open speech does not hold that one Send. The claim is
+    // read per frame and kept nowhere, so it cannot go stale or outlive a reconnect.
+    const ownerInputBusyReason = (captureSuspended = false): 'mic_input' | 'unanswered_turn' | undefined =>
+      !captureSuspended && speechIsLive() ? 'mic_input' :
       unansweredInputQueue.some(group =>
         !group.boundToResponse && (group.typed === true || spokenTurnRelease(group) === undefined)) ? 'unanswered_turn' :
       undefined;
@@ -1967,9 +1969,11 @@ function registerVoiceRoute(
     // Typed owner text (Windows and iPhone scopes): one accepted turn per client message ID for this connection.
     const typedTurns = new Map<string, { hash: string; messageId?: string }>();
     const TYPED_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
-    const TYPED_EVENT_KEYS = new Set(['type', 'clientMessageId', 'text', 'windowsOrigin', 'windowsTabGrant', 'mailSelection']);
+    const TYPED_EVENT_KEYS = new Set([
+      'type', 'clientMessageId', 'text', 'windowsOrigin', 'windowsTabGrant', 'mailSelection', 'microphoneSuspended',
+    ]);
     // The iPhone has no Windows origin, tab grant or Mail selection to bind, so any of them is an invalid frame.
-    const IPHONE_TYPED_EVENT_KEYS = new Set(['type', 'clientMessageId', 'text']);
+    const IPHONE_TYPED_EVENT_KEYS = new Set(['type', 'clientMessageId', 'text', 'microphoneSuspended']);
     const typedInputAllowed = (voiceScope === 'windows' || voiceScope === 'iphone') && !optedIn;
     // True once an accepted typed turn carried the binding; the first audio then must not bind again.
     let typedBound = false;
@@ -2005,7 +2009,8 @@ function registerVoiceRoute(
       const allowedKeys = voiceScope === 'iphone' ? IPHONE_TYPED_EVENT_KEYS : TYPED_EVENT_KEYS;
       if (
         typeof rawText !== 'string' || rawText.length > voiceInputTextMaxChars || /\p{Surrogate}/u.test(rawText) ||
-        !rawText.trim() || !Object.keys(event).every(key => allowedKeys.has(key))
+        !rawText.trim() || !Object.keys(event).every(key => allowedKeys.has(key)) ||
+        (event.microphoneSuspended !== undefined && typeof event.microphoneSuspended !== 'boolean')
       ) {
         if (awaitingReceipt) {
           closeSession(1008, 'Invalid voice event');
@@ -2045,11 +2050,13 @@ function registerVoiceRoute(
       // lifecycle evidence (see ownerInputBusyReason) lets a turn go. In-flight assistant work is cancelled first only
       // when the owner allows interrupting; otherwise the draft is refused.
       const assistantWork = hasAssistantWorkAhead();
-      const busyReason = ownerInputBusyReason() ??
+      const captureSuspended = event.microphoneSuspended === true;
+      const busyReason = ownerInputBusyReason(captureSuspended) ??
         (assistantWork && !canInterruptActiveResponse() ? 'assistant_work' : undefined);
       if (busyReason) return receipt('busy', busyReason);
       // Speech still open past the busy gate is speech no audio is arriving for: the provider cannot hear it end.
       const stalledSpeech = currentInput?.speechOpen === true;
+      const suspendedSpeech = captureSuspended && speechIsLive();
       if (typedTurns.size >= MAX_TRANSCRIPTS_PER_SESSION) return receipt('unavailable');
       if (event.windowsTabGrant !== undefined && (
         receivedAudio || event.windowsOrigin === undefined || windowsOrigin !== undefined
@@ -2132,6 +2139,7 @@ function registerVoiceRoute(
         ...(released.no_speech > 0 ? { releasedNoSpeech: released.no_speech } : {}),
         ...(released.provider_quiet > 0 ? { releasedProviderQuiet: released.provider_quiet } : {}),
         ...(stalledSpeech ? { releasedStalledSpeech: true } : {}),
+        ...(suspendedSpeech ? { releasedSuspendedSpeech: true } : {}),
       }, 'voice.typed_input');
       persistOwnerGroup(group, 'typed_input').then((message) => {
         typedTurns.get(clientMessageId)!.messageId = message.id;
@@ -2780,6 +2788,7 @@ function registerVoiceRoute(
               type: 'jarvis.voice.input_text.ready',
               maxChars: voiceInputTextMaxChars,
               interruptResponse: canInterruptActiveResponse(),
+              acceptsMicrophoneSuspended: true,
             });
           }
           if (sessionId && statusAnnouncer) {
