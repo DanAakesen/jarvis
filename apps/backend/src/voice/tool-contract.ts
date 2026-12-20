@@ -10,11 +10,12 @@ import type { WindowsTurnOrigin } from '../core/windows-origin.js';
  * for every family. What comes back is the result to hand to the model, or "abandoned": the identity the request was issued under
  * (interruption, supersession, session end) is gone, so nothing may be handed off. A call that cannot run, whether its arguments
  * are malformed or the tool is not offered, is answered with a refusal under its own identity (`refuseVoiceToolCall`) and never
- * dispatched. The identity is the provider's call id plus the response id and the outer delegation id when it supplies them; each
- * result carries it back, and the adapter checks it against the call it is about to answer (`voiceToolIdentityMatches`). The
- * boundary only withholds a stale result; stopping work that is still running (PI, Windows control) is the adapter's, through the
- * handles it already owns. Wire formats, audio, response scheduling and the provider's own call framing stay in the adapter. This
- * file holds no runtime dependencies (only pure helpers) so any adapter can import it.
+ * dispatched. Only an actual structured function call enters here: a bare delegation, a transcript fragment or commentary names no
+ * call and is never a request. The identity is the provider's call id plus the response id and the outer delegation id when it
+ * supplies them; each result carries it back, and the adapter checks it against the call it is about to answer
+ * (`voiceToolIdentityMatches`). The boundary only withholds a stale result; stopping work that is still running (PI, Windows control)
+ * is the adapter's, through the handles it already owns. Wire formats, audio, response scheduling and the provider's own call
+ * framing stay in the adapter. This file holds no runtime dependencies (only pure helpers) so any adapter can import it.
  */
 
 export const VOICE_TOOL_ASK_JARVIS = 'ask_jarvis';
@@ -30,22 +31,26 @@ export function isVoiceServerToolName(name: string): name is VoiceServerToolName
 }
 
 /**
- * How a tool call is named. The call identity is the provider's and is what the result is handed back under. A response identity
- * and an outer delegation identity ride along when the provider supplies them (a Live-family model wraps its calls in a delegation);
- * neither replaces the call identity, and none is ever invented.
+ * How a tool call is named. Only an actual structured function call has an identity: the call identity is the provider's and is
+ * what the result is handed back under. A response identity and an outer delegation identity ride along when the provider supplies
+ * them (a Live-family model wraps a function call in a Responses delegation); neither replaces the call identity, and none is ever
+ * invented.
  *
  * How the providers' ids map onto it. GPT-Live ids are from Microsoft Learn, "Delegate work in GPT-Live" (2026-12-16); no Live
  * adapter exists yet, and Realtime is unchanged.
  * - Realtime (today): `callId` and `responseId` of the function call, no `delegationId`. The result is a `function_call_output`
  *   under `callId`.
- * - GPT-Live Responses delegation: `delegationId` is the outer `delegation_id` of the `response.event` envelope, `callId` the nested
- *   function call's `call_id`, `responseId` the delegation's `response_id`. The result is a `response.item.create`
- *   `function_call_output` under `callId`; spoken or quiet commentary is addressed under `delegationId`.
- * - GPT-Live client delegation: no function call exists. `delegationId` is `session.delegation.created`'s `delegation.id`, which
- *   is also the only id the provider gave, so the required `callId` holds that same id. `session.commentary.append` and
- *   `session.thinking.append` carry it as `delegation_id`.
- * A function result is always addressed by `callId` and commentary by `delegationId` (`PiVoiceTurn.delegationId`; a Realtime call has
- * no outer delegation, so its commentary stays addressed by its call id as before). One never stands in for the other.
+ * - GPT-Live Responses delegation: each nested function call is one request. `delegationId` is the outer `delegation_id` of the
+ *   `response.event` envelope, `callId` the nested function call's `call_id`, `responseId` the delegation's `response_id`. The
+ *   result is a `response.item.create` `function_call_output` under `callId`. One delegation may hold several calls that share a
+ *   `delegationId`, or none.
+ * - GPT-Live client delegation: not a tool call, and outside this type. A delegation may involve no tool or several, and
+ *   `session.delegation.created` names none, so it has no `callId` to take from the delegation id: it is never a request, never
+ *   dispatched and never answered with a `function_call_output`. Its commentary and thinking go straight from the adapter to
+ *   `session.commentary.append` and `session.thinking.append` under its own `delegation_id`, and never through the executor.
+ * A function result is addressed by `callId` and commentary by the outer delegation id; neither stands in for the other.
+ * `PiVoiceTurn.delegationId` is `delegationId ?? callId`: the `callId` fallback is Realtime's own call correlation (it has no outer
+ * delegation, and its PI commentary is never spoken), so a Live adapter must always supply `delegationId` for a call inside one.
  */
 export interface VoiceToolIdentity {
   readonly callId: string;

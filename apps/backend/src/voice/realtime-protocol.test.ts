@@ -534,13 +534,15 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
     },
   });
 
+  const clientDelegationCreated = {
+    type: 'session.delegation.created',
+    event_id: 'event_delegation',
+    offset_ms: 1000,
+    delegation: { id: 'item_delegation_123', type: 'delegation', target: 'client' },
+  };
+
   it.each([
-    ['client delegation.created', {
-      type: 'session.delegation.created',
-      event_id: 'event_delegation',
-      offset_ms: 1000,
-      delegation: { id: 'item_delegation_123', type: 'delegation', target: 'client' },
-    }],
+    ['client delegation.created', clientDelegationCreated],
     ['responses delegation.created', {
       type: 'session.delegation.created',
       event_id: 'event_delegation',
@@ -559,6 +561,19 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
   ])('never takes an action from the GPT-Live %s', (_label, event) => {
     expect(extractCompletedResponseFunctionCalls(event).calls).toEqual([]);
     expect(completedFunctionCallEntry(event)).toBeUndefined();
+  });
+
+  it('reads a bare client delegation as no call under any id it carries, so it can never dispatch or be answered with a function_call_output', () => {
+    const { delegation } = clientDelegationCreated;
+    expect(completedFunctionCallEntry(delegation, 'resp_123')).toBeUndefined();
+    // Even a delegation item that is given its own id as a call id is not a function call.
+    expect(completedFunctionCallEntry({ ...delegation, status: 'completed', call_id: delegation.id, name: VOICE_TOOL_ASK_JARVIS })).toBeUndefined();
+    expect(extractCompletedResponseFunctionCalls({
+      type: 'response.done',
+      response: { id: 'resp_123', status: 'completed', output: [delegation] },
+    }).calls).toEqual([]);
+    expect(extractCompletedFunctionCalls(clientDelegationCreated)).toEqual([]);
+    expect(extractCompletedFunctionCalls({ type: 'response.output_item.done', item: delegation })).toEqual([]);
   });
 
   it('reads the unwrapped GPT-Live function_call of every Jarvis tool through the production parser, with no field for the outer delegation id', () => {

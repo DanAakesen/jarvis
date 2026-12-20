@@ -25,7 +25,8 @@ export interface PiVoiceTurn {
   readonly sessionId: string;
   /**
    * The id spoken commentary is addressed under: the outer GPT-Live delegation id when the Voice model supplied one, otherwise
-   * the Realtime function call id (which has no outer delegation). It is not the id a tool result is submitted under.
+   * the Realtime function call id (Realtime has no outer delegation and never speaks it). It is not the id a tool result is
+   * submitted under, and a call id is never a Live `delegation_id`.
    */
   readonly delegationId?: string;
   readonly proactiveContext?: string | undefined;
