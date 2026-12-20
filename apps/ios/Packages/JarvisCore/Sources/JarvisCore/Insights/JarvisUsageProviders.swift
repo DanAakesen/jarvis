@@ -326,17 +326,10 @@ public enum JarvisUsageReadPolicy {
 
 // MARK: GitHub
 
+/// What the server sends for GitHub. Only net and activity figures are decoded: the server's gross Actions compute
+/// (`actionsCompute`), its included amounts (`included`) and `includedNote` are still sent for older and Windows
+/// clients, and this client ignores them so a list price or an allowance can never reach a screen.
 public struct JarvisGitHubUsage: Decodable, Equatable, Sendable {
-    /// What a limit counts against. Nil when the amount is not known; the page then shows "used" without "of".
-    public struct Included: Decodable, Equatable, Sendable {
-        public let amount: Double
-        public let source: String
-        public let plan: String?
-        public let checkedOn: String?
-
-        public var isPublishedPlan: Bool { source == "published_plan" }
-    }
-
     public struct PremiumRequests: Decodable, Equatable, Sendable {
         public struct Day: Decodable, Equatable, Sendable, Identifiable {
             public let date: String
@@ -345,7 +338,6 @@ public struct JarvisGitHubUsage: Decodable, Equatable, Sendable {
         }
 
         public let used: Double
-        public let included: Included?
         public let daily: [Day]
     }
 
@@ -360,14 +352,8 @@ public struct JarvisGitHubUsage: Decodable, Equatable, Sendable {
         public let byRunner: [Runner]
     }
 
-    public struct ActionsCompute: Decodable, Equatable, Sendable {
-        public let usedUsd: Double
-        public let included: Included?
-    }
-
     public struct Storage: Decodable, Equatable, Sendable {
         public let averageGb: Double?
-        public let included: Included?
     }
 
     public let month: String
@@ -375,10 +361,8 @@ public struct JarvisGitHubUsage: Decodable, Equatable, Sendable {
     public let plan: String?
     public let premiumRequests: PremiumRequests?
     public let actionsMinutes: ActionsMinutes?
-    public let actionsCompute: ActionsCompute?
     public let storage: Storage?
     public let billedUsd: Double?
-    public let includedNote: String?
 
     /// Whether this read is for the calendar month that is current at `now`. The server counts GitHub per UTC month
     /// (its cache is keyed to it), so a figure read before midnight UTC on the last day is old news after it.
@@ -407,14 +391,6 @@ public extension JarvisUsagePart where Value == JarvisGitHubUsage {
     /// A figure from a month that has ended is not current; a part without figures (not connected, unavailable) has no month.
     func isCurrent(now: Date) -> Bool {
         value?.isCurrent(now: now) ?? true
-    }
-}
-
-/// A use against its limit: the share of the limit used, or nil when the limit is not known (no bar is drawn then).
-public enum JarvisUsageLimit {
-    public static func share(used: Double, of limit: Double?) -> Double? {
-        guard let limit, limit > 0 else { return nil }
-        return max(used, 0) / limit
     }
 }
 
