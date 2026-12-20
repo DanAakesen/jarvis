@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
+  isChatBlock,
   isNowSseEvent,
   isWorkspaceCalendarAvailability,
   isWorkspaceCommand,
@@ -142,6 +144,9 @@ test('workspace-ready validates real Windows, v1, non-Windows envelopes and reje
     { sessionId, windowsTurnOrigin: true, windowsVoiceTab: false },
     { sessionId, windowsTurnOrigin: true, windowsVoiceTab: true, pcHost: true },
     { sessionId, windowsControlVersion: 2 },
+    // A client that asked for the saved-history identity of html-app windows
+    { sessionId, htmlDelivery: true },
+    { sessionId, windowsControlVersion: 2, windowsTurnOrigin: true, windowsVoiceTab: true, pcHost: true, trustedBlobHost, htmlDelivery: true },
   ];
   for (const data of valid) {
     assert.equal(isNowSseEvent({ event: 'workspace-ready', data }), true, `expected valid workspace-ready: ${JSON.stringify(data)}`);
@@ -167,6 +172,9 @@ test('workspace-ready validates real Windows, v1, non-Windows envelopes and reje
     { sessionId, pcHost: 'true' },
     { sessionId, pcHost: 1 },
     { sessionId, pcHost: null },
+    { sessionId, htmlDelivery: false },
+    { sessionId, htmlDelivery: 'true' },
+    { sessionId, htmlDelivery: 1 },
     { sessionId, trustedBlobHost: '' },
     { sessionId, trustedBlobHost: 123 },
     { sessionId, trustedBlobHost: null },
@@ -176,6 +184,71 @@ test('workspace-ready validates real Windows, v1, non-Windows envelopes and reje
   for (const data of invalid) {
     assert.equal(isNowSseEvent({ event: 'workspace-ready', data }), false, `expected invalid workspace-ready: ${JSON.stringify(data)}`);
   }
+});
+
+test('a live html-app window frame carries a delivery identity only for create or update of an html-app', () => {
+  const artifactId = '3b6f0a52-8c1d-4e5a-9f0b-2a6d9e4b1c07';
+  const view = {
+    version: 1, title: 'Report', renderer: 'html-app',
+    source: { id: 'html_generation', status: 'complete', updatedAt: '2026-11-18T09:30:00.000Z' },
+    data: { artifactId }, actions: [],
+  };
+  const command = { commandId: 'b8f3a1d2-6c4e-4f70-9a15-3d2e8c7b0f64', operation: 'create', viewId: `html-${artifactId.replaceAll('-', '')}`, view };
+  const delivery = { id: '4f6a2b1c-9d3e-4a58-8b07-1c5e7d9a3f20', artifactVersion: 2 };
+  const frame = (data) => ({ event: 'workspace-command', data });
+  const expiresAt = 1_800_000_000_000;
+
+  // The legacy frame is exactly the command and its expiry, and still validates.
+  assert.equal(isNowSseEvent(frame({ command, expiresAt })), true);
+  assert.equal(isNowSseEvent(frame({ command, expiresAt, delivery })), true);
+  assert.equal(isNowSseEvent(frame({ command: { ...command, operation: 'update' }, expiresAt, delivery })), true);
+
+  const invalid = [
+    { command, expiresAt, delivery: { ...delivery, extra: 1 } },
+    { command, expiresAt, delivery: { id: delivery.id } },
+    { command, expiresAt, delivery: { artifactVersion: 2 } },
+    { command, expiresAt, delivery: { ...delivery, id: 'html-3b6f0a528c1d4e5a9f0b2a6d9e4b1c07' } },
+    { command, expiresAt, delivery: { ...delivery, id: '4f6a2b1c-9d3e-1a58-8b07-1c5e7d9a3f20' } },
+    { command, expiresAt, delivery: { ...delivery, artifactVersion: 0 } },
+    { command, expiresAt, delivery: { ...delivery, artifactVersion: 1.5 } },
+    { command, expiresAt, delivery: { ...delivery, artifactVersion: 2147483648 } },
+    { command, expiresAt, delivery: { ...delivery, artifactVersion: '2' } },
+    { command, expiresAt, delivery: null },
+    { command, expiresAt, delivery, other: true },
+    { command, delivery },
+    { expiresAt, delivery },
+    // Nothing but an html-app create or update has an identity.
+    { command: { ...command, view: { ...view, renderer: 'status', data: {} } }, expiresAt, delivery },
+    { command: { commandId: 'step', operation: 'voice-window', action: 'next' }, expiresAt, delivery },
+  ];
+  for (const data of invalid) assert.equal(isNowSseEvent(frame(data)), false, `expected invalid frame: ${JSON.stringify(data)}`);
+});
+
+test('the shared html delivery fixture is accepted by the contract and joins each live frame to its saved block', () => {
+  const fixture = JSON.parse(readFileSync(new URL('./html-delivery.fixtures.json', import.meta.url), 'utf8'));
+  assert.equal(isNowSseEvent({ event: 'workspace-ready', data: fixture.ready.legacy }), true);
+  assert.equal(isNowSseEvent({ event: 'workspace-ready', data: fixture.ready.negotiated }), true);
+  const ids = new Set();
+  const rows = new Set();
+  for (const { name, deliveryId, rowKey, artifactVersion, negotiatedFrame, legacyFrame, historyBlock } of fixture.deliveries) {
+    assert.equal(isNowSseEvent({ event: 'workspace-command', data: negotiatedFrame }), true, name);
+    assert.equal(isNowSseEvent({ event: 'workspace-command', data: legacyFrame }), true, name);
+    assert.deepEqual(Object.keys(legacyFrame).sort(), ['command', 'expiresAt'], name);
+    assert.deepEqual(negotiatedFrame.command, legacyFrame.command, name);
+    assert.deepEqual(negotiatedFrame.delivery, { id: deliveryId, artifactVersion }, name);
+    assert.equal(isChatBlock(historyBlock), true, name);
+    assert.equal(historyBlock.id, negotiatedFrame.delivery.id, name);
+    assert.equal(historyBlock.artifactVersion, artifactVersion, name);
+    assert.equal(historyBlock.data.view.data.artifactId, negotiatedFrame.command.view.data.artifactId, name);
+    ids.add(deliveryId);
+    rows.add(rowKey);
+  }
+  // Four deliveries, four identities and four rows, including a later turn at the same version and a reused window.
+  assert.equal(ids.size, fixture.deliveries.length);
+  assert.equal(rows.size, fixture.deliveries.length);
+  // An older saved row has no version and no identity of its own: it stays a valid block that a client opens as it always did.
+  assert.equal(isChatBlock(fixture.legacyHistoryBlock), true);
+  assert.equal('artifactVersion' in fixture.legacyHistoryBlock, false);
 });
 
 test('v1 controlContext rejects version, extended actions, checked and showData', () => {

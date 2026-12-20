@@ -23,6 +23,7 @@ import {
 } from '@jarvis/contracts';
 import type { BackendModule } from '../modules.js';
 import { archiveVoiceWindow, chatReplySession, deliverChatWindow, VoiceWindowArchiveFailure, voiceWindowTurn } from './chat-blocks.js';
+import { htmlDeliveryId, isHtmlAppView, type HtmlDelivery } from './html-delivery.js';
 import { markTurnVisual } from './native-results.js';
 import { appleMapsGuidance, generatedViewValidationOptions, proseViewGuidance } from './generated-view-validation.js';
 import { explainedArgumentsMessage, toolArgumentRefusal } from './tool-arguments.js';
@@ -163,6 +164,8 @@ interface WorkspaceConnection {
   readonly windowsClientId?: string;
   /** The owner session this stream authenticated with; the same session carries that device's Voice connection. */
   readonly ownerSessionId?: string;
+  /** The client asked for the saved-history identity of an html-app window with `x-jarvis-html-delivery: 1`. */
+  readonly htmlDelivery?: true;
   readonly onStaleReconnect?: () => void;
   reconnectRequested?: boolean;
   snapshot?: WorkspaceSnapshot;
@@ -567,6 +570,7 @@ export class WorkspaceCommandBroker {
     windowsClientId?: string,
     onStaleReconnect?: () => void,
     ownerSessionId?: string,
+    htmlDelivery = false,
   ): { sessionId: string; close: () => void } {
     const sessionId = randomUUID();
     let ownerConnections = this.connections.get(ownerId);
@@ -580,6 +584,7 @@ export class WorkspaceCommandBroker {
       browser,
       ...(windowsClientId ? { windowsClientId } : {}),
       ...(ownerSessionId ? { ownerSessionId } : {}),
+      ...(htmlDelivery ? { htmlDelivery: true as const } : {}),
       ...(onStaleReconnect && !browser && windowsClientId ? { onStaleReconnect } : {}),
     });
     return { sessionId, close: () => this.disconnect(ownerId, sessionId) };
@@ -795,7 +800,7 @@ export class WorkspaceCommandBroker {
     command: WorkspaceCommand,
     signal: AbortSignal,
     recipientsOnly?: 'browsers' | 'desktops',
-    options?: { readonly visibleControlsOnly?: boolean },
+    options?: { readonly visibleControlsOnly?: boolean; readonly archiveInVoiceHistory?: boolean; readonly artifactVersion?: number },
   ): Promise<AppleMapsReceipt | undefined> {
     if (
       command.operation !== 'apple-maps' &&
@@ -969,14 +974,22 @@ export class WorkspaceCommandBroker {
     signal.addEventListener('abort', onAbort, { once: true });
 
     const expiresAt = Date.now() + timeoutMs;
-    const frame = JSON.stringify({ command, expiresAt });
+    // Only a Voice turn that saves this exact version in Chat has an identity to tell a client; Chat windows and
+    // unpinned or unsaved windows are delivered exactly as before.
+    const voiceTurn = voiceWindowTurn.getStore();
+    const delivery: HtmlDelivery | undefined = voiceTurn && options?.archiveInVoiceHistory !== false &&
+      options?.artifactVersion !== undefined && (command.operation === 'create' || command.operation === 'update') &&
+      isHtmlAppView(command.view)
+      ? { id: htmlDeliveryId(voiceTurn.app.ownerObjectId, voiceTurn.turnId, command.viewId, command.view.data.artifactId, options.artifactVersion), artifactVersion: options.artifactVersion }
+      : undefined;
+    const frame = JSON.stringify({ command, expiresAt, ...(delivery ? { delivery } : {}) });
     if (Buffer.byteLength(frame) > 300 * 1024) {
       settleError(new WorkspaceDispatchError('not_sent', 'frame_too_large', 'The workspace could not accept the command for delivery.'), 'error');
       return this.waitFor(promise, signal);
     }
     for (const connection of recipients) {
       const delivered = wireCommand(command, connection);
-      if (!connection.send('workspace-command', { command: delivered, expiresAt })) {
+      if (!connection.send('workspace-command', { command: delivered, expiresAt, ...(delivery && connection.htmlDelivery ? { delivery } : {}) })) {
         this.decline(record, connection.sessionId, 'error', 'The workspace could not accept the command for delivery.', false, false);
       } else if (command.operation === 'create' || command.operation === 'update') {
         record.view = { viewId: command.viewId, view: structuredClone(command.view) };

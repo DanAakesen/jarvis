@@ -2571,6 +2571,16 @@ export const factoryBoardColumnIds = Object.freeze([
 const taskEventSources = Object.freeze(['runner', 'backend', 'github', 'dan']);
 const taskEventIdPattern = /^[1-9][0-9]{0,18}$/;
 const workspaceSessionIdPattern = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
+const htmlDeliveryIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+
+/** The saved Chat block id and exact version for a live Voice html-app window. Only an html-app create or update carries one. */
+function isHtmlDelivery(value, command) {
+  return isObject(value) && Object.keys(value).length === 2 &&
+    typeof value.id === 'string' && htmlDeliveryIdPattern.test(value.id) &&
+    Number.isInteger(value.artifactVersion) && value.artifactVersion >= 1 && value.artifactVersion <= 2147483647 &&
+    isObject(command) && (command.operation === 'create' || command.operation === 'update') &&
+    isObject(command.view) && command.view.renderer === 'html-app';
+}
 
 function isTaskEventId(value) {
   return typeof value === 'string' && taskEventIdPattern.test(value) && BigInt(value) <= maxSqlBigInt;
@@ -2712,7 +2722,7 @@ export function isNowSseEvent(value, options = {}) {
     case 'workspace-ready':
       return isObject(value.data) &&
         Object.keys(value.data).every((key) =>
-          ['sessionId', 'trustedBlobHost', 'windowsControlVersion', 'windowsTurnOrigin', 'windowsVoiceTab', 'pcHost'].includes(key)) &&
+          ['sessionId', 'trustedBlobHost', 'windowsControlVersion', 'windowsTurnOrigin', 'windowsVoiceTab', 'pcHost', 'htmlDelivery'].includes(key)) &&
         Object.keys(value.data).includes('sessionId') &&
         typeof value.data.sessionId === 'string' && workspaceSessionIdPattern.test(value.data.sessionId) &&
         (value.data.trustedBlobHost === undefined ||
@@ -2720,12 +2730,14 @@ export function isNowSseEvent(value, options = {}) {
         (value.data.windowsControlVersion === undefined || value.data.windowsControlVersion === 2) &&
         (value.data.windowsTurnOrigin === undefined || value.data.windowsTurnOrigin === true) &&
         (value.data.windowsVoiceTab === undefined || typeof value.data.windowsVoiceTab === 'boolean') &&
-        (value.data.pcHost === undefined || value.data.pcHost === true);
+        (value.data.pcHost === undefined || value.data.pcHost === true) &&
+        (value.data.htmlDelivery === undefined || value.data.htmlDelivery === true);
     case 'workspace-command':
-      return isObject(value.data) && Object.keys(value.data).length === 2 &&
-        Object.keys(value.data).every((key) => ['command', 'expiresAt'].includes(key)) &&
+      return isObject(value.data) && Object.keys(value.data).every((key) => ['command', 'expiresAt', 'delivery'].includes(key)) &&
+        Object.keys(value.data).includes('command') && Object.keys(value.data).includes('expiresAt') &&
         isWorkspaceCommand(value.data.command, options) &&
-        Number.isSafeInteger(value.data.expiresAt) && value.data.expiresAt > 0;
+        Number.isSafeInteger(value.data.expiresAt) && value.data.expiresAt > 0 &&
+        (value.data.delivery === undefined || isHtmlDelivery(value.data.delivery, value.data.command));
     case 'workspace-cancel':
       return isObject(value.data) && Object.keys(value.data).length === 1 &&
         typeof value.data.commandId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value.data.commandId);
