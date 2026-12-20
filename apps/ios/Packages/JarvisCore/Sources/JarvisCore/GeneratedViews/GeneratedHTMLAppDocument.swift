@@ -26,28 +26,45 @@ public enum GeneratedHTMLAppDocument {
     /// content world, never in the page's.
     public static let layoutMessageName = "jarvisLayout"
 
-    /// Runs in an isolated world, so the app cannot read, replace or imitate it. It posts the height the page needs.
-    public static let layoutScript = """
-    (() => {
-        const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(layoutMessageName);
-        if (!handler) return;
-        let queued = false;
-        let last = -1;
-        const report = () => {
-            queued = false;
-            const root = document.documentElement;
-            const body = document.body;
-            const height = Math.ceil(Math.max(root.getBoundingClientRect().height, body ? body.scrollHeight : 0));
-            if (height !== last) { last = height; handler.postMessage(height); }
-        };
-        const schedule = () => { if (!queued) { queued = true; setTimeout(report, 0); } };
-        new ResizeObserver(schedule).observe(document.documentElement);
-        if (document.body) new ResizeObserver(schedule).observe(document.body);
-        addEventListener('load', schedule);
-        addEventListener('resize', schedule);
-        schedule();
-    })();
-    """
+    /// The function the layout script defines in its own world; the host calls it to have the current geometry
+    /// reported again (a page that was detached or expanded while it was being measured).
+    public static let remeasureCall = "window.jarvisRemeasure && window.jarvisRemeasure()"
+
+    /// Runs in an isolated world, so the app cannot read, replace or imitate it. It posts the height the page needs
+    /// together with the viewport it was measured in, whenever any of the three changes (a resize with unchanged
+    /// content included), the number of the load it belongs to and a count of its own reports, so a report can always
+    /// be matched to its page and an older one never replaces a newer one.
+    public static func layoutScript(page: Int) -> String {
+        """
+        (() => {
+            const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(layoutMessageName);
+            if (!handler) return;
+            let queued = false;
+            let last = '';
+            let sequence = 0;
+            const report = () => {
+                queued = false;
+                const root = document.documentElement;
+                const body = document.body;
+                const height = Math.ceil(Math.max(root.getBoundingClientRect().height, body ? body.scrollHeight : 0));
+                const viewportHeight = Math.round(window.innerHeight);
+                const viewportWidth = Math.round(window.innerWidth);
+                const key = height + '|' + viewportHeight + '|' + viewportWidth;
+                if (key === last) return;
+                last = key;
+                sequence += 1;
+                handler.postMessage({ p: \(page), n: sequence, h: height, v: viewportHeight, w: viewportWidth });
+            };
+            const schedule = () => { if (!queued) { queued = true; setTimeout(report, 0); } };
+            new ResizeObserver(schedule).observe(document.documentElement);
+            if (document.body) new ResizeObserver(schedule).observe(document.body);
+            addEventListener('load', schedule);
+            addEventListener('resize', schedule);
+            window.jarvisRemeasure = () => { last = ''; schedule(); };
+            schedule();
+        })();
+        """
+    }
 
     /// The app's own document with the policy and theme placed first, so nothing in it can run before them.
     public static func sandboxedDocument(_ html: String, themeCSS: String?) -> String {
@@ -71,13 +88,10 @@ public enum GeneratedHTMLAppDocument {
         return String(html[..<doctype.upperBound]) + policy + appearance + String(html[doctype.upperBound...])
     }
 
-    public static let maximumReportedHeight = 20_000.0
 
-    /// A height reported by the page, or nil when it is not a usable number.
-    public static func reportedHeight(_ raw: Double?) -> Double? {
-        guard let raw, raw.isFinite, raw >= 0 else { return nil }
-        return min(raw.rounded(.up), maximumReportedHeight)
-    }
+    /// The tallest frame Chat gives a page. A page taller than this is shown at this height with ordinary scrolling
+    /// inside, as before; it is a bound on one frame, not on what a page may contain.
+    public static let maximumReportedHeight = 20_000.0
 
     public static let inlineMinimumHeight = 48.0
     public static let inlineProbeMaximumHeight = 480.0
@@ -94,264 +108,316 @@ public enum GeneratedHTMLAppDocument {
     }
 }
 
-/// The height of an app shown inside Chat. It is what the page reports it needs (any length, so the whole answer
-/// reads with ordinary Chat scrolling), starting from the probe viewport until the page has reported.
+/// What the layout script measured: the height the page needs and the viewport it needed it in, for one load of
+/// one page (`page`), numbered in the order the page made them (`sequence`). Heights are never clamped here; the
+/// viewport is what makes two reports comparable.
+public struct GeneratedHTMLLayoutReport: Equatable, Sendable {
+    public static let maximumContentHeight = 10_000_000.0
+
+    public var page: Int
+    public var sequence: Int
+    public var height: Double
+    public var viewportHeight: Double
+    public var viewportWidth: Double
+
+    public init(page: Int, sequence: Int, height: Double, viewportHeight: Double, viewportWidth: Double) {
+        self.page = page
+        self.sequence = sequence
+        self.height = height
+        self.viewportHeight = viewportHeight
+        self.viewportWidth = viewportWidth
+    }
+
+    /// The message body the layout script posts, or nil when it is not a usable measurement.
+    public init?(message body: Any?) {
+        guard let body = body as? [String: Any],
+              let page = Self.number(body["p"]),
+              let sequence = Self.number(body["n"]),
+              let height = Self.number(body["h"]),
+              let viewportHeight = Self.number(body["v"]),
+              let viewportWidth = Self.number(body["w"]),
+              page >= 0, sequence >= 0, height >= 0, height <= Self.maximumContentHeight,
+              viewportHeight > 0, viewportWidth > 0 else { return nil }
+        self.init(
+            page: Int(page), sequence: Int(sequence), height: height.rounded(.up),
+            viewportHeight: viewportHeight, viewportWidth: viewportWidth
+        )
+    }
+
+    private static func number(_ value: Any?) -> Double? {
+        let number: Double?
+        if let double = value as? Double {
+            number = double
+        } else if let integer = value as? Int {
+            number = Double(integer)
+        } else {
+            number = (value as? NSNumber)?.doubleValue
+        }
+        guard let number, number.isFinite else { return nil }
+        return number
+    }
+}
+
+/// The height of an app shown inside Chat: what the page reports it needs (any length, so the whole answer reads
+/// with ordinary Chat scrolling), starting from the probe viewport until the page has reported.
 ///
 /// The web view's frame is also the page's viewport, so a page sized in viewport units (`100vh`, `300vh`, three
 /// `100vh` sections) answers every resize with a proportionally taller report, and following it would compound the
-/// frame (480, 1440, 4320, ...) up to the report cap. The viewport cannot be separated from the measurement inside
-/// one web view, so the sizer tests for the feedback instead of waiting for it to repeat:
+/// frame (480, 1440, 4320, ...). The sizer therefore measures instead of guessing, from geometry alone and with no
+/// clock: every report says which viewport it was measured in, a report for any other viewport, width or load is
+/// not comparable and is dropped, and the page reports again whenever its viewport changes, so a resize always gets
+/// an answer, even when the content did not change.
 ///
-/// - When a report answers the resize just made with growth that is a large share of that resize, the growth is
-///   not applied. The frame is nudged by a small verifying step (5%, at least 24pt) and the sizer watches whether the
-///   report moves by the same proportion, then puts the frame back and checks that the first report comes back.
-///   A page that does both is tied to its viewport and is held at the height it had (a fade and Expand show the
-///   rest). Late content does not move with a nudge, and an animation does not return to an earlier report, so
-///   both are followed to their full height. The cost is one resize to the page's own size plus two nudges of a few
-///   points, whatever the multiplier.
-/// - Backstops stay for pages the test cannot tell apart: reports chained right after a resize are followed for a
-///   few steps and the rest wait until the page is quiet, and a page that grows again in answer to two settled
-///   resizes in a row is held.
-/// - A held page is released by a different page, and by a real change of width, which verifies it again the same way.
+/// - A report that fits its viewport changes nothing. A change of height at an unchanged viewport can only be
+///   content (images arriving, a section opening, an animation) and is followed.
+/// - Any other first report is checked with one small resize (5%, at least 24pt): the report for that viewport shows
+///   how the height moves with it. A page that moves by at least three quarters of the resize is then given its first
+///   viewport back, and only a page that reports its first height again is tied to its viewport: it is held at that
+///   frame (a fade and Expand show the rest). Anything else is content and the latest height is followed, to the
+///   fixed point of the measured slope if the page is partly sized by its viewport.
+/// - A rotation or split view starts the measurement over for the new width, so text that wraps differently is
+///   measured, not mistaken for a slope. A new load of the page starts over at the probe frame.
 ///
-/// Limits: a held page keeps the height it reached and its remainder is reached through Expand; a page whose height
-/// is not linear in its viewport can pass the test and is then followed by the backstops; a width change of a held
-/// page nudges it twice by a few points. The first step of a page is only tested when the frame it was laid out
-/// in is known; otherwise one more step is followed before the test can run.
+/// Limits: a held page keeps its frame and its remainder is reached through Expand, and it stays held until the next
+/// load or width change; a page whose height is not linear in its viewport can pass the check and is then followed
+/// to the fixed point of the slope measured at that frame, for at most `maximumRefinements` checks in a row; a
+/// check in flight when the page is detached or expanded is dropped and made again when it returns; a viewport that
+/// differs from the host's frame by a few points (insets) is calibrated once per load, and by more than that is
+/// never comparable. Each report also carries the count of the page's own reports, so an older one never replaces
+/// a newer one.
 public struct GeneratedHTMLInlineSizer: Equatable, Sendable {
-    /// A report this soon after the last applied change counts as the page reacting to it.
-    public static let settleInterval = 0.3
-    public static let maximumChainedSteps = 4
-    /// Settled resizes that must each be answered with more growth before a page is held at its height.
-    public static let loopCyclesBeforeHolding = 2
-    /// An answer is proportional when it adds at least this share of the resize it answers.
+    /// The frame the host reports and the viewport the page reports may differ by this much and still match.
+    public static let tolerance = 1.5
+    /// The most the page's viewport may differ from the frame (insets) and still be calibrated to it.
+    public static let maximumInset = 64.0
+    /// A page is tied to its viewport when its height moves by this share of a resize.
     public static let proportionalShare = 0.75
-    /// How far the answer to the verifying step may differ from the first proportion, as a share of it.
-    public static let proportionAgreement = 0.25
-    /// The smallest resize or answer that counts as evidence, and the smallest verifying step.
-    public static let evidenceFloor = 24.0
-    public static let verifyingShare = 0.05
-    private static let widthTolerance = 0.5
+    public static let minimumNudge = 24.0
+    public static let nudgeShare = 0.05
+    /// Checks in a row that end in a new frame before a page that never settles is held where it is.
+    public static let maximumRefinements = 6
     private static let cap = GeneratedHTMLAppDocument.maximumReportedHeight
 
-    private struct Verification: Equatable, Sendable {
-        /// The report being verified, and the frame the page made it in.
-        var report: Double
-        var frame: Double
-        var step: Double
-        var proportion: Double?
-        /// The frame has been put back to `frame` to see whether the page reports `report` again.
-        var isReturning = false
+    /// The host's own size, in the units the frame is set in.
+    public struct HostSize: Equatable, Sendable {
+        public var height: Double
+        public var width: Double
+
+        public init(height: Double, width: Double) {
+            self.height = height
+            self.width = width
+        }
     }
 
+    private struct Sample: Equatable, Sendable {
+        var viewport: Double
+        var height: Double
+    }
+
+    private enum Probe: Equatable, Sendable {
+        /// The frame was resized by a nudge and the answer for that viewport is awaited.
+        case nudged(base: Sample, restore: Double?, nudgedFrame: Double)
+        /// The page answered in proportion; the frame is back where it was to see whether it reports the same again.
+        case returning(base: Sample, restore: Double?)
+    }
+
+    /// The frame height, nil while the probe frame is in use.
     public private(set) var height: Double?
-    /// The page follows its viewport and is held at `height`, shorter than what it reports.
+    /// The page follows its viewport and is held at `height`, shorter than `contentHeight`.
     public private(set) var isViewportDependent = false
-    private var latestReport: Double?
-    private var appliedAt: Double?
-    private var lastStep = 0.0
-    private var chainedSteps = 0
-    private var pending: Double?
-    private var appliedFromPending = false
-    private var loopCycles = 0
-    private var verification: Verification?
-    private var heldProportion: Double?
-    private var width: Double?
+    /// What the page needs at the current frame, from the latest comparable report.
+    public private(set) var contentHeight: Double?
+    /// The load being measured; a report for any other is ignored.
+    public private(set) var page = 0
+
+    private var heightOffset: Double?
+    private var widthOffset: Double?
+    private var hostWidth: Double?
+    private var anchor: Sample?
+    private var probe: Probe?
+    private var refinements = 0
+    private var lastSequence = -1
 
     public init() {}
 
-    /// Waiting for the page to be quiet before it is resized to its latest report.
-    public var hasPending: Bool { pending != nil }
-
-    /// Takes a page's report (already checked by `reportedHeight`) at `time` in seconds on any steady clock.
-    /// `startingFrame` is the height the page was laid out in before its first report. Returns whether the frame
-    /// height changed.
+    /// A different load of the page (a revision, a reload, a restarted web view): nothing measured about the last one
+    /// applies, and it is first measured at the probe frame, never at the frame the last page ended in. Returns the
+    /// number its reports will carry.
     @discardableResult
-    public mutating func receive(_ reported: Double, at time: Double, startingFrame: Double? = nil) -> Bool {
-        let target = max(GeneratedHTMLAppDocument.inlineMinimumHeight, reported)
-        latestReport = target
-        guard !isViewportDependent else { return false }
-        if let verification { return conclude(verification, with: target, at: time) }
-        guard target != height else {
-            pending = nil
-            return false
-        }
-        guard let appliedAt, time - appliedAt < Self.settleInterval else {
-            appliedFromPending = false
-            chainedSteps = 0
-            loopCycles = 0
-            // A first report that already reaches the cap cannot show a proportion, so it is tested like the rest.
-            if target >= Self.cap, let frame = height ?? startingFrame, frame < Self.cap {
-                return verify(report: target, proportion: nil, from: frame, at: time)
-            }
-            return apply(target, at: time, startingFrame: startingFrame)
-        }
-        if let height, let proportion = proportion(ofGrowth: target - height) {
-            return verify(report: target, proportion: proportion, from: height, at: time)
-        }
-        if appliedFromPending {
-            appliedFromPending = false
-            chainedSteps = 0
-            // Only more growth in answer to a resize made after the page had gone quiet is evidence that its height
-            // follows its viewport; a shrink, or a settled burst of late content, starts over.
-            if target > (height ?? 0) {
-                loopCycles += 1
-                if loopCycles >= Self.loopCyclesBeforeHolding {
-                    hold(proportion: nil)
-                    return false
-                }
-            } else {
-                loopCycles = 0
-            }
-            return apply(target, at: time)
-        }
-        chainedSteps += 1
-        if chainedSteps <= Self.maximumChainedSteps { return apply(target, at: time) }
-        pending = target
-        return false
+    public mutating func newPage() -> Int {
+        page += 1
+        lastSequence = -1
+        height = nil
+        isViewportDependent = false
+        contentHeight = nil
+        heightOffset = nil
+        widthOffset = nil
+        hostWidth = nil
+        anchor = nil
+        probe = nil
+        refinements = 0
+        return page
     }
 
-    /// Called once the page has sent nothing for `settleInterval`: resizes to the latest report held back.
+    /// Takes a measurement of the current page. `host` is the host's size at the time and is only used to match the
+    /// page's viewport to the frame, once per load. Returns whether the frame height changed.
     @discardableResult
-    public mutating func settle(at time: Double) -> Bool {
-        guard let target = pending, !isViewportDependent else { return false }
-        chainedSteps = 0
-        if verification != nil {
-            // The page did not answer the verifying step, so what it reported is its own content.
-            verification = nil
-            appliedFromPending = false
-            return apply(target, at: time)
+    public mutating func receive(_ report: GeneratedHTMLLayoutReport, host: HostSize? = nil) -> Bool {
+        guard report.page == page, report.sequence > lastSequence else { return false }
+        lastSequence = report.sequence
+        guard let viewport = comparableViewport(of: report, host: host) else { return false }
+        // The frame the host is showing: the sizer's own, else the probe frame the host reports.
+        let current = height ?? host.flatMap { $0.height > 0 ? $0.height : nil } ?? viewport
+        if isViewportDependent {
+            if near(viewport, current) { contentHeight = report.height }
+            return false
         }
-        let changed = apply(target, at: time)
-        appliedFromPending = changed
+        switch probe {
+        case let .nudged(base, restore, nudgedFrame)?:
+            return receiveNudgeAnswer(report.height, viewport: viewport, base: base, restore: restore, nudged: nudgedFrame)
+        case let .returning(base, restore)?:
+            return receiveReturn(report.height, viewport: viewport, base: base, restore: restore)
+        case nil:
+            return receiveIdle(report.height, viewport: viewport, current: current)
+        }
+    }
+
+    /// The width of the frame the page is shown in. A real change (a rotation, a split view) is a new layout that
+    /// is measured again from scratch, also for a page that was held. The first width and sub-point differences
+    /// change nothing. Returns whether the measurement restarted, in which case the host asks the page to report
+    /// again (`remeasureCall`), because it may already have reported the new width before the host knew of it and
+    /// that report was not comparable; the frame height is in `height`.
+    @discardableResult
+    public mutating func viewportWidthChanged(_ newWidth: Double) -> Bool {
+        guard newWidth.isFinite, newWidth > 0 else { return false }
+        guard let hostWidth else {
+            self.hostWidth = newWidth
+            return false
+        }
+        guard abs(newWidth - hostWidth) > Self.tolerance else { return false }
+        self.hostWidth = newWidth
+        isViewportDependent = false
+        contentHeight = nil
+        anchor = nil
+        refinements = 0
+        _ = abandonProbe()
+        return true
+    }
+
+    /// The page was detached or expanded: a check in flight is dropped and the frame goes back to where the check
+    /// started. The page reports its geometry again when it returns (see `remeasureCall`). Returns whether the frame
+    /// height changed.
+    @discardableResult
+    public mutating func interrupt() -> Bool {
+        abandonProbe()
+    }
+
+    private func near(_ a: Double, _ b: Double) -> Bool {
+        abs(a - b) <= Self.tolerance
+    }
+
+    /// The page's viewport in the host's units, or nil when the report is for a width the page is no longer in.
+    private mutating func comparableViewport(of report: GeneratedHTMLLayoutReport, host: HostSize?) -> Double? {
+        if heightOffset == nil {
+            // A viewport that differs from the frame by a few points (insets) is calibrated once per load; one that
+            // is far off is another size altogether, not an offset.
+            let heightGap = (height ?? host?.height).map { $0 - report.viewportHeight } ?? 0
+            let widthGap = (hostWidth ?? host?.width).map { $0 - report.viewportWidth } ?? 0
+            guard abs(heightGap) <= Self.maximumInset, abs(widthGap) <= Self.maximumInset else { return nil }
+            heightOffset = abs(heightGap) <= Self.tolerance ? 0 : heightGap
+            widthOffset = abs(widthGap) <= Self.tolerance ? 0 : widthGap
+        }
+        let width = report.viewportWidth + (widthOffset ?? 0)
+        if let hostWidth {
+            guard near(width, hostWidth) else { return nil }
+        } else {
+            hostWidth = width
+        }
+        return report.viewportHeight + (heightOffset ?? 0)
+    }
+
+    private mutating func receiveIdle(_ reported: Double, viewport: Double, current: Double) -> Bool {
+        // Reports for a frame the page is no longer in are not about this frame.
+        guard near(viewport, current) else { return false }
+        contentHeight = reported
+        let previous = anchor
+        anchor = Sample(viewport: viewport, height: reported)
+        let atMinimum = near(viewport, GeneratedHTMLAppDocument.inlineMinimumHeight) && reported <= viewport
+        if near(reported, viewport) || atMinimum || (reported >= Self.cap && near(viewport, Self.cap)) {
+            refinements = 0
+            return false
+        }
+        // The same viewport as the last report and another height is content, whatever the page is sized by.
+        if let previous, near(previous.viewport, viewport), !near(previous.height, reported) {
+            return follow(reported, from: current)
+        }
+        guard refinements < Self.maximumRefinements else {
+            isViewportDependent = true
+            return false
+        }
+        let step = max(Self.minimumNudge, (current * Self.nudgeShare).rounded(.up))
+        let nudged = current + step <= Self.cap ? current + step : current - step
+        probe = .nudged(base: Sample(viewport: viewport, height: reported), restore: height, nudgedFrame: nudged)
+        height = nudged
+        return true
+    }
+
+    private mutating func receiveNudgeAnswer(
+        _ reported: Double, viewport: Double, base: Sample, restore: Double?, nudged: Double
+    ) -> Bool {
+        if near(viewport, nudged) {
+            contentHeight = reported
+            let slope = (reported - base.height) / (viewport - base.viewport)
+            if slope >= Self.proportionalShare {
+                probe = .returning(base: base, restore: restore)
+                return setHeight(restore)
+            }
+            probe = nil
+            refinements += 1
+            // Partly sized by its viewport at most: the frame at which its height equals the frame.
+            let share = max(0, slope)
+            return follow(viewport + (reported - viewport) / (1 - share), from: viewport)
+        }
+        // A late report for the first viewport: the same height changes nothing, another one is content.
+        guard near(viewport, base.viewport), !near(reported, base.height) else { return false }
+        probe = nil
+        anchor = Sample(viewport: viewport, height: reported)
+        contentHeight = reported
+        return follow(reported, from: viewport)
+    }
+
+    private mutating func receiveReturn(_ reported: Double, viewport: Double, base: Sample, restore: Double?) -> Bool {
+        guard near(viewport, base.viewport) else { return false }
+        probe = nil
+        contentHeight = reported
+        if near(reported, base.height) {
+            isViewportDependent = true
+            return false
+        }
+        // It did not report the same height at the same viewport, so the first answer was content moving.
+        anchor = Sample(viewport: viewport, height: reported)
+        return follow(reported, from: viewport)
+    }
+
+    private mutating func follow(_ target: Double, from frame: Double) -> Bool {
+        let next = min(max(target.rounded(.up), GeneratedHTMLAppDocument.inlineMinimumHeight), Self.cap)
+        guard abs(next - frame) >= 0.5 else { return false }
+        height = next
+        return true
+    }
+
+    private mutating func setHeight(_ value: Double?) -> Bool {
+        let changed = height != value
+        height = value
         return changed
     }
 
-    /// A different page (or a reload) is not the page that was found to depend on its viewport; the last height is
-    /// kept until the new page reports, so the row does not jump.
-    public mutating func newPage() {
-        clearLoopState()
-        latestReport = nil
-        heldProportion = nil
-    }
-
-    /// The width of the frame the page is shown in. A real change (a rotation, a split view) is a new layout. A page
-    /// that was held, or was waiting for a report to be applied, is verified again with a small resize instead of
-    /// being given its stale report, which would compound a page tied to its viewport. The first width and sub-point
-    /// differences change nothing. Returns whether the frame height changed.
-    @discardableResult
-    public mutating func viewportWidthChanged(_ newWidth: Double, at time: Double) -> Bool {
-        guard newWidth.isFinite, newWidth > 0 else { return false }
-        guard let width else {
-            self.width = newWidth
-            return false
+    private mutating func abandonProbe() -> Bool {
+        guard let probe else { return false }
+        self.probe = nil
+        switch probe {
+        case let .nudged(_, restore, _), let .returning(_, restore):
+            return setHeight(restore)
         }
-        guard abs(newWidth - width) >= Self.widthTolerance else { return false }
-        self.width = newWidth
-        let base = pending ?? (isViewportDependent ? latestReport : nil)
-        let proportion = verification?.proportion ?? heldProportion
-        clearLoopState()
-        heldProportion = nil
-        guard let base, base != height else { return false }
-        return verify(report: base, proportion: proportion, from: height, at: time)
-    }
-
-    private func proportion(ofGrowth growth: Double) -> Double? {
-        guard lastStep >= Self.evidenceFloor, growth >= Self.evidenceFloor else { return nil }
-        let proportion = growth / lastStep
-        return proportion >= Self.proportionalShare ? proportion : nil
-    }
-
-    /// Withholds `report` and resizes by a small step to see whether the report follows the frame.
-    private mutating func verify(report: Double, proportion: Double?, from frame: Double?, at time: Double) -> Bool {
-        guard let frame else { return false }
-        let step = max(Self.evidenceFloor, frame * Self.verifyingShare)
-        verification = Verification(report: report, frame: frame, step: step, proportion: proportion)
-        pending = report
-        chainedSteps = 0
-        appliedFromPending = false
-        height = frame + step
-        appliedAt = time
-        lastStep = step
-        return true
-    }
-
-    private mutating func conclude(_ verification: Verification, with target: Double, at time: Double) -> Bool {
-        self.verification = nil
-        if verification.isReturning {
-            // What a page tied to its viewport reports is a function of the frame, so back at the first frame it
-            // reports the same height again. Content that moves on its own (an animation, images arriving) does not.
-            if target == verification.report {
-                hold(proportion: verification.proportion)
-                return false
-            }
-            return release(target, at: time)
-        }
-        // Both reports at the cap say only that the page is at least that tall, which a viewport-sized page also is.
-        if target >= Self.cap && verification.report >= Self.cap {
-            return returnToFrame(verification, latest: target, proportion: verification.proportion, at: time)
-        }
-        let moved = (target - verification.report) / verification.step
-        let repeats = verification.proportion.map { proportion in
-            // An answer at the cap is a lower bound, so it can only be more than the first proportion.
-            target >= Self.cap
-                ? moved >= proportion * (1 - Self.proportionAgreement)
-                : abs(moved - proportion) <= Self.proportionAgreement * proportion
-        } ?? true
-        if moved >= Self.proportionalShare && repeats {
-            return returnToFrame(verification, latest: target, proportion: verification.proportion ?? moved, at: time)
-        }
-        return release(target, at: time)
-    }
-
-    /// The nudge was answered in proportion; the frame goes back to see whether the first report comes back with it.
-    private mutating func returnToFrame(
-        _ verification: Verification,
-        latest: Double,
-        proportion: Double?,
-        at time: Double
-    ) -> Bool {
-        var returning = verification
-        returning.isReturning = true
-        returning.proportion = proportion
-        self.verification = returning
-        pending = latest
-        height = verification.frame
-        appliedAt = time
-        lastStep = 0
-        return true
-    }
-
-    /// The page is following its own content, so its latest report is applied.
-    private mutating func release(_ target: Double, at time: Double) -> Bool {
-        appliedFromPending = false
-        chainedSteps = 0
-        return apply(target, at: time)
-    }
-
-    private mutating func hold(proportion: Double?) {
-        isViewportDependent = true
-        heldProportion = proportion
-        pending = nil
-    }
-
-    private mutating func clearLoopState() {
-        isViewportDependent = false
-        chainedSteps = 0
-        loopCycles = 0
-        pending = nil
-        appliedFromPending = false
-        appliedAt = nil
-        verification = nil
-        lastStep = 0
-    }
-
-    private mutating func apply(_ target: Double, at time: Double, startingFrame: Double? = nil) -> Bool {
-        pending = nil
-        guard target != height else { return false }
-        lastStep = target - (height ?? startingFrame ?? target)
-        height = target
-        appliedAt = time
-        return true
     }
 }
