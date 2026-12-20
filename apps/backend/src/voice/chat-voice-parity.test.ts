@@ -1,7 +1,7 @@
 import { setImmediate } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { afterAll, describe, expect, it } from 'vitest';
-import { failureCopy } from '@jarvis/contracts';
+import { failureCopy, recoveryCopy } from '@jarvis/contracts';
 import { createApprovalInterpreter } from '../core/approval-interpreter.js';
 import { GoogleApiError } from '../google/api-client.js';
 import { answerClientTool } from '../pi/client-tools.js';
@@ -194,7 +194,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       const path = 'Personal/Bluebird plan.md';
       const details = 'Bring a thermos and meet at the north gate at nine.';
       const content = `# Bluebird plan\n\n${details}`;
-      const expected = lateRateLimit ? `Read vault note: ${path}. ${failureCopy.reply_not_written.chat}` : details;
+      const expected = lateRateLimit ? `Found 1 vault note. Read vault note: ${path}. ${failureCopy.reply_not_written.chat}` : details;
       const { rows, chat, voice, chatWorld, voiceWorld } = await runBoth({
         title: `S2a: find a note and read it${lateRateLimit ? ' before an upstream failure' : ''}`,
         ...sequence(['Find my Bluebird plan note and tell me what is inside.']),
@@ -948,7 +948,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       },
       { title: 'S18b a response that fails', script: [{ steps: [{ say: 'Let me' }], failWith: 'content_filter' }] as Script },
       {
-        title: 'S18c an unexpected error inside PI', script: [] as Script, expected: failureCopy.cut_off_clean.chat,
+        title: 'S18c an unexpected error inside PI', script: [] as Script, expected: recoveryCopy.generic.en,
         setup: (world: ParityWorld) => { world.piStore.getConversation = async () => { throw new Error('SQL unavailable'); }; },
         rules: {
           ...noTurnLedger,
@@ -1097,15 +1097,16 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 60_000);
 
-    it('S18h says what the work-status read proved without pretending to have written its summary', async () => {
+    it('S18h gives one plain sentence, not the placeholder, when the work-status read has no words of its own', async () => {
       const { rows, chat, voice } = await runBoth({
         title: 'S18h: an accepted response is rate limited after loading work status',
         ...sequence(['What is the status of the Jarvis project?']),
         script: [{ steps: [find('work status'), call('get_work_status', { project: 'jarvis' })], failWith: 'rate_limit_exceeded' }],
       });
-      for (const observation of [chat, voice]) expect(observation.turns[0]).toMatchObject({
-        kind: 'receipt', reply: `I got the work status. ${failureCopy.reply_not_written.chat}`,
-      });
+      for (const observation of [chat, voice]) {
+        expect(observation.turns[0]).toMatchObject({ kind: 'failure', reply: null, failure: recoveryCopy.generic.en });
+        expect(observation.turns[0]!.failure).not.toContain('I got the work status');
+      }
       expectParity(rows);
     }, 60_000);
 
@@ -1132,17 +1133,20 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 60_000);
 
-    it('S18j never calls a day clear when the calendars could not all be read, in either channel', async () => {
+    it.each([
+      ['English', 'What is on my calendar tomorrow?', recoveryCopy.generic.en],
+      ['Danish', 'Hvad er der i min kalender i morgen, og hvad har jeg på programmet?', recoveryCopy.generic.da],
+    ])('S18j never calls a day clear when the calendars could not all be read, in either channel (%s)', async (language, question, generic) => {
       const { rows, chat, voice } = await runBoth({
-        title: 'S18j: a calendar read that failed ends with no text',
-        ...sequence(['What is on my calendar tomorrow?']),
+        title: `S18j: a calendar read that failed ends with no text (${language})`,
+        ...sequence([question]),
         script: calendarRead,
       });
       for (const observation of [chat, voice]) {
-        expect(observation.turns[0]).toMatchObject({ kind: 'receipt', reply: expect.stringContaining('Personal calendar coverage is incomplete') });
-        expect(observation.turns[0]!.reply).not.toContain('nothing in your calendar');
+        expect(observation.turns[0]).toMatchObject({ kind: 'failure', reply: null, failure: generic });
+        expect(observation.turns[0]!.failure).not.toMatch(/nothing in your calendar|ikke noget i din kalender|calendar coverage/u);
       }
-      expect(voice.turns[0]!.reply).toBe(chat.turns[0]!.reply);
+      expect(voice.turns[0]!.failure).toBe(chat.turns[0]!.failure);
       expectParity(rows);
     }, 60_000);
   });

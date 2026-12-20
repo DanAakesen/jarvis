@@ -4,7 +4,7 @@ import { createPiAuth, piMcpPath } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import { createConversationModule } from '../core/conversation.js';
 import type { ConversationAgent } from '../core/chat-agent.js';
-import { failureCopy } from '@jarvis/contracts';
+import { failureCopy, recoveryCopy } from '@jarvis/contracts';
 import type { ConversationMessage, ConversationStore } from '../core/conversation-store.js';
 import { PiGatewayError } from './errors.js';
 import { createPiGateway, createUnconfiguredPiAgent } from './gateway.js';
@@ -396,15 +396,24 @@ describe('PI is the default engine on the chat turn', () => {
     });
     const result = await turn({ text: 'hi' });
     expect(result.events.map((event) => event.name)).toEqual(['user', 'error']);
-    expect(result.events[1]!.data).toEqual({ error: failureCopy.cut_off.chat });
+    expect(result.events[1]!.data).toEqual({ error: recoveryCopy.generic.en });
     expect(messages.filter((message) => message.role === 'jarvis')).toEqual([]);
   });
 
-  it('says plainly that no answer came back instead of a technical message', async () => {
+  it('says plainly that it could not confirm the outcome when a tool started and the engine sent no answer or report', async () => {
     const { turn, messages } = setup({ piAgent: { stream: async function* (input) { input.onToolActivity?.({ state: 'started', id: 'run:1' }); yield '   '; } } });
     const result = await turn({ text: 'hi' });
-    expect(result.events.at(-1)).toEqual({ name: 'error', data: { error: failureCopy.no_reply.chat } });
+    expect(result.events.at(-1)).toEqual({ name: 'error', data: { error: recoveryCopy.unsure.en } });
     expect(messages.filter((message) => message.role === 'jarvis')).toEqual([]);
+  });
+
+  it('says it in Danish when Dan wrote in Danish', async () => {
+    const { turn } = setup({
+      // eslint-disable-next-line require-yield
+      piAgent: { stream: async function* () { throw new Error('select * from secrets where token = abc'); } },
+    });
+    const result = await turn({ text: 'Hvad har jeg på programmet i dag, og hvad skal jeg huske?' });
+    expect(result.events.at(-1)).toEqual({ name: 'error', data: { error: recoveryCopy.generic.da } });
   });
 
   it('does not warn that part of the request may be done when no tool started', async () => {
@@ -414,15 +423,15 @@ describe('PI is the default engine on the chat turn', () => {
   });
 
   it.each([
-    ['only reads ran', false, failureCopy.no_reply_stream, failureCopy.cut_off_clean],
-    ['an action could have run', true, failureCopy.no_reply, failureCopy.cut_off],
+    ['only reads ran', false, failureCopy.no_reply_stream.chat, recoveryCopy.generic.en],
+    ['an action could have run', true, recoveryCopy.unsure.en, recoveryCopy.unsure.en],
   ] as const)('warns about a half-done request only when the engine says %s, for an empty reply and for an unexpected error', async (_name, possible, empty, raw) => {
     const emptyReply = setup({ piAgent: { stream: async function* (input) {
       input.onToolActivity?.({ state: 'started', id: 'run:1' });
       input.onEffects?.(possible);
       yield '   ';
     } } });
-    expect((await emptyReply.turn({ text: 'hi' })).events.at(-1)).toEqual({ name: 'error', data: { error: empty.chat } });
+    expect((await emptyReply.turn({ text: 'hi' })).events.at(-1)).toEqual({ name: 'error', data: { error: empty } });
     const failing = setup({ piAgent: { stream: async function* (input) {
       input.onToolActivity?.({ state: 'started', id: 'run:1' });
       input.onEffects?.(possible);
@@ -430,7 +439,7 @@ describe('PI is the default engine on the chat turn', () => {
       throw new Error('select * from secrets where token = abc');
     } } });
     const failed = await failing.turn({ text: 'hi' });
-    expect(failed.events.at(-1)).toEqual({ name: 'error', data: { error: raw.chat } });
+    expect(failed.events.at(-1)).toEqual({ name: 'error', data: { error: raw } });
     expect(JSON.stringify(failed.events)).not.toContain('secrets');
   });
 
@@ -440,7 +449,7 @@ describe('PI is the default engine on the chat turn', () => {
       yield '';
       throw new Error('boom');
     } } });
-    expect((await turn({ text: 'hi' })).events.at(-1)).toEqual({ name: 'error', data: { error: failureCopy.cut_off.chat } });
+    expect((await turn({ text: 'hi' })).events.at(-1)).toEqual({ name: 'error', data: { error: recoveryCopy.unsure.en } });
   });
 
   it('sends the plain sentence of every kind of PI failure with its stable code and nothing technical', async () => {

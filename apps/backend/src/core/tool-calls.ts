@@ -58,7 +58,7 @@ function confirmServerMaps(result: { matches?: unknown; mapsUrl?: unknown; route
   return 'Apple Maps found no matches.';
 }
 
-function confirmAppleMaps(result: unknown): string {
+export function confirmAppleMaps(result: unknown): string {
   const receipt = result as (AppleMapsReceipt & { presentation?: string; cardDisplay?: string; source?: string }) | null;
   if (receipt?.source === 'server') return confirmServerMaps(receipt);
   if (receipt?.matches === 0) {
@@ -78,6 +78,18 @@ function confirmAppleMaps(result: unknown): string {
   if (receipt.cardDisplay === 'unconfirmed') return `${found} Your iPhone did not confirm opening the map.`;
   if (receipt.cardDisplay === 'displayed' || receipt.presentation === 'Map shown on the phone.') return `${found} See the map on your iPhone.`;
   return `${found} The map could not be shown.`;
+}
+
+const lookedItUp = 'Looked it up.';
+const shown = 'Shown.';
+const workStatusText = 'I got the work status.';
+
+/**
+ * The stock sentences `confirmToolCall` falls back to when a result carries nothing specific to say, plus the tool-name sentence of
+ * a tool with no signals at all. They only prove the call returned, so they are never an answer and never reach the owner.
+ */
+export function isStockConfirmation(tool: string, text: string): boolean {
+  return text === lookedItUp || text === shown || text === workStatusText || text === `${tool} answered.`;
 }
 
 export interface ToolConfirmationContext {
@@ -155,7 +167,7 @@ export function confirmToolCall(
 ): string {
   if (outcome === 'ok') {
     if (tool === 'apple_maps') return confirmAppleMaps(result);
-    if (tool === 'get_work_status') return 'I got the work status.';
+    if (tool === 'get_work_status') return workStatusText;
     if (tool === 'gym_lifts') {
       const saved = result as {
         status?: unknown; reason?: unknown; phoneLogs?: { status?: unknown; reason?: unknown } | null;
@@ -335,7 +347,7 @@ export function confirmToolCall(
       }
     }
     if (tool === 'show_in_chat' || tool === 'folio_open' || tool === 'workspaces_open' || tool === 'pin_restore') {
-      return safeDetail(confirmation) ?? 'Shown.';
+      return safeDetail(confirmation) ?? shown;
     }
     const effect = context?.effect ?? (readOnlyTools.has(tool) ? 'read' : undefined);
     if (effect === 'read') {
@@ -349,7 +361,7 @@ export function confirmToolCall(
         const reason = resultReason(record!);
         return reason ? `Could not look it up. ${reason}` : 'Could not look it up.';
       }
-      return 'Looked it up.';
+      return lookedItUp;
     }
     if (context?.receipt) {
       const settled = receiptOutcome(context.receipt, context.input, result);

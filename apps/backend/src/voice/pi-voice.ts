@@ -5,6 +5,8 @@ import type { FastifyRequest } from 'fastify';
 import { randomUUID } from 'node:crypto';
 import { failureCopy } from '@jarvis/contracts';
 import { PiGatewayError } from '../pi/errors.js';
+import { failureWords } from '../pi/tool-telling.js';
+import { detectLanguage } from '../proactive/language.js';
 import type { PiGateway, PiToolActivity } from '../pi/gateway.js';
 import type { PiTurnWriteOutcome } from '../pi/turns.js';
 
@@ -256,8 +258,8 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
         outcome = deadline.aborted || gatewayFailure?.code === 'pi_timeout' ? 'timeout' : 'failed';
         answeredFromResult = gatewayFailure?.answered === true;
         // An error nobody expected says nothing about what ran: the engine's own ledger decides whether to warn.
-        reply = gatewayFailure?.spokenMessage ?? (outcome === 'timeout' ? failureCopy.took_too_long
-          : effectsPossible === false && writeReceipts.length === 0 ? failureCopy.cut_off_clean : failureCopy.cut_off).voice;
+        reply = gatewayFailure?.spokenMessage ??
+          failureWords(detectLanguage([turn.text]), !nothingRan());
       }
     } finally {
       signal.removeEventListener('abort', finishTools);
@@ -267,7 +269,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     const visualOnly = outcome === 'ok' && !reply && visualShown;
     if (outcome === 'ok' && !reply && !visualOnly) {
       outcome = 'failed';
-      reply = (nothingRan() ? failureCopy.no_reply_stream : failureCopy.no_reply).voice;
+      reply = nothingRan() ? failureCopy.no_reply_stream.voice : failureWords(detectLanguage([turn.text]), true);
     }
     // A cancelled or superseded turn says nothing: the session ended, or Dan has already moved on.
     if (speakResult && reply && !timeoutSpoken && !options.signal.aborted && !controller.signal.aborted) {

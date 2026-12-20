@@ -50,6 +50,8 @@ import { registerConversationSummaryRoutes } from './conversation-summary.js';
 import { approvalDeciderFor } from './approval-interpreter.js';
 import { readRuntimeTests, runtimeTestUnavailableMessage } from './runtime-test-availability.js';
 import { PiGatewayError } from '../pi/errors.js';
+import { failureWords } from '../pi/tool-telling.js';
+import { detectLanguage } from '../proactive/language.js';
 import { failureCopy } from '@jarvis/contracts';
 import { createUnconfiguredPiAgent } from '../pi/gateway.js';
 import { registerManagedRuntimeRoutes } from './managed-runtime-routes.js';
@@ -795,7 +797,8 @@ return {
         let effectsPossible: boolean | undefined;
         const nothingRan = () => (effectsPossible === undefined ? !toolStarted : !effectsPossible);
         // A failure that gave no words. Without the ledger the engine may have done part of it; with it, a retry can be known to be safe.
-        const cutOffCopy = () => (effectsPossible === false ? failureCopy.cut_off_clean : failureCopy.cut_off);
+        // The message is one plain sentence in the owner's language, and it warns only when something may have changed.
+        const cutOffCopy = () => failureWords(detectLanguage([text]), !nothingRan());
         try {
           // Chat goes straight to PI with zero blanket Decision pre-classification; PI explicitly calls control_windows on
           // authenticated Windows turns when a Windows app or shared-browser control action is needed.
@@ -1110,7 +1113,7 @@ return {
               if (!nextFollowUp) throw activationFailure;
               // Keep the failure in the transcript. Each admitted follow-up can still run independently.
               request.log.warn({ code: activationFailure instanceof PiGatewayError ? activationFailure.code : 'pi_failed' }, 'conversation.reply_failed');
-              partial = activationFailure instanceof PiGatewayError ? activationFailure.userMessage : cutOffCopy().chat;
+              partial = activationFailure instanceof PiGatewayError ? activationFailure.userMessage : cutOffCopy();
               interrupted = true;
             }
             if (foodResult && !receiptFailure && !activationFailure) {
@@ -1251,7 +1254,8 @@ return {
                 ? error.reason : undefined;
             yield streamEvent('error', {
               error: error instanceof EmptyReplyError
-                ? (error.nothingRan ? failureCopy.no_reply_stream : failureCopy.no_reply).chat : (piRequested ? cutOffCopy() : failureCopy.cut_off).chat,
+                ? (error.nothingRan ? failureCopy.no_reply_stream.chat : piRequested ? cutOffCopy() : failureCopy.no_reply.chat)
+                : (piRequested ? cutOffCopy() : failureCopy.cut_off.chat),
               ...(code === undefined ? {} : { code }),
               ...(error instanceof ChatAgentError && error.providerCause
                 ? { providerCause: error.providerCause } : {}),
