@@ -18,6 +18,12 @@ public enum VoiceCaptureGate {
         }
     }
 
+    /// Capture is temporarily held by the system or by Apple Maps, as opposed to Dan's mute or the call itself.
+    /// Derived live from the two sources, never from how long frames have been missing.
+    public static func isCaptureSuspended(isInterrupted: Bool, appleMapsIsSpeaking: Bool) -> Bool {
+        isInterrupted || appleMapsIsSpeaking
+    }
+
     /// A frame goes to the relay only when nothing holds it. Dropping a held frame never restarts or stops the
     /// microphone; capture keeps running and the frames simply are not sent.
     public static func allowsRelayFrame(
@@ -26,6 +32,8 @@ public enum VoiceCaptureGate {
         isInterrupted: Bool,
         appleMapsIsSpeaking: Bool
     ) -> Bool {
-        !isMuted && !appleMapsIsSpeaking && callAcceptsAudio(state, isInterrupted: isInterrupted)
+        !isMuted
+            && !isCaptureSuspended(isInterrupted: isInterrupted, appleMapsIsSpeaking: appleMapsIsSpeaking)
+            && callAcceptsAudio(state, isInterrupted: isInterrupted)
     }
 }

@@ -161,7 +161,7 @@ public struct VoiceTypedInput: Equatable, Sendable {
     @discardableResult
     public mutating func receive(_ message: VoiceServerMessage) -> ReceiptOutcome {
         switch message {
-        case .inputTextReady(let maxChars, let interruptResponse):
+        case .inputTextReady(let maxChars, let interruptResponse, _):
             self.maxChars = min(maxChars, 4_000)
             interruptsResponse = interruptResponse
             if notice == .notReady { notice = nil }
