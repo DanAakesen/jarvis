@@ -6,6 +6,14 @@ public struct SharedChatDraftSnapshot: Codable, Equatable, Sendable {
     public init(text: String, revision: Int) { self.text = text; self.revision = revision }
 }
 
+/// The text both drafts would make together and the revision of the other draft it was made from. The owner confirms
+/// this exact value, so a draft that changed in between cannot slip in.
+public struct SharedChatDraftMerge: Equatable, Sendable {
+    public let text: String
+    public let revision: Int
+    public init(text: String, revision: Int) { self.text = text; self.revision = revision }
+}
+
 /// The base revision belongs to the text the owner actually saw. A remote edit can never
 /// become the base for a local overwrite until the owner chooses which draft to keep.
 public struct SharedChatDraftState: Codable, Equatable, Sendable {
@@ -21,9 +29,11 @@ public struct SharedChatDraftState: Codable, Equatable, Sendable {
         pending = text == base.text && conflict == nil && !awaitingClear ? nil : text
     }
 
+    /// A different remote draft is never joined into an unsent local edit on its own. The draft carries only text and a
+    /// revision, so a blank line before a paragraph cannot tell a passage Windows carried over from text typed or pasted
+    /// there, nor from an edit that was meant for another recipient. Both versions stay until the owner chooses.
     public mutating func observe(_ remote: SharedChatDraftSnapshot) {
         guard remote.revision >= base.revision else { return }
-        let wasAwaitingClear = awaitingClear
         let sentAndCleared = awaitingClear && remote.revision > base.revision && remote.text.isEmpty
         awaitingClear = false
         if sentAndCleared {
@@ -37,27 +47,43 @@ public struct SharedChatDraftState: Codable, Equatable, Sendable {
         } else if remote.text == base.text {
             base = remote
             conflict = nil
-        } else if !wasAwaitingClear, conflict == nil, let pending, let block = appendedBlock(in: remote.text) {
-            self.pending = pending.contains(block) ? pending : Self.join(pending, block)
-            base = remote
         } else {
             conflict = remote
         }
     }
 
-    /// What another device added after everything this device last saw, as one block set off by a blank line, which is how
-    /// the backend adds a passage Windows carries into the draft. Anything else (typing, a rewrite, an empty or cleared
-    /// draft) is not a block and asks the owner instead.
-    private func appendedBlock(in remote: String) -> String? {
-        guard !base.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, remote.hasPrefix(base.text) else { return nil }
-        let tail = remote.dropFirst(base.text.count)
-        guard tail.hasPrefix("\n\n") else { return nil }
-        let block = tail.trimmingCharacters(in: .whitespacesAndNewlines)
-        return block.isEmpty ? nil : block
+    /// What joining both versions would produce, shown to the owner before anything changes. The owner's text stays
+    /// first and whole. When the other draft only continues what this device last saw after a blank line, that
+    /// continuation is added; any other other-draft is added whole, so neither side is cut or reordered. There is
+    /// nothing to join when the other device cleared the draft or the owner's draft already holds the addition.
+    public var mergePreview: SharedChatDraftMerge? {
+        guard let conflict, let local = pending, !Self.isBlank(conflict.text) else { return nil }
+        let addition = Self.addition(of: conflict.text, over: base.text, localIsBlank: Self.isBlank(local))
+        let merged = Self.isBlank(local) ? addition : local.contains(addition) ? local : local + "\n\n" + addition
+        return SharedChatDraftMerge(text: merged, revision: conflict.revision)
     }
 
-    private static func join(_ draft: String, _ block: String) -> String {
-        draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? block : draft + "\n\n" + block
+    /// Applies exactly the preview the owner confirmed, and nothing else. It is refused when either draft has changed
+    /// since, so a stale confirmation can never join text the owner did not see. The joined text becomes a normal
+    /// unsent edit against the other draft's revision; joining never sends a message.
+    @discardableResult
+    public mutating func merge(_ previewed: SharedChatDraftMerge) -> Bool {
+        guard let conflict, previewed == mergePreview else { return false }
+        base = conflict
+        self.conflict = nil
+        pending = previewed.text == base.text ? nil : previewed.text
+        return true
+    }
+
+    private static func isBlank(_ text: String) -> Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private static func addition(of remote: String, over base: String, localIsBlank: Bool) -> String {
+        guard !localIsBlank, !isBlank(base), remote.hasPrefix(base) else { return remote }
+        let tail = remote.dropFirst(base.count)
+        guard tail.hasPrefix("\n\n"), !isBlank(String(tail)) else { return remote }
+        return tail.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public mutating func acknowledgeWrite(_ remote: SharedChatDraftSnapshot, submitted: String) {

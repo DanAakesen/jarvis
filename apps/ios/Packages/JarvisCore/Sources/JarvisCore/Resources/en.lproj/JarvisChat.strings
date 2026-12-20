@@ -83,6 +83,11 @@
 "chat.draftEditedAfterSent" = "The draft was already sent, so this edit was not. It is back in the box. Check Chat before sending it again.";
 "chat.draftNewerSent" = "A newer version of this draft was already sent. Your text is back in the box. Check Chat before sending it again.";
 "chat.draftSentUnconfirmed" = "This draft was already sent, but Chat could not show it yet. Your text is back in the box. Check Chat before sending it again.";
+"chat.sharedDraft.mergeTitle" = "Both drafts together";
+"chat.sharedDraft.mergePreview" = "Preview both";
+"chat.sharedDraft.mergeConfirm" = "Add both to the draft";
+"chat.sharedDraft.mergeBack" = "Back";
+"chat.sharedDraft.mergeNote" = "Nothing is sent. Check the recipient and the added text before you send.";
 "chat.retryFrameUnavailable" = "Your shared screen is no longer shared, so this message was not sent. Share your screen again and retry.";
 "chat.thinking.generic" = "Thinking it over…";
 "chat.thinking.weather" = "Checking the weather…";

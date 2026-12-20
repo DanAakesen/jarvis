@@ -131,6 +131,19 @@ import Observation
         scheduleSave()
     }
 
+    /// What joining both drafts would make, for the owner to read before confirming.
+    var mergePreview: SharedChatDraftMerge? { state.mergePreview }
+
+    /// Joins both drafts only if the preview the owner read is still exactly what would be joined. Never sends.
+    @discardableResult
+    func merge(_ previewed: SharedChatDraftMerge) -> Bool {
+        guard state.merge(previewed) else { return false }
+        persist()
+        display()
+        scheduleSave()
+        return true
+    }
+
     func beginSubmission() -> Submission {
         start()
         let ticket = Submission(id: UUID(), mayClear: state.conflict == nil)

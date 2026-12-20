@@ -176,6 +176,26 @@ final class ChatDraftAlreadySentTests: XCTestCase {
         )
     }
 
+    func testAJoinedDraftSentWithLocalAttachmentsIsNeverTakenForTheDraftWindowsAlreadySent() throws {
+        // Windows sent the unjoined draft first. The phone then joined both drafts and sends its own text with the
+        // attachments that exist only on this phone: the stored message is not that text, so it comes back.
+        var draft = SharedChatDraftState()
+        draft.observe(.init(text: "To: Bo Bruun", revision: 3))
+        draft.edit("To: Bo Bruun, and a note from the phone")
+        draft.observe(.init(text: "To: Bo Bruun\n\nSection 4.2", revision: 4))
+        XCTAssertTrue(draft.merge(try XCTUnwrap(draft.mergePreview)))
+
+        let sent = DraftAlreadySent(draftRevision: 4, sentRevision: 4, messageId: "88", sessionId: "12", turnId: "88")
+        let windowsMessage = try storedMessage("88", text: "To: Bo Bruun\n\nSection 4.2")
+        XCTAssertEqual(
+            ChatDraftAlreadySentPolicy.outcome(
+                for: sent, submittedText: draft.text, submittedAttachmentIDs: ["5"], history: windowsMessage
+            ),
+            .keepForOwner(.editedAfterSent)
+        )
+        XCTAssertEqual(draft.text, "To: Bo Bruun, and a note from the phone\n\nSection 4.2", "The joined text is still the owner's")
+    }
+
     func testEveryKeptRefusalHasPlainCopyThatNamesNothingInternal() {
         for reason in [ChatDraftKeepReason.editedAfterSent, .unconfirmed, .newerSentElsewhere] {
             let text = JarvisChatLocalization.string(reason.copyKey, language: .en)
