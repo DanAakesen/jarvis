@@ -4,10 +4,12 @@ import UIKit
 import WebKit
 
 private enum GeneratedHTMLMetrics {
-    static let chatVisualPreviewMaxHeight: CGFloat = 280
     static let voicePanelEdgeInset: CGFloat = 14
     static let chatVisualFadeDepth: CGFloat = 14
     static let failureMinimumHeight: CGFloat = 160
+    static let hiddenSessionLimit = 4
+    static let processRecoveryLimit = 3
+    static let layoutWorldName = "jarvis.layout"
 
     static let solidBackground = UIColor { traits in
         traits.userInterfaceStyle == .dark
@@ -16,6 +18,9 @@ private enum GeneratedHTMLMetrics {
     }
 }
 
+/// Shows a model-written HTML app. The app appears by itself in Chat, Voice and Workspaces, sized to what it
+/// needs, and keeps its state (a slider, a typed value, a chosen tab) while its row scrolls away, while Chat opens
+/// it full screen and while a Voice revision replaces it. `HTMLAppSession` owns the live page for that reason.
 struct HTMLAppRenderer: View {
     let artifactId: String
     let runtime: WorkspaceRuntime
@@ -26,61 +31,86 @@ struct HTMLAppRenderer: View {
     var fullScreen = false
     var revision: String? = nil
 
+    var body: some View {
+        HTMLAppSessionView(
+            session: HTMLAppSessionStore.shared.session(
+                artifactId: artifactId,
+                version: artifactVersion,
+                discardWhenHidden: artifactVersion == nil && revision == nil
+            ),
+            artifactId: artifactId,
+            runtime: runtime,
+            language: language,
+            artifactVersion: artifactVersion,
+            voiceHeight: voiceHeight,
+            isInlineChat: isInlineChat,
+            fullScreen: fullScreen,
+            revision: revision
+        )
+    }
+}
+
+private struct HTMLAppSessionView: View {
+    @ObservedObject var session: HTMLAppSession
+    let artifactId: String
+    let runtime: WorkspaceRuntime
+    let language: JarvisAppLanguage
+    let artifactVersion: Int?
+    let voiceHeight: CGFloat?
+    let isInlineChat: Bool
+    let fullScreen: Bool
+    let revision: String?
+
     @Environment(\.colorScheme) private var colorScheme
 
-    @State private var artifact: HtmlArtifact?
     @State private var failedArtifactID: String?
     @State private var attempt = 0
+    @State private var renderedHeight: CGFloat = 0
+
+    private var themeCSS: String {
+        HTMLAppTheme.css(JarvisPalette.shared.selection, scheme: colorScheme)
+    }
+
+    private var interfaceStyle: UIUserInterfaceStyle { colorScheme == .dark ? .dark : .light }
+
+    private var showsFailure: Bool {
+        session.loadFailed || (failedArtifactID == artifactId && !session.hasArtifact)
+    }
 
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-            if let artifact, artifact.id.caseInsensitiveCompare(artifactId) == .orderedSame {
-                let app = SandboxedHTMLApp(
-                    artifact: artifact,
-                    colorScheme: colorScheme,
-                    isVoicePanel: voiceHeight != nil,
-                    compactPreview: isInlineChat,
-                    palette: JarvisPalette.shared.selection
-                )
-                if isInlineChat {
-                    app.containerRelativeFrame(.vertical) { height, _ in
-                        min(height * 0.42, GeneratedHTMLMetrics.chatVisualPreviewMaxHeight)
-                    }
-                    .mask {
-                        VStack(spacing: 0) {
-                            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                                .frame(height: GeneratedHTMLMetrics.chatVisualFadeDepth)
-                            Color.black
-                            LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                                .frame(height: GeneratedHTMLMetrics.chatVisualFadeDepth)
-                        }
-                    }
-                } else if fullScreen {
-                    app.frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    app.frame(minHeight: voiceHeight == nil ? 560 : JarvisSwiftUITheme.baseline.size.touchTarget,
-                              maxHeight: voiceHeight ?? 560)
-                }
+            if session.hasArtifact && !session.loadFailed {
+                app
             }
-            if failedArtifactID == artifactId {
+            if showsFailure {
                 JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     Text(text(.htmlAppLoadFailed))
                         .foregroundStyle(JarvisTextTone.secondary.style)
-                    JarvisLabelledButton(title: text(.retry)) { attempt += 1 }
+                    JarvisLabelledButton(title: text(.retry)) {
+                        if session.loadFailed { session.reload() } else { attempt += 1 }
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-            } else if artifact?.id.caseInsensitiveCompare(artifactId) != .orderedSame {
+            } else if !session.hasArtifact {
                 JarvisLoadingPlaceholder(shape: .block, label: text(.htmlAppLoading))
                     .frame(maxWidth: .infinity, minHeight: GeneratedHTMLMetrics.failureMinimumHeight)
             }
         }
+        .onAppear { session.updateAppearance(themeCSS, style: interfaceStyle) }
+        .onChange(of: themeCSS) { _, css in session.updateAppearance(css, style: interfaceStyle) }
         .task(id: "\(artifactId)-\(revision ?? "")-\(artifactVersion ?? 0)-\(attempt)") {
-            if artifact?.id.caseInsensitiveCompare(artifactId) != .orderedSame { artifact = nil }
             failedArtifactID = nil
+            // A version never changes, so a page already showing it is kept as it is, with its state.
+            if session.hasArtifact, session.presentedRevision == revision,
+               artifactVersion != nil || revision != nil { return }
             do {
                 let loadedArtifact = try await runtime.loadHTMLArtifact(id: artifactId, version: artifactVersion)
                 guard !Task.isCancelled else { return }
-                artifact = loadedArtifact
+                guard loadedArtifact.id.caseInsensitiveCompare(artifactId) == .orderedSame else {
+                    failedArtifactID = artifactId
+                    return
+                }
+                session.present(loadedArtifact, revision: revision, themeCSS: themeCSS, style: interfaceStyle)
             } catch is CancellationError {
             } catch {
                 guard !Task.isCancelled else { return }
@@ -89,89 +119,352 @@ struct HTMLAppRenderer: View {
         }
     }
 
+    @ViewBuilder private var app: some View {
+        let host = HTMLAppHost(
+            session: session,
+            mode: HTMLAppHostMode(isVoicePanel: voiceHeight != nil, compactPreview: isInlineChat)
+        )
+        .id(session.key)
+        .overlay {
+            if !session.isReady {
+                JarvisLoadingPlaceholder(shape: .block, label: text(.htmlAppLoading))
+                    .frame(maxWidth: .infinity, minHeight: GeneratedHTMLMetrics.failureMinimumHeight)
+            }
+        }
+        if isInlineChat {
+            host.containerRelativeFrame(.vertical) { height, _ in
+                CGFloat(GeneratedHTMLAppDocument.inlineHeight(
+                    containerHeight: Double(height),
+                    contentHeight: session.contentHeight.map(Double.init)
+                ))
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { renderedHeight = $0 }
+            .mask {
+                // Only a page taller than its preview fades out; a page that fits stays whole and fully touchable.
+                VStack(spacing: 0) {
+                    Color.black
+                    if clipsContent {
+                        LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                            .frame(height: GeneratedHTMLMetrics.chatVisualFadeDepth)
+                    }
+                }
+            }
+        } else if fullScreen {
+            host.frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            host.frame(minHeight: voiceHeight == nil ? 560 : JarvisSwiftUITheme.baseline.size.touchTarget,
+                       maxHeight: voiceHeight ?? 560)
+        }
+    }
+
+    private var clipsContent: Bool {
+        guard let contentHeight = session.contentHeight, renderedHeight > 0 else { return false }
+        return contentHeight > renderedHeight + 1
+    }
+
     private func text(_ key: JarvisWorkspaceLocalizationKey) -> String {
         JarvisWorkspaceLocalization.string(key, language: language)
     }
 }
 
-private struct SandboxedHTMLApp: UIViewRepresentable {
-    let artifact: HtmlArtifact
-    let colorScheme: ColorScheme
-    let isVoicePanel: Bool
-    let compactPreview: Bool
-    let palette: JarvisPaletteSelection
+struct HTMLAppHostMode: Equatable {
+    var isVoicePanel: Bool
+    var compactPreview: Bool
+}
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
+private struct HTMLAppHost: UIViewRepresentable {
+    let session: HTMLAppSession
+    let mode: HTMLAppHostMode
+
+    func makeUIView(context: Context) -> HTMLAppHostView {
+        HTMLAppHostView(session: session, mode: mode)
     }
 
-    func makeUIView(context: Context) -> WKWebView {
+    func updateUIView(_ view: HTMLAppHostView, context: Context) {
+        view.mode = mode
+    }
+}
+
+/// The frame the live page is mounted in while on screen. Chat's row and its full-screen window are two hosts of
+/// the same page; whichever is in the window holds it.
+final class HTMLAppHostView: UIView {
+    private let session: HTMLAppSession
+    var mode: HTMLAppHostMode {
+        didSet { if oldValue != mode { session.hostModeChanged(self) } }
+    }
+
+    init(session: HTMLAppSession, mode: HTMLAppHostMode) {
+        self.session = session
+        self.mode = mode
+        super.init(frame: .zero)
+        backgroundColor = .clear
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { session.attach(self) } else { session.detach(self) }
+    }
+}
+
+private struct WeakHost {
+    weak var view: HTMLAppHostView?
+}
+
+/// Receives the page's reported height without the web view retaining the session.
+@MainActor
+private final class LayoutMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var session: HTMLAppSession?
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        session?.receive(height: (message.body as? NSNumber)?.doubleValue)
+    }
+}
+
+@MainActor
+final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
+    let key: String
+    let discardWhenHidden: Bool
+    let webView: WKWebView
+    var onHidden: ((HTMLAppSession) -> Void)?
+
+    @Published private(set) var contentHeight: CGFloat?
+    @Published private(set) var hasArtifact = false
+    @Published private(set) var loadFailed = false
+    @Published private(set) var isReady = false
+
+    private(set) var presentedRevision: String?
+    private var artifact: HtmlArtifact?
+    private var themeCSS: String?
+    private var terminations = 0
+    private var hosts: [WeakHost] = []
+    private var appliedMode: HTMLAppHostMode?
+    private let layoutHandler: LayoutMessageHandler
+
+    var isVisible: Bool {
+        hosts.removeAll { $0.view == nil }
+        return !hosts.isEmpty
+    }
+
+    init(key: String, discardWhenHidden: Bool) {
+        self.key = key
+        self.discardWhenHidden = discardWhenHidden
+        let layoutHandler = LayoutMessageHandler()
+        self.layoutHandler = layoutHandler
+
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+        configuration.mediaTypesRequiringUserActionForPlayback = .all
+        // The layout script runs in its own world: the page can neither read it nor send heights of its own.
+        let world = WKContentWorld.world(name: GeneratedHTMLMetrics.layoutWorldName)
+        configuration.userContentController.addScriptMessageHandler(
+            layoutHandler, contentWorld: world, name: GeneratedHTMLAppDocument.layoutMessageName
+        )
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: GeneratedHTMLAppDocument.layoutScript,
+            injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: world
+        ))
 
-        let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.navigationDelegate = context.coordinator
+        webView = WKWebView(frame: .zero, configuration: configuration)
+        super.init()
+        layoutHandler.session = self
+        webView.navigationDelegate = self
         webView.isOpaque = false
         webView.backgroundColor = .clear
         webView.scrollView.backgroundColor = .clear
-        if isVoicePanel {
-            webView.scrollView.contentInsetAdjustmentBehavior = .never
-            let inset = GeneratedHTMLMetrics.voicePanelEdgeInset
-            webView.scrollView.contentInset = UIEdgeInsets(top: inset, left: 0, bottom: inset, right: 0)
-            webView.scrollView.verticalScrollIndicatorInsets = webView.scrollView.contentInset
-            webView.scrollView.setContentOffset(CGPoint(x: 0, y: -inset), animated: false)
-        }
-        return webView
+        webView.allowsLinkPreview = false
+        webView.alpha = 0
     }
 
-    func updateUIView(_ webView: WKWebView, context: Context) {
-        let allowsInternalScrolling = !compactPreview
-        webView.scrollView.pinchGestureRecognizer?.isEnabled = !compactPreview
-        if webView.scrollView.isScrollEnabled != allowsInternalScrolling {
-            webView.scrollView.isScrollEnabled = allowsInternalScrolling
-            if compactPreview {
-                webView.scrollView.setContentOffset(CGPoint(x: 0, y: -webView.scrollView.adjustedContentInset.top), animated: false)
+    func present(_ newArtifact: HtmlArtifact, revision: String?, themeCSS: String, style: UIUserInterfaceStyle) {
+        presentedRevision = revision
+        self.themeCSS = themeCSS
+        webView.overrideUserInterfaceStyle = style
+        guard newArtifact != artifact else { return }
+        artifact = newArtifact
+        hasArtifact = true
+        loadFailed = false
+        terminations = 0
+        load()
+    }
+
+    func updateAppearance(_ css: String, style: UIUserInterfaceStyle) {
+        if webView.overrideUserInterfaceStyle != style { webView.overrideUserInterfaceStyle = style }
+        guard css != themeCSS else { return }
+        themeCSS = css
+        applyTheme()
+    }
+
+    func reload() {
+        terminations = 0
+        loadFailed = false
+        isReady = false
+        webView.alpha = 0
+        load()
+    }
+
+    func receive(height: Double?) {
+        guard let reported = GeneratedHTMLAppDocument.reportedHeight(height) else { return }
+        let value = CGFloat(reported)
+        if contentHeight != value { contentHeight = value }
+    }
+
+    func stop() {
+        webView.stopLoading()
+        webView.removeFromSuperview()
+        webView.configuration.userContentController.removeAllUserScripts()
+    }
+
+    func attach(_ host: HTMLAppHostView) {
+        hosts.removeAll { $0.view == nil || $0.view === host }
+        hosts.append(WeakHost(view: host))
+        adopt(host)
+    }
+
+    func detach(_ host: HTMLAppHostView) {
+        hosts.removeAll { $0.view == nil || $0.view === host }
+        if webView.superview === host {
+            if let next = hosts.last?.view { adopt(next) } else { webView.removeFromSuperview() }
+        }
+        if hosts.isEmpty { onHidden?(self) }
+    }
+
+    func hostModeChanged(_ host: HTMLAppHostView) {
+        if webView.superview === host { configureScrolling(for: host.mode) }
+    }
+
+    private func adopt(_ host: HTMLAppHostView) {
+        if webView.superview !== host { host.addSubview(webView) }
+        webView.frame = host.bounds
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        configureScrolling(for: host.mode)
+    }
+
+    private func configureScrolling(for mode: HTMLAppHostMode) {
+        let scrollView = webView.scrollView
+        scrollView.pinchGestureRecognizer?.isEnabled = !mode.compactPreview
+        if scrollView.isScrollEnabled == mode.compactPreview { scrollView.isScrollEnabled = !mode.compactPreview }
+        guard appliedMode != mode else { return }
+        appliedMode = mode
+        if mode.isVoicePanel {
+            let inset = GeneratedHTMLMetrics.voicePanelEdgeInset
+            scrollView.contentInsetAdjustmentBehavior = .never
+            scrollView.contentInset = UIEdgeInsets(top: inset, left: 0, bottom: inset, right: 0)
+            scrollView.verticalScrollIndicatorInsets = scrollView.contentInset
+            scrollView.setContentOffset(CGPoint(x: 0, y: -inset), animated: false)
+        } else {
+            scrollView.contentInsetAdjustmentBehavior = .automatic
+            scrollView.contentInset = .zero
+            scrollView.verticalScrollIndicatorInsets = .zero
+            if mode.compactPreview {
+                scrollView.setContentOffset(CGPoint(x: 0, y: -scrollView.adjustedContentInset.top), animated: false)
             }
         }
-        let appearance: UIUserInterfaceStyle = colorScheme == .dark ? .dark : .light
-        if webView.overrideUserInterfaceStyle != appearance {
-            webView.overrideUserInterfaceStyle = appearance
-        }
-        let coordinator = context.coordinator
-        let theme = Self.windowAppearance(palette, scheme: colorScheme)
-        let themeChanged = coordinator.theme != theme
-        coordinator.theme = theme
-        if coordinator.loadedArtifact != artifact {
-            coordinator.loadedArtifact = artifact
-            webView.loadHTMLString(Self.sandboxedDocument(artifact.html, theme: theme), baseURL: nil)
-        } else if themeChanged {
-            coordinator.updateTheme(in: webView)
+    }
+
+    private func load() {
+        guard let artifact else { return }
+        webView.loadHTMLString(
+            GeneratedHTMLAppDocument.sandboxedDocument(artifact.html, themeCSS: themeCSS), baseURL: nil
+        )
+    }
+
+    private func applyTheme() {
+        guard let themeCSS else { return }
+        webView.callAsyncJavaScript(
+            "const style = document.getElementById('\(GeneratedHTMLAppDocument.themeStyleID)'); if (style) style.textContent = css;",
+            arguments: ["css": themeCSS], in: nil, in: .page, completionHandler: nil
+        )
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        applyTheme()
+        isReady = true
+        webView.alpha = 1
+    }
+
+    /// iOS ends the page's process when memory is short. The page loads again, a few times, then shows as failed with
+    /// Retry rather than staying blank.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        terminations += 1
+        isReady = false
+        webView.alpha = 0
+        if terminations > GeneratedHTMLMetrics.processRecoveryLimit {
+            loadFailed = true
+        } else {
+            load()
         }
     }
 
-    private static func sandboxedDocument(_ html: String, theme: String?) -> String {
-        let policy = """
-        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: https:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none'">
-        <meta name="referrer" content="no-referrer">
-        """
-        let appearance = theme.map {
-            """
-            <meta name="viewport" content="width=device-width, initial-scale=1">
-            <style id="jarvis-voice-theme">\($0)</style>
-            """
-        } ?? ""
-        guard let doctype = html.range(
-            of: #"^\s*<!doctype[^>]*>"#,
-            options: [.regularExpression, .caseInsensitive]
-        ) else {
-            return policy + appearance + html
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        guard navigationAction.targetFrame?.isMainFrame == true,
+              navigationAction.request.url?.scheme == "about" else {
+            decisionHandler(.cancel)
+            return
         }
-        return String(html[..<doctype.upperBound]) + policy + appearance + String(html[doctype.upperBound...])
+        decisionHandler(.allow)
+    }
+}
+
+/// Keeps the pages Dan has just seen alive, so scrolling Chat back, opening a window or returning to Voice does not
+/// reload them or reset what he changed in them. Pages nobody is showing are dropped beyond a small number, and all
+/// of them when iOS warns about memory.
+@MainActor
+final class HTMLAppSessionStore {
+    static let shared = HTMLAppSessionStore()
+
+    private var sessions: [String: HTMLAppSession] = [:]
+    private var order: [String] = []
+
+    private init() {
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.evictHidden(keeping: 0) }
+        }
     }
 
-    private static func windowAppearance(_ palette: JarvisPaletteSelection, scheme: ColorScheme) -> String {
+    func session(artifactId: String, version: Int?, discardWhenHidden: Bool) -> HTMLAppSession {
+        let key = "\(artifactId.lowercased())|\(version.map(String.init) ?? "latest")"
+        order.removeAll { $0 == key }
+        order.append(key)
+        if let existing = sessions[key] { return existing }
+        let session = HTMLAppSession(key: key, discardWhenHidden: discardWhenHidden)
+        session.onHidden = { [weak self] hidden in self?.didHide(hidden) }
+        sessions[key] = session
+        return session
+    }
+
+    private func didHide(_ session: HTMLAppSession) {
+        if session.discardWhenHidden {
+            remove(session.key)
+        } else {
+            evictHidden(keeping: GeneratedHTMLMetrics.hiddenSessionLimit)
+        }
+    }
+
+    private func evictHidden(keeping limit: Int) {
+        var hiddenKeys = order.filter { sessions[$0].map { !$0.isVisible } ?? false }
+        while hiddenKeys.count > limit {
+            remove(hiddenKeys.removeFirst())
+        }
+    }
+
+    private func remove(_ key: String) {
+        order.removeAll { $0 == key }
+        sessions.removeValue(forKey: key)?.stop()
+    }
+}
+
+private enum HTMLAppTheme {
+    static func css(_ palette: JarvisPaletteSelection, scheme: ColorScheme) -> String {
         func color(_ value: UIColor) -> String {
             func rgb(in style: UIUserInterfaceStyle) -> String {
                 var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
@@ -200,35 +493,5 @@ private struct SandboxedHTMLApp: UIViewRepresentable {
         :where(pre) { white-space: pre-wrap; }
         :where(a) { color: var(--jarvis-accent); }
         """
-    }
-
-    final class Coordinator: NSObject, WKNavigationDelegate {
-        var loadedArtifact: HtmlArtifact?
-        var theme: String?
-
-        func updateTheme(in webView: WKWebView) {
-            guard let theme else { return }
-            webView.callAsyncJavaScript(
-                "const style = document.getElementById('jarvis-voice-theme'); if (style) style.textContent = css;",
-                arguments: ["css": theme], in: nil, in: .page, completionHandler: nil
-            )
-        }
-
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            updateTheme(in: webView)
-        }
-
-        func webView(
-            _ webView: WKWebView,
-            decidePolicyFor navigationAction: WKNavigationAction,
-            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
-        ) {
-            guard navigationAction.targetFrame?.isMainFrame == true,
-                  navigationAction.request.url?.scheme == "about" else {
-                decisionHandler(.cancel)
-                return
-            }
-            decisionHandler(.allow)
-        }
     }
 }
