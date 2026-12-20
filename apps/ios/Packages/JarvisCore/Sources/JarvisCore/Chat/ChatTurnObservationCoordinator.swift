@@ -862,6 +862,21 @@ public enum ChatSteeringContinuationPolicy {
         !taskCancelled && isSessionValid
     }
 
+    /// `POST /turns` answers 409 before accepting anything while the conversation is still answering, including a
+    /// turn another device (for example Windows) started. The owner's text may then join that turn instead of
+    /// failing, but only text can: steering carries no attachments or live frames. The caller still confirms that
+    /// an active turn exists for the session, because 409 also covers a repeated visual frame.
+    public static func shouldJoinRunningTurn(
+        after error: any Error,
+        hasAttachments: Bool,
+        hasVisualFrame: Bool
+    ) -> Bool {
+        guard !hasAttachments, !hasVisualFrame,
+              let clientError = error as? JarvisClientError,
+              case .httpStatus(409) = clientError else { return false }
+        return true
+    }
+
     public static func shouldRestartAsNextTurn(
         taskCancelled: Bool,
         isSessionValid: Bool,

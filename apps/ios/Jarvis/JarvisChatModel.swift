@@ -2221,6 +2221,7 @@ final class JarvisChatModel: ObservableObject {
             }
             let ownsFailure = turnRecovery?.finishPreAckSubmission(id: submissionRegistrationID, epoch: sessionEpoch) ?? true
             guard ownsFailure else { return }
+            if await joinTurnRunningElsewhere(after: error, undispatched: undispatched) { return }
             var failed = retry
             failed.restoredDraftRevision = restoreDraftIfUntouched(undispatched)
             dismissTurnNotice()
@@ -2267,6 +2268,21 @@ final class JarvisChatModel: ObservableObject {
             finishActivePreAckSubmission(id: submissionRegistrationID)
             await resolveUnconfirmedTurn(turn, shouldDiscoverActive: false)
         }
+    }
+
+    /// A 409 on a new turn means this conversation is still answering something another device (Windows) started.
+    /// Show that turn and add the owner's words to it, as a follow-up typed here would, instead of a generic failure.
+    /// Returns false, leaving the ordinary restore-and-retry path, when no active turn exists or the draft changed.
+    private func joinTurnRunningElsewhere(after error: any Error, undispatched: PendingDispatchedSubmission) async -> Bool {
+        guard ChatSteeringContinuationPolicy.shouldJoinRunningTurn(
+            after: error,
+            hasAttachments: !undispatched.attachments.isEmpty,
+            hasVisualFrame: undispatched.visualFrame != nil
+        ), await reattachActiveTurnIfNeeded(preferredSessionID: undispatched.sessionID) == .attached,
+           restoreDraftIfUntouched(undispatched) != nil else { return false }
+        actionError = nil
+        steer()
+        return true
     }
 
     /// Reconciles an ambiguous transport drop after `POST /turns` was dispatched by checking active turns and paged

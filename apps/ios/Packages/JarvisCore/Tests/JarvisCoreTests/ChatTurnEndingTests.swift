@@ -376,6 +376,32 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertFalse(rejected.pendingSubmissionRecovery)
     }
 
+    func testRunningTurnRefusalJoinsOnlyPlainTextAndNeverLooksLikeAnUnconfirmedSend() {
+        var coordinator = ChatTurnObservationCoordinator()
+        let token = coordinator.beginSubmission(sessionID: "12")
+        coordinator.markSubmissionDispatched(sessionID: "12", token: token)
+        let refusal = JarvisClientError.httpStatus(409)
+        // A 409 before acceptance is definite: nothing was saved or started, so joining the running turn cannot duplicate.
+        XCTAssertEqual(
+            coordinator.recordSubmissionFailure(error: refusal, taskCancelled: false, token: token),
+            .failedBeforeAcceptance
+        )
+        XCTAssertFalse(coordinator.pendingSubmissionRecovery)
+
+        func joins(_ error: any Error, attachments: Bool = false, frame: Bool = false) -> Bool {
+            ChatSteeringContinuationPolicy.shouldJoinRunningTurn(
+                after: error, hasAttachments: attachments, hasVisualFrame: frame
+            )
+        }
+        XCTAssertTrue(joins(refusal))
+        // Steering carries text only, so attachments and live frames keep the restore-and-retry path.
+        XCTAssertFalse(joins(refusal, attachments: true))
+        XCTAssertFalse(joins(refusal, frame: true))
+        XCTAssertFalse(joins(JarvisClientError.httpStatus(400)))
+        XCTAssertFalse(joins(JarvisClientError.networkFailure))
+        XCTAssertFalse(joins(CancellationError()))
+    }
+
     func testRecoveryLedgerIsolatesSessionEpochsAndRejectsStaleCallbacks() {
         var ledger = ChatTurnRecoveryLedger<String>(initialEpoch: 1)
         let epoch1Turn = ActiveChatTurn(sessionId: "12", messageId: "42")
