@@ -1028,20 +1028,17 @@ public struct JarvisUnconfirmedFindingThumb: Equatable, Sendable {
     }
 
     public let up: Bool
-    /// The finding's thumb before this one (`useful`, `wrong` or nil).
-    public let findingBefore: String?
     /// The linked messages as the server held them just before the thumb was first sent (a fresh read, never the phone's
     /// list); nil when that read failed, so the baseline is unknown and a retry may only touch messages that carry no rating.
     public let linkedBefore: [String: LinkedState]?
 
-    public init(up: Bool, findingBefore: String?, linked: [JarvisOutreachRecord]?) {
+    public init(up: Bool, linked: [JarvisOutreachRecord]?) {
         self.up = up
-        self.findingBefore = findingBefore
         linkedBefore = linked.map { Dictionary($0.map { ($0.id, LinkedState($0)) }, uniquingKeysWith: { first, _ in first }) }
     }
 
     func settingLinked(_ linked: [JarvisOutreachRecord]?) -> JarvisUnconfirmedFindingThumb {
-        JarvisUnconfirmedFindingThumb(up: up, findingBefore: findingBefore, linked: linked)
+        JarvisUnconfirmedFindingThumb(up: up, linked: linked)
     }
 
     var feedback: String { up ? "useful" : "wrong" }

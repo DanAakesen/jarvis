@@ -444,9 +444,12 @@ public final class JarvisOwnerControlsModel {
     /// The draft is dropped once the server holds that note (a confirmed save, or a save whose linked mirror failed: the
     /// message's own note is saved then). A note typed or changed while the save ran is kept on the new state, and every
     /// other outcome keeps the draft.
-    /// What the server holds is read fresh, never taken from the list on the phone (which may be stale or missing), when
-    /// a typed note, an unconfirmed thumb or a note to carry over depends on it: a read that fails sends nothing and keeps
-    /// the draft; a message that is gone is `.missing`. A first thumb on a message that shows no rating reads nothing extra.
+    /// What the server holds is read fresh before every tap, never taken from the list on the phone (which may be stale or
+    /// missing): a read that fails sends nothing, keeps the draft and says so (`ratingFailure` is clear, so the row shows
+    /// `Not sent`); a message that is gone is `.missing`. A tap with no typed note that the list showed differently from
+    /// the server, and that would drop a note the server holds (the opposite rating over a rated message, or a rating over
+    /// a note another device wrote), sends nothing and reloads the list (`.noteChanged`): the owner then sees the newer
+    /// rating and note and decides with the next tap. The same rating again sends the server's note back unchanged.
     @discardableResult
     public func rateOutreachWithDraft(
         _ record: JarvisOutreachRecord, up: Bool, replacingChangedNote: Bool = false
@@ -456,37 +459,40 @@ public final class JarvisOwnerControlsModel {
         let started = generation
         unconfirmedRetrying.insert(record.id)
         defer { if started == generation { unconfirmedRetrying.remove(record.id) } }
+        ratingFailure = nil
         let verdict = up ? "up" : "down"
-        var latest = latestOutreach(record)
-        let readFresh = outreachDrafts[record.id] != nil || unconfirmedRatings[record.id] != nil || latest.rating == verdict
-        if readFresh {
-            let fresh: [JarvisOutreachRecord]
-            do {
-                fresh = try await client.outreach()
-            } catch {
-                guard started == generation else { return .unavailable }
-                onFailure?(error)
-                return .failed(JarvisInsightsFailure(error))
-            }
+        let shown = latestOutreach(record)
+        let fresh: [JarvisOutreachRecord]
+        do {
+            fresh = try await client.outreach()
+        } catch {
             guard started == generation else { return .unavailable }
-            guard let found = fresh.first(where: { $0.id == record.id }) else {
-                await loadOutreach()
-                return .missing
-            }
-            latest = found
+            onFailure?(error)
+            return .failed(JarvisInsightsFailure(error))
         }
+        guard started == generation else { return .unavailable }
+        guard let latest = fresh.first(where: { $0.id == record.id }) else {
+            await loadOutreach()
+            return .missing
+        }
+        let changedSinceShown = latest.rating != shown.rating || Self.trimmed(latest.ratingNote) != Self.trimmed(shown.ratingNote)
         let held = Self.trimmed(latest.ratingNote)
         let typed = outreachDrafts[record.id]?.text
         let sent: String
         if let draft = outreachDrafts[record.id], Self.trimmed(draft.text) != held {
             if Self.isChangedElsewhere(draft, latest), !replacingChangedNote {
                 // The list shows the newer note next to the draft, so the owner can pick one.
-                if readFresh { await loadOutreach() }
+                await loadOutreach()
                 return .noteChanged
             }
             sent = Self.trimmed(draft.text)
         } else {
             sent = latest.rating == verdict ? held : ""
+            if changedSinceShown, !held.isEmpty, sent != held {
+                // The phone showed another rating or note: this tap would drop one it never showed. Show the newer state.
+                await loadOutreach()
+                return .noteChanged
+            }
         }
         // Saving over a thumb whose mirror failed writes the finding again, exactly like its retry, so it is judged the same
         // way. A finding that already has the thumb, or is gone, has nothing to protect, so the note is sent.
@@ -640,6 +646,7 @@ public final class JarvisOwnerControlsModel {
         let started = generation
         unconfirmedRetrying.insert(id)
         defer { if started == generation { unconfirmedRetrying.remove(id) } }
+        ratingFailure = nil
         // A fresh read of its own: the shared list read may already be in flight and older than a change elsewhere.
         let fresh: [JarvisOutreachRecord]
         do {
@@ -739,9 +746,9 @@ public final class JarvisOwnerControlsModel {
     /// unknown (a retry may then only touch unrated messages). The phone's list is never used, it may be stale or missing.
     /// Also forgets any earlier unconfirmed thumb for this finding: a new tap is a new decision. Call it before `apply`;
     /// settle it with the two functions below.
-    public func beginFindingThumb(itemID: String, up: Bool, findingBefore: String?) async {
+    public func beginFindingThumb(itemID: String, up: Bool) async {
         unconfirmedFindingThumbs[itemID] = nil
-        let attempt = JarvisUnconfirmedFindingThumb(up: up, findingBefore: findingBefore, linked: nil)
+        let attempt = JarvisUnconfirmedFindingThumb(up: up, linked: nil)
         findingThumbAttempts[itemID] = attempt
         let started = generation
         guard let client,

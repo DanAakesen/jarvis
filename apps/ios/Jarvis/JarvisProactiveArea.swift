@@ -1298,7 +1298,7 @@ struct JarvisProactiveArea: View {
         actionFailure = nil
         failedThumbs[item.id] = nil
         if let up = JarvisProactiveLogic.thumb(action) {
-            await owner?.beginFindingThumb(itemID: item.id, up: up, findingBefore: item.feedback)
+            await owner?.beginFindingThumb(itemID: item.id, up: up)
         }
         defer { busyIDs.remove(item.id) }
         do {
