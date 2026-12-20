@@ -148,7 +148,8 @@ public enum WorkspaceEvent: Equatable, Sendable {
         command: WorkspaceCommand,
         expiresAtMilliseconds: Int64,
         trustedBlobHost: String?,
-        sessionId: String?
+        sessionId: String?,
+        delivery: HTMLDeliveryIdentity?
     )
     case workspaceCancel(commandId: String)
     case connectionInterrupted

@@ -1239,6 +1239,7 @@ struct JarvisChatScreen: View {
 struct JarvisChatTranscriptRow: View {
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisHiddenHTMLDeliveries) private var hiddenHTMLDeliveries
 
     let row: RenderedChatRow
     let dayDivider: String?
@@ -1263,7 +1264,9 @@ struct JarvisChatTranscriptRow: View {
                 JarvisChatDayDivider(label: dayDivider)
                     .accessibilityIdentifier("chat.day.\(row.id)")
             }
-            messageRow
+            if !holdsOnlyLiveVisual {
+                messageRow
+            }
             if !row.unansweredTools.isEmpty && !isSending {
                 completedTools(row.unansweredTools, messageID: "unanswered-\(row.id)")
             }
@@ -1275,7 +1278,7 @@ struct JarvisChatTranscriptRow: View {
         let images = row.message.attachments.filter { $0.contentType.hasPrefix("image/") }
         let files = row.message.attachments.filter { !$0.contentType.hasPrefix("image/") }
         let hasText = !row.message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let blocks = row.message.blocks.withoutRepeatedHTMLApps
+        let blocks = row.message.blocks.excluding(hiddenHTMLDeliveries).withoutRepeatedHTMLApps
         let singleResult = blocks.count == 1 && row.message.role != .dan
         let textBesideMenu = singleResult && row.replyTools.isEmpty && hasText
         // A reply with its own Tool activity row carries its time at the end of that row (#2436).
@@ -1349,6 +1352,13 @@ struct JarvisChatTranscriptRow: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
+    }
+
+    /// A message that held only the live Voice visual leaves nothing to draw while that visual is on screen.
+    private var holdsOnlyLiveVisual: Bool {
+        return !row.message.blocks.isEmpty && row.message.blocks.excluding(hiddenHTMLDeliveries).isEmpty
+            && row.message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && row.message.attachments.isEmpty && row.replyTools.isEmpty
     }
 
     private var messageText: some View {

@@ -2,6 +2,9 @@ import Foundation
 
 public final class JarvisWorkspaceClient: Sendable {
     private static let maximumEventSize = 320 * 1024
+    /// Tells the backend this client can pin and replay a delivered Voice HTML visual; it answers on
+    /// `workspace-ready` with `htmlDelivery: true` and adds `delivery` to Voice HTML create and update commands.
+    static let htmlDeliveryHeader = "x-jarvis-html-delivery"
     private static let maximumHTMLArtifactResponseSize = GeneratedViewLimits.htmlArtifactBytes + 128 * 1024
 
     private let client: JarvisClient
@@ -31,7 +34,8 @@ public final class JarvisWorkspaceClient: Sendable {
                         do {
                             let response = try await client.performChatStream(
                                 method: .get,
-                                path: ["now", "events"]
+                                path: ["now", "events"],
+                                headers: [Self.htmlDeliveryHeader: "1"]
                             )
                             attempt = 0
                             try await consume(response, streamOrder: streamOrder, continuation: continuation)
@@ -272,6 +276,7 @@ public final class JarvisWorkspaceClient: Sendable {
         var parser = SSEParser()
         var streamSessionID: String?
         var streamTrustedBlobHost: String?
+        var streamHTMLDelivery = false
         for try await bytes in response.body {
             try Task.checkCancellation()
             guard await connection.isCurrentStream(order: streamOrder) else { return }
@@ -282,6 +287,7 @@ public final class JarvisWorkspaceClient: Sendable {
                     streamOrder: streamOrder,
                     streamSessionID: &streamSessionID,
                     streamTrustedBlobHost: &streamTrustedBlobHost,
+                    streamHTMLDelivery: &streamHTMLDelivery,
                     continuation: continuation
                 )
             }
@@ -293,6 +299,7 @@ public final class JarvisWorkspaceClient: Sendable {
                 streamOrder: streamOrder,
                 streamSessionID: &streamSessionID,
                 streamTrustedBlobHost: &streamTrustedBlobHost,
+                streamHTMLDelivery: &streamHTMLDelivery,
                 continuation: continuation
             )
         }
@@ -303,6 +310,7 @@ public final class JarvisWorkspaceClient: Sendable {
         streamOrder: UInt64,
         streamSessionID: inout String?,
         streamTrustedBlobHost: inout String?,
+        streamHTMLDelivery: inout Bool,
         continuation: AsyncThrowingStream<WorkspaceEvent, any Error>.Continuation
     ) async throws {
         guard event.data.utf8.count <= Self.maximumEventSize else {
@@ -340,6 +348,7 @@ public final class JarvisWorkspaceClient: Sendable {
             }
             streamSessionID = ready.sessionId
             streamTrustedBlobHost = ready.trustedBlobHost
+            streamHTMLDelivery = ready.htmlDelivery == true
             guard await connection.setSessionID(
                 ready.sessionId,
                 trustedBlobHost: ready.trustedBlobHost,
@@ -357,7 +366,8 @@ public final class JarvisWorkspaceClient: Sendable {
                 command: command.command,
                 expiresAtMilliseconds: command.expiresAtMilliseconds,
                 trustedBlobHost: streamTrustedBlobHost,
-                sessionId: streamSessionID
+                sessionId: streamSessionID,
+                delivery: streamHTMLDelivery && Self.carriesDelivery(command.command.operation) ? command.delivery : nil
             )
         case "workspace-cancel":
             guard let cancelled = try? JSONDecoder().decode(WorkspaceCancelEvent.self, from: Data(event.data.utf8)),
@@ -396,6 +406,11 @@ public final class JarvisWorkspaceClient: Sendable {
         !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             reason.utf16.count <= 300 &&
             reason.unicodeScalars.allSatisfy { !((0x00...0x1F).contains($0.value) || $0.value == 0x7F) }
+    }
+
+    /// Only a create or update of a view can be a delivery; the same envelope on any other operation is ignored.
+    private static func carriesDelivery(_ operation: String) -> Bool {
+        operation == "create" || operation == "update"
     }
 
     private static func validCommandID(_ value: String) -> Bool {
@@ -522,15 +537,53 @@ private struct WorkspaceAcknowledgementRequest: Encodable {
 private struct WorkspaceReadyEvent: Decodable {
     let sessionId: String
     let trustedBlobHost: String?
+    let htmlDelivery: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId, trustedBlobHost, htmlDelivery
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try container.decode(String.self, forKey: .sessionId)
+        trustedBlobHost = try container.decodeIfPresent(String.self, forKey: .trustedBlobHost)
+        htmlDelivery = try? container.decodeIfPresent(Bool.self, forKey: .htmlDelivery)
+    }
 }
 
 private struct WorkspaceCommandEvent: Decodable {
     let command: WorkspaceCommand
     let expiresAtMilliseconds: Int64
+    /// Nil when the envelope carries no delivery or an incomplete one; it never makes the event invalid.
+    let delivery: HTMLDeliveryIdentity?
 
     enum CodingKeys: String, CodingKey {
         case command
         case expiresAtMilliseconds = "expiresAt"
+        case delivery
+    }
+
+    private struct RawDelivery: Decodable {
+        let id: String?
+        let artifactVersion: Int?
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            id = try? container.decodeIfPresent(String.self, forKey: .id)
+            artifactVersion = try? container.decodeIfPresent(Int.self, forKey: .artifactVersion)
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case id, artifactVersion
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        command = try container.decode(WorkspaceCommand.self, forKey: .command)
+        expiresAtMilliseconds = try container.decode(Int64.self, forKey: .expiresAtMilliseconds)
+        let raw = try? container.decodeIfPresent(RawDelivery.self, forKey: .delivery)
+        delivery = HTMLDeliveryIdentity(id: raw?.id, artifactVersion: raw?.artifactVersion)
     }
 }
 
