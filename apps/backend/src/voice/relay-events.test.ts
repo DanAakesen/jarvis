@@ -5022,8 +5022,10 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       expect(busyReasons(logs)).toEqual([]);
     });
 
-    // The iPhone client's frames (JarvisCore VoiceTypedInputTests at 00ff77641) with its test id swapped for the UUID it
-    // really sends: the claim frame is its pinned serialization, the other is the same sorted-key encoding without the field.
+    // The iPhone client's frames (JarvisCore VoiceTypedInputTests at 00ff77641) with its isolated id swapped for the shared valid
+    // example, a lowercase UUID as production emits: the claim frame is its pinned serialization, the other is the same
+    // sorted-key encoding without the field.
+    const sharedSwiftId = '71fd9b5b-bcd2-4507-8cb9-55515eb30d5c';
     const iphoneFrame = (id: string, claim: boolean) => (claim
       ? '{"clientMessageId":"ID","microphoneSuspended":true,"text":"Hello","type":"jarvis.voice.input_text"}'
       : '{"clientMessageId":"ID","text":"Hello","type":"jarvis.voice.input_text"}').replace('ID', id);
@@ -5046,7 +5048,7 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       audioFrame(relay);
       await settle(liveSockets);
 
-      const id = inputTextId();
+      const id = sharedSwiftId;
       // An older client, or one that read no capability, sends no claim: the refusal is the one it already decodes, and
       // it consumes nothing, so the same id is free for the retry.
       expect(await sendRaw(relay, iphoneFrame(id, false))).toEqual({
@@ -5072,9 +5074,20 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       micOn(relay);
       relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.muted' }));
       await settle(liveSockets);
-      const id = inputTextId();
+      const id = sharedSwiftId;
       expect(await sendRaw(relay, iphoneFrame(id, false))).toMatchObject({ clientMessageId: id, status: 'accepted' });
       expect(typedItems(relay)).toHaveLength(1);
+    });
+
+    // The Swift test's own isolated id ("id-1") is not a UUID and never leaves a real client: it stays an invalid frame.
+    it.each([true, false])('keeps the Swift fixture\'s isolated id "id-1" an invalid frame, with the claim %s', async claim => {
+      const relay = await start(`iphone_wire_invalid_${claim}`);
+      micOn(relay);
+      const closed = new Promise<number>(resolve => relay.browser.once('close', code => resolve(code)));
+      relay.browser.send(iphoneFrame('id-1', claim));
+      expect(await closed).toBe(1008);
+      expect(receipts(relay)).toEqual([]);
+      expect(typedItems(relay)).toEqual([]);
     });
 
     it('keeps a committed spoken turn owed its reply out of reach of the claim, until the provider has been quiet for a whole reply wait', async () => {
