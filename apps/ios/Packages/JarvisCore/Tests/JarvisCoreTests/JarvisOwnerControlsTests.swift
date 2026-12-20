@@ -599,13 +599,11 @@ final class JarvisOwnerControlsTests: XCTestCase {
 
     /// A finding thumb whose mirror onto the message failed (503), held for its retry. Returns what the test needs.
     /// `loadFirst: false` leaves the phone's list missing; `afterLoad` changes the server after the phone's list was read
-    /// (a stale list, which `beginFindingThumb` then refuses unless the vote is unchanged); `beforePost` changes it after
-    /// the preparation read and before the thumb is sent (an intervening vote).
+    /// (a stale list, which `beginFindingThumb` then refuses unless the vote is unchanged).
     @MainActor
     private func pendingFindingThumb(
         rowsJSON: String? = nil, retries: Int = 0, loadFirst: Bool = true,
-        revisions: Bool = false, afterLoad: (@Sendable (OutreachServerDouble) async -> Void)? = nil,
-        beforePost: (@Sendable (OutreachServerDouble) async -> Void)? = nil
+        revisions: Bool = true, afterLoad: (@Sendable (OutreachServerDouble) async -> Void)? = nil
     ) async throws -> (OutreachServerDouble, JarvisOwnerControlsModel, JarvisProactiveClient) {
         let server = OutreachServerDouble(rowsJSON: rowsJSON ?? linkedRowsJSON)
         await server.seedFinding(Self.findingID, feedback: nil)
@@ -620,7 +618,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
             XCTFail("expected a ready thumb, got \(prepared)")
             throw CancellationError()
         }
-        await beforePost?(server)
         await server.setFindingMirrorFailure(true)
         do {
             _ = try await proactive.apply(.useful, to: Self.findingID, linkedVote: linkedVote)
@@ -736,25 +733,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
     }
 
     @MainActor
-    func testAFindingThumbRetryNeverWritesOverAVoteMadeBetweenTheBaselineReadAndTheFailedWrite() async throws {
-        // Windows votes on the message after the phone read it and before the phone's finding thumb failed to mirror: a read
-        // after the failure would take that vote as the starting point and the retry would write over it.
-        let (server, model, proactive) = try await pendingFindingThumb(beforePost: { server in
-            await server.rateElsewhere("m1", rating: "down", note: "voted in between")
-        })
-        await server.setFindingMirrorFailure(false)
-        let result = await model.retryFindingThumb(itemID: Self.findingID, using: proactive)
-        XCTAssertEqual(result, .superseded)
-        let sent = await server.postCount(containing: "/proactive/")
-        XCTAssertEqual(sent, 1, "only the first thumb was ever sent")
-        let row = await server.outreachRow("m1")
-        XCTAssertEqual(row?["rating"] as? String, "down")
-        XCTAssertEqual(row?["ratingNote"] as? String, "voted in between")
-        XCTAssertEqual(model.outreach.value?.first { $0.id == "m1" }?.ratingNote, "voted in between", "the list shows it")
-        XCTAssertFalse(model.hasUnconfirmedFindingThumb(itemID: Self.findingID, up: true))
-    }
-
-    @MainActor
     func testAFindingThumbRetryJudgesTheMessageAsItWasBeforeTheThumbNotAsAMissingOrStaleListShowedIt() async throws {
         // Nothing was loaded on the phone: the baseline still comes from the server, and a legitimate retry sends once.
         var (server, model, proactive) = try await pendingFindingThumb(loadFirst: false)
@@ -821,22 +799,21 @@ final class JarvisOwnerControlsTests: XCTestCase {
     }
 
     @MainActor
-    func testAFindingThumbOnALegacyServerIsRefusedWhenTheVoteChangedAndOtherwiseSentWithoutARevision() async throws {
+    func testAFindingThumbIsNeverReadAsALegacyServerFromAnOmissionOrAListWithoutRevisions() async throws {
         let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
         await server.seedFinding(Self.findingID, feedback: nil)
+        await server.setLookupMode("omitted")
         let owner = try makeClient(server)
         let proactive = JarvisProactiveClient(client: owner)
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: owner))
         await model.loadOutreach()
-        // Neither the finding nor any message carries a revision: the list proves an older server.
-        var prepared = await model.beginFindingThumb(itemID: Self.findingID, up: true, using: proactive)
-        XCTAssertEqual(prepared, .ready(.unguarded))
-        await server.rateElsewhere("m1", rating: "down", note: "before the thumb")
-        prepared = await model.beginFindingThumb(itemID: Self.findingID, up: true, using: proactive)
-        XCTAssertEqual(prepared, .changed, "a stale list is not a reason to overwrite the vote")
-        XCTAssertEqual(model.outreach.value?.first { $0.id == "m1" }?.ratingNote, "before the thumb")
+        // The lookup does not say and no message of the list carries a revision: still no guess, nothing is sent.
+        let prepared = await model.beginFindingThumb(itemID: Self.findingID, up: true, using: proactive)
+        XCTAssertEqual(prepared, .unverified)
+        XCTAssertNil(model.expectedRevision(forFindingThumb: Self.findingID))
+        let posts = await server.postCount(containing: "/proactive/")
+        XCTAssertEqual(posts, 0)
     }
-
     @MainActor
     func testAFindingThumbIsNeverSentWhenTheLinkedVoteIsNotKnownAndALaterTapWorks() async throws {
         let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
@@ -883,7 +860,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         )
         XCTAssertEqual(prepared, .unverified)
 
-        // A failed list read on an unknown lookup is unverified too; a server with no outreach routes is a plain write.
+        // A failed list read on an unknown lookup is unverified too; so is a server with no outreach route: a missing route is not proof of a legacy server.
         let failing = OutreachServerDouble(rowsJSON: linkedRowsJSON)
         await failing.seedFinding(Self.findingID, feedback: nil)
         await failing.setFailList(true)
@@ -901,7 +878,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         prepared = await bareModel.beginFindingThumb(
             itemID: Self.findingID, up: true, using: JarvisProactiveClient(client: bareOwner)
         )
-        XCTAssertEqual(prepared, .ready(.unguarded))
+        XCTAssertEqual(prepared, .unverified)
     }
 
     @MainActor
@@ -1071,27 +1048,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
 
     @MainActor
     func testAFindingThumbPreparationThatLosesItsAccountIsCancelledAndSendsNothing() async throws {
-        // An older server: the lookup says nothing, so the list is read, and it is held while the account changes.
-        let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
-        await server.seedFinding(Self.findingID, feedback: nil)
-        let owner = try makeClient(server)
-        let proactive = JarvisProactiveClient(client: owner)
-        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: owner))
-        await model.loadOutreach()
-        await server.holdNextList()
-        let preparing = Task { @MainActor in
-            await model.beginFindingThumb(itemID: Self.findingID, up: true, using: proactive)
-        }
-        while await !server.listIsHeld { await Task.yield() }
-        model.resetSession()
-        await server.releaseList()
-        let prepared = await preparing.value
-        XCTAssertEqual(prepared, .cancelled)
-        XCTAssertNil(model.expectedRevision(forFindingThumb: Self.findingID))
-        let posts = await server.postCount(containing: "/proactive/")
-        XCTAssertEqual(posts, 0)
-
-        // A message shown with a different revision needs the list to be compared; losing the account there cancels too.
+        // A message shown with a different revision needs the list to be compared; losing the account there cancels.
         let guarded = OutreachServerDouble(rowsJSON: linkedRowsJSON)
         await guarded.setEmitsRevisions(true)
         await guarded.seedFinding(Self.findingID, feedback: nil)
@@ -1277,9 +1234,11 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertEqual(sent, [before])
         XCTAssertEqual(try XCTUnwrap(before).count, 64)
 
+        // A finding thumb always carries the revision the lookup named; an older server's silence is never a licence to omit it.
         let (finding, _, _) = try await pendingFindingThumb()
         let findingSent = await finding.expectedRevisions(containing: "/proactive/items/")
-        XCTAssertEqual(findingSent, ["-"])
+        XCTAssertEqual(findingSent.count, 1)
+        XCTAssertEqual(findingSent.first?.count, 64)
     }
 
     @MainActor
@@ -1439,11 +1398,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertFalse(model.hasUnconfirmedRating(shown))
         XCTAssertEqual(model.outreachNote(for: shown), "typed", "the draft stays")
 
-        // A thumb that began on a server with no revision at all is a legacy flow and retries as before.
-        let (legacy, legacyModel, legacyProactive) = try await pendingFindingThumb(revisions: false)
-        await legacy.setFindingMirrorFailure(false)
-        let legacyResult = await legacyModel.retryFindingThumb(itemID: Self.findingID, using: legacyProactive)
-        guard case .saved = legacyResult else { return XCTFail("a legacy flow still retries, got \(legacyResult)") }
     }
 
     @MainActor

@@ -814,9 +814,9 @@ public final class JarvisOwnerControlsModel {
     ///   vote. With no message displayed (also one older than the list reaches) the revision just read is used;
     /// - `null`: confirmed unlinked, sent as a literal `null` so the server refuses the write if a message was linked in
     ///   between (and the owner having seen one that is gone now is `.changed`);
-    /// - missing, malformed or flagged unavailable: unknown, never unlinked. Only a server independently confirmed to keep
-    ///   no revisions is written to without one (the list answers 404, or has messages and none carries a revision);
-    ///   anything else is `.unverified`;
+    /// - missing, malformed or flagged unavailable: unknown, never unlinked and never read as a legacy server (not from the
+    ///   omission, a missing list route or a list without revisions): .unverified;
+
     /// - a failed lookup or list read, an ambiguous newest message or a missing owner session is `.unverified`; an account
     ///   change or cancellation is `.cancelled`. None of them sends or changes anything.
     /// The same thumb tapped again after a failed or rolled-back save keeps the protection it began with. Also forgets any
@@ -870,7 +870,9 @@ public final class JarvisOwnerControlsModel {
                     findingThumbAttempts[itemID] = JarvisUnconfirmedFindingThumb(up: up, linked: linked, displayedRevision: current)
                     return .ready(.revision(current))
                 }
-                // Nothing displayed (or its newest cannot be told): the vote just read is what the write is held to.
+                // Several displayed messages tie for newest, so which one the owner saw is not guessed: the server's pick must
+                // be one of them. Nothing displayed (also older than the list): the vote just read is what the write is held to.
+                if !displayed.isEmpty, !displayed.contains(where: { $0.revision == current }) { return await findingThumbChanged(itemID) }
                 findingThumbAttempts[itemID] = JarvisUnconfirmedFindingThumb(
                     up: up, linked: displayed.isEmpty ? nil : displayed, displayedRevision: current
                 )
@@ -889,35 +891,8 @@ public final class JarvisOwnerControlsModel {
             return .ready(.revision(shownRevision))
 
         case .unknown:
-            // Never unlinked. Only a server that independently proves it keeps no revisions may be written to without one.
-            let rows: [JarvisOutreachRecord]
-            do {
-                rows = try await client.outreach()
-            } catch JarvisClientError.httpStatus(404) {
-                guard started == generation, !Task.isCancelled else { return .cancelled }
-                findingThumbAttempts[itemID] = JarvisUnconfirmedFindingThumb(up: up, linked: [])
-                return .ready(.unguarded)
-            } catch {
-                guard started == generation, !Task.isCancelled, !Self.isCancellation(error) else { return .cancelled }
-                onFailure?(error)
-                return .unverified
-            }
-            guard started == generation, !Task.isCancelled else { return .cancelled }
-            guard !rows.isEmpty, rows.allSatisfy({ $0.revision == nil }) else { return .unverified }
-            if displayed.contains(where: { $0.revision != nil }) { return await findingThumbChanged(itemID) }
-            let linked = rows.filter { $0.itemId?.lowercased() == key }
-            if !displayed.isEmpty {
-                guard let shownIndex, let freshIndex = JarvisProactiveLogic.newestIndex(createdAt: linked.map(\.createdAt)) else {
-                    return await findingThumbChanged(itemID)
-                }
-                let shown = displayed[shownIndex], fresh = linked[freshIndex]
-                if shown.id != fresh.id || shown.rating != fresh.rating
-                    || Self.trimmed(shown.ratingNote) != Self.trimmed(fresh.ratingNote) {
-                    return await findingThumbChanged(itemID)
-                }
-            }
-            findingThumbAttempts[itemID] = JarvisUnconfirmedFindingThumb(up: up, linked: linked)
-            return .ready(.unguarded)
+            // Never unlinked, and never a legacy server inferred from an omission or a missing route.
+            return .unverified
         }
     }
 
