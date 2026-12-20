@@ -240,13 +240,17 @@ describe('structured log export', () => {
     logger.info({ outcome: 'accepted', releasedNoSpeech: 1, releasedProviderQuiet: 'private words' }, 'voice.typed_input');
     logger.info({ outcome: 'accepted', releasedStalledSpeech: true }, 'voice.typed_input');
     logger.info({ outcome: 'accepted', releasedStalledSpeech: 'private words' }, 'voice.typed_input');
-    const [busy, unknown, accepted, stalled, stalledText] = records.map((record) => JSON.parse(record));
+    logger.info({ outcome: 'accepted', releasedSuspendedSpeech: true }, 'voice.typed_input');
+    logger.info({ outcome: 'accepted', releasedSuspendedSpeech: 'private words' }, 'voice.typed_input');
+    const [busy, unknown, accepted, stalled, stalledText, suspended, suspendedText] = records.map((record) => JSON.parse(record));
     expect(busy).toMatchObject({ msg: 'voice.typed_input', outcome: 'busy', scope: 'iphone', busyReason: 'mic_input' });
     expect(unknown).not.toHaveProperty('busyReason');
     expect(accepted).toMatchObject({ outcome: 'accepted', releasedNoSpeech: 1 });
     expect(accepted).not.toHaveProperty('releasedProviderQuiet');
     expect(stalled).toMatchObject({ outcome: 'accepted', releasedStalledSpeech: true });
     expect(stalledText).not.toHaveProperty('releasedStalledSpeech');
+    expect(suspended).toMatchObject({ outcome: 'accepted', releasedSuspendedSpeech: true });
+    expect(suspendedText).not.toHaveProperty('releasedSuspendedSpeech');
     expect(records.join('')).not.toContain('private');
   });
 
