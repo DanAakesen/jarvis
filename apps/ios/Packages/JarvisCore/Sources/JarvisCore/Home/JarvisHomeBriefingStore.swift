@@ -132,6 +132,13 @@ public final class JarvisHomeBriefingStore {
     /// card can say it and enable Retry again when the wait is over (`holdRelease` clears it).
     public private(set) var holdUntil: Date?
     @ObservationIgnored private var holdRelease: Task<Void, Never>?
+    /// True while the automatic read after an expiry or a wait is in flight. A wait the server names on that read is
+    /// kept and extended, but never arms another automatic read: one automatic read per initiating read or expiry.
+    @ObservationIgnored private var recoveringRead = false
+    /// Ends the trust in an "empty" answer once, when it turns overdue, so the card stops saying it. It reads nothing.
+    @ObservationIgnored private var confirmationTimer: Task<Void, Never>?
+    /// Set by `confirmationTimer`; the next answer of the server clears it.
+    public private(set) var confirmationLapsed = false
     /// Counts the answers of the server that reached the store, so a tap can tell that one arrived after it began.
     @ObservationIgnored private var confirmations = 0
     @ObservationIgnored private var voteWaiters: [CheckedContinuation<Void, Never>] = []
@@ -161,7 +168,7 @@ public final class JarvisHomeBriefingStore {
         if let failure { return .failed(failure) }
         if server == .unavailable { return .unavailable }
         if server == nil { return .loading }
-        return isConfirmedEmpty && !isConfirmationOverdue ? .empty : .unconfirmed
+        return isConfirmedEmpty && !confirmationLapsed && !isConfirmationOverdue ? .empty : .unconfirmed
     }
 
     /// The same limit after which the Lock Screen widget stops trusting a read.
@@ -208,6 +215,10 @@ public final class JarvisHomeBriefingStore {
         expiry?.cancel()
         recovery?.cancel()
         holdRelease?.cancel()
+        confirmationTimer?.cancel()
+        confirmationTimer = nil
+        confirmationLapsed = false
+        recoveringRead = false
         inflight = nil
         expiry = nil
         recovery = nil
@@ -293,6 +304,7 @@ public final class JarvisHomeBriefingStore {
             selectedID = nil
             isConfirmedEmpty = false
             readAt = now()
+            scheduleConfirmationLapse()
             failure = .olderServer
             changed()
         case .failure(let error):
@@ -309,8 +321,9 @@ public final class JarvisHomeBriefingStore {
         let until = max(holdUntil ?? .distantPast, now().addingTimeInterval(seconds))
         holdUntil = until
         scheduleHoldRelease(until: until)
-        // With nothing to show, the wait ends in one read rather than in a card that waits for a tap.
-        if items.isEmpty { scheduleReadAfterLastExpiry() }
+        // With nothing to show, the wait ends in one read rather than in a card that waits for a tap. The read that
+        // ends a wait does not arm another, so a server that keeps answering 429 is asked once per initiating read.
+        if items.isEmpty, !recoveringRead { scheduleReadAfterLastExpiry() }
     }
 
     var isHoldReleaseScheduled: Bool { holdRelease != nil }
@@ -466,7 +479,9 @@ public final class JarvisHomeBriefingStore {
                     continue
                 }
                 self.recovery = nil
+                self.recoveringRead = true
                 await self.ensure()
+                if self.session == current { self.recoveringRead = false }
                 return
             }
         }
@@ -514,8 +529,42 @@ public final class JarvisHomeBriefingStore {
         // An answer of the server that leaves nothing to show (empty, or all dismissed) is a confirmation; messages
         // that merely ran out here are not, and `expire()` leaves this false.
         isConfirmedEmpty = failure == nil && briefing.state != .unavailable && items.isEmpty
+        confirmationLapsed = false
+        scheduleConfirmationLapse()
         selectedID = JarvisHomeBriefingSelection.reselect(items, id: selectedID, index: index)
         changed()
+    }
+
+    var isConfirmationLapseScheduled: Bool { confirmationTimer != nil }
+
+    /// One timer per confirmed "empty" answer, with the same limit the Lock Screen widget uses. When it ends the card
+    /// shows the neutral state; nothing is read, and another answer arrives only through the usual refresh paths.
+    private func scheduleConfirmationLapse() {
+        confirmationTimer?.cancel()
+        confirmationTimer = nil
+        guard isConnected, isConfirmedEmpty, let readAt else { return }
+        let current = session
+        let limit = JarvisWidgetPolicy.staleAfter(.briefing)
+        let sleep = sleep
+        let first = max(0, readAt.addingTimeInterval(limit).timeIntervalSince(now())) + 0.005
+        confirmationTimer = Task { [weak self] in
+            var wait = first
+            while true {
+                try? await sleep(wait)
+                guard !Task.isCancelled, let self, self.session == current else { return }
+                let remaining = readAt.addingTimeInterval(limit).timeIntervalSince(self.now())
+                if remaining > 0.01 {
+                    wait = remaining + 0.005
+                    continue
+                }
+                self.confirmationTimer = nil
+                if self.isConfirmedEmpty {
+                    self.confirmationLapsed = true
+                    self.onChange?()
+                }
+                return
+            }
+        }
     }
 
     private func changed() {

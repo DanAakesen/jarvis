@@ -223,7 +223,8 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(reads, 2)
         XCTAssertEqual(store.phase, .empty)
         XCTAssertFalse(store.isReadAfterLastExpiryScheduled)
-        XCTAssertEqual(sleeper.waits.count, 3, "no polling: nothing else was scheduled")
+        XCTAssertEqual(sleeper.waits.count, 4, "no polling: the only new timer is the one that ends the empty answer")
+        XCTAssertEqual(sleeper.waits.last ?? 0, JarvisWidgetPolicy.staleAfter(.briefing) + 0.005, accuracy: 0.001)
     }
 
     func testARetryAfterThatArrivesWhileWaitingMovesTheScheduledRead() async {
@@ -302,6 +303,119 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         await Task.yield()
         let reads = await reader.readCount
         XCTAssertEqual(reads, 1, "a timer of the old account never reads for the next one")
+    }
+
+    func testARateLimitOnTheAutomaticReadExtendsTheWaitButNeverArmsAnotherRead() async {
+        let sleeper = ManualSleeper()
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a", expires: 30)]))),
+            .failure(JarvisClientError.rateLimited(retryAfter: .seconds(90))),
+            .success(.briefing(briefing([], state: .empty, generated: 0))),
+        ])
+        let store = makeStore(reader, sleeper: sleeper)
+        await store.reload()
+        await settle { sleeper.waits.count == 1 }
+        clock.advance(31)
+        store.expire()
+        await settle { sleeper.waits.count == 2 }
+        XCTAssertTrue(store.isReadAfterLastExpiryScheduled)
+
+        clock.advance(30)
+        sleeper.fire(1)
+        await settle { store.isHeld }
+        var reads = await reader.readCount
+        XCTAssertEqual(reads, 2, "the one automatic read went out")
+        XCTAssertEqual(store.holdUntil, start.addingTimeInterval(61 + 90), "the named wait is kept")
+        XCTAssertEqual(store.phase, .failed(.error))
+        XCTAssertFalse(store.isReadAfterLastExpiryScheduled, "a 429 on the automatic read arms no other read")
+        await settle { sleeper.waits.count == 3 }
+        XCTAssertEqual(sleeper.waits.last ?? 0, 90.005, accuracy: 0.001, "only the release of Retry is timed")
+
+        clock.advance(91)
+        sleeper.fire(2)
+        await settle { !store.isHeld && store.holdUntil == nil }
+        reads = await reader.readCount
+        XCTAssertEqual(reads, 2, "nothing is read when the wait ends")
+        XCTAssertEqual(sleeper.waits.count, 3, "no loop: nothing else was scheduled")
+        XCTAssertFalse(store.isHoldReleaseScheduled)
+        XCTAssertFalse(store.isReadAfterLastExpiryScheduled)
+
+        await store.reload()
+        reads = await reader.readCount
+        XCTAssertEqual(reads, 3, "Retry works again once the wait is over")
+        XCTAssertEqual(store.phase, .empty)
+    }
+
+    func testAConfirmedEmptyAnswerLapsesOnceWithoutReadingAndANewAnswerStartsItAgain() async {
+        let sleeper = ManualSleeper()
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([], state: .empty))), .success(.briefing(briefing([], state: .empty, generated: 0))),
+        ])
+        let store = makeStore(reader, sleeper: sleeper)
+        var changes = 0
+        store.onChange = { changes += 1 }
+        let limit = JarvisWidgetPolicy.staleAfter(.briefing)
+        await store.reload()
+        await settle { sleeper.waits.count == 1 }
+        XCTAssertEqual(store.phase, .empty)
+        XCTAssertEqual(sleeper.waits.first ?? 0, limit + 0.005, accuracy: 0.001)
+        XCTAssertTrue(store.isConfirmationLapseScheduled)
+        let published = changes
+
+        // Woken early, the timer waits for what is left; the card is not invalidated before the limit.
+        clock.advance(1_000)
+        sleeper.fire(0)
+        await settle { sleeper.waits.count == 2 }
+        XCTAssertEqual(sleeper.waits.last ?? 0, limit - 1_000 + 0.005, accuracy: 0.001)
+        XCTAssertEqual(store.phase, .empty)
+        XCTAssertEqual(changes, published)
+
+        clock.advance(801)
+        sleeper.fire(1)
+        await settle { store.confirmationLapsed }
+        XCTAssertEqual(store.phase, .unconfirmed, "the old empty answer is no longer drawn as empty")
+        XCTAssertEqual(changes, published + 1, "the invalidation is published once")
+        XCTAssertFalse(store.isConfirmationLapseScheduled)
+        var reads = await reader.readCount
+        XCTAssertEqual(reads, 1, "ending the empty answer reads nothing")
+        XCTAssertEqual(sleeper.waits.count, 2, "no polling")
+
+        await store.reload()
+        reads = await reader.readCount
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(store.phase, .empty, "a new answer of the server confirms it again")
+        XCTAssertTrue(store.isConfirmationLapseScheduled)
+    }
+
+    func testANewAnswerOrSigningOutCancelsTheTimerOfTheOldEmptyAnswer() async {
+        let sleeper = ManualSleeper()
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([], state: .empty))), .success(.briefing(briefing([], state: .empty, generated: 0))),
+        ])
+        let store = makeStore(reader, sleeper: sleeper)
+        await store.reload()
+        await settle { sleeper.waits.count == 1 }
+        clock.advance(100)
+        await store.reload()
+        await settle { sleeper.waits.count == 2 }
+
+        clock.advance(1_750)
+        sleeper.fire(0)
+        await Task.yield()
+        XCTAssertFalse(store.confirmationLapsed, "the replaced timer does not end the newer answer")
+        XCTAssertEqual(store.phase, .empty)
+        sleeper.fire(1)
+        await settle { sleeper.waits.count == 3 }
+        XCTAssertFalse(store.confirmationLapsed, "woken early, the live timer waits for what is left")
+
+        store.disconnect()
+        XCTAssertFalse(store.isConfirmationLapseScheduled)
+        clock.advance(500)
+        sleeper.fireAll()
+        await Task.yield()
+        XCTAssertFalse(store.confirmationLapsed)
+        let reads = await reader.readCount
+        XCTAssertEqual(reads, 2)
     }
 
     func testEmptyIsOnlyAFreshConfirmedAnswerAndAnEmptiedBriefingIsConfirmedByTheServer() async {
