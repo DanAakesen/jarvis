@@ -1,16 +1,18 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
+import { readWindowsStoppedPassage, windowsPassageRequestSchema, type WindowsPassageReference } from '@jarvis/contracts';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import type { BrowserActionInput } from './browser-agent.js';
 import { assertWindowsActionsAllowed } from './windows-origin.js';
 import { readStoppedPassage, type StopEvidence, type StopMotion } from './work-context.js';
+import { acceptResolvedPassage, type StoppedPassageText } from './windows-passage.js';
 
 export type WindowsBrowserRequest =
   | { kind: 'open'; tabId: string; url: string; create: boolean }
   | { kind: 'inspect'; tabId: string }
   | { kind: 'act'; tabId: string; input: BrowserActionInput }
   /** Asks the Windows app for the text of a passage a stop came to rest on; it answers only after rechecking share, tab, load, anchor and digest. */
-  | { kind: 'passage'; tabId: string; load: string; anchor: { id: string }; digest: string };
+  | { kind: 'passage'; tabId: string; reference: Omit<WindowsPassageReference, 'source'> };
 export type WindowsBrowserFrame = WindowsBrowserRequest & { id: string; expiresAt: number; grant?: string };
 type Sender = (frame: WindowsBrowserFrame | { id: string; kind: 'cancel' }) => boolean;
 type Pending = {
@@ -63,21 +65,15 @@ interface StoppedPassageRecord {
   readonly motionId: string;
   readonly stopId: string;
   readonly evidence?: StopEvidence;
+  /** The full reference the stop receipt named, as the contract reads it. Absent when the app reported no readable passage. */
+  readonly reference?: WindowsPassageReference;
 }
 
-/** The stop a passage belongs to, as the broker named it. */
-export interface StoppedPassageReference {
-  readonly workspaceSessionId: string;
-  readonly tabId: string;
-  readonly stopId: string;
+/** The latest readable stop an owner holds, with the share it was accepted under, so a caller can hand its passage over. */
+export interface HeldStoppedPassage {
+  readonly grant: string;
+  readonly reference: WindowsPassageReference;
 }
-
-/** `current` only when the original Windows session rechecked the passage and it still holds; anything else is `unavailable`. */
-export type PassageResolution = { readonly status: 'current'; readonly text: string } | { readonly status: 'unavailable' };
-
-/** A passage the app digested is at most this many characters, so it is the most it may hand back. */
-const maxPassageChars = 4000;
-const passageDigest = (text: string): string => createHash('sha256').update(text.slice(0, maxPassageChars)).digest('hex').slice(0, 32);
 
 /** How an operation ended without its receipt, for the bounded diagnostic line. */
 type Ended = 'receipt' | 'timeout' | 'cancelled' | 'revoked' | 'disconnected';
@@ -258,43 +254,17 @@ export class WindowsBrowserChannel {
   }
 
   /**
-   * Whether the share the stop was accepted under still stands for exactly this reference: the broker still holds this stop, its
-   * share was not revoked and the Windows session that confirmed it is still connected. Synchronous, so a caller can check it
-   * in the same step in which it uses a passage this broker returned.
+   * The owner's latest confirmed stop, with the share it was accepted under, when the app named a readable passage for it and the
+   * share still stands. A newer stop that named no passage hides an older one, so a handoff never carries a passage Dan has
+   * since scrolled away from. Records end with their share and with the Windows session that confirmed them.
    */
-  passageShareStands(owner: string, reference: StoppedPassageReference): boolean {
-    const record = this.stoppedPassages.get(this.stoppedPassageKey(owner, reference.workspaceSessionId, reference.tabId));
-    return !!record && record.stopId === reference.stopId && !this.revoked.has(record.grant) &&
-      this.connections.get(record.session)?.owner === owner;
-  }
-
-  /**
-   * Reads a stopped passage back through the Windows session that confirmed the stop, under the share it was accepted under. The
-   * app rechecks share, tab, page load, anchor and digest and answers with the text only when all of them still hold; the broker
-   * also checks the text against the stored digest. A closed session, a revoked or changed share, a newer stop, a page that moved
-   * or changed, a busy tab, a refusal or a timeout all leave `unavailable`. The text is returned to the caller and kept nowhere.
-   */
-  async resolvePassage(owner: string, reference: StoppedPassageReference, signal: AbortSignal): Promise<PassageResolution> {
-    const unavailable: PassageResolution = { status: 'unavailable' };
-    const record = this.stoppedPassages.get(this.stoppedPassageKey(owner, reference.workspaceSessionId, reference.tabId));
-    const evidence = record?.evidence;
-    const passage = evidence?.passage;
-    if (!record || !evidence || !passage || !this.passageShareStands(owner, reference)) return unavailable;
-    try {
-      const answer = await this.request(owner, record.session, {
-        kind: 'passage', tabId: record.tabId, load: evidence.load, anchor: { id: passage.anchorId }, digest: passage.digest,
-      }, signal, record.grant);
-      const { status, text } = answer && typeof answer === 'object' && !Array.isArray(answer)
-        ? answer as { status?: unknown; text?: unknown } : {};
-      // The share may have ended or the stop may have been replaced while the app answered; only the stop that was asked about, still shared, can answer.
-      if (!this.passageShareStands(owner, reference) || status !== 'current' || typeof text !== 'string' ||
-        text.length === 0 || text.length > maxPassageChars || passageDigest(text) !== passage.digest) {
-        return unavailable;
-      }
-      return { status: 'current', text };
-    } catch {
-      return unavailable;
+  latestStoppedPassage(owner: string): HeldStoppedPassage | undefined {
+    let latest: StoppedPassageRecord | undefined;
+    for (const record of this.stoppedPassages.values()) {
+      if (record.owner.toLowerCase() === owner.toLowerCase()) latest = record;
     }
+    if (!latest?.reference || this.revoked.has(latest.grant) || this.connections.get(latest.session)?.owner !== owner) return undefined;
+    return { grant: latest.grant, reference: latest.reference };
   }
 
   private clearScrollState(owner: string, session: string, tabId: string, grant?: string): void {
@@ -625,6 +595,10 @@ export class WindowsBrowserChannel {
       request.input.mode === 'stop';
     const id = randomUUID();
     const expiresAt = Date.now() + 10_000;
+    // A passage request is only ever for a stop made under a share, and never carries an address, text or document source.
+    if (request.kind === 'passage' && !(grant && windowsPassageRequestSchema.safeParse({ ...request, id, expiresAt, grant }).success)) {
+      throw new ToolRefusal('That passage cannot be read again.');
+    }
     const startedAt = performance.now();
     return new Promise((resolve, reject) => {
       let sent = false;
@@ -670,7 +644,11 @@ export class WindowsBrowserChannel {
             // stop whose evidence is missing or wrong is still recorded, claiming no passage.
             const { motionId } = running.motion;
             const evidence = readStoppedPassage(valueRecord.stoppedPassage, { tabId: request.tabId, motionId, stopId: id });
-            this.rememberStoppedPassage({ owner, session, tabId: request.tabId, grant, motionId, stopId: id, ...(evidence ? { evidence } : {}) });
+            const reference = readWindowsStoppedPassage(valueRecord.stoppedPassage, { sessionId: session, stopId: id, tabId: request.tabId, motionId });
+            this.rememberStoppedPassage({
+              owner, session, tabId: request.tabId, grant, motionId, stopId: id,
+              ...(evidence ? { evidence } : {}), ...(reference ? { reference } : {}),
+            });
             try {
               this.onScrollStopped?.({ owner, motion: running.motion, stopId: id, ...(evidence ? { evidence } : {}) });
             } catch { /* An observer never changes how the stop settled. */ }
@@ -699,7 +677,7 @@ export class WindowsBrowserChannel {
               { outcomeUnknown: true },
             ));
           } else if (request.kind === 'passage') {
-            reject(new ToolFailure('The internal browser could not confirm the passage.'));
+            reject(new ToolFailure('The internal browser did not return the passage.'));
           } else {
             reject(new ToolFailure('The internal browser did not return the page snapshot.'));
           }
@@ -708,7 +686,7 @@ export class WindowsBrowserChannel {
       const revoke = () => {
         if (!this.pending.has(id)) return;
         // A read simply stops; an open or action already sent may have taken effect, so its outcome stays unknown.
-        settle(false, request.kind === 'inspect' ? { reason: 'sharing_ended' } : undefined, 'revoked');
+        settle(false, request.kind === 'inspect' || request.kind === 'passage' ? { reason: 'sharing_ended' } : undefined, 'revoked');
         try { connection.send({ id, kind: 'cancel' }); } catch { /* The disconnected client also drops its pending work. */ }
       };
       this.pending.set(id, {
@@ -734,6 +712,26 @@ export class WindowsBrowserChannel {
     if (!call || call.owner !== owner || call.session !== session || call.tabId !== tabId) return false;
     call.settle(success, value);
     return true;
+  }
+
+  /**
+   * One read of a stopped passage through the Windows session that made the stop, under the share the stop was made under. The
+   * session is the reference's own: another session, a later share of the tab or a revoked grant never reaches the app. What
+   * comes back is the text only when it hashes to the digest the stop receipt named; every other outcome (a refusal, a timeout, a
+   * receipt that says anything else, an app that does not know the request) is `unavailable`, never an error with a reason. An
+   * abort of the caller's own signal is the one thing that is thrown.
+   */
+  async readPassage(owner: string, grant: string, reference: WindowsPassageReference, signal: AbortSignal): Promise<StoppedPassageText> {
+    const { sessionId, stopId, motionId, tabId, load, anchor, digest } = reference;
+    try {
+      const answer = await this.request(owner, sessionId, {
+        kind: 'passage', tabId, reference: { sessionId, stopId, motionId, tabId, load, anchor: { id: anchor.id }, digest },
+      }, signal, grant);
+      return acceptResolvedPassage(reference, answer);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return { status: 'unavailable' };
+    }
   }
 }
 

@@ -1,9 +1,19 @@
 import { createHash } from 'node:crypto';
-import { windowsPassageResolutionSchema, windowsSourcePassageSchema, type WindowsPassageReference } from '@jarvis/contracts';
+import {
+  WINDOWS_PASSAGE_TEXT_LIMIT,
+  windowsPassageResolutionSchema,
+  windowsSourcePassageSchema,
+  type WindowsPassageReference,
+} from '@jarvis/contracts';
 
 export type StoppedPassageText = { status: 'resolved'; text: string } | { status: 'unavailable' };
 
 const unavailable: StoppedPassageText = { status: 'unavailable' };
+
+/** The normalisation the passage contract names before a passage is hashed: whitespace collapsed, trimmed, cut at the limit. */
+export function normalizePassageText(text: string): string {
+  return text.replace(/\s+/gu, ' ').trim().slice(0, WINDOWS_PASSAGE_TEXT_LIMIT);
+}
 
 /**
  * The text a Windows session returned for a passage reference, or `unavailable`. The session itself rechecks its record, the
@@ -30,4 +40,74 @@ export function acceptSourcePassage(reference: Pick<WindowsPassageReference, 'an
   const { data } = parsed;
   const exact = data.source.documentId === source.documentId && data.source.revision === source.revision && data.anchor.id === reference.anchor.id;
   return exact ? { status: 'resolved', text: data.text } : unavailable;
+}
+
+/** What `handOffWindowsPassage` needs from the Windows channel: whether a share ended, and one read through the original session. */
+export interface PassageChannel {
+  isRevoked(grant: string): boolean;
+  readPassage(owner: string, grant: string, reference: WindowsPassageReference, signal: AbortSignal): Promise<StoppedPassageText>;
+}
+
+export interface PassageHandoff {
+  owner: string;
+  /** The share the stop was made under, from the stop's own record. A later share of the same tab is another grant. */
+  grant: string;
+  /** What the stop receipt said, with the document source when the server has one. Never the address or the text. */
+  reference: WindowsPassageReference;
+  signal: AbortSignal;
+  channel: PassageChannel;
+  /**
+   * Hands the verified text to the conversation or draft that is open and authorized, once or not at all. `permitted()` is
+   * checked as the last step before the text leaves; when it is false nothing is handed over and `false` is returned.
+   */
+  deliver(text: string, permitted: () => boolean): Promise<boolean>;
+  /** Text of this passage the authorized conversation already holds, if the caller can find it. Checked against the digest. */
+  conversationText?(reference: WindowsPassageReference): string | undefined | Promise<string | undefined>;
+  /** A document source's answer for the exact document, revision and anchor, authorized on its own. Never the old share. */
+  sourcePassage?(reference: WindowsPassageReference, signal: AbortSignal): unknown;
+}
+
+export type PassageHandoffResult =
+  | { status: 'delivered'; from: 'windows' | 'conversation' | 'source' }
+  /** No verified text: keep the draft and its recipient, mark the passage unavailable and offer to share the tab again. */
+  | { status: 'unavailable'; offerReshare: true }
+  /** The text was verified but the draft or conversation could not take it. The passage is not lost and nothing was changed. */
+  | { status: 'not_delivered' };
+
+/**
+ * Carries one stopped passage out of Windows because the owner asked, never because a stop happened, and caches nothing.
+ * While the share is live the original session reads it; the share is checked before the read and again after it, the moment
+ * before delivery, so a revocation is never delayed and whatever a read returned after one is thrown away. Once the share has
+ * ended, or the read gives nothing the digest vouches for (a reload, another passage, an app that does not know the request),
+ * the old share is not read again: the text the authorized conversation already holds comes first, then a document source
+ * that answers for the exact document, revision and anchor (only when the reference has one), else the passage is unavailable.
+ */
+export async function handOffWindowsPassage(handoff: PassageHandoff): Promise<PassageHandoffResult> {
+  const { owner, grant, reference, signal, channel, deliver } = handoff;
+  const live = () => !channel.isRevoked(grant);
+  const always = () => true;
+  const attempts: Array<{ from: 'windows' | 'conversation' | 'source'; permitted: () => boolean; read: () => Promise<StoppedPassageText> }> = [
+    { from: 'windows', permitted: live, read: async () => (live() ? channel.readPassage(owner, grant, reference, signal) : unavailable) },
+    {
+      from: 'conversation',
+      permitted: always,
+      read: async () => {
+        const text = await handoff.conversationText?.(reference);
+        return typeof text === 'string' ? acceptResolvedPassage(reference, { status: 'resolved', text: normalizePassageText(text) }) : unavailable;
+      },
+    },
+    {
+      from: 'source',
+      permitted: always,
+      read: async () => (reference.source && handoff.sourcePassage ? acceptSourcePassage(reference, await handoff.sourcePassage(reference, signal)) : unavailable),
+    },
+  ];
+  for (const { from, permitted, read } of attempts) {
+    const found = await read();
+    signal.throwIfAborted();
+    if (found.status !== 'resolved' || !permitted()) continue;
+    if (await deliver(found.text, permitted)) return { status: 'delivered', from };
+    if (permitted()) return { status: 'not_delivered' };
+  }
+  return { status: 'unavailable', offerReshare: true };
 }

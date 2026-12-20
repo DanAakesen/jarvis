@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 import type { FastifyRequest } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { WorkspaceSnapshot } from '@jarvis/contracts';
+import type { WorkspaceSnapshot, WindowsPassageReference } from '@jarvis/contracts';
+import { windowsPassageRequestSchema } from '@jarvis/contracts';
 import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
@@ -10,8 +11,7 @@ import { createLogger } from '../logging.js';
 import { coreModule } from './index.js';
 import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js';
 import { createConversationModule, type ConversationModuleOptions } from './conversation.js';
-import type { ConversationStore, ConversationDraft } from './conversation-store.js';
-import { handOffPassage, type PassageDrafts, type PassageSource } from './passage-handoff.js';
+import type { ConversationStore } from './conversation-store.js';
 import type { ToolCallStore } from './tool-calls.js';
 import {
   createBrowserAgent,
@@ -36,8 +36,6 @@ import {
   DEFAULT_LAST_SCROLL_DIRECTION_MAX_MS,
   WindowsBrowserChannel,
   type ObservedScrollStop,
-  type PassageResolution,
-  type StoppedPassageReference,
   type WindowsBrowserFrame,
   type WindowsBrowserRequest,
 } from './windows-browser.js';
@@ -3639,9 +3637,9 @@ describe('the real Windows Chat turn for a web destination', () => {
 
   describe('the broker reporting a stopped scroll', () => {
     const owner = 'owner-1';
-    const workspaceSession = 'ws-1';
-    const tabId = 'tab-1';
-    const grant = 'grant-1';
+    const workspaceSession = randomUUID();
+    const tabId = `web-${randomUUID()}`;
+    const grant = randomUUID();
     const url = 'https://example.org/article';
     const passageText = 'Budget risk: the Q3 forecast is 4% below plan.';
     const digest = createHash('sha256').update(passageText).digest('hex').slice(0, 32);
@@ -3669,13 +3667,14 @@ describe('the real Windows Chat turn for a web destination', () => {
       /** Starts a scroll and stops it, with the app naming the passage the way it does on the wire. */
       const stopAtPassage = async (extra: Record<string, unknown> = {}) => {
         const motionId = await start();
-        const stopId = await stop((id) => ({ stoppedPassage: { tabId, motionId, stopId: id, load, anchor: { id: 'p7' }, digest, ...extra } }));
-        return { motionId, stopId, reference: { workspaceSessionId: workspaceSession, tabId, stopId } };
+        const stopId = await stop({ stoppedPassage: { tabId, motionId, load, anchor: { id: 'p7' }, digest, ...extra } });
+        const reference = { sessionId: workspaceSession, stopId, motionId, tabId, load, anchor: { id: 'p7' }, digest };
+        return { motionId, stopId, reference };
       };
       /** Asks for the passage back and lets the app answer the frame it was sent, if one was sent. */
-      const resolve = async (reference: StoppedPassageReference, answer?: (frame: WindowsBrowserFrame) => { success: boolean; value: unknown }) => {
+      const read = async (reference: WindowsPassageReference, answer?: (frame: WindowsBrowserFrame) => { success: boolean; value: unknown }, readGrant = grant) => {
         const before = frames.length;
-        const pending = channel.resolvePassage(owner, reference, new AbortController().signal);
+        const pending = channel.readPassage(owner, readGrant, reference, new AbortController().signal);
         const frame = frames[before];
         if (frame && answer) {
           const { success, value } = answer(frame);
@@ -3683,9 +3682,9 @@ describe('the real Windows Chat turn for a web destination', () => {
         }
         return { result: await pending, frame };
       };
-      return { channel, frames, seen, start, stop, stopAtPassage, resolve, disconnect };
+      return { channel, frames, seen, start, stop, stopAtPassage, read, disconnect };
     }
-    const current = () => ({ success: true, value: { status: 'current', text: passageText } });
+    const resolved = () => ({ success: true, value: { status: 'resolved', text: passageText } });
 
     it('reports each confirmed stop once with the motion and stop it ended, and nothing for a stop with no running scroll', async () => {
       const { seen, start, stop } = brokerWithScroll();
@@ -3729,255 +3728,130 @@ describe('the real Windows Chat turn for a web destination', () => {
       expect(seen).toEqual([]);
     });
 
-    describe('resolving the stopped passage', () => {
-      it('asks the original session, under its share, only with ids, the load, the anchor and the digest, and returns the text it confirms', async () => {
-        const { stopAtPassage, resolve } = brokerWithScroll();
+    describe('holding the latest readable stop', () => {
+      it('keeps the contract reference and the share of a stop that named a passage, and nothing of the page', async () => {
+        const { channel, stopAtPassage } = brokerWithScroll();
+        expect(channel.latestStoppedPassage(owner)).toBeUndefined();
         const { reference } = await stopAtPassage();
-        const { result, frame } = await resolve(reference, current);
-        expect(result).toEqual({ status: 'current', text: passageText });
-        expect(frame).toMatchObject({ kind: 'passage', tabId, load, anchor: { id: 'p7' }, digest, grant });
-        expect(Object.keys(frame!).sort()).toEqual(['anchor', 'digest', 'expiresAt', 'grant', 'id', 'kind', 'load', 'tabId']);
-        expect(JSON.stringify(frame)).not.toContain(url);
-        // The text is handed back to the caller and kept nowhere, so a second ask goes to the app again.
-        expect((await resolve(reference, () => ({ success: false, value: { reason: 'changed' } }))).result).toEqual({ status: 'unavailable' });
+        expect(channel.latestStoppedPassage(owner)).toEqual({ grant, reference });
+        expect(JSON.stringify(channel.latestStoppedPassage(owner))).not.toContain(url);
+        expect(channel.latestStoppedPassage('owner-2')).toBeUndefined();
       });
 
-      it('is unavailable for a stop it never recorded, another stop or tab, another owner, or a stop with no anchor', async () => {
-        const { channel, frames, start, stop, stopAtPassage, resolve } = brokerWithScroll();
-        const { reference } = await stopAtPassage();
-        const before = frames.length;
-        for (const other of [
-          { ...reference, stopId: 'another-stop' }, { ...reference, tabId: 'another-tab' }, { ...reference, workspaceSessionId: 'ws-2' },
-        ]) {
-          expect((await resolve(other, current)).result).toEqual({ status: 'unavailable' });
-        }
-        expect((await channel.resolvePassage('owner-2', reference, new AbortController().signal))).toEqual({ status: 'unavailable' });
-        expect(frames).toHaveLength(before);
-
+      it('names no passage for evidence the broker cannot tie to its own tab and motion, or that the app left incomplete', async () => {
+        const { channel, start, stop } = brokerWithScroll();
+        await start();
+        await stop({ stoppedPassage: { tabId: `web-${randomUUID()}`, motionId: randomUUID(), load, anchor: { id: 'p7' }, digest } });
+        expect(channel.latestStoppedPassage(owner)).toBeUndefined();
+        await start();
+        await stop({ stoppedPassage: { tabId, motionId: randomUUID(), load, anchor: { id: 'p7' }, digest } });
+        expect(channel.latestStoppedPassage(owner)).toBeUndefined();
         const motionId = await start();
-        const stopId = await stop((id) => ({ stoppedPassage: { tabId, motionId, stopId: id, load } }));
-        expect((await resolve({ workspaceSessionId: workspaceSession, tabId, stopId }, current)).result).toEqual({ status: 'unavailable' });
-        expect(frames).toHaveLength(before + 2);
+        await stop({ stoppedPassage: { tabId, motionId, load } });
+        expect(channel.latestStoppedPassage(owner)).toBeUndefined();
       });
 
-      it('is unavailable once a newer stop replaced it, the page was acted on, reopened or reported changed, or sharing ended', async () => {
-        const first = brokerWithScroll();
-        const old = await first.stopAtPassage();
-        await first.stopAtPassage();
-        expect((await first.resolve(old.reference, current)).result).toEqual({ status: 'unavailable' });
+      it('lets a newer stop, a page acted on, reopened or reported changed, ended sharing or a closed session end the hold', async () => {
+        const newer = brokerWithScroll();
+        await newer.stopAtPassage();
+        await newer.start();
+        await newer.stop();
+        expect(newer.channel.latestStoppedPassage(owner)).toBeUndefined();
 
         const moved = brokerWithScroll();
-        const afterScroll = await moved.stopAtPassage();
+        await moved.stopAtPassage();
         await moved.start();
-        expect((await moved.resolve(afterScroll.reference, current)).result).toEqual({ status: 'unavailable' });
+        expect(moved.channel.latestStoppedPassage(owner)).toBeUndefined();
 
         const acted = brokerWithScroll();
-        const afterClick = await acted.stopAtPassage();
+        await acted.stopAtPassage();
         acted.channel.recordNonScrollAct(owner, workspaceSession, tabId, grant);
-        expect((await acted.resolve(afterClick.reference, current)).result).toEqual({ status: 'unavailable' });
+        expect(acted.channel.latestStoppedPassage(owner)).toBeUndefined();
 
         const reported = brokerWithScroll();
-        const beforeChange = await reported.stopAtPassage();
+        await reported.stopAtPassage();
         const pending = reported.channel.request(owner, workspaceSession, {
           kind: 'inspect', tabId,
         } as WindowsBrowserRequest, new AbortController().signal, grant);
         reported.channel.receipt(owner, workspaceSession, reported.frames.at(-1)!.id, tabId, false, { reason: 'page_changed' });
         await pending.catch(() => undefined);
-        expect((await reported.resolve(beforeChange.reference, current)).result).toEqual({ status: 'unavailable' });
+        expect(reported.channel.latestStoppedPassage(owner)).toBeUndefined();
 
         const revoked = brokerWithScroll();
-        const beforeRevoke = await revoked.stopAtPassage();
+        await revoked.stopAtPassage();
         revoked.channel.revokeGrant(grant);
-        expect((await revoked.resolve(beforeRevoke.reference, current)).result).toEqual({ status: 'unavailable' });
+        expect(revoked.channel.latestStoppedPassage(owner)).toBeUndefined();
+
+        const closed = brokerWithScroll();
+        await closed.stopAtPassage();
+        closed.disconnect();
+        expect(closed.channel.latestStoppedPassage(owner)).toBeUndefined();
+      });
+    });
+
+    describe('reading the stopped passage', () => {
+      it('asks the original session, under its share, with exactly the contract frame, and returns the text the digest confirms', async () => {
+        const { stopAtPassage, read } = brokerWithScroll();
+        const { reference } = await stopAtPassage();
+        const { result, frame } = await read(reference, resolved);
+        expect(result).toEqual({ status: 'resolved', text: passageText });
+        expect(windowsPassageRequestSchema.safeParse(frame).success).toBe(true);
+        expect(frame).toMatchObject({ kind: 'passage', tabId, grant, reference });
+        expect(Object.keys(frame!).sort()).toEqual(['expiresAt', 'grant', 'id', 'kind', 'reference', 'tabId']);
+        expect(JSON.stringify(frame)).not.toContain(url);
+        // The text is handed back to the caller and kept nowhere, so a second ask goes to the app again.
+        expect((await read(reference, () => ({ success: false, value: { reason: 'changed' } }))).result).toEqual({ status: 'unavailable' });
       });
 
-      it('is unavailable once the Windows session closed, and sends nothing to a session that did not confirm the stop', async () => {
-        const { frames, stopAtPassage, resolve, disconnect } = brokerWithScroll();
+      it('sends nothing for another owner, a revoked share, a closed session or a malformed reference', async () => {
+        const { channel, frames, stopAtPassage, read, disconnect } = brokerWithScroll();
         const { reference } = await stopAtPassage();
-        disconnect();
         const before = frames.length;
-        expect((await resolve(reference, current)).result).toEqual({ status: 'unavailable' });
+        await expect(channel.readPassage('owner-2', grant, reference, new AbortController().signal)).resolves.toEqual({ status: 'unavailable' });
+        expect((await read({ ...reference, stopId: 'not-a-stop' }, resolved)).result).toEqual({ status: 'unavailable' });
+        expect((await read({ ...reference, anchor: { id: 'p 7' } }, resolved)).result).toEqual({ status: 'unavailable' });
+        expect(frames).toHaveLength(before);
+        channel.revokeGrant(grant);
+        expect((await read(reference, resolved)).result).toEqual({ status: 'unavailable' });
+        disconnect();
+        expect((await read(reference, resolved, randomUUID())).result).toEqual({ status: 'unavailable' });
         expect(frames).toHaveLength(before);
       });
 
-      it('is unavailable unless the app confirms the passage as current, and never returns text that does not match the digest it reported', async () => {
+      it('is unavailable unless the app confirms the passage as resolved, and never returns text that does not match the digest it reported', async () => {
         const answers: Array<(frame: WindowsBrowserFrame) => { success: boolean; value: unknown }> = [
           () => ({ success: true, value: { status: 'changed' } }),
           () => ({ success: true, value: { status: 'unavailable' } }),
-          () => ({ success: true, value: { status: 'current' } }),
-          () => ({ success: true, value: { status: 'current', text: '' } }),
-          () => ({ success: true, value: { status: 'current', text: 7 } }),
-          () => ({ success: true, value: { status: 'current', text: 'Budget risk: the Q3 forecast is 9% below plan.' } }),
-          () => ({ success: true, value: { status: 'current', text: passageText + ' ' + 'x'.repeat(4000) } }),
-          () => ({ success: true, value: 'current' }),
+          () => ({ success: true, value: { status: 'resolved' } }),
+          () => ({ success: true, value: { status: 'resolved', text: '' } }),
+          () => ({ success: true, value: { status: 'resolved', text: 7 } }),
+          () => ({ success: true, value: { status: 'resolved', text: 'Budget risk: the Q3 forecast is 9% below plan.' } }),
+          () => ({ success: true, value: { status: 'resolved', text: passageText + ' ' + 'x'.repeat(4000) } }),
+          () => ({ success: true, value: { status: 'resolved', text: passageText, reason: 'extra' } }),
+          () => ({ success: true, value: 'resolved' }),
           () => ({ success: true, value: null }),
           () => ({ success: false, value: { reason: 'expired' } }),
           () => ({ success: false, value: { reason: 'page_changed' } }),
         ];
         for (const answer of answers) {
-          const { stopAtPassage, resolve } = brokerWithScroll();
+          const { stopAtPassage, read } = brokerWithScroll();
           const { reference } = await stopAtPassage();
-          expect((await resolve(reference, answer)).result).toEqual({ status: 'unavailable' });
+          expect((await read(reference, answer)).result).toEqual({ status: 'unavailable' });
         }
       });
 
-      it('is unavailable when the tab is busy or the caller gives up', async () => {
-        const { channel, frames, stopAtPassage, resolve } = brokerWithScroll();
+      it('is unavailable when the tab is busy, and throws only when the caller gives up', async () => {
+        const { channel, frames, stopAtPassage, read } = brokerWithScroll();
         const { reference } = await stopAtPassage();
         const open = channel.request(owner, workspaceSession, { kind: 'inspect', tabId } as WindowsBrowserRequest, new AbortController().signal, grant);
-        expect((await resolve(reference, current)).result).toEqual({ status: 'unavailable' });
+        expect((await read(reference, resolved)).result).toEqual({ status: 'unavailable' });
         channel.receipt(owner, workspaceSession, frames.at(-1)!.id, tabId, true, {});
         await open;
 
         const controller = new AbortController();
-        const pending = channel.resolvePassage(owner, reference, controller.signal);
+        const pending = channel.readPassage(owner, grant, reference, controller.signal);
         controller.abort();
-        await expect(pending).resolves.toEqual({ status: 'unavailable' });
-      });
-    });
-
-    describe('handing the passage to the chat draft', () => {
-      /** An owner draft that, like the store, writes only against the revision it holds. */
-      const draftStore = (initial: ConversationDraft = { text: '', revision: 3 }, beforeWrite?: () => void) => {
-        const state = { draft: initial };
-        const writeDraft = vi.fn(async (_owner: string, text: string, revision: number) => {
-          beforeWrite?.();
-          if (revision !== state.draft.revision) return { applied: false, draft: state.draft };
-          state.draft = { text, revision: revision + 1 };
-          return { applied: true, draft: state.draft };
-        });
-        return { state, writeDraft, drafts: { readDraft: async () => state.draft, writeDraft } satisfies PassageDrafts };
-      };
-      type Broker = ReturnType<typeof brokerWithScroll>;
-      /** Waits for the broker to ask the app for the passage, which only happens after the draft was read. */
-      const askedFor = async (broker: Broker, before: number) => {
-        await vi.waitFor(() => expect(broker.frames.length).toBeGreaterThan(before));
-        return broker.frames[before]!;
-      };
-      const answer = (broker: Broker, frame: WindowsBrowserFrame) =>
-        broker.channel.receipt(owner, workspaceSession, frame.id, tabId, true, { status: 'current', text: passageText });
-      const handOff = (broker: Broker, drafts: PassageDrafts, reference: StoppedPassageReference, expectedRevision = 3, source: PassageSource = broker.channel) =>
-        handOffPassage({ source, drafts }, owner, { reference, expectedRevision }, new AbortController().signal);
-
-      it('writes only the verified passage into the draft the client saw, once, and keeps no copy', async () => {
-        const broker = brokerWithScroll();
-        const { reference } = await broker.stopAtPassage();
-        const { state, writeDraft, drafts } = draftStore({ text: 'Hi Maja,', revision: 3 });
-        const before = broker.frames.length;
-        const pending = handOff(broker, drafts, reference);
-        answer(broker, await askedFor(broker, before));
-        await expect(pending).resolves.toEqual({ status: 'handed_off', draft: { text: `Hi Maja,\n\n${passageText}`, revision: 4 } });
-        expect(writeDraft).toHaveBeenCalledTimes(1);
-
-        // A repeated request still names the old revision: the page is not read again and nothing is added twice.
-        await expect(handOff(broker, drafts, reference)).resolves.toMatchObject({ status: 'conflict' });
-        expect(broker.frames).toHaveLength(before + 1);
-        expect(state.draft.text).toBe(`Hi Maja,\n\n${passageText}`);
-
-        const empty = draftStore({ text: '  \n', revision: 0 });
-        const asked = broker.frames.length;
-        const second = handOff(broker, empty.drafts, reference, 0);
-        answer(broker, await askedFor(broker, asked));
-        await expect(second).resolves.toMatchObject({ status: 'handed_off', draft: { text: passageText, revision: 1 } });
-      });
-
-      it('reads nothing and leaves the draft alone once the share ended, the session closed or the stop is not the accepted one', async () => {
-        const revoked = brokerWithScroll();
-        const { reference } = await revoked.stopAtPassage();
-        revoked.channel.revokeGrant(grant);
-        const kept = draftStore({ text: 'My note', revision: 3 });
-        const asked = revoked.frames.length;
-        await expect(handOff(revoked, kept.drafts, reference)).resolves.toEqual({ status: 'unavailable', draft: { text: 'My note', revision: 3 } });
-        expect(revoked.frames).toHaveLength(asked);
-        expect(kept.writeDraft).not.toHaveBeenCalled();
-
-        const closed = brokerWithScroll();
-        const open = await closed.stopAtPassage();
-        closed.disconnect();
-        const another = brokerWithScroll();
-        await another.stopAtPassage();
-        const other = draftStore();
-        for (const [broker, ref] of [[closed, open.reference], [another, { ...reference, stopId: 'another-stop' }]] as const) {
-          const before = broker.frames.length;
-          await expect(handOff(broker, other.drafts, ref)).resolves.toMatchObject({ status: 'unavailable' });
-          expect(broker.frames).toHaveLength(before);
-        }
-        expect(other.writeDraft).not.toHaveBeenCalled();
-      });
-
-      it('ends at once when the share is revoked while the app reads, and a late answer is never written', async () => {
-        const broker = brokerWithScroll();
-        const { reference } = await broker.stopAtPassage();
-        const kept = draftStore({ text: 'My note', revision: 3 });
-        const before = broker.frames.length;
-        const pending = handOff(broker, kept.drafts, reference);
-        const frame = await askedFor(broker, before);
-        broker.channel.revokeGrant(grant);
-        // The revocation took effect in the same step and told the app to stop reading; it waited for nothing.
-        expect(broker.channel.passageShareStands(owner, reference)).toBe(false);
-        expect(broker.frames.at(-1)).toMatchObject({ kind: 'cancel' });
-        answer(broker, frame);
-        await expect(pending).resolves.toEqual({ status: 'unavailable', draft: { text: 'My note', revision: 3 } });
-        expect(kept.writeDraft).not.toHaveBeenCalled();
-      });
-
-      it('writes nothing when the share is revoked after the passage was resolved and before the transfer starts', async () => {
-        const broker = brokerWithScroll();
-        const { reference } = await broker.stopAtPassage();
-        const kept = draftStore({ text: 'My note', revision: 3 });
-        const before = broker.frames.length;
-        let resolved: PassageResolution | undefined;
-        const source: PassageSource = {
-          passageShareStands: (who, ref) => broker.channel.passageShareStands(who, ref),
-          resolvePassage: async (who, ref, signal) => {
-            const reading = broker.channel.resolvePassage(who, ref, signal);
-            answer(broker, await askedFor(broker, before));
-            resolved = await reading;
-            broker.channel.revokeGrant(grant);
-            return resolved;
-          },
-        };
-        await expect(handOff(broker, kept.drafts, reference, 3, source)).resolves.toEqual({ status: 'unavailable', draft: { text: 'My note', revision: 3 } });
-        expect(resolved).toEqual({ status: 'current', text: passageText });
-        expect(kept.writeDraft).not.toHaveBeenCalled();
-      });
-
-      it('cannot recall a passage whose transfer already started, and serves nothing further once the share ended', async () => {
-        const broker = brokerWithScroll();
-        const { reference } = await broker.stopAtPassage();
-        const kept = draftStore({ text: '', revision: 3 }, () => broker.channel.revokeGrant(grant));
-        const before = broker.frames.length;
-        const pending = handOff(broker, kept.drafts, reference);
-        answer(broker, await askedFor(broker, before));
-        await expect(pending).resolves.toMatchObject({ status: 'handed_off', draft: { text: passageText } });
-        const after = broker.frames.length;
-        const second = draftStore();
-        await expect(handOff(broker, second.drafts, reference)).resolves.toMatchObject({ status: 'unavailable' });
-        expect(broker.frames).toHaveLength(after);
-        expect(second.writeDraft).not.toHaveBeenCalled();
-      });
-
-      it('loses no typed text: a draft that changed first, or that cannot hold the passage, is left as it is', async () => {
-        const stale = brokerWithScroll();
-        const { reference } = await stale.stopAtPassage();
-        const typed = draftStore({ text: 'Typed on the phone', revision: 5 });
-        const before = stale.frames.length;
-        await expect(handOff(stale, typed.drafts, reference, 3)).resolves.toEqual({ status: 'conflict', draft: { text: 'Typed on the phone', revision: 5 } });
-        expect(stale.frames).toHaveLength(before);
-
-        const raced = draftStore({ text: 'Draft', revision: 3 });
-        const pending = handOff(stale, raced.drafts, reference);
-        const frame = await askedFor(stale, before);
-        raced.state.draft = { text: 'Draft, edited meanwhile', revision: 4 };
-        answer(stale, frame);
-        await expect(pending).resolves.toEqual({ status: 'conflict', draft: { text: 'Draft, edited meanwhile', revision: 4 } });
-
-        const full = draftStore({ text: 'x'.repeat(19_990), revision: 3 });
-        const asked = stale.frames.length;
-        const tooLong = handOff(stale, full.drafts, reference);
-        answer(stale, await askedFor(stale, asked));
-        await expect(tooLong).resolves.toMatchObject({ status: 'draft_full', draft: { revision: 3 } });
-        expect(full.writeDraft).not.toHaveBeenCalled();
+        await expect(pending).rejects.toThrow();
       });
     });
 
@@ -3985,34 +3859,32 @@ describe('the real Windows Chat turn for a web destination', () => {
       const channel = new WindowsBrowserChannel();
       const frames: WindowsBrowserFrame[] = [];
       channel.connect(owner, workspaceSession, (frame) => { frames.push(frame); return true; });
-      const references: StoppedPassageReference[] = [];
+      const stops: Array<{ tab: string; shareGrant: string; motionId: string }> = [];
       for (let index = 0; index < 100; index += 1) {
-        const tab = `tab-${index}`;
-        channel.recordSnapshot(owner, workspaceSession, tab, `grant-${index}`, { supportsContinuousScroll: true, snapshotId: `s${index}`, url });
+        const tab = `web-${randomUUID()}`;
+        const shareGrant = randomUUID();
+        channel.recordSnapshot(owner, workspaceSession, tab, shareGrant, { supportsContinuousScroll: true, snapshotId: `s${index}`, url });
         const act = async (mode: 'continuous' | 'stop', receipt: (id: string) => Record<string, unknown>) => {
           const pending = channel.request(owner, workspaceSession, {
             kind: 'act', tabId: tab, input: { action: 'scroll', snapshotId: `s${index}`, mode, ...(mode === 'continuous' ? { direction: 'down' } : {}) },
-          } as WindowsBrowserRequest, new AbortController().signal, `grant-${index}`);
+          } as WindowsBrowserRequest, new AbortController().signal, shareGrant);
           const frame = frames.at(-1)!;
           channel.receipt(owner, workspaceSession, frame.id, tab, true, receipt(frame.id));
           await pending;
           return frame.id;
         };
         const motionId = await act('continuous', () => ({ acted: true, action: 'scroll', scrollState: 'running' }));
-        const stopId = await act('stop', (id) => ({
-          acted: true, action: 'scroll', scrollState: 'stopped', stoppedPassage: { tabId: tab, motionId, stopId: id, load, anchor: { id: 'p7' }, digest },
+        await act('stop', () => ({
+          acted: true, action: 'scroll', scrollState: 'stopped', stoppedPassage: { tabId: tab, motionId, load, anchor: { id: 'p7' }, digest },
         }));
-        references.push({ workspaceSessionId: workspaceSession, tabId: tab, stopId });
+        stops.push({ tab, shareGrant, motionId });
       }
-      expect(references.every((reference) => channel.passageShareStands(owner, reference))).toBe(true);
-      const before = frames.length;
-      const oldest = channel.resolvePassage(owner, references[0]!, new AbortController().signal);
-      channel.receipt(owner, workspaceSession, frames[before]!.id, 'tab-0', true, { status: 'current', text: passageText });
-      await expect(oldest).resolves.toEqual({ status: 'current', text: passageText });
+      const stands = () => stops.map((stop) => channel.stoppedPassage(owner, workspaceSession, stop.tab, stop.shareGrant, stop.motionId) !== undefined);
+      expect(stands().every(Boolean)).toBe(true);
 
-      channel.revokeGrant('grant-1');
-      expect(references.map((reference) => channel.passageShareStands(owner, reference)).filter((stands) => !stands)).toHaveLength(1);
-      expect(channel.passageShareStands(owner, references[1]!)).toBe(false);
+      channel.revokeGrant(stops[1]!.shareGrant);
+      expect(stands().filter((held) => !held)).toHaveLength(1);
+      expect(stands()[1]).toBe(false);
     });
   });
 

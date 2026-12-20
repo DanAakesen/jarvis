@@ -1,10 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { readWindowsStoppedPassage, windowsScrollStopReceiptSchema, type WindowsPassageReference } from '@jarvis/contracts';
+import {
+  readWindowsStoppedPassage,
+  windowsPassageReceiptSchema,
+  windowsPassageRequestSchema,
+  windowsScrollStopReceiptSchema,
+  type WindowsPassageReference,
+} from '@jarvis/contracts';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
-import { acceptResolvedPassage, acceptSourcePassage } from './windows-passage.js';
-import { WindowsBrowserChannel, type WindowsBrowserFrame } from './windows-browser.js';
+import { acceptResolvedPassage, acceptSourcePassage, handOffWindowsPassage, type PassageChannel, type PassageHandoff } from './windows-passage.js';
+import { WindowsBrowserChannel, registerWindowsBrowserReceipt, type WindowsBrowserFrame } from './windows-browser.js';
+import { appendToChatDraft } from './conversation-drafts.js';
 
 // The channel names each command with randomUUID(), so the test hands it the fixture's ids and the clients' ids are the proof.
 const issued = vi.hoisted(() => [] as string[]);
@@ -20,14 +28,17 @@ interface Fixture {
   device: {
     workspaceSessionId: string;
     staleWorkspaceSessionId: string;
+    grants: { G1: string; G2: string };
     motions: { M1: { tabId: string; motionId: string; stopId: string }; M2: { tabId: string; motionId: string } };
     local: { D: { url: string }; M2Page: { url: string }; P120: { text: string } };
   };
   source: { D: { authoritative: Source } };
+  task: { organizers: { A: string; B: string } };
   receipts: { stopM1: StopCase[] };
   resolve: { reference: 'page' | 'document'; cases: Array<{ name: string; resolution: unknown; accepted: boolean }> };
   handoff: {
-    cases: Array<{ name: string; windowsAnswer: unknown; delivered: boolean; laterWindowsAnswer?: unknown }>;
+    frame: { now: number; request: Record<string, unknown> & { id: string }; receipt: Record<string, unknown> };
+    cases: Array<{ name: string; revokedAt: string | null; windowsAnswer: unknown; delivered: boolean; offerReshare: boolean; laterWindowsAnswer?: unknown }>;
     afterRevocation: {
       source: {
         cases: Array<{ name: string; answer: unknown; accepted: boolean }>;
@@ -107,6 +118,8 @@ describe('the Windows device receipt for a stop while another motion and a looku
     const result = await stop as { scrollState: string };
     expect(result.scrollState).toBe('stopped');
     expect(passageOf(result, stopId, true)).toEqual(expected.references.document);
+    // A stop copies nothing and asks the app for nothing more: only the two starts and the stop were ever sent.
+    expect(pages.frames.map(({ kind }) => kind)).toEqual(['act', 'act', 'act']);
     expect(pages.active(pages.tabs[fixture.expected.stop.confirmedFor])).toBe(false);
     for (const motion of fixture.expected.stop.stillRunning) expect(pages.active(pages.tabs[motion])).toBe(true);
     // The three commands are different: the motion is the start, not its stop, and M2 is not M1.
@@ -241,5 +254,314 @@ describe('reading a stopped passage again', () => {
     const sourceAnswer = cases[0]!.answer;
     expect(acceptResolvedPassage(reference(), sourceAnswer)).toEqual({ status: 'unavailable' });
     expect(acceptSourcePassage(expected.references.document, fixture.resolve.cases[0]!.resolution)).toEqual({ status: 'unavailable' });
+  });
+});
+
+describe('carrying a stopped passage into the shared Chat draft because the owner asked', () => {
+  type Sent = WindowsBrowserFrame | { id: string; kind: 'cancel' };
+  const { G1, G2 } = device.grants;
+  const { M1 } = device.motions;
+  const { request: passageFrame, receipt: passageReceipt } = fixture.handoff.frame;
+  const frameId = passageFrame.id;
+  const reference = expected.references.document;
+  const passage = device.local.P120.text;
+  const resolved = { status: 'resolved', text: passage };
+  const unavailable = { status: 'unavailable' };
+  const draftBefore = `To: ${fixture.task.organizers.B}\n\nCould you confirm the agenda before Friday?`;
+  const draftAfter = `${draftBefore}\n\n${passage}`;
+  const sourceAnswer = fixture.handoff.afterRevocation.source.cases[0]!.answer;
+  let teardown: Array<() => Promise<unknown>> = [];
+
+  afterEach(async () => {
+    await Promise.all(teardown.map(close => close()));
+    teardown = [];
+    vi.useRealTimers();
+    issued.length = 0;
+  });
+
+  /** Dan's Windows app, a second Windows session, the real receipt route and one shared Chat draft that can be changed meanwhile. */
+  async function world(initialDraft = draftBefore) {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    vi.setSystemTime(fixture.handoff.frame.now);
+    const channel = new WindowsBrowserChannel();
+    const sent: Sent[] = [];
+    const other: Sent[] = [];
+    channel.connect(owner, session, frame => { sent.push(frame); return true; });
+    channel.connect(owner, device.staleWorkspaceSessionId, frame => { other.push(frame); return true; });
+    const app = Fastify();
+    app.decorate('ownerObjectId', owner);
+    app.decorate('workspaceCommands', { windowsBrowser: channel } as never);
+    app.addHook('onRequest', async request => {
+      const identity = request.headers.authorization;
+      request.principal = identity ? { objectId: identity, tenantId: 'fixture', displayName: 'Fixture' } : null;
+    });
+    registerWindowsBrowserReceipt(app);
+    teardown.push(() => app.close());
+    const drafts = {
+      draft: { text: initialDraft, revision: 3 },
+      writes: 0,
+      beforeRead: undefined as undefined | (() => void | Promise<void>),
+      afterWrite: undefined as undefined | (() => void),
+    };
+    const store = {
+      readDraft: async () => { await drafts.beforeRead?.(); return { ...drafts.draft }; },
+      writeDraft: async (_owner: string, text: string, expectedRevision: number) => {
+        if (expectedRevision !== drafts.draft.revision) return { applied: false, draft: { ...drafts.draft } };
+        drafts.draft = { text, revision: expectedRevision + 1 };
+        drafts.writes += 1;
+        drafts.afterWrite?.();
+        return { applied: true, draft: { ...drafts.draft } };
+      },
+    };
+    const answer = (id: string, body: unknown, identity = owner) =>
+      app.inject({ method: 'POST', url: `/now/windows/browser/${id}/receipt`, headers: { authorization: identity }, payload: body as object });
+    const bodyOf = (result: unknown, tabId = M1.tabId, sessionId = session) => ({ sessionId, tabId, success: true, result });
+    const handOff = (extra: Partial<PassageHandoff> = {}) => {
+      issued.push(frameId);
+      return handOffWindowsPassage({
+        owner, grant: G1, reference, signal: new AbortController().signal, channel,
+        deliver: (text, permitted) => appendToChatDraft(store, owner, text, permitted),
+        ...extra,
+      });
+    };
+    const untouched = () => {
+      expect(drafts.draft).toEqual({ text: initialDraft, revision: 3 });
+      expect(drafts.writes).toBe(0);
+    };
+    return { channel, sent, other, drafts, store, answer, bodyOf, handOff, untouched };
+  }
+  type World = Awaited<ReturnType<typeof world>>;
+
+  it('asks the original session once with the pinned frame, delivers the verified text, and keeps the draft and its recipient', async () => {
+    const w = await world();
+    const pending = w.handOff();
+    expect(w.sent).toEqual([passageFrame]);
+    expect(windowsPassageRequestSchema.safeParse(w.sent[0]).success).toBe(true);
+    const wire = JSON.stringify(w.sent);
+    for (const secret of [device.local.D.url, passage, reference.source!.documentId, reference.source!.revision]) expect(wire).not.toContain(secret);
+    expect(w.other).toEqual([]);
+    expect(windowsPassageReceiptSchema.safeParse(passageReceipt).success).toBe(true);
+    expect((await w.answer(frameId, passageReceipt)).statusCode).toBe(204);
+    expect(await pending).toEqual({ status: 'delivered', from: 'windows' });
+    expect(w.drafts.draft).toEqual({ text: draftAfter, revision: 4 });
+    expect(w.drafts.draft.text).toContain(fixture.task.organizers.B);
+    expect(w.drafts.draft.text).not.toContain(fixture.task.organizers.A);
+    // The answer counts once. A copy of it, or a later request, cannot add the passage again.
+    expect((await w.answer(frameId, passageReceipt)).statusCode).toBe(409);
+    const again = w.handOff();
+    await w.answer(frameId, passageReceipt);
+    expect(await again).toEqual({ status: 'delivered', from: 'windows' });
+    expect(w.drafts.writes).toBe(1);
+  });
+
+  for (const timeline of fixture.handoff.cases) {
+    it(`gives the draft the passage only as the share allows: ${timeline.name}`, async () => {
+      const w = await world();
+      let channel: PassageChannel = w.channel;
+      if (timeline.revokedAt === 'before_request') w.channel.revokeGrant(G1);
+      if (timeline.revokedAt === 'after_read_before_transfer') {
+        channel = {
+          isRevoked: grant => w.channel.isRevoked(grant),
+          readPassage: async (...args) => {
+            const read = await w.channel.readPassage(...args);
+            w.channel.revokeGrant(G1);
+            return read;
+          },
+        };
+      }
+      if (timeline.revokedAt === 'after_transfer') w.drafts.afterWrite = () => w.channel.revokeGrant(G1);
+      const pending = w.handOff({ channel });
+      if (timeline.revokedAt === 'before_request') {
+        expect(w.sent).toEqual([]);
+      } else {
+        expect(w.sent).toHaveLength(1);
+        if (timeline.revokedAt === 'during_read') {
+          w.channel.revokeGrant(G1);
+          expect(w.sent.at(-1)).toEqual({ id: frameId, kind: 'cancel' });
+        }
+        // Whatever the app answers after the share ended is refused, and a read that was still open ends with the revocation.
+        const posted = await w.answer(frameId, w.bodyOf(timeline.revokedAt === 'during_read' ? resolved : timeline.windowsAnswer));
+        expect(posted.statusCode).toBe(timeline.revokedAt === 'during_read' ? 409 : 204);
+      }
+      expect(await pending).toEqual(timeline.delivered ? { status: 'delivered', from: 'windows' } : { status: 'unavailable', offerReshare: timeline.offerReshare });
+      if (timeline.delivered) expect(w.drafts.draft.text).toBe(draftAfter);
+      else w.untouched();
+      if (timeline.laterWindowsAnswer) {
+        // Delivered text stays, but the old share is never read again.
+        const sentBefore = w.sent.length;
+        expect(await w.handOff()).toEqual({ status: 'unavailable', offerReshare: true });
+        expect(w.sent).toHaveLength(sentBefore);
+        expect(w.drafts.draft.text).toBe(draftAfter);
+        expect(acceptResolvedPassage(reference, timeline.laterWindowsAnswer)).toEqual(unavailable);
+      }
+    });
+  }
+
+  it('does not deliver when the share ends while the draft is being read, and never delays the revocation', async () => {
+    const w = await world();
+    w.drafts.beforeRead = () => w.channel.revokeGrant(G1);
+    const pending = w.handOff();
+    await w.answer(frameId, passageReceipt);
+    expect(await pending).toEqual({ status: 'unavailable', offerReshare: true });
+    w.untouched();
+    // The revocation itself is synchronous: nothing waits for a read, a pending request or the draft.
+    const revoking = await world();
+    revoking.handOff();
+    const started = revoking.sent.length;
+    revoking.channel.revokeGrant(G1);
+    expect(revoking.channel.isRevoked(G1)).toBe(true);
+    expect(revoking.sent).toHaveLength(started + 1);
+  });
+
+  it('takes the answer only from the session, tab and owner the request went to, and from nothing after its time', async () => {
+    const w = await world();
+    const pending = w.handOff();
+    const wrong = [
+      await w.answer(frameId, w.bodyOf(resolved, M1.tabId, device.staleWorkspaceSessionId)),
+      await w.answer(frameId, w.bodyOf(resolved, device.motions.M2.tabId)),
+      await w.answer(randomUUID(), w.bodyOf(resolved)),
+      await w.answer(frameId, w.bodyOf(resolved), 'someone-else'),
+    ];
+    expect(wrong.map(({ statusCode }) => statusCode)).toEqual([409, 409, 409, 403]);
+    w.untouched();
+    expect(w.other).toEqual([]);
+    expect((await w.answer(frameId, w.bodyOf(resolved))).statusCode).toBe(204);
+    expect(await pending).toEqual({ status: 'delivered', from: 'windows' });
+    // A request that was not answered in time ends unavailable and a late answer is refused.
+    const late = await world();
+    const timedOut = late.handOff();
+    await vi.advanceTimersByTimeAsync(10_001);
+    expect(await timedOut).toEqual({ status: 'unavailable', offerReshare: true });
+    expect(late.sent.at(-1)).toEqual({ id: frameId, kind: 'cancel' });
+    expect((await late.answer(frameId, late.bodyOf(resolved))).statusCode).toBe(409);
+    late.untouched();
+  });
+
+  it('keeps the draft and offers a new share for a reload, another passage, a refusal or an app that does not know the request', async () => {
+    const answers: Array<[string, (w: World) => unknown]> = [
+      ['reloaded', w => w.bodyOf(unavailable)],
+      ['another passage', w => w.bodyOf({ status: 'resolved', text: 'Agenda item 120: approve the Q3 budget.' })],
+      ['a reasoned refusal', w => ({ ...w.bodyOf({ reason: 'sharing_ended' }), success: false })],
+      ['an answer with a reason', w => w.bodyOf({ status: 'unavailable', reason: 'revoked' })],
+    ];
+    for (const [name, body] of answers) {
+      const w = await world();
+      const pending = w.handOff();
+      await w.answer(frameId, body(w));
+      expect(await pending, name).toEqual({ status: 'unavailable', offerReshare: true });
+      w.untouched();
+    }
+    // An app that ignores the kind never answers: the request times out and nothing is delivered.
+    const older = await world();
+    const silent = older.handOff();
+    await vi.advanceTimersByTimeAsync(10_001);
+    expect(await silent).toEqual({ status: 'unavailable', offerReshare: true });
+    older.untouched();
+    // No Windows session for the stop, or a session that belongs to nobody else: nothing is sent anywhere.
+    const gone = await world();
+    expect(await gone.handOff({ reference: { ...reference, sessionId: G2 } })).toEqual({ status: 'unavailable', offerReshare: true });
+    expect([gone.sent, gone.other]).toEqual([[], []]);
+    gone.untouched();
+  });
+
+  it('refuses a frame that is not the contract, and a share that is not the stop\'s, before anything is sent', async () => {
+    const w = await world();
+    const bare = passageFrame.reference;
+    const read = (extra: object, grant: string | null = G1, tabId = M1.tabId) => w.channel.request(
+      owner, session, { kind: 'passage', tabId, reference: { ...bare, ...extra } } as never, new AbortController().signal, grant ?? undefined,
+    );
+    await expect(read({ source: reference.source })).rejects.toBeInstanceOf(ToolRefusal);
+    await expect(read({ url: device.local.D.url })).rejects.toBeInstanceOf(ToolRefusal);
+    await expect(read({}, null)).rejects.toBeInstanceOf(ToolRefusal);
+    await expect(read({}, 'not-a-grant')).rejects.toBeInstanceOf(ToolRefusal);
+    await expect(read({}, G1, device.motions.M2.tabId)).rejects.toBeInstanceOf(ToolRefusal);
+    expect(w.sent).toEqual([]);
+  });
+
+  it('stops a read the caller aborted, tells the app, and delivers nothing', async () => {
+    const w = await world();
+    const controller = new AbortController();
+    const pending = w.handOff({ signal: controller.signal });
+    const failed = expect(pending).rejects.toThrow();
+    controller.abort();
+    await failed;
+    expect(w.sent.at(-1)).toEqual({ id: frameId, kind: 'cancel' });
+    expect((await w.answer(frameId, passageReceipt)).statusCode).toBe(409);
+    w.untouched();
+  });
+
+  describe('after the share ended', () => {
+    const conversationText = `${passage.replace(/ /g, ' \n  ')} `;
+
+    it('uses the text the authorized conversation already holds, before a source, and never the old share', async () => {
+      const w = await world();
+      w.channel.revokeGrant(G1);
+      const conversation = vi.fn(() => conversationText);
+      const source = vi.fn(async () => sourceAnswer);
+      expect(await w.handOff({ conversationText: conversation, sourcePassage: source })).toEqual({ status: 'delivered', from: 'conversation' });
+      expect(conversation).toHaveBeenCalledWith(reference);
+      expect(source).not.toHaveBeenCalled();
+      expect(w.sent).toEqual([]);
+      expect(w.drafts.draft.text).toBe(draftAfter);
+    });
+
+    it('falls back from text that is not this passage to a source that answers for the exact document, revision and anchor', async () => {
+      const [, newer, anotherDocument] = fixture.handoff.afterRevocation.source.cases;
+      const w = await world();
+      w.channel.revokeGrant(G1);
+      const wrong = () => 'Agenda item 120: approve the Q3 budget.';
+      for (const answer of [newer!.answer, anotherDocument!.answer, undefined]) {
+        expect(await w.handOff({ conversationText: wrong, sourcePassage: async () => answer })).toEqual({ status: 'unavailable', offerReshare: true });
+      }
+      w.untouched();
+      const source = vi.fn(async () => sourceAnswer);
+      expect(await w.handOff({ conversationText: wrong, sourcePassage: source })).toEqual({ status: 'delivered', from: 'source' });
+      expect(source).toHaveBeenCalledWith(reference, expect.anything());
+      expect(w.drafts.draft.text).toBe(draftAfter);
+      expect(w.sent).toEqual([]);
+    });
+
+    it('asks no source for a page reference, which has no document or revision, and keeps the draft with a new share offered', async () => {
+      const w = await world();
+      w.channel.revokeGrant(G1);
+      const source = vi.fn(async () => sourceAnswer);
+      expect(await w.handOff({ reference: expected.references.page, sourcePassage: source })).toEqual({ status: 'unavailable', offerReshare: true });
+      expect(source).not.toHaveBeenCalled();
+      w.untouched();
+    });
+
+    it('also falls back when the share is live but the page no longer has the passage', async () => {
+      const w = await world();
+      const pending = w.handOff({ conversationText: () => conversationText });
+      await w.answer(frameId, w.bodyOf(unavailable));
+      expect(await pending).toEqual({ status: 'delivered', from: 'conversation' });
+      expect(w.drafts.draft.text).toBe(draftAfter);
+    });
+
+    it('does not use the text the revoked share returned after the revocation, even when a source could answer', async () => {
+      const w = await world();
+      const channel: PassageChannel = {
+        isRevoked: grant => w.channel.isRevoked(grant),
+        readPassage: async (...args) => {
+          const read = await w.channel.readPassage(...args);
+          w.channel.revokeGrant(G1);
+          return read;
+        },
+      };
+      const pending = w.handOff({ channel, sourcePassage: async () => sourceAnswer });
+      await w.answer(frameId, passageReceipt);
+      expect(await pending).toEqual({ status: 'delivered', from: 'source' });
+      expect(w.drafts.draft.text).toBe(draftAfter);
+    });
+  });
+
+  it('reports a verified passage the draft could not take as not delivered, never as unavailable, and changes nothing', async () => {
+    const full = `${draftBefore}\n\n${'x'.repeat(19_990 - draftBefore.length)}`;
+    const w = await world(full);
+    const pending = w.handOff();
+    await w.answer(frameId, passageReceipt);
+    expect(await pending).toEqual({ status: 'not_delivered' });
+    expect(w.drafts.draft).toEqual({ text: full, revision: 3 });
+    expect(w.drafts.writes).toBe(0);
   });
 });

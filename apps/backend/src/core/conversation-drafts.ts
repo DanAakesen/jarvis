@@ -1,6 +1,37 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { ConversationStore } from './conversation-store.js';
 
 export const draftRevisionSchema = { type: 'integer', minimum: 0, maximum: 2_147_483_646 } as const;
+/** The longest draft a client can save again with `PUT /conversation/draft`. The store itself has no limit. */
+export const chatDraftTextLimit = 20_000;
+const draftAppendAttempts = 3;
+
+/**
+ * Adds text to the end of the owner's one shared Chat draft (the same draft iPhone and Windows edit), under its revision
+ * check, so a change typed on another device in the meantime is kept and never overwritten, and nothing is sent. The draft's
+ * existing text (and so the recipient it names) stays as it was. Text already in the draft is not added twice. Returns whether
+ * the text is now in the draft; the draft is untouched when it is not (no storage, a draft that would pass the limit that
+ * clients can save, a revision that keeps moving, or `permitted()` turning false). `permitted` is checked as the last step
+ * before the write is issued, so an authority that ends while the draft is being read is still honoured.
+ */
+export async function appendToChatDraft(
+  store: Pick<ConversationStore, 'readDraft' | 'writeDraft'> | undefined,
+  owner: string,
+  text: string,
+  permitted: () => boolean = () => true,
+): Promise<boolean> {
+  if (!store?.readDraft || !store.writeDraft || !text) return false;
+  let draft = await store.readDraft(owner);
+  for (let attempt = 0; attempt < draftAppendAttempts; attempt += 1) {
+    if (draft.text.includes(text)) return true;
+    const next = draft.text.trim() ? `${draft.text}\n\n${text}` : text;
+    if (next.length > chatDraftTextLimit || !permitted()) return false;
+    const written = await store.writeDraft(owner, next, draft.revision);
+    if (written.applied) return true;
+    draft = written.draft;
+  }
+  return false;
+}
 
 /** One owner's shared Chat draft as stored. The sent pair names the newest revision a message was accepted for. */
 export interface StoredDraft {
@@ -76,7 +107,7 @@ export function registerConversationDraftRoutes(app: FastifyInstance): void {
     },
     schema: { body: {
       type: 'object', additionalProperties: false, required: ['expectedRevision', 'text'],
-      properties: { expectedRevision: draftRevisionSchema, text: { type: 'string', maxLength: 20_000 } },
+      properties: { expectedRevision: draftRevisionSchema, text: { type: 'string', maxLength: chatDraftTextLimit } },
     } },
   }, async (request, reply) => {
     reply.header('Cache-Control', 'no-store');

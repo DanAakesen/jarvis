@@ -3,7 +3,6 @@ import { presentNutritionList } from './food-presentation.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { RecoverableChat } from './recoverable-chat.js';
 import { draftOwner, draftRevisionSchema, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
-import { registerPassageHandoffRoute } from './passage-handoff.js';
 import { registerSseShutdown } from './sse.js';
 import { briefingTurn, BriefingTurnError, type BriefingTurn } from '../home/briefing.js';
 import { homeBriefingRefSchema, type HomeBriefingRef, mailSelectionSchema, type MailSelection } from '@jarvis/contracts';
@@ -375,12 +374,6 @@ export interface ConversationModuleOptions {
    * from the session-scoped fast-path memory, so it needs Dan's approval before it is switched on.
    */
   readonly crossSessionWorkContext?: boolean;
-  /**
-   * Offline trial, off by default. Adds `POST /conversation/draft/passage`, which on the owner's request writes the verified
-   * passage of one accepted Windows stop into the owner's unsent chat draft, only while that stop's share stands. It adds a way
-   * to move page text from the Windows app into Chat, so it needs Dan's approval before it is switched on.
-   */
-  readonly passageHandoff?: boolean;
 }
 
 export function createConversationModule(frameStore?: FrameStore, moduleOptions: ConversationModuleOptions = {}): BackendModule {
@@ -389,7 +382,6 @@ return {
   tools: [conversationSearchTool, attachmentListTool, attachmentReadTool, showInChatTool],
   registerRoutes: async (app) => {
     registerConversationDraftRoutes(app);
-    if (moduleOptions.passageHandoff === true) registerPassageHandoffRoute(app);
     registerManagedRuntimeRoutes(app);
     const runtimeTests = () => readRuntimeTests({
       storageAvailable: app.conversationStore !== null,
