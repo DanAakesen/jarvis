@@ -1329,7 +1329,7 @@ struct JarvisProactiveArea: View {
             actionFailure = text(.proactiveLinkedFeedbackSuperseded)
             await refreshItems(client)
         } catch {
-            owner?.endFindingThumb(itemID: item.id)
+            owner?.failFindingThumb(itemID: item.id)
             if let thumb = JarvisProactiveLogic.thumb(action) { failedThumbs[item.id] = thumb }
             actionFailure = text(.proactiveActionFailed)
         }

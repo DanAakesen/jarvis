@@ -1128,6 +1128,44 @@ final class JarvisOwnerControlsTests: XCTestCase {
     }
 
     @MainActor
+    func testTheSameFindingThumbAfterARolledBackSaveKeepsItsRevisionSoANewerVoteIsNeverWrittenOver() async throws {
+        let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
+        await server.setEmitsRevisions(true)
+        await server.seedFinding(Self.findingID, feedback: nil)
+        let owner = try makeClient(server)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: owner))
+        let proactive = JarvisProactiveClient(client: owner)
+        await model.loadOutreach()
+        await model.beginFindingThumb(itemID: Self.findingID, up: true)
+        let original = model.expectedRevision(forFindingThumb: Self.findingID)
+        XCTAssertNotNil(original)
+        await server.setFeedbackWriteFailure(true)
+        do {
+            _ = try await proactive.apply(.useful, to: Self.findingID, expectedRevision: original)
+            XCTFail("a rolled back write is not a save")
+        } catch JarvisInsightsError.feedbackNotSaved {
+            model.failFindingThumb(itemID: Self.findingID)
+        }
+        XCTAssertFalse(model.hasUnconfirmedFindingThumb(itemID: Self.findingID, up: true), "nothing was saved to retry")
+
+        // Windows votes the other way before the same tap is repeated.
+        await server.setFeedbackWriteFailure(false)
+        await server.rateElsewhere("m1", rating: "down", note: "from Windows")
+        await model.beginFindingThumb(itemID: Self.findingID, up: true)
+        XCTAssertEqual(model.expectedRevision(forFindingThumb: Self.findingID), original, "the same decision, not a fresh baseline")
+        do {
+            _ = try await proactive.apply(
+                .useful, to: Self.findingID, expectedRevision: model.expectedRevision(forFindingThumb: Self.findingID)
+            )
+            XCTFail("the newer vote must be refused")
+        } catch JarvisInsightsError.outreachRatingChanged {}
+        let held = await server.findingRatings[Self.findingID] ?? nil
+        XCTAssertNotEqual(held, "useful")
+        let row = await server.outreachRow("m1")
+        XCTAssertEqual(row?.ratingNote, "from Windows")
+    }
+
+    @MainActor
     func testAFailedFreshReadOnAnInitialSendSaysNotSentKeepsTheDraftAndHonoursAnAccountChange() async throws {
         let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
@@ -2452,7 +2490,10 @@ private actor OutreachServerDouble: HTTPTransport {
                 }
                 if feedbackWriteFailure { return Self.writeUnavailable }
                 let linked = rows.filter { ($0["itemId"] as? String) == id }
-                if let expected = object["expectedRevision"] as? String, linked.count == 1, expected != Self.revision(linked[0]) {
+                // As the backend: a vote that changed is refused unless it already holds the rating asked for.
+                let asked = action == "useful" ? "up" : "down"
+                if let expected = object["expectedRevision"] as? String, linked.count == 1,
+                   expected != Self.revision(linked[0]), (linked[0]["rating"] as? String) != asked {
                     return conflict(linked[0])
                 }
                 findingRatings[id] = action

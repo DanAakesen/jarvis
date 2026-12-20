@@ -136,6 +136,9 @@ public final class JarvisOwnerControlsModel {
     @ObservationIgnored private var unconfirmedVersion: [String: Int] = [:]
     /// The finding thumb being sent, captured before it goes, and the findings with a retry running.
     @ObservationIgnored private var findingThumbAttempts: [String: JarvisUnconfirmedFindingThumb] = [:]
+    /// A guarded finding thumb that failed with no confirmed save: tapping the same thumb again is the same decision, sent
+    /// with the revision it began with, so a vote made elsewhere since is refused (409) and never written over.
+    @ObservationIgnored private var failedFindingThumbs: [String: JarvisUnconfirmedFindingThumb] = [:]
     @ObservationIgnored private var findingThumbRetrying: Set<String> = []
     @ObservationIgnored private var unconfirmedRetrying: Set<String> = []
 
@@ -178,7 +181,7 @@ public final class JarvisOwnerControlsModel {
         writing = false; reminderMessage = [:]; ratingFailure = nil; unconfirmedRatings = [:]
         ratingInFlight = []; outreachConfirmed = [:]; outreachVersion = 0; linkedItemRatingVersion = 0
         outreachReloadQueued = false; outreachDrafts = [:]; lastGoodReadBegan = -1; unconfirmedVersion = [:]
-        unconfirmedFindingThumbs = [:]; findingThumbAttempts = [:]; findingThumbRetrying = []; unconfirmedRetrying = []
+        unconfirmedFindingThumbs = [:]; findingThumbAttempts = [:]; failedFindingThumbs = [:]; findingThumbRetrying = []; unconfirmedRetrying = []
     }
 
     // MARK: Reads (never write)
@@ -781,6 +784,11 @@ public final class JarvisOwnerControlsModel {
     /// settle it with the two functions below.
     public func beginFindingThumb(itemID: String, up: Bool) async {
         unconfirmedFindingThumbs[itemID] = nil
+        if let failed = failedFindingThumbs.removeValue(forKey: itemID), failed.up == up, failed.guarded {
+            // The same thumb again after a failed save: it keeps the revision it began with and reads nothing new.
+            findingThumbAttempts[itemID] = failed
+            return
+        }
         let attempt = JarvisUnconfirmedFindingThumb(up: up, linked: nil)
         findingThumbAttempts[itemID] = attempt
         let started = generation
@@ -791,8 +799,18 @@ public final class JarvisOwnerControlsModel {
         findingThumbAttempts[itemID] = attempt.settingLinked(linked)
     }
 
-    /// The thumb was saved on the finding and its message, or failed with nothing saved: nothing waits for a retry.
-    public func endFindingThumb(itemID: String) { findingThumbAttempts[itemID] = nil }
+    /// The thumb was saved on the finding and its message: nothing waits for a retry.
+    public func endFindingThumb(itemID: String) {
+        findingThumbAttempts[itemID] = nil
+        failedFindingThumbs[itemID] = nil
+    }
+
+    /// The thumb failed with no confirmed save (503 `feedback_write_unavailable`, or the request never got an answer). A
+    /// thumb that carried a revision is kept: the same thumb tapped again is sent with it, never as a fresh decision.
+    public func failFindingThumb(itemID: String) {
+        guard let attempt = findingThumbAttempts.removeValue(forKey: itemID) else { return }
+        failedFindingThumbs[itemID] = attempt.guarded ? attempt : nil
+    }
 
     /// The revision of the message the thumb in `beginFindingThumb` is about to rate, read before the write; send it with the
     /// request. Nil when the server gives none or the finding has no single message.
@@ -801,6 +819,7 @@ public final class JarvisOwnerControlsModel {
     /// The thumb was refused because the message was changed on another device. Nothing was saved; both lists read again.
     public func findingThumbRefused(itemID: String) async {
         findingThumbAttempts[itemID] = nil
+        failedFindingThumbs[itemID] = nil
         unconfirmedFindingThumbs[itemID] = nil
         linkedItemRatingVersion += 1
         await loadOutreach()
