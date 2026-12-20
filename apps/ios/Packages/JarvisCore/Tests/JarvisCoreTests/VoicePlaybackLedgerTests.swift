@@ -67,22 +67,6 @@ final class VoicePlaybackLedgerTests: XCTestCase {
         XCTAssertEqual(ledger.responseFinished(responseID: "a"), .init(responseID: "a", audible: false))
     }
 
-    /// A reply the relay has finished is still playing out when Dan speaks over it: the cancel for it must find it.
-    func testAFinishedResponseStillPlayingIsHeldUntilItsLastBufferPlays() {
-        var ledger = VoicePlaybackLedger()
-        XCTAssertFalse(ledger.holds(responseID: "a"))
-        let first = ledger.bufferScheduled(responseID: "a")
-        let last = ledger.bufferScheduled(responseID: "a")
-        XCTAssertNil(ledger.responseFinished(responseID: "a"))
-        XCTAssertTrue(ledger.holds(responseID: "a"))
-        XCTAssertFalse(ledger.holds(responseID: "b"))
-
-        _ = ledger.bufferPlayed(first)
-        XCTAssertTrue(ledger.holds(responseID: "a"))
-        _ = ledger.bufferPlayed(last)
-        XCTAssertFalse(ledger.holds(responseID: "a"))
-    }
-
     func testStoppingPlaybackReportsEveryResponseItHeldExactlyOnce() {
         var ledger = VoicePlaybackLedger()
         let first = ledger.bufferScheduled(responseID: "a")

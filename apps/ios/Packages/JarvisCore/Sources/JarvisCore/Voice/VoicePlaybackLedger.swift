@@ -25,9 +25,6 @@ public struct VoicePlaybackLedger: Sendable {
     /// The next buffer at the speaker, independently of whether the relay has finished the response.
     public var isPlayingSpeech: Bool { audibleBuffers.contains(playedThrough + 1) }
 
-    /// Whether audio of this response is still queued or playing, finished by the relay or not.
-    public func holds(responseID: String) -> Bool { responses[responseID] != nil }
-
     public init() {}
 
     /// One more buffer of this response is queued on the player.
