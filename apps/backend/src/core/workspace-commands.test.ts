@@ -135,6 +135,39 @@ describe('a workspace command that may already have been applied', () => {
   });
 });
 
+describe('a window shown in a spoken turn counts as its answer only on the surface Dan speaks on', () => {
+  const owner = 'e0a1a77c-5d0e-4d2b-9c47-6b0c5f4b2a10';
+  const create = () => ({
+    commandId: randomUUID(), operation: 'create', viewId: 'tasks_1',
+    view: { version: 1, title: 'Tasks', renderer: 'list', source: { id: 'now', status: 'complete' }, data: { items: [{ title: 'Pay bill' }] } },
+  }) as const;
+
+  async function show(kind: 'phone' | 'desktop', windowsTurnBound: boolean) {
+    const broker = new WorkspaceCommandBroker();
+    let session = '';
+    const client = broker.connect(owner, (event, data) => {
+      if (event === 'workspace-command') queueMicrotask(() => broker.acknowledge(owner, session, data.command.commandId, true));
+      return true;
+    });
+    session = client.sessionId;
+    broker.updateSnapshot(owner, session, { windows: [], contextPanelOpen: false, device: { kind } });
+    const command = create();
+    await broker.execute(owner, command, new AbortController().signal);
+    const reached = broker.reachedTurnSurface(owner, command.commandId, windowsTurnBound, undefined);
+    broker.dispose();
+    return reached;
+  }
+
+  it('counts a phone that applied it on a phone turn', async () => { expect(await show('phone', false)).toBe(true); });
+  it('does not count a desktop that applied it when the turn has no Windows origin', async () => { expect(await show('desktop', false)).toBe(false); });
+  it('counts the originating Windows app on a Windows turn', async () => { expect(await show('desktop', true)).toBe(true); });
+  it('does not count a command that was never dispatched', () => {
+    const broker = new WorkspaceCommandBroker();
+    expect(broker.reachedTurnSurface(owner, randomUUID(), false, undefined)).toBe(false);
+    broker.dispose();
+  });
+});
+
 describe('an operation on one existing window with no authenticated origin', () => {
   const owner = 'b331004a-777a-4e53-b7b0-40bf9ab3b9ef';
   const close = (viewId: string) => ({ commandId: randomUUID(), operation: 'close', viewId }) as const;

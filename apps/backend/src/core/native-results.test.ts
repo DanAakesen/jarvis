@@ -1143,9 +1143,9 @@ describe('server-derived nativeResults (#2588)', () => {
         created = (await server.inject({ method: 'POST', url: '/tools/vault_task_create', payload: {}, headers: authHeaders(turnId) })).json();
         usage = (await server.inject({ method: 'POST', url: '/tools/get_usage', payload: { period: '7d' }, headers: authHeaders(turnId) })).json();
       }).runTurn('Create task A and show usage');
-      expect(usage).toMatchObject({ outcome: 'ok', visual: true, confirmation: expect.stringContaining('do not introduce it') });
+      expect(usage).toMatchObject({ outcome: 'ok', visual: true, confirmation: expect.stringContaining('do not repeat what it shows') });
       expect(created.visual).toBeUndefined();
-      expect(String(created.confirmation)).not.toContain('do not introduce it');
+      expect(String(created.confirmation)).not.toContain('do not repeat what it shows');
     });
 
     it('shows the chart the model drew instead of a second usage card, and the staged usage card alone when there is no chart', async () => {
@@ -2067,6 +2067,7 @@ describe('server-derived nativeResults (#2588)', () => {
       return true;
     });
     sessionId = tab.sessionId;
+    broker.updateSnapshot(ownerId, sessionId, { windows: [], contextPanelOpen: false, device: { kind: 'phone' } });
 
     const saved: Array<{ turnId: string; sourceItemId: string; title: string; nativeResult?: unknown }> = [];
     const nativeResults = new NativeResultBuffer();

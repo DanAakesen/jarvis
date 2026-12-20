@@ -325,13 +325,13 @@ export function wantsVisualPresentation(input: unknown): boolean {
 }
 
 /**
- * The one rule for any visual attached to a reply (a Chat block, a staged native result or a live window), whatever it shows: it is
- * the answer. The reply restates none of it and writes no introduction; text appears only when it adds something the visual cannot
- * carry, or when Dan asked for an explanation or a text-only answer.
+ * The one principle for any visual attached to a reply (a Chat block, a staged native result or a live window), whatever it shows:
+ * it already shows the result, so repeating it or introducing it adds nothing. PI judges what else is worth saying (an insight, a
+ * conflict, a caveat, an explanation Dan asked for, a text-only answer he asked for); nothing is cut or required by the server.
  */
 export const visualAnswerRule =
-  'It is the answer: do not list, tabulate or restate what it shows, do not introduce it, and do not show it again with another tool. ' +
-  'Write text only for something it cannot carry, such as a conflict, an insight or a caveat, or when Dan asked for an explanation or a text-only answer; otherwise write nothing more.';
+  'It already shows the result, so do not repeat what it shows or show it again with another tool, and an introduction adds nothing. ' +
+  'Add words wherever they give Dan something it cannot, such as a conflict, an insight, a caveat or an explanation he asked for, and answer in text when he asked for text.';
 
 /** Tool-result note for a visual attached automatically from a verified result (a task card or a usage summary). */
 export const visualAttachedNote = `A visual of this result is attached below your reply. ${visualAnswerRule}`;
@@ -339,13 +339,13 @@ export const visualAttachedNote = `A visual of this result is attached below you
 /** Tool-result note that steers the model so the attached visual is not repeated in the reply or a second block. */
 export const calendarVisualAttachedNote =
   'A calendar view of exactly these events is attached below your reply and Dan can act on each event there. ' +
-  'Do not list, tabulate or restate the events, times or locations, do not introduce the view, and do not call show_in_chat or workspace_command for them. ' +
-  'Write text only for something the view cannot carry, such as a conflict, a free day or a busy stretch, or when Dan asked for an explanation; otherwise write nothing more.';
+  'Do not list, tabulate or restate the events, times or locations, and do not call show_in_chat or workspace_command for them. ' +
+  'Add words wherever they give Dan something the view cannot, such as a conflict, a free day, a busy stretch or an explanation he asked for.';
 
-/** Voice variant: the view is saved in Chat, but a spoken turn must still answer, so only what the view cannot carry is said. */
+/** Voice variant: the view is only saved in Chat (a phone or CarPlay shows no live schedule), so the spoken turn still answers. */
 export const calendarVoiceVisualNote =
-  'A calendar view of exactly these events is saved in Chat for Dan. Do not read out the events, times or locations. ' +
-  'Say in one short sentence only what the view cannot carry, such as a conflict, a free day or a busy stretch, or answer what Dan asked.';
+  'A calendar view of exactly these events is saved in Chat for Dan. Do not read out every event, time or location. ' +
+  'Answer what Dan asked by voice, with what stands out such as a conflict, a free day or a busy stretch.';
 
 /** Plain words for why a schedule is partial. The wire carries only `complete` and this reason, never a second flag. */
 export function scheduleGapReason(gaps: { readonly unreadable?: boolean; readonly cutOff?: boolean; readonly omitted?: number }): string {
@@ -366,7 +366,7 @@ export function calendarPartialVisualNote(reason: string, hasUnlistedEvents: boo
     'Never say a day, slot or the week is free or clear because of this view. Do not list, tabulate or restate the events it shows, ' +
     'and do not call show_in_chat or workspace_command for them. ' +
     (hasUnlistedEvents ? 'The events in notInView are not in the view and cannot be opened from it, so name them in text. ' : '') +
-    'Say in one short sentence that the view is partial and why.';
+    'Tell Dan that the view is partial and why.';
 }
 
 /** Tool-result note when a view was asked for but nothing in the read could be attached to it. */

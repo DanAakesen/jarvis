@@ -229,7 +229,7 @@ export const showInChatTool: JarvisTool = {
     return {
       blockId: block.id,
       confirmation: `The block will appear under your reply. ${visualAnswerRule}` +
-        (partial ? ' It is marked partial: say in one sentence what is missing.' : ''),
+        (partial ? ' It is marked partial: tell Dan what is missing.' : ''),
     };
   },
 };
