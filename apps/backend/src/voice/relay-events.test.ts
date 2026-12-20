@@ -30,6 +30,12 @@ import { windowsOriginForMessage, windowsOwnerRequestForMessage, windowsTurn, ty
 import { workspaceCommandTool } from '../core/workspace-commands.js';
 import type { BackendModule } from '../modules.js';
 import { voiceReplyUnavailableSchema, type WorkspaceCommand, type WorkspaceSnapshot } from '@jarvis/contracts';
+import { calendarReadout, type CalendarReadScope } from '../google/calendar-readout.js';
+import { PiGatewayError } from '../pi/errors.js';
+import type { PiActivationService } from '../pi/activation.js';
+import { createPiGateway } from '../pi/gateway.js';
+import { createMemoryPiStore } from '../pi/store.js';
+import { createPiTurnRegistry, type PiTurnGrant } from '../pi/turns.js';
 import type { ConversationMessage, ConversationStore } from '../core/conversation-store.js';
 import { createLogger } from '../logging.js';
 import type { PiVoiceAgent } from './pi-voice.js';
@@ -5827,5 +5833,261 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       expect(await closedB).toBe(1008);
       expect(typedFirst.upstreamEvents.some(e => e.type === 'input_audio_buffer.append')).toBe(false);
     });
+  });
+});
+
+describe('a verified read when the model wrote no final text', () => {
+  const scope: CalendarReadScope = {
+    start: new Date('2026-03-09T23:00:00Z'), end: new Date('2026-03-10T23:00:00Z'), timeZone: 'Europe/Copenhagen', today: true,
+  };
+  const review = { subject: 'Design Review', allDay: false, start: '2026-03-10T13:00:00Z', end: '2026-03-10T13:30:00Z' };
+  const holiday = { subject: 'Team holiday', allDay: true, start: '2026-03-10', end: '2026-03-11' };
+  const wordsFor = (result: Record<string, unknown>, readScope = scope) =>
+    calendarReadout({ timeZone: scope.timeZone, ...result }, readScope)!;
+  const agenda = wordsFor({ events: [review, holiday] });
+  const emptyDay = wordsFor({ events: [] });
+  const unreadable = wordsFor({ events: [], partial: true });
+  const incomplete = wordsFor({ events: [review], partial: true });
+  const noMatch = wordsFor({ events: [] }, { ...scope, today: false, filtered: true });
+
+  /** What PI's gateway throws when no text came after a read told from its own result: the words ride on the error as a receipt. */
+  const readWithoutText = (receipt: string, code: 'pi_failed' | 'pi_timeout' = 'pi_failed', answered = true) => new PiGatewayError(
+    code, code === 'pi_timeout' ? 'took_too_long' : 'reply_not_written',
+    { detail: code === 'pi_timeout' ? 'pi_timeout' : 'no_reply', receipt, ...(answered ? { answered } : {}) },
+  );
+
+  /** A PI turn that reports one tool call (or none), then ends by throwing, or by ending without text when `end` is undefined. */
+  const piTurn = (ran: ConversationAgentInput[], end: { tool?: boolean; fail?: Error; hold?: boolean } = {}): PiVoiceAgent => ({
+    async *stream(input, _instructions, signal) {
+      ran.push(input);
+      if (end.tool ?? true) input.onToolActivity?.({ id: 'gw-read', state: 'started' });
+      if (end.hold) await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }));
+      if (end.tool ?? true) input.onToolActivity?.({ id: 'gw-read', state: 'finished' });
+      for (const chunk of [] as string[]) yield chunk;
+      if (end.fail) throw end.fail;
+    },
+  });
+
+  /**
+   * PI's real gateway on a scripted provider. `recorded` leaves on the turn's grant what the tool door records for the calls the model
+   * made, and the provider then ends the response with a progress note and no answer, or never ends it for a request `hang` names.
+   */
+  const gatewayThat = (recorded: (grant: PiTurnGrant, request: number) => void, options: { hang?: (request: number) => boolean; timeoutMs?: number } = {}): PiVoiceAgent => {
+    const registry = createPiTurnRegistry();
+    const activations = {
+      situation: { context: async () => ({ text: '', view: {} }) },
+      async begin(input: Parameters<PiActivationService['begin']>[0]) {
+        const grant = registry.open({
+          ownerObjectId: input.ownerObjectId, sessionId: input.sessionId, messageId: input.messageId, signal: input.signal,
+          activation: {
+            id: '00000000-0000-4000-8000-000000000001', type: input.type, source: input.source, slotKey: null,
+            stateRevision: 0, stateHash: null, policyRevision: 'a'.repeat(64), staleSources: 0, disabledSources: [],
+          },
+        });
+        return {
+          grant, context: '',
+          situation: {
+            state: null, revision: 0, hash: null, policyRevision: 'a'.repeat(64), staleSources: [], missingSources: [],
+            disabledSources: [], freshSources: [], asOf: null, updatedAt: null, lastActivation: null,
+          },
+        };
+      },
+      async failed() {},
+    } as unknown as PiActivationService;
+    const frame = (event: Record<string, unknown>) => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`;
+    const streamHeaders = { headers: { 'content-type': 'text/event-stream' } };
+    let conversations = 0;
+    let requests = 0;
+    const fetcher = (async (url: string, init: RequestInit) => {
+      if (init.method === 'DELETE') return new Response(null, { status: 204 });
+      if (url.includes('/conversations')) { conversations += 1; return Response.json({ id: `conv_${conversations}` }); }
+      if (url.includes('/cancel')) return Response.json({ status: 'cancelled', output: [] });
+      requests += 1;
+      const body = JSON.parse(init.body as string) as { input: Array<{ content: string }> };
+      recorded(registry.resolve(/\[Turn (jt-[A-Za-z0-9_-]{22})/u.exec(body.input[0]!.content)![1]!)!, requests);
+      if (options.hang?.(requests)) return new Response(new ReadableStream({ start() {} }), streamHeaders);
+      const item = { type: 'mcp_call', id: 'mcp_1', name: 'call_tool', server_label: 'jarvis' };
+      return new Response(new ReadableStream({
+        start(controller) {
+          for (const text of [
+            frame({ type: 'response.output_text.delta', delta: 'Checking.' }),
+            frame({ type: 'response.output_item.added', item }),
+            frame({ type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens: 5 } } }),
+          ]) controller.enqueue(new TextEncoder().encode(text));
+          controller.close();
+        },
+      }), streamHeaders);
+    }) as typeof fetch;
+    const gateway = createPiGateway({
+      projectEndpoint: 'https://acct.services.ai.azure.com/api/projects/proj', agentName: 'jarvis-pi', owner: '11111111-1111-4111-8111-111111111111',
+      monthlyCapDkk: 1, timeZone: 'Europe/Copenhagen', store: createMemoryPiStore(() => new Date('2026-11-15T16:00:00Z')), registry, activations,
+      fetcher, getToken: async () => 'token', context: async () => 'CONTEXT BLOCK', recordUsage: async () => {},
+      now: () => new Date('2026-11-15T16:00:00Z'), streamRetryDelayMs: 0, ...(options.timeoutMs ? { turnTimeoutMs: options.timeoutMs } : {}),
+    });
+    return { stream: (input, authorization, signal) => gateway.stream(input, authorization, signal) };
+  };
+  /** What the tool door records for a successful read that its tool can put into words, whatever the tool is called. */
+  const readOf = (tool: string, answer: string) => (grant: PiTurnGrant) => {
+    grant.results.push({ tool, outcome: 'ok' });
+    grant.receipts.push({ confirmation: 'Looked it up.', action: false, answer });
+  };
+
+  const ask = async (relay: Awaited<ReturnType<typeof startRelay>>, id: string, text = 'What is on my agenda today?') => {
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: `item_${id}` });
+    await relay.commitTurn(`item_${id}`);
+    relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: text });
+    relay.sendUpstream(completedToolResponse(`call_${id}`, VOICE_TOOL_ASK_JARVIS, { request: text }));
+  };
+  const outputOf = (relay: Awaited<ReturnType<typeof startRelay>>, id: string) =>
+    functionOutputs(relay.upstreamEvents).find(o => o.callId === `call_${id}`)?.payload;
+  const creates = (relay: Awaited<ReturnType<typeof startRelay>>) => relay.upstreamEvents.filter(e => e.type === 'response.create');
+  const piTurnLogs = (logs: string[]) => logs.flatMap(chunk => chunk.split('\n').filter(Boolean))
+    .map(line => JSON.parse(line) as Record<string, unknown>).filter(record => record.msg === 'voice.pi_turn');
+
+  it.each([
+    ['the agenda', agenda, /^You have 2 events today, Tuesday 10 March\. 14:00 to 14:30, Design Review\. All day, Team holiday\.$/u],
+    ['a confirmed empty day', emptyDay, /^There is nothing in your calendar today, Tuesday 10 March\.$/u],
+    ['an empty day that could not be read in full', unreadable, /couldn't read all of your calendars, so I can't say whether/u],
+    ['events from a partly read calendar', incomplete, /Design Review.*may be incomplete/u],
+    ['an empty search', noMatch, /matches that search/u],
+  ])('hands %s to the Realtime model as a result, once, with no failure wrapper', async (_name, words, shape) => {
+    const ran: ConversationAgentInput[] = [];
+    const logs: string[] = [];
+    const relay = await startRelay(storeFor('rd1'), piTurn(ran, { fail: readWithoutText(words) }), logs);
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    await ask(relay, 'rd1');
+    await until(() => outputOf(relay, 'rd1') !== undefined && creates(relay).length === 1, 'readout handed over');
+    await settle(liveSockets);
+
+    expect(words).toMatch(shape);
+    expect(outputOf(relay, 'rd1')).toEqual({ ok: true, outcome: 'ok', answer: words });
+    expect(functionOutputs(relay.upstreamEvents).filter(o => o.callId === 'call_rd1')).toHaveLength(1);
+    expect(creates(relay)).toHaveLength(1);
+    expect(ran).toHaveLength(1);
+    // The turn is still a failed one to the model's own health record: the log says so and stays content-free.
+    expect(piTurnLogs(logs)).toMatchObject([{ outcome: 'failed', answeredFromResult: true }]);
+    expect(logs.join('')).not.toMatch(/Design Review|nothing in your calendar|Tuesday|couldn't read|matches that search/u);
+  });
+
+  // The relay knows no tool: the gateway's own ledger decides, from whatever the door recorded for the call.
+  it.each([
+    ['a calendar read', 'calendar_today_agenda', 'What is on my agenda today?', agenda],
+    ['a notes search', 'notes_search', 'What did I write about the budget?', 'You have 3 notes about the budget, the latest from Monday.'],
+    ['a tool no code has ever seen', 'zz_unseen_tool_7', 'How is the thing doing?', 'The thing is at 42 percent and holding.'],
+    ['a read asked and answered in Danish', 'notes_search', 'Hvad skrev jeg om budgettet?', 'Du har 3 noter om budgettet, den nyeste fra mandag.'],
+  ])('delivers %s as a result through the real gateway, with the tool\'s own words', async (_name, tool, text, words) => {
+    const logs: string[] = [];
+    const relay = await startRelay(storeFor('rd5'), gatewayThat(readOf(tool, words)), logs);
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    await ask(relay, 'rd5', text);
+    await until(() => outputOf(relay, 'rd5') !== undefined && creates(relay).length === 1, 'readout handed over');
+
+    expect(outputOf(relay, 'rd5')).toEqual({ ok: true, outcome: 'ok', answer: words });
+    expect(creates(relay)).toHaveLength(1);
+    expect(piTurnLogs(logs)).toMatchObject([{ outcome: 'failed', answeredFromResult: true }]);
+    expect(logs.join('')).not.toContain(words);
+  });
+
+  // Whatever the tool, a result that is not the whole verified answer stays a failure and keeps its words as they are.
+  it.each<[string, (grant: PiTurnGrant) => void, RegExp?]>([
+    ['an unverified call beside the read', grant => { readOf('notes_search', 'You have 3 notes.')(grant); grant.remote.unverified += 1; }, /^You have 3 notes\./u],
+    ['an action beside the read', grant => {
+      readOf('notes_search', 'You have 3 notes.')(grant);
+      grant.actions.count += 1;
+      grant.receipts.push({ confirmation: 'Added event.', action: true });
+    }],
+    ['a read that failed beside it', grant => {
+      readOf('zz_unseen_tool_7', 'The thing is at 42 percent.')(grant);
+      grant.receipts.push({ confirmation: 'Could not look that up.', action: false, failed: true });
+    }],
+    ['a search that only found something', grant => {
+      grant.results.push({ tool: 'zz_unseen_tool_7', outcome: 'ok' });
+      grant.receipts.push({ confirmation: 'Found 5 notes.', action: false });
+    }],
+    ['a read that did not work', grant => {
+      grant.results.push({ tool: 'zz_unseen_tool_7', outcome: 'error' });
+      grant.receipts.push({ confirmation: 'Could not look that up.', action: false, failed: true });
+    }],
+  ])('keeps %s a failure through the real gateway', async (_name, record, begins) => {
+    const relay = await startRelay(storeFor('rd6'), gatewayThat(record));
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    await ask(relay, 'rd6');
+    await until(() => outputOf(relay, 'rd6') !== undefined, 'failure handed over');
+
+    const output = outputOf(relay, 'rd6') as { ok: boolean; outcome: string; answer: unknown };
+    expect(output).toMatchObject({ ok: false, outcome: 'failed' });
+    expect(output.answer).toEqual(expect.any(String));
+    expect(output.answer).not.toBe('');
+    if (begins) expect(output.answer).toMatch(begins);
+    expect(Object.keys(output).sort()).toEqual(['answer', 'ok', 'outcome']);
+  });
+
+  // The relay adds nothing: what the turn says is what the model is handed, in the owner's language, without retry advice of its own.
+  it.each([
+    ['a brief failure', readWithoutText("That didn't work.", 'pi_failed', false), "That didn't work."],
+    ['a brief failure in Danish', readWithoutText('Det virkede ikke.', 'pi_failed', false), 'Det virkede ikke.'],
+    ['an action that may or may not have gone through', readWithoutText("I couldn't confirm whether that went through.", 'pi_failed', false), "I couldn't confirm whether that went through."],
+    ['an uncertain action that timed out', readWithoutText('Jeg kunne ikke bekræfte, om det lykkedes.', 'pi_timeout', false), 'Jeg kunne ikke bekræfte, om det lykkedes.'],
+  ])('hands %s over exactly as it was said, as a failure', async (_name, error, words) => {
+    const relay = await startRelay(storeFor('rd7'), piTurn([], { fail: error }));
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    await ask(relay, 'rd7');
+    await until(() => outputOf(relay, 'rd7') !== undefined, 'failure handed over');
+
+    expect(outputOf(relay, 'rd7')).toEqual({ ok: false, outcome: error.code === 'pi_timeout' ? 'timeout' : 'failed', answer: words });
+  });
+
+  it.each([
+    ['a gateway failure without a verified read', new PiGatewayError('pi_failed', 'reply_not_written', { detail: 'no_reply' }), true],
+    ['an ordinary error', new Error('provider exploded'), true],
+    ['a stream that ended empty after a tool ran', undefined, true],
+    ['a stream that ended empty with no tool started', undefined, false],
+  ] as const)('still hands %s over as a failure, never as a result', async (_name, error, tool) => {
+    const relay = await startRelay(storeFor('rd2'), piTurn([], { tool, ...(error ? { fail: error } : {}) }));
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    await ask(relay, 'rd2');
+    await until(() => outputOf(relay, 'rd2') !== undefined, 'failure handed over');
+
+    expect(outputOf(relay, 'rd2')).toMatchObject({ ok: false, outcome: 'failed', answer: expect.stringMatching(/\S/u) });
+    expect(JSON.stringify(outputOf(relay, 'rd2'))).not.toMatch(/Design Review|nothing in your calendar/iu);
+  });
+
+  it('says the verified words as a result when the turn timed out after the read, and still reports a timeout in its log', async () => {
+    const logs: string[] = [];
+    const relay = await startRelay(storeFor('rd3'), gatewayThat(readOf('zz_unseen_tool_7', 'The thing is at 42 percent and holding.'), { hang: () => true, timeoutMs: 20 }), logs);
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    await ask(relay, 'rd3');
+    await until(() => outputOf(relay, 'rd3') !== undefined, 'timeout handed over');
+
+    expect(outputOf(relay, 'rd3')).toEqual({ ok: true, outcome: 'ok', answer: 'The thing is at 42 percent and holding.' });
+    expect(piTurnLogs(logs)).toMatchObject([{ outcome: 'timeout', answeredFromResult: true }]);
+  });
+
+  it('says nothing of a read that was still running when Dan spoke again, and gives the next turn its own answer', async () => {
+    let firstRead = false;
+    const relay = await startRelay(storeFor('rd4'), gatewayThat(
+      (grant, request) => {
+        if (request === 1) firstRead = true;
+        readOf('zz_unseen_tool_7', request === 1 ? 'The thing is at 42 percent.' : 'The thing is done.')(grant);
+      },
+      { hang: request => request === 1 },
+    ));
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    await ask(relay, 'rd4a');
+    // The first read is recorded and its answer is held by the model; Dan speaks before it ends.
+    await until(() => firstRead, 'first read running');
+
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_rd4b' });
+    await until(() => outputOf(relay, 'rd4a') !== undefined, 'first read settled');
+    expect(outputOf(relay, 'rd4a')).toMatchObject({ ok: false, status: 'interrupted_after_dispatch' });
+    expect(outputOf(relay, 'rd4a')).not.toHaveProperty('answer');
+    expect(creates(relay)).toHaveLength(0);
+
+    await relay.commitTurn('item_rd4b');
+    relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'And what about now?' });
+    relay.sendUpstream(completedToolResponse('call_rd4b', VOICE_TOOL_ASK_JARVIS, { request: 'And what about now?' }));
+    await until(() => outputOf(relay, 'rd4b') !== undefined && creates(relay).length === 1, 'second answer');
+    expect(outputOf(relay, 'rd4b')).toEqual({ ok: true, outcome: 'ok', answer: 'The thing is done.' });
+    expect(JSON.stringify(relay.upstreamEvents)).not.toContain('42 percent');
   });
 });

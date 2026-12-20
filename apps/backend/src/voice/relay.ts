@@ -2596,9 +2596,13 @@ function registerVoiceRoute(
           if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
             return;
           }
+          // A read told from its own verified result is a result like any other: the gateway says so, and wrapping it as a failure
+          // would make the model hedge a correct answer. A draft save that is still uncertain, and any other failure, go out as
+          // failures with their words as they are.
+          const told = result.outcome === 'ok' || (result.answeredFromResult === true && draftCommitOutcome !== 'uncertain');
           sendFunctionCallOutputOnce(slot, {
-            ok: result.outcome === 'ok',
-            outcome: result.outcome,
+            ok: told,
+            outcome: told ? 'ok' : result.outcome,
             ...(result.visualShown ? { visual: 'shown' } : { answer: result.reply }),
             ...(draftCommitOutcome ? { draftCommitOutcome } : {}),
             ...(draftCommitOutcome === 'uncertain' ? { uncertainEffect: true, doNotRetry: true } : {}),
