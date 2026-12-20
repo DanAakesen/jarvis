@@ -131,6 +131,7 @@ struct JarvisPlusMenuRow: View {
     let identifier: String
     let showsChevron: Bool
     let isDisabled: Bool
+    var hint = ""
     let action: () -> Void
 
     var body: some View {
@@ -161,6 +162,7 @@ struct JarvisPlusMenuRow: View {
         .buttonStyle(.plain)
         .opacity(isDisabled ? JarvisPlusMenuMetrics.disabledOpacity : 1)
         .disabled(isDisabled)
+        .accessibilityHint(hint)
         .accessibilityIdentifier(identifier)
     }
 }

@@ -32,22 +32,31 @@ enum JarvisQuickAction: String, CaseIterable, Identifiable {
     }
 }
 
-/// The + above Dictate on Home: the composer's round button on the same glass as Dictate, opening the quick actions in
-/// the plus menu's popover, upwards from the button, so the button and the list stay within reach.
+/// The one + beside the folded composer on Home: the composer's round button on its own glass, opening the quick
+/// actions in the plus menu's popover, upwards from the button, so the button and the list stay within reach.
+/// Dictate is the first row, before the page actions: it closes the popover, then starts the standalone capture.
+/// Dictate is not a `JarvisQuickAction`: no other page acts on it, Home owns the capture.
 struct JarvisQuickActionsButton: View {
     var isDisabled = false
+    /// Dictate's capture is writing the words down or filing them: the + shows it is busy.
+    var isBusy = false
+    var isDictateDisabled = false
+    let onDictate: () -> Void
     let onAction: (JarvisQuickAction) -> Void
 
     @Environment(\.jarvisDesign) private var design
     @State private var isOpen = false
+    /// Dictate starts once the popover is gone, so the microphone and the dictation state never race its dismissal.
+    @State private var dictateAfterDismiss = false
 
     var body: some View {
         JarvisComposerIconButton(
             title: "Quick actions",
             systemImage: isOpen ? "xmark" : "plus",
             identifier: "today.quickActions",
-            hint: "New task, note or event, or log a meal or a workout.",
-            isDisabled: isDisabled
+            hint: "Dictate, new task, note or event, or log a meal or a workout.",
+            isDisabled: isDisabled,
+            isBusy: isBusy
         ) {
             isOpen.toggle()
         }
@@ -59,14 +68,35 @@ struct JarvisQuickActionsButton: View {
                 .accessibilityHidden(true)
         }
         .popover(isPresented: $isOpen, attachmentAnchor: .point(.top), arrowEdge: .bottom) {
-            menu
-                .presentationCompactAdaptation(.popover)
-                .presentationBackground(design.palette.surfaceRaised) // design-guard: allow sheetChrome — the menu is a raised surface, not a sheet
+            popoverContent
         }
+        .onChange(of: isOpen) { _, open in
+            guard !open, dictateAfterDismiss else { return }
+            dictateAfterDismiss = false
+            onDictate()
+        }
+    }
+
+    /// The list scrolls only when it does not fit: a small phone, or the largest text size.
+    private var popoverContent: some View {
+        ViewThatFits(in: .vertical) {
+            menu
+            ScrollView { menu }
+        }
+        .presentationCompactAdaptation(.popover)
+        .presentationBackground(design.palette.surfaceRaised) // design-guard: allow sheetChrome — the menu is a raised surface, not a sheet
     }
 
     private var menu: some View {
         VStack(spacing: 0) {
+            JarvisPlusMenuRow(
+                title: "Dictate", systemImage: JarvisIconName.waveformBadgePlus.rawValue,
+                identifier: "today.quickActions.dictate", showsChevron: false, isDisabled: isDictateDisabled,
+                hint: "Say one thing; Jarvis files it as a task, a note or an order."
+            ) {
+                dictateAfterDismiss = true
+                isOpen = false
+            }
             ForEach(JarvisQuickAction.allCases) { action in
                 JarvisPlusMenuRow(
                     title: action.title, systemImage: action.systemImage,

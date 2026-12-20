@@ -474,6 +474,18 @@ struct JarvisTodayScreen: View {
         JarvisChatLocalization.string(key, language: language)
     }
 
+    /// The standalone capture cannot start: a fixture, the composer's own dictation, or a capture already running.
+    private var dictateUnavailable: Bool {
+        fixtureMode || dictation.isListening || dictation.isTranscribing || capture.isBusy
+    }
+
+    /// Dictate in the quick actions: the menu is already closed. The state is checked again because it may have
+    /// changed while the menu was open.
+    private func startCaptureFromMenu() {
+        guard !dictateUnavailable, voiceModel?.isMinimized != true else { return }
+        startCaptureNow()
+    }
+
     private func startCaptureNow() {
         dictation.stop()
         dictationFailed = false
@@ -576,17 +588,15 @@ struct JarvisTodayScreen: View {
                 )
             },
             compactAccessory: {
-                JarvisDictateButton(
-                    capture: capture,
-                    dictation: captureDictation,
-                    isDisabled: fixtureMode || dictation.isListening || dictation.isTranscribing,
-                    onStart: startCaptureNow
+                // The one + beside the folded composer; Dictate is its first row (#2523). While listening the
+                // composer opens and Stop and file stays in its actions row.
+                JarvisQuickActionsButton(
+                    isDisabled: capture.isBusy,
+                    isBusy: (capture.phase == .dictating && captureDictation.isTranscribing) || capture.phase == .sending,
+                    isDictateDisabled: dictateUnavailable,
+                    onDictate: startCaptureFromMenu,
+                    onAction: onQuickAction
                 )
-                // The + stands above Dictate without moving the composer row (#2523).
-                .overlay(alignment: .top) {
-                    JarvisQuickActionsButton(isDisabled: capture.isBusy, onAction: onQuickAction)
-                        .alignmentGuide(.top) { $0[.bottom] + JarvisChatScreenMetrics.chatComposerSpacing }
-                }
             },
             notices: {
                 JarvisDictateStatus(capture: capture, client: dictationClient, onOpenChat: onOpenChat)
