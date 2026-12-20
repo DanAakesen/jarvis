@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
+import { writeMessageVoteSql } from './proactive-message-vote.js';
 import type { OutreachStore } from '../proactive/events/outreach-store.js';
 import type { ChannelOutcome, OutreachRecord } from '../proactive/events/types.js';
 
@@ -99,12 +100,15 @@ export function createProactiveOutreachStore(pool: sql.ConnectionPool, ownerObje
     },
 
     async rate(id, rating, note) {
+      // The rating and the vote on the linked chat message are written in one transaction, so a retry repairs either side.
       const { recordset } = await pool.request()
         .input('owner', sql.UniqueIdentifier, owner)
         .input('id', sql.UniqueIdentifier, id)
         .input('rating', sql.NVarChar(8), rating)
         .input('note', sql.NVarChar(400), note)
-        .query<OutreachRow>(`UPDATE dbo.proactive_outreach
+        .query<OutreachRow>(`SET XACT_ABORT ON;
+          BEGIN TRANSACTION;
+          UPDATE dbo.proactive_outreach
           SET
             rated_at = CASE
               WHEN rating = @rating AND ((rating_note IS NULL AND @note IS NULL) OR rating_note = @note)
@@ -114,7 +118,11 @@ export function createProactiveOutreachStore(pool: sql.ConnectionPool, ownerObje
             rating = @rating,
             rating_note = @note
           OUTPUT ${outputColumns}
-          WHERE owner_object_id = @owner AND id = @id;`);
+          WHERE owner_object_id = @owner AND id = @id;
+          DECLARE @message bigint, @voteAt datetime2(7), @messageRating nvarchar(8) = CASE @rating WHEN N'up' THEN N'useful' ELSE N'wrong' END;
+          SELECT @message = message_id, @voteAt = rated_at FROM dbo.proactive_outreach WHERE owner_object_id = @owner AND id = @id;
+          IF @message IS NOT NULL ${writeMessageVoteSql}
+          COMMIT TRANSACTION;`);
       return recordset[0] ? mapRow(recordset[0]) : undefined;
     },
 

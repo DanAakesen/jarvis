@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
+import { messageVoteApplySql } from './proactive-message-vote.js';
 import {
   normalizeEvent, mergedNewsSupport,
   digestDecision,
@@ -878,7 +879,8 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         .input('owner', sql.UniqueIdentifier, owner).input('since', sql.DateTime2, since);
       sentOutcomes.forEach((value, index) => request.input(`sent${index}`, sql.NVarChar(400), value));
       quietOutcomes.forEach((value, index) => request.input(`quiet${index}`, sql.NVarChar(400), value));
-      // A rating belongs to a message and a message to a batch, so it counts for every class in that batch.
+      // A rating belongs to a message and a message to a batch, so it counts for every class in that batch. A message
+      // rated on its linked Outreach row counts the same as one rated in chat.
       const { recordset } = await request.query<{
         source: string; kind: string; sent: number; quiet: number; useful: number; wrong: number;
       }>(`SELECT e.source, e.kind,
@@ -887,11 +889,12 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           SUM(COALESCE(rated.useful, 0)) AS useful, SUM(COALESCE(rated.wrong, 0)) AS wrong
         FROM dbo.proactive_events AS e
         OUTER APPLY (
-          SELECT MAX(CASE WHEN JSON_VALUE(message.metadata, '$.piFeedback.rating') = N'useful' THEN 1 ELSE 0 END) AS useful,
-            MAX(CASE WHEN JSON_VALUE(message.metadata, '$.piFeedback.rating') = N'wrong' THEN 1 ELSE 0 END) AS wrong
+          SELECT MAX(CASE WHEN feedback.rating = N'useful' THEN 1 ELSE 0 END) AS useful,
+            MAX(CASE WHEN feedback.rating = N'wrong' THEN 1 ELSE 0 END) AS wrong
           FROM dbo.pi_message AS receipt
           INNER JOIN dbo.messages AS message
             ON message.id = receipt.message_id AND message.jarvis_session_id = receipt.session_id
+          ${messageVoteApplySql}
           WHERE receipt.owner_object_id = e.owner_object_id AND receipt.message_text IS NOT NULL
             AND TRY_CONVERT(uniqueidentifier, receipt.run_id) = e.batch_id
         ) AS rated
