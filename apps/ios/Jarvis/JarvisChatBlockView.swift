@@ -216,8 +216,9 @@ struct JarvisChatBlockView<Lead: View>: View {
         switch result.payload {
         case .task:
             return "Open task"
-        case .calendar(let link):
-            return link.events.count == 1 ? "Open event" : "Open events (\(link.events.count))"
+        case .calendar, .calendarSchedule:
+            let count = result.payload.calendarLink?.events.count ?? 0
+            return count == 1 ? "Open event" : "Open events (\(count))"
         case .training:
             return "Explore training"
         case .cost(let link):
@@ -231,7 +232,7 @@ struct JarvisChatBlockView<Lead: View>: View {
     private static func nativeResultIcon(_ result: ChatNativeResult) -> String {
         switch result.payload {
         case .task: return "checklist"
-        case .calendar: return "calendar"
+        case .calendar, .calendarSchedule: return "calendar"
         case .training: return "figure.strengthtraining.traditional"
         case .cost(let link):
             switch link.source {

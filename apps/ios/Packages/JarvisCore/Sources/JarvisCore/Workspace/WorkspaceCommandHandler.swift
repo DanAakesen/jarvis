@@ -60,6 +60,15 @@ public enum WorkspaceCommandInterpreter {
                 if view.isPlainProse {
                     return .refused(reason: JarvisWorkspaceLocalization.string(.plainProse, language: language))
                 }
+                // A renderer or version this build cannot draw would only show an "unsupported" placeholder while the
+                // server believes the visual was displayed, so nothing would be shown or said. Refusing lets the
+                // server fall back to the Chat archive and lets Jarvis answer instead.
+                switch view {
+                case .unknown, .unsupportedVersion:
+                    return .refused(reason: JarvisWorkspaceLocalization.string(.unsupportedViewKind, language: language))
+                default:
+                    break
+                }
                 return .supported(.present(viewId: viewId, view: view))
             } catch {
                 return .error(reason: JarvisWorkspaceLocalization.string(.validationFailed, language: language))

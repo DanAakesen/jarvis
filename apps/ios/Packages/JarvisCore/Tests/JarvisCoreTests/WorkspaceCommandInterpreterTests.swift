@@ -29,6 +29,26 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         )
     }
 
+    func testAViewThisBuildCannotDrawIsRefusedSoTheServerFallsBackToChat() {
+        func create(renderer: String, version: Int) -> WorkspaceCommandInterpretation {
+            let view: JSONValue = .object([
+                "version": .number(Double(version)), "title": .string("Today"), "renderer": .string(renderer),
+                "source": .object(["id": .string("now"), "status": .string("complete")]),
+                "data": .object(["items": .array([.object(["title": .string("Entry")])])]),
+            ])
+            return WorkspaceCommandInterpreter.interpret(command("create", ["viewId": .string("today"), "view": view]))
+        }
+        let refusal = WorkspaceCommandInterpretation.refused(
+            reason: JarvisWorkspaceLocalization.string(.unsupportedViewKind, language: .en))
+        XCTAssertEqual(create(renderer: "hologram", version: 1), refusal)
+        XCTAssertEqual(create(renderer: "list", version: 99), refusal)
+        XCTAssertNotNil(intent(command("create", ["viewId": .string("today"), "view": .object([
+            "version": .number(1), "title": .string("Today"), "renderer": .string("list"),
+            "source": .object(["id": .string("now"), "status": .string("complete")]),
+            "data": .object(["items": .array([.object(["title": .string("Entry")])])]),
+        ])])))
+    }
+
     func testPlainProseNeverOpensAWindowButResultsAndProgressStillDo() throws {
         // Dan: plain prose never opens a Voice or Chat window; the refusal tells Jarvis to say it or answer with it.
         // Results the server already sends as text (agenda, free time, Browser task progress) must still be shown:

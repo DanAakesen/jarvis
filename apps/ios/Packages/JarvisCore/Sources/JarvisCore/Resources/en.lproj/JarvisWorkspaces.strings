@@ -113,6 +113,7 @@
 "workspace.unsupportedDestination" = "This destination is not available on iPhone.";
 "workspace.incompleteView" = "The workspace view is incomplete.";
 "workspace.plainProse" = "Plain text is not shown as a window. Say it, or give it as the answer in Chat.";
+"workspace.unsupportedViewKind" = "This app version cannot draw that view, so nothing was shown. Give the answer in Chat or say it instead.";
 "workspace.validationFailed" = "The workspace view could not be validated.";
 "workspace.viewUnavailable" = "The workspace view is not available on iPhone.";
 "workspace.operationUnsupported" = "This workspace operation is not supported on iPhone.";

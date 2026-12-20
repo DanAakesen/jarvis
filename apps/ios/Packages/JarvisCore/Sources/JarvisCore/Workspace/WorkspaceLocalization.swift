@@ -130,6 +130,7 @@ public enum JarvisWorkspaceLocalizationKey: String, CaseIterable, Sendable {
     case unsupportedDestination = "workspace.unsupportedDestination"
     case incompleteView = "workspace.incompleteView"
     case plainProse = "workspace.plainProse"
+    case unsupportedViewKind = "workspace.unsupportedViewKind"
     case validationFailed = "workspace.validationFailed"
     case noVoiceWindow = "workspace.voicePanel.empty"
     case firstVoiceWindow = "workspace.voicePanel.first"
