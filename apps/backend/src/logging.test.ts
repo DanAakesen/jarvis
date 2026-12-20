@@ -610,6 +610,21 @@ describe('structured log export', () => {
     expect(records.join('')).not.toContain('private');
   });
 
+  it('exports only a fixed failure kind and a short failure detail on pi.turn', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, { ...sdk, trackTrace: vi.fn() }, output);
+    logger.info({ channel: 'voice', outcome: 'failed', failureKind: 'reply_not_written', failureDetail: 'no_final_reply' }, 'pi.turn');
+    expect(JSON.parse(records[0]!)).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.turn',
+      channel: 'voice', outcome: 'failed', failureKind: 'reply_not_written', failureDetail: 'no_final_reply',
+    });
+    logger.info({ channel: 'voice', outcome: 'failed', failureKind: 'a private sentence', failureDetail: 'private text with spaces' }, 'pi.turn');
+    expect(JSON.parse(records[1]!)).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.turn', channel: 'voice', outcome: 'failed',
+    });
+  });
+
   it('exports only the bounded fields of a weather.phase and drops places, queries and anything else', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });

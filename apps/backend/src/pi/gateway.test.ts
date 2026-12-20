@@ -1525,6 +1525,56 @@ describe('PI gateway', () => {
       expect(store.turns[0]).toMatchObject({ outcome: 'failed', outputTokens: 5 });
     });
 
+    describe('a read that ends with only a progress note', () => {
+      const lookup = { confirmation: 'Looked it up.', action: false };
+      type Grant = NonNullable<ReturnType<ReturnType<typeof setup>['registry']['resolve']>>;
+      // The harness may leave a call item open although the door already ran the call and recorded its receipt.
+      const progressAfterRead = (registry: ReturnType<typeof setup>['registry'], options: { label?: string; also?: (grant: Grant) => void } = {}) =>
+        (call: Call) => {
+          const grant = registry.resolve(turnOf(call))!;
+          grant.results.push({ tool: 'calendar_today_agenda', outcome: 'ok' });
+          grant.receipts.push(lookup);
+          options.also?.(grant);
+          const item = { type: 'mcp_call', id: 'mcp_1', name: 'call_tool', server_label: options.label ?? 'jarvis' };
+          return sse(delta('Checking.'), frame({ type: 'response.output_item.added', item }), completed(100, 0, 5));
+        };
+      const ask = async (gateway: ReturnType<typeof setup>['gateway'], channel: 'chat' | 'voice') => {
+        const seen: ConversationAgentChunk[] = [];
+        for await (const chunk of gateway.stream({ messageId: '42', sessionId: '7', text: 'what is on my calendar today', channel }, 'Bearer x', new AbortController().signal)) seen.push(chunk);
+        return seen;
+      };
+
+      it.each(['chat', 'voice'] as const)('ends %s with the read receipt, no warning about other actions and one request', async channel => {
+        const logs: Array<[string, Record<string, unknown>]> = [];
+        const { gateway, registry, calls, store } = setup([
+          call => progressAfterRead(registry)(call),
+        ], { log: (event, fields) => { logs.push([event, fields]); } });
+        const failure = await ask(gateway, channel).catch((error: unknown) => error);
+        expect(failure).toMatchObject({
+          kind: 'reply_not_written', detail: 'no_final_reply', receipt: `${lookup.confirmation} ${failureCopy.reply_not_written.chat}`,
+        });
+        expect(String((failure as { receipt: string }).receipt)).not.toContain('may already be done');
+        expect(responsesOf(calls)).toHaveLength(1);
+        expect(store.turns[0]).toMatchObject({ outcome: 'failed', outputTokens: 5 });
+        expect(logs.find(([event]) => event === 'pi.turn')![1]).toMatchObject({
+          outcome: 'failed', failureKind: 'reply_not_written', failureDetail: 'no_final_reply',
+        });
+      });
+
+      it.each<[string, Parameters<typeof progressAfterRead>[1]]>([
+        ['an action beside the read', { also: grant => { grant.actions.count += 1; grant.receipts.push({ confirmation: 'Added event.', action: true }); } }],
+        ['an action whose outcome is unknown', { also: grant => { grant.actionRuns.push({ asked: 'first', identity: undefined, state: 'unknown', answer: Promise.resolve(undefined) }); } }],
+        ['a call that never came back', { also: grant => { grant.requests.count += 1; } }],
+        ['an unverified remote call', { also: grant => { grant.remote.unverified += 1; } }],
+        ['a call to another server', { label: 'github' }],
+      ])('still says part of it may be done after %s', async (_name, options) => {
+        const { gateway, registry, calls, store } = setup([call => progressAfterRead(registry, options)(call)]);
+        await expect(ask(gateway, 'chat')).rejects.toMatchObject({ kind: 'cut_off' });
+        expect(responsesOf(calls)).toHaveLength(1);
+        expect(store.turns[0]).toMatchObject({ outcome: 'failed' });
+      });
+    });
+
     describe('a visual Dan can see as the whole answer', () => {
       const progressOnly = (registry: ReturnType<typeof setup>['registry'], receipts: Array<{ confirmation: string; action: boolean; failed?: boolean; visual?: boolean }>) =>
         (call: Call) => {
@@ -1550,7 +1600,6 @@ describe('PI gateway', () => {
       });
 
       it.each([
-        ['a plain read with no visual', [{ confirmation: 'Three tasks.', action: false }]],
         ['an action beside the visual', [{ confirmation: 'Completed task: Pay rent.', action: true }, { confirmation: 'Shown in Chat.', action: false, visual: true }]],
         ['a failed call beside the visual', [{ confirmation: 'Not done.', action: false, failed: true }, { confirmation: 'Shown in Chat.', action: false, visual: true }]],
       ])('still fails with no reply for %s, so it is told in words', async (_name, receipts) => {

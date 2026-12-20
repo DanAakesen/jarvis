@@ -597,6 +597,21 @@ function actionUnverified(turn: ResponseTurn): boolean {
       (phase.sendsApproval && phase.requestSent && !phase.rejected)));
 }
 
+/**
+ * What this server's own door ledger proves, whatever the stream said: no action ran, is running or is in flight, and every
+ * receipt is a read. A stream item that never closed cannot have changed anything then, because the door runs every Jarvis call.
+ */
+function ledgerShowsReadsOnly(grant: PiTurnGrant): boolean {
+  return grant.actions.count === 0 && grant.actionRuns.length === 0 && grant.pushes.count === 0 && grant.remote.unverified === 0 &&
+    grant.requests.count === grant.requests.completed && grant.receipts.every(receipt => !receipt.action);
+}
+
+/** A visual Dan can see is the whole answer. An action is told in words, even when its receipt carries a visual, unless the tool only presents it. */
+function visualIsTheAnswer(grant: PiTurnGrant): boolean {
+  return grant.receipts.some(receipt => receipt.visual) &&
+    !grant.receipts.some(receipt => receipt.failed || (receipt.action && !(receipt.visual && receipt.presentationOnly)));
+}
+
 /** Keep the dispatcher's confirmations, not a partial model answer or a guess at what ran. */
 function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefined): PiGatewayError {
   if (!turn) return error;
@@ -1256,7 +1271,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         logHarnessItem('harness_call', harnessCall.item, phase, attempt, { round, classification, rule, argumentKeys: argumentKeyNames(argumentsOf(harnessCall.item)) });
       }
       if (turn) {
-        turn.unverifiedWork ||= phase.unverifiedWork || phase.pendingDoorCalls.size > 0 || phase.sendsApproval || overflow;
+        // The response is complete, so a Jarvis call item that never closed is the harness's bookkeeping: the door ledger decides.
+        turn.unverifiedWork ||= phase.unverifiedWork || (phase.pendingDoorCalls.size > 0 && !ledgerShowsReadsOnly(turn.grant)) ||
+          phase.sendsApproval || overflow;
         turn.phase = undefined;
       }
       if (native > 0) yield { kind: 'round_calls', native };
@@ -1539,6 +1556,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let grant: PiTurnGrant | undefined;
     let turn: ResponseTurn | undefined;
     let sawTool = false;
+    let failure: PiGatewayError | undefined;
     let rounds = 1;
     let timeoutFailure: PiGatewayError | undefined;
     const deadlineFailure = () => {
@@ -1759,11 +1777,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       // A completed HTTP response can contain just a tool call and its progress note. Its
       // recorded receipt still belongs to Dan even when the model never writes the answer.
       if (grant.receipts.length && !retainedReply && !segment.trim()) {
-        // A visual Dan can see is the whole answer. An action is told in words, even when its receipt carries a visual, unless the
-        // tool only presents it (an HTML view). A failure is always told in words.
-        const visualOnly = grant.receipts.some(receipt => receipt.visual) &&
-          !grant.receipts.some(receipt => receipt.failed || (receipt.action && !(receipt.visual && receipt.presentationOnly)));
-        if (!visualOnly) throw new PiGatewayError('pi_failed', 'no_reply', { detail: 'no_final_reply' });
+        if (!visualIsTheAnswer(grant)) throw new PiGatewayError('pi_failed', 'no_reply', { detail: 'no_final_reply' });
         try { input.onVisualAnswer?.(); } catch { /* Observing the turn never changes it. */ }
       }
       if (segment.trim()) {
@@ -1788,8 +1802,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         // The conversation itself may be gone; forget it so the next message starts a new one.
         await options.store.dropConversation(options.owner, AbortSignal.timeout(5_000)).catch(() => {});
       }
-      if (outcome === 'timeout') throw deadlineFailure();
-      throw outcome === 'failed' && error instanceof PiGatewayError ? withRecordedOutcome(error, turn) : error;
+      if (outcome === 'timeout') throw failure = deadlineFailure();
+      if (outcome === 'failed' && error instanceof PiGatewayError) throw failure = withRecordedOutcome(error, turn);
+      throw error;
     } finally {
       stopWatchingDeadline();
       finishTools();
@@ -1849,6 +1864,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         ...(costVerified ? { costDkk: billedCostDkk, costStatus: 'verified' } : { costStatus: 'unverified' }),
         activationId: grant?.activation?.id ?? null,
         rounds, clientItems, nativeCalls,
+        ...(failure ? { failureKind: failure.kind, ...(failure.detail ? { failureDetail: failure.detail } : {}) } : {}),
         ...(contextAttachmentEvaluated ? { contextAttached, contextResent, ...(conversationPrefix ? { sessionPrefix: conversationPrefix } : {}) } : {}),
         ...(memoryRecall ? { memoryRecall } : {}),
         personalContextTools: (grant?.results ?? [])
