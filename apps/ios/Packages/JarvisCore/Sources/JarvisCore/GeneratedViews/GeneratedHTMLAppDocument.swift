@@ -172,14 +172,18 @@ public struct GeneratedHTMLLayoutReport: Equatable, Sendable {
 ///   content (images arriving, a section opening, an animation) and is followed.
 /// - Any other first report is checked with one small resize (5%, at least 24pt): the report for that viewport shows
 ///   how the height moves with it. A page that moves by at least three quarters of the resize is then given its first
-///   viewport back, and only a page that reports its first height again is tied to its viewport: it is held at that
-///   frame (a fade and Expand show the rest). Anything else is content and the latest height is followed, to the
+///   viewport back, and only a page that reports its first height again is tied to its viewport: it is held at the
+///   probe frame it was first laid out in (a fade and Expand show the rest). Anything else is content and the latest height is followed, to the
 ///   fixed point of the measured slope if the page is partly sized by its viewport.
+/// - A page held (or a frame at the tallest there is) keeps its remainder out of sight, so `isFrameLimited` lets the
+///   host fade it and point at Expand; `contentHeight` keeps the evidence of how much is cut.
 /// - A rotation or split view starts the measurement over for the new width, so text that wraps differently is
 ///   measured, not mistaken for a slope. A new load of the page starts over at the probe frame.
 ///
-/// Limits: a held page keeps its frame and its remainder is reached through Expand, and it stays held until the next
-/// load or width change; a page whose height is not linear in its viewport can pass the check and is then followed
+/// Limits: a held page keeps the probe frame and its remainder is reached through Expand, and it stays held until the
+/// next load or width change; a page whose layout only becomes viewport-sized after it settled (a 40pt stub that
+/// later fills `100vh`) cannot be told from content of that height, because both fill their frame exactly, so it
+/// stays at its frame and Expand, always offered, opens it in full; a page whose height is not linear in its viewport can pass the check and is then followed
 /// to the fixed point of the slope measured at that frame, for at most `maximumRefinements` checks in a row; a
 /// check in flight when the page is detached or expanded is dropped and made again when it returns; a viewport that
 /// differs from the host's frame by a few points (insets) is calibrated once per load, and by more than that is
@@ -225,6 +229,11 @@ public struct GeneratedHTMLInlineSizer: Equatable, Sendable {
     public private(set) var height: Double?
     /// The page follows its viewport and is held at `height`, shorter than `contentHeight`.
     public private(set) var isViewportDependent = false
+    /// Whether the frame cannot show the whole page: held at its probe height, or at the tallest frame there is. A
+    /// page that is following its content is never limited, however much it still has to grow.
+    public var isFrameLimited: Bool {
+        isViewportDependent || (height.map { $0 >= Self.cap - Self.tolerance } ?? false)
+    }
     /// What the page needs at the current frame, from the latest comparable report.
     public private(set) var contentHeight: Double?
     /// The load being measured; a report for any other is ignored.
@@ -265,9 +274,10 @@ public struct GeneratedHTMLInlineSizer: Equatable, Sendable {
     public mutating func receive(_ report: GeneratedHTMLLayoutReport, host: HostSize? = nil) -> Bool {
         guard report.page == page, report.sequence > lastSequence else { return false }
         lastSequence = report.sequence
-        guard let viewport = comparableViewport(of: report, host: host) else { return false }
         // The frame the host is showing: the sizer's own, else the probe frame the host reports.
-        let current = height ?? host.flatMap { $0.height > 0 ? $0.height : nil } ?? viewport
+        let shown = height ?? host.flatMap { $0.height > 0 ? $0.height : nil }
+        guard let viewport = comparableViewport(of: report, host: host, shown: shown) else { return false }
+        let current = shown ?? viewport
         if isViewportDependent {
             if near(viewport, current) { contentHeight = report.height }
             return false
@@ -317,7 +327,9 @@ public struct GeneratedHTMLInlineSizer: Equatable, Sendable {
     }
 
     /// The page's viewport in the host's units, or nil when the report is for a width the page is no longer in.
-    private mutating func comparableViewport(of report: GeneratedHTMLLayoutReport, host: HostSize?) -> Double? {
+    private mutating func comparableViewport(
+        of report: GeneratedHTMLLayoutReport, host: HostSize?, shown: Double?
+    ) -> Double? {
         if heightOffset == nil {
             // A viewport that differs from the frame by a few points (insets) is calibrated once per load; one that
             // is far off is another size altogether, not an offset.
@@ -326,6 +338,15 @@ public struct GeneratedHTMLInlineSizer: Equatable, Sendable {
             guard abs(heightGap) <= Self.maximumInset, abs(widthGap) <= Self.maximumInset else { return nil }
             heightOffset = abs(heightGap) <= Self.tolerance ? 0 : heightGap
             widthOffset = abs(widthGap) <= Self.tolerance ? 0 : widthGap
+        }
+        // An inset the page had when it was calibrated and no longer has: the plain viewport matches the frame again.
+        if let offset = heightOffset, offset != 0, let shown,
+           !near(report.viewportHeight + offset, shown), near(report.viewportHeight, shown) {
+            heightOffset = 0
+        }
+        if let offset = widthOffset, offset != 0, let hostWidth,
+           !near(report.viewportWidth + offset, hostWidth), near(report.viewportWidth, hostWidth) {
+            widthOffset = 0
         }
         let width = report.viewportWidth + (widthOffset ?? 0)
         if let hostWidth {
@@ -391,8 +412,10 @@ public struct GeneratedHTMLInlineSizer: Equatable, Sendable {
         probe = nil
         contentHeight = reported
         if near(reported, base.height) {
+            // Held where the page was first laid out, not at a frame it was followed to while it still looked like
+            // content (a page that only grew to its viewport later would otherwise be held at 1440, not 480).
             isViewportDependent = true
-            return false
+            return setHeight(nil)
         }
         // It did not report the same height at the same viewport, so the first answer was content moving.
         anchor = Sample(viewport: viewport, height: reported)

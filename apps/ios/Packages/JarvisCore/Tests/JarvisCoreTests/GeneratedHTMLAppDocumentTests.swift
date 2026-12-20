@@ -299,7 +299,82 @@ final class GeneratedHTMLAppDocumentTests: XCTestCase {
         XCTAssertFalse(capped.isHeld)
         XCTAssertEqual(capped.frame, GeneratedHTMLAppDocument.maximumReportedHeight)
         XCTAssertEqual(capped.highestFrame, GeneratedHTMLAppDocument.maximumReportedHeight)
+        // What is cut stays on record, and the frame says it cannot show it, so Chat fades it out and points at
+        // Expand; a page that is merely tall, or still growing, is not limited.
         XCTAssertEqual(capped.sizer.contentHeight, 25_000)
+        XCTAssertTrue(capped.sizer.isFrameLimited)
+        var tall = SimulatedPage(multiple: 0, fixed: 19_900)
+        tall.start()
+        XCTAssertFalse(tall.sizer.isFrameLimited)
+        tall.grow(by: 6_000)
+        tall.settle()
+        XCTAssertTrue(tall.sizer.isFrameLimited)
+        XCTAssertEqual(tall.sizer.contentHeight, 25_900)
+        tall.fixed = 3_000
+        tall.measure()
+        tall.settle()
+        XCTAssertEqual(tall.frame, 3_000)
+        XCTAssertFalse(tall.sizer.isFrameLimited)
+    }
+
+    func testAPageThatBecomesViewportSizedLaterIsHeldAtTheProbeNotWhereItHappenedToBe() {
+        // Content at first, 300vh later (after a delayed style or script): followed to 1440 as content, then
+        // found to follow its viewport, and held at the probe, not at the 1440 it passed through.
+        var settled = SimulatedPage(multiple: 1)
+        settled.start()
+        XCTAssertEqual(settled.frame, 480)
+        settled.multiple = 3
+        settled.measure()
+        settled.settle()
+        XCTAssertTrue(settled.isHeld)
+        XCTAssertEqual(settled.frame, 480)
+        XCTAssertEqual(settled.sizer.contentHeight, 1_440)
+        XCTAssertTrue(settled.sizer.isFrameLimited)
+        XCTAssertLessThan(settled.highestFrame, 1_513)
+
+        // The same after a short stub, which had made the frame 48.
+        var stub = SimulatedPage(multiple: 0, fixed: 40)
+        stub.start()
+        XCTAssertEqual(stub.frame, 48)
+        stub.multiple = 3
+        stub.fixed = 0
+        stub.measure()
+        stub.settle(.newestFirst)
+        XCTAssertTrue(stub.isHeld)
+        XCTAssertEqual(stub.frame, 480)
+        XCTAssertEqual(stub.sizer.contentHeight, 1_440)
+        XCTAssertLessThan(stub.highestFrame, 505)
+    }
+
+    func testAStubThatFillsItsViewportLaterIsIndistinguishableFromContentAndExpandIsItsWayIn() {
+        // 40pt of content, then 100vh: at its 48pt frame the page reports exactly its frame, which is also what a
+        // 48pt page reports. Nothing can tell them apart, so it stays small, with no fade (nothing is known to be
+        // cut); Chat's Expand button, always there for an interactive answer, opens it in full.
+        var page = SimulatedPage(multiple: 0, fixed: 40)
+        page.start()
+        page.multiple = 1
+        page.fixed = 0
+        page.measure()
+        page.settle()
+        XCTAssertEqual(page.frame, 48)
+        XCTAssertFalse(page.sizer.isFrameLimited)
+    }
+
+    func testAnInsetThePageHadAtFirstAndNoLongerHasIsRecovered() {
+        var sizer = GeneratedHTMLInlineSizer()
+        func report(_ n: Int, height: Double, viewport: Double) -> GeneratedHTMLLayoutReport {
+            .init(page: 0, sequence: n, height: height, viewportHeight: viewport, viewportWidth: 390)
+        }
+        // The first report is 20pt shorter than the frame: calibrated as an inset, and the page is followed.
+        XCTAssertTrue(sizer.receive(report(1, height: 2_000, viewport: 460), host: .init(height: 480, width: 390)))
+        XCTAssertEqual(sizer.height, 504)
+        XCTAssertTrue(sizer.receive(report(2, height: 2_000, viewport: 484), host: .init(height: 504, width: 390)))
+        XCTAssertEqual(sizer.height, 2_000)
+        // The inset goes (the page now reports the whole frame): its reports are comparable again, and content
+        // that grows afterwards is followed instead of being dropped for ever.
+        XCTAssertFalse(sizer.receive(report(3, height: 2_000, viewport: 2_000), host: .init(height: 2_000, width: 390)))
+        XCTAssertTrue(sizer.receive(report(4, height: 2_600, viewport: 2_000), host: .init(height: 2_000, width: 390)))
+        XCTAssertEqual(sizer.height, 2_600)
     }
 
     func testRepeatedBurstsOfLateImagesAfterQuietGapsAreFollowedToTheirFullHeight() {
@@ -402,8 +477,8 @@ final class GeneratedHTMLAppDocumentTests: XCTestCase {
         XCTAssertTrue(returning.isHeld)
         XCTAssertEqual(returning.frame, 480)
 
-        // A page that was followed to 2000 and then turned into viewport-sized content: the frame that preceded
-        // the check is restored, not the nudged one and not the last one the sizer reported.
+        // A page that was followed to 2000 and then turned into viewport-sized content: the check's frame is
+        // dropped, and the page is then held where it is first laid out, not at the 2000 it was followed to.
         var revised = SimulatedPage(multiple: 0, fixed: 1_000)
         revised.start()
         revised.multiple = 2
@@ -417,7 +492,7 @@ final class GeneratedHTMLAppDocumentTests: XCTestCase {
         XCTAssertEqual(revised.frame, 2_000)
         revised.settle(.newestFirst)
         XCTAssertTrue(revised.isHeld)
-        XCTAssertEqual(revised.frame, 2_000)
+        XCTAssertEqual(revised.frame, 480)
         XCTAssertLessThan(revised.highestFrame, 2_101)
 
         // Content that grew at the same viewport while the check was in flight is content, not a slope.

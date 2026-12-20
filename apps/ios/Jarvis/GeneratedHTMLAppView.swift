@@ -224,8 +224,9 @@ private struct HTMLAppSessionView: View {
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { renderedHeight = $0 }
             .mask {
-                // Only a page held shorter than it reports (one sized by its own viewport) fades out; a page that
-                // follows its content, also while it grows, stays whole and fully touchable.
+                // Only a page that cannot be shown whole (held because it is sized by its own viewport, or taller
+                // than the tallest frame) fades out; a page that follows its content, also while it grows, stays
+                // whole and fully touchable. Expand, in the block header, opens any page in full.
                 VStack(spacing: 0) {
                     Color.black
                     if clipsContent {
@@ -243,7 +244,7 @@ private struct HTMLAppSessionView: View {
     }
 
     private var clipsContent: Bool {
-        guard session.isInlineHeld, let contentHeight = session.contentHeight, renderedHeight > 0 else { return false }
+        guard session.isInlineLimited, let contentHeight = session.contentHeight, renderedHeight > 0 else { return false }
         return contentHeight > renderedHeight + 1
     }
 
@@ -327,8 +328,8 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
     @Published private(set) var contentHeight: CGFloat?
     /// The height of the page's row in Chat; nil until the page has reported, then see `GeneratedHTMLInlineSizer`.
     @Published private(set) var inlineHeight: CGFloat?
-    /// The page follows its viewport and is held shorter than it reports, so its row fades out where it is cut.
-    @Published private(set) var isInlineHeld = false
+    /// The row cannot show the whole page (it is held, or taller than the tallest frame), so it fades out where it is cut.
+    @Published private(set) var isInlineLimited = false
     @Published private(set) var hasArtifact = false
     @Published private(set) var loadFailed = false
     @Published private(set) var isReady = false
@@ -454,8 +455,8 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         if inlineHeight != value { inlineHeight = value }
         let content = inlineSizer.contentHeight.map { CGFloat($0) }
         if contentHeight != content { contentHeight = content }
-        let held = inlineSizer.isViewportDependent
-        if isInlineHeld != held { isInlineHeld = held }
+        let limited = inlineSizer.isFrameLimited
+        if isInlineLimited != limited { isInlineLimited = limited }
     }
 
     /// A different load of the page starts over at the probe frame and its own script, so nothing about the last one
