@@ -7,6 +7,9 @@ import { assertWindowsActionsAllowed } from './windows-origin.js';
 import { readStoppedPassage, type StopEvidence, type StopMotion } from './work-context.js';
 import { acceptResolvedPassage, type PassageRead, type StoppedPassageText } from './windows-passage.js';
 
+/** Another operation holds this tab (or the internal browser is full): nothing was sent and the other operation was not touched. */
+export class BrowserTabBusyRefusal extends ToolRefusal {}
+
 export type WindowsBrowserRequest =
   | { kind: 'open'; tabId: string; url: string; create: boolean }
   | { kind: 'inspect'; tabId: string }
@@ -616,10 +619,10 @@ export class WindowsBrowserChannel {
     }
     const connection = this.connections.get(session);
     if (connection?.owner !== owner) throw new ToolRefusal('The originating internal browser is disconnected.');
-    if (this.pending.size >= 16) throw new ToolRefusal('The internal browser is busy.');
+    if (this.pending.size >= 16) throw new BrowserTabBusyRefusal('The internal browser is busy.');
     for (const existing of this.pending.values()) {
       if (existing.session === session && existing.tabId === request.tabId) {
-        throw new ToolRefusal(existing.kind === 'open'
+        throw new BrowserTabBusyRefusal(existing.kind === 'open'
           ? 'This internal browser tab is still loading. Wait for navigation to finish before starting another action.'
           : 'This internal browser tab is busy with another operation. Wait for it to finish and try again.');
       }

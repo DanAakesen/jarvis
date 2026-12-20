@@ -353,6 +353,14 @@ export class WorkspaceCommandBroker {
     return this.windowsBrowser.scrollState(origin.ownerId, connection.sessionId, tabId, origin.grant);
   }
 
+  /** Why a stop cannot reach this shared tab at all: its sharing ended, or the Windows app that owned it is no longer connected. */
+  windowsBrowserTabUnreachable(origin: WindowsTurnOrigin | undefined): 'revoked' | 'session_gone' | undefined {
+    if (!origin?.grant) return undefined;
+    if (this.windowsBrowser.isRevoked(origin.grant)) return 'revoked';
+    const connection = this.originatingConnection(origin);
+    return connection && this.windowsBrowser.hasSession(origin.ownerId, connection.sessionId) ? undefined : 'session_gone';
+  }
+
   /** Whether the owner's Windows app is still connected on this workspace session; a stop recorded on a closed one cannot be confirmed again. */
   windowsBrowserSessionLive(ownerId: string, workspaceSessionId: string): boolean {
     return this.windowsBrowser.hasSession(ownerId, workspaceSessionId);

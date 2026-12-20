@@ -1,0 +1,62 @@
+import type { FastifyRequest } from 'fastify';
+import { resolveActiveScrollStop, type ReflexClassifier, type ScrollStopResult } from './reflex.js';
+import type { StopMotion } from './work-context.js';
+import type { WindowsTurnOrigin } from './windows-origin.js';
+import type { WindowsVoiceControlTimingHooks } from '../voice/windows-control-timing.js';
+
+/** One utterance of Dan's, from any transport, that may mean "stop the scroll". */
+export interface ScrollStopTurn {
+  /** Dan's own words, as the caller already holds them; no classification of them happens here beyond the one Decision call. */
+  readonly text: string;
+  /** The Windows turn origin of the session: its owner, app, shared tab and share. */
+  readonly origin: WindowsTurnOrigin;
+  /** The turn the words belong to. A repeat of the same turn never sends a second stop. */
+  readonly turnId: string;
+  readonly signal: AbortSignal;
+  /** The scroll Dan meant (`activeScrollMotion` when he began to speak). Left out, the scroll running when the stop is sent is stopped. */
+  readonly expectedMotion?: StopMotion;
+  readonly timingHooks?: WindowsVoiceControlTimingHooks;
+}
+
+export type TurnScrollStopResult = ScrollStopResult & {
+  /** True when this is the answer already given for the same turn; nothing was sent again. */
+  readonly replayed?: true;
+};
+
+const turnTtlMs = 120_000;
+const maxTurns = 64;
+const turns = new Map<string, { readonly at: number; readonly result: Promise<ScrollStopResult> }>();
+
+/** A result a repeat can improve on: the page was never asked, or answered that nothing stopped. */
+const retryable = (result: ScrollStopResult): boolean =>
+  result.status === 'not_stopped' || (result.status === 'unconfirmed' && !result.outcomeUnknown);
+
+/**
+ * The earliest stop a transport other than Chat /steer can ask for while a long lookup runs: Decision resolves Dan's words against
+ * one target on the shared tab's running scroll, and the stop goes straight to the Windows app. It never cancels PI, a lookup or any
+ * other work and takes no lock the lookup holds. The broker records every confirmed stop, so the result only names it.
+ *
+ * A turn gets one stop: a repeat of a stop that was confirmed, or that may have taken effect, returns that answer with
+ * `replayed` and sends nothing. A result that sent nothing is forgotten at once, so the caller can repeat it.
+ */
+export function stopSharedScrollForTurn(
+  request: FastifyRequest,
+  classifier: ReflexClassifier,
+  turn: ScrollStopTurn,
+): Promise<TurnScrollStopResult> {
+  const key = `${turn.origin.ownerId}\u0000${turn.turnId}`;
+  const now = Date.now();
+  const held = turns.get(key);
+  if (held && now - held.at <= turnTtlMs) return held.result.then((result) => ({ ...result, replayed: true as const }));
+  turns.delete(key);
+  const result = resolveActiveScrollStop(request, classifier, turn.text, turn.origin, turn.signal, {
+    ...(turn.timingHooks ? { timingHooks: turn.timingHooks } : {}),
+    ...(turn.expectedMotion ? { expectedMotion: turn.expectedMotion } : {}),
+  });
+  const entry = { at: now, result };
+  turns.set(key, entry);
+  while (turns.size > maxTurns) turns.delete(turns.keys().next().value!);
+  const forget = () => { if (turns.get(key) === entry) turns.delete(key); };
+  result.then((settled) => { if (retryable(settled)) forget(); }, forget);
+  return result;
+}
