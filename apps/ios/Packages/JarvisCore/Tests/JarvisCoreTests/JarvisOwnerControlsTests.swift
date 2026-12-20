@@ -643,11 +643,34 @@ final class JarvisOwnerControlsTests: XCTestCase {
         func record(_ id: String, _ at: String) -> JarvisOutreachRecord { JarvisOutreachRecord(id: id, title: id, createdAt: at) }
         var records = (0..<7).map { record("today\($0)", "2026-12-13T0\($0):00:00Z") }
         records += [record("old", "2026-12-01T09:00:00Z"), record("yesterday", "2026-12-12T09:00:00Z"), record("bad", "not a time")]
-        let groups = JarvisOutreachFilter.dayGroups(records, now: now, language: .en)
+        let groups = JarvisOutreachFilter.dayGroups(records, now: now, language: .en, calendar: JarvisInsightsDates.calendar)
         XCTAssertEqual(groups.map(\.id), ["2026-12-13", "2026-12-12", "2026-12-01", "undated"])
         XCTAssertEqual(groups[0].records.map(\.id), (0..<7).reversed().map { "today\($0)" }, "newest first, none hidden")
         XCTAssertEqual(groups[3].title, "Undated")
         XCTAssertEqual(groups[3].records.map(\.id), ["bad"])
+    }
+
+    func testDayGroupsFollowThePhonesDayNotCopenhagens() throws {
+        var phone = Calendar(identifier: .gregorian)
+        phone.timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        let now = JarvisInsightsDates.parse("2026-12-13T12:00:00Z")!
+        // 02:00 UTC is 03:00 in Copenhagen (the 13th) but 21:00 on the 12th on this phone.
+        let record = JarvisOutreachRecord(id: "late", title: "late", createdAt: "2026-12-13T02:00:00Z")
+        let item = JarvisProactiveItem(
+            id: "late", kind: "finding", title: "late", body: "b", category: .todo, urgency: .fyi, evidence: [],
+            state: .new, createdAt: "2026-12-13T02:00:00Z"
+        )
+        XCTAssertEqual(
+            JarvisOutreachFilter.dayGroups([record], now: now, language: .en, calendar: phone).map(\.title), ["Yesterday"]
+        )
+        XCTAssertEqual(
+            JarvisOutreachFilter.dayGroups([record], now: now, language: .en, calendar: JarvisInsightsDates.calendar).map(\.title),
+            ["Today"]
+        )
+        XCTAssertEqual(
+            JarvisProactiveLogic.dayGroups([item], now: now, language: .en, calendar: phone).map(\.id), ["2026-12-12"]
+        )
+        XCTAssertEqual(JarvisProactiveLogic.todayCount([item], now: now, calendar: phone), 0)
     }
 
     func testOutreachRowShowsOnlyWhatAddsInformationAndSaysWhatHappenedToThePush() throws {

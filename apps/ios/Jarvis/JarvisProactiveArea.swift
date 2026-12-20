@@ -1056,6 +1056,15 @@ struct JarvisProactiveArea: View {
                 if runChanged, runsLoaded || selectedTab == .checks {
                     await loadRuns(client, force: true)
                 }
+                // A finished check can change the wake log, Outreach, Inbox, watches and the Home briefing, so they
+                // read again once it has settled, not only when Check now was tapped.
+                let checkedAtChanged = last != nil
+                    && last?.background?.quietDiagnostic?.lastSuccessfulCheckAt
+                        != value.background?.quietDiagnostic?.lastSuccessfulCheckAt
+                if (runChanged || checkedAtChanged), value.lastRun?.status != .running {
+                    wakesToken += 1
+                    inboxRefreshToken += 1
+                }
                 if checkFeedback == .started, value.lastRun?.status != .running {
                     checkFeedback = nil
                 }
@@ -1999,8 +2008,10 @@ private struct JarvisProactiveInboxSection: View {
                         )
                     }
                     Spacer(minLength: theme.spacing.small)
-                    let notePath = (detail?.path ?? item.path).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !notePath.isEmpty {
+                    // With duplicate IDs the loaded detail may belong to the other note, so open this row's own path.
+                    let notePath = (model.isAmbiguous(item.id) ? item.path : (detail?.path ?? item.path))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if JarvisNotesLogic.validNotePath(notePath) {
                         JarvisLabelledButton(
                             title: "Open in Notes",
                             systemImage: "doc.text",

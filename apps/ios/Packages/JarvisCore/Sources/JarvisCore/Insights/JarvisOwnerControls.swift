@@ -557,15 +557,14 @@ public enum JarvisOutreachFilter: String, CaseIterable, Sendable, Identifiable {
         return (records.count - reviewed, reviewed)
     }
 
-    /// Newest first, grouped by the day each message was created (Today, Yesterday, then the date), as on Windows.
-    /// A message with no readable time sorts last under "Undated".
+    /// Newest first, grouped by the day on this phone each message was created (Today, Yesterday, then the date), as on
+    /// Windows. A message with no readable time sorts last under "Undated".
     public static func dayGroups(
-        _ records: [JarvisOutreachRecord], now: Date, language: JarvisAppLanguage
+        _ records: [JarvisOutreachRecord], now: Date, language: JarvisAppLanguage, calendar: Calendar = .current
     ) -> [JarvisOutreachDayGroup] {
-        let calendar = JarvisInsightsDates.calendar
-        let todayKey = JarvisInsightsDates.dayKey(now)
+        let todayKey = JarvisInsightsDates.dayKey(now, in: calendar)
         let yesterdayKey = JarvisInsightsDates.dayKey(
-            calendar.date(byAdding: .day, value: -1, to: now) ?? now.addingTimeInterval(-86_400)
+            calendar.date(byAdding: .day, value: -1, to: now) ?? now.addingTimeInterval(-86_400), in: calendar
         )
         let dated = records.enumerated().map { ($0.offset, $0.element, JarvisInsightsDates.parse($0.element.createdAt)) }
         let ordered = dated.sorted { left, right in
@@ -575,7 +574,7 @@ public enum JarvisOutreachFilter: String, CaseIterable, Sendable, Identifiable {
         }
         var groups: [JarvisOutreachDayGroup] = []
         for (_, record, date) in ordered {
-            let key = date.map(JarvisInsightsDates.dayKey) ?? "undated"
+            let key = date.map { JarvisInsightsDates.dayKey($0, in: calendar) } ?? "undated"
             if let last = groups.last, last.id == key {
                 groups[groups.count - 1].records.append(record)
                 continue
@@ -586,7 +585,7 @@ public enum JarvisOutreachFilter: String, CaseIterable, Sendable, Identifiable {
             } else if key == yesterdayKey {
                 title = JarvisInsightsLocalization.string(.yesterday, language: language)
             } else if let date {
-                title = JarvisInsightsDates.template(date, "EEE d MMM", language: language)
+                title = JarvisInsightsDates.template(date, "EEE d MMM", language: language, in: calendar)
             } else {
                 title = "Undated"
             }

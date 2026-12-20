@@ -893,12 +893,14 @@ final class PiRuntimeTests: XCTestCase {
             all: [olderDismissed, todayOpen, yesterdaySnoozed]
         )
         XCTAssertEqual(items.map(\.id), ["i1", "i2", "i4", "i3"])
-        XCTAssertEqual(JarvisProactiveLogic.todayCount(items, now: now), 1)
+        XCTAssertEqual(JarvisProactiveLogic.todayCount(items, now: now, calendar: JarvisInsightsDates.calendar), 1)
         XCTAssertEqual(JarvisProactiveLogic.filter(items, by: .open, now: now).map(\.id), ["i1", "i4"])
         XCTAssertEqual(JarvisProactiveLogic.filter(items, by: .snoozed, now: now).map(\.id), ["i2"])
         XCTAssertEqual(JarvisProactiveLogic.filter(items, by: .dismissed, now: now).map(\.id), ["i3"])
 
-        let groups = JarvisProactiveLogic.dayGroups([olderDismissed, todayOpen, yesterdaySnoozed], now: now, language: .en)
+        let groups = JarvisProactiveLogic.dayGroups(
+            [olderDismissed, todayOpen, yesterdaySnoozed], now: now, language: .en, calendar: JarvisInsightsDates.calendar
+        )
         XCTAssertEqual(groups.map(\.id), ["2026-11-16", "2026-11-15", "2026-11-10"])
         XCTAssertEqual(groups.prefix(2).map(\.title), ["Today", "Yesterday"])
         XCTAssertTrue(groups[2].title.contains("10") && groups[2].title.contains("Nov"), "Unexpected date title: \(groups[2].title)")

@@ -1123,28 +1123,28 @@ public enum JarvisProactiveLogic {
         }
     }
 
-    public static func todayCount(_ items: [JarvisProactiveItem], now: Date) -> Int {
-        let todayKey = JarvisInsightsDates.dayKey(now)
+    public static func todayCount(_ items: [JarvisProactiveItem], now: Date, calendar: Calendar = .current) -> Int {
+        let todayKey = JarvisInsightsDates.dayKey(now, in: calendar)
         return items.filter { item in
             guard let date = JarvisInsightsDates.parse(item.createdAt) else { return false }
-            return JarvisInsightsDates.dayKey(date) == todayKey
+            return JarvisInsightsDates.dayKey(date, in: calendar) == todayKey
         }.count
     }
 
-    /// Groups items by Danish calendar day (newest day first, newest item first within each day).
+    /// Groups items by the day on this phone (newest day first, newest item first within each day), as Windows does.
     public static func dayGroups(
         _ items: [JarvisProactiveItem],
         now: Date,
-        language: JarvisAppLanguage
+        language: JarvisAppLanguage,
+        calendar: Calendar = .current
     ) -> [JarvisProactiveDayGroup] {
-        let calendar = JarvisInsightsDates.calendar
-        let todayKey = JarvisInsightsDates.dayKey(now)
+        let todayKey = JarvisInsightsDates.dayKey(now, in: calendar)
         let yesterdayDate = calendar.date(byAdding: .day, value: -1, to: now) ?? now.addingTimeInterval(-86_400)
-        let yesterdayKey = JarvisInsightsDates.dayKey(yesterdayDate)
+        let yesterdayKey = JarvisInsightsDates.dayKey(yesterdayDate, in: calendar)
         var grouped: [(key: String, date: Date?, items: [JarvisProactiveItem])] = []
         var indices: [String: Int] = [:]
         for (item, date) in newestFirst(items) {
-            let key = date.map(JarvisInsightsDates.dayKey) ?? "unknown"
+            let key = date.map { JarvisInsightsDates.dayKey($0, in: calendar) } ?? "unknown"
             if let existing = indices[key] {
                 grouped[existing].items.append(item)
             } else {
@@ -1159,7 +1159,7 @@ public enum JarvisProactiveLogic {
             } else if entry.key == yesterdayKey {
                 title = JarvisInsightsLocalization.string(.yesterday, language: language)
             } else if let date = entry.date {
-                title = JarvisInsightsDates.template(date, "EEE d MMM", language: language)
+                title = JarvisInsightsDates.template(date, "EEE d MMM", language: language, in: calendar)
             } else {
                 title = entry.key
             }

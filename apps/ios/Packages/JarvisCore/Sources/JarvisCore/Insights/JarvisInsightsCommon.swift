@@ -119,6 +119,11 @@ public enum JarvisInsightsDates {
 
     /// `yyyy-MM-dd` for the Danish calendar day containing the date.
     public static func dayKey(_ date: Date) -> String {
+        dayKey(date, in: calendar)
+    }
+
+    /// `yyyy-MM-dd` for the day containing the date in the given calendar, for lists that follow the phone's own day.
+    public static func dayKey(_ date: Date, in calendar: Calendar) -> String {
         let parts = calendar.dateComponents([.year, .month, .day], from: date)
         return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
     }
@@ -146,11 +151,17 @@ public enum JarvisInsightsDates {
     }
 
     public static func template(_ date: Date, _ template: String, language: JarvisAppLanguage) -> String {
-        let key = "\(language.locale.identifier)|template|\(template)"
+        Self.template(date, template, language: language, in: calendar)
+    }
+
+    public static func template(
+        _ date: Date, _ template: String, language: JarvisAppLanguage, in calendar: Calendar
+    ) -> String {
+        let key = "\(language.locale.identifier)|template|\(template)|\(calendar.timeZone.identifier)"
         return formatters.formatter(for: key) { formatter in
             formatter.locale = language.locale
             formatter.calendar = calendar
-            formatter.timeZone = timeZone
+            formatter.timeZone = calendar.timeZone
             formatter.setLocalizedDateFormatFromTemplate(template)
         }.string(from: date)
     }
