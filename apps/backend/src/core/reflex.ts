@@ -4292,9 +4292,10 @@ export interface ActiveScrollStopOutcome {
   readonly wholeRequest: boolean;
   readonly reply: string;
   readonly note: string;
-  /** The shared tab, the motion the stop ended and where the page said it came to rest; each absent when not known. */
+  /** The shared tab, the motion and stop command the stop ended, and where the page said it came to rest; each absent when not known. */
   readonly tabId?: string;
   readonly motion?: StopMotion;
+  readonly stopId?: string;
   readonly evidence?: StopEvidence;
 }
 
@@ -4371,6 +4372,7 @@ export async function tryStopActiveWindowsContinuousScroll(
         `${where ? `, ${where}` : ''}. Do not repeat browser_do to stop scrolling.`,
       tabId: stopped.tabId,
       ...(stopped.stopMotion ? { motion: stopped.stopMotion } : {}),
+      ...(stopped.stopId ? { stopId: stopped.stopId } : {}),
       ...(stopped.stopEvidence ? { evidence: stopped.stopEvidence } : {}),
     };
   } catch (error) {

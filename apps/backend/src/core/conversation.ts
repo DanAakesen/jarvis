@@ -1365,6 +1365,7 @@ return {
                 app.workContext?.recordScrollStop(request.principal.objectId, {
                   sessionId, channel: 'chat', revision: saved.id, chainId: activeTurn.rootMessageId,
                   ...(stopOutcome.motion ? { motion: stopOutcome.motion } : {}),
+                  ...(stopOutcome.stopId ? { stopId: stopOutcome.stopId } : {}),
                   ...(stopOutcome.evidence ? { evidence: stopOutcome.evidence } : {}),
                 });
               }

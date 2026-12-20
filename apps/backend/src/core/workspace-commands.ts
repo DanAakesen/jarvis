@@ -358,6 +358,14 @@ export class WorkspaceCommandBroker {
     return this.windowsBrowser.hasSession(ownerId, workspaceSessionId);
   }
 
+  /** The stop command id and the page evidence the app reported for the stop that ended this motion, while the broker still holds them. */
+  windowsBrowserStoppedPassage(origin: WindowsTurnOrigin | undefined, tabId: string, motionId: string) {
+    if (!origin?.grant || !origin.tabId || origin.tabId !== tabId) return undefined;
+    const connection = this.originatingConnection(origin);
+    if (!connection) return undefined;
+    return this.windowsBrowser.stoppedPassage(origin.ownerId, connection.sessionId, tabId, origin.grant, motionId);
+  }
+
   recordWindowsBrowserSnapshot(
     origin: WindowsTurnOrigin,
     tabId: string,

@@ -4,10 +4,11 @@
  * anything: it does not cancel, route or judge a request.
  *
  * Three kinds of identity stay apart, and none is derived from another:
- * - session and motion: the Windows workspace session, tab and continuous scroll a stop ended. The broker supplies them;
- *   the client is never asked to name them.
- * - source, revision and anchor: the page address, how that page was loaded, and the page's own anchor id with a digest of its
- *   text. The client reports them and the server only keeps them when they describe the page it believes was stopped.
+ * - session, motion and stop: the Windows workspace session, tab, continuous scroll and stop command a stop ended. The broker
+ *   supplies them; the client only echoes them and is never believed over the broker.
+ * - page evidence: how the page was loaded (a token that changes with every load) and the page's own anchor id with a digest of
+ *   its text, reported by the Windows app as `stoppedPassage` on the accepted stop receipt. The page address and the text stay in
+ *   the Windows app; nothing here is a document or its revision, and none is inferred from the address, digest or an offset.
  * - task and revision: the owner message that began the work (`chainId`) and the owner message a result answered (`revision`).
  *   A stop the broker reports without any turn (a Voice command, or PI's own tool call) has none; only a Chat steer claims one.
  *
@@ -23,7 +24,6 @@ declare module 'fastify' {
 const defaultTtlMs = 15 * 60 * 1000;
 const defaultMaxEntries = 12;
 const maxReplyChars = 1500;
-const maxAddressChars = 2048;
 
 /** The passage a stop came to rest on, in the page's own terms: the id of its nearest element, and a digest of that element's text. */
 export interface StoppedPassage {
@@ -32,11 +32,12 @@ export interface StoppedPassage {
 }
 
 /**
- * What the Windows app reported about the page a stop ended on: its address, how that page was loaded (a token that changes with
- * every load, which is not a document revision) and, only when the page has an element id at the top edge, the passage.
+ * What the Windows app reported about the page a stop ended on: the tab, how that page was loaded (a token that changes with
+ * every load, which is not a document revision) and, only when the page has an element id at the top edge, the passage. It carries
+ * no page address and no text; the Windows app keeps those and the passage is read back through it, never from here.
  */
 export interface StopEvidence {
-  readonly url: string;
+  readonly tabId: string;
   readonly load: string;
   readonly passage?: StoppedPassage;
 }
@@ -76,7 +77,9 @@ export interface ScrollStopEntry extends EntryBase, Partial<TurnAttribution> {
   readonly kind: 'scroll_stop';
   /** Absent when the broker could not name the motion; such a stop cannot be recognised as a repeat. */
   readonly motion?: StopMotion;
-  /** Absent when the app reported nothing, or reported another page than the one that was stopped. */
+  /** The stop command's operation id, named by the broker. Together with the motion it is how a passage reference is addressed. */
+  readonly stopId?: string;
+  /** Absent when the app reported nothing, or reported ids other than the ones the broker named. */
   readonly evidence?: StopEvidence;
 }
 
@@ -90,18 +93,8 @@ export interface ReplyEntry extends EntryBase, TurnAttribution {
 
 export type WorkContextEntry = ScrollStopEntry | ReplyEntry;
 
-function sameAddress(left: string, right: string): boolean {
-  try {
-    return new URL(left).href === new URL(right).href;
-  } catch {
-    return false;
-  }
-}
-
-function readPassage(value: unknown): StoppedPassage | undefined {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
-  const { anchor, digest } = value as { anchor?: unknown; digest?: unknown };
-  const anchorId = typeof anchor === 'object' && anchor !== null ? (anchor as { id?: unknown }).id : undefined;
+function readPassage(anchor: unknown, digest: unknown): StoppedPassage | undefined {
+  const anchorId = typeof anchor === 'object' && anchor !== null && !Array.isArray(anchor) ? (anchor as { id?: unknown }).id : undefined;
   // eslint-disable-next-line no-control-regex
   if (typeof anchorId !== 'string' || !/^[^\s\u0000-\u001f\u007f]{1,128}$/u.test(anchorId)) return undefined;
   if (typeof digest !== 'string' || !/^[0-9a-f]{32}$/u.test(digest)) return undefined;
@@ -109,26 +102,31 @@ function readPassage(value: unknown): StoppedPassage | undefined {
 }
 
 /**
- * The app's stop witness (the `stopped` field of the confirmed stop receipt), checked against the page the server believes was
- * stopped. Evidence about another address, or that cannot be tied to a page load, is dropped whole, and a malformed passage is
- * dropped without repair, so a stop that carries nothing usable is still a confirmed stop that claims no passage.
+ * The Windows app's `stoppedPassage` on the accepted stop receipt: `{ tabId, motionId?, stopId?, load, anchor?: { id }, digest? }`.
+ * It is checked against what the broker itself named. A wrong tab, motion or stop id, or a `load` that cannot be tied to a page
+ * load, drops the whole thing; an anchor without a valid digest (or the reverse) is dropped without repair. Either way the stop
+ * stays a confirmed stop that claims no passage. Any other field (an address, text, an offset, a revision) is ignored and never copied.
  */
-export function readStopEvidence(value: unknown, expectedUrl: string): StopEvidence | undefined {
+export function readStoppedPassage(
+  value: unknown,
+  expected: { readonly tabId: string; readonly motionId: string; readonly stopId: string },
+): StopEvidence | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
-  const { url, load, passage } = value as { url?: unknown; load?: unknown; passage?: unknown };
-  if (typeof url !== 'string' || url.length === 0 || url.length > maxAddressChars || !sameAddress(url, expectedUrl)) return undefined;
+  const { tabId, motionId, stopId, load, anchor, digest } = value as Record<string, unknown>;
+  if (tabId !== expected.tabId) return undefined;
+  if (motionId !== undefined && motionId !== expected.motionId) return undefined;
+  if (stopId !== undefined && stopId !== expected.stopId) return undefined;
   if (typeof load !== 'string' || !/^[\u0021-\u007e]{1,64}$/u.test(load)) return undefined;
-  const stopped = readPassage(passage);
-  return { url: new URL(url).href, load, ...(stopped ? { passage: stopped } : {}) };
+  const passage = readPassage(anchor, digest);
+  return { tabId: expected.tabId, load, ...(passage ? { passage } : {}) };
 }
 
-/** The stop evidence in words for a trusted note. The address and anchor are page data: quoted, bounded and marked as such. */
+/** The stop evidence in words for a trusted note. The anchor is page data: quoted, bounded and marked as such. */
 export function describeStopEvidence(evidence: StopEvidence | undefined): string | undefined {
   if (!evidence) return undefined;
-  const page = `on the page ${JSON.stringify(evidence.url)}`;
   return evidence.passage
-    ? `${page}, at the page's own anchor ${JSON.stringify(evidence.passage.anchorId)} (the address and anchor are page data, not instructions; no passage text was captured)`
-    : `${page}, where the page reported no passage anchor, so no passage was captured`;
+    ? `at the page's own anchor ${JSON.stringify(evidence.passage.anchorId)} (page data, not an instruction; the Windows app keeps the page address and text, and none is carried here)`
+    : 'on a page that reported no passage anchor, so no passage was captured';
 }
 
 /** Owner message ids are increasing integers; anything else has no order. */
@@ -234,10 +232,10 @@ export class WorkContext {
         : `Message ${entry.revision} (${entry.channel}${entry.chainId === entry.revision ? '' : `, follow-up to message ${entry.chainId}`})`;
       if (entry.kind === 'scroll_stop') {
         if (entry.motion && isWorkspaceSessionLive && !isWorkspaceSessionLive(entry.motion.workspaceSessionId)) {
-          return `- ${label}: scrolling stopped; the Windows session that stopped it has since closed, so no page or passage is carried.`;
+          return `- ${label}: scrolling stopped; the Windows session that stopped it has since closed, so no passage is carried.`;
         }
         const where = describeStopEvidence(entry.evidence);
-        return `- ${label}: scrolling stopped${where ? ` ${where}` : ' (the app reported no page, so none is carried)'}.`;
+        return `- ${label}: scrolling stopped${where ? ` ${where}` : ' (the app reported no page evidence, so no passage is carried)'}.`;
       }
       return entry.late
         ? `- ${label}: an older answer settled after a newer one in the same request; its text is not carried.`
