@@ -1231,25 +1231,40 @@ public enum ChatSteeringContinuationPolicy {
         /// words are kept as a request of their own, one per hand-off, and the owner's Retry sends exactly that request
         /// once the reply has ended. Send and Steer of the owner's own draft never include it.
         case keepApart
-        /// Nothing is sent. A plus action opened Chat to compose, so its words are the start of the message being
-        /// composed: the composer becomes this text, the draft first and the handed words after it, visible, and only
-        /// an explicit Send sends them.
+        /// Nothing is sent. A plus action opened Chat to compose and the composer is its own to use: empty with no
+        /// attachments, or already holding exactly these words (with or without the files that went with them). The
+        /// words are the start of the message being composed, visible, and only an explicit Send sends them.
         case holdInComposer(String)
+        /// A plus action reached a composer that holds a different draft or attachments, whether a reply runs or not.
+        /// Nothing is added to them and nothing is sent: the words, if any, are kept as a request of their own for an
+        /// explicit Retry, the choice is not performed, and a notice says so. Send or Steer of that draft can never
+        /// carry the words, and the new files can never join that draft, so the two stay separate messages.
+        case keepApartWithoutAction
     }
 
+    /// `choiceUsesComposer` is false for the one plus choice that never touches the composer (live video opens Voice):
+    /// it may still run beside another draft, and its words are then kept as a request of their own (`keepApart`).
     public static func handoffPlacement(
         incoming: String,
         composerText: String,
         hasPendingAttachments: Bool,
         replyRunning: Bool,
-        sendsAtOnce: Bool
+        sendsAtOnce: Bool,
+        choiceUsesComposer: Bool = true
     ) -> HandoffPlacement {
         let words = incoming.trimmingCharacters(in: .whitespacesAndNewlines)
+        let draft = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard sendsAtOnce else {
+            let composerIsFree = (draft.isEmpty && !hasPendingAttachments) || (!words.isEmpty && draft == words)
+            if composerIsFree {
+                return words.isEmpty ? .nothingToPlace : .holdInComposer(VoiceTypedHandoff.merge(incoming, into: composerText))
+            }
+            guard choiceUsesComposer else { return words.isEmpty ? .nothingToPlace : .keepApart }
+            return .keepApartWithoutAction
+        }
         guard !words.isEmpty else { return .nothingToPlace }
-        guard sendsAtOnce else { return .holdInComposer(VoiceTypedHandoff.merge(incoming, into: composerText)) }
         guard !replyRunning else { return .keepApart }
         guard !hasPendingAttachments else { return .sendApart }
-        let draft = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         return draft.isEmpty || draft == words ? .sendAtOnce : .sendApart
     }
 

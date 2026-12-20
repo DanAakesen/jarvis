@@ -606,16 +606,39 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(place("", "What is on tomorrow?", running: true), .keepApart)
         XCTAssertEqual(place("Call Mette", "What is on tomorrow?", attachments: true, running: true), .keepApart)
 
-        // A plus action opens Chat to compose, so it never sends and never overwrites, idle or not: its words are the
-        // start of the message being composed.
-        XCTAssertEqual(place("Call Mette", "Photo of lunch", sends: false), .holdInComposer("Call Mette\nPhoto of lunch"))
+        // A plus action opens Chat to compose, so it never sends. Its words and its choice (files, photos, camera) go
+        // into the composer only when that composer is the message's own: empty with no attachments, or already
+        // holding exactly these words, files included.
         XCTAssertEqual(place("", "Photo of lunch", sends: false), .holdInComposer("Photo of lunch"))
-        XCTAssertEqual(place("Call Mette", "Photo of lunch", running: true, sends: false), .holdInComposer("Call Mette\nPhoto of lunch"))
+        XCTAssertEqual(place("", "Photo of lunch", running: true, sends: false), .holdInComposer("Photo of lunch"))
+        XCTAssertEqual(place("Photo of lunch", "Photo of lunch", sends: false), .holdInComposer("Photo of lunch"))
+        XCTAssertEqual(place("Photo of lunch", "Photo of lunch", attachments: true, sends: false), .holdInComposer("Photo of lunch"))
+        XCTAssertEqual(place("", "", sends: false), .nothingToPlace, "nothing to add and nothing in the way: the choice runs")
+
+        // Beside any other draft or attachments, running or not, a plus action adds nothing to them and does not run:
+        // the words stay a request of their own, so the draft, its recipient and its files are never joined to them and
+        // one Send can never carry both.
+        XCTAssertEqual(place("Call Mette", "Photo of lunch", sends: false), .keepApartWithoutAction)
+        XCTAssertEqual(place("Call Mette", "Photo of lunch", running: true, sends: false), .keepApartWithoutAction)
+        XCTAssertEqual(place("", "Photo of lunch", attachments: true, sends: false), .keepApartWithoutAction)
+        XCTAssertEqual(place("Call Mette", "", sends: false), .keepApartWithoutAction, "no words, but the new files would join the draft")
+        XCTAssertEqual(place("", "", attachments: true, sends: false), .keepApartWithoutAction)
+
+        // Live video opens Voice and never touches the composer, so it may run beside any draft; its words, if any, wait
+        // apart from that draft instead of joining it.
+        func placeVideo(_ composer: String, _ incoming: String, attachments: Bool = false) -> Placement {
+            ChatSteeringContinuationPolicy.handoffPlacement(
+                incoming: incoming, composerText: composer, hasPendingAttachments: attachments,
+                replyRunning: false, sendsAtOnce: false, choiceUsesComposer: false
+            )
+        }
+        XCTAssertEqual(placeVideo("Call Mette", "Photo of lunch"), .keepApart)
+        XCTAssertEqual(placeVideo("Call Mette", "", attachments: true), .nothingToPlace)
+        XCTAssertEqual(placeVideo("", "Photo of lunch"), .holdInComposer("Photo of lunch"))
 
         // A hand-off without words changes and sends nothing: it must not erase the draft or send it.
         XCTAssertEqual(place("Call Mette", "  "), .nothingToPlace)
         XCTAssertEqual(place("Call Mette", "", running: true), .nothingToPlace)
-        XCTAssertEqual(place("Call Mette", "", sends: false), .nothingToPlace)
 
         // Dictation that was still listening when Send was held keeps appending to the owner's draft only, and the next
         // send after the reply takes just that text, exactly once. The kept hand-off is not in it.

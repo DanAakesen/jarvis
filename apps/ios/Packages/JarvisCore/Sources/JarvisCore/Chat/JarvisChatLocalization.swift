@@ -170,6 +170,7 @@ public enum JarvisChatLocalizationKey: String, CaseIterable, Sendable {
     case retryWhenReplyEnds = "chat.retryWhenReplyEnds"
     case keptRequestApart = "chat.keptRequestApart"
     case keptRequestWaits = "chat.keptRequestWaits"
+    case handoffPlusNotAdded = "chat.handoffPlusNotAdded"
     case draftAlreadySent = "chat.draftAlreadySent"
     case draftEditedAfterSent = "chat.draftEditedAfterSent"
     case draftNewerSent = "chat.draftNewerSent"

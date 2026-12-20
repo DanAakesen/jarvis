@@ -1156,16 +1156,22 @@ final class JarvisChatModel: ObservableObject {
     /// Words handed over from Home or Search. A draft the owner has not sent is never overwritten and never sent along
     /// with them, and neither is a reply that is running: the policy either frees the composer for an at-once send,
     /// sends the words apart beside an unsent draft, or, while a reply runs, keeps them as a request of their own for
-    /// Retry. Only a plus action that opened Chat to compose adds its words after the draft, visibly and unsent.
-    /// `sendsAtOnce` is false for that. Returns the placement so the screen can send or keep when it says to.
+    /// Retry. A plus action that opened Chat to compose adds its words to the composer, visibly and unsent, only when
+    /// the composer is empty or already holds those words; beside any other draft or attachments it adds nothing,
+    /// keeps the words apart and does not perform the choice, so the new message and the draft never share a Send.
+    /// `sendsAtOnce` is false for a plus action, and `choiceUsesComposer` false for live video, which never touches the
+    /// composer. Returns the placement so the screen can send or keep when it says to.
     @discardableResult
-    func placeHandoff(_ text: String, sendsAtOnce: Bool) -> ChatSteeringContinuationPolicy.HandoffPlacement {
+    func placeHandoff(
+        _ text: String, sendsAtOnce: Bool, choiceUsesComposer: Bool = true
+    ) -> ChatSteeringContinuationPolicy.HandoffPlacement {
         let placement = ChatSteeringContinuationPolicy.handoffPlacement(
             incoming: text,
             composerText: composerDraft.value.text,
             hasPendingAttachments: !pendingAttachments.isEmpty,
             replyRunning: isSending,
-            sendsAtOnce: sendsAtOnce
+            sendsAtOnce: sendsAtOnce,
+            choiceUsesComposer: choiceUsesComposer
         )
         switch placement {
         case .nothingToPlace, .sendApart, .keepApart:
@@ -1174,6 +1180,9 @@ final class JarvisChatModel: ObservableObject {
             composerDraft.value.replace(with: text)
         case .holdInComposer(let held):
             composerDraft.value.replace(with: held)
+        case .keepApartWithoutAction:
+            actionError = nil
+            turnNotice = chatCopy(.handoffPlusNotAdded)
         }
         return placement
     }
