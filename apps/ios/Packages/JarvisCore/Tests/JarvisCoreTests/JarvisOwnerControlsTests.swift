@@ -513,7 +513,11 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertNil(model.unconfirmedRatings["m1"])
         posts = await server.requests.filter { $0.method.rawValue.uppercased() == "POST" }
         XCTAssertEqual(posts.count, 2)
-        XCTAssertEqual(posts[1].body, posts[0].body)
+        // JSON object key order may differ between encodes. Check both complete payloads.
+        for post in posts {
+            let payload = try JSONDecoder().decode([String: String].self, from: XCTUnwrap(post.body))
+            XCTAssertEqual(payload, ["rating": "down", "note": "too late"])
+        }
         let findingRating = await server.findingRatings["i1"]
         XCTAssertEqual(findingRating, "wrong")
     }
