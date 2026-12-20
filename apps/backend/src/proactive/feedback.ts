@@ -1,5 +1,25 @@
-import type { FeedbackAction } from './store.js';
+import type { OutreachStore } from './events/outreach-store.js';
+import type { FeedbackAction, ProactiveItemsStore } from './store.js';
 import { tomorrowMorningInstant } from './time.js';
+
+/**
+ * The outreach row is the one place a thumb is ordered (a single-row write), and its linked finding mirrors it. After
+ * each mirror write the outreach is read again, so a thumb that landed meanwhile from the other client is followed
+ * instead of overwritten. A finding that is gone or hidden by source policy is skipped; a failed write throws.
+ */
+export async function mirrorOutreachRating(
+  outreach: Pick<OutreachStore, 'getByItem'>,
+  items: Pick<ProactiveItemsStore, 'applyFeedback'>,
+  itemId: string,
+): Promise<void> {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const rating = (await outreach.getByItem(itemId))?.rating;
+    if (!rating) return;
+    await items.applyFeedback(itemId, rating === 'up' ? 'useful' : 'wrong');
+    if ((await outreach.getByItem(itemId))?.rating === rating) return;
+  }
+  throw new Error('linked_rating_unstable');
+}
 
 export const itemIdPattern = /^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$/u;
 

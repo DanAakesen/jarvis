@@ -484,6 +484,28 @@ describe('proactive outreach ledger on SQL Server', () => {
     expect(await createProactiveOutreachStore(pool, randomUUID()).get(created.id)).toBeUndefined();
   });
 
+  it('keeps the note and time of an identical linked vote, and drops the note of the opposite one', async () => {
+    await pool.request().query('DELETE dbo.proactive_outreach');
+    const linked = randomUUID();
+    const created = await outreach.create({ decision, batchId: randomUUID(), itemId: linked }, now);
+    const rated = await outreach.rate(created.id, 'down', 'too noisy');
+    await pool.request().input('id', sql.UniqueIdentifier, created.id)
+      .query(`UPDATE dbo.proactive_outreach SET rated_at = '2026-11-14T08:00:00' WHERE id = @id;`);
+    expect(await outreach.rateByItem(linked, 'down')).toBe(true);
+    expect(await outreach.getByItem(linked)).toMatchObject({
+      id: created.id, rating: 'down', ratingNote: 'too noisy', ratedAt: '2026-11-14T08:00:00.000Z',
+    });
+    expect(await outreach.rateByItem(linked, 'up')).toBe(true);
+    const flipped = await outreach.getByItem(linked);
+    expect(flipped).toMatchObject({ rating: 'up', ratingNote: null });
+    expect(flipped?.ratedAt).not.toBe(rated?.ratedAt);
+    expect(Date.parse(flipped!.ratedAt!)).toBeGreaterThan(Date.parse('2026-11-14T08:00:00.000Z'));
+    expect(await outreach.getByItem(randomUUID())).toBeUndefined();
+    expect(await createProactiveOutreachStore(pool, randomUUID()).getByItem(linked)).toBeUndefined();
+    expect(await createProactiveOutreachStore(pool, randomUUID()).rateByItem(linked, 'down')).toBe(false);
+    expect(await outreach.getByItem(linked)).toMatchObject({ rating: 'up' });
+  });
+
   it('rejects a tier outside low, medium and high', async () => {
     await expect(outreach.create({ decision: { ...decision, tier: 'urgent' as never }, batchId: randomUUID(), itemId: null }, now)).rejects.toThrow();
   });

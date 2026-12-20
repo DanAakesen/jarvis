@@ -123,10 +123,23 @@ export function createProactiveOutreachStore(pool: sql.ConnectionPool, ownerObje
         .input('owner', sql.UniqueIdentifier, owner)
         .input('item', sql.UniqueIdentifier, itemId)
         .input('rating', sql.NVarChar(8), rating)
-        .query<{ changed: number }>(`UPDATE dbo.proactive_outreach SET rating = @rating, rated_at = SYSUTCDATETIME()
+        .query<{ linked: number }>(`UPDATE dbo.proactive_outreach
+          SET
+            rated_at = CASE WHEN rating = @rating THEN COALESCE(rated_at, SYSUTCDATETIME()) ELSE SYSUTCDATETIME() END,
+            rating_note = CASE WHEN rating = @rating THEN rating_note ELSE NULL END,
+            rating = @rating
           WHERE owner_object_id = @owner AND item_id = @item;
-          SELECT @@ROWCOUNT AS changed;`);
-      return (recordset[0]?.changed ?? 0) > 0;
+          SELECT @@ROWCOUNT AS linked;`);
+      return (recordset[0]?.linked ?? 0) > 0;
+    },
+
+    async getByItem(itemId) {
+      const { recordset } = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner)
+        .input('item', sql.UniqueIdentifier, itemId)
+        .query<OutreachRow>(`SELECT TOP (1) ${columns} FROM dbo.proactive_outreach
+          WHERE owner_object_id = @owner AND item_id = @item ORDER BY created_at DESC;`);
+      return recordset[0] ? mapRow(recordset[0]) : undefined;
     },
 
     async pushesSince(since) {
