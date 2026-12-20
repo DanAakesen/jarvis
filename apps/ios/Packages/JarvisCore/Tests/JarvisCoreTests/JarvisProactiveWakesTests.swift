@@ -126,6 +126,28 @@ final class JarvisProactiveWakesTests: XCTestCase {
     }
 
     @MainActor
+    func testInboxCombinedReadCutShortIsSaidEvenWithNoClosedNote() async throws {
+        let open = JarvisInboxItem(id: "99999999", path: "Inbox/Open.md", title: "Open", excerpt: "")
+        let model = JarvisProactiveInboxModel(
+            undoDuration: .milliseconds(10),
+            loadItems: { _ in [open] },
+            loadItemsPage: { _ in JarvisInboxPage(items: [open], truncated: false) },
+            loadClosedPage: { _ in JarvisInboxPage(items: [open], truncated: true) },
+            loadDetail: { _ in throw JarvisClientError.networkFailure },
+            closeItem: { _, _ in throw JarvisClientError.networkFailure },
+            sendFeedback: { _, _, _ in throw JarvisClientError.networkFailure },
+            sleep: { _ in }
+        )
+        await model.loadItems()
+        await model.loadClosedItems()
+        XCTAssertTrue(model.closedItems.isEmpty, "the open notes filled the page, so no closed note is loaded")
+        XCTAssertTrue(model.showsTruncationNote(closed: true), "the server's flag is said without a search")
+        XCTAssertFalse(model.showsTruncationNote(closed: false))
+        model.scope = .work
+        XCTAssertFalse(model.showsTruncationNote(closed: true), "a new scope forgets the old flag")
+    }
+
+    @MainActor
     func testInboxNotesThatShareAnIDAreNeverRatedOrClosed() async throws {
         let sha = String(repeating: "a", count: 40)
         let first = JarvisInboxItem(id: "33333333", path: "Inbox/One.md", title: "One", excerpt: "")

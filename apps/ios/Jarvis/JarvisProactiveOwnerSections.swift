@@ -600,9 +600,7 @@ struct JarvisOutreachRow: View {
     let language: JarvisAppLanguage
     let showsTopDivider: Bool
 
-    @State private var noting = false
-    @State private var note = ""
-    @State private var pendingUp = true
+    @State private var showsNote = false
     @State private var saving = false
     @FocusState private var focus: Bool
 
@@ -615,9 +613,17 @@ struct JarvisOutreachRow: View {
                 JarvisFeedbackPair(
                     selection: selection, isDisabled: saving || owner == nil || owner?.ratingInFlight.contains(record.id) == true,
                     identifierPrefix: "proactive.outreach.\(record.id)",
-                    onUseful: { begin(up: true) }, onWrong: { begin(up: false) }
+                    onUseful: { rate(up: true) }, onWrong: { rate(up: false) }
                 )
-                if noting { noteEditor }
+                if owner?.hasOutreachDraft(record.id) != true {
+                    Button(showsNote ? "Hide note" : (record.isRated && !(record.ratingNote ?? "").isEmpty ? "View note" : "Add note")) {
+                        showsNote.toggle()
+                        if showsNote { focus = true }
+                    }
+                    .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+                    .accessibilityIdentifier("proactive.outreach.\(record.id).noteToggle")
+                }
+                if noteIsOpen { noteEditor }
                 if owner?.hasUnconfirmedRating(record) == true {
                     HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
                         Text("Saved here, but the linked finding is not updated yet. Your note is kept.")
@@ -651,66 +657,75 @@ struct JarvisOutreachRow: View {
 
     private var lines: [(text: String, tone: JarvisStatusDot.Tone)] {
         var result: [(text: String, tone: JarvisStatusDot.Tone)] = []
+        let tier = JarvisOutreachRecord.label(record.tier)
+        let meta = [JarvisOutreachRecord.label(record.category), tier.isEmpty ? "" : "\(tier) priority"]
+            .filter { !$0.isEmpty }
+        if !meta.isEmpty { result.append((meta.joined(separator: " · "), .neutral)) }
         if let body = record.body, !body.isEmpty { result.append((body, .neutral)) }
         if let why = record.reasonToShow { result.append(("Why: \(why)", .accent)) }
-        let pushed = JarvisOwnerCopy.iso(record.pushedAt, language: language)
-        for line in record.deliveryLines(pushedTime: pushed) {
-            result.append((line, line.contains("failed") ? .bad : .neutral))
-        }
+        let delivery = record.deliverySummary(pushedTime: record.pushedMoment(language: language))
+        result.append((delivery.text, delivery.state == .failed ? .bad : .neutral))
         if record.isRated {
+            let verdict = record.rating == "up" ? "Useful" : "Not useful"
             let when = JarvisOwnerCopy.iso(record.ratedAt, language: language)
-            result.append((["Rated", when].compactMap { $0 }.joined(separator: " · "), .neutral))
+            result.append((["Rated \(verdict)", when].compactMap { $0 }.joined(separator: " · "), .neutral))
         }
         if let note = record.ratingNote, !note.isEmpty { result.append(("Your note: \(note)", .neutral)) }
         return result
     }
 
-    private var trimmedNote: String { note.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var noteText: String { owner?.outreachNote(for: record) ?? record.ratingNote ?? "" }
+    private var trimmedNote: String { noteText.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var problem: JarvisOutreachRecord.NoteProblem? { JarvisOutreachRecord.noteProblem(trimmedNote) }
-    /// Tapping the rating a message already has changes no rating; it only lets the note be edited.
-    private var editsNoteOnly: Bool { record.isRated && (pendingUp ? "up" : "down") == record.rating }
+    /// The note box stays open while a typed note waits, so it is still there when the message moves between lists.
+    private var noteIsOpen: Bool { showsNote || owner?.hasOutreachDraft(record.id) == true }
+    /// A rated message can save a changed note without changing its rating.
+    private var canSaveNote: Bool {
+        record.isRated && owner?.hasOutreachDraft(record.id) == true && trimmedNote != (record.ratingNote ?? "")
+    }
 
     private var noteEditor: some View {
         VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
             JarvisSettingsTextEntry(
-                text: $note, placeholder: "Add a note (optional)", hasError: problem != nil,
-                identifier: "proactive.outreach.\(record.id).note", focus: $focus
+                text: Binding(
+                    get: { noteText }, set: { owner?.setOutreachNote($0, for: record.id) }
+                ),
+                placeholder: record.isRated ? "Add a note (optional)" : "Add a note (optional, sent with your rating)",
+                hasError: problem != nil, identifier: "proactive.outreach.\(record.id).note", focus: $focus
             )
-            Text(problem == .hiddenCharacter ? "The note has a hidden character. Remove it to save." : "\(note.unicodeScalars.count) of \(JarvisOutreachRecord.noteLimit)")
+            Text(problem == .hiddenCharacter ? "The note has a hidden character. Remove it to save." : "\(noteText.unicodeScalars.count) of \(JarvisOutreachRecord.noteLimit)")
                 .font(JarvisFont.font(size: 12))
                 .foregroundStyle(problem != nil ? design.palette.critical : design.palette.inkMuted)
                 .monospacedDigit()
-            HStack(spacing: theme.spacing.small) {
-                Button(saving ? "Saving" : (editsNoteOnly ? "Save note" : "Send rating")) { Task { await send() } }
-                    .buttonStyle(JarvisDesignButtonStyle(.primary, isSmall: true))
-                    .disabled(saving || problem != nil || (editsNoteOnly && trimmedNote == (record.ratingNote ?? "")))
-                    .accessibilityIdentifier("proactive.outreach.\(record.id).send")
-                if editsNoteOnly {
-                    Button("Cancel") { noting = false }
+            if canSaveNote {
+                HStack(spacing: theme.spacing.small) {
+                    Button(saving ? "Saving" : "Save note") { rate(up: record.rating == "up") }
+                        .buttonStyle(JarvisDesignButtonStyle(.primary, isSmall: true))
+                        .disabled(saving || problem != nil)
+                        .accessibilityIdentifier("proactive.outreach.\(record.id).send")
+                    Button("Discard") { owner?.discardOutreachNote(for: record.id) }
                         .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
                         .disabled(saving)
-                } else {
-                    Button("Skip note") { Task { note = ""; await send() } }
-                        .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
-                        .disabled(saving)
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
             }
         }
     }
 
-    private func begin(up: Bool) {
-        pendingUp = up
-        note = record.ratingNote ?? ""
-        noting = true
+    /// One tap saves the rating. Tapping the rating a message already has changes nothing; its note is saved with Save
+    /// note. A hidden-character or too-long note stops the save and says why in the note box.
+    private func rate(up: Bool) {
+        guard owner != nil, !saving else { return }
+        if record.isRated, (up ? "up" : "down") == record.rating, !canSaveNote { return }
+        if problem != nil { showsNote = true; return }
+        Task { await send(up: up) }
     }
 
-    private func send() async {
+    private func send(up: Bool) async {
         guard let owner else { return }
         saving = true
         defer { saving = false }
-        let result = await owner.rateOutreach(record, up: pendingUp, note: trimmedNote.isEmpty ? nil : trimmedNote)
-        if result == .saved || result == .partiallySaved { noting = false }
+        await owner.rateOutreachWithDraft(record, up: up)
     }
 
     private func retry() async {

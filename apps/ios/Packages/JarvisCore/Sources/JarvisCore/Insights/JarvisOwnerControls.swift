@@ -523,17 +523,68 @@ public struct JarvisOutreachRecord: Decodable, Equatable, Sendable, Identifiable
         return reason
     }
 
-    /// What happened to the push, in plain words; a failure or a skip says which channel and why.
-    public func deliveryLines(pushedTime: String?) -> [String] {
-        guard !delivery.isEmpty else { return ["No delivery was recorded."] }
-        return delivery.map { outcome in
-            let reason = outcome.reason.flatMap { $0.isEmpty ? nil : ": \($0)" } ?? ""
-            switch outcome.status {
-            case "sent": return pushedTime.map { "Push sent at \($0)" } ?? "\(outcome.channel.capitalized) sent"
-            case "failed": return "\(outcome.channel.capitalized) failed\(reason)"
-            default: return "\(outcome.channel.capitalized) skipped\(reason)"
+    /// A server word as a label, as on Windows: `_`, `.` and `-` runs become one space and the first letter is capital.
+    public static func label(_ value: String?) -> String {
+        guard let value else { return "" }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var text = ""
+        var inSeparator = false
+        for character in trimmed {
+            if "_.-".contains(character) {
+                if !inSeparator { text.append(" ") }
+                inSeparator = true
+            } else {
+                text.append(character)
+                inSeparator = false
             }
         }
+        return text.prefix(1).uppercased() + text.dropFirst()
+    }
+
+    public enum DeliveryState: Equatable, Sendable { case sent, failed, none }
+
+    public struct DeliverySummary: Equatable, Sendable {
+        public let state: DeliveryState
+        public let text: String
+    }
+
+    /// What happened to the message, said once and the same as on Windows: each channel and its outcome joined by " · ",
+    /// the push time on a push channel that sent, the reason for a failure or a skip, and the push time again when the
+    /// server recorded it but no push channel reports it. `pushedTime` is the push time as the owner reads it, or nil.
+    public func deliverySummary(pushedTime: String?) -> DeliverySummary {
+        let pushed = pushedTime.flatMap { $0.isEmpty ? nil : $0 }
+        guard !delivery.isEmpty else {
+            return pushed.map { DeliverySummary(state: .sent, text: "Sent at \($0)") }
+                ?? DeliverySummary(state: .none, text: "No delivery was recorded.")
+        }
+        func isPush(_ channel: String) -> Bool { channel.lowercased().hasPrefix("push") }
+        let parts = delivery.map { entry -> String in
+            let channel = Self.label(entry.channel).isEmpty ? "Delivery" : Self.label(entry.channel)
+            let reason = Self.label(entry.reason).lowercased()
+            switch entry.status {
+            case "sent": return channel + " sent" + (pushed != nil && isPush(channel) ? " at \(pushed!)" : "")
+            case "failed": return channel + " failed" + (reason.isEmpty ? "" : ": \(reason)")
+            case "skipped": return channel + " skipped" + (reason.isEmpty ? "" : ": \(reason)")
+            default: return entry.status.isEmpty ? channel : "\(channel) \(entry.status)"
+            }
+        }
+        let failed = delivery.contains { $0.status == "failed" }
+        let sent = delivery.contains { $0.status == "sent" }
+        let unplaced = pushed != nil && !delivery.contains { isPush($0.channel) && $0.status == "sent" }
+        let text = parts.joined(separator: " · ") + (unplaced && sent ? " · Pushed at \(pushed!)" : "")
+        return DeliverySummary(state: failed ? .failed : (sent ? .sent : .none), text: text)
+    }
+
+    /// The push time as it reads next to the message: a clock time on the day the message was created, else the day and
+    /// time. Nil when the server sent none or it cannot be read; never a guess.
+    public func pushedMoment(language: JarvisAppLanguage, calendar: Calendar = .current) -> String? {
+        guard let value = pushedAt, let pushed = JarvisInsightsDates.parse(value) else { return nil }
+        if let created = JarvisInsightsDates.parse(createdAt),
+           JarvisInsightsDates.dayKey(created, in: calendar) == JarvisInsightsDates.dayKey(pushed, in: calendar) {
+            return JarvisInsightsDates.template(pushed, "jmm", language: language, in: calendar)
+        }
+        return JarvisInsightsDates.template(pushed, "d MMM jmm", language: language, in: calendar)
     }
 }
 

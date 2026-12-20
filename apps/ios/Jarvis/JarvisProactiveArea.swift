@@ -70,6 +70,9 @@ struct JarvisProactiveArea: View {
     @State private var busyIDs: Set<String> = []
     /// Findings whose thumb is saved but not yet mirrored onto the message they came from: id to "useful".
     @State private var unconfirmedThumbs: [String: Bool] = [:]
+    /// Findings whose last thumb save failed without an answer: id to "useful". The same tap sends again even when the
+    /// finding already shows that thumb, so a missing mirror onto its message is repaired.
+    @State private var failedThumbs: [String: Bool] = [:]
     @State private var addedTaskIDs: Set<String> = []
     @State private var openingChatID: String?
     @State private var actionFailure: String?
@@ -1220,8 +1223,10 @@ struct JarvisProactiveArea: View {
         switch action {
         case .useful where unconfirmedThumbs[item.id] == true, .wrong where unconfirmedThumbs[item.id] == false:
             await repeatUnconfirmedThumb(action, on: item)
-        case .useful where item.feedback == "useful": return
-        case .wrong where item.feedback == "wrong": return
+        case .useful, .wrong:
+            let failedSame = failedThumbs[item.id] == JarvisProactiveLogic.thumb(action)
+            if JarvisProactiveLogic.isRedundantThumb(action, current: item.feedback, lastSaveFailed: failedSame) { return }
+            await perform(action, on: item)
         default: await perform(action, on: item)
         }
     }
@@ -1255,6 +1260,7 @@ struct JarvisProactiveArea: View {
         busyIDs.insert(item.id)
         actionFailure = nil
         unconfirmedThumbs[item.id] = nil
+        failedThumbs[item.id] = nil
         defer { busyIDs.remove(item.id) }
         do {
             let updated = try await client.apply(action, to: item.id)
@@ -1291,6 +1297,7 @@ struct JarvisProactiveArea: View {
             actionFailure = text(.proactiveLinkedFeedbackPending)
             await refreshItems(client)
         } catch {
+            if let thumb = JarvisProactiveLogic.thumb(action) { failedThumbs[item.id] = thumb }
             actionFailure = text(.proactiveActionFailed)
         }
     }
@@ -1777,8 +1784,12 @@ private struct JarvisProactiveInboxSection: View {
                 }
                 .accessibilityIdentifier("proactive.inbox.list")
             }
-            if model.isSearching, (showsClosed ? model.closedListMayBeTruncated : model.openListMayBeTruncated) {
-                Text("Filtered from the first \(JarvisProactiveInboxModel.loadedNotesLimit) notes. Older notes are not searched.")
+            if model.showsTruncationNote(closed: showsClosed) {
+                Text(model.isSearching
+                    ? "Filtered from the first \(JarvisProactiveInboxModel.loadedNotesLimit) notes. Older notes are not searched."
+                    : (showsClosed
+                        ? "Only the first \(JarvisProactiveInboxModel.loadedNotesLimit) notes were loaded, open ones first. Some closed notes may be missing."
+                        : "Only the first \(JarvisProactiveInboxModel.loadedNotesLimit) notes were loaded. Older notes are not shown."))
                     .jarvisType(.caption)
                     .foregroundStyle(design.palette.inkFaint)
                     .accessibilityIdentifier("proactive.inbox.truncated")
@@ -1819,12 +1830,17 @@ private struct JarvisProactiveInboxSection: View {
                 }
                 .accessibilityIdentifier("proactive.inbox.closed.loading")
             } else if model.closedItems.isEmpty || model.searchedClosedItems.isEmpty {
+                let cutShort = model.closedItems.isEmpty && model.closedListMayBeTruncated
                 JarvisPanel {
                     JarvisEmptyState(
-                        title: model.isSearching && !model.closedItems.isEmpty ? "No matching closed notes" : "No closed notes",
-                        message: model.isSearching && !model.closedItems.isEmpty
-                            ? "Nothing in the loaded closed notes matches your search."
-                            : "Notes you close in Inbox, on any device, show here.")
+                        title: cutShort
+                            ? "No closed notes in the first \(JarvisProactiveInboxModel.loadedNotesLimit)"
+                            : (model.isSearching && !model.closedItems.isEmpty ? "No matching closed notes" : "No closed notes"),
+                        message: cutShort
+                            ? "Open notes come first, so closed notes may exist that this list did not reach."
+                            : (model.isSearching && !model.closedItems.isEmpty
+                                ? "Nothing in the loaded closed notes matches your search."
+                                : "Notes you close in Inbox, on any device, show here."))
                 }
                 .accessibilityIdentifier("proactive.inbox.closed.empty")
             } else {

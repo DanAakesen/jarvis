@@ -681,12 +681,92 @@ final class JarvisOwnerControlsTests: XCTestCase {
         """#
         let record = try JSONDecoder().decode(JarvisOutreachRecord.self, from: Data(json.utf8))
         XCTAssertNil(record.reasonToShow, "a reason the body already says is not repeated")
-        XCTAssertEqual(record.deliveryLines(pushedTime: nil), ["Push failed: expired token", "Email skipped"])
-        XCTAssertEqual(unrated("x").deliveryLines(pushedTime: nil), ["No delivery was recorded."])
+        XCTAssertEqual(
+            record.deliverySummary(pushedTime: nil),
+            .init(state: .failed, text: "Push failed: expired token · Email skipped")
+        )
+        XCTAssertEqual(unrated("x").deliverySummary(pushedTime: nil), .init(state: .none, text: "No delivery was recorded."))
+        XCTAssertEqual(unrated("x").deliverySummary(pushedTime: "08:00"), .init(state: .sent, text: "Sent at 08:00"))
         let sent = JarvisOutreachRecord(
             id: "s", title: "T", createdAt: "2026-12-13T07:00:00Z", delivery: [.init(channel: "push", status: "sent")]
         )
-        XCTAssertEqual(sent.deliveryLines(pushedTime: "08:00"), ["Push sent at 08:00"])
+        XCTAssertEqual(sent.deliverySummary(pushedTime: "08:00"), .init(state: .sent, text: "Push sent at 08:00"))
+        let email = JarvisOutreachRecord(
+            id: "e", title: "T", createdAt: "2026-12-13T07:00:00Z", delivery: [.init(channel: "email", status: "sent")]
+        )
+        XCTAssertEqual(
+            email.deliverySummary(pushedTime: "08:00").text, "Email sent · Pushed at 08:00",
+            "the time the server recorded is not lost when no push channel reports it"
+        )
+        XCTAssertEqual(JarvisOutreachRecord.label("price_drop.alert"), "Price drop alert")
+    }
+
+    @MainActor
+    func testOneTapSavesWithoutCarryingTheOppositeNoteAndAKeptDraftSurvivesUntilConfirmed() async throws {
+        let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
+        await model.loadOutreach()
+        let rated = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
+        XCTAssertEqual(rated.rating, "up")
+        XCTAssertEqual(rated.ratingNote, "from windows")
+
+        // Switching without editing the note sends none: the old note belonged to the opposite rating.
+        let switched = await model.rateOutreachWithDraft(rated, up: false)
+        XCTAssertEqual(switched, .saved)
+        var posts = await server.requests.filter { $0.method.rawValue.uppercased() == "POST" }
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(posts.last?.body)) as? [String: Any])
+        XCTAssertEqual(object["rating"] as? String, "down")
+        XCTAssertNil(object["note"])
+        XCTAssertNil(model.outreach.value?.first { $0.id == "m1" }?.ratingNote)
+
+        // A note the owner typed is sent and the draft goes once the server confirms it.
+        model.setOutreachNote("  slow  ", for: "m2")
+        XCTAssertTrue(model.hasOutreachDraft("m2"))
+        XCTAssertEqual(model.outreachNote(for: unrated("m2")), "  slow  ")
+        let rated2 = await model.rateOutreachWithDraft(unrated("m2"), up: true)
+        XCTAssertEqual(rated2, .saved)
+        posts = await server.requests.filter { $0.method.rawValue.uppercased() == "POST" }
+        object = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(posts.last?.body)) as? [String: Any])
+        XCTAssertEqual(object["note"] as? String, "slow")
+        XCTAssertFalse(model.hasOutreachDraft("m2"))
+
+        // A failed save keeps the draft.
+        model.setOutreachNote("later", for: "m2")
+        await server.setFailRatings(true)
+        let failed = await model.rateOutreachWithDraft(unrated("m2"), up: false)
+        guard case .failed = failed else { return XCTFail("expected a failure, got \(failed)") }
+        XCTAssertEqual(model.outreachNote(for: unrated("m2")), "later")
+    }
+
+    @MainActor
+    func testAPartialSaveKeepsTheRetryAndDraftWhenTheRereadFailsAndDropsTheRetryAfterADifferentRead() async throws {
+        let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
+        await model.loadOutreach()
+        let original = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
+        model.setOutreachNote("too late", for: "m1")
+
+        await server.setLinkedFailure(true)
+        await server.setFailList(true)
+        let outcome = await model.rateOutreachWithDraft(original, up: false)
+        XCTAssertEqual(outcome, .partiallySaved)
+        let shown = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
+        XCTAssertTrue(model.hasUnconfirmedRating(shown), "the failed re-read must not hide the retry")
+        XCTAssertTrue(model.hasOutreachDraft("m1"), "the draft stays until the server confirms the rating")
+
+        await server.setFailList(false)
+        await server.rateElsewhere("m1", rating: "up", note: "windows")
+        await model.loadOutreach()
+        let later = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
+        XCTAssertFalse(model.hasUnconfirmedRating(later), "a later read that differs says the saved state changed")
+    }
+
+    func testAnIdenticalFindingThumbIsSkippedOnlyWhenTheLastSaveDidNotFail() {
+        XCTAssertTrue(JarvisProactiveLogic.isRedundantThumb(.useful, current: "useful", lastSaveFailed: false))
+        XCTAssertFalse(JarvisProactiveLogic.isRedundantThumb(.useful, current: "useful", lastSaveFailed: true))
+        XCTAssertFalse(JarvisProactiveLogic.isRedundantThumb(.wrong, current: "useful", lastSaveFailed: false))
+        XCTAssertEqual(JarvisProactiveLogic.thumb(.useful), true)
+        XCTAssertEqual(JarvisProactiveLogic.thumb(.wrong), false)
     }
 
     // MARK: Quiet diagnostics, schedule helpers and Factory defaults
@@ -1130,6 +1210,7 @@ private actor OutreachServerDouble: HTTPTransport {
     private(set) var requests: [HTTPRequest] = []
     private(set) var findingRatings: [String: String] = [:]
     private var failRatings = false
+    private var failList = false
     private var linkedFailure = false
     private var echoRating: String?
     private var holdsList = false
@@ -1144,6 +1225,7 @@ private actor OutreachServerDouble: HTTPTransport {
     }
 
     func setFailRatings(_ value: Bool) { failRatings = value }
+    func setFailList(_ value: Bool) { failList = value }
     /// The backend saves the message's own rating, then fails to mirror it onto the finding.
     func setLinkedFailure(_ value: Bool) { linkedFailure = value }
     /// Another device rated the message in the meantime.
@@ -1182,6 +1264,7 @@ private actor OutreachServerDouble: HTTPTransport {
         let path = request.url.path
         let base = "/api/proactive/outreach"
         if method == "GET", path == base {
+            if failList { return HTTPResponse(statusCode: 500, body: Data()) }
             let snapshot = rows
             if holdsList {
                 holdsList = false

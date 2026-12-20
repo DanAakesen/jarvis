@@ -1008,6 +1008,27 @@ public enum JarvisProactiveLogic {
         }
     }
 
+    /// A tap on the thumb a finding already holds changes nothing, except right after a save of that same thumb failed
+    /// without a confirmed answer: the finding may hold the thumb while the message it came from does not, and sending
+    /// the same request again repairs that mirror.
+    public static func isRedundantThumb(_ action: JarvisProactiveItemAction, current: String?, lastSaveFailed: Bool) -> Bool {
+        guard !lastSaveFailed else { return false }
+        switch action {
+        case .useful: return current == "useful"
+        case .wrong: return current == "wrong"
+        default: return false
+        }
+    }
+
+    /// `true` for a useful thumb, `false` for a not-useful one, nil for any other action.
+    public static func thumb(_ action: JarvisProactiveItemAction) -> Bool? {
+        switch action {
+        case .useful: true
+        case .wrong: false
+        default: nil
+        }
+    }
+
     /// Tomorrow 07:00 Danish time.
     public static func tomorrowAtSeven(after now: Date) -> Date {
         let calendar = JarvisInsightsDates.calendar
