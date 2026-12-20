@@ -16,6 +16,7 @@ enum JarvisChatScreenMetrics {
     static let chatBubbleVerticalInset: CGFloat = 4
     static let chatComposerPhotoSize: CGFloat = 76
     static let chatMessagePhotoSize: CGFloat = 220
+    static let chatMergePreviewMaxHeight: CGFloat = 160
     static let chatPhotoCompressionQuality: CGFloat = 0.88
 }
 
@@ -99,6 +100,7 @@ struct JarvisChatScreen: View {
     @State private var screenSharePickerToken = 0
     @State private var photoSelection: [PhotosPickerItem] = []
     @State private var composerFocused = false
+    @State private var previewedMerge: SharedChatDraftMerge?
     private let initialActivitySheet: ActivitySheetKind?
     private let notificationContextError: String?
     private let replyTarget: JarvisReplyNotificationTarget?
@@ -833,11 +835,32 @@ struct JarvisChatScreen: View {
             }
             if let shared = model.sharedDraft, let other = shared.conflict {
                 VStack(alignment: .leading) {
-                    Text(other.text.isEmpty ? "The draft was cleared on another device." : "Draft on your other device")
-                    if !other.text.isEmpty { Text(other.text).lineLimit(2).foregroundStyle(JarvisTextTone.secondary.style) }
-                    HStack {
-                        JarvisLabelledButton(title: "Keep mine", isCompact: true) { shared.choose(useLocal: true) }
-                        JarvisLabelledButton(title: "Use other draft", isCompact: true) { shared.choose(useLocal: false) }
+                    if let preview = previewedMerge, preview == shared.mergePreview {
+                        Text(copy(.sharedDraftMergeTitle))
+                        ScrollView {
+                            Text(preview.text)
+                                .foregroundStyle(JarvisTextTone.secondary.style)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: JarvisChatScreenMetrics.chatMergePreviewMaxHeight)
+                        Text(copy(.sharedDraftMergeNote)).foregroundStyle(JarvisTextTone.secondary.style)
+                        HStack {
+                            JarvisLabelledButton(title: copy(.sharedDraftMergeConfirm), isCompact: true) {
+                                shared.merge(preview)
+                                previewedMerge = nil
+                            }
+                            JarvisLabelledButton(title: copy(.sharedDraftMergeBack), isCompact: true) { previewedMerge = nil }
+                        }
+                    } else {
+                        Text(other.text.isEmpty ? "The draft was cleared on another device." : "Draft on your other device")
+                        if !other.text.isEmpty { Text(other.text).lineLimit(2).foregroundStyle(JarvisTextTone.secondary.style) }
+                        HStack {
+                            JarvisLabelledButton(title: "Keep mine", isCompact: true) { shared.choose(useLocal: true) }
+                            JarvisLabelledButton(title: "Use other draft", isCompact: true) { shared.choose(useLocal: false) }
+                        }
+                        if let merge = shared.mergePreview {
+                            JarvisLabelledButton(title: copy(.sharedDraftMergePreview), isCompact: true) { previewedMerge = merge }
+                        }
                     }
                 }
                 .font(JarvisFont.font(.bodySmall))

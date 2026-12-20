@@ -161,47 +161,129 @@ final class SharedChatDraftTests: XCTestCase {
         XCTAssertEqual(restored, state)
     }
 
-    func testAPassageAppendedOnWindowsJoinsALocallyEditedDraftInsteadOfForcingAChoice() throws {
+    func testABlankLineParagraphFromWindowsIsNeverJoinedIntoALocalEditOnItsOwn() throws {
+        // A passage Windows carried over, ordinary text typed or pasted there and a courtesy line look the same on the
+        // wire: the previous draft, a blank line and a paragraph. None of them may enter a message the owner edited.
+        for paragraph in [passage, "Also, the venue moved to Room 12 after the fire drill.", "Thanks!"] {
+            var state = try storedDraft(draftBefore, revision: 3)
+            let edited = draftBefore + " Thanks, Dan."
+            state.edit(edited)
+            // The phone was suspended with the unsaved edit, so it comes back to a newer remote draft.
+            var restored = try JSONDecoder().decode(SharedChatDraftState.self, from: JSONEncoder().encode(state))
+            restored.observe(.init(text: draftBefore + "\n\n" + paragraph, revision: 4))
+
+            XCTAssertEqual(restored.conflict?.text, draftBefore + "\n\n" + paragraph, "Both versions wait for the owner: \(paragraph)")
+            XCTAssertEqual(restored.text, edited, "The owner's message gains nothing: \(paragraph)")
+            XCTAssertEqual(restored.pending, edited)
+            XCTAssertEqual(restored.base.revision, 3, "The upload stays blocked against the revision the owner saw")
+            XCTAssertFalse(restored.awaitingClear, "Nothing is submitted")
+        }
+
+        // A save the server refuses reveals the same draft the same way.
+        var refused = SharedChatDraftState()
+        refused.observe(.init(text: draftBefore, revision: 3))
+        refused.edit(draftBefore + " Thanks.")
+        refused.observe(.init(text: draftAfter, revision: 4))
+        XCTAssertEqual(refused.text, draftBefore + " Thanks.")
+        XCTAssertEqual(refused.conflict?.text, draftAfter)
+    }
+
+    func testAChangedRecipientKeepsBothVersionsAndTheJoinIsOnlyAPreviewUntilConfirmed() throws {
+        var state = try storedDraft(draftBefore, revision: 3)
+        let forAnn = "To: Ann Lund\n\nCould you confirm the agenda before Friday?"
+        state.edit(forAnn)
+        state.observe(.init(text: draftAfter, revision: 4))
+        XCTAssertEqual(state.text, forAnn, "The message for Ann is untouched")
+        XCTAssertNotNil(state.conflict)
+
+        // Looking at the join changes nothing, and it shows exactly what would be added and where.
+        let before = state
+        let preview = try XCTUnwrap(state.mergePreview)
+        XCTAssertEqual(state, before)
+        XCTAssertEqual(preview.text, forAnn + "\n\n" + passage, "Ann's draft stays first and whole, then the added passage")
+        XCTAssertEqual(preview.revision, 4)
+
+        XCTAssertTrue(state.merge(preview))
+        XCTAssertEqual(state.text, preview.text)
+        XCTAssertEqual(state.pending, preview.text, "The joined text is the owner's next edit, uploaded against the revision that holds the passage")
+        XCTAssertEqual(state.base.revision, 4)
+        XCTAssertNil(state.conflict)
+        XCTAssertFalse(state.awaitingClear, "Joining never sends")
+        XCTAssertEqual(state.text.components(separatedBy: passage).count - 1, 1)
+    }
+
+    func testAStaleBaselineJoinsTheOtherDraftWholeAndNothingIsCutOrDuplicated() throws {
         var state = try storedDraft(draftBefore, revision: 3)
         let edited = draftBefore + " Thanks, Dan."
         state.edit(edited)
-        // The phone was suspended with the unsaved edit, so it comes back to a newer remote draft.
-        var restored = try JSONDecoder().decode(SharedChatDraftState.self, from: JSONEncoder().encode(state))
-        restored.observe(.init(text: draftAfter, revision: 4))
+        // Windows rewrote the first line, so the other draft does not continue what the phone saw.
+        let rewritten = "To: Bo Bruun\n\nCould you confirm the agenda by Thursday?\n\n" + passage
+        state.observe(.init(text: rewritten, revision: 6))
+        XCTAssertEqual(state.mergePreview?.text, edited + "\n\n" + rewritten, "Both versions stay whole, the owner's first")
 
-        XCTAssertNil(restored.conflict, "Nothing is held back for a choice that would drop one side")
-        XCTAssertEqual(restored.text, edited + "\n\n" + passage)
-        XCTAssertTrue(restored.text.hasPrefix("To: Bo Bruun"), "The recipient stays")
-        XCTAssertEqual(restored.text.components(separatedBy: passage).count - 1, 1, "The passage is in once")
-        XCTAssertEqual(restored.pending, restored.text, "The next save uploads the whole draft")
-        XCTAssertEqual(restored.base.revision, 4, "against the revision that holds the passage, so Windows is not overwritten")
-        XCTAssertFalse(restored.awaitingClear)
+        // The other device cleared the draft: there is nothing to join, only the choice.
+        var cleared = try storedDraft(draftBefore, revision: 3)
+        cleared.edit(edited)
+        cleared.observe(.init(text: "", revision: 4))
+        XCTAssertNotNil(cleared.conflict)
+        XCTAssertNil(cleared.mergePreview)
 
-        restored.acknowledgeWrite(.init(text: edited + "\n\n" + passage, revision: 5), submitted: edited + "\n\n" + passage)
-        XCTAssertNil(restored.pending)
-        XCTAssertEqual(restored.base.revision, 5)
+        // The owner already has what the other draft adds, so it is not added twice.
+        var copied = try storedDraft(draftBefore, revision: 3)
+        copied.edit(draftBefore + "\n\n" + passage + "\n\nThanks.")
+        copied.observe(.init(text: draftAfter, revision: 4))
+        XCTAssertEqual(copied.mergePreview?.text, draftBefore + "\n\n" + passage + "\n\nThanks.")
+
+        // An emptied local draft takes the other draft whole instead of only its tail.
+        var emptied = try storedDraft(draftBefore, revision: 3)
+        emptied.edit("")
+        emptied.observe(.init(text: draftAfter, revision: 4))
+        XCTAssertEqual(emptied.mergePreview?.text, draftAfter)
     }
 
-    func testAPassageThatTheRefusedPhoneSaveRevealsIsJoinedToo() {
-        var state = SharedChatDraftState()
-        state.observe(.init(text: draftBefore, revision: 3))
+    func testAConfirmationIsRefusedWhenEitherDraftChangedAfterThePreview() throws {
+        var state = try storedDraft(draftBefore, revision: 3)
         state.edit(draftBefore + " Thanks.")
-        // The save with expectedRevision 3 is answered 409 with the draft Windows made.
         state.observe(.init(text: draftAfter, revision: 4))
-        XCTAssertNil(state.conflict)
-        XCTAssertEqual(state.text, draftBefore + " Thanks.\n\n" + passage)
-        XCTAssertEqual(state.base.revision, 4)
+        let shown = try XCTUnwrap(state.mergePreview)
+
+        state.edit(draftBefore + " Thanks, Dan.")
+        let afterLocalEdit = state
+        XCTAssertFalse(state.merge(shown), "The owner kept typing: the preview no longer matches")
+        XCTAssertEqual(state, afterLocalEdit)
+
+        let reshown = try XCTUnwrap(state.mergePreview)
+        state.observe(.init(text: draftAfter + "\n\nMore.", revision: 5))
+        let afterRemoteEdit = state
+        XCTAssertFalse(state.merge(reshown), "Windows changed again: the preview is of an older draft")
+        XCTAssertEqual(state, afterRemoteEdit)
+
+        state.resolveConflict(useLocal: true)
+        XCTAssertFalse(state.merge(shown), "Once a side was chosen there is nothing left to join")
     }
 
-    func testAPassageAlreadyInTheLocalDraftIsNotAddedTwice() {
-        var state = SharedChatDraftState()
-        state.observe(.init(text: draftBefore, revision: 3))
-        let local = draftBefore + "\n\n" + passage + "\n\nThanks."
-        state.edit(local)
-        state.observe(.init(text: draftAfter, revision: 4))
-        XCTAssertEqual(state.text, local)
-        XCTAssertNil(state.conflict)
-        XCTAssertEqual(state.base.revision, 4)
+    func testAfterAJoinOrKeepingMineTheNextSendCarriesTheRevisionTheOwnerSawAndNothingWasSentByChoosing() throws {
+        for join in [true, false] {
+            var state = try storedDraft(draftBefore, revision: 3)
+            let edited = draftBefore + " Thanks, Dan."
+            state.edit(edited)
+            state.observe(.init(text: draftAfter, revision: 4))
+            if join { XCTAssertTrue(state.merge(try XCTUnwrap(state.mergePreview))) } else { state.resolveConflict(useLocal: true) }
+            XCTAssertFalse(state.awaitingClear, "Choosing sends nothing")
+            XCTAssertEqual(state.base.revision, 4)
+
+            // The send consumes the text in the box and the draft revision the owner chose against.
+            let sent = state.text
+            state.beginSubmission()
+            XCTAssertNil(state.pending)
+            state.acceptedSubmission(revision: state.base.revision)
+            XCTAssertTrue(state.awaitingClear)
+            XCTAssertEqual(state.text, "")
+            state.observe(.init(text: "", revision: 5))
+            XCTAssertEqual(state.base, .init(text: "", revision: 5), "The cleared draft is the new base: \(sent)")
+            XCTAssertFalse(state.awaitingClear)
+            XCTAssertNil(state.conflict)
+        }
     }
 
     func testAnyOtherConcurrentWindowsEditStillAsksBeforeAnythingIsLost() {
@@ -221,12 +303,13 @@ final class SharedChatDraftTests: XCTestCase {
         }
     }
 
-    func testAPassageDoesNotMergeIntoAnEmptyBaseOrAnAlreadyOpenConflictOrASendInFlight() {
+    func testAnEmptyBaseAnOpenConflictAndASendInFlightKeepAskingWhateverTheOtherDraftAdds() {
         var empty = SharedChatDraftState()
         empty.observe(.init(text: "", revision: 1))
         empty.edit("typed on phone")
         empty.observe(.init(text: passage, revision: 2))
-        XCTAssertEqual(empty.conflict?.text, passage, "A keystroke stream from an empty draft is not a block to join")
+        XCTAssertEqual(empty.conflict?.text, passage)
+        XCTAssertEqual(empty.mergePreview?.text, "typed on phone\n\n" + passage, "Nothing was saved before, so the other draft is added whole")
 
         var conflicted = SharedChatDraftState()
         conflicted.observe(.init(text: draftBefore, revision: 3))
