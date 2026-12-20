@@ -173,7 +173,7 @@ describe('a model-composed app in a voice conversation', () => {
     await voiceWindowTurn.run({ app, turnId: '101', carPlay: false }, async () => {
       const created = await callTool('create_html_view', { title: 'Layouts', html: toggle, sources: [] });
       expect(created).toMatchObject({ outcome: 'ok', visual: true, result: { artifactId, version: 1 } });
-      expect(created.result.confirmation).toMatch(/do not repeat what it shows/u);
+      expect(created.result.confirmation).toMatch(/already shows the result/u);
       const revised = await callTool('update_html_view', { artifactId, html: toggle.replace('Swap', 'Swap view') });
       expect(revised).toMatchObject({ outcome: 'ok', visual: true, result: { artifactId, version: 2 } });
     });

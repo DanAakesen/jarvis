@@ -325,13 +325,11 @@ export function wantsVisualPresentation(input: unknown): boolean {
 }
 
 /**
- * The one principle for any visual attached to a reply (a Chat block, a staged native result or a live window), whatever it shows:
- * it already shows the result, so repeating it or introducing it adds nothing. PI judges what else is worth saying (an insight, a
- * conflict, a caveat, an explanation Dan asked for, a text-only answer he asked for); nothing is cut or required by the server.
+ * What the model is told about any visual attached to a reply (a Chat block, a staged native result or a live window): it already
+ * shows the result, and words alongside it are optional. Nothing is cut or required by the server.
  */
 export const visualAnswerRule =
-  'It already shows the result, so do not repeat what it shows or show it again with another tool, and an introduction adds nothing. ' +
-  'Add words wherever they give Dan something it cannot, such as a conflict, an insight, a caveat or an explanation he asked for, and answer in text when he asked for text.';
+  'It already shows the result. Words alongside it are optional and can add whatever it cannot show.';
 
 /** Tool-result note for a visual attached automatically from a verified result (a task card or a usage summary). */
 export const visualAttachedNote = `A visual of this result is attached below your reply. ${visualAnswerRule}`;
@@ -340,29 +338,26 @@ export const visualAttachedNote = `A visual of this result is attached below you
 export const calendarVisualAttachedNote =
   'A calendar view of exactly these events is attached below your reply and Dan can act on each event there. ' +
   'Do not list, tabulate or restate the events, times or locations, and do not call show_in_chat or workspace_command for them. ' +
-  'Add words wherever they give Dan something the view cannot, such as a conflict, a free day, a busy stretch or an explanation he asked for.';
+  'Words are optional and can add what the view cannot show, such as a conflict, a free day or a busy stretch.';
 
 /**
- * Voice variant: the schedule is saved in Chat and nothing is promised on a screen, so the spoken turn still answers. A phone
- * that opened the list version of it gets one of the three phone notes below, appended after the delivery is known.
+ * Voice variant: the schedule is saved in Chat and nothing is promised on a screen. A phone that opened the list version of it
+ * gets one of the three phone notes below, appended after the delivery is known.
  */
 export const calendarVoiceVisualNote =
-  'A calendar view of exactly these events is saved in Chat for Dan. Do not read out every event, time or location. ' +
-  'Answer what Dan asked by voice, with what stands out such as a conflict, a free day or a busy stretch.';
+  'A calendar view of exactly these events is saved in Chat for Dan; it is not on a screen in this voice turn.';
 
 /** Appended once the iPhone that asked confirmed the list version of the schedule (a phone cannot draw the schedule itself). */
 export const calendarPhoneShownNote =
-  'The same events are open as a list on Dan\'s iPhone now. Do not send them to the screen again.';
+  'The same events are open as a list on Dan\'s iPhone now.';
 
 /** Appended when the iPhone app definitely declined the view, so the answer carries what the screen would have shown. */
 export const calendarPhoneRefusedNote =
-  'Dan\'s iPhone declined to show the view, so it is not on his screen; it is still saved in Chat. Do not send it again. ' +
-  'Tell him in a few words and give him the events that matter for his question by voice.';
+  'Dan\'s iPhone declined to show the view, so it is not on his screen; it is still saved in Chat.';
 
 /** Appended when it is not known whether the view reached the iPhone, so it is neither retried nor claimed. */
 export const calendarPhoneUncertainNote =
-  'It is not known whether the list reached Dan\'s iPhone; it is saved in Chat. Do not send it again and do not say it is on his screen. ' +
-  'Answer his question by voice and say it is saved in Chat.';
+  'It is not known whether the list reached Dan\'s iPhone; it is saved in Chat.';
 
 /** Plain words for why a schedule is partial. The wire carries only `complete` and this reason, never a second flag. */
 export function scheduleGapReason(gaps: { readonly unreadable?: boolean; readonly cutOff?: boolean; readonly omitted?: number }): string {
@@ -383,7 +378,7 @@ export function calendarPartialVisualNote(reason: string, hasUnlistedEvents: boo
     'Never say a day, slot or the week is free or clear because of this view. Do not list, tabulate or restate the events it shows, ' +
     'and do not call show_in_chat or workspace_command for them. ' +
     (hasUnlistedEvents ? 'The events in notInView are not in the view and cannot be opened from it, so name them in text. ' : '') +
-    'Tell Dan that the view is partial and why.';
+    'Say in one short sentence that the view is partial and why.';
 }
 
 /** Tool-result note when a view was asked for but nothing in the read could be attached to it. */
