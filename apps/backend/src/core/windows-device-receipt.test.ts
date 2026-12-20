@@ -431,6 +431,57 @@ describe('carrying a stopped passage into the shared Chat draft because the owne
     expect(revoking.sent).toHaveLength(started + 1);
   });
 
+  it('refuses an answer that is still on its way when the share ends, keeps none of the passage, and lets neither a replay nor a later share bring it back', async () => {
+    /** Whether any string the channel keeps, in its maps, sets and fields however nested, contains the text. */
+    const holds = (state: unknown, text: string, seen = new Set<unknown>()): boolean => {
+      if (typeof state === 'string') return state.includes(text);
+      if (!state || typeof state !== 'object' || seen.has(state)) return false;
+      seen.add(state);
+      const parts = state instanceof Map ? [...state.keys(), ...state.values()] : state instanceof Set || Array.isArray(state) ? [...state] : Object.values(state);
+      return parts.some(part => holds(part, text, seen));
+    };
+    expect(holds({ stops: new Map([['k', [{ text: `before ${passage} after` }]]]) }, passage)).toBe(true);
+
+    const w = await world();
+    const pending = w.handOff();
+    // The answer has left the app: the request is sent but the server has not handled it when the owner ends the share.
+    const onItsWay = w.answer(frameId, passageReceipt);
+    w.channel.revokeGrant(G1);
+    expect((await onItsWay).statusCode).toBe(409);
+    expect(await pending).toEqual({ status: 'unavailable', offerReshare: true });
+    w.untouched();
+    expect(holds(w.channel, passage)).toBe(false);
+    expect(JSON.stringify([w.sent, w.other])).not.toContain(passage);
+    // A copy of it, or a later request for the same passage, finds nothing to revive, even once the app shares the tab again.
+    expect((await w.answer(frameId, passageReceipt)).statusCode).toBe(409);
+    w.channel.recordSnapshot(owner, session, M1.tabId, G2, { supportsContinuousScroll: true, snapshotId: 'snap-M1', url: device.local.D.url });
+    const sent = w.sent.length;
+    expect(await w.handOff()).toEqual({ status: 'unavailable', offerReshare: true });
+    expect(w.sent).toHaveLength(sent);
+    w.untouched();
+    expect(holds(w.channel, passage)).toBe(false);
+  });
+
+  it('does not write on the retry that follows a change typed elsewhere when the share ends in between, and keeps that change', async () => {
+    const w = await world();
+    const typed = `${draftBefore} Thanks!`;
+    let checks = 0;
+    const pending = w.handOff({
+      deliver: (text, permitted) => appendToChatDraft(w.store, owner, text, () => {
+        checks += 1;
+        // Typed on the phone after the draft was read, so the first write conflicts; then the share ends before the retry.
+        if (checks === 1) w.drafts.draft = { text: typed, revision: 4 };
+        else w.channel.revokeGrant(G1);
+        return permitted();
+      }),
+    });
+    await w.answer(frameId, passageReceipt);
+    expect(await pending).toEqual({ status: 'unavailable', offerReshare: true });
+    expect(checks).toBe(2);
+    expect(w.drafts.draft).toEqual({ text: typed, revision: 4 });
+    expect(w.drafts.writes).toBe(0);
+  });
+
   it('takes the answer only from the session, tab and owner the request went to, and from nothing after its time', async () => {
     const w = await world();
     const pending = w.handOff();
@@ -738,6 +789,26 @@ describe('carrying a stopped passage into the shared Chat draft because the owne
       expect(await handOffStopped(nothing)).toEqual({ status: 'unavailable', offerReshare: true });
       expect(await handOffStopped(nothing, { conversationText: () => 'Agenda item 120: approve the Q3 budget.' })).toEqual({ status: 'unavailable', offerReshare: true });
       nothing.untouched();
+    });
+
+    it('does not let a later share, or the server forgetting the old grant, bring a stop of an ended share back', async () => {
+      const w = await world();
+      await (await scrollAndStop(w, receiptFor)).pending;
+      w.channel.revokeGrant(G1);
+      // The server remembers a bounded number of ended grants; the stop must stay ended after that memory has moved on.
+      for (let count = 0; count < 300; count += 1) w.channel.revokeGrant(randomUUID());
+      w.channel.recordSnapshot(owner, session, M1.tabId, G2, { supportsContinuousScroll: true, snapshotId: 'snap-M1', url: device.local.D.url });
+      expect(w.channel.latestStoppedPassage(owner, session, M1.tabId, G2)).toBeUndefined();
+      expect(w.channel.isRevoked(G1)).toBe(true);
+      const asked = w.sent.length;
+      expect(await handOffStopped(w)).toEqual({ status: 'unavailable', offerReshare: true });
+      expect(w.sent).toHaveLength(asked);
+      w.untouched();
+      // The stop's own receipt, replayed, restores nothing either.
+      expect((await w.answer(stop, w.bodyOf(receiptFor(motion)))).statusCode).toBe(409);
+      expect(await handOffStopped(w)).toEqual({ status: 'unavailable', offerReshare: true });
+      expect(w.sent).toHaveLength(asked);
+      w.untouched();
     });
 
     it('has nothing to carry for a stop it was not told about, another owner\'s stop, or a stop it has since forgotten', async () => {

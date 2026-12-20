@@ -168,9 +168,10 @@ export class WindowsBrowserChannel {
   /**
    * By stop id, oldest first. A record outlives the share, the page and the session it was made in on purpose: it holds no
    * address and no text, only what the receipt named, and the fallbacks after a revocation or a reload need exactly that.
-   * Whether the old share or session may still be read is decided per request, never by keeping or dropping the record.
+   * Whether the old share or session may still be read is decided per request, never by keeping or dropping the record. A record
+   * remembers that its share ended, so the stop stays ended after `revoked` has forgotten the grant.
    */
-  private readonly stoppedPassages = new Map<string, StoppedPassage & { readonly owner: string }>();
+  private readonly stoppedPassages = new Map<string, StoppedPassage & { readonly owner: string; ended: boolean }>();
   private readonly endedScrollOps = new Set<string>();
   private readonly now: () => number;
   private readonly continuousScrollMaxMs: number;
@@ -365,7 +366,7 @@ export class WindowsBrowserChannel {
     if (!motionId) return;
     const reference = readWindowsStoppedPassage(claimed, { sessionId: session, stopId, tabId, motionId });
     if (!reference) return;
-    this.stoppedPassages.set(stopId, { owner, stopId, grant, reference });
+    this.stoppedPassages.set(stopId, { owner, stopId, grant, reference, ended: false });
     while (this.stoppedPassages.size > maxStoppedPassages) this.stoppedPassages.delete(this.stoppedPassages.keys().next().value!);
   }
 
@@ -552,6 +553,7 @@ export class WindowsBrowserChannel {
     this.revoked.delete(grant);
     this.revoked.add(grant);
     while (this.revoked.size > maxRevokedGrants) this.revoked.delete(this.revoked.values().next().value!);
+    for (const record of this.stoppedPassages.values()) if (record.grant === grant) record.ended = true;
     for (const [key, entry] of this.scrollStates) {
       if (entry.grant === grant) this.scrollStates.delete(key);
     }
@@ -565,7 +567,9 @@ export class WindowsBrowserChannel {
   }
 
   isRevoked(grant: string): boolean {
-    return this.revoked.has(grant);
+    if (this.revoked.has(grant)) return true;
+    for (const record of this.stoppedPassages.values()) if (record.grant === grant && record.ended) return true;
+    return false;
   }
 
   hasPendingForSession(session: string): boolean {
@@ -600,7 +604,7 @@ export class WindowsBrowserChannel {
   async request(owner: string, session: string, request: WindowsBrowserRequest, signal: AbortSignal, grant?: string): Promise<unknown> {
     assertWindowsActionsAllowed(owner);
     signal.throwIfAborted();
-    if (grant && this.revoked.has(grant)) {
+    if (grant && this.isRevoked(grant)) {
       throw new ToolRefusal('Sharing ended for this tab. Ask Dan to share the tab again.');
     }
     const connection = this.connections.get(session);
