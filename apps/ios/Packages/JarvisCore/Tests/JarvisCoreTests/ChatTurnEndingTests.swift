@@ -376,35 +376,46 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertFalse(rejected.pendingSubmissionRecovery)
     }
 
-    func testRunningTurnRefusalJoinsOnlyPlainTextAndNeverLooksLikeAnUnconfirmedSend() {
+    func testBusyConversationRefusalShowsTheRunningTurnButOnlyAnExplicitFollowUpSteersIt() {
         var coordinator = ChatTurnObservationCoordinator()
         let token = coordinator.beginSubmission(sessionID: "12")
         coordinator.markSubmissionDispatched(sessionID: "12", token: token)
         let refusal = JarvisClientError.httpStatus(409)
-        // A 409 before acceptance is definite: nothing was saved or started, so joining the running turn cannot duplicate.
+        // A 409 before acceptance is definite: nothing was saved or started, so queueing the text cannot duplicate it.
         XCTAssertEqual(
             coordinator.recordSubmissionFailure(error: refusal, taskCancelled: false, token: token),
             .failedBeforeAcceptance
         )
         XCTAssertFalse(coordinator.pendingSubmissionRecovery)
 
-        func joins(_ error: any Error, session: String? = "12", attachments: Bool = false, frame: Bool = false) -> Bool {
-            ChatSteeringContinuationPolicy.shouldJoinRunningTurn(
-                after: error, refusedSessionID: session, hasAttachments: attachments, hasVisualFrame: frame
+        func attaches(_ error: any Error, session: String? = "12") -> Bool {
+            ChatSteeringContinuationPolicy.shouldAttachRunningTurn(after: error, refusedSessionID: session)
+        }
+        XCTAssertTrue(attaches(refusal))
+        // Without the refusing session a lookup could pick any conversation's turn.
+        XCTAssertFalse(attaches(refusal, session: nil))
+        XCTAssertFalse(attaches(JarvisClientError.httpStatus(400)))
+        XCTAssertFalse(attaches(JarvisClientError.networkFailure))
+        XCTAssertFalse(attaches(CancellationError()))
+
+        // An unrelated new request that met a busy conversation is never posted as a correction of the running turn,
+        // even though that turn is the one attached on screen.
+        func posts(_ intent: ChatSteeringContinuationPolicy.FollowUpIntent, visible: String?, active: String?) -> Bool {
+            ChatSteeringContinuationPolicy.shouldPostSteer(
+                intent: intent, visibleTurnMessageID: visible, activeTurnMessageID: active
             )
         }
-        XCTAssertTrue(joins(refusal))
-        // Without the refusing session a lookup could pick any conversation's turn.
-        XCTAssertFalse(joins(refusal, session: nil))
-        // Steering carries text only, so attachments and live frames keep the restore-and-retry path.
-        XCTAssertFalse(joins(refusal, attachments: true))
-        XCTAssertFalse(joins(refusal, frame: true))
-        XCTAssertFalse(joins(JarvisClientError.httpStatus(400)))
-        XCTAssertFalse(joins(JarvisClientError.networkFailure))
-        XCTAssertFalse(joins(CancellationError()))
+        XCTAssertFalse(posts(.newTurnAfterRunningTurn, visible: "windows-turn", active: "windows-turn"))
+        XCTAssertFalse(posts(.newTurnAfterRunningTurn, visible: nil, active: "windows-turn"))
+        // Explicit steering typed while the owner saw the turn still steers that exact turn.
+        XCTAssertTrue(posts(.steerRunningTurn, visible: "windows-turn", active: "windows-turn"))
+        // A turn that replaced the visible one during an await, or one never shown, takes no steering.
+        XCTAssertFalse(posts(.steerRunningTurn, visible: "windows-turn", active: "later-turn"))
+        XCTAssertFalse(posts(.steerRunningTurn, visible: "windows-turn", active: nil))
+        XCTAssertFalse(posts(.steerRunningTurn, visible: nil, active: "windows-turn"))
     }
 
-    func testRefusedTextSteersOnlyIntoThePinnedSessionAndNeverAfterAnAccountOrSessionChange() {
+    func testRefusedNewRequestQueuesOnlyWhenSafeAndOtherwiseStaysRecoverable() {
         let windowsTurn = ActiveChatTurn(sessionId: "12", messageId: "windows-turn")
         let otherSessionTurn = ActiveChatTurn(sessionId: "99", messageId: "other-turn")
 
@@ -430,24 +441,31 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         guard case .discoverActive = coordinator.beginActiveTurnLookup() else { return XCTFail("expected a lookup") }
         XCTAssertNotNil(coordinator.beginReattach(turn: windowsTurn))
 
-        func canSteer(
-            current: String? = "12", turn: ActiveChatTurn? = windowsTurn, valid: Bool = true, refused: String? = "12"
-        ) -> Bool {
-            ChatSteeringContinuationPolicy.canSteerIntoRunningTurn(
-                refusedSessionID: refused, currentSessionID: current, activeTurn: turn, isSessionValid: valid
+        func outcome(
+            current: String? = "12", turn: ActiveChatTurn? = windowsTurn, valid: Bool = true, refused: String? = "12",
+            attachments: Bool = false, frame: Bool = false, alreadyQueued: Bool = false
+        ) -> ChatSteeringContinuationPolicy.RefusedTurnOutcome {
+            ChatSteeringContinuationPolicy.refusedTurnOutcome(
+                refusedSessionID: refused, currentSessionID: current, runningTurn: turn, isSessionValid: valid,
+                hasAttachments: attachments, hasVisualFrame: frame, alreadyQueuedAfterRefusal: alreadyQueued
             )
         }
         XCTAssertEqual(coordinator.activeTurn, windowsTurn)
-        XCTAssertTrue(canSteer(turn: coordinator.activeTurn))
+        XCTAssertEqual(outcome(turn: coordinator.activeTurn), .queueAsNextTurn)
         // The conversation moved to another session while the lookup was awaiting the network.
-        XCTAssertFalse(canSteer(current: "99"))
-        XCTAssertFalse(canSteer(current: nil))
-        // A turn of another session, or this model's own unacknowledged send (no active turn yet), never takes the text.
-        XCTAssertFalse(canSteer(turn: otherSessionTurn))
-        XCTAssertFalse(canSteer(turn: nil))
-        // Account change or sign-out invalidates the model before the text is restored or steered.
-        XCTAssertFalse(canSteer(valid: false))
-        XCTAssertFalse(canSteer(refused: nil))
+        XCTAssertEqual(outcome(current: "99"), .keepRecoverable)
+        XCTAssertEqual(outcome(current: nil), .keepRecoverable)
+        // A turn of another session, or none at all, is never the one this request waits behind.
+        XCTAssertEqual(outcome(turn: otherSessionTurn), .keepRecoverable)
+        XCTAssertEqual(outcome(turn: nil), .keepRecoverable)
+        // Account change or sign-out invalidates the model before the text is restored or queued.
+        XCTAssertEqual(outcome(valid: false), .keepRecoverable)
+        XCTAssertEqual(outcome(refused: nil), .keepRecoverable)
+        // The next-turn path carries text only, so attachments and live frames stay with the owner.
+        XCTAssertEqual(outcome(attachments: true), .keepRecoverable)
+        XCTAssertEqual(outcome(frame: true), .keepRecoverable)
+        // One automatic queue per request: a second collision is not retried behind yet another turn.
+        XCTAssertEqual(outcome(alreadyQueued: true), .keepRecoverable)
 
         // If the app suspends during the lookup, the refused submission is still owned and can hand its retry over.
         XCTAssertTrue(ledger.publishUndispatchedRetry("refused text", submissionID: submissionID, epoch: 1))

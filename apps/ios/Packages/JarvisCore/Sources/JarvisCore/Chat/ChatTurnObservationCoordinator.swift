@@ -863,35 +863,62 @@ public enum ChatSteeringContinuationPolicy {
     }
 
     /// `POST /turns` answers 409 before accepting anything while the conversation is still answering, including a
-    /// turn another device (for example Windows) started. The owner's text may then join that turn instead of
-    /// failing, but only text can: steering carries no attachments or live frames. The refusal must name the session
-    /// it came from, so a lookup can never pick a turn of another conversation. The caller still confirms that an
-    /// active turn exists for that session, because 409 also covers a repeated visual frame.
-    public static func shouldJoinRunningTurn(
-        after error: any Error,
-        refusedSessionID: String?,
-        hasAttachments: Bool,
-        hasVisualFrame: Bool
-    ) -> Bool {
-        guard refusedSessionID != nil, !hasAttachments, !hasVisualFrame,
+    /// turn another device (for example Windows) started. The refusal must name the session it came from, so the
+    /// lookup that shows the running turn can never pick a turn of another conversation. The caller still confirms
+    /// that an active turn exists for that session, because 409 also covers a repeated visual frame.
+    public static func shouldAttachRunningTurn(after error: any Error, refusedSessionID: String?) -> Bool {
+        guard refusedSessionID != nil,
               let clientError = error as? JarvisClientError,
               case .httpStatus(409) = clientError else { return false }
         return true
     }
 
-    /// Checked synchronously right before the refused text is steered. The lookup awaits the network, so the
-    /// account may have changed or the conversation may now follow another session; the text only ever joins a
-    /// turn of the session that refused it, and only while that account session is still current.
-    public static func canSteerIntoRunningTurn(
+    /// What happens to a new request the server refused because the conversation was busy.
+    public enum RefusedTurnOutcome: Equatable, Sendable {
+        /// Send it as its own turn once the running one ends. It is never a correction of that turn.
+        case queueAsNextTurn
+        /// Restore it to the composer and Retry. Nothing is sent without the owner.
+        case keepRecoverable
+    }
+
+    /// Decided synchronously after the active-turn lookup, which awaits the network: the account may have changed
+    /// or the conversation may follow another session by now. Whatever the running turn is about, the refused text
+    /// was typed as a new request, so it is only ever queued behind that turn, never steered into it. Only plain
+    /// text queues, because the next-turn path carries no attachments or live frame. A request that was already
+    /// queued once and met another running turn stays with the owner instead of queueing again.
+    public static func refusedTurnOutcome(
         refusedSessionID: String?,
         currentSessionID: String?,
-        activeTurn: ActiveChatTurn?,
-        isSessionValid: Bool
-    ) -> Bool {
+        runningTurn: ActiveChatTurn?,
+        isSessionValid: Bool,
+        hasAttachments: Bool,
+        hasVisualFrame: Bool,
+        alreadyQueuedAfterRefusal: Bool
+    ) -> RefusedTurnOutcome {
         guard isSessionValid, let refusedSessionID,
               currentSessionID == refusedSessionID,
-              activeTurn?.sessionId == refusedSessionID else { return false }
-        return true
+              runningTurn?.sessionId == refusedSessionID,
+              !hasAttachments, !hasVisualFrame,
+              !alreadyQueuedAfterRefusal else { return .keepRecoverable }
+        return .queueAsNextTurn
+    }
+
+    /// Why text joins the composer's follow-up path while a turn runs.
+    public enum FollowUpIntent: Equatable, Sendable {
+        /// The owner typed it while the running turn was on screen: it joins that turn as a correction.
+        case steerRunningTurn
+        /// A new request that only waits for the running turn to end and then starts its own turn.
+        case newTurnAfterRunningTurn
+    }
+
+    /// Only an explicit follow-up posts to the steering endpoint, and only into the turn the owner was looking at.
+    public static func shouldPostSteer(
+        intent: FollowUpIntent,
+        visibleTurnMessageID: String?,
+        activeTurnMessageID: String?
+    ) -> Bool {
+        guard intent == .steerRunningTurn, let visibleTurnMessageID else { return false }
+        return activeTurnMessageID == visibleTurnMessageID
     }
 
     public static func shouldRestartAsNextTurn(

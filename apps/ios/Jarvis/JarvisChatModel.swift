@@ -283,6 +283,8 @@ final class JarvisChatModel: ObservableObject {
     private var inFlightUndispatchedSubmission: PendingDispatchedSubmission?
     private var activePreAckSubmissionID: UUID?
     private var sendTask: Task<Void, Never>?
+    /// True while a new request that was refused once is being sent again behind the running turn.
+    private var isQueuedAfterRefusal = false
     private var resumeTask: Task<Void, Never>?
     private var sendHandoffLease: JarvisBackgroundTaskLease?
     private var sendHandoffLeaseID: UUID?
@@ -1160,7 +1162,9 @@ final class JarvisChatModel: ObservableObject {
     }
 
     /// The composer stays active while Jarvis answers: a follow-up joins the running turn instead of waiting for it.
-    private func steer() {
+    /// A new request the server refused because the conversation was busy uses `.newTurnAfterRunningTurn`: it never
+    /// posts to the steering endpoint and starts its own turn after the running one, so it is never a correction.
+    private func steer(intent: ChatSteeringContinuationPolicy.FollowUpIntent = .steerRunningTurn) {
         guard isSessionValid else { return }
         guard let client else {
             actionError = JarvisChatLocalization.string(.followUpUnavailable, language: appLanguage)
@@ -1175,6 +1179,7 @@ final class JarvisChatModel: ObservableObject {
         let originalTurn = sendTask
         let accepted = acceptedTurnID
         let knownRoot = activeMessageID
+        let pinnedSessionID = sessionID
         let enqueued = steeringQueue.enqueue { [weak self] previous in
             guard let self else { return }
             var transferred = false
@@ -1199,7 +1204,9 @@ final class JarvisChatModel: ObservableObject {
                     self.removeMessages(ids: [followUpID])
                     return
                 }
-                guard let rootID, let expectedSessionID = self.sessionID else { throw JarvisChatClientError.streamEnded }
+                guard let rootID, let currentSessionID = self.sessionID else { throw JarvisChatClientError.streamEnded }
+                // A queued new request stays pinned to the session that refused it, even if another turn was adopted.
+                let expectedSessionID = intent == .steerRunningTurn ? currentSessionID : (pinnedSessionID ?? currentSessionID)
                 let revision = await self.sharedDraft?.revision(for: submission)
                 guard ChatSteeringContinuationPolicy.canContinue(
                     taskCancelled: Task.isCancelled,
@@ -1208,13 +1215,16 @@ final class JarvisChatModel: ObservableObject {
                     self.removeMessages(ids: [followUpID])
                     return
                 }
-                if self.activeMessageID == rootID,
-                   let saved = try await client.steerTurn(
-                       sessionId: expectedSessionID,
-                       text: text,
-                       turnId: rootID,
-                       draftRevision: revision
-                   ) {
+                if ChatSteeringContinuationPolicy.shouldPostSteer(
+                    intent: intent,
+                    visibleTurnMessageID: rootID,
+                    activeTurnMessageID: self.activeMessageID
+                ), let saved = try await client.steerTurn(
+                    sessionId: expectedSessionID,
+                    text: text,
+                    turnId: rootID,
+                    draftRevision: revision
+                ) {
                     guard ChatSteeringContinuationPolicy.canContinue(
                         taskCancelled: Task.isCancelled,
                         isSessionValid: self.isSessionValid
@@ -1249,8 +1259,12 @@ final class JarvisChatModel: ObservableObject {
                 ) {
                     self.removeMessages(ids: [followUpID])
                     transferred = true
+                    // A refused new request gets one automatic place in line; meeting another running turn leaves it
+                    // with the owner instead of queueing again.
+                    self.isQueuedAfterRefusal = intent == .newTurnAfterRunningTurn
                     self.startTurn(text: text, attachments: [], visualFrame: nil, draftRevision: nil, submission: submission)
                     await self.sendTask?.value
+                    self.isQueuedAfterRefusal = false
                     return
                 }
                 self.actionError = JarvisChatLocalization.string(.followUpUnavailable, language: self.appLanguage)
@@ -2210,7 +2224,8 @@ final class JarvisChatModel: ObservableObject {
                 failureMessage: failureMessage
             )
             // The submission stays registered while this awaits the network, so the composer cannot send and a
-            // recreated model keeps waiting instead of recovering the same refusal a second time.
+            // recreated model keeps waiting instead of recovering the same refusal a second time. The running turn
+            // is shown, but the text is only ever queued behind it as its own turn or kept for the owner.
             let runningTurnAttached = await attachRunningTurnAfterRefusal(error, undispatched: undispatched)
             guard isSessionValid else {
                 _ = turnRecovery?.finishPreAckSubmission(id: submissionRegistrationID, epoch: sessionEpoch)
@@ -2229,9 +2244,18 @@ final class JarvisChatModel: ObservableObject {
             let ownsFailure = turnRecovery?.finishPreAckSubmission(id: submissionRegistrationID, epoch: sessionEpoch) ?? true
             guard ownsFailure else { return }
             // Restoring is only allowed while the composer is untouched, so a newer draft is never consumed or replaced.
-            if runningTurnAttached, restoreDraftIfUntouched(undispatched) != nil {
+            let outcome = ChatSteeringContinuationPolicy.refusedTurnOutcome(
+                refusedSessionID: undispatched.sessionID,
+                currentSessionID: sessionID,
+                runningTurn: runningTurnAttached ? lifecycle.activeTurn : nil,
+                isSessionValid: isSessionValid,
+                hasAttachments: !undispatched.attachments.isEmpty,
+                hasVisualFrame: undispatched.visualFrame != nil,
+                alreadyQueuedAfterRefusal: isQueuedAfterRefusal
+            )
+            if outcome == .queueAsNextTurn, restoreDraftIfUntouched(undispatched) != nil {
                 actionError = nil
-                steer()
+                steer(intent: .newTurnAfterRunningTurn)
                 return
             }
             var failed = retry
@@ -2283,22 +2307,14 @@ final class JarvisChatModel: ObservableObject {
     }
 
     /// A 409 on a new turn means this conversation is still answering something another device (Windows) started.
-    /// Shows that turn so the owner's words can join it, as a follow-up typed here would, instead of a generic failure.
-    /// True only when the running turn belongs to the session that refused the send; the caller then restores the
-    /// untouched draft and steers it, after rechecking the account session because this awaits the network.
+    /// Shows that turn, pinned to the session that refused the send, so the owner sees what is blocking the request.
+    /// Showing it decides nothing about the owner's text: the caller chooses between queueing it as its own next turn
+    /// and keeping it recoverable, after rechecking the account session because this awaits the network.
     private func attachRunningTurnAfterRefusal(_ error: any Error, undispatched: PendingDispatchedSubmission) async -> Bool {
-        guard ChatSteeringContinuationPolicy.shouldJoinRunningTurn(
-            after: error,
-            refusedSessionID: undispatched.sessionID,
-            hasAttachments: !undispatched.attachments.isEmpty,
-            hasVisualFrame: undispatched.visualFrame != nil
-        ), await reattachActiveTurnIfNeeded(preferredSessionID: undispatched.sessionID) == .attached else { return false }
-        return ChatSteeringContinuationPolicy.canSteerIntoRunningTurn(
-            refusedSessionID: undispatched.sessionID,
-            currentSessionID: sessionID,
-            activeTurn: lifecycle.activeTurn,
-            isSessionValid: isSessionValid
-        )
+        guard ChatSteeringContinuationPolicy.shouldAttachRunningTurn(after: error, refusedSessionID: undispatched.sessionID) else {
+            return false
+        }
+        return await reattachActiveTurnIfNeeded(preferredSessionID: undispatched.sessionID) == .attached
     }
 
     /// Reconciles an ambiguous transport drop after `POST /turns` was dispatched by checking active turns and paged
@@ -2494,6 +2510,8 @@ final class JarvisChatModel: ObservableObject {
             case .none:
                 return .noActiveTurn
             case .remembered(let remembered):
+                // A remembered turn of another conversation must not move this one when the caller names a session.
+                if let preferredSessionID, remembered.sessionId != preferredSessionID { return .noActiveTurn }
                 // The server replays this exact reply even if it finished while the app was away.
                 turn = remembered
             case .discoverActive(let excluded):
