@@ -261,7 +261,7 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         configuration.mediaTypesRequiringUserActionForPlayback = .all
         // The layout script runs in its own world: the page can neither read it nor send heights of its own.
         let world = WKContentWorld.world(name: GeneratedHTMLMetrics.layoutWorldName)
-        configuration.userContentController.addScriptMessageHandler(
+        configuration.userContentController.add(
             layoutHandler, contentWorld: world, name: GeneratedHTMLAppDocument.layoutMessageName
         )
         configuration.userContentController.addUserScript(WKUserScript(
