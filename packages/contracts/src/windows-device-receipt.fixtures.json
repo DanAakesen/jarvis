@@ -4,6 +4,10 @@
   "device": {
     "workspaceSessionId": "b2a0330f-aa26-4da0-a0dd-489ab7314e80",
     "staleWorkspaceSessionId": "610f9d2a-658e-40ea-a236-d4f947833793",
+    "grants": {
+      "G1": "f6729f72-4746-4b96-b891-ed413ab5ad1d",
+      "G2": "73ab5fbf-d13c-4358-9104-a219fadad159"
+    },
     "motions": {
       "M1": {
         "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
@@ -325,6 +329,53 @@
   "handoff": {
     "about": "The owner asks to carry the stopped passage into the conversation or draft that is open and authorized. A stop copies nothing. The Windows app checks the share before it reads, reads once, checks the share again, and only then delivers, once or not at all. A share that ends after delivery does not take back what was handed over. Once a share has ended, the old share is never read again: a revoked share gives no text, however the request arrived.",
     "reference": "document",
+    "frame": {
+      "about": "How the server asks. One `windows-browser` event with kind `passage` goes to the Windows session that made the stop, only for an explicit request and only while grant G1 (the share the stop was made under) is not revoked. One receipt on `POST /now/windows/browser/:id/receipt` answers it. G2, a later share of the same tab, is not G1. The frame carries no address, no text and no document source.",
+      "now": 1735689601000,
+      "request": {
+        "id": "76457c10-aede-4be6-8503-03a1632b9aaa",
+        "kind": "passage",
+        "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+        "expiresAt": 1735689611000,
+        "grant": "f6729f72-4746-4b96-b891-ed413ab5ad1d",
+        "reference": {
+          "sessionId": "b2a0330f-aa26-4da0-a0dd-489ab7314e80",
+          "stopId": "805ea2c7-7aa9-46a5-b126-0e07fc1dd7f0",
+          "motionId": "9d63f0c4-e8f0-4124-a1da-4a330077175c",
+          "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+          "load": "1735689600000.5",
+          "anchor": { "id": "P120" },
+          "digest": "ad77693d3a67e61ea517ed9ff829e76b"
+        }
+      },
+      "receipt": {
+        "sessionId": "b2a0330f-aa26-4da0-a0dd-489ab7314e80",
+        "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+        "success": true,
+        "result": { "status": "resolved", "text": "Agenda item 120: approve the Q2 budget." }
+      },
+      "windowsAnswersUnavailableWhen": [
+        "the frame grant is not the grant of the stop record",
+        "the share is no longer live, before or after the read",
+        "the session is not the one that made the stop",
+        "the stop is unknown or the tab was reloaded (another load)",
+        "the anchor is gone or the digest of the live text is another",
+        "the stop was never recorded by an older app"
+      ],
+      "invalid": [
+        { "name": "another_tab_in_the_reference", "set": { "reference": { "tabId": "web-2448bbbd-b115-446e-b2f9-f67914a7a588" } } },
+        { "name": "a_document_source_on_the_wire", "set": { "reference": { "source": { "documentId": "doc-q2-planning", "revision": "R1" } } } },
+        { "name": "the_page_address_on_the_wire", "set": { "reference": { "url": "https://minutes.example.test/q2-planning" } } },
+        { "name": "the_text_on_the_wire", "set": { "text": "Agenda item 120: approve the Q2 budget." } },
+        { "name": "no_grant", "remove": ["grant"] },
+        { "name": "another_kind", "set": { "kind": "inspect" } }
+      ],
+      "invalidReceipts": [
+        { "name": "a_reason_for_unavailable", "set": { "result": { "status": "unavailable", "reason": "revoked" } } },
+        { "name": "a_failure", "set": { "success": false } },
+        { "name": "text_over_the_limit", "textLength": 4001 }
+      ]
+    },
     "cases": [
       {
         "name": "authorized_throughout",

@@ -2199,6 +2199,21 @@ export interface WindowsPassageReference {
   source?: WindowsDocumentSource;
 }
 export type WindowsPassageResolution = { status: 'resolved'; text: string } | { status: 'unavailable' };
+/** The owner's request to carry a stopped passage out of Windows: a `windows-browser` frame answered by one receipt. */
+export interface WindowsPassageRequest {
+  id: string;
+  kind: 'passage';
+  tabId: string;
+  expiresAt: number;
+  grant: string;
+  reference: Omit<WindowsPassageReference, 'source'>;
+}
+export interface WindowsPassageReceipt {
+  sessionId: string;
+  tabId: string;
+  success: true;
+  result: WindowsPassageResolution;
+}
 export type WindowsSourcePassage = {
   status: 'resolved';
   source: WindowsDocumentSource;
@@ -2211,6 +2226,8 @@ export declare const windowsScrollStartReceiptSchema: ZodType<WindowsScrollStart
 export declare const windowsScrollStopReceiptSchema: ZodType<WindowsScrollStopReceipt>;
 export declare const windowsPassageReferenceSchema: ZodType<WindowsPassageReference>;
 export declare const windowsPassageResolutionSchema: ZodType<WindowsPassageResolution>;
+export declare const windowsPassageRequestSchema: ZodType<WindowsPassageRequest>;
+export declare const windowsPassageReceiptSchema: ZodType<WindowsPassageReceipt>;
 export declare const windowsSourcePassageSchema: ZodType<WindowsSourcePassage>;
 export declare function readWindowsStoppedPassage(
   value: unknown,

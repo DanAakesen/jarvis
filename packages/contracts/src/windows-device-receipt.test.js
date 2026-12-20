@@ -122,6 +122,37 @@ test('a handoff delivers once or not at all, a revoked share gives no text, and 
   assert.deepEqual(afterRevocation.source.cases.filter(({ accepted }) => accepted).map(({ name }) => name), ['same_document_revision_and_anchor']);
 });
 
+test('the request frame names the stop, the share it was made under and the tab, and carries no address, text or source', () => {
+  const { frame } = handoff;
+  const { request, receipt } = frame;
+  const withChange = ({ set = {}, remove = [] }, base) => {
+    const { reference, ...rest } = set;
+    const merged = { ...base, ...rest, ...(reference ? { reference: { ...base.reference, ...reference } } : {}) };
+    for (const key of remove) delete merged[key];
+    return merged;
+  };
+  assert.deepEqual(contracts.windowsPassageRequestSchema.parse(request), request);
+  // The reference is the one the server read from the stop receipt, without the document source, which stays on the server.
+  const { source: documentSource, ...withoutSource } = expected.references.document;
+  assert.ok(documentSource);
+  assert.deepEqual(request.reference, withoutSource);
+  assert.equal(request.expiresAt, frame.now + 10_000);
+  assert.deepEqual(Object.keys(request).sort(), ['expiresAt', 'grant', 'id', 'kind', 'reference', 'tabId']);
+  for (const secret of [device.local.D.url, device.local.P120.text]) assert.equal(JSON.stringify(request).includes(secret), false);
+  // Five identities stay apart: the frame, the share, the session, the motion and the stop.
+  const ids = [request.id, request.grant, device.grants.G2, request.reference.sessionId, request.reference.motionId, request.reference.stopId];
+  assert.equal(new Set(ids).size, ids.length);
+  for (const entry of frame.invalid) assert.equal(contracts.windowsPassageRequestSchema.safeParse(withChange(entry, request)).success, false, entry.name);
+  // The answer is the ordinary receipt: the verified text, or unavailable with no reason.
+  assert.deepEqual(contracts.windowsPassageReceiptSchema.parse(receipt), receipt);
+  assert.equal(contracts.windowsPassageReceiptSchema.safeParse({ ...receipt, result: { status: 'unavailable' } }).success, true);
+  for (const entry of frame.invalidReceipts) {
+    const body = 'textLength' in entry ? { ...receipt, result: { status: 'resolved', text: 'x'.repeat(entry.textLength) } } : withChange(entry, receipt);
+    assert.equal(contracts.windowsPassageReceiptSchema.safeParse(body).success, false, entry.name);
+  }
+  assert.equal(sha(receipt.result.text), request.reference.digest);
+});
+
 test('the lookup arrives newest first, the obsolete answer last, and the draft names the corrected organizer and the passage', () => {
   const { arrivals } = task.lookup;
   assert.deepEqual(arrivals.map(({ order }) => order), [1, 2]);

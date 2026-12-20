@@ -79,7 +79,7 @@ export const windowsScrollStopReceiptSchema = z.strictObject({
  * the server issued; tab, load, anchor and digest are what the stop receipt said. The app rechecks all of them, and the share
  * grant, against its own record and the live page.
  */
-export const windowsPassageReferenceSchema = z.strictObject({
+const referenceFields = {
   sessionId: z.uuid(),
   stopId: z.uuid(),
   motionId: z.uuid(),
@@ -87,6 +87,9 @@ export const windowsPassageReferenceSchema = z.strictObject({
   load: loadToken,
   anchor: z.strictObject({ id: anchorId }),
   digest: passageDigest,
+};
+export const windowsPassageReferenceSchema = z.strictObject({
+  ...referenceFields,
   source: documentSource.optional(),
 }).refine(noRevisionFromPage, 'a load token or digest is not a revision');
 
@@ -95,6 +98,35 @@ export const windowsPassageResolutionSchema = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('resolved'), text: z.string().min(1).max(WINDOWS_PASSAGE_TEXT_LIMIT) }),
   z.strictObject({ status: z.literal('unavailable') }),
 ]);
+
+/**
+ * The owner's request to carry one stopped passage out of Windows: a frame on the existing `windows-browser` event, answered
+ * by one receipt on `POST /now/windows/browser/:id/receipt`. It is sent only for an explicit request, never by a stop, to the
+ * Windows session that made the stop, and only while the share the stop was made under has not been revoked; a revocation
+ * cancels it at once with the existing `windows-browser-cancel`. `id` and `expiresAt` are the frame's own (the receipt is
+ * accepted once, before `expiresAt` and the server's 10 s limit). `grant` is the share grant the stop was made under; the app
+ * answers only while its own record of the stop and the live share carry that same grant. `reference` is what the server read
+ * from the stop receipt, without a `source`: the app checks the stop, tab, load, anchor and digest against its own record and
+ * the live page. It never carries an address or text.
+ */
+export const windowsPassageRequestSchema = z.strictObject({
+  id: z.uuid(),
+  kind: z.literal('passage'),
+  tabId,
+  expiresAt: z.number().int().positive(),
+  grant: z.uuid(),
+  reference: z.strictObject(referenceFields),
+}).refine(frame => frame.reference.tabId === frame.tabId, 'the passage is on the tab of the frame');
+
+/**
+ * The receipt that answers a passage request: `result` is the verified text or `unavailable`, never a reason. Any other
+ * receipt for the command (`success: false` with a fixed reason, a late or repeated one) is the same as `unavailable`.
+ */
+export const windowsPassageReceiptSchema = z.strictObject({
+  ...receiptIds,
+  success: z.literal(true),
+  result: windowsPassageResolutionSchema,
+});
 
 /**
  * A passage a document source returned on its own authority once the share it was read under has ended. The old share is never
