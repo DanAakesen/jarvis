@@ -61,10 +61,19 @@ struct VoiceScreenView: View {
                     videoWindowLayer(layout: layout)
                 }
                 .jarvisPageFooter {
-                    VStack(spacing: 0) {
-                        typedComposer
-                        controlsLayer(insets: insets)
-                    }
+                    // Its own view (see `VoiceFooter`): built inline, the footer's builders ran inside this body.
+                    VoiceFooter(
+                        model: model,
+                        language: language,
+                        fixtureMode: fixtureMode,
+                        allowsCaptionsToggle: allowsFixtureCaptionsToggle,
+                        bottomInset: insets.bottom,
+                        hasEntered: hasEntered,
+                        isTypedFocused: $typedFocused,
+                        showsPlus: $showsPlus,
+                        expandedWindow: $expandedWindow,
+                        onEnd: endVoice
+                    )
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { controlsBlock = $0 }
                 }
                 if showsPlus {
@@ -492,110 +501,6 @@ struct VoiceScreenView: View {
 #else
         return false
 #endif
-    }
-
-    /// The shared composer, above the control row, once the relay offers typing on this call. It is the Home and
-    /// Chat composer, so a typed message and Send look and behave as they do there. Nothing here touches the
-    /// microphone, mute or screen context; the model sends the draft into the live call.
-    @ViewBuilder
-    private var typedComposer: some View {
-        if model.offersTyping {
-            let draft = Binding(get: { model.typedDraft }, set: { model.typedDraft = $0 })
-            let hasText = !model.typedDraft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            JarvisComposerBar(
-                placeholder: voice(.typedPlaceholder),
-                draft: draft,
-                isFocused: $typedFocused,
-                inputIdentifier: "voice.input",
-                rimState: model.typedInput.isSending ? .thinking : (hasText ? .typing : .idle),
-                isRimAnimated: !fixtureMode,
-                onSubmit: { model.sendTypedMessage() },
-                header: { EmptyView() },
-                leading: { EmptyView() },
-                actions: {
-                    JarvisComposerTrailingButton(
-                        slot: .send,
-                        title: voice(.typedSend),
-                        identifier: "voice.send",
-                        isDisabled: !model.canSendTyped,
-                        isBusy: model.typedInput.isSending,
-                        action: { model.sendTypedMessage() }
-                    )
-                },
-                notices: { typedNotice }
-            )
-        }
-    }
-
-    @ViewBuilder
-    private var typedNotice: some View {
-        if let notice = model.typedInput.notice {
-            JarvisFailureNotice(
-                title: voice(notice.localizationKey),
-                actionTitle: JarvisChatLocalization.string(.dismiss, language: language),
-                action: { model.dismissTypedNotice() }
-            )
-            .accessibilityIdentifier("voice.typedNotice")
-            .accessibilityAddTraits(.updatesFrequently)
-        }
-        if model.typedReconnecting {
-            // Send is off while the call reconnects; say so instead of leaving a dead button.
-            JarvisNote(title: voice(.typedReconnecting))
-                .accessibilityIdentifier("voice.typedReconnecting")
-        }
-    }
-
-    private func controlsLayer(insets: EdgeInsets) -> some View {
-        let live = model.controlsLookLive
-        let dimmed = showsPlus
-        return HStack(spacing: VoiceDesign.controlGap) {
-            VoiceRoundButton(
-                title: JarvisNotesLocalization.string(
-                    model.isCaptionsEnabled ? .voiceHideCaptions : .voiceShowCaptions, language: language
-                ),
-                text: "CC",
-                tone: model.isCaptionsEnabled ? .on : .normal,
-                isEnabled: live,
-                identifier: "voice.captions"
-            ) {
-                if !model.isCaptionsEnabled && expandedWindow {
-                    expandedWindow = false
-                }
-                model.toggleCaptions()
-            }
-            .opacity(dimmed ? VoiceDesign.sheetDimmedOpacity : 1)
-            .allowsHitTesting(!fixtureMode || allowsFixtureCaptionsToggle)
-
-            VoiceRoundButton(
-                title: voice(model.isMuted ? .unmute : .mute),
-                systemImage: model.isMuted ? "mic.slash.fill" : "mic.fill",
-                tone: model.isMuted ? .caution : .normal,
-                isEnabled: live,
-                identifier: "voice.mic"
-            ) { Task { await model.toggleMute() } }
-            .allowsHitTesting(!fixtureMode)
-
-            VoiceRoundButton(
-                title: voice(.add),
-                systemImage: "plus",
-                tone: showsPlus ? .on : .normal,
-                isEnabled: live,
-                identifier: "voice.add"
-            ) { showsPlus.toggle() }
-            .allowsHitTesting(!fixtureMode)
-
-            VoiceEndButton(title: voice(.end), isEnabled: model.canEnd, action: endVoice)
-                .allowsHitTesting(!fixtureMode)
-        }
-        .padding(.top, VoiceDesign.controlGap)
-        .padding(.bottom, max(0, VoiceDesign.controlBottom - insets.bottom))
-        // The page margin at the sides, so CC and End never reach the screen edges at large text (#2449).
-        .padding(.horizontal, theme.spacing.large)
-        .frame(maxWidth: .infinity)
-        .offset(y: hasEntered ? 0 : VoiceDesign.controlsRise)
-        .opacity(hasEntered ? 1 : 0)
-        .jarvisAnimation(VoiceDesign.entranceAnimation.delay(VoiceDesign.entranceStagger), value: hasEntered)
-        .accessibilityElement(children: .contain)
     }
 
     private var plusTransition: AnyTransition {
