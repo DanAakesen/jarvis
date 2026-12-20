@@ -39,6 +39,7 @@ Role: Developer (single-issue worker). Do NOT act as Orchestrator, create new is
 Issue: #<N> (<short title>)
 Product context: <In two sentences, describe the wider experience Dan should have and why it matters. Explain how this feature contributes and which design choice that should guide.>
 Journey: <what Dan was doing, the requested outcome, and his next action>
+Shared capabilities: <Windows and iPhone behaviour, who verifies each, and where any intentional difference is documented>
 Continuity: <what crosses components, what must never happen, and who verifies the handoff>
 Acceptance: <realistic sequence, observable result, and what this worker can prove>
 Scope & files: <exact scope and boundaries>

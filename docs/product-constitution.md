@@ -16,6 +16,8 @@ These are design and acceptance principles for every platform, the backend and e
 
 ## Shared responsibility
 
+**Assess every shared capability on Windows and iPhone by default.** Before assigning work, check how the same user journey works on both platforms. Cover implementation, interaction and testing on each, including when one client already supports the behaviour. Platform differences must be deliberate, justified and documented. The Orchestrator owns cross-platform acceptance and reports what was verified on each platform and what remains untested.
+
 The Orchestrator owns the end-to-end outcome through delegation, integration and release. Give each contributor the same user journey, the context that must survive each handoff and a way to prove it. Identify who verifies the boundary between components. Developers and reviewers should flag a broken handoff even when their own component passes.
 
 Judge completion by what Dan can do next. For example:
