@@ -461,6 +461,31 @@ describe('outreach thumbs', () => {
         await app.close();
       });
 
+      it('round-trips the advertised token both ways: each response\'s revision is accepted by the other route, and a used token goes stale', async () => {
+        const { app, store, outreach, item, record } = await build();
+        const listed = async () => (await app.inject({ method: 'GET', url: '/proactive/outreach?limit=5' })).json().outreach[0].revision as string;
+        const first = await listed();
+        const byItem = await rateItem(app, item.id, 'wrong', { expectedRevision: first });
+        expect(byItem.statusCode).toBe(200);
+        expect(byItem.json().outreachRevision).toBe(await listed());
+        const byOutreach = await rateOutreach(app, record.id, { rating: 'up', note: 'actually fine', expectedRevision: byItem.json().outreachRevision });
+        expect(byOutreach.statusCode).toBe(200);
+        expect(byOutreach.json().revision).toBe(await listed());
+        const backToItem = await rateItem(app, item.id, 'wrong', { expectedRevision: byOutreach.json().revision });
+        expect(backToItem.statusCode).toBe(200);
+        expect(backToItem.json().outreachRevision).toBe(await listed());
+        // Tokens already used are stale in both directions and change nothing.
+        const staleOutreach = await rateOutreach(app, record.id, { rating: 'up', note: 'late', expectedRevision: byOutreach.json().revision });
+        expect(staleOutreach.statusCode).toBe(409);
+        expect(staleOutreach.json().current.revision).toBe(backToItem.json().outreachRevision);
+        const staleItem = await rateItem(app, item.id, 'useful', { expectedRevision: first });
+        expect(staleItem.statusCode).toBe(409);
+        expect(staleItem.json().current.revision).toBe(backToItem.json().outreachRevision);
+        expect(await outreach.get(record.id)).toMatchObject({ rating: 'down', ratingNote: null });
+        expect((await store.items.get(item.id))?.feedback).toBe('wrong');
+        await app.close();
+      });
+
       it('rejects a stale finding thumb with the current vote, and keeps the other device\'s note', async () => {
         const { app, store, outreach, item, record } = await build();
         const { revision } = (await app.inject({ method: 'GET', url: '/proactive/outreach?limit=5' })).json().outreach[0];
