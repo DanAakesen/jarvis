@@ -106,10 +106,11 @@ const maxRevokedGrants = 256;
 /** Bounded per-(owner, session, tabId, grant) shared-tab scroll capability and snapshot cache. */
 const maxScrollStates = 64;
 /**
- * Confirmed stops that named a passage. Only a memory ceiling, far above what one person stops in a session: the oldest
- * is forgotten first, and a forgotten stop reads as unavailable with a new share offered, never as another passage.
+ * Confirmed stops that named a passage, per owner. Only a provisional memory ceiling, far above what one person stops in a
+ * session, not a product rule: past it that owner's own oldest stop is forgotten first, never another owner's, and a
+ * forgotten stop reads as unavailable with a new share offered, never as another passage.
  */
-const maxStoppedPassages = 64;
+const maxStoppedPassagesPerOwner = 64;
 /** Bounded set of continuous-scroll operation IDs already ended by client notification (handles start-receipt race). */
 const maxEndedScrollOps = 64;
 /** Upper bound on assumed active continuous scroll matching the desktop's bounded 24-hour continuous watcher for lost notifications. */
@@ -166,12 +167,13 @@ export class WindowsBrowserChannel {
    */
   private readonly confirmedStops = new Map<string, ConfirmedStop>();
   /**
-   * By stop id, oldest first. A record outlives the share, the page and the session it was made in on purpose: it holds no
-   * address and no text, only what the receipt named, and the fallbacks after a revocation or a reload need exactly that.
-   * Whether the old share or session may still be read is decided per request, never by keeping or dropping the record. A record
-   * remembers that its share ended, so the stop stays ended after `revoked` has forgotten the grant.
+   * By owner (lower case), then by stop id, oldest first, so one owner's stops can never push out another's. A record outlives
+   * the share, the page and the session it was made in on purpose: it holds no address and no text, only what the receipt
+   * named, and the fallbacks after a revocation or a reload need exactly that. Whether the old share or session may still be
+   * read is decided per request, never by keeping or dropping the record. A record remembers that its share ended, so the stop
+   * stays ended after `revoked` has forgotten the grant.
    */
-  private readonly stoppedPassages = new Map<string, StoppedPassage & { readonly owner: string; ended: boolean }>();
+  private readonly stoppedPassages = new Map<string, Map<string, StoppedPassage & { ended: boolean }>>();
   private readonly endedScrollOps = new Set<string>();
   private readonly now: () => number;
   private readonly continuousScrollMaxMs: number;
@@ -366,14 +368,17 @@ export class WindowsBrowserChannel {
     if (!motionId) return;
     const reference = readWindowsStoppedPassage(claimed, { sessionId: session, stopId, tabId, motionId });
     if (!reference) return;
-    this.stoppedPassages.set(stopId, { owner, stopId, grant, reference, ended: false });
-    while (this.stoppedPassages.size > maxStoppedPassages) this.stoppedPassages.delete(this.stoppedPassages.keys().next().value!);
+    const key = owner.toLowerCase();
+    const mine = this.stoppedPassages.get(key) ?? new Map();
+    this.stoppedPassages.set(key, mine);
+    mine.set(stopId, { stopId, grant, reference, ended: false });
+    while (mine.size > maxStoppedPassagesPerOwner) mine.delete(mine.keys().next().value!);
   }
 
   /** The stop the owner named, or nothing: another owner's, an unconfirmed one and a forgotten one are all unknown. */
   stoppedPassage(owner: string, stopId: string): StoppedPassage | undefined {
-    const record = this.stoppedPassages.get(stopId);
-    if (!record || record.owner.toLowerCase() !== owner.toLowerCase()) return undefined;
+    const record = this.stoppedPassages.get(owner.toLowerCase())?.get(stopId);
+    if (!record) return undefined;
     const { grant, reference } = record;
     return { stopId, grant, reference };
   }
@@ -384,10 +389,8 @@ export class WindowsBrowserChannel {
    */
   latestStoppedPassage(owner: string, session: string, tabId: string, grant: string): StoppedPassage | undefined {
     let latest: StoppedPassage | undefined;
-    for (const record of this.stoppedPassages.values()) {
-      if (record.owner.toLowerCase() === owner.toLowerCase() && record.grant === grant && record.reference.sessionId === session && record.reference.tabId === tabId) {
-        latest = record;
-      }
+    for (const record of this.stoppedPassages.get(owner.toLowerCase())?.values() ?? []) {
+      if (record.grant === grant && record.reference.sessionId === session && record.reference.tabId === tabId) latest = record;
     }
     return latest && { stopId: latest.stopId, grant: latest.grant, reference: latest.reference };
   }
@@ -553,7 +556,7 @@ export class WindowsBrowserChannel {
     this.revoked.delete(grant);
     this.revoked.add(grant);
     while (this.revoked.size > maxRevokedGrants) this.revoked.delete(this.revoked.values().next().value!);
-    for (const record of this.stoppedPassages.values()) if (record.grant === grant) record.ended = true;
+    for (const mine of this.stoppedPassages.values()) for (const record of mine.values()) if (record.grant === grant) record.ended = true;
     for (const [key, entry] of this.scrollStates) {
       if (entry.grant === grant) this.scrollStates.delete(key);
     }
@@ -568,7 +571,7 @@ export class WindowsBrowserChannel {
 
   isRevoked(grant: string): boolean {
     if (this.revoked.has(grant)) return true;
-    for (const record of this.stoppedPassages.values()) if (record.grant === grant && record.ended) return true;
+    for (const mine of this.stoppedPassages.values()) for (const record of mine.values()) if (record.grant === grant && record.ended) return true;
     return false;
   }
 

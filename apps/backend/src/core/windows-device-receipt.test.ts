@@ -105,16 +105,42 @@ const withPassage = stopCase('with_passage_and_source');
 /** The part of the Windows app's own handler these tests drive; the app's page and share are stood in for. */
 interface WindowsFeed {
   stoppedPassageWire?: unknown;
+  passageRequest?: unknown;
   workspaceFeed(
     request: (method: string, path: string, payload: unknown, headers: unknown, allow: unknown, raw: unknown, signal: AbortSignal) => Promise<Response>,
     emit: (event: unknown) => void,
     runBrowser: (frame: { id: string; input: { mode: string } }, signal: AbortSignal, end: () => void, place: (record: Record<string, unknown>) => void) => Promise<unknown>,
     sharedTab: (tabId: string, grant?: string) => { windowsTab: { id: string; grant: string } } | undefined,
+    pc?: unknown,
+    readPassage?: (tabId: string, record: Record<string, unknown>) => Promise<unknown>,
   ): { start(lease: string): void; stop(): void };
 }
-// The app's real handler, when this checkout has the build that puts `result.stoppedPassage` on the stop receipt; until then those tests are skipped.
+// The app's real handler, when this checkout has the build that puts `result.stoppedPassage` on the stop receipt (Windows 0bbf26b1c) and,
+// further, the build that answers the `passage` request itself (Windows 5aa997d04). Without them those tests are skipped, by name below.
 const windowsFeed = await import(/* @vite-ignore */ new URL('../../../windows/electron/workspace-feed.mjs', import.meta.url).href)
   .then((module: WindowsFeed) => (typeof module.stoppedPassageWire === 'function' ? module : undefined));
+const windowsPassage = windowsFeed && typeof windowsFeed.passageRequest === 'function' ? windowsFeed : undefined;
+const skippedUnless = (app: unknown, needs: string, title: string) => (app ? title : `SKIPPED, needs ${needs}: ${title}`);
+const needsStop = (title: string) => skippedUnless(windowsFeed, 'the Windows app from 0bbf26b1c (stoppedPassageWire)', title);
+const needsPassage = (title: string) => skippedUnless(windowsPassage, 'the Windows app from 5aa997d04 (passageRequest)', title);
+// The joined check sets JARVIS_REQUIRE_WINDOWS_APP=1, so an absent or older Windows app fails there and is never mistaken for a pass.
+const requireWindowsApp = process.env.JARVIS_REQUIRE_WINDOWS_APP === '1';
+if (!requireWindowsApp && !windowsPassage) {
+  console.warn(`windows-device-receipt: the tests against the Windows app's own handler are SKIPPED (${windowsFeed ? 'stop receipt only: no passage answer' : 'no stop receipt or passage answer'} in this checkout). The joined check runs them with JARVIS_REQUIRE_WINDOWS_APP=1.`);
+}
+it.runIf(requireWindowsApp)('ran against a Windows app that answers both the stop and the passage request, with none of its tests skipped', () => {
+  expect(windowsFeed, 'the Windows app from 0bbf26b1c (stoppedPassageWire) is missing').toBeDefined();
+  expect(windowsPassage, 'the Windows app from 5aa997d04 (passageRequest) is missing').toBeDefined();
+});
+
+/** Whether any string kept in the state, in its maps, sets and fields however nested, contains the text. */
+const holds = (state: unknown, text: string, seen = new Set<unknown>()): boolean => {
+  if (typeof state === 'string') return state.includes(text);
+  if (!state || typeof state !== 'object' || seen.has(state)) return false;
+  seen.add(state);
+  const parts = state instanceof Map ? [...state.keys(), ...state.values()] : state instanceof Set || Array.isArray(state) ? [...state] : Object.values(state);
+  return parts.some(part => holds(part, text, seen));
+};
 
 describe('the Windows device receipt for a stop while another motion and a lookup continue', () => {
   afterEach(() => {
@@ -432,14 +458,6 @@ describe('carrying a stopped passage into the shared Chat draft because the owne
   });
 
   it('refuses an answer that is still on its way when the share ends, keeps none of the passage, and lets neither a replay nor a later share bring it back', async () => {
-    /** Whether any string the channel keeps, in its maps, sets and fields however nested, contains the text. */
-    const holds = (state: unknown, text: string, seen = new Set<unknown>()): boolean => {
-      if (typeof state === 'string') return state.includes(text);
-      if (!state || typeof state !== 'object' || seen.has(state)) return false;
-      seen.add(state);
-      const parts = state instanceof Map ? [...state.keys(), ...state.values()] : state instanceof Set || Array.isArray(state) ? [...state] : Object.values(state);
-      return parts.some(part => holds(part, text, seen));
-    };
     expect(holds({ stops: new Map([['k', [{ text: `before ${passage} after` }]]]) }, passage)).toBe(true);
 
     const w = await world();
@@ -678,6 +696,18 @@ describe('carrying a stopped passage into the shared Chat draft because the owne
       return transfer;
     };
     const passagesAsked = (w: World) => w.sent.filter(({ kind }) => kind === 'passage');
+    /** Another owner's Windows session stops on its own share. The receipt route only takes the app's owner, so the channel is driven directly. */
+    async function stopAs(w: World, who: string, sessionId: string, grant: string, ids: { motionId: string; stopId: string }, claim: (motionId: string) => unknown) {
+      w.channel.recordSnapshot(who, sessionId, M1.tabId, grant, { supportsContinuousScroll: true, snapshotId: 'snap-M1', url: device.local.D.url });
+      issued.push(ids.motionId);
+      const started = w.channel.request(who, sessionId, { kind: 'act', tabId: M1.tabId, input: scrollInput('continuous') } as never, signal(), grant);
+      expect(w.channel.receipt(who, sessionId, ids.motionId, M1.tabId, true, running)).toBe(true);
+      await started;
+      issued.push(ids.stopId);
+      const stopped = w.channel.request(who, sessionId, { kind: 'act', tabId: M1.tabId, input: scrollInput('stop') } as never, signal(), grant);
+      expect(w.channel.receipt(who, sessionId, ids.stopId, M1.tabId, true, receiptFor(ids.motionId, claim(ids.motionId)))).toBe(true);
+      await stopped;
+    }
 
     it('names the exact stop from its receipt, asks the app for it only when the owner asks, and puts the passage in the draft once', async () => {
       const w = await world();
@@ -837,6 +867,70 @@ describe('carrying a stopped passage into the shared Chat draft because the owne
       w.untouched();
     });
 
+    it('keeps the memory ceiling per owner: one owner\'s stops never push out another\'s, in either direction, and a forgotten stop never reads as another passage', async () => {
+      const w = await world();
+      await (await scrollAndStop(w, receiptFor)).pending;
+      // Another owner's session, on its own share and another passage, under an owner name that differs only in case.
+      const them = 'Someone-Else';
+      const theirSession = randomUUID();
+      const theirGrant = randomUUID();
+      const theirs = { motionId: randomUUID(), stopId: randomUUID() };
+      const theirPassage = (motionId: string) => ({ ...named, motionId, anchor: { id: 'P200' }, digest: 'b'.repeat(32) });
+      const theirSent: Sent[] = [];
+      w.channel.connect(them, theirSession, frame => { theirSent.push(frame); return true; });
+      await stopAs(w, them, theirSession, theirGrant, theirs, theirPassage);
+      const theirRecord = w.channel.stoppedPassage(them.toLowerCase(), theirs.stopId)!;
+      expect(theirRecord).toMatchObject({ stopId: theirs.stopId, grant: theirGrant, reference: { sessionId: theirSession, anchor: { id: 'P200' } } });
+      const latestOf = (who: string, sessionId: string, grant: string) => w.channel.latestStoppedPassage(who, sessionId, M1.tabId, grant);
+      expect(latestOf(them, theirSession, theirGrant)).toEqual(theirRecord);
+      // Neither owner can name or find the other's stop, by its id or by the tab and share.
+      expect(w.channel.stoppedPassage(owner, theirs.stopId)).toBeUndefined();
+      expect(w.channel.stoppedPassage(them, stop)).toBeUndefined();
+      expect(latestOf(owner, theirSession, theirGrant)).toBeUndefined();
+      expect(latestOf(them, session, G1)).toBeUndefined();
+
+      // The first owner goes past the ceiling: its own oldest stop is forgotten, and nothing of the other owner's moves.
+      const mine: string[] = [stop];
+      for (let count = 0; count < 64; count += 1) {
+        const next = { motionId: randomUUID(), stopId: randomUUID() };
+        await (await scrollAndStop(w, receiptFor, next)).pending;
+        mine.push(next.stopId);
+      }
+      expect(w.channel.stoppedPassage(owner, mine[0]!)).toBeUndefined();
+      expect(w.channel.stoppedPassage(them, mine[0]!)).toBeUndefined();
+      expect(mine.slice(1).map(id => w.channel.stoppedPassage(owner, id)?.stopId)).toEqual(mine.slice(1));
+      expect(w.channel.stoppedPassage(them, theirs.stopId)).toEqual(theirRecord);
+      expect(latestOf(them, theirSession, theirGrant)).toEqual(theirRecord);
+      expect(latestOf(owner, session, G1)?.stopId).toBe(mine.at(-1));
+
+      // The other owner goes past the ceiling: only its own oldest stop is forgotten, and every stop of the first owner is still there.
+      const theirIds: string[] = [theirs.stopId];
+      for (let count = 0; count < 64; count += 1) {
+        const next = { motionId: randomUUID(), stopId: randomUUID() };
+        await stopAs(w, them, theirSession, theirGrant, next, theirPassage);
+        theirIds.push(next.stopId);
+      }
+      expect(w.channel.stoppedPassage(them, theirIds[0]!)).toBeUndefined();
+      expect(theirIds.slice(1).map(id => w.channel.stoppedPassage(them, id)?.stopId)).toEqual(theirIds.slice(1));
+      expect(latestOf(them, theirSession, theirGrant)?.stopId).toBe(theirIds.at(-1));
+      expect(mine.slice(1).map(id => w.channel.stoppedPassage(owner, id)?.stopId)).toEqual(mine.slice(1));
+      expect(latestOf(owner, session, G1)?.stopId).toBe(mine.at(-1));
+      expect(latestOf(owner, theirSession, theirGrant)).toBeUndefined();
+
+      // The first owner's newest stop is still carried to its own session and draft, and the other owner's app is never asked.
+      const transfer = handOffStopped(w, { stopId: mine.at(-1)! });
+      expect(passagesAsked(w)).toMatchObject([{ reference: { sessionId: session, stopId: mine.at(-1) } }]);
+      await w.answer(frameId, passageReceipt);
+      expect(await transfer).toEqual({ status: 'delivered', from: 'windows' });
+      expect(w.drafts.draft).toEqual({ text: draftAfter, revision: 4 });
+      expect(theirSent.filter(({ kind }) => kind === 'passage')).toEqual([]);
+      // The forgotten stop of the first owner is unavailable, not a neighbour's passage, and sends and writes nothing more.
+      const asked = w.sent.length;
+      expect(await handOffStopped(w, { stopId: mine[0]! })).toEqual({ status: 'unavailable', offerReshare: true });
+      expect(w.sent).toHaveLength(asked);
+      expect(w.drafts.writes).toBe(1);
+    });
+
     it('writes the passage into the one draft once however often the owner asks, and keeps what he typed on another device meanwhile', async () => {
       const w = await world();
       await (await scrollAndStop(w, receiptFor)).pending;
@@ -928,7 +1022,7 @@ describe('carrying a stopped passage into the shared Chat draft because the owne
     });
 
     // The app's own handler runs for real. Only its page, share and clock are stood in for; its frames come from the real channel and its receipts go to the real route.
-    describe.skipIf(!windowsFeed)('with the Windows app\'s own receipt handler in the loop', () => {
+    describe.skipIf(!windowsFeed)(needsStop('with the Windows app\'s own receipt handler in the loop'), () => {
       type Receipt = { sessionId: string; tabId: string; success: boolean; result: Record<string, unknown> };
       type Place = Record<string, unknown>;
       const encoder = new TextEncoder();
@@ -944,7 +1038,9 @@ describe('carrying a stopped passage into the shared Chat draft because the owne
           refuse?: boolean;
           beforeReceipt?: () => void;
           onReceipt?: (id: string) => void;
-        } = {};
+          afterRead?: () => void;
+          reads: number;
+        } = { reads: 0 };
         let events!: ReadableStreamDefaultController<Uint8Array>;
         let started = '';
         const turns = async (count = 6) => { for (let turn = 0; turn < count; turn += 1) await new Promise(resolve => setImmediate(resolve)); };
@@ -980,7 +1076,13 @@ describe('carrying a stopped passage into the shared Chat draft because the owne
         };
         const sharedTab: Parameters<WindowsFeed['workspaceFeed']>[3] = (tabId, held) =>
           shares.get(tabId) && (!held || held === shares.get(tabId)) ? { windowsTab: { id: tabId, grant: shares.get(tabId)! } } : undefined;
-        const api = windowsFeed!.workspaceFeed(request, () => undefined, runBrowser, sharedTab);
+        // What the page shows for the stop's passage when the app reads it again; the app's own handler decides whether that read may be sent.
+        const readPassage: NonNullable<Parameters<WindowsFeed['workspaceFeed']>[5]> = async () => {
+          hooks.reads += 1;
+          hooks.afterRead?.();
+          return passage;
+        };
+        const api = windowsFeed!.workspaceFeed(request, () => undefined, runBrowser, sharedTab, undefined, readPassage);
         teardown.push(async () => api.stop());
         api.start(lease);
         await turns();
@@ -1007,7 +1109,7 @@ describe('carrying a stopped passage into the shared Chat draft because the owne
           deliver(w.sent.at(-1)!);
           return { outcome, receipt: () => posted(stopId) };
         }
-        return { posts, shares, hooks, turns, deliver, scrollThenStop };
+        return { posts, shares, hooks, turns, deliver, posted, scrollThenStop };
       }
       const revoke = (w: World, app: Awaited<ReturnType<typeof windowsApp>>) => () => { app.shares.delete(M1.tabId); w.channel.revokeGrant(G1); };
       const nothingRecorded = async (w: World, name: string) => {
@@ -1030,11 +1132,6 @@ describe('carrying a stopped passage into the shared Chat draft because the owne
         expect(w.channel.stoppedPassage(owner, stop)).toEqual(stopped);
         expect(passagesAsked(w)).toEqual([]);
         w.untouched();
-        const transfer = handOffStopped(w);
-        expect(passagesAsked(w)).toEqual([passageFrame]);
-        await w.answer(frameId, passageReceipt);
-        expect(await transfer).toEqual({ status: 'delivered', from: 'windows' });
-        expect(w.drafts.draft).toEqual({ text: draftAfter, revision: 4 });
         // The same stop sent to the app again is not answered again, and a copy of its receipt changes nothing on the server.
         const answered = app.posts.length;
         app.deliver(w.sent.find(frame => frame.id === stop)!);
@@ -1042,7 +1139,7 @@ describe('carrying a stopped passage into the shared Chat draft because the owne
         expect(app.posts).toHaveLength(answered);
         expect((await w.answer(stop, body)).statusCode).toBe(409);
         expect(w.channel.stoppedPassage(owner, stop)).toEqual(stopped);
-        expect(w.drafts.writes).toBe(1);
+        w.untouched();
       });
 
       const dropped: Array<[string, (found: Place) => Place | undefined]> = [
@@ -1148,6 +1245,125 @@ describe('carrying a stopped passage into the shared Chat draft because the owne
         expect((await w.answer(stop, real)).statusCode).toBe(409);
         await nothingRecorded(w, 'late');
         expect(w.channel.scrollState(owner, session, M1.tabId, G1)?.continuousScrollActive).toBe(true);
+      });
+
+      // The transfer is the app's own answer to the owner's `passage` request, not a receipt written by the test.
+      describe.skipIf(!windowsPassage)(needsPassage('and the app answers the owner\'s request for the passage itself'), () => {
+        type App = Awaited<ReturnType<typeof windowsApp>>;
+        const notThere = { status: 'unavailable', offerReshare: true } as const;
+        /** Dan stopped on a passage; the app answered the stop and read nothing. */
+        async function appThatStopped(w: World) {
+          const app = await windowsApp(w);
+          const { outcome, receipt } = await app.scrollThenStop();
+          await receipt();
+          expect(await outcome).toMatchObject({ value: { scrollState: 'stopped' } });
+          expect(app.hooks.reads).toBe(0);
+          w.untouched();
+          return app;
+        }
+        /** Dan asks for it: the server sends the frame, and `arrive` is its coming to the app, which reads and answers for itself. */
+        function ask(w: World, app: App) {
+          const transfer = handOffStopped(w);
+          const frame = passagesAsked(w).at(-1)!;
+          return { transfer, frame, arrive: () => app.deliver(frame) };
+        }
+        /** After the share ended, the stop and its passage are out of reach for good: no read, no frame, no write, even once the app shares the tab again. */
+        async function nothingMoreFor(w: World, app: App, expected: { text: string; revision: number; writes: number }) {
+          // A share given again does not bring the old stop back either.
+          w.channel.recordSnapshot(owner, session, M1.tabId, G2, { supportsContinuousScroll: true, snapshotId: 'snap-M1', url: device.local.D.url });
+          const sent = w.sent.length;
+          const reads = app.hooks.reads;
+          expect(await handOffStopped(w)).toEqual(notThere);
+          expect(w.sent).toHaveLength(sent);
+          expect(app.hooks.reads).toBe(reads);
+          expect(w.drafts).toMatchObject({ draft: { text: expected.text, revision: expected.revision }, writes: expected.writes });
+          expect(holds(w.channel, passage)).toBe(false);
+        }
+
+        it('carries the passage the app itself read for the stop into the draft once, whether its frame comes twice, its answer is copied or the owner asks again', async () => {
+          const w = await world();
+          const app = await appThatStopped(w);
+          const { transfer, frame, arrive } = ask(w, app);
+          expect(frame).toEqual(passageFrame);
+          arrive();
+          expect(await transfer).toEqual({ status: 'delivered', from: 'windows' });
+          expect(app.hooks.reads).toBe(1);
+          expect(w.drafts.draft).toEqual({ text: draftAfter, revision: 4 });
+          const answer = app.posts.find(post => post.id === frameId)!;
+          expect(answer.status).toBe(204);
+          expect(windowsPassageReceiptSchema.safeParse(answer.body).success).toBe(true);
+          expect(answer.body.result).toEqual(resolved);
+          for (const secret of [device.local.D.url, G1]) expect(JSON.stringify(answer.body)).not.toContain(secret);
+          // The frame arriving again is not answered again, and a copy of the answer is refused.
+          arrive();
+          await app.turns();
+          expect(app.posts.filter(post => post.id === frameId)).toHaveLength(1);
+          expect(app.hooks.reads).toBe(1);
+          expect((await w.answer(frameId, answer.body)).statusCode).toBe(409);
+          // Asked again later, the app reads again and the passage already in the draft is not added again.
+          issued.push(another);
+          const again = handOffStopped(w);
+          app.deliver(passagesAsked(w).at(-1)!);
+          expect(await again).toEqual({ status: 'delivered', from: 'windows' });
+          expect(app.hooks.reads).toBe(2);
+          expect(w.drafts).toMatchObject({ draft: { text: draftAfter, revision: 4 }, writes: 1 });
+        });
+
+        const inFlight: Array<{ when: string; early?: true; arrange?: (w: World, app: App) => void; reads: number; textLeftTheApp: boolean }> = [
+          { when: 'the request is still on its way to the app', early: true, reads: 0, textLeftTheApp: false },
+          { when: 'the app has read the passage and not yet answered', arrange: (w, app) => { app.hooks.afterRead = revoke(w, app); }, reads: 1, textLeftTheApp: false },
+          { when: 'the app\'s answer is already on its way to the server', arrange: (w, app) => { app.hooks.onReceipt = id => { if (id === frameId) revoke(w, app)(); }; }, reads: 1, textLeftTheApp: true },
+        ];
+        for (const timeline of inFlight) {
+          it(`refuses the answer on arrival and keeps none of the passage when the share ends while ${timeline.when}`, async () => {
+            const w = await world();
+            const app = await appThatStopped(w);
+            timeline.arrange?.(w, app);
+            const { transfer, arrive } = ask(w, app);
+            if (timeline.early) revoke(w, app)();
+            arrive();
+            const body = await app.posted(frameId);
+            expect(await transfer).toEqual(notThere);
+            expect(app.posts.find(post => post.id === frameId)?.status).toBe(409);
+            expect(app.hooks.reads).toBe(timeline.reads);
+            // Whether the text had already left the app is the app's to settle; the server never keeps it either way.
+            expect(JSON.stringify(body).includes(passage)).toBe(timeline.textLeftTheApp);
+            expect(JSON.stringify([w.sent, w.other])).not.toContain(passage);
+            expect(holds(w.channel, passage)).toBe(false);
+            w.untouched();
+            expect((await w.answer(frameId, body)).statusCode).toBe(409);
+            await nothingMoreFor(w, app, { text: draftBefore, revision: 3, writes: 0 });
+          });
+        }
+
+        it('writes nothing when the share ends after the server took the answer and before it wrote the draft, and keeps none of the text', async () => {
+          const w = await world();
+          const app = await appThatStopped(w);
+          w.drafts.beforeRead = revoke(w, app);
+          const { transfer, arrive } = ask(w, app);
+          arrive();
+          expect(await transfer).toEqual(notThere);
+          const answer = app.posts.find(post => post.id === frameId)!;
+          // The server did take the text, then found the share ended before it wrote.
+          expect([answer.status, answer.body.result]).toEqual([204, resolved]);
+          w.untouched();
+          expect(JSON.stringify([w.sent, w.other])).not.toContain(passage);
+          expect((await w.answer(frameId, answer.body)).statusCode).toBe(409);
+          await nothingMoreFor(w, app, { text: draftBefore, revision: 3, writes: 0 });
+        });
+
+        it('leaves the text delivered before the share ended in the draft, and neither reads nor writes under the ended share', async () => {
+          const w = await world();
+          const app = await appThatStopped(w);
+          const first = ask(w, app);
+          first.arrive();
+          expect(await first.transfer).toEqual({ status: 'delivered', from: 'windows' });
+          const delivered = app.posts.find(post => post.id === frameId)!;
+          revoke(w, app)();
+          expect(w.drafts.draft).toEqual({ text: draftAfter, revision: 4 });
+          expect((await w.answer(frameId, delivered.body)).statusCode).toBe(409);
+          await nothingMoreFor(w, app, { text: draftAfter, revision: 4, writes: 1 });
+        });
       });
     });
   });
