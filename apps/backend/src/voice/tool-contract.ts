@@ -33,6 +33,19 @@ export function isVoiceServerToolName(name: string): name is VoiceServerToolName
  * How a tool call is named. The call identity is the provider's and is what the result is handed back under. A response identity
  * and an outer delegation identity ride along when the provider supplies them (a Live-family model wraps its calls in a delegation);
  * neither replaces the call identity, and none is ever invented.
+ *
+ * How the providers' ids map onto it. GPT-Live ids are from Microsoft Learn, "Delegate work in GPT-Live" (2026-12-16); no Live
+ * adapter exists yet, and Realtime is unchanged.
+ * - Realtime (today): `callId` and `responseId` of the function call, no `delegationId`. The result is a `function_call_output`
+ *   under `callId`.
+ * - GPT-Live Responses delegation: `delegationId` is the outer `delegation_id` of the `response.event` envelope, `callId` the nested
+ *   function call's `call_id`, `responseId` the delegation's `response_id`. The result is a `response.item.create`
+ *   `function_call_output` under `callId`; spoken or quiet commentary is addressed under `delegationId`.
+ * - GPT-Live client delegation: no function call exists. `delegationId` is `session.delegation.created`'s `delegation.id`, which
+ *   is also the only id the provider gave, so the required `callId` holds that same id. `session.commentary.append` and
+ *   `session.thinking.append` carry it as `delegation_id`.
+ * A function result is always addressed by `callId` and commentary by `delegationId` (`PiVoiceTurn.delegationId`; a Realtime call has
+ * no outer delegation, so its commentary stays addressed by its call id as before). One never stands in for the other.
  */
 export interface VoiceToolIdentity {
   readonly callId: string;

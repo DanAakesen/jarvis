@@ -284,7 +284,9 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         text: request.text,
         messageId: request.messageId,
         sessionId: request.sessionId,
-        delegationId: request.callId,
+        // Commentary is addressed to the outer delegation when the provider supplied one (GPT-Live), never to the call inside it;
+        // a Realtime call has no outer delegation, so it stays addressed by its call id.
+        delegationId: request.delegationId ?? request.callId,
         ...(request.carPlay ? { voiceSurface: 'carplay' as const } : {}),
         ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin, windowsOwnerRequest: ownerRequest } : {}),
         ...(homeBriefing ? { homeBriefing } : {}),

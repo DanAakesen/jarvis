@@ -3,7 +3,8 @@ import type { FastifyRequest } from 'fastify';
 import type { WindowsTurnOrigin } from '../core/windows-origin.js';
 import { startWindowsVoiceFastPath } from '../core/reflex.js';
 import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
-import type { PiVoiceTurn, PiVoiceTurnResult } from './pi-voice.js';
+import type { PiVoiceAgent, PiVoiceTurn, PiVoiceTurnResult } from './pi-voice.js';
+import { createPiVoiceTurns } from './pi-voice.js';
 import {
   VOICE_TOOL_ASK_JARVIS,
   VOICE_TOOL_CONTROL_WINDOWS,
@@ -302,8 +303,32 @@ describe('Voice tool execution boundary', () => {
     expect(bare).toMatchObject({ status: 'output', identity: { callId: 'call_789' } });
     expect((bare as { identity: object }).identity).not.toHaveProperty('responseId');
     expect((bare as { identity: object }).identity).not.toHaveProperty('delegationId');
-    // The outer delegation is correlation only: PI commentary still follows the provider's call id.
-    expect(fx.piRuns[0]).toMatchObject({ delegationId: 'call_123' });
+    // A call without an outer delegation (Realtime) keeps addressing its commentary by its call id, as before.
+    expect(fx.piRuns[1]).toMatchObject({ delegationId: 'call_789' });
+  });
+
+  it('addresses commentary to the outer delegation and the result to the call when the ids differ', async () => {
+    const fx = fixture();
+    const executor = createVoiceToolExecutor(fx.host);
+    const ids = { callId: 'call_123', responseId: 'resp_123', delegationId: 'item_delegation_456' };
+
+    const settlement = await executor.execute(run(fx, request(ids)).run);
+
+    // The result stays under the nested call (what a function_call_output names), with the outer delegation kept beside it.
+    expect(settlement).toMatchObject({ status: 'output', identity: ids });
+    // The PI turn, and so any commentary a Live adapter speaks for it, is addressed to the outer delegation, never the call.
+    const spoken: Array<{ text: string; delegationId: string | undefined }> = [];
+    const turns = createPiVoiceTurns({
+      agent: { async *stream() { yield 'Two meetings today.'; } } as PiVoiceAgent,
+      signal: new AbortController().signal,
+      speak: (text, delegationId) => spoken.push({ text, delegationId }),
+      busy: () => undefined,
+      log: () => undefined,
+      now: () => 0,
+    });
+    turns.start(fx.piRuns[0]!);
+    await vi.waitFor(() => expect(spoken).toHaveLength(1));
+    expect(spoken).toEqual([{ text: 'Two meetings today.', delegationId: 'item_delegation_456' }]);
   });
 
   it('refuses a call without verified owner words, a message or a turn, under its identity, and runs nothing', async () => {
