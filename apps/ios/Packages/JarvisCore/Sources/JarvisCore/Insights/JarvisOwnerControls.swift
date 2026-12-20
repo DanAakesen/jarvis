@@ -997,7 +997,7 @@ public final class JarvisOwnerControlsClient: Sendable {
 
     // MARK: Home briefing
 
-    /// The status, ceiling and "ask again" requests live on `JarvisHomeBriefingClient` (Home/JarvisHomeBriefingStatus.swift),
+    /// The status, ceiling and "ask again" requests live on `JarvisHomeBriefingClient` (Insights/JarvisHomeBriefingStatus.swift),
     /// which shares the transport of this client.
     var homeBriefing: JarvisHomeBriefingClient { JarvisHomeBriefingClient(client: client) }
 
