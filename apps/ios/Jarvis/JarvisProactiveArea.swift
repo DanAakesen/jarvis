@@ -1298,17 +1298,17 @@ struct JarvisProactiveArea: View {
         actionFailure = nil
         failedThumbs[item.id] = nil
         defer { busyIDs.remove(item.id) }
-        // A thumb also writes the vote of the message the finding came from, so it is sent only once that message is known
-        // (its displayed revision), never as an unconditional write after a failed read or a missing owner session.
-        var expectedRevision: String?
+        // A thumb also writes the vote of the message the finding came from, so it is sent only once that vote is known
+        // (a revision, or confirmed unlinked), never as an unconditional write after a failed read or a missing owner session.
+        var linkedVote: JarvisLinkedVoteGuard = .unguarded
         if let up = JarvisProactiveLogic.thumb(action) {
             guard let owner else {
                 actionFailure = text(.proactiveLinkedFeedbackUnverified)
                 return
             }
-            switch await owner.beginFindingThumb(itemID: item.id, up: up, findingCreatedAt: item.createdAt) {
-            case .ready(let revision):
-                expectedRevision = revision
+            switch await owner.beginFindingThumb(itemID: item.id, up: up, using: client) {
+            case .ready(let guarded):
+                linkedVote = guarded
             case .changed:
                 actionFailure = text(.proactiveLinkedFeedbackSuperseded)
                 await refreshItems(client)
@@ -1321,7 +1321,7 @@ struct JarvisProactiveArea: View {
             }
         }
         do {
-            let updated = try await client.apply(action, to: item.id, expectedRevision: expectedRevision)
+            let updated = try await client.apply(action, to: item.id, linkedVote: linkedVote)
             await JarvisAppCache.invalidate(.proactive, scope: "all-items")
             await JarvisAppCache.invalidate(.proactive, scope: "items")
             adopt(updated)

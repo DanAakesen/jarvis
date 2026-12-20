@@ -1004,6 +1004,38 @@ public enum JarvisProactiveStatusLine: Equatable, Sendable {
     case none
 }
 
+/// What a finding thumb says about the vote of the message the finding was sent as, and so what the write is protected by.
+public enum JarvisLinkedVoteGuard: Equatable, Sendable {
+    /// Nothing is sent: only for a server independently confirmed to keep no revisions.
+    case unguarded
+    /// The vote must still carry this revision.
+    case revision(String)
+    /// A literal JSON `null`: the lookup confirmed that no message is linked, so the write is refused if one has appeared.
+    case absent
+}
+
+/// What the exact single-item read says about the vote of the message a finding was sent as (`outreachRevision`).
+public enum JarvisFindingLink: Equatable, Sendable {
+    /// A message is linked and its vote carries this revision (64 hex).
+    case linked(String)
+    /// An explicit `null`: the server confirmed that no message is linked.
+    case unlinked
+    /// The server did not say: the field is missing, malformed or flagged unavailable. Never read as unlinked.
+    case unknown
+
+    init(body: Data) {
+        guard let object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else { self = .unknown; return }
+        if (object["outreachRevisionUnavailable"] as? Bool) == true { self = .unknown; return }
+        guard let value = object["outreachRevision"] else { self = .unknown; return }
+        if value is NSNull { self = .unlinked; return }
+        if let revision = value as? String, Self.isRevision(revision) { self = .linked(revision) } else { self = .unknown }
+    }
+
+    private static func isRevision(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
+    }
+}
+
 /// A finding thumb the backend saved on the finding but could not mirror onto the message it was sent as, with what the
 /// finding and that message held when the thumb was given. A retry is judged against this, never replayed blind.
 public struct JarvisUnconfirmedFindingThumb: Equatable, Sendable {
@@ -1045,18 +1077,30 @@ public struct JarvisUnconfirmedFindingThumb: Equatable, Sendable {
     /// instead of the revision read just before it, so a vote made elsewhere in between is never adopted.
     public let displayedRevision: String?
 
-    public init(up: Bool, linked: [JarvisOutreachRecord]?, guarded: Bool = false, displayedRevision: String? = nil) {
+    /// The first send carried `null`: the lookup confirmed that no message was linked, so a retry must carry `null` too.
+    public let absent: Bool
+
+    public init(
+        up: Bool, linked: [JarvisOutreachRecord]?, guarded: Bool = false, displayedRevision: String? = nil, absent: Bool = false
+    ) {
         self.up = up
         self.displayedRevision = displayedRevision
+        self.absent = absent
         let before = linked.map { Dictionary($0.map { ($0.id, LinkedState($0)) }, uniquingKeysWith: { first, _ in first }) }
         linkedBefore = before
-        self.guarded = guarded || (displayedRevision ?? Self.newestRevision(before)) != nil
+        self.guarded = guarded || absent || (displayedRevision ?? Self.newestRevision(before)) != nil
     }
 
     /// The same thumb judged against a fresher read. The displayed revision is dropped: a retry has just been checked
     /// against the baseline, so the revision just read stands for the vote it still is.
     func settingLinked(_ linked: [JarvisOutreachRecord]?) -> JarvisUnconfirmedFindingThumb {
-        JarvisUnconfirmedFindingThumb(up: up, linked: linked, guarded: guarded)
+        JarvisUnconfirmedFindingThumb(up: up, linked: linked, guarded: guarded, absent: absent)
+    }
+
+    /// The protection a send of this thumb carries: `null` when it was first sent as unlinked, otherwise the revision.
+    var linkedVote: JarvisLinkedVoteGuard {
+        if absent { return .absent }
+        return expectedRevision.map { .revision($0) } ?? .unguarded
     }
 
     /// The revision to send with the finding's thumb: the displayed one, otherwise that of the newest linked message (the
@@ -1645,6 +1689,14 @@ public final class JarvisProactiveClient: Sendable {
     public func apply(
         _ action: JarvisProactiveItemAction, to itemID: String, expectedRevision: String? = nil
     ) async throws -> JarvisProactiveItem {
+        try await apply(action, to: itemID, linkedVote: expectedRevision.map { .revision($0) } ?? .unguarded)
+    }
+
+    /// A thumb with the protection of the linked vote it was prepared under: a revision, or `.absent` (JSON `null`) when
+    /// the lookup confirmed that no message is linked, so a link that appeared since refuses the write with 409.
+    public func apply(
+        _ action: JarvisProactiveItemAction, to itemID: String, linkedVote: JarvisLinkedVoteGuard
+    ) async throws -> JarvisProactiveItem {
         var body: [String: String]
         switch action {
         case .seen: body = ["action": "seen"]
@@ -1662,12 +1714,17 @@ public final class JarvisProactiveClient: Sendable {
         case .useful, .wrong: isThumb = true
         default: isThumb = false
         }
-        let guarded = isThumb && expectedRevision != nil
-        if guarded, let expectedRevision { body["expectedRevision"] = expectedRevision }
+        let guarded = isThumb && linkedVote != .unguarded
+        let encoded: Data
+        if guarded {
+            encoded = try JSONEncoder().encode(GuardedThumbBody(action: body["action"] ?? "", linkedVote: linkedVote))
+        } else {
+            encoded = try JSONEncoder().encode(body)
+        }
         let response = try await client.performAuthenticatedRequest(
             method: .post,
             path: ["proactive", "items", encodedID, "feedback"],
-            body: try JSONEncoder().encode(body),
+            body: encoded,
             idempotent: true,
             additionalSuccessStatuses: isThumb ? (guarded ? [503, 409] : [503]) : []
         )
@@ -1675,6 +1732,34 @@ public final class JarvisProactiveClient: Sendable {
         let item: JarvisProactiveItem = try decode(response)
         guard item.isValid else { throw JarvisInsightsError.invalidResponse }
         return item
+    }
+
+    private struct GuardedThumbBody: Encodable {
+        let action: String
+        let linkedVote: JarvisLinkedVoteGuard
+        private enum Keys: String, CodingKey { case action, expectedRevision }
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode(action, forKey: .action)
+            switch linkedVote {
+            case .revision(let revision): try c.encode(revision, forKey: .expectedRevision)
+            case .absent: try c.encodeNil(forKey: .expectedRevision)
+            case .unguarded: break
+            }
+        }
+    }
+
+    /// The finding with what the server says about the vote of the message it was sent as, read for one tap. The answer is
+    /// `.unknown` whenever the server did not say (a field that is missing, malformed or flagged unavailable): never read
+    /// that as "unlinked".
+    public func itemWithLink(id: String) async throws -> (item: JarvisProactiveItem, link: JarvisFindingLink) {
+        guard UUID(uuidString: id) != nil else { throw JarvisInsightsError.invalidRequest }
+        let response = try await client.performAuthenticatedRequest(
+            method: .get, path: ["proactive", "items", id], idempotent: true
+        )
+        let item: JarvisProactiveItem = try decode(response)
+        guard item.isValid, item.id.lowercased() == id.lowercased() else { throw JarvisInsightsError.invalidResponse }
+        return (item, JarvisFindingLink(body: response.body))
     }
 
     private struct ItemsEnvelope: Decodable { let items: JarvisLossyArray<JarvisProactiveItem> }
