@@ -109,6 +109,15 @@ final class ChatDraftAlreadySentTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? JarvisClientError, .httpStatus(409))
         }
+
+        // A body that names a stored message for a revision older than the sent one contradicts itself.
+        let contradictory = AnswerTransport([refusal(3, sent: 4, messageId: "88")])
+        do {
+            _ = try await chat(contradictory).sendTurn(sessionId: "12", text: "Ready", draftRevision: 3)
+            XCTFail("A 409 must not open a turn")
+        } catch {
+            XCTAssertEqual(error as? JarvisClientError, .httpStatus(409))
+        }
     }
 
     // MARK: What the refusal means for the text that was just submitted
@@ -196,11 +205,120 @@ final class ChatDraftAlreadySentTests: XCTestCase {
         XCTAssertEqual(draft.text, "To: Bo Bruun, and a note from the phone\n\nSection 4.2", "The joined text is still the owner's")
     }
 
-    func testEveryKeptRefusalHasPlainCopyThatNamesNothingInternal() {
+    // MARK: The backend's own answers, replayed
+
+    private enum ReplayFailure: Error { case notRefused }
+
+    /// Replays one backend answer through the real client and returns the typed refusal it decodes to.
+    private func replayRefusal(_ json: String, steer: Bool, revision: Int, turnId: String? = nil) async throws -> DraftAlreadySent {
+        let transport = AnswerTransport([HTTPResponse(statusCode: 409, body: Data(json.utf8))])
+        do {
+            if steer {
+                _ = try await chat(transport).steerTurn(sessionId: "7", text: "Shared draft", turnId: turnId, draftRevision: revision)
+            } else {
+                _ = try await chat(transport).sendTurn(sessionId: "7", text: "Shared draft", draftRevision: revision)
+            }
+        } catch let JarvisChatClientError.draftAlreadySent(refusal) {
+            let sent = await transport.requests().count
+            XCTAssertEqual(sent, 1, "A refusal is never replayed")
+            return refusal
+        }
+        throw ReplayFailure.notRefused
+    }
+
+    /// The bodies below are copied from what the backend handler returned in its own tests ("shared draft acceptance" in
+    /// `engine-selector.test.ts`, which pass), so the phone is checked against the server's real words, not its own.
+    func testTheBackendsOwnRefusalsAreSettledByWhatIsStoredAndNothingIsSentAgain() async throws {
+        let said = "This draft was already sent. Nothing new was sent."
+        func settle(_ refusal: DraftAlreadySent, stored: String, id: String) throws -> ChatDraftAlreadySentOutcome {
+            ChatDraftAlreadySentPolicy.outcome(
+                for: refusal, submittedText: "Shared draft", history: try storedMessage(id, text: stored, sessionID: "7")
+            )
+        }
+
+        // Simultaneous send: the loser is told which message and turn won, and shows that turn instead of starting one.
+        let loser = try await replayRefusal(
+            #"{"error":"\#(said)","code":"draft_already_sent","draftRevision":1,"sentRevision":1,"messageId":"1","sessionId":"7","turnId":"1"}"#,
+            steer: false, revision: 1
+        )
+        XCTAssertEqual(loser.turnId, "1")
+        XCTAssertEqual(try settle(loser, stored: "Shared draft", id: "1"), .alreadySent(messageID: "1"))
+
+        // A lost response, or Windows repeating a steer the phone already made: the stored message has no turn.
+        let lost = try await replayRefusal(
+            #"{"error":"\#(said)","code":"draft_already_sent","draftRevision":1,"sentRevision":1,"messageId":"2","sessionId":"7"}"#,
+            steer: true, revision: 1, turnId: "1"
+        )
+        XCTAssertNil(lost.turnId)
+        XCTAssertEqual(try settle(lost, stored: "Shared draft", id: "2"), .alreadySent(messageID: "2"))
+
+        // Steer race: Windows names the phone's running turn, whose draft revision that turn already took. The same
+        // words are a settled send; other words in that turn are an edit the owner keeps.
+        let race = try await replayRefusal(
+            #"{"error":"\#(said)","code":"draft_already_sent","draftRevision":1,"sentRevision":1,"messageId":"3","sessionId":"7","turnId":"3"}"#,
+            steer: true, revision: 1, turnId: "3"
+        )
+        XCTAssertEqual(try settle(race, stored: "Shared draft", id: "3"), .alreadySent(messageID: "3"))
+        XCTAssertEqual(try settle(race, stored: "Another request", id: "3"), .keepForOwner(.editedAfterSent))
+
+        // Stale revision: an older text than the one sent names no message, so it is kept and never dropped.
+        let stale = try await replayRefusal(
+            #"{"error":"\#(said)","code":"draft_already_sent","draftRevision":1,"sentRevision":3}"#,
+            steer: false, revision: 1
+        )
+        XCTAssertNil(stale.messageId)
+        XCTAssertEqual(try settle(stale, stored: "Shared draft", id: "3"), .keepForOwner(.newerSentElsewhere))
+    }
+
+    func testAnIntentionalRepeatIsANewMessageAndOnlyTheStaleRetryOfTheFirstIsRefused() async throws {
+        func saved(_ id: String) -> HTTPResponse {
+            let message = #"{"id":"\#(id)","sessionId":"7","channel":"chat","language":"en","role":"dan","text":"Shared draft","at":"2026-11-22T12:00:00Z","interrupted":false,"toolCalls":[],"attachments":[]}"#
+            return HTTPResponse(statusCode: 202, body: Data(message.utf8))
+        }
+        let refused = HTTPResponse(statusCode: 409, body: Data(
+            #"{"error":"This draft was already sent. Nothing new was sent.","code":"draft_already_sent","draftRevision":1,"sentRevision":1,"messageId":"2","sessionId":"7"}"#.utf8
+        ))
+        let transport = AnswerTransport([saved("2"), saved("4"), refused])
+        let client = try chat(transport)
+
+        // The same words typed again are the next saved revision, so the server takes them as their own message.
+        let first = try await client.steerTurn(sessionId: "7", text: "Shared draft", turnId: "1", draftRevision: 1)
+        let repeated = try await client.steerTurn(sessionId: "7", text: "Shared draft", turnId: "1", draftRevision: 2)
+        XCTAssertEqual([first?.id, repeated?.id], ["2", "4"])
+        // A retry of revision 1 that was only waiting for its answer is the one the server refuses.
+        do {
+            _ = try await client.steerTurn(sessionId: "7", text: "Shared draft", turnId: "1", draftRevision: 1)
+            XCTFail("The stale retry must be refused")
+        } catch {
+            XCTAssertEqual(
+                error as? JarvisChatClientError,
+                .draftAlreadySent(DraftAlreadySent(draftRevision: 1, sentRevision: 1, messageId: "2", sessionId: "7"))
+            )
+        }
+    }
+
+    func testEveryKeptRefusalHasPlainCopyThatSaysWhereTheTextWent() {
+        let plain = #"\b(409|revision|server|HTTP|API)\b"#
         for reason in [ChatDraftKeepReason.editedAfterSent, .unconfirmed, .newerSentElsewhere] {
-            let text = JarvisChatLocalization.string(reason.copyKey, language: .en)
-            XCTAssertNotEqual(text, reason.copyKey.rawValue)
-            XCTAssertNil(text.range(of: #"\b(409|revision|server|HTTP|API)\b"#, options: [.regularExpression, .caseInsensitive]), text)
+            for placement in [ChatFailedRequestPlacement.backInComposer, .keptApart] {
+                let key = reason.copyKey(placement: placement)
+                let text = JarvisChatLocalization.string(key, language: .en)
+                XCTAssertNotEqual(text, key.rawValue)
+                XCTAssertNil(text.range(of: plain, options: [.regularExpression, .caseInsensitive]), text)
+                // Text that waits apart never claims to be back in the box, and says the newer draft is unchanged.
+                let apart = text.range(of: "apart", options: .caseInsensitive) != nil
+                XCTAssertEqual(apart, placement == .keptApart, text)
+                XCTAssertEqual(text.range(of: "unchanged", options: .caseInsensitive) != nil, placement == .keptApart, text)
+                XCTAssertEqual(text.range(of: "back in the", options: .caseInsensitive) != nil, placement == .backInComposer, text)
+            }
+        }
+        let others: [JarvisChatLocalizationKey] = [
+            .followUpUnavailableApart, .steerAlreadySent, .steerUnconfirmed, .steerUnconfirmedApart,
+        ]
+        for key in others {
+            let text = JarvisChatLocalization.string(key, language: .en)
+            XCTAssertNotEqual(text, key.rawValue)
+            XCTAssertNil(text.range(of: plain, options: [.regularExpression, .caseInsensitive]), text)
         }
         XCTAssertNotEqual(
             JarvisChatLocalization.string(.draftAlreadySent, language: .en), JarvisChatLocalizationKey.draftAlreadySent.rawValue

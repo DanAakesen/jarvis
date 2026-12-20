@@ -606,16 +606,39 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(place("", "What is on tomorrow?", running: true), .keepApart)
         XCTAssertEqual(place("Call Mette", "What is on tomorrow?", attachments: true, running: true), .keepApart)
 
-        // A plus action opens Chat to compose, so it never sends and never overwrites, idle or not: its words are the
-        // start of the message being composed.
-        XCTAssertEqual(place("Call Mette", "Photo of lunch", sends: false), .holdInComposer("Call Mette\nPhoto of lunch"))
+        // A plus action opens Chat to compose, so it never sends. Its words and its choice (files, photos, camera) go
+        // into the composer only when that composer is the message's own: empty with no attachments, or already
+        // holding exactly these words, files included.
         XCTAssertEqual(place("", "Photo of lunch", sends: false), .holdInComposer("Photo of lunch"))
-        XCTAssertEqual(place("Call Mette", "Photo of lunch", running: true, sends: false), .holdInComposer("Call Mette\nPhoto of lunch"))
+        XCTAssertEqual(place("", "Photo of lunch", running: true, sends: false), .holdInComposer("Photo of lunch"))
+        XCTAssertEqual(place("Photo of lunch", "Photo of lunch", sends: false), .holdInComposer("Photo of lunch"))
+        XCTAssertEqual(place("Photo of lunch", "Photo of lunch", attachments: true, sends: false), .holdInComposer("Photo of lunch"))
+        XCTAssertEqual(place("", "", sends: false), .nothingToPlace, "nothing to add and nothing in the way: the choice runs")
+
+        // Beside any other draft or attachments, running or not, a plus action adds nothing to them and does not run:
+        // the words stay a request of their own, so the draft, its recipient and its files are never joined to them and
+        // one Send can never carry both.
+        XCTAssertEqual(place("Call Mette", "Photo of lunch", sends: false), .keepApartWithoutAction)
+        XCTAssertEqual(place("Call Mette", "Photo of lunch", running: true, sends: false), .keepApartWithoutAction)
+        XCTAssertEqual(place("", "Photo of lunch", attachments: true, sends: false), .keepApartWithoutAction)
+        XCTAssertEqual(place("Call Mette", "", sends: false), .keepApartWithoutAction, "no words, but the new files would join the draft")
+        XCTAssertEqual(place("", "", attachments: true, sends: false), .keepApartWithoutAction)
+
+        // Live video opens Voice and never touches the composer, so it may run beside any draft; its words, if any, wait
+        // apart from that draft instead of joining it.
+        func placeVideo(_ composer: String, _ incoming: String, attachments: Bool = false) -> Placement {
+            ChatSteeringContinuationPolicy.handoffPlacement(
+                incoming: incoming, composerText: composer, hasPendingAttachments: attachments,
+                replyRunning: false, sendsAtOnce: false, choiceUsesComposer: false
+            )
+        }
+        XCTAssertEqual(placeVideo("Call Mette", "Photo of lunch"), .keepApart)
+        XCTAssertEqual(placeVideo("Call Mette", "", attachments: true), .nothingToPlace)
+        XCTAssertEqual(placeVideo("", "Photo of lunch"), .holdInComposer("Photo of lunch"))
 
         // A hand-off without words changes and sends nothing: it must not erase the draft or send it.
         XCTAssertEqual(place("Call Mette", "  "), .nothingToPlace)
         XCTAssertEqual(place("Call Mette", "", running: true), .nothingToPlace)
-        XCTAssertEqual(place("Call Mette", "", sends: false), .nothingToPlace)
 
         // Dictation that was still listening when Send was held keeps appending to the owner's draft only, and the next
         // send after the reply takes just that text, exactly once. The kept hand-off is not in it.
@@ -689,6 +712,97 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(Policy.failedRequestFate(restoredIntoComposer: false), .keepApart)
         // A failed request that went back into the composer is the owner's text again; the new turn replaces it.
         XCTAssertEqual(Policy.failedRequestFate(restoredIntoComposer: true), .replaceWithNewTurn)
+    }
+
+    func testAFailedFollowUpGoesBackInTheComposerOnlyWhileItIsFreeAndNeverJoinsAnything() {
+        typealias Policy = ChatSteeringContinuationPolicy
+        XCTAssertEqual(Policy.failedFollowUpPlacement(composerText: "", hasPendingAttachments: false), .backInComposer)
+        XCTAssertEqual(Policy.failedFollowUpPlacement(composerText: " \n ", hasPendingAttachments: false), .backInComposer)
+        // A newer draft is not touched, and neither are its files, even when it has no words.
+        XCTAssertEqual(Policy.failedFollowUpPlacement(composerText: "Newer draft", hasPendingAttachments: false), .keptApart)
+        XCTAssertEqual(Policy.failedFollowUpPlacement(composerText: "", hasPendingAttachments: true), .keptApart)
+        XCTAssertEqual(Policy.failedFollowUpPlacement(composerText: "Newer draft", hasPendingAttachments: true), .keptApart)
+    }
+
+    func testOnlyASteerThatMayHaveReachedTheHandlerIsCheckedAgainstTheConversation() {
+        typealias Policy = ChatSteeringContinuationPolicy
+        // Never posted: nothing left the phone.
+        XCTAssertEqual(Policy.steerPostFate(after: JarvisClientError.networkFailure, posted: false), .notStored)
+        // The handler stores the message first, so these can all follow a stored message.
+        let ambiguous: [any Error] = [
+            JarvisClientError.networkFailure, JarvisClientError.timedOut, JarvisClientError.serviceUnavailable,
+            JarvisClientError.responseDecodingFailure, JarvisClientError.httpStatus(500), JarvisClientError.httpStatus(502),
+            JarvisClientError.httpStatus(408), JarvisChatClientError.invalidResponse, JarvisChatClientError.streamEnded,
+            CancellationError(),
+        ]
+        for error in ambiguous {
+            XCTAssertEqual(Policy.steerPostFate(after: error, posted: true), .mayHaveBeenStored, "\(error)")
+        }
+        // Refused before anything was stored.
+        let refused: [any Error] = [
+            JarvisClientError.httpStatus(404), JarvisClientError.httpStatus(400), JarvisClientError.httpStatus(409),
+            JarvisClientError.rateLimited(retryAfter: nil), JarvisClientError.notOwner, JarvisClientError.invalidRequest,
+            JarvisChatClientError.invalidTextLength,
+        ]
+        for error in refused {
+            XCTAssertEqual(Policy.steerPostFate(after: error, posted: true), .notStored, "\(error)")
+        }
+    }
+
+    func testALostSteerAnswerIsSettledOnlyByExactEvidenceInTheStoredConversation() throws {
+        let text = "Make it Friday"
+        func row(_ id: String, role: String, sessionID: String = "7", text: String, attachmentCount: Int = 0) -> [String: Any] {
+            [
+                "id": id, "sessionId": sessionID, "channel": "chat", "language": "en", "role": role, "text": text,
+                "at": "2026-11-22T12:00:00Z", "interrupted": false, "toolCalls": [],
+                "attachments": (0..<attachmentCount).map {
+                    ["id": "file-\($0)", "name": "f.png", "contentType": "image/png", "size": 4] as [String: Any]
+                },
+            ]
+        }
+        func outcome(
+            _ rows: [[String: Any]], text: String = "Make it Friday", session: String = "7", prior: Set<String> = ["10"],
+            truncated: Bool = false
+        ) throws -> ChatSteerEvidencePolicy.Outcome {
+            var body: [String: Any] = ["messages": rows]
+            if truncated { body["nextCursor"] = "older" }
+            let page = try JSONDecoder().decode(ChatHistoryPage.self, from: JSONSerialization.data(withJSONObject: body))
+            return ChatSteerEvidencePolicy.outcome(
+                history: page, sessionID: session, text: text, runningTurnMessageID: "10", priorMessageIDs: prior
+            )
+        }
+        let running = row("10", role: "dan", text: "Book the table")
+
+        // It got through: only the answer was lost. Nothing is sent again.
+        XCTAssertEqual(try outcome([running, row("12", role: "dan", text: text)]), .stored(messageID: "12"))
+        XCTAssertEqual(try outcome([running, row("12", role: "dan", text: " Make it Friday \n")]), .stored(messageID: "12"))
+        // Nothing newer than the reply, in a history that reaches it: it was never stored.
+        XCTAssertEqual(try outcome([running]), .notStored)
+        // The same words from before are not evidence, whether this phone had loaded them or not.
+        XCTAssertEqual(try outcome([row("8", role: "dan", text: text), running], prior: []), .notStored)
+        XCTAssertEqual(try outcome([running, row("11", role: "dan", text: text)], prior: ["10", "11"]), .notStored)
+        // An intentional repeat is its own message: only the one that is new counts.
+        XCTAssertEqual(
+            try outcome([running, row("11", role: "dan", text: text), row("13", role: "dan", text: text)], prior: ["10", "11"]),
+            .stored(messageID: "13")
+        )
+        // Other words, another conversation, Jarvis's own words or the same words with a file are someone else's.
+        XCTAssertEqual(try outcome([running, row("12", role: "dan", text: "Make it Saturday")]), .notStored)
+        XCTAssertEqual(try outcome([running, row("12", role: "dan", sessionID: "9", text: text)]), .notStored)
+        XCTAssertEqual(try outcome([running, row("12", role: "jarvis", text: text)]), .notStored)
+        XCTAssertEqual(try outcome([running, row("12", role: "dan", text: text, attachmentCount: 1)]), .notStored)
+        // A page that does not reach back to the reply cannot prove absence, and nothing is sent from a guess.
+        XCTAssertEqual(try outcome([row("30", role: "dan", text: "Later")], prior: [], truncated: true), .unconfirmed)
+        XCTAssertEqual(
+            try outcome([row("30", role: "dan", text: "Later"), row("12", role: "dan", text: text)], prior: [], truncated: true),
+            .stored(messageID: "12")
+        )
+        XCTAssertEqual(
+            ChatSteerEvidencePolicy.outcome(
+                history: nil, sessionID: "7", text: text, runningTurnMessageID: "10", priorMessageIDs: ["10"]
+            ),
+            .unconfirmed
+        )
     }
 
     func testBothDelayedReplaysNeedTheSameTypedBusyConfirmationAndRetryOtherwiseWaitsForTheReplyToEnd() {

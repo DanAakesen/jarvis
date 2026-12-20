@@ -247,10 +247,21 @@ struct JarvisChatScreen: View {
                 handoff = nil
                 return
             }
-            let placement = model.placeHandoff(pending.text, sendsAtOnce: pending.action == nil)
+            let placement = model.placeHandoff(
+                pending.text, sendsAtOnce: pending.action == nil, choiceUsesComposer: pending.action != .video
+            )
             if let action = pending.action {
-                composerFocused = true
-                performPlusAction(action)
+                switch placement {
+                case .keepApartWithoutAction:
+                    keepHandoffApart(pending.text)
+                case .keepApart:
+                    // Live video opens Voice and never joins the draft; its words wait apart from it.
+                    keepHandoffApart(pending.text)
+                    performPlusAction(action)
+                default:
+                    composerFocused = true
+                    performPlusAction(action)
+                }
             } else {
                 switch placement {
                 case .sendAtOnce:
@@ -260,7 +271,7 @@ struct JarvisChatScreen: View {
                     sendHandoffApart(pending.text)
                 case .keepApart:
                     keepHandoffApart(pending.text)
-                case .nothingToPlace, .holdInComposer:
+                case .nothingToPlace, .holdInComposer, .keepApartWithoutAction:
                     break
                 }
             }
