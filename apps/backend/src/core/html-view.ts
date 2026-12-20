@@ -156,7 +156,7 @@ function createHtmlViewTool(
       }
       if (sessionId) return { artifactId: artifact.id, version: 1, ...await deliverChatWindow(request.server, sessionId, command, signal, 1) };
       try {
-        await request.server.workspaceCommands.execute(ownerId, command, signal);
+        await request.server.workspaceCommands.execute(ownerId, command, signal, { artifactVersion: 1 });
       } catch {
         const reason = isCarPlayVisualTurn() ? 'saving its Chat visual could not be confirmed' : 'the active workspace could not display it';
         throw new ToolFailure(`HTML app ${artifact.id} was saved, but ${reason}.`, { outcomeUnknown: true });
@@ -244,12 +244,12 @@ function updateHtmlViewTool(artifacts: WorkspaceHtmlArtifactStore): BackendModul
       let shown = command;
       try {
         try {
-          await request.server.workspaceCommands.execute(ownerId, command, signal);
+          await request.server.workspaceCommands.execute(ownerId, command, signal, { artifactVersion: artifact.version });
         } catch (error) {
           // The page refuses an update for a window that is not open: open the app the way weather does.
           if (!(error instanceof ToolRefusal) || !request.server.workspaceCommands.isConnected(ownerId)) throw error;
           shown = { ...command, commandId: randomUUID(), operation: 'create' };
-          await request.server.workspaceCommands.execute(ownerId, shown, signal);
+          await request.server.workspaceCommands.execute(ownerId, shown, signal, { artifactVersion: artifact.version });
           opened = true;
         }
       } catch {

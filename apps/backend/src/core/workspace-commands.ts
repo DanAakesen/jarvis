@@ -661,7 +661,7 @@ export class WorkspaceCommandBroker {
     ownerId: string,
     command: WorkspaceCommand,
     signal: AbortSignal,
-    options?: { readonly visibleControlsOnly?: boolean; readonly archiveInVoiceHistory?: boolean },
+    options?: { readonly visibleControlsOnly?: boolean; readonly archiveInVoiceHistory?: boolean; readonly artifactVersion?: number },
   ): Promise<keyof typeof chatDeliveryReceipts | void> {
     if (command.operation === 'current-location') throw new ToolRefusal('Use the location tool to request a current fix.');
     if (command.target !== 'phone') assertWindowsActionsAllowed(ownerId);
@@ -673,9 +673,11 @@ export class WorkspaceCommandBroker {
     const window = 'view' in command && command.view && (command.operation === 'create' || command.operation === 'update' ||
       (command.operation === 'context-panel' && command.action === 'open'))
       ? { id: 'viewId' in command ? command.viewId : command.commandId, view: command.view } : undefined;
+    // The archive pins the version this command saved, so a later revision can never change what this one reopens as.
+    const pinnedVersion = options?.artifactVersion;
     if (turn?.carPlay && window && command.target !== 'desktop') {
       signal.throwIfAborted();
-      if (archiveInVoiceHistory) await archiveVoiceWindow(turn, window.id, window.view);
+      if (archiveInVoiceHistory) await archiveVoiceWindow(turn, window.id, window.view, undefined, pinnedVersion);
       if (command.target !== 'all') return archiveInVoiceHistory ? 'chat' : undefined;
       try {
         await this.dispatch(ownerId, command, signal, 'desktops', options);
@@ -687,7 +689,7 @@ export class WorkspaceCommandBroker {
     await this.dispatch(ownerId, command, signal, undefined, options);
     const record = this.records.get(ownerId)?.get(command.commandId);
     if (turn && record && window && archiveInVoiceHistory) {
-      record.archive ??= archiveVoiceWindow(turn, window.id, window.view)
+      record.archive ??= archiveVoiceWindow(turn, window.id, window.view, undefined, pinnedVersion)
         .catch(() => {
           delete record.archive;
           throw new VoiceWindowArchiveFailure();
@@ -1860,11 +1862,16 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
         return { type: 'generated-view', view, ...await deliverChatWindow(request.server, sessionId, input, signal, version) };
       }
     }
+    // A Voice window of a saved app archives at the version that exists as it is shown, not whatever is latest when the save lands.
+    const htmlVersion = (input.operation === 'create' || input.operation === 'update') && input.view.renderer === 'html-app' && voiceWindowTurn.getStore()
+      ? (await request.server.workspaceHtmlArtifacts?.readVersion?.(input.view.data.artifactId, request.server.ownerObjectId, signal).catch(() => undefined))?.version
+      : undefined;
     const delivery = await request.server.workspaceCommands.execute(
       request.server.ownerObjectId,
       input,
       signal,
-      isJarvisToolCall(request) ? { visibleControlsOnly: true } : undefined,
+      { ...(isJarvisToolCall(request) ? { visibleControlsOnly: true } : {}),
+        ...(htmlVersion !== undefined ? { artifactVersion: htmlVersion } : {}) },
     );
     if (input.operation === 'create' || input.operation === 'update' ||
         (input.operation === 'context-panel' && input.action === 'open' && input.view !== undefined)) {

@@ -163,12 +163,15 @@ export async function archiveVoiceWindow(
   viewId: string,
   view: GeneratedView,
   explicitPayload?: NativeResultPayload | null,
+  artifactVersion?: number,
 ): Promise<void> {
   const title = view.title.trim().slice(0, 200) || 'Voice window';
   const sourceItemId = 'voice-window:' + createHash('sha256').update(viewId).digest('hex');
+  const data = savedWindowData(viewId, view);
   const block: ChatBlock = {
     version: 1, type: 'voice-window', id: randomUUID(), title, summary: title,
-    source: { label: 'Voice', issuedAt: new Date().toISOString() }, data: savedWindowData(viewId, view),
+    source: { label: 'Voice', issuedAt: new Date().toISOString() }, data,
+    ...(artifactVersion !== undefined && 'view' in data && data.view.renderer === 'html-app' ? { artifactVersion } : {}),
   };
   if (explicitPayload === null) {
     app.nativeResults?.clearWindow(app.ownerObjectId, turnId, viewId);

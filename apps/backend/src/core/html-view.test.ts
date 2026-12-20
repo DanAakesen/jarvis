@@ -48,6 +48,7 @@ const app = buildApp(config, undefined, {
   auth: async () => ({ kind: 'jarvis-agent', objectId: 'b331004a-777a-4e53-b7b0-40bf9ab3b9ef', tenantId: config.auth.tenantId }),
   toolCallStore: { record: async () => {} },
   workspaceCommands: broker,
+  workspaceHtmlArtifacts: store as never,
   conversationStore: { saveVoiceWindow, getMessageSessionId: async () => null } as unknown as ConversationStore,
 });
 
@@ -84,6 +85,7 @@ it('stores CarPlay HTML creation and edits on the same expandable transcript row
       type: 'voice-window', data: { view: { renderer: 'html-app', data: { artifactId } } },
     }]);
     expect(update![2]).toBe(create![2]);
+    expect([create![3], update![3]].map((block) => (block as { artifactVersion?: number }).artifactVersion)).toEqual([1, 2]);
     expect(sent).toEqual([]);
   } finally { connected.mockRestore(); }
 });
@@ -175,6 +177,37 @@ describe('a model-composed app in a voice conversation', () => {
     // One transcript row holds the app, so history reopens a single window that was revised.
     expect(saveVoiceWindow).toHaveBeenCalledTimes(2);
     expect(saveVoiceWindow.mock.calls[1]![2]).toBe(saveVoiceWindow.mock.calls[0]![2]);
+    // Each archive pins the version its own command saved, not whatever is latest when the save lands.
+    expect(saveVoiceWindow.mock.calls.map((call) => (call[3] as { artifactVersion?: number }).artifactVersion)).toEqual([1, 2]);
+  });
+
+  it('pins every rapid revision to the version it saved, even when its archive lands after a newer one', async () => {
+    showOn('phone');
+    saveVoiceWindow.mockImplementation(async (_owner, _turn, _source, block) => {
+      // The oldest revision archives last.
+      await new Promise((resolve) => setTimeout(resolve, (block as { artifactVersion: number }).artifactVersion === 2 ? 20 : 0));
+      return true;
+    });
+    try {
+      await voiceWindowTurn.run({ app, turnId: '101', carPlay: false }, async () => {
+        const answers = await Promise.all([2, 3, 4].map((n) => callTool('update_html_view', { artifactId, html: toggle.replace('Swap', `Swap ${n}`) })));
+        expect(answers.map((answer) => answer.result.version).sort()).toEqual([2, 3, 4]);
+        expect(answers.every((answer) => answer.outcome === 'ok')).toBe(true);
+      });
+      const pinned = saveVoiceWindow.mock.calls.map((call) => (call[3] as { artifactVersion: number }).artifactVersion).sort();
+      expect(pinned).toEqual([2, 3, 4]);
+    } finally { saveVoiceWindow.mockResolvedValue(true); }
+  });
+
+  it('pins the saved version for an app the model opens through workspace_command', async () => {
+    showOn('phone');
+    version = 3;
+    await voiceWindowTurn.run({ app, turnId: '101', carPlay: false }, async () => {
+      const answer = await callTool('workspace_command', { commandId: '7c1e0d5a-0b1f-4a9e-8a53-6d0c2f4b9e11', operation: 'create', viewId: `html-${compactId}`,
+        view: { version: 1, title: 'Report', renderer: 'html-app', data: { artifactId }, source: { id: 'html_generation', status: 'complete', updatedAt: '2026-11-18T09:30:00Z' } } });
+      expect(answer.outcome).toBe('ok');
+    });
+    expect(saveVoiceWindow.mock.calls.map((call) => (call[3] as { artifactVersion?: number }).artifactVersion)).toEqual([3]);
   });
 
   it('does not silence the spoken reply when the window landed on a device other than the one Dan speaks on', async () => {
