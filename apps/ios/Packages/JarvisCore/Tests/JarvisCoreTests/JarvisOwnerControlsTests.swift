@@ -428,6 +428,27 @@ final class JarvisOwnerControlsTests: XCTestCase {
     }
 
     @MainActor
+    func testRatingsOnMessagesWithoutAFindingAreReadDirectlyAndCounted() async throws {
+        let json = """
+        [{"id":"c1","title":"Chat only","createdAt":"2026-12-14T08:00:00Z","rating":"down","ratingNote":"too late",
+          "ratedAt":"2026-12-14T09:00:00Z","itemId":null,"delivery":[]},
+         {"id":"c2","title":"Chat only too","createdAt":"2026-12-14T10:00:00Z","rating":"up","itemId":null,"delivery":[]},
+         {"id":"c3","title":"Not rated","createdAt":"2026-12-14T11:00:00Z","itemId":null,"delivery":[]}]
+        """
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(OutreachServerDouble(rowsJSON: json))))
+        await model.loadOutreach()
+        let rows = try XCTUnwrap(model.outreach.value)
+        XCTAssertTrue(rows.allSatisfy { $0.itemId == nil })
+        let counts = JarvisOutreachFilter.counts(rows)
+        XCTAssertEqual(counts.reviewed, 2)
+        XCTAssertEqual(counts.toReview, 1)
+        let outcome = await model.rateOutreach(try XCTUnwrap(rows.first { $0.id == "c3" }), up: true, note: nil)
+        XCTAssertEqual(outcome, .saved)
+        XCTAssertEqual(model.linkedItemRatingVersion, 0, "no finding exists to read again")
+        XCTAssertEqual(model.outreach.value?.first { $0.id == "c3" }?.rating, "up")
+    }
+
+    @MainActor
     func testAReadThatStartedBeforeASaveNeverUndoesItAndTheListReadsAgain() async throws {
         let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
