@@ -13,6 +13,7 @@ These files describe the project **as it is now**, not its history (Git and `doc
 | `.github/copilot-instructions.md` | This file: the working rules, the product rules every design follows and the map of every important document. |
 | `AGENTS.md` | Pointer to this working agreement for tools that start at the root. |
 | `p0.md` | Dan's current priorities. Read it first when working on Jarvis; it is not a plan or a history. |
+| [Product Constitution](../docs/product-constitution.md) | Shared experience principles for all platforms and roles. Read after `p0.md`, including when orchestrating, delegating or reviewing. |
 | `PRODUCT.md` | What Jarvis is for, who uses it, the daily core, requirements per area, success criteria, what is out of scope and Dan's standing rules. |
 | `PLAN.md` | Current state and what is in flight, next steps, blockers, open decisions A to F, the active issue backlog and the task tables the plan-status bot reads. Ideas are proposals, not authorization. |
 | `DESIGN.md` | How each surface should compose and behave: Chat, Voice, Notes, Watch, Home and the rest. |
@@ -82,6 +83,12 @@ Start with `README.md` (what the repo is and how to run it) and `docs/README.md`
 - `PLAN.md` progress (active phase, next step, blockers, completed steps) is updated by the Orchestrator after the merge, from the pull request descriptions and actual outcomes. Mark a phase complete only when its completion criteria are met.
 
 ## Product rules
+
+Apply the [Product Constitution](../docs/product-constitution.md) across roles. For a meaningful change, identify Dan's intended outcome, the context that must survive, the affected surfaces and the next action that proves continuity. If a local fix would break the wider journey, explain why and recommend a better path before proceeding. Keep this brief for small changes.
+
+Open each implementation or review brief with two sentences of product context. Explain the wider experience Dan wants and why it matters, then how this change supports it and what choice that should guide. Share the same goal across parallel assignments and tailor the second sentence to each contribution.
+
+Carry the journey into every relevant handoff, including delegated prompts and reviews in other checkouts. Include enough context to work independently. Reviewers must check the boundary most likely to fail even when each component passes. Report any missing evidence and who owns the remaining check. Distinguish an offline result from a live result and an installed build from a running one.
 
 Dan's rules for what Jarvis is. They apply to every design, proposal and brief, not only to code.
 
