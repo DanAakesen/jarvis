@@ -4030,6 +4030,40 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
               expect(piInputs).toEqual([]);
               expect(writes.filter(w => w.role === 'jarvis')).toEqual([]);
             });
+
+            it('sends exactly one notice per abandoned typed turn by stored id, and a stale tagged reply adds none', async () => {
+              const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+              const piInputs: string[] = [];
+              const relay = await startRelay(storeFor('826', writes), {
+                async *stream(input) { piInputs.push(input.text); yield 'Done.'; },
+              }, undefined, verified);
+              sendTyped(relay, inputTextId(), 'Add milk to my list');
+              await until(() => receipts(relay).length === 1, 'first receipt');
+              clock.runTo(clock.now() + 10_100);
+              await settle(liveSockets);
+              sendTyped(relay, inputTextId(), 'Add eggs');
+              await until(() => receipts(relay).length === 2, 'second receipt');
+              relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+              await speakTurn(relay, 'item_cut', 'No, add bread');
+              audioReply(relay, 'resp_unknown', 'Bread added.');
+              relay.sendUpstream(completedToolResponse('call_u', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_unknown'));
+              await settle(liveSockets);
+
+              // The first create's own response finally shows up, tagged: it is stale and answers nobody.
+              createdFor(relay, 0, 'resp_stale');
+              await settle(liveSockets);
+              clock.runTo(clock.now() + 10_100);
+              await settle(liveSockets);
+
+              const [first, second] = receipts(relay) as Array<{ messageId: string }>;
+              expect(unavailables(relay)).toEqual([
+                { type: 'jarvis.voice.reply.unavailable', messageId: first!.messageId, reason: 'timeout' },
+                { type: 'jarvis.voice.reply.unavailable', messageId: second!.messageId, reason: 'ambiguous' },
+              ]);
+              expect(targetedCancels(relay).map(c => c.response_id)).toEqual(expect.arrayContaining(['resp_unknown', 'resp_stale']));
+              expect(piInputs).toEqual([]);
+              expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+            });
           });
 
           const unavailables = (relay: Relay) =>
