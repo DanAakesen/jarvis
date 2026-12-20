@@ -31,10 +31,17 @@ struct HTMLAppRenderer: View {
     var isInlineChat = false
     var fullScreen = false
     var revision: String? = nil
+    /// The Voice view this page is the live window of; set only where the page stands in for its Chat replay.
+    var liveViewId: String? = nil
+
+    private var scope: HTMLAppSessionRegistry<HTMLAppSession>.Scope {
+        guard let liveViewId else { return .replay }
+        return .live(viewId: liveViewId)
+    }
 
     var body: some View {
         HTMLAppSessionView(
-            session: HTMLAppSessionStore.shared.session(artifactId: artifactId, version: artifactVersion),
+            session: HTMLAppSessionStore.shared.session(artifactId: artifactId, version: artifactVersion, scope: scope),
             artifactId: artifactId,
             runtime: runtime,
             language: language,
@@ -43,7 +50,8 @@ struct HTMLAppRenderer: View {
             voiceHeight: voiceHeight,
             isInlineChat: isInlineChat,
             fullScreen: fullScreen,
-            revision: revision
+            revision: revision,
+            liveViewId: liveViewId
         )
     }
 }
@@ -59,12 +67,22 @@ private struct HTMLAppSessionView: View {
     let isInlineChat: Bool
     let fullScreen: Bool
     let revision: String?
+    let liveViewId: String?
 
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var failedArtifactID: String?
     @State private var attempt = 0
     @State private var renderedHeight: CGFloat = 0
+    @State private var reported: LiveReport?
+    /// Names this mounted copy of the live page, so one copy leaving never ends the report of another.
+    @State private var hostToken = UUID()
+
+    private struct LiveReport: Equatable {
+        let viewId: String
+        let artifactId: String
+        let version: Int
+    }
 
     private var themeCSS: String {
         HTMLAppTheme.css(JarvisPalette.shared.selection, scheme: colorScheme)
@@ -116,13 +134,21 @@ private struct HTMLAppSessionView: View {
                     .frame(maxWidth: .infinity, minHeight: GeneratedHTMLMetrics.failureMinimumHeight)
             }
         }
-        .onAppear { session.updateAppearance(themeCSS, style: interfaceStyle) }
+        .onAppear {
+            session.updateAppearance(themeCSS, style: interfaceStyle)
+            reportLive()
+        }
+        .onDisappear { reportGone() }
+        .onChange(of: session.hasArtifact && !session.loadFailed && session.isReady && session.isOnScreen) { _, showing in
+            if showing { reportLive() } else { reportGone() }
+        }
         .onChange(of: themeCSS) { _, css in session.updateAppearance(css, style: interfaceStyle) }
         .task(id: taskIdentity) {
             failedArtifactID = nil
             // A version never changes, so a page already showing it is kept as it is, with its state; a live page
             // is kept for the revision it was shown for.
             if session.hasArtifact, artifactVersion != nil || (revision != nil && session.presentedRevision == revision) {
+                reportLive()
                 return
             }
             do {
@@ -131,15 +157,49 @@ private struct HTMLAppSessionView: View {
                 guard loadedArtifact.id.caseInsensitiveCompare(artifactId) == .orderedSame,
                       GeneratedHTMLAppRevision.servesRequestedVersion(artifactVersion, answered: loadedArtifact.version) else {
                     failedArtifactID = artifactId
+                    reportGone()
                     return
                 }
                 session.present(loadedArtifact, revision: revision, themeCSS: themeCSS, style: interfaceStyle)
+                if let artifactVersion,
+                   GeneratedHTMLAppRevision.confirm(requested: artifactVersion, answered: loadedArtifact.version) == .exact {
+                    session.markVerified(version: artifactVersion)
+                }
+                reportLive()
             } catch is CancellationError {
             } catch {
                 guard !Task.isCancelled else { return }
                 failedArtifactID = artifactId
+                reportGone()
             }
         }
+    }
+
+    /// Tells the runtime this page is the rendered, on-screen, version-verified live window of its Voice view, so Chat may
+    /// leave out the replay of that exact page. An unverified or failed page never does.
+    private func reportLive() {
+        guard let liveViewId, let artifactVersion,
+              session.hasArtifact, !session.loadFailed, session.isReady, session.isOnScreen,
+              session.verifiedVersion == artifactVersion else {
+            reportGone()
+            return
+        }
+        let report = LiveReport(viewId: liveViewId, artifactId: artifactId.lowercased(), version: artifactVersion)
+        guard reported != report else { return }
+        // The same window can move to another artifact or version while this view stays mounted.
+        reportGone()
+        reported = report
+        runtime.reportHTMLDeliveryShown(
+            viewId: report.viewId, artifactId: report.artifactId, version: report.version, host: hostToken
+        )
+    }
+
+    private func reportGone() {
+        guard let previous = reported else { return }
+        reported = nil
+        runtime.reportHTMLDeliveryGone(
+            viewId: previous.viewId, artifactId: previous.artifactId, version: previous.version, host: hostToken
+        )
     }
 
     @ViewBuilder private var app: some View {
@@ -263,8 +323,12 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
     @Published private(set) var hasArtifact = false
     @Published private(set) var loadFailed = false
     @Published private(set) var isReady = false
+    /// A host of this page is in a window right now. A page that loaded but is not attached shows nothing.
+    @Published private(set) var isOnScreen = false
 
     private(set) var presentedRevision: String?
+    /// The saved version the server confirmed for the page on screen; nil while it is unconfirmed or was not pinned.
+    private(set) var verifiedVersion: Int?
     /// A stopped page belongs to an account or session that has ended; nothing may be shown in it again.
     private var isStopped = false
     private var artifact: HtmlArtifact?
@@ -328,6 +392,11 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         load()
     }
 
+    func markVerified(version: Int) {
+        guard !isStopped, artifact?.version == version else { return }
+        verifiedVersion = version
+    }
+
     func updateAppearance(_ css: String, style: UIUserInterfaceStyle) {
         if webView.overrideUserInterfaceStyle != style { webView.overrideUserInterfaceStyle = style }
         guard css != themeCSS else { return }
@@ -359,6 +428,7 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         isStopped = true
         hasArtifact = false
         artifact = nil
+        verifiedVersion = nil
         stop()
         webView.configuration.userContentController.removeAllUserScripts()
     }
@@ -367,6 +437,7 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         hosts.removeAll { $0.view == nil || $0.view === host }
         hosts.append(WeakHost(view: host))
         adopt(host)
+        isOnScreen = true
     }
 
     func detach(_ host: HTMLAppHostView) {
@@ -374,6 +445,7 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         if webView.superview === host {
             if let next = hosts.last?.view { adopt(next) } else { webView.removeFromSuperview() }
         }
+        isOnScreen = !hosts.isEmpty
         if hosts.isEmpty { onHidden?(self) }
     }
 
@@ -476,8 +548,8 @@ final class HTMLAppSessionStore {
         }
     }
 
-    func session(artifactId: String, version: Int?) -> HTMLAppSession {
-        let key = HTMLAppSessionRegistry<HTMLAppSession>.key(artifactId: artifactId, version: version)
+    func session(artifactId: String, version: Int?, scope: HTMLAppSessionRegistry<HTMLAppSession>.Scope) -> HTMLAppSession {
+        let key = HTMLAppSessionRegistry<HTMLAppSession>.key(artifactId: artifactId, version: version, scope: scope)
         return registry.value(for: key) {
             let session = HTMLAppSession(key: key)
             session.onHidden = { [weak self] _ in self?.evictHidden(keeping: GeneratedHTMLMetrics.hiddenSessionLimit) }

@@ -37,7 +37,8 @@ private enum GeneratedWorkspaceMetrics {
 
 struct GeneratedWorkspaceSheet: View {
     let presented: PresentedWorkspaceView
-    let runtime: WorkspaceRuntime
+    /// Observed so the live page follows a new delivery pin even when the view it shows is unchanged.
+    @ObservedObject var runtime: WorkspaceRuntime
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var actionNotice: String?
@@ -55,6 +56,8 @@ struct GeneratedWorkspaceSheet: View {
                         runtime: runtime,
                         language: language,
                         previewImage: nil,
+                        artifactVersion: runtime.htmlDeliveryPin(viewId: presented.viewId),
+                        liveViewId: presented.viewId,
                         onAction: perform
                     )
                     if let actionNotice {
@@ -121,6 +124,7 @@ struct GeneratedViewContent: View {
     let language: JarvisAppLanguage
     let previewImage: Image?
     var artifactVersion: Int? = nil
+    var liveViewId: String? = nil
     var voiceHTMLHeight: CGFloat? = nil
     var chartValuesExpanded: Binding<Bool>? = nil
     var isInlineChat = false
@@ -185,7 +189,8 @@ struct GeneratedViewContent: View {
                 voiceHeight: voiceHTMLHeight,
                 isInlineChat: isInlineChat,
                 fullScreen: fullScreenHTML,
-                revision: voiceHTMLHeight == nil ? nil : envelope.source.updatedAt
+                revision: voiceHTMLHeight == nil ? nil : envelope.source.updatedAt,
+                liveViewId: liveViewId
             )
         case .knowledgeGraph(let envelope):
             KnowledgeGraphRenderer(data: envelope.data, language: language, onOpenNotes: runtime.openNotesGraph)

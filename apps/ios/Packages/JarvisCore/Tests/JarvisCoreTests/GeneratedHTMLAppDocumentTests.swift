@@ -148,6 +148,20 @@ final class GeneratedHTMLAppDocumentTests: XCTestCase {
         XCTAssertEqual(latest, HTMLAppSessionRegistry<Page>.key(artifactId: "abc", version: nil))
         XCTAssertFalse(latest == HTMLAppSessionRegistry<Page>.key(artifactId: "abc", version: 1))
 
+        // The live window of a Voice view is its own page, so an older Chat row replaying the same artifact at the same
+        // version can never take it; the live hosts of one view and the replay hosts of Chat each share theirs.
+        let replay = HTMLAppSessionRegistry<Page>.key(artifactId: "ABC", version: 2)
+        let live = HTMLAppSessionRegistry<Page>.key(artifactId: "abc", version: 2, scope: .live(viewId: "view-1"))
+        XCTAssertEqual(replay, HTMLAppSessionRegistry<Page>.key(artifactId: "abc", version: 2, scope: .replay))
+        XCTAssertEqual(live, HTMLAppSessionRegistry<Page>.key(artifactId: "ABC", version: 2, scope: .live(viewId: "view-1")))
+        XCTAssertNotEqual(replay, live)
+        XCTAssertNotEqual(live, HTMLAppSessionRegistry<Page>.key(artifactId: "abc", version: 2, scope: .live(viewId: "view-2")))
+        XCTAssertNotEqual(live, HTMLAppSessionRegistry<Page>.key(artifactId: "abc", version: 3, scope: .live(viewId: "view-1")))
+        XCTAssertNotEqual(
+            HTMLAppSessionRegistry<Page>.key(artifactId: "b|2", version: 2, scope: .live(viewId: "a")),
+            HTMLAppSessionRegistry<Page>.key(artifactId: "2", version: 2, scope: .live(viewId: "a|b"))
+        )
+
         let shown = registry.value(for: "shown") { Page() }
         shown.visible = true
         let oldest = registry.value(for: "oldest") { Page() }

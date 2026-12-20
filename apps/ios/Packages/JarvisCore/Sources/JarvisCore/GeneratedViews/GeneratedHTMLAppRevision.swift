@@ -119,8 +119,20 @@ extension HtmlArtifact {
 /// keeping, dropping and clearing them can be tested: a page keeps its state while it is shown or recently seen, and
 /// nothing survives a new account.
 public struct HTMLAppSessionRegistry<Value> {
-    public static func key(artifactId: String, version: Int?) -> String {
-        "\(artifactId.lowercased())|\(version.map(String.init) ?? "latest")"
+    /// Which hosts share one live page. Chat's row and the full-screen window it opens replay a saved page and share
+    /// it, so Dan keeps what he changed in it. The live window of a Voice view is its own page: an older Chat row that
+    /// replays the same artifact at the same version must never take the page from the window Dan is looking at.
+    public enum Scope: Equatable, Sendable {
+        case replay
+        case live(viewId: String)
+    }
+
+    public static func key(artifactId: String, version: Int?, scope: Scope = .replay) -> String {
+        let page = "\(artifactId.lowercased())|\(version.map(String.init) ?? "latest")"
+        switch scope {
+        case .replay: return page
+        case .live(let viewId): return "live:\(viewId.count):\(viewId)|\(page)"
+        }
     }
 
     private var values: [String: Value] = [:]
