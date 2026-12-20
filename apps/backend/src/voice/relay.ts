@@ -513,6 +513,8 @@ function registerVoiceRoute(
     // Targeted cancels sent for orphan responses, so their not-active errors never clear the active response.
     const orphanCancelEventIds = new Set<string>();
     const retriedResponseCreates = new WeakSet<SendResponseCreate>();
+    // Typed turns whose create went out again after it went unanswered: a fresh Send is accepted ahead of the resend.
+    const retryingTurns = new Map<SendResponseCreate, InputGroup>();
     let pendingAnnouncementSource: 'greeting' | 'status' | null = null;
     let pendingAnnouncementTimer: ReturnType<typeof setTimeout> | undefined;
     let openedOutputGroups = 0;
@@ -893,8 +895,37 @@ function registerVoiceRoute(
     const retryFlight = (flight: CreateFlight): boolean => {
       if (flight.stale || retriedResponseCreates.has(flight.send)) return false;
       retriedResponseCreates.add(flight.send);
+      if (flight.owner) retryingTurns.set(flight.send, flight.owner);
       pendingResponseCreates.unshift(flight.send);
       return true;
+    };
+
+    /** The resends still waiting for an answer, with the typed turn each belongs to. */
+    const liveRetries = (): Map<SendResponseCreate, InputGroup> => {
+      for (const [send, owner] of retryingTurns) {
+        if (owner.boundToResponse || !unansweredInputQueue.includes(owner)) retryingTurns.delete(send);
+      }
+      return retryingTurns;
+    };
+
+    /** A fresh Send takes the place of a resend still waiting for its answer: the old turn stays stored, is not answered and is not replayed. */
+    const supersedeRetries = (): void => {
+      for (const [send, owner] of liveRetries()) {
+        const queued = pendingResponseCreates.indexOf(send);
+        if (queued >= 0) pendingResponseCreates.splice(queued, 1);
+        if (createInFlight?.send === send) {
+          const flight = createInFlight;
+          if (flight.timer) clock.clearTimeout(flight.timer);
+          rememberToken(abandonedCreateTokens, flight.token);
+          createInFlight = undefined;
+        }
+        owner.claimed = false;
+        owner.boundToResponse = true;
+        const index = unansweredInputQueue.indexOf(owner);
+        if (index >= 0) unansweredInputQueue.splice(index, 1);
+        log.warn({ channel: 'voice', language }, 'voice.response_create_released');
+      }
+      retryingTurns.clear();
     };
 
     /** The create that answers this turn is gone for good: the turn stops blocking Send and no reply is invented for it. */
@@ -924,7 +955,10 @@ function registerVoiceRoute(
         rememberToken(abandonedCreateTokens, flight.token);
         flight.onAbandon?.();
         log.warn({ channel: 'voice', language }, 'voice.response_create_unanswered');
-        if (flight.owner) releaseFlightOwner(flight);
+        // A fresh request (a spoken turn waiting for its own create, or any create queued behind this one) goes ahead
+        // of resending the unanswered one.
+        const freshWork = peekUnclaimedInput() !== undefined || pendingResponseCreates.length > 0;
+        if (flight.owner && (freshWork || !retryFlight(flight))) releaseFlightOwner(flight);
         flushNextResponseCreate();
       }, VOICE_REPLY_WAIT_MS);
       flight.timer.unref();
@@ -1342,14 +1376,14 @@ function registerVoiceRoute(
     };
 
     const canInterruptActiveResponse = (): boolean => resolvedVoiceSettings.effective.interruptResponse;
-    const hasInFlightAssistantWork = (): boolean =>
+    const hasInFlightAssistantWork = (ignoredCreates?: ReadonlyMap<SendResponseCreate, unknown>): boolean =>
       activeOutput !== undefined ||
       activeResponseId !== undefined ||
       activeToolBatch !== undefined ||
       piBusy ||
       pendingAnnouncementSource !== null ||
-      createInFlight !== undefined ||
-      pendingResponseCreates.length > 0;
+      (createInFlight !== undefined && !ignoredCreates?.has(createInFlight.send)) ||
+      pendingResponseCreates.some(send => !ignoredCreates?.has(send));
 
     const newInputGroup = (providerItemId?: string): InputGroup => {
       startupGreeting.cancelPendingSend();
@@ -1878,9 +1912,12 @@ function registerVoiceRoute(
       if (!providerReady || !sessionId) return receipt('not_ready');
       // Active mic speech and turns still waiting for their reply are never discarded by typed text. In-flight
       // assistant work is cancelled first only when the owner allows interrupting; otherwise the draft is refused.
-      const assistantWork = hasInFlightAssistantWork() || pendingToolResumeOwner !== undefined;
+      // A resend of an unanswered create does not block a fresh Send: the Send replaces it.
+      const retries = liveRetries();
+      const retriedTurns = new Set(retries.values());
+      const assistantWork = hasInFlightAssistantWork(retries) || pendingToolResumeOwner !== undefined;
       if (
-        currentInput !== undefined || unansweredInputQueue.length > 0 ||
+        currentInput !== undefined || unansweredInputQueue.some(turn => !retriedTurns.has(turn)) ||
         (assistantWork && !canInterruptActiveResponse())
       ) return receipt('busy');
       if (typedTurns.size >= MAX_TRANSCRIPTS_PER_SESSION) return receipt('unavailable');
@@ -1916,6 +1953,7 @@ function registerVoiceRoute(
       }
 
       typedTurns.set(clientMessageId, { hash });
+      supersedeRetries();
       if (assistantWork) interruptActiveWork('typed_input');
       startupGreeting.cancelPendingSend();
       startupGreeting.onOwnerInput();
@@ -2676,12 +2714,28 @@ function registerVoiceRoute(
           createTagMissingLogged = true;
           log.warn({ channel: 'voice', language }, 'voice.response_metadata_not_echoed');
         }
-        // Before any echo an untagged response cannot be told from the create's own. When a spoken turn is waiting
-        // and unclaimed it is that turn's provider-started reply: the create in flight keeps its claim on its own turn,
-        // so neither turn can borrow the other's words.
-        const waitingSpeech = tag === undefined && !createTagEchoed && flight && !responseBindings.has(responseId)
+        const unclaimedInput = tag === undefined && !createTagEchoed && flight && !responseBindings.has(responseId)
           ? peekUnclaimedInput() : undefined;
-        if (waitingSpeech) log.warn({ channel: 'voice', language }, 'voice.response_ownership_ambiguous');
+        if (unclaimedInput) {
+          // Nothing proves yet whether this untagged response answers the create in flight or the turn that is
+          // waiting: binding either way could run PI with the wrong words. It is cancelled by ID and the waiting turn
+          // gets a create of its own, so every reply has one named owner. The create in flight keeps its claim and is
+          // answered, or released and sent again once, by the rules below.
+          markResponseCancelled(responseId);
+          cancelResponseById(responseId);
+          log.warn({ channel: 'voice', language }, 'voice.response_ownership_ambiguous');
+          const waiting = unclaimedInput;
+          waiting.claimed = true;
+          enqueueResponseCreate((own) => {
+            if (waiting.boundToResponse || waiting.createdEpoch !== bargeInEpoch) return false;
+            own.owner = waiting;
+            return sendUpstream(tagResponseCreate({
+              type: 'response.create',
+              response: { output_modalities: ['audio'] },
+            }, own));
+          });
+          return;
+        }
         if (tag !== undefined && !ownFlight) {
           // A create the relay gave up on (or no longer knows) answered late: it answers nobody and must not touch
           // the response now active or the creates still to come.
@@ -2695,7 +2749,7 @@ function registerVoiceRoute(
           return;
         }
         // With echo proven, a response without our tag was started by the provider (speech) and owns no create.
-        const providerInitiated = tag === undefined && (createTagEchoed || waitingSpeech !== undefined);
+        const providerInitiated = tag === undefined && createTagEchoed;
         if (!providerInitiated) {
           createInFlight = undefined;
           if (flight?.timer) clock.clearTimeout(flight.timer);
