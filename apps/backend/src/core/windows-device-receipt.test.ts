@@ -766,6 +766,96 @@ describe('carrying a stopped passage into the shared Chat draft because the owne
       w.untouched();
     });
 
+    it('writes the passage into the one draft once however often the owner asks, and keeps what he typed on another device meanwhile', async () => {
+      const w = await world();
+      await (await scrollAndStop(w, receiptFor)).pending;
+      // Asked again while the app is still reading: the tab is busy, so no second read is sent and nothing is written for it.
+      const first = handOffStopped(w);
+      expect(await handOffStopped(w)).toEqual({ status: 'unavailable', offerReshare: true });
+      expect(passagesAsked(w)).toEqual([passageFrame]);
+      w.untouched();
+      await w.answer(frameId, passageReceipt);
+      expect(await first).toEqual({ status: 'delivered', from: 'windows' });
+      expect(w.drafts.draft).toEqual({ text: draftAfter, revision: 4 });
+      expect(w.drafts.writes).toBe(1);
+      // Asked again later it is still in the draft and is not added again.
+      const again = handOffStopped(w);
+      await w.answer(frameId, passageReceipt);
+      expect(await again).toEqual({ status: 'delivered', from: 'windows' });
+      expect(w.drafts.writes).toBe(1);
+
+      // Dan types on his phone while the app is still reading: the passage lands under his edit, which is kept, and only once.
+      const typing = await world();
+      await (await scrollAndStop(typing, receiptFor)).pending;
+      const typed = `${draftBefore} Thanks!`;
+      let edited = false;
+      const transfer = handOffStopped(typing, {
+        deliver: (text, permitted) => appendToChatDraft(typing.store, owner, text, () => {
+          if (!edited) { edited = true; typing.drafts.draft = { text: typed, revision: 4 }; }
+          return permitted();
+        }),
+      });
+      await typing.answer(frameId, passageReceipt);
+      expect(await transfer).toEqual({ status: 'delivered', from: 'windows' });
+      expect(typing.drafts.draft).toEqual({ text: `${typed}\n\n${passage}`, revision: 5 });
+      expect(typing.drafts.writes).toBe(1);
+    });
+
+    it('asks only the session that made the stop and writes only to the owner it belongs to, never to another session\'s stop or another owner\'s draft', async () => {
+      const w = await world();
+      await (await scrollAndStop(w, receiptFor)).pending;
+      // The owner's second Windows session stops under the same share on the same tab id, on another passage.
+      const staleSession = device.staleWorkspaceSessionId;
+      const staleMotion = randomUUID();
+      const staleStop = randomUUID();
+      w.channel.recordSnapshot(owner, staleSession, M1.tabId, G1, { supportsContinuousScroll: true, snapshotId: 'snap-M1', url: device.local.D.url });
+      issued.push(staleMotion);
+      const started = w.channel.request(owner, staleSession, { kind: 'act', tabId: M1.tabId, input: scrollInput('continuous') } as never, signal(), G1);
+      expect((await w.answer(staleMotion, w.bodyOf(running, M1.tabId, staleSession))).statusCode).toBe(204);
+      await started;
+      issued.push(staleStop);
+      const stopped2 = w.channel.request(owner, staleSession, { kind: 'act', tabId: M1.tabId, input: scrollInput('stop') } as never, signal(), G1);
+      const claim = { ...named, motionId: staleMotion, anchor: { id: 'P200' }, digest: 'b'.repeat(32) };
+      expect((await w.answer(staleStop, w.bodyOf(receiptFor(staleMotion, claim), M1.tabId, staleSession))).statusCode).toBe(204);
+      await stopped2;
+      expect(w.channel.latestStoppedPassage(owner, staleSession, M1.tabId, G1)).toMatchObject({ stopId: staleStop, reference: { sessionId: staleSession } });
+      expect(w.channel.latestStoppedPassage(owner, session, M1.tabId, G1)).toEqual(stopped);
+
+      const touched: string[] = [];
+      const store = {
+        readDraft: (who: string) => { touched.push(who); return w.store.readDraft(); },
+        writeDraft: (who: string, text: string, revision: number) => { touched.push(who); return w.store.writeDraft(who, text, revision); },
+      };
+      const deliverFor = (who: string) => (text: string, permitted: () => boolean) => appendToChatDraft(store as never, who, text, permitted);
+      const passagesTo = (frames: Sent[]) => frames.filter(({ kind }) => kind === 'passage');
+
+      const transfer = handOffStopped(w, { deliver: deliverFor(owner) });
+      expect(passagesAsked(w)).toEqual([passageFrame]);
+      expect(passagesTo(w.other)).toEqual([]);
+      await w.answer(frameId, passageReceipt);
+      expect(await transfer).toEqual({ status: 'delivered', from: 'windows' });
+      expect(w.drafts.draft).toEqual({ text: draftAfter, revision: 4 });
+
+      // The other session's stop is asked of that session alone, and the first session's app cannot answer for it.
+      const controller = new AbortController();
+      const elsewhere = handOffStopped(w, { stopId: staleStop, signal: controller.signal, deliver: deliverFor(owner) });
+      expect(passagesAsked(w)).toHaveLength(1);
+      expect(passagesTo(w.other)).toMatchObject([{ reference: { sessionId: staleSession, stopId: staleStop } }]);
+      expect((await w.answer(passagesTo(w.other)[0]!.id, w.bodyOf(resolved))).statusCode).toBe(409);
+      const failed = expect(elsewhere).rejects.toThrow();
+      controller.abort();
+      await failed;
+      expect(w.drafts.draft).toEqual({ text: draftAfter, revision: 4 });
+      expect(w.drafts.writes).toBe(1);
+
+      // Another owner naming this stop is sent nothing and reads no draft; every draft access so far was the owner's.
+      const accessed = touched.length;
+      const sent = [w.sent.length, w.other.length];
+      expect(await handOffStopped(w, { owner: 'someone-else', deliver: deliverFor('someone-else') })).toEqual({ status: 'unavailable', offerReshare: true });
+      expect([w.sent.length, w.other.length, touched.length]).toEqual([...sent, accessed]);
+      expect(new Set(touched)).toEqual(new Set([owner]));
+    });
+
     // The app's own handler runs for real. Only its page, share and clock are stood in for; its frames come from the real channel and its receipts go to the real route.
     describe.skipIf(!windowsFeed)('with the Windows app\'s own receipt handler in the loop', () => {
       type Receipt = { sessionId: string; tabId: string; success: boolean; result: Record<string, unknown> };
