@@ -343,6 +343,7 @@ export function createItemFeedbackCapability(
         const { state, snoozedUntil, feedback, title, body, dueAt, urgency } = current;
         pending.add(operation);
         let item: Item | undefined;
+        let voted = false;
         try {
           const latest = await ownerMessage(request, owner, signal);
           if (latest.text !== ownerText) {
@@ -360,18 +361,23 @@ export function createItemFeedbackCapability(
             const unchanged = fresh !== undefined && fresh.state === state && fresh.snoozedUntil === snoozedUntil &&
               fresh.feedback === feedback && fresh.title === title && fresh.body === body &&
               fresh.dueAt === dueAt && fresh.urgency === urgency;
-            if (unchanged && await outreach.rateByItem(input.itemId, rating === 'useful' ? 'up' : 'down')) item = await store.items.get(input.itemId);
-            else if (unchanged) item = await store.items.applyFeedback(input.itemId, input.action, input.snoozeUntil, guard);
+            if (unchanged && await outreach.rateByItem(input.itemId, rating === 'useful' ? 'up' : 'down')) {
+              voted = true;
+              item = await store.items.get(input.itemId);
+            } else if (unchanged) item = await store.items.applyFeedback(input.itemId, input.action, input.snoozeUntil, guard);
           } else {
             item = await store.items.applyFeedback(input.itemId, input.action, input.snoozeUntil, guard);
           }
-          if (item) {
+          if (item || voted) {
             applied.set(operation, {
               at: Date.now(), ownerText, itemId: input.itemId, action: input.action,
               ...(input.snoozeUntil ? { snoozeUntil: input.snoozeUntil } : {}),
             });
           }
         } finally { pending.delete(operation); }
+        if (!item && voted) {
+          throw new ToolRefusal('Your rating was saved on the linked notification, but the finding was hidden or removed meanwhile, so its state could not be read.');
+        }
         if (!item) throw new ToolRefusal('That finding changed, is missing or is hidden. Read its current state before trying again. Nothing was changed.');
         return feedbackResult(item, input.action);
       } catch (error) {

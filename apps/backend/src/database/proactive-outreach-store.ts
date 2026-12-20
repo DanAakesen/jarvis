@@ -37,9 +37,11 @@ const ratingConflictNumber = 51409;
 const writeFindingVoteSql = (policy: string) => `UPDATE dbo.proactive_items SET feedback = @messageRating
   WHERE owner_object_id = @owner AND id = @item AND (feedback IS NULL OR feedback <> @messageRating) ${policy};`;
 // True when the vote held in @currentRating and @currentNote is not the one the client read (@guarded, @expectedRating, @expectedNote).
-const staleVoteSql = `@guarded = 1 AND NOT (
+// The CASE keeps a NULL comparison (a rated row against an expected "no vote") from turning the whole test UNKNOWN, which would pass it.
+const staleVoteSql = `@guarded = 1 AND CASE WHEN
   (@currentRating = @expectedRating OR (@currentRating IS NULL AND @expectedRating IS NULL))
-  AND (@currentNote COLLATE Latin1_General_100_BIN2 = @expectedNote OR (@currentNote IS NULL AND @expectedNote IS NULL)))`;
+  AND (@currentNote COLLATE Latin1_General_100_BIN2 = @expectedNote OR (@currentNote IS NULL AND @expectedNote IS NULL))
+  THEN 1 ELSE 0 END = 0`;
 
 function iso(value: Date | string): string {
   return (value instanceof Date ? value : new Date(value)).toISOString();

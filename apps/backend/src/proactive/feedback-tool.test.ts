@@ -268,6 +268,16 @@ describe('proactive_item_feedback interactive owner PI', () => {
     expect(h.applyFeedback).toHaveBeenCalledTimes(2);
   });
 
+  it('does not report a saved outreach vote as unchanged when the finding became hidden meanwhile', async () => {
+    const h = createHarness(undefined, undefined, () => () => ({
+      getByItem: async () => ({} as never),
+      rateByItem: async (id: string) => { h.items.delete(id); return true; },
+    }));
+    const turn = h.addTurn(`Mark ${findingA} wrong`, { jarvisPi: 'turn' });
+    await expect(h.capability.tool.execute({ itemId: findingA, action: 'wrong' }, turn.request, signal))
+      .rejects.toThrow(/rating was saved/u);
+  });
+
   it('reports an outreach write that failed as unconfirmed and saves nothing', async () => {
     const h = createHarness(undefined, undefined, () => () => ({
       getByItem: async () => ({} as never),

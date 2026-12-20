@@ -14,6 +14,7 @@ import { sqlMailStore } from '../google/mail-store.js';
 import { createPiStore } from './pi-store.js';
 import { createProactiveOutreachStore } from './proactive-outreach-store.js';
 import { createProactiveStore } from './proactive-store.js';
+import { OutreachRatingConflictError } from '../proactive/events/outreach-store.js';
 import { describePiActionReceiptContract, type PiActionReceiptConversations } from './pi-action-receipt-contract.testkit.js';
 
 const configuration = loadDatabaseConfig();
@@ -982,5 +983,211 @@ describe('durable reply notification store', () => {
     expect(registrations.recordset[0]?.registration_id).toMatch(
       /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu,
     );
+  });
+});
+
+describe('linked proactive feedback on SQL Server', () => {
+  const owner = randomUUID();
+  const store = createProactiveStore(pool, owner);
+  const items = store.items;
+  const outreach = outreachStore(owner);
+  const decision = {
+    eventIds: ['e1'], tier: 'medium' as const, title: 'Deploy failed', body: 'Main is red.', why: 'blocks work',
+    category: 'status' as const,
+  };
+  const newFinding = (extra: { relatedCategories?: Array<'news' | 'travel'>; suggestionScope?: 'personal' | 'work' | 'unknown' } = {}) =>
+    items.upsertFinding({
+      dedupeKey: `linked:${randomUUID()}`, title: 'Deploy failed', body: 'Main is red', category: 'status',
+      suggestionScope: extra.suggestionScope ?? 'unknown', urgency: 'normal', dueAt: null, evidence: [], runId: null,
+      ...(extra.relatedCategories ? { relatedCategories: extra.relatedCategories } : {}),
+    });
+  const linkedOutreach = async (itemId: string, at = new Date()) => outreach.create({ decision, batchId: randomUUID(), itemId }, at);
+  const feedbackOf = async (itemId: string) => (await items.get(itemId, false))?.feedback;
+  const resetVote = async (outreachId: string, itemId: string) => {
+    await pool.request().input('id', sql.UniqueIdentifier, outreachId).input('item', sql.UniqueIdentifier, itemId)
+      .query(`UPDATE dbo.proactive_outreach SET rating = NULL, rating_note = NULL, rated_at = NULL WHERE id = @id;
+        UPDATE dbo.proactive_items SET feedback = NULL WHERE id = @item;`);
+  };
+  // A rating conflict is the only permitted failure of a conditional vote. Anything else, a deadlock (1205) included, is a bug.
+  const fulfilled = async (writes: Array<Promise<unknown>>, permitConflict: boolean): Promise<number> => {
+    const settled = await Promise.allSettled(writes);
+    const unexpected = settled.flatMap((entry) =>
+      entry.status === 'rejected' && !(permitConflict && entry.reason instanceof OutreachRatingConflictError) ? [entry.reason] : []);
+    expect(unexpected).toEqual([]);
+    return settled.filter((entry) => entry.status === 'fulfilled').length;
+  };
+  const injectFailure = async (table: 'proactive_items' | 'messages', condition: string) => {
+    await pool.request().batch(`CREATE OR ALTER TRIGGER dbo.trg_linked_feedback_fault ON dbo.${table} AFTER UPDATE AS
+      IF EXISTS (SELECT 1 FROM inserted WHERE ${condition}) THROW 51999, N'injected write failure', 1;`);
+  };
+  const removeFailure = (table: 'proactive_items' | 'messages') =>
+    pool.request().batch(`DROP TRIGGER IF EXISTS dbo.trg_linked_feedback_fault;`).then(() => table);
+  const injected = { number: 51999 };
+
+  it('rates from either side, keeps a same-rating note, drops the note of a flip and ignores another owner', async () => {
+    const finding = await newFinding();
+    const created = await linkedOutreach(finding.id);
+    const rated = await outreach.rate(created.id, 'down', 'too noisy');
+    expect(await feedbackOf(finding.id)).toBe('wrong');
+    await pool.request().input('id', sql.UniqueIdentifier, created.id)
+      .query(`UPDATE dbo.proactive_outreach SET rated_at = '2026-11-14T08:00:00' WHERE id = @id;`);
+    expect(await outreach.rateByItem(finding.id, 'down')).toBe(true);
+    expect(await outreach.getByItem(finding.id)).toMatchObject({
+      id: created.id, rating: 'down', ratingNote: 'too noisy', ratedAt: '2026-11-14T08:00:00.000Z',
+    });
+    expect(await outreach.rateByItem(finding.id, 'up')).toBe(true);
+    const flipped = await outreach.getByItem(finding.id);
+    expect(flipped).toMatchObject({ rating: 'up', ratingNote: null });
+    expect(flipped?.ratedAt).not.toBe(rated?.ratedAt);
+    expect(await feedbackOf(finding.id)).toBe('useful');
+    expect(await outreach.rateByItem(randomUUID(), 'up')).toBe(false);
+    expect(await outreachStore(randomUUID()).rateByItem(finding.id, 'down')).toBe(false);
+    expect(await outreachStore(randomUUID()).rate(created.id, 'down', null)).toBeUndefined();
+    expect(await feedbackOf(finding.id)).toBe('useful');
+  });
+
+  it('writes the finding with the vote, keeps its other metadata, and a stale conditional vote changes nothing', async () => {
+    const finding = await newFinding();
+    await items.applyFeedback(finding.id, 'dismiss');
+    const created = await linkedOutreach(finding.id);
+    const first = await outreach.rate(created.id, 'down', 'noisy', { rating: null, note: null });
+    expect(first).toMatchObject({ rating: 'down', ratingNote: 'noisy' });
+    expect(await items.get(finding.id, false)).toMatchObject({ feedback: 'wrong', state: 'dismissed', title: 'Deploy failed' });
+    await expect(outreach.rate(created.id, 'up', 'stale', { rating: null, note: null })).rejects.toBeInstanceOf(OutreachRatingConflictError);
+    expect(await outreach.get(created.id)).toMatchObject({ rating: 'down', ratingNote: 'noisy', ratedAt: first?.ratedAt });
+    expect(await feedbackOf(finding.id)).toBe('wrong');
+    expect(await outreach.rate(created.id, 'down', 'noisy', { rating: 'down', note: 'noisy' })).toMatchObject({ ratedAt: first?.ratedAt });
+    expect(await outreach.rateByItem(finding.id, 'up')).toBe(true);
+    expect(await items.get(finding.id, false)).toMatchObject({ feedback: 'useful', state: 'dismissed' });
+    expect(await outreach.rate(randomUUID(), 'up', null, { rating: null, note: null })).toBeUndefined();
+  });
+
+  it('stays on one value when every vote is allowed to succeed, whichever side it comes from', async () => {
+    const finding = await newFinding();
+    const created = await linkedOutreach(finding.id);
+    for (let round = 0; round < 8; round += 1) {
+      expect(await fulfilled([
+        outreach.rate(created.id, 'down', `desktop ${round}`),
+        outreach.rateByItem(finding.id, 'up'),
+        outreach.rate(created.id, 'up', `phone ${round}`),
+        outreach.rateByItem(finding.id, 'down'),
+      ], false)).toBe(4);
+      const settled = await outreach.get(created.id);
+      expect(await feedbackOf(finding.id)).toBe(settled?.rating === 'up' ? 'useful' : 'wrong');
+    }
+  });
+
+  it('lets exactly one of several devices that read the same revision win, and no other failure is allowed', async () => {
+    const finding = await newFinding();
+    const created = await linkedOutreach(finding.id);
+    const absent = { rating: null, note: null };
+    for (let round = 0; round < 8; round += 1) {
+      await resetVote(created.id, finding.id);
+      expect(await fulfilled([
+        outreach.rate(created.id, 'up', `desktop ${round}`, absent),
+        outreach.rateByItem(finding.id, 'down', absent),
+        outreach.rate(created.id, 'down', `phone ${round}`, absent),
+        outreach.rateByItem(finding.id, 'up', absent),
+      ], true)).toBe(1);
+      const settled = (await outreach.get(created.id))!;
+      expect(await feedbackOf(finding.id)).toBe(settled.rating === 'up' ? 'useful' : 'wrong');
+      expect(settled.ratingNote === null || /^(desktop|phone) \d+$/u.test(settled.ratingNote)).toBe(true);
+    }
+  });
+
+  it('rejects a stale finding-side vote against the newest linked outreach and changes neither side', async () => {
+    const finding = await newFinding();
+    const older = await linkedOutreach(finding.id, new Date(Date.now() - 60_000));
+    const newest = await linkedOutreach(finding.id);
+    await outreach.rate(newest.id, 'down', 'phone note');
+    await expect(outreach.rateByItem(finding.id, 'up', { rating: null, note: null })).rejects.toBeInstanceOf(OutreachRatingConflictError);
+    expect(await outreach.get(newest.id)).toMatchObject({ rating: 'down', ratingNote: 'phone note' });
+    expect(await feedbackOf(finding.id)).toBe('wrong');
+    expect(await outreach.rateByItem(finding.id, 'down', { rating: 'down', note: 'phone note' })).toBe(true);
+    expect(await outreach.get(newest.id)).toMatchObject({ rating: 'down', ratingNote: 'phone note' });
+    // The finding-side vote reaches every linked row, so an older row cannot keep a different value.
+    expect(await outreach.rateByItem(finding.id, 'up', { rating: 'down', note: 'phone note' })).toBe(true);
+    expect(await outreach.get(older.id)).toMatchObject({ rating: 'up' });
+    expect(await outreach.get(newest.id)).toMatchObject({ rating: 'up', ratingNote: null });
+    expect(await feedbackOf(finding.id)).toBe('useful');
+  });
+
+  it('rolls back the outreach vote when the finding write fails after it, from either side', async () => {
+    const finding = await newFinding();
+    const created = await linkedOutreach(finding.id);
+    await outreach.rate(created.id, 'up', 'keep');
+    const before = await outreach.get(created.id);
+    await injectFailure('proactive_items', `id = '${finding.id}' AND feedback = N'wrong'`);
+    try {
+      await expect(outreach.rate(created.id, 'down', 'lost')).rejects.toMatchObject(injected);
+      await expect(outreach.rate(created.id, 'down', 'lost', { rating: 'up', note: 'keep' })).rejects.toMatchObject(injected);
+      await expect(outreach.rateByItem(finding.id, 'down')).rejects.toMatchObject(injected);
+      await expect(outreach.rateByItem(finding.id, 'down', { rating: 'up', note: 'keep' })).rejects.toMatchObject(injected);
+      expect(await outreach.get(created.id)).toEqual(before);
+      expect(await feedbackOf(finding.id)).toBe('useful');
+    } finally {
+      await removeFailure('proactive_items');
+    }
+    expect(await outreach.rateByItem(finding.id, 'down')).toBe(true);
+    expect(await outreach.get(created.id)).toMatchObject({ rating: 'down' });
+    expect(await feedbackOf(finding.id)).toBe('wrong');
+  });
+
+  it('rolls back the outreach and the finding when the chat message write fails last', async () => {
+    const conversations = createConversationStore(pool);
+    const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    const at = new Date();
+    const stored = await conversations.addProactiveMessage!({
+      sessionId: session.id, text: 'Linked alert.', model: 'pi', language: 'en', ownerObjectId: owner, runId: randomUUID(),
+      textHash: randomBytes(32).toString('hex'), evidence: [], followUpIds: [], at, dayStart: new Date(at.getTime() - 86_400_000), maxMessages: 100,
+      outreachHistory: { tier: 'medium', title: 'Synthetic', why: 'Sent by PI', category: 'status', eventIds: [] },
+    });
+    if (stored.status !== 'stored' || !stored.outreachId) throw new Error('message was not stored');
+    const finding = await newFinding();
+    await pool.request().input('id', sql.UniqueIdentifier, stored.outreachId).input('item', sql.UniqueIdentifier, finding.id)
+      .query('UPDATE dbo.proactive_outreach SET item_id = @item WHERE id = @id;');
+    const messageVote = async () => (await pool.request().input('id', sql.BigInt, BigInt(stored.message.id))
+      .query<{ rating: string | null }>(`SELECT JSON_VALUE(metadata, '$.piFeedback.rating') AS rating FROM dbo.messages WHERE id = @id;`)).recordset[0]!.rating;
+    await outreach.rate(stored.outreachId, 'up', 'keep');
+    expect([await feedbackOf(finding.id), await messageVote()]).toEqual(['useful', 'useful']);
+    const before = await outreach.get(stored.outreachId);
+    await injectFailure('messages', `id = ${stored.message.id} AND JSON_VALUE(metadata, '$.piFeedback.rating') = N'wrong'`);
+    try {
+      await expect(outreach.rate(stored.outreachId, 'down', 'lost')).rejects.toMatchObject(injected);
+      expect(await outreach.get(stored.outreachId)).toEqual(before);
+      expect([await feedbackOf(finding.id), await messageVote()]).toEqual(['useful', 'useful']);
+    } finally {
+      await removeFailure('messages');
+    }
+    expect(await outreach.rate(stored.outreachId, 'down', 'saved')).toMatchObject({ rating: 'down', ratingNote: 'saved' });
+    expect([await feedbackOf(finding.id), await messageVote()]).toEqual(['wrong', 'wrong']);
+  });
+
+  it('never writes a finding the owner\'s settings hide, by category, related category or suggestion scope', async () => {
+    const original = await store.settings.read();
+    const hiddenBy: Array<[string, () => Promise<{ id: string }>, () => Promise<unknown>]> = [
+      ['category', () => newFinding(), () => store.settings.patch({ categories: { status: false } })],
+      ['related category', () => newFinding({ relatedCategories: ['news'] }), () => store.settings.patch({ categories: { news: false } })],
+      ['suggestion scope', () => newFinding({ suggestionScope: 'work' }), () => store.settings.patch({ suggestionScope: 'personal' })],
+    ];
+    for (const [name, create, hide] of hiddenBy) {
+      const finding = await create();
+      const created = await linkedOutreach(finding.id);
+      try {
+        await hide();
+        expect(await items.get(finding.id, false), name).toBeUndefined();
+        expect(await outreach.rateByItem(finding.id, 'down'), name).toBe(true);
+        expect(await outreach.rate(created.id, 'up', null), name).toMatchObject({ rating: 'up' });
+        expect(await outreach.get(created.id), name).toMatchObject({ rating: 'up' });
+      } finally {
+        await store.settings.patch({ categories: original.categories, suggestionScope: original.suggestionScope });
+      }
+      expect(await feedbackOf(finding.id), name).toBeNull();
+    }
+    // Visible again, the same finding takes the vote.
+    const visible = await newFinding({ relatedCategories: ['news'] });
+    await linkedOutreach(visible.id);
+    expect(await outreach.rateByItem(visible.id, 'down')).toBe(true);
+    expect(await feedbackOf(visible.id)).toBe('wrong');
   });
 });

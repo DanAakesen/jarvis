@@ -7,7 +7,6 @@ import { createDailyWeatherStore } from './pi-daily-weather.js';
 import { createProactiveEventStore } from './proactive-event-store.js';
 import { createGoogleChangeStore } from './google-change-store.js';
 import { createProactiveOutreachStore } from './proactive-outreach-store.js';
-import { createProactiveStore } from './proactive-store.js';
 import { createNowCardChannel, createPushChannel } from '../proactive/events/channels.js';
 import { createSourceInputs } from '../proactive/source-inputs.js';
 import { watchRevision } from '../proactive/x-watch-rules.js';
@@ -28,7 +27,9 @@ const administrator = new sql.ConnectionPool({ ...configuration, database: 'mast
 const pool = new sql.ConnectionPool({ ...configuration, database });
 const owner = randomUUID();
 const now = new Date('2026-11-15T10:00:00.000Z');
-const outreachStore = (ownerId: string) => createProactiveOutreachStore(pool, ownerId, createProactiveStore(pool, ownerId).settings.read);
+const outreachStore = (ownerId: string) => createProactiveOutreachStore(pool, ownerId, async () => {
+  throw new Error('this fixture has no proactive settings');
+});
 
 beforeAll(async () => {
   await administrator.connect();
@@ -472,121 +473,18 @@ describe('proactive outreach ledger on SQL Server', () => {
     category: 'status' as const,
   };
 
-  it('creates, delivers, rates and reads back an outreach, including from the linked item', async () => {
+  // Rating, linked findings and chat messages need the settings and chat tables; the full-chain fixture in
+  // reply-notification-store.integration.test.ts covers them.
+  it('creates, delivers and reads back an outreach, including from the linked item', async () => {
     await pool.request().query('DELETE dbo.proactive_outreach');
     const created = await outreach.create({ decision, batchId: randomUUID(), itemId }, now);
     expect(created).toMatchObject({ tier: 'medium', rating: null, itemId, eventIds: ['e1'], delivery: [] });
     await outreach.recordDelivery(created.id, [{ channel: 'push', status: 'sent', reason: null }], now);
     expect(await outreach.pushesSince(new Date(now.getTime() - 1_000))).toBe(1);
-    expect((await outreach.rate(created.id, 'down', 'too noisy'))).toMatchObject({ rating: 'down', ratingNote: 'too noisy' });
-    expect(await outreach.rateByItem(itemId, 'up')).toBe(true);
-    expect(await outreach.rateByItem(randomUUID(), 'up')).toBe(false);
     const [row] = await outreach.recent(5, new Date(now.getTime() - 1_000));
-    expect(row).toMatchObject({ id: created.id, rating: 'up', delivery: [{ channel: 'push', status: 'sent' }] });
+    expect(row).toMatchObject({ id: created.id, rating: null, delivery: [{ channel: 'push', status: 'sent' }] });
+    expect(await outreach.getByItem(itemId)).toMatchObject({ id: created.id });
     expect(await outreachStore(randomUUID()).get(created.id)).toBeUndefined();
-  });
-
-  it('keeps the note and time of an identical linked vote, and drops the note of the opposite one', async () => {
-    await pool.request().query('DELETE dbo.proactive_outreach');
-    const linked = randomUUID();
-    const created = await outreach.create({ decision, batchId: randomUUID(), itemId: linked }, now);
-    const rated = await outreach.rate(created.id, 'down', 'too noisy');
-    await pool.request().input('id', sql.UniqueIdentifier, created.id)
-      .query(`UPDATE dbo.proactive_outreach SET rated_at = '2026-11-14T08:00:00' WHERE id = @id;`);
-    expect(await outreach.rateByItem(linked, 'down')).toBe(true);
-    expect(await outreach.getByItem(linked)).toMatchObject({
-      id: created.id, rating: 'down', ratingNote: 'too noisy', ratedAt: '2026-11-14T08:00:00.000Z',
-    });
-    expect(await outreach.rateByItem(linked, 'up')).toBe(true);
-    const flipped = await outreach.getByItem(linked);
-    expect(flipped).toMatchObject({ rating: 'up', ratingNote: null });
-    expect(flipped?.ratedAt).not.toBe(rated?.ratedAt);
-    expect(Date.parse(flipped!.ratedAt!)).toBeGreaterThan(Date.parse('2026-11-14T08:00:00.000Z'));
-    expect(await outreach.getByItem(randomUUID())).toBeUndefined();
-    expect(await outreachStore(randomUUID()).getByItem(linked)).toBeUndefined();
-    expect(await outreachStore(randomUUID()).rateByItem(linked, 'down')).toBe(false);
-    expect(await outreach.getByItem(linked)).toMatchObject({ rating: 'up' });
-  });
-
-  it('writes the linked finding with the vote in one transaction, and a stale conditional vote changes nothing', async () => {
-    await pool.request().query('DELETE dbo.proactive_outreach');
-    const items = createProactiveStore(pool, owner).items;
-    const finding = await items.upsertFinding({
-      dedupeKey: `outreach:atomic:${randomUUID()}`, title: 'Deploy failed', body: 'Main is red', category: 'status',
-      suggestionScope: 'unknown', urgency: 'normal', dueAt: null, evidence: [], runId: null,
-    });
-    await items.applyFeedback(finding.id, 'dismiss');
-    const created = await outreach.create({ decision, batchId: randomUUID(), itemId: finding.id }, now);
-    const first = await outreach.rate(created.id, 'down', 'noisy', { rating: null, note: null });
-    expect(first).toMatchObject({ rating: 'down', ratingNote: 'noisy' });
-    expect(await items.get(finding.id, false)).toMatchObject({ feedback: 'wrong', state: 'dismissed' });
-    await expect(outreach.rate(created.id, 'up', 'stale', { rating: null, note: null })).rejects.toThrow('outreach_rating_changed');
-    expect(await outreach.get(created.id)).toMatchObject({ rating: 'down', ratingNote: 'noisy', ratedAt: first?.ratedAt });
-    expect((await items.get(finding.id, false))?.feedback).toBe('wrong');
-    expect(await outreach.rate(created.id, 'down', 'noisy', { rating: 'down', note: 'noisy' })).toMatchObject({ ratedAt: first?.ratedAt });
-    expect(await outreach.rateByItem(finding.id, 'up')).toBe(true);
-    expect(await items.get(finding.id, false)).toMatchObject({ feedback: 'useful', state: 'dismissed' });
-    expect(await outreach.rate(randomUUID(), 'up', null, { rating: null, note: null })).toBeUndefined();
-  });
-
-  it('keeps the outreach and the finding on one value under simultaneous votes from either side', async () => {
-    await pool.request().query('DELETE dbo.proactive_outreach');
-    const items = createProactiveStore(pool, owner).items;
-    const finding = await items.upsertFinding({
-      dedupeKey: `outreach:race:${randomUUID()}`, title: 'Deploy failed', body: 'Main is red', category: 'status',
-      suggestionScope: 'unknown', urgency: 'normal', dueAt: null, evidence: [], runId: null,
-    });
-    const created = await outreach.create({ decision, batchId: randomUUID(), itemId: finding.id }, now);
-    for (let round = 0; round < 5; round += 1) {
-      await Promise.allSettled([
-        outreach.rate(created.id, 'down', `desktop ${round}`),
-        outreach.rateByItem(finding.id, 'up'),
-        outreach.rate(created.id, 'up', `phone ${round}`),
-        outreach.rateByItem(finding.id, 'down'),
-      ]);
-      const settled = await outreach.get(created.id);
-      expect((await items.get(finding.id, false))?.feedback).toBe(settled?.rating === 'up' ? 'useful' : 'wrong');
-    }
-  });
-
-  it('rejects a stale finding-side vote against the newest linked outreach and changes neither side', async () => {
-    await pool.request().query('DELETE dbo.proactive_outreach');
-    const items = createProactiveStore(pool, owner).items;
-    const finding = await items.upsertFinding({
-      dedupeKey: `outreach:cas:${randomUUID()}`, title: 'Deploy failed', body: 'Main is red', category: 'status',
-      suggestionScope: 'unknown', urgency: 'normal', dueAt: null, evidence: [], runId: null,
-    });
-    const older = await outreach.create({ decision, batchId: randomUUID(), itemId: finding.id }, new Date(now.getTime() - 60_000));
-    const newest = await outreach.create({ decision, batchId: randomUUID(), itemId: finding.id }, now);
-    await outreach.rate(newest.id, 'down', 'phone note');
-    await expect(outreach.rateByItem(finding.id, 'up', { rating: null, note: null })).rejects.toThrow('outreach_rating_changed');
-    expect(await outreach.get(newest.id)).toMatchObject({ rating: 'down', ratingNote: 'phone note' });
-    expect((await items.get(finding.id, false))?.feedback).toBe('wrong');
-    expect(await outreach.rateByItem(finding.id, 'down', { rating: 'down', note: 'phone note' })).toBe(true);
-    expect(await outreach.get(newest.id)).toMatchObject({ rating: 'down', ratingNote: 'phone note' });
-    expect(await outreach.rateByItem(finding.id, 'up', { rating: 'down', note: 'phone note' })).toBe(true);
-    expect(await outreach.get(older.id)).toMatchObject({ rating: 'up' });
-    expect(await outreach.get(newest.id)).toMatchObject({ rating: 'up', ratingNote: null });
-    expect((await items.get(finding.id, false))?.feedback).toBe('useful');
-  });
-
-  it('does not write a finding the owner\'s settings hide, but still saves the outreach vote', async () => {
-    await pool.request().query('DELETE dbo.proactive_outreach');
-    const store = createProactiveStore(pool, owner);
-    const finding = await store.items.upsertFinding({
-      dedupeKey: `outreach:hidden:${randomUUID()}`, title: 'Deploy failed', body: 'Main is red', category: 'status',
-      suggestionScope: 'unknown', urgency: 'normal', dueAt: null, evidence: [], runId: null,
-    });
-    const created = await outreach.create({ decision, batchId: randomUUID(), itemId: finding.id }, now);
-    const before = await store.settings.read();
-    try {
-      await store.settings.patch({ categories: { status: false } });
-      expect(await outreach.rateByItem(finding.id, 'down')).toBe(true);
-      expect(await outreach.get(created.id)).toMatchObject({ rating: 'down' });
-    } finally {
-      await store.settings.patch({ categories: { status: before.categories.status } });
-    }
-    expect((await store.items.get(finding.id, false))?.feedback).toBeNull();
   });
 
   it('rejects a tier outside low, medium and high', async () => {
