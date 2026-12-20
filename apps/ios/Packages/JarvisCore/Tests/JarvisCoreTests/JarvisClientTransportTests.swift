@@ -1381,7 +1381,7 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertNil(delivery, "An older backend never announced delivery, so its commands carry no identity")
     }
 
-    // Resources/html-delivery.json is a byte-for-byte copy of packages/contracts/src/html-delivery.fixtures.json at backend
+    // Resources/html-delivery.json uses the unchanged event and history payloads from packages/contracts/src/html-delivery.fixtures.json at backend
     // commit 8bbeaf7a3 (blob 11b9623), the fixture the backend generates and its own tests pin. Every payload below goes
     // through the real SSE decoder, command interpreter, ChatBlock decoding and delivery tracker; nothing is re-derived.
     func testSharedBackendFixtureDrivesExactReplayThroughTheRealDecoderAndTracker() async throws {
