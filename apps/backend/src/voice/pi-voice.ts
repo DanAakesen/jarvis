@@ -167,6 +167,8 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       openTools.delete(activity.id);
       options.tool?.({ state: 'finished', toolCallId });
     };
+    // "Part of it may already be done" needs a tool that could have run. That can only be ruled out when tool starts are reported.
+    const nothingRan = () => Boolean(options.tool || turn.uiNavigationContext) && !hadToolActivity && writeReceipts.length === 0;
     // An interruption, the deadline or the call ending stops the wait at once, not when the stream has unwound.
     signal.addEventListener('abort', finishTools, { once: true });
     let outcome: PiVoiceTurnLog['outcome'];
@@ -247,7 +249,10 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     }
     // A visual on Dan's screen can be the whole answer; the gateway says so only when nothing else still needs words.
     const visualOnly = outcome === 'ok' && !reply && visualShown;
-    if (outcome === 'ok' && !reply && !visualOnly) { outcome = 'failed'; reply = failureCopy.no_reply.voice; }
+    if (outcome === 'ok' && !reply && !visualOnly) {
+      outcome = 'failed';
+      reply = (nothingRan() ? failureCopy.no_reply_stream : failureCopy.no_reply).voice;
+    }
     // A cancelled or superseded turn says nothing: the session ended, or Dan has already moved on.
     if (speakResult && reply && !timeoutSpoken && !options.signal.aborted && !controller.signal.aborted) {
       options.speak(reply, turn.delegationId);

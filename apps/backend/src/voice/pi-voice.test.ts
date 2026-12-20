@@ -12,7 +12,7 @@ import {
 
 const turn = { text: 'what is next', messageId: '42', sessionId: '7', startedAt: 0 };
 
-function setup(agent: PiVoiceAgent, options: { deadlineMs?: number } = {}) {
+function setup(agent: PiVoiceAgent, options: { deadlineMs?: number; tool?: (activity: PiVoiceToolActivity) => void } = {}) {
   const spoken: string[] = [];
   const logs: PiVoiceTurnLog[] = [];
   const busy: boolean[] = [];
@@ -216,6 +216,23 @@ describe('PI voice turns', () => {
     await settled();
     expect(spoken).toEqual([failureCopy.no_reply.voice]);
     expect(logs[0]).toMatchObject({ outcome: 'failed' });
+  });
+
+  describe('an empty answer', () => {
+    // Chat tells the same: the warning needs a tool that could have run, which only reported tool starts can rule out.
+    const agent = (toolRan: boolean): PiVoiceAgent => ({ async *stream(input) {
+      if (toolRan) input.onToolActivity?.({ state: 'started', id: 'call_1' });
+      yield ' ';
+    } });
+    it.each([
+      [false, failureCopy.no_reply_stream.voice],
+      [true, failureCopy.no_reply.voice],
+    ])('with a tool run: %s', async (toolRan, expected) => {
+      const { turns, spoken, settled } = setup(agent(toolRan), { tool: () => undefined });
+      turns.start(turn);
+      await settled();
+      expect(spoken).toEqual([expected]);
+    });
   });
 
   it('says nothing and reports the visual when a window Dan can see is the whole answer', async () => {

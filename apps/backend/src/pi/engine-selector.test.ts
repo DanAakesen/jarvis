@@ -401,10 +401,16 @@ describe('PI is the default engine on the chat turn', () => {
   });
 
   it('says plainly that no answer came back instead of a technical message', async () => {
-    const { turn, messages } = setup({ piAgent: { stream: async function* () { yield '   '; } } });
+    const { turn, messages } = setup({ piAgent: { stream: async function* (input) { input.onToolActivity?.({ state: 'started', id: 'run:1' }); yield '   '; } } });
     const result = await turn({ text: 'hi' });
     expect(result.events.at(-1)).toEqual({ name: 'error', data: { error: failureCopy.no_reply.chat } });
     expect(messages.filter((message) => message.role === 'jarvis')).toEqual([]);
+  });
+
+  it('does not warn that part of the request may be done when no tool started', async () => {
+    const { turn } = setup({ piAgent: { stream: async function* () { yield '   '; } } });
+    const result = await turn({ text: 'hi' });
+    expect(result.events.at(-1)).toEqual({ name: 'error', data: { error: failureCopy.no_reply_stream.chat } });
   });
 
   it('sends the plain sentence of every kind of PI failure with its stable code and nothing technical', async () => {

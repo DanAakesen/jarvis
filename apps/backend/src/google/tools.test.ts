@@ -113,7 +113,8 @@ function tools(options: Parameters<typeof scriptedGoogle>[0] = {}, settingsStore
       throw error;
     }
   };
-  return { call, calls, events };
+  const readout = (name: string, result: unknown, input: Json) => module.tools.find((tool) => tool.name === name)!.readout?.(result, input);
+  return { call, calls, events, readout };
 }
 
 const writes = (calls: readonly Call[]) => calls.filter((call) => call.method !== 'GET');
@@ -171,6 +172,35 @@ describe('personal calendar coverage', () => {
   it('skips a zero-length event without losing the rest of the agenda', async () => {
     const { call } = tools({ events: [event('point', 'Marker', '09:00', '09:00'), event('visit', 'Visit', '10:00', '12:00')] });
     expect(await call('calendar_today_agenda', {})).toMatchObject({ result: { events: [{ id: 'visit' }] } });
+  });
+
+  describe('the words for a read the model never answered', () => {
+    it('tells a verified empty day apart from one that could not be fully read, and names the day it covered', async () => {
+      const { call, readout } = tools();
+      const { result } = await call('calendar_today_agenda', {});
+      expect(result).toMatchObject({ date: '2026-11-23', events: [] });
+      expect(readout('calendar_today_agenda', result, {})).toBe('There is nothing in your calendar today, Monday 23 November.');
+      expect(readout('calendar_today_agenda', { ...(result as Json), partial: true }, {})).toContain("couldn't read all of your calendars");
+      // A result recorded before midnight is not "today" once the day has changed.
+      expect(readout('calendar_today_agenda', { ...(result as Json), date: '2026-11-22' }, {})).toBe('There is nothing in your calendar on Sunday 22 November.');
+    });
+
+    it('reads the recorded agenda back and leaves the model-visible result unchanged', async () => {
+      const { call, readout } = tools({ events: [event('visit', 'Visit', '10:00', '12:00')] });
+      const { result } = await call('calendar_today_agenda', {});
+      expect(readout('calendar_today_agenda', result, {})).toBe('You have one event today, Monday 23 November. 10:00 to 12:00, Visit.');
+      expect(JSON.stringify(result)).not.toContain('You have one event');
+    });
+
+    it('answers a ranged search from its own range, and not an event lookup or a result of another shape', async () => {
+      const { call, readout } = tools({ events: [event('visit', 'Visit', '10:00', '12:00')] });
+      const input = { start: '2026-11-23', end: '2026-11-23', query: 'visit' };
+      const { result } = await call('calendar_list_events', input);
+      expect(readout('calendar_list_events', result, input)).toBe('Your calendar on Monday 23 November has one event that matches that search. 10:00 to 12:00, Visit.');
+      expect(readout('calendar_list_events', result, { eventId: 'visit' })).toBeUndefined();
+      expect(readout('calendar_list_events', { event: { id: 'visit' } }, input)).toBeUndefined();
+      expect(readout('calendar_list_events', result, { start: 'soon', end: 'later' })).toBeUndefined();
+    });
   });
 
   it('uses primary silently for ordinary reads on an unverified owner but refuses free-slot verification on primary-only or list failure', async () => {

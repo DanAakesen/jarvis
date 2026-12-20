@@ -322,9 +322,9 @@ function streamEvent(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
-/** The model finished without saying anything. Dan gets one plain sentence for it, not the generic one. */
+/** The model finished without saying anything. Dan gets one plain sentence for it, not the generic one. `nothingRan` is set only when tool starts were reported and none came. */
 class EmptyReplyError extends Error {
-  constructor() {
+  constructor(readonly nothingRan = false) {
     super('Chat response was empty');
     this.name = 'EmptyReplyError';
   }
@@ -817,6 +817,7 @@ return {
             let interrupted = false;
             let receiptFailure: PiGatewayError | undefined;
             let activationFailure: Error | undefined;
+            let toolStarted = false;
             let invitationId: string | undefined;
             let foodResult: string | undefined;
             const invitations: string[] = [];
@@ -972,7 +973,7 @@ return {
                   ...(homeBriefing && !isSteering ? { homeBriefing } : {}),
                   ...(proactiveContext ? { proactiveContext } : {}),
                   turnId: activeTurn.rootMessageId,
-                  ...(piRequested ? { sessionId } : {}),
+                  ...(piRequested ? { sessionId, onToolActivity: (activity: { readonly state: 'started' | 'finished' }) => { if (activity.state === 'started') toolStarted = true; } } : {}),
                   ...(uiDraftCommitToken
                     ? {
                         onWriteReceipts: (receipts: readonly PiTurnWriteOutcome[]) => {
@@ -1163,7 +1164,7 @@ return {
             });
             const replyBlocks = finalizedReply?.blocks ?? rawReplyBlocks;
             const replyNativeResults = finalizedReply?.nativeResults;
-            if (!partial.trim() && !replyBlocks.length) throw new EmptyReplyError();
+            if (!partial.trim() && !replyBlocks.length) throw new EmptyReplyError(piRequested && !toolStarted);
             if (app.replyNotificationsEnabled) {
               await app.awaitReplyNotificationApproval(turnMessageId);
             }
@@ -1238,7 +1239,8 @@ return {
               ? error.code : error instanceof ChatAgentInvocationError && chatAgentInvocationReasons.has(error.reason)
                 ? error.reason : undefined;
             yield streamEvent('error', {
-              error: error instanceof EmptyReplyError ? failureCopy.no_reply.chat : failureCopy.cut_off.chat,
+              error: error instanceof EmptyReplyError
+                ? (error.nothingRan ? failureCopy.no_reply_stream : failureCopy.no_reply).chat : failureCopy.cut_off.chat,
               ...(code === undefined ? {} : { code }),
               ...(error instanceof ChatAgentError && error.providerCause
                 ? { providerCause: error.providerCause } : {}),
