@@ -287,7 +287,6 @@ public final class JarvisWorkspaceClient: Sendable {
                     streamOrder: streamOrder,
                     streamSessionID: &streamSessionID,
                     streamTrustedBlobHost: &streamTrustedBlobHost,
-                streamHTMLDelivery: &streamHTMLDelivery,
                     streamHTMLDelivery: &streamHTMLDelivery,
                     continuation: continuation
                 )
