@@ -92,6 +92,10 @@ it('synchronizes unsent chat drafts across replicas and consumes only the sent r
   const session = await phone.createSession({ channel: 'chat', language: 'en' });
   const send = { sessionId: session.id, role: 'dan', text: current.text, model: null } as const;
   await phone.addMessage({ ...send, draft: { owner, revision: 1 } });
+  await expect(phone.addMessage({ ...send, draft: { owner, revision: 1 } })).rejects.toMatchObject({
+    name: 'ConversationDraftAlreadySentError', draftRevision: 1, sentRevision: 1, sessionId: session.id,
+  });
+  expect((await phone.getHistory({ limit: 10, sessionId: session.id })).messages).toHaveLength(1);
   await phone.addMessage(send);
   expect(await desktop.readDraft!(owner)).toEqual(next.draft);
   await expect(phone.addMessage({ ...send, draft: { owner, revision: 2 }, attachmentIds: [randomUUID()],

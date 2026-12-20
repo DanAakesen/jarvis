@@ -221,7 +221,7 @@ async function addComposerMessage(
           AND id IN (${ids.map((_, index) => `@id${index}`).join(', ')});`);
       if (linked.recordset.length !== ids.length) throw new InvalidConversationAttachmentsError();
     }
-    if (input.draft) await consumeDraft(transaction, input.draft);
+    if (input.draft) await consumeDraft(transaction, input.draft, row.id);
     await transaction.commit();
     return messageFromRow(row);
   } catch (error) {
