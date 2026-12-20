@@ -66,6 +66,8 @@
 "chat.composer.transcribing" = "Transcribing";
 "chat.composer.dictateUnavailable" = "Dictation is not available. Check microphone and speech recognition permissions.";
 "chat.composer.send" = "Send message";
+"chat.composer.sendDictationHint" = "Stops dictation and sends the message once the words are written down.";
+"chat.composer.sendingDictation" = "Sending after transcription";
 "chat.followUpUnavailable" = "The follow-up could not be sent. Your message is back in the field.";
 "chat.thinking.generic" = "Thinking it over…";
 "chat.thinking.weather" = "Checking the weather…";

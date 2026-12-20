@@ -490,8 +490,8 @@ struct JarvisTodayScreen: View {
 
     private func toggleDictation() {
         dictationFailed = false
-        dictation.toggle(client: dictationClient) {
-            composerDraft.appendDictation($0)
+        dictation.dictate(client: dictationClient) { transcript, sends in
+            if composerDraft.applyDictation(transcript, sends: sends) { sendDraft() }
         } failed: {
             dictationFailed = true
         }
@@ -508,6 +508,7 @@ struct JarvisTodayScreen: View {
     /// Its answer line and the dictation error sit above it as the bar's notices, clear of the + (#2498).
     private var composer: some View {
         let listening = dictation.isListening || captureListening
+        let sendsAfterDictation = dictation.isSendRequested
         return JarvisComposerBar(
             placeholder: chatCopy(.messagePlaceholder),
             draft: $composerDraft,
@@ -555,10 +556,18 @@ struct JarvisTodayScreen: View {
                     )
                 }
                 JarvisComposerTrailingButton(
-                    slot: canSend ? .send : .voice,
-                    title: chatCopy(canSend ? .sendMessage : .voiceMode),
-                    identifier: canSend ? "today.send" : "today.voice",
+                    slot: sendsAfterDictation || canSend || dictation.isListening ? .send : .voice,
+                    title: sendsAfterDictation ? chatCopy(.sendingDictation)
+                        : chatCopy(canSend || dictation.isListening ? .sendMessage : .voiceMode),
+                    identifier: canSend || dictation.isListening ? "today.send" : "today.voice",
+                    hint: dictation.isListening ? chatCopy(.sendDictationHint) : "",
+                    isDisabled: sendsAfterDictation,
+                    isBusy: sendsAfterDictation,
                     action: {
+                        if dictation.isListening || (dictation.isTranscribing && canSend) {
+                            dictation.finishAndSend()
+                            return
+                        }
                         dictation.stop()
                         // As in Chat, Voice ends dictation; a capture not yet filed is dropped.
                         capture.cancel(dictation: captureDictation)

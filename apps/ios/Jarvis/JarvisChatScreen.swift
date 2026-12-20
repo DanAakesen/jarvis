@@ -959,34 +959,41 @@ struct JarvisChatScreen: View {
 
     private func toggleDictation() {
         model.actionError = nil
-        dictation.toggle(client: dictationClient) {
-            model.composerDraft.value.appendDictation($0)
+        dictation.dictate(client: dictationClient) { transcript, sends in
+            if model.composerDraft.value.applyDictation(transcript, sends: sends) { sendMessage() }
         } failed: {
             model.actionError = copy(.dictationUnavailable)
         }
     }
 
-    /// One ring, one slot: Voice while the field is empty, Send once there is text, Stop while Jarvis answers. It is
-    /// one button whose slot changes, so the icons swap inside the ring instead of a new button replacing it.
+    /// One ring, one slot: Voice while the field is empty, Send once there is text or while dictating, Stop while
+    /// Jarvis answers. It is one button whose slot changes, so the icons swap inside the ring instead of a new button
+    /// replacing it. Send during dictation waits for the transcript, then sends once like a typed message.
     private var trailingButton: some View {
         let stops = isTurnBusy && !model.canSend
-        let slot: JarvisComposerTrailingButton.Slot = stops ? .stop : (model.canSend ? .send : .voice)
+        let sendsAfterDictation = dictation.isSendRequested && !stops
+        let slot: JarvisComposerTrailingButton.Slot = stops ? .stop
+            : ((model.canSend || dictation.isListening || sendsAfterDictation) ? .send : .voice)
+        let sends = slot == .send
         let stopDisabledByFixture = model.fixtureMode && !JarvisChatFeedbackFixtureTransport.isEnabled
         let stopTitle = model.isCancelling
             ? "Cancelling turn"
             : (model.isAwaitingSharedSubmission ? "Reconnecting turn" : "Stop response")
         return JarvisComposerTrailingButton(
             slot: slot,
-            title: stops ? stopTitle : copy(model.canSend ? .sendMessage : .voiceMode),
-            identifier: stops ? "chat.stop" : (model.canSend ? "chat.send" : "chat.mode"),
+            title: stops ? stopTitle : copy(sendsAfterDictation ? .sendingDictation : (sends ? .sendMessage : .voiceMode)),
+            identifier: stops ? "chat.stop" : (sends ? "chat.send" : "chat.mode"),
             hint: stops ? (stopDisabledByFixture ? "Cancellation is disabled with fixture data." : "")
-                : (model.canSend ? sendHint : ""),
-            isDisabled: stops && (stopDisabledByFixture || model.isCancelling || !model.canCancel || model.isAwaitingSharedSubmission),
-            isBusy: stops && (model.isCancelling || model.isAwaitingSharedSubmission),
+                : (dictation.isListening ? copy(.sendDictationHint) : (sends ? sendHint : "")),
+            isDisabled: sendsAfterDictation
+                || (stops && (stopDisabledByFixture || model.isCancelling || !model.canCancel || model.isAwaitingSharedSubmission)),
+            isBusy: sendsAfterDictation || (stops && (model.isCancelling || model.isAwaitingSharedSubmission)),
             action: {
                 // Read the state at the tap, as the two buttons did before.
                 if isTurnBusy && !model.canSend {
                     Task { await model.cancel() }
+                } else if dictation.isListening || (dictation.isTranscribing && model.canSend) {
+                    dictation.finishAndSend()
                 } else {
                     dictation.stop()
                     if model.canSend { sendMessage() } else { onNavigate(.voice) }

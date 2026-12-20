@@ -25,7 +25,7 @@ Always an outlined ring with no fill: a 28 pt circle, 1.5 pt stroke, inside the 
 | Slot | When | Ring | Icon |
 |---|---|---|---|
 | Voice | no text, nothing running | accent (`--accent-ink`) | the platform's voice icon with a small idle animation on its bars: the five-bar meter on Windows and here, the SF `waveform` with its bars lit in turn on iPhone |
-| Send | there is text (also while a reply runs: it steers) | accent | up arrow |
+| Send | there is text (also while a reply runs: it steers); on iPhone also while dictation is listening or writing the words down | accent | up arrow; during iPhone dictation it stops listening and sends once the transcript arrives, and is busy and disabled until then |
 | Stop | a reply runs and the field is empty | the stop red (`--critical`), the one colour that is the same in every theme | a small square in the ink colour |
 
 With the field focused the ring has a 3 pt halo in `--accent-soft` (not on Stop). Disabled: 40 % opacity.
