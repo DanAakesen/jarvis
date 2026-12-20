@@ -51,6 +51,8 @@ Start with `README.md` (what the repo is and how to run it) and `docs/README.md`
 
 ## Work and communication
 
+Dan authorizes the Orchestrator to publish approved changes to repository working instructions and role guides promptly in a focused PR and merge into `main` as soon as required checks and reviews pass. Do not wait for a feature release or ask for separate publication approval. Changes to Jarvis runtime instructions remain subject to the Product Constitution.
+
 ### Shared features across sessions
 
 This applies to every Jarvis session, including independent Windows and iPhone work. Where Dan asks does not limit the scope. Follow the Product Constitution.
