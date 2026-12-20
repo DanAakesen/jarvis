@@ -118,6 +118,8 @@ interface InputGroup {
   persisted?: ConversationMessage;
   persistence?: Promise<ConversationMessage>;
   answered?: boolean;
+  /** Waiting for the response.create that answers this group: a provider-started response must not take it. */
+  claimed?: boolean;
   nextEventSequence: number;
 }
 
@@ -226,6 +228,8 @@ interface CreateFlight {
   token: string;
   send: SendResponseCreate;
   stale: boolean;
+  /** The owner turn this create answers; its response binds to it and to no other turn. */
+  owner?: InputGroup;
   timer?: ReturnType<typeof setTimeout>;
   /** Clears the state armed for this create when it is abandoned without a response. */
   onAbandon?: () => void;
@@ -883,6 +887,25 @@ function registerVoiceRoute(
       return false;
     };
 
+    /** Sends an abandoned or refused create again, once. */
+    const retryFlight = (flight: CreateFlight): boolean => {
+      if (flight.stale || retriedResponseCreates.has(flight.send)) return false;
+      retriedResponseCreates.add(flight.send);
+      pendingResponseCreates.unshift(flight.send);
+      return true;
+    };
+
+    /** The create that answers this turn is gone for good: the turn stops blocking Send and no reply is invented for it. */
+    const releaseFlightOwner = (flight: CreateFlight): void => {
+      const owner = flight.owner;
+      if (!owner) return;
+      owner.claimed = false;
+      owner.boundToResponse = true;
+      const index = unansweredInputQueue.indexOf(owner);
+      if (index >= 0) unansweredInputQueue.splice(index, 1);
+      log.warn({ channel: 'voice', language }, 'voice.response_create_released');
+    };
+
     // At most one response.create is outstanding: the provider rejects a second one, and a response created for an
     // earlier create must never be bound to a later one.
     const dispatchResponseCreate = (send: SendResponseCreate): void => {
@@ -899,6 +922,7 @@ function registerVoiceRoute(
         rememberToken(abandonedCreateTokens, flight.token);
         flight.onAbandon?.();
         log.warn({ channel: 'voice', language }, 'voice.response_create_unanswered');
+        if (flight.owner && !retryFlight(flight)) releaseFlightOwner(flight);
         flushNextResponseCreate();
       }, VOICE_REPLY_WAIT_MS);
       flight.timer.unref();
@@ -1275,24 +1299,44 @@ function registerVoiceRoute(
       unansweredInputQueue.push(group);
     };
 
-    const shiftNextUnansweredInput = (requiredEpoch?: number): InputGroup | undefined => {
-      while (unansweredInputQueue.length > 0) {
-        const candidate = unansweredInputQueue.shift()!;
-        if (!candidate.boundToResponse && (requiredEpoch === undefined || candidate.createdEpoch === requiredEpoch)) {
+    /** Binds the group named by `owner` (a create's own turn), or else the oldest group no create is waiting to answer. */
+    const shiftNextUnansweredInput = (requiredEpoch?: number, owner?: InputGroup): InputGroup | undefined => {
+      const usable = (group: InputGroup): boolean =>
+        !group.boundToResponse && (requiredEpoch === undefined || group.createdEpoch === requiredEpoch);
+      if (owner) {
+        if (!usable(owner)) return undefined;
+        const index = unansweredInputQueue.indexOf(owner);
+        if (index >= 0) unansweredInputQueue.splice(index, 1);
+        owner.boundToResponse = true;
+        owner.claimed = false;
+        return owner;
+      }
+      for (let index = 0; index < unansweredInputQueue.length;) {
+        const candidate = unansweredInputQueue[index]!;
+        if (candidate.claimed && !candidate.boundToResponse) {
+          index += 1;
+          continue;
+        }
+        unansweredInputQueue.splice(index, 1);
+        if (usable(candidate)) {
           candidate.boundToResponse = true;
           return candidate;
         }
       }
-      if (
-        currentInput &&
-        currentInput.committed &&
-        !currentInput.boundToResponse &&
-        (requiredEpoch === undefined || currentInput.createdEpoch === requiredEpoch)
-      ) {
+      if (currentInput && currentInput.committed && !currentInput.claimed && usable(currentInput)) {
         currentInput.boundToResponse = true;
         return currentInput;
       }
       return undefined;
+    };
+
+    /** A spoken or typed turn waiting for a reply that no create has been given to answer. */
+    const peekUnclaimedInput = (): InputGroup | undefined => {
+      const waiting = unansweredInputQueue.find(group =>
+        !group.boundToResponse && !group.claimed && group.createdEpoch === bargeInEpoch);
+      if (waiting) return waiting;
+      return currentInput && currentInput.committed && !currentInput.claimed && !currentInput.boundToResponse &&
+        currentInput.createdEpoch === bargeInEpoch ? currentInput : undefined;
     };
 
     const canInterruptActiveResponse = (): boolean => resolvedVoiceSettings.effective.interruptResponse;
@@ -1899,7 +1943,11 @@ function registerVoiceRoute(
       // The item joins the conversation now so a later spoken turn is aware of it even if the reply is superseded;
       // the response waits for any cancelled response to finish.
       if (!sendUpstream(itemCreate!)) return;
-      enqueueResponseCreate((flight) => sendUpstream(tagResponseCreate(responseCreate!, flight)));
+      group.claimed = true;
+      enqueueResponseCreate((flight) => {
+        flight.owner = group;
+        return sendUpstream(tagResponseCreate(responseCreate!, flight));
+      });
       log.info({ outcome: 'accepted', textLength: text.length, channel: 'voice', language }, 'voice.typed_input');
       persistOwnerGroup(group, 'typed_input').then((message) => {
         typedTurns.get(clientMessageId)!.messageId = message.id;
@@ -2626,6 +2674,28 @@ function registerVoiceRoute(
           createTagMissingLogged = true;
           log.warn({ channel: 'voice', language }, 'voice.response_metadata_not_echoed');
         }
+        const unclaimedInput = tag === undefined && !createTagEchoed && flight && !responseBindings.has(responseId)
+          ? peekUnclaimedInput() : undefined;
+        if (unclaimedInput) {
+          // Nothing proves yet whether this untagged response answers the create in flight or the turn that is
+          // waiting: binding either way could run PI with the wrong words. It is cancelled by ID and the waiting turn
+          // gets a create of its own, so every reply has one named owner. The create in flight keeps its claim and is
+          // answered, or released and sent again once, by the rules below.
+          markResponseCancelled(responseId);
+          cancelResponseById(responseId);
+          log.warn({ channel: 'voice', language }, 'voice.response_ownership_ambiguous');
+          const waiting = unclaimedInput;
+          waiting.claimed = true;
+          enqueueResponseCreate((own) => {
+            if (waiting.boundToResponse || waiting.createdEpoch !== bargeInEpoch) return false;
+            own.owner = waiting;
+            return sendUpstream(tagResponseCreate({
+              type: 'response.create',
+              response: { output_modalities: ['audio'] },
+            }, own));
+          });
+          return;
+        }
         if (tag !== undefined && !ownFlight) {
           // A create the relay gave up on (or no longer knows) answered late: it answers nobody and must not touch
           // the response now active or the creates still to come.
@@ -2652,10 +2722,7 @@ function registerVoiceRoute(
           markResponseCancelled(responseId);
           cancelResponseById(responseId);
           flight.onAbandon?.();
-          if (!retriedResponseCreates.has(flight.send)) {
-            retriedResponseCreates.add(flight.send);
-            pendingResponseCreates.unshift(flight.send);
-          }
+          if (!retryFlight(flight)) releaseFlightOwner(flight);
           return;
         }
         if (flight?.stale && !providerInitiated && !responseBindings.has(responseId)) {
@@ -2702,7 +2769,7 @@ function registerVoiceRoute(
               cancelled: false,
             });
           } else {
-            const owner = shiftNextUnansweredInput(bargeInEpoch);
+            const owner = shiftNextUnansweredInput(bargeInEpoch, providerInitiated ? undefined : flight?.owner);
             recordResponseBinding({
               responseId,
               ...(owner ? { owner } : {}),
@@ -2885,6 +2952,14 @@ function registerVoiceRoute(
         const rejectedFlight = createInFlight;
         if (
           fields.errorCode === 'conversation_already_has_active_response' &&
+          errorEventId !== undefined && abandonedCreateTokens.delete(errorEventId)
+        ) {
+          // The refusal of a create the relay already gave up on (and, for a typed turn, sent again) says nothing
+          // about the create in flight now.
+          return;
+        }
+        if (
+          fields.errorCode === 'conversation_already_has_active_response' &&
           rejectedFlight &&
           (errorEventId === undefined || errorEventId === rejectedFlight.token)
         ) {
@@ -2893,11 +2968,11 @@ function registerVoiceRoute(
           createInFlight = undefined;
           if (rejectedFlight.timer) clock.clearTimeout(rejectedFlight.timer);
           rejectedFlight.onAbandon?.();
-          if (!rejectedFlight.stale && !retriedResponseCreates.has(rejectedFlight.send)) {
-            retriedResponseCreates.add(rejectedFlight.send);
-            pendingResponseCreates.unshift(rejectedFlight.send);
-          } else if (!rejectedFlight.stale) {
-            log.warn({ failure: 'provider_error', ...fields, language }, 'voice.upstream_event_error');
+          if (!retryFlight(rejectedFlight)) {
+            releaseFlightOwner(rejectedFlight);
+            if (!rejectedFlight.stale) {
+              log.warn({ failure: 'provider_error', ...fields, language }, 'voice.upstream_event_error');
+            }
           }
           // The response that made the provider refuse is ending or ending soon; its terminal event flushes the queue.
           return;

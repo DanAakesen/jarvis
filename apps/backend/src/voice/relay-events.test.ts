@@ -3801,6 +3801,161 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
           expect(relay.browser.readyState).toBe(WebSocket.OPEN);
         });
 
+        describe('response ownership', () => {
+          const sentTexts = (relay: Relay) => typedItems(relay).map(e =>
+            ((e.item as { content: Array<{ text?: string }> }).content[0]?.text));
+          const startTypedPending = async (
+            sessionId: string,
+            writes: Array<{ id: string; role: string; text: string; model: string | null }>,
+            piInputs: string[],
+            options: { interruptResponse: boolean; echoProven: boolean },
+          ) => {
+            const relay = await startRelay(storeFor(sessionId, writes), {
+              async *stream(input) { piInputs.push(input.text); yield 'Done.'; },
+            }, undefined, { headers: windowsHeaders, interruptResponse: options.interruptResponse });
+            let createIndex = 0;
+            if (options.echoProven) {
+              sendTyped(relay, inputTextId(), 'Hello');
+              await until(() => receipts(relay).length === 1, 'hello receipt');
+              audioReply(relay, 'resp_hello', 'Hi.', 0);
+              await until(() => writes.some(w => w.text === 'Hi.'), 'hello reply saved');
+              createIndex = 1;
+            }
+            sendTyped(relay, inputTextId(), 'Add milk to my list');
+            await until(() => responseCreates(relay).length === createIndex + 1, 'typed create sent');
+            return { relay, createIndex };
+          };
+
+          it.each([
+            ['with speech interruption on', true],
+            ['with speech interruption off', false],
+          ])('%s and the echo proven, answers Dan\'s speech with his own words while the typed create is unanswered', async (_name, interruptResponse) => {
+            const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+            const piInputs: string[] = [];
+            const { relay, createIndex } = await startTypedPending(
+              interruptResponse ? '807' : '808', writes, piInputs, { interruptResponse, echoProven: true },
+            );
+            relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+            await speakTurn(relay, 'item_cut', 'No, add eggs');
+            // The provider's own response to the speech arrives first and is untagged.
+            relay.sendUpstream({ type: 'response.created', response: { id: 'resp_vad' } });
+            relay.sendUpstream(completedToolResponse('call_v', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_vad'));
+            await until(() => piInputs.length === 1, 'speech tool call reached PI');
+            expect(piInputs).toEqual(['No, add eggs']);
+            expect(targetedCancels(relay).filter(c => c.response_id === 'resp_vad')).toHaveLength(0);
+            await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_v'), 'speech tool output');
+
+            // The typed create's own response shows up late: it never reaches PI and never takes the spoken turn's place.
+            createdFor(relay, createIndex, 'resp_typed');
+            await settle(liveSockets);
+            expect(piInputs).toEqual(['No, add eggs']);
+            expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+          });
+
+          it.each([
+            ['with speech interruption on', true],
+            ['with speech interruption off', false],
+          ])('%s and no echo seen, never lets an ambiguous response answer Dan\'s speech with the typed words', async (_name, interruptResponse) => {
+            const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+            const piInputs: string[] = [];
+            const logs: string[] = [];
+            const relay = await startRelay(storeFor(interruptResponse ? '809' : '810', writes), {
+              async *stream(input) { piInputs.push(input.text); yield 'Done.'; },
+            }, logs, { headers: windowsHeaders, interruptResponse });
+            sendTyped(relay, inputTextId(), 'Add milk to my list');
+            await until(() => responseCreates(relay).length === 1, 'typed create sent');
+            relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+            await speakTurn(relay, 'item_cut', 'No, add eggs');
+            // Nothing says whether this untagged response is the typed create's or the provider's.
+            relay.sendUpstream({ type: 'response.created', response: { id: 'resp_unknown' } });
+            relay.sendUpstream(completedToolResponse('call_u', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_unknown'));
+            await settle(liveSockets);
+            expect(piInputs).toEqual([]);
+            expect(functionOutputs(relay.upstreamEvents)).toEqual([]);
+            expect(targetedCancels(relay).map(c => c.response_id)).toContain('resp_unknown');
+            relay.sendUpstream({ type: 'response.done', response: { id: 'resp_unknown', status: 'cancelled' } });
+            await settle(liveSockets);
+            expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+
+            // The unanswered typed create is given up after 10 s, then Dan's speech is created for explicitly.
+            clock.runTo(clock.now() + 10_100);
+            await until(() => responseCreates(relay).length >= 2, 'create for the spoken turn');
+            const spokenIndex = responseCreates(relay).length - 1;
+            audioReply(relay, 'resp_spoken', 'Eggs added.', spokenIndex);
+            await until(() => writes.some(w => w.text === 'Eggs added.'), 'spoken reply saved');
+            expect(piInputs).toEqual([]);
+            expect(writes.filter(w => w.role === 'dan').map(w => w.text)).toContain('No, add eggs');
+            expect(writes.filter(w => w.role === 'jarvis').map(w => w.text)).toEqual(['Eggs added.']);
+            expect(logs.join('\n')).toContain('voice.response_ownership_ambiguous');
+            expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+          });
+
+          it('retries a typed create that is never answered once, then releases it so the next Send is accepted and PI never gets the typed words', async () => {
+            const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+            const piInputs: string[] = [];
+            const logs: string[] = [];
+            const relay = await startRelay(storeFor('811', writes), {
+              async *stream(input) { piInputs.push(input.text); yield 'Done.'; },
+            }, logs, { headers: windowsHeaders, interruptResponse: false });
+            sendTyped(relay, inputTextId(), 'Add milk to my list');
+            await until(() => responseCreates(relay).length === 1, 'typed create sent');
+
+            clock.runTo(clock.now() + 10_100);
+            await until(() => responseCreates(relay).length === 2, 'typed create sent again once');
+            expect(tagOf(relay, 1)).not.toBe(tagOf(relay, 0));
+            clock.runTo(clock.now() + 10_100);
+            await settle(liveSockets);
+            expect(responseCreates(relay)).toHaveLength(2);
+            expect(logs.join('\n')).toContain('voice.response_create_released');
+
+            // Send is no longer busy, and nothing replays the earlier text.
+            const id = inputTextId();
+            sendTyped(relay, id, 'Add eggs');
+            await until(() => receipts(relay).length === 2, 'second receipt');
+            expect(receipts(relay)[1]).toMatchObject({ clientMessageId: id, status: 'accepted' });
+            await until(() => responseCreates(relay).length === 3, 'next typed create sent');
+            expect(sentTexts(relay)).toEqual(['Add milk to my list', 'Add eggs']);
+            audioReply(relay, 'resp_eggs', 'Eggs added.', 2);
+            await until(() => writes.some(w => w.text === 'Eggs added.'), 'reply saved');
+
+            // A later spoken tool call runs PI with the spoken words only.
+            relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+            await speakTurn(relay, 'item_later', 'And bread');
+            relay.sendUpstream({ type: 'response.created', response: { id: 'resp_vad' } });
+            relay.sendUpstream(completedToolResponse('call_b', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_vad'));
+            await until(() => piInputs.length === 1, 'speech tool call reached PI');
+            expect(piInputs).toEqual(['And bread']);
+            expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+          });
+
+          it('ignores a late conversation_already_has_active_response for a create it had given up on', async () => {
+            const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+            const piInputs: string[] = [];
+            const relay = await startRelay(storeFor('812', writes), {
+              async *stream(input) { piInputs.push(input.text); yield 'Done.'; },
+            }, undefined, { headers: windowsHeaders, interruptResponse: false });
+            sendTyped(relay, inputTextId(), 'Add milk to my list');
+            await until(() => responseCreates(relay).length === 1, 'typed create sent');
+            const abandoned = tagOf(relay, 0);
+            clock.runTo(clock.now() + 10_100);
+            await until(() => responseCreates(relay).length === 2, 'typed create sent again');
+
+            relay.upstreamSockets[0]!.send(JSON.stringify({
+              type: 'error',
+              error: {
+                type: 'invalid_request_error', code: 'conversation_already_has_active_response',
+                message: 'Active response in progress', event_id: abandoned,
+              },
+            }));
+            await settle(liveSockets);
+            expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+            audioReply(relay, 'resp_milk', 'Milk added.', 1);
+            await until(() => writes.some(w => w.text === 'Milk added.'), 'reply saved');
+            expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+            expect(piInputs).toEqual([]);
+          });
+        });
+
         it('cancels a response created after the 10 second watchdog by ID, without binding it or holding back what follows', async () => {
           const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
           const logs: string[] = [];
