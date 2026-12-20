@@ -1021,16 +1021,17 @@ public final class JarvisOwnerControlsClient: Sendable {
     /// Rates one outreach message and saves the note with it. Sending the same rating and note again is harmless on
     /// the backend. The answer counts only when the server returns the same message with the rating that was sent;
     /// anything else is `invalidResponse`, so a rating is never shown as saved on a guess.
-    /// With `expectedRevision` (the message's `revision` as it was read) the server writes only while the vote is still that,
-    /// or already what is asked for, and otherwise answers 409: `JarvisInsightsError/outreachRatingChanged`. Without one the
-    /// write is last-writer-wins, as on an older server.
-    public func rateOutreach(id: String, up: Bool, note: String?, expectedRevision: String? = nil) async throws -> JarvisOutreachRecord {
+    /// The write is always guarded: it carries `expectedRevision` (the message's `revision` as it was read), and the server
+    /// writes only while the vote is still that, or already what is asked for, and otherwise answers 409:
+    /// `JarvisInsightsError/outreachRatingChanged`. There is no unguarded form, so a server that gives no revision can
+    /// never be written blind.
+    public func rateOutreach(id: String, up: Bool, note: String?, expectedRevision: String) async throws -> JarvisOutreachRecord {
         guard let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed), !id.contains("/") else {
             throw JarvisInsightsError.invalidRequest
         }
         let trimmed = note?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let trimmed, JarvisOutreachRecord.noteProblem(trimmed) != nil { throw JarvisInsightsError.invalidRequest }
-        struct Body: Encodable { let rating: String; let note: String?; let expectedRevision: String? }
+        struct Body: Encodable { let rating: String; let note: String?; let expectedRevision: String }
         let response = try await client.performAuthenticatedRequest(
             method: .post,
             path: ["proactive", "outreach", encoded, "feedback"],
@@ -1038,7 +1039,7 @@ public final class JarvisOwnerControlsClient: Sendable {
                 rating: up ? "up" : "down", note: (trimmed?.isEmpty ?? true) ? nil : trimmed, expectedRevision: expectedRevision
             )),
             idempotent: true,
-            additionalSuccessStatuses: expectedRevision == nil ? [503] : [503, 409]
+            additionalSuccessStatuses: [503, 409]
         )
         try JarvisLinkedFeedback.check(response)
         let record: JarvisOutreachRecord = try decode(response)

@@ -781,6 +781,7 @@ struct JarvisOutreachRow: View {
         case .alreadySynced: "Already up to date. The linked finding has this rating."
         case .superseded: "Not sent. The message or its finding was changed on another device, so the newer rating was kept."
         case .missing: "Not sent. The linked finding is no longer there."
+        case .unverified: "Not sent. The server did not confirm the latest rating, so nothing was changed. Your note is kept."
         case .failed where !failureShown: "Not sent. The latest rating could not be read, so nothing was changed. Try again."
         default: nil
         }

@@ -37,6 +37,9 @@ public final class JarvisOwnerControlsModel {
         /// The note typed here was begun on an older version of the message's note, which another device has changed
         /// since. Nothing was sent and the typed note is kept; the owner chooses the latest note or replaces it.
         case noteChanged
+        /// Nothing was sent: the server gave no revision for the message (an older server, a stripped field), which proves
+        /// nothing about what it holds. The draft is kept; a vote is only ever sent under a revision the server read.
+        case unverified
         case failed(JarvisInsightsFailure)
     }
 
@@ -79,14 +82,11 @@ public final class JarvisOwnerControlsModel {
         public let up: Bool
         public let note: String?
         public let findingBase: JarvisProactiveLogic.FindingBase
-        /// The first write carried the server's revision, so a retry must carry one too: it is never sent without.
-        public let guarded: Bool
 
-        public init(up: Bool, note: String?, findingBase: JarvisProactiveLogic.FindingBase = .unread, guarded: Bool = false) {
+        public init(up: Bool, note: String?, findingBase: JarvisProactiveLogic.FindingBase = .unread) {
             self.up = up
             self.note = note
             self.findingBase = findingBase
-            self.guarded = guarded
         }
     }
 
@@ -474,8 +474,10 @@ public final class JarvisOwnerControlsModel {
     /// A tap applies to the vote the list displayed: when the message's revision read now differs from the displayed one
     /// (another device voted, with or without a note), nothing is sent and the list reloads, `.noteChanged`, whatever was
     /// typed. A later revision never authorizes a different vote, and the write carries the displayed revision so one that
-    /// lands between the read and the write is refused by the server (409). A list with no revision (older server) is
-    /// judged by its rating and note.
+    /// lands between the read and the write is refused by the server (409). A message read now with no revision (an older
+    /// server, a stripped field) is never taken for an older server's: nothing is sent, the draft stays and the list
+    /// reloads (`.unverified`). A displayed row without a revision next to a read with one is judged by its rating and
+    /// note, which the revision is made of.
     @discardableResult
     public func rateOutreachWithDraft(
         _ record: JarvisOutreachRecord, up: Bool, replacingChangedNote: Bool = false
@@ -501,10 +503,14 @@ public final class JarvisOwnerControlsModel {
             await loadOutreach()
             return .missing
         }
+        guard let latestRevision = latest.revision else {
+            await loadOutreach()
+            return .unverified
+        }
         let changedSinceShown = latest.rating != shown.rating || Self.trimmed(latest.ratingNote) != Self.trimmed(shown.ratingNote)
         // The tap applies to the vote the owner saw. A vote that moved since, even one with no note, is shown instead of
         // overwritten, and the revision read now never authorizes a different vote than the one the list displayed.
-        let movedSinceShown = shown.revision != nil ? shown.revision != latest.revision : (latest.revision != nil && changedSinceShown)
+        let movedSinceShown = shown.revision.map { $0 != latestRevision } ?? changedSinceShown
         if movedSinceShown {
             await loadOutreach()
             if latest.itemId != nil { linkedItemRatingVersion += 1 }
@@ -533,7 +539,6 @@ public final class JarvisOwnerControlsModel {
         var carriedBase: JarvisProactiveLogic.FindingBase?
         if let pending = unconfirmedRatings[record.id], pending.up == up, latest.itemId != nil,
            Self.matches(latest, pending) {
-            if pending.guarded, latest.revision == nil { return await revisionLost(record.id, item: latest) }
             switch await checkLinkedFinding(for: latest, pending: pending) {
             case .failed(let outcome): return outcome
             case .settled(.superseded): return await settleUnsent(record.id, pending: pending, outcome: .superseded)
@@ -543,7 +548,7 @@ public final class JarvisOwnerControlsModel {
         }
         let outcome = await sendOutreachRating(
             latest, up: up, note: sent.isEmpty ? nil : sent, carryingBase: carriedBase,
-            expectedRevision: shown.revision ?? latest.revision
+            expectedRevision: shown.revision ?? latestRevision
         )
         if outcome == .saved || outcome == .partiallySaved { settleDraft(record.id, sentText: typed, rating: verdict, note: sent) }
         return outcome
@@ -587,18 +592,20 @@ public final class JarvisOwnerControlsModel {
     /// about it.
     @discardableResult
     public func rateOutreach(_ record: JarvisOutreachRecord, up: Bool, note: String?) async -> WriteOutcome {
-        await sendOutreachRating(record, up: up, note: note, carryingBase: nil, expectedRevision: record.revision)
+        guard let revision = record.revision else { return .unverified }
+        return await sendOutreachRating(record, up: up, note: note, carryingBase: nil, expectedRevision: revision)
     }
 
     /// `carryingBase` is the finding's thumb a retry has just checked; a save that fails to mirror again keeps it instead
     /// of reading the finding anew. Without one, a message that has a finding reads it before the write (one extra read,
     /// none for a message with no finding).
-    /// `expectedRevision` is the message's revision as it was last read (nil from an older server, which keeps the write
-    /// last-writer-wins). The same intent is sent again with it on every retry; a 409 means the vote changed elsewhere, so
-    /// nothing was saved, both lists are read again and the owner decides (`.noteChanged`, the draft is untouched).
+    /// `expectedRevision` is the message's revision as the server last gave it; every write carries one, none is ever sent
+    /// without. The same intent is sent again with the server's current one on every retry; a 409 means the vote changed
+    /// elsewhere, so nothing was saved, both lists are read again and the owner decides (`.noteChanged`, the draft is
+    /// untouched).
     private func sendOutreachRating(
         _ record: JarvisOutreachRecord, up: Bool, note: String?, carryingBase: JarvisProactiveLogic.FindingBase?,
-        expectedRevision: String?
+        expectedRevision: String
     ) async -> WriteOutcome {
         guard let client else { return .unavailable }
         if let note, JarvisOutreachRecord.noteProblem(note.trimmingCharacters(in: .whitespacesAndNewlines)) != nil {
@@ -637,9 +644,7 @@ public final class JarvisOwnerControlsModel {
             // server has not told us one, and remember exactly what was sent. Then read the saved state: if that read
             // fails, the retry stays on offer, because nothing yet says the saved state has changed.
             let sent = note?.trimmingCharacters(in: .whitespacesAndNewlines)
-            unconfirmedRatings[record.id] = UnconfirmedRating(
-                up: up, note: (sent?.isEmpty ?? true) ? nil : sent, guarded: expectedRevision != nil
-            )
+            unconfirmedRatings[record.id] = UnconfirmedRating(up: up, note: (sent?.isEmpty ?? true) ? nil : sent)
             outreachVersion += 1
             unconfirmedVersion[record.id] = outreachVersion
             let current = outreach.value?.first { $0.id == record.id } ?? record
@@ -654,7 +659,7 @@ public final class JarvisOwnerControlsModel {
             let base = findingBeforeWrite ?? .unread
             if started == generation, unconfirmedRatings[record.id] != nil {
                 unconfirmedRatings[record.id] = UnconfirmedRating(
-                    up: up, note: (sent?.isEmpty ?? true) ? nil : sent, findingBase: base, guarded: expectedRevision != nil
+                    up: up, note: (sent?.isEmpty ?? true) ? nil : sent, findingBase: base
                 )
             }
             await loadOutreach()
@@ -717,7 +722,7 @@ public final class JarvisOwnerControlsModel {
             await loadOutreach()
             return .superseded
         }
-        if pending.guarded, current.revision == nil { return await revisionLost(id, item: current) }
+        guard let revision = current.revision else { return await revisionLost(id, item: current) }
         let base: JarvisProactiveLogic.FindingBase
         switch await checkLinkedFinding(for: current, pending: pending) {
         case .failed(let outcome): return outcome
@@ -725,16 +730,16 @@ public final class JarvisOwnerControlsModel {
         case .replay(let verified): base = verified
         }
         let outcome = await sendOutreachRating(
-            current, up: pending.up, note: pending.note, carryingBase: base, expectedRevision: current.revision
+            current, up: pending.up, note: pending.note, carryingBase: base, expectedRevision: revision
         )
         if case .failed = outcome, started == generation, unconfirmedRatings[id] == nil { unconfirmedRatings[id] = pending }
         if outcome == .saved || outcome == .partiallySaved { settleDraft(id, matching: pending) }
         return outcome
     }
 
-    /// A retry that began under a revision meets a server that no longer gives one (an older server, or a lost field).
-    /// It is never downgraded to an unconditional write: nothing is sent, the draft stays, the retry goes and both lists
-    /// are read again, so the owner sees what the server holds and chooses with the next tap.
+    /// A retry meets a server that gives no revision (an older server, or a lost field). A missing revision proves
+    /// nothing, so it is never downgraded to an unconditional write: nothing is sent, the draft stays, the retry goes and
+    /// both lists are read again, so the owner sees what the server holds and chooses with the next tap.
     private func revisionLost(_ id: String, item: JarvisOutreachRecord) async -> WriteOutcome {
         unconfirmedRatings[id] = nil
         unconfirmedVersion[id] = nil

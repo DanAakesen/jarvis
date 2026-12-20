@@ -387,8 +387,8 @@ final class JarvisOwnerControlsTests: XCTestCase {
         """
     }
 
-    private func unrated(_ id: String) -> JarvisOutreachRecord {
-        JarvisOutreachRecord(id: id, title: "Flight moved", createdAt: "2026-12-13T07:00:00Z")
+    private func unrated(_ id: String, revision: String? = nil) -> JarvisOutreachRecord {
+        JarvisOutreachRecord(id: id, title: "Flight moved", createdAt: "2026-12-13T07:00:00Z", revision: revision)
     }
 
     @MainActor
@@ -456,7 +456,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         await server.holdNextList()
         let reading = Task { @MainActor in await model.loadOutreach() }
         await waitUntil { await server.listIsHeld }
-        let outcome = await model.rateOutreach(unrated("m2"), up: true, note: nil)
+        let outcome = await model.rateOutreach(unrated("m2", revision: await server.revision(of: "m2")), up: true, note: nil)
         XCTAssertEqual(outcome, .saved)
         await server.releaseList()
         await reading.value
@@ -473,7 +473,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         let before = model.outreach.value
 
         await server.setFailRatings(true)
-        let failed = await model.rateOutreach(unrated("m2"), up: true, note: "keep me")
+        let failed = await model.rateOutreach(try XCTUnwrap(model.outreach.value?.first { $0.id == "m2" }), up: true, note: "keep me")
         guard case .failed = failed else { return XCTFail("expected a failure, got \(failed)") }
         XCTAssertEqual(model.ratingFailure, "m2")
         XCTAssertEqual(model.outreach.value, before)
@@ -481,7 +481,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
 
         await server.setFailRatings(false)
         await server.setEchoRating("down")
-        let mismatched = await model.rateOutreach(unrated("m2"), up: true, note: nil)
+        let mismatched = await model.rateOutreach(try XCTUnwrap(model.outreach.value?.first { $0.id == "m2" }), up: true, note: nil)
         guard case .failed = mismatched else { return XCTFail("a different rating in the answer is not a save") }
         XCTAssertEqual(model.outreach.value, before)
         XCTAssertEqual(model.linkedItemRatingVersion, 0)
@@ -522,7 +522,8 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertEqual(posts.count, 2)
         // JSON object key order may differ between encodes. Check both complete payloads.
         for post in posts {
-            let payload = try JSONDecoder().decode([String: String].self, from: XCTUnwrap(post.body))
+            var payload = try JSONDecoder().decode([String: String].self, from: XCTUnwrap(post.body))
+            XCTAssertEqual(payload.removeValue(forKey: "expectedRevision")?.count, 64, "a retry is guarded like the first write")
             XCTAssertEqual(payload, ["rating": "down", "note": "too late"])
         }
         let findingRating = await server.findingRatings[Self.findingID]
@@ -554,7 +555,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
     func testAnEmptyNoteIsLeftOutOfTheRequestNeverSentAsNull() async throws {
         let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
-        let outcome = await model.rateOutreach(unrated("m2"), up: true, note: "   ")
+        let outcome = await model.rateOutreach(unrated("m2", revision: await server.revision(of: "m2")), up: true, note: "   ")
         XCTAssertEqual(outcome, .saved)
         let posts = await server.requests.filter { $0.method.rawValue.uppercased() == "POST" }
         let post = try XCTUnwrap(posts.first)
@@ -852,6 +853,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
 
         // An unknown lookup with a list that shows no messages proves nothing either: no linked message is not "unlinked".
         let empty = OutreachServerDouble(rowsJSON: "[]")
+        await empty.setLookupMode("omitted")
         await empty.seedFinding(Self.findingID, feedback: nil)
         let emptyOwner = try makeClient(empty)
         let emptyModel = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: emptyOwner))
@@ -862,6 +864,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
 
         // A failed list read on an unknown lookup is unverified too; so is a server with no outreach route: a missing route is not proof of a legacy server.
         let failing = OutreachServerDouble(rowsJSON: linkedRowsJSON)
+        await failing.setLookupMode("omitted")
         await failing.seedFinding(Self.findingID, feedback: nil)
         await failing.setFailList(true)
         let failingOwner = try makeClient(failing)
@@ -871,6 +874,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         )
         XCTAssertEqual(prepared, .unverified)
         let bare = OutreachServerDouble(rowsJSON: "[]")
+        await bare.setLookupMode("omitted")
         await bare.seedFinding(Self.findingID, feedback: nil)
         await bare.setNoOutreachRoute(true)
         let bareOwner = try makeClient(bare)
@@ -1137,13 +1141,13 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertEqual(model.outreach.value?.first { $0.id == "m1" }?.ratingNote, "edited on Windows")
         XCTAssertEqual(model.outreachNote(for: started), "mine")
 
-        // A tap with no draft re-sends the server's note, not the older one in the list.
+        // Seen now, a tap with no draft sends the server's note back, not the older one the phone first showed.
         model.discardOutreachNote(for: "m1")
-        await server.rateElsewhere("m1", rating: "up", note: "edited again")
-        let same = await model.rateOutreachWithDraft(started, up: true)
+        let refreshed = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
+        let same = await model.rateOutreachWithDraft(refreshed, up: true)
         XCTAssertEqual(same, .saved)
         let row = await server.outreachRow("m1")
-        XCTAssertEqual(row?["ratingNote"] as? String, "edited again")
+        XCTAssertEqual(row?["ratingNote"] as? String, "edited on Windows")
 
         // A read that fails or a message that is gone sends nothing and keeps the draft.
         model.setOutreachNote("later", for: started)
@@ -1187,8 +1191,12 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertNil(stale.rating)
         await server.rateElsewhere("m2", rating: "up", note: "kept from Windows")
 
-        // The same rating again sends the server's note back unchanged.
+        // A tap on the vote the phone showed never lands on the newer one, even the same rating: it is shown first.
         var result = await model.rateOutreachWithDraft(stale, up: true)
+        XCTAssertEqual(result, .noteChanged)
+        XCTAssertEqual(model.outreach.value?.first { $0.id == "m2" }?.ratingNote, "kept from Windows")
+        // Seen now, the same rating again sends the server's note back unchanged.
+        result = await model.rateOutreachWithDraft(try XCTUnwrap(model.outreach.value?.first { $0.id == "m2" }), up: true)
         XCTAssertEqual(result, .saved)
         var row = await server.outreachRow("m2")
         XCTAssertEqual(row?.rating, "up")
@@ -1197,7 +1205,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         // The opposite rating would drop a note the phone never showed: nothing is sent and the list shows the newer state.
         await server.rateElsewhere("m2", rating: "up", note: "second note")
         let posts = await server.postCount(containing: "/proactive/outreach/")
-        result = await model.rateOutreachWithDraft(stale, up: false)
+        result = await model.rateOutreachWithDraft(try XCTUnwrap(model.outreach.value?.first { $0.id == "m2" }), up: false)
         XCTAssertEqual(result, .noteChanged)
         let after = await server.postCount(containing: "/proactive/outreach/")
         XCTAssertEqual(after, posts)
@@ -1229,7 +1237,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertEqual(model.outreach.value?.first { $0.id == "m1" }?.ratingNote, "rewritten on Windows")
     }
 
-    // MARK: Revision contract (optional: an older server sends none and stays last-writer-wins)
+    // MARK: Revision contract (a vote is only ever sent under a revision the server gave)
 
     @MainActor
     func testATapAppliesToTheVoteThatWasShownSoANewerVoteWithNoNoteIsNeverOverwritten() async throws {
@@ -1264,33 +1272,68 @@ final class JarvisOwnerControlsTests: XCTestCase {
     }
 
     @MainActor
-    func testAnOlderServerGetsNoExpectedRevisionAndTheRevisionIsSentBackWhenTheServerSuppliesOne() async throws {
+    func testAMessageWithNoRevisionIsNeverTakenForAnOlderServerSoNothingIsSentAndTheDraftStays() async throws {
+        // No revision anywhere (an older server), and one stripped from an otherwise revisioned list: neither proves the
+        // server accepts an unguarded write, so neither vote path sends anything.
         let older = OutreachServerDouble(rowsJSON: outreachRowsJSON)
+        await older.setEmitsRevisions(false)
         let olderModel = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(older)))
         await olderModel.loadOutreach()
-        let outcome = await olderModel.rateOutreachWithDraft(unrated("m2"), up: true)
-        XCTAssertEqual(outcome, .saved)
-        let olderSent = await older.expectedRevisions(containing: "/proactive/outreach/")
-        XCTAssertEqual(olderSent, ["-"])
+        let olderRow = try XCTUnwrap(olderModel.outreach.value?.first { $0.id == "m2" })
+        olderModel.setOutreachNote("typed", for: olderRow)
+        let tapped = await olderModel.rateOutreachWithDraft(olderRow, up: true)
+        XCTAssertEqual(tapped, .unverified)
+        let direct = await olderModel.rateOutreach(olderRow, up: true, note: "typed")
+        XCTAssertEqual(direct, .unverified)
+        let olderPosts = await older.postCount(containing: "/proactive/outreach/")
+        XCTAssertEqual(olderPosts, 0, "zero blind writes")
+        XCTAssertTrue(olderModel.hasOutreachDraft("m2"))
+        XCTAssertNil(olderModel.ratingFailure, "the row shows Not sent, not a failure to retry")
 
         let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
-        await server.setEmitsRevisions(true)
+        await server.stripRevision("m2")
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
         await model.loadOutreach()
-        XCTAssertNotNil(model.outreach.value?.first { $0.id == "m2" }?.revision)
-        let before = await server.revision(of: "m2")
-        _ = await model.rateOutreachWithDraft(unrated("m2"), up: true)
-        let sent = await server.expectedRevisions(containing: "/proactive/outreach/")
-        XCTAssertEqual(sent, [before])
-        XCTAssertEqual(try XCTUnwrap(before).count, 64)
+        let others = try XCTUnwrap(model.outreach.value?.filter { $0.id != "m2" })
+        XCTAssertFalse(others.isEmpty)
+        XCTAssertTrue(others.allSatisfy { $0.revision != nil }, "the list is not without revisions, one row is")
+        let stripped = try XCTUnwrap(model.outreach.value?.first { $0.id == "m2" })
+        XCTAssertNil(stripped.revision)
+        model.setOutreachNote("typed", for: stripped)
+        let strippedTap = await model.rateOutreachWithDraft(stripped, up: true)
+        XCTAssertEqual(strippedTap, .unverified)
+        let strippedPosts = await server.postCount(containing: "/proactive/outreach/")
+        XCTAssertEqual(strippedPosts, 0, "revisions elsewhere in the list prove nothing about this message")
+        XCTAssertTrue(model.hasOutreachDraft("m2"))
 
-        // A finding thumb always carries the revision the lookup named; an older server's silence is never a licence to omit it.
-        let (finding, _, _) = try await pendingFindingThumb()
-        let findingSent = await finding.expectedRevisions(containing: "/proactive/items/")
-        XCTAssertEqual(findingSent.count, 1)
-        XCTAssertEqual(findingSent.first?.count, 64)
+        // The server gives the revision again: the same tap now carries it, sent exactly once.
+        await server.stripRevision("m2", false)
+        let again = await model.rateOutreachWithDraft(stripped, up: true)
+        XCTAssertEqual(again, .saved)
+        let sent = await server.expectedRevisions(containing: "/proactive/outreach/")
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(sent.first?.count, 64)
+        XCTAssertFalse(model.hasOutreachDraft("m2"), "the saved draft is done")
     }
 
+    @MainActor
+    func testARowShownWithoutARevisionIsOnlyAuthorizedByTheRevisionOfTheSameVoteRead() async throws {
+        let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
+        await server.stripRevision("m2")
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
+        await model.loadOutreach()
+        let shown = try XCTUnwrap(model.outreach.value?.first { $0.id == "m2" })
+        XCTAssertNil(shown.revision)
+        model.setOutreachNote("typed", for: shown)
+        // Another device voted, and the server now gives revisions: the vote read differs from the one shown.
+        await server.rateElsewhere("m2", rating: "down", note: "elsewhere")
+        await server.stripRevision("m2", false)
+        let result = await model.rateOutreachWithDraft(shown, up: true)
+        XCTAssertEqual(result, .noteChanged)
+        let posts = await server.postCount(containing: "/proactive/outreach/")
+        XCTAssertEqual(posts, 0)
+        XCTAssertTrue(model.hasOutreachDraft("m2"))
+    }
     @MainActor
     func testAVoteMadeElsewhereBeforeTheWriteGets409KeepsTheDraftReadsBothAndAnExplicitReplaceIsSentWithTheNewRevision() async throws {
         let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
@@ -1765,10 +1808,11 @@ final class JarvisOwnerControlsTests: XCTestCase {
         await model.loadOutreach()
 
         await server.holdNextRate()
-        let first = Task { @MainActor in await model.rateOutreach(self.unrated("m2"), up: true, note: nil) }
+        let row = try XCTUnwrap(model.outreach.value?.first { $0.id == "m2" })
+        let first = Task { @MainActor in await model.rateOutreach(row, up: true, note: nil) }
         await waitUntil { await server.rateIsHeld }
         XCTAssertEqual(model.ratingInFlight, ["m2"])
-        let second = await model.rateOutreach(unrated("m2"), up: false, note: nil)
+        let second = await model.rateOutreach(row, up: false, note: nil)
         XCTAssertEqual(second, .conflict)
         await server.releaseRate()
         let firstOutcome = await first.value
@@ -1786,7 +1830,8 @@ final class JarvisOwnerControlsTests: XCTestCase {
 
         // A save that finishes after the account changed is dropped.
         await server.holdNextRate()
-        let late = Task { @MainActor in await model.rateOutreach(self.unrated("m2"), up: true, note: nil) }
+        let lateRow = try XCTUnwrap(model.outreach.value?.first { $0.id == "m2" })
+        let late = Task { @MainActor in await model.rateOutreach(lateRow, up: true, note: nil) }
         await waitUntil { await server.rateIsHeld }
         model.resetSession()
         await server.releaseRate()
@@ -1805,7 +1850,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
 
         let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
-        let outcome = await model.rateOutreach(unrated("m2"), up: true, note: "a\u{200B}b")
+        let outcome = await model.rateOutreach(unrated("m2", revision: String(repeating: "a", count: 64)), up: true, note: "a\u{200B}b")
         XCTAssertEqual(outcome, .invalid)
         let requests = await server.requests
         XCTAssertTrue(requests.isEmpty)
@@ -2680,8 +2725,11 @@ private actor OutreachServerDouble: HTTPTransport {
     /// Another device thumbs the finding right after the next read of it.
     private var voteAfterFindingRead: String?
     private var echoRating: String?
-    /// The backend that supplies a revision per message and checks `expectedRevision`; off, it is an older server.
-    private var emitsRevisions = false
+    /// The backend that supplies a revision per message and checks `expectedRevision`; off, no field reaches the phone
+    /// (an older server, or a proxy that strips it), which says nothing about what the server would accept.
+    private var emitsRevisions = true
+    /// Messages whose `revision` is missing from the list although the rest of it carries one.
+    private var strippedRevisions: Set<String> = []
     /// The backend refuses the write with nothing saved (503 `feedback_write_unavailable`).
     private var feedbackWriteFailure = false
     /// Another device rates a message right after the next list read.
@@ -2728,6 +2776,9 @@ private actor OutreachServerDouble: HTTPTransport {
     }
     func setEchoRating(_ value: String?) { echoRating = value }
     func setEmitsRevisions(_ value: Bool) { emitsRevisions = value }
+    func stripRevision(_ id: String, _ value: Bool = true) {
+        if value { strippedRevisions.insert(id) } else { strippedRevisions.remove(id) }
+    }
     func setLookupMode(_ value: String) { lookupMode = value }
     func hideFromList(_ id: String) { hiddenFromList.insert(id) }
     func setConflictOmitsCurrent(_ value: Bool) { conflictOmitsCurrent = value }
@@ -2882,7 +2933,7 @@ private actor OutreachServerDouble: HTTPTransport {
     }
 
     private func output(_ row: [String: Any]) -> [String: Any] {
-        guard emitsRevisions else { return row }
+        guard emitsRevisions, !strippedRevisions.contains(row["id"] as? String ?? "") else { return row }
         var row = row
         row["revision"] = Self.revision(row)
         return row
