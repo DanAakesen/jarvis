@@ -486,7 +486,7 @@ describe('PI gateway', () => {
       expect(prompt.endsWith('\n\n' + text)).toBe(true);
       expect(prompt).toContain('another distinct view on the same topic');
       expect(prompt).toContain('find_tools and execute it with call_tool');
-      expect(prompt).toContain('create_html_view for a creative or interactive demo');
+      expect(prompt).toContain('create_html_view for a bespoke, interactive visual');
       expect(prompt).toContain('image_generation for an explicitly requested generated image');
       expect(prompt).toContain('workspace_command (operation create');
       expect(prompt).toContain('describe it aloud');

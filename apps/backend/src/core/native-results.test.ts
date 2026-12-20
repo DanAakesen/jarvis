@@ -1157,6 +1157,19 @@ describe('server-derived nativeResults (#2588)', () => {
       const without = await createTaskAndUsage([]).runTurn('Show my usage');
       expect((without.find((f) => f.name === 'done')!.data.nativeResults as NativeResult[]).map((result) => result.kind)).toContain('cost');
     });
+    it('keeps a bespoke app next to a verified result\'s own visual, since an app is no repeat of it', async () => {
+      const artifactId = randomUUID();
+      const app: ChatBlock = {
+        version: 1, id: randomUUID(), type: 'view', windowId: `html-${artifactId.replaceAll('-', '')}`, title: 'Cost explorer', summary: 'Cost explorer',
+        source: { label: 'Jarvis', issuedAt: '2026-12-15T08:00:00Z' }, artifactVersion: 1,
+        data: { view: { version: 1, title: 'Cost explorer', renderer: 'html-app', data: { artifactId },
+          source: { id: 'html_generation', status: 'complete', updatedAt: '2026-12-15T08:00:00Z' } } },
+      };
+      const frames = await createTaskAndUsage([app]).runTurn('Show my usage as something I can explore');
+      const done = frames.find((f) => f.name === 'done')!.data;
+      expect((done.blocks as ChatBlock[]).map((block) => block.id)).toContain(app.id);
+      expect((done.nativeResults as NativeResult[]).map((result) => result.kind)).toContain('cost');
+    });
   });
 
   it('Calendar exact membership: separates A then B in Chat & Voice, never downgrades readOnly, and stays static on >50', async () => {

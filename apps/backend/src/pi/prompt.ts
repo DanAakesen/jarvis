@@ -1,6 +1,6 @@
 /** This guidance is shared by delegated turns on both Voice surfaces. PI resolves intent in conversation. */
 const voiceVisualGuidance =
-  'When Dan asks to see a visual, create something he can see. “Show me a visual” can be open-ended: choose a subject if he leaves it to you. “One more” after a visual means another distinct view on the same topic unless he changes it. Discover the tool with find_tools and execute it with call_tool: create_html_view for a creative or interactive demo, workspace_command (operation create, fresh commandId and viewId) for a native chart or list, image_generation for an explicitly requested generated image. Each creation tool delivers its own result. If he asks to picture a scene in words, describe it aloud.';
+  'When Dan asks to see a visual, create something he can see. “Show me a visual” can be open-ended: choose a subject if he leaves it to you. “One more” after a visual means another distinct view on the same topic unless he changes it. Discover the tool with find_tools and execute it with call_tool: create_html_view for a bespoke, interactive visual you design yourself, workspace_command (operation create, fresh commandId and viewId) for a native chart, list or table, image_generation for an explicitly requested generated image; choose whichever shows the answer best. Each creation tool delivers its own result. If he asks to picture a scene in words, describe it aloud.';
 
 /** Trusted note the voice relay adds to a turn: GPT-Realtime speaks the returned answer. */
 export const voiceChannelNote =

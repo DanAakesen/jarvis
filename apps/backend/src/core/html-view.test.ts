@@ -66,7 +66,7 @@ async function callTool(name: string, payload: Record<string, unknown>) {
     method: 'POST', url: `/tools/${name}`, payload,
     headers: { authorization: ['Bearer', 'header.agent.signature'].join(' '), 'x-jarvis-message-id': '101' },
   });
-  return response.json() as { outcome: string; result: Record<string, unknown>; confirmation: string };
+  return response.json() as { outcome: string; result: Record<string, unknown>; confirmation: string; visual?: true };
 }
 
 it('stores CarPlay HTML creation and edits on the same expandable transcript row without a connected workspace', async () => {
@@ -138,5 +138,51 @@ describe('the refusal for HTML that is not a valid document', () => {
     expect(answer.outcome).toBe('refused');
     expect(answer.result.refused).toMatch(/starts with <!doctype html>/u);
     expect(answer.result.refused).toMatch(/no HTML parse errors/u);
+  });
+
+  it.each([
+    ['an external script', '<script src="https://cdn.example/lib.js"></script>'],
+    ['a base element', '<base href="https://example.test/">'],
+  ])('refuses %s and shows or saves nothing', async (_name, injected) => {
+    const html = `<!doctype html><html><head><title>Gauge</title>${injected}</head><body><input type="range"></body></html>`;
+    await voiceWindowTurn.run({ app, turnId: '101', carPlay: false }, async () => {
+      const answer = await callTool('create_html_view', { title: 'Gauge', html, sources: [] });
+      expect(answer.outcome).toBe('refused');
+      expect(answer.visual).toBeUndefined();
+    });
+    expect(sent).toEqual([]);
+    expect(saveVoiceWindow).not.toHaveBeenCalled();
+  });
+});
+
+describe('a model-composed app in a voice conversation', () => {
+  // Synthetic input outside any prompt or fixture: a toggle that swaps two inline SVG layouts.
+  const toggle = '<!doctype html><html><head><title>Layouts</title></head><body><button id="t">Swap</button>' +
+    '<svg id="s" width="60" height="20"><circle cx="10" cy="10" r="8"/></svg><script>t.onclick=()=>s.classList.toggle("alt")</script></body></html>';
+  const showOn = (kind: 'phone' | 'desktop') =>
+    broker.updateSnapshot(owner, tab.sessionId, { windows: [], contextPanelOpen: false, device: { kind } });
+
+  it('is the spoken turn\'s visual answer on the phone, revised in place with no repeated words', async () => {
+    showOn('phone');
+    await voiceWindowTurn.run({ app, turnId: '101', carPlay: false }, async () => {
+      const created = await callTool('create_html_view', { title: 'Layouts', html: toggle, sources: [] });
+      expect(created).toMatchObject({ outcome: 'ok', visual: true, result: { artifactId, version: 1 } });
+      expect(created.result.confirmation).toMatch(/do not repeat what it shows/u);
+      const revised = await callTool('update_html_view', { artifactId, html: toggle.replace('Swap', 'Swap view') });
+      expect(revised).toMatchObject({ outcome: 'ok', visual: true, result: { artifactId, version: 2 } });
+    });
+    expect(sent.map((command) => command.operation)).toEqual(['create', 'update']);
+    // One transcript row holds the app, so history reopens a single window that was revised.
+    expect(saveVoiceWindow).toHaveBeenCalledTimes(2);
+    expect(saveVoiceWindow.mock.calls[1]![2]).toBe(saveVoiceWindow.mock.calls[0]![2]);
+  });
+
+  it('does not silence the spoken reply when the window landed on a device other than the one Dan speaks on', async () => {
+    showOn('desktop');
+    await voiceWindowTurn.run({ app, turnId: '101', carPlay: false }, async () => {
+      const created = await callTool('create_html_view', { title: 'Layouts', html: toggle, sources: [] });
+      expect(created.outcome).toBe('ok');
+      expect(created.visual).toBeUndefined();
+    });
   });
 });

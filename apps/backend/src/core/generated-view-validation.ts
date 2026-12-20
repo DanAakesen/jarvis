@@ -36,5 +36,5 @@ export function proseViewGuidance(input: unknown): string | undefined {
   return 'Nothing was shown, and this refusal is final for these words: a window or block is for a visual, never for prose. ' +
     'Do not retry them in another view (detail, list, status, table, HTML or any other). Give the answer now in words, spoken ' +
     'in Voice or written in the typed reply, and do not say anything is on screen. Only a real visual of values from a tool ' +
-    'result belongs on screen, such as a line chart of the hourly temperatures that weather returns with hourly true.';
+    'result belongs on screen: a chart, list, table, interactive app or other view of the data.';
 }
