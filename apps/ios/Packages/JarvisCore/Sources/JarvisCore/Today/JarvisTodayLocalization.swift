@@ -146,7 +146,7 @@ public enum JarvisTodayLocalizationKey: String, CaseIterable, Sendable {
     case briefingNoticeChanged = "today.briefing.notice.changed"
     case briefingNoticeSaveFailed = "today.briefing.notice.saveFailed"
     case briefingNoticeBusy = "today.briefing.notice.busy"
-    case briefingNoticeUpdated = "today.briefing.notice.updated"
+    case briefingNoticeLatest = "today.briefing.notice.latest"
     case briefingNoticeGone = "today.briefing.notice.gone"
     case gotIt = "today.gotIt"
 }

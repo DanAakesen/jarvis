@@ -74,8 +74,9 @@ public final class JarvisHomeBriefingStore {
         case changed
         case saveFailed
         case busy
-        /// The message the Lock Screen showed was revised after that.
-        case updated
+        /// The message the Lock Screen named has another revision now. The server changes the revision for a vote as
+        /// well as for new text, so this says only that the latest version is shown, never that the content changed.
+        case latest
         /// The message the Lock Screen showed has expired, been dismissed or replaced.
         case gone
     }
@@ -104,6 +105,9 @@ public final class JarvisHomeBriefingStore {
     public private(set) var generatedAt: Date?
     /// When the last read succeeded; the Lock Screen widget stops drawing messages when this is overdue.
     public private(set) var readAt: Date?
+    /// True only when the server itself answered "empty" and nothing has been shown since. Messages that ran out here
+    /// are not that: the briefing may have changed, and only a new read can say.
+    public private(set) var isConfirmedEmpty = false
 
     @ObservationIgnored public var onChange: (() -> Void)?
     @ObservationIgnored private var reader: (any JarvisHomeBriefingReading)?
@@ -114,6 +118,23 @@ public final class JarvisHomeBriefingStore {
     @ObservationIgnored private var epoch = 0
     @ObservationIgnored private var inflight: Task<Void, Never>?
     @ObservationIgnored private var expiry: Task<Void, Never>?
+    /// The one read after the last message expired. It waits for the freshness window and for any wait the server named.
+    @ObservationIgnored private var recovery: Task<Void, Never>?
+    /// No read is sent before this instant: the server named a wait (Retry-After) on a read or a vote.
+    @ObservationIgnored private var holdUntil: Date?
+    /// Counts the answers of the server that reached the store, so a tap can tell that one arrived after it began.
+    @ObservationIgnored private var confirmations = 0
+    @ObservationIgnored private var voteWaiters: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var deferredFocus: DeferredFocus?
+
+    /// A widget tap that arrived before an account was connected. It is applied to the account that connects within
+    /// `deferredFocusWindow`, after that account's own first read, and dropped by a disconnect.
+    private struct DeferredFocus {
+        let ref: JarvisHomeBriefingRef?
+        let at: Date
+    }
+
+    static let deferredFocusWindow: TimeInterval = 30
 
     public init(now: @escaping @Sendable () -> Date = { Date() }) {
         self.now = now
@@ -152,6 +173,12 @@ public final class JarvisHomeBriefingStore {
         guard !isConnected else { return }
         self.reader = reader
         isConnected = true
+        if let deferred = deferredFocus {
+            deferredFocus = nil
+            if now().timeIntervalSince(deferred.at) <= Self.deferredFocusWindow {
+                Task { [weak self] in await self?.focus(deferred.ref) }
+            }
+        }
     }
 
     /// Forgets everything: another account, a sign-out. The widget copy is cleared through `onChange`.
@@ -159,8 +186,13 @@ public final class JarvisHomeBriefingStore {
         session = UUID()
         inflight?.cancel()
         expiry?.cancel()
+        recovery?.cancel()
         inflight = nil
         expiry = nil
+        recovery = nil
+        holdUntil = nil
+        deferredFocus = nil
+        isConfirmedEmpty = false
         reader = nil
         isConnected = false
         items = []
@@ -175,6 +207,7 @@ public final class JarvisHomeBriefingStore {
         checkedAt = nil
         gone = []
         epoch += 1
+        releaseVoteWaiters()
         onChange?()
     }
 
@@ -184,14 +217,23 @@ public final class JarvisHomeBriefingStore {
     public func ensure() async {
         guard isConnected else { return }
         let age = checkedAt.map { now().timeIntervalSince($0) }
-        let limit = failure != nil ? Self.freshAfterFailure : (items.isEmpty ? Self.freshWithoutItems : Self.freshWithItems)
-        if let age, age >= 0, age < limit { return }
+        if let age, age >= 0, age < freshLimit { return }
         await reload()
     }
 
-    /// Reads now. Reads that overlap share one request.
+    private var freshLimit: TimeInterval {
+        failure != nil ? Self.freshAfterFailure : (items.isEmpty ? Self.freshWithoutItems : Self.freshWithItems)
+    }
+
+    /// True while the server's own Retry-After holds back every read, the owner's retry included.
+    public var isHeld: Bool {
+        guard let holdUntil else { return false }
+        return now() < holdUntil
+    }
+
+    /// Reads now, unless the server named a wait. Reads that overlap share one request.
     public func reload() async {
-        guard isConnected, let reader else { return }
+        guard isConnected, let reader, !isHeld else { return }
         if let inflight {
             await inflight.value
             return
@@ -227,13 +269,22 @@ public final class JarvisHomeBriefingStore {
             server = nil
             generatedAt = nil
             selectedID = nil
+            isConfirmedEmpty = false
             readAt = now()
             failure = .olderServer
             changed()
         case .failure(let error):
+            hold(after: error)
             failure = Self.isOffline(error) ? .offline : .error
             changed()
         }
+    }
+
+    private func hold(after error: Error) {
+        guard case JarvisClientError.rateLimited(let retryAfter) = error, let retryAfter else { return }
+        let seconds = min(Double(retryAfter.components.seconds), 3_600)
+        guard seconds > 0 else { return }
+        holdUntil = max(holdUntil ?? .distantPast, now().addingTimeInterval(seconds))
     }
 
     // MARK: Selection
@@ -251,14 +302,24 @@ public final class JarvisHomeBriefingStore {
 
     public func clearNotice() { notice = nil }
 
-    /// Opens the message a Lock Screen tap named: reads the briefing again, then selects exactly that message, says so
-    /// when it was revised since the widget drew it and says so when it is gone. Nothing is shown as current when the
-    /// read failed.
+    /// Opens the message a Lock Screen tap named. The tap waits for a vote or dismissal in flight, then reads the
+    /// briefing, and only an answer that arrived after the tap decides: the exact revision opens quietly, another
+    /// revision says only that the latest version is shown, a message that is gone says so. A tap that has no answer
+    /// (the read failed or the server asked the app to wait) claims nothing, and one that finds the account changed
+    /// meanwhile does nothing. A tap before an account is connected waits for the account's first read.
     public func focus(_ ref: JarvisHomeBriefingRef?) async {
+        guard isConnected else {
+            deferredFocus = DeferredFocus(ref: ref, at: now())
+            return
+        }
+        let current = session
+        let before = confirmations
+        await untilNoVote()
+        guard isConnected, session == current else { return }
         await reload()
-        guard isConnected else { return }
-        guard failure == nil else {
-            if let ref { select(id: ref.id) }
+        guard isConnected, session == current else { return }
+        guard failure == nil, confirmations > before else {
+            if let ref, items.contains(where: { $0.id == ref.id }) { selectedID = ref.id }
             return
         }
         switch JarvisHomeBriefingOpening.resolve(ref, live: items, state: server ?? .empty) {
@@ -266,7 +327,7 @@ public final class JarvisHomeBriefingStore {
             selectedID = item.id
         case .revised(let item):
             selectedID = item.id
-            notice = .updated
+            notice = .latest
         case .gone(let remaining):
             selectedID = remaining.first?.id
             notice = .gone
@@ -308,17 +369,21 @@ public final class JarvisHomeBriefingStore {
             guard current == session else { return }
         } catch {
             guard current == session else { return }
+            hold(after: error)
             if case JarvisClientError.rateLimited = error { notice = .busy } else { notice = .saveFailed }
         }
         pending.remove(id)
         epoch += 1
+        releaseVoteWaiters()
         changed()
         if checkedAt == nil { await reload() }
     }
 
     // MARK: Expiry
 
-    /// Drops the messages that have stopped being true. Called by the timer and by tests.
+    /// Drops the messages that have stopped being true. Called by the timer and by tests. When the last one goes, one
+    /// read is scheduled (like the Windows store): after the freshness window and any wait the server named, shared
+    /// with any other read, never repeated and never a request for a new briefing.
     public func expire() {
         let live = items.filter { $0.expiresAt > now() }
         guard live.count != items.count else {
@@ -328,10 +393,48 @@ public final class JarvisHomeBriefingStore {
         let index = selectedIndex
         items = live
         selectedID = JarvisHomeBriefingSelection.reselect(live, id: selectedID, index: index)
+        if live.isEmpty { scheduleReadAfterLastExpiry() }
         changed()
     }
 
+    /// How long until the read after the last expiry may be sent.
+    func readAfterLastExpiryDelay() -> TimeInterval {
+        let current = now()
+        var due = (checkedAt ?? .distantPast).addingTimeInterval(freshLimit)
+        if let holdUntil { due = max(due, holdUntil) }
+        return max(0, due.timeIntervalSince(current)) + 0.005
+    }
+
+    var isReadAfterLastExpiryScheduled: Bool { recovery != nil }
+
+    private func scheduleReadAfterLastExpiry() {
+        guard isConnected else { return }
+        recovery?.cancel()
+        let current = session
+        let wait = readAfterLastExpiryDelay()
+        recovery = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(wait))
+            guard !Task.isCancelled, let self, self.session == current else { return }
+            self.recovery = nil
+            await self.ensure()
+        }
+    }
+
     // MARK: Private
+
+    /// Suspends while a vote or dismissal is being sent; its answer replaces the briefing the tap would resolve against.
+    private func untilNoVote() async {
+        while !pending.isEmpty, isConnected {
+            await withCheckedContinuation { voteWaiters.append($0) }
+        }
+    }
+
+    private func releaseVoteWaiters() {
+        guard pending.isEmpty || !isConnected else { return }
+        let waiters = voteWaiters
+        voteWaiters = []
+        for waiter in waiters { waiter.resume() }
+    }
 
     private func forget(_ id: String) {
         gone.removeAll { $0 == id }
@@ -340,6 +443,7 @@ public final class JarvisHomeBriefingStore {
     }
 
     private func adopt(_ briefing: JarvisHomeBriefing) {
+        confirmations += 1
         if let incoming = briefing.generatedAt, let held = generatedAt, incoming < held { return }
         let index = selectedIndex
         let live = briefing.live(at: now()).filter { !gone.contains($0.id) }
@@ -355,6 +459,7 @@ public final class JarvisHomeBriefingStore {
             failure = nil
             generatedAt = briefing.generatedAt ?? generatedAt
         }
+        isConfirmedEmpty = failure == nil && briefing.state == .empty && items.isEmpty
         selectedID = JarvisHomeBriefingSelection.reselect(items, id: selectedID, index: index)
         changed()
     }
@@ -398,11 +503,17 @@ public extension JarvisHomeBriefingStore {
             case .olderServer, nil: return .init()
             }
         }
+        // `empty` is claimed only for an empty answer of the server. Messages that ran out here stay `ready` with
+        // nothing live, which the widget does not take for an empty briefing.
         let state: JarvisHomeBriefingWidgetData.State
-        switch phase {
-        case .ready: state = .ready
-        case .failed(.olderServer): state = .olderServer
-        default: state = server == .unavailable ? .unavailable : .empty
+        if !items.isEmpty {
+            state = .ready
+        } else if failure == .olderServer {
+            state = .olderServer
+        } else if server == .unavailable {
+            state = .unavailable
+        } else {
+            state = isConfirmedEmpty ? .empty : .ready
         }
         let entries = items.map {
             JarvisHomeBriefingWidgetData.Entry(

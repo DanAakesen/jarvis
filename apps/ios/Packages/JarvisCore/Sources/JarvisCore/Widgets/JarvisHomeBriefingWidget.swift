@@ -62,7 +62,9 @@ public struct JarvisHomeBriefingWidgetData: Codable, Equatable, Sendable {
         date.timeIntervalSince(generatedAt) >= JarvisWidgetPolicy.staleAfter(.briefing)
     }
 
-    /// The view state for one moment: nothing to say is `.empty`, an overdue read is stale and is not drawn as current.
+    /// The view state for one moment. `.empty` ("No briefing") is only a confirmed empty: the server answered empty on a
+    /// read that succeeded and is not overdue. A failed, unconfirmed, overdue or locally expired snapshot is stale
+    /// content with nothing to draw, which the widget shows as "Open Jarvis": the briefing may have changed.
     public static func resolve(
         _ section: JarvisWidgetSnapshot.Section<JarvisHomeBriefingWidgetData>,
         now: Date
@@ -75,9 +77,12 @@ public struct JarvisHomeBriefingWidgetData: Codable, Equatable, Sendable {
             }
         }
         let current = value.relative(to: now)
-        if current.entries.isEmpty { return .empty }
         let behind = section.status == .error || section.status == .offline
-        return .content(current, isStale: behind || value.isStale(at: now))
+        let overdue = value.isStale(at: now)
+        let confirmedEmpty = section.status == .ok && value.state == .empty && !overdue
+        if current.entries.isEmpty && confirmedEmpty { return .empty }
+        let unconfirmed = current.entries.isEmpty && value.state != .empty
+        return .content(current, isStale: behind || overdue || unconfirmed)
     }
 }
 
@@ -113,9 +118,10 @@ public extension JarvisWidgetEntry {
     enum BriefingGlance: Equatable, Sendable {
         /// The current message: the first live one in server order, from a read that is not overdue.
         case current(JarvisHomeBriefingWidgetData.Entry)
-        /// Nothing to say right now (nothing live, or the server has nothing).
+        /// The server confirmed, on a read that is not overdue, that it has nothing to say.
         case empty
-        /// Not read yet, a failed or overdue read: no message is drawn as current; the line points to the app.
+        /// Not read yet, a failed, overdue or unconfirmed read, or messages that ran out here: no message is drawn as
+        /// current and nothing is claimed about the briefing; the line points to the app.
         case notCurrent
     }
 

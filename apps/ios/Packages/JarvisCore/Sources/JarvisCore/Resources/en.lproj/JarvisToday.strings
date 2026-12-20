@@ -141,9 +141,9 @@
 "today.briefing.helpful" = "Helpful";
 "today.briefing.notHelpful" = "Not helpful";
 "today.briefing.dismiss" = "Dismiss this message";
-"today.briefing.notice.changed" = "That message changed. Showing the latest.";
+"today.briefing.notice.changed" = "Not saved. A newer version of that message is available. Showing the latest.";
 "today.briefing.notice.saveFailed" = "Could not save that. Try again.";
 "today.briefing.notice.busy" = "Jarvis is limiting requests. Try again shortly.";
-"today.briefing.notice.updated" = "Updated. This message changed after the Lock Screen showed it.";
+"today.briefing.notice.latest" = "Showing the latest version of this message.";
 "today.briefing.notice.gone" = "No longer current. The message on the Lock Screen has expired or been replaced. This is what is current now.";
 "today.gotIt" = "Got it";

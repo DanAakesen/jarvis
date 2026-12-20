@@ -83,6 +83,8 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         let empty = makeStore(FakeBriefingReader(reads: [.success(.briefing(briefing([], state: .empty)))]))
         await empty.reload()
         XCTAssertEqual(empty.phase, .empty)
+        XCTAssertTrue(empty.isConfirmedEmpty)
+        XCTAssertEqual(empty.widgetSection().value?.state, .empty)
         let unavailable = makeStore(FakeBriefingReader(reads: [.success(.briefing(briefing([], state: .unavailable)))]))
         await unavailable.reload()
         XCTAssertEqual(unavailable.phase, .unavailable)
@@ -128,7 +130,66 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         clock.advance(700)
         store.expire()
         XCTAssertEqual(store.items, [])
+        XCTAssertFalse(store.isConfirmedEmpty, "messages that ran out are not an empty answer of the server")
+        XCTAssertEqual(store.widgetSection().value?.state, .ready)
+        XCTAssertEqual(store.widgetSection().value?.entries, [])
+        XCTAssertTrue(store.isReadAfterLastExpiryScheduled)
+        store.disconnect()
+        XCTAssertFalse(store.isReadAfterLastExpiryScheduled)
+    }
+
+    func testTheLastExpiryAllowsOneSharedReadThatConfirmsTheBriefing() async {
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a", expires: 300)]))), .success(.briefing(briefing([], state: .empty, generated: 0))),
+        ])
+        let store = makeStore(reader)
+        await store.reload()
+        clock.advance(301)
+        store.expire()
+        XCTAssertEqual(store.readAfterLastExpiryDelay(), 0.005, accuracy: 0.001, "the freshness window is already over")
+        async let first: Void = store.ensure()
+        async let second: Void = store.ensure()
+        _ = await (first, second)
+        let reads = await reader.readCount
+        XCTAssertEqual(reads, 2, "one more read, shared")
+        XCTAssertTrue(store.isConfirmedEmpty)
         XCTAssertEqual(store.widgetSection().value?.state, .empty)
+        let sent = await reader.sent
+        XCTAssertTrue(sent.isEmpty, "nothing is generated or sent")
+    }
+
+    func testTheReadAfterTheLastExpiryWaitsForTheServersRetryAfter() async {
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a", expires: 30)]))),
+            .failure(JarvisClientError.rateLimited(retryAfter: .seconds(120))),
+            .success(.briefing(briefing([], state: .empty, generated: 0))),
+        ])
+        let store = makeStore(reader)
+        await store.reload()
+        clock.advance(10)
+        await store.reload()
+        XCTAssertTrue(store.isHeld)
+        clock.advance(21)
+        store.expire()
+        XCTAssertEqual(store.readAfterLastExpiryDelay(), 99.005, accuracy: 0.001, "waits until the named wait is over")
+        await store.ensure()
+        await store.reload()
+        var reads = await reader.readCount
+        XCTAssertEqual(reads, 2, "no read while the server asks the app to wait, the owner's retry included")
+        XCTAssertFalse(store.isConfirmedEmpty)
+        clock.advance(100)
+        await store.ensure()
+        reads = await reader.readCount
+        XCTAssertEqual(reads, 3)
+        XCTAssertTrue(store.isConfirmedEmpty)
+    }
+
+    func testTheReadAfterTheLastExpiryCountsTheQuietMinuteFromTheLastRead() async {
+        let store = makeStore(FakeBriefingReader(reads: [.success(.briefing(briefing([item("a", expires: 30)])))]))
+        await store.reload()
+        clock.advance(31)
+        store.expire()
+        XCTAssertEqual(store.readAfterLastExpiryDelay(), 29.005, accuracy: 0.001)
     }
 
     func testStepWrapsAndSelectionSurvivesAReplacement() async {
@@ -244,7 +305,7 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertNil(store.notice)
         await store.focus(.init(id: "b", revision: "r1"))
         XCTAssertEqual(store.selected?.id, "b")
-        XCTAssertEqual(store.notice, .updated)
+        XCTAssertEqual(store.notice, .latest)
         store.clearNotice()
         await store.focus(.init(id: "dismissed", revision: "r1"))
         XCTAssertEqual(store.selected?.id, "a")
@@ -262,6 +323,64 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertNil(store.notice)
         XCTAssertTrue(store.isShowingOldItems)
         XCTAssertFalse(store.isCurrent(store.items[1]))
+    }
+
+    func testATapDuringAVoteWaitsForTheServersAnswerAndSaysOnlyThatTheLatestIsShown() async {
+        let reader = FakeBriefingReader(
+            reads: [
+                .success(.briefing(briefing([item("a"), item("b")]))),
+                .success(.briefing(briefing([item("a", revision: "r2", feedback: .up), item("b")], generated: -10))),
+            ],
+            writes: [.success(.briefing(briefing([item("a", revision: "r2", feedback: .up), item("b")], generated: -30)))],
+            writeDelay: .milliseconds(120)
+        )
+        let store = makeStore(reader)
+        await store.reload()
+        let vote = Task { await store.act(.up, on: "a") }
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(store.pending.contains("a"))
+        await store.focus(.init(id: "a", revision: "r1"))
+        XCTAssertTrue(store.pending.isEmpty, "the tap resolved only after the vote had its answer")
+        XCTAssertEqual(store.selected?.id, "a")
+        XCTAssertEqual(store.items[0].revision, "r2")
+        XCTAssertEqual(store.notice, .latest, "a vote changes the revision, so this must not claim new content")
+        await vote.value
+        let sent = await reader.sent
+        XCTAssertEqual(sent.count, 1)
+    }
+
+    func testATapNeverResolvesAgainstAnotherAccount() async {
+        let reader = FakeBriefingReader(reads: [.success(.briefing(briefing([item("a")])))], delay: .milliseconds(100))
+        let store = makeStore(reader)
+        let tap = Task { await store.focus(.init(id: "a", revision: "r1")) }
+        try? await Task.sleep(for: .milliseconds(30))
+        store.disconnect()
+        store.connect(FakeBriefingReader(reads: [.success(.briefing(briefing([item("other")])))]))
+        await tap.value
+        XCTAssertNil(store.notice)
+        XCTAssertNil(store.selectedID)
+        XCTAssertTrue(store.items.isEmpty)
+    }
+
+    func testATapBeforeAnAccountIsConnectedWaitsForItsFirstRead() async {
+        let clock = clock
+        let store = JarvisHomeBriefingStore(now: { clock.value })
+        await store.focus(.init(id: "b", revision: "r1"))
+        XCTAssertTrue(store.items.isEmpty)
+        let reader = FakeBriefingReader(reads: [.success(.briefing(briefing([item("a"), item("b")])))])
+        store.connect(reader)
+        for _ in 0..<50 where store.selectedID != "b" { try? await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(store.selected?.id, "b")
+        XCTAssertNil(store.notice)
+
+        let late = JarvisHomeBriefingStore(now: { clock.value })
+        await late.focus(.init(id: "b", revision: "r1"))
+        clock.advance(JarvisHomeBriefingStore.deferredFocusWindow + 1)
+        let lateReader = FakeBriefingReader(reads: [.success(.briefing(briefing([item("b")])))])
+        late.connect(lateReader)
+        try? await Task.sleep(for: .milliseconds(100))
+        let reads = await lateReader.readCount
+        XCTAssertEqual(reads, 0, "an old tap is not applied to a later account")
     }
 
     // MARK: Widget copy, account and logout
@@ -375,17 +494,20 @@ private actor FakeBriefingReader: JarvisHomeBriefingReading {
     private var reads: [Result<JarvisHomeBriefingClient.Reading, Error>]
     private var writes: [Result<JarvisHomeBriefingClient.Writing, Error>]
     private let delay: Duration?
+    private let writeDelay: Duration?
     private(set) var readCount = 0
     private(set) var sent: [Sent] = []
 
     init(
         reads: [Result<JarvisHomeBriefingClient.Reading, Error>] = [],
         writes: [Result<JarvisHomeBriefingClient.Writing, Error>] = [],
-        delay: Duration? = nil
+        delay: Duration? = nil,
+        writeDelay: Duration? = nil
     ) {
         self.reads = reads
         self.writes = writes
         self.delay = delay
+        self.writeDelay = writeDelay
     }
 
     func read() async throws -> JarvisHomeBriefingClient.Reading {
@@ -399,6 +521,7 @@ private actor FakeBriefingReader: JarvisHomeBriefingReading {
         _ action: JarvisHomeBriefingAction, id: String, expectedRevision: String
     ) async throws -> JarvisHomeBriefingClient.Writing {
         sent.append(Sent(action: action, id: id, revision: expectedRevision))
+        if let writeDelay { try? await Task.sleep(for: writeDelay) }
         guard !writes.isEmpty else { throw JarvisClientError.networkFailure }
         return try writes.removeFirst().get()
     }

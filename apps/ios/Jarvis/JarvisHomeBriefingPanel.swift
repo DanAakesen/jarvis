@@ -172,7 +172,7 @@ struct JarvisHomeBriefingPanel: View {
         case .changed: copy(.briefingNoticeChanged)
         case .saveFailed: copy(.briefingNoticeSaveFailed)
         case .busy: copy(.briefingNoticeBusy)
-        case .updated: copy(.briefingNoticeUpdated)
+        case .latest: copy(.briefingNoticeLatest)
         case .gone: copy(.briefingNoticeGone)
         }
     }

@@ -122,7 +122,7 @@ final class JarvisHomeBriefingTests: XCTestCase {
         )
     }
 
-    func testTimelineAdvancesInServerOrderAtEachExpiryAndEndsEmpty() throws {
+    func testTimelineAdvancesInServerOrderAtEachExpiryAndThenOnlyPointsToTheApp() throws {
         let data = try widgetData([itemJSON(id: "a", expires: 300), itemJSON(id: "b", expires: 900)])
         let snapshot = JarvisWidgetSnapshot(homeBriefing: .init(status: .ok, value: data))
         let plan = JarvisWidgetTimeline.plan(for: .snapshot(snapshot), topic: .briefing, now: now)
@@ -131,7 +131,32 @@ final class JarvisHomeBriefingTests: XCTestCase {
         }
         XCTAssertEqual(try glance(0), .current(data.entries[0]))
         XCTAssertEqual(try glance(301), .current(data.entries[1]))
-        XCTAssertEqual(try glance(901), .empty)
+        XCTAssertEqual(try glance(901), .notCurrent, "messages that ran out locally are not a confirmed empty briefing")
+    }
+
+    func testNoBriefingIsOnlyAConfirmedFreshEmpty() throws {
+        func glance(
+            _ state: JarvisHomeBriefingWidgetData.State, status: JarvisWidgetSnapshot.Section<JarvisHomeBriefingWidgetData>.Status = .ok,
+            readAt: Date? = nil, at moment: Date? = nil
+        ) -> JarvisWidgetEntry.BriefingGlance {
+            let data = JarvisHomeBriefingWidgetData(generatedAt: readAt ?? now, state: state, serverGeneratedAt: nil, entries: [])
+            let snapshot = JarvisWidgetSnapshot(homeBriefing: .init(status: status, value: data))
+            return JarvisWidgetTimeline.plan(for: .snapshot(snapshot), topic: .briefing, now: moment ?? now).entries[0].briefingGlance
+        }
+        XCTAssertEqual(glance(.empty), .empty)
+        XCTAssertEqual(glance(.empty, status: .error), .notCurrent)
+        XCTAssertEqual(glance(.empty, status: .offline), .notCurrent)
+        XCTAssertEqual(glance(.empty, at: now.addingTimeInterval(JarvisWidgetPolicy.staleAfter(.briefing) + 1)), .notCurrent)
+        XCTAssertEqual(glance(.ready), .notCurrent, "ready with nothing live ran out here and was not confirmed empty")
+        XCTAssertEqual(glance(.unavailable), .notCurrent)
+        XCTAssertEqual(glance(.olderServer), .notCurrent)
+
+        let confirmed = JarvisHomeBriefingWidgetData(generatedAt: now, state: .empty, serverGeneratedAt: nil, entries: [])
+        let plan = JarvisWidgetTimeline.plan(
+            for: .snapshot(JarvisWidgetSnapshot(homeBriefing: .init(status: .ok, value: confirmed))), topic: .briefing, now: now
+        )
+        let late = try XCTUnwrap(plan.entries.last)
+        XCTAssertEqual(late.briefingGlance, .notCurrent, "a confirmed empty turns into Open Jarvis when it is overdue")
     }
 
     func testAnOverdueReadIsNeverDrawnAsCurrent() throws {
