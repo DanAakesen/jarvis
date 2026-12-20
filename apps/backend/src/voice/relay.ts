@@ -195,6 +195,12 @@ export interface VoiceRelayOptions {
   readonly windowsControlTimingEnabled?: boolean;
   /** Optional MAI-Transcribe-2-Streaming deployment override. */
   readonly transcriptionModel?: string;
+  /**
+   * The provider is known to echo `response.metadata.jarvis_create` on `response.created` and `response.done`, so a
+   * matching tag is authoritative from the first turn. Verified live on the configured Azure `gpt-realtime-2.1`
+   * `/openai/v1/realtime` endpoint; any other upstream leaves it off and learns the echo from its first response.
+   */
+  readonly metadataEchoVerified?: boolean;
 }
 
 /** Time source for waits and timers in the voice relay. Tests supply one they advance by hand. */
@@ -332,6 +338,7 @@ function registerVoiceRoute(
   startupGreetingEnabled = false,
   windowsControlTimingEnabled = false,
   transcriptionModel?: string,
+  metadataEchoVerified = false,
 ): void {
   app.get('/voice', { websocket: true }, (browser, request) => {
     const controller = new AbortController();
@@ -512,7 +519,9 @@ function registerVoiceRoute(
     // Tags of creates given up on (watchdog expiry): a response created for one later is an orphan to cancel.
     const abandonedCreateTokens = new Set<string>();
     // True once the provider has echoed a create's metadata tag; an untagged response.created is then provider-initiated.
-    let createTagEchoed = false;
+    // A provider whose echo was verified in advance starts out true; evidence in this call can still withdraw that.
+    let createTagEchoed = metadataEchoVerified;
+    let createTagObserved = false;
     let createTagMissingLogged = false;
     // Expiry times of typed creates the watchdog abandoned before any tag was echoed: each may still be answered late by
     // an untagged response. Only used while no tag has been echoed; after an echo every response names its own create.
@@ -948,6 +957,9 @@ function registerVoiceRoute(
         if (createInFlight !== flight) return;
         createInFlight = undefined;
         rememberToken(abandonedCreateTokens, flight.token);
+        // A create nobody answered in a call that never saw the tag echoed: the verified capability does not hold here,
+        // so later untagged responses are attributed as unknown again instead of as provider speech.
+        if (flight.owner && !createTagObserved) createTagEchoed = false;
         if (flight.owner && !createTagEchoed) strayResponseExpiries.push(clock.now() + VOICE_REPLY_WAIT_MS);
         flight.onAbandon?.();
         log.warn({ channel: 'voice', language }, 'voice.response_create_unanswered');
@@ -2700,6 +2712,7 @@ function registerVoiceRoute(
         const ownFlight = tag !== undefined && flight !== undefined && tag === flight.token;
         if (tag !== undefined) {
           createTagEchoed = true;
+          createTagObserved = true;
         } else if (flight && !createTagEchoed && !createTagMissingLogged) {
           // Until a tag has been echoed once, an untagged response.created cannot be told from the create's own.
           createTagMissingLogged = true;
@@ -3495,6 +3508,7 @@ export function createVoiceRelayModule(options: VoiceRelayOptions): BackendModul
         options.startupGreetingEnabled === true,
         options.windowsControlTimingEnabled,
         options.transcriptionModel,
+        options.metadataEchoVerified === true,
       );
     },
   };

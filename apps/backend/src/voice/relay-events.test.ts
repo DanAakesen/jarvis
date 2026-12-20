@@ -113,6 +113,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
   headers?: Record<string, string>;
   interruptResponse?: boolean;
   holdReady?: boolean;
+  metadataEchoVerified?: boolean;
 } = {}) {
   const upstream = new WebSocketServer({ port: 0 });
   const upstreamSockets: WebSocket[] = [];
@@ -215,6 +216,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
         connectTranscription: extra.connectTranscription ?? (() => new WebSocket(maiUpstreamUrl)),
         drainTimeoutMs: 50,
         clock,
+        ...(extra.metadataEchoVerified ? { metadataEchoVerified: true } : {}),
       })],
     },
   );
@@ -3964,6 +3966,70 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
             audioReply(relay, 'resp_late', 'Milk added.');
             await settle(liveSockets);
             expect(targetedCancels(relay)).toEqual([]);
+          });
+
+          describe('with the provider\'s tag echo verified in advance', () => {
+            const verified = { headers: windowsHeaders, interruptResponse: false, metadataEchoVerified: true };
+
+            it('binds a first tagged reply to its typed turn at once', async () => {
+              const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+              const relay = await startRelay(storeFor('823', writes), {
+                async *stream() { yield 'Done.'; },
+              }, undefined, verified);
+              sendTyped(relay, inputTextId(), 'Add milk to my list');
+              await until(() => responseCreates(relay).length === 1, 'typed create sent');
+              audioReply(relay, 'resp_typed', 'Milk added.', 0);
+              await until(() => writes.some(w => w.text === 'Milk added.'), 'first typed reply saved');
+              expect(targetedCancels(relay)).toEqual([]);
+            });
+
+            it('answers speech racing the first typed create with the speech\'s own words, without waiting for an echo', async () => {
+              const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+              const piInputs: string[] = [];
+              const logs: string[] = [];
+              const relay = await startRelay(storeFor('824', writes), {
+                async *stream(input) { piInputs.push(input.text); yield 'Done.'; },
+              }, logs, verified);
+              sendTyped(relay, inputTextId(), 'Add milk to my list');
+              await until(() => responseCreates(relay).length === 1, 'typed create sent');
+              relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+              await speakTurn(relay, 'item_cut', 'No, add eggs');
+              relay.sendUpstream({ type: 'response.created', response: { id: 'resp_vad' } });
+              relay.sendUpstream(completedToolResponse('call_v', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_vad'));
+              await until(() => piInputs.length === 1, 'speech tool call reached PI');
+              expect(piInputs).toEqual(['No, add eggs']);
+              expect(targetedCancels(relay)).toEqual([]);
+              expect(logs.join('\n')).not.toContain('voice.response_ownership_uncertain');
+              await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_v'), 'speech tool output');
+
+              // The typed create's own tagged response still answers the typed turn and never reaches PI.
+              createdFor(relay, 0, 'resp_typed');
+              await settle(liveSockets);
+              expect(piInputs).toEqual(['No, add eggs']);
+              expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+            });
+
+            it('falls back to unknown attribution when a create goes unanswered in a call that never saw a tag', async () => {
+              const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+              const piInputs: string[] = [];
+              const relay = await startRelay(storeFor('825', writes), {
+                async *stream(input) { piInputs.push(input.text); yield 'Done.'; },
+              }, undefined, verified);
+              sendTyped(relay, inputTextId(), 'Add milk to my list');
+              await until(() => responseCreates(relay).length === 1, 'typed create sent');
+              clock.runTo(clock.now() + 10_100);
+              await settle(liveSockets);
+              sendTyped(relay, inputTextId(), 'Add eggs');
+              await until(() => responseCreates(relay).length === 2, 'next typed create sent');
+
+              // Neither create was ever echoed, so this untagged reply and its tool call cannot be attributed.
+              audioReply(relay, 'resp_late', 'Milk added.');
+              relay.sendUpstream(completedToolResponse('call_late', VOICE_TOOL_ASK_JARVIS, { request: 'Add milk' }, 'resp_late'));
+              await settle(liveSockets);
+              expect(targetedCancels(relay).map(c => c.response_id)).toContain('resp_late');
+              expect(piInputs).toEqual([]);
+              expect(writes.filter(w => w.role === 'jarvis')).toEqual([]);
+            });
           });
 
           const unavailables = (relay: Relay) =>
