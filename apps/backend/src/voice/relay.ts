@@ -2597,16 +2597,17 @@ function registerVoiceRoute(
           if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
             return;
           }
-          // A read told from its own verified result is a success under its own name: the gateway says so (for any tool; the relay
-          // reads only this flag), and wrapping it as a failure would make the model hedge a correct answer. A cancelled or
-          // superseded turn never carries the flag, an uncertain draft save and every other failure go out as failures with their
-          // words as they are, and the turn's own log and health record keep failed or timeout.
-          const answered = (result.outcome === 'failed' || result.outcome === 'timeout') && result.answeredFromResult === true &&
-            !!result.reply && draftCommitOutcome !== 'uncertain';
+          // A verified read the model never wrote up is handed over as the ordinary answer it is: the gateway says so with
+          // `answeredFromResult` (any tool; a complete, confirmed, read-only turn, so no write and nothing partial or unverified), and
+          // wrapping it as a failure would make the model hedge a correct answer. It also needs words, no write receipt and no draft
+          // save in the turn at all, whatever its outcome. Nothing in the result names the recovery: provenance stays in
+          // `answeredFromResult` and the turn's own log and health record, which keep failed or timeout. A cancelled or superseded
+          // turn never carries the flag, and every other failure goes out as a failure with its words as they are.
+          const recovered = (result.outcome === 'failed' || result.outcome === 'timeout') && result.answeredFromResult === true &&
+            (result.reply ?? '').trim() !== '' && draftCommitOutcome === undefined && !result.writeReceipts?.length;
           sendFunctionCallOutputOnce(slot, {
-            ok: result.outcome === 'ok' || answered,
-            outcome: answered ? 'answered_from_result' : result.outcome,
-            ...(answered ? { status: 'answered', turnCompleted: true } : {}),
+            ok: result.outcome === 'ok' || recovered,
+            outcome: recovered ? 'ok' : result.outcome,
             ...(result.visualShown ? { visual: 'shown' } : { answer: result.reply }),
             ...(draftCommitOutcome ? { draftCommitOutcome } : {}),
             ...(draftCommitOutcome === 'uncertain' ? { uncertainEffect: true, doNotRetry: true } : {}),
