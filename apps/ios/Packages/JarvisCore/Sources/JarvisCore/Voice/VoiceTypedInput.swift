@@ -187,6 +187,9 @@ public struct VoiceTypedInput: Equatable, Sendable {
         switch status {
         case .accepted(let messageID):
             acceptedMessageID = messageID
+            // Only this text is settled; any other uncertain message keeps its warning.
+            droppedTexts.removeAll { $0 == sent.submission.text }
+            if warnedText == sent.submission.text { warnedText = nil }
             if notice == .unconfirmed || notice == .confirming || notice == .mayBeSent { notice = nil }
             if interruptsResponse { silencedResponseIDs.formUnion(sent.earlierResponseIDs) }
             return .accepted(text: sent.submission.text)
@@ -204,11 +207,14 @@ public struct VoiceTypedInput: Equatable, Sendable {
         silencedResponseIDs.contains(responseID)
     }
 
-    /// What the owner must still be told when the call ends: a message sent without a confirmed outcome, or a
-    /// notice already showing that says so.
+    /// What the owner must still be told when the call ends: a message sent without a confirmed outcome, including
+    /// one the dropped connection left unknown. It stands until the message is confirmed; dismissing a notice or
+    /// another accepted message does not settle it.
     public var uncertaintyNotice: Notice? {
-        if notice == .mayBeSent { return .mayBeSent }
-        if pending != nil || !unconfirmed.isEmpty || notice == .unconfirmed { return .unconfirmed }
+        if notice == .mayBeSent || warnedText != nil { return .mayBeSent }
+        if pending != nil || !unconfirmed.isEmpty || !droppedTexts.isEmpty || notice == .unconfirmed {
+            return .unconfirmed
+        }
         return nil
     }
 

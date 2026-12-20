@@ -1316,10 +1316,24 @@ final class JarvisChatModel: ObservableObject {
         }
     }
 
-    /// Takes what a Voice call left behind: the typed words join the composer after any draft already there, and
-    /// the notice says to check the conversation. Nothing the owner already wrote is replaced.
+    /// The handoff a Voice call left for this Chat, if this Chat belongs to the signed-in session that call ran in.
+    /// A Chat of an older or invalidated session takes nothing and leaves it where it is.
+    func takeVoiceTypedHandoff(from voice: VoiceScreenModel?) -> VoiceTypedHandoff? {
+        guard isSessionValid else { return nil }
+        return voice?.takeTypedHandoff(epoch: sessionEpoch)
+    }
+
+    /// Takes what a Voice call left behind: the typed words join the saved draft after whatever is already there
+    /// (waiting for the shared draft's restore, so a saved or remote draft is never replaced), and the notice says to
+    /// check the conversation. Nothing the owner already wrote is replaced.
     func adoptVoiceTypedHandoff(_ handoff: VoiceTypedHandoff, notice: String?) {
-        composerDraft.value = handoff.merged(into: composerDraft.value)
+        if !handoff.text.isEmpty {
+            if let sharedDraft {
+                sharedDraft.adopt(handoff.text)
+            } else {
+                composerDraft.value = handoff.merged(into: composerDraft.value)
+            }
+        }
         if let notice { turnNotice = notice }
     }
 

@@ -204,9 +204,15 @@ struct JarvisChatScreen: View {
         JarvisChatLocalization.string(key, language: appLanguage)
     }
 
-    /// A call that ended or failed leaves the typed words and any "check the conversation" notice here, once.
+    /// Changes when Chat becomes the active page or a call leaves a new handoff, so both look for one.
+    private var voiceHandoffTrigger: [Int] {
+        [isActiveSession ? 1 : 0, voiceModel?.typedHandoffRevision ?? 0]
+    }
+
+    /// A call that ended or failed leaves the typed words and any "check the conversation" notice here, once. This runs
+    /// when Chat appears, when it becomes the active page, and whenever a new handoff arrives under the mini-orb.
     private func adoptVoiceTypedHandoff() {
-        guard isActiveSession, let handoff = voiceModel?.takeTypedHandoff() else { return }
+        guard isActiveSession, let handoff = model.takeVoiceTypedHandoff(from: voiceModel) else { return }
         model.adoptVoiceTypedHandoff(
             handoff,
             notice: handoff.notice.map { JarvisVoiceLocalization.string($0.localizationKey, language: appLanguage) }
@@ -430,7 +436,7 @@ struct JarvisChatScreen: View {
             guard isActiveSession else { return }
             model.warmPiIfNeeded()
         }
-        .onChange(of: isActiveSession) { _, _ in adoptVoiceTypedHandoff() }
+        .onChange(of: voiceHandoffTrigger) { _, _ in adoptVoiceTypedHandoff() }
         .onChange(of: liveSource) { _, _ in updateLiveStream() }
         .task(id: isActiveSession) {
             if isActiveSession { await model.sharedDraft?.follow() }

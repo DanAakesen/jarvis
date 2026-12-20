@@ -18,19 +18,93 @@ public struct VoiceTypedHandoff: Equatable, Sendable {
         self.notice = carried
     }
 
+    private init(text: String, notice: VoiceTypedInput.Notice?) {
+        self.text = text
+        self.notice = notice
+    }
+
+    /// `text` with `words` added after it. Existing text stays first and untouched; the same words are never added
+    /// twice, including when they already end the text.
+    public static func merge(_ words: String, into text: String) -> String {
+        let added = words.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !added.isEmpty else { return text }
+        let existing = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !existing.isEmpty else { return added }
+        guard existing != added, !existing.hasSuffix("\n" + added) else { return text }
+        return text + "\n" + added
+    }
+
     /// The Chat draft with the typed words added. An existing draft stays first and untouched; the same words
     /// are never added twice.
     public func merged(into draft: ComposerDraft) -> ComposerDraft {
-        guard !text.isEmpty else { return draft }
-        let existing = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !existing.isEmpty else {
-            var merged = draft
-            merged.replace(with: text)
-            return merged
-        }
-        guard existing != text else { return draft }
+        let combined = Self.merge(text, into: draft.text)
+        guard combined != draft.text else { return draft }
         var merged = draft
-        merged.replace(with: draft.text + "\n" + text)
+        merged.replace(with: combined)
         return merged
+    }
+
+    /// Two calls that ended before Chat looked: both sets of words, in order, and the stronger warning.
+    func followed(by later: VoiceTypedHandoff) -> VoiceTypedHandoff {
+        let notice: VoiceTypedInput.Notice? = if self.notice == .mayBeSent || later.notice == .mayBeSent {
+            .mayBeSent
+        } else {
+            self.notice ?? later.notice
+        }
+        return VoiceTypedHandoff(text: Self.merge(later.text, into: text), notice: notice)
+    }
+}
+
+/// Holds the handoff between the call and Chat for exactly one signed-in session (the shell's content epoch).
+/// A handoff made for another epoch, or after the session was invalidated, is refused; leaving the epoch drops
+/// whatever waits. Several handoffs before Chat looks coalesce into one, so each is delivered once.
+public struct VoiceTypedHandoffInbox: Equatable, Sendable {
+    public private(set) var activeEpoch: Int
+    public private(set) var isInvalidated = false
+    public private(set) var handoff: VoiceTypedHandoff?
+    /// Changes whenever something is deposited or dropped, so a Chat that is already showing can notice.
+    public private(set) var revision = 0
+
+    public init(epoch: Int = 0) {
+        activeEpoch = epoch
+    }
+
+    /// The epoch a call started now belongs to; nil while the session is invalidated.
+    public var currentEpoch: Int? { isInvalidated ? nil : activeEpoch }
+
+    /// Sign-out, revocation or an expired session: nothing waiting survives and nothing more is accepted until a
+    /// new epoch is activated. Synchronous on purpose, so a late closure cannot slip a handoff in afterwards.
+    public mutating func invalidate() {
+        isInvalidated = true
+        drop()
+    }
+
+    public mutating func activate(epoch: Int) {
+        if epoch != activeEpoch || isInvalidated { drop() }
+        activeEpoch = max(activeEpoch, epoch)
+        isInvalidated = false
+    }
+
+    /// `epoch` is the one the call started under, so a call that outlived its session cannot hand over anything.
+    @discardableResult
+    public mutating func deposit(_ incoming: VoiceTypedHandoff, epoch: Int) -> Bool {
+        guard !isInvalidated, epoch == activeEpoch else { return false }
+        handoff = handoff.map { $0.followed(by: incoming) } ?? incoming
+        revision += 1
+        return true
+    }
+
+    /// Only a Chat of the active epoch takes it, and only once.
+    public mutating func take(epoch: Int) -> VoiceTypedHandoff? {
+        guard !isInvalidated, epoch == activeEpoch, let taken = handoff else { return nil }
+        handoff = nil
+        revision += 1
+        return taken
+    }
+
+    private mutating func drop() {
+        guard handoff != nil else { return }
+        handoff = nil
+        revision += 1
     }
 }

@@ -129,9 +129,12 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private var typedReceiptTask: Task<Void, Never>?
     /// Names the latest Send, so a timer or a failure from an earlier one cannot cancel or settle a newer one.
     private var typedSendSerial = 0
-    /// The words and the uncertainty a call that ended or failed leaves for Chat. Held in memory only, taken once,
-    /// and dropped when the signed-in account's session is replaced.
-    private(set) var typedHandoff: VoiceTypedHandoff?
+    /// The words and the uncertainty a call that ended or failed leaves for Chat. Held in memory only, taken once by
+    /// a Chat of the same signed-in session (content epoch), and dropped synchronously when that session is replaced.
+    private var typedHandoffInbox = VoiceTypedHandoffInbox()
+    /// The epoch the running call belongs to. A call that outlives its session finds the inbox refusing it.
+    private var sessionHandoffEpoch: Int?
+    var typedHandoffRevision: Int { typedHandoffInbox.revision }
     /// How long a sent message waits for the relay's receipt before the outcome is called unknown.
     private static let typedReceiptWait: Duration = .seconds(12)
 
@@ -407,6 +410,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         }
         guard !isStarting, !isEnding, !returnToChatRequested, sessionClient == nil else { return }
         startedFromCarPlay = fromCarPlay
+        sessionHandoffEpoch = typedHandoffInbox.currentEpoch
         JarvisWatchBridge.shared.stopDictation()
         sessionGeneration += 1
         let generation = sessionGeneration
@@ -657,9 +661,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         return true
     }
 
-    /// `discardsTypedHandoff` is for replacing the session (sign-out, account change): the typed words and notice of
-    /// the old account must not reach the next one.
-    func end(returnToChat: Bool = true, discardsTypedHandoff: Bool = false) async {
+    func end(returnToChat: Bool = true) async {
         guard !isEnding else { return }
         isEnding = true
         defer { isEnding = false }
@@ -680,7 +682,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         isStarting = false
         let endingClient = sessionClient
         isMinimized = false
-        resetTypedInput(keepsHandoff: !discardsTypedHandoff)
+        resetTypedInput()
         stoppedWhileMinimized = false
         sessionStartedAt = nil
         screenShareBridge.requestStop()
@@ -1037,24 +1039,36 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         offersTyping && !typedInput.isAvailable
     }
 
-    /// Ends the call's typed input. The draft and any uncertainty move to `typedHandoff` for Chat when the call
-    /// ends or fails; `keepsHandoff` is false when the session is being replaced (sign-out, account change).
-    private func resetTypedInput(keepsHandoff: Bool = true) {
+    /// Ends the call's typed input. The draft and any unresolved uncertainty move to the handoff inbox for Chat when
+    /// the call ends or fails, stamped with the epoch the call started in; a replaced session refuses it.
+    private func resetTypedInput() {
         typedReceiptTask?.cancel()
         typedReceiptTask = nil
         typedSendSerial += 1
-        typedHandoff = keepsHandoff
-            ? VoiceTypedHandoff(draft: typedDraft.text, notice: typedInput.uncertaintyNotice) ?? typedHandoff
-            : nil
+        if let epoch = sessionHandoffEpoch,
+           let handoff = VoiceTypedHandoff(draft: typedDraft.text, notice: typedInput.uncertaintyNotice) {
+            typedHandoffInbox.deposit(handoff, epoch: epoch)
+        }
         typedInput.reset()
         typedDraft = ComposerDraft()
         typedOffered = false
     }
 
-    /// Chat adopts the handoff once; nothing is left behind to appear in another account or a later call.
-    func takeTypedHandoff() -> VoiceTypedHandoff? {
-        defer { typedHandoff = nil }
-        return typedHandoff
+    /// Chat adopts the handoff once. A Chat of another session epoch takes nothing.
+    func takeTypedHandoff(epoch: Int) -> VoiceTypedHandoff? {
+        typedHandoffInbox.take(epoch: epoch)
+    }
+
+    /// Sign-out, revocation or an expired session: nothing waiting or still running may reach the next account.
+    /// Called synchronously, before the shell is replaced, so no end or failure path can slip a handoff in later.
+    func invalidateTypedHandoff() {
+        typedHandoffInbox.invalidate()
+        sessionHandoffEpoch = nil
+    }
+
+    /// The shell moved to a new session epoch (sign-in or sign-out finished). Calls started earlier stay refused.
+    func activateTypedHandoff(epoch: Int) {
+        typedHandoffInbox.activate(epoch: epoch)
     }
 
     private func receive(_ message: VoiceServerMessage) {

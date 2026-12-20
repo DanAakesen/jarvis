@@ -365,6 +365,29 @@ final class VoiceTypedInputTests: XCTestCase {
         XCTAssertNil(input.uncertaintyNotice)
     }
 
+    func testTheDropWarningSurvivesDismissEndAndADifferentAcceptedSend() throws {
+        var input = typing()
+        let lost = try XCTUnwrap(input.submit(draft: "Hello"))
+        input.connectionLost()
+        XCTAssertEqual(input.uncertaintyNotice, .unconfirmed, "A drop with no confirmation is still uncertain")
+
+        input.receive(ready)
+        XCTAssertNil(input.submit(draft: "Hello"))
+        input.dismissNotice()
+        XCTAssertNotNil(input.uncertaintyNotice, "Dismissing the notice does not settle the message")
+
+        let other = try XCTUnwrap(input.submit(draft: "Something else"))
+        input.receive(receipt(other.clientMessageID, .accepted(messageID: "m1")))
+        XCTAssertNil(input.notice)
+        XCTAssertNotNil(input.uncertaintyNotice, "Another accepted message does not confirm the dropped one")
+
+        XCTAssertNil(input.submit(draft: "Hello"), "Dismissing cleared the warning, so the text warns once more")
+        let again = try XCTUnwrap(input.submit(draft: "Hello"))
+        XCTAssertNotEqual(again.clientMessageID, lost.clientMessageID)
+        input.receive(receipt(again.clientMessageID, .accepted(messageID: "m2")))
+        XCTAssertNil(input.uncertaintyNotice, "Only the message's own confirmation settles it")
+    }
+
     // MARK: Handoff to Chat
 
     func testTheHandoffCarriesTheWordsAndOnlyAnUncertaintyNotice() {
@@ -388,6 +411,56 @@ final class VoiceTypedInputTests: XCTestCase {
         let noticeOnly = try XCTUnwrap(VoiceTypedHandoff(draft: "", notice: .unconfirmed))
         existing.replace(with: "Mine")
         XCTAssertEqual(noticeOnly.merged(into: existing).text, "Mine")
+    }
+
+    func testTheInboxDeliversOnceToTheEpochItWasMadeFor() throws {
+        var inbox = VoiceTypedHandoffInbox(epoch: 3)
+        let handoff = try XCTUnwrap(VoiceTypedHandoff(draft: "Words", notice: .unconfirmed))
+        let before = inbox.revision
+        XCTAssertTrue(inbox.deposit(handoff, epoch: 3))
+        XCTAssertGreaterThan(inbox.revision, before, "A Chat that is already visible can see a new handoff arrive")
+        XCTAssertNil(inbox.take(epoch: 2), "A Chat of another epoch takes nothing and leaves it")
+        XCTAssertEqual(inbox.take(epoch: 3), handoff)
+        XCTAssertNil(inbox.take(epoch: 3), "Delivered exactly once")
+    }
+
+    func testSuccessiveHandoffsBeforeChatLooksAreDeliveredOnceInOrderWithTheStrongerWarning() throws {
+        var inbox = VoiceTypedHandoffInbox(epoch: 1)
+        let first = try XCTUnwrap(VoiceTypedHandoff(draft: "First", notice: .unconfirmed))
+        let second = try XCTUnwrap(VoiceTypedHandoff(draft: "Second", notice: .mayBeSent))
+        let third = try XCTUnwrap(VoiceTypedHandoff(draft: "", notice: .unconfirmed))
+        inbox.deposit(first, epoch: 1)
+        inbox.deposit(second, epoch: 1)
+        inbox.deposit(third, epoch: 1)
+        let taken = try XCTUnwrap(inbox.take(epoch: 1))
+        XCTAssertEqual(taken.text, "First\nSecond")
+        XCTAssertEqual(taken.notice, .mayBeSent)
+        XCTAssertNil(inbox.take(epoch: 1))
+    }
+
+    func testASessionChangeDropsWhatWaitsAndRefusesLateHandoffs() throws {
+        var inbox = VoiceTypedHandoffInbox(epoch: 1)
+        let handoff = try XCTUnwrap(VoiceTypedHandoff(draft: "Old account", notice: .unconfirmed))
+        inbox.deposit(handoff, epoch: 1)
+
+        inbox.invalidate()
+        XCTAssertNil(inbox.currentEpoch)
+        XCTAssertNil(inbox.take(epoch: 1), "Sign-out drops it before anything can adopt it")
+        XCTAssertFalse(inbox.deposit(handoff, epoch: 1), "A late end or failure of the old call is refused")
+
+        inbox.activate(epoch: 2)
+        XCTAssertEqual(inbox.currentEpoch, 2)
+        XCTAssertFalse(inbox.deposit(handoff, epoch: 1), "A call that started in the old epoch stays refused")
+        XCTAssertNil(inbox.take(epoch: 2), "The new account's Chat finds nothing from the old one")
+        XCTAssertTrue(inbox.deposit(handoff, epoch: 2))
+    }
+
+    func testActivatingANewEpochDropsAWaitingHandoffEvenWithoutAnInvalidate() throws {
+        var inbox = VoiceTypedHandoffInbox(epoch: 1)
+        inbox.deposit(try XCTUnwrap(VoiceTypedHandoff(draft: "Old", notice: nil)), epoch: 1)
+        inbox.activate(epoch: 2)
+        XCTAssertNil(inbox.take(epoch: 2))
+        XCTAssertNil(inbox.take(epoch: 1))
     }
 
     func testANewCallStartsClean() throws {

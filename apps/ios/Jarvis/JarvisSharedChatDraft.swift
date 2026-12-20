@@ -14,6 +14,7 @@ import Observation
     @ObservationIgnored private var submissions = Set<UUID>()
     @ObservationIgnored private var syncTask: Task<Void, Never>?
     @ObservationIgnored private var debounce: Task<Void, Never>?
+    @ObservationIgnored private var adoption = SharedChatDraftAdoption()
 
     var conflict: SharedChatDraftSnapshot? { state.conflict }
     struct Submission { let id: UUID; let mayClear: Bool }
@@ -100,9 +101,27 @@ import Observation
             } catch {
                 // Keep the protected local draft through network loss. Foreground refresh retries it.
             }
+            adoption.restoreSettled()
+            adoptWaiting()
         }
         syncTask = task
         await task.value
+    }
+
+    /// Words from a Voice call join the saved draft only after the first restore has settled, so they are added
+    /// to the saved or remote text and never replace it. They wait here while the restore is suspended.
+    func adopt(_ words: String) {
+        start()
+        adoption.enqueue(words)
+        adoptWaiting()
+    }
+
+    private func adoptWaiting() {
+        guard generation == Self.accountGeneration,
+              adoption.drain(into: &state, isSubmitting: !submissions.isEmpty) else { return }
+        persist()
+        display()
+        scheduleSave()
     }
 
     func choose(useLocal: Bool) {
@@ -141,6 +160,6 @@ import Observation
             if !editor.value.text.isEmpty { state.edit(editor.value.text) }
             persist()
             scheduleSave()
+            adoptWaiting()
         }
     }
-}
