@@ -20,7 +20,7 @@ import type {
   ConversationRole,
   ConversationSteeringMessage,
 } from './conversation-store.js';
-import { InvalidConversationAttachmentsError } from './conversation-store.js';
+import { ConversationDraftAlreadySentError, InvalidConversationAttachmentsError } from './conversation-store.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
 import {
   ChatAgentError,
@@ -242,15 +242,18 @@ function startedByCaller(turn: ActiveChatTurn, caller: { ownerSession: { id: str
   return caller.ownerSession ? { own: turn.ownerSessionId === caller.ownerSession.id } : undefined;
 }
 
-// A refused steer says which of three different reasons applied; none of them is replayable as a new turn.
+// A refused steer says which of three different reasons applied; none of them is replayable as a new turn. A refused draft says
+// the draft was already accepted, which is the one refusal that also tells the sender its text is stored.
 const steerConflictResponse = {
   type: 'object',
   properties: {
     error: { type: 'string' },
-    code: { type: 'string', enum: ['no_active_turn', 'turn_finishing', 'turn_mismatch'] },
+    code: { type: 'string', enum: ['no_active_turn', 'turn_finishing', 'turn_mismatch', 'draft_already_sent'] },
     sessionId: idSchema,
     turnId: idSchema,
+    messageId: idSchema,
     draftRevision: draftRevisionSchema,
+    sentRevision: draftRevisionSchema,
     own: { type: 'boolean' },
   },
   required: ['error'],
@@ -395,6 +398,16 @@ return {
     });
     const activeTurns = new Map<string, ActiveChatTurn>();
     const recoverableTurns = new Map<string, RecoverableChat>();
+    // The turn is named only when the accepted message started one that can still be attached to; a steered message did not.
+    const draftAlreadySent = (error: ConversationDraftAlreadySentError) => ({
+      error: error.message,
+      code: 'draft_already_sent' as const,
+      draftRevision: error.draftRevision,
+      sentRevision: error.sentRevision,
+      ...(error.messageId === undefined ? {} : { messageId: error.messageId }),
+      ...(error.sessionId === undefined ? {} : { sessionId: error.sessionId }),
+      ...(error.messageId !== undefined && recoverableTurns.has(error.messageId) ? { turnId: error.messageId } : {}),
+    });
     const ownerStopped = new DOMException('Chat reply was stopped', 'AbortError');
     app.addHook('onClose', async () => {
       for (const turn of recoverableTurns.values()) turn.controller.abort();
@@ -784,6 +797,9 @@ return {
         activeTurns.delete(sessionId);
         if (error instanceof InvalidConversationAttachmentsError) {
           return reply.code(400).send({ error: error.message });
+        }
+        if (error instanceof ConversationDraftAlreadySentError) {
+          return reply.code(409).send(draftAlreadySent(error));
         }
         throw error;
       }
@@ -1445,7 +1461,13 @@ return {
         return saved;
       });
       activeTurn.steeringWrites = write.then(() => {}, () => {});
-      const message = await write;
+      let message;
+      try {
+        message = await write;
+      } catch (error) {
+        if (error instanceof ConversationDraftAlreadySentError) return reply.code(409).send(draftAlreadySent(error));
+        throw error;
+      }
       if (!message) return reply.code(404).send({ error: 'Active chat session not found' });
       return reply.code(202).send(message);
     });

@@ -142,7 +142,10 @@ export interface ConversationStore {
     nativeResult?: NativeResult,
   ): Promise<boolean>;
   addMessage(input: {
-    /** Only an explicit send from the shared composer may consume its last observed revision. */
+    /**
+     * Only an explicit send from the shared composer may consume its last observed revision. The same transaction records the
+     * revision as sent, and refuses with `ConversationDraftAlreadySentError` when it, or a later one, already was.
+     */
     readonly draft?: { readonly owner: string; readonly revision: number };
     /** Cancels an uncommitted plain-text write; already committed messages remain history. */
     readonly signal?: AbortSignal;
@@ -258,5 +261,25 @@ export class InvalidConversationAttachmentsError extends Error {
   constructor() {
     super('One or more attachments are unavailable.');
     this.name = 'InvalidConversationAttachmentsError';
+  }
+}
+
+/**
+ * `addMessage` stored nothing: a message was already accepted for this draft revision or a later one. `messageId` and
+ * `sessionId` are set only when it was exactly this revision, so the sender can tell its own accepted copy from a newer send.
+ */
+export class ConversationDraftAlreadySentError extends Error {
+  readonly draftRevision: number;
+  readonly sentRevision: number;
+  readonly messageId: string | undefined;
+  readonly sessionId: string | undefined;
+
+  constructor(draftRevision: number, sentRevision: number, accepted?: { messageId: string; sessionId?: string }) {
+    super('This draft was already sent. Nothing new was sent.');
+    this.name = 'ConversationDraftAlreadySentError';
+    this.draftRevision = draftRevision;
+    this.sentRevision = sentRevision;
+    this.messageId = accepted?.messageId;
+    this.sessionId = accepted?.sessionId;
   }
 }

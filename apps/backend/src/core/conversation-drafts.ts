@@ -2,6 +2,51 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 export const draftRevisionSchema = { type: 'integer', minimum: 0, maximum: 2_147_483_646 } as const;
 
+/** One owner's shared Chat draft as stored. The sent pair names the newest revision a message was accepted for. */
+export interface StoredDraft {
+  readonly text: string;
+  readonly revision: number;
+  readonly sentRevision: number | null;
+  readonly sentMessageId: string | null;
+}
+
+export const noStoredDraft: StoredDraft = { text: '', revision: 0, sentRevision: null, sentMessageId: null };
+
+export type DraftSend =
+  /** Already accepted for this revision or a later one. `messageId` is set only for exactly this revision. */
+  | { readonly refused: { readonly sentRevision: number; readonly messageId?: string } }
+  /** `null`: nothing to write. */
+  | { readonly next: StoredDraft | null };
+
+/**
+ * What a message sent from draft `revision` does to the stored draft, decided under the row lock so both Chat routes and every
+ * device agree. A revision is never reused, so it names one version of the draft and no text is compared. A revision at or
+ * before the newest sent one is refused: the revision is older than something already accepted, and the newer draft is kept.
+ * Revision 0 names no saved draft, so it is neither refused nor recorded, and a repeat with a new revision always passes.
+ * The matching revision clears the draft with a new revision; an older one is recorded and leaves the newer edits alone.
+ */
+export function sendDraft(current: StoredDraft, revision: number, messageId: string): DraftSend {
+  if (revision > 0 && current.sentRevision !== null && revision <= current.sentRevision) {
+    return {
+      refused: {
+        sentRevision: current.sentRevision,
+        ...(revision === current.sentRevision && current.sentMessageId !== null ? { messageId: current.sentMessageId } : {}),
+      },
+    };
+  }
+  const consumes = revision === current.revision;
+  const records = revision > 0 && revision <= current.revision;
+  if (!consumes && !records) return { next: null };
+  return {
+    next: {
+      text: consumes ? '' : current.text,
+      revision: consumes ? current.revision + 1 : current.revision,
+      sentRevision: records ? revision : current.sentRevision,
+      sentMessageId: records ? messageId : current.sentMessageId,
+    },
+  };
+}
+
 // Fastify normally coerces a JSON null to 0 or an empty string. Both are meaningful draft values.
 export function rejectCoercedDraftRevision(request: FastifyRequest, reply: FastifyReply) {
   const body = request.body;

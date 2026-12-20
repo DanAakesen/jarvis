@@ -6,6 +6,8 @@ import { createConversationModule } from '../core/conversation.js';
 import type { ConversationAgent } from '../core/chat-agent.js';
 import { failureCopy } from '@jarvis/contracts';
 import type { ConversationMessage, ConversationStore } from '../core/conversation-store.js';
+import { ConversationDraftAlreadySentError } from '../core/conversation-store.js';
+import { noStoredDraft, sendDraft } from '../core/conversation-drafts.js';
 import { PiGatewayError } from './errors.js';
 import { createPiGateway, createUnconfiguredPiAgent } from './gateway.js';
 import { azureToolPrefix, createRemoteMcpBridge } from './remote-mcp.js';
@@ -24,18 +26,39 @@ function setup(options: {
   pi?: PiModuleOptions;
   runtimeTest?: string;
   notifyReply?: NonNullable<Parameters<typeof buildApp>[2]>['notifyReply'];
+  // Models the shared draft row with the real acceptance rule: one owner, saved under a lock like the transaction that stores the message.
+  drafts?: boolean;
 } = {}) {
   const messages: ConversationMessage[] = [];
+  const draft = { current: noStoredDraft, lock: Promise.resolve() };
   const piAgent = options.pi?.gateway ?? options.piAgent;
   const store = {
     getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null, ...(options.runtimeTest ? { runtimeTest: options.runtimeTest } : {}) }),
     addMessage: async (input: Parameters<ConversationStore['addMessage']>[0]) => {
       const { sessionId, role, text, model, replyToTurnId } = input;
-      await options.beforeSave?.(text);
-      const message = { id: String(messages.length + 1), sessionId, role, text, model, at: new Date(),
-        ...(replyToTurnId === undefined ? {} : { replyToTurnId }) };
-      messages.push(message);
-      return message;
+      const save = async () => {
+        await options.beforeSave?.(text);
+        const message = { id: String(messages.length + 1), sessionId, role, text, model, at: new Date(),
+          ...(replyToTurnId === undefined ? {} : { replyToTurnId }) };
+        if (options.drafts && input.draft) {
+          const decision = sendDraft(draft.current, input.draft.revision, message.id);
+          if ('refused' in decision) {
+            const { sentRevision, messageId } = decision.refused;
+            const sentSession = messages.find(saved => saved.id === messageId)?.sessionId;
+            throw new ConversationDraftAlreadySentError(input.draft.revision, sentRevision,
+              messageId === undefined ? undefined : { messageId, ...(sentSession === undefined ? {} : { sessionId: sentSession }) });
+          }
+          if (decision.next) draft.current = decision.next;
+        }
+        messages.push(message);
+        return message;
+      };
+      if (!options.drafts || !input.draft) return save();
+      const turnToLock = draft.lock;
+      const released = Promise.withResolvers<void>();
+      draft.lock = released.promise;
+      await turnToLock;
+      try { return await save(); } finally { released.resolve(); }
     },
     getDanMessagesAfter: async ({ sessionId, after }: { sessionId: string; after: string }) =>
       messages.filter(message => message.sessionId === sessionId && message.role === 'dan' && BigInt(message.id) > BigInt(after)),
@@ -69,7 +92,12 @@ function setup(options: {
     }));
     return { status: response.statusCode, events };
   };
-  return { app, turn, messages };
+  // Like the draft PUT: every save is a new revision and the sent record stays.
+  const saveDraft = (text: string) => {
+    draft.current = { ...draft.current, text, revision: draft.current.revision + 1 };
+    return draft.current.revision;
+  };
+  return { app, turn, messages, saveDraft, draft: () => draft.current };
 }
 
 it('answers the iPhone Azure question through PI MCP in a reused owner conversation when its context changes', async () => {
@@ -378,6 +406,148 @@ describe('PI is the default engine on the chat turn', () => {
     expect(bodies.join('')).not.toMatch(/windows-session|iphone-session|x-test-session/u);
     finish.resolve();
     await running;
+  });
+
+  describe('shared draft acceptance', () => {
+    // One saved draft revision names one version of what Dan wrote, and the first message accepted for it is the only one.
+    const gate = () => {
+      const entered = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<void>();
+      let calls = 0;
+      // Only the first activation waits, so a follow-up or another session's turn answers at once.
+      const agent: ConversationAgent = {
+        stream: async function* () {
+          calls += 1;
+          if (calls === 1) { entered.resolve(); await finish.promise; }
+          yield 'Answer.';
+        },
+      };
+      return { entered: entered.promise, finish: () => finish.resolve(), agent };
+    };
+    const headers = { authorization: 'Bearer a.b.c', 'content-type': 'application/json' };
+    const post = (app: ReturnType<typeof setup>['app'], payload: Record<string, unknown>, session = '7') => app.inject({
+      method: 'POST', url: `/conversation/sessions/${session}/turns`, payload, headers,
+    });
+    const steer = (app: ReturnType<typeof setup>['app'], payload: Record<string, unknown>, target = '1', session = '7') => app.inject({
+      method: 'POST', url: `/conversation/sessions/${session}/steer`, payload, headers: { ...headers, 'x-jarvis-turn-id': target },
+    });
+    const sent = (messages: ConversationMessage[]) => messages.filter(message => message.role === 'dan').map(message => message.text);
+
+    it('refuses the phone retry that was queued behind a busy turn once Windows steered the same draft', async () => {
+      const running = gate();
+      const { app, turn, messages, saveDraft, draft } = setup({ piAgent: running.agent, drafts: true });
+      const first = turn({ text: 'First request' });
+      await running.entered;
+      const revision = saveDraft('Independent request');
+      const busy = await post(app, { text: 'Independent request', draftRevision: revision });
+      expect([busy.statusCode, busy.json().code]).toEqual([409, 'chat_turn_active']);
+      expect(draft()).toMatchObject({ text: 'Independent request', revision: 1, sentRevision: null });
+      const windows = await steer(app, { text: 'Independent request', draftRevision: revision });
+      expect(windows.statusCode).toBe(202);
+      expect(draft()).toEqual({ text: '', revision: 2, sentRevision: 1, sentMessageId: '2' });
+      running.finish();
+      await first;
+      const retry = await post(app, { text: 'Independent request', draftRevision: revision });
+      expect(retry.statusCode).toBe(409);
+      expect(retry.json()).toEqual({
+        error: 'This draft was already sent. Nothing new was sent.', code: 'draft_already_sent',
+        draftRevision: 1, sentRevision: 1, messageId: '2', sessionId: '7',
+      });
+      expect(sent(messages)).toEqual(['First request', 'Independent request']);
+      // The refusal left nothing running: the next draft is its own turn.
+      expect((await post(app, { text: 'Next request', draftRevision: saveDraft('Next request') })).statusCode).toBe(200);
+    });
+
+    it('refuses a stale Send from a device that missed the other device finishing the same draft', async () => {
+      const { app, messages, saveDraft } = setup({ piAgent: { stream: async function* () { yield 'Answer.'; } }, drafts: true });
+      const revision = saveDraft('Hello from the phone');
+      expect((await post(app, { text: 'Hello from the phone', draftRevision: revision })).statusCode).toBe(200);
+      const stale = await post(app, { text: 'Hello from the phone', draftRevision: revision });
+      expect([stale.statusCode, stale.json()]).toEqual([409, expect.objectContaining({
+        code: 'draft_already_sent', messageId: '1', sessionId: '7', turnId: '1', sentRevision: 1, draftRevision: 1,
+      })]);
+      expect(sent(messages)).toEqual(['Hello from the phone']);
+      // Steering takes the same path: a stale steer of a sent draft is refused too.
+      const running = gate();
+      const second = setup({ piAgent: running.agent, drafts: true });
+      const turn = second.turn({ text: 'First request' });
+      await running.entered;
+      const draftRevision = second.saveDraft('One more thing');
+      expect((await steer(second.app, { text: 'One more thing', draftRevision })).statusCode).toBe(202);
+      const again = await steer(second.app, { text: 'One more thing', draftRevision });
+      expect([again.statusCode, again.json().code, again.json().messageId, again.json().sessionId]).toEqual([409, 'draft_already_sent', '2', '7']);
+      expect(again.json()).not.toHaveProperty('turnId');
+      running.finish();
+      await turn;
+      expect(sent(second.messages)).toEqual(['First request', 'One more thing']);
+    });
+
+    it('accepts exactly one of two simultaneous sends of the same draft across routes and sessions', async () => {
+      const running = gate();
+      const writing = Promise.withResolvers<void>();
+      const { app, turn, messages, saveDraft, draft } = setup({
+        piAgent: running.agent, drafts: true,
+        beforeSave: async text => { if (text === 'Same draft') await writing.promise; },
+      });
+      const first = turn({ text: 'First request' });
+      await running.entered;
+      const revision = saveDraft('Same draft');
+      const race = Promise.all([
+        steer(app, { text: 'Same draft', draftRevision: revision }),
+        post(app, { text: 'Same draft', draftRevision: revision }, '8'),
+        steer(app, { text: 'Same draft', draftRevision: revision }),
+      ]);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      writing.resolve();
+      const results = await race;
+      const accepted = results.filter(result => result.statusCode !== 409);
+      expect(accepted).toHaveLength(1);
+      expect(results.filter(result => result.statusCode === 409).map(result => result.json().code)).toEqual(['draft_already_sent', 'draft_already_sent']);
+      expect(sent(messages).filter(text => text === 'Same draft')).toHaveLength(1);
+      expect(draft()).toMatchObject({ text: '', revision: 2, sentRevision: 1 });
+      running.finish();
+      await first;
+      // Neither the refused steers nor the refused turn left a session marked busy.
+      expect((await post(app, { text: 'Later', draftRevision: saveDraft('Later') }, '8')).statusCode).toBe(200);
+    });
+
+    it('answers a retry after a lost response with the message that was already accepted', async () => {
+      const { app, messages, saveDraft } = setup({ piAgent: { stream: async function* () { yield 'Answer.'; } }, drafts: true });
+      const revision = saveDraft('Book the table');
+      // The client never reads this response.
+      await post(app, { text: 'Book the table', draftRevision: revision });
+      const retry = await post(app, { text: 'Book the table', draftRevision: revision });
+      expect(retry.json()).toMatchObject({ code: 'draft_already_sent', messageId: '1', sessionId: '7', turnId: '1' });
+      expect(sent(messages)).toEqual(['Book the table']);
+    });
+
+    it('keeps distinct edits and intentional repeats, and does not clear a newer edit when an older revision is sent', async () => {
+      const { app, messages, saveDraft, draft } = setup({ piAgent: { stream: async function* () { yield 'Answer.'; } }, drafts: true });
+      const first = saveDraft('Yes');
+      expect((await post(app, { text: 'Yes', draftRevision: first })).statusCode).toBe(200);
+      // Typing the same words again is a new saved revision, so it is a new request.
+      expect((await post(app, { text: 'Yes', draftRevision: saveDraft('Yes') })).statusCode).toBe(200);
+      // Another device edited after this revision was saved: the older text is accepted, the newer edit stays.
+      const older = saveDraft('Older text');
+      saveDraft('Newer edit in progress');
+      expect((await post(app, { text: 'Older text', draftRevision: older })).statusCode).toBe(200);
+      expect(draft()).toMatchObject({ text: 'Newer edit in progress', revision: older + 1, sentRevision: older });
+      expect((await post(app, { text: 'Newer edit in progress', draftRevision: older + 1 })).statusCode).toBe(200);
+      expect(sent(messages)).toEqual(['Yes', 'Yes', 'Older text', 'Newer edit in progress']);
+      // A version older than the newest sent one is refused, with the client's own draft untouched.
+      const stale = await post(app, { text: 'Older text', draftRevision: older - 1 });
+      expect(stale.json()).toMatchObject({ code: 'draft_already_sent', sentRevision: older + 1 });
+      expect(stale.json()).not.toHaveProperty('messageId');
+    });
+
+    it('treats a send without a saved draft as it always did', async () => {
+      const { app, messages } = setup({ piAgent: { stream: async function* () { yield 'Answer.'; } }, drafts: true });
+      expect((await post(app, { text: 'No draft' })).statusCode).toBe(200);
+      expect((await post(app, { text: 'No draft' })).statusCode).toBe(200);
+      expect((await post(app, { text: 'Revision zero', draftRevision: 0 })).statusCode).toBe(200);
+      expect((await post(app, { text: 'Revision zero', draftRevision: 0 })).statusCode).toBe(200);
+      expect(sent(messages)).toEqual(['No draft', 'No draft', 'Revision zero', 'Revision zero']);
+    });
   });
 
   it.each(['completes', 'fails'])('waits for an admitted follow-up write when the original activation %s', async outcome => {
