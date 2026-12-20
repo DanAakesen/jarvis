@@ -547,45 +547,26 @@ export function extractCompletedResponseFunctionCalls(
 }
 
 /**
- * Extracts completed function calls from GA Realtime events. Never acts on
- * `response.function_call_arguments.delta`; for `response.done`, requires
- * `response.status === 'completed'` (or omitted status in synthetic fixtures).
+ * Test-only event-level reader. The relay never uses it: it acts on a completed `response.done` through
+ * `extractCompletedResponseFunctionCalls` alone, and ignores `response.function_call_arguments.done`, `response.output_item.done`
+ * and `conversation.item.done`. This reader also accepts those item-level events and a `response.done` with an omitted status,
+ * and returns only calls with usable arguments, so a malformed call is dropped here where the production parser keeps it for
+ * a correlated refusal. Every item goes through `completedFunctionCallEntry`, so there is one reading of a function_call item.
  */
 export function extractCompletedFunctionCalls(event: Record<string, unknown>): CompletedRealtimeFunctionCall[] {
   const type = event.type;
   if (type === 'response.function_call_arguments.done') {
-    const callId = typeof event.call_id === 'string' && CALL_ID_PATTERN.test(event.call_id) ? event.call_id : undefined;
-    const name = typeof event.name === 'string' ? event.name : undefined;
-    const parsed = parseFunctionRequestArgument(event.arguments);
-    if (!callId || !name || !parsed) return [];
-    return [{
-      callId,
-      name,
-      ...(typeof event.item_id === 'string' ? { itemId: event.item_id } : {}),
-      ...(typeof event.response_id === 'string' ? { responseId: event.response_id } : {}),
-      requestText: parsed.requestText,
-      rawArguments: parsed.raw,
-    }];
+    return usableCall(completedFunctionCallEntry({
+      type: 'function_call',
+      call_id: event.call_id,
+      name: event.name,
+      arguments: event.arguments,
+      id: event.item_id,
+    }, typeof event.response_id === 'string' ? event.response_id : undefined));
   }
 
   if (type === 'conversation.item.done' || type === 'response.output_item.done') {
-    const item = event.item;
-    if (typeof item !== 'object' || item === null || Array.isArray(item)) return [];
-    const itemObj = item as Record<string, unknown>;
-    if (itemObj.type !== 'function_call') return [];
-    if (itemObj.status !== undefined && itemObj.status !== 'completed') return [];
-    const callId = typeof itemObj.call_id === 'string' && CALL_ID_PATTERN.test(itemObj.call_id) ? itemObj.call_id : undefined;
-    const name = typeof itemObj.name === 'string' ? itemObj.name : undefined;
-    const parsed = parseFunctionRequestArgument(itemObj.arguments);
-    if (!callId || !name || !parsed) return [];
-    return [{
-      callId,
-      name,
-      ...(typeof itemObj.id === 'string' ? { itemId: itemObj.id } : {}),
-      ...(typeof event.response_id === 'string' ? { responseId: event.response_id } : {}),
-      requestText: parsed.requestText,
-      rawArguments: parsed.raw,
-    }];
+    return usableCall(completedFunctionCallEntry(event.item, typeof event.response_id === 'string' ? event.response_id : undefined));
   }
 
   if (type === 'response.done') {
@@ -599,28 +580,27 @@ export function extractCompletedFunctionCalls(event: Record<string, unknown>): C
     const results: CompletedRealtimeFunctionCall[] = [];
     const seen = new Set<string>();
     for (const entry of output) {
-      if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue;
-      const itemObj = entry as Record<string, unknown>;
-      if (itemObj.type !== 'function_call') continue;
-      if (itemObj.status !== undefined && itemObj.status !== 'completed') continue;
-      const callId = typeof itemObj.call_id === 'string' && CALL_ID_PATTERN.test(itemObj.call_id) ? itemObj.call_id : undefined;
-      const name = typeof itemObj.name === 'string' ? itemObj.name : undefined;
-      const parsed = parseFunctionRequestArgument(itemObj.arguments);
-      if (!callId || !name || !parsed || seen.has(callId)) continue;
-      seen.add(callId);
-      results.push({
-        callId,
-        name,
-        ...(typeof itemObj.id === 'string' ? { itemId: itemObj.id } : {}),
-        ...(responseId ? { responseId } : {}),
-        requestText: parsed.requestText,
-        rawArguments: parsed.raw,
-      });
+      const call = usableCall(completedFunctionCallEntry(entry, responseId))[0];
+      if (!call || seen.has(call.callId)) continue;
+      seen.add(call.callId);
+      results.push(call);
     }
     return results;
   }
 
   return [];
+}
+
+function usableCall(entry: CompletedResponseFunctionCallEntry | undefined): CompletedRealtimeFunctionCall[] {
+  if (!entry?.valid || entry.requestText === undefined || entry.rawArguments === undefined) return [];
+  return [{
+    callId: entry.callId,
+    name: entry.name,
+    ...(entry.itemId ? { itemId: entry.itemId } : {}),
+    ...(entry.responseId ? { responseId: entry.responseId } : {}),
+    requestText: entry.requestText,
+    rawArguments: entry.rawArguments,
+  }];
 }
 
 export interface RealtimeVoiceSettings {

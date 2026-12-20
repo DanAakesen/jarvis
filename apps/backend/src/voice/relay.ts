@@ -29,7 +29,7 @@ import {
 import { isVoiceSettingsScope, uiNavigationCancelReasons, type UiNavigationCancelReason } from '@jarvis/contracts';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import type { OwnerGreetingContinuity, SpokenGreetingBrief } from '../pi/greeting-continuity.js';
-import { isVoiceServerToolName, refuseVoiceToolCall } from './tool-contract.js';
+import { isVoiceServerToolName, refuseVoiceToolCall, voiceToolIdentity, voiceToolIdentityMatches } from './tool-contract.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
 import {
   buildRealtimeSessionMutableUpdate,
@@ -2110,7 +2110,9 @@ function registerVoiceRoute(
       const allUiNavSlots = batch.slots.filter(slot => slot.entry.name === VOICE_TOOL_NAVIGATE_JARVIS_UI);
       const allPiSlots = batch.slots.filter(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS);
 
-      // Enforce one execution owner and at most one tool call per utterance across Windows control, Jarvis UI navigation, and PI.
+      // One tool call per response batch, never mixed with another tool kind or a second call of its own kind. The executor adds
+      // the per-utterance rules: one tool kind owns an utterance, and PI and Windows control run at most once per utterance
+      // (navigation may repeat).
       const mixedOrMultipleControl = windowsSlots.length > 1 ||
         uiNavSlots.length > 1 ||
         piSlots.length > 1 ||
@@ -2181,11 +2183,12 @@ function registerVoiceRoute(
         const message = await persistOwnerGroup(ownerGroup, 'tool_call');
         if (!toolBatchIsCurrent(batch, signal)) return;
 
+        // The identity this slot was issued under. A Realtime call carries its call id and response id and no outer delegation id.
+        const issuedIdentity = voiceToolIdentity({ callId: call.callId, responseId: call.responseId ?? batch.responseId });
         const settlement = await toolExecutor.execute({
           request: {
             tool: call.name,
-            callId: call.callId,
-            responseId: call.responseId ?? batch.responseId,
+            ...issuedIdentity,
             turnId: ownerGroup.id,
             text: actualSpeech,
             messageId: message.id,
@@ -2227,6 +2230,9 @@ function registerVoiceRoute(
           } : {}),
         });
         if (settlement.status === 'abandoned') return;
+        // A result for any other call, response or delegation is never handed to this slot: it fails like any tool error and
+        // each unanswered slot gets the generic failure under its own call id.
+        if (!voiceToolIdentityMatches(settlement.identity, issuedIdentity)) throw new Error('voice_tool_identity_mismatch');
         sendFunctionCallOutputOnce(slot, settlement.output);
         // A visual on Dan's screen was the whole answer: the result is handed over but Realtime is not asked to speak.
         if (settlement.visualAnswer && batch.slots.length === 1) silentVisualAnswer = true;

@@ -61,6 +61,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
   const piStartedTurns = new Set<string>();
   // Same for Windows control: one spoken utterance reaches the Windows app at most once, keyed by the stable utterance.
   const windowsStartedTurns = new Map<string, { state: 'in_flight' | 'settled'; uncertain: boolean; status?: string }>();
+  // UI navigation keeps no such ledger: repeating it within its own utterance is allowed, and only a competing tool kind is refused.
 
   const navigateUi = async (run: VoiceToolRun): Promise<Outcome> => {
     const { request, signal } = run;
@@ -326,6 +327,8 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
   return {
     async execute(run) {
       const { request } = run;
+      // A request whose identity is already gone starts nothing and claims nothing, so the same utterance is still free to run.
+      if (!run.isCurrent()) return abandoned;
       // The verified owner words are what a tool acts on. A request without them, or for a tool Jarvis does not offer, is
       // answered under its own identity and never run, so a model's call is not left waiting and nothing is dispatched.
       if (!request.text.trim() || !request.messageId || !request.turnId) {

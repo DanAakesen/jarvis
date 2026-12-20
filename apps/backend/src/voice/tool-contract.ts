@@ -5,14 +5,16 @@ import type { WindowsTurnOrigin } from '../core/windows-origin.js';
 /*
  * The Voice execution boundary. A Voice model (Realtime today, any other family later) asks Jarvis to act by naming one of the
  * tools below; its adapter verifies Dan's own words, builds a VoiceToolRequest and hands it to a VoiceToolExecutor
- * (tool-execution.ts). Everything after that (once-per-utterance ownership, the Windows fast path, PI with its
- * iPhone/Windows/CarPlay routing, UI navigation, draft-save settlement) is the same for every family. What comes back is the
- * result to hand to the model, or "abandoned": the identity the request was issued under (interruption, supersession, session
- * end) is gone, so nothing may be handed off. A call that cannot run, whether its arguments are malformed or the tool is not
- * offered, is answered with a refusal under its own identity (`refuseVoiceToolCall`) and never dispatched. The identity is the
- * provider's call id plus the response id and the outer delegation id when it supplies them; each result carries it back. Wire
- * formats, audio, response scheduling and the provider's own call framing stay
- * in the adapter. This file holds no runtime dependencies (only two pure helpers) so any adapter can import it.
+ * (tool-execution.ts). Everything after that (one tool kind per utterance, PI and Windows control running at most once per
+ * utterance, the Windows fast path, PI with its iPhone/Windows/CarPlay routing, UI navigation, draft-save settlement) is the same
+ * for every family. What comes back is the result to hand to the model, or "abandoned": the identity the request was issued under
+ * (interruption, supersession, session end) is gone, so nothing may be handed off. A call that cannot run, whether its arguments
+ * are malformed or the tool is not offered, is answered with a refusal under its own identity (`refuseVoiceToolCall`) and never
+ * dispatched. The identity is the provider's call id plus the response id and the outer delegation id when it supplies them; each
+ * result carries it back, and the adapter checks it against the call it is about to answer (`voiceToolIdentityMatches`). The
+ * boundary only withholds a stale result; stopping work that is still running (PI, Windows control) is the adapter's, through the
+ * handles it already owns. Wire formats, audio, response scheduling and the provider's own call framing stay in the adapter. This
+ * file holds no runtime dependencies (only pure helpers) so any adapter can import it.
  */
 
 export const VOICE_TOOL_ASK_JARVIS = 'ask_jarvis';
@@ -41,7 +43,11 @@ export interface VoiceToolIdentity {
 /** One tool call from a Voice model after the adapter verified the owner's own words. Nothing here names a provider or transport. */
 export interface VoiceToolRequest extends VoiceToolIdentity {
   readonly tool: VoiceServerToolName;
-  /** The spoken utterance. Once-per-turn ownership (PI, Windows, UI navigation) is keyed by it, so a resumed call never runs twice. */
+  /**
+   * The spoken utterance. One tool kind may act on it (a second kind is refused), and `ask_jarvis` and `control_windows` run at
+   * most once per utterance, so a resumed response with a new call id never repeats them. `navigate_jarvis_ui` may legitimately
+   * repeat within its own utterance.
+   */
   readonly turnId: string;
   /** Dan's own final words, never the model's paraphrase and never partial text. */
   readonly text: string;
@@ -58,9 +64,12 @@ export interface VoiceToolRequest extends VoiceToolIdentity {
 /** A request with the adapter's liveness view of it. */
 export interface VoiceToolRun {
   readonly request: VoiceToolRequest;
-  /** Cancels this request's own work when the adapter supersedes it. */
+  /**
+   * Aborted by the adapter when this request is superseded. It reaches the tools that take a signal (UI navigation, the Windows
+   * fast path, screen capture). A PI turn does not take it: the adapter stops that through `piTurns.cancel()`.
+   */
   readonly signal: AbortSignal;
-  /** False once the identity the request was issued under is gone; a result must then not be handed off. */
+  /** False once the identity the request was issued under is gone; nothing may then be handed off, and nothing new is started. */
   isCurrent(): boolean;
   /** Called exactly where an effect may first exist, so an interruption after it is reported as uncertain, never as "not started". */
   dispatched(): void;
@@ -114,4 +123,11 @@ export function voiceToolIdentity(source: VoiceToolIdentity): VoiceToolIdentity 
     ...(source.responseId ? { responseId: source.responseId } : {}),
     ...(source.delegationId ? { delegationId: source.delegationId } : {}),
   };
+}
+
+/** Whether a result names exactly the call, response and delegation the adapter issued the request under. */
+export function voiceToolIdentityMatches(result: VoiceToolIdentity, issued: VoiceToolIdentity): boolean {
+  const a = voiceToolIdentity(result);
+  const b = voiceToolIdentity(issued);
+  return a.callId === b.callId && a.responseId === b.responseId && a.delegationId === b.delegationId;
 }

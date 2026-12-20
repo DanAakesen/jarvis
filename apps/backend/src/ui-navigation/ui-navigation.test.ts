@@ -1036,6 +1036,8 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
 
       // Reverse direction: navigate_jarvis_ui claims turn-nav -> control_windows is refused.
       expect(app.uiNavigation.claimTurnExecution(OWNER_ID, 'turn-nav', 'navigate_jarvis_ui')).toEqual({ allowed: true });
+      // The same tool kind may act on its own utterance again (a repeated navigation is not refused).
+      expect(app.uiNavigation.claimTurnExecution(OWNER_ID, 'turn-nav', 'navigate_jarvis_ui')).toEqual({ allowed: true });
       expect(app.uiNavigation.claimTurnExecution(OWNER_ID, 'turn-nav', 'control_windows')).toEqual({
         allowed: false,
         existingOwner: 'navigate_jarvis_ui',

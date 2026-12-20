@@ -215,6 +215,35 @@ describe('Voice tool execution boundary', () => {
     expect(fx.events).not.toContain('dispatched');
   });
 
+  it('claims nothing for a request already stale at entry, so the utterance stays free for the live request', async () => {
+    const fx = fixture({ voiceScope: 'windows' });
+    vi.mocked(startWindowsVoiceFastPath).mockResolvedValue({ terminalStatus: 'unverified' } as never);
+    const executor = createVoiceToolExecutor(fx.host);
+    const stale = run(fx, request({ tool: VOICE_TOOL_CONTROL_WINDOWS, windowsOrigin }));
+    stale.supersede();
+
+    expect(await executor.execute(stale.run)).toEqual({ status: 'abandoned' });
+    expect(startWindowsVoiceFastPath).not.toHaveBeenCalled();
+
+    // The stale request took no claim on the turn for Windows control, so PI may still act on the same utterance.
+    expect(await executor.execute(run(fx, request({ callId: 'call-2', windowsOrigin })).run))
+      .toMatchObject({ status: 'output', output: { ok: true, answer: 'Done.' } });
+    expect(fx.piRuns).toHaveLength(1);
+  });
+
+  it('lets UI navigation repeat within its own utterance, where PI and Windows control run once', async () => {
+    const fx = fixture({ uiSession: true });
+    vi.mocked(executeUiNavigationToolRequest).mockResolvedValue({ ok: true, outcome: 'navigated' } as never);
+    const executor = createVoiceToolExecutor(fx.host);
+    const navigate = (callId: string) =>
+      executor.execute(run(fx, request({ tool: VOICE_TOOL_NAVIGATE_JARVIS_UI, callId })).run);
+
+    expect(await navigate('call-1')).toMatchObject({ status: 'output', output: { ok: true, outcome: 'navigated' } });
+    expect(await navigate('call-2')).toMatchObject({ status: 'output', output: { ok: true, outcome: 'navigated' } });
+    expect(executeUiNavigationToolRequest).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(executeUiNavigationToolRequest).mock.calls.map(([call]) => call.turnId)).toEqual(['turn-1', 'turn-1']);
+  });
+
   it('abandons when the adapter ends the turn at its briefing step, before any effect', async () => {
     const fx = fixture();
     const executor = createVoiceToolExecutor(fx.host);
