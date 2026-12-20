@@ -1,4 +1,4 @@
-import { briefingTurn, type BriefingTurn } from '../home/briefing.js';
+import { briefingTurn } from '../home/briefing.js';
 import { homeBriefingRefSchema, type HomeBriefingRef, mailSelectionSchema, voiceInputTextMaxChars } from '@jarvis/contracts';
 import type { MailSnapshot } from '../google/mail-selection.js';
 import { WindowsVoiceVision } from './windows-vision.js';
@@ -29,12 +29,8 @@ import {
 import { isVoiceSettingsScope, uiNavigationCancelReasons, type UiNavigationCancelReason } from '@jarvis/contracts';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import type { OwnerGreetingContinuity, SpokenGreetingBrief } from '../pi/greeting-continuity.js';
-import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
-import {
-  rememberFastPathAnswer,
-  startWindowsVoiceFastPath,
-  takeFastPathAnswer,
-} from '../core/reflex.js';
+import { isVoiceServerToolName } from './tool-contract.js';
+import { createVoiceToolExecutor } from './tool-execution.js';
 import {
   buildRealtimeSessionMutableUpdate,
   buildRealtimeSessionUpdate,
@@ -539,10 +535,6 @@ function registerVoiceRoute(
     const toolTasks = new Set<Promise<void>>();
     const seenProviderEventIds = new Set<string>();
     const handledToolCalls = new Set<string>();
-    // One spoken utterance runs PI at most once, even when a resumed response brings a new call ID.
-    const piStartedGroupIds = new Set<string>();
-    // Same for Windows control: one spoken utterance reaches the Windows app at most once, keyed by the stable utterance group.
-    const windowsStartedGroups = new Map<string, { state: 'in_flight' | 'settled'; uncertain: boolean; status?: string }>();
     const settledToolCallIds = new Set<string>();
     let persistedOutputGroups = 0;
     let persistenceFailed = false;
@@ -2079,11 +2071,36 @@ function registerVoiceRoute(
       });
     };
 
+    // The identity a tool batch was issued under: still the live connection, not aborted, and no interruption since.
+    const toolBatchIsCurrent = (batch: ActiveToolBatch, signal: AbortSignal): boolean =>
+      !signal.aborted && !controller.signal.aborted && termination.isActive && batch.epoch === bargeInEpoch;
+
+    const toolExecutor = createVoiceToolExecutor({
+      app,
+      request,
+      log,
+      clock,
+      language,
+      sessionSignal: controller.signal,
+      ownerId: ownerObjectId,
+      ownerSessionId,
+      uiNavSessionId,
+      voiceScope,
+      piTurns,
+      windowsControlTiming,
+      iphoneVision,
+      captureWindowsScreen: (captureSignal, question) => windowsVision.capture(sendClient, captureSignal, question),
+      getActiveUiNavSession,
+      emitToolState,
+      refreshProactiveContext,
+      formatVoiceConversationContext,
+    });
+
     const runCompletedToolBatch = async (
       batch: ActiveToolBatch,
       signal: AbortSignal,
     ): Promise<void> => {
-      if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) return;
+      if (!toolBatchIsCurrent(batch, signal)) return;
       const primaryCallId = batch.slots[0]!.entry.callId;
       const validSlots = batch.slots.filter(slot => slot.entry.valid);
       const windowsSlots = validSlots.filter(slot => slot.entry.name === VOICE_TOOL_CONTROL_WINDOWS);
@@ -2119,13 +2136,11 @@ function registerVoiceRoute(
       const ownerGroup = batch.owner;
       const boundOrigin = ownerGroup.windowsOrigin ?? windowsOrigin;
       const dispatchOrigin = resolveDispatchWindowsOrigin(boundOrigin);
-      const owner = request.principal!.objectId;
+      const briefing = ownerGroup.briefing;
       let silentVisualAnswer = false;
 
       for (const slot of batch.slots) {
-        if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
-          return;
-        }
+        if (!toolBatchIsCurrent(batch, signal)) return;
         const call = slot.entry;
         if (!call.valid || !call.requestText) {
           sendFunctionCallOutputOnce(slot, {
@@ -2135,11 +2150,7 @@ function registerVoiceRoute(
           });
           continue;
         }
-        if (
-          call.name !== VOICE_TOOL_CONTROL_WINDOWS &&
-          call.name !== VOICE_TOOL_ASK_JARVIS &&
-          call.name !== VOICE_TOOL_NAVIGATE_JARVIS_UI
-        ) {
+        if (!isVoiceServerToolName(call.name)) {
           sendFunctionCallOutputOnce(slot, {
             ok: false,
             error: `Unsupported voice tool: ${call.name}`,
@@ -2149,9 +2160,7 @@ function registerVoiceRoute(
 
         // Wait briefly for final owner ASR transcription if it lags behind response.done; never act on partial text or paraphrase.
         const hasFinalSpeech = await waitForFinalTranscription(ownerGroup, signal);
-        if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
-          return;
-        }
+        if (!toolBatchIsCurrent(batch, signal)) return;
         const actualSpeech = hasFinalSpeech ? ownerGroup.text.trim() : '';
         if (ownerGroup.briefing && (!actualSpeech || !dispatchOrigin)) return rejectBriefing('unavailable');
         if (ownerGroup.mail && (!dispatchOrigin || !ownerGroup.mail.active())) {
@@ -2177,299 +2186,58 @@ function registerVoiceRoute(
           continue;
         }
         const message = await persistOwnerGroup(ownerGroup, 'tool_call');
-        if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
-          return;
-        }
+        if (!toolBatchIsCurrent(batch, signal)) return;
 
-        if (call.name === VOICE_TOOL_NAVIGATE_JARVIS_UI) {
-          const activeUiSession = getActiveUiNavSession();
-          if (!activeUiSession) {
-            sendFunctionCallOutputOnce(slot, {
-              ok: false,
-              outcome: 'unsupported',
-              saved: false,
-              message: 'Contextual UI navigation is not enabled on this Jarvis client session. Nothing was changed.',
-            });
-            continue;
-          }
-          emitToolState('started', call.callId);
-          slot.dispatched = true;
-          slot.effectSent = true;
-          maiCounters.dispatches += 1;
-          try {
-            const navResult = await executeUiNavigationToolRequest({
-              app,
-              ownerId: owner,
-              sessionId: uiNavSessionId,
-              turnId: ownerGroup.id,
-              bindingToken: activeUiSession.bindingToken,
-              deviceInstanceId: activeUiSession.deviceInstanceId,
-              ...(ownerSessionId ? { ownerSessionId } : {}),
-              rawInput: { request: actualSpeech },
-              signal,
-              decisionProvider: app.uiNavigationDecisionProvider,
-            });
-            if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
-              return;
-            }
-            sendFunctionCallOutputOnce(slot, {
-              ...navResult,
-              ...(navResult.outcome === 'unverified' ? { outcomeUnknown: true, doNotRetry: true } : {}),
-            });
-          } finally {
-            app.uiNavigation.clearPinnedSnapshot(owner, ownerGroup.id);
-            emitToolState('finished', call.callId);
-          }
-          continue;
-        }
-
-        if (call.name === VOICE_TOOL_CONTROL_WINDOWS) {
-          const claim = app.uiNavigation.claimTurnExecution(owner, ownerGroup.id, 'control_windows');
-          if (!claim.allowed) {
-            sendFunctionCallOutputOnce(slot, {
-              ok: false,
-              status: 'refused_ambiguous',
-              message: `Skipped Windows control because this turn is already owned by ${claim.existingOwner}.`,
-            });
-            continue;
-          }
-          if (!dispatchOrigin) {
-            log.info({ callId: call.callId, outcome: 'unbound_surface', language }, 'voice.control_windows_denied');
-            sendFunctionCallOutputOnce(slot, {
-              ok: false,
-              status: 'unavailable',
-              message: 'Windows control is only available on an authenticated Windows session.',
-            });
-            continue;
-          }
-          if (!app.reflexClassifier) {
-            sendFunctionCallOutputOnce(slot, {
-              ok: false,
-              status: 'unavailable',
-              message: 'Windows control is not configured on this backend.',
-            });
-            continue;
-          }
-          const startedAt = clock.now();
-          // Consumed before the first await: a resumed response carries a new call ID but the same spoken utterance, so the
-          // second slot must never reach the Windows app again, whatever the first one is doing or did.
-          const earlierWindowsRun = windowsStartedGroups.get(ownerGroup.id);
-          if (earlierWindowsRun) {
-            const maybeDone = earlierWindowsRun.state === 'in_flight' || earlierWindowsRun.uncertain;
-            sendFunctionCallOutputOnce(slot, {
-              ok: false,
-              status: 'already_executed',
-              doNotRetry: true,
-              ...(maybeDone ? { outcomeUnknown: true } : {}),
-              ...(earlierWindowsRun.status ? { earlierStatus: earlierWindowsRun.status } : {}),
-              message: maybeDone
-                ? 'Jarvis already sent that spoken Windows request and it may or may not have completed. Do not run it again; check Windows before trying again.'
-                : 'Jarvis already handled that spoken Windows request. Do not run it again; report the earlier result or ask Dan to repeat.',
-            });
-            continue;
-          }
-          const windowsRun: { state: 'in_flight' | 'settled'; uncertain: boolean; status?: string } = { state: 'in_flight', uncertain: false };
-          windowsStartedGroups.set(ownerGroup.id, windowsRun);
-          const timingAttempt = windowsControlTiming.beginAttempt(ownerGroup.id, { quietShortened: false });
-          emitToolState('started', call.callId);
-          slot.dispatched = true;
-          slot.effectSent = true;
-          maiCounters.dispatches += 1;
-          try {
-            const fastPath = await startWindowsVoiceFastPath(
-              request,
-              app.reflexClassifier,
-              actualSpeech,
-              message.id,
-              dispatchOrigin,
-              signal,
-              {
-                mode: 'final',
-                turnId: ownerGroup.id,
-                turnLedger: app.windowsAppTurnLedger,
-                ...(timingAttempt ? { timingHooks: timingAttempt.hooks } : {}),
-              },
-            );
-            if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
-              timingAttempt?.finish({ kind: 'cancelled' }, { emitToClient: false });
-              return;
-            }
-            timingAttempt?.finish({ kind: 'fast_path', fastPath });
-            if (fastPath?.answerNote) {
-              rememberFastPathAnswer(owner, 'voice', message.sessionId, fastPath.answerNote);
-            }
-            log.info({
-              channel: 'voice',
-              callId: call.callId,
-              outcome: fastPath?.reply || fastPath?.terminalStatus === 'completed' ? 'answered' : 'no_action',
-              ...(fastPath?.terminalStatus ? { terminalStatus: fastPath.terminalStatus } : {}),
-              transcriptToDoneMs: Math.round(clock.now() - startedAt),
-            }, 'voice.fast_path_turn');
-            // One-shot: report the actual Jev/Windows outcome back to GPT-Realtime 2.1 with NO automatic PI retry.
-            const uncertainEffect = fastPath?.terminalStatus === 'unverified' || fastPath?.uncertainEffect === true;
-            windowsRun.state = 'settled';
-            windowsRun.uncertain = uncertainEffect;
-            windowsRun.status = fastPath?.terminalStatus ?? 'no_action';
-            sendFunctionCallOutputOnce(slot, {
-              ok: fastPath?.terminalStatus === 'completed',
-              status: fastPath?.terminalStatus ?? 'no_action',
-              ...(uncertainEffect ? { uncertainEffect: true, outcomeUnknown: true, doNotRetry: true } : {}),
-              message: fastPath?.reply ?? (
-                fastPath?.terminalStatus === 'completed'
-                  ? 'Done.'
-                  : uncertainEffect
-                    ? 'The Windows action may or may not have completed. Do not retry automatically; check Windows before trying again.'
-                    : 'That Windows action could not be completed.'
-              ),
-              ...(fastPath?.note ? { note: fastPath.note } : {}),
-            });
-          } finally {
-            emitToolState('finished', call.callId);
-          }
-          continue;
-        }
-
-        // VOICE_TOOL_ASK_JARVIS — direct PI path (zero Jev) using Dan's actual spoken words plus bounded preceding Voice context.
-        const piClaim = app.uiNavigation.claimTurnExecution(owner, ownerGroup.id, 'ask_jarvis');
-        if (!piClaim.allowed) {
-          sendFunctionCallOutputOnce(slot, {
-            ok: false,
-            status: 'refused_ambiguous',
-            message: `Skipped ask_jarvis because this turn is already owned by ${piClaim.existingOwner}.`,
-          });
-          continue;
-        }
-        if (piStartedGroupIds.has(ownerGroup.id)) {
-          sendFunctionCallOutputOnce(slot, {
-            ok: false,
-            status: 'already_executed',
-            doNotRetry: true,
-            message: 'Jarvis already handled that spoken request. Do not run it again; report the earlier result or ask Dan to repeat.',
-          });
-          continue;
-        }
-        let uiNavigationContext: string | undefined;
-        let draftCommitToken: string | undefined;
-        let draftCommitSettled = false;
-        let piRunStarted = false;
-        const activeUiSession = getActiveUiNavSession();
-        if (activeUiSession) {
-          if (app.uiNavigation.shouldGateDraftSave(owner, uiNavSessionId, actualSpeech)) {
-            const prepared = app.uiNavigation.preparePiDraftSave(owner, uiNavSessionId, {
-              turnId: ownerGroup.id,
-              bindingToken: activeUiSession.bindingToken,
-            });
-            if (prepared.status !== 'ready_for_pi') {
-              app.uiNavigation.clearPinnedSnapshot(owner, ownerGroup.id);
-              sendFunctionCallOutputOnce(slot, {
-                ok: false,
-                outcome: prepared.status,
-                saved: false,
-                reason: prepared.reason,
-                message: prepared.message,
-                ...(prepared.status === 'duplicate_write_blocked' ? { doNotRetry: true } : {}),
-              });
-              continue;
-            }
-            draftCommitToken = prepared.commitToken;
-            uiNavigationContext = prepared.piContextNote;
-          } else {
-            uiNavigationContext = app.uiNavigation.buildPiUiContextNote(owner, uiNavSessionId);
-          }
-        }
-        // Consumed before the first await below, so a concurrent resumed response of the same utterance cannot start PI twice.
-        piStartedGroupIds.add(ownerGroup.id);
-        try {
-          const startedAt = clock.now();
-          const proactivePromise = refreshProactiveContext();
-          void proactivePromise.catch(() => {});
-          const captureSignal = AbortSignal.any([signal, controller.signal]);
-          const iphoneCapture = !dispatchOrigin && iphoneVision
-            ? await iphoneVision.capture(ownerGroup.id, actualSpeech, captureSignal, { typed: ownerGroup.typed === true })
-            : undefined;
-          const windowsCapture = dispatchOrigin
-            ? await windowsVision.capture(sendClient, captureSignal, actualSpeech)
-            : undefined;
-          const visualContext = dispatchOrigin ? windowsCapture : iphoneCapture?.context;
-          const turnProactiveContext = await proactivePromise;
-          if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
-            return;
-          }
-          let homeBriefing: BriefingTurn | undefined;
-          if (ownerGroup.briefing) {
-            const { ref, origin, bound } = ownerGroup.briefing;
-            if (!await bound || signal.aborted) return;
-            const item = await app.homeBriefing?.resolve(ref, AbortSignal.any([captureSignal, AbortSignal.timeout(5000)]))
-              .catch(() => undefined);
-            if (captureSignal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) return;
-            if (!app.homeBriefing || !dispatchOrigin || !app.workspaceCommands.resolveWindowsContextUpdate(dispatchOrigin, origin) ||
-                !item || item === 'unavailable') return rejectBriefing('unavailable');
-            if (item === 'stale') return rejectBriefing('stale');
-            homeBriefing = briefingTurn(ref, app.homeBriefing, () => termination.isActive && batch.epoch === bargeInEpoch &&
-              !!app.workspaceCommands.resolveWindowsContextUpdate(dispatchOrigin, origin), rejectBriefing);
-            requireBriefingTurn = false;
-            syncRealtimeSessionConfig();
-          }
-          iphoneCapture?.commit();
-          const earlierAnswer = takeFastPathAnswer(owner, 'voice', message.sessionId);
-          const screenNote = dispatchOrigin ? app.workspaceCommands.windowsScreen(dispatchOrigin) : undefined;
-          const voiceConversationContext = formatVoiceConversationContext(ownerGroup.id);
-          // The owner session of this connection is the same one its iPhone's workspace stream uses, so it names the phone that asked.
-          const phoneOrigin = !dispatchOrigin && voiceScope !== 'windows' && !ownerGroup.carPlay
-            ? app.workspaceCommands.phoneVoiceOrigin(owner, ownerSessionId, voiceScope === 'iphone') : undefined;
-          slot.dispatched = true;
-          slot.effectSent = true;
-          maiCounters.dispatches += 1;
-          piRunStarted = true;
-          const result = await piTurns.run({
-            ...(visualContext ? { visualContext } : {}),
+        const settlement = await toolExecutor.execute({
+          request: {
+            tool: call.name,
+            callId: call.callId,
+            turnId: ownerGroup.id,
             text: actualSpeech,
             messageId: message.id,
             sessionId: message.sessionId,
-            delegationId: call.callId,
-            ...(ownerGroup.carPlay ? { voiceSurface: 'carplay' as const } : {}),
-            ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin, windowsOwnerRequest: request } : {}),
-            ...(homeBriefing ? { homeBriefing } : {}),
-            ...(ownerGroup.mail ? {mail:ownerGroup.mail} : {}),
-            ...(!dispatchOrigin && voiceScope === 'windows' ? { windowsScopeUnbound: { ownerId: owner } } : {}),
-            ...(phoneOrigin ? { phoneOrigin } : {}),
-            ...(screenNote ? { windowsScreen: screenNote } : {}),
-            ...(uiNavigationContext ? { uiNavigationContext } : {}),
-            ...(earlierAnswer ? { fastPath: { note: earlierAnswer } } : {}),
-            ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
-            ...(voiceConversationContext ? { voiceConversationContext } : {}),
-            startedAt,
-          });
-          let draftCommitOutcome: 'committed' | 'not_saved' | 'uncertain' | 'failed_before_write' | undefined;
-          if (draftCommitToken) {
-            draftCommitSettled = true;
-            draftCommitOutcome = app.uiNavigation.settlePiDraftSaveFromReceipts(
-              draftCommitToken,
-              result.writeReceipts ?? [],
-              { turnCompleted: result.outcome === 'ok' },
-            );
-          }
-          if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
-            return;
-          }
-          sendFunctionCallOutputOnce(slot, {
-            ok: result.outcome === 'ok',
-            outcome: result.outcome,
-            ...(result.visualShown ? { visual: 'shown' } : { answer: result.reply }),
-            ...(draftCommitOutcome ? { draftCommitOutcome } : {}),
-            ...(draftCommitOutcome === 'uncertain' ? { uncertainEffect: true, doNotRetry: true } : {}),
-          });
-          if (result.visualShown && result.outcome === 'ok' && batch.slots.length === 1) silentVisualAnswer = true;
-        } finally {
-          if (draftCommitToken && !draftCommitSettled) {
-            // Once PI has started, a write may have been dispatched, so an interrupted turn stays uncertain and is never retried blindly.
-            app.uiNavigation.settlePiDraftSave(draftCommitToken, piRunStarted ? 'uncertain' : 'failed_before_write');
-          }
-          app.uiNavigation.clearPinnedSnapshot(owner, ownerGroup.id);
-        }
+            carPlay: ownerGroup.carPlay,
+            typed: ownerGroup.typed === true,
+            ...(ownerGroup.mail ? { mail: ownerGroup.mail } : {}),
+            ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin } : {}),
+          },
+          signal,
+          isCurrent: () => toolBatchIsCurrent(batch, signal),
+          dispatched: () => {
+            slot.dispatched = true;
+            slot.effectSent = true;
+            maiCounters.dispatches += 1;
+          },
+          ...(briefing ? {
+            resolveBriefing: async (captureSignal: AbortSignal) => {
+              const { ref, origin, bound } = briefing;
+              if (!await bound || signal.aborted) return 'abandon' as const;
+              const item = await app.homeBriefing?.resolve(ref, AbortSignal.any([captureSignal, AbortSignal.timeout(5000)]))
+                .catch(() => undefined);
+              if (captureSignal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) return 'abandon' as const;
+              if (!app.homeBriefing || !dispatchOrigin || !app.workspaceCommands.resolveWindowsContextUpdate(dispatchOrigin, origin) ||
+                  !item || item === 'unavailable') {
+                rejectBriefing('unavailable');
+                return 'abandon' as const;
+              }
+              if (item === 'stale') {
+                rejectBriefing('stale');
+                return 'abandon' as const;
+              }
+              const turn = briefingTurn(ref, app.homeBriefing, () => termination.isActive && batch.epoch === bargeInEpoch &&
+                !!app.workspaceCommands.resolveWindowsContextUpdate(dispatchOrigin, origin), rejectBriefing);
+              requireBriefingTurn = false;
+              syncRealtimeSessionConfig();
+              return turn;
+            },
+          } : {}),
+        });
+        if (settlement.status === 'abandoned') return;
+        sendFunctionCallOutputOnce(slot, settlement.output);
+        // A visual on Dan's screen was the whole answer: the result is handed over but Realtime is not asked to speak.
+        if (settlement.visualAnswer && batch.slots.length === 1) silentVisualAnswer = true;
       }
 
-      // A visual on Dan's screen was the whole answer: Realtime gets the result but is not asked to speak.
       if (!silentVisualAnswer) scheduleSingleToolResume(batch, primaryCallId);
     };
 

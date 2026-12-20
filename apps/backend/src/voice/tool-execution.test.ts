@@ -1,0 +1,294 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { FastifyRequest } from 'fastify';
+import type { WindowsTurnOrigin } from '../core/windows-origin.js';
+import { startWindowsVoiceFastPath } from '../core/reflex.js';
+import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
+import type { PiVoiceTurn, PiVoiceTurnResult } from './pi-voice.js';
+import {
+  VOICE_TOOL_ASK_JARVIS,
+  VOICE_TOOL_CONTROL_WINDOWS,
+  VOICE_TOOL_NAVIGATE_JARVIS_UI,
+  type VoiceToolRequest,
+  type VoiceToolRun,
+} from './tool-contract.js';
+import { createVoiceToolExecutor, type VoiceToolHost } from './tool-execution.js';
+
+vi.mock('../core/reflex.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../core/reflex.js')>()),
+  startWindowsVoiceFastPath: vi.fn(),
+  rememberFastPathAnswer: vi.fn(),
+  takeFastPathAnswer: vi.fn(() => undefined),
+}));
+vi.mock('../ui-navigation/tool.js', () => ({ executeUiNavigationToolRequest: vi.fn() }));
+
+const windowsOrigin = { appId: 'windows-app' } as unknown as WindowsTurnOrigin;
+const phoneOrigin = { deviceId: 'phone-1' };
+
+const okTurn: PiVoiceTurnResult = { outcome: 'ok', reply: 'Done.', acknowledged: true };
+
+interface Fixture {
+  host: VoiceToolHost;
+  piRuns: PiVoiceTurn[];
+  events: string[];
+  phoneVoiceOrigin: ReturnType<typeof vi.fn>;
+  releasePi(result?: PiVoiceTurnResult): void;
+}
+
+function fixture(options: {
+  voiceScope?: VoiceToolHost['voiceScope'];
+  reflex?: boolean;
+  uiSession?: boolean;
+  /** Holds PI open until releasePi, so a test can change the request's identity while the turn is in flight. */
+  holdPi?: boolean;
+} = {}): Fixture {
+  const piRuns: PiVoiceTurn[] = [];
+  const events: string[] = [];
+  const owners = new Map<string, string>();
+  const phoneVoiceOrigin = vi.fn(() => phoneOrigin);
+  let release: (result: PiVoiceTurnResult) => void = () => {};
+  const app = {
+    uiNavigation: {
+      claimTurnExecution: (_owner: string, turnId: string, tool: string) => {
+        const existing = owners.get(turnId);
+        if (existing && existing !== tool) return { allowed: false, existingOwner: existing };
+        owners.set(turnId, tool);
+        return { allowed: true };
+      },
+      shouldGateDraftSave: () => false,
+      buildPiUiContextNote: () => undefined,
+      clearPinnedSnapshot: vi.fn(),
+      preparePiDraftSave: vi.fn(),
+      settlePiDraftSave: vi.fn(),
+      settlePiDraftSaveFromReceipts: vi.fn(),
+    },
+    workspaceCommands: { phoneVoiceOrigin, windowsScreen: () => undefined },
+    reflexClassifier: options.reflex === false ? undefined : {},
+    windowsAppTurnLedger: {},
+    uiNavigationDecisionProvider: undefined,
+  };
+  const host = {
+    app,
+    request: {} as FastifyRequest,
+    log: { info: vi.fn() },
+    clock: { now: () => 0 },
+    language: 'en',
+    sessionSignal: new AbortController().signal,
+    ownerId: 'owner-1',
+    ownerSessionId: 'owner-session-1',
+    uiNavSessionId: 'voice-session-1',
+    voiceScope: options.voiceScope ?? 'iphone',
+    piTurns: {
+      run: (turn: PiVoiceTurn) => {
+        piRuns.push(turn);
+        events.push('pi');
+        return options.holdPi
+          ? new Promise<PiVoiceTurnResult>((resolve) => { release = resolve; })
+          : Promise.resolve(okTurn);
+      },
+      start: vi.fn(),
+      cancel: vi.fn(),
+      warm: vi.fn(),
+    },
+    windowsControlTiming: { beginAttempt: () => undefined },
+    iphoneVision: undefined,
+    captureWindowsScreen: () => undefined,
+    getActiveUiNavSession: () => (options.uiSession ? { bindingToken: 'binding', deviceInstanceId: 'device' } : undefined),
+    emitToolState: (state: string) => events.push(`state:${state}`),
+    refreshProactiveContext: () => Promise.resolve(undefined),
+    formatVoiceConversationContext: () => undefined,
+  } as unknown as VoiceToolHost;
+  return { host, piRuns, events, phoneVoiceOrigin, releasePi: (result = okTurn) => release(result) };
+}
+
+function request(overrides: Partial<VoiceToolRequest> = {}): VoiceToolRequest {
+  return {
+    tool: VOICE_TOOL_ASK_JARVIS,
+    callId: 'call-1',
+    turnId: 'turn-1',
+    text: 'what is on my calendar',
+    messageId: 'message-1',
+    sessionId: 'session-1',
+    carPlay: false,
+    typed: false,
+    ...overrides,
+  };
+}
+
+function run(fx: Fixture, req: VoiceToolRequest, extra: Partial<VoiceToolRun> = {}) {
+  const controller = new AbortController();
+  let current = true;
+  const settled: VoiceToolRun = {
+    request: req,
+    signal: controller.signal,
+    isCurrent: () => current && !controller.signal.aborted,
+    dispatched: () => { fx.events.push('dispatched'); },
+    ...extra,
+  };
+  return { run: settled, supersede: () => { current = false; controller.abort(); } };
+}
+
+beforeEach(() => {
+  vi.mocked(startWindowsVoiceFastPath).mockReset();
+  vi.mocked(executeUiNavigationToolRequest).mockReset();
+});
+
+describe('Voice tool execution boundary', () => {
+  it('hands PI the verified words, the call identity and the routed surface, once per spoken utterance', async () => {
+    const fx = fixture({ voiceScope: 'iphone' });
+    const executor = createVoiceToolExecutor(fx.host);
+
+    const first = await executor.execute(run(fx, request()).run);
+    const second = await executor.execute(run(fx, request({ callId: 'call-2' })).run);
+
+    expect(first).toMatchObject({ status: 'output', visualAnswer: false, output: { ok: true, answer: 'Done.' } });
+    expect(fx.piRuns).toHaveLength(1);
+    expect(fx.piRuns[0]).toMatchObject({
+      text: 'what is on my calendar',
+      messageId: 'message-1',
+      sessionId: 'session-1',
+      delegationId: 'call-1',
+      phoneOrigin,
+    });
+    expect(fx.piRuns[0]).not.toHaveProperty('windowsOrigin');
+    expect(fx.phoneVoiceOrigin).toHaveBeenCalledWith('owner-1', 'owner-session-1', true);
+    expect(second).toMatchObject({ status: 'output', output: { status: 'already_executed', doNotRetry: true } });
+  });
+
+  it('routes a Windows-origin turn to Windows and never names a phone', async () => {
+    const fx = fixture({ voiceScope: 'windows' });
+    const executor = createVoiceToolExecutor(fx.host);
+
+    await executor.execute(run(fx, request({ windowsOrigin })).run);
+
+    expect(fx.piRuns[0]).toMatchObject({ windowsOrigin });
+    expect(fx.piRuns[0]).not.toHaveProperty('phoneOrigin');
+    expect(fx.phoneVoiceOrigin).not.toHaveBeenCalled();
+  });
+
+  it('keeps control_windows off the iPhone and never marks an effect as dispatched', async () => {
+    const fx = fixture({ voiceScope: 'iphone' });
+    const executor = createVoiceToolExecutor(fx.host);
+
+    const settlement = await executor.execute(run(fx, request({ tool: VOICE_TOOL_CONTROL_WINDOWS })).run);
+
+    expect(settlement).toMatchObject({ status: 'output', output: { ok: false, status: 'unavailable' } });
+    expect(startWindowsVoiceFastPath).not.toHaveBeenCalled();
+    expect(fx.events).not.toContain('dispatched');
+  });
+
+  it('sends one spoken Windows request once and reports an unverified one as uncertain', async () => {
+    vi.mocked(startWindowsVoiceFastPath).mockResolvedValue({ terminalStatus: 'unverified' } as never);
+    const fx = fixture({ voiceScope: 'windows' });
+    const executor = createVoiceToolExecutor(fx.host);
+    const req = request({ tool: VOICE_TOOL_CONTROL_WINDOWS, windowsOrigin });
+
+    const first = await executor.execute(run(fx, req).run);
+    const resumed = await executor.execute(run(fx, { ...req, callId: 'call-2' }).run);
+
+    expect(first).toMatchObject({ status: 'output', output: { uncertainEffect: true, outcomeUnknown: true, doNotRetry: true } });
+    expect(resumed).toMatchObject({ status: 'output', output: { status: 'already_executed', outcomeUnknown: true } });
+    expect(startWindowsVoiceFastPath).toHaveBeenCalledTimes(1);
+    expect(fx.events.filter((event) => event === 'dispatched')).toHaveLength(1);
+  });
+
+  it('refuses a second tool on a turn another tool already owns', async () => {
+    const fx = fixture({ voiceScope: 'windows' });
+    const executor = createVoiceToolExecutor(fx.host);
+
+    await executor.execute(run(fx, request({ windowsOrigin })).run);
+    const settlement = await executor.execute(
+      run(fx, request({ tool: VOICE_TOOL_CONTROL_WINDOWS, callId: 'call-2', windowsOrigin })).run,
+    );
+
+    expect(settlement).toMatchObject({ status: 'output', output: { status: 'refused_ambiguous' } });
+    expect(startWindowsVoiceFastPath).not.toHaveBeenCalled();
+  });
+
+  it('abandons a request that went stale before dispatch without marking an effect', async () => {
+    const fx = fixture();
+    const executor = createVoiceToolExecutor(fx.host);
+    const { run: staleRun, supersede } = run(fx, request());
+    supersede();
+
+    expect(await executor.execute(staleRun)).toEqual({ status: 'abandoned' });
+    expect(fx.piRuns).toHaveLength(0);
+    expect(fx.events).not.toContain('dispatched');
+  });
+
+  it('abandons when the adapter ends the turn at its briefing step, before any effect', async () => {
+    const fx = fixture();
+    const executor = createVoiceToolExecutor(fx.host);
+
+    const settlement = await executor.execute(run(fx, request(), { resolveBriefing: () => Promise.resolve('abandon') }).run);
+
+    expect(settlement).toEqual({ status: 'abandoned' });
+    expect(fx.piRuns).toHaveLength(0);
+    expect(fx.events).not.toContain('dispatched');
+  });
+
+  it('never hands off a result that arrives after its identity ended, and cleans up', async () => {
+    const fx = fixture({ holdPi: true });
+    const executor = createVoiceToolExecutor(fx.host);
+    const { run: lateRun, supersede } = run(fx, request());
+
+    const pending = executor.execute(lateRun);
+    await vi.waitFor(() => expect(fx.piRuns).toHaveLength(1));
+    expect(fx.events).toContain('dispatched');
+    supersede();
+    fx.releasePi();
+
+    expect(await pending).toEqual({ status: 'abandoned' });
+    expect((fx.host.app as unknown as { uiNavigation: { clearPinnedSnapshot: ReturnType<typeof vi.fn> } })
+      .uiNavigation.clearPinnedSnapshot).toHaveBeenCalledWith('owner-1', 'turn-1');
+  });
+
+  it('keeps an unrelated request intact when another request loses its identity', async () => {
+    const fx = fixture();
+    const executor = createVoiceToolExecutor(fx.host);
+    const lookup = run(fx, request({ callId: 'call-a', turnId: 'turn-a' }));
+    const other = run(fx, request({ callId: 'call-b', turnId: 'turn-b' }));
+    lookup.supersede();
+
+    const [lookupResult, otherResult] = await Promise.all([executor.execute(lookup.run), executor.execute(other.run)]);
+
+    expect(lookupResult).toEqual({ status: 'abandoned' });
+    expect(otherResult).toMatchObject({ status: 'output', output: { ok: true } });
+  });
+
+  it('reports a visual that is the whole answer so the model stays silent', async () => {
+    const fx = fixture();
+    vi.spyOn(fx.host.piTurns, 'run').mockResolvedValue({ outcome: 'ok', acknowledged: true, visualShown: true });
+    const executor = createVoiceToolExecutor(fx.host);
+
+    expect(await executor.execute(run(fx, request()).run)).toMatchObject({
+      status: 'output',
+      visualAnswer: true,
+      output: { visual: 'shown' },
+    });
+  });
+
+  it('says UI navigation is unavailable without a bound client session, and marks no effect', async () => {
+    const fx = fixture({ uiSession: false });
+    const executor = createVoiceToolExecutor(fx.host);
+
+    const settlement = await executor.execute(run(fx, request({ tool: VOICE_TOOL_NAVIGATE_JARVIS_UI })).run);
+
+    expect(settlement).toMatchObject({ status: 'output', output: { ok: false, outcome: 'unsupported' } });
+    expect(executeUiNavigationToolRequest).not.toHaveBeenCalled();
+    expect(fx.events).not.toContain('dispatched');
+  });
+
+  it('marks UI navigation dispatched before it acts and drops a result that outlived its turn', async () => {
+    const fx = fixture({ uiSession: true });
+    const executor = createVoiceToolExecutor(fx.host);
+    const nav = run(fx, request({ tool: VOICE_TOOL_NAVIGATE_JARVIS_UI }));
+    vi.mocked(executeUiNavigationToolRequest).mockImplementation(async () => {
+      expect(fx.events).toEqual(['state:started', 'dispatched']);
+      nav.supersede();
+      return { ok: true, outcome: 'navigated' } as never;
+    });
+
+    expect(await executor.execute(nav.run)).toEqual({ status: 'abandoned' });
+    expect(fx.events.at(-1)).toBe('state:finished');
+  });
+});

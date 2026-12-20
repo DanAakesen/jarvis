@@ -10,6 +10,12 @@ import WebSocket, { type RawData } from 'ws';
 import { OWNER_CONTEXT_ALOUD } from '../core/owner-context-aloud.js';
 import type { FoundryTokenModalityBreakdown } from '../core/usage.js';
 import type { SpokenGreetingBrief } from '../pi/greeting-continuity.js';
+import {
+  VOICE_TOOL_ASK_JARVIS,
+  VOICE_TOOL_CONTROL_WINDOWS,
+  VOICE_TOOL_NAVIGATE_JARVIS_UI,
+  type VoiceServerToolName,
+} from './tool-contract.js';
 
 // Microsoft Foundry Realtime WebSockets guide (https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/realtime-audio-websockets)
 // specifies `https://ai.azure.com/.default` as the bearer-token audience for GA Realtime WS
@@ -29,13 +35,9 @@ export const VOICE_TRANSCRIPT_MAX_WAIT_MS = 3_000;
 export const MAX_PROVIDER_VOICE_SECONDS = 24 * 60 * 60;
 export const MAX_REALTIME_TOKENS = 10_000_000;
 
-export const VOICE_TOOL_ASK_JARVIS = 'ask_jarvis';
-export const VOICE_TOOL_CONTROL_WINDOWS = 'control_windows';
-export const VOICE_TOOL_NAVIGATE_JARVIS_UI = 'navigate_jarvis_ui';
-export type VoiceServerToolName =
-  | typeof VOICE_TOOL_ASK_JARVIS
-  | typeof VOICE_TOOL_CONTROL_WINDOWS
-  | typeof VOICE_TOOL_NAVIGATE_JARVIS_UI;
+// The tool names are provider-neutral (tool-contract.ts); they stay importable from here for the Realtime adapter and its tests.
+export { VOICE_TOOL_ASK_JARVIS, VOICE_TOOL_CONTROL_WINDOWS, VOICE_TOOL_NAVIGATE_JARVIS_UI };
+export type { VoiceServerToolName };
 
 const BASE_VOICE_INSTRUCTIONS = readFileSync(
   new URL('../../../../agents/pi/voice-instructions.md', import.meta.url),
