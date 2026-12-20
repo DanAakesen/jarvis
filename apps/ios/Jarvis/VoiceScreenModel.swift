@@ -1138,9 +1138,13 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             if activeResponseID == responseID { activeResponseID = nil }
         case .responseCancelled(let responseID):
             captions.receive(message)
-            if activeResponseID == responseID {
+            // response.done usually arrives while the answer is still queued, so no active response matches here.
+            switch VoiceCancelledPlayback.action(cancelled: responseID, active: activeResponseID) {
+            case .stopAll:
                 audio.stopPlayback()
                 activeResponseID = nil
+            case .retire(let responseIDs):
+                audio.retirePlayback(responseIDs: responseIDs)
             }
         case .visualContext:
             // The caption path is a working fallback, not a failure.

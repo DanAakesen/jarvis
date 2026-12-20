@@ -112,6 +112,49 @@ final class VoicePlaybackLedgerTests: XCTestCase {
         XCTAssertEqual(machine.state, .listening)
     }
 
+    // MARK: Interrupting an answer the relay already finished (Dec 20 2026, build 254)
+
+    /// The relay sends a counting answer faster than it plays, so response.done arrives with seconds still queued.
+    /// Dan then speaks over it and the relay cancels that response. The screen no longer has it active, so the
+    /// cancel must retire its queued audio by id instead of being ignored.
+    func testCancellingAFinishedResponseStillSilencesItsQueuedAudio() {
+        var machine = VoiceSessionStateMachine()
+        var ledger = VoicePlaybackLedger()
+        for event in [VoiceSessionEvent.start, .connected, .sessionReady] { machine.apply(event) }
+
+        machine.apply(.responseCreated(id: "count"))
+        machine.apply(.audioDelta(responseID: "count"))
+        let first = ledger.bufferScheduled(responseID: "count")
+        let last = ledger.bufferScheduled(responseID: "count")
+        machine.apply(.responseFinished(responseID: "count"))
+        XCTAssertNil(ledger.responseFinished(responseID: "count"))
+        XCTAssertEqual(machine.state, .speaking)
+
+        // Nothing is active any more, yet the cancel for "count" must still act on the player.
+        let action = VoiceCancelledPlayback.action(cancelled: "count", active: nil)
+        XCTAssertEqual(action, .retire(["count"]))
+        guard case .retire(let ids) = action else { return XCTFail("The queued audio must be retired") }
+        machine.apply(.responseCancelled(responseID: "count"))
+        let retirement = ledger.retire(responseIDs: ids)
+        XCTAssertTrue(retirement.removedAudio)
+        XCTAssertEqual(retirement.receipts, [.init(responseID: "count", audible: true)])
+        XCTAssertFalse(ledger.isPlayingSpeech)
+        for receipt in retirement.receipts { machine.apply(.playbackFinished(responseID: receipt.responseID)) }
+        machine.apply(.activity(.listening))
+        XCTAssertEqual(machine.state, .listening)
+
+        // Late packets for the cancelled response are refused, and old buffer callbacks report nothing.
+        machine.apply(.audioDelta(responseID: "count"))
+        XCTAssertEqual(machine.state, .listening)
+        XCTAssertEqual(ledger.bufferPlayed(first), [])
+        XCTAssertEqual(ledger.bufferPlayed(last), [])
+    }
+
+    func testCancellingTheActiveResponseStopsEverythingAndAnEarlierOneOnlyItself() {
+        XCTAssertEqual(VoiceCancelledPlayback.action(cancelled: "b", active: "b"), .stopAll)
+        XCTAssertEqual(VoiceCancelledPlayback.action(cancelled: "a", active: "b"), .retire(["a"]))
+    }
+
     // MARK: Retiring one response (#2498)
 
     func testRetiringAnOldResponseLeavesTheNewAnswerPlayingEvenWhenItAlreadyFinished() {
