@@ -2,7 +2,7 @@ import XCTest
 @testable import JarvisCore
 
 final class GeneratedHTMLAppDocumentTests: XCTestCase {
-    func testPolicyLeavesTheAppNoWayToReachTheNetwork() {
+    func testPolicyKeepsImagesButGivesTheAppNoOtherRequests() {
         let directives = Dictionary(uniqueKeysWithValues: GeneratedHTMLAppDocument.contentSecurityPolicy
             .components(separatedBy: "; ").map { part -> (String, String) in
                 let words = part.split(separator: " ", maxSplits: 1).map(String.init)
@@ -13,9 +13,8 @@ final class GeneratedHTMLAppDocumentTests: XCTestCase {
         XCTAssertEqual(directives["connect-src"], "'none'")
         XCTAssertEqual(directives["frame-src"], "'none'")
         XCTAssertEqual(directives["form-action"], "'none'")
-        XCTAssertFalse(directives["img-src"]?.contains("http") ?? true)
-        XCTAssertFalse(directives["font-src"]?.contains("http") ?? true)
-        XCTAssertFalse(GeneratedHTMLAppDocument.contentSecurityPolicy.contains("https:"))
+        XCTAssertEqual(Set((directives["img-src"] ?? "").split(separator: " ").map(String.init)), ["data:", "blob:", "https:"])
+        XCTAssertEqual(directives["font-src"], "data:")
     }
 
     func testPolicyAndThemeComeBeforeEverythingTheAppWrote() throws {

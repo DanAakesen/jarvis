@@ -1,14 +1,14 @@
 import Foundation
 
 /// The one page every model-written HTML app is loaded into, in Chat, Voice and Workspaces. The app may draw,
-/// compute and answer input, but the policy leaves it no way to reach the network, so it cannot report what Dan
-/// typed or did. Images are limited to data and blob URLs, the same as the Windows app.
+/// compute and answer input. The policy gives it no requests, frames, workers or remote fonts, but it still allows
+/// images from `https:` as before (and `data:` and `blob:`), so an image address is a request the page can make.
 public enum GeneratedHTMLAppDocument {
     public static let contentSecurityPolicy = [
         "default-src 'none'",
         "script-src 'unsafe-inline'",
         "style-src 'unsafe-inline'",
-        "img-src data: blob:",
+        "img-src data: blob: https:",
         "font-src data:",
         "connect-src 'none'",
         "form-action 'none'",
