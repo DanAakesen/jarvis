@@ -87,6 +87,7 @@ const TOKEN_TIMEOUT_MS = 10_000;
 const VOICE_REPLY_WAIT_MS = 10_000;
 // Slack on the estimated end of queued playback, for the device's own buffering. Cancelling an already silent player is harmless.
 const PLAYBACK_TAIL_GRACE_MS = 1_500;
+const MAX_PLAYBACK_SPANS = 16;
 const CLEAN_END_TIMEOUT_MS = 5_000;
 const VALID_ITEM_PATTERN = /^[A-Za-z0-9_-]{1,128}$/u;
 const MAX_PROVIDER_EVENT_IDS = 4_096;
@@ -188,15 +189,16 @@ interface OutputGroup {
 }
 
 /**
- * The audio the client has been sent and is estimated to still be playing. The provider generates speech faster than it
- * is spoken, so a reply is usually fully generated (response.done) while seconds of it are still queued on the device.
+ * Audio of one reply the client has been sent and is estimated to still be playing. The provider generates speech
+ * faster than it is spoken, so a reply is usually fully generated (response.done) while seconds of it are still queued
+ * on the device, and a second reply can queue behind it. Each reply keeps its own span, in the order the device plays them.
  */
-interface PlaybackTail {
-  /** The newest response that contributed audio. */
+interface PlaybackSpan {
   responseId: string;
   startedAt: number;
   /** When the queued audio runs out, counting each chunk as playing right after the one before it. */
   until: number;
+  /** The exact decoded duration sent, never an estimate. */
   queuedMs: number;
 }
 
@@ -528,7 +530,7 @@ function registerVoiceRoute(
     const completedOutputResponseIds = new Set<string>();
     const voiceHistory: VoiceHistoryEntry[] = [];
     let activeOutput: OutputGroup | undefined;
-    let playbackTail: PlaybackTail | undefined;
+    const playbackSpans: PlaybackSpan[] = [];
     // The newest response the client was told about: the Windows client honours a cancel only for that one.
     let latestClientResponseId: string | undefined;
     let activeResponseId: string | undefined;
@@ -1092,7 +1094,7 @@ function registerVoiceRoute(
       }
       if (activeOutput === group) activeOutput = undefined;
       // A cancelled reply is the signal that makes both clients flush their player, so nothing is left to cancel.
-      if (terminal === 'cancelled') playbackTail = undefined;
+      if (terminal === 'cancelled') playbackSpans.length = 0;
       if (terminal === 'completed' && group.answers) group.answers.answered = true;
       if (terminal === 'completed' && group.text.trim()) {
         recordVoiceHistory('jarvis', group.id, group.text, group.answers?.id);
@@ -1857,26 +1859,48 @@ function registerVoiceRoute(
       limits.touch();
     };
 
-    const playbackTailLive = (): boolean =>
-      playbackTail !== undefined && playbackTail.until + PLAYBACK_TAIL_GRACE_MS > clock.now();
+    const playbackLive = (): boolean => {
+      // Spans are in playing order, so the last one runs out last.
+      const last = playbackSpans.at(-1);
+      return last !== undefined && last.until + PLAYBACK_TAIL_GRACE_MS > clock.now();
+    };
+
+    const queuePlayback = (responseId: string, sentAt: number, durationMs: number): void => {
+      while (playbackSpans.length > 0 && playbackSpans[0]!.until + PLAYBACK_TAIL_GRACE_MS <= sentAt) playbackSpans.shift();
+      const last = playbackSpans.at(-1);
+      // The client plays each chunk right after the one before it, and one reply after the other.
+      if (last && last.responseId === responseId && last.until > sentAt) {
+        last.until += durationMs;
+        last.queuedMs += durationMs;
+        return;
+      }
+      const startedAt = last && last.until > sentAt ? last.until : sentAt;
+      playbackSpans.push({ responseId, startedAt, until: startedAt + durationMs, queuedMs: durationMs });
+      if (playbackSpans.length > MAX_PLAYBACK_SPANS) playbackSpans.shift();
+    };
 
     // The provider can finish a reply while its audio is still playing on the device, so there is no response left to
-    // cancel upstream. Both clients stop their player only on a cancelled reply, so the relay sends one for the reply
-    // the audio came from (and for the newest one, which is the only one the Windows client matches).
-    const interruptPlaybackTail = (reason: 'speech_started' | 'typed_input'): boolean => {
-      const tail = playbackTail;
-      playbackTail = undefined;
-      if (!tail || !termination.isActive || controller.signal.aborted) return false;
+    // cancel upstream. Both clients stop playing only for a cancelled reply, and the iPhone retires only the audio of the
+    // reply it names, so every reply that still has audio queued is cancelled, plus the newest one, which is the only one
+    // the Windows client matches. A reply sent after this call is never in the list.
+    const interruptQueuedPlayback = (
+      reason: 'speech_started' | 'typed_input', queued: readonly PlaybackSpan[], alreadyCancelledId: string | undefined,
+    ): boolean => {
+      const cut = queued.filter(span => span.responseId !== alreadyCancelledId);
+      if (cut.length === 0 || !termination.isActive || controller.signal.aborted) return false;
       const now = clock.now();
-      if (tail.until + PLAYBACK_TAIL_GRACE_MS <= now) return false;
-      for (const responseId of new Set([tail.responseId, latestClientResponseId])) {
-        if (responseId) sendClient({ type: 'jarvis.voice.response.cancelled', responseId });
-      }
+      const replies = new Set(cut.map(span => span.responseId));
+      const toCancel = new Set(replies);
+      if (latestClientResponseId && latestClientResponseId !== alreadyCancelledId) toCancel.add(latestClientResponseId);
+      for (const responseId of toCancel) sendClient({ type: 'jarvis.voice.response.cancelled', responseId });
+      const queuedMs = cut.reduce((total, span) => total + span.queuedMs, 0);
+      const remainingMs = Math.max(0, cut[cut.length - 1]!.until - now);
       log.info({
         reason,
-        queuedMs: Math.round(tail.queuedMs),
-        playedMs: Math.round(Math.min(tail.queuedMs, now - tail.startedAt)),
-        remainingMs: Math.round(Math.max(0, tail.until - now)),
+        queuedMs: Math.round(queuedMs),
+        playedMs: Math.round(Math.max(0, queuedMs - remainingMs)),
+        remainingMs: Math.round(remainingMs),
+        replies: replies.size,
         language,
       }, 'voice.playback_interrupted');
       return true;
@@ -1913,16 +1937,18 @@ function registerVoiceRoute(
       } else if (piBusy) {
         piTurns.cancel();
       }
-      const interruptedOutput = activeOutput !== undefined;
-      if (activeOutput) finishOutputGroup(activeOutput, 'cancelled');
-      // A cancelled active reply already made the clients flush; otherwise a finished reply may still be playing.
-      const interruptedPlayback = !interruptedOutput && interruptPlaybackTail(reason);
+      const queuedPlayback = playbackSpans.filter(span => span.until + PLAYBACK_TAIL_GRACE_MS > clock.now());
+      playbackSpans.length = 0;
+      const cancelledOutput = activeOutput;
+      if (cancelledOutput) finishOutputGroup(cancelledOutput, 'cancelled');
+      // A cancelled active reply makes the clients flush the audio it was playing; replies finished earlier may still be queued.
+      const interruptedPlayback = interruptQueuedPlayback(reason, queuedPlayback, cancelledOutput?.id);
       if (activeResponseId && responseCancelSentForId !== activeResponseId) {
         responseCancelSentForId = activeResponseId;
         sendUpstream({ type: 'response.cancel' });
         armCancelledTerminalWatchdog(activeResponseId);
       }
-      if (interruptedOutput || interruptedPlayback || activeResponseId || createInFlight || interruptedTool) {
+      if (cancelledOutput || interruptedPlayback || activeResponseId || createInFlight || interruptedTool) {
         publishActivity('interrupted', reason);
       }
     };
@@ -2052,7 +2078,7 @@ function registerVoiceRoute(
         if (why) released[why] += 1;
         abandoned.boundToResponse = true;
       }
-      if (assistantWork || (canInterruptActiveResponse() && playbackTailLive())) interruptActiveWork('typed_input');
+      if (assistantWork || (canInterruptActiveResponse() && playbackLive())) interruptActiveWork('typed_input');
       // Speech that was not open (stopped, muted or never real) but commits later still belongs to the new epoch.
       if (currentInput && !currentInput.committed && !currentInput.boundToResponse) currentInput.createdEpoch = bargeInEpoch;
       startupGreeting.cancelPendingSend();
@@ -3054,14 +3080,7 @@ function registerVoiceRoute(
         });
         const sentAt = clock.now();
         const durationMs = samples.length / 2 / VOICE_SAMPLE_RATE * 1000;
-        if (playbackTail && playbackTail.until > sentAt) {
-          // The client plays each chunk right after the one before it.
-          playbackTail.responseId = group.id;
-          playbackTail.until += durationMs;
-          playbackTail.queuedMs += durationMs;
-        } else {
-          playbackTail = { responseId: group.id, startedAt: sentAt, until: sentAt + durationMs, queuedMs: durationMs };
-        }
+        queuePlayback(group.id, sentAt, durationMs);
         if (!audible) return;
         if (!group.hasAudio) {
           group.hasAudio = true;
@@ -3462,16 +3481,21 @@ function registerVoiceRoute(
           closeSession(1008, 'Invalid voice playback receipt');
           return;
         }
-        // The device says the newest audio is over, so a later speech start has nothing to flush.
-        if (playbackTail && event.responseId === playbackTail.responseId) {
+        // The device says this reply's audio, and so everything queued before it, is over; a reply queued after it is not.
+        let receivedIndex = -1;
+        playbackSpans.forEach((span, index) => { if (span.responseId === event.responseId) receivedIndex = index; });
+        if (receivedIndex >= 0) {
+          const reply = playbackSpans.filter(span => span.responseId === event.responseId);
+          const now = clock.now();
+          const until = playbackSpans[receivedIndex]!.until;
           log.info({
             audible: event.audible,
-            queuedMs: Math.round(playbackTail.queuedMs),
-            remainingMs: Math.round(Math.max(0, playbackTail.until - clock.now())),
-            overrunMs: Math.round(Math.max(0, clock.now() - playbackTail.until)),
+            queuedMs: Math.round(reply.reduce((total, span) => total + span.queuedMs, 0)),
+            remainingMs: Math.round(Math.max(0, until - now)),
+            overrunMs: Math.round(Math.max(0, now - until)),
             language,
           }, 'voice.playback_receipt');
-          playbackTail = undefined;
+          playbackSpans.splice(0, receivedIndex + 1);
         }
         return;
       }

@@ -1438,7 +1438,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
   }
   if (input.msg === 'voice.playback_interrupted' || input.msg === 'voice.playback_receipt') {
     // Estimated audio durations and whether the device played anything: never audio, ids or words.
-    for (const key of ['queuedMs', 'playedMs', 'remainingMs', 'overrunMs']) {
+    for (const key of ['queuedMs', 'playedMs', 'remainingMs', 'overrunMs', 'replies']) {
       const value = input[key];
       if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 100_000_000) {
         fields[key] = value;

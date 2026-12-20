@@ -5056,6 +5056,112 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       expect(cancelledIds(relay)).toHaveLength(interruptResponse ? 2 : 0);
     });
 
+    it('cancels every reply that still has audio queued, not only the newest, and counts them in one aggregate', async () => {
+      const logs: string[] = [];
+      const relay = await start('queue', { logs });
+      const firstId = await countedTurn(relay, 5);
+      const secondId = await finishReply(relay, 'resp_second', 3, 'Six, seven, eight.');
+      expect(secondId).not.toBe(firstId);
+      await idleFor(500);
+      await speechStarted(relay, 'item_stop');
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [firstId, secondId] : []);
+      const interrupted = records(logs, 'voice.playback_interrupted');
+      expect(interrupted).toHaveLength(interruptResponse ? 1 : 0);
+      if (interruptResponse) {
+        expect(interrupted[0]).toMatchObject({ reason: 'speech_started', queuedMs: 8_000, replies: 2 });
+        expect(Number(interrupted[0]!.playedMs) + Number(interrupted[0]!.remainingMs)).toBe(8_000);
+        expect(Number(interrupted[0]!.playedMs)).toBe(500);
+      }
+      await speechStarted(relay, 'item_again');
+      expect(cancelledIds(relay)).toHaveLength(interruptResponse ? 2 : 0);
+    });
+
+    it('cancels the reply being generated and the finished one still queued before it, each once', async () => {
+      const logs: string[] = [];
+      const relay = await start('active', { logs });
+      const queuedId = await countedTurn(relay, 5);
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_long' } });
+      relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_long', delta: pcm(2) });
+      await until(() => relay.received.some(e => e.type === 'jarvis.voice.response.started' && e.responseId !== queuedId), 'second reply started');
+      const activeId = relay.received.filter(e => e.type === 'jarvis.voice.response.started').at(-1)!.responseId;
+      await idleFor(500);
+      await speechStarted(relay, 'item_stop');
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [activeId, queuedId] : []);
+      expect(relay.upstreamEvents.filter(e => e.type === 'response.cancel')).toHaveLength(interruptResponse ? 1 : 0);
+      if (interruptResponse) expect(records(logs, 'voice.playback_interrupted')[0]).toMatchObject({ queuedMs: 5_000, replies: 1 });
+    });
+
+    it('never cancels a newer reply for an earlier cut, even when a delayed receipt for the cut reply arrives', async () => {
+      const relay = await start('delayed');
+      const firstId = await countedTurn(relay, 5);
+      await idleFor(500);
+      await speechStarted(relay, 'item_stop');
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [firstId] : []);
+
+      // What he said is answered with a new reply that queues its own audio.
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_stopped' });
+      await relay.commitTurn('item_stop');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Okay, now stop' });
+      const secondId = await finishReply(relay, 'resp_second', 3, 'Stopped.');
+      expect(secondId).not.toBe(firstId);
+
+      // The device only now reports the reply it had flushed. That is not a receipt for the new reply.
+      relay.browser.send(JSON.stringify({ type: 'jarvis.voice.playback.completed', responseId: firstId, audible: false }));
+      await settle(liveSockets);
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [firstId] : []);
+
+      await idleFor(500);
+      await speechStarted(relay, 'item_again');
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [firstId, secondId] : []);
+    });
+
+    it('lets a receipt clear that reply and the ones queued before it, but never one queued after it', async () => {
+      const logs: string[] = [];
+      const relay = await start('receipts', { logs });
+      const firstId = await countedTurn(relay, 5);
+      const secondId = await finishReply(relay, 'resp_second', 3, 'Six, seven, eight.');
+      await idleFor(500);
+      relay.browser.send(JSON.stringify({ type: 'jarvis.voice.playback.completed', responseId: firstId, audible: true }));
+      await settle(liveSockets);
+      expect(records(logs, 'voice.playback_receipt')).toHaveLength(1);
+      expect(records(logs, 'voice.playback_receipt')[0]).toMatchObject({ audible: true, queuedMs: 5_000 });
+      await speechStarted(relay, 'item_stop');
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [secondId] : []);
+
+      const logsBoth: string[] = [];
+      const both = await start('receipts-both', { logs: logsBoth });
+      await countedTurn(both, 5);
+      const newestId = await finishReply(both, 'resp_second', 3, 'Six, seven, eight.');
+      await idleFor(500);
+      both.browser.send(JSON.stringify({ type: 'jarvis.voice.playback.completed', responseId: newestId, audible: true }));
+      await settle(liveSockets);
+      await speechStarted(both, 'item_stop');
+      expect(cancelledIds(both)).toEqual([]);
+      expect(records(logsBoth, 'voice.playback_receipt')[0]).toMatchObject({ queuedMs: 3_000 });
+    });
+
+    it('does not cancel a reply whose audio has certainly played out when a newer one is queued', async () => {
+      const relay = await start('expired');
+      await countedTurn(relay, 5);
+      await idleFor(5_000 + 1_500 + 500);
+      const secondId = await finishReply(relay, 'resp_second', 3, 'Six, seven, eight.');
+      await idleFor(500);
+      await speechStarted(relay, 'item_stop');
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [secondId] : []);
+    });
+
+    it('lets typed Send cancel every queued reply too', async () => {
+      const relay = await start('typed-queue');
+      const firstId = await countedTurn(relay, 5);
+      const secondId = await finishReply(relay, 'resp_second', 3, 'Six, seven, eight.');
+      await idleFor(500);
+      const before = receipts(relay).length;
+      sendTyped(relay, inputTextId(), 'Stop counting');
+      await until(() => receipts(relay).length > before, 'typed receipt');
+      expect(receipts(relay).at(-1)).toMatchObject({ status: 'accepted' });
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [firstId, secondId] : []);
+    });
+
     it('keeps the single upstream cancel for a reply that is still being generated', async () => {
       const logs: string[] = [];
       const relay = await start('live', { logs });

@@ -251,7 +251,7 @@ describe('structured log export', () => {
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
     const logger = createLogger({ logLevel: 'info' }, undefined, output);
     logger.info({
-      reason: 'speech_started', queuedMs: 5_000, playedMs: 1_000, remainingMs: 4_000, language: 'en',
+      reason: 'speech_started', queuedMs: 5_000, playedMs: 1_000, remainingMs: 4_000, replies: 2, language: 'en',
       responseId: 'voice_private', transcript: 'private words',
     }, 'voice.playback_interrupted');
     logger.info({
@@ -261,7 +261,7 @@ describe('structured log export', () => {
     logger.info({ reason: 'speech_started', state: 'interrupted' }, 'voice.activity_published');
     const [interrupted, receipt, invalid, activity] = records.map((record) => JSON.parse(record));
     expect(interrupted).toMatchObject({
-      msg: 'voice.playback_interrupted', reason: 'speech_started', queuedMs: 5_000, playedMs: 1_000, remainingMs: 4_000, language: 'en',
+      msg: 'voice.playback_interrupted', reason: 'speech_started', queuedMs: 5_000, playedMs: 1_000, remainingMs: 4_000, replies: 2, language: 'en',
     });
     expect(receipt).toMatchObject({
       msg: 'voice.playback_receipt', audible: true, queuedMs: 5_000, remainingMs: 0, overrunMs: 120, language: 'da',
