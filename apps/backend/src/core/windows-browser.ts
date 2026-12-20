@@ -159,7 +159,11 @@ export class WindowsBrowserChannel {
   private readonly pending = new Map<string, Pending>();
   private readonly revoked = new Set<string>();
   private readonly scrollStates = new Map<string, StoredScrollState>();
-  /** The latest confirmed stop per (owner, session, tab). Kept only while nothing has moved or changed that page since. */
+  /**
+   * The latest confirmed stop per (owner, session, tab), as ids and a digest only (never page text). Kept only while nothing has
+   * moved or changed that page since. A valid reference is never evicted to make room: a newer stop, a page act, a reopened or
+   * changed page, a revoked share and a closed session each remove it, and a tab holds one record.
+   */
   private readonly stoppedPassages = new Map<string, StoppedPassageRecord>();
   private readonly endedScrollOps = new Set<string>();
   private readonly now: () => number;
@@ -238,9 +242,6 @@ export class WindowsBrowserChannel {
     const key = this.stoppedPassageKey(record.owner, record.session, record.tabId);
     this.stoppedPassages.delete(key);
     this.stoppedPassages.set(key, record);
-    while (this.stoppedPassages.size > maxScrollStates) {
-      this.stoppedPassages.delete(this.stoppedPassages.keys().next().value!);
-    }
   }
 
   /**
@@ -257,6 +258,17 @@ export class WindowsBrowserChannel {
   }
 
   /**
+   * Whether the share the stop was accepted under still stands for exactly this reference: the broker still holds this stop, its
+   * share was not revoked and the Windows session that confirmed it is still connected. Synchronous, so a caller can check it
+   * in the same step in which it uses a passage this broker returned.
+   */
+  passageShareStands(owner: string, reference: StoppedPassageReference): boolean {
+    const record = this.stoppedPassages.get(this.stoppedPassageKey(owner, reference.workspaceSessionId, reference.tabId));
+    return !!record && record.stopId === reference.stopId && !this.revoked.has(record.grant) &&
+      this.connections.get(record.session)?.owner === owner;
+  }
+
+  /**
    * Reads a stopped passage back through the Windows session that confirmed the stop, under the share it was accepted under. The
    * app rechecks share, tab, page load, anchor and digest and answers with the text only when all of them still hold; the broker
    * also checks the text against the stored digest. A closed session, a revoked or changed share, a newer stop, a page that moved
@@ -267,20 +279,16 @@ export class WindowsBrowserChannel {
     const record = this.stoppedPassages.get(this.stoppedPassageKey(owner, reference.workspaceSessionId, reference.tabId));
     const evidence = record?.evidence;
     const passage = evidence?.passage;
-    if (!record || !evidence || !passage || record.stopId !== reference.stopId || this.revoked.has(record.grant) ||
-      this.connections.get(record.session)?.owner !== owner) {
-      return unavailable;
-    }
+    if (!record || !evidence || !passage || !this.passageShareStands(owner, reference)) return unavailable;
     try {
       const answer = await this.request(owner, record.session, {
         kind: 'passage', tabId: record.tabId, load: evidence.load, anchor: { id: passage.anchorId }, digest: passage.digest,
       }, signal, record.grant);
       const { status, text } = answer && typeof answer === 'object' && !Array.isArray(answer)
         ? answer as { status?: unknown; text?: unknown } : {};
-      // The record may have been replaced while the app answered; only the stop that was asked about can answer.
-      const still = this.stoppedPassages.get(this.stoppedPassageKey(owner, reference.workspaceSessionId, reference.tabId));
-      if (still !== record || status !== 'current' || typeof text !== 'string' || text.length === 0 ||
-        text.length > maxPassageChars || passageDigest(text) !== passage.digest) {
+      // The share may have ended or the stop may have been replaced while the app answered; only the stop that was asked about, still shared, can answer.
+      if (!this.passageShareStands(owner, reference) || status !== 'current' || typeof text !== 'string' ||
+        text.length === 0 || text.length > maxPassageChars || passageDigest(text) !== passage.digest) {
         return unavailable;
       }
       return { status: 'current', text };

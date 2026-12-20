@@ -10,7 +10,8 @@ import { createLogger } from '../logging.js';
 import { coreModule } from './index.js';
 import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js';
 import { createConversationModule, type ConversationModuleOptions } from './conversation.js';
-import type { ConversationStore } from './conversation-store.js';
+import type { ConversationStore, ConversationDraft } from './conversation-store.js';
+import { handOffPassage, type PassageDrafts, type PassageSource } from './passage-handoff.js';
 import type { ToolCallStore } from './tool-calls.js';
 import {
   createBrowserAgent,
@@ -35,6 +36,7 @@ import {
   DEFAULT_LAST_SCROLL_DIRECTION_MAX_MS,
   WindowsBrowserChannel,
   type ObservedScrollStop,
+  type PassageResolution,
   type StoppedPassageReference,
   type WindowsBrowserFrame,
   type WindowsBrowserRequest,
@@ -3832,6 +3834,185 @@ describe('the real Windows Chat turn for a web destination', () => {
         controller.abort();
         await expect(pending).resolves.toEqual({ status: 'unavailable' });
       });
+    });
+
+    describe('handing the passage to the chat draft', () => {
+      /** An owner draft that, like the store, writes only against the revision it holds. */
+      const draftStore = (initial: ConversationDraft = { text: '', revision: 3 }, beforeWrite?: () => void) => {
+        const state = { draft: initial };
+        const writeDraft = vi.fn(async (_owner: string, text: string, revision: number) => {
+          beforeWrite?.();
+          if (revision !== state.draft.revision) return { applied: false, draft: state.draft };
+          state.draft = { text, revision: revision + 1 };
+          return { applied: true, draft: state.draft };
+        });
+        return { state, writeDraft, drafts: { readDraft: async () => state.draft, writeDraft } satisfies PassageDrafts };
+      };
+      type Broker = ReturnType<typeof brokerWithScroll>;
+      /** Waits for the broker to ask the app for the passage, which only happens after the draft was read. */
+      const askedFor = async (broker: Broker, before: number) => {
+        await vi.waitFor(() => expect(broker.frames.length).toBeGreaterThan(before));
+        return broker.frames[before]!;
+      };
+      const answer = (broker: Broker, frame: WindowsBrowserFrame) =>
+        broker.channel.receipt(owner, workspaceSession, frame.id, tabId, true, { status: 'current', text: passageText });
+      const handOff = (broker: Broker, drafts: PassageDrafts, reference: StoppedPassageReference, expectedRevision = 3, source: PassageSource = broker.channel) =>
+        handOffPassage({ source, drafts }, owner, { reference, expectedRevision }, new AbortController().signal);
+
+      it('writes only the verified passage into the draft the client saw, once, and keeps no copy', async () => {
+        const broker = brokerWithScroll();
+        const { reference } = await broker.stopAtPassage();
+        const { state, writeDraft, drafts } = draftStore({ text: 'Hi Maja,', revision: 3 });
+        const before = broker.frames.length;
+        const pending = handOff(broker, drafts, reference);
+        answer(broker, await askedFor(broker, before));
+        await expect(pending).resolves.toEqual({ status: 'handed_off', draft: { text: `Hi Maja,\n\n${passageText}`, revision: 4 } });
+        expect(writeDraft).toHaveBeenCalledTimes(1);
+
+        // A repeated request still names the old revision: the page is not read again and nothing is added twice.
+        await expect(handOff(broker, drafts, reference)).resolves.toMatchObject({ status: 'conflict' });
+        expect(broker.frames).toHaveLength(before + 1);
+        expect(state.draft.text).toBe(`Hi Maja,\n\n${passageText}`);
+
+        const empty = draftStore({ text: '  \n', revision: 0 });
+        const asked = broker.frames.length;
+        const second = handOff(broker, empty.drafts, reference, 0);
+        answer(broker, await askedFor(broker, asked));
+        await expect(second).resolves.toMatchObject({ status: 'handed_off', draft: { text: passageText, revision: 1 } });
+      });
+
+      it('reads nothing and leaves the draft alone once the share ended, the session closed or the stop is not the accepted one', async () => {
+        const revoked = brokerWithScroll();
+        const { reference } = await revoked.stopAtPassage();
+        revoked.channel.revokeGrant(grant);
+        const kept = draftStore({ text: 'My note', revision: 3 });
+        const asked = revoked.frames.length;
+        await expect(handOff(revoked, kept.drafts, reference)).resolves.toEqual({ status: 'unavailable', draft: { text: 'My note', revision: 3 } });
+        expect(revoked.frames).toHaveLength(asked);
+        expect(kept.writeDraft).not.toHaveBeenCalled();
+
+        const closed = brokerWithScroll();
+        const open = await closed.stopAtPassage();
+        closed.disconnect();
+        const another = brokerWithScroll();
+        await another.stopAtPassage();
+        const other = draftStore();
+        for (const [broker, ref] of [[closed, open.reference], [another, { ...reference, stopId: 'another-stop' }]] as const) {
+          const before = broker.frames.length;
+          await expect(handOff(broker, other.drafts, ref)).resolves.toMatchObject({ status: 'unavailable' });
+          expect(broker.frames).toHaveLength(before);
+        }
+        expect(other.writeDraft).not.toHaveBeenCalled();
+      });
+
+      it('ends at once when the share is revoked while the app reads, and a late answer is never written', async () => {
+        const broker = brokerWithScroll();
+        const { reference } = await broker.stopAtPassage();
+        const kept = draftStore({ text: 'My note', revision: 3 });
+        const before = broker.frames.length;
+        const pending = handOff(broker, kept.drafts, reference);
+        const frame = await askedFor(broker, before);
+        broker.channel.revokeGrant(grant);
+        // The revocation took effect in the same step and told the app to stop reading; it waited for nothing.
+        expect(broker.channel.passageShareStands(owner, reference)).toBe(false);
+        expect(broker.frames.at(-1)).toMatchObject({ kind: 'cancel' });
+        answer(broker, frame);
+        await expect(pending).resolves.toEqual({ status: 'unavailable', draft: { text: 'My note', revision: 3 } });
+        expect(kept.writeDraft).not.toHaveBeenCalled();
+      });
+
+      it('writes nothing when the share is revoked after the passage was resolved and before the transfer starts', async () => {
+        const broker = brokerWithScroll();
+        const { reference } = await broker.stopAtPassage();
+        const kept = draftStore({ text: 'My note', revision: 3 });
+        const before = broker.frames.length;
+        let resolved: PassageResolution | undefined;
+        const source: PassageSource = {
+          passageShareStands: (who, ref) => broker.channel.passageShareStands(who, ref),
+          resolvePassage: async (who, ref, signal) => {
+            const reading = broker.channel.resolvePassage(who, ref, signal);
+            answer(broker, await askedFor(broker, before));
+            resolved = await reading;
+            broker.channel.revokeGrant(grant);
+            return resolved;
+          },
+        };
+        await expect(handOff(broker, kept.drafts, reference, 3, source)).resolves.toEqual({ status: 'unavailable', draft: { text: 'My note', revision: 3 } });
+        expect(resolved).toEqual({ status: 'current', text: passageText });
+        expect(kept.writeDraft).not.toHaveBeenCalled();
+      });
+
+      it('cannot recall a passage whose transfer already started, and serves nothing further once the share ended', async () => {
+        const broker = brokerWithScroll();
+        const { reference } = await broker.stopAtPassage();
+        const kept = draftStore({ text: '', revision: 3 }, () => broker.channel.revokeGrant(grant));
+        const before = broker.frames.length;
+        const pending = handOff(broker, kept.drafts, reference);
+        answer(broker, await askedFor(broker, before));
+        await expect(pending).resolves.toMatchObject({ status: 'handed_off', draft: { text: passageText } });
+        const after = broker.frames.length;
+        const second = draftStore();
+        await expect(handOff(broker, second.drafts, reference)).resolves.toMatchObject({ status: 'unavailable' });
+        expect(broker.frames).toHaveLength(after);
+        expect(second.writeDraft).not.toHaveBeenCalled();
+      });
+
+      it('loses no typed text: a draft that changed first, or that cannot hold the passage, is left as it is', async () => {
+        const stale = brokerWithScroll();
+        const { reference } = await stale.stopAtPassage();
+        const typed = draftStore({ text: 'Typed on the phone', revision: 5 });
+        const before = stale.frames.length;
+        await expect(handOff(stale, typed.drafts, reference, 3)).resolves.toEqual({ status: 'conflict', draft: { text: 'Typed on the phone', revision: 5 } });
+        expect(stale.frames).toHaveLength(before);
+
+        const raced = draftStore({ text: 'Draft', revision: 3 });
+        const pending = handOff(stale, raced.drafts, reference);
+        const frame = await askedFor(stale, before);
+        raced.state.draft = { text: 'Draft, edited meanwhile', revision: 4 };
+        answer(stale, frame);
+        await expect(pending).resolves.toEqual({ status: 'conflict', draft: { text: 'Draft, edited meanwhile', revision: 4 } });
+
+        const full = draftStore({ text: 'x'.repeat(19_990), revision: 3 });
+        const asked = stale.frames.length;
+        const tooLong = handOff(stale, full.drafts, reference);
+        answer(stale, await askedFor(stale, asked));
+        await expect(tooLong).resolves.toMatchObject({ status: 'draft_full', draft: { revision: 3 } });
+        expect(full.writeDraft).not.toHaveBeenCalled();
+      });
+    });
+
+    it('keeps every confirmed stop of a session instead of evicting the oldest, until its own share ends', async () => {
+      const channel = new WindowsBrowserChannel();
+      const frames: WindowsBrowserFrame[] = [];
+      channel.connect(owner, workspaceSession, (frame) => { frames.push(frame); return true; });
+      const references: StoppedPassageReference[] = [];
+      for (let index = 0; index < 100; index += 1) {
+        const tab = `tab-${index}`;
+        channel.recordSnapshot(owner, workspaceSession, tab, `grant-${index}`, { supportsContinuousScroll: true, snapshotId: `s${index}`, url });
+        const act = async (mode: 'continuous' | 'stop', receipt: (id: string) => Record<string, unknown>) => {
+          const pending = channel.request(owner, workspaceSession, {
+            kind: 'act', tabId: tab, input: { action: 'scroll', snapshotId: `s${index}`, mode, ...(mode === 'continuous' ? { direction: 'down' } : {}) },
+          } as WindowsBrowserRequest, new AbortController().signal, `grant-${index}`);
+          const frame = frames.at(-1)!;
+          channel.receipt(owner, workspaceSession, frame.id, tab, true, receipt(frame.id));
+          await pending;
+          return frame.id;
+        };
+        const motionId = await act('continuous', () => ({ acted: true, action: 'scroll', scrollState: 'running' }));
+        const stopId = await act('stop', (id) => ({
+          acted: true, action: 'scroll', scrollState: 'stopped', stoppedPassage: { tabId: tab, motionId, stopId: id, load, anchor: { id: 'p7' }, digest },
+        }));
+        references.push({ workspaceSessionId: workspaceSession, tabId: tab, stopId });
+      }
+      expect(references.every((reference) => channel.passageShareStands(owner, reference))).toBe(true);
+      const before = frames.length;
+      const oldest = channel.resolvePassage(owner, references[0]!, new AbortController().signal);
+      channel.receipt(owner, workspaceSession, frames[before]!.id, 'tab-0', true, { status: 'current', text: passageText });
+      await expect(oldest).resolves.toEqual({ status: 'current', text: passageText });
+
+      channel.revokeGrant('grant-1');
+      expect(references.map((reference) => channel.passageShareStands(owner, reference)).filter((stands) => !stands)).toHaveLength(1);
+      expect(channel.passageShareStands(owner, references[1]!)).toBe(false);
     });
   });
 
