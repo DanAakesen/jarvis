@@ -384,7 +384,6 @@ struct JarvisProactiveOutreachSection: View {
     @Environment(\.scenePhase) private var scenePhase
     let reloadToken: Int
     let language: JarvisAppLanguage
-    @State private var showsAll = false
     @State private var filter: JarvisOutreachFilter = .toReview
 
     var body: some View {
@@ -394,27 +393,27 @@ struct JarvisProactiveOutreachSection: View {
                 language: language, identifier: "proactive.outreach", retry: { Task { await owner.loadOutreach() } }
             ) { records in
                 let counts = JarvisOutreachFilter.counts(records)
-                let matching = records.filter { filter.matches($0) }
-                let visible = showsAll ? matching : Array(matching.prefix(5))
+                let groups = JarvisOutreachFilter.dayGroups(
+                    records.filter { filter.matches($0) }, now: Date(), language: language
+                )
                 JarvisThemeVStack(alignment: .leading, spacing: .small) {
                     HStack(spacing: 8) {
                         chip(.toReview, title: "To review \(counts.toReview)")
                         chip(.reviewed, title: "Reviewed \(counts.reviewed)")
                         Spacer(minLength: 0)
                     }
-                    JarvisPanel(isFlush: true) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            if matching.isEmpty {
-                                JarvisEmptyState(title: emptyTitle(records), message: emptyMessage(records))
-                            }
-                            ForEach(Array(visible.enumerated()), id: \.element.id) { index, record in
-                                JarvisOutreachRow(record: record, language: language, showsTopDivider: index > 0)
-                            }
-                            if !showsAll, matching.count > 5 {
-                                JarvisOpsRow(
-                                    title: "\(matching.count - 5) more messages", showsChevron: true, showsTopDivider: true,
-                                    identifier: "proactive.outreach.more"
-                                ) { showsAll = true }
+                    if groups.isEmpty {
+                        JarvisPanel(isFlush: true) {
+                            JarvisEmptyState(title: emptyTitle(records), message: emptyMessage(records))
+                        }
+                    }
+                    ForEach(groups) { group in
+                        JarvisGroupHeading(title: group.title, count: group.records.count)
+                        JarvisPanel(isFlush: true) {
+                            VStack(alignment: .leading, spacing: 0) {
+                                ForEach(Array(group.records.enumerated()), id: \.element.id) { index, record in
+                                    JarvisOutreachRow(record: record, language: language, showsTopDivider: index > 0)
+                                }
                             }
                         }
                     }
@@ -437,7 +436,6 @@ struct JarvisProactiveOutreachSection: View {
     private func chip(_ value: JarvisOutreachFilter, title: String) -> some View {
         JarvisChip(title: title, isOn: filter == value, isLarge: false, identifier: "proactive.outreach.filter.\(value.rawValue)") {
             filter = value
-            showsAll = false
         }
     }
 

@@ -556,6 +556,50 @@ public enum JarvisOutreachFilter: String, CaseIterable, Sendable, Identifiable {
         let reviewed = records.filter(\.isRated).count
         return (records.count - reviewed, reviewed)
     }
+
+    /// Newest first, grouped by the day each message was created (Today, Yesterday, then the date), as on Windows.
+    /// A message with no readable time sorts last under "Undated".
+    public static func dayGroups(
+        _ records: [JarvisOutreachRecord], now: Date, language: JarvisAppLanguage
+    ) -> [JarvisOutreachDayGroup] {
+        let calendar = JarvisInsightsDates.calendar
+        let todayKey = JarvisInsightsDates.dayKey(now)
+        let yesterdayKey = JarvisInsightsDates.dayKey(
+            calendar.date(byAdding: .day, value: -1, to: now) ?? now.addingTimeInterval(-86_400)
+        )
+        let dated = records.enumerated().map { ($0.offset, $0.element, JarvisInsightsDates.parse($0.element.createdAt)) }
+        let ordered = dated.sorted { left, right in
+            let l = left.2?.timeIntervalSince1970 ?? 0
+            let r = right.2?.timeIntervalSince1970 ?? 0
+            return l == r ? left.0 < right.0 : l > r
+        }
+        var groups: [JarvisOutreachDayGroup] = []
+        for (_, record, date) in ordered {
+            let key = date.map(JarvisInsightsDates.dayKey) ?? "undated"
+            if let last = groups.last, last.id == key {
+                groups[groups.count - 1].records.append(record)
+                continue
+            }
+            let title: String
+            if key == todayKey {
+                title = JarvisInsightsLocalization.string(.today, language: language)
+            } else if key == yesterdayKey {
+                title = JarvisInsightsLocalization.string(.yesterday, language: language)
+            } else if let date {
+                title = JarvisInsightsDates.template(date, "EEE d MMM", language: language)
+            } else {
+                title = "Undated"
+            }
+            groups.append(JarvisOutreachDayGroup(id: key, title: title, records: [record]))
+        }
+        return groups
+    }
+}
+
+public struct JarvisOutreachDayGroup: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let title: String
+    public internal(set) var records: [JarvisOutreachRecord]
 }
 
 // MARK: - PI monthly budget

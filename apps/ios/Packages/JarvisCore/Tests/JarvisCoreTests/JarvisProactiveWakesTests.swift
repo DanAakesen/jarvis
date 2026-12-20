@@ -58,13 +58,19 @@ final class JarvisProactiveWakesTests: XCTestCase {
         let closed = JarvisInboxItem(
             id: "22222222", path: "Inbox/Closed/Done.md", title: "Done", excerpt: "", closed: true, lastFeedback: .up
         )
+        let older = JarvisInboxItem(
+            id: "55555555", path: "Inbox/Closed/Older.md", title: "Older", excerpt: "", closed: true, createdAt: "2026-12-01T09:00:00Z"
+        )
+        let newer = JarvisInboxItem(
+            id: "66666666", path: "Inbox/Closed/Newer.md", title: "Newer", excerpt: "", closed: true, createdAt: "2026-12-10T09:00:00Z"
+        )
         let gate = AsyncGate()
         await gate.hold()
         let model = JarvisProactiveInboxModel(
             undoDuration: .milliseconds(10),
             loadItems: { _ in [open] },
             loadClosedItems: { scope in
-                if scope == nil { return [open, closed] }
+                if scope == nil { return [open, older, closed, newer] }
                 await gate.enter()
                 return [closed]
             },
@@ -74,7 +80,10 @@ final class JarvisProactiveWakesTests: XCTestCase {
             sleep: { _ in }
         )
         await model.loadClosedItems()
-        XCTAssertEqual(model.closedItems.map(\.id), ["22222222"], "only closed rows, never the open ones")
+        XCTAssertEqual(
+            model.closedItems.map(\.id), ["66666666", "55555555", "22222222"],
+            "only closed rows, newest first, undated last"
+        )
         XCTAssertTrue(model.closedLoaded)
 
         model.scope = .work
@@ -820,7 +829,7 @@ final class JarvisProactiveWakesTests: XCTestCase {
         )
 
         await model.loadItems()
-        XCTAssertEqual(model.visibleOpenItems.map(\.id), [item1.id, item2.id])
+        XCTAssertEqual(model.visibleOpenItems.map(\.id), [item2.id, item1.id], "newest first, as on Windows")
 
         // Closing before opening detail is rejected; no refetch happens.
         XCTAssertFalse(model.canClose(item1))
@@ -851,7 +860,7 @@ final class JarvisProactiveWakesTests: XCTestCase {
         model.undoPendingClose()
         await sleepGate.release()
         await model.settle()
-        XCTAssertEqual(model.visibleOpenItems.map(\.id), [item1.id, item2.id])
+        XCTAssertEqual(model.visibleOpenItems.map(\.id), [item2.id, item1.id])
         let closesAfterUndo = await recorder.closeCalls
         XCTAssertTrue(closesAfterUndo.isEmpty)
 

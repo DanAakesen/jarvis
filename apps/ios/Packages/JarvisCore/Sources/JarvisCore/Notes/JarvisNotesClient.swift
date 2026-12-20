@@ -1697,12 +1697,26 @@ public final class JarvisProactiveInboxModel {
         do {
             let fetched = try await closedItemsLoader(requestedScope)
             guard !Task.isCancelled, generation == closedGeneration, scope == requestedScope else { return }
-            closedItems = fetched.filter(\.closed)
+            closedItems = Self.newestFirst(fetched.filter(\.closed))
             closedLoaded = true
         } catch {
             guard !Task.isCancelled, generation == closedGeneration, scope == requestedScope else { return }
             closedError = "Unable to load closed Inbox items right now."
         }
+    }
+
+    /// Newest first by creation time, else by the note's date, as on Windows; notes with neither keep the server's order at the end.
+    private static func newestFirst(_ items: [JarvisInboxItem]) -> [JarvisInboxItem] {
+        func stamp(_ item: JarvisInboxItem) -> TimeInterval {
+            if let created = item.createdAt, let date = JarvisInsightsDates.parse(created) { return date.timeIntervalSince1970 }
+            guard let day = item.date else { return 0 }
+            if let date = JarvisInsightsDates.parse(day) { return date.timeIntervalSince1970 }
+            return JarvisInsightsDates.date(fromDayKey: String(day.prefix(10)))?.timeIntervalSince1970 ?? 0
+        }
+        return items.enumerated().sorted { left, right in
+            let l = stamp(left.element), r = stamp(right.element)
+            return l == r ? left.offset < right.offset : l > r
+        }.map(\.element)
     }
 
     private func loadItemsCore() async -> ListLoadOutcome {
@@ -1741,7 +1755,7 @@ public final class JarvisProactiveInboxModel {
                     return .superseded
                 }
                 invalidateDetails()
-                items = fetched
+                items = Self.newestFirst(fetched)
                 loaded = true
                 loadUnavailable = false
                 if generation == listGeneration {
