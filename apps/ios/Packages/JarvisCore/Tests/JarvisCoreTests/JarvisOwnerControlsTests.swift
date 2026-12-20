@@ -1069,6 +1069,52 @@ final class JarvisOwnerControlsTests: XCTestCase {
     }
 
     @MainActor
+    func testASavedLinkedWriteWhoseReadBackFailedStaysSavedIsNeverReplayedAndTheNextVoteLooksTheItemUpAgain() async throws {
+        let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
+        await server.setEmitsRevisions(true)
+        await server.seedFinding(Self.findingID, feedback: nil)
+        await server.setReadBackFailure(true)
+        let owner = try makeClient(server)
+        let proactive = JarvisProactiveClient(client: owner)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: owner))
+        await model.loadOutreach()
+        let record = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
+        model.setOutreachNote("typed on the phone", for: record)
+        let lookupPath = "/proactive/items/\(Self.findingID)".lowercased()
+        func lookups() async -> Int {
+            await server.requests.filter { $0.method.rawValue.uppercased() == "GET" && $0.url.path.lowercased().hasSuffix(lookupPath) }.count
+        }
+
+        var prepared = await model.beginFindingThumb(itemID: Self.findingID, up: true, using: proactive)
+        guard case .ready(.revision(let shown)) = prepared else { return XCTFail("expected a revision, got \(prepared)") }
+        let saved = try await proactive.apply(.useful, to: Self.findingID, linkedVote: .revision(shown))
+        XCTAssertEqual(saved.id, Self.findingID, "a 200 without a revision is a saved vote, not a failure")
+        model.endFindingThumb(itemID: Self.findingID)
+        await model.loadOutreach()
+        XCTAssertFalse(model.hasUnconfirmedFindingThumb(itemID: Self.findingID, up: true), "no retry is offered")
+        let kept = await server.findingRatings[Self.findingID]
+        XCTAssertEqual(kept, "useful")
+        var posts = await server.postCount(containing: "/proactive/items/")
+        XCTAssertEqual(posts, 1, "never reposted")
+        XCTAssertTrue(model.hasOutreachDraft("m1"), "the typed note stays")
+        let retry = await model.retryFindingThumb(itemID: Self.findingID, using: proactive)
+        XCTAssertEqual(retry, .notPending)
+
+        // The next vote is a new decision: the exact item is read again and the write carries what that read said.
+        let before = await lookups()
+        prepared = await model.beginFindingThumb(itemID: Self.findingID, up: false, using: proactive)
+        let after = await lookups()
+        XCTAssertEqual(after, before + 1)
+        guard case .ready(.revision(let fresh)) = prepared else { return XCTFail("expected a revision, got \(prepared)") }
+        XCTAssertNotEqual(fresh, shown, "the revision of the vote that was just saved, not the one read before it")
+        _ = try await proactive.apply(.wrong, to: Self.findingID, linkedVote: .revision(fresh))
+        posts = await server.postCount(containing: "/proactive/items/")
+        XCTAssertEqual(posts, 2)
+        let sent = await server.expectedRevisions(containing: "/proactive/items/")
+        XCTAssertEqual(sent, [shown, fresh])
+    }
+
+    @MainActor
     func testTheSameFindingThumbAfterANotSavedWriteKeepsItsNullGuardSoALinkAppearingMeanwhileStillRefuses() async throws {
         let server = OutreachServerDouble(rowsJSON: "[]")
         await server.setEmitsRevisions(true)
@@ -2720,6 +2766,8 @@ private actor OutreachServerDouble: HTTPTransport {
     private var linkedFailure = false
     /// The finding's thumb is saved, then the mirror onto its messages fails (503).
     private var findingMirrorFailure = false
+    /// The finding's thumb and its linked message are saved, then the backend cannot read the vote back: a 200 with no `outreachRevision`.
+    private var readBackFailure = false
     private var knownFindings: Set<String> = []
     private var failFindingReads = false
     /// Another device thumbs the finding right after the next read of it.
@@ -2759,6 +2807,7 @@ private actor OutreachServerDouble: HTTPTransport {
     /// The backend saves the message's own rating, then fails to mirror it onto the finding.
     func setLinkedFailure(_ value: Bool) { linkedFailure = value }
     func setFindingMirrorFailure(_ value: Bool) { findingMirrorFailure = value }
+    func setReadBackFailure(_ value: Bool) { readBackFailure = value }
     /// A finding the items routes know, with the thumb it holds.
     func seedFinding(_ id: String, feedback: String?) {
         knownFindings.insert(id)
@@ -2926,6 +2975,12 @@ private actor OutreachServerDouble: HTTPTransport {
                 }
                 var saved = itemJSON(id)
                 if emitsRevisions, linked.isEmpty { saved["outreachRevision"] = NSNull() }
+                // As the backend: a linked write answers with the new vote's revision, unless the read-back failed.
+                if emitsRevisions, !readBackFailure,
+                   let rated = rows.filter({ ($0["itemId"] as? String) == id })
+                       .max(by: { ($0["createdAt"] as? String ?? "") < ($1["createdAt"] as? String ?? "") }) {
+                    saved["outreachRevision"] = Self.revision(rated)
+                }
                 return Self.json(saved)
             }
         }
