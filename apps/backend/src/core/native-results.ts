@@ -137,10 +137,18 @@ export interface NativeResultTurnContext {
   readonly turnId: string;
   readonly staged: StoredCandidate[];
   readonly deletedCalendarEvents: Array<{ readonly calendarId: string; readonly eventId: string }>;
+  /** Set by whichever component attached a visual for Dan during this call, so the route can report it to the turn. */
+  visual?: boolean;
 }
 
 /** Active only inside verified, non-smoke, non-brain authenticated tool executions. */
 export const nativeResultTurn = new AsyncLocalStorage<NativeResultTurnContext>();
+
+/** Records that this tool call attached a visual for Dan (a Chat block, a staged native result or a live window). */
+export function markTurnVisual(): void {
+  const turn = nativeResultTurn.getStore();
+  if (turn) turn.visual = true;
+}
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -316,11 +324,28 @@ export function wantsVisualPresentation(input: unknown): boolean {
   return isObject(input) && input.present === 'visual';
 }
 
+/**
+ * The one rule for any visual attached to a reply (a Chat block, a staged native result or a live window), whatever it shows: it is
+ * the answer. The reply restates none of it and writes no introduction; text appears only when it adds something the visual cannot
+ * carry, or when Dan asked for an explanation or a text-only answer.
+ */
+export const visualAnswerRule =
+  'It is the answer: do not list, tabulate or restate what it shows, do not introduce it, and do not show it again with another tool. ' +
+  'Write text only for something it cannot carry, such as a conflict, an insight or a caveat, or when Dan asked for an explanation or a text-only answer; otherwise write nothing more.';
+
+/** Tool-result note for a visual attached automatically from a verified result (a task card or a usage summary). */
+export const visualAttachedNote = `A visual of this result is attached below your reply. ${visualAnswerRule}`;
+
 /** Tool-result note that steers the model so the attached visual is not repeated in the reply or a second block. */
 export const calendarVisualAttachedNote =
   'A calendar view of exactly these events is attached below your reply and Dan can act on each event there. ' +
-  'Do not list, tabulate or restate the events, times or locations, and do not call show_in_chat or workspace_command for them. ' +
-  'Write at most one short sentence of commentary on what stands out, such as a conflict, a free day or a busy stretch.';
+  'Do not list, tabulate or restate the events, times or locations, do not introduce the view, and do not call show_in_chat or workspace_command for them. ' +
+  'Write text only for something the view cannot carry, such as a conflict, a free day or a busy stretch, or when Dan asked for an explanation; otherwise write nothing more.';
+
+/** Voice variant: the view is saved in Chat, but a spoken turn must still answer, so only what the view cannot carry is said. */
+export const calendarVoiceVisualNote =
+  'A calendar view of exactly these events is saved in Chat for Dan. Do not read out the events, times or locations. ' +
+  'Say in one short sentence only what the view cannot carry, such as a conflict, a free day or a busy stretch, or answer what Dan asked.';
 
 /** Plain words for why a schedule is partial. The wire carries only `complete` and this reason, never a second flag. */
 export function scheduleGapReason(gaps: { readonly unreadable?: boolean; readonly cutOff?: boolean; readonly omitted?: number }): string {
@@ -1066,6 +1091,19 @@ export class NativeResultBuffer {
     }
     const results: NativeResult[] = [];
     const usedBlockIds = new Set<string>();
+    // A verified result gets one visual. A task card the model wrote for a task Jarvis already staged repeats it (same task id).
+    const stagedTaskIds = new Set(entry.candidates.flatMap((candidate) =>
+      candidate.payload.kind === 'task' ? [candidate.payload.taskId] : []));
+    if (stagedTaskIds.size > 0) {
+      for (let index = finalBlocks.length - 1; index >= 0; index--) {
+        const block = finalBlocks[index]!;
+        if (block.type !== 'view' || (block.windowId && entry.windowBindings.has(block.windowId)) || !('view' in block.data)) continue;
+        const view = block.data.view;
+        if (view.renderer === 'task-card' && stagedTaskIds.has(view.data.id)) finalBlocks.splice(index, 1);
+      }
+    }
+    // A chart the model drew is the usage visual Dan asked for; the staged totals card would be a second one.
+    const modelChartAttached = finalBlocks.some((block) => block.type === 'chart');
     const validationOptions = input.app ? generatedViewValidationOptions(input.app) : {};
     const isSchedule = (candidate: (typeof entry.candidates)[number]) => candidate.payload.kind === 'calendar-schedule';
     // The visual Dan asked to see is never the one to give way to the caps below.
@@ -1090,6 +1128,7 @@ export class NativeResultBuffer {
     for (const candidate of ordered) {
       if (results.length >= nativeResultLimits.resultsPerMessage) break;
       if (!validPayload(candidate.payload) || !candidate.fallback) continue;
+      if (modelChartAttached && candidate.payload.kind === 'cost') continue;
       if (finalBlocks.length >= chatBlockLimits.blocksPerMessage && isSchedule(candidate)) {
         // The newest model-authored view goes first, then the newest forecast or chart. A bound window, a map and
         // a block already linked to a native result are Jarvis's own and never give way.

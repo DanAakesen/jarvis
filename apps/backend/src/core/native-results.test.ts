@@ -1100,6 +1100,65 @@ describe('server-derived nativeResults (#2588)', () => {
     }
   });
 
+  describe('one visual per result, whoever produced it', () => {
+    const taskCardFor = (id: string): ChatBlock => ({
+      version: 1, id: randomUUID(), type: 'view', title: 'Task', source: { label: 'Vault tasks', issuedAt: '2026-12-15T08:00:00Z' }, summary: 'A task',
+      data: { view: { version: 1, title: 'Task', renderer: 'task-card', data: { id, title: 'Task A', state: 'Open' },
+        source: { id: 'now', status: 'complete', updatedAt: '2026-12-15T08:00:00Z' } } },
+    });
+    const modelChart: ChatBlock = {
+      version: 1, id: randomUUID(), type: 'chart', title: 'Usage by day', source: { label: 'Jarvis usage', status: 'complete' }, summary: 'Usage rose.',
+      data: { xLabel: 'Day', panels: [{ title: 'DKK', unit: 'DKK', kind: 'bar', series: [{ name: 'Cost', points: [{ x: 'Mon', y: 1 }, { x: 'Tue', y: 2 }] }] }] },
+    };
+    const taskModule: BackendModule = {
+      id: 'test-visual-dedupe', registerRoutes: async () => {},
+      tools: [{ name: 'vault_task_create', description: 'Create fake task A', inputSchema: { type: 'object', properties: {}, additionalProperties: true },
+        execute: async () => ({ id: taskIdA, version: taskVersion1, done: false, text: 'Task A' }) }],
+    };
+    const createTaskAndUsageWith = (calls: (server: ReturnType<typeof buildApp>, turnId: string) => Promise<void>) => setupChatApp(async function* (server, turnId) {
+      await calls(server, turnId);
+      yield 'Done.';
+    }, [taskModule]);
+    const createTaskAndUsage = (blocks: ChatBlock[]) => createTaskAndUsageWith(async (server, turnId) => {
+      for (const block of blocks) server.chatBlocks.add('7', block);
+      await server.inject({ method: 'POST', url: '/tools/vault_task_create', payload: {}, headers: authHeaders(turnId) });
+      await server.inject({ method: 'POST', url: '/tools/get_usage', payload: { period: '7d' }, headers: authHeaders(turnId) });
+    });
+
+    it('drops a model task card for a task Jarvis already staged, and keeps one for another task', async () => {
+      const own = taskCardFor(taskIdA);
+      const other = taskCardFor('b'.repeat(64));
+      const frames = await createTaskAndUsage([own, other]).runTurn('Create task A and show usage');
+      const blocks = frames.find((f) => f.name === 'done')!.data.blocks as ChatBlock[];
+      expect(blocks.map((block) => block.id)).toContain(other.id);
+      expect(blocks.map((block) => block.id)).not.toContain(own.id);
+      const results = frames.find((f) => f.name === 'done')!.data.nativeResults as NativeResult[];
+      expect(results.filter((result) => result.kind === 'task')).toHaveLength(1);
+    });
+
+    it('tells the turn a read\'s own visual is the answer, but never a task card that comes from a write', async () => {
+      let usage: Record<string, unknown> = {};
+      let created: Record<string, unknown> = {};
+      await createTaskAndUsageWith(async (server, turnId) => {
+        created = (await server.inject({ method: 'POST', url: '/tools/vault_task_create', payload: {}, headers: authHeaders(turnId) })).json();
+        usage = (await server.inject({ method: 'POST', url: '/tools/get_usage', payload: { period: '7d' }, headers: authHeaders(turnId) })).json();
+      }).runTurn('Create task A and show usage');
+      expect(usage).toMatchObject({ outcome: 'ok', visual: true, confirmation: expect.stringContaining('do not introduce it') });
+      expect(created.visual).toBeUndefined();
+      expect(String(created.confirmation)).not.toContain('do not introduce it');
+    });
+
+    it('shows the chart the model drew instead of a second usage card, and the staged usage card alone when there is no chart', async () => {
+      const withChart = await createTaskAndUsage([modelChart]).runTurn('Show my usage as a chart');
+      const chartDone = withChart.find((f) => f.name === 'done')!.data;
+      expect((chartDone.nativeResults as NativeResult[]).map((result) => result.kind)).not.toContain('cost');
+      expect((chartDone.blocks as ChatBlock[]).filter((block) => block.type === 'chart')).toHaveLength(1);
+
+      const without = await createTaskAndUsage([]).runTurn('Show my usage');
+      expect((without.find((f) => f.name === 'done')!.data.nativeResults as NativeResult[]).map((result) => result.kind)).toContain('cost');
+    });
+  });
+
   it('Calendar exact membership: separates A then B in Chat & Voice, never downgrades readOnly, and stays static on >50', async () => {
     const buffer = new NativeResultBuffer();
 
@@ -2163,7 +2222,9 @@ describe('server-derived nativeResults (#2588)', () => {
       expect(dispatched.filter((d) => d.viewId === `google-${turnId}`)).toHaveLength(beforeOverwriteCount);
 
       // 3. Distinct views in the same turn (different day's events or unrelated list) are NOT collapsed.
-      const distinctResult = await workspaceCommandTool.execute(
+      //    A live window in Voice is a visual Dan can see, so it is the answer; a reused calendar view is not counted again.
+      const distinctTurn = { ownerId, turnId, staged: [], deletedCalendarEvents: [] } as { visual?: boolean } & Record<string, unknown>;
+      const distinctResult = await nativeResultTurn.run(distinctTurn as never, () => workspaceCommandTool.execute(
         {
           commandId: '2ed79a11-b638-5283-84d6-a362ee8fc511',
           operation: 'create',
@@ -2183,8 +2244,9 @@ describe('server-derived nativeResults (#2588)', () => {
         },
         reqStub,
         new AbortController().signal,
-      );
+      ));
       expect(distinctResult).toMatchObject({ type: 'generated-view', view: { title: 'Open tasks' } });
+      expect(distinctTurn.visual).toBe(true);
       await vi.waitFor(() => expect(saved).toHaveLength(2));
       expect(saved[1]!.title).toBe('Open tasks');
       expect(saved[1]!.sourceItemId).not.toBe(saved[0]!.sourceItemId);

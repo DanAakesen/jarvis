@@ -121,7 +121,7 @@ describe('PI voice turns', () => {
     await settled();
     expect(inputs).toEqual([{
       messageId: '42', requestId: expect.stringMatching(/^[a-f0-9-]{36}$/u), sessionId: '7', text: 'what is next', channel: 'voice',
-      proactiveContext: 'Jarvis told Dan about a build.', onTurnDeadline: expect.any(Function), deadlineAt: expect.any(Number),
+      proactiveContext: 'Jarvis told Dan about a build.', onTurnDeadline: expect.any(Function), onVisualAnswer: expect.any(Function), deadlineAt: expect.any(Number),
     }]);
     expect(inputs[0]!.deadlineAt).toBeGreaterThanOrEqual(before + PI_VOICE_TURN_DEADLINE_MS);
     expect(inputs[0]!.deadlineAt).toBeLessThanOrEqual(after + PI_VOICE_TURN_DEADLINE_MS);
@@ -199,6 +199,27 @@ describe('PI voice turns', () => {
     await settled();
     expect(spoken).toEqual([failureCopy.no_reply.voice]);
     expect(logs[0]).toMatchObject({ outcome: 'failed' });
+  });
+
+  it('says nothing and reports the visual when a window Dan can see is the whole answer', async () => {
+    const agent: PiVoiceAgent = {
+      async *stream(input) { input.onVisualAnswer?.(); yield ' '; },
+    };
+    const { turns, spoken, logs, settled } = setup(agent);
+    turns.start(turn);
+    await settled();
+    expect(spoken).toEqual([]);
+    expect(logs[0]).toMatchObject({ outcome: 'ok' });
+  });
+
+  it('still speaks the reply when a visual came with extra context', async () => {
+    const agent: PiVoiceAgent = {
+      async *stream(input) { input.onVisualAnswer?.(); yield 'You have a clash at three.'; },
+    };
+    const { turns, spoken, settled } = setup(agent);
+    turns.start(turn);
+    await settled();
+    expect(spoken).toEqual(['You have a clash at three.']);
   });
 
   it('stops a turn at the deadline and says so in one sentence', async () => {

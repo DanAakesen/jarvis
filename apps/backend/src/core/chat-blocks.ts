@@ -15,7 +15,7 @@ import {
   type WorkspaceCommand,
 } from '@jarvis/contracts';
 import { appleMapsGuidance, generatedViewValidationOptions, proseViewGuidance } from './generated-view-validation.js';
-import { nativeResultTurn } from './native-results.js';
+import { markTurnVisual, nativeResultTurn, visualAnswerRule } from './native-results.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
 
 const pendingTtlMs = 15 * 60 * 1000;
@@ -140,6 +140,7 @@ export async function deliverChatWindow(app: FastifyInstance, sessionId: string,
     if (nativeTurn) {
       app.nativeResults?.syncDeliveredChatWindow(nativeTurn.ownerId, nativeTurn.turnId, windowId, view, block);
     }
+    markTurnVisual();
   }
   // Browsers show generated content in the workspace; native Chat renders the saved inline block.
   try {
@@ -150,7 +151,7 @@ export async function deliverChatWindow(app: FastifyInstance, sessionId: string,
         { ...command, commandId: randomUUID(), operation: 'create' }, signal).catch(() => undefined);
     }
   }
-  return { confirmation: 'Window attached to this chat reply. No additional display command is needed.' };
+  return { confirmation: `Window attached to this chat reply. No additional display command is needed. ${visualAnswerRule}` };
 }
 
 export class VoiceWindowArchiveFailure extends ToolFailure {
@@ -193,7 +194,7 @@ const contractRefusal = 'The block does not match the contract: version 1, a typ
 export const showInChatTool: JarvisTool = {
   name: 'show_in_chat',
   description: 'Show structured content inside this chat reply, below your text, when a sentence is not the best way to present a result: a forecast, a chart, a list, a table, a timeline or a status. ' +
-    'Use it only in typed chat; in a voice conversation show it on the screen with workspace_command instead. Call it in the same turn, then write one short sentence that introduces it and do not repeat its numbers. ' +
+    'Use it only in typed chat; in a voice conversation show it on the screen with workspace_command instead. Call it in the same turn. The block is the answer: do not introduce it or repeat its values, and write text only for something it cannot carry (a caveat, a conflict, an insight) or when Dan asked for an explanation or a text-only answer. ' +
     'You choose the type: forecast (one place and date: conditions, high and low in °C), chart (panels, each with one unit and its own scale, for example temperature in °C and rain probability in %, never mixed; use null for a missing value), or view (a generated view with the list, table, detail, timeline, task-card, status or image renderer; prose belongs in the reply, never in a block, and a refused text view is final: write those words in the reply). ' +
     'The block is saved with the reply and never changes later. Use real values from a tool result, never invented ones; say so in source.status partial with a reason when data is incomplete. ' +
     'source.label names where the data came from; source.issuedAt is when it was issued (it defaults to now). summary is the text alternative and must state the key values.',
@@ -222,9 +223,13 @@ export const showInChatTool: JarvisTool = {
     if (!app.chatBlocks.add(sessionId, block)) {
       throw new ToolRefusal(`A reply holds at most ${chatBlockLimits.blocksPerMessage} blocks. Nothing more was shown.`);
     }
+    const partial = (input as { source?: { status?: unknown } }).source?.status === 'partial';
+    // A partial block needs its caveat in words, so it never makes the turn visual-only.
+    if (!partial) markTurnVisual();
     return {
       blockId: block.id,
-      confirmation: 'The block will appear under your reply. Write a short sentence that introduces it and do not repeat its values.',
+      confirmation: `The block will appear under your reply. ${visualAnswerRule}` +
+        (partial ? ' It is marked partial: say in one sentence what is missing.' : ''),
     };
   },
 };

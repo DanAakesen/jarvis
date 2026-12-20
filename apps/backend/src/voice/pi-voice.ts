@@ -103,6 +103,8 @@ export interface PiVoiceTurnResult {
   readonly acknowledged: boolean;
   /** True when PI executed at least one tool call during this turn. */
   readonly hadToolActivity?: boolean;
+  /** True when the turn ended with no words because a visual on Dan's screen is the whole answer; nothing is spoken. */
+  readonly visualShown?: boolean;
   /** Server-observed write tool receipts recorded by PI during this turn (never inferred from reply text or read tools). */
   readonly writeReceipts?: readonly PiTurnWriteOutcome[];
 }
@@ -169,6 +171,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     let acknowledged = false;
     let timeoutSpoken = false;
     let reply: string | undefined;
+    let visualShown = false;
     const engine = turn.fastPath?.reply ? 'fast_path' : 'pi';
     try {
       signal.throwIfAborted();
@@ -200,6 +203,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
                 },
               }
             : {}),
+          onVisualAnswer() { visualShown = true; },
           onTurnDeadline(text) {
             if (timeoutSpoken || options.signal.aborted || controller.signal.aborted) return;
             timeoutSpoken = true;
@@ -238,7 +242,9 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       signal.removeEventListener('abort', finishTools);
       finishTools();
     }
-    if (outcome === 'ok' && !reply) { outcome = 'failed'; reply = failureCopy.no_reply.voice; }
+    // A visual on Dan's screen can be the whole answer; the gateway says so only when nothing else still needs words.
+    const visualOnly = outcome === 'ok' && !reply && visualShown;
+    if (outcome === 'ok' && !reply && !visualOnly) { outcome = 'failed'; reply = failureCopy.no_reply.voice; }
     // A cancelled or superseded turn says nothing: the session ended, or Dan has already moved on.
     if (speakResult && reply && !timeoutSpoken && !options.signal.aborted && !controller.signal.aborted) {
       options.speak(reply, turn.delegationId);
@@ -258,6 +264,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       ...(reply !== undefined ? { reply } : {}),
       acknowledged,
       hadToolActivity,
+      ...(visualOnly ? { visualShown: true } : {}),
       writeReceipts,
     };
   }

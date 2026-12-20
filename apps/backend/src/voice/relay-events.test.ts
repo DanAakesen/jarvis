@@ -543,6 +543,27 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
     expect(relay.upstreamEvents.some(e => e.type === 'response.create')).toBe(true);
   });
 
+  it.each([
+    ['a visual alone', true, '', false],
+    ['a visual with extra context', true, 'You have a clash at three.', true],
+    ['an ordinary answer', false, 'You have Design Review at 14:00.', true],
+  ])('resumes speech only when there is something to say: %s', async (_name, visual, reply, resumes) => {
+    const relay = await startRelay(storeFor('3050'), {
+      async *stream(input) { if (visual) input.onVisualAnswer?.(); yield reply; },
+    });
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_visual' });
+    await relay.commitTurn('item_visual');
+    relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Show my agenda' });
+    relay.sendUpstream(completedToolResponse('call_visual', VOICE_TOOL_ASK_JARVIS, { request: 'Show my agenda' }, 'resp_visual'));
+    await until(() => functionOutputs(relay.upstreamEvents).length === 1, 'function output');
+    await settle(liveSockets);
+    const payload = functionOutputs(relay.upstreamEvents)[0]!.payload as Record<string, unknown>;
+    if (visual && !reply) expect(payload).toEqual({ ok: true, outcome: 'ok', visual: 'shown' });
+    else expect(payload).toMatchObject({ ok: true, outcome: 'ok', answer: reply });
+    expect(relay.upstreamEvents.some(e => e.type === 'response.create')).toBe(resumes);
+  });
+
   it('supersedes an in-flight ask_jarvis call with once-only settlement, aborts on barge-in and session end, and handles PI failure without switching engines or calling Decision', async () => {
     const piInputs: Array<{ input: ConversationAgentInput; signal?: AbortSignal }> = [];
     const reflexSpy = vi.fn();

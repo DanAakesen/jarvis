@@ -1706,6 +1706,7 @@ function registerVoiceRoute(
       const boundOrigin = ownerGroup.windowsOrigin ?? windowsOrigin;
       const dispatchOrigin = resolveDispatchWindowsOrigin(boundOrigin);
       const owner = request.principal!.objectId;
+      let silentVisualAnswer = false;
 
       for (const slot of batch.slots) {
         if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
@@ -2036,10 +2037,11 @@ function registerVoiceRoute(
           sendFunctionCallOutputOnce(slot, {
             ok: result.outcome === 'ok',
             outcome: result.outcome,
-            answer: result.reply,
+            ...(result.visualShown ? { visual: 'shown' } : { answer: result.reply }),
             ...(draftCommitOutcome ? { draftCommitOutcome } : {}),
             ...(draftCommitOutcome === 'uncertain' ? { uncertainEffect: true, doNotRetry: true } : {}),
           });
+          if (result.visualShown && result.outcome === 'ok' && batch.slots.length === 1) silentVisualAnswer = true;
         } finally {
           if (draftCommitToken && !draftCommitSettled) {
             // Once PI has started, a write may have been dispatched, so an interrupted turn stays uncertain and is never retried blindly.
@@ -2049,7 +2051,8 @@ function registerVoiceRoute(
         }
       }
 
-      scheduleSingleToolResume(batch, primaryCallId);
+      // A visual on Dan's screen was the whole answer: Realtime gets the result but is not asked to speak.
+      if (!silentVisualAnswer) scheduleSingleToolResume(batch, primaryCallId);
     };
 
     const dispatchCompletedResponseToolCalls = (event: Record<string, unknown>): void => {

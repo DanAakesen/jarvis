@@ -51,6 +51,7 @@ import { archiveVoiceWindow, voiceWindowTurn } from './chat-blocks.js';
 import {
   extractCalendarResultTitles,
   nativeResultTurn,
+  visualAttachedNote,
   type NativeResultTurnContext,
   type VoiceCalendarArchiveInput,
 } from './native-results.js';
@@ -364,6 +365,9 @@ export const coreModule: BackendModule = {
           : undefined;
         let outcome: ToolCallOutcome = 'ok';
         let result: unknown;
+        // `automaticVisual`: Jarvis derived a visual from this result (a task card, a usage summary). `attachedVisual`: any visual for Dan.
+        let automaticVisual = false;
+        let attachedVisual = false;
         try {
           const blockedRefusal = windowsActionsBlocked !== undefined
             ? windowsActionsBlockedToolRefusal(tool, request.body)
@@ -443,6 +447,9 @@ export const coreModule: BackendModule = {
               deletedCalendarEvents: nativeTurnContext.deletedCalendarEvents,
             });
             committedCalendarResult = committed?.calendarResult;
+            // A task card derives from a write, which always needs its receipt in words, so only a read's summary counts as the answer.
+            if (committed?.voiceArchive?.payload?.kind === 'cost') automaticVisual = true;
+            if (committedCalendarResult?.payload.kind === 'calendar-schedule') attachedVisual = true;
             // Only a staged calendar visual can be repeated by a model-authored list; a plain read leaves no view.
             if (archiveVoiceResult && committedCalendarResult?.payload.kind === 'calendar-schedule') {
               const titles = extractCalendarResultTitles(result, committedCalendarResult?.fallbackView);
@@ -496,7 +503,14 @@ export const coreModule: BackendModule = {
           ...(tool.receipt ? { receipt: tool.receipt } : {}),
           input: request.body,
         });
-        return { tool: tool.name, outcome, result, confirmation };
+        // Voice counts only a window a client confirmed: a staged card or schedule may exist only in the archive there, and CarPlay
+        // has no screen. In Chat every attached visual counts.
+        const visual = outcome === 'ok' && !carPlay &&
+          (nativeTurnContext?.visual === true || (presentationSurface === 'chat' && (automaticVisual || attachedVisual)));
+        const derivedNote = outcome === 'ok' && !carPlay && automaticVisual && presentationSurface === 'chat' && nativeTurnContext?.visual !== true
+          ? ` ${visualAttachedNote}`
+          : '';
+        return { tool: tool.name, outcome, result, confirmation: `${confirmation}${derivedNote}`, ...(visual ? { visual: true } : {}) };
       });
     }
   },

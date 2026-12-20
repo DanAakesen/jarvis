@@ -1509,6 +1509,49 @@ describe('PI gateway', () => {
       expect(store.turns[0]).toMatchObject({ outcome: 'failed', outputTokens: 5 });
     });
 
+    describe('a visual Dan can see as the whole answer', () => {
+      const progressOnly = (registry: ReturnType<typeof setup>['registry'], receipts: Array<{ confirmation: string; action: boolean; failed?: boolean; visual?: boolean }>) =>
+        (call: Call) => {
+          const grant = registry.resolve(turnOf(call))!;
+          grant.results.push({ tool: 'show_in_chat', outcome: 'ok' });
+          grant.receipts.push(...receipts);
+          const item = { type: 'mcp_call', id: 'mcp_1', name: 'call_tool', server_label: 'jarvis' };
+          return sse(delta('Showing it.'), frame({ type: 'response.output_item.added', item }),
+            frame({ type: 'response.output_item.done', item: { ...item, status: 'completed' } }), completed(100, 0, 5));
+        };
+      const stream = async (gateway: ReturnType<typeof setup>['gateway']) => {
+        const seen: ConversationAgentChunk[] = [];
+        const visual = vi.fn();
+        for await (const chunk of gateway.stream({ messageId: '42', sessionId: '7', text: 'show my tasks', onVisualAnswer: visual }, 'Bearer x', new AbortController().signal)) seen.push(chunk);
+        return { seen, visual };
+      };
+
+      it('ends the turn with no text and says so, instead of failing with no reply', async () => {
+        const { gateway, registry, store } = setup([call => progressOnly(registry, [{ confirmation: 'Shown in Chat.', action: false, visual: true }])(call)]);
+        const { visual } = await stream(gateway);
+        expect(visual).toHaveBeenCalledTimes(1);
+        expect(store.turns[0]).toMatchObject({ outcome: 'ok' });
+      });
+
+      it.each([
+        ['a plain read with no visual', [{ confirmation: 'Three tasks.', action: false }]],
+        ['an action beside the visual', [{ confirmation: 'Completed task: Pay rent.', action: true }, { confirmation: 'Shown in Chat.', action: false, visual: true }]],
+        ['a failed call beside the visual', [{ confirmation: 'Not done.', action: false, failed: true }, { confirmation: 'Shown in Chat.', action: false, visual: true }]],
+      ])('still fails with no reply for %s, so it is told in words', async (_name, receipts) => {
+        const { gateway, registry } = setup([call => progressOnly(registry, receipts)(call)]);
+        await expect(stream(gateway)).rejects.toMatchObject({ detail: 'no_final_reply' });
+      });
+
+      it('never hands the model-directed note of a visual to Dan as a fallback confirmation', async () => {
+        const { gateway, registry } = setup([call => progressOnly(registry, [
+          { confirmation: 'Completed task: Pay rent.', action: true },
+          { confirmation: 'MODEL NOTE: write nothing more.', action: false, visual: true },
+        ])(call)]);
+        const error = await stream(gateway).catch((caught: unknown) => caught);
+        expect(JSON.stringify(error, Object.getOwnPropertyNames(error))).not.toContain('MODEL NOTE');
+      });
+    });
+
     it.each([
       ['response.failed', () => sse(created, listed, failedFrame()), 'foundry_response_failed', false],
       ['error', () => sse(frame({ type: 'error', code: 'server_error', message: 'private provider text' })), 'foundry_response_failed', false],

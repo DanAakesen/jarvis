@@ -105,6 +105,28 @@ describe('show_in_chat through the PI door', () => {
     expect(app.chatBlocks.take('7')).toHaveLength(1);
   });
 
+  it.each([['forecast', forecast], ['chart', chart], ['list', view], ['table', table]])('marks a %s block as the whole answer for the turn, so a visual-only reply is allowed', async (_name, block) => {
+    const { registry, tool } = setup();
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: new AbortController().signal });
+    await tool('find_tools', { turn: grant.turn, query: 'show in chat' });
+    const called = await tool('call_tool', { turn: grant.turn, name: 'show_in_chat', arguments: block });
+    expect(grant.receipts).toEqual([expect.objectContaining({ visual: true, action: false })]);
+    expect(JSON.stringify(called.result)).toContain('The block will appear under your reply.');
+    expect(JSON.stringify(called.result)).not.toContain('partial: say');
+  });
+
+  it('keeps a partial block, and a block that was refused, in words: no visual-only turn', async () => {
+    const { app, registry, tool } = setup();
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: new AbortController().signal });
+    await tool('find_tools', { turn: grant.turn, query: 'show in chat' });
+    const partial = await tool('call_tool', { turn: grant.turn, name: 'show_in_chat', arguments: { ...chart, source: { ...chart.source, status: 'partial', reason: 'No data after 09:00.' } } });
+    const refused = await tool('call_tool', { turn: grant.turn, name: 'show_in_chat', arguments: { ...forecast, type: 'unsupported' } });
+    expect(refused).toMatchObject({ outcome: expect.stringMatching(/refused|error/u) });
+    expect(grant.receipts.some((receipt) => receipt.visual)).toBe(false);
+    expect(JSON.stringify(partial.result)).toContain('partial');
+    expect(app.chatBlocks.take('7')).toHaveLength(1);
+  });
+
   it('refuses in a voice conversation and says to use the screen', async () => {
     const { app, registry, tool } = setup('voice');
     const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: new AbortController().signal });
