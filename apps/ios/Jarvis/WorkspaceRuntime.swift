@@ -52,6 +52,9 @@ final class WorkspaceRuntime: ObservableObject {
     @Published private(set) var requestedNavigation: WorkspaceNavigation?
     /// The Chat history visuals that a verified, on-screen live Voice visual stands in for; Chat leaves them out.
     @Published private(set) var hiddenHTMLDeliveries: [HTMLDeliveryHide] = []
+    /// The saved version each delivered Voice HTML visual is pinned to. Published so a live window follows a new pin
+    /// even when the view it shows is otherwise unchanged.
+    @Published private(set) var htmlDeliveryPins: [String: Int] = [:]
 
     private let client: JarvisClient?
     private var workspaceClient: JarvisWorkspaceClient?
@@ -600,24 +603,26 @@ final class WorkspaceRuntime: ObservableObject {
 
     /// The saved version a delivered Voice HTML visual is pinned to, so its page is the one Chat replays.
     func htmlDeliveryPin(viewId: String) -> Int? {
-        htmlDeliveries.pinnedVersion(viewId: viewId)
+        htmlDeliveryPins[viewId]
     }
 
     /// The live page of viewId is on screen and the server answered exactly the pinned version.
-    func reportHTMLDeliveryShown(viewId: String, artifactId: String, version: Int) {
-        htmlDeliveries.shown(viewId: viewId, artifactId: artifactId, version: version)
+    func reportHTMLDeliveryShown(viewId: String, artifactId: String, version: Int, host: UUID) {
+        htmlDeliveries.shown(viewId: viewId, artifactId: artifactId, version: version, host: host)
         refreshHiddenDeliveries()
     }
 
     /// The live page of viewId left the screen, failed, or could not be confirmed.
-    func reportHTMLDeliveryGone(viewId: String, version: Int) {
-        htmlDeliveries.gone(viewId: viewId, version: version)
+    func reportHTMLDeliveryGone(viewId: String, artifactId: String, version: Int, host: UUID) {
+        htmlDeliveries.gone(viewId: viewId, artifactId: artifactId, version: version, host: host)
         refreshHiddenDeliveries()
     }
 
     private func refreshHiddenDeliveries() {
         let hidden = htmlDeliveries.hidden(presentedViewId: presentedView?.viewId)
         if hidden != hiddenHTMLDeliveries { hiddenHTMLDeliveries = hidden }
+        let pins = htmlDeliveries.pinnedVersions
+        if pins != htmlDeliveryPins { htmlDeliveryPins = pins }
     }
 
     func consumeRequestedNavigation() -> WorkspaceNavigation? {
@@ -1069,6 +1074,7 @@ final class WorkspaceRuntime: ObservableObject {
                 ) == .apply else { return .applied }
                 knownViews[viewId] = view
                 htmlDeliveries.record(viewId: viewId, view: view, delivery: delivery, sessionId: sessionId)
+                refreshHiddenDeliveries()
                 present(viewId: viewId, view: view)
             case .focus(let viewId):
                 guard let view = knownViews[viewId] else {

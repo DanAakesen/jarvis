@@ -34,9 +34,14 @@ struct HTMLAppRenderer: View {
     /// The Voice view this page is the live window of; set only where the page stands in for its Chat replay.
     var liveViewId: String? = nil
 
+    private var scope: HTMLAppSessionRegistry<HTMLAppSession>.Scope {
+        guard let liveViewId else { return .replay }
+        return .live(viewId: liveViewId)
+    }
+
     var body: some View {
         HTMLAppSessionView(
-            session: HTMLAppSessionStore.shared.session(artifactId: artifactId, version: artifactVersion),
+            session: HTMLAppSessionStore.shared.session(artifactId: artifactId, version: artifactVersion, scope: scope),
             artifactId: artifactId,
             runtime: runtime,
             language: language,
@@ -70,6 +75,8 @@ private struct HTMLAppSessionView: View {
     @State private var attempt = 0
     @State private var renderedHeight: CGFloat = 0
     @State private var reported: LiveReport?
+    /// Names this mounted copy of the live page, so one copy leaving never ends the report of another.
+    @State private var hostToken = UUID()
 
     private struct LiveReport: Equatable {
         let viewId: String
@@ -132,7 +139,7 @@ private struct HTMLAppSessionView: View {
             reportLive()
         }
         .onDisappear { reportGone() }
-        .onChange(of: session.hasArtifact && !session.loadFailed && session.isReady) { _, showing in
+        .onChange(of: session.hasArtifact && !session.loadFailed && session.isReady && session.isOnScreen) { _, showing in
             if showing { reportLive() } else { reportGone() }
         }
         .onChange(of: themeCSS) { _, css in session.updateAppearance(css, style: interfaceStyle) }
@@ -172,7 +179,7 @@ private struct HTMLAppSessionView: View {
     /// leave out the replay of that exact page. An unverified or failed page never does.
     private func reportLive() {
         guard let liveViewId, let artifactVersion,
-              session.hasArtifact, !session.loadFailed, session.isReady,
+              session.hasArtifact, !session.loadFailed, session.isReady, session.isOnScreen,
               session.verifiedVersion == artifactVersion else {
             reportGone()
             return
@@ -182,13 +189,17 @@ private struct HTMLAppSessionView: View {
         // The same window can move to another artifact or version while this view stays mounted.
         reportGone()
         reported = report
-        runtime.reportHTMLDeliveryShown(viewId: report.viewId, artifactId: report.artifactId, version: report.version)
+        runtime.reportHTMLDeliveryShown(
+            viewId: report.viewId, artifactId: report.artifactId, version: report.version, host: hostToken
+        )
     }
 
     private func reportGone() {
         guard let previous = reported else { return }
         reported = nil
-        runtime.reportHTMLDeliveryGone(viewId: previous.viewId, version: previous.version)
+        runtime.reportHTMLDeliveryGone(
+            viewId: previous.viewId, artifactId: previous.artifactId, version: previous.version, host: hostToken
+        )
     }
 
     @ViewBuilder private var app: some View {
@@ -312,6 +323,8 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
     @Published private(set) var hasArtifact = false
     @Published private(set) var loadFailed = false
     @Published private(set) var isReady = false
+    /// A host of this page is in a window right now. A page that loaded but is not attached shows nothing.
+    @Published private(set) var isOnScreen = false
 
     private(set) var presentedRevision: String?
     /// The saved version the server confirmed for the page on screen; nil while it is unconfirmed or was not pinned.
@@ -424,6 +437,7 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         hosts.removeAll { $0.view == nil || $0.view === host }
         hosts.append(WeakHost(view: host))
         adopt(host)
+        isOnScreen = true
     }
 
     func detach(_ host: HTMLAppHostView) {
@@ -431,6 +445,7 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         if webView.superview === host {
             if let next = hosts.last?.view { adopt(next) } else { webView.removeFromSuperview() }
         }
+        isOnScreen = !hosts.isEmpty
         if hosts.isEmpty { onHidden?(self) }
     }
 
@@ -533,8 +548,8 @@ final class HTMLAppSessionStore {
         }
     }
 
-    func session(artifactId: String, version: Int?) -> HTMLAppSession {
-        let key = HTMLAppSessionRegistry<HTMLAppSession>.key(artifactId: artifactId, version: version)
+    func session(artifactId: String, version: Int?, scope: HTMLAppSessionRegistry<HTMLAppSession>.Scope) -> HTMLAppSession {
+        let key = HTMLAppSessionRegistry<HTMLAppSession>.key(artifactId: artifactId, version: version, scope: scope)
         return registry.value(for: key) {
             let session = HTMLAppSession(key: key)
             session.onHidden = { [weak self] _ in self?.evictHidden(keeping: GeneratedHTMLMetrics.hiddenSessionLimit) }

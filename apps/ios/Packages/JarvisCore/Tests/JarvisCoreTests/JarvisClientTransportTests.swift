@@ -1481,6 +1481,11 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(remaining(tracker), ids)
         tracker.shown(viewId: viewId, artifactId: artifactId(3), version: 1)
         XCTAssertEqual(remaining(tracker), [ids[0], ids[1], ids[2], ids[4]])
+        tracker.gone(viewId: viewId, artifactId: artifactId(0), version: 1)
+        XCTAssertEqual(
+            remaining(tracker), [ids[0], ids[1], ids[2], ids[4]],
+            "The first artifact's late report must not end the replacement that has the same version number"
+        )
 
         // Close: a dismiss command carrying an identity is no delivery, and closing restores every replay.
         let expiresAt = try XCTUnwrap((deliveries[0]["negotiatedFrame"] as? [String: Any])?["expiresAt"])

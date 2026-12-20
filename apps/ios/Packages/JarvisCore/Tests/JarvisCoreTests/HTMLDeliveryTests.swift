@@ -107,7 +107,7 @@ final class HTMLDeliveryTests: XCTestCase {
         XCTAssertTrue(closed.hidden(presentedViewId: "view-1").isEmpty)
 
         var failed = try liveTracker()
-        failed.gone(viewId: "view-1", version: 3)
+        failed.gone(viewId: "view-1", artifactId: artifact, version: 3)
         XCTAssertTrue(failed.hidden(presentedViewId: "view-1").isEmpty)
 
         var dismissed = try liveTracker()
@@ -159,16 +159,61 @@ final class HTMLDeliveryTests: XCTestCase {
         )
         tracker.shown(viewId: "view-1", artifactId: artifact, version: 4)
 
-        tracker.gone(viewId: "view-1", version: 3)
+        tracker.gone(viewId: "view-1", artifactId: artifact, version: 3)
         tracker.shown(viewId: "view-1", artifactId: artifact, version: 3)
         XCTAssertEqual(tracker.hidden(presentedViewId: "view-1").map(\.artifactVersion), [4])
+    }
 
-        // The same page mounted twice while the screen changes: the copy that leaves does not unshow the one that stays.
-        tracker.shown(viewId: "view-1", artifactId: artifact, version: 4)
-        tracker.gone(viewId: "view-1", version: 4)
+    func testTheCopyThatLeavesNeverUnshowsAnotherMountedCopyOfTheLivePage() throws {
+        // Voice's panel and the window over Chat can be mounted together while the screen changes.
+        let panel = UUID(), window = UUID()
+        var tracker = try liveTracker(version: 4)
+        tracker.shown(viewId: "view-1", artifactId: artifact, version: 4, host: panel)
+        tracker.shown(viewId: "view-1", artifactId: artifact, version: 4, host: window)
+        tracker.gone(viewId: "view-1", artifactId: artifact, version: 4, host: panel)
         XCTAssertEqual(tracker.hidden(presentedViewId: "view-1").map(\.artifactVersion), [4])
-        tracker.gone(viewId: "view-1", version: 4)
+        tracker.gone(viewId: "view-1", artifactId: artifact, version: 4, host: panel)
+        XCTAssertEqual(tracker.hidden(presentedViewId: "view-1").map(\.artifactVersion), [4], "A host ends only its own report")
+        tracker.gone(viewId: "view-1", artifactId: artifact, version: 4, host: window)
         XCTAssertTrue(tracker.hidden(presentedViewId: "view-1").isEmpty)
+    }
+
+    func testALateGoneNeverEndsASameNumberedReplacementArtifact() throws {
+        // Window reused for another artifact that also starts at version 1: the old page's late report is foreign.
+        let other = "c92e7d14-5a38-4b6f-8d01-7e3a9c5b2f48"
+        let oldHost = UUID(), newHost = UUID()
+        var tracker = try liveTracker(version: 1)
+        tracker.shown(viewId: "view-1", artifactId: artifact, version: 1, host: oldHost)
+        tracker.record(
+            viewId: "view-1", view: try view(of: block(id: "d_2", artifact: other, version: 1)),
+            delivery: try identity("d_2", 1), sessionId: session
+        )
+        tracker.shown(viewId: "view-1", artifactId: other, version: 1, host: newHost)
+
+        tracker.gone(viewId: "view-1", artifactId: artifact, version: 1, host: oldHost)
+        tracker.gone(viewId: "view-1", artifactId: artifact, version: 1, host: newHost)
+        XCTAssertEqual(tracker.hidden(presentedViewId: "view-1").map(\.artifactId), [other])
+        XCTAssertEqual(tracker.hidden(presentedViewId: "view-1").map(\.id), ["d_2"])
+
+        tracker.gone(viewId: "view-1", artifactId: other.uppercased(), version: 1, host: newHost)
+        XCTAssertTrue(tracker.hidden(presentedViewId: "view-1").isEmpty)
+    }
+
+    func testAMountedWindowMovesFromVersionOneToTwoWithoutStaleHidingOrStalePins() throws {
+        let host = UUID()
+        let replays = [try block(id: "w_1", version: 1), try block(id: "w_2", version: 2), try block(id: "t_1", version: nil, renderer: "text")]
+        var tracker = try liveTracker(version: 1)
+        tracker.shown(viewId: "view-1", artifactId: artifact, version: 1, host: host)
+        XCTAssertEqual(tracker.pinnedVersions, ["view-1": 1])
+        XCTAssertEqual(replays.excluding(tracker.hidden(presentedViewId: "view-1")).map(\.id), ["w_2", "t_1"])
+
+        // The revision carries the very same view payload; only the pin moves.
+        tracker.record(viewId: "view-1", view: try view(of: block(id: "w_2", version: 2)), delivery: try identity("w_2", 2), sessionId: session)
+        XCTAssertEqual(tracker.pinnedVersions, ["view-1": 2])
+        XCTAssertEqual(replays.excluding(tracker.hidden(presentedViewId: "view-1")).map(\.id), ["w_1", "w_2", "t_1"], "Version 2 waits for its own verified report")
+        tracker.gone(viewId: "view-1", artifactId: artifact, version: 1, host: host)
+        tracker.shown(viewId: "view-1", artifactId: artifact, version: 2, host: host)
+        XCTAssertEqual(replays.excluding(tracker.hidden(presentedViewId: "view-1")).map(\.id), ["w_1", "t_1"])
     }
 
     func testALaterTurnAtTheSameVersionMovesTheReplayWithoutANewReportAndAReusedWindowWaitsForItsOwn() throws {

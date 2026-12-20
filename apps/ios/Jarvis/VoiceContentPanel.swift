@@ -373,7 +373,8 @@ private struct VoiceWindowPan: UIGestureRecognizerRepresentable {
 
 private struct VoiceVisualPage: View {
     let presented: PresentedWorkspaceView
-    let runtime: WorkspaceRuntime
+    /// Observed so the live page follows a new delivery pin even when the view it shows is unchanged.
+    @ObservedObject var runtime: WorkspaceRuntime
     let language: JarvisAppLanguage
     let inset: CGFloat
     let measuresSummary: Bool

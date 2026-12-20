@@ -37,7 +37,8 @@ private enum GeneratedWorkspaceMetrics {
 
 struct GeneratedWorkspaceSheet: View {
     let presented: PresentedWorkspaceView
-    let runtime: WorkspaceRuntime
+    /// Observed so the live page follows a new delivery pin even when the view it shows is unchanged.
+    @ObservedObject var runtime: WorkspaceRuntime
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var actionNotice: String?
