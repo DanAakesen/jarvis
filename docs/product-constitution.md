@@ -16,9 +16,11 @@ These are design and acceptance principles for every platform, the backend and e
 
 ## Keep Jarvis capable
 
-**Dan decides product limits.** Preserve Jarvis’s ability to reason, choose tools and create new ways to interact. Avoid unnecessary restrictions across every platform and the backend. Before proposing a limit, look for a way to preserve the capability. Explain what Dan would lose, why, the alternatives and their trade-offs. Get his explicit approval before adopting the limit in a design, instruction, implementation or acceptance test.
+**Dan decides product limits, approval requirements and instructions.** Preserve Jarvis’s ability to reason, choose tools and create new ways to interact. Avoid unnecessary restrictions, confirmation steps and prescriptive instructions across every platform and the backend.
 
-Distinguish a verified platform constraint from a product choice. Explain what the platform prevents, preserve what remains possible and bring any proposed compromise to Dan. Reviewers and the Orchestrator must flag unapproved limits before release.
+Get Dan’s explicit approval before adding a product limit, requiring him to approve or confirm an action, or adding or changing instructions that govern how Jarvis behaves. This applies equally to designs, prompts, tool rules, code and acceptance tests. Approval of a feature alone does not authorize extra rules.
+
+First look for a way to preserve the capability and Dan’s freedom to interact. Show Dan the proposed rule or exact instruction, why it is needed, how it would affect him and the alternatives with their trade-offs. Distinguish verified platform requirements from product choices. Reviewers and the Orchestrator must flag any unapproved additions before release.
 
 For example, a generated visual can respond continuously to speech and camera input together. Preserve Dan’s active session through redraws and compatible updates without repeated prompts. Keep Stop available and respect his choice of what to share and with whom.
 
