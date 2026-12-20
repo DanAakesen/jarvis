@@ -150,6 +150,7 @@ enum JarvisViewTypeCatalog {
         ("JarvisHealthUnavailable", { JarvisHealthUnavailable.Body.self }),
         ("JarvisHeatmap", { JarvisHeatmap.Body.self }),
         ("JarvisHistoryChart", { JarvisHistoryChart.Body.self }),
+        ("JarvisHomeBriefingPanel", { JarvisHomeBriefingPanel.Body.self }),
         ("JarvisHomeHeader", { JarvisHomeHeader.Body.self }),
         ("JarvisHomeSparkBars", { JarvisHomeSparkBars.Body.self }),
         ("JarvisHypnogram", { JarvisHypnogram.Body.self }),

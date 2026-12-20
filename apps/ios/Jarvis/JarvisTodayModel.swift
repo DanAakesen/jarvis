@@ -35,7 +35,10 @@ struct JarvisTodayDependencies {
     var dailyActivity: any JarvisDailyActivitySource = JarvisUnavailableDailyActivitySource()
     var gym: any JarvisGymLogStore = JarvisUnavailableGymLogStore()
     var notes: JarvisNotesClient?
-    var briefClient: JarvisHomeBriefClient?
+    /// Set only when no gate has connected the shared Home briefing (injected client in tests).
+    var briefingReader: (any JarvisHomeBriefingReading)?
+    /// A fixture or preview build: the card reads its own fixture briefing, never the shared store.
+    var usesFixtureBriefing = false
     var healthClient: JarvisHealthClient?
     var now: () -> Date = { Date() }
     var fixture: JarvisTodayFixture?
@@ -49,20 +52,30 @@ final class JarvisTodayModel: ObservableObject {
     @Published private(set) var steps = JarvisTodaySection<JarvisStepsSnapshot>()
     @Published private(set) var dailyActivity = JarvisTodaySection<JarvisDailyActivitySnapshot>()
     @Published private(set) var workouts = JarvisTodaySection<[JarvisGymLogEntry]>()
-    @Published private(set) var brief = JarvisTodaySection<JarvisHomeBrief>()
     @Published private(set) var sleep = JarvisTodaySection<JarvisHomeSleep>()
     @Published private(set) var energy = JarvisTodaySection<JarvisTodayNutritionBudget>()
     @Published private(set) var lastLoadedAt: Date?
-    private var briefGeneration = 0
     @Published private(set) var now: Date
     @Published var activity = JarvisTodayActivityState(range: .week)
 
     private let dependencies: JarvisTodayDependencies
     private let timeCalendar = JarvisHealthSyncWindow.calendar
 
+    /// The one Home briefing: the shared store the Lock Screen widget also reads, or a local fixture one.
+    let briefing: JarvisHomeBriefingStore
+
     init(dependencies: JarvisTodayDependencies) {
         self.dependencies = dependencies
         now = dependencies.now()
+        if dependencies.usesFixtureBriefing {
+            let fixed = dependencies.fixture?.now
+            let local = fixed.map { date in JarvisHomeBriefingStore(now: { date }) } ?? JarvisHomeBriefingStore()
+            local.connect(JarvisHomeBriefingFixtureReader(now: fixed ?? Date()))
+            briefing = local
+        } else {
+            briefing = JarvisWidgetSnapshotPublisher.shared.briefing
+            if let reader = dependencies.briefingReader { briefing.connect(reader) }
+        }
     }
 
     var healthClient: JarvisHealthClient? { dependencies.healthClient }
@@ -113,28 +126,6 @@ final class JarvisTodayModel: ObservableObject {
 
     // MARK: Derived
 
-    func refreshBrief(force: Bool = false) async {
-        if let fixture = dependencies.fixture {
-            brief = JarvisTodaySection(value: fixture.brief(), isLoading: false)
-            return
-        }
-        guard let client = dependencies.briefClient else {
-            brief = Self.merged(brief, .failure(.unavailable))
-            return
-        }
-        briefGeneration += 1
-        let generation = briefGeneration
-        do {
-            let value = try await client.fetch(refresh: force)
-            guard !Task.isCancelled, generation == briefGeneration else { return }
-            brief = JarvisTodaySection(value: value, isLoading: false,
-                failure: value.state == "generated" ? nil : .unavailable)
-        } catch {
-            guard !Task.isCancelled, generation == briefGeneration else { return }
-            brief = Self.merged(brief, .failure(Self.failure(for: error)))
-        }
-    }
-
     func display(language: JarvisAppLanguage) -> JarvisTodayActivityDisplay {
         JarvisTodayActivityDisplay(
             state: activity,
@@ -168,6 +159,7 @@ final class JarvisTodayModel: ObservableObject {
         now = dependencies.now()
         if let fixture = dependencies.fixture {
             apply(fixture)
+            await (force ? briefing.reload() : briefing.ensure())
             return
         }
         async let loadedCalendar: Void = loadCalendar(force: force)
@@ -177,10 +169,10 @@ final class JarvisTodayModel: ObservableObject {
         async let loadedActivity: Void = loadActivity()
         async let loadedSleep: Void = loadSleep()
         async let loadedEnergy: Void = loadEnergy()
-        async let loadedBrief: Void = refreshBrief(force: false)
+        async let loadedBriefing: Void = force ? briefing.reload() : briefing.ensure()
         trainingTargets = try? await dependencies.healthClient?.trainingTargets()
         _ = await (loadedCalendar, loadedTasks, loadedSteps, loadedWorkouts, loadedActivity, loadedSleep, loadedEnergy,
-                   loadedBrief)
+                   loadedBriefing)
         lastLoadedAt = dependencies.now()
     }
 
@@ -276,7 +268,6 @@ final class JarvisTodayModel: ObservableObject {
         dailyActivity = JarvisTodaySection(value: fixture.dailyActivity, isLoading: false)
         sleep = JarvisTodaySection(value: fixture.sleep, isLoading: false)
         energy = JarvisTodaySection(value: fixture.energy, isLoading: false)
-        brief = JarvisTodaySection(value: fixture.brief(), isLoading: false)
         lastLoadedAt = now
     }
 

@@ -40,11 +40,12 @@ private func lockWidget<Content: View>(
     _ kind: JarvisWidgetKind,
     name: JarvisWidgetCopy,
     families: [WidgetFamily],
-    @ViewBuilder view: @escaping (JarvisWidgetEntry) -> Content
+    @ViewBuilder view: @escaping (JarvisWidgetEntry) -> Content,
+    link: @escaping (JarvisWidgetEntry) -> URL? = { _ in nil }
 ) -> some WidgetConfiguration {
     StaticConfiguration(kind: kind.rawValue, provider: JarvisHomeWidgetProvider(topic: kind.topic)) { entry in
         view(entry)
-            .widgetURL(JarvisWidgetLink.url(for: kind.topic))
+            .widgetURL(link(entry) ?? JarvisWidgetLink.url(for: kind.topic))
     }
     .configurationDisplayName(name.text(language: .default))
     .supportedFamilies(families)
@@ -58,9 +59,9 @@ struct JarvisAgendaSmallWidget: Widget {
 
 struct JarvisLockUpNextWidget: Widget {
     var body: some WidgetConfiguration {
-        lockWidget(.lockUpNext, name: .upNext, families: [.accessoryRectangular, .accessoryInline]) {
+        lockWidget(.lockUpNext, name: .displayNameHomeBriefing, families: [.accessoryRectangular, .accessoryInline]) {
             JarvisLockUpNextWidgetView(entry: $0)
-        }
+        } link: { $0.briefingLink }
     }
 }
 
