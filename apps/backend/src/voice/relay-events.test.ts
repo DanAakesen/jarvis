@@ -5021,6 +5021,61 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       expect(busyReasons(logs)).toEqual([]);
     });
 
+    // The iPhone client's frames (JarvisCore VoiceTypedInputTests at 00ff77641) with its test id swapped for the UUID it
+    // really sends: the claim frame is its pinned serialization, the other is the same sorted-key encoding without the field.
+    const iphoneFrame = (id: string, claim: boolean) => (claim
+      ? '{"clientMessageId":"ID","microphoneSuspended":true,"text":"Hello","type":"jarvis.voice.input_text"}'
+      : '{"clientMessageId":"ID","text":"Hello","type":"jarvis.voice.input_text"}').replace('ID', id);
+    const sendRaw = async (relay: Relay, frame: string) => {
+      const before = receipts(relay).length;
+      relay.browser.send(frame);
+      await until(() => receipts(relay).length > before, 'typed receipt');
+      return receipts(relay).at(-1);
+    };
+
+    it('interoperates with the iPhone client\'s exact frames: the capability it reads, the claim it sends, the receipts it decodes and the older frame without a claim', async () => {
+      const relay = await start('iphone_wire');
+      // The client decodes the capability only from exactly true and needs a positive maxChars.
+      expect(relay.received.find(e => e.type === 'jarvis.voice.input_text.ready')).toMatchObject({
+        maxChars: 4000, acceptsMicrophoneSuspended: true,
+      });
+      micOn(relay);
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_wire' });
+      await settle(liveSockets);
+      audioFrame(relay);
+      await settle(liveSockets);
+
+      const id = inputTextId();
+      // An older client, or one that read no capability, sends no claim: the refusal is the one it already decodes, and
+      // it consumes nothing, so the same id is free for the retry.
+      expect(await sendRaw(relay, iphoneFrame(id, false))).toEqual({
+        type: 'jarvis.voice.input_text.receipt', clientMessageId: id, status: 'rejected', reason: 'busy',
+      });
+      expect(typedItems(relay)).toEqual([]);
+
+      audioFrame(relay);
+      const accepted = await sendRaw(relay, iphoneFrame(id, true));
+      expect(accepted).toEqual({
+        type: 'jarvis.voice.input_text.receipt', clientMessageId: id, status: 'accepted', messageId: expect.stringMatching(/\S/u),
+      });
+      // A retry that lost the claim returns the same receipt and makes no second turn.
+      expect(await sendRaw(relay, iphoneFrame(id, false))).toEqual(accepted);
+      expect(typedItems(relay)).toHaveLength(1);
+      expect(responseCreates(relay)).toHaveLength(1);
+      expect(upstreamCancels(relay)).toEqual([]);
+      expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+    });
+
+    it('keeps the iPhone client\'s older frame working on a muted mic, so an older build is unchanged', async () => {
+      const relay = await start('iphone_wire_old');
+      micOn(relay);
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.muted' }));
+      await settle(liveSockets);
+      const id = inputTextId();
+      expect(await sendRaw(relay, iphoneFrame(id, false))).toMatchObject({ clientMessageId: id, status: 'accepted' });
+      expect(typedItems(relay)).toHaveLength(1);
+    });
+
     it('keeps a committed spoken turn owed its reply out of reach of the claim, until the provider has been quiet for a whole reply wait', async () => {
       const logs: string[] = [];
       const relay = await start('owed', { logs });
