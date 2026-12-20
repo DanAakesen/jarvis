@@ -54,6 +54,10 @@ public struct ChatTurnObservationCoordinator: Equatable, Sendable {
         case verifyDispatchedSubmission(sessionID: String?)
         /// Definite pre-acceptance failure; restore the draft and allow the owner to retry.
         case failedBeforeAcceptance
+        /// The server refused this exact draft revision because it was already sent (`draft_already_sent`). Nothing was
+        /// stored for this request. It is not a busy turn and is never replayed or queued: the stored message decides
+        /// whether this text was sent (`ChatDraftAlreadySentPolicy`), and otherwise the text stays with the owner.
+        case draftAlreadySent(DraftAlreadySent)
         /// The submission was cancelled before `POST /turns` was ever dispatched (for example when the background
         /// handoff lease expired during attachment upload, initial session creation, or visual frame upload).
         /// Definitely not dispatched: restore untouched draft/attachments and keep explicit retry state without
@@ -247,6 +251,12 @@ public struct ChatTurnObservationCoordinator: Equatable, Sendable {
             return .verifyDispatchedSubmission(sessionID: submissionSessionID)
         }
 
+        // A definite answer in the foreground. While suspended the refusal keeps the ordinary pre-acceptance path, which
+        // publishes the retry for the model that is active again instead of settling here.
+        if !taskCancelled, !isObservationSuspended, let refusal = (error as? JarvisChatClientError)?.draftRefusal {
+            return .draftAlreadySent(refusal)
+        }
+
         switch ending {
         case .detached:
             return .cancelledBeforeDispatch
@@ -356,10 +366,61 @@ public struct ChatTurnObservationCoordinator: Equatable, Sendable {
     }
 }
 
+/// One request the owner has not sent and Retry still holds: words from Home or Search that arrived while a reply was
+/// running, or a failed request that only Retry carried when a newer turn started.
+public struct ChatKeptRequest<Payload>: Identifiable {
+    public let id: UUID
+    public let payload: Payload
+
+    public init(id: UUID = UUID(), payload: Payload) {
+        self.id = id
+        self.payload = payload
+    }
+}
+
+extension ChatKeptRequest: Equatable where Payload: Equatable {}
+extension ChatKeptRequest: Sendable where Payload: Sendable {}
+
+/// Requests kept apart from the composer, oldest first. Each is its own message: nothing is joined into the draft or
+/// into another request, a later submission never clears them, and only an explicit release (Retry, Dismiss) or the end
+/// of the account session removes one. Nothing here sends: sending is always the owner's Retry.
+public struct ChatKeptRequestList<Payload> {
+    public private(set) var requests: [ChatKeptRequest<Payload>] = []
+
+    public init() {}
+
+    public var first: ChatKeptRequest<Payload>? { requests.first }
+    public var isEmpty: Bool { requests.isEmpty }
+
+    /// Adds a request behind the ones already kept. A request that is already kept (same id) is not added twice.
+    @discardableResult
+    public mutating func keep(_ payload: Payload, id: UUID = UUID()) -> UUID {
+        if !requests.contains(where: { $0.id == id }) {
+            requests.append(ChatKeptRequest(id: id, payload: payload))
+        }
+        return id
+    }
+
+    /// Takes one request out, exactly once: a second release of the same id returns nil, so Retry cannot send it twice.
+    @discardableResult
+    public mutating func release(id: UUID) -> Payload? {
+        guard let index = requests.firstIndex(where: { $0.id == id }) else { return nil }
+        return requests.remove(at: index).payload
+    }
+
+    public mutating func removeAll() {
+        requests.removeAll()
+    }
+}
+
+extension ChatKeptRequestList: Equatable where Payload: Equatable {}
+extension ChatKeptRequestList: Sendable where Payload: Sendable {}
+
 /// Pure epoch-scoped recovery ledger backing `ChatTurnRecoveryStore`.
 /// Synchronously isolates remembered turns, pre-ack handoff tracking, unconfirmed post-dispatch payloads, and
 /// definitely-undispatched retry payloads to the active `sessionEpoch` so model recreation or account switches
-/// never adopt stale data or accept late writes.
+/// never adopt stale data or accept late writes. Kept requests are independent of all of them: a new submission, a
+/// remembered turn or a pending recovery never clears or joins them.
 public struct ChatTurnRecoveryLedger<PendingPayload> {
     public private(set) var activeEpoch: Int
     public private(set) var isInvalidated = false
@@ -369,6 +430,11 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
     public private(set) var undispatchedRetry: PendingPayload?
     public private(set) var undispatchedRetrySubmissionID: UUID?
     public private(set) var preAckSubmissionID: UUID?
+    public private(set) var keptRequests = ChatKeptRequestList<PendingPayload>()
+    /// Root messages of the turns this device started. Any other running turn belongs to another device, so a model
+    /// recreated mid-turn still tells its own turn from one it only attached to.
+    public private(set) var ownedTurnMessageIDs: [String] = []
+    private static var ownedTurnLimit: Int { 32 }
 
     public init(initialEpoch: Int = 0) {
         self.activeEpoch = initialEpoch
@@ -396,6 +462,8 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         undispatchedRetry = nil
         undispatchedRetrySubmissionID = nil
         preAckSubmissionID = nil
+        keptRequests.removeAll()
+        ownedTurnMessageIDs = []
     }
 
     /// Synchronously advances to `epoch`. Returns `true` when the epoch changed and prior epoch state was cleared.
@@ -410,6 +478,8 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         undispatchedRetry = nil
         undispatchedRetrySubmissionID = nil
         preAckSubmissionID = nil
+        keptRequests.removeAll()
+        ownedTurnMessageIDs = []
         return true
     }
 
@@ -422,10 +492,26 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         undispatchedRetry = nil
         undispatchedRetrySubmissionID = nil
         preAckSubmissionID = nil
+        keptRequests.removeAll()
+        ownedTurnMessageIDs = []
     }
 
     public func isCurrent(epoch: Int) -> Bool {
         !isInvalidated && epoch == activeEpoch
+    }
+
+    @discardableResult
+    public mutating func recordOwnedTurn(messageID: String, epoch: Int) -> Bool {
+        guard isCurrent(epoch: epoch) else { return false }
+        if !ownedTurnMessageIDs.contains(messageID) {
+            ownedTurnMessageIDs.append(messageID)
+            if ownedTurnMessageIDs.count > Self.ownedTurnLimit { ownedTurnMessageIDs.removeFirst() }
+        }
+        return true
+    }
+
+    public func isOwnedTurn(messageID: String, epoch: Int) -> Bool {
+        isCurrent(epoch: epoch) && ownedTurnMessageIDs.contains(messageID)
     }
 
     @discardableResult
@@ -537,6 +623,19 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         guard isCurrent(epoch: epoch), preAckSubmissionID == id else { return false }
         preAckSubmissionID = nil
         return true
+    }
+
+    /// Keeps a request apart behind the ones already kept. Touches nothing else in the ledger.
+    @discardableResult
+    public mutating func keepRequest(_ payload: PendingPayload, id: UUID = UUID(), epoch: Int) -> UUID? {
+        guard isCurrent(epoch: epoch) else { return nil }
+        return keptRequests.keep(payload, id: id)
+    }
+
+    @discardableResult
+    public mutating func releaseKeptRequest(id: UUID, epoch: Int) -> PendingPayload? {
+        guard isCurrent(epoch: epoch) else { return nil }
+        return keptRequests.release(id: id)
     }
 }
 
@@ -687,6 +786,27 @@ public final class ChatTurnRecoveryStore<PendingPayload> {
         ledger.isCurrent(epoch: epoch) && ledger.hasPreAckSubmission
     }
 
+    /// The requests kept apart from the composer, oldest first. They survive the Chat model being recreated.
+    public func keptRequests(epoch: Int) -> [ChatKeptRequest<PendingPayload>] {
+        guard ledger.isCurrent(epoch: epoch) else { return [] }
+        return ledger.keptRequests.requests
+    }
+
+    @discardableResult
+    public func keepRequest(_ payload: PendingPayload, id: UUID = UUID(), epoch: Int) -> UUID? {
+        guard let kept = ledger.keepRequest(payload, id: id, epoch: epoch) else { return nil }
+        notifyObservers()
+        return kept
+    }
+
+    /// Takes one kept request out, exactly once, for Retry or Dismiss.
+    @discardableResult
+    public func releaseKeptRequest(id: UUID, epoch: Int) -> PendingPayload? {
+        guard let payload = ledger.releaseKeptRequest(id: id, epoch: epoch) else { return nil }
+        notifyObservers()
+        return payload
+    }
+
     public func observeStateChanges(_ handler: @escaping @MainActor () -> Void) -> ChatTurnRecoveryObserverToken {
         let id = UUID()
         stateObservers[id] = handler
@@ -715,6 +835,15 @@ public final class ChatTurnRecoveryStore<PendingPayload> {
     public func remember(_ turn: ActiveChatTurn, epoch: Int) {
         guard ledger.remember(turn, epoch: epoch) else { return }
         notifyObservers()
+    }
+
+    /// Records that this device started the turn, so a recreated model never takes it for another device's reply.
+    public func recordOwnedTurn(messageID: String, epoch: Int) {
+        ledger.recordOwnedTurn(messageID: messageID, epoch: epoch)
+    }
+
+    public func isOwnedTurn(messageID: String, epoch: Int) -> Bool {
+        ledger.isOwnedTurn(messageID: messageID, epoch: epoch)
     }
 
     public func clearRememberedTurn(matching turn: ActiveChatTurn? = nil, epoch: Int) {
@@ -862,6 +991,292 @@ public enum ChatSteeringContinuationPolicy {
         !taskCancelled && isSessionValid
     }
 
+    /// `POST /turns` answers 409 for several reasons: the conversation is still answering, the shared tab or Windows
+    /// workspace changed, or a visual frame was already received. The status alone proves none of them, so a 409 never
+    /// queues or posts anything by itself. The caller may still look up the running turn of that session to show it,
+    /// because that lookup is the only proof a turn exists.
+    public static func shouldAttachRunningTurn(after error: any Error, refusedSessionID: String?) -> Bool {
+        guard refusedSessionID != nil,
+              let clientError = error as? JarvisClientError,
+              case .httpStatus(409) = clientError else { return false }
+        return true
+    }
+
+    /// What happens to a new request the server refused.
+    public enum RefusedTurnOutcome: Equatable, Sendable {
+        /// Send it as its own turn once the running one ends. It is never a correction of that turn.
+        case queueAsNextTurn
+        /// Restore it to the composer and Retry. Nothing is sent without the owner.
+        case keepRecoverable
+    }
+
+    /// The server's own statement that it refused exactly this submission because the conversation was busy, and
+    /// saved nothing, and that it deduplicates a replay of the same submission on one key shared by every device, so
+    /// replaying it once cannot duplicate it. Both parts are needed: a lookup that finds a running reply proves no
+    /// rejection, and a replay without a shared key could still be accepted twice. The wire carries no such marker,
+    /// submission identity or key yet, so the app has no way to build one: nothing may be inferred from the HTTP
+    /// status or from a lookup. It gates every delayed replay, the automatic queue and the owner's explicit Retry alike.
+    public struct ConfirmedBusyCollision: Equatable, Sendable {
+        public let sessionID: String
+        public let submissionID: UUID
+        /// The key the server deduplicates this submission on. A replay is safe only under this very key.
+        public let idempotencyKey: UUID
+
+        public init(sessionID: String, submissionID: UUID, idempotencyKey: UUID) {
+            self.sessionID = sessionID
+            self.submissionID = submissionID
+            self.idempotencyKey = idempotencyKey
+        }
+
+        /// True only for this exact session and submission, with the replay key being that submission's own.
+        public func confirms(sessionID: String, submissionID: UUID) -> Bool {
+            self.sessionID == sessionID && self.submissionID == submissionID && idempotencyKey == submissionID
+        }
+    }
+
+    /// Decided synchronously after the active-turn lookup, which awaits the network: the account may have changed
+    /// or the conversation may follow another session by now. A request queues behind the running turn only when the
+    /// server confirmed a busy collision for this exact session and submission under the shared idempotency key, the
+    /// running turn belongs to that session, and it was not queued before. Every other refusal, including a bare 409,
+    /// leaves the whole request with the owner, who may queue it with Retry only on the same confirmation
+    /// (`busyRefusal`, `canQueueRetry`) and otherwise once the reply has ended. A queued request is never steered into
+    /// the running turn. Only plain text queues by itself: a request with attachments or a live frame always waits
+    /// for the owner's own Retry.
+    public static func refusedTurnOutcome(
+        refusedSessionID: String?,
+        refusedSubmissionID: UUID?,
+        confirmedBusy: ConfirmedBusyCollision?,
+        currentSessionID: String?,
+        runningTurn: ActiveChatTurn?,
+        isSessionValid: Bool,
+        hasAttachments: Bool,
+        hasVisualFrame: Bool,
+        alreadyQueuedAfterRefusal: Bool
+    ) -> RefusedTurnOutcome {
+        guard isSessionValid, let refusedSessionID, let refusedSubmissionID,
+              let confirmedBusy,
+              confirmedBusy.confirms(sessionID: refusedSessionID, submissionID: refusedSubmissionID),
+              currentSessionID == refusedSessionID,
+              runningTurn?.sessionId == refusedSessionID,
+              !hasAttachments, !hasVisualFrame,
+              !alreadyQueuedAfterRefusal else { return .keepRecoverable }
+        return .queueAsNextTurn
+    }
+
+    /// What a refused request remembers about its refusal: the server confirmed it refused exactly this submission
+    /// because the conversation was busy, saved nothing, and deduplicates a replay on a key shared across devices, and
+    /// the same conversation has this turn running. It is the only thing that lets an explicit Retry wait behind that
+    /// turn. It is never built from a bare 409 or a lookup, a transport failure, a stream that ended, or any
+    /// submission whose acceptance is unknown, because replaying those could duplicate the request.
+    public struct BusyRefusal: Equatable, Sendable {
+        public let sessionID: String
+        public let runningTurnMessageID: String
+        /// The key the server deduplicates this submission on. The delayed replay must send exactly this key.
+        public let idempotencyKey: UUID
+        /// The request already waited behind a running turn once and was refused again.
+        public let alreadyQueued: Bool
+
+        public init(sessionID: String, runningTurnMessageID: String, idempotencyKey: UUID, alreadyQueued: Bool) {
+            self.sessionID = sessionID
+            self.runningTurnMessageID = runningTurnMessageID
+            self.idempotencyKey = idempotencyKey
+            self.alreadyQueued = alreadyQueued
+        }
+    }
+
+    /// Built from the same typed confirmation as `refusedTurnOutcome`, after the active-turn lookup of the refused
+    /// session. The lookup only says which reply is running: it cannot prove the server rejected this submission, so
+    /// without the confirmation for this exact session and submission the refusal stays an ordinary failure, even
+    /// for an explicit Retry.
+    public static func busyRefusal(
+        confirmedBusy: ConfirmedBusyCollision?,
+        refusedSessionID: String?,
+        refusedSubmissionID: UUID?,
+        runningTurn: ActiveChatTurn?,
+        alreadyQueuedAfterRefusal: Bool
+    ) -> BusyRefusal? {
+        guard let confirmedBusy, let refusedSessionID, let refusedSubmissionID,
+              confirmedBusy.confirms(sessionID: refusedSessionID, submissionID: refusedSubmissionID),
+              let runningTurn, runningTurn.sessionId == refusedSessionID else { return nil }
+        return BusyRefusal(
+            sessionID: refusedSessionID,
+            runningTurnMessageID: runningTurn.messageId,
+            idempotencyKey: confirmedBusy.idempotencyKey,
+            alreadyQueued: alreadyQueuedAfterRefusal
+        )
+    }
+
+    /// Retry while a reply is running waits behind that same reply, once. It needs the confirmed busy refusal of this
+    /// request, the same conversation, and the very turn the refusal was shown with still running. Without that
+    /// confirmation, and after a refusal following one wait, a different running turn or an account change, Retry
+    /// stays with the owner and becomes available when the reply has ended.
+    public static func canQueueRetry(
+        refusal: BusyRefusal?,
+        currentSessionID: String?,
+        runningTurn: ActiveChatTurn?,
+        isSessionValid: Bool
+    ) -> Bool {
+        guard isSessionValid, let refusal, !refusal.alreadyQueued,
+              currentSessionID == refusal.sessionID,
+              let runningTurn, runningTurn.sessionId == refusal.sessionID,
+              runningTurn.messageId == refusal.runningTurnMessageID else { return false }
+        return true
+    }
+
+    /// When the owner's Retry of a refused request can run.
+    public enum RetryAvailability: Equatable, Sendable {
+        /// No reply runs: Retry sends the whole request now.
+        case now
+        /// A reply runs and the server confirmed this exact request was refused as busy: Retry waits behind it, once.
+        case behindRunningReply
+        /// A reply runs and nothing proves a delayed replay is safe. The request stays whole and Retry opens when the
+        /// reply has ended; nothing is replayed by itself.
+        case afterReplyEnds
+    }
+
+    public static func retryAvailability(
+        replyRunning: Bool,
+        refusal: BusyRefusal?,
+        currentSessionID: String?,
+        runningTurn: ActiveChatTurn?,
+        isSessionValid: Bool
+    ) -> RetryAvailability {
+        guard replyRunning else { return .now }
+        return canQueueRetry(
+            refusal: refusal, currentSessionID: currentSessionID, runningTurn: runningTurn, isSessionValid: isSessionValid
+        ) ? .behindRunningReply : .afterReplyEnds
+    }
+
+    /// What happens to the live frame a request carried when it starts again, after a Retry or a wait in line. The
+    /// stored picture is old by then, and the model reads it as what is on screen now, so it is never sent again.
+    public enum CarriedFrame: Equatable, Sendable {
+        /// The request carried no frame.
+        case notCarried
+        /// Send a new frame from the same share instead of the stored one.
+        case refreshed
+        /// The share the frame came from is gone. The request stays whole with the owner: its frame is neither
+        /// dropped nor replaced by the old picture.
+        case unavailable
+    }
+
+    public static func carriedFrame(carried: VoiceScreenSource?, fresh: VoiceScreenSource?) -> CarriedFrame {
+        guard let carried else { return .notCarried }
+        return fresh == carried ? .refreshed : .unavailable
+    }
+
+    /// Why text joins the composer's follow-up path while a turn runs. Plain Send is neither: while a reply runs it holds
+    /// the draft and posts nothing.
+    public enum FollowUpIntent: Equatable, Sendable {
+        /// The owner chose "Steer this reply" for the exact running turn that was on screen when they chose it.
+        case steerRunningTurn
+        /// A new request that only waits for the running turn to end and then starts its own turn.
+        case newTurnAfterRunningTurn
+
+        /// Only a whole request may start its own turn when nothing was posted. A steer the owner chose for one reply
+        /// that is gone or changed goes back to the composer: it is never turned into a Send they did not press.
+        public var mayStartAsNewRequest: Bool { self == .newTurnAfterRunningTurn }
+    }
+
+    /// True while the composer still shows the request the server refused: the restored text, untouched since.
+    public static func composerCarriesRefusedRequest(
+        composerText: String,
+        composerRevision: UUID,
+        requestText: String,
+        restoredRevision: UUID?
+    ) -> Bool {
+        restoredRevision == composerRevision && composerText == requestText
+    }
+
+    /// What the explicit "Steer this reply" action may do. Whose reply it is does not matter, only that it is the exact
+    /// one the button was drawn for.
+    public enum SteerAvailability: Equatable, Sendable {
+        /// Post the text into exactly this turn.
+        case steer(turnMessageID: String)
+        /// The reply the button was drawn for is no longer the running one, or none runs. Nothing is posted and the
+        /// draft stays; it is never sent as a new message.
+        case replyChanged
+        /// There is no text of its own to steer with: the composer is empty or still holds the refused request, which
+        /// Retry would send a second time.
+        case needsOwnText
+        /// Steering carries text only and would split the request from its files.
+        case needsTextOnly
+    }
+
+    public static func steerAvailability(
+        shownTurnMessageID: String,
+        activeTurnMessageID: String?,
+        hasText: Bool,
+        composerCarriesRefusedRequest: Bool,
+        hasPendingAttachments: Bool
+    ) -> SteerAvailability {
+        guard activeTurnMessageID == shownTurnMessageID else { return .replyChanged }
+        guard hasText, !composerCarriesRefusedRequest else { return .needsOwnText }
+        guard !hasPendingAttachments else { return .needsTextOnly }
+        return .steer(turnMessageID: shownTurnMessageID)
+    }
+
+    /// Where text that Home or Search hands to Chat goes. An unsent draft and its attachments belong to the owner
+    /// and are never overwritten, and a draft is never sent along with words it did not contain, nor are two hand-offs
+    /// ever joined into one message.
+    public enum HandoffPlacement: Equatable, Sendable {
+        /// The hand-off carried no words. Nothing changes and nothing is sent, least of all the draft already there.
+        case nothingToPlace
+        /// The composer is free (empty, or holding these very words, with no attachments): the words take its place
+        /// and are sent at once, the way a typed message is.
+        case sendAtOnce
+        /// The composer holds an unrelated draft or attachments and no reply runs: the words are sent as a message of
+        /// their own and the draft and its attachments stay exactly as they were.
+        case sendApart
+        /// A reply runs. Nothing is sent and the composer, its attachments and the saved draft are not touched: the
+        /// words are kept as a request of their own, one per hand-off, and the owner's Retry sends exactly that request
+        /// once the reply has ended. Send and Steer of the owner's own draft never include it.
+        case keepApart
+        /// Nothing is sent. A plus action opened Chat to compose, so its words are the start of the message being
+        /// composed: the composer becomes this text, the draft first and the handed words after it, visible, and only
+        /// an explicit Send sends them.
+        case holdInComposer(String)
+    }
+
+    public static func handoffPlacement(
+        incoming: String,
+        composerText: String,
+        hasPendingAttachments: Bool,
+        replyRunning: Bool,
+        sendsAtOnce: Bool
+    ) -> HandoffPlacement {
+        let words = incoming.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty else { return .nothingToPlace }
+        guard sendsAtOnce else { return .holdInComposer(VoiceTypedHandoff.merge(incoming, into: composerText)) }
+        guard !replyRunning else { return .keepApart }
+        guard !hasPendingAttachments else { return .sendApart }
+        let draft = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return draft.isEmpty || draft == words ? .sendAtOnce : .sendApart
+    }
+
+    /// What starting a new turn does with a failed request that only Retry still carries.
+    public enum FailedRequestFate: Equatable, Sendable {
+        /// Its words are not in the composer, so nobody else holds them: it is kept apart, still its own request, and
+        /// Retry offers it again after the new turn. Sending the owner's draft never costs a failed hand-off.
+        case keepApart
+        /// Its words went back into the composer, where the owner holds and may have edited them: the new turn is
+        /// that text, so the failed copy is replaced and cannot be sent a second time.
+        case replaceWithNewTurn
+    }
+
+    public static func failedRequestFate(restoredIntoComposer: Bool) -> FailedRequestFate {
+        restoredIntoComposer ? .replaceWithNewTurn : .keepApart
+    }
+
+    /// Only an explicit follow-up posts to the steering endpoint, and only into the turn the owner was looking at.
+    public static func shouldPostSteer(
+        intent: FollowUpIntent,
+        visibleTurnMessageID: String?,
+        activeTurnMessageID: String?
+    ) -> Bool {
+        guard intent == .steerRunningTurn, let visibleTurnMessageID else { return false }
+        return activeTurnMessageID == visibleTurnMessageID
+    }
+
     public static func shouldRestartAsNextTurn(
         taskCancelled: Bool,
         isSessionValid: Bool,
@@ -891,14 +1306,33 @@ public enum ChatSteeringContinuationPolicy {
     }
 }
 
+extension ChatSteeringContinuationPolicy.FollowUpIntent {
+    /// A correction keeps its place in line until the turn it restarts ends. A new request that waits behind the
+    /// running turn lets go once its own turn is accepted, so a later correction can reach that turn.
+    public var queueKind: ChatSteeringQueueCoordinator.Kind {
+        switch self {
+        case .steerRunningTurn: .steer
+        case .newTurnAfterRunningTurn: .queuedRequest
+        }
+    }
+}
+
 /// Tracks every queued steering task in a FIFO chain so sign-out, 401 session invalidation, or an
 /// original-turn auth failure synchronously cancels the entire chain (not only the latest task) and
 /// records the actual auth outcome before any waiter resumes.
 @MainActor
 public final class ChatSteeringQueueCoordinator {
+    public enum Kind: Equatable, Sendable {
+        /// Waits only for earlier corrections.
+        case steer
+        /// Waits for everything queued before it, but corrections never wait for it: it only starts a turn after the
+        /// running one ends, so a correction typed meanwhile still reaches the turn it was typed for.
+        case queuedRequest
+    }
+
     private var activeTasks: [UUID: Task<Void, Never>] = [:]
-    private var latestTask: Task<Void, Never>?
-    private var latestTaskID: UUID?
+    private var latestSteer: (id: UUID, task: Task<Void, Never>)?
+    private var latestQueuedRequest: (id: UUID, task: Task<Void, Never>)?
     public private(set) var isInvalidated = false
     public private(set) var originalTurnFailedWithAuthInvalidation = false
 
@@ -908,27 +1342,46 @@ public final class ChatSteeringQueueCoordinator {
 
     @discardableResult
     public func enqueue(
+        kind: Kind = .steer,
         _ operation: @escaping @MainActor (_ previous: Task<Void, Never>?) async -> Void
     ) -> Task<Void, Never>? {
         guard !isInvalidated else { return nil }
         let id = UUID()
-        let previous = latestTask
+        let previous: Task<Void, Never>?
+        switch kind {
+        case .steer:
+            previous = latestSteer?.task
+        case .queuedRequest:
+            previous = Self.joined(latestSteer?.task, latestQueuedRequest?.task)
+        }
         let task = Task { @MainActor [weak self] in
             defer {
                 if let self {
                     self.activeTasks.removeValue(forKey: id)
-                    if self.latestTaskID == id {
-                        self.latestTaskID = nil
-                        self.latestTask = nil
-                    }
+                    if self.latestSteer?.id == id { self.latestSteer = nil }
+                    if self.latestQueuedRequest?.id == id { self.latestQueuedRequest = nil }
                 }
             }
             await operation(previous)
         }
         activeTasks[id] = task
-        latestTask = task
-        latestTaskID = id
+        switch kind {
+        case .steer: latestSteer = (id, task)
+        case .queuedRequest: latestQueuedRequest = (id, task)
+        }
         return task
+    }
+
+    private static func joined(_ first: Task<Void, Never>?, _ second: Task<Void, Never>?) -> Task<Void, Never>? {
+        switch (first, second) {
+        case (nil, nil): return nil
+        case (let only?, nil), (nil, let only?): return only
+        case (let first?, let second?):
+            return Task { @MainActor in
+                await first.value
+                await second.value
+            }
+        }
     }
 
     public func recordAuthInvalidation() {
@@ -940,8 +1393,8 @@ public final class ChatSteeringQueueCoordinator {
         isInvalidated = true
         let tasks = Array(activeTasks.values)
         activeTasks.removeAll()
-        latestTask = nil
-        latestTaskID = nil
+        latestSteer = nil
+        latestQueuedRequest = nil
         for task in tasks {
             task.cancel()
         }

@@ -23,6 +23,7 @@ public struct SharedChatDraftState: Codable, Equatable, Sendable {
 
     public mutating func observe(_ remote: SharedChatDraftSnapshot) {
         guard remote.revision >= base.revision else { return }
+        let wasAwaitingClear = awaitingClear
         let sentAndCleared = awaitingClear && remote.revision > base.revision && remote.text.isEmpty
         awaitingClear = false
         if sentAndCleared {
@@ -36,9 +37,27 @@ public struct SharedChatDraftState: Codable, Equatable, Sendable {
         } else if remote.text == base.text {
             base = remote
             conflict = nil
+        } else if !wasAwaitingClear, conflict == nil, let pending, let block = appendedBlock(in: remote.text) {
+            self.pending = pending.contains(block) ? pending : Self.join(pending, block)
+            base = remote
         } else {
             conflict = remote
         }
+    }
+
+    /// What another device added after everything this device last saw, as one block set off by a blank line, which is how
+    /// the backend adds a passage Windows carries into the draft. Anything else (typing, a rewrite, an empty or cleared
+    /// draft) is not a block and asks the owner instead.
+    private func appendedBlock(in remote: String) -> String? {
+        guard !base.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, remote.hasPrefix(base.text) else { return nil }
+        let tail = remote.dropFirst(base.text.count)
+        guard tail.hasPrefix("\n\n") else { return nil }
+        let block = tail.trimmingCharacters(in: .whitespacesAndNewlines)
+        return block.isEmpty ? nil : block
+    }
+
+    private static func join(_ draft: String, _ block: String) -> String {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? block : draft + "\n\n" + block
     }
 
     public mutating func acknowledgeWrite(_ remote: SharedChatDraftSnapshot, submitted: String) {

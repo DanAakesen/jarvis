@@ -333,7 +333,8 @@ public final class JarvisClient: Sendable {
         path: [String],
         body: Data? = nil,
         accept: String = "text/event-stream",
-        headers: [String: String] = [:]
+        headers: [String: String] = [:],
+        additionalSuccessStatuses: Set<Int> = []
     ) async throws -> HTTPStreamResponse {
         let request = try await makeRequest(
             method: method,
@@ -358,6 +359,8 @@ public final class JarvisClient: Sendable {
                 throw JarvisClientError.signInRequired
             case 403:
                 throw JarvisClientError.notOwner
+            case let status where additionalSuccessStatuses.contains(status):
+                return response
             case 429:
                 throw JarvisClientError.rateLimited(retryAfter: Self.parseRetryAfter(response.header("Retry-After")))
             case 503:

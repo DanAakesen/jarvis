@@ -245,13 +245,22 @@ struct JarvisChatScreen: View {
                 handoff = nil
                 return
             }
-            model.composerDraft.value.replace(with: pending.text)
+            let placement = model.placeHandoff(pending.text, sendsAtOnce: pending.action == nil)
             if let action = pending.action {
                 composerFocused = true
                 performPlusAction(action)
             } else {
-                guard model.canSend else { return }
-                sendMessage()
+                switch placement {
+                case .sendAtOnce:
+                    guard model.canSend else { return }
+                    sendMessage()
+                case .sendApart:
+                    sendHandoffApart(pending.text)
+                case .keepApart:
+                    keepHandoffApart(pending.text)
+                case .nothingToPlace, .holdInComposer:
+                    break
+                }
             }
             if handoff?.id == pending.id { handoff = nil }
         }
@@ -834,31 +843,51 @@ struct JarvisChatScreen: View {
                 .font(JarvisFont.font(.bodySmall))
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if let feedback = model.actionError ?? model.turnNotice {
+            if let bannerText = model.composerBannerText {
                 JarvisThemeHStack(spacing: .small) {
-                    Text(feedback)
+                    Text(bannerText)
                         .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
                         .foregroundStyle(model.actionError == nil ? design.palette.inkMuted : design.palette.critical)
                         .accessibilityAddTraits(.isStaticText)
                     Spacer(minLength: 0)
-                    if model.failedTurn != nil {
+                    if model.hasRetryCandidate {
                         JarvisLabelledButton(
-                            title: "Retry",
-                            isDisabled: isTurnBusy,
-                            accessibilityTitle: "Retry the message that failed"
+                            title: model.retryWaitsForRunningTurn ? copy(.retryAfterReply) : "Retry",
+                            isDisabled: !model.canRetryFailedTurn,
+                            accessibilityTitle: retryAccessibilityTitle
                         ) { model.retryFailedTurn() }
                     }
-                    JarvisLabelledButton(
-                        title: "Dismiss",
-                        isDisabled: isTurnBusy,
-                        accessibilityTitle: "Dismiss chat notice"
-                    ) {
-                        if model.actionError != nil { model.dismissActionError() }
-                        else { model.dismissTurnNotice() }
+                    if let shownReply = model.shownReplyMessageID, model.composerDraft.hasMessage {
+                        JarvisLabelledButton(
+                            title: copy(.steerReply),
+                            isDisabled: model.isCancelling,
+                            accessibilityTitle: "Steer the reply that is running with this message"
+                        ) { model.steerReply(shownTurnMessageID: shownReply) }
+                    }
+                    if model.actionError != nil || model.turnNotice != nil || model.retryCandidateIsKept {
+                        JarvisLabelledButton(
+                            title: "Dismiss",
+                            isDisabled: isTurnBusy && (model.actionError != nil || model.turnNotice != nil),
+                            accessibilityTitle: model.actionError == nil && model.turnNotice == nil
+                                ? "Dismiss the message kept apart from your draft"
+                                : "Dismiss chat notice"
+                        ) {
+                            if model.actionError != nil { model.dismissActionError() }
+                            else if model.turnNotice != nil { model.dismissTurnNotice() }
+                            else { model.dismissKeptRequest() }
+                        }
                     }
                 }
                 .jarvisPadding(.horizontal, .large)
                 .accessibilityElement(children: .contain)
+                if let preview = model.retryPreview {
+                    Text(preview)
+                        .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
+                        .foregroundStyle(design.palette.inkMuted)
+                        .lineLimit(2)
+                        .jarvisPadding(.horizontal, .large)
+                        .accessibilityLabel("Message Retry sends: \(preview)")
+                }
             }
             if model.shouldShowNowBar {
                 nowBar
@@ -942,7 +971,7 @@ struct JarvisChatScreen: View {
             title: "\(copy(.photoRemove)) \(attachment.name)",
             systemImage: attachment.contentType.hasPrefix("image/") ? "xmark" : "xmark.circle.fill",
             identifier: "chat.attachment.remove",
-            isDisabled: isTurnBusy,
+            isDisabled: isTurnBusy && model.failedTurn == nil,
             isCompact: attachment.contentType.hasPrefix("image/")
         ) { model.removeAttachment(attachment) }
     }
@@ -959,34 +988,43 @@ struct JarvisChatScreen: View {
 
     private func toggleDictation() {
         model.actionError = nil
-        dictation.toggle(client: dictationClient) {
-            model.composerDraft.value.appendDictation($0)
+        dictation.dictate(client: dictationClient) { transcript, sends in
+            if model.composerDraft.value.applyDictation(transcript, sends: sends) { sendMessage() }
         } failed: {
             model.actionError = copy(.dictationUnavailable)
         }
     }
 
-    /// One ring, one slot: Voice while the field is empty, Send once there is text, Stop while Jarvis answers. It is
-    /// one button whose slot changes, so the icons swap inside the ring instead of a new button replacing it.
+    /// One ring, one slot: Voice while the field is empty, Send once there is text or while dictating, Stop while
+    /// Jarvis answers. It is one button whose slot changes, so the icons swap inside the ring instead of a new button
+    /// replacing it. Stop stays while a reply runs even with a draft in the field, so Send is never what interrupts or
+    /// steers it. Send during dictation waits for the transcript, then sends once like a typed message; if a reply
+    /// started meanwhile, that send is held like any other and the transcript stays in the draft.
     private var trailingButton: some View {
-        let stops = isTurnBusy && !model.canSend
-        let slot: JarvisComposerTrailingButton.Slot = stops ? .stop : (model.canSend ? .send : .voice)
+        let stops = isTurnBusy
+        let sendsAfterDictation = dictation.isSendRequested && !stops
+        let slot: JarvisComposerTrailingButton.Slot = stops ? .stop
+            : ((model.canSend || dictation.isListening || sendsAfterDictation) ? .send : .voice)
+        let sends = slot == .send
         let stopDisabledByFixture = model.fixtureMode && !JarvisChatFeedbackFixtureTransport.isEnabled
         let stopTitle = model.isCancelling
             ? "Cancelling turn"
             : (model.isAwaitingSharedSubmission ? "Reconnecting turn" : "Stop response")
         return JarvisComposerTrailingButton(
             slot: slot,
-            title: stops ? stopTitle : copy(model.canSend ? .sendMessage : .voiceMode),
-            identifier: stops ? "chat.stop" : (model.canSend ? "chat.send" : "chat.mode"),
-            hint: stops ? (stopDisabledByFixture ? "Cancellation is disabled with fixture data." : "")
-                : (model.canSend ? sendHint : ""),
-            isDisabled: stops && (stopDisabledByFixture || model.isCancelling || !model.canCancel || model.isAwaitingSharedSubmission),
-            isBusy: stops && (model.isCancelling || model.isAwaitingSharedSubmission),
+            title: stops ? stopTitle : copy(sendsAfterDictation ? .sendingDictation : (sends ? .sendMessage : .voiceMode)),
+            identifier: stops ? "chat.stop" : (sends ? "chat.send" : "chat.mode"),
+            hint: stops ? (stopDisabledByFixture ? "Cancellation is disabled with fixture data." : (model.busyDraftNotice ?? ""))
+                : (dictation.isListening ? copy(.sendDictationHint) : (sends ? sendHint : "")),
+            isDisabled: sendsAfterDictation
+                || (stops && (stopDisabledByFixture || model.isCancelling || !model.canCancel || model.isAwaitingSharedSubmission)),
+            isBusy: sendsAfterDictation || (stops && (model.isCancelling || model.isAwaitingSharedSubmission)),
             action: {
                 // Read the state at the tap, as the two buttons did before.
-                if isTurnBusy && !model.canSend {
+                if isTurnBusy {
                     Task { await model.cancel() }
+                } else if dictation.isListening || (dictation.isTranscribing && model.canSend) {
+                    dictation.finishAndSend()
                 } else {
                     dictation.stop()
                     if model.canSend { sendMessage() } else { onNavigate(.voice) }
@@ -1094,8 +1132,13 @@ struct JarvisChatScreen: View {
 
     private func sendMessage() {
         guard model.canSend else { return }
+        // While a reply runs nothing is sent, so dictation keeps listening and its words still join the held draft.
+        if model.isSending {
+            model.send()
+            return
+        }
         dictation.stop()
-        if !model.isSending, let source = liveSource {
+        if let source = liveSource {
             guard let frame = screenShareBridge.latestFrame() else {
                 model.actionError = copy(.screenFrameUnavailable)
                 return
@@ -1108,6 +1151,42 @@ struct JarvisChatScreen: View {
         model.send()
     }
 
+    /// Words from Home or Search that go out as a message of their own because the composer holds an unsent draft.
+    /// Only they carry the live frame; the draft, its attachments and any dictation are left alone.
+    private func sendHandoffApart(_ text: String) {
+        var frame: PendingVisualFrame?
+        if let source = liveSource {
+            guard let jpeg = screenShareBridge.latestFrame() else {
+                keepHandoffApart(text)
+                model.actionError = copy(.screenFrameUnavailable)
+                return
+            }
+            frame = PendingVisualFrame(source: source, jpeg: jpeg)
+        }
+        sendRevision += 1
+        model.sendHandoffApart(text, visualFrame: frame)
+    }
+
+    /// Words from Home or Search that arrived while a reply runs, or that could not be sent now, stay a message of
+    /// their own for Retry. Nothing is sent and the draft is untouched. A share that is live is carried by its source
+    /// only: Retry takes a new frame from it, or says the share is gone, and never sends this stored one.
+    private func keepHandoffApart(_ text: String) {
+        let carried = liveSource.map { PendingVisualFrame(source: $0, jpeg: screenShareBridge.latestFrame() ?? Data()) }
+        model.keepHandoffApart(text, visualFrame: carried)
+    }
+
+    private var retryAccessibilityTitle: String {
+        if model.retryWaitsForRunningTurn { return "Send the message that was refused after the reply that is running" }
+        if model.retryCandidateIsKept {
+            return model.canRetryFailedTurn
+                ? "Send the message kept apart from your draft"
+                : "Send the message kept apart from your draft, available when the reply ends"
+        }
+        return model.retryHoldNotice == nil
+            ? "Retry the message that failed"
+            : "Retry the message that failed, available when the reply ends"
+    }
+
     /// The live input Jarvis is receiving, if any: a screen share. Live video runs in Voice.
     private var liveSource: VoiceScreenSource? {
         isScreenSharing ? .screen : nil
@@ -1116,6 +1195,8 @@ struct JarvisChatScreen: View {
     private func updateLiveStream() {
         if liveSource == .screen {
             model.startLiveStream(source: .screen) { VoiceScreenShareBridge().latestFrame() }
+            // startLiveStream clears this, so it is set after it: a request that carried a frame takes a fresh one.
+            model.liveFrame = { VoiceScreenShareBridge().latestFrame().map { PendingVisualFrame(source: .screen, jpeg: $0) } }
         } else {
             model.stopLiveStream()
         }

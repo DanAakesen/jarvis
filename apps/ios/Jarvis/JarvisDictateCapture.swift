@@ -117,39 +117,10 @@ final class JarvisDictateCapture {
     }
 }
 
-/// The Dictate button beside the folded composer: the same glyph treatment on the composer's own glass. While
-/// listening it becomes Stop.
-struct JarvisDictateButton: View {
-    let capture: JarvisDictateCapture
-    @ObservedObject var dictation: ChatDictation
-    let isDisabled: Bool
-    let onStart: () -> Void
-
-    var body: some View {
-        let listening = capture.phase == .dictating && dictation.isListening
-        JarvisComposerIconButton(
-            title: listening ? "Stop and file" : "Dictate",
-            systemImage: listening ? "stop.circle.fill" : JarvisIconName.waveformBadgePlus.rawValue,
-            identifier: "today.capture",
-            hint: listening ? "" : "Say one thing; Jarvis files it as a task, a note or an order.",
-            isDisabled: isDisabled || (capture.isBusy && !listening),
-            isBusy: (capture.phase == .dictating && dictation.isTranscribing) || capture.phase == .sending,
-            action: { listening ? capture.finish(dictation: dictation) : onStart() }
-        )
-        .padding(JarvisChatScreenMetrics.chatComposerSpacing / 2)
-        .background {
-            Color.clear
-                .jarvisComposerGlassSurface(isFocused: false)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-        }
-    }
-}
-
 /// The one line Dictate answers with, above the composer: what it is doing, the server's own sentence once filed
 /// (with Undo while that is possible), or an honest reason it did not go through. It is one of the composer's notices,
 /// so it ends before Home's +. Listening and writing the words down show in the composer itself, as in Chat: the level
-/// dots in the composer and its Stop, then the Dictate button busy, so this line says nothing until the words are sent.
+/// dots in the composer and its Stop, then the + busy, so this line says nothing until the words are sent.
 struct JarvisDictateStatus: View {
     let capture: JarvisDictateCapture
     let client: JarvisClient?
