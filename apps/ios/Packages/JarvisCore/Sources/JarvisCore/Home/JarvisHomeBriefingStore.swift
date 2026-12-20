@@ -139,6 +139,10 @@ public final class JarvisHomeBriefingStore {
     @ObservationIgnored private var confirmationTimer: Task<Void, Never>?
     /// Set by `confirmationTimer`; the next answer of the server clears it.
     public private(set) var confirmationLapsed = false
+    /// The last message ran out while the app was waiting on the server (a read had failed, a Retry-After held). The
+    /// failure itself is kept, but the card has no message left that it could be about, so `phase` is `.unconfirmed`
+    /// until the next answer or failed read. Cleared by either, and by a disconnect.
+    @ObservationIgnored private var expiredUnderWait = false
     /// Counts the answers of the server that reached the store, so a tap can tell that one arrived after it began.
     @ObservationIgnored private var confirmations = 0
     @ObservationIgnored private var voteWaiters: [CheckedContinuation<Void, Never>] = []
@@ -165,7 +169,7 @@ public final class JarvisHomeBriefingStore {
 
     public var phase: Phase {
         if !items.isEmpty { return .ready }
-        if let failure { return .failed(failure) }
+        if let failure { return expiredUnderWait ? .unconfirmed : .failed(failure) }
         if server == .unavailable { return .unavailable }
         if server == nil { return .loading }
         return isConfirmedEmpty && !confirmationLapsed && !isConfirmationOverdue ? .empty : .unconfirmed
@@ -219,6 +223,7 @@ public final class JarvisHomeBriefingStore {
         confirmationTimer = nil
         confirmationLapsed = false
         recoveringRead = false
+        expiredUnderWait = false
         inflight = nil
         expiry = nil
         recovery = nil
@@ -305,10 +310,12 @@ public final class JarvisHomeBriefingStore {
             isConfirmedEmpty = false
             readAt = now()
             scheduleConfirmationLapse()
+            expiredUnderWait = false
             failure = .olderServer
             changed()
         case .failure(let error):
             hold(after: error)
+            expiredUnderWait = false
             failure = Self.isOffline(error) ? .offline : .error
             changed()
         }
@@ -447,7 +454,11 @@ public final class JarvisHomeBriefingStore {
         let index = selectedIndex
         items = live
         selectedID = JarvisHomeBriefingSelection.reselect(live, id: selectedID, index: index)
-        if live.isEmpty { scheduleReadAfterLastExpiry() }
+        if live.isEmpty {
+            // Only a wait the server asked for counts; a plain offline or error failure keeps its own report.
+            expiredUnderWait = failure != nil && isHeld
+            scheduleReadAfterLastExpiry()
+        }
         changed()
     }
 
@@ -530,6 +541,7 @@ public final class JarvisHomeBriefingStore {
         // that merely ran out here are not, and `expire()` leaves this false.
         isConfirmedEmpty = failure == nil && briefing.state != .unavailable && items.isEmpty
         confirmationLapsed = false
+        expiredUnderWait = false
         scheduleConfirmationLapse()
         selectedID = JarvisHomeBriefingSelection.reselect(items, id: selectedID, index: index)
         changed()

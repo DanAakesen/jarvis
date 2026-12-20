@@ -346,6 +346,58 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(store.phase, .empty)
     }
 
+    func testTheLastMessageRunningOutDuringAWaitIsUnconfirmedOnTheTimerPathAndAFailedRecoveryIsAFailure() async {
+        let sleeper = ManualSleeper()
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a", expires: 30)]))),
+            .failure(JarvisClientError.rateLimited(retryAfter: .seconds(120))),
+            .failure(JarvisClientError.rateLimited(retryAfter: .seconds(60))),
+        ])
+        let store = makeStore(reader, sleeper: sleeper)
+        await store.reload()
+        await settle { sleeper.waits.count == 1 }
+        clock.advance(10)
+        await store.reload()
+        XCTAssertEqual(store.phase, .ready, "the old message is still true and is shown with the issue line")
+        XCTAssertEqual(store.failure, .error)
+        await settle { sleeper.waits.count == 3 }
+        XCTAssertEqual(sleeper.waits[2], 20, accuracy: 0.001, "the expiry timer was re-armed for the message")
+
+        clock.advance(21)
+        sleeper.fire(2)
+        await settle { store.items.isEmpty }
+        XCTAssertEqual(store.phase, .unconfirmed, "nothing is left that the earlier failure could be about")
+        XCTAssertEqual(store.failure, .error, "the failure itself is kept")
+        XCTAssertTrue(store.isHeld, "Retry stays off and the card says why")
+        XCTAssertEqual(store.holdUntil, start.addingTimeInterval(130))
+        await settle { sleeper.waits.count == 4 }
+        var reads = await reader.readCount
+        XCTAssertEqual(reads, 2)
+
+        // The one automatic read is itself refused: that is a failure again, and it arms nothing.
+        clock.advance(120)
+        sleeper.fire(3)
+        await settle { store.phase == .failed(.error) }
+        reads = await reader.readCount
+        XCTAssertEqual(reads, 3)
+        XCTAssertFalse(store.isReadAfterLastExpiryScheduled)
+        XCTAssertTrue(store.isHeld)
+    }
+
+    func testAnOfflineFailureKeepsItsOwnReportWhenTheLastMessageRunsOut() async {
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a", expires: 30)]))), .failure(JarvisClientError.networkFailure),
+        ])
+        let store = makeStore(reader)
+        await store.reload()
+        clock.advance(10)
+        await store.reload()
+        XCTAssertFalse(store.isHeld)
+        clock.advance(21)
+        store.expire()
+        XCTAssertEqual(store.phase, .failed(.offline), "no wait was asked for, so the offline report stays")
+    }
+
     func testAConfirmedEmptyAnswerLapsesOnceWithoutReadingAndANewAnswerStartsItAgain() async {
         let sleeper = ManualSleeper()
         let reader = FakeBriefingReader(reads: [
