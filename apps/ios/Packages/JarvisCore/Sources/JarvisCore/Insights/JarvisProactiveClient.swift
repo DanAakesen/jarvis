@@ -1012,11 +1012,14 @@ public struct JarvisUnconfirmedFindingThumb: Equatable, Sendable {
         public let rating: String?
         public let note: String
         public let ratedAt: String?
+        /// The server's revision of the vote then, when it supplied one.
+        public let revision: String?
 
         init(_ record: JarvisOutreachRecord) {
             rating = record.rating
             note = record.ratingNote?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             ratedAt = record.ratedAt
+            revision = record.revision
         }
 
         /// Whether `record` is this state still. A rated time the phone never knew (a partial save it laid over) cannot
@@ -1039,6 +1042,13 @@ public struct JarvisUnconfirmedFindingThumb: Equatable, Sendable {
 
     func settingLinked(_ linked: [JarvisOutreachRecord]?) -> JarvisUnconfirmedFindingThumb {
         JarvisUnconfirmedFindingThumb(up: up, linked: linked)
+    }
+
+    /// The revision to send with the finding's thumb: that of the one message it was sent as, when the server supplied one.
+    /// With several linked messages, or none known, no single vote orders the write, so none is sent.
+    var expectedRevision: String? {
+        guard let linkedBefore, linkedBefore.count == 1 else { return nil }
+        return linkedBefore.values.first?.revision
     }
 
     var feedback: String { up ? "useful" : "wrong" }
@@ -1600,8 +1610,12 @@ public final class JarvisProactiveClient: Sendable {
         return .saved(cap: value.xDailyPostCap, posts: value.xDailyPosts)
     }
 
-    public func apply(_ action: JarvisProactiveItemAction, to itemID: String) async throws -> JarvisProactiveItem {
-        let body: [String: String]
+    /// `expectedRevision` applies to a thumb only: the `revision` of the message the finding was sent as, as it was read before
+    /// the tap. The server then writes the pair only while that vote is unchanged and otherwise answers 409.
+    public func apply(
+        _ action: JarvisProactiveItemAction, to itemID: String, expectedRevision: String? = nil
+    ) async throws -> JarvisProactiveItem {
+        var body: [String: String]
         switch action {
         case .seen: body = ["action": "seen"]
         case .fewer(let enabled): body = ["action": enabled ? "fewer" : "undo_fewer"]
@@ -1618,12 +1632,14 @@ public final class JarvisProactiveClient: Sendable {
         case .useful, .wrong: isThumb = true
         default: isThumb = false
         }
+        let guarded = isThumb && expectedRevision != nil
+        if guarded, let expectedRevision { body["expectedRevision"] = expectedRevision }
         let response = try await client.performAuthenticatedRequest(
             method: .post,
             path: ["proactive", "items", encodedID, "feedback"],
             body: try JSONEncoder().encode(body),
             idempotent: true,
-            additionalSuccessStatuses: isThumb ? [503] : []
+            additionalSuccessStatuses: isThumb ? (guarded ? [503, 409] : [503]) : []
         )
         try JarvisLinkedFeedback.check(response)
         let item: JarvisProactiveItem = try decode(response)

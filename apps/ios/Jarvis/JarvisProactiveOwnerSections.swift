@@ -762,7 +762,7 @@ struct JarvisOutreachRow: View {
         retryNotice = nil
         defer { saving = false }
         let outcome = await owner.rateOutreachWithDraft(record, up: up, replacingChangedNote: replacing)
-        retryNotice = outcome == .noteChanged && !owner.hasOutreachDraft(record.id)
+        retryNotice = outcome == .noteChanged
             ? "Not sent. This message changed on another device. The latest rating and note are shown."
             : Self.notice(for: outcome, failureShown: owner.ratingFailure == record.id)
     }

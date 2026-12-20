@@ -506,7 +506,9 @@ public final class JarvisOwnerControlsModel {
             case .replay(let base): carriedBase = base
             }
         }
-        let outcome = await sendOutreachRating(latest, up: up, note: sent.isEmpty ? nil : sent, carryingBase: carriedBase)
+        let outcome = await sendOutreachRating(
+            latest, up: up, note: sent.isEmpty ? nil : sent, carryingBase: carriedBase, expectedRevision: latest.revision
+        )
         if outcome == .saved || outcome == .partiallySaved { settleDraft(record.id, sentText: typed, rating: verdict, note: sent) }
         return outcome
     }
@@ -549,14 +551,18 @@ public final class JarvisOwnerControlsModel {
     /// about it.
     @discardableResult
     public func rateOutreach(_ record: JarvisOutreachRecord, up: Bool, note: String?) async -> WriteOutcome {
-        await sendOutreachRating(record, up: up, note: note, carryingBase: nil)
+        await sendOutreachRating(record, up: up, note: note, carryingBase: nil, expectedRevision: record.revision)
     }
 
     /// `carryingBase` is the finding's thumb a retry has just checked; a save that fails to mirror again keeps it instead
     /// of reading the finding anew. Without one, a message that has a finding reads it before the write (one extra read,
     /// none for a message with no finding).
+    /// `expectedRevision` is the message's revision as it was last read (nil from an older server, which keeps the write
+    /// last-writer-wins). The same intent is sent again with it on every retry; a 409 means the vote changed elsewhere, so
+    /// nothing was saved, both lists are read again and the owner decides (`.noteChanged`, the draft is untouched).
     private func sendOutreachRating(
-        _ record: JarvisOutreachRecord, up: Bool, note: String?, carryingBase: JarvisProactiveLogic.FindingBase?
+        _ record: JarvisOutreachRecord, up: Bool, note: String?, carryingBase: JarvisProactiveLogic.FindingBase?,
+        expectedRevision: String?
     ) async -> WriteOutcome {
         guard let client else { return .unavailable }
         if let note, JarvisOutreachRecord.noteProblem(note.trimmingCharacters(in: .whitespacesAndNewlines)) != nil {
@@ -578,7 +584,7 @@ public final class JarvisOwnerControlsModel {
             guard started == generation else { return .unavailable }
         }
         do {
-            let updated = try await client.rateOutreach(id: record.id, up: up, note: note)
+            let updated = try await client.rateOutreach(id: record.id, up: up, note: note, expectedRevision: expectedRevision)
             guard started == generation else { return .unavailable }
             outreachVersion += 1
             outreachConfirmed[updated.id] = (updated, outreachVersion)
@@ -615,6 +621,13 @@ public final class JarvisOwnerControlsModel {
             }
             await loadOutreach()
             return .partiallySaved
+        } catch JarvisInsightsError.outreachRatingChanged {
+            guard started == generation else { return .unavailable }
+            if unconfirmedRatings[record.id] == nil { unconfirmedRatings[record.id] = earlier }
+            // Nothing was written. The newer vote and the finding behind it are shown; the owner chooses with the next tap.
+            if record.itemId != nil { linkedItemRatingVersion += 1 }
+            await loadOutreach()
+            return .noteChanged
         } catch {
             guard started == generation else { return .unavailable }
             if unconfirmedRatings[record.id] == nil { unconfirmedRatings[record.id] = earlier }
@@ -672,7 +685,9 @@ public final class JarvisOwnerControlsModel {
         case .settled(let outcome): return await settleUnsent(id, pending: pending, outcome: outcome)
         case .replay(let verified): base = verified
         }
-        let outcome = await sendOutreachRating(current, up: pending.up, note: pending.note, carryingBase: base)
+        let outcome = await sendOutreachRating(
+            current, up: pending.up, note: pending.note, carryingBase: base, expectedRevision: current.revision
+        )
         if case .failed = outcome, started == generation, unconfirmedRatings[id] == nil { unconfirmedRatings[id] = pending }
         if outcome == .saved || outcome == .partiallySaved { settleDraft(id, matching: pending) }
         return outcome
@@ -761,6 +776,18 @@ public final class JarvisOwnerControlsModel {
     /// The thumb was saved on the finding and its message, or failed with nothing saved: nothing waits for a retry.
     public func endFindingThumb(itemID: String) { findingThumbAttempts[itemID] = nil }
 
+    /// The revision of the message the thumb in `beginFindingThumb` is about to rate, read before the write; send it with the
+    /// request. Nil when the server gives none or the finding has no single message.
+    public func expectedRevision(forFindingThumb itemID: String) -> String? { findingThumbAttempts[itemID]?.expectedRevision }
+
+    /// The thumb was refused because the message was changed on another device. Nothing was saved; both lists read again.
+    public func findingThumbRefused(itemID: String) async {
+        findingThumbAttempts[itemID] = nil
+        unconfirmedFindingThumbs[itemID] = nil
+        linkedItemRatingVersion += 1
+        await loadOutreach()
+    }
+
     /// The backend saved the finding's thumb but could not mirror it onto the message (503): offer the retry, judged
     /// against the baseline captured before the write.
     public func holdUnconfirmedFindingThumb(itemID: String) {
@@ -808,9 +835,12 @@ public final class JarvisOwnerControlsModel {
         case .replay:
             // The retry was judged against the baseline from before the first write and has just been checked against a
             // fresh read, so that read is what the next retry is judged against: a change made in between is not absorbed.
-            findingThumbAttempts[itemID] = pending.settingLinked(linked)
+            let attempt = pending.settingLinked(linked)
+            findingThumbAttempts[itemID] = attempt
             do {
-                let updated = try await proactive.apply(pending.up ? .useful : .wrong, to: itemID)
+                let updated = try await proactive.apply(
+                    pending.up ? .useful : .wrong, to: itemID, expectedRevision: attempt.expectedRevision
+                )
                 guard started == generation else { return .notPending }
                 unconfirmedFindingThumbs[itemID] = nil
                 findingThumbAttempts[itemID] = nil
@@ -822,6 +852,10 @@ public final class JarvisOwnerControlsModel {
                 holdUnconfirmedFindingThumb(itemID: itemID)
                 await loadOutreach()
                 return .partiallySaved
+            } catch JarvisInsightsError.outreachRatingChanged {
+                guard started == generation else { return .notPending }
+                await findingThumbRefused(itemID: itemID)
+                return .superseded
             } catch {
                 guard started == generation else { return .notPending }
                 findingThumbAttempts[itemID] = nil

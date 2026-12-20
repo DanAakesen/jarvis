@@ -1302,7 +1302,9 @@ struct JarvisProactiveArea: View {
         }
         defer { busyIDs.remove(item.id) }
         do {
-            let updated = try await client.apply(action, to: item.id)
+            let updated = try await client.apply(
+                action, to: item.id, expectedRevision: owner?.expectedRevision(forFindingThumb: item.id)
+            )
             await JarvisAppCache.invalidate(.proactive, scope: "all-items")
             await JarvisAppCache.invalidate(.proactive, scope: "items")
             adopt(updated)
@@ -1320,6 +1322,11 @@ struct JarvisProactiveArea: View {
             // The finding's own thumb is saved; only the mirror onto its message is missing. Show what the server holds.
             owner?.holdUnconfirmedFindingThumb(itemID: item.id)
             actionFailure = text(.proactiveLinkedFeedbackPending)
+            await refreshItems(client)
+        } catch JarvisInsightsError.outreachRatingChanged {
+            // Nothing was saved: the message was rated or noted on another device. Show what it holds now.
+            await owner?.findingThumbRefused(itemID: item.id)
+            actionFailure = text(.proactiveLinkedFeedbackSuperseded)
             await refreshItems(client)
         } catch {
             owner?.endFindingThumb(itemID: item.id)
