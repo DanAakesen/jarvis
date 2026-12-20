@@ -9,6 +9,7 @@ import { resolveCopenhagenLocalInstant } from '../time.js';
 import { createMemoryEventQueueStore } from './event-queue.js';
 import { wakeFacts, wakeLogEntry } from '../wake-log.js';
 import { createMemoryOutreachStore } from './outreach-store.js';
+import { outreachRevision } from '../feedback.js';
 import { createEventPath } from './wiring.js';
 import type { PiSituationService } from '../../pi/situation.js';
 
@@ -499,6 +500,65 @@ describe('outreach thumbs', () => {
         expect(staleItem.json().current.revision).toBe(backToItem.json().outreachRevision);
         expect(await outreach.get(record.id)).toMatchObject({ rating: 'down', ratingNote: null });
         expect((await store.items.get(item.id))?.feedback).toBe('wrong');
+        await app.close();
+      });
+
+      it('tells a linked finding, a finding without an outreach and an unreadable lookup apart on the item read, with one lookup', async () => {
+        const { app, store, outreach, item, record } = await build();
+        const decision = { eventIds: ['e'], tier: 'medium' as const, title: 'Deploy failed', body: 'Main is red', why: 'w', category: 'status' as const };
+        const getByItem = vi.spyOn(outreach, 'getByItem');
+        const read = async (id: string) => app.inject({ method: 'GET', url: `/proactive/items/${id}` });
+        const linked = await read(item.id);
+        expect(linked.statusCode).toBe(200);
+        expect(linked.headers['cache-control']).toBe('private, no-store');
+        expect(linked.json()).toMatchObject({ id: item.id, outreachRevision: outreachRevision(record) });
+        expect(getByItem).toHaveBeenCalledTimes(1);
+        // The newest of several linked rows is the one that is advertised.
+        const newest = await outreach.create({ decision, batchId: 'c', itemId: item.id }, new Date(NOW.getTime() + 60_000));
+        await outreach.rate(newest.id, 'down', 'newer');
+        expect((await read(item.id)).json().outreachRevision).toBe(outreachRevision({ rating: 'down', ratingNote: 'newer' }));
+        const loose = await store.items.upsertFinding({
+          dedupeKey: 'plain:1', title: 'Plain', body: 'No notification', category: 'status', suggestionScope: 'unknown',
+          urgency: 'normal', dueAt: null, evidence: [], runId: null,
+        });
+        const unlinked = (await read(loose.id)).json();
+        expect(unlinked.outreachRevision).toBeNull();
+        expect(Object.hasOwn(unlinked, 'outreachRevision')).toBe(true);
+        expect((await read(randomUUID())).statusCode).toBe(404);
+        getByItem.mockRejectedValueOnce(new Error('database unavailable'));
+        const unknown = await read(item.id);
+        expect(unknown.statusCode).toBe(200);
+        expect(Object.hasOwn(unknown.json(), 'outreachRevision')).toBe(false);
+        await app.close();
+      });
+
+      it('accepts expectedRevision null for a confirmed absence and refuses it once a link exists, even when the link appears mid-write', async () => {
+        const { app, store, outreach, item, record } = await build();
+        const loose = await store.items.upsertFinding({
+          dedupeKey: 'plain:2', title: 'Plain', body: 'No notification', category: 'status', suggestionScope: 'unknown',
+          urgency: 'normal', dueAt: null, evidence: [], runId: null,
+        });
+        const unlinkedVote = await rateItem(app, loose.id, 'wrong', { expectedRevision: null });
+        expect(unlinkedVote.statusCode).toBe(200);
+        expect((await store.items.get(loose.id))?.feedback).toBe('wrong');
+        for (const bad of [{ action: 'seen', expectedRevision: null }, { action: 'wrong', expectedRevision: 'nope' }, { action: 'wrong', expectedRevision: 7 }]) {
+          expect((await app.inject({ method: 'POST', url: `/proactive/items/${loose.id}/feedback`, payload: bad })).statusCode).toBe(400);
+        }
+        // A link that existed all along is a conflict for "no link", unless it already holds the requested rating.
+        await outreach.rate(record.id, 'up', 'phone note');
+        const refused = await rateItem(app, item.id, 'wrong', { expectedRevision: null });
+        expect(refused.statusCode).toBe(409);
+        expect(refused.json()).toMatchObject({ error: 'outreach_rating_changed', current: { rating: 'up', ratingNote: 'phone note' } });
+        expect(await outreach.get(record.id)).toMatchObject({ rating: 'up', ratingNote: 'phone note' });
+        expect((await store.items.get(item.id))?.feedback).toBe('useful');
+        // The route saw no link, then one appeared before the write: the store refuses it and nothing is overwritten.
+        const real = outreach.getByItem.bind(outreach);
+        vi.spyOn(outreach, 'getByItem').mockResolvedValueOnce(undefined).mockImplementation(real);
+        const raced = await rateItem(app, item.id, 'wrong', { expectedRevision: null });
+        expect(raced.statusCode).toBe(409);
+        expect(raced.json().current).toMatchObject({ rating: 'up', ratingNote: 'phone note' });
+        expect(await outreach.get(record.id)).toMatchObject({ rating: 'up', ratingNote: 'phone note' });
+        expect((await store.items.get(item.id))?.feedback).toBe('useful');
         await app.close();
       });
 

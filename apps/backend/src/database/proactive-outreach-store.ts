@@ -170,7 +170,8 @@ export function createProactiveOutreachStore(
         .input('owner', sql.UniqueIdentifier, owner)
         .input('item', sql.UniqueIdentifier, itemId)
         .input('rating', sql.NVarChar(8), rating)
-        .input('guarded', sql.Bit, expected !== undefined)
+        .input('guarded', sql.Bit, expected !== undefined && expected !== null)
+        .input('expectAbsent', sql.Bit, expected === null)
         .input('expectedRating', sql.NVarChar(8), expected?.rating ?? null)
         .input('expectedNote', sql.NVarChar(400), expected?.note ?? null);
       const policy = itemPolicySql(request, settings);
@@ -181,7 +182,7 @@ export function createProactiveOutreachStore(
           SELECT TOP (1) @latest = id, @currentRating = rating, @currentNote = rating_note
             FROM dbo.proactive_outreach WITH (UPDLOCK, HOLDLOCK)
             WHERE owner_object_id = @owner AND item_id = @item ORDER BY created_at DESC;
-          IF @latest IS NOT NULL AND ${staleVoteSql}
+          IF @latest IS NOT NULL AND (@expectAbsent = 1 OR ${staleVoteSql})
             THROW ${ratingConflictNumber}, N'outreach_rating_changed', 1;
           UPDATE dbo.proactive_outreach
           SET

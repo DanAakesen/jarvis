@@ -26,17 +26,18 @@ export const revisionPattern = /^[0-9a-f]{64}$/u;
 export const feedbackWriteUnavailable = 'feedback_write_unavailable';
 
 export function itemFeedback(value: unknown, now: Date):
-  { action: FeedbackAction; snoozeUntil?: string; expectedRevision?: string } | undefined {
+  { action: FeedbackAction; snoozeUntil?: string; expectedRevision?: string | null } | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
   const body = value as Record<string, unknown>;
   if (Object.keys(body).some((key) => !['action', 'snoozeUntil', 'preset', 'expectedRevision'].includes(key)) ||
       typeof body.action !== 'string' ||
       !['seen', 'dismiss', 'snooze', 'useful', 'wrong', 'fewer', 'undo_fewer'].includes(body.action)) return undefined;
-  // The revision of the linked outreach vote the client read; only a thumb is a vote.
+  // The revision of the linked outreach vote the client read, or null when it confirmed that none is linked; only a thumb is a vote.
   if (Object.hasOwn(body, 'expectedRevision')) {
     if ((body.action !== 'useful' && body.action !== 'wrong') ||
-        typeof body.expectedRevision !== 'string' || !revisionPattern.test(body.expectedRevision)) return undefined;
-    return { action: body.action, expectedRevision: body.expectedRevision };
+        (body.expectedRevision !== null &&
+          (typeof body.expectedRevision !== 'string' || !revisionPattern.test(body.expectedRevision)))) return undefined;
+    return { action: body.action, expectedRevision: body.expectedRevision as string | null };
   }
   if (body.action !== 'snooze') {
     if (Object.hasOwn(body, 'snoozeUntil') || Object.hasOwn(body, 'preset')) return undefined;

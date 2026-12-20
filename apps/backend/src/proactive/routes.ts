@@ -22,7 +22,7 @@ import {
 import { nextDigestAt } from './events/digest.js';
 import { classifyWakeQuietDiagnostic } from './quiet-diagnostics.js';
 import { feedbackWriteUnavailable, itemFeedback, itemIdPattern as uuidPattern, outreachFeedback, outreachRevision, outreachView } from './feedback.js';
-import { OutreachRatingConflictError, type OutreachStore } from './events/outreach-store.js';
+import { OutreachRatingConflictError, type OutreachStore, type OutreachVoteState } from './events/outreach-store.js';
 import type { OwnerReminderStore } from './owner-reminder-store.js';
 import { createOwnerReminderHandlers } from './owner-reminders-http.js';
 import { withoutRefusalCode } from './events/event-queue.js';
@@ -711,7 +711,17 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         if (!uuidPattern.test(request.params.id)) return reply.code(404).send({ error: 'not_found' });
         const item = await options.store.items.get(request.params.id, true);
         if (!item) return reply.code(404).send({ error: 'not_found' });
-        return item;
+        if (!options.outreach) return item;
+        // The linked-vote token of the newest outreach for this visible finding: a string, or null once the lookup confirmed
+        // that none is linked. A failed lookup omits it, so a client never reads a read failure as "unlinked".
+        reply.header('Cache-Control', 'private, no-store');
+        try {
+          const linked = await options.outreach.getByItem(item.id);
+          return { ...item, outreachRevision: linked ? outreachRevision(linked) : null };
+        } catch {
+          app.log.warn({ reason: 'outreach_lookup_failed' }, 'proactive.failed');
+          return item;
+        }
       });
     }
 
@@ -730,11 +740,15 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         const rating = feedback.action === 'useful' ? 'up' : 'down';
         const outreach = options.outreach;
         try {
-          let expected: { rating: 'up' | 'down' | null; note: string | null } | undefined;
+          // `expected` null is a confirmed absence: the store then refuses the write inside its transaction if a link has appeared.
+          let expected: OutreachVoteState | null | undefined;
           if (feedback.expectedRevision !== undefined) {
             const current = await outreach.getByItem(visible.id);
-            if (current) {
-              if (outreachRevision(current) !== feedback.expectedRevision && current.rating !== rating) {
+            if (!current) expected = null;
+            else {
+              const sameRating = current.rating === rating;
+              if (feedback.expectedRevision === null ? !sameRating
+                : outreachRevision(current) !== feedback.expectedRevision && !sameRating) {
                 return reply.code(409).send({ error: 'outreach_rating_changed', current: outreachView(current) });
               }
               expected = { rating: current.rating, note: current.ratingNote };
