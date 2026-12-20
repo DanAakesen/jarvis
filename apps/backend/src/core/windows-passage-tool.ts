@@ -24,7 +24,7 @@ export const addWindowsPassageToDraftTool: JarvisTool = {
   description:
     'Add the passage Dan stopped scrolling at on his Windows app to the end of his shared Chat draft (the unsent draft on his iPhone and Windows) so he can continue from it there. ' +
     'Call only when Dan himself asks in this message to bring, continue from or take the passage he stopped at into his draft or iPhone; never because a scroll stopped or on a guess. ' +
-    'It never sends anything and keeps the recipient and edits already in the draft. If it says the passage is unavailable, tell Dan and offer to share the tab again; if it says the stop named no passage or moved, or the draft changed, nothing was added and he can stop or ask again. ' +
+    'It never sends anything and keeps the recipient and edits already in the draft. If it says the passage is unavailable, tell Dan and offer to share the tab again; if it says Windows is busy, the share is still on, so do not offer a new one; if it says the stop named no passage or moved, or the draft changed, nothing was added and he can stop or ask again. ' +
     'Never paste or quote the page text yourself. Tag passagen fra Windows over i mit udkast.',
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   execution: { defaultEffect: 'action' },
@@ -99,7 +99,14 @@ export const addWindowsPassageToDraftTool: JarvisTool = {
         message: 'Dan’s draft changed or could not take the passage, so nothing was added. His draft is unchanged and he can ask again.',
       };
     }
-    // Any other answer (a read still under way, say) changed nothing, and is never reported as a success.
+    if (result.status === 'in_progress') {
+      return {
+        delivered: false,
+        inProgress: true,
+        message: 'Windows is still busy with the tab, so nothing was added. The share is still on and Dan’s draft is unchanged. Do not offer to share again; he can ask again in a moment.',
+      };
+    }
+    // Any other answer changed nothing, and is never reported as a success.
     return {
       delivered: false,
       tryAgain: true,

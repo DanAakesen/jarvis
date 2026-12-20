@@ -3827,11 +3827,11 @@ describe('the real Windows Chat turn for a web destination', () => {
         }
       });
 
-      it('is unavailable when the tab is busy, and throws only when the caller gives up', async () => {
+      it('is in progress, not unavailable, when the tab is busy, and throws only when the caller gives up', async () => {
         const { channel, frames, stopAtPassage, read } = brokerWithScroll();
         const { reference } = await stopAtPassage();
         const open = channel.request(owner, workspaceSession, { kind: 'inspect', tabId } as WindowsBrowserRequest, new AbortController().signal, grant);
-        expect((await read(reference, resolved)).result).toEqual({ status: 'unavailable' });
+        expect((await read(reference, resolved)).result).toEqual({ status: 'in_progress' });
         channel.receipt(owner, workspaceSession, frames.at(-1)!.id, tabId, true, {});
         await open;
 

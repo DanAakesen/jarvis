@@ -35,13 +35,19 @@ afterEach(async () => {
 /** The real app and tool route, with Dan's shared draft, his iPhone and a connected Windows app that has stopped a scroll on a passage. */
 async function setup(options: { readonly draft?: { readonly text: string; readonly revision: number }; readonly stopped?: boolean } = {}) {
   const draft = { text: '', revision: 0, ...options.draft };
+  /** Runs once, right after the draft is read and before it is written: the share can end in that window. */
+  const afterDraftRead: Array<() => void> = [];
   const sent: string[] = [];
   const audit: ToolCallRecord[] = [];
   const store = {
     getHistory: async () => ({
       messages: [{ id: messageId, sessionId: '1', role: 'dan', text: 'Continue from where I stopped on Windows in my draft.', model: null, at: new Date() }] satisfies ConversationMessage[],
     }),
-    readDraft: async () => ({ text: draft.text, revision: draft.revision }),
+    readDraft: async () => {
+      const read = { text: draft.text, revision: draft.revision };
+      afterDraftRead.splice(0).forEach((action) => action());
+      return read;
+    },
     writeDraft: async (_owner: string, text: string, expectedRevision: number) => {
       if (expectedRevision !== draft.revision) return { applied: false, draft: { text: draft.text, revision: draft.revision } };
       Object.assign(draft, { text, revision: expectedRevision + 1 });
@@ -130,7 +136,7 @@ async function setup(options: { readonly draft?: { readonly text: string; readon
   };
   const passageFrames = () => frames.filter((frame) => frame.kind === 'passage');
   return {
-    app, channel, draft, sent, audit, phone, whileReading, call, passageFrames, grant, tabId, workspaceSession, stop: stop!,
+    app, channel, draft, sent, audit, phone, whileReading, afterDraftRead, call, passageFrames, frames, grant, tabId, workspaceSession, stop: stop!,
     stopOnPassage, disconnect, shareTab, send, settle, running, stopped, passages,
   };
 }
@@ -164,10 +170,11 @@ describe('add_windows_passage_to_draft through the tool route', () => {
 
     const both = await setup({ draft: { text: 'To: Anna', revision: 2 } });
     const [first, second] = await Promise.all([both.call(), both.call()]);
-    // The Windows tab takes one read at a time, so the other call is told the passage could not be read, and adds nothing.
+    // The second ask joins the read already under way: Windows is asked once, and only one of the two writes the passage.
     expect(both.draft).toEqual({ text: `To: Anna\n\n${passageText}`, revision: 3 });
+    expect(both.passageFrames()).toHaveLength(1);
     expect([first, second].filter((answer) => answer.body.result?.added === true)).toHaveLength(1);
-    expect([first, second].filter((answer) => answer.body.result?.delivered === true)).toHaveLength(1);
+    expect([first, second].every((answer) => answer.body.result?.delivered === true)).toBe(true);
   });
 
   it('leaves a draft that Dan edited on the iPhone during the Windows read exactly as he left it', async () => {
@@ -333,6 +340,112 @@ describe('add_windows_passage_to_draft through the tool route', () => {
       h.channel.revokeGrant(h.grant);
       expect((await h.call()).body.result).toMatchObject({ delivered: false, unavailable: true });
       expect(h.draft).toEqual({ text: `To: Anna\n\n${passageText}`, revision: 3 });
+    });
+  });
+
+  describe('a revoked share stays revoked while Dan keeps editing', () => {
+    type Harness = Awaited<ReturnType<typeof setup>>;
+    // The broker remembers only the newest 256 revoked grants, so this many later shares ending pushes the first one out.
+    const rotateGrantHistory = (h: Harness) => { for (let index = 0; index < 300; index += 1) h.channel.revokeGrant(`later-share-${index}`); };
+    const gone = { delivered: false, unavailable: true, offerReshare: true };
+
+    it('cannot be reopened by the ask, whatever Dan types on either device after the share ended and the grant history rotated', async () => {
+      const h = await setup({ draft: { text: 'To: Anna\n\nSee you at 5', revision: 4 } });
+      h.channel.revokeGrant(h.grant);
+      rotateGrantHistory(h);
+      expect(h.channel.isRevoked(h.grant)).toBe(true);
+      expect((await h.call()).body.result).toMatchObject(gone);
+      h.phone.types('To: Anna\n\nSee you at 6, not 5');
+      expect((await h.call()).body.result).toMatchObject(gone);
+      h.phone.sends();
+      expect((await h.call()).body.result).toMatchObject(gone);
+      expect(h.draft).toEqual({ text: '', revision: 6 });
+      expect(h.sent).toEqual(['To: Anna\n\nSee you at 6, not 5']);
+      expect(h.passageFrames()).toEqual([]);
+    });
+
+    it('is not reopened by asking again after a conflicting draft write, once the share ended and the grant history rotated', async () => {
+      const h = await setup({ draft: { text: 'To: Anna\n\nSee you at 5', revision: 4 } });
+      h.whileReading.push(() => h.phone.types('To: Anna\n\nSee you at 6, not 5'));
+      expect((await h.call()).body.result).toMatchObject({ delivered: false, draftChanged: true });
+      expect(h.passageFrames()).toHaveLength(1);
+
+      h.channel.revokeGrant(h.grant);
+      rotateGrantHistory(h);
+      expect((await h.call()).body.result).toMatchObject(gone);
+      expect(h.draft).toEqual({ text: 'To: Anna\n\nSee you at 6, not 5', revision: 5 });
+      expect(h.passageFrames()).toHaveLength(1);
+    });
+
+    it('adds nothing when the share ends while Windows reads, however the draft changes meanwhile, and stays ended after rotation', async () => {
+      const h = await setup({ draft: { text: 'To: Anna\n\nSee you at 5', revision: 4 } });
+      h.whileReading.push(() => {
+        h.channel.revokeGrant(h.grant);
+        h.phone.types('To: Anna\n\nSee you at 6, not 5');
+        rotateGrantHistory(h);
+      });
+      expect((await h.call()).body.result).toMatchObject(gone);
+      expect(h.draft).toEqual({ text: 'To: Anna\n\nSee you at 6, not 5', revision: 5 });
+      expect((await h.call()).body.result).toMatchObject(gone);
+      expect(h.draft).toEqual({ text: 'To: Anna\n\nSee you at 6, not 5', revision: 5 });
+      expect(h.passageFrames()).toHaveLength(1);
+    });
+
+    it('ends the write itself when the share ends after Windows answered, between reading the draft and writing it', async () => {
+      const h = await setup({ draft: { text: 'To: Anna', revision: 2 } });
+      h.whileReading.push(() => h.afterDraftRead.push(() => { h.channel.revokeGrant(h.grant); rotateGrantHistory(h); }));
+      expect((await h.call()).body.result).toMatchObject(gone);
+      expect(h.draft).toEqual({ text: 'To: Anna', revision: 2 });
+      expect(h.passageFrames()).toHaveLength(1);
+    });
+
+    it('ends every ask that is waiting on the same read, and none of them writes the draft', async () => {
+      const h = await setup({ draft: { text: 'To: Anna', revision: 2 } });
+      h.whileReading.push(() => { h.channel.revokeGrant(h.grant); rotateGrantHistory(h); });
+      const answers = await Promise.all([h.call(), h.call(), h.call()]);
+      for (const answer of answers) expect(answer.body.result).toMatchObject(gone);
+      expect(h.draft).toEqual({ text: 'To: Anna', revision: 2 });
+      expect(h.passageFrames().length).toBeLessThanOrEqual(1);
+    });
+
+    it('serves a new share of the same page, and the old stop stays ended', async () => {
+      const h = await setup({ draft: { text: 'To: Anna', revision: 2 } });
+      h.channel.revokeGrant(h.grant);
+      rotateGrantHistory(h);
+      const fresh = h.shareTab();
+      const { stopId } = await h.stopOnPassage({ tab: fresh });
+      const answer = await h.call();
+      expect(answer.body.result).toMatchObject({ delivered: true, added: true });
+      expect(h.passageFrames()).toHaveLength(1);
+      expect(h.passageFrames()[0]).toMatchObject({ grant: fresh.grant, reference: { stopId } });
+      expect(h.channel.isRevoked(h.grant)).toBe(true);
+    });
+  });
+
+  describe('when Windows is busy with the tab', () => {
+    it('says so without offering a new share, adds nothing, and delivers once the tab is free again', async () => {
+      const h = await setup({ draft: { text: 'To: Anna', revision: 2 } });
+      const open = h.channel.request(owner, h.workspaceSession, { kind: 'inspect', tabId: h.tabId } as WindowsBrowserRequest, new AbortController().signal, h.grant);
+      const busyFrame = h.frames.at(-1)!;
+      const busy = await h.call();
+      expect(busy.body.result).toMatchObject({ delivered: false, inProgress: true });
+      expect(busy.body.result).not.toHaveProperty('offerReshare');
+      expect(busy.body.result).not.toHaveProperty('unavailable');
+      expect(h.draft).toEqual({ text: 'To: Anna', revision: 2 });
+      expect(h.passageFrames()).toEqual([]);
+
+      h.channel.receipt(owner, h.workspaceSession, busyFrame.id, h.tabId, true, {});
+      await open;
+      expect((await h.call()).body.result).toMatchObject({ delivered: true, added: true });
+      expect(h.draft).toEqual({ text: `To: Anna\n\n${passageText}`, revision: 3 });
+    });
+
+    it('does not call a share that ended while the tab was busy "in progress"', async () => {
+      const h = await setup({ draft: { text: 'To: Anna', revision: 2 } });
+      void h.channel.request(owner, h.workspaceSession, { kind: 'inspect', tabId: h.tabId } as WindowsBrowserRequest, new AbortController().signal, h.grant).catch(() => undefined);
+      h.channel.revokeGrant(h.grant);
+      expect((await h.call()).body.result).toMatchObject({ delivered: false, unavailable: true, offerReshare: true });
+      expect(h.draft).toEqual({ text: 'To: Anna', revision: 2 });
     });
   });
 });
