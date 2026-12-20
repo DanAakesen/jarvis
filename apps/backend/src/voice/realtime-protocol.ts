@@ -484,6 +484,32 @@ function parseFunctionRequestArgument(rawArguments: unknown): { requestText: str
 }
 
 /**
+ * One completed `function_call` item, whether or not its arguments are usable. A call that has a `call_id` and a name is kept
+ * even when its arguments are malformed (`valid: false`), so the model's own call can still be answered under that id.
+ * Anything without a completed function_call, a valid `call_id` and a name yields nothing: there is no call to answer.
+ */
+export function completedFunctionCallEntry(
+  item: unknown,
+  responseId?: string,
+): CompletedResponseFunctionCallEntry | undefined {
+  if (typeof item !== 'object' || item === null || Array.isArray(item)) return undefined;
+  const itemObj = item as Record<string, unknown>;
+  if (itemObj.type !== 'function_call') return undefined;
+  if (itemObj.status !== undefined && itemObj.status !== 'completed') return undefined;
+  const callId = typeof itemObj.call_id === 'string' && CALL_ID_PATTERN.test(itemObj.call_id) ? itemObj.call_id : undefined;
+  const name = typeof itemObj.name === 'string' ? itemObj.name : undefined;
+  if (!callId || !name) return undefined;
+  const parsed = parseFunctionRequestArgument(itemObj.arguments);
+  return {
+    callId,
+    name,
+    ...(typeof itemObj.id === 'string' ? { itemId: itemObj.id } : {}),
+    ...(responseId ? { responseId } : {}),
+    ...(parsed ? { requestText: parsed.requestText, rawArguments: parsed.raw, valid: true } : { valid: false }),
+  };
+}
+
+/**
  * Extracts completed function calls from a completed `response.done` event ONLY.
  * Never acts on cancelled, incomplete, failed, or in-progress responses, and
  * preserves malformed calls by `call_id` so every call in a completed response
@@ -512,22 +538,10 @@ export function extractCompletedResponseFunctionCalls(
   const calls: CompletedResponseFunctionCallEntry[] = [];
   const seen = new Set<string>();
   for (const entry of output) {
-    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue;
-    const itemObj = entry as Record<string, unknown>;
-    if (itemObj.type !== 'function_call') continue;
-    if (itemObj.status !== undefined && itemObj.status !== 'completed') continue;
-    const callId = typeof itemObj.call_id === 'string' && CALL_ID_PATTERN.test(itemObj.call_id) ? itemObj.call_id : undefined;
-    const name = typeof itemObj.name === 'string' ? itemObj.name : undefined;
-    if (!callId || !name || seen.has(callId)) continue;
-    seen.add(callId);
-    const parsed = parseFunctionRequestArgument(itemObj.arguments);
-    calls.push({
-      callId,
-      name,
-      ...(typeof itemObj.id === 'string' ? { itemId: itemObj.id } : {}),
-      ...(responseId ? { responseId } : {}),
-      ...(parsed ? { requestText: parsed.requestText, rawArguments: parsed.raw, valid: true } : { valid: false }),
-    });
+    const call = completedFunctionCallEntry(entry, responseId);
+    if (!call || seen.has(call.callId)) continue;
+    seen.add(call.callId);
+    calls.push(call);
   }
   return { ...(responseId ? { responseId } : {}), status, calls };
 }

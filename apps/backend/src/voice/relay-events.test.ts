@@ -2016,6 +2016,37 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       expect(writes[0]?.text).toBe('First half before pause, second half after pause.');
     });
 
+    it('answers a malformed or unsupported tool call with a refusal correlated to its call id, with no effect', async () => {
+      const piInputs: ConversationAgentInput[] = [];
+      const reflexSpy = vi.fn();
+      const relay = await startRelay(
+        storeFor('754'),
+        { async *stream(input) { piInputs.push(input); yield 'unused'; } },
+        undefined,
+        { reflexClassifier: { classify: reflexSpy } },
+      );
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_bad_1' });
+      await relay.commitTurn('item_bad_1');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'What is the weather' });
+      relay.sendUpstream(completedToolResponse('call_bad_1', VOICE_TOOL_ASK_JARVIS, { location: 'Seattle' }, 'resp_bad_1'));
+      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_bad_1'), 'malformed call output');
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_bad_1')?.payload)
+        .toMatchObject({ ok: false, status: 'invalid_arguments' });
+
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_bad_2' });
+      await relay.commitTurn('item_bad_2');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Weather in Seattle' });
+      relay.sendUpstream(completedToolResponse('call_bad_2', 'get_weather', { request: 'Seattle' }, 'resp_bad_2'));
+      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_bad_2'), 'unsupported call output');
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_bad_2')?.payload)
+        .toEqual({ ok: false, error: 'Unsupported voice tool: get_weather' });
+
+      expect(piInputs).toHaveLength(0);
+      expect(reflexSpy).not.toHaveBeenCalled();
+    });
+
     it('executes multiple read-only calls with one single resume, refuses mixed/ambiguous mutations without executing, and distinguishes cancelled_before_dispatch', async () => {
       const piInputs: ConversationAgentInput[] = [];
       const reflexSpy = vi.fn();

@@ -29,7 +29,7 @@ import {
 import { isVoiceSettingsScope, uiNavigationCancelReasons, type UiNavigationCancelReason } from '@jarvis/contracts';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import type { OwnerGreetingContinuity, SpokenGreetingBrief } from '../pi/greeting-continuity.js';
-import { isVoiceServerToolName } from './tool-contract.js';
+import { isVoiceServerToolName, refuseVoiceToolCall } from './tool-contract.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
 import {
   buildRealtimeSessionMutableUpdate,
@@ -2143,18 +2143,11 @@ function registerVoiceRoute(
         if (!toolBatchIsCurrent(batch, signal)) return;
         const call = slot.entry;
         if (!call.valid || !call.requestText) {
-          sendFunctionCallOutputOnce(slot, {
-            ok: false,
-            status: 'invalid_arguments',
-            error: `Invalid arguments for voice tool: ${call.name}`,
-          });
+          sendFunctionCallOutputOnce(slot, refuseVoiceToolCall(call, 'invalid_arguments').output);
           continue;
         }
         if (!isVoiceServerToolName(call.name)) {
-          sendFunctionCallOutputOnce(slot, {
-            ok: false,
-            error: `Unsupported voice tool: ${call.name}`,
-          });
+          sendFunctionCallOutputOnce(slot, refuseVoiceToolCall(call, 'unsupported_tool').output);
           continue;
         }
 
@@ -2192,6 +2185,7 @@ function registerVoiceRoute(
           request: {
             tool: call.name,
             callId: call.callId,
+            responseId: call.responseId ?? batch.responseId,
             turnId: ownerGroup.id,
             text: actualSpeech,
             messageId: message.id,

@@ -8,12 +8,15 @@ import type { IphoneVoiceVision } from './iphone-vision.js';
 import type { PiVoiceTurns } from './pi-voice.js';
 import type { resolveVoiceScopeFromRequest } from './settings.js';
 import {
+  VOICE_TOOL_ASK_JARVIS,
   VOICE_TOOL_CONTROL_WINDOWS,
   VOICE_TOOL_NAVIGATE_JARVIS_UI,
+  refuseVoiceToolCall,
+  voiceToolIdentity,
   type VoiceToolExecutor,
   type VoiceToolOutput,
+  type VoiceToolOutputSettlement,
   type VoiceToolRun,
-  type VoiceToolSettlement,
 } from './tool-contract.js';
 import type { createWindowsVoiceControlTiming } from './windows-control-timing.js';
 
@@ -42,12 +45,15 @@ export interface VoiceToolHost {
   formatVoiceConversationContext(turnId: string): string | undefined;
 }
 
-const output = (value: VoiceToolOutput, visualAnswer = false): VoiceToolSettlement => ({
+// What a tool body decides; execute() puts the request's identity on it.
+type Outcome = Omit<VoiceToolOutputSettlement, 'identity'> | typeof abandoned;
+
+const output = (value: VoiceToolOutput, visualAnswer = false): Outcome => ({
   status: 'output',
   output: value,
   visualAnswer,
 });
-const abandoned: VoiceToolSettlement = { status: 'abandoned' };
+const abandoned = { status: 'abandoned' } as const;
 
 export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor {
   const { app, request: ownerRequest, log, clock, language, ownerId, piTurns } = host;
@@ -56,7 +62,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
   // Same for Windows control: one spoken utterance reaches the Windows app at most once, keyed by the stable utterance.
   const windowsStartedTurns = new Map<string, { state: 'in_flight' | 'settled'; uncertain: boolean; status?: string }>();
 
-  const navigateUi = async (run: VoiceToolRun): Promise<VoiceToolSettlement> => {
+  const navigateUi = async (run: VoiceToolRun): Promise<Outcome> => {
     const { request, signal } = run;
     const activeUiSession = host.getActiveUiNavSession();
     if (!activeUiSession) {
@@ -93,7 +99,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
     }
   };
 
-  const controlWindows = async (run: VoiceToolRun): Promise<VoiceToolSettlement> => {
+  const controlWindows = async (run: VoiceToolRun): Promise<Outcome> => {
     const { request, signal } = run;
     const claim = app.uiNavigation.claimTurnExecution(ownerId, request.turnId, 'control_windows');
     if (!claim.allowed) {
@@ -194,7 +200,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
   };
 
   // Direct PI path (zero Jev) using Dan's actual spoken words plus bounded preceding Voice context.
-  const askJarvis = async (run: VoiceToolRun): Promise<VoiceToolSettlement> => {
+  const askJarvis = async (run: VoiceToolRun): Promise<Outcome> => {
     const { request, signal } = run;
     const dispatchOrigin = request.windowsOrigin;
     const piClaim = app.uiNavigation.claimTurnExecution(ownerId, request.turnId, 'ask_jarvis');
@@ -319,13 +325,29 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
 
   return {
     async execute(run) {
-      const settlement = run.request.tool === VOICE_TOOL_NAVIGATE_JARVIS_UI
-        ? await navigateUi(run)
-        : run.request.tool === VOICE_TOOL_CONTROL_WINDOWS
-          ? await controlWindows(run)
-          : await askJarvis(run);
+      const { request } = run;
+      // The verified owner words are what a tool acts on. A request without them, or for a tool Jarvis does not offer, is
+      // answered under its own identity and never run, so a model's call is not left waiting and nothing is dispatched.
+      if (!request.text.trim() || !request.messageId || !request.turnId) {
+        return refuseVoiceToolCall({ ...request, name: request.tool }, 'invalid_arguments');
+      }
+      let outcome: Outcome;
+      switch (request.tool) {
+        case VOICE_TOOL_NAVIGATE_JARVIS_UI:
+          outcome = await navigateUi(run);
+          break;
+        case VOICE_TOOL_CONTROL_WINDOWS:
+          outcome = await controlWindows(run);
+          break;
+        case VOICE_TOOL_ASK_JARVIS:
+          outcome = await askJarvis(run);
+          break;
+        default:
+          return refuseVoiceToolCall({ ...request, name: String(request.tool) }, 'unsupported_tool');
+      }
       // A result that outlived its identity is never handed to the model.
-      return settlement.status === 'output' && !run.isCurrent() ? abandoned : settlement;
+      if (outcome.status === 'abandoned' || !run.isCurrent()) return abandoned;
+      return { ...outcome, identity: voiceToolIdentity(request) };
     },
   };
 }

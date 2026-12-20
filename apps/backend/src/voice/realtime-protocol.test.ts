@@ -9,6 +9,7 @@ import {
   buildRealtimeSessionUpdate,
   buildRealtimeTools,
   buildSpokenAnnouncementEvent,
+  completedFunctionCallEntry,
   endLateVoiceSession,
   extractCompletedFunctionCalls,
   extractCompletedResponseFunctionCalls,
@@ -488,6 +489,40 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
         ],
       },
     }).calls).toEqual([]);
+  });
+
+  it('keeps a completed call by its id when its arguments are malformed, and answers nothing for events that are not a call', () => {
+    // An un-wrapped function_call item, as a GPT-Live adapter would hand over from inside a response.event envelope.
+    const item = { type: 'function_call', status: 'completed', id: 'item_1', call_id: 'call_live_1', name: VOICE_TOOL_ASK_JARVIS };
+    expect(completedFunctionCallEntry({ ...item, arguments: '{"request":"Agenda"}' }, 'resp_live_1')).toEqual({
+      callId: 'call_live_1',
+      name: VOICE_TOOL_ASK_JARVIS,
+      itemId: 'item_1',
+      responseId: 'resp_live_1',
+      requestText: 'Agenda',
+      rawArguments: '{"request":"Agenda"}',
+      valid: true,
+    });
+    expect(completedFunctionCallEntry({ ...item, arguments: '{"location":"Seattle"}' })).toEqual({
+      callId: 'call_live_1',
+      name: VOICE_TOOL_ASK_JARVIS,
+      itemId: 'item_1',
+      valid: false,
+    });
+    expect(completedFunctionCallEntry({ ...item, name: 'get_weather', arguments: '{"location":"Seattle"}' })).toMatchObject({
+      callId: 'call_live_1',
+      name: 'get_weather',
+      valid: false,
+    });
+
+    const notACall = [
+      { type: 'session.delegation.created', delegation: { id: 'item_delegation_456', target: 'client' } },
+      { type: 'conversation.item.input_audio_transcription.delta', delta: 'open the cal' },
+      { type: 'function_call', status: 'in_progress', call_id: 'call_live_2', name: VOICE_TOOL_ASK_JARVIS, arguments: '{"request":"Agenda"}' },
+      { type: 'function_call', status: 'completed', name: VOICE_TOOL_ASK_JARVIS, arguments: '{"request":"Agenda"}' },
+      { type: 'message', status: 'completed', role: 'assistant' },
+    ];
+    for (const event of notACall) expect(completedFunctionCallEntry(event)).toBeUndefined();
   });
 
   it('tracks token usage with GA modality breakdown and deduplicates repeated response IDs', () => {

@@ -8,8 +8,11 @@ import type { WindowsTurnOrigin } from '../core/windows-origin.js';
  * (tool-execution.ts). Everything after that (once-per-utterance ownership, the Windows fast path, PI with its
  * iPhone/Windows/CarPlay routing, UI navigation, draft-save settlement) is the same for every family. What comes back is the
  * result to hand to the model, or "abandoned": the identity the request was issued under (interruption, supersession, session
- * end) is gone, so nothing may be handed off. Wire formats, audio, response scheduling and the provider's own call framing stay
- * in the adapter. This file holds no runtime dependencies so any adapter can import it.
+ * end) is gone, so nothing may be handed off. A call that cannot run, whether its arguments are malformed or the tool is not
+ * offered, is answered with a refusal under its own identity (`refuseVoiceToolCall`) and never dispatched. The identity is the
+ * provider's call id plus the response id and the outer delegation id when it supplies them; each result carries it back. Wire
+ * formats, audio, response scheduling and the provider's own call framing stay
+ * in the adapter. This file holds no runtime dependencies (only two pure helpers) so any adapter can import it.
  */
 
 export const VOICE_TOOL_ASK_JARVIS = 'ask_jarvis';
@@ -24,11 +27,20 @@ export function isVoiceServerToolName(name: string): name is VoiceServerToolName
   return name === VOICE_TOOL_ASK_JARVIS || name === VOICE_TOOL_CONTROL_WINDOWS || name === VOICE_TOOL_NAVIGATE_JARVIS_UI;
 }
 
-/** One tool call from a Voice model after the adapter verified the owner's own words. Nothing here names a provider or transport. */
-export interface VoiceToolRequest {
-  readonly tool: VoiceServerToolName;
-  /** The provider's identity for this call. PI correlates its turn with it (`delegationId`). */
+/**
+ * How a tool call is named. The call identity is the provider's and is what the result is handed back under. A response identity
+ * and an outer delegation identity ride along when the provider supplies them (a Live-family model wraps its calls in a delegation);
+ * neither replaces the call identity, and none is ever invented.
+ */
+export interface VoiceToolIdentity {
   readonly callId: string;
+  readonly responseId?: string;
+  readonly delegationId?: string;
+}
+
+/** One tool call from a Voice model after the adapter verified the owner's own words. Nothing here names a provider or transport. */
+export interface VoiceToolRequest extends VoiceToolIdentity {
+  readonly tool: VoiceServerToolName;
   /** The spoken utterance. Once-per-turn ownership (PI, Windows, UI navigation) is keyed by it, so a resumed call never runs twice. */
   readonly turnId: string;
   /** Dan's own final words, never the model's paraphrase and never partial text. */
@@ -61,15 +73,45 @@ export interface VoiceToolRun {
 
 export type VoiceToolOutput = Readonly<Record<string, unknown>>;
 
-export type VoiceToolSettlement =
-  | {
-    readonly status: 'output';
-    readonly output: VoiceToolOutput;
-    /** A visual on Dan's screen was the whole answer, so the model has nothing to say. */
-    readonly visualAnswer: boolean;
-  }
-  | { readonly status: 'abandoned' };
+export interface VoiceToolOutputSettlement {
+  readonly status: 'output';
+  /** The identity the request carried, so the result is handed back under the provider's own call, response and delegation. */
+  readonly identity: VoiceToolIdentity;
+  readonly output: VoiceToolOutput;
+  /** A visual on Dan's screen was the whole answer, so the model has nothing to say. */
+  readonly visualAnswer: boolean;
+}
+
+export type VoiceToolSettlement = VoiceToolOutputSettlement | { readonly status: 'abandoned' };
 
 export interface VoiceToolExecutor {
   execute(run: VoiceToolRun): Promise<VoiceToolSettlement>;
+}
+
+export type VoiceToolRefusal = 'invalid_arguments' | 'unsupported_tool';
+
+/**
+ * The answer to a call that cannot run: arguments the tool does not accept, or a tool Jarvis does not offer. The call still gets
+ * its own answer under its own identity, so the model is never left waiting, and nothing is dispatched.
+ */
+export function refuseVoiceToolCall(
+  call: VoiceToolIdentity & { readonly name: string },
+  reason: VoiceToolRefusal,
+): VoiceToolOutputSettlement {
+  return {
+    status: 'output',
+    identity: voiceToolIdentity(call),
+    output: reason === 'invalid_arguments'
+      ? { ok: false, status: 'invalid_arguments', error: `Invalid arguments for voice tool: ${call.name}` }
+      : { ok: false, error: `Unsupported voice tool: ${call.name}` },
+    visualAnswer: false,
+  };
+}
+
+export function voiceToolIdentity(source: VoiceToolIdentity): VoiceToolIdentity {
+  return {
+    callId: source.callId,
+    ...(source.responseId ? { responseId: source.responseId } : {}),
+    ...(source.delegationId ? { delegationId: source.delegationId } : {}),
+  };
 }

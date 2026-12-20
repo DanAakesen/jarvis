@@ -255,6 +255,53 @@ describe('Voice tool execution boundary', () => {
     expect(otherResult).toMatchObject({ status: 'output', output: { ok: true } });
   });
 
+  it('answers a result under the call, response and outer delegation identity it was asked under, and under no other', async () => {
+    const fx = fixture();
+    const executor = createVoiceToolExecutor(fx.host);
+
+    const full = await executor.execute(run(fx, request({
+      callId: 'call_123',
+      responseId: 'resp_123',
+      delegationId: 'item_delegation_456',
+    })).run);
+    const bare = await executor.execute(run(fx, request({ callId: 'call_789', turnId: 'turn-2' })).run);
+
+    expect(full).toMatchObject({
+      status: 'output',
+      identity: { callId: 'call_123', responseId: 'resp_123', delegationId: 'item_delegation_456' },
+    });
+    expect(bare).toMatchObject({ status: 'output', identity: { callId: 'call_789' } });
+    expect((bare as { identity: object }).identity).not.toHaveProperty('responseId');
+    expect((bare as { identity: object }).identity).not.toHaveProperty('delegationId');
+    // The outer delegation is correlation only: PI commentary still follows the provider's call id.
+    expect(fx.piRuns[0]).toMatchObject({ delegationId: 'call_123' });
+  });
+
+  it('refuses a call without verified owner words, a message or a turn, under its identity, and runs nothing', async () => {
+    const fx = fixture();
+    const executor = createVoiceToolExecutor(fx.host);
+    const identity = { callId: 'call_x', responseId: 'resp_x', delegationId: 'deleg_x' };
+
+    for (const incomplete of [{ text: '  ' }, { messageId: '' }, { turnId: '' }]) {
+      expect(await executor.execute(run(fx, request({ ...identity, ...incomplete })).run)).toEqual({
+        status: 'output',
+        identity,
+        visualAnswer: false,
+        output: { ok: false, status: 'invalid_arguments', error: 'Invalid arguments for voice tool: ask_jarvis' },
+      });
+    }
+
+    expect(await executor.execute(run(fx, request({ ...identity, tool: 'get_weather' as never })).run)).toEqual({
+      status: 'output',
+      identity,
+      visualAnswer: false,
+      output: { ok: false, error: 'Unsupported voice tool: get_weather' },
+    });
+    expect(fx.piRuns).toHaveLength(0);
+    expect(startWindowsVoiceFastPath).not.toHaveBeenCalled();
+    expect(fx.events).toEqual([]);
+  });
+
   it('reports a visual that is the whole answer so the model stays silent', async () => {
     const fx = fixture();
     vi.spyOn(fx.host.piTurns, 'run').mockResolvedValue({ outcome: 'ok', acknowledged: true, visualShown: true });
