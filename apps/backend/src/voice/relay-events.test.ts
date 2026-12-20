@@ -5960,7 +5960,7 @@ describe('a verified read when the model wrote no final text', () => {
     await settle(liveSockets);
 
     expect(words).toMatch(shape);
-    expect(outputOf(relay, 'rd1')).toEqual({ ok: true, outcome: 'ok', answer: words });
+    expect(outputOf(relay, 'rd1')).toEqual({ ok: true, outcome: 'answered_from_result', status: 'answered', turnCompleted: true, answer: words });
     expect(functionOutputs(relay.upstreamEvents).filter(o => o.callId === 'call_rd1')).toHaveLength(1);
     expect(creates(relay)).toHaveLength(1);
     expect(ran).toHaveLength(1);
@@ -5982,7 +5982,7 @@ describe('a verified read when the model wrote no final text', () => {
     await ask(relay, 'rd5', text);
     await until(() => outputOf(relay, 'rd5') !== undefined && creates(relay).length === 1, 'readout handed over');
 
-    expect(outputOf(relay, 'rd5')).toEqual({ ok: true, outcome: 'ok', answer: words });
+    expect(outputOf(relay, 'rd5')).toEqual({ ok: true, outcome: 'answered_from_result', status: 'answered', turnCompleted: true, answer: words });
     expect(creates(relay)).toHaveLength(1);
     expect(piTurnLogs(logs)).toMatchObject([{ outcome: 'failed', answeredFromResult: true }]);
     expect(logs.join('')).not.toContain(words);
@@ -6059,7 +6059,9 @@ describe('a verified read when the model wrote no final text', () => {
     await ask(relay, 'rd3');
     await until(() => outputOf(relay, 'rd3') !== undefined, 'timeout handed over');
 
-    expect(outputOf(relay, 'rd3')).toEqual({ ok: true, outcome: 'ok', answer: 'The thing is at 42 percent and holding.' });
+    expect(outputOf(relay, 'rd3')).toEqual({
+      ok: true, outcome: 'answered_from_result', status: 'answered', turnCompleted: true, answer: 'The thing is at 42 percent and holding.',
+    });
     expect(piTurnLogs(logs)).toMatchObject([{ outcome: 'timeout', answeredFromResult: true }]);
   });
 
@@ -6071,7 +6073,7 @@ describe('a verified read when the model wrote no final text', () => {
     await ask(relay, 'rd8');
     await until(() => outputOf(relay, 'rd8') !== undefined && creates(relay).length === 1, 'readout handed over');
 
-    expect(outputOf(relay, 'rd8')).toEqual({ ok: true, outcome: 'ok', answer: words });
+    expect(outputOf(relay, 'rd8')).toEqual({ ok: true, outcome: 'answered_from_result', status: 'answered', turnCompleted: true, answer: words });
     const recorded = evidence.mock.calls.filter(([id]) => id === 'foundry.voice').map(([, result]) => result);
     expect(recorded[0]).toMatchObject({ status: 'down', details: { evidence: 'pi-tool-turn', outcome: 'failed' } });
     expect(JSON.stringify(recorded)).not.toContain(words);
@@ -6177,7 +6179,9 @@ describe('a verified read when the model wrote no final text', () => {
     relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'And what about now?' });
     relay.sendUpstream(completedToolResponse('call_rd4b', VOICE_TOOL_ASK_JARVIS, { request: 'And what about now?' }));
     await until(() => outputOf(relay, 'rd4b') !== undefined && creates(relay).length === 1, 'second answer');
-    expect(outputOf(relay, 'rd4b')).toEqual({ ok: true, outcome: 'ok', answer: 'The thing is done.' });
+    expect(outputOf(relay, 'rd4b')).toEqual({
+      ok: true, outcome: 'answered_from_result', status: 'answered', turnCompleted: true, answer: 'The thing is done.',
+    });
     expect(JSON.stringify(relay.upstreamEvents)).not.toContain('42 percent');
   });
 });
