@@ -1113,10 +1113,13 @@ struct JarvisChatScreen: View {
         case .video:
             deferred(toggleVideo)
         case .files:
+            model.beginPick()
             deferred { fileImporterPresented = true }
         case .photos:
+            model.beginPick()
             deferred { photosPickerPresented = true }
         case .camera:
+            model.beginPick()
             deferred(openCameraForPhoto)
         }
     }
@@ -1168,7 +1171,8 @@ struct JarvisChatScreen: View {
         model.addAttachment(
             name: "Photo \(model.nextAttachmentNumber).jpg",
             contentType: "image/jpeg",
-            data: data
+            data: data,
+            ticket: model.pickedTicket
         )
     }
 
@@ -1198,7 +1202,7 @@ struct JarvisChatScreen: View {
                 return
             }
             sendRevision += 1
-            model.send(visualFrame: PendingVisualFrame(source: source, jpeg: frame))
+            model.send(visualFrame: PendingVisualFrame(source: source, jpeg: frame, share: screenShare.generation))
             return
         }
         sendRevision += 1
@@ -1215,7 +1219,7 @@ struct JarvisChatScreen: View {
                 model.actionError = copy(.screenFrameUnavailable)
                 return
             }
-            frame = PendingVisualFrame(source: source, jpeg: jpeg)
+            frame = PendingVisualFrame(source: source, jpeg: jpeg, share: screenShare.generation)
         }
         sendRevision += 1
         model.sendHandoffApart(text, visualFrame: frame)
@@ -1228,9 +1232,12 @@ struct JarvisChatScreen: View {
         model.keepHandoffApart(text, visualFrame: carriedFrame)
     }
 
-    /// A share that is live, by its source: the frame is replaced by a new one when a request that carried it starts.
+    /// A share that is live, by its source and by which share it is: the frame is replaced by a new one only when a
+    /// request that carried it starts while that same share is still live.
     private var carriedFrame: PendingVisualFrame? {
-        liveSource.map { PendingVisualFrame(source: $0, jpeg: screenShareBridge.latestFrame() ?? Data()) }
+        liveSource.map {
+            PendingVisualFrame(source: $0, jpeg: screenShareBridge.latestFrame() ?? Data(), share: screenShare.generation)
+        }
     }
 
     private var retryAccessibilityTitle: String {
@@ -1254,7 +1261,11 @@ struct JarvisChatScreen: View {
         if liveSource == .screen {
             model.startLiveStream(source: .screen) { VoiceScreenShareBridge().latestFrame() }
             // startLiveStream clears this, so it is set after it: a request that carried a frame takes a fresh one.
-            model.liveFrame = { VoiceScreenShareBridge().latestFrame().map { PendingVisualFrame(source: .screen, jpeg: $0) } }
+            model.liveFrame = {
+                VoiceScreenShareBridge().latestFrame().map {
+                    PendingVisualFrame(source: .screen, jpeg: $0, share: screenShare.generation)
+                }
+            }
         } else {
             model.stopLiveStream()
         }
@@ -1312,6 +1323,7 @@ struct JarvisChatScreen: View {
     }
 
     private func importFiles(_ result: Result<[URL], Error>) {
+        let ticket = model.pickedTicket
         do {
             let files = try result.get()
             let availableCount = model.attachmentCapacity
@@ -1336,7 +1348,8 @@ struct JarvisChatScreen: View {
                 model.addAttachment(
                     name: url.lastPathComponent,
                     contentType: contentType,
-                    data: try Data(contentsOf: url, options: .mappedIfSafe)
+                    data: try Data(contentsOf: url, options: .mappedIfSafe),
+                    ticket: ticket
                 )
             }
         } catch {
@@ -1346,6 +1359,8 @@ struct JarvisChatScreen: View {
 
     private func importPhotos(_ selection: [PhotosPickerItem]) async {
         defer { photoSelection = [] }
+        // Read before the first wait: a photo can take long to load, and the choice or session may have moved on by then.
+        let ticket = model.pickedTicket
         let availableCount = model.attachmentCapacity
         guard selection.count <= availableCount else {
             model.actionError = "You can attach up to five files."
@@ -1362,7 +1377,8 @@ struct JarvisChatScreen: View {
                 model.addAttachment(
                     name: "Photo \(model.nextAttachmentNumber).jpg",
                     contentType: "image/jpeg",
-                    data: jpeg
+                    data: jpeg,
+                    ticket: ticket
                 )
             } catch {
                 model.actionError = "Jarvis could not read this photo."

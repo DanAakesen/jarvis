@@ -106,6 +106,14 @@ struct JarvisChatPrependAnchor: Equatable {
 struct PendingVisualFrame {
     let source: VoiceScreenSource
     let jpeg: Data
+    /// Which share the frame came from (`ScreenShareSession.generation`). Nil for a frame that no share owns.
+    let share: Int?
+
+    init(source: VoiceScreenSource, jpeg: Data, share: Int? = nil) {
+        self.source = source
+        self.jpeg = jpeg
+        self.share = share
+    }
 }
 
 struct PendingChatAttachment: Identifiable {
@@ -260,6 +268,8 @@ final class JarvisChatModel: ObservableObject {
     /// Where the file a Home plus choice is still waiting for goes. Nil for the owner's own plus menu, whose files
     /// always join the draft in front of them.
     private var plusChoice: ChatPlusChoice?
+    /// What the picker that is open, or that just returned, was opened for.
+    private var openPick: ChatPickTicket?
     /// A new frame of the screen being shared right now, or nil when nothing is shared. The screen sets it while a
     /// share is live. A request that carried a frame takes its frame from here when it starts again, never from storage.
     var liveFrame: (() -> PendingVisualFrame?)?
@@ -1017,9 +1027,25 @@ final class JarvisChatModel: ObservableObject {
     /// Adds a picked or captured file. It joins the draft in front of the owner, as it always did, unless a Home plus
     /// choice is waiting for it and the composer is no longer exactly as that choice left it: then it is kept as a
     /// request of its own, decided here when the file arrives and never at the moment the picker opened, so a draft
-    /// edited while a picker was open is never given a file it was not meant to have.
-    func addAttachment(name: String, contentType: String, data: Data) {
+    /// edited while a picker was open is never given a file it was not meant to have. The `ticket` says what the picker
+    /// was opened for: a file that arrives after that choice was replaced is kept as a request of its own, and one that
+    /// arrives after the sign-in ended or the conversation changed is not attached anywhere and says so, so a slow
+    /// picker never loses a file in silence or hands it to another choice, conversation or account.
+    func addAttachment(name: String, contentType: String, data: Data, ticket: ChatPickTicket? = nil) {
         let attachment = PendingChatAttachment(name: name, contentType: contentType, data: data)
+        let placement = ChatPickPolicy.placement(
+            ticket: ticket, currentChoice: plusChoice?.handoffID, currentSessionID: sessionID, isSessionValid: isSessionValid
+        )
+        switch placement {
+        case .asOpened:
+            break
+        case .keepOnItsOwn:
+            if keepFileOnItsOwn(attachment), let key = placement.copyKey { turnNotice = chatCopy(key) }
+            return
+        case .refuse:
+            if let key = placement.copyKey { actionError = chatCopy(key) }
+            return
+        }
         if attachmentDestination == .apart {
             addAttachmentApart(attachment)
             return
@@ -1031,6 +1057,33 @@ final class JarvisChatModel: ObservableObject {
         pendingAttachments.append(attachment)
         plusChoice?.didJoinComposer(composer: composerDraft.value, attachmentIDs: pendingAttachments.map(\.id))
         actionError = nil
+    }
+
+    /// What a picker is opened for, taken the moment it opens (the screen presents the picker right after). The result
+    /// reads it first thing when it arrives, so a later picker or choice never changes what an earlier one was for.
+    func beginPick() {
+        openPick = ChatPickTicket(handoffID: plusChoice?.handoffID, sessionID: sessionID)
+    }
+
+    var pickedTicket: ChatPickTicket? { openPick }
+
+    /// A file that nothing else holds, kept as a request of its own with a preview of its own. It joins no draft and no
+    /// choice, and nothing is sent. False when it was refused, with the reason shown.
+    @discardableResult
+    private func keepFileOnItsOwn(_ attachment: PendingChatAttachment) -> Bool {
+        if let refusal = attachmentRefusal(attachment, alreadyThere: 0) {
+            actionError = refusal
+            return false
+        }
+        guard keepRequest(PendingDispatchedSubmission(
+            sessionID: sessionID, text: "", attachments: [attachment], visualFrame: nil,
+            draftRevision: nil, priorServerMessageIDs: []
+        )) != nil else {
+            actionError = chatCopy(.pickSignedOut)
+            return false
+        }
+        actionError = nil
+        return true
     }
 
     private func attachmentRefusal(_ attachment: PendingChatAttachment, alreadyThere: Int) -> String? {
@@ -1075,7 +1128,10 @@ final class JarvisChatModel: ObservableObject {
     /// words and the files picked for them stay one message, or becomes a request of its own once that one is gone.
     /// Nothing is sent and the draft is not touched.
     private func addAttachmentApart(_ attachment: PendingChatAttachment) {
-        guard isSessionValid, var choice = plusChoice else { return }
+        guard var choice = plusChoice else {
+            keepFileOnItsOwn(attachment)
+            return
+        }
         let live = choice.apartRequestID.flatMap { id in currentKeptRequests.first { $0.id == id } }
         if let refusal = attachmentRefusal(attachment, alreadyThere: live?.payload.attachments.count ?? 0) {
             actionError = refusal
@@ -1088,7 +1144,10 @@ final class JarvisChatModel: ObservableObject {
         guard let id = keepRequest(PendingDispatchedSubmission(
             sessionID: sessionID, text: "", attachments: [attachment], visualFrame: nil,
             draftRevision: nil, priorServerMessageIDs: []
-        )) else { return }
+        )) else {
+            actionError = chatCopy(.pickSignedOut)
+            return
+        }
         choice.didKeepApart(requestID: id)
         plusChoice = choice
         actionError = nil
@@ -1113,16 +1172,11 @@ final class JarvisChatModel: ObservableObject {
             addAttachment(name: photo.name, contentType: photo.contentType, data: data)
             return pendingAttachments.count > before
         }
-        guard isSessionValid else { return false }
-        if let refusal = attachmentRefusal(photo, alreadyThere: 0) {
-            actionError = refusal
+        guard isSessionValid else {
+            actionError = chatCopy(.pickSignedOut)
             return false
         }
-        keepRequest(PendingDispatchedSubmission(
-            sessionID: sessionID, text: "", attachments: [photo], visualFrame: nil,
-            draftRevision: nil, priorServerMessageIDs: []
-        ))
-        actionError = nil
+        keepFileOnItsOwn(photo)
         return false
     }
 
@@ -1457,8 +1511,17 @@ final class JarvisChatModel: ObservableObject {
     var composerBannerText: String? {
         let lead = actionError ?? turnNotice ?? busyDraftNotice
         let kept = keptRequestNotice
-        guard lead != nil || kept != nil else { return nil }
-        return [lead, retryHoldNotice, kept].compactMap { $0 }.joined(separator: " ")
+        let behind = keptBehindNotice
+        guard lead != nil || kept != nil || behind != nil else { return nil }
+        return [lead, retryHoldNotice, kept, behind].compactMap { $0 }.joined(separator: " ")
+    }
+
+    /// Only the first kept request shows in full, so the others say how many wait behind it. They come up in order,
+    /// one at a time, as each is retried or dismissed.
+    var keptBehindNotice: String? {
+        guard isSessionValid else { return nil }
+        let count = ChatSteeringContinuationPolicy.keptBehindCount(kept: keptRequests.count, retryIsForKept: retryCandidateIsKept)
+        return JarvisChatLocalization.keptBehindNotice(count: count, language: appLanguage)
     }
 
     /// Drops the oldest kept request when the owner chooses to. A failed request has its own Dismiss.
@@ -1510,7 +1573,9 @@ final class JarvisChatModel: ObservableObject {
 
     private func resolveCarriedFrame(_ carried: PendingVisualFrame?) -> CarriedFrameResolution {
         let fresh = carried == nil ? nil : liveFrame?()
-        switch ChatSteeringContinuationPolicy.carriedFrame(carried: carried?.source, fresh: fresh?.source) {
+        switch ChatSteeringContinuationPolicy.carriedFrame(
+            carried: carried?.source, fresh: fresh?.source, carriedShare: carried?.share, freshShare: fresh?.share
+        ) {
         case .notCarried: return .none
         case .refreshed: return fresh.map(CarriedFrameResolution.fresh) ?? .unavailable
         case .unavailable: return .unavailable
@@ -1935,6 +2000,11 @@ final class JarvisChatModel: ObservableObject {
                     text: text, attachments: attachments, visualFrame: visualFrame,
                     draftRevision: draftRevision, sessionID: pinnedSessionID, intent: intent
                 )
+                if (error as? JarvisChatClientError) == .turnStopping {
+                    // The reply is still stopping: nothing was stored and the text is back with the owner, whole.
+                    self.actionError = self.chatCopy(ChatSteerEvidencePolicy.stoppingCopyKey(placement: placement))
+                    return
+                }
                 self.actionError = self.failureNotice(error, placement: placement)
                 return
             }
@@ -3255,19 +3325,24 @@ final class JarvisChatModel: ObservableObject {
             clearPendingSubmissionRecovery()
             failedTurn = nil
             dismissTurnNotice()
-        case .confirmedComplete:
+        case .sameWordsFound:
+            // The history carries no identity of the submission, so matching words never prove this device sent them:
+            // another device, or Dan repeating himself on purpose, writes the same words. The text goes back to its owner
+            // (the composer when untouched, otherwise apart with Retry) and is never sent again by itself.
+            guard let pending else { return }
             clearPendingSubmissionRecovery()
-            failedTurn = nil
-            dismissTurnNotice()
-            if isSessionValid && !lifecycle.isObservationSuspended {
-                _ = await refreshHistory(.afterTurn)
-            }
-        case .pendingReply(let messageID):
-            // Owner row is saved without a linked reply yet: keep recovery pending without offering resubmission.
+            var failed = FailedTurn(
+                text: pending.text,
+                attachments: pending.attachments,
+                visualFrame: pending.visualFrame
+            )
+            failed.restoredDraftRevision = restoreDraftIfUntouched(pending)
+            unconfirmedTurnID = nil
             actionError = nil
-            failedTurn = nil
-            unconfirmedTurnID = messageID
-            turnNotice = chatCopy(.turnUnconfirmed)
+            turnNotice = chatCopy(ChatDispatchedSubmissionReconciliation.sameWordsCopyKey(
+                placement: failed.restoredDraftRevision == nil ? .keptApart : .backInComposer
+            ))
+            failedTurn = failed
             if isSessionValid && !lifecycle.isObservationSuspended {
                 _ = await refreshHistory(.afterTurn)
             }

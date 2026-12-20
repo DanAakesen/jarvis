@@ -348,6 +348,9 @@ public struct DraftAlreadySent: Equatable, Sendable {
 
 public enum JarvisChatClientError: Error, Equatable, Sendable {
     case draftAlreadySent(DraftAlreadySent)
+    /// A Steer the server refused because the reply is still unwinding an acknowledged stop (HTTP 409, code
+    /// `turn_stopping`). Nothing was stored and the draft revision was not used, so the text is still the owner's.
+    case turnStopping
     case invalidTextLength
     case tooManyAttachments
     case invalidAttachmentIDs

@@ -112,6 +112,46 @@ final class VoicePlaybackLedgerTests: XCTestCase {
         XCTAssertEqual(machine.state, .listening)
     }
 
+    // MARK: A text-only reply after audio that is still playing (Windows finding 04b44a9ce)
+
+    /// A text-only reply finishes while the answer's audio is still at the speaker. Its silent receipt goes at once and
+    /// never stands in for the answer, whose own receipt comes once, when its last buffer has played, in either order
+    /// of the relay's finish. The session stays on Speaking until then.
+    func testATextOnlyReplyDuringPlayingAudioNeverTakesTheAnswersReceiptAndEachIsReportedOnce() {
+        for answerFinishedFirst in [true, false] {
+            var machine = VoiceSessionStateMachine()
+            var ledger = VoicePlaybackLedger()
+            for event in [VoiceSessionEvent.start, .connected, .sessionReady] { machine.apply(event) }
+            machine.apply(.responseCreated(id: "answer"))
+            machine.apply(.audioDelta(responseID: "answer"))
+            let first = ledger.bufferScheduled(responseID: "answer")
+            let last = ledger.bufferScheduled(responseID: "answer")
+            XCTAssertEqual(ledger.bufferPlayed(first), [])
+            if answerFinishedFirst {
+                machine.apply(.responseFinished(responseID: "answer"))
+                XCTAssertNil(ledger.responseFinished(responseID: "answer"))
+            }
+
+            machine.apply(.responseCreated(id: "text"))
+            machine.apply(.responseFinished(responseID: "text"))
+            let silent = ledger.responseFinished(responseID: "text")
+            XCTAssertEqual(silent, .init(responseID: "text", audible: false))
+            machine.apply(.playbackFinished(responseID: "text"))
+            XCTAssertEqual(machine.state, .speaking, "The answer is still playing")
+
+            if !answerFinishedFirst {
+                machine.apply(.responseFinished(responseID: "answer"))
+                XCTAssertNil(ledger.responseFinished(responseID: "answer"))
+            }
+            let receipts = ledger.bufferPlayed(last)
+            XCTAssertEqual(receipts, [.init(responseID: "answer", audible: true)])
+            for receipt in receipts { machine.apply(.playbackFinished(responseID: receipt.responseID)) }
+            machine.apply(.activity(.listening))
+            XCTAssertEqual(machine.state, .listening)
+            XCTAssertEqual(ledger.bufferPlayed(last), [], "Reported once")
+        }
+    }
+
     // MARK: Retiring one response (#2498)
 
     func testRetiringAnOldResponseLeavesTheNewAnswerPlayingEvenWhenItAlreadyFinished() {

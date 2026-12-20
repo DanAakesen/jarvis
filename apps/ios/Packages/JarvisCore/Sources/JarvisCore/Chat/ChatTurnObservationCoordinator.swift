@@ -1184,9 +1184,18 @@ public enum ChatSteeringContinuationPolicy {
         case unavailable
     }
 
-    public static func carriedFrame(carried: VoiceScreenSource?, fresh: VoiceScreenSource?) -> CarriedFrame {
+    /// `carriedShare` and `freshShare` say which share each frame came from. A request that carried a frame of one share
+    /// is not refreshed from a later share of the same kind: it is `.unavailable` and stays whole with the owner.
+    public static func carriedFrame(
+        carried: VoiceScreenSource?,
+        fresh: VoiceScreenSource?,
+        carriedShare: Int? = nil,
+        freshShare: Int? = nil
+    ) -> CarriedFrame {
         guard let carried else { return .notCarried }
-        return fresh == carried ? .refreshed : .unavailable
+        guard fresh == carried else { return .unavailable }
+        if let carriedShare, carriedShare != freshShare { return .unavailable }
+        return .refreshed
     }
 
     /// Why text joins the composer's follow-up path while a turn runs. Plain Send is neither: while a reply runs it holds
@@ -1311,6 +1320,12 @@ public enum ChatSteeringContinuationPolicy {
     /// is not sendable: it waits for the owner to add its files to a message of their own. Nothing is sent meanwhile.
     public static func keptRequestIsSendable(text: String) -> Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// How many kept requests wait behind the one Retry would send, so none is invisible. Only the first is shown in
+    /// full; the rest come up in order as each is retried or dismissed.
+    public static func keptBehindCount(kept: Int, retryIsForKept: Bool) -> Int {
+        max(0, kept - (retryIsForKept ? 1 : 0))
     }
 
     /// What starting a new turn does with a failed request that only Retry still carries.
@@ -1636,17 +1651,30 @@ public struct PendingDispatchedSubmissionDescriptor: Equatable, Sendable {
 public enum ChatDispatchedSubmissionReconciliation: Equatable, Sendable {
     case reattached
     case deferred
-    case confirmedComplete(userMessageID: String)
-    case pendingReply(userMessageID: String)
+    /// A message with exactly these words, with exactly these files, is stored in this session after the request was
+    /// sent. Neither the stored message nor the history carries the identity of the submission that was sent, so this
+    /// can be the request whose answer was lost, the same words from another device or a deliberate repeat. It never
+    /// settles the request as delivered, with or without a reply: the text stays recoverable with its owner and is never
+    /// sent again by itself.
+    case sameWordsFound(userMessageID: String)
     case unknown
     case absent
+
+    /// The notice for text that went back to its owner because only matching words were found.
+    public static func sameWordsCopyKey(placement: ChatFailedRequestPlacement) -> JarvisChatLocalizationKey {
+        switch placement {
+        case .backInComposer: .sendSameWords
+        case .keptApart: .sendSameWordsApart
+        }
+    }
 }
 
 /// Shared async reconciliation seam used by `JarvisChatModel` after an ambiguous post-dispatch transport drop.
 /// Checks active turns first for the exact submission session, then pages session-scoped server history via
 /// `sessionId` + `before` cursor without replacing the unified timeline. Failed active-turn or history reads,
 /// missing positive correlation, or exhausting the page bound before reaching `priorMessageIDs` all yield `.unknown`
-/// so pending recovery stays intact without auto-resubmission.
+/// so pending recovery stays intact without auto-resubmission. A stored message with the same words is only ever
+/// `.sameWordsFound`: the history carries no identity of the submission, so it never settles the request as delivered.
 public enum ChatDispatchedSubmissionReconciler {
     @MainActor
     public static func reconcile(
@@ -1698,10 +1726,8 @@ public enum ChatDispatchedSubmissionReconciler {
                 submittedAttachmentIDs: pending.submittedAttachmentIDs,
                 priorMessageIDs: pending.priorMessageIDs
             ) {
-            case .confirmedComplete(let messageID):
-                return .confirmedComplete(userMessageID: messageID)
-            case .acceptedWithoutReply(let messageID):
-                return .pendingReply(userMessageID: messageID)
+            case .confirmedComplete(let messageID), .acceptedWithoutReply(let messageID):
+                return .sameWordsFound(userMessageID: messageID)
             case .absent:
                 return .absent
             case .unknown:

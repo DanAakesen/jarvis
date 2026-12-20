@@ -165,6 +165,10 @@ public enum JarvisChatLocalizationKey: String, CaseIterable, Sendable {
     case steerSameWordsApart = "chat.steerSameWordsApart"
     case steerUnconfirmed = "chat.steerUnconfirmed"
     case steerUnconfirmedApart = "chat.steerUnconfirmedApart"
+    case steerStopping = "chat.steerStopping"
+    case steerStoppingApart = "chat.steerStoppingApart"
+    case sendSameWords = "chat.sendSameWords"
+    case sendSameWordsApart = "chat.sendSameWordsApart"
     case foreignTurnRunning = "chat.foreignTurnRunning"
     case sendHeldUntilReplyEnds = "chat.sendHeldUntilReplyEnds"
     case steerNeedsOwnText = "chat.steerNeedsOwnText"
@@ -177,7 +181,12 @@ public enum JarvisChatLocalizationKey: String, CaseIterable, Sendable {
     case keptRequestWaits = "chat.keptRequestWaits"
     case keptRequestNeedsWords = "chat.keptRequestNeedsWords"
     case keptRequestAddToMessage = "chat.keptRequestAddToMessage"
+    case keptBehindOne = "chat.keptBehindOne"
+    case keptBehindMany = "chat.keptBehindMany"
     case handoffPlusApart = "chat.handoffPlusApart"
+    case pickKeptApart = "chat.pickKeptApart"
+    case pickSignedOut = "chat.pickSignedOut"
+    case pickConversationChanged = "chat.pickConversationChanged"
     case draftAlreadySent = "chat.draftAlreadySent"
     case draftEditedAfterSent = "chat.draftEditedAfterSent"
     case draftEditedAfterSentApart = "chat.draftEditedAfterSentApart"
@@ -240,5 +249,12 @@ public enum JarvisChatLocalization {
             return key.rawValue
         }
         return bundle.localizedString(forKey: key.rawValue, value: key.rawValue, table: "JarvisChat")
+    }
+
+    /// The line for kept messages that wait behind the one shown, or nil when none do.
+    public static func keptBehindNotice(count: Int, language: JarvisAppLanguage = .default) -> String? {
+        guard count > 0 else { return nil }
+        if count == 1 { return string(.keptBehindOne, language: language) }
+        return String(format: string(.keptBehindMany, language: language), count)
     }
 }

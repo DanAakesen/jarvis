@@ -15,12 +15,20 @@ public struct ScreenShareSession: Equatable, Sendable {
     public static let startTimeout: TimeInterval = 20
 
     public private(set) var state: ScreenShareState = .idle
+    /// Which share this is: it counts up each time a share goes live. A frame says which share it came from, so a
+    /// request that carried a frame of one share never takes a frame of a later, unrelated share by accident.
+    public private(set) var generation = 0
     private var startedAt: Date?
     private var awaitingBroadcastEnd = false
 
     public init() {}
 
     public var isBusy: Bool { state == .starting || state == .live }
+
+    private mutating func goLive() {
+        state = .live
+        generation += 1
+    }
 
     /// Returns true when the system broadcast picker should be presented now.
     public mutating func requestStart(extensionInstalled: Bool, now: Date = Date()) -> Bool {
@@ -51,7 +59,7 @@ public struct ScreenShareSession: Equatable, Sendable {
         switch state {
         case .starting:
             if isSharing {
-                state = .live
+                goLive()
                 startedAt = nil
             } else if let startedAt, now.timeIntervalSince(startedAt) > Self.startTimeout {
                 state = .failed
@@ -60,7 +68,7 @@ public struct ScreenShareSession: Equatable, Sendable {
         case .live:
             if !isSharing { state = .stopped }
         case .idle, .stopped, .failed, .extensionMissing:
-            if isSharing { state = .live }
+            if isSharing { goLive() }
         }
     }
 }

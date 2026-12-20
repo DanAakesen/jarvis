@@ -95,3 +95,63 @@ public struct ChatPlusChoice: Equatable, Sendable {
         apartRequestID = requestID
     }
 }
+
+/// What a picker was opened for, taken when it opened and carried with whatever it later returns. A slow photo or file
+/// can arrive after a newer hand-off, another conversation or a sign-out, and nothing about the file says which it was
+/// for, so the ticket does.
+public struct ChatPickTicket: Equatable, Sendable {
+    /// The Home plus choice the picker was opened for, or nil for the owner's own plus menu.
+    public let handoffID: UUID?
+    /// The conversation Chat was showing then, or nil while it had none yet.
+    public let sessionID: String?
+
+    public init(handoffID: UUID?, sessionID: String?) {
+        self.handoffID = handoffID
+        self.sessionID = sessionID
+    }
+}
+
+/// Where a picked file goes when it arrives, decided against the ticket and never by guessing. It never joins a choice,
+/// a conversation or an account it was not opened for, and it is never dropped without a word.
+public enum ChatPickPolicy {
+    public enum Refusal: Equatable, Sendable {
+        /// The sign-in ended, or Chat was reset, so no unsent message of this Chat can hold the file.
+        case signedOut
+        /// Chat moved to another conversation while the picker was open.
+        case conversationChanged
+    }
+
+    public enum Placement: Equatable, Sendable {
+        /// The picker's own choice and conversation are still the current ones: the usual rules apply (the composer
+        /// while it is the choice's own, otherwise the request kept for the choice).
+        case asOpened
+        /// The choice it was opened for is gone or replaced by another. The file is kept as a request of its own, apart
+        /// from the draft and from the newer choice, for the owner's explicit action.
+        case keepOnItsOwn
+        /// Nothing can hold the file. It is not attached anywhere, and the notice says to choose it again.
+        case refuse(Refusal)
+
+        /// The notice for a result that did not go where the owner picked it, or nil when it did.
+        public var copyKey: JarvisChatLocalizationKey? {
+            switch self {
+            case .asOpened: nil
+            case .keepOnItsOwn: .pickKeptApart
+            case .refuse(.signedOut): .pickSignedOut
+            case .refuse(.conversationChanged): .pickConversationChanged
+            }
+        }
+    }
+
+    /// `ticket` is nil for a file that never came through a picker (a meal photo from Health): it follows the usual rules.
+    public static func placement(
+        ticket: ChatPickTicket?,
+        currentChoice: UUID?,
+        currentSessionID: String?,
+        isSessionValid: Bool
+    ) -> Placement {
+        guard isSessionValid else { return .refuse(.signedOut) }
+        guard let ticket else { return .asOpened }
+        if let opened = ticket.sessionID, opened != currentSessionID { return .refuse(.conversationChanged) }
+        return ticket.handoffID == currentChoice ? .asOpened : .keepOnItsOwn
+    }
+}

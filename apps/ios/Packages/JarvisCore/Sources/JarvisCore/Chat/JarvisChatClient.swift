@@ -192,7 +192,9 @@ public final class JarvisChatClient: Sendable {
     /// Adds a follow-up message to the turn that is still running, so the user can steer it mid-answer.
     /// Returns the persisted message so the optimistic row can be replaced by identity.
     /// A nil result means no turn is active any more; it does not resubmit the text. A draft revision the server has
-    /// already sent throws `draftAlreadySent`: nothing was stored, and it is never read as "no turn is active".
+    /// already sent throws `draftAlreadySent`: nothing was stored, and it is never read as "no turn is active". A reply
+    /// that is still stopping throws `turnStopping`: nothing was stored either, and it is never sent again from here.
+    /// The turn id goes in `X-Jarvis-Turn-Id`, so the server refuses a Steer meant for any other reply.
     public func steerTurn(sessionId: String, text: String, turnId: String? = nil, draftRevision: Int? = nil) async throws -> ChatMessage? {
         guard Self.validID(sessionId) else { throw JarvisChatClientError.invalidResponse }
         try validateTurn(text: text, attachmentIds: [], screenContext: nil)
@@ -208,6 +210,7 @@ public final class JarvisChatClient: Sendable {
             if let refusal = Self.draftRefusal(from: response.body, sessionId: sessionId, requestedRevision: draftRevision) {
                 throw JarvisChatClientError.draftAlreadySent(refusal)
             }
+            if Self.refusalCode(from: response.body) == "turn_stopping" { throw JarvisChatClientError.turnStopping }
             return nil
         }
         guard response.statusCode == 202 else { throw JarvisChatClientError.invalidResponse }
@@ -610,6 +613,11 @@ public final class JarvisChatClient: Sendable {
             return Data()
         }
         return data
+    }
+
+    private static func refusalCode(from data: Data) -> String? {
+        guard data.count <= 16 * 1024 else { return nil }
+        return (try? JSONDecoder().decode(DraftAlreadySentBody.self, from: data))?.code
     }
 
     /// Decodes a `draft_already_sent` refusal for the exact revision this request carried. Anything else, including a
