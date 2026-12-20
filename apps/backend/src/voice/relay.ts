@@ -267,6 +267,8 @@ interface CreateFlight {
   timer?: ReturnType<typeof setTimeout>;
   /** Clears the state armed for this create when it is abandoned without a response. */
   onAbandon?: () => void;
+  /** The provider started a response of its own while this create was unanswered: the cause of a refusal. */
+  providerResponseSeen?: boolean;
 }
 
 type SendResponseCreate = (flight: CreateFlight) => boolean;
@@ -2942,6 +2944,7 @@ function registerVoiceRoute(
         }
         // With echo proven, a response without our tag was started by the provider (speech) and owns no create.
         const providerInitiated = tag === undefined && (createTagEchoed || waitingSpeech !== undefined);
+        if (providerInitiated && flight) flight.providerResponseSeen = true;
         if (!providerInitiated) {
           createInFlight = undefined;
           if (flight?.timer) clock.clearTimeout(flight.timer);
@@ -3208,6 +3211,10 @@ function registerVoiceRoute(
             if (!rejectedFlight.stale) {
               log.warn({ failure: 'provider_error', ...fields, language }, 'voice.upstream_event_error');
             }
+          } else if (rejectedFlight.providerResponseSeen) {
+            // The refusing response may already be over, and no later event would send the create again. Without
+            // having seen it, the refusal came first and that response's terminal event flushes the queue.
+            flushNextResponseCreate();
           }
           // The response that made the provider refuse is ending or ending soon; its terminal event flushes the queue.
           return;
