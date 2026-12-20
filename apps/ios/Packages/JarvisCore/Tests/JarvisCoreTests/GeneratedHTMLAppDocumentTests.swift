@@ -59,4 +59,64 @@ final class GeneratedHTMLAppDocumentTests: XCTestCase {
         XCTAssertEqual(GeneratedHTMLAppDocument.inlineHeight(containerHeight: 800, contentHeight: 0), 48)
         XCTAssertEqual(GeneratedHTMLAppDocument.inlineHeight(containerHeight: 40, contentHeight: 300), 48)
     }
+
+    func testARevisionNeverGivesWayToAnOlderOneAndAReopenedVersionIsExact() {
+        XCTAssertTrue(GeneratedHTMLAppRevision.accepts(current: 2, incoming: 3))
+        XCTAssertTrue(GeneratedHTMLAppRevision.accepts(current: 3, incoming: 3))
+        XCTAssertFalse(GeneratedHTMLAppRevision.accepts(current: 3, incoming: 2))
+        XCTAssertTrue(GeneratedHTMLAppRevision.accepts(current: 3, incoming: nil))
+        XCTAssertTrue(GeneratedHTMLAppRevision.servesRequestedVersion(2, answered: 2))
+        XCTAssertFalse(GeneratedHTMLAppRevision.servesRequestedVersion(2, answered: 3))
+        XCTAssertTrue(GeneratedHTMLAppRevision.servesRequestedVersion(2, answered: nil))
+        XCTAssertTrue(GeneratedHTMLAppRevision.servesRequestedVersion(nil, answered: 5))
+    }
+
+    func testALiveUpdateIsAppliedOnceAndNeverOverwrittenByAnOlderOne() {
+        var ledger = WorkspaceViewCommandLedger()
+        let first = "2026-11-16T16:02:00.100Z", second = "2026-11-16T16:02:05.000Z"
+
+        XCTAssertEqual(ledger.admit(commandId: "c1", viewId: "html-a", updatedAt: first), .apply)
+        XCTAssertEqual(ledger.admit(commandId: "c2", viewId: "html-a", updatedAt: second), .apply)
+        XCTAssertEqual(ledger.admit(commandId: "c2", viewId: "html-a", updatedAt: second), .duplicate)
+        XCTAssertEqual(ledger.admit(commandId: "c1", viewId: "html-a", updatedAt: first), .duplicate)
+        XCTAssertEqual(ledger.admit(commandId: "c0", viewId: "html-a", updatedAt: "2026-11-16T16:01:00Z"), .superseded)
+        // Another view has its own order, and a command without a stamp cannot be ordered.
+        XCTAssertEqual(ledger.admit(commandId: "c3", viewId: "html-b", updatedAt: first), .apply)
+        XCTAssertEqual(ledger.admit(commandId: "c4", viewId: "html-a", updatedAt: nil), .apply)
+    }
+
+    func testAnArtifactAnswerReportsItsVersionOnlyWhenItHasOne() throws {
+        func artifact(_ extra: String) throws -> HtmlArtifact {
+            let json = """
+            {"id":"\(UUID().uuidString)","kind":"html","title":"Planner","html":"<p>x</p>","sources":[],
+             "createdAt":"2026-11-16T16:02:00.000Z","pinned":false\(extra)}
+            """
+            return try JSONDecoder().decode(HtmlArtifact.self, from: Data(json.utf8))
+        }
+        XCTAssertEqual(try artifact(#","version":4"#).version, 4)
+        XCTAssertNil(try artifact("").version)
+        XCTAssertThrowsError(try artifact(#","version":0"#))
+        XCTAssertThrowsError(try artifact(#","version":1.5"#))
+    }
+
+    func testOnlyTheSameArtifactAtTheSameVersionCountsAsARepeat() throws {
+        func block(artifact: String, version: Int?, title: String = "Planner") throws -> ChatBlock {
+            let versionKey = version.map { ",\"artifactVersion\":\($0)" } ?? ""
+            let json = """
+            {"version":1,"id":"\(UUID().uuidString)","type":"view"\(versionKey),"title":"\(title)",
+             "source":{"label":"Jarvis","issuedAt":"2026-11-16T16:02:00Z"},"summary":"\(title)",
+             "data":{"view":{"version":1,"title":"\(title)","renderer":"html-app","source":{"id":"html_generation","status":"complete"},
+                             "data":{"artifactId":"\(artifact)"}}}}
+            """
+            return try JSONDecoder().decode(ChatBlock.self, from: Data(json.utf8))
+        }
+        let a = UUID().uuidString, b = UUID().uuidString
+        let blocks = [
+            try block(artifact: a, version: 1), try block(artifact: a, version: 1),
+            try block(artifact: a, version: 2), try block(artifact: b, version: 1),
+            try block(artifact: a, version: nil), try block(artifact: a, version: nil),
+        ]
+
+        XCTAssertEqual(blocks.withoutRepeatedHTMLApps.map(\.id), [0, 2, 3, 4, 5].map { blocks[$0].id })
+    }
 }

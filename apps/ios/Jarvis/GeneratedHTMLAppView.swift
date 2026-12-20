@@ -106,7 +106,8 @@ private struct HTMLAppSessionView: View {
             do {
                 let loadedArtifact = try await runtime.loadHTMLArtifact(id: artifactId, version: artifactVersion)
                 guard !Task.isCancelled else { return }
-                guard loadedArtifact.id.caseInsensitiveCompare(artifactId) == .orderedSame else {
+                guard loadedArtifact.id.caseInsensitiveCompare(artifactId) == .orderedSame,
+                      GeneratedHTMLAppRevision.servesRequestedVersion(artifactVersion, answered: loadedArtifact.version) else {
                     failedArtifactID = artifactId
                     return
                 }
@@ -280,6 +281,8 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
     }
 
     func present(_ newArtifact: HtmlArtifact, revision: String?, themeCSS: String, style: UIUserInterfaceStyle) {
+        // A late answer for an older version never replaces a newer one already on the page.
+        guard GeneratedHTMLAppRevision.accepts(current: artifact?.version, incoming: newArtifact.version) else { return }
         presentedRevision = revision
         self.themeCSS = themeCSS
         webView.overrideUserInterfaceStyle = style

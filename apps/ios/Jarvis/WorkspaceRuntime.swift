@@ -52,6 +52,7 @@ final class WorkspaceRuntime: ObservableObject {
     private let client: JarvisClient?
     private var workspaceClient: JarvisWorkspaceClient?
     private var knownViews: [String: GeneratedView] = [:]
+    private var viewCommands = WorkspaceViewCommandLedger()
     private var lastPresentedViewId: String?
     private var activeSessionID: String?
     private var trustedBlobHost: String?
@@ -1004,6 +1005,10 @@ final class WorkspaceRuntime: ObservableObject {
                     return .refused(reason: JarvisWorkspaceLocalization.string(.destinationUnavailable, language: language))
                 }
             case .present(let viewId, let view):
+                // A redelivered command, or an update older than one already applied, leaves the view as it is.
+                guard viewCommands.admit(
+                    commandId: command.commandId, viewId: viewId, updatedAt: view.workspaceSource?.updatedAt
+                ) == .apply else { return .applied }
                 knownViews[viewId] = view
                 present(viewId: viewId, view: view)
             case .focus(let viewId):
