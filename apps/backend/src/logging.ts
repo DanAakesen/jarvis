@@ -145,7 +145,7 @@ const events = new Set([
   'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'voice.fast_path_turn', 'chat.fast_path_turn', 'pi.turn', 'pi.budget_unreadable', 'pi.budget_cap_unreadable',
   'pi.stream_failed', 'pi.stream_retry', 'pi.stream_cancelled', 'pi.harness_item', 'pi.mcp_list_failed', 'pi.mcp_call_failed', 'pi.mcp_tool',
   'pi.brain', 'pi.brain_tick', 'pi.brain_state', 'pi.brain_run', 'pi.reflection',
-  'pi.home_briefing', 'pi.home_briefing_unavailable',
+  'pi.home_briefing', 'pi.home_briefing_unavailable', 'home.generation',
   'pi.unbacked_action_claim',
   'pi.turn_record_failed', 'pi.usage_record_failed', 'pi.mark_warm_failed', 'pi.situation_stale_failed', 'pi.conversation_cleanup_failed',
   'pi.settings_updated', 'pi.settings_synced', 'pi.settings_sync_failed',
@@ -897,6 +897,22 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       fields.elapsedMs = input.elapsedMs;
     }
     if (typeof input.host === 'string' && weatherHosts.has(input.host)) fields.host = input.host;
+    return fields;
+  }
+  if (input.msg === 'home.generation') {
+    // Fixed words and one amount: what the independent Home generator decided and why, never a prompt, item or evidence.
+    const fields: Record<string, unknown> = {};
+    const word = (value: unknown, allowed: readonly string[]) => typeof value === 'string' && allowed.includes(value);
+    if (word(input.result, ['skipped', 'empty', 'published', 'superseded', 'failed', 'refused', 'lost_lease', 'error'])) fields.result = input.result;
+    if (word(input.reason, [
+      'unavailable', 'paused', 'idle', 'waiting_for_sources', 'model_unavailable', 'held', 'running', 'disabled', 'backoff',
+      'daily_cap', 'budget', 'ceiling', 'not_dispatched', 'dispatch_unknown', 'no_result', 'invalid_output', 'error', 'timeout',
+      'internal', 'published', 'superseded', 'skipped', 'prompt_too_large', 'stale_before_dispatch',
+    ])) fields.reason = input.reason;
+    if (word(input.trigger, ['manual', 'never', 'scheduled', 'material'])) fields.trigger = input.trigger;
+    if (typeof input.costDkk === 'number' && Number.isFinite(input.costDkk) && input.costDkk >= 0 && input.costDkk <= 1000) {
+      fields.costDkk = input.costDkk;
+    }
     return fields;
   }
   if (input.msg === 'pi.home_briefing_unavailable') {

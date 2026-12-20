@@ -274,8 +274,12 @@ import { buildSourceRegistry } from './proactive/sources/registry.js';
 import type { ProactiveSource } from './proactive/types.js';
 import { sqlBriefingStore } from './database/home-briefing-store.js';
 import { createHomeBriefing } from './home/briefing.js';
+import {
+  createHomeGenerationStore, createHomeGenerator, type HomeGenerator, type HomeModel,
+} from './home/generation.js';
+import { createFoundryHomeModel } from './home/model.js';
+import { createSqlHomeBackend } from './database/home-generation-store.js';
 import { registerBriefingRoutes } from './home/briefing-routes.js';
-import { canRunWithinBudget, effectiveProactiveBudget } from './proactive/budget.js';
 import { registerHomeBriefRoutes } from './home/brief.js';
 import { createProactiveStore } from './database/proactive-store.js';
 import { createProactiveOutreachStore } from './database/proactive-outreach-store.js';
@@ -1482,6 +1486,21 @@ try {
   const currentPiWakePreflightDkk = () => verifiedPiWakePreflightDkk(
     piGateway?.activePricingModel ? piGateway.activePricingModel() : piGateway?.activeModel?.(),
   );
+  let homeGenerator: HomeGenerator | undefined;
+  const homeUsageRecorder = usageStore?.recordFoundryUsage;
+  const homeModel: HomeModel | undefined = approvalEndpoint && credential && homeUsageRecorder ? createFoundryHomeModel({
+    catalogue: modelCatalogue,
+    configuredModel: routineModel,
+    endpoint: approvalEndpoint,
+    scope: FOUNDRY_SCOPE,
+    getToken: async (scope, abortSignal) => {
+      const token = await credential.getToken(scope, { abortSignal });
+      if (!token) throw new Error('Home identity unavailable');
+      return token.token;
+    },
+    recordUsage: homeUsageRecorder,
+    onFailure: onFoundryJsonFailure,
+  }) : undefined;
   const briefing = config.proactiveEnabled && database && piGateway && piStore && proactiveStore && piSituationService &&
     brainComms && piArea && settingsStore ? createHomeBriefing({
       store: sqlBriefingStore(database.pool, config.auth.ownerObjectId),
@@ -1490,15 +1509,19 @@ try {
         ? proactiveStore.settings.read() : null,
       preference: async () => (await readSettings(settingsStore)).homeBrief.instruction,
       now: () => new Date(),
-      async budget(settings, at) {
-        const estimate = currentPiWakePreflightDkk();
-        const slots = await brainHandle?.status();
-        if (estimate === null || !slots?.day) return 'unavailable';
-        const limit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
-        const spent = await proactiveStore.spend.monthTotal(monthKey(at));
-        return slots.remaining && !slots.day.spent && limit > 0 && canRunWithinBudget(limit, spent, estimate) ? 'ok' : 'budget';
-      },
+      // Home has its own admission (sublimit inside the shared cap); it no longer waits on the PI daily allowance.
+      budget: async (_settings, at) => homeGenerator ? homeGenerator.admission(at) : 'unavailable',
+      onRequested: () => homeGenerator?.wake(),
     }) : undefined;
+  if (briefing && database && homeModel) {
+    homeGenerator = createHomeGenerator({
+      briefing,
+      store: createHomeGenerationStore(createSqlHomeBackend(database.pool, config.auth.ownerObjectId)),
+      model: homeModel,
+      now: () => new Date(),
+      log: { info: (fields, message) => logger.info(fields, message), warn: (fields, message) => logger.warn(fields, message) },
+    });
+  }
   const brainControl = piGateway && piStore && brainComms && proactiveStore && piSituationService
     ? createBrainControl({
       owner: config.auth.ownerObjectId,
@@ -2646,7 +2669,12 @@ try {
   });
   // Switching event alerts on (Settings or update_settings in Chat) plans them at once instead of at the next interval.
   app.nowEventHub.subscribe((event) => { if (event.type === 'settings_changed') triggerEventAlertPlanning(); });
-  registerBriefingRoutes(app, config.auth.ownerObjectId, briefing);
+  registerBriefingRoutes(app, config.auth.ownerObjectId, briefing, homeGenerator);
+  if (homeGenerator) {
+    const generator = homeGenerator;
+    app.addHook('onReady', async () => { generator.start(); });
+    app.addHook('onClose', async () => { generator.stop(); });
+  }
   if (settingsStore) registerHomeBriefRoutes(app, {
     ownerObjectId: config.auth.ownerObjectId,
     settingsStore,

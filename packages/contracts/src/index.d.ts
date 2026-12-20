@@ -2097,6 +2097,22 @@ export interface HomeBriefingRefresh {
 }
 export interface HomeBriefingConflict { error: 'stale_briefing'; current: HomeBriefing }
 export interface HomeBriefingVoiceStatus { type: 'jarvis.voice.home_briefing'; status: 'bound' | 'stale' | 'unavailable' }
+export interface HomeBriefingStatus {
+  assessment: 'never' | 'ready' | 'empty' | 'expired' | 'dismissed';
+  run: 'idle' | 'queued' | 'running' | 'failed' | 'paused' | 'budget' | 'unavailable';
+  generatedAt: string | null;
+  retryAfterSeconds: number | null;
+  /** Identifies the saved Home settings only; it never changes when an assessment is generated. */
+  revision: string;
+  monthlyCeilingDkk: number | null;
+  spentDkk: number | null;
+  reservedDkk: number | null;
+}
+export interface HomeBriefingSettingsPatch { expectedRevision: string; monthlyCeilingDkk: number | null }
+export interface HomeBriefingSettingsConflict { error: 'stale_settings'; current: HomeBriefingStatus }
+export declare const homeBriefingStatusSchema: ZodType<HomeBriefingStatus>;
+export declare const homeBriefingSettingsPatchSchema: ZodType<HomeBriefingSettingsPatch>;
+export declare const homeBriefingSettingsConflictSchema: ZodType<HomeBriefingSettingsConflict>;
 export declare const homeBriefingSchema: ZodType<HomeBriefing>;
 export declare const homeBriefingRefSchema: ZodType<HomeBriefingRef>;
 export declare const homeBriefingItemSchema: ZodType<HomeBriefingItem>;
