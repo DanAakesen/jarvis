@@ -23,10 +23,8 @@ final class JarvisUsageProvidersTests: XCTestCase {
             + #""storage":{"averageGb":null,"included":null},"billedUsd":0,"includedNote":"Not shared by GitHub."}"#
         let part = try JSONDecoder().decode(JarvisUsagePart<JarvisGitHubUsage>.self, from: Data(github.utf8))
         let value = try XCTUnwrap(part.value)
-        XCTAssertNil(value.premiumRequests?.included)
-        XCTAssertNil(JarvisUsageLimit.share(used: 42, of: value.premiumRequests?.included?.amount))
-        XCTAssertNil(JarvisUsageLimit.share(used: 1.5, of: value.actionsCompute?.included?.amount))
-        XCTAssertEqual(JarvisUsageLimit.share(used: 150, of: 300), 0.5)
+        XCTAssertEqual(value.premiumRequests?.used, 42)
+        XCTAssertEqual(value.billedUsd, 0)
 
         let missing = #"{"status":"not_connected","reason":"The token needs the Plan permission.","checkedAt":"x"}"#
         XCTAssertEqual(
@@ -232,10 +230,12 @@ final class JarvisUsageProvidersTests: XCTestCase {
         return try XCTUnwrap(part.value)
     }
 
-    func testGitHubShowsBillableUsageFirstAndAggregateUsageWithoutAnAllowanceOrAnOverage() throws {
-        // The figures that read as a US$1,211 overage of a $12 allowance and 41.8 GB of 0.5 while GitHub billed $0.
+    func testGitHubShowsBillableUsageFirstAndActivityWithoutAnyGrossDollarsOrAllowance() throws {
+        // The figures that read as a US$1,211 overage of a $12 allowance and 41.8 GB of 0.5 while GitHub billed $0:
+        // the server still sends them, and the client decodes none of them.
         let usage = try githubUsage(
-            #""premiumRequests":null,"actionsMinutes":{"used":48000,"byRunner":[]},"#
+            #""premiumRequests":{"used":42,"included":{"amount":300,"source":"server_setting"},"daily":[]},"#
+                + #""actionsMinutes":{"used":48000,"byRunner":[]},"#
                 + #""actionsCompute":{"usedUsd":1211,"included":{"amount":12,"source":"published_plan","plan":"free"}},"#
                 + #""storage":{"averageGb":41.8,"included":{"amount":0.5,"source":"published_plan","plan":"free"}},"#
                 + #""billedUsd":0"#
@@ -243,10 +243,13 @@ final class JarvisUsageProvidersTests: XCTestCase {
         let model = JarvisGitHubLimitsModel(usage)
         XCTAssertEqual(model.billableUsage, .amount(0))
         XCTAssertEqual(model.rows, [
-            .actions(beforeDiscountsUsd: 1211, minutes: 48000),
+            .premiumRequests(used: 42),
+            .actions(minutes: 48000),
             .storage(averageGb: 41.8)
         ])
         XCTAssertTrue(model.hasAggregateUsage)
+        XCTAssertFalse(String(describing: model).contains("1211"))
+        XCTAssertFalse(String(describing: usage).contains("1211"))
         // The wording is exposure to date, after discounts and without subscriptions, never a payment status.
         let words = [
             JarvisGitHubLimitsModel.billableTitle, JarvisGitHubLimitsModel.billableScope,
@@ -271,23 +274,31 @@ final class JarvisUsageProvidersTests: XCTestCase {
         XCTAssertTrue(none.rows.isEmpty)
         XCTAssertFalse(none.hasAggregateUsage)
 
+        // A gross Actions price with no minutes is not turned into minutes, and no Actions row is drawn for it.
+        let grossOnly = JarvisGitHubLimitsModel(try githubUsage(
+            #""premiumRequests":null,"actionsMinutes":null,"actionsCompute":{"usedUsd":1211,"included":null},"#
+                + #""storage":null,"billedUsd":null"#
+        ))
+        XCTAssertEqual(grossOnly.billableUsage, .notReported)
+        XCTAssertTrue(grossOnly.rows.isEmpty)
+
         let minutesOnly = JarvisGitHubLimitsModel(try githubUsage(
             #""premiumRequests":null,"actionsMinutes":{"used":120,"byRunner":[]},"actionsCompute":null,"storage":null"#
         ))
-        XCTAssertEqual(minutesOnly.rows, [.actions(beforeDiscountsUsd: nil, minutes: 120)])
+        XCTAssertEqual(minutesOnly.rows, [.actions(minutes: 120)])
+        let zeroMinutes = JarvisGitHubLimitsModel(try githubUsage(
+            #""premiumRequests":null,"actionsMinutes":{"used":0,"byRunner":[]},"storage":null"#
+        ))
+        XCTAssertEqual(zeroMinutes.rows, [.actions(minutes: 0)])
     }
 
-    func testGitHubKeepsAPremiumRequestLimitOnlyWhenItIsKnown() throws {
-        let known = JarvisGitHubLimitsModel(try githubUsage(
+    func testGitHubCountsPremiumRequestsWithoutALimitOrABar() throws {
+        let model = JarvisGitHubLimitsModel(try githubUsage(
             #""premiumRequests":{"used":42,"included":{"amount":300,"source":"server_setting"},"daily":[]},"#
                 + #""actionsCompute":null,"storage":null,"billedUsd":0"#
         ))
-        guard case .premiumRequests(let used, let included)? = known.rows.first else {
-            return XCTFail("premium requests row")
-        }
-        XCTAssertEqual(used, 42)
-        XCTAssertEqual(included?.amount, 300)
-        XCTAssertFalse(known.hasAggregateUsage)
+        XCTAssertEqual(model.rows, [.premiumRequests(used: 42)])
+        XCTAssertFalse(model.hasAggregateUsage)
     }
 
     func testAFailedReadIsNotRepeatedUntilTheCooldownAndAProviderWaitIsHonoured() {

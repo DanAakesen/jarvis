@@ -71,15 +71,6 @@ struct JarvisProviderUsageFormat {
         JarvisUsageFreshness.isOld(fetchedAt: fetchedAt, stale: stale, lifetime: lifetime, now: now)
     }
 
-    func included(_ included: JarvisGitHubUsage.Included, unit: (Double) -> String) -> String {
-        if included.isPublishedPlan {
-            let plan = included.plan.map { " \($0)" } ?? ""
-            let checked = included.checkedOn.map { ", as published on \(day($0))" } ?? ""
-            return "of \(unit(included.amount)) included in the\(plan) plan\(checked)"
-        }
-        return "of \(unit(included.amount)), as set on the server"
-    }
-
     private static let dayParser: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -647,8 +638,9 @@ struct JarvisAzureGroupsPanel: View {
 
 // MARK: GitHub
 
-/// The GitHub tab's figures: every GitHub limit with a bar only where the server knows the limit, then premium
-/// requests per day and Actions minutes by runner.
+/// The GitHub tab's figures: the billable usage so far, then activity in its own units (Copilot requests, Actions
+/// minutes, storage), premium requests per day and Actions minutes by runner. No dollar amount other than the billable
+/// usage and no allowance is drawn.
 struct JarvisGitHubUsageSection: View {
     let store: JarvisProviderUsageStore
     let client: JarvisUsageClient?
@@ -716,7 +708,6 @@ struct JarvisGitHubLimitsPanel: View {
     let read: JarvisUsageReadLine
     let format: JarvisProviderUsageFormat
     @Environment(\.jarvisDesign) private var design
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         let subtitle = [usage.plan.map { "\($0) plan" }, usage.resetsOn.map { "resets \(format.day($0))" }]
@@ -733,7 +724,7 @@ struct JarvisGitHubLimitsPanel: View {
                     }
                 }
                 if model.hasAggregateUsage {
-                    Text("Usage counts every repository, public ones included, before included amounts and discounts. It is separate from the billable usage above and not subtracted from it.")
+                    Text("Activity counts every repository, public ones included. It is not what is charged and is separate from the billable usage above.")
                         .jarvisType(.caption)
                         .foregroundStyle(design.palette.inkFaint)
                         .fixedSize(horizontal: false, vertical: true)
@@ -781,62 +772,18 @@ struct JarvisGitHubLimitsPanel: View {
     @ViewBuilder
     private func rowView(_ row: JarvisGitHubLimitsModel.Row) -> some View {
         switch row {
-        case .premiumRequests(let used, let included):
-            premiumRequests(used: used, included: included)
-        case .actions(let beforeDiscountsUsd, let minutes):
-            if let beforeDiscountsUsd {
-                JarvisKeyValueRow(
-                    label: "Actions before discounts", value: format.money(beforeDiscountsUsd, currency: "USD"), isMono: true
-                )
-            }
-            if let minutes {
-                JarvisKeyValueRow(label: "Actions minutes", value: "\(format.number(minutes)) min", isMono: true)
-            }
+        case .premiumRequests(let used):
+            JarvisKeyValueRow(
+                label: "Copilot premium requests", value: "\(format.number(used)) requests", isMono: true
+            )
+        case .actions(let minutes):
+            JarvisKeyValueRow(label: "Actions minutes", value: "\(format.number(minutes)) min", isMono: true)
         case .storage(let averageGb):
             JarvisKeyValueRow(
-                label: "Storage usage",
+                label: "Storage",
                 value: averageGb.map { "\(format.number($0)) GB average" } ?? "Not reported",
                 isMono: true
             )
-        }
-    }
-
-    /// A bar only when the server knows the limit; otherwise what was used, with the limit called unknown. The limit's
-    /// source is its own line, so the meter keeps to short figures.
-    @ViewBuilder
-    private func premiumRequests(used: Double, included: JarvisGitHubUsage.Included?) -> some View {
-        let name = "Copilot premium requests"
-        if let included, let share = JarvisUsageLimit.share(used: used, of: included.amount) {
-            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                if dynamicTypeSize.isAccessibilitySize {
-                    JarvisKeyValueRow(
-                        label: name, value: "\(format.number(used)) of \(format.number(included.amount))", isMono: true
-                    )
-                } else {
-                    Text(name).jarvisType(.caption).foregroundStyle(design.palette.inkMuted)
-                    JarvisBulletMeter(
-                        name: "Used",
-                        value: used,
-                        goal: included.amount,
-                        maximum: max(included.amount, used),
-                        valueText: format.number(used),
-                        goalText: format.number(included.amount),
-                        color: share >= 1 ? design.palette.critical : (share >= 0.8 ? design.palette.caution : design.palette.accent)
-                    )
-                }
-                Text(format.included(included, unit: format.number))
-                    .jarvisType(.caption)
-                    .foregroundStyle(design.palette.inkFaint)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        } else if let included {
-            JarvisKeyValueRow(
-                label: name,
-                value: "\(format.number(used)) used · none included (\(included.isPublishedPlan ? "published plan" : "server setting"))",
-                isMono: true
-            )
-        } else {
-            JarvisKeyValueRow(label: name, value: "\(format.number(used)) used · limit unknown", isMono: true)
         }
     }
 }
