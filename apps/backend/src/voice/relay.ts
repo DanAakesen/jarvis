@@ -85,6 +85,8 @@ const MAX_VOICE_HISTORY_ENTRIES = 8;
 const MAX_VOICE_HISTORY_CHARS = 2_000;
 const TOKEN_TIMEOUT_MS = 10_000;
 const VOICE_REPLY_WAIT_MS = 10_000;
+// Spoken input with no new audio, transcript or commit for this long is abandoned: it no longer blocks typed text.
+const OWNER_INPUT_IDLE_MS = 10_000;
 const CLEAN_END_TIMEOUT_MS = 5_000;
 const VALID_ITEM_PATTERN = /^[A-Za-z0-9_-]{1,128}$/u;
 const MAX_PROVIDER_EVENT_IDS = 4_096;
@@ -1381,6 +1383,9 @@ function registerVoiceRoute(
     };
 
     const canInterruptActiveResponse = (): boolean => resolvedVoiceSettings.effective.interruptResponse;
+    // A typed turn waiting for its reply is always live; spoken input counts only while it still shows activity.
+    const ownerInputIsLive = (group: InputGroup): boolean =>
+      group.typed === true || clock.now() - group.lastDeltaAt < OWNER_INPUT_IDLE_MS;
     const hasInFlightAssistantWork = (): boolean =>
       activeOutput !== undefined ||
       activeResponseId !== undefined ||
@@ -1795,6 +1800,7 @@ function registerVoiceRoute(
         group = newInputGroup(validItemId);
       }
       group.committed = true;
+      group.lastDeltaAt = clock.now();
       maiCounters.groupsBound += 1;
       enqueueUnansweredInput(group);
       if (currentInput === group) currentInput = undefined;
@@ -1871,8 +1877,13 @@ function registerVoiceRoute(
         return;
       }
       const clientMessageId = rawId.toLowerCase();
-      const receipt = (reason: 'invalid' | 'not_ready' | 'busy' | 'unavailable' | 'conflict'): void => {
-        log.info({ outcome: reason, channel: 'voice', scope: voiceScope, language }, 'voice.typed_input');
+      const receipt = (
+        reason: 'invalid' | 'not_ready' | 'busy' | 'unavailable' | 'conflict',
+        busyReason?: 'mic_input' | 'unanswered_turn' | 'assistant_work',
+      ): void => {
+        log.info({
+          outcome: reason, ...(busyReason ? { busyReason } : {}), channel: 'voice', scope: voiceScope, language,
+        }, 'voice.typed_input');
         sendClient({
           type: 'jarvis.voice.input_text.receipt',
           clientMessageId: rawId,
@@ -1922,13 +1933,15 @@ function registerVoiceRoute(
       // takes typed text, and the refusal consumes nothing.
       if (voiceScope === 'iphone' && (carPlay || windowsOrigin !== undefined)) return receipt('unavailable');
       if (!providerReady || !sessionId) return receipt('not_ready');
-      // Active mic speech and turns still waiting for their reply are never discarded by typed text. In-flight
-      // assistant work is cancelled first only when the owner allows interrupting; otherwise the draft is refused.
+      // Live mic speech and turns still waiting for their reply are never discarded by typed text; a turn that has
+      // shown no activity for OWNER_INPUT_IDLE_MS is abandoned and must not lock the composer. In-flight assistant
+      // work is cancelled first only when the owner allows interrupting; otherwise the draft is refused.
       const assistantWork = hasInFlightAssistantWork() || pendingToolResumeOwner !== undefined;
-      if (
-        currentInput !== undefined || unansweredInputQueue.length > 0 ||
-        (assistantWork && !canInterruptActiveResponse())
-      ) return receipt('busy');
+      const busyReason =
+        currentInput !== undefined && ownerInputIsLive(currentInput) ? 'mic_input' :
+        unansweredInputQueue.some(ownerInputIsLive) ? 'unanswered_turn' :
+        assistantWork && !canInterruptActiveResponse() ? 'assistant_work' : undefined;
+      if (busyReason) return receipt('busy', busyReason);
       if (typedTurns.size >= MAX_TRANSCRIPTS_PER_SESSION) return receipt('unavailable');
       if (event.windowsTabGrant !== undefined && (
         receivedAudio || event.windowsOrigin === undefined || windowsOrigin !== undefined
@@ -1962,6 +1975,9 @@ function registerVoiceRoute(
       }
 
       typedTurns.set(clientMessageId, { hash });
+      // Whatever spoken turn is still queued here was abandoned (the gate refused live ones): drop it so no later
+      // provider reply is taken for an answer to it.
+      for (const abandoned of unansweredInputQueue.splice(0)) abandoned.boundToResponse = true;
       if (assistantWork) interruptActiveWork('typed_input');
       startupGreeting.cancelPendingSend();
       startupGreeting.onOwnerInput();
@@ -2692,6 +2708,7 @@ function registerVoiceRoute(
         if (currentInput && !currentInput.committed && !currentInput.providerItemId &&
             !currentInput.transcriptionFinalized && !currentInput.boundToResponse) {
           currentInput.createdEpoch = bargeInEpoch;
+          currentInput.lastDeltaAt = clock.now();
           if (itemId) bindProviderItemId(currentInput, itemId);
         } else {
           newInputGroup(itemId);

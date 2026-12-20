@@ -4620,6 +4620,128 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
     });
   });
 
+  describe.each([
+    { scope: 'windows', interruptResponse: true },
+    { scope: 'windows', interruptResponse: false },
+    { scope: 'iphone', interruptResponse: true },
+    { scope: 'iphone', interruptResponse: false },
+  ] as const)('typed Send after abandoned spoken input (build 254): $scope scope, interruptResponse $interruptResponse', ({ scope, interruptResponse }) => {
+    type Relay = Awaited<ReturnType<typeof startRelay>>;
+    const quiet: Parameters<typeof startRelay>[1] = { async *stream() { yield 'unused'; } };
+    const start = (id: string, options: {
+      pi?: Parameters<typeof startRelay>[1];
+      logs?: string[];
+      writes?: Array<{ id: string; role: string; text: string; model: string | null }>;
+    } = {}) => startRelay(storeFor(`${scope}-${id}`, options.writes), options.pi ?? quiet, options.logs, {
+      headers: scope === 'windows' ? windowsHeaders : iphoneHeaders,
+      interruptResponse,
+    });
+    const send = async (relay: Relay, text: string) => {
+      const before = receipts(relay).length;
+      sendTyped(relay, inputTextId(), text);
+      await until(() => receipts(relay).length > before, 'typed receipt');
+      return receipts(relay).at(-1);
+    };
+    const idleFor = async (ms: number) => {
+      clock.runTo(clock.now() + ms);
+      await settle(liveSockets);
+    };
+    const busyReasons = (logs: string[]) => logs
+      .flatMap(chunk => chunk.split('\n').filter(Boolean))
+      .map(line => JSON.parse(line) as Record<string, unknown>)
+      .filter(record => record.msg === 'voice.typed_input' && record.outcome === 'busy')
+      .map(record => record.busyReason);
+    const micOn = (relay: Relay) => relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+
+    it('takes typed text after a mic turn that never commits goes quiet, refuses it while fresh and never sends twice', async () => {
+      const logs: string[] = [];
+      const relay = await start('vad', { logs });
+      micOn(relay);
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_noise' });
+      await settle(liveSockets);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+      await idleFor(5_000);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+      expect(typedItems(relay)).toEqual([]);
+
+      await idleFor(5_100);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'accepted' });
+      expect(typedItems(relay)).toHaveLength(1);
+      expect(responseCreates(relay)).toHaveLength(1);
+      expect(await send(relay, 'Count to 10 again')).toMatchObject({ status: 'rejected', reason: 'busy' });
+      expect(typedItems(relay)).toHaveLength(1);
+      expect(busyReasons(logs)).toEqual(['mic_input', 'mic_input', 'unanswered_turn']);
+      expect(logs.join('')).not.toContain('Count to 10');
+    });
+
+    it('takes typed text after transcription alone left an uncommitted turn behind', async () => {
+      const logs: string[] = [];
+      const relay = await start('mai', { logs });
+      micOn(relay);
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append', audio: Buffer.alloc(320, 7).toString('base64'),
+      }));
+      await until(() => relay.maiEvents.some(e => e.type === 'input_audio_buffer.append'), 'MAI audio append');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.delta', delta: 'background chatter' });
+      await settle(liveSockets);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+      expect(busyReasons(logs)).toEqual(['mic_input']);
+
+      await idleFor(10_100);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'accepted' });
+      expect(typedItems(relay)).toHaveLength(1);
+    });
+
+    it('drops a spoken turn nobody answered, so the typed turn and the next spoken turn each get their own answer', async () => {
+      const piInputs: ConversationAgentInput[] = [];
+      const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+      const relay = await start('unanswered', {
+        writes,
+        pi: { async *stream(input) { piInputs.push(input); yield 'Done.'; } },
+      });
+      micOn(relay);
+      await speakTurn(relay, 'item_old', 'Old unanswered words');
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+      expect(typedItems(relay)).toEqual([]);
+
+      await idleFor(10_100);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'accepted' });
+      expect(typedItems(relay)).toHaveLength(1);
+      speakReply(relay, 'resp_typed', 'One, two, three.');
+      await until(() => writes.some(w => w.role === 'jarvis' && w.text === 'One, two, three.'), 'typed reply saved');
+      expect(piInputs).toEqual([]);
+
+      await speakTurn(relay, 'item_new', 'Fresh spoken words');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_new' } });
+      relay.sendUpstream(completedToolResponse('call_new', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_new'));
+      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_new'), 'tool output');
+      expect(piInputs.map(input => input.text)).toEqual(['Fresh spoken words']);
+    });
+
+    it('takes typed text right after a spoken turn was answered through a tool and a spoken reply', async () => {
+      const piInputs: ConversationAgentInput[] = [];
+      const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+      const relay = await start('answered', {
+        writes,
+        pi: { async *stream(input) { piInputs.push(input); yield 'One, two, three.'; } },
+      });
+      micOn(relay);
+      await speakTurn(relay, 'item_count', 'Count to 10');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_count' } });
+      relay.sendUpstream(completedToolResponse('call_count', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_count'));
+      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_count'), 'tool output');
+      speakReply(relay, 'resp_resume', 'One, two, three.');
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_stopped' });
+      await until(() => writes.some(w => w.role === 'jarvis' && w.text === 'One, two, three.'), 'spoken reply saved');
+      expect(piInputs.map(input => input.text)).toEqual(['Count to 10']);
+
+      const createsBefore = responseCreates(relay).length;
+      expect(await send(relay, 'Now count to 20')).toMatchObject({ status: 'accepted' });
+      expect(typedItems(relay)).toHaveLength(1);
+      expect(responseCreates(relay)).toHaveLength(createsBefore + 1);
+    });
+  });
+
   describe('first-frame binding and mail selection', () => {
     const connectDesktop = (relay: Awaited<ReturnType<typeof startRelay>>) => {
       const lease = crypto.randomUUID();

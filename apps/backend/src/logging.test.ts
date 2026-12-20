@@ -231,6 +231,18 @@ describe('structured log export', () => {
     expect(records.join('')).not.toContain('private');
   });
 
+  it('exports the typed Send busy reason and drops anything outside the fixed list', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, undefined, output);
+    logger.info({ outcome: 'busy', scope: 'iphone', busyReason: 'mic_input', text: 'private words' }, 'voice.typed_input');
+    logger.info({ outcome: 'busy', scope: 'iphone', busyReason: 'private words' }, 'voice.typed_input');
+    const [busy, unknown] = records.map((record) => JSON.parse(record));
+    expect(busy).toMatchObject({ msg: 'voice.typed_input', outcome: 'busy', scope: 'iphone', busyReason: 'mic_input' });
+    expect(unknown).not.toHaveProperty('busyReason');
+    expect(records.join('')).not.toContain('private');
+  });
+
   it('exports only fixed probe names, counts, sizes and timings', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });

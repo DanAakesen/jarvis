@@ -1426,6 +1426,10 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     }
     if (input.language === 'da' || input.language === 'en') fields.language = input.language;
     if (input.scope === 'windows' || input.scope === 'iphone') fields.scope = input.scope;
+    // What held a refused draft back, by kind only.
+    if (['mic_input', 'unanswered_turn', 'assistant_work'].includes(String(input.busyReason))) {
+      fields.busyReason = input.busyReason;
+    }
   }
   if (input.msg === 'voice.activity_published') {
     // The state a client sees, what published it and what was still busy: no content.
