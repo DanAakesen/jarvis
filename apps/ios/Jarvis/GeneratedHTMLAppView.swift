@@ -225,7 +225,7 @@ private struct HTMLAppSessionView: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { renderedHeight = $0 }
             .mask {
                 // Only a page held shorter than it reports (one sized by its own viewport) fades out; a page that
-                // fits stays whole and fully touchable.
+                // follows its content, also while it grows, stays whole and fully touchable.
                 VStack(spacing: 0) {
                     Color.black
                     if clipsContent {
@@ -243,7 +243,7 @@ private struct HTMLAppSessionView: View {
     }
 
     private var clipsContent: Bool {
-        guard let contentHeight = session.contentHeight, renderedHeight > 0 else { return false }
+        guard session.isInlineHeld, let contentHeight = session.contentHeight, renderedHeight > 0 else { return false }
         return contentHeight > renderedHeight + 1
     }
 
@@ -327,6 +327,8 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
     @Published private(set) var contentHeight: CGFloat?
     /// The height of the page's row in Chat; nil until the page has reported, then see `GeneratedHTMLInlineSizer`.
     @Published private(set) var inlineHeight: CGFloat?
+    /// The page follows its viewport and is held shorter than it reports, so its row fades out where it is cut.
+    @Published private(set) var isInlineHeld = false
     @Published private(set) var hasArtifact = false
     @Published private(set) var loadFailed = false
     @Published private(set) var isReady = false
@@ -433,7 +435,17 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
     /// Chat's row follows the page's height; the full-screen window has its own size and must not move the row.
     private func followInline(_ reported: Double) {
         guard (webView.superview as? HTMLAppHostView)?.mode.compactPreview == true else { return }
-        if inlineSizer.receive(reported, at: ProcessInfo.processInfo.systemUptime) { publishInlineHeight() }
+        let frame = webView.bounds.height
+        inlineSizer.receive(
+            reported,
+            at: ProcessInfo.processInfo.systemUptime,
+            startingFrame: frame > 0 ? Double(frame) : nil
+        )
+        publishInlineState()
+        scheduleSettle()
+    }
+
+    private func scheduleSettle() {
         settleTask?.cancel()
         settleTask = nil
         guard inlineSizer.hasPending else { return }
@@ -441,29 +453,32 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
             try? await Task.sleep(for: .seconds(GeneratedHTMLInlineSizer.settleInterval))
             guard !Task.isCancelled, let self else { return }
             self.settleTask = nil
-            if self.inlineSizer.settle(at: ProcessInfo.processInfo.systemUptime) { self.publishInlineHeight() }
+            self.inlineSizer.settle(at: ProcessInfo.processInfo.systemUptime)
+            self.publishInlineState()
         }
     }
 
-    /// A real change of the Chat row's width releases a page that was held at its height, which gets its latest report
-    /// applied at once; the page only reports when its own height changes, so nothing else would tell it.
+    /// A real change of the Chat row's width verifies a page that was held at its height again with a small resize,
+    /// instead of handing it a report made for the old layout.
     func hostLaidOut(_ host: HTMLAppHostView) {
         guard host.mode.compactPreview, webView.superview === host else { return }
-        guard inlineSizer.viewportWidthChanged(Double(host.bounds.width)) else { return }
-        settleTask?.cancel()
-        settleTask = nil
-        if let contentHeight { followInline(Double(contentHeight)) }
+        inlineSizer.viewportWidthChanged(Double(host.bounds.width), at: ProcessInfo.processInfo.systemUptime)
+        publishInlineState()
+        scheduleSettle()
     }
 
-    private func publishInlineHeight() {
+    private func publishInlineState() {
         let value = inlineSizer.height.map { CGFloat($0) }
         if inlineHeight != value { inlineHeight = value }
+        let held = inlineSizer.isViewportDependent
+        if isInlineHeld != held { isInlineHeld = held }
     }
 
     private func resetInlineSizing() {
         settleTask?.cancel()
         settleTask = nil
         inlineSizer.newPage()
+        publishInlineState()
     }
 
     func stop() {

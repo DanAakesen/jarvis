@@ -56,145 +56,256 @@ final class GeneratedHTMLAppDocumentTests: XCTestCase {
         XCTAssertEqual(GeneratedHTMLAppDocument.inlineProbeHeight(containerHeight: 40), 48)
 
         var sizer = GeneratedHTMLInlineSizer()
-        XCTAssertEqual(sizer.frameHeight(containerHeight: 800), 480)
+        XCTAssertNil(sizer.height)
         // A short reply keeps its own size, a tall page is never cut to part of the screen, and a page that
         // changes later (a tab, a section, a chart loading) follows in both directions.
         XCTAssertTrue(sizer.receive(150, at: 0))
-        XCTAssertEqual(sizer.frameHeight(containerHeight: 800), 150)
+        XCTAssertEqual(sizer.height, 150)
         XCTAssertTrue(sizer.receive(0, at: 1))
-        XCTAssertEqual(sizer.frameHeight(containerHeight: 800), 48)
+        XCTAssertEqual(sizer.height, 48)
         XCTAssertTrue(sizer.receive(2_400, at: 2))
-        XCTAssertEqual(sizer.frameHeight(containerHeight: 40), 2_400)
-        XCTAssertTrue(sizer.receive(GeneratedHTMLAppDocument.maximumReportedHeight, at: 3))
-        XCTAssertFalse(sizer.receive(GeneratedHTMLAppDocument.maximumReportedHeight, at: 4))
+        XCTAssertEqual(sizer.height, 2_400)
         XCTAssertTrue(sizer.receive(900, at: 5))
         XCTAssertEqual(sizer.height, 900)
         XCTAssertFalse(sizer.isViewportDependent)
     }
 
+    /// A page as the web view sees it: its raw height is `multiple` times the frame (the viewport) plus `fixed`, it
+    /// reports a change only when the raw height changes, and the sizer's answer becomes the frame it is laid out in.
+    private struct SimulatedPage {
+        var sizer = GeneratedHTMLInlineSizer()
+        var time = 0.0
+        var frame = 480.0
+        var highestFrame = 480.0
+        var multiple: Double
+        var fixed: Double
+        private var lastRaw: Double?
+
+        init(multiple: Double, fixed: Double = 0) {
+            self.multiple = multiple
+            self.fixed = fixed
+        }
+
+        var isHeld: Bool { sizer.isViewportDependent }
+
+        private mutating func follow() {
+            frame = sizer.height ?? frame
+            highestFrame = max(highestFrame, frame)
+        }
+
+        /// Lays the page out, reports what it needs and follows the sizer until neither changes.
+        mutating func layOut() {
+            for _ in 0..<60 {
+                let raw = (multiple * frame + fixed).rounded(.up)
+                guard raw != lastRaw, let reported = GeneratedHTMLAppDocument.reportedHeight(raw) else { return }
+                lastRaw = raw
+                time += 0.02
+                if sizer.receive(reported, at: time, startingFrame: frame) {
+                    follow()
+                }
+            }
+        }
+
+        /// Lets the page go quiet long enough for the sizer to settle, as often as it has something to apply.
+        mutating func rest(_ seconds: Double = 1) {
+            for _ in 0..<8 {
+                time += seconds
+                if sizer.settle(at: time) {
+                    follow()
+                }
+                layOut()
+            }
+        }
+
+        mutating func changeWidth(to width: Double) {
+            if sizer.viewportWidthChanged(width, at: time) {
+                follow()
+            }
+            layOut()
+            rest()
+        }
+
+        /// Content that arrives later, one step every 20ms.
+        mutating func burst(of steps: Int, adding growth: Double) {
+            for _ in 0..<steps {
+                fixed += growth
+                layOut()
+            }
+        }
+    }
+
+    func testAPageSizedByTheViewportIsHeldInsteadOfCompounding() {
+        // 300vh in one body and three 100vh sections both report three times the frame, which would compound the
+        // frame 480, 1440, 4320, 12960, 20000 if every report were followed.
+        var page = SimulatedPage(multiple: 3)
+        page.layOut()
+        page.rest()
+        XCTAssertTrue(page.isHeld)
+        XCTAssertLessThan(page.highestFrame, 1_600)
+        XCTAssertEqual(page.frame, 1_440)
+
+        // It stays there, whatever the page reports, until a different page is loaded.
+        page.rest(60)
+        XCTAssertEqual(page.frame, 1_440)
+        XCTAssertFalse(page.sizer.receive(5_000, at: 600))
+        page.sizer.newPage()
+        XCTAssertFalse(page.isHeld)
+        XCTAssertTrue(page.sizer.receive(700, at: 700))
+        XCTAssertEqual(page.sizer.height, 700)
+    }
+
+    func testReportsClampedAtTheCapStillHoldAViewportPage() {
+        // Far past the cap every answer reads as the cap, so only the first nudge and the return can tell a page
+        // that follows its viewport from a genuinely very tall page.
+        for multiple in [10.0, 50.0] {
+            var page = SimulatedPage(multiple: multiple)
+            page.layOut()
+            page.rest()
+            XCTAssertTrue(page.isHeld, "\(multiple)vh")
+            XCTAssertLessThan(page.highestFrame, 5_400, "\(multiple)vh")
+        }
+        var page = SimulatedPage(multiple: 2, fixed: 150)
+        page.layOut()
+        page.rest()
+        XCTAssertTrue(page.isHeld)
+        XCTAssertLessThan(page.highestFrame, 1_200)
+    }
+
+    func testAPageThatAddsToItsViewportIsHeldAtItsOwnSize() {
+        // 100vh plus padding reports 40 more than its frame, every time.
+        var page = SimulatedPage(multiple: 1, fixed: 40)
+        page.layOut()
+        page.rest()
+        XCTAssertTrue(page.isHeld)
+        XCTAssertLessThan(page.highestFrame, 700)
+    }
+
+    func testTallOrdinaryContentIsReadInFullAndNeverHeld() {
+        for fixed in [1_200.0, 3_000.0, 5_000.0, 12_000.0] {
+            var page = SimulatedPage(multiple: 0, fixed: fixed)
+            page.layOut()
+            page.rest()
+            XCTAssertFalse(page.isHeld, "\(fixed)")
+            XCTAssertEqual(page.frame, fixed, "\(fixed)")
+        }
+
+        // A static page taller than the report cap is shown at the cap after one small check.
+        var capped = SimulatedPage(multiple: 0, fixed: 25_000)
+        capped.layOut()
+        capped.rest()
+        XCTAssertFalse(capped.isHeld)
+        XCTAssertEqual(capped.frame, GeneratedHTMLAppDocument.maximumReportedHeight)
+        XCTAssertLessThan(capped.highestFrame - capped.frame, 1)
+    }
+
+    func testRepeatedBurstsOfLateImagesAreFollowedToTheirFullHeight() {
+        var page = SimulatedPage(multiple: 0, fixed: 400)
+        page.layOut()
+        page.rest()
+        XCTAssertEqual(page.frame, 400)
+
+        // Each burst is well past the steps that are followed one by one, so it waits for the page to go quiet;
+        // none of them, nor the quiet gaps between them, freezes the page.
+        for (index, growth) in [150.0, 90.0, 150.0, 220.0].enumerated() {
+            page.burst(of: 12, adding: growth)
+            page.rest()
+            XCTAssertFalse(page.isHeld, "burst \(index)")
+            XCTAssertEqual(page.frame, page.fixed, "burst \(index)")
+            page.time += 5
+        }
+
+        // A single late image after all that is followed straight away.
+        page.fixed += 600
+        page.layOut()
+        XCTAssertEqual(page.frame, page.fixed)
+        XCTAssertFalse(page.isHeld)
+    }
+
     func testAnAnimatingPageEndsAtItsTrueHeight() {
         var sizer = GeneratedHTMLInlineSizer()
         sizer.receive(300, at: 0)
-        // A transition reports every frame; the first steps are followed and the rest wait for the page to be quiet.
-        for frame in 1...20 { sizer.receive(300 + Double(frame) * 40, at: 1 + Double(frame) * 0.016) }
-        XCTAssertTrue(sizer.hasPending)
-        XCTAssertLessThan(sizer.height ?? 0, 1_100)
-
-        XCTAssertTrue(sizer.settle(at: 1.7))
+        // A transition reports every frame. Steady growth can look like an answer to a resize, but a transition
+        // never reports the same height twice, so it is followed to the end and never held.
+        for frame in 1...20 {
+            sizer.receive(300 + Double(frame) * 40, at: 1 + Double(frame) * 0.016)
+            XCTAssertFalse(sizer.isViewportDependent)
+        }
+        sizer.settle(at: 1.7)
         XCTAssertEqual(sizer.height, 1_100)
         XCTAssertFalse(sizer.hasPending)
-        // Nothing answers that resize, so the page is not tied to its viewport and keeps following.
+        XCTAssertFalse(sizer.isViewportDependent)
+        // Nothing answers that resize, so the page keeps following.
         XCTAssertTrue(sizer.receive(1_500, at: 3))
-        XCTAssertFalse(sizer.isViewportDependent)
+        XCTAssertEqual(sizer.height, 1_500)
     }
 
-    /// A page of `100vh` plus padding: whatever frame it is given, it reports 40 more. Returns the time after the
-    /// run; the sizer is left holding a report, or held at its height.
-    private func runViewportPage(_ sizer: inout GeneratedHTMLInlineSizer, from start: Double) -> Double {
-        var time = start
-        var frame = sizer.frameHeight(containerHeight: 800)
-        for _ in 0..<40 {
-            guard sizer.receive(frame + 40, at: time) else { break }
-            frame = sizer.frameHeight(containerHeight: 800)
-            time += 0.02
-        }
-        return time
-    }
-
-    func testAPageSizedByTheViewportStopsGrowingInsteadOfLoopingForEver() {
-        var sizer = GeneratedHTMLInlineSizer()
-        var time = runViewportPage(&sizer, from: 0)
-        XCTAssertTrue(sizer.hasPending)
-        XCTAssertEqual(sizer.height, 480 + 40 * Double(1 + GeneratedHTMLInlineSizer.maximumChainedSteps))
-
-        // The page goes quiet and the held height is applied. One answer to that is not yet proof ...
-        for cycle in 1..<GeneratedHTMLInlineSizer.loopCyclesBeforeHolding {
-            time += GeneratedHTMLInlineSizer.settleInterval
-            XCTAssertTrue(sizer.settle(at: time), "cycle \(cycle)")
-            time += 0.02
-            time = runViewportPage(&sizer, from: time)
-            XCTAssertFalse(sizer.isViewportDependent)
-            XCTAssertTrue(sizer.hasPending)
-        }
-
-        // ... the last answer shows that it follows its viewport, and it is held where it is.
-        time += GeneratedHTMLInlineSizer.settleInterval
-        XCTAssertTrue(sizer.settle(at: time))
-        let settled = sizer.frameHeight(containerHeight: 800)
-        XCTAssertFalse(sizer.receive(settled + 40, at: time + 0.02))
-        XCTAssertTrue(sizer.isViewportDependent)
-        XCTAssertEqual(sizer.height, settled)
-
-        // It stays there, whatever the page reports, until a different page is loaded.
-        XCTAssertFalse(sizer.receive(5_000, at: 60))
-        XCTAssertEqual(sizer.height, settled)
-        sizer.newPage()
-        XCTAssertFalse(sizer.isViewportDependent)
-        XCTAssertTrue(sizer.receive(700, at: 120))
-        XCTAssertEqual(sizer.height, 700)
-    }
-
-    func testABurstOfLateImagesAndAnimationsNeverHoldsAnOrdinaryPage() {
-        var sizer = GeneratedHTMLInlineSizer()
-        sizer.receive(400, at: 0)
-        // Images land in a burst well past the followed steps, the page goes quiet, and one more image lands right
-        // after the settled resize: that is one answer, not a loop.
-        var time = 1.0
-        var reported = 400.0
-        for _ in 0..<12 {
-            reported += 150
-            sizer.receive(reported, at: time)
-            time += 0.02
-        }
-        XCTAssertTrue(sizer.hasPending)
-        time += GeneratedHTMLInlineSizer.settleInterval
-        XCTAssertTrue(sizer.settle(at: time))
-        XCTAssertEqual(sizer.height, reported)
-        reported += 150
-        XCTAssertTrue(sizer.receive(reported, at: time + 0.05))
-        XCTAssertFalse(sizer.isViewportDependent)
-
-        // A page that then settles, and later grows again once more, is still followed in full.
-        time += 5
-        XCTAssertTrue(sizer.receive(reported + 600, at: time))
-        XCTAssertEqual(sizer.height, reported + 600)
-
-        // A shrink that answers a settled resize (a collapsing animation) starts the count over.
-        for _ in 0..<12 { reported += 10; sizer.receive(reported, at: time); time += 0.02 }
-        time += GeneratedHTMLInlineSizer.settleInterval
-        XCTAssertTrue(sizer.settle(at: time))
-        XCTAssertTrue(sizer.receive(300, at: time + 0.05))
-        XCTAssertFalse(sizer.isViewportDependent)
-        XCTAssertEqual(sizer.height, 300)
-    }
-
-    func testAHeldPageRecoversWhenTheWidthReallyChanges() {
-        var sizer = GeneratedHTMLInlineSizer()
-        XCTAssertFalse(sizer.viewportWidthChanged(390))
-        var time = runViewportPage(&sizer, from: 0)
-        for _ in 0..<GeneratedHTMLInlineSizer.loopCyclesBeforeHolding {
-            time += GeneratedHTMLInlineSizer.settleInterval
-            sizer.settle(at: time)
-            time += 0.02
-            time = runViewportPage(&sizer, from: time)
-        }
-        XCTAssertTrue(sizer.isViewportDependent)
-        let held = sizer.height
+    func testRotationVerifiesAHeldPageAgainAndLeavesOrdinaryPagesAlone() {
+        var held = SimulatedPage(multiple: 3)
+        XCTAssertFalse(held.sizer.viewportWidthChanged(390, at: 0))
+        held.layOut()
+        held.rest()
+        XCTAssertTrue(held.isHeld)
+        let before = held.highestFrame
 
         // The same width again, or a sub-point difference, changes nothing.
-        XCTAssertFalse(sizer.viewportWidthChanged(390))
-        XCTAssertFalse(sizer.viewportWidthChanged(390.3))
-        XCTAssertTrue(sizer.isViewportDependent)
-        XCTAssertEqual(sizer.height, held)
+        XCTAssertFalse(held.sizer.viewportWidthChanged(390.3, at: held.time))
+        XCTAssertFalse(held.sizer.viewportWidthChanged(.nan, at: held.time))
+        XCTAssertFalse(held.sizer.viewportWidthChanged(0, at: held.time))
+        XCTAssertTrue(held.isHeld)
 
-        // A rotation releases it: its latest report is applied at once, and it can be held again if it loops.
-        XCTAssertTrue(sizer.viewportWidthChanged(844))
-        XCTAssertFalse(sizer.isViewportDependent)
-        XCTAssertTrue(sizer.receive((held ?? 0) + 500, at: time + 10))
-        XCTAssertEqual(sizer.height, (held ?? 0) + 500)
-        XCTAssertFalse(sizer.viewportWidthChanged(.nan))
-        XCTAssertFalse(sizer.viewportWidthChanged(0))
+        // A rotation checks it again with a small resize: it is held again, nowhere near three times taller.
+        for width in [844.0, 390.0, 844.0] {
+            held.changeWidth(to: width)
+            XCTAssertTrue(held.isHeld, "\(width)")
+            XCTAssertLessThan(held.highestFrame, before * 1.1, "\(width)")
+        }
+
+        var ordinary = SimulatedPage(multiple: 0, fixed: 800)
+        XCTAssertFalse(ordinary.sizer.viewportWidthChanged(390, at: 0))
+        ordinary.layOut()
+        ordinary.rest()
+        ordinary.changeWidth(to: 844)
+        XCTAssertEqual(ordinary.frame, 800)
+        XCTAssertFalse(ordinary.isHeld)
     }
+
+    func testAHeldPageIsReleasedWhenItsContentStopsFollowingTheViewport() {
+        // A rotation of a page that was held while it was an animation: its content no longer moves with the
+        // frame, so the nudge gets no answer and its latest report is applied.
+        var page = SimulatedPage(multiple: 3)
+        XCTAssertFalse(page.sizer.viewportWidthChanged(390, at: 0))
+        page.layOut()
+        page.rest()
+        XCTAssertTrue(page.isHeld)
+        page.multiple = 0
+        page.fixed = 2_000
+        page.changeWidth(to: 844)
+        XCTAssertFalse(page.isHeld)
+        XCTAssertEqual(page.frame, 2_000)
+    }
+
+    func testShrinkingAndExpandingFollowThePageBothWays() {
+        var page = SimulatedPage(multiple: 0, fixed: 1_800)
+        page.layOut()
+        page.rest()
+        XCTAssertEqual(page.frame, 1_800)
+
+        // A section collapses, then everything goes, then an accordion opens far past where it was.
+        page.fixed = 500
+        page.layOut()
+        XCTAssertEqual(page.frame, 500)
+        page.time += 5
+        page.fixed = 0
+        page.layOut()
+        XCTAssertEqual(page.frame, 48)
+        page.time += 5
+        page.fixed = 3_200
+        page.layOut()
+        page.rest()
+        XCTAssertEqual(page.frame, 3_200)
+        XCTAssertFalse(page.isHeld)
+    }
+
     func testARevisionNeverGivesWayToAnOlderOneAndAReopenedVersionIsExact() {
         XCTAssertTrue(GeneratedHTMLAppRevision.accepts(current: 2, incoming: 3))
         XCTAssertTrue(GeneratedHTMLAppRevision.accepts(current: 3, incoming: 3))

@@ -94,31 +94,68 @@ public enum GeneratedHTMLAppDocument {
     }
 }
 
-/// The height of an app shown inside Chat. It is exactly what the page reports it needs (any length, so the whole
-/// answer reads with ordinary Chat scrolling), starting from the probe viewport until the page has reported.
+/// The height of an app shown inside Chat. It is what the page reports it needs (any length, so the whole answer
+/// reads with ordinary Chat scrolling), starting from the probe viewport until the page has reported.
 ///
-/// The web view's frame is also the page's viewport, so a page sized by `100vh` answers every resize with a taller
-/// report. Reports that keep arriving right after a resize are therefore followed only for a few steps; the rest wait
-/// until the page is quiet (a transition that is still animating ends with its true height). A page that grows again
-/// in answer to a settled resize, twice in a row, depends on its viewport, so it keeps its current height and the
-/// part below it stays reachable through Expand instead of growing for ever. One growth after a quiet moment (a late
-/// image, a chart, an animation) is ordinary content and never counts, and a real change of width lets a held page
-/// follow its content again.
+/// The web view's frame is also the page's viewport, so a page sized in viewport units (`100vh`, `300vh`, three
+/// `100vh` sections) answers every resize with a proportionally taller report, and following it would compound the
+/// frame (480, 1440, 4320, ...) up to the report cap. The viewport cannot be separated from the measurement inside
+/// one web view, so the sizer tests for the feedback instead of waiting for it to repeat:
+///
+/// - When a report answers the resize just made with growth that is a large share of that resize, the growth is
+///   not applied. The frame is nudged by a small verifying step (5%, at least 24pt) and the sizer watches whether the
+///   report moves by the same proportion, then puts the frame back and checks that the first report comes back.
+///   A page that does both is tied to its viewport and is held at the height it had (a fade and Expand show the
+///   rest). Late content does not move with a nudge, and an animation does not return to an earlier report, so
+///   both are followed to their full height. The cost is one resize to the page's own size plus two nudges of a few
+///   points, whatever the multiplier.
+/// - Backstops stay for pages the test cannot tell apart: reports chained right after a resize are followed for a
+///   few steps and the rest wait until the page is quiet, and a page that grows again in answer to two settled
+///   resizes in a row is held.
+/// - A held page is released by a different page, and by a real change of width, which verifies it again the same way.
+///
+/// Limits: a held page keeps the height it reached and its remainder is reached through Expand; a page whose height
+/// is not linear in its viewport can pass the test and is then followed by the backstops; a width change of a held
+/// page nudges it twice by a few points. The first step of a page is only tested when the frame it was laid out
+/// in is known; otherwise one more step is followed before the test can run.
 public struct GeneratedHTMLInlineSizer: Equatable, Sendable {
     /// A report this soon after the last applied change counts as the page reacting to it.
     public static let settleInterval = 0.3
     public static let maximumChainedSteps = 4
     /// Settled resizes that must each be answered with more growth before a page is held at its height.
     public static let loopCyclesBeforeHolding = 2
+    /// An answer is proportional when it adds at least this share of the resize it answers.
+    public static let proportionalShare = 0.75
+    /// How far the answer to the verifying step may differ from the first proportion, as a share of it.
+    public static let proportionAgreement = 0.25
+    /// The smallest resize or answer that counts as evidence, and the smallest verifying step.
+    public static let evidenceFloor = 24.0
+    public static let verifyingShare = 0.05
     private static let widthTolerance = 0.5
+    private static let cap = GeneratedHTMLAppDocument.maximumReportedHeight
+
+    private struct Verification: Equatable, Sendable {
+        /// The report being verified, and the frame the page made it in.
+        var report: Double
+        var frame: Double
+        var step: Double
+        var proportion: Double?
+        /// The frame has been put back to `frame` to see whether the page reports `report` again.
+        var isReturning = false
+    }
 
     public private(set) var height: Double?
+    /// The page follows its viewport and is held at `height`, shorter than what it reports.
     public private(set) var isViewportDependent = false
+    private var latestReport: Double?
     private var appliedAt: Double?
+    private var lastStep = 0.0
     private var chainedSteps = 0
     private var pending: Double?
     private var appliedFromPending = false
     private var loopCycles = 0
+    private var verification: Verification?
+    private var heldProportion: Double?
     private var width: Double?
 
     public init() {}
@@ -126,18 +163,15 @@ public struct GeneratedHTMLInlineSizer: Equatable, Sendable {
     /// Waiting for the page to be quiet before it is resized to its latest report.
     public var hasPending: Bool { pending != nil }
 
-    /// The frame height: the page's reported height, or the probe until the first report. A viewport that is not
-    /// usable falls back to the probe's own bound.
-    public func frameHeight(containerHeight: Double) -> Double {
-        height ?? GeneratedHTMLAppDocument.inlineProbeHeight(containerHeight: containerHeight)
-    }
-
-    /// Takes a page's report (already checked by `reportedHeight`) at `time` in seconds on any steady clock. Returns
-    /// whether the frame height changed.
+    /// Takes a page's report (already checked by `reportedHeight`) at `time` in seconds on any steady clock.
+    /// `startingFrame` is the height the page was laid out in before its first report. Returns whether the frame
+    /// height changed.
     @discardableResult
-    public mutating func receive(_ reported: Double, at time: Double) -> Bool {
-        guard !isViewportDependent else { return false }
+    public mutating func receive(_ reported: Double, at time: Double, startingFrame: Double? = nil) -> Bool {
         let target = max(GeneratedHTMLAppDocument.inlineMinimumHeight, reported)
+        latestReport = target
+        guard !isViewportDependent else { return false }
+        if let verification { return conclude(verification, with: target, at: time) }
         guard target != height else {
             pending = nil
             return false
@@ -146,7 +180,14 @@ public struct GeneratedHTMLInlineSizer: Equatable, Sendable {
             appliedFromPending = false
             chainedSteps = 0
             loopCycles = 0
-            return apply(target, at: time)
+            // A first report that already reaches the cap cannot show a proportion, so it is tested like the rest.
+            if target >= Self.cap, let frame = height ?? startingFrame, frame < Self.cap {
+                return verify(report: target, proportion: nil, from: frame, at: time)
+            }
+            return apply(target, at: time, startingFrame: startingFrame)
+        }
+        if let height, let proportion = proportion(ofGrowth: target - height) {
+            return verify(report: target, proportion: proportion, from: height, at: time)
         }
         if appliedFromPending {
             appliedFromPending = false
@@ -156,8 +197,7 @@ public struct GeneratedHTMLInlineSizer: Equatable, Sendable {
             if target > (height ?? 0) {
                 loopCycles += 1
                 if loopCycles >= Self.loopCyclesBeforeHolding {
-                    isViewportDependent = true
-                    pending = nil
+                    hold(proportion: nil)
                     return false
                 }
             } else {
@@ -176,6 +216,12 @@ public struct GeneratedHTMLInlineSizer: Equatable, Sendable {
     public mutating func settle(at time: Double) -> Bool {
         guard let target = pending, !isViewportDependent else { return false }
         chainedSteps = 0
+        if verification != nil {
+            // The page did not answer the verifying step, so what it reported is its own content.
+            verification = nil
+            appliedFromPending = false
+            return apply(target, at: time)
+        }
         let changed = apply(target, at: time)
         appliedFromPending = changed
         return changed
@@ -185,13 +231,16 @@ public struct GeneratedHTMLInlineSizer: Equatable, Sendable {
     /// kept until the new page reports, so the row does not jump.
     public mutating func newPage() {
         clearLoopState()
+        latestReport = nil
+        heldProportion = nil
     }
 
-    /// The width of the frame the page is shown in. A real change (a rotation, a split view) is a new layout, so a
-    /// page held at its height gets another chance and its next report is applied at once. The first width and
-    /// sub-point differences change nothing. Returns whether a held or waiting page was released; the caller then applies\n    /// the page's latest report, since a page only reports when its height changes.
+    /// The width of the frame the page is shown in. A real change (a rotation, a split view) is a new layout. A page
+    /// that was held, or was waiting for a report to be applied, is verified again with a small resize instead of
+    /// being given its stale report, which would compound a page tied to its viewport. The first width and sub-point
+    /// differences change nothing. Returns whether the frame height changed.
     @discardableResult
-    public mutating func viewportWidthChanged(_ newWidth: Double) -> Bool {
+    public mutating func viewportWidthChanged(_ newWidth: Double, at time: Double) -> Bool {
         guard newWidth.isFinite, newWidth > 0 else { return false }
         guard let width else {
             self.width = newWidth
@@ -199,9 +248,91 @@ public struct GeneratedHTMLInlineSizer: Equatable, Sendable {
         }
         guard abs(newWidth - width) >= Self.widthTolerance else { return false }
         self.width = newWidth
-        let released = isViewportDependent || pending != nil
+        let base = pending ?? (isViewportDependent ? latestReport : nil)
+        let proportion = verification?.proportion ?? heldProportion
         clearLoopState()
-        return released
+        heldProportion = nil
+        guard let base, base != height else { return false }
+        return verify(report: base, proportion: proportion, from: height, at: time)
+    }
+
+    private func proportion(ofGrowth growth: Double) -> Double? {
+        guard lastStep >= Self.evidenceFloor, growth >= Self.evidenceFloor else { return nil }
+        let proportion = growth / lastStep
+        return proportion >= Self.proportionalShare ? proportion : nil
+    }
+
+    /// Withholds `report` and resizes by a small step to see whether the report follows the frame.
+    private mutating func verify(report: Double, proportion: Double?, from frame: Double?, at time: Double) -> Bool {
+        guard let frame else { return false }
+        let step = max(Self.evidenceFloor, frame * Self.verifyingShare)
+        verification = Verification(report: report, frame: frame, step: step, proportion: proportion)
+        pending = report
+        chainedSteps = 0
+        appliedFromPending = false
+        height = frame + step
+        appliedAt = time
+        lastStep = step
+        return true
+    }
+
+    private mutating func conclude(_ verification: Verification, with target: Double, at time: Double) -> Bool {
+        self.verification = nil
+        if verification.isReturning {
+            // What a page tied to its viewport reports is a function of the frame, so back at the first frame it
+            // reports the same height again. Content that moves on its own (an animation, images arriving) does not.
+            if target == verification.report {
+                hold(proportion: verification.proportion)
+                return false
+            }
+            return release(target, at: time)
+        }
+        // Both reports at the cap say only that the page is at least that tall, which a viewport-sized page also is.
+        if target >= Self.cap && verification.report >= Self.cap {
+            return returnToFrame(verification, latest: target, proportion: verification.proportion, at: time)
+        }
+        let moved = (target - verification.report) / verification.step
+        let repeats = verification.proportion.map { proportion in
+            // An answer at the cap is a lower bound, so it can only be more than the first proportion.
+            target >= Self.cap
+                ? moved >= proportion * (1 - Self.proportionAgreement)
+                : abs(moved - proportion) <= Self.proportionAgreement * proportion
+        } ?? true
+        if moved >= Self.proportionalShare && repeats {
+            return returnToFrame(verification, latest: target, proportion: verification.proportion ?? moved, at: time)
+        }
+        return release(target, at: time)
+    }
+
+    /// The nudge was answered in proportion; the frame goes back to see whether the first report comes back with it.
+    private mutating func returnToFrame(
+        _ verification: Verification,
+        latest: Double,
+        proportion: Double?,
+        at time: Double
+    ) -> Bool {
+        var returning = verification
+        returning.isReturning = true
+        returning.proportion = proportion
+        self.verification = returning
+        pending = latest
+        height = verification.frame
+        appliedAt = time
+        lastStep = 0
+        return true
+    }
+
+    /// The page is following its own content, so its latest report is applied.
+    private mutating func release(_ target: Double, at time: Double) -> Bool {
+        appliedFromPending = false
+        chainedSteps = 0
+        return apply(target, at: time)
+    }
+
+    private mutating func hold(proportion: Double?) {
+        isViewportDependent = true
+        heldProportion = proportion
+        pending = nil
     }
 
     private mutating func clearLoopState() {
@@ -211,11 +342,14 @@ public struct GeneratedHTMLInlineSizer: Equatable, Sendable {
         pending = nil
         appliedFromPending = false
         appliedAt = nil
+        verification = nil
+        lastStep = 0
     }
 
-    private mutating func apply(_ target: Double, at time: Double) -> Bool {
+    private mutating func apply(_ target: Double, at time: Double, startingFrame: Double? = nil) -> Bool {
         pending = nil
         guard target != height else { return false }
+        lastStep = target - (height ?? startingFrame ?? target)
         height = target
         appliedAt = time
         return true
