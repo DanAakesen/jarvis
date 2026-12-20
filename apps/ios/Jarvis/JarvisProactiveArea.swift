@@ -1318,7 +1318,7 @@ struct JarvisProactiveArea: View {
             }
         } catch JarvisInsightsError.linkedFeedbackUnavailable {
             // The finding's own thumb is saved; only the mirror onto its message is missing. Show what the server holds.
-            owner?.holdUnconfirmedFindingThumb(itemID: item.id)
+            await owner?.holdUnconfirmedFindingThumb(itemID: item.id)
             actionFailure = text(.proactiveLinkedFeedbackPending)
             await refreshItems(client)
         } catch {

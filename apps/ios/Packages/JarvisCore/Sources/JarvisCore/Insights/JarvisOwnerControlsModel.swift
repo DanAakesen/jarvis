@@ -444,17 +444,46 @@ public final class JarvisOwnerControlsModel {
     /// The draft is dropped once the server holds that note (a confirmed save, or a save whose linked mirror failed: the
     /// message's own note is saved then). A note typed or changed while the save ran is kept on the new state, and every
     /// other outcome keeps the draft.
+    /// What the server holds is read fresh, never taken from the list on the phone (which may be stale or missing), when
+    /// a typed note, an unconfirmed thumb or a note to carry over depends on it: a read that fails sends nothing and keeps
+    /// the draft; a message that is gone is `.missing`. A first thumb on a message that shows no rating reads nothing extra.
     @discardableResult
     public func rateOutreachWithDraft(
         _ record: JarvisOutreachRecord, up: Bool, replacingChangedNote: Bool = false
     ) async -> WriteOutcome {
-        let latest = latestOutreach(record)
+        guard let client else { return .unavailable }
+        guard !ratingInFlight.contains(record.id), !unconfirmedRetrying.contains(record.id) else { return .conflict }
+        let started = generation
+        unconfirmedRetrying.insert(record.id)
+        defer { if started == generation { unconfirmedRetrying.remove(record.id) } }
         let verdict = up ? "up" : "down"
+        var latest = latestOutreach(record)
+        let readFresh = outreachDrafts[record.id] != nil || unconfirmedRatings[record.id] != nil || latest.rating == verdict
+        if readFresh {
+            let fresh: [JarvisOutreachRecord]
+            do {
+                fresh = try await client.outreach()
+            } catch {
+                guard started == generation else { return .unavailable }
+                onFailure?(error)
+                return .failed(JarvisInsightsFailure(error))
+            }
+            guard started == generation else { return .unavailable }
+            guard let found = fresh.first(where: { $0.id == record.id }) else {
+                await loadOutreach()
+                return .missing
+            }
+            latest = found
+        }
         let held = Self.trimmed(latest.ratingNote)
         let typed = outreachDrafts[record.id]?.text
         let sent: String
         if let draft = outreachDrafts[record.id], Self.trimmed(draft.text) != held {
-            if Self.isChangedElsewhere(draft, latest), !replacingChangedNote { return .noteChanged }
+            if Self.isChangedElsewhere(draft, latest), !replacingChangedNote {
+                // The list shows the newer note next to the draft, so the owner can pick one.
+                if readFresh { await loadOutreach() }
+                return .noteChanged
+            }
             sent = Self.trimmed(draft.text)
         } else {
             sent = latest.rating == verdict ? held : ""
@@ -463,7 +492,7 @@ public final class JarvisOwnerControlsModel {
         // way. A finding that already has the thumb, or is gone, has nothing to protect, so the note is sent.
         var carriedBase: JarvisProactiveLogic.FindingBase?
         if let pending = unconfirmedRatings[record.id], pending.up == up, latest.itemId != nil,
-           Self.matches(latest, pending), !ratingInFlight.contains(record.id) {
+           Self.matches(latest, pending) {
             switch await checkLinkedFinding(for: latest, pending: pending) {
             case .failed(let outcome): return outcome
             case .settled(.superseded): return await settleUnsent(record.id, pending: pending, outcome: .superseded)
@@ -694,23 +723,33 @@ public final class JarvisOwnerControlsModel {
 
     // MARK: Finding thumbs (the finding's own thumb also rates the message it was sent as)
 
-    /// Records what the finding and its message(s) hold just before a thumb is sent, so a retry of a 503 can tell a
-    /// newer change elsewhere from the state the thumb was given on. Also forgets any earlier unconfirmed thumb for this
-    /// finding: a new tap is a new decision. Call it before `apply`; settle it with the two functions below.
+    /// Records the thumb about to be sent so a retry of a 503 can be told from a newer change elsewhere. The linked
+    /// messages are not read here (the list on the phone may be stale or missing); they are read fresh right after the
+    /// mirror fails (`holdUnconfirmedFindingThumb`). Also forgets any earlier unconfirmed thumb for this finding: a new
+    /// tap is a new decision. Call it before `apply`; settle it with the two functions below.
     public func beginFindingThumb(itemID: String, up: Bool, findingBefore: String?) {
         unconfirmedFindingThumbs[itemID] = nil
-        let linked = (outreach.value ?? []).filter { $0.itemId?.lowercased() == itemID.lowercased() }
-        findingThumbAttempts[itemID] = JarvisUnconfirmedFindingThumb(up: up, findingBefore: findingBefore, linked: linked)
+        findingThumbAttempts[itemID] = JarvisUnconfirmedFindingThumb(up: up, findingBefore: findingBefore, linked: nil)
     }
 
     /// The thumb was saved on the finding and its message, or failed with nothing saved: nothing waits for a retry.
     public func endFindingThumb(itemID: String) { findingThumbAttempts[itemID] = nil }
 
-    /// The backend saved the finding's thumb but could not mirror it onto the message (503): keep what was captured,
-    /// and offer the retry, which reads both records again first (`retryFindingThumb`).
-    public func holdUnconfirmedFindingThumb(itemID: String) {
+    /// The backend saved the finding's thumb but could not mirror it onto the message (503): offer the retry at once,
+    /// then read the linked messages fresh as the baseline the retry is judged against. `checked` is a baseline a retry
+    /// has just verified, kept instead of reading again so a change made in between is not absorbed. If the read fails the
+    /// baseline stays unknown and the retry may only touch messages that hold no rating.
+    public func holdUnconfirmedFindingThumb(itemID: String, carrying checked: [JarvisOutreachRecord]? = nil) async {
         guard let attempt = findingThumbAttempts.removeValue(forKey: itemID) else { return }
         unconfirmedFindingThumbs[itemID] = attempt
+        let started = generation
+        var linked = checked
+        if linked == nil, let client {
+            linked = try? await client.outreach().filter { $0.itemId?.lowercased() == itemID.lowercased() }
+        }
+        // A new tap, a retry or an account change in the meantime owns the state now.
+        guard started == generation, unconfirmedFindingThumbs[itemID] == attempt else { return }
+        unconfirmedFindingThumbs[itemID] = attempt.settingLinked(linked)
     }
 
     /// Whether a retry waits for this finding and thumb.
@@ -762,7 +801,7 @@ public final class JarvisOwnerControlsModel {
                 return .saved(updated)
             } catch JarvisInsightsError.linkedFeedbackUnavailable {
                 guard started == generation else { return .notPending }
-                holdUnconfirmedFindingThumb(itemID: itemID)
+                await holdUnconfirmedFindingThumb(itemID: itemID, carrying: linked)
                 await loadOutreach()
                 return .partiallySaved
             } catch {

@@ -1030,23 +1030,22 @@ public struct JarvisUnconfirmedFindingThumb: Equatable, Sendable {
     public let up: Bool
     /// The finding's thumb before this one (`useful`, `wrong` or nil).
     public let findingBefore: String?
-    public let linkedBefore: [String: LinkedState]
+    /// The linked messages as the server held them right after the mirror failed; nil while that read has not happened or
+    /// failed, so the baseline is unknown and a retry may only touch messages that carry no rating.
+    public let linkedBefore: [String: LinkedState]?
 
-    public init(up: Bool, findingBefore: String?, linked: [JarvisOutreachRecord]) {
+    public init(up: Bool, findingBefore: String?, linked: [JarvisOutreachRecord]?) {
         self.up = up
         self.findingBefore = findingBefore
-        linkedBefore = Dictionary(linked.map { ($0.id, LinkedState($0)) }, uniquingKeysWith: { first, _ in first })
+        linkedBefore = linked.map { Dictionary($0.map { ($0.id, LinkedState($0)) }, uniquingKeysWith: { first, _ in first }) }
+    }
+
+    func settingLinked(_ linked: [JarvisOutreachRecord]?) -> JarvisUnconfirmedFindingThumb {
+        JarvisUnconfirmedFindingThumb(up: up, findingBefore: findingBefore, linked: linked)
     }
 
     var feedback: String { up ? "useful" : "wrong" }
     var rating: String { up ? "up" : "down" }
-    var ratingBefore: String? {
-        switch findingBefore {
-        case "useful": "up"
-        case "wrong": "down"
-        default: nil
-        }
-    }
 }
 
 public enum JarvisProactiveLogic {
@@ -1093,23 +1092,30 @@ public enum JarvisProactiveLogic {
     }
 
     /// Decides a retry of a finding thumb whose linked message was not confirmed. The finding must still carry the thumb
-    /// that was given. Each linked message that does not carry it yet must still be exactly as it was when the thumb was
-    /// given (rating, note and rated time, which tells a vote flipped and flipped back); a message not seen then must
-    /// at least not hold a rating other than the finding's earlier one. A newer state anywhere means no replay, so a
-    /// remote vote or note on the message is never overwritten by a stale retry.
+    /// that was given. Each linked message that does not carry it yet must still be exactly as the server held it right
+    /// after the mirror failed (rating, note and rated time, which tells a vote flipped and flipped back); a message not
+    /// seen then, or any message when that read failed, must hold no rating at all. A newer state anywhere means no
+    /// replay, so a remote vote or note on the message is never overwritten by a stale retry.
     public static func linkedThumbDecision(
         pending: JarvisUnconfirmedFindingThumb, finding: JarvisProactiveItem?, linked: [JarvisOutreachRecord]
     ) -> LinkedThumbDecision {
         guard let finding else { return .missing }
         guard finding.feedback == pending.feedback else { return .superseded }
-        if linked.isEmpty { return pending.linkedBefore.isEmpty ? .replay : .missing }
-        if pending.linkedBefore.keys.contains(where: { id in !linked.contains { $0.id == id } }) { return .missing }
+        guard let before = pending.linkedBefore else {
+            // No baseline: only a message with no rating of its own is known to be safe to write to.
+            if linked.isEmpty { return .missing }
+            let behind = linked.filter { $0.rating != pending.rating }
+            if behind.isEmpty { return .alreadySynced }
+            return behind.contains { $0.rating != nil } ? .superseded : .replay
+        }
+        if linked.isEmpty { return before.isEmpty ? .replay : .missing }
+        if before.keys.contains(where: { id in !linked.contains { $0.id == id } }) { return .missing }
         let behind = linked.filter { $0.rating != pending.rating }
         if behind.isEmpty { return .alreadySynced }
         for record in behind {
-            if let base = pending.linkedBefore[record.id] {
+            if let base = before[record.id] {
                 guard base.isStill(record) else { return .superseded }
-            } else if record.rating != nil, record.rating != pending.ratingBefore {
+            } else if record.rating != nil {
                 return .superseded
             }
         }
