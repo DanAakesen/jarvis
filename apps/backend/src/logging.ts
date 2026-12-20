@@ -1430,6 +1430,11 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (['mic_input', 'unanswered_turn', 'assistant_work'].includes(String(input.busyReason))) {
       fields.busyReason = input.busyReason;
     }
+    // Spoken turns an accepted draft released, by the evidence that released them: counts only.
+    for (const key of ['releasedNoSpeech', 'releasedProviderQuiet']) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= 100) fields[key] = value;
+    }
   }
   if (input.msg === 'voice.playback_interrupted' || input.msg === 'voice.playback_receipt') {
     // Estimated audio durations and whether the device played anything: never audio, ids or words.

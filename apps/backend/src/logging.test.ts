@@ -237,9 +237,12 @@ describe('structured log export', () => {
     const logger = createLogger({ logLevel: 'info' }, undefined, output);
     logger.info({ outcome: 'busy', scope: 'iphone', busyReason: 'mic_input', text: 'private words' }, 'voice.typed_input');
     logger.info({ outcome: 'busy', scope: 'iphone', busyReason: 'private words' }, 'voice.typed_input');
-    const [busy, unknown] = records.map((record) => JSON.parse(record));
+    logger.info({ outcome: 'accepted', releasedNoSpeech: 1, releasedProviderQuiet: 'private words' }, 'voice.typed_input');
+    const [busy, unknown, accepted] = records.map((record) => JSON.parse(record));
     expect(busy).toMatchObject({ msg: 'voice.typed_input', outcome: 'busy', scope: 'iphone', busyReason: 'mic_input' });
     expect(unknown).not.toHaveProperty('busyReason');
+    expect(accepted).toMatchObject({ outcome: 'accepted', releasedNoSpeech: 1 });
+    expect(accepted).not.toHaveProperty('releasedProviderQuiet');
     expect(records.join('')).not.toContain('private');
   });
 

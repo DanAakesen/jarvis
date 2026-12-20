@@ -85,8 +85,6 @@ const MAX_VOICE_HISTORY_ENTRIES = 8;
 const MAX_VOICE_HISTORY_CHARS = 2_000;
 const TOKEN_TIMEOUT_MS = 10_000;
 const VOICE_REPLY_WAIT_MS = 10_000;
-// Spoken input with no new audio, transcript or commit for this long is abandoned: it no longer blocks typed text.
-const OWNER_INPUT_IDLE_MS = 10_000;
 // Slack on the estimated end of queued playback, for the device's own buffering. Cancelling an already silent player is harmless.
 const PLAYBACK_TAIL_GRACE_MS = 1_500;
 const CLEAN_END_TIMEOUT_MS = 5_000;
@@ -110,6 +108,10 @@ interface InputGroup {
   readonly briefing?: { ref: HomeBriefingRef; origin: unknown; bound: Promise<boolean> };
   text: string;
   lastDeltaAt: number;
+  /** Provider speech is open for this turn: set by speech_started, ended by speech_stopped, a commit or a muted mic. */
+  speechOpen?: boolean;
+  /** When the provider committed the audio; the reply the turn is owed is measured from here. */
+  committedAt?: number;
   completedSent: boolean;
   committed: boolean;
   transcriptionFinalized: boolean;
@@ -495,6 +497,8 @@ function registerVoiceRoute(
     let unsubscribeProactiveContext: (() => void) | undefined;
     let currentInput: InputGroup | undefined;
     let latestInput: InputGroup | undefined;
+    // Last event the provider sent; with nothing running on our side it shows whether a reply can still be coming.
+    let lastProviderEventAt = clock.now();
     const inputByProviderItemId = new Map<string, InputGroup>();
     const unansweredInputQueue: InputGroup[] = [];
     const responseBindings = new Map<string, ResponseBinding>();
@@ -1404,9 +1408,6 @@ function registerVoiceRoute(
     };
 
     const canInterruptActiveResponse = (): boolean => resolvedVoiceSettings.effective.interruptResponse;
-    // A typed turn waiting for its reply is always live; spoken input counts only while it still shows activity.
-    const ownerInputIsLive = (group: InputGroup): boolean =>
-      group.typed === true || clock.now() - group.lastDeltaAt < OWNER_INPUT_IDLE_MS;
     const hasInFlightAssistantWork = (): boolean =>
       activeOutput !== undefined ||
       activeResponseId !== undefined ||
@@ -1415,6 +1416,26 @@ function registerVoiceRoute(
       pendingAnnouncementSource !== null ||
       createInFlight !== undefined ||
       pendingResponseCreates.length > 0;
+    // Work a reply could legitimately be waiting behind: a response, a tool or PI turn, an announcement or a queued create.
+    const hasAssistantWorkAhead = (): boolean => hasInFlightAssistantWork() || pendingToolResumeOwner !== undefined;
+
+    // A committed spoken turn is owed a reply until a response binds it. Age never ends that. Only explicit evidence
+    // does: the transcriber heard no words, or the provider has gone quiet for a whole reply wait since the commit with
+    // nothing running on our side that the reply could be waiting behind (a long PI turn or a response ahead of it keeps
+    // the turn owed for as long as it runs).
+    const spokenTurnRelease = (group: InputGroup): 'no_speech' | 'provider_quiet' | undefined => {
+      if (group.typed || !group.committed || group.boundToResponse) return undefined;
+      if (group.transcriptionFinalized && !group.text.trim()) return 'no_speech';
+      const since = Math.max(group.committedAt ?? group.lastDeltaAt, lastProviderEventAt);
+      return !hasAssistantWorkAhead() && clock.now() - since >= VOICE_REPLY_WAIT_MS ? 'provider_quiet' : undefined;
+    };
+    // Why Dan's typed text must wait for his own speech, from lifecycle state alone: the provider's speech is open (it
+    // ends at speech_stopped, a commit or a muted mic), or a committed turn is still owed its reply.
+    const ownerInputBusyReason = (): 'mic_input' | 'unanswered_turn' | undefined =>
+      currentInput?.speechOpen === true ? 'mic_input' :
+      unansweredInputQueue.some(group =>
+        !group.boundToResponse && (group.typed === true || spokenTurnRelease(group) === undefined)) ? 'unanswered_turn' :
+      undefined;
 
     const newInputGroup = (providerItemId?: string): InputGroup => {
       startupGreeting.cancelPendingSend();
@@ -1821,6 +1842,8 @@ function registerVoiceRoute(
         group = newInputGroup(validItemId);
       }
       group.committed = true;
+      group.speechOpen = false;
+      group.committedAt = clock.now();
       group.lastDeltaAt = clock.now();
       maiCounters.groupsBound += 1;
       enqueueUnansweredInput(group);
@@ -1981,14 +2004,12 @@ function registerVoiceRoute(
       // takes typed text, and the refusal consumes nothing.
       if (voiceScope === 'iphone' && (carPlay || windowsOrigin !== undefined)) return receipt('unavailable');
       if (!providerReady || !sessionId) return receipt('not_ready');
-      // Live mic speech and turns still waiting for their reply are never discarded by typed text; a turn that has
-      // shown no activity for OWNER_INPUT_IDLE_MS is abandoned and must not lock the composer. In-flight assistant
-      // work is cancelled first only when the owner allows interrupting; otherwise the draft is refused.
-      const assistantWork = hasInFlightAssistantWork() || pendingToolResumeOwner !== undefined;
-      const busyReason =
-        currentInput !== undefined && ownerInputIsLive(currentInput) ? 'mic_input' :
-        unansweredInputQueue.some(ownerInputIsLive) ? 'unanswered_turn' :
-        assistantWork && !canInterruptActiveResponse() ? 'assistant_work' : undefined;
+      // Live mic speech and committed turns still owed their reply are never discarded by typed text; only explicit
+      // lifecycle evidence (see ownerInputBusyReason) lets a turn go. In-flight assistant work is cancelled first only
+      // when the owner allows interrupting; otherwise the draft is refused.
+      const assistantWork = hasAssistantWorkAhead();
+      const busyReason = ownerInputBusyReason() ??
+        (assistantWork && !canInterruptActiveResponse() ? 'assistant_work' : undefined);
       if (busyReason) return receipt('busy', busyReason);
       if (typedTurns.size >= MAX_TRANSCRIPTS_PER_SESSION) return receipt('unavailable');
       if (event.windowsTabGrant !== undefined && (
@@ -2023,10 +2044,17 @@ function registerVoiceRoute(
       }
 
       typedTurns.set(clientMessageId, { hash });
-      // Whatever spoken turn is still queued here was abandoned (the gate refused live ones): drop it so no later
-      // provider reply is taken for an answer to it.
-      for (const abandoned of unansweredInputQueue.splice(0)) abandoned.boundToResponse = true;
+      // Whatever spoken turn is still queued here is one the gate released (nothing was heard, or the provider has gone
+      // quiet): drop it so no later provider reply is taken for an answer to it.
+      const released = { no_speech: 0, provider_quiet: 0 };
+      for (const abandoned of unansweredInputQueue.splice(0)) {
+        const why = spokenTurnRelease(abandoned);
+        if (why) released[why] += 1;
+        abandoned.boundToResponse = true;
+      }
       if (assistantWork || (canInterruptActiveResponse() && playbackTailLive())) interruptActiveWork('typed_input');
+      // Speech that was not open (stopped, muted or never real) but commits later still belongs to the new epoch.
+      if (currentInput && !currentInput.committed && !currentInput.boundToResponse) currentInput.createdEpoch = bargeInEpoch;
       startupGreeting.cancelPendingSend();
       startupGreeting.onOwnerInput();
       const group: InputGroup = {
@@ -2060,7 +2088,11 @@ function registerVoiceRoute(
         flight.owner = group;
         return sendUpstream(tagResponseCreate(responseCreate!, flight));
       });
-      log.info({ outcome: 'accepted', textLength: text.length, channel: 'voice', scope: voiceScope, language }, 'voice.typed_input');
+      log.info({
+        outcome: 'accepted', textLength: text.length, channel: 'voice', scope: voiceScope, language,
+        ...(released.no_speech > 0 ? { releasedNoSpeech: released.no_speech } : {}),
+        ...(released.provider_quiet > 0 ? { releasedProviderQuiet: released.provider_quiet } : {}),
+      }, 'voice.typed_input');
       persistOwnerGroup(group, 'typed_input').then((message) => {
         typedTurns.get(clientMessageId)!.messageId = message.id;
         sendClient({
@@ -2673,6 +2705,7 @@ function registerVoiceRoute(
         seenProviderEventIds.add(eventId);
       }
       if (seenEventTypes.size < 40) seenEventTypes.add(type);
+      lastProviderEventAt = clock.now();
       diagnostics.event(type);
 
       if (type === 'session.created') {
@@ -2758,8 +2791,9 @@ function registerVoiceRoute(
           currentInput.createdEpoch = bargeInEpoch;
           currentInput.lastDeltaAt = clock.now();
           if (itemId) bindProviderItemId(currentInput, itemId);
+          currentInput.speechOpen = true;
         } else {
-          newInputGroup(itemId);
+          newInputGroup(itemId).speechOpen = true;
         }
         if (getActiveUiNavSession()) {
           if (allowInterrupt) {
@@ -2775,6 +2809,12 @@ function registerVoiceRoute(
       }
 
       if (type === 'input_audio_buffer.speech_stopped') {
+        // Speech ends for the turn the event names; a stop for another item says nothing about the open one.
+        const stoppedItemId = typeof event.item_id === 'string' && VALID_ITEM_PATTERN.test(event.item_id)
+          ? event.item_id : undefined;
+        if (currentInput && !(stoppedItemId && currentInput.providerItemId && currentInput.providerItemId !== stoppedItemId)) {
+          currentInput.speechOpen = false;
+        }
         limits.touch();
         return;
       }
@@ -3358,6 +3398,8 @@ function registerVoiceRoute(
       if (event.type === 'jarvis.microphone.muted') {
         microphoneMuted = true;
         microphoneActive = false;
+        // A muted mic sends no more audio, so speech that was open will not carry on from this client.
+        if (currentInput && !currentInput.committed) currentInput.speechOpen = false;
         return;
       }
       if (event.type === 'jarvis.voice.input_audio.append') {
