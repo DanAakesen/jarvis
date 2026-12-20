@@ -258,6 +258,40 @@ export async function readDayTotals(request: sql.Request, owner: string, month: 
   return { beforeDay: Number(recordset[0]?.before_day ?? 0), day, ...(reportedDay === day ? {} : { reportedDay }) };
 }
 
+/**
+ * The SQL twin of `itemAllowed`: appended to a statement on `dbo.proactive_items`, it hides a finding whose category,
+ * related categories or suggestion scope the owner has switched off. Declares @categoryFlags, @suggestionScope and
+ * @travelEnabled on `request`.
+ */
+export function itemPolicySql(request: sql.Request, settings: ProactiveSettings): string {
+  request
+    .input('categoryFlags', sql.NVarChar(sql.MAX), JSON.stringify(settings.categories))
+    .input('suggestionScope', sql.NVarChar(16), settings.suggestionScope)
+    .input('travelEnabled', sql.Bit, settings.categories.travel);
+  return `AND (kind <> N'finding' OR category IS NULL OR owner_requested = 1 OR (
+      EXISTS (SELECT 1 FROM OPENJSON(@categoryFlags) AS category_flag
+        WHERE category_flag.[key] COLLATE Latin1_General_100_BIN2 = category
+          AND category_flag.[value] = N'true')
+      AND (@suggestionScope = N'all' OR suggestion_scope = @suggestionScope)
+      AND (@travelEnabled = 1 OR (
+        category <> N'travel' AND NOT EXISTS (
+          SELECT 1 FROM OPENJSON(
+            CASE WHEN ISJSON(evidence_json) = 1 THEN evidence_json ELSE N'{}' END, '$.relatedCategories'
+          ) AS related
+          WHERE related.[value] = N'travel'
+        )
+      ))
+      AND NOT EXISTS (
+        SELECT 1 FROM OPENJSON(
+          CASE WHEN ISJSON(evidence_json) = 1 THEN evidence_json ELSE N'{}' END, '$.relatedCategories'
+        ) AS related
+        WHERE NOT EXISTS (SELECT 1 FROM OPENJSON(@categoryFlags) AS related_flag
+          WHERE related_flag.[key] COLLATE Latin1_General_100_BIN2 = related.[value]
+            AND related_flag.[value] = N'true')
+      )
+    ))`;
+}
+
 export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: string, announceChat?: () => void): ProactiveStore {
   const owner = ownerObjectId.toLowerCase();
   const defaults = defaultProactiveSettings();
@@ -276,26 +310,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
       newsFeeds: [...defaults.newsFeeds],
     };
   };
-  const applyItemPolicy = (request: sql.Request, settings: ProactiveSettings) => {
-    request
-      .input('categoryFlags', sql.NVarChar(sql.MAX), JSON.stringify(settings.categories))
-      .input('suggestionScope', sql.NVarChar(16), settings.suggestionScope)
-      .input('travelEnabled', sql.Bit, settings.categories.travel);
-    return `AND (kind <> N'finding' OR category IS NULL OR owner_requested = 1 OR (
-      EXISTS (SELECT 1 FROM OPENJSON(@categoryFlags) AS category_flag
-        WHERE category_flag.[key] COLLATE Latin1_General_100_BIN2 = category
-          AND category_flag.[value] = N'true')
-      AND (@suggestionScope = N'all' OR suggestion_scope = @suggestionScope)
-      AND (@travelEnabled = 1 OR (
-        category <> N'travel' AND NOT EXISTS (
-          SELECT 1 FROM OPENJSON(
-            CASE WHEN ISJSON(evidence_json) = 1 THEN evidence_json ELSE N'{}' END, '$.relatedCategories'
-          ) AS related
-          WHERE related.[value] = N'travel'
-        )
-      ))
-    ))`;
-  };
+  const applyItemPolicy = itemPolicySql;
   return {
     recentWakes: limit => readWakeLog(pool, owner, limit),
     settings: {

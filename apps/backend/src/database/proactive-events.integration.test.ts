@@ -28,6 +28,7 @@ const administrator = new sql.ConnectionPool({ ...configuration, database: 'mast
 const pool = new sql.ConnectionPool({ ...configuration, database });
 const owner = randomUUID();
 const now = new Date('2026-11-15T10:00:00.000Z');
+const outreachStore = (ownerId: string) => createProactiveOutreachStore(pool, ownerId, createProactiveStore(pool, ownerId).settings.read);
 
 beforeAll(async () => {
   await administrator.connect();
@@ -423,7 +424,7 @@ describe('event pipeline on SQL Server', () => {
   it('runs an event from the queue to a pushed outreach, a Now card and a rating', async () => {
     await pool.request().query('DELETE dbo.proactive_events; DELETE dbo.proactive_outreach;');
     const queue = createProactiveEventStore(pool, owner);
-    const outreach = createProactiveOutreachStore(pool, owner);
+    const outreach = outreachStore(owner);
     const pushes: unknown[] = [];
     const cards: unknown[] = [];
     const pipeline = createEventPipeline({
@@ -464,7 +465,7 @@ describe('event pipeline on SQL Server', () => {
 });
 
 describe('proactive outreach ledger on SQL Server', () => {
-  const outreach = createProactiveOutreachStore(pool, owner);
+  const outreach = outreachStore(owner);
   const itemId = randomUUID();
   const decision = {
     eventIds: ['e1'], tier: 'medium' as const, title: 'Deploy failed', body: 'Main is red.', why: 'blocks work',
@@ -482,7 +483,7 @@ describe('proactive outreach ledger on SQL Server', () => {
     expect(await outreach.rateByItem(randomUUID(), 'up')).toBe(false);
     const [row] = await outreach.recent(5, new Date(now.getTime() - 1_000));
     expect(row).toMatchObject({ id: created.id, rating: 'up', delivery: [{ channel: 'push', status: 'sent' }] });
-    expect(await createProactiveOutreachStore(pool, randomUUID()).get(created.id)).toBeUndefined();
+    expect(await outreachStore(randomUUID()).get(created.id)).toBeUndefined();
   });
 
   it('keeps the note and time of an identical linked vote, and drops the note of the opposite one', async () => {
@@ -502,8 +503,8 @@ describe('proactive outreach ledger on SQL Server', () => {
     expect(flipped?.ratedAt).not.toBe(rated?.ratedAt);
     expect(Date.parse(flipped!.ratedAt!)).toBeGreaterThan(Date.parse('2026-11-14T08:00:00.000Z'));
     expect(await outreach.getByItem(randomUUID())).toBeUndefined();
-    expect(await createProactiveOutreachStore(pool, randomUUID()).getByItem(linked)).toBeUndefined();
-    expect(await createProactiveOutreachStore(pool, randomUUID()).rateByItem(linked, 'down')).toBe(false);
+    expect(await outreachStore(randomUUID()).getByItem(linked)).toBeUndefined();
+    expect(await outreachStore(randomUUID()).rateByItem(linked, 'down')).toBe(false);
     expect(await outreach.getByItem(linked)).toMatchObject({ rating: 'up' });
   });
 
@@ -526,6 +527,66 @@ describe('proactive outreach ledger on SQL Server', () => {
     expect(await outreach.rateByItem(finding.id, 'up')).toBe(true);
     expect(await items.get(finding.id, false)).toMatchObject({ feedback: 'useful', state: 'dismissed' });
     expect(await outreach.rate(randomUUID(), 'up', null, { rating: null, note: null })).toBeUndefined();
+  });
+
+  it('keeps the outreach and the finding on one value under simultaneous votes from either side', async () => {
+    await pool.request().query('DELETE dbo.proactive_outreach');
+    const items = createProactiveStore(pool, owner).items;
+    const finding = await items.upsertFinding({
+      dedupeKey: `outreach:race:${randomUUID()}`, title: 'Deploy failed', body: 'Main is red', category: 'status',
+      suggestionScope: 'unknown', urgency: 'normal', dueAt: null, evidence: [], runId: null,
+    });
+    const created = await outreach.create({ decision, batchId: randomUUID(), itemId: finding.id }, now);
+    for (let round = 0; round < 5; round += 1) {
+      await Promise.allSettled([
+        outreach.rate(created.id, 'down', `desktop ${round}`),
+        outreach.rateByItem(finding.id, 'up'),
+        outreach.rate(created.id, 'up', `phone ${round}`),
+        outreach.rateByItem(finding.id, 'down'),
+      ]);
+      const settled = await outreach.get(created.id);
+      expect((await items.get(finding.id, false))?.feedback).toBe(settled?.rating === 'up' ? 'useful' : 'wrong');
+    }
+  });
+
+  it('rejects a stale finding-side vote against the newest linked outreach and changes neither side', async () => {
+    await pool.request().query('DELETE dbo.proactive_outreach');
+    const items = createProactiveStore(pool, owner).items;
+    const finding = await items.upsertFinding({
+      dedupeKey: `outreach:cas:${randomUUID()}`, title: 'Deploy failed', body: 'Main is red', category: 'status',
+      suggestionScope: 'unknown', urgency: 'normal', dueAt: null, evidence: [], runId: null,
+    });
+    const older = await outreach.create({ decision, batchId: randomUUID(), itemId: finding.id }, new Date(now.getTime() - 60_000));
+    const newest = await outreach.create({ decision, batchId: randomUUID(), itemId: finding.id }, now);
+    await outreach.rate(newest.id, 'down', 'phone note');
+    await expect(outreach.rateByItem(finding.id, 'up', { rating: null, note: null })).rejects.toThrow('outreach_rating_changed');
+    expect(await outreach.get(newest.id)).toMatchObject({ rating: 'down', ratingNote: 'phone note' });
+    expect((await items.get(finding.id, false))?.feedback).toBe('wrong');
+    expect(await outreach.rateByItem(finding.id, 'down', { rating: 'down', note: 'phone note' })).toBe(true);
+    expect(await outreach.get(newest.id)).toMatchObject({ rating: 'down', ratingNote: 'phone note' });
+    expect(await outreach.rateByItem(finding.id, 'up', { rating: 'down', note: 'phone note' })).toBe(true);
+    expect(await outreach.get(older.id)).toMatchObject({ rating: 'up' });
+    expect(await outreach.get(newest.id)).toMatchObject({ rating: 'up', ratingNote: null });
+    expect((await items.get(finding.id, false))?.feedback).toBe('useful');
+  });
+
+  it('does not write a finding the owner\'s settings hide, but still saves the outreach vote', async () => {
+    await pool.request().query('DELETE dbo.proactive_outreach');
+    const store = createProactiveStore(pool, owner);
+    const finding = await store.items.upsertFinding({
+      dedupeKey: `outreach:hidden:${randomUUID()}`, title: 'Deploy failed', body: 'Main is red', category: 'status',
+      suggestionScope: 'unknown', urgency: 'normal', dueAt: null, evidence: [], runId: null,
+    });
+    const created = await outreach.create({ decision, batchId: randomUUID(), itemId: finding.id }, now);
+    const before = await store.settings.read();
+    try {
+      await store.settings.patch({ categories: { status: false } });
+      expect(await outreach.rateByItem(finding.id, 'down')).toBe(true);
+      expect(await outreach.get(created.id)).toMatchObject({ rating: 'down' });
+    } finally {
+      await store.settings.patch({ categories: { status: before.categories.status } });
+    }
+    expect((await store.items.get(finding.id, false))?.feedback).toBeNull();
   });
 
   it('rejects a tier outside low, medium and high', async () => {

@@ -17,12 +17,27 @@ export function outreachView(record: OutreachRecord): OutreachRecord & { revisio
 
 export const itemIdPattern = /^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$/u;
 
-export function itemFeedback(value: unknown, now: Date): { action: FeedbackAction; snoozeUntil?: string } | undefined {
+export const revisionPattern = /^[0-9a-f]{64}$/u;
+
+/**
+ * 503 for a linked vote that was rolled back: nothing was saved on either side, so the client keeps the draft and sends it
+ * again. Not the retired `linked_feedback_unavailable`, which old clients read as a partial success.
+ */
+export const feedbackWriteUnavailable = 'feedback_write_unavailable';
+
+export function itemFeedback(value: unknown, now: Date):
+  { action: FeedbackAction; snoozeUntil?: string; expectedRevision?: string } | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
   const body = value as Record<string, unknown>;
-  if (Object.keys(body).some((key) => !['action', 'snoozeUntil', 'preset'].includes(key)) ||
+  if (Object.keys(body).some((key) => !['action', 'snoozeUntil', 'preset', 'expectedRevision'].includes(key)) ||
       typeof body.action !== 'string' ||
       !['seen', 'dismiss', 'snooze', 'useful', 'wrong', 'fewer', 'undo_fewer'].includes(body.action)) return undefined;
+  // The revision of the linked outreach vote the client read; only a thumb is a vote.
+  if (Object.hasOwn(body, 'expectedRevision')) {
+    if ((body.action !== 'useful' && body.action !== 'wrong') ||
+        typeof body.expectedRevision !== 'string' || !revisionPattern.test(body.expectedRevision)) return undefined;
+    return { action: body.action, expectedRevision: body.expectedRevision };
+  }
   if (body.action !== 'snooze') {
     if (Object.hasOwn(body, 'snoozeUntil') || Object.hasOwn(body, 'preset')) return undefined;
     return { action: body.action as Exclude<FeedbackAction, 'snooze'> };
@@ -51,7 +66,7 @@ export function outreachFeedback(value: unknown):
   if (Object.keys(body).some((key) => !['rating', 'note', 'expectedRevision'].includes(key)) ||
       (body.rating !== 'up' && body.rating !== 'down')) return undefined;
   if (body.expectedRevision !== undefined &&
-      (typeof body.expectedRevision !== 'string' || !/^[0-9a-f]{64}$/u.test(body.expectedRevision))) return undefined;
+      (typeof body.expectedRevision !== 'string' || !revisionPattern.test(body.expectedRevision))) return undefined;
   const expected = body.expectedRevision === undefined ? {} : { expectedRevision: body.expectedRevision as string };
   if (body.note === undefined) return { rating: body.rating, note: null, ...expected };
   if (typeof body.note !== 'string' || Array.from(body.note).length > 400 || /[\p{Cc}\p{Cf}]/u.test(body.note)) return undefined;

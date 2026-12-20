@@ -13,6 +13,7 @@ import { sqlBriefingStore } from './home-briefing-store.js';
 import { sqlMailStore } from '../google/mail-store.js';
 import { createPiStore } from './pi-store.js';
 import { createProactiveOutreachStore } from './proactive-outreach-store.js';
+import { createProactiveStore } from './proactive-store.js';
 import { describePiActionReceiptContract, type PiActionReceiptConversations } from './pi-action-receipt-contract.testkit.js';
 
 const configuration = loadDatabaseConfig();
@@ -22,6 +23,7 @@ if (!configuration || process.env.NODE_ENV !== 'test' || configuration.server !=
 const database = `jarvis_reply_${randomUUID().replaceAll('-', '')}`;
 const administrator = new sql.ConnectionPool({ ...configuration, database: 'master' });
 const pool = new sql.ConnectionPool({ ...configuration, database });
+const outreachStore = (ownerId: string) => createProactiveOutreachStore(pool, ownerId, createProactiveStore(pool, ownerId).settings.read);
 
 beforeAll(async () => {
   await administrator.connect();
@@ -230,7 +232,7 @@ describe('durable reply notification store', () => {
     const linked = await store('Linked alert.', true);
     const plain = await store('Alert without an outreach row.', false);
     if (linked.status !== 'stored' || plain.status !== 'stored' || !linked.outreachId) throw new Error('messages were not stored');
-    const outreach = createProactiveOutreachStore(pool, owner);
+    const outreach = outreachStore(owner);
     const piStore = createPiStore(pool);
     const state = async () => (await pool.request().input('id', sql.UniqueIdentifier, linked.outreachId)
       .input('linked', sql.BigInt, BigInt(linked.message.id)).input('plain', sql.BigInt, BigInt(plain.message.id))
@@ -283,7 +285,7 @@ describe('durable reply notification store', () => {
 
     // Another owner and a message without an outreach row stay out of it.
     expect(await piStore.recordProactiveMessageFeedback(stranger, linked.message.id, 'useful', new Date(), signal)).toBe(false);
-    expect(await createProactiveOutreachStore(pool, stranger).rate(linked.outreachId!, 'up', null)).toBeUndefined();
+    expect(await outreachStore(stranger).rate(linked.outreachId!, 'up', null)).toBeUndefined();
     expect(await piStore.recordProactiveMessageFeedback(owner, plain.message.id, 'useful', new Date(), signal)).toBe(true);
     expect(await state()).toMatchObject({ rating: 'down', note: 'no', voted: 'wrong', plainVote: 'useful' });
   });
@@ -302,7 +304,7 @@ describe('durable reply notification store', () => {
     const older = await store('Older alert.');
     const newer = await store('Newer alert.');
     if (older.status !== 'stored' || newer.status !== 'stored' || !older.outreachId || !newer.outreachId) throw new Error('messages were not stored');
-    const outreach = createProactiveOutreachStore(pool, owner);
+    const outreach = outreachStore(owner);
     const piStore = createPiStore(pool);
     const first = new Date(Date.now() - 3 * 86_400_000);
     const second = new Date(Date.now() - 2 * 86_400_000);

@@ -5,6 +5,7 @@ import { approvalDeciderFor } from '../core/approval-interpreter.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
 import { attachedOwnerMessageId, readAttachedOwnerMessage } from '../core/owner-message.js';
 import type { ProactiveStore } from './store.js';
+import type { OutreachStore } from './events/outreach-store.js';
 import { createItemFeedbackCapability } from './feedback-tool.js';
 import { findingCategories, type Item } from './types.js';
 import type { createGitHubVaultClient } from '../vault/github-client.js';
@@ -344,10 +345,12 @@ export function createProactiveToolsModule(options: {
   vault?: Pick<ReturnType<typeof createGitHubVaultClient>, 'tree' | 'read'>;
   now?: () => Date;
   onReminderScheduled?: (fireAt: Date) => void;
+  /** The outreach store the routes use, read when a chat thumb is applied (it exists only after the event path is built). */
+  outreach?: () => OutreachStore | undefined;
 }): BackendModule | undefined {
   if (options.enabled !== true) return undefined;
   if (!options.store) throw new Error('Proactive findings store is unavailable.');
-  const feedback = createItemFeedbackCapability(options.store, options.ownerObjectId);
+  const feedback = createItemFeedbackCapability(options.store, options.ownerObjectId, options.outreach);
   const tools: JarvisTool[] = [
     recentItemsTool(options.store, options.ownerObjectId, feedback),
     preferencesTool(options.store, options.ownerObjectId),

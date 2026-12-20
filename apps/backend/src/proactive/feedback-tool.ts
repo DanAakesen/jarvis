@@ -8,6 +8,7 @@ import { findingMaterial } from './conversation-context.js';
 import { itemFeedback, itemIdPattern } from './feedback.js';
 import { dayKey, localDateTimeInstant, localTimeLabel } from './time.js';
 import type { FeedbackAction, ProactiveStore } from './store.js';
+import type { OutreachStore } from './events/outreach-store.js';
 import type { Item } from './types.js';
 
 const contextLifetime = 15 * 60_000;
@@ -161,7 +162,11 @@ function isInteractivePiTurn(request: FastifyRequest): boolean {
   return isPiCall(request) && request.jarvisPi === 'turn';
 }
 
-export function createItemFeedbackCapability(store: ProactiveStore, owner: string) {
+export function createItemFeedbackCapability(
+  store: ProactiveStore,
+  owner: string,
+  outreachOf?: () => Pick<OutreachStore, 'getByItem' | 'rateByItem'> | undefined,
+) {
   const recalls = new Map<string, Recall[]>();
   const applied = new Map<string, { at: number; ownerText: string; itemId: string; action: FeedbackAction; snoozeUntil?: string }>();
   const pending = new Set<string>();
@@ -345,8 +350,21 @@ export function createItemFeedbackCapability(store: ProactiveStore, owner: strin
           }
           if (!parseInput(raw, new Date())) throw new ToolRefusal('The snooze time is no longer valid. Nothing was changed.');
           signal.throwIfAborted();
-          item = await store.items.applyFeedback(input.itemId, input.action, input.snoozeUntil,
-            { state, snoozedUntil, feedback, title, body, dueAt, urgency });
+          const guard = { state, snoozedUntil, feedback, title, body, dueAt, urgency };
+          const rating = input.action === 'useful' || input.action === 'wrong' ? input.action : undefined;
+          const outreach = rating ? outreachOf?.() : undefined;
+          // A finding with a linked outreach row is voted through the outreach store so both sides stay in step.
+          // The guard is checked just before that write, not atomically with it.
+          if (rating && outreach && await outreach.getByItem(input.itemId)) {
+            const fresh = await store.items.get(input.itemId);
+            const unchanged = fresh !== undefined && fresh.state === state && fresh.snoozedUntil === snoozedUntil &&
+              fresh.feedback === feedback && fresh.title === title && fresh.body === body &&
+              fresh.dueAt === dueAt && fresh.urgency === urgency;
+            if (unchanged && await outreach.rateByItem(input.itemId, rating === 'useful' ? 'up' : 'down')) item = await store.items.get(input.itemId);
+            else if (unchanged) item = await store.items.applyFeedback(input.itemId, input.action, input.snoozeUntil, guard);
+          } else {
+            item = await store.items.applyFeedback(input.itemId, input.action, input.snoozeUntil, guard);
+          }
           if (item) {
             applied.set(operation, {
               at: Date.now(), ownerText, itemId: input.itemId, action: input.action,

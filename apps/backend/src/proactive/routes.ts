@@ -21,7 +21,7 @@ import {
 } from './time.js';
 import { nextDigestAt } from './events/digest.js';
 import { classifyWakeQuietDiagnostic } from './quiet-diagnostics.js';
-import { itemFeedback, itemIdPattern as uuidPattern, outreachFeedback, outreachRevision, outreachView } from './feedback.js';
+import { feedbackWriteUnavailable, itemFeedback, itemIdPattern as uuidPattern, outreachFeedback, outreachRevision, outreachView } from './feedback.js';
 import { OutreachRatingConflictError, type OutreachStore } from './events/outreach-store.js';
 import type { OwnerReminderStore } from './owner-reminder-store.js';
 import { createOwnerReminderHandlers } from './owner-reminders-http.js';
@@ -721,18 +721,38 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       const feedback = itemFeedback(request.body, options.now());
       if (!feedback) return reply.code(400).send({ error: 'invalid_request' });
       // The outreach row orders a thumb, and a finding with an outreach is rated together with it in one atomic write; a
-      // failure saves neither. Only after the finding is known to be visible, as before. A finding without an outreach is
-      // rated alone.
+      // failure saves neither and answers 503 feedback_write_unavailable. Only after the finding is known to be visible, as
+      // before. A finding without an outreach is rated alone. With `expectedRevision` the thumb is written only while the
+      // linked outreach vote still is what the client read, or already is the rating asked for (a retry that keeps the note).
       if (options.outreach && (feedback.action === 'useful' || feedback.action === 'wrong')) {
         const visible = await options.store.items.get(request.params.id);
         if (!visible) return reply.code(404).send({ error: 'not_found' });
+        const rating = feedback.action === 'useful' ? 'up' : 'down';
+        const outreach = options.outreach;
         try {
-          if (await options.outreach.rateByItem(visible.id, feedback.action === 'useful' ? 'up' : 'down')) {
-            return (await options.store.items.get(visible.id)) ?? visible;
+          let expected: { rating: 'up' | 'down' | null; note: string | null } | undefined;
+          if (feedback.expectedRevision !== undefined) {
+            const current = await outreach.getByItem(visible.id);
+            if (current) {
+              if (outreachRevision(current) !== feedback.expectedRevision && current.rating !== rating) {
+                return reply.code(409).send({ error: 'outreach_rating_changed', current: outreachView(current) });
+              }
+              expected = { rating: current.rating, note: current.ratingNote };
+            }
           }
-        } catch {
+          if (await outreach.rateByItem(visible.id, rating, expected)) {
+            // The vote is saved; a failed read-back must not turn it into a 503.
+            const rated = await options.store.items.get(visible.id).catch(() => undefined) ?? visible;
+            const linked = await outreach.getByItem(visible.id).catch(() => undefined);
+            return linked ? { ...rated, outreachRevision: outreachRevision(linked) } : rated;
+          }
+        } catch (error) {
+          if (error instanceof OutreachRatingConflictError) {
+            const current = await outreach.getByItem(visible.id).catch(() => undefined);
+            if (current) return reply.code(409).send({ error: 'outreach_rating_changed', current: outreachView(current) });
+          }
           app.log.warn({ reason: 'outreach_rating_failed' }, 'proactive.failed');
-          return reply.code(503).send({ error: 'linked_feedback_unavailable' });
+          return reply.code(503).send({ error: feedbackWriteUnavailable });
         }
       }
       const item = await options.store.items.applyFeedback(request.params.id, feedback.action, feedback.snoozeUntil);
@@ -796,7 +816,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         } catch (error) {
           if (error instanceof OutreachRatingConflictError) return changed();
           app.log.warn({ reason: 'outreach_rating_failed' }, 'proactive.failed');
-          return reply.code(503).send({ error: 'linked_feedback_unavailable' });
+          return reply.code(503).send({ error: feedbackWriteUnavailable });
         }
       });
     }

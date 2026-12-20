@@ -46,6 +46,7 @@ interface HarnessOptions {
 function createHarness(
   initialItems: Item[] = [makeFinding(), makeFinding({ id: findingB, title: 'Flight check-in', dedupeKey: 'flight' })],
   proactiveConversationContext?: ProactiveConversationContext,
+  outreachOf?: (items: Map<string, Item>) => Parameters<typeof createItemFeedbackCapability>[2],
 ) {
   const items = new Map<string, Item>(initialItems.map((item) => [item.id, structuredClone(item)]));
   const messages = new Map<string, { id: string; sessionId: string; role: 'dan' | 'jarvis'; text: string; at: Date }>();
@@ -91,7 +92,7 @@ function createHarness(
     },
   } as unknown as ProactiveStore;
 
-  const capability = createItemFeedbackCapability(store, owner);
+  const capability = createItemFeedbackCapability(store, owner, outreachOf?.(items));
 
   function addTurn(text: string, opts: HarnessOptions = {}) {
     const id = String(nextId++);
@@ -243,6 +244,39 @@ describe('proactive_item_feedback interactive owner PI', () => {
     ).rejects.toThrow(/Recall the current findings/u);
     expect(freshHarness.applyFeedback).not.toHaveBeenCalled();
     expect(applyFeedback).not.toHaveBeenCalled();
+  });
+
+  it('votes a finding that has an outreach through the outreach store, so Chat cannot leave the two apart', async () => {
+    const rateByItem = vi.fn(async (id: string, rating: 'up' | 'down') => {
+      const found = h.items.get(id)!;
+      h.items.set(id, { ...found, feedback: rating === 'up' ? 'useful' : 'wrong' });
+      return true;
+    });
+    const getByItem = vi.fn(async (id: string) => (id === findingA ? {} as never : undefined));
+    const h = createHarness(undefined, undefined, () => () => ({ getByItem, rateByItem }));
+    const linked = h.addTurn(`Mark ${findingA} useful`, { jarvisPi: 'turn' });
+    expect(await h.capability.tool.execute({ itemId: findingA, action: 'useful' }, linked.request, signal))
+      .toMatchObject({ itemId: findingA, saved: true, feedback: 'useful' });
+    expect(rateByItem).toHaveBeenCalledWith(findingA, 'up');
+    expect(h.applyFeedback).not.toHaveBeenCalled();
+    // A finding without an outreach, and any other action, keep the direct finding write.
+    const unlinked = h.addTurn(`Mark ${findingB} wrong`, { jarvisPi: 'turn' });
+    await h.capability.tool.execute({ itemId: findingB, action: 'wrong' }, unlinked.request, signal);
+    const dismiss = h.addTurn(`Dismiss ${findingA}`, { jarvisPi: 'turn' });
+    await h.capability.tool.execute({ itemId: findingA, action: 'dismiss' }, dismiss.request, signal);
+    expect(rateByItem).toHaveBeenCalledOnce();
+    expect(h.applyFeedback).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports an outreach write that failed as unconfirmed and saves nothing', async () => {
+    const h = createHarness(undefined, undefined, () => () => ({
+      getByItem: async () => ({} as never),
+      rateByItem: async () => { throw new Error('database unavailable'); },
+    }));
+    const turn = h.addTurn(`Mark ${findingA} wrong`, { jarvisPi: 'turn' });
+    await expect(h.capability.tool.execute({ itemId: findingA, action: 'wrong' }, turn.request, signal))
+      .rejects.toThrow(/could not be verified or saved/u);
+    expect(h.items.get(findingA)?.feedback).toBeNull();
   });
 
   it('refuses when the finding mutates concurrently right before persistence', async () => {

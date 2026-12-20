@@ -27,9 +27,11 @@ export interface OutreachStore {
   /**
    * The Proactive page rates a finding; the linked outreach and the finding are written together. The same rating keeps
    * the note and `ratedAt`; a different one drops the note, which belonged to the opposite rating. False, with nothing
-   * written, when no outreach is linked: the caller then rates the finding alone.
+   * written, when no outreach is linked: the caller then rates the finding alone. With `expected`, the vote on the
+   * latest linked outreach (the one `getByItem` returns) is checked as `rate` does, and a change throws
+   * `OutreachRatingConflictError`.
    */
-  rateByItem(itemId: string, rating: OutreachRating): Promise<boolean>;
+  rateByItem(itemId: string, rating: OutreachRating, expected?: OutreachVoteState): Promise<boolean>;
   getByItem(itemId: string): Promise<OutreachRecord | undefined>;
   pushesSince(since: Date): Promise<number>;
 }
@@ -68,6 +70,9 @@ export function createMemoryOutreachStore(
       throw error;
     }
   };
+  // The newest outreach for a finding, as the SQL store's `ORDER BY created_at DESC` returns it; a tie goes to the later row.
+  const latestOf = <T extends { createdAtDate: Date }>(linked: T[]): T =>
+    linked.reduce((best, row) => (row.createdAtDate >= best.createdAtDate ? row : best));
   const view = (row: OutreachRecord): OutreachRecord => structuredClone({
     id: row.id, eventIds: row.eventIds, tier: row.tier, title: row.title, body: row.body, why: row.why,
     category: row.category, batchId: row.batchId, itemId: row.itemId, delivery: row.delivery,
@@ -103,15 +108,17 @@ export function createMemoryOutreachStore(
       await writeBoth([row], rating, note);
       return view(row);
     }),
-    rateByItem: (itemId, rating) => serialized(async () => {
+    rateByItem: (itemId, rating, expected) => serialized(async () => {
       const linked = [...rows.values()].filter((candidate) => candidate.itemId === itemId);
       if (linked.length === 0) return false;
+      const latest = latestOf(linked);
+      if (expected && (latest.rating !== expected.rating || latest.ratingNote !== expected.note)) throw new OutreachRatingConflictError();
       await writeBoth(linked, rating, undefined);
       return true;
     }),
     async getByItem(itemId) {
-      const row = [...rows.values()].find((candidate) => candidate.itemId === itemId);
-      return row ? view(row) : undefined;
+      const linked = [...rows.values()].filter((candidate) => candidate.itemId === itemId);
+      return linked.length ? view(latestOf(linked)) : undefined;
     },
     async pushesSince(since) {
       return [...rows.values()].filter((row) => row.pushedAtDate !== null && row.pushedAtDate >= since).length;

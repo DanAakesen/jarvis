@@ -114,6 +114,7 @@ import { createSourceInputs } from './proactive/source-inputs.js';
 import { createPriorityService } from './proactive/events/priority/service.js';
 import { createFoundryPriorityScorer } from './proactive/events/priority/model-scorer.js';
 import type { ProactiveEventSink } from './proactive/events/types.js';
+import type { OutreachStore } from './proactive/events/outreach-store.js';
 import { createGitHubIssueClient } from './github/issues.js';
 import { createProjectPolicyStore } from './database/project-policy-store.js';
 import { createProjectPolicyEvaluator } from './github/project-policy.js';
@@ -1408,9 +1409,11 @@ try {
       database && vaultClient
     ? createOwnerReminderStore(database.pool, config.auth.ownerObjectId)
     : undefined;
+  let proactiveOutreach: OutreachStore | undefined;
   const proactiveToolsModule = createProactiveToolsModule({
     enabled: config.proactiveEnabled,
     ownerObjectId: config.auth.ownerObjectId,
+    outreach: () => proactiveOutreach,
     ...(proactiveStore ? { store: proactiveStore } : {}),
     ...(ownerReminderStore && vaultClient ? {
       ownerReminders: ownerReminderStore,
@@ -1437,7 +1440,9 @@ try {
       } : {}),
       ...(database ? {
         recordOutreachDelivery: (id, delivery, pushedAt) =>
-          createProactiveOutreachStore(database.pool, config.auth.ownerObjectId).recordDelivery(id, delivery, pushedAt),
+          createProactiveOutreachStore(database.pool, config.auth.ownerObjectId,
+            async () => { throw new Error('Delivery records never read findings settings.'); })
+            .recordDelivery(id, delivery, pushedAt),
       } : {}),
     }) : undefined;
   const brainComms = piGateway && piStore && piArea ? chatDelivery : undefined;
@@ -2587,6 +2592,7 @@ try {
     app.addHook('onClose', async () => { await listener?.close(); });
   }
   if (config.proactiveEnabled) registerProactive(app, {
+    registerOutreachStore: (outreach) => { proactiveOutreach = outreach; },
     rankingContext,
     xSource, watchedNotes,
     ...(xStatus ? { xStatus } : {}),
