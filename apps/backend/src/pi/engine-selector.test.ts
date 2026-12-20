@@ -6,8 +6,9 @@ import { createConversationModule } from '../core/conversation.js';
 import type { ConversationAgent } from '../core/chat-agent.js';
 import { failureCopy, recoveryCopy } from '@jarvis/contracts';
 import type { ConversationMessage, ConversationStore } from '../core/conversation-store.js';
-import { ConversationDraftAlreadySentError } from '../core/conversation-store.js';
+import { ConversationDraftAlreadySentError, ConversationSubmissionConflictError, ConversationSubmissionReceivedError } from '../core/conversation-store.js';
 import { noStoredDraft, sendDraft } from '../core/conversation-drafts.js';
+import { decideSubmission, type SubmissionReceipt } from '../core/conversation-submissions.js';
 import { PiGatewayError } from './errors.js';
 import { createPiGateway, createUnconfiguredPiAgent } from './gateway.js';
 import { azureToolPrefix, createRemoteMcpBridge } from './remote-mcp.js';
@@ -28,15 +29,24 @@ function setup(options: {
   notifyReply?: NonNullable<Parameters<typeof buildApp>[2]>['notifyReply'];
   // Models the shared draft row with the real acceptance rule: one owner, saved under a lock like the transaction that stores the message.
   drafts?: boolean;
+  // Models the receipt of a client submission ID: claimed first and recorded last, under the same lock as the message it names.
+  submissions?: boolean;
 } = {}) {
   const messages: ConversationMessage[] = [];
   const draft = { current: noStoredDraft, lock: Promise.resolve() };
+  const receipts = new Map<string, SubmissionReceipt>();
   const piAgent = options.pi?.gateway ?? options.piAgent;
   const store = {
     getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null, ...(options.runtimeTest ? { runtimeTest: options.runtimeTest } : {}) }),
+    ...(options.submissions ? { readSubmission: async (owner: string, id: string) => receipts.get(`${owner}:${id}`) ?? null } : {}),
     addMessage: async (input: Parameters<ConversationStore['addMessage']>[0]) => {
-      const { sessionId, role, text, model, replyToTurnId } = input;
+      const { sessionId, role, text, model, replyToTurnId, submission } = input;
       const save = async () => {
+        if (submission) {
+          const decision = decideSubmission(receipts.get(`${submission.owner}:${submission.id}`), submission.payloadHash);
+          if ('replay' in decision) throw new ConversationSubmissionReceivedError(decision.replay);
+          if ('conflict' in decision) throw new ConversationSubmissionConflictError();
+        }
         await options.beforeSave?.(text);
         const message = { id: String(messages.length + 1), sessionId, role, text, model, at: new Date(),
           ...(replyToTurnId === undefined ? {} : { replyToTurnId }) };
@@ -51,9 +61,14 @@ function setup(options: {
           if (decision.next) draft.current = decision.next;
         }
         messages.push(message);
+        if (submission) {
+          receipts.set(`${submission.owner}:${submission.id}`, {
+            kind: submission.kind, payloadHash: submission.payloadHash, sessionId, messageId: message.id, turnId: submission.turnId ?? message.id,
+          });
+        }
         return message;
       };
-      if (!options.drafts || !input.draft) return save();
+      if (!(options.drafts && input.draft) && !submission) return save();
       const turnToLock = draft.lock;
       const released = Promise.withResolvers<void>();
       draft.lock = released.promise;
@@ -97,7 +112,7 @@ function setup(options: {
     draft.current = { ...draft.current, text, revision: draft.current.revision + 1 };
     return draft.current.revision;
   };
-  return { app, turn, messages, saveDraft, draft: () => draft.current };
+  return { app, turn, messages, saveDraft, draft: () => draft.current, receipts };
 }
 
 it('answers the iPhone Azure question through PI MCP in a reused owner conversation when its context changes', async () => {
@@ -695,6 +710,172 @@ describe('PI is the default engine on the chat turn', () => {
       expect((await post(app, { text: 'Revision zero', draftRevision: 0 })).statusCode).toBe(200);
       expect((await post(app, { text: 'Revision zero', draftRevision: 0 })).statusCode).toBe(200);
       expect(sent(messages)).toEqual(['No draft', 'No draft', 'Revision zero', 'Revision zero']);
+    });
+
+    // One press of Send or Steer is one UUID the client keeps for an explicit retry of that press. The server never compares the words
+    // with earlier messages, so a deliberate repeat is a new press with a new ID.
+    describe('client submission identity', () => {
+      const id = '0F8FAD5B-D9CB-469F-A165-70867728950E';
+      const another = '6B29FC40-CA47-1067-B31D-00DD010662DA';
+      const answers: ConversationAgent = { stream: async function* () { yield 'Answer.'; } };
+      const received = (extra: Record<string, unknown>, submissionId = id) => ({
+        error: 'This message was already received. Nothing new was sent.', code: 'submission_received', submissionId, sessionId: '7', ...extra,
+      });
+      const cancel = (app: ReturnType<typeof setup>['app'], turnId: string) => app.inject({
+        method: 'POST', url: `/conversation/sessions/7/turns/${turnId}/cancel`, headers, payload: {},
+      });
+
+      it('answers a retry of a Steer whose 202 was lost with the stored message, also after the target turn finished', async () => {
+        const running = gate();
+        const { app, turn, messages } = setup({ piAgent: running.agent, submissions: true });
+        const first = turn({ text: 'First request' });
+        await running.entered;
+        const accepted = await steer(app, { text: 'Add oat milk', submissionId: id });
+        expect([accepted.statusCode, accepted.json()]).toEqual([202, expect.objectContaining({ id: '2', sourceTurnId: '1', submissionId: id })]);
+        // The client never read that 202. The retry is the same press, so it is identified, not stored again.
+        const retry = await steer(app, { text: 'Add oat milk', submissionId: id.toLowerCase() });
+        expect([retry.statusCode, retry.json()]).toEqual([409, received(
+          { kind: 'steer', messageId: '2', sourceTurnId: '1', turnId: '1' }, id.toLowerCase())]);
+        running.finish();
+        await first;
+        // The target turn has finished: the retry still finds its message, while a new press learns the turn is over.
+        const late = await steer(app, { text: 'Add oat milk', submissionId: id });
+        expect(late.json()).toEqual(received({ kind: 'steer', messageId: '2', sourceTurnId: '1', turnId: '1' }));
+        expect((await steer(app, { text: 'Add oat milk', submissionId: another })).json().code).toBe('no_active_turn');
+        expect(sent(messages)).toEqual(['First request', 'Add oat milk']);
+      });
+
+      it('answers a retry of a Send whose response was lost, on either route and even though its draft was consumed', async () => {
+        const { app, turn, messages, saveDraft } = setup({ piAgent: answers, drafts: true, submissions: true });
+        const revision = saveDraft('Book the table');
+        const original = await turn({ text: 'Book the table', draftRevision: revision, submissionId: id });
+        expect(original.events[0]).toEqual({ name: 'user', data: expect.objectContaining({ id: '1', submissionId: id }) });
+        // The response was lost. The draft alone says "sent"; the ID says which message that was.
+        const identified = received({ kind: 'turn', messageId: '1', sourceTurnId: '1', turnId: '1' });
+        const retry = await post(app, { text: 'Book the table', draftRevision: revision, submissionId: id });
+        expect([retry.statusCode, retry.json()]).toEqual([409, identified]);
+        // A Steer that was refused and then retried as the Send it came from, or the reverse, carries the same ID.
+        expect((await steer(app, { text: 'Book the table', submissionId: id }, '1')).json()).toEqual(identified);
+        // Another press of that draft revision has its own ID and stays refused by the draft.
+        const other = await post(app, { text: 'Book the table', draftRevision: revision, submissionId: another });
+        expect(other.json()).toMatchObject({ code: 'draft_already_sent', messageId: '1' });
+        expect(sent(messages)).toEqual(['Book the table']);
+      });
+
+      it('stores one message when the same press arrives twice at once', async () => {
+        const running = gate();
+        const writing = Promise.withResolvers<void>();
+        const { app, turn, messages } = setup({
+          piAgent: running.agent, submissions: true,
+          beforeSave: async text => { if (text === 'Add oat milk') await writing.promise; },
+        });
+        const first = turn({ text: 'First request' });
+        await running.entered;
+        const race = Promise.all([
+          steer(app, { text: 'Add oat milk', submissionId: id }), steer(app, { text: 'Add oat milk', submissionId: id }),
+        ]);
+        await new Promise<void>(resolve => setImmediate(resolve));
+        writing.resolve();
+        const results = await race;
+        expect(results.map(result => result.statusCode).sort()).toEqual([202, 409]);
+        expect(results.find(result => result.statusCode === 409)!.json())
+          .toEqual(received({ kind: 'steer', messageId: '2', sourceTurnId: '1', turnId: '1' }));
+        running.finish();
+        await first;
+        expect(sent(messages)).toEqual(['First request', 'Add oat milk']);
+      });
+
+      it('refuses a second Send of the same press while the first is still being stored, then identifies it', async () => {
+        const storing = Promise.withResolvers<void>();
+        const writing = Promise.withResolvers<void>();
+        const { app, messages } = setup({
+          piAgent: answers, submissions: true,
+          beforeSave: async text => { if (text === 'Order') { storing.resolve(); await writing.promise; } },
+        });
+        const firstSend = post(app, { text: 'Order', submissionId: id });
+        await storing.promise;
+        const duplicate = await post(app, { text: 'Order', submissionId: id });
+        expect([duplicate.statusCode, duplicate.json().code]).toEqual([409, 'chat_turn_active']);
+        writing.resolve();
+        expect((await firstSend).statusCode).toBe(200);
+        const retry = await post(app, { text: 'Order', submissionId: id });
+        expect(retry.json()).toEqual(received({ kind: 'turn', messageId: '1', sourceTurnId: '1', turnId: '1' }));
+        expect(sent(messages)).toEqual(['Order']);
+      });
+
+      it('keeps an intentional repeat and never decides by words: only the ID or the shared draft revision can refuse', async () => {
+        const running = gate();
+        const { app, turn, messages, saveDraft } = setup({ piAgent: running.agent, drafts: true, submissions: true });
+        const first = turn({ text: 'First request' });
+        await running.entered;
+        expect((await steer(app, { text: 'Add oat milk', submissionId: id })).statusCode).toBe(202);
+        // A deliberate repeat is a new press with a new ID.
+        expect((await steer(app, { text: 'Add oat milk', submissionId: another })).statusCode).toBe(202);
+        // Another device with the same words and no shared revision looks exactly like a deliberate repeat, so it is one.
+        expect((await steer(app, { text: 'Add oat milk' })).statusCode).toBe(202);
+        const revision = saveDraft('Shared words');
+        expect((await steer(app, { text: 'Shared words', draftRevision: revision, submissionId: '00000000-0000-4000-8000-000000000001' })).statusCode).toBe(202);
+        const second = await steer(app, { text: 'Shared words', draftRevision: revision, submissionId: '00000000-0000-4000-8000-000000000002' });
+        expect([second.statusCode, second.json().code, second.json().messageId]).toEqual([409, 'draft_already_sent', '5']);
+        running.finish();
+        await first;
+        expect(sent(messages)).toEqual(['First request', 'Add oat milk', 'Add oat milk', 'Add oat milk', 'Shared words']);
+      });
+
+      it('refuses an ID used again with different words, without storing anything or repeating either text', async () => {
+        const running = gate();
+        const { app, turn, messages } = setup({ piAgent: running.agent, submissions: true });
+        const first = turn({ text: 'First request' });
+        await running.entered;
+        expect((await steer(app, { text: 'Add oat milk', submissionId: id })).statusCode).toBe(202);
+        const conflict = {
+          error: 'This submission ID was already used for different words. Nothing new was sent.', code: 'submission_conflict', submissionId: id,
+        };
+        const changed = await steer(app, { text: 'Add soy milk', submissionId: id });
+        expect([changed.statusCode, changed.json()]).toEqual([409, conflict]);
+        running.finish();
+        await first;
+        const asTurn = await post(app, { text: 'Add soy milk', submissionId: id });
+        expect([asTurn.statusCode, asTurn.json()]).toEqual([409, conflict]);
+        expect(sent(messages)).toEqual(['First request', 'Add oat milk']);
+      });
+
+      it('burns no ID on a stale target or a stopping turn, so the same press can be retried explicitly', async () => {
+        const running = gate();
+        const { app, turn, messages, receipts } = setup({ piAgent: running.agent, submissions: true });
+        const first = turn({ text: 'First request' });
+        await running.entered;
+        const stale = await steer(app, { text: 'Add oat milk', submissionId: id }, '99');
+        expect([stale.statusCode, stale.json().code, stale.json().turnId]).toEqual([409, 'turn_mismatch', '1']);
+        expect((await cancel(app, '1')).json()).toEqual({ cancelled: true });
+        const stopping = await steer(app, { text: 'Add oat milk', submissionId: id }, '1');
+        expect([stopping.statusCode, stopping.json().code]).toEqual([409, 'turn_stopping']);
+        expect([receipts.size, sent(messages)]).toEqual([0, ['First request']]);
+        running.finish();
+        await first;
+        // After the target finished the same press is explicitly retried as its own turn, and a different press learns the turn is over.
+        expect((await steer(app, { text: 'Add oat milk', submissionId: another })).json().code).toBe('no_active_turn');
+        expect((await post(app, { text: 'Add oat milk', submissionId: id })).statusCode).toBe(200);
+        expect(sent(messages)).toEqual(['First request', 'Add oat milk']);
+        expect((await post(app, { text: 'Add oat milk', submissionId: id })).json()).toMatchObject({ code: 'submission_received', kind: 'turn' });
+      });
+
+      it('ignores the ID on a store without receipts, and rejects a malformed one on both routes', async () => {
+        const running = gate();
+        const { app, turn, messages } = setup({ piAgent: running.agent });
+        const first = turn({ text: 'First request', submissionId: id });
+        await running.entered;
+        const accepted = await steer(app, { text: 'Add oat milk', submissionId: id });
+        // No echo, so a client can tell this backend did not keep the ID and must not rely on it.
+        expect([accepted.statusCode, accepted.json()]).toEqual([202, expect.not.objectContaining({ submissionId: id })]);
+        for (const submissionId of ['not-a-uuid', 'urn:uuid:0f8fad5b-d9cb-469f-a165-70867728950e', 7]) {
+          expect((await steer(app, { text: 'Add oat milk', submissionId })).statusCode).toBe(400);
+          expect((await post(app, { text: 'Add oat milk', submissionId })).statusCode).toBe(400);
+        }
+        running.finish();
+        expect((await first).events[0]!.data).not.toHaveProperty('submissionId');
+        expect(sent(messages)).toEqual(['First request', 'Add oat milk']);
+      });
     });
   });
 

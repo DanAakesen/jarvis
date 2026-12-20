@@ -8,6 +8,7 @@ import { databaseReadRequest } from './wake-retry.js';
 import { defaultProactiveSettings } from '../proactive/store.js';
 import { effectiveDailyOutreachLimit } from '../proactive/preferences.js';
 import { consumeDraft, readDraft, writeDraft } from './conversation-drafts.js';
+import { claimSubmission, readSubmission, recordSubmission } from './conversation-submissions.js';
 import type {
   ConversationChannel,
   ConversationHistoryMessage,
@@ -180,6 +181,7 @@ async function addComposerMessage(
   const transaction = new sql.Transaction(pool);
   await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
   try {
+    if (input.submission) await claimSubmission(transaction, input.submission);
     const messageResult = await transaction.request()
       .input('sessionId', sql.BigInt, BigInt(input.sessionId))
       .input('role', sql.NVarChar(16), input.role)
@@ -222,6 +224,7 @@ async function addComposerMessage(
       if (linked.recordset.length !== ids.length) throw new InvalidConversationAttachmentsError();
     }
     if (input.draft) await consumeDraft(transaction, input.draft, row.id);
+    if (input.submission) await recordSubmission(transaction, input.submission, { id: row.id, sessionId: row.session_id });
     await transaction.commit();
     return messageFromRow(row);
   } catch (error) {
@@ -508,8 +511,9 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
 
     readDraft: owner => readDraft(pool, owner),
     writeDraft: (owner, text, revision) => writeDraft(pool, owner, text, revision),
+    readSubmission: (owner, id) => readSubmission(pool, owner, id),
     async addMessage(input) {
-      if (input.attachmentIds?.length || input.draft) return addComposerMessage(pool, input);
+      if (input.attachmentIds?.length || input.draft || input.submission) return addComposerMessage(pool, input);
       if (input.replyNotification) return addMessageWithReplyNotification(pool, input);
       const request = pool.request()
         .input('sessionId', sql.BigInt, BigInt(input.sessionId))
