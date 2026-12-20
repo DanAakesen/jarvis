@@ -247,6 +247,13 @@ describe('guidance for images in a model-composed app', () => {
       expect(tool.description).not.toMatch(/img-src data: https:/u);
     }
   });
+
+  it('does not let the model promise camera, microphone, screen capture or WebRTC from a page, in create and update alike', () => {
+    for (const tool of tools) {
+      expect(tool.description).toMatch(/cannot use the camera, microphone, screen capture or WebRTC/u);
+      expect(tool.description).toMatch(/no grant path exists in either client/u);
+    }
+  });
 });
 
 describe('GET /factory/workspace-artifacts/html/:artifactId', () => {
