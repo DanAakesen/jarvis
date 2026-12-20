@@ -14,6 +14,14 @@ These are design and acceptance principles for every platform, the backend and e
 6. **Keep facts and actions trustworthy.** Reuse the authoritative source. Keep estimates, reservations and actual costs distinguishable. Make progress, uncertainty and failure understandable. Confirm changes from evidence and avoid duplicate side effects when reconnecting.
 7. **Challenge the approach.** If a request would fragment the experience, explain the concrete consequence, recommend a better path and give the trade-off. Invite disagreement. Respect Dan's decision and keep unrelated improvements separate.
 
+## Keep Jarvis capable
+
+**Dan decides product limits.** Preserve Jarvis’s ability to reason, choose tools and create new ways to interact. Avoid unnecessary restrictions across every platform and the backend. Before proposing a limit, look for a way to preserve the capability. Explain what Dan would lose, why, the alternatives and their trade-offs. Get his explicit approval before adopting the limit in a design, instruction, implementation or acceptance test.
+
+Distinguish a verified platform constraint from a product choice. Explain what the platform prevents, preserve what remains possible and bring any proposed compromise to Dan. Reviewers and the Orchestrator must flag unapproved limits before release.
+
+For example, a generated visual can respond continuously to speech and camera input together. Preserve Dan’s active session through redraws and compatible updates without repeated prompts. Keep Stop available and respect his choice of what to share and with whom.
+
 ## Shared responsibility
 
 **Assess every shared capability on Windows and iPhone by default.** Before assigning work, check how the same user journey works on both platforms. Cover implementation, interaction and testing on each, including when one client already supports the behaviour. Platform differences must be deliberate, justified and documented. The Orchestrator owns cross-platform acceptance and reports what was verified on each platform and what remains untested.
