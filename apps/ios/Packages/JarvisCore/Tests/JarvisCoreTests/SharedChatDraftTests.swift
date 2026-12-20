@@ -123,4 +123,111 @@ final class SharedChatDraftTests: XCTestCase {
         XCTAssertEqual(state.text, "First\nSecond")
         XCTAssertFalse(adoption.hasWaiting)
         XCTAssertFalse(adoption.drain(into: &state, isSubmitting: false), "Each handoff is added exactly once")
+    }
+
+    // MARK: A passage Windows carries into the shared draft (backend `appendToChatDraft`: blank line, revision-checked, never sent)
+
+    private let draftBefore = "To: Bo Bruun\n\nCould you confirm the agenda before Friday?"
+    private let passage = "Section 4.2: the budget is approved only after the board has read the revised plan."
+    private var draftAfter: String { draftBefore + "\n\n" + passage }
+
+    func testAPassageAppendedOnWindowsShowsInAnUneditedPhoneDraftAndIsNeverUploadedOrSent() throws {
+        var state = try storedDraft(draftBefore, revision: 3)
+        state.observe(.init(text: draftAfter, revision: 4))
+        XCTAssertEqual(state.text, draftAfter)
+        XCTAssertTrue(state.text.hasPrefix("To: Bo Bruun"), "The recipient line stays first")
+        XCTAssertNil(state.pending, "Nothing is uploaded: the phone only displays what Windows saved")
+        XCTAssertNil(state.conflict)
+        XCTAssertFalse(state.awaitingClear, "Nothing is submitted")
+        XCTAssertEqual(state.base.revision, 4)
+
+        // A relaunch keeps showing it and a repeated read of the same revision changes nothing.
+        var restored = try JSONDecoder().decode(SharedChatDraftState.self, from: JSONEncoder().encode(state))
+        restored.observe(.init(text: draftAfter, revision: 4))
+        XCTAssertEqual(restored, state)
+    }
+
+    func testAPassageAppendedOnWindowsJoinsALocallyEditedDraftInsteadOfForcingAChoice() throws {
+        var state = try storedDraft(draftBefore, revision: 3)
+        let edited = draftBefore + " Thanks, Dan."
+        state.edit(edited)
+        // The phone was suspended with the unsaved edit, so it comes back to a newer remote draft.
+        var restored = try JSONDecoder().decode(SharedChatDraftState.self, from: JSONEncoder().encode(state))
+        restored.observe(.init(text: draftAfter, revision: 4))
+
+        XCTAssertNil(restored.conflict, "Nothing is held back for a choice that would drop one side")
+        XCTAssertEqual(restored.text, edited + "\n\n" + passage)
+        XCTAssertTrue(restored.text.hasPrefix("To: Bo Bruun"), "The recipient stays")
+        XCTAssertEqual(restored.text.components(separatedBy: passage).count - 1, 1, "The passage is in once")
+        XCTAssertEqual(restored.pending, restored.text, "The next save uploads the whole draft")
+        XCTAssertEqual(restored.base.revision, 4, "against the revision that holds the passage, so Windows is not overwritten")
+        XCTAssertFalse(restored.awaitingClear)
+
+        restored.acknowledgeWrite(.init(text: edited + "\n\n" + passage, revision: 5), submitted: edited + "\n\n" + passage)
+        XCTAssertNil(restored.pending)
+        XCTAssertEqual(restored.base.revision, 5)
+    }
+
+    func testAPassageThatTheRefusedPhoneSaveRevealsIsJoinedToo() {
+        var state = SharedChatDraftState()
+        state.observe(.init(text: draftBefore, revision: 3))
+        state.edit(draftBefore + " Thanks.")
+        // The save with expectedRevision 3 is answered 409 with the draft Windows made.
+        state.observe(.init(text: draftAfter, revision: 4))
+        XCTAssertNil(state.conflict)
+        XCTAssertEqual(state.text, draftBefore + " Thanks.\n\n" + passage)
+        XCTAssertEqual(state.base.revision, 4)
+    }
+
+    func testAPassageAlreadyInTheLocalDraftIsNotAddedTwice() {
+        var state = SharedChatDraftState()
+        state.observe(.init(text: draftBefore, revision: 3))
+        let local = draftBefore + "\n\n" + passage + "\n\nThanks."
+        state.edit(local)
+        state.observe(.init(text: draftAfter, revision: 4))
+        XCTAssertEqual(state.text, local)
+        XCTAssertNil(state.conflict)
+        XCTAssertEqual(state.base.revision, 4)
+    }
+
+    func testAnyOtherConcurrentWindowsEditStillAsksBeforeAnythingIsLost() {
+        for remote in [
+            "To: Bo Bruun\n\nCould you confirm the agenda by Thursday?",
+            draftBefore + " Please.",
+            "A different draft",
+            "",
+        ] {
+            var state = SharedChatDraftState()
+            state.observe(.init(text: draftBefore, revision: 3))
+            state.edit(draftBefore + " Thanks.")
+            state.observe(.init(text: remote, revision: 4))
+            XCTAssertEqual(state.text, draftBefore + " Thanks.", "The local edit is never replaced silently: \(remote)")
+            XCTAssertEqual(state.conflict?.text, remote, "The other draft waits for a choice: \(remote)")
+            XCTAssertEqual(state.base.revision, 3)
+        }
+    }
+
+    func testAPassageDoesNotMergeIntoAnEmptyBaseOrAnAlreadyOpenConflictOrASendInFlight() {
+        var empty = SharedChatDraftState()
+        empty.observe(.init(text: "", revision: 1))
+        empty.edit("typed on phone")
+        empty.observe(.init(text: passage, revision: 2))
+        XCTAssertEqual(empty.conflict?.text, passage, "A keystroke stream from an empty draft is not a block to join")
+
+        var conflicted = SharedChatDraftState()
+        conflicted.observe(.init(text: draftBefore, revision: 3))
+        conflicted.edit("changed")
+        conflicted.observe(.init(text: "Windows rewrote it", revision: 4))
+        conflicted.observe(.init(text: draftBefore + "\n\n" + passage, revision: 5))
+        XCTAssertEqual(conflicted.conflict?.text, draftBefore + "\n\n" + passage)
+        XCTAssertEqual(conflicted.text, "changed")
+
+        var sending = SharedChatDraftState()
+        sending.observe(.init(text: draftBefore, revision: 3))
+        sending.beginSubmission()
+        sending.edit("follow-up")
+        sending.acceptedSubmission(revision: 3)
+        sending.observe(.init(text: draftAfter, revision: 4))
+        XCTAssertEqual(sending.conflict?.text, draftAfter, "A draft the send did not consume still asks")
+        XCTAssertEqual(sending.text, "follow-up")
     }}
