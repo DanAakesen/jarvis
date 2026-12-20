@@ -16,9 +16,10 @@ export {
 export {
   nativeResultVersion, nativeResultKinds, nativeResultEligibleBlockTypes,
   nativeResultCostSources, nativeResultCostUsagePeriods, nativeResultCostAzurePeriods,
-  nativeResultLimits, nativeResultSchema, nativeResultsSchema,
-  isNativeResultCalendarEvent, isNativeResult, isNativeResults, filterNativeResultsForBlocks,
+  nativeResultLimits, nativeResultSchema, nativeResultsSchema, nativeResultScheduleDataSchema,
+  isNativeResultCalendarEvent, isNativeResultScheduleEvent, isNativeResultScheduleData, isNativeResult, isNativeResults, filterNativeResultsForBlocks,
 } from './native-results.js';
+import { nativeResultScheduleDataSchema as scheduleDataSchema, isNativeResultScheduleData as isScheduleData } from './native-results.js';
 export {
   voiceSettingsScopes, voiceSupportedVoices, voiceTurnDetectionEagernessOptions,
   voiceNoiseReductionOptions, voiceSpeedOptions, voiceDefaultSpeed,
@@ -488,8 +489,10 @@ export function isPiSettings(value) {
 
 export const generatedViewRenderers = Object.freeze([
   'table', 'list', 'detail', 'text', 'timeline', 'chart', 'task-card', 'status', 'image', 'html-app',
-  'knowledge-graph', 'code', 'map',
+  'knowledge-graph', 'code', 'map', 'calendar-schedule',
 ]);
+/** Renderers only the server produces, from verified tool results. The model can never author them. */
+const serverOnlyGeneratedViewRenderers = Object.freeze(['map', 'calendar-schedule']);
 export const generatedViewActionTypes = Object.freeze(['open-route', 'open-link', 'call-tool', 'window']);
 
 const maxBytes = 256 * 1024;
@@ -678,6 +681,7 @@ export const htmlArtifactFrameSchema = Object.freeze(htmlArtifactFrameSchemaValu
 const cell = { anyOf: [string(2_000), { type: 'number' }, { type: 'boolean' }, { type: 'null' }] };
 const dataSchemas = {
   map: appleMapsViewSchema,
+  'calendar-schedule': scheduleDataSchema,
   table: object({
     columns: array(string(80, 1), 20, 1),
     rows: array(array(cell, 20), rowLimit),
@@ -755,7 +759,7 @@ export const generatedViewSchema = Object.freeze({
 });
 
 // Map views carry a lookup already performed on the phone. Only apple_maps produces them.
-const modelViewSchema = { oneOf: generatedViewSchema.oneOf.filter(view => view.properties.renderer.const !== 'map') };
+const modelViewSchema = { oneOf: generatedViewSchema.oneOf.filter(view => !serverOnlyGeneratedViewRenderers.includes(view.properties.renderer.const)) };
 
 const workspaceCommandId = {
   ...string(128, 1),
@@ -1218,6 +1222,9 @@ function validData(renderer, data, trustedBlobHost) {
             ['open-route', 'open-link'].includes(item.action.type) && validAction(item.action))));
     case 'map':
       return isAppleMapsView(data);
+    case 'calendar-schedule':
+      return Object.keys(data).every((key) => ['viewId', 'timeZone', 'range', 'complete', 'events'].includes(key)) &&
+        typeof data.viewId === 'string' && isScheduleData(data);
     case 'detail':
       return Object.keys(data).every((key) => key === 'fields') && Array.isArray(data.fields) &&
         data.fields.length <= 100 && data.fields.every((field) => isObject(field) &&
@@ -1625,7 +1632,8 @@ export function isWorkspaceCommand(value, options = {}) {
     case 'update':
       return hasOnly('viewId', 'view') &&
         typeof value.viewId === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(value.viewId) &&
-        isGeneratedView(value.view, options);
+        isGeneratedView(value.view, options) &&
+        (value.view.renderer !== 'calendar-schedule' || value.view.data.viewId === value.viewId);
     case 'show':
     case 'close':
     case 'minimise':
@@ -1690,7 +1698,7 @@ export function isWorkspaceModelCommand(value, options = {}) {
     (typeof value.action !== 'string' || !workspaceControlV1Actions.includes(value.action))) {
     return false;
   }
-  return isWorkspaceCommand(value, options);
+  return isWorkspaceCommand(value, options) && value.view?.renderer !== 'calendar-schedule';
 }
 
 const workspaceProblemLimit = 3;
@@ -1747,6 +1755,7 @@ const generatedViewExample =
   '{"version":1,"title":"...","renderer":"list","source":{"id":"now","status":"complete"},"data":{"items":[{"title":"..."}]}}';
 const generatedDataShapes = Object.freeze({
   map: { example: 'Use apple_maps for a result from the iPhone.', keys: Object.keys(appleMapsViewSchema.properties), required: appleMapsViewSchema.required },
+  'calendar-schedule': { example: 'The server produces calendar-schedule views from verified calendar reads.', keys: [], required: [] },
   table: { example: '{"columns":["A","B"],"rows":[["x","y"]]}', keys: ['columns', 'rows'], required: ['columns', 'rows'] },
   list: { example: '{"items":[{"title":"..."}]}', keys: ['items'], required: ['items'] },
   detail: { example: '{"fields":[{"label":"...","value":"..."}]}', keys: ['fields'], required: ['fields'] },
@@ -2193,9 +2202,10 @@ function generatedViewProblems(view, options, problems) {
     addWorkspaceProblem(problems, 'view', `has an unexpected property, and takes ${listText(generatedViewKeys, 'and')} only`);
   }
   if (view.version !== generatedViewVersion) addWorkspaceProblem(problems, 'view.version', `${requiredText(view.version)}must be the number 1`);
-  const renderer = generatedViewRenderers.includes(view.renderer) ? view.renderer : undefined;
+  const modelRenderers = generatedViewRenderers.filter((name) => name !== 'calendar-schedule');
+  const renderer = modelRenderers.includes(view.renderer) ? view.renderer : undefined;
   if (renderer === undefined) {
-    addWorkspaceProblem(problems, 'view.renderer', `${requiredText(view.renderer)}must be one of ${listText(generatedViewRenderers)}`);
+    addWorkspaceProblem(problems, 'view.renderer', `${requiredText(view.renderer)}must be one of ${listText(modelRenderers)}`);
   }
   addWorkspaceProblem(problems, 'view.title', stringProblem(view.title, 1, 200));
   generatedSourceProblems(view.source, problems);
@@ -2792,3 +2802,4 @@ function normalizeWatchRows(value, prioritized) {
 export * from './mail.js';
 import { mailSendEventSchema } from './mail.js';
 export * from './home-briefing.js';
+export * from './voice-typed-input.js';

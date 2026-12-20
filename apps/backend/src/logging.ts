@@ -145,7 +145,7 @@ const events = new Set([
   'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'voice.fast_path_turn', 'chat.fast_path_turn', 'pi.turn', 'pi.budget_unreadable', 'pi.budget_cap_unreadable',
   'pi.stream_failed', 'pi.stream_retry', 'pi.stream_cancelled', 'pi.harness_item', 'pi.mcp_list_failed', 'pi.mcp_call_failed', 'pi.mcp_tool',
   'pi.brain', 'pi.brain_tick', 'pi.brain_state', 'pi.brain_run', 'pi.reflection',
-  'pi.home_briefing', 'pi.home_briefing_unavailable',
+  'pi.home_briefing', 'pi.home_briefing_unavailable', 'home.generation',
   'pi.unbacked_action_claim',
   'pi.turn_record_failed', 'pi.usage_record_failed', 'pi.mark_warm_failed', 'pi.situation_stale_failed', 'pi.conversation_cleanup_failed',
   'pi.settings_updated', 'pi.settings_synced', 'pi.settings_sync_failed',
@@ -157,6 +157,7 @@ const events = new Set([
   'voice.tool_budget_attempt', 'voice.tool_budget_selected', 'voice.tool_budget_exhausted',
   'voice.tool_budget_probe',
   'voice.delegation_received', 'voice.owner_group_persisted', 'voice.did_not_catch', 'voice.pi_turn_started',
+  'voice.typed_input', 'voice.response_create_unanswered', 'voice.response_terminal_missing', 'voice.response_create_released', 'voice.response_ownership_ambiguous', 'voice.response_ownership_uncertain', 'voice.response_metadata_not_echoed',
   'windows.control_refused', 'voice.owner_input_waiting_on_announcement_binding', 'voice.owner_turn_answered_without_tool',
   'voice.activity_published',
   'voice.mai_transcription_failed', 'phone.mai_transcription_failed', 'voice.mai_credential_refresh_failed',
@@ -899,6 +900,22 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (typeof input.host === 'string' && weatherHosts.has(input.host)) fields.host = input.host;
     return fields;
   }
+  if (input.msg === 'home.generation') {
+    // Fixed words and one amount: what the independent Home generator decided and why, never a prompt, item or evidence.
+    const fields: Record<string, unknown> = {};
+    const word = (value: unknown, allowed: readonly string[]) => typeof value === 'string' && allowed.includes(value);
+    if (word(input.result, ['skipped', 'empty', 'published', 'superseded', 'failed', 'refused', 'lost_lease', 'error'])) fields.result = input.result;
+    if (word(input.reason, [
+      'unavailable', 'paused', 'idle', 'waiting_for_sources', 'model_unavailable', 'held', 'running', 'disabled', 'backoff',
+      'daily_cap', 'budget', 'ceiling', 'not_dispatched', 'dispatch_unknown', 'no_result', 'invalid_output', 'error', 'timeout',
+      'internal', 'published', 'superseded', 'skipped', 'prompt_too_large', 'stale_before_dispatch',
+    ])) fields.reason = input.reason;
+    if (word(input.trigger, ['manual', 'never', 'scheduled', 'material'])) fields.trigger = input.trigger;
+    if (typeof input.costDkk === 'number' && Number.isFinite(input.costDkk) && input.costDkk >= 0 && input.costDkk <= 1000) {
+      fields.costDkk = input.costDkk;
+    }
+    return fields;
+  }
   if (input.msg === 'pi.home_briefing_unavailable') {
     return input.stage === 'prepare' ? { stage: input.stage } : {};
   }
@@ -1394,9 +1411,20 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (input.msg === 'voice.delegation_received' &&
         ['attached', 'adopted_stored_turn', 'ignored_newer_owner_turn'].includes(String(input.outcome))) fields.outcome = input.outcome;
     if (input.msg === 'voice.owner_group_persisted' &&
-        ['delegated', 'direct_quiet', 'before_output', 'session_end'].includes(String(input.reason))) {
+        ['delegated', 'direct_quiet', 'before_output', 'session_end', 'typed_input'].includes(String(input.reason))) {
       fields.reason = input.reason;
     }
+  }
+  if (input.msg === 'voice.typed_input') {
+    // Outcome and length only; the typed words never reach this event.
+    if (['accepted', 'invalid', 'not_ready', 'busy', 'unavailable', 'conflict'].includes(String(input.outcome))) {
+      fields.outcome = input.outcome;
+    }
+    const length = input.textLength;
+    if (typeof length === 'number' && Number.isSafeInteger(length) && length >= 0 && length <= 4000) {
+      fields.textLength = length;
+    }
+    if (input.language === 'da' || input.language === 'en') fields.language = input.language;
   }
   if (input.msg === 'voice.activity_published') {
     // The state a client sees, what published it and what was still busy: no content.
@@ -1405,7 +1433,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if ([
       'response_started', 'response_completed', 'pi_started', 'pi_finished', 'delegation_received',
       'delegation_settled', 'commentary_sent', 'commentary_audio_timeout',
-      'input_transcript', 'input_audio', 'output_audio', 'microphone_active', 'microphone_muted',
+      'input_transcript', 'input_audio', 'output_audio', 'microphone_active', 'microphone_muted', 'typed_input',
       'playback_completed', 'session_ended', 'session_failed', 'session_reconnecting',
     ].includes(String(input.reason))) fields.reason = input.reason;
     if (typeof input.sinceLastMs === 'number' && Number.isSafeInteger(input.sinceLastMs) &&

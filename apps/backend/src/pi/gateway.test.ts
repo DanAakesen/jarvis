@@ -1096,6 +1096,22 @@ describe('PI gateway', () => {
     expect(live).toEqual([true, true]);
   });
 
+  it('hands a Voice turn the recent spoken turns, typed ones included, before Dan\'s own words, and never to Chat', async () => {
+    const { gateway, calls } = setup([() => sse(delta('ok'), completed(1, 0, 1)), () => sse(delta('ok'), completed(1, 0, 1))]);
+    const voiceConversationContext = 'Dan: Keep it under two hours and not on Friday.\nJarvis: Understood.';
+    for (const channel of ['voice', 'chat'] as const) {
+      for await (const chunk of gateway.stream({
+        messageId: '42', sessionId: '7', text: 'Go ahead and book it', channel, voiceConversationContext,
+      }, 'Bearer x', new AbortController().signal)) void chunk;
+    }
+    const [voice, chat] = calls.filter(call => call.url.includes('/responses'))
+      .map(call => (call.body!.input as Array<{ content: string }>)[0]!.content);
+    expect(voice).toContain('Dan: Keep it under two hours and not on Friday.');
+    expect(voice!.indexOf('Dan: Keep it under two hours')).toBeLessThan(voice!.lastIndexOf('Go ahead and book it'));
+    expect(voice!.split('\n').at(-1)).toBe('Go ahead and book it');
+    expect(chat).not.toContain('Keep it under two hours');
+  });
+
   it('forgets the conversation after a warm-up stopped mid-stream, so the next turn starts fresh with its turn line first', async () => {
     const started = Promise.withResolvers<void>();
     const { gateway, calls, store, run } = setup([

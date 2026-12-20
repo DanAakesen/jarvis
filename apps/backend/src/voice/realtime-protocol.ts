@@ -893,6 +893,17 @@ export function buildSpokenAnnouncementEvent(text: string, brief?: SpokenGreetin
   };
 }
 
+/** Typed owner text enters the live conversation as a native user message, then asks for one spoken reply. */
+export function buildTypedOwnerTextEvents(text: string): Record<string, unknown>[] {
+  return [
+    {
+      type: 'conversation.item.create',
+      item: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] },
+    },
+    { type: 'response.create', response: { output_modalities: ['audio'] } },
+  ];
+}
+
 /** The same `response.create` as any announcement, but Realtime phrases the opening itself from stored items (no extra call). */
 function buildGreetingBriefInstructions(brief: SpokenGreetingBrief, fallbackText: string): string {
   const language = brief.language === 'da' ? 'Danish' : 'English';

@@ -26,3 +26,27 @@ export function withProviderResponseCreated<T extends WebSocket>(socket: T): T {
   };
   return socket;
 }
+
+/**
+ * The provider answers every response.create the relay sends (tool resume, typed reply, announcement) with response.created,
+ * echoing the request's metadata as the Realtime API does, then response.done. Fixtures that drive their own responses
+ * with bare response.done events must still acknowledge these, or the relay waits for an answer that never comes.
+ */
+export function acknowledgeResponseCreates<T extends WebSocket>(socket: T): T {
+  let answered = 0;
+  socket.on('message', (data) => {
+    let event: { type?: unknown; response?: { metadata?: unknown } };
+    try {
+      event = JSON.parse(String(data)) as typeof event;
+    } catch {
+      return;
+    }
+    if (event.type !== 'response.create') return;
+    answered += 1;
+    const id = `resp_ack_${answered}`;
+    const metadata = event.response?.metadata;
+    socket.send(JSON.stringify({ type: 'response.created', response: { id, ...(metadata ? { metadata } : {}) } }));
+    socket.send(JSON.stringify({ type: 'response.done', response: { id, status: 'completed' } }));
+  });
+  return socket;
+}

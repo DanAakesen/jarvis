@@ -35,7 +35,7 @@ import {
   VOICE_TOOL_NAVIGATE_JARVIS_UI,
 } from '../voice/realtime-protocol.js';
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL } from '../voice/relay.js';
-import { withProviderResponseCreated } from '../voice/provider-response-created.testkit.js';
+import { acknowledgeResponseCreates, withProviderResponseCreated } from '../voice/provider-response-created.testkit.js';
 import {
   UiNavigationBroker,
   sanitizeUntrustedUiHint,
@@ -1214,7 +1214,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       }));
       await new Promise<void>((resolve) => upstreamServer.once('listening', resolve));
       upstreamServer.on('connection', (ws) => {
-        upstreamSocket = withProviderResponseCreated(ws);
+        upstreamSocket = acknowledgeResponseCreates(withProviderResponseCreated(ws));
         ws.on('message', (data) => {
           const parsed = JSON.parse(String(data)) as Record<string, unknown>;
           upstreamMessages.push(parsed);
@@ -1690,7 +1690,7 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       }));
       await new Promise<void>((resolve) => upstreamServer.once('listening', resolve));
       upstreamServer.on('connection', (ws) => {
-        upstreamSocket = withProviderResponseCreated(ws);
+        upstreamSocket = acknowledgeResponseCreates(withProviderResponseCreated(ws));
         ws.on('message', (data) => {
           const parsed = JSON.parse(String(data)) as Record<string, unknown>;
           upstreamMessages.push(parsed);
