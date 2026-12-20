@@ -1,8 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import sql from 'mssql';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { buildApp } from '../app.js';
+import { loadConfig } from '../config.js';
+import type { ConversationAgent } from '../core/chat-agent.js';
+import { createConversationModule } from '../core/conversation.js';
 import { loadDatabaseConfig } from './config.js';
-import { applyMigrations, readMigrations } from './migrations.js';
+import { consumeDraft } from './conversation-drafts.js';
+import { applyMigrations, readDownMigration, readMigrations, revertMigration } from './migrations.js';
 import { WorkspaceHtmlArtifactStore } from './workspace-html-artifact-store.js';
 import { createConversationStore } from './conversation-store.js';
 import { createApprovalNotificationStore } from './approval-notification-store.js';
@@ -789,5 +794,287 @@ describe('voice usage finalization in the conversation store', () => {
       metric: 'minutes',
       quantity: 0.25,
     }]);
+  });
+});
+
+describe('one shared draft sent from Windows and iPhone, on SQL Server', () => {
+  const appConfig = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net', LOG_LEVEL: 'error' });
+  const owner = appConfig.auth.ownerObjectId;
+  const orders = ['Windows first', 'iPhone first'] as const;
+  type Order = (typeof orders)[number];
+  type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown };
+  // Each device has its own backend replica and connections; only the database is shared.
+  const windowsPool = new sql.ConnectionPool({ ...configuration, database });
+  const phonePool = new sql.ConnectionPool({ ...configuration, database });
+  const control = new sql.ConnectionPool({ ...configuration, database });
+  const windows = createConversationStore(windowsPool);
+  const phone = createConversationStore(phonePool);
+  const apps: ReturnType<typeof buildApp>[] = [];
+  const chat = { channel: 'chat', language: 'en' } as const;
+  const refusal = { name: 'ConversationDraftAlreadySentError' };
+
+  beforeAll(async () => { await Promise.all([windowsPool, phonePool, control].map(connection => connection.connect())); });
+  afterAll(async () => {
+    await Promise.all(apps.map(app => app.close()));
+    await Promise.all([windowsPool, phonePool, control].map(connection => connection.close()));
+  });
+
+  const settle = <T>(promise: Promise<T>): Promise<Settled<T>> =>
+    promise.then(value => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }));
+  const fulfilled = <T>(result: Settled<T>): T => {
+    if (!result.ok) throw result.error;
+    return result.value;
+  };
+  const send = (store: typeof windows, sessionId: string, text: string, revision: number, who: string) =>
+    store.addMessage({ sessionId, role: 'dan', text, model: null, draft: { owner: who, revision } });
+  const danMessages = async (text: string) => (await control.request().input('text', sql.NVarChar(sql.MAX), text)
+    .query<{ id: string; sessionId: string }>(`SELECT CONVERT(varchar(20), id) AS id, CONVERT(varchar(20), jarvis_session_id) AS sessionId
+      FROM dbo.messages WHERE role = N'dan' AND text = @text ORDER BY id`)).recordset;
+  const storedDraft = async (who: string) => (await control.request().input('owner', sql.UniqueIdentifier, who)
+    .query<{ text: string; revision: number; sentRevision: number | null; sentMessageId: string | null }>(
+      `SELECT draft_text AS text, revision, sent_revision AS sentRevision, CONVERT(varchar(20), sent_message_id) AS sentMessageId
+      FROM dbo.conversation_drafts WHERE owner_object_id = @owner`)).recordset[0];
+
+  // Holds the owner's draft row so that both requests are inside SQL Server, queued on it in a known order, before either continues.
+  async function race<A, B>(who: string, order: Order, calls: { windows: () => Promise<A>; phone: () => Promise<B> }) {
+    const transaction = new sql.Transaction(control);
+    await transaction.begin();
+    await transaction.request().input('owner', sql.UniqueIdentifier, who)
+      .query('UPDATE dbo.conversation_drafts SET revision = revision WHERE owner_object_id = @owner');
+    const queued = async () => (await control.request()
+      .query<{ n: number }>(`SELECT COUNT(*) AS n FROM sys.dm_exec_requests
+        WHERE database_id = DB_ID() AND wait_type LIKE N'LCK[_]M[_]%' AND blocking_session_id <> 0`)).recordset[0]!.n;
+    let windowsRun!: Promise<Settled<A>>;
+    let phoneRun!: Promise<Settled<B>>;
+    try {
+      const launch = { windows: () => { windowsRun = settle(calls.windows()); }, phone: () => { phoneRun = settle(calls.phone()); } };
+      const names = order === 'Windows first' ? ['windows', 'phone'] as const : ['phone', 'windows'] as const;
+      for (const [index, name] of names.entries()) {
+        launch[name]();
+        for (let attempt = 0; await queued() < index + 1; attempt += 1) {
+          if (attempt > 200) throw new Error('The request never reached the draft row lock');
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+      }
+    } finally { await transaction.commit(); }
+    return { windows: await windowsRun, phone: await phoneRun };
+  }
+
+  it.each(orders)('keeps one message when a Windows steer and an iPhone send of the same revision overlap (%s)', async order => {
+    const who = randomUUID();
+    const text = `Shared draft ${randomUUID()}`;
+    const [onWindows, onPhone] = await Promise.all([windows.createSession(chat), phone.createSession(chat)]);
+    const { draft } = await windows.writeDraft!(who, text, 0);
+    const result = await race(who, order, {
+      windows: () => send(windows, onWindows.id, text, draft.revision, who),
+      phone: () => send(phone, onPhone.id, text, draft.revision, who),
+    });
+    const [accepted, refused] = order === 'Windows first' ? [result.windows, result.phone] : [result.phone, result.windows];
+    const winner = fulfilled(accepted)!;
+    expect(refused).toMatchObject({ ok: false, error: {
+      ...refusal, draftRevision: 1, sentRevision: 1, messageId: winner.id, sessionId: winner.sessionId,
+    } });
+    expect(await danMessages(text)).toEqual([{ id: winner.id, sessionId: winner.sessionId }]);
+    expect(await storedDraft(who)).toEqual({ text: '', revision: 2, sentRevision: 1, sentMessageId: winner.id });
+  });
+
+  it('answers a retry on another replica with the message already accepted, and refuses it as older after a newer send', async () => {
+    const who = randomUUID();
+    const text = `Book the table ${randomUUID()}`;
+    const [first, second] = await Promise.all([windows.createSession(chat), phone.createSession(chat)]);
+    const { draft } = await windows.writeDraft!(who, text, 0);
+    const accepted = (await send(windows, first.id, text, draft.revision, who))!;
+    // The response never reached the client, which sends the same revision again, from the other device and session.
+    await expect(send(phone, second.id, text, draft.revision, who)).rejects.toMatchObject({
+      ...refusal, draftRevision: 1, sentRevision: 1, messageId: accepted.id, sessionId: first.id,
+    });
+    const next = await phone.writeDraft!(who, `${text}, for two`, draft.revision + 1);
+    expect(next.applied).toBe(true);
+    await send(phone, second.id, `${text}, for two`, next.draft.revision, who);
+    const stale = await send(windows, first.id, text, draft.revision, who).catch((error: unknown) => error);
+    expect(stale).toMatchObject({ ...refusal, draftRevision: 1, sentRevision: 3, messageId: undefined });
+    expect(await danMessages(text)).toEqual([{ id: accepted.id, sessionId: first.id }]);
+  });
+
+  it.each(orders)('keeps the newer draft revision and never repeats the older one when different revisions overlap (%s)', async order => {
+    const who = randomUUID();
+    const label = randomUUID();
+    const [older, newer] = [`First thought ${label}`, `Second thought ${label}`];
+    const [onWindows, onPhone] = await Promise.all([windows.createSession(chat), phone.createSession(chat)]);
+    const first = (await windows.writeDraft!(who, older, 0)).draft;
+    const second = (await phone.writeDraft!(who, newer, first.revision)).draft;
+    const result = await race(who, order, {
+      windows: () => send(windows, onWindows.id, older, first.revision, who),
+      phone: () => send(phone, onPhone.id, newer, second.revision, who),
+    });
+    const stored = fulfilled(result.phone)!;
+    expect(await danMessages(newer)).toEqual([{ id: stored.id, sessionId: onPhone.id }]);
+    if (order === 'Windows first') {
+      expect(fulfilled(result.windows)).toBeTruthy();
+      expect(await danMessages(older)).toHaveLength(1);
+    } else {
+      // The older text was already replaced by the newer one that was accepted first.
+      expect(result.windows).toMatchObject({ ok: false, error: { ...refusal, draftRevision: 1, sentRevision: 2, messageId: undefined } });
+      expect(await danMessages(older)).toEqual([]);
+    }
+    expect(await storedDraft(who)).toEqual({ text: '', revision: 3, sentRevision: 2, sentMessageId: stored.id });
+  });
+
+  it.each(orders)('never loses an edit silently when a send of the same revision overlaps it (%s)', async order => {
+    const who = randomUUID();
+    const label = randomUUID();
+    const [text, edit] = [`Sent text ${label}`, `Edit from the other device ${label}`];
+    const session = await windows.createSession(chat);
+    const { draft } = await windows.writeDraft!(who, text, 0);
+    const result = await race(who, order, {
+      windows: () => send(windows, session.id, text, draft.revision, who),
+      phone: () => phone.writeDraft!(who, edit, draft.revision),
+    });
+    const stored = fulfilled(result.windows)!;
+    expect(await danMessages(text)).toHaveLength(1);
+    if (order === 'Windows first') {
+      // The send cleared the draft first: the edit is refused, with the current draft for the device to reload.
+      expect(fulfilled(result.phone)).toEqual({ applied: false, draft: { text: '', revision: 2 } });
+      expect(await storedDraft(who)).toEqual({ text: '', revision: 2, sentRevision: 1, sentMessageId: stored.id });
+    } else {
+      // The edit came first: the send is recorded for its own revision and the newer text stays.
+      expect(fulfilled(result.phone)).toEqual({ applied: true, draft: { text: edit, revision: 2 } });
+      expect(await storedDraft(who)).toEqual({ text: edit, revision: 2, sentRevision: 1, sentMessageId: stored.id });
+    }
+  });
+
+  it('does not guard a send that names no saved draft revision', async () => {
+    const who = randomUUID();
+    const text = `No saved draft ${randomUUID()}`;
+    const session = await windows.createSession(chat);
+    await send(windows, session.id, text, 0, who);
+    await send(phone, session.id, text, 0, who);
+    expect(await danMessages(text)).toHaveLength(2);
+    expect(await storedDraft(who)).toEqual({ text: '', revision: 1, sentRevision: null, sentMessageId: null });
+  });
+
+  describe('through the real Chat routes', () => {
+    const headers = { authorization: 'Bearer a.b.c', 'content-type': 'application/json' };
+    const answering: ConversationAgent = { stream: async function* () { yield 'Answer.'; } };
+    const replica = (connection: sql.ConnectionPool, agent: ConversationAgent = answering) => {
+      const app = buildApp(appConfig, undefined, {
+        modules: [createConversationModule()],
+        auth: async () => ({ objectId: owner, tenantId: appConfig.auth.tenantId, displayName: 'Owner' }),
+        conversationStore: createConversationStore(connection), conversationAgent: agent, piAgent: agent,
+      });
+      apps.push(app);
+      return app;
+    };
+    const post = (app: ReturnType<typeof replica>, sessionId: string, payload: Record<string, unknown>) => app.inject({
+      method: 'POST', url: `/conversation/sessions/${sessionId}/turns`, payload, headers,
+    });
+    const steer = (app: ReturnType<typeof replica>, sessionId: string, payload: Record<string, unknown>, turnId: string) => app.inject({
+      method: 'POST', url: `/conversation/sessions/${sessionId}/steer`, payload, headers: { ...headers, 'x-jarvis-turn-id': turnId },
+    });
+    const saveDraft = async (text: string) => (await windows.writeDraft!(owner, text, (await windows.readDraft!(owner)).revision)).draft;
+
+    it.each(orders)('accepts one of a Windows steer and an iPhone send of one draft that reach different replicas (%s)', async order => {
+      const entered = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<void>();
+      let activations = 0;
+      const holding: ConversationAgent = {
+        stream: async function* () {
+          if (activations++ === 0) { entered.resolve(); await finish.promise; }
+          yield 'Answer.';
+        },
+      };
+      const windowsApp = replica(windowsPool, holding);
+      const phoneApp = replica(phonePool);
+      const session = await windows.createSession(chat);
+      const label = randomUUID();
+      const running = post(windowsApp, session.id, { text: `First request ${label}` });
+      await entered.promise;
+      const [{ id: turnId }] = await danMessages(`First request ${label}`) as [{ id: string }];
+      const text = `Shared draft ${label}`;
+      const draft = await saveDraft(text);
+      const body = { text, draftRevision: draft.revision };
+      // The phone replica has no running turn, so only the database can tell that Windows already steered this revision.
+      const result = await race(owner, order, {
+        windows: () => steer(windowsApp, session.id, body, turnId),
+        phone: () => post(phoneApp, session.id, body),
+      });
+      const [accepted, refused] = order === 'Windows first' ? [result.windows, result.phone] : [result.phone, result.windows];
+      expect(fulfilled(accepted).statusCode).toBe(order === 'Windows first' ? 202 : 200);
+      const [saved] = await danMessages(text) as [{ id: string }];
+      expect(await danMessages(text)).toHaveLength(1);
+      const answer = fulfilled(refused);
+      expect(answer.statusCode).toBe(409);
+      expect(answer.json()).toMatchObject({
+        code: 'draft_already_sent', draftRevision: draft.revision, sentRevision: draft.revision, messageId: saved.id, sessionId: session.id,
+      });
+      expect(answer.json()).not.toHaveProperty('turnId');
+      expect(await storedDraft(owner)).toEqual({ text: '', revision: draft.revision + 1, sentRevision: draft.revision, sentMessageId: saved.id });
+      finish.resolve();
+      expect((await running).statusCode).toBe(200);
+    });
+
+    it('answers a retry after a lost response and a restarted backend with the message already accepted', async () => {
+      const session = await windows.createSession(chat);
+      const text = `Book the table ${randomUUID()}`;
+      const draft = await saveDraft(text);
+      const body = { text, draftRevision: draft.revision };
+      // The first response is read by nobody. A restarted backend remembers no turn, only the database.
+      expect((await post(replica(windowsPool), session.id, body)).statusCode).toBe(200);
+      const retry = await post(replica(phonePool), session.id, body);
+      const [saved] = await danMessages(text) as [{ id: string }];
+      expect(retry.statusCode).toBe(409);
+      expect(retry.json()).toMatchObject({
+        code: 'draft_already_sent', draftRevision: draft.revision, sentRevision: draft.revision, messageId: saved.id, sessionId: session.id,
+      });
+      expect(retry.json()).not.toHaveProperty('turnId');
+      expect(await danMessages(text)).toHaveLength(1);
+    });
+  });
+
+  it('adds the sent-revision guard to existing drafts and rolls back without losing draft text', async () => {
+    const small = `jarvis_ci_${randomUUID().replaceAll('-', '')}`;
+    await administrator.request().batch(`CREATE DATABASE [${small}];`);
+    const connection = new sql.ConnectionPool({ ...configuration, database: small });
+    try {
+      await connection.connect();
+      const wanted = ['0112_conversation_drafts.sql', '0152_conversation_draft_sent.sql'];
+      const migrations = (await readMigrations()).filter(migration => wanted.includes(migration.name));
+      expect(migrations.map(migration => migration.name)).toEqual(wanted);
+      await applyMigrations(connection, migrations.slice(0, 1));
+      const [typing, sendable] = [randomUUID(), randomUUID()];
+      for (const [who, revision, text] of [[typing, 2, 'typed before the upgrade'], [sendable, 4, 'sent after the upgrade']] as const) {
+        await connection.request().input('owner', sql.UniqueIdentifier, who).input('revision', sql.Int, revision).input('text', sql.NVarChar(sql.MAX), text)
+          .query('INSERT dbo.conversation_drafts (owner_object_id, revision, draft_text) VALUES (@owner, @revision, @text)');
+      }
+      const row = async (who: string) => (await connection.request().input('owner', sql.UniqueIdentifier, who)
+        .query<{ text: string; revision: number; sentRevision: number | null; sentMessageId: string | null }>(
+          `SELECT draft_text AS text, revision, sent_revision AS sentRevision, CONVERT(varchar(20), sent_message_id) AS sentMessageId
+          FROM dbo.conversation_drafts WHERE owner_object_id = @owner`)).recordset[0];
+      const guardColumns = async () => (await connection.request().query<{ name: string }>(
+        `SELECT name FROM sys.columns WHERE object_id = OBJECT_ID(N'dbo.conversation_drafts')
+          AND name IN (N'sent_revision', N'sent_message_id') ORDER BY name`)).recordset.map(column => column.name);
+
+      expect(await applyMigrations(connection, migrations)).toEqual([wanted[1]]);
+      expect(await guardColumns()).toEqual(['sent_message_id', 'sent_revision']);
+      // Existing drafts keep their text and revision and refuse nothing.
+      expect(await row(typing)).toEqual({ text: 'typed before the upgrade', revision: 2, sentRevision: null, sentMessageId: null });
+      const transaction = new sql.Transaction(connection);
+      await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+      await consumeDraft(transaction, { owner: sendable, revision: 4 }, '41');
+      await transaction.commit();
+      expect(await row(sendable)).toEqual({ text: '', revision: 5, sentRevision: 4, sentMessageId: '41' });
+
+      const down = await readDownMigration(wanted[1]!);
+      expect(await revertMigration(connection, migrations, down)).toBe(wanted[1]);
+      expect(await guardColumns()).toEqual([]);
+      const kept = await connection.request().input('owner', sql.UniqueIdentifier, typing)
+        .query('SELECT draft_text AS text, revision FROM dbo.conversation_drafts WHERE owner_object_id = @owner');
+      expect(kept.recordset).toEqual([{ text: 'typed before the upgrade', revision: 2 }]);
+      expect(await applyMigrations(connection, migrations)).toEqual([wanted[1]]);
+      expect(await row(typing)).toEqual({ text: 'typed before the upgrade', revision: 2, sentRevision: null, sentMessageId: null });
+    } finally {
+      await connection.close();
+      await administrator.request().batch(`ALTER DATABASE [${small}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${small}];`);
+    }
   });
 });
