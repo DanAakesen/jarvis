@@ -642,6 +642,93 @@ final class ChatNativeResultTests: XCTestCase {
         ))
     }
 
+    private func scheduleEntry(
+        blockId: String, viewId: String? = nil, complete: Bool = true, timeZone: String = "Europe/Copenhagen",
+        events: String? = nil, extra: String = ""
+    ) -> String {
+        let defaultEvents = """
+        [
+          { "eventId": "evt-1", "calendarId": "cal-a", "readOnly": false, "title": "Standup",
+            "allDay": false, "start": "2026-04-14T08:00:00.000Z", "end": "2026-04-14T08:30:00.000Z",
+            "location": "Room 4" },
+          { "eventId": "evt-2", "calendarId": "cal-a", "readOnly": true, "title": "Holiday",
+            "allDay": true, "start": "2026-04-14", "end": "2026-04-15" }
+        ]
+        """
+        return """
+        {
+          "version": 1, "blockId": "\(blockId)", "kind": "calendar-schedule",
+          \(viewId.map { "\"viewId\": \"\($0)\"," } ?? "")
+          "timeZone": "\(timeZone)",
+          "range": { "start": "2026-04-13T22:00:00.000Z", "end": "2026-04-14T22:00:00.000Z" },
+          "complete": \(complete), \(extra)
+          "events": \(events ?? defaultEvents)
+        }
+        """
+    }
+
+    private func scheduleMessage(_ entry: String, blockType: String = "view") -> String {
+        """
+        {
+          "id": "m3", "sessionId": "s1", "role": "jarvis", "text": "", "at": "2026-04-14T10:00:00Z",
+          "blocks": [\(listViewBlockJSON(id: blockA, type: blockType, title: "Today"))],
+          "nativeResults": [\(entry)]
+        }
+        """
+    }
+
+    func testCalendarScheduleLinkDecodesOnAVisualOnlyReplyAndRoundTrips() throws {
+        let message = try JSONDecoder().decode(
+            ChatMessage.self,
+            from: Data(scheduleMessage(scheduleEntry(blockId: blockA, viewId: "google-turn1", complete: false), blockType: "voice-window").utf8)
+        )
+        XCTAssertEqual(message.text, "")
+        let result = try XCTUnwrap(message.nativeResults.first)
+        guard case .calendarSchedule(let link) = result.payload else { return XCTFail("Expected a calendar schedule") }
+        XCTAssertEqual(link.viewId, "google-turn1")
+        XCTAssertFalse(link.complete)
+        XCTAssertEqual(link.timeZone, "Europe/Copenhagen")
+        XCTAssertEqual(link.events.map(\.title), ["Standup", "Holiday"])
+        XCTAssertEqual(link.events.map(\.location), ["Room 4", nil])
+        XCTAssertEqual(link.calendarLink.events.map(\.eventId), ["evt-1", "evt-2"])
+        XCTAssertEqual(link.calendarLink.events.map(\.readOnly), [false, true])
+
+        let encoded = try JSONEncoder().encode(result)
+        XCTAssertEqual(try JSONDecoder().decode(ChatNativeResult.self, from: encoded), result)
+        let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(Set(object.keys), ["version", "blockId", "kind", "viewId", "timeZone", "range", "complete", "events"])
+    }
+
+    func testCalendarScheduleLinkOmitsViewIdForInlineChatAndRejectsInvalidSchedules() throws {
+        let inline = try JSONDecoder().decode(
+            ChatMessage.self, from: Data(scheduleMessage(scheduleEntry(blockId: blockA)).utf8)
+        )
+        guard case .calendarSchedule(let link) = try XCTUnwrap(inline.nativeResults.first).payload else {
+            return XCTFail("Expected a calendar schedule")
+        }
+        XCTAssertNil(link.viewId)
+
+        let timed = """
+        { "eventId": "e", "calendarId": "c", "readOnly": false, "title": "Call", "allDay": false,
+          "start": "2026-04-14T08:00:00.000Z", "end": "2026-04-14T08:30:00.000Z" }
+        """
+        let invalid: [String] = [
+            scheduleEntry(blockId: blockA, timeZone: "Not/AZone"),
+            scheduleEntry(blockId: blockA, viewId: "1-bad"),
+            scheduleEntry(blockId: blockA, extra: "\"unexpected\": 1,"),
+            scheduleEntry(blockId: blockA, events: "[]"),
+            scheduleEntry(blockId: blockA, events: "[\(timed), \(timed)]"),
+            scheduleEntry(blockId: blockA, events: "[\(timed.replacingOccurrences(of: "08:30:00.000Z", with: "07:30:00.000Z"))]"),
+            scheduleEntry(blockId: blockA, events: "[\(timed.replacingOccurrences(of: "08:00:00.000Z", with: "08:00:00Z"))]"),
+            scheduleEntry(blockId: blockA, events: "[\(timed.replacingOccurrences(of: "\"Call\"", with: "\" Call\""))]"),
+            scheduleEntry(blockId: blockA, events: "[\(timed.replacingOccurrences(of: "\"allDay\": false", with: "\"allDay\": true"))]"),
+        ]
+        for entry in invalid {
+            let message = try JSONDecoder().decode(ChatMessage.self, from: Data(scheduleMessage(entry).utf8))
+            XCTAssertTrue(message.nativeResults.isEmpty, entry)
+        }
+    }
+
     func testNonRichBlocksCannotReceiveNativeResults() throws {
         let json = """
         {

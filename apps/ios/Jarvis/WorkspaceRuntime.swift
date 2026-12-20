@@ -52,6 +52,7 @@ final class WorkspaceRuntime: ObservableObject {
     private let client: JarvisClient?
     private var workspaceClient: JarvisWorkspaceClient?
     private var knownViews: [String: GeneratedView] = [:]
+    private var viewCommands = WorkspaceViewCommandLedger()
     private var lastPresentedViewId: String?
     private var activeSessionID: String?
     private var trustedBlobHost: String?
@@ -561,6 +562,8 @@ final class WorkspaceRuntime: ObservableObject {
         sessionGeneration += 1
         workspaceClient = client.map { JarvisWorkspaceClient(client: $0) }
         knownViews.removeAll()
+        viewCommands.reset()
+        HTMLAppSessionStore.shared.reset()
         lastPresentedViewId = nil
         activeSessionID = nil
         trustedBlobHost = nil
@@ -610,6 +613,7 @@ final class WorkspaceRuntime: ObservableObject {
         guard presentedView != nil || voiceVisuals?.entries.isEmpty == false else { return }
         presentedView = nil
         voiceVisuals?.dismissAll()
+        viewCommands.forgetViews()
         guard let sessionId = activeSessionID else { return }
         let origin = currentConnectionOrigin(sessionId: sessionId)
         enqueueSnapshotPublish(
@@ -664,6 +668,7 @@ final class WorkspaceRuntime: ObservableObject {
         presentedView = voiceVisuals?.selected
         if action == .close, let priorID {
             knownViews.removeValue(forKey: priorID)
+            viewCommands.forget(viewId: priorID)
             if lastPresentedViewId == priorID { lastPresentedViewId = presentedView?.viewId }
         }
         return true
@@ -682,7 +687,11 @@ final class WorkspaceRuntime: ObservableObject {
         guard let workspaceClient else {
             throw JarvisWorkspaceClientError.invalidResponse
         }
-        return try await workspaceClient.htmlArtifact(id: id, version: version)
+        let generation = sessionGeneration
+        let artifact = try await workspaceClient.htmlArtifact(id: id, version: version)
+        // A page fetched for an account or session that has since ended is never shown to the next one.
+        guard generation == sessionGeneration else { throw CancellationError() }
+        return artifact
     }
 
     func imageArtifactURL(id: String) async throws -> URL {
@@ -1004,6 +1013,12 @@ final class WorkspaceRuntime: ObservableObject {
                     return .refused(reason: JarvisWorkspaceLocalization.string(.destinationUnavailable, language: language))
                 }
             case .present(let viewId, let view):
+                // A redelivered command, or an update older than one already applied, leaves the view as it is. A create
+                // is an explicit open and always applies.
+                guard viewCommands.admit(
+                    commandId: command.commandId, viewId: viewId, updatedAt: view.workspaceSource?.updatedAt,
+                    isUpdate: command.operation == "update"
+                ) == .apply else { return .applied }
                 knownViews[viewId] = view
                 present(viewId: viewId, view: view)
             case .focus(let viewId):
@@ -1014,6 +1029,7 @@ final class WorkspaceRuntime: ObservableObject {
             case .dismissAll(let forget):
                 presentedView = nil
                 voiceVisuals?.dismissAll()
+                viewCommands.forgetViews()
                 if forget {
                     knownViews.removeAll()
                     lastPresentedViewId = nil
@@ -1045,6 +1061,7 @@ final class WorkspaceRuntime: ObservableObject {
     }
 
     private func dismiss(viewId: String) {
+        viewCommands.forget(viewId: viewId)
         voiceVisuals?.dismiss(viewId)
         if presentedView?.viewId == viewId {
             presentedView = voiceVisuals?.selected

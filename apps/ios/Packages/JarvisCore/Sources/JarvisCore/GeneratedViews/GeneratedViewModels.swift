@@ -590,6 +590,8 @@ public struct HtmlArtifact: Codable, Equatable, Sendable {
     public let sources: [HtmlArtifactSource]
     public let createdAt: String
     public let pinned: Bool
+    /// The version the server answered with, when it says so. Never guessed from the request.
+    public let version: Int?
 
     public init(from decoder: Decoder) throws {
         let raw = try JSONValue(from: decoder)
@@ -604,6 +606,7 @@ public struct HtmlArtifact: Codable, Equatable, Sendable {
             sources = decoded.sources
             createdAt = decoded.createdAt
             pinned = decoded.pinned
+            version = decoded.version
         } catch {
             throw GeneratedViewValidationError.invalid(path: "artifact", reason: "does not match the HTML artifact model")
         }
@@ -618,6 +621,7 @@ private struct ValidatedHtmlArtifact: Decodable {
     let sources: [HtmlArtifactSource]
     let createdAt: String
     let pinned: Bool
+    let version: Int?
 }
 
 private enum GeneratedViewValidator {
@@ -735,9 +739,15 @@ private enum GeneratedViewValidator {
         try checkKeys(
             artifact,
             path: "artifact",
-            allowed: ["id", "kind", "title", "html", "sources", "createdAt", "pinned"],
+            allowed: ["id", "kind", "title", "html", "sources", "createdAt", "pinned", "version"],
             required: ["id", "kind", "title", "html", "sources", "createdAt", "pinned"]
         )
+        if let version = artifact["version"] {
+            guard case .number(let number) = version, number >= 1, number <= 2_147_483_647,
+                  number.rounded() == number else {
+                throw invalid("artifact.version", "must be a positive integer")
+            }
+        }
         let id = try string(artifact["id"], path: "artifact.id", min: 1, max: 36)
         guard matches(uuidPattern, id) else { throw invalid("artifact.id", "must be a UUID") }
         guard try string(artifact["kind"], path: "artifact.kind", min: 1, max: 10) == "html" else {

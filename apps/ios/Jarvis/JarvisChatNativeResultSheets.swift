@@ -15,6 +15,8 @@ struct JarvisChatNativeResultSheet: View {
             JarvisChatTaskResultSheet(link: link, client: client, language: language, onClose: onClose)
         case .calendar(let link):
             JarvisChatCalendarResultSheet(link: link, client: client, language: language, onClose: onClose)
+        case .calendarSchedule(let link):
+            JarvisChatCalendarResultSheet(link: link.calendarLink, client: client, language: language, onClose: onClose)
         case .training(let link):
             JarvisChatTrainingResultSheet(link: link, client: client, language: language, onClose: onClose)
         case .cost(let link):

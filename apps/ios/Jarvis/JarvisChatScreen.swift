@@ -1275,7 +1275,8 @@ struct JarvisChatTranscriptRow: View {
         let images = row.message.attachments.filter { $0.contentType.hasPrefix("image/") }
         let files = row.message.attachments.filter { !$0.contentType.hasPrefix("image/") }
         let hasText = !row.message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let singleResult = row.message.blocks.count == 1 && row.message.role != .dan
+        let blocks = row.message.blocks.withoutRepeatedHTMLApps
+        let singleResult = blocks.count == 1 && row.message.role != .dan
         let textBesideMenu = singleResult && row.replyTools.isEmpty && hasText
         // A reply with its own Tool activity row carries its time at the end of that row (#2436).
         let timeInTools = !singleResult && !row.replyTools.isEmpty && row.message.role == .jarvis
@@ -1286,9 +1287,9 @@ struct JarvisChatTranscriptRow: View {
             if !singleResult && !row.replyTools.isEmpty {
                 completedTools(row.replyTools, messageID: row.id, time: timeInTools ? row.message.at : nil)
             }
-            if !row.message.blocks.isEmpty {
+            if !blocks.isEmpty {
                 JarvisThemeVStack(alignment: .leading, spacing: .small) {
-                    ForEach(row.message.blocks) { block in
+                    ForEach(blocks) { block in
                         let nativeResult = canOpenNativeResults ? row.message.nativeResult(for: block) : nil
                         JarvisChatBlockView(
                             block: block,

@@ -10,10 +10,13 @@ public struct ChatNativeResult: Equatable, Hashable, Sendable, Identifiable {
     public static let maximumTrainingDays = 366
     public static let maximumEventIdLength = 1024
     public static let maximumCalendarIdLength = 512
+    public static let maximumScheduleTextLength = 200
+    public static let maximumTimeZoneLength = 64
 
     public enum Kind: String, Codable, Equatable, Hashable, Sendable {
         case task
         case calendar
+        case calendarSchedule = "calendar-schedule"
         case training
         case cost
     }
@@ -96,6 +99,65 @@ public struct ChatNativeResult: Equatable, Hashable, Sendable, Identifiable {
         }
     }
 
+    /// A read-only "show me my schedule" answer. The block already shows the events; this link keeps the exact event
+    /// identities so the same native calendar sheet can open them, and carries the window the server described.
+    public struct CalendarScheduleLink: Equatable, Hashable, Sendable {
+        public struct Event: Equatable, Hashable, Sendable {
+            public let link: CalendarEventLink
+            public let title: String
+            public let allDay: Bool
+            public let start: String
+            public let end: String
+            public let location: String?
+
+            public init?(link: CalendarEventLink, title: String, allDay: Bool, start: String, end: String, location: String?) {
+                guard ChatNativeResult.isBoundedText(title, maxLength: ChatNativeResult.maximumScheduleTextLength),
+                      location.map({ ChatNativeResult.isBoundedText($0, maxLength: ChatNativeResult.maximumScheduleTextLength) }) ?? true
+                else { return nil }
+                if allDay {
+                    guard let first = ChatNativeResult.utcDateMilliseconds(start),
+                          let last = ChatNativeResult.utcDateMilliseconds(end), last > first else { return nil }
+                } else {
+                    guard let first = ChatNativeResult.utcInstantMilliseconds(start),
+                          let last = ChatNativeResult.utcInstantMilliseconds(end), last >= first else { return nil }
+                }
+                self.link = link
+                self.title = title
+                self.allDay = allDay
+                self.start = start
+                self.end = end
+                self.location = location
+            }
+        }
+
+        public let viewId: String?
+        public let timeZone: String
+        public let rangeStart: String
+        public let rangeEnd: String
+        /// False when the schedule may be missing events; the block's own source note says why.
+        public let complete: Bool
+        public let events: [Event]
+        /// The identities the existing calendar sheet verifies against fresh calendar data.
+        public let calendarLink: CalendarLink
+
+        public init?(viewId: String?, timeZone: String, rangeStart: String, rangeEnd: String, complete: Bool, events: [Event]) {
+            guard !events.isEmpty, events.count <= ChatNativeResult.maximumCalendarEvents,
+                  timeZone.count >= 1, timeZone.count <= ChatNativeResult.maximumTimeZoneLength,
+                  TimeZone(identifier: timeZone) != nil,
+                  let first = ChatNativeResult.utcInstantMilliseconds(rangeStart),
+                  let last = ChatNativeResult.utcInstantMilliseconds(rangeEnd), last > first,
+                  viewId.map(ChatNativeResult.isWorkspaceViewId) ?? true,
+                  let calendarLink = CalendarLink(events: events.map(\.link)) else { return nil }
+            self.viewId = viewId
+            self.timeZone = timeZone
+            self.rangeStart = rangeStart
+            self.rangeEnd = rangeEnd
+            self.complete = complete
+            self.events = events
+            self.calendarLink = calendarLink
+        }
+    }
+
     public struct TrainingLink: Equatable, Hashable, Sendable {
         public let startDate: String
         public let endDate: String
@@ -151,8 +213,18 @@ public struct ChatNativeResult: Equatable, Hashable, Sendable, Identifiable {
     public enum Payload: Equatable, Hashable, Sendable {
         case task(TaskLink)
         case calendar(CalendarLink)
+        case calendarSchedule(CalendarScheduleLink)
         case training(TrainingLink)
         case cost(CostLink)
+
+        /// The event identities for either calendar kind, so both open the same native calendar sheet.
+        public var calendarLink: CalendarLink? {
+            switch self {
+            case .calendar(let link): link
+            case .calendarSchedule(let link): link.calendarLink
+            case .task, .training, .cost: nil
+            }
+        }
     }
 
     public let version: Int
@@ -165,6 +237,7 @@ public struct ChatNativeResult: Equatable, Hashable, Sendable, Identifiable {
         switch payload {
         case .task: .task
         case .calendar: .calendar
+        case .calendarSchedule: .calendarSchedule
         case .training: .training
         case .cost: .cost
         }
@@ -220,6 +293,44 @@ public struct ChatNativeResult: Equatable, Hashable, Sendable, Identifiable {
         return !value.unicodeScalars.contains { $0.value < 0x20 || ($0.value >= 0x7F && $0.value <= 0x9F) }
     }
 
+    /// Matches the server's bounded display text: non-empty, trimmed, at most `maxLength` UTF-16 units, no control characters.
+    static func isBoundedText(_ value: String, maxLength: Int) -> Bool {
+        !value.isEmpty && value.utf16.count <= maxLength
+            && value.trimmingCharacters(in: .whitespacesAndNewlines) == value
+            && !value.unicodeScalars.contains { $0.properties.generalCategory == .control }
+    }
+
+    /// Matches the server's workspace view id pattern `^[A-Za-z][A-Za-z0-9_-]{0,63}$`.
+    static func isWorkspaceViewId(_ value: String) -> Bool {
+        let scalars = Array(value.unicodeScalars)
+        guard (1...64).contains(scalars.count) else { return false }
+        func isLetter(_ scalar: Unicode.Scalar) -> Bool {
+            (scalar.value >= 65 && scalar.value <= 90) || (scalar.value >= 97 && scalar.value <= 122)
+        }
+        guard isLetter(scalars[0]) else { return false }
+        return scalars.dropFirst().allSatisfy {
+            isLetter($0) || ($0.value >= 48 && $0.value <= 57) || $0.value == 45 || $0.value == 95
+        }
+    }
+
+    /// A UTC instant exactly as the server writes it (`YYYY-MM-DDTHH:mm:ss.SSSZ`), as epoch milliseconds.
+    static func utcInstantMilliseconds(_ value: String) -> Double? {
+        guard value.utf8.count == 24, value.hasSuffix("Z") else { return nil }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let date = formatter.date(from: value), formatter.string(from: date) == value else { return nil }
+        return date.timeIntervalSince1970 * 1000
+    }
+
+    /// A real calendar date written `YYYY-MM-DD`, as epoch milliseconds at UTC midnight.
+    static func utcDateMilliseconds(_ value: String) -> Double? {
+        guard value.utf8.count == 10 else { return nil }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withFullDate]
+        guard let date = formatter.date(from: value), formatter.string(from: date) == value else { return nil }
+        return date.timeIntervalSince1970 * 1000
+    }
+
     /// Only confirmed same-message `view`, `chart`, or archived `voice-window` blocks with exact lowercase UUID v4 IDs
     /// are eligible. `view`/`voice-window` blocks carrying `artifactVersion`, sandboxed HTML apps, image views/artifacts,
     /// and unsupported blocks are excluded from native actions.
@@ -259,6 +370,82 @@ extension ChatNativeResult: Codable {
         case events
         case startDate, endDate
         case source, period
+        case viewId, timeZone, range, complete
+    }
+
+    private struct RawScheduleEvent: Codable {
+        let eventId: String
+        let calendarId: String
+        let readOnly: Bool
+        let title: String
+        let allDay: Bool
+        let start: String
+        let end: String
+        let location: String?
+
+        private enum EventKeys: String, CodingKey {
+            case eventId, calendarId, readOnly, title, allDay, start, end, location
+        }
+
+        private static let requiredKeys: Set<String> = ["eventId", "calendarId", "readOnly", "title", "allDay", "start", "end"]
+
+        init(_ event: CalendarScheduleLink.Event) {
+            eventId = event.link.eventId
+            calendarId = event.link.calendarId
+            readOnly = event.link.readOnly
+            title = event.title
+            allDay = event.allDay
+            start = event.start
+            end = event.end
+            location = event.location
+        }
+
+        init(from decoder: Decoder) throws {
+            let allKeys = Set(try decoder.container(keyedBy: DynamicKey.self).allKeys.map(\.stringValue))
+            guard allKeys.isSuperset(of: Self.requiredKeys), allKeys.isSubset(of: Self.requiredKeys.union(["location"])) else {
+                throw DecodingError.dataCorrupted(
+                    DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Unexpected schedule event keys")
+                )
+            }
+            let container = try decoder.container(keyedBy: EventKeys.self)
+            eventId = try container.decode(String.self, forKey: .eventId)
+            calendarId = try container.decode(String.self, forKey: .calendarId)
+            readOnly = try container.decode(Bool.self, forKey: .readOnly)
+            title = try container.decode(String.self, forKey: .title)
+            allDay = try container.decode(Bool.self, forKey: .allDay)
+            start = try container.decode(String.self, forKey: .start)
+            end = try container.decode(String.self, forKey: .end)
+            location = try container.decodeIfPresent(String.self, forKey: .location)
+        }
+
+        func validated() -> CalendarScheduleLink.Event? {
+            guard let link = CalendarEventLink(eventId: eventId, calendarId: calendarId, readOnly: readOnly) else { return nil }
+            return CalendarScheduleLink.Event(link: link, title: title, allDay: allDay, start: start, end: end, location: location)
+        }
+    }
+
+    private struct RawScheduleRange: Codable {
+        let start: String
+        let end: String
+
+        private enum RangeKeys: String, CodingKey { case start, end }
+
+        init(start: String, end: String) {
+            self.start = start
+            self.end = end
+        }
+
+        init(from decoder: Decoder) throws {
+            let allKeys = Set(try decoder.container(keyedBy: DynamicKey.self).allKeys.map(\.stringValue))
+            guard allKeys == ["start", "end"] else {
+                throw DecodingError.dataCorrupted(
+                    DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Unexpected schedule range keys")
+                )
+            }
+            let container = try decoder.container(keyedBy: RangeKeys.self)
+            start = try container.decode(String.self, forKey: .start)
+            end = try container.decode(String.self, forKey: .end)
+        }
     }
 
     private struct RawCalendarEvent: Codable {
@@ -294,6 +481,7 @@ extension ChatNativeResult: Codable {
 
     private static let taskKeys: Set<String> = ["version", "blockId", "kind", "taskId", "taskVersion", "done"]
     private static let calendarKeys: Set<String> = ["version", "blockId", "kind", "events"]
+    private static let scheduleRequiredKeys: Set<String> = ["version", "blockId", "kind", "timeZone", "range", "complete", "events"]
     private static let trainingKeys: Set<String> = ["version", "blockId", "kind", "startDate", "endDate"]
     private static let costKeys: Set<String> = ["version", "blockId", "kind", "source", "period"]
 
@@ -312,13 +500,15 @@ extension ChatNativeResult: Codable {
         guard let kind = Kind(rawValue: rawKind) else {
             throw DecodingError.dataCorruptedError(forKey: .kind, in: container, debugDescription: "Unsupported nativeResult kind")
         }
-        let expectedKeys: Set<String> = switch kind {
-        case .task: Self.taskKeys
-        case .calendar: Self.calendarKeys
-        case .training: Self.trainingKeys
-        case .cost: Self.costKeys
+        let keysMatch: Bool = switch kind {
+        case .task: allKeys == Self.taskKeys
+        case .calendar: allKeys == Self.calendarKeys
+        case .calendarSchedule:
+            allKeys.isSuperset(of: Self.scheduleRequiredKeys) && allKeys.isSubset(of: Self.scheduleRequiredKeys.union(["viewId"]))
+        case .training: allKeys == Self.trainingKeys
+        case .cost: allKeys == Self.costKeys
         }
-        guard allKeys == expectedKeys else {
+        guard keysMatch else {
             throw DecodingError.dataCorruptedError(forKey: .kind, in: container, debugDescription: "Unexpected nativeResult keys")
         }
         let payload: Payload
@@ -348,6 +538,21 @@ extension ChatNativeResult: Codable {
                 throw DecodingError.dataCorruptedError(forKey: .events, in: container, debugDescription: "Duplicate or empty calendar links")
             }
             payload = .calendar(link)
+        case .calendarSchedule:
+            let rawEvents = try container.decode([RawScheduleEvent].self, forKey: .events)
+            let range = try container.decode(RawScheduleRange.self, forKey: .range)
+            let viewId = try container.decodeIfPresent(String.self, forKey: .viewId)
+            let timeZone = try container.decode(String.self, forKey: .timeZone)
+            let complete = try container.decode(Bool.self, forKey: .complete)
+            let events = rawEvents.compactMap { $0.validated() }
+            guard events.count == rawEvents.count,
+                  let link = CalendarScheduleLink(
+                    viewId: viewId, timeZone: timeZone, rangeStart: range.start, rangeEnd: range.end,
+                    complete: complete, events: events
+                  ) else {
+                throw DecodingError.dataCorruptedError(forKey: .events, in: container, debugDescription: "Invalid calendar schedule")
+            }
+            payload = .calendarSchedule(link)
         case .training:
             let startDate = try container.decode(String.self, forKey: .startDate)
             let endDate = try container.decode(String.self, forKey: .endDate)
@@ -382,6 +587,12 @@ extension ChatNativeResult: Codable {
         case .calendar(let link):
             let raw = link.events.map { RawCalendarEvent(eventId: $0.eventId, calendarId: $0.calendarId, readOnly: $0.readOnly) }
             try container.encode(raw, forKey: .events)
+        case .calendarSchedule(let link):
+            try container.encodeIfPresent(link.viewId, forKey: .viewId)
+            try container.encode(link.timeZone, forKey: .timeZone)
+            try container.encode(RawScheduleRange(start: link.rangeStart, end: link.rangeEnd), forKey: .range)
+            try container.encode(link.complete, forKey: .complete)
+            try container.encode(link.events.map { RawScheduleEvent($0) }, forKey: .events)
         case .training(let link):
             try container.encode(link.startDate, forKey: .startDate)
             try container.encode(link.endDate, forKey: .endDate)
