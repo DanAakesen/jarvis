@@ -1261,6 +1261,37 @@ describe('PI gateway', () => {
     expect(registry.size).toBe(0);
   });
 
+  it('leaves a slow turn alone when an independent waiter gives up, and drops its late result after a targeted stop', async () => {
+    let slow!: ReadableStreamDefaultController<Uint8Array>;
+    const { gateway, calls, run } = setup([
+      () => new Response(new ReadableStream({
+        start(controller) {
+          slow = controller;
+          controller.enqueue(new TextEncoder().encode(frame({ type: 'response.created', response: { id: 'resp_slow' } }) + delta('slow start')));
+        },
+      }), { headers: { 'content-type': 'text/event-stream' } }),
+      () => sse(delta('urgent'), completed(1, 0, 1)),
+    ]);
+    const stopSlow = new AbortController();
+    const slowTurn = gateway.stream({ messageId: '42', sessionId: '7', text: 'slow lookup', channel: 'voice' }, '', stopSlow.signal)[Symbol.asyncIterator]();
+    expect((await slowTurn.next()).value).toBe('slow start');
+    const gaveUp = new AbortController();
+    const independent = run('another question', gaveUp.signal);
+    const urgent = run('urgent');
+    gaveUp.abort();
+    await expect(independent).rejects.toMatchObject({ name: 'AbortError' });
+    expect(calls.filter(call => call.url.includes('/cancel'))).toEqual([]);
+
+    const stopped = expect(slowTurn.next()).rejects.toMatchObject({ name: 'AbortError' });
+    stopSlow.abort();
+    slow.enqueue(new TextEncoder().encode(delta('late slow answer')));
+    await stopped;
+    await expect(urgent).resolves.toEqual(['urgent']);
+    expect(calls.filter(call => call.url.includes('/responses')).map(call => new URL(call.url).pathname.split('/openai')[1])).toEqual([
+      '/responses', '/responses/resp_slow/cancel', '/responses',
+    ]);
+  });
+
   it.each([
     [false, failureCopy.took_too_long_clean.voice],
     [true, failureCopy.took_too_long.voice],

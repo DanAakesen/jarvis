@@ -532,6 +532,72 @@ describe('PI is the default engine on the chat turn', () => {
       expect(draft()).toEqual({ text: '', revision: 2, sentRevision: 1, sentMessageId: '3' });
     });
 
+    it('acknowledges a stop at once, keeps the session unavailable until the stopped work settles, and never stores its late answer', async () => {
+      const entered = Promise.withResolvers<void>();
+      const lateWork = Promise.withResolvers<void>();
+      const activated: string[] = [];
+      // A lookup that ignores the abort and only ends when its own answer arrives.
+      const agent: ConversationAgent = {
+        stream: async function* (input) {
+          activated.push(input.text);
+          if (input.text === 'Slow lookup') {
+            entered.resolve();
+            await lateWork.promise;
+            yield 'Late answer to the lookup';
+            return;
+          }
+          yield `Answer to ${input.text}`;
+        },
+      };
+      const { app, turn, messages, saveDraft, draft } = setup({ piAgent: agent, drafts: true });
+      const turnsActive = async () => (await app.inject({ method: 'GET', url: '/conversation/turns/active', headers })).json().turns;
+      const cancel = (session: string, turnId: string) => app.inject({
+        method: 'POST', url: `/conversation/sessions/${session}/turns/${turnId}/cancel`, headers, payload: {},
+      });
+      const slow = turn({ text: 'Slow lookup' });
+      await entered.promise;
+
+      // An independent question from the other device does not wait for the lookup and does not replace it.
+      const other = await post(app, { text: 'Independent question' }, '8');
+      expect([other.statusCode, other.body]).toEqual([200, expect.stringContaining('Answer to Independent question')]);
+      expect(await turnsActive()).toEqual([{ sessionId: '7', messageId: '1', language: 'en' }]);
+
+      // A stop names exactly one turn: another session's turn id, or an unknown one, stops nothing.
+      expect([(await cancel('8', '1')).statusCode, (await cancel('7', '999')).statusCode]).toEqual([404, 404]);
+      expect(await turnsActive()).toEqual([{ sessionId: '7', messageId: '1', language: 'en' }]);
+
+      expect((await cancel('7', '1')).json()).toEqual({ cancelled: true });
+      // Acknowledged is not reusable: the lookup is still unwinding, so the turn is named as stopping everywhere.
+      expect(await turnsActive()).toEqual([{ sessionId: '7', messageId: '1', language: 'en', stopping: true }]);
+      const draftRevision = saveDraft('Next request');
+      const refusedTurn = await post(app, { text: 'Next request', draftRevision });
+      expect([refusedTurn.statusCode, refusedTurn.json()]).toEqual([409, {
+        error: failureCopy.still_answering.chat, code: 'chat_turn_active', sessionId: '7', turnId: '1', stopping: true, draftRevision,
+      }]);
+      const refusedSteer = await steer(app, { text: 'Next request', draftRevision });
+      expect([refusedSteer.statusCode, refusedSteer.json()]).toEqual([409, {
+        error: 'No active chat turn to steer', code: 'turn_stopping', sessionId: '7', turnId: '1', draftRevision,
+      }]);
+      // Neither refusal stored the text or claimed the draft, so Dan's draft is still his.
+      expect(sent(messages)).toEqual(['Slow lookup', 'Independent question']);
+      expect(draft()).toMatchObject({ text: 'Next request', sentRevision: null });
+
+      // The late answer arrives: it is not stored, and only now is the session free.
+      lateWork.resolve();
+      const stopped = (await slow).events;
+      expect(stopped.at(-1)).toEqual({ name: 'error', data: { code: 'stopped', error: failureCopy.stopped.chat } });
+      expect(JSON.stringify(stopped)).not.toContain('Late answer');
+      expect(messages.map(message => message.text)).toEqual(['Slow lookup', 'Independent question', 'Answer to Independent question']);
+      expect(await turnsActive()).toEqual([]);
+
+      // Reusing the session now is a plain turn: the draft is accepted once, and the stopped lookup is not run again.
+      const reused = await post(app, { text: 'Next request', draftRevision });
+      expect([reused.statusCode, reused.body]).toEqual([200, expect.stringContaining('Answer to Next request')]);
+      expect((await post(app, { text: 'Next request', draftRevision })).json().code).toBe('draft_already_sent');
+      expect(activated).toEqual(['Slow lookup', 'Independent question', 'Next request']);
+      expect(sent(messages)).toEqual(['Slow lookup', 'Independent question', 'Next request']);
+    });
+
     it('refuses a stale Send from a device that missed the other device finishing the same draft', async () => {
       const { app, messages, saveDraft } = setup({ piAgent: { stream: async function* () { yield 'Answer.'; } }, drafts: true });
       const revision = saveDraft('Hello from the phone');

@@ -241,13 +241,13 @@ function startedByCaller(turn: ActiveChatTurn, caller: { ownerSession: { id: str
   return caller.ownerSession ? { own: turn.ownerSessionId === caller.ownerSession.id } : undefined;
 }
 
-// A refused steer says which of three different reasons applied; none of them is replayable as a new turn. A refused draft says
+// A refused steer says which of four different reasons applied; none of them is replayable as a new turn. A refused draft says
 // the draft was already accepted, which is the one refusal that also tells the sender its text is stored.
 const steerConflictResponse = {
   type: 'object',
   properties: {
     error: { type: 'string' },
-    code: { type: 'string', enum: ['no_active_turn', 'turn_finishing', 'turn_mismatch', 'draft_already_sent'] },
+    code: { type: 'string', enum: ['no_active_turn', 'turn_stopping', 'turn_finishing', 'turn_mismatch', 'draft_already_sent'] },
     sessionId: idSchema,
     turnId: idSchema,
     messageId: idSchema,
@@ -401,13 +401,18 @@ return {
       ...(error.messageId !== undefined && recoverableTurns.has(error.messageId) ? { turnId: error.messageId } : {}),
     });
     const ownerStopped = new DOMException('Chat reply was stopped', 'AbortError');
+    // A stop is acknowledged at once, but the session is reusable only when the turn has unwound and left `activeTurns`: work that
+    // ignores the abort finishes first and its answer is never stored. Until then the turn is stopping, and neither a new turn nor
+    // a steer can use it.
+    const isStopping = (turn: ActiveChatTurn) => recoverableTurns.get(turn.rootMessageId)?.controller.signal.aborted === true;
     app.addHook('onClose', async () => {
       for (const turn of recoverableTurns.values()) turn.controller.abort();
     });
     app.get('/conversation/turns/active', async (request) => ({
       turns: [...activeTurns.values()].filter(active => active.runtimeTest === undefined).flatMap(active => {
         const turn = recoverableTurns.get(active.rootMessageId);
-        return turn ? [{ sessionId: turn.sessionId, messageId: turn.messageId, language: active.language, ...startedByCaller(active, request) }] : [];
+        return turn ? [{ sessionId: turn.sessionId, messageId: turn.messageId, language: active.language,
+          ...(isStopping(active) ? { stopping: true } : {}), ...startedByCaller(active, request) }] : [];
       }),
     }));
     app.get<{ Params: { sessionId: string; messageId: string } }>(
@@ -730,6 +735,7 @@ return {
           code: 'chat_turn_active',
           sessionId,
           ...(running === undefined ? {} : { turnId: running }),
+          ...(isStopping(busyTurn) ? { stopping: true } : {}),
           ...startedByCaller(busyTurn, request),
           ...(request.body.draftRevision === undefined ? {} : { draftRevision: request.body.draftRevision }),
         });
@@ -1086,6 +1092,8 @@ return {
                   invitationReady = new Promise<void>(resolve => { wakeInvitation = resolve; });
                   if (result === null) continue;
                   const { chunk } = result;
+                  // A stop was acknowledged while this chunk was still coming: nothing of the stopped turn reaches the stream.
+                  if (controller.signal.aborted) break;
                   if (chunk.done) break;
                   const delta = chunk.value;
                   if (typeof delta !== 'string') {
@@ -1391,8 +1399,9 @@ return {
       if (request.body.draftRevision !== undefined && !owner) return reply.code(403).send({ error: 'Only the owner can send a draft.' });
       const target = request.headers['x-jarvis-turn-id'];
       const refusal = !activeTurn?.rootMessageId ? 'no_active_turn' as const
-        : activeTurn.phase === 'finishing' ? 'turn_finishing' as const
-          : target !== undefined && target !== activeTurn.rootMessageId ? 'turn_mismatch' as const : undefined;
+        : isStopping(activeTurn) ? 'turn_stopping' as const
+          : activeTurn.phase === 'finishing' ? 'turn_finishing' as const
+            : target !== undefined && target !== activeTurn.rootMessageId ? 'turn_mismatch' as const : undefined;
       if (!activeTurn || refusal) {
         // The turn that is running now, so a client can show it and let Dan choose; nothing here retargets or replays the text.
         const running = activeTurn?.rootMessageId && activeTurn.runtimeTest === undefined && recoverableTurns.has(activeTurn.rootMessageId)
