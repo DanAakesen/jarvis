@@ -14,6 +14,12 @@ These are design and acceptance principles for every platform, the backend and e
 6. **Keep facts and actions trustworthy.** Reuse the authoritative source. Keep estimates, reservations and actual costs distinguishable. Make progress, uncertainty and failure understandable. Confirm changes from evidence and avoid duplicate side effects when reconnecting.
 7. **Challenge the approach.** If a request would fragment the experience, explain the concrete consequence, recommend a better path and give the trade-off. Invite disagreement. Respect Dan's decision and keep unrelated improvements separate.
 
+## Stay responsive while work continues
+
+**A live camera or screen adds to what Jarvis understands.** Dan can still ask about yesterday’s calendar, draft an email or steer an action by voice or text. Across Chat and Voice on Windows and iPhone, the backend keeps the same conversation, memory, personal priorities, connected sources, tools, relevant Proactive Intelligence (PI) updates and work in progress available to Jarvis.
+
+Jarvis should recognize what matters as soon as the evidence is clear, whether it comes from speech, text, a sound or a change in view. Aim for decisions in milliseconds when the moment matters. Dan should be able to point, correct, slow or stop an action while deeper reasoning or a lookup continues. Measure from the cue to the correct result Dan can see or hear. For a stop, that means when movement actually stops.
+
 ## Keep Jarvis capable
 
 **Dan decides product limits, approval requirements and instructions.** Preserve Jarvis’s ability to reason, choose tools and create new ways to interact. Avoid unnecessary restrictions, confirmation steps and prescriptive instructions across every platform and the backend.
@@ -34,6 +40,7 @@ Judge completion by what Dan can do next. For example:
 
 - **Speak → type → speak.** Start a plan aloud, mute the microphone, type a new constraint and ask a follow-up aloud after unmuting. The answer uses the typed constraint. History shows each turn once. A successful Send alone proves too little.
 - **Show → act → revisit.** Ask to see a week, open an event directly from the schedule and return to the conversation. The same schedule remains available without a second text list or a duplicate live panel.
+- **Look up → steer → draft.** While Jarvis scrolls a shared document on Windows, ask who organized yesterday’s meeting about it. Stop on a particular line while the calendar lookup continues. In iPhone Chat, ask Jarvis to draft a note to the organizer about that line. Check both the stopping point and the unsent draft.
 - **Read → draft → review.** Start a reply from a selected email. The editable draft belongs to that message, survives review and stays unsent until requested.
 
 Select the smallest realistic check that crosses the affected boundary. Report what the evidence establishes, including whether it came from a simulation or a live session and which version is actually running. State any unverified step plainly.
