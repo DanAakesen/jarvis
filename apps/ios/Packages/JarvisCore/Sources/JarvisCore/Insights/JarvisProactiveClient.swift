@@ -1018,6 +1018,15 @@ public enum JarvisProactiveLogic {
         return .none
     }
 
+    /// The next check is a real instant (`nextSlotAt`), so it reads on the phone's own clock like on Windows: a clock
+    /// time on the phone's current day, otherwise with its date. The 07:00 and 18:00 Copenhagen slots are the server's
+    /// schedule; only how an instant is shown follows the device.
+    public static func nextCheckText(
+        _ date: Date, language: JarvisAppLanguage, calendar: Calendar = .current, now: Date = Date()
+    ) -> String {
+        JarvisInsightsDates.moment(date, language: language, calendar: calendar, now: now)
+    }
+
     /// "Check now" is refused by the backend while paused or out of budget, so the button follows suit.
     public static func canCheckNow(_ status: JarvisProactiveStatus) -> Bool {
         !status.paused && status.background?.allowsProactiveWakes == true

@@ -241,7 +241,7 @@ struct JarvisProactiveSettingsTabView: View {
         case .checking: return "Checking now."
         case .off: return "Off."
         case .unavailable: return nil
-        case .nextCheck(let date): return "Next check \(date.formatted(date: .omitted, time: .shortened))."
+        case .nextCheck(let date): return "Next check \(JarvisProactiveLogic.nextCheckText(date, language: language))."
         case .none: return nil
         }
     }

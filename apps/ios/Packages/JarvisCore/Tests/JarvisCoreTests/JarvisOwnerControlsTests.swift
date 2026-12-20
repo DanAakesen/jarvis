@@ -707,6 +707,21 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertNotEqual(
             JarvisInsightsDates.moment(instant, language: .en, calendar: newYork, now: instant.addingTimeInterval(86_400)), local
         )
+
+        // The next check is an instant (`nextSlotAt`), shown on the phone's clock. The 07:00 Copenhagen slot of the 14th
+        // is 01:00 on the 14th in New York, where "now" is still the evening of the 13th, so it carries its date there.
+        let slot = try XCTUnwrap(JarvisInsightsDates.parse("2026-12-14T06:00:00Z"))
+        let eveningInNewYork = try XCTUnwrap(JarvisInsightsDates.parse("2026-12-13T23:00:00Z"))
+        var tokyo = Calendar(identifier: .gregorian)
+        tokyo.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Tokyo"))
+        let newYorkText = JarvisProactiveLogic.nextCheckText(slot, language: .en, calendar: newYork, now: eveningInNewYork)
+        XCTAssertTrue(newYorkText.contains("1:00") || newYorkText.contains("01:00"), newYorkText)
+        XCTAssertTrue(newYorkText.contains("14"), "a different day on that phone is dated: \(newYorkText)")
+        let copenhagenText = JarvisProactiveLogic.nextCheckText(slot, language: .en, calendar: copenhagen, now: eveningInNewYork)
+        XCTAssertTrue(copenhagenText.contains("7:00") || copenhagenText.contains("07:00"), copenhagenText)
+        XCTAssertFalse(copenhagenText.contains("14"), "the same day on that phone is a clock time: \(copenhagenText)")
+        let tokyoText = JarvisProactiveLogic.nextCheckText(slot, language: .en, calendar: tokyo, now: slot)
+        XCTAssertTrue(tokyoText.contains("3:00") || tokyoText.contains("15:00"), tokyoText)
     }
 
     func testOutreachRowShowsOnlyWhatAddsInformationAndSaysWhatHappenedToThePush() throws {

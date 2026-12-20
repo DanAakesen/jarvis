@@ -1350,11 +1350,6 @@ struct JarvisProactiveArea: View {
         JarvisInsightsDates.format(date, language: language, dateStyle: .none, timeStyle: .short, in: .current)
     }
 
-    /// A time the server schedules in Copenhagen stays in Copenhagen.
-    private func scheduledTime(_ date: Date) -> String {
-        JarvisInsightsDates.format(date, language: language, dateStyle: .none, timeStyle: .short)
-    }
-
     private func itemTimeText(_ item: JarvisProactiveItem) -> String? {
         JarvisInsightsDates.parse(item.createdAt).map(shortTime)
     }
@@ -1368,7 +1363,7 @@ struct JarvisProactiveArea: View {
         case .unavailable:
             (text(.unavailable), nil, .neutral)
         case .nextCheck(let next):
-            (text(.proactiveStateActive), formatted(.proactiveNextCheckShort, scheduledTime(next)), .ok)
+            (text(.proactiveStateActive), formatted(.proactiveNextCheckShort, JarvisProactiveLogic.nextCheckText(next, language: language)), .ok)
         case .none:
             (text(.proactiveStateActive), nil, .ok)
         }
