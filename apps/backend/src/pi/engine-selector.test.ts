@@ -323,15 +323,19 @@ describe('PI is the default engine on the chat turn', () => {
     expect((await app.inject({ method: 'GET', url: '/conversation/turns/active', headers: { authorization: 'Bearer a.b.c' } }))
       .json().turns).toEqual([{ sessionId: '7', messageId: '1', language: 'en' }]);
     // The refused request has no id of its own: a client's explicit steer must name the running turn, never the refused text.
-    expect((await app.inject({
+    const mismatch = await app.inject({
       method: 'POST', url: '/conversation/sessions/7/steer', headers: { authorization: 'Bearer a.b.c', 'x-jarvis-turn-id': '2' },
-      payload: { text: 'Independent request' },
-    })).statusCode).toBe(409);
+      payload: { text: 'Independent request', draftRevision: 4 },
+    });
+    expect(mismatch.statusCode).toBe(409);
+    expect(mismatch.json()).toEqual({
+      error: 'No active chat turn to steer', code: 'turn_mismatch', sessionId: '7', turnId: '1', draftRevision: 4,
+    });
     expect((await post({ text: 'No draft here' })).json()).not.toHaveProperty('draftRevision');
-    // A bare 409 never proves busy: other refusals stay untyped.
+    // A bare 409 never proves busy: every other refusal has its own code, and only chat_turn_active means busy.
     const otherConflict = await post({ text: 'Mail', mailSelection: { accountId: 'a', threadId: 't', messageId: 'm', revision: 'r' } });
     expect(otherConflict.statusCode).toBe(409);
-    expect(otherConflict.json()).not.toHaveProperty('code');
+    expect(otherConflict.json()).toEqual({ error: 'Mail selection unavailable', code: 'mail_selection_unavailable' });
     finish.resolve();
     await running;
     expect(messages.filter(message => message.role === 'dan').map(message => message.text)).toEqual(['First request']);
@@ -339,6 +343,41 @@ describe('PI is the default engine on the chat turn', () => {
     // Once the turn has ended the same request is accepted as its own turn.
     expect((await post({ text: 'Independent request' })).statusCode).toBe(200);
     expect(inputs.at(-1)).toEqual({ text: 'Independent request', steering: undefined });
+  });
+
+  it('tells each caller whether its own owner session started the running turn, and never sends a session id', async () => {
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const { app } = setup({
+      piAgent: { stream: async function* () { entered.resolve(); await finish.promise; yield 'Running answer.'; } },
+    });
+    app.addHook('preHandler', async (request) => {
+      const id = request.headers['x-test-session'];
+      if (typeof id === 'string') request.ownerSession = { id, prefix: id.slice(0, 8) };
+    });
+    const as = (session?: string) => ({
+      authorization: 'Bearer a.b.c', 'content-type': 'application/json', ...(session ? { 'x-test-session': session } : {}),
+    });
+    const running = app.inject({ method: 'POST', url: '/conversation/sessions/7/turns', payload: { text: 'First request' }, headers: as('windows-session') });
+    await entered.promise;
+    const bodies: string[] = [];
+    const seen = async (request: Parameters<typeof app.inject>[0]) => {
+      const response = await app.inject(request);
+      bodies.push(response.body);
+      return response.json();
+    };
+    const own = (session?: string) => Promise.all([
+      seen({ method: 'GET', url: '/conversation/turns/active', headers: as(session) }).then(body => body.turns[0].own),
+      seen({ method: 'POST', url: '/conversation/sessions/7/turns', payload: { text: 'Second request' }, headers: as(session) }).then(body => body.own),
+      seen({ method: 'POST', url: '/conversation/sessions/7/steer', payload: { text: 'Steer' }, headers: { ...as(session), 'x-jarvis-turn-id': '99' } })
+        .then(body => body.own),
+    ]);
+    expect(await own('windows-session')).toEqual([true, true, true]);
+    expect(await own('iphone-session')).toEqual([false, false, false]);
+    expect(await own()).toEqual([undefined, undefined, undefined]);
+    expect(bodies.join('')).not.toMatch(/windows-session|iphone-session|x-test-session/u);
+    finish.resolve();
+    await running;
   });
 
   it.each(['completes', 'fails'])('waits for an admitted follow-up write when the original activation %s', async outcome => {
@@ -372,6 +411,9 @@ describe('PI is the default engine on the chat turn', () => {
     await writing.promise;
     finish.resolve();
     await new Promise<void>(resolve => setImmediate(resolve));
+    // The turn is only waiting for the admitted write: no new steer is taken, and the refusal says so.
+    const late = await steer('1');
+    expect([late.statusCode, late.json().code, late.json().turnId]).toEqual([409, 'turn_finishing', '1']);
     save.resolve();
     expect(await followUp).toBe(202);
     const { events } = await answer;

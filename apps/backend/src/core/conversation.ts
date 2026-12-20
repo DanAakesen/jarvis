@@ -223,6 +223,8 @@ interface ActiveChatTurn {
   readonly language: ConversationLanguage;
   readonly runtimeTest?: 'current' | 'copilot';
   readonly windowsOrigin?: WindowsTurnOrigin;
+  /** The owner session that started the turn. It is compared with the caller's and never sent to a client. */
+  readonly ownerSessionId?: string;
   rootMessageId: string;
   phase: 'model' | 'tools' | 'finishing';
   consumedThrough: string;
@@ -234,6 +236,26 @@ interface ActiveChatTurn {
 function validId(value: string): boolean {
   return /^[1-9]\d{0,18}$/.test(value) && BigInt(value) <= maxSqlBigInt;
 }
+
+// Whether the caller's own owner session started the turn. Unknown, so left out, when the caller has no owner session to compare.
+function startedByCaller(turn: ActiveChatTurn, caller: { ownerSession: { id: string } | null }): { own: boolean } | undefined {
+  return caller.ownerSession ? { own: turn.ownerSessionId === caller.ownerSession.id } : undefined;
+}
+
+// A refused steer says which of three different reasons applied; none of them is replayable as a new turn.
+const steerConflictResponse = {
+  type: 'object',
+  properties: {
+    error: { type: 'string' },
+    code: { type: 'string', enum: ['no_active_turn', 'turn_finishing', 'turn_mismatch'] },
+    sessionId: idSchema,
+    turnId: idSchema,
+    draftRevision: draftRevisionSchema,
+    own: { type: 'boolean' },
+  },
+  required: ['error'],
+  additionalProperties: false,
+};
 
 const sessionSchema = {
   type: 'object',
@@ -377,10 +399,10 @@ return {
     app.addHook('onClose', async () => {
       for (const turn of recoverableTurns.values()) turn.controller.abort();
     });
-    app.get('/conversation/turns/active', async () => ({
+    app.get('/conversation/turns/active', async (request) => ({
       turns: [...activeTurns.values()].filter(active => active.runtimeTest === undefined).flatMap(active => {
         const turn = recoverableTurns.get(active.rootMessageId);
-        return turn ? [{ sessionId: turn.sessionId, messageId: turn.messageId, language: active.language }] : [];
+        return turn ? [{ sessionId: turn.sessionId, messageId: turn.messageId, language: active.language, ...startedByCaller(active, request) }] : [];
       }),
     }));
     app.get<{ Params: { sessionId: string; messageId: string } }>(
@@ -613,8 +635,12 @@ return {
       const origin = request.body.windowsOrigin && request.principal
         ? app.workspaceCommands.resolveWindowsOrigin(request.principal.objectId, request.body.windowsOrigin) : undefined;
       const sharedTab = request.body.sharedScreenContext?.windowsTab;
-      if (sharedTab && (!origin?.tabId || origin.tabId !== sharedTab.id)) return reply.code(409).send({ error: 'The shared Jarvis tab changed' });
-      if (request.body.windowsOrigin && !origin) return reply.code(409).send({error:'Windows workspace connection changed'});
+      if (sharedTab && (!origin?.tabId || origin.tabId !== sharedTab.id)) {
+        return reply.code(409).send({ error: 'The shared Jarvis tab changed', code: 'windows_tab_changed' });
+      }
+      if (request.body.windowsOrigin && !origin) {
+        return reply.code(409).send({ error: 'Windows workspace connection changed', code: 'windows_connection_changed' });
+      }
       if (!store) return reply.code(503).send({ error: 'Conversation storage unavailable' });
       const { sessionId } = request.params;
       if (!validId(sessionId)) return reply.code(400).send({ error: 'Invalid conversation session ID' });
@@ -663,7 +689,7 @@ return {
       }
       const selection = request.body.mailSelection;
       if (selection && (!owner || !piRequested || !app.mailService || !origin || !mailSelectionSchema.safeParse(selection).success)) {
-        return reply.code(409).send({ error:'Mail selection unavailable' });
+        return reply.code(409).send({ error: 'Mail selection unavailable', code: 'mail_selection_unavailable' });
       }
       const agent = piRequested ? (app.piAgent ?? createUnconfiguredPiAgent()) : app.conversationAgent;
       if (!agent) return reply.code(503).send({ error: 'Chat is unavailable until the Jarvis agent is configured' });
@@ -699,6 +725,7 @@ return {
           code: 'chat_turn_active',
           sessionId,
           ...(running === undefined ? {} : { turnId: running }),
+          ...startedByCaller(busyTurn, request),
           ...(request.body.draftRevision === undefined ? {} : { draftRevision: request.body.draftRevision }),
         });
       }
@@ -714,6 +741,7 @@ return {
         language: session.language,
         ...(session.runtimeTest ? { runtimeTest: session.runtimeTest } : {}),
         ...(turnWindowsOrigin ? { windowsOrigin: turnWindowsOrigin } : {}),
+        ...(request.ownerSession ? { ownerSessionId: request.ownerSession.id } : {}),
         rootMessageId: '',
         phase: 'model',
         consumedThrough: '',
@@ -731,7 +759,7 @@ return {
       try {
         if (sourceItemId && await store.getDanMessageIdBySourceItemId(sourceItemId)) {
           activeTurns.delete(sessionId);
-          return reply.code(409).send({ error: 'This visual turn has already been received' });
+          return reply.code(409).send({ error: 'This visual turn has already been received', code: 'visual_turn_received' });
         }
         userMessage = await store.addMessage({
           sessionId,
@@ -1341,7 +1369,7 @@ return {
           required: ['text'],
           additionalProperties: false,
         },
-        response: { 202: { type: 'object', additionalProperties: true }, 400: errorResponse, 404: errorResponse, 409: errorResponse, 503: errorResponse },
+        response: { 202: { type: 'object', additionalProperties: true }, 400: errorResponse, 404: errorResponse, 409: steerConflictResponse, 503: errorResponse },
       },
     }, async (request, reply) => {
       const store = app.conversationStore;
@@ -1354,9 +1382,21 @@ return {
       const owner = draftOwner(request);
       if (request.body.draftRevision !== undefined && !owner) return reply.code(403).send({ error: 'Only the owner can send a draft.' });
       const target = request.headers['x-jarvis-turn-id'];
-      if (!activeTurn?.rootMessageId || activeTurn.phase === 'finishing' ||
-          (target !== undefined && target !== activeTurn.rootMessageId)) {
-        return reply.code(409).send({ error: 'No active chat turn to steer' });
+      const refusal = !activeTurn?.rootMessageId ? 'no_active_turn' as const
+        : activeTurn.phase === 'finishing' ? 'turn_finishing' as const
+          : target !== undefined && target !== activeTurn.rootMessageId ? 'turn_mismatch' as const : undefined;
+      if (!activeTurn || refusal) {
+        // The turn that is running now, so a client can show it and let Dan choose; nothing here retargets or replays the text.
+        const running = activeTurn?.rootMessageId && activeTurn.runtimeTest === undefined && recoverableTurns.has(activeTurn.rootMessageId)
+          ? activeTurn.rootMessageId : undefined;
+        return reply.code(409).send({
+          error: 'No active chat turn to steer',
+          code: refusal ?? 'no_active_turn',
+          sessionId,
+          ...(running === undefined ? {} : { turnId: running }),
+          ...(activeTurn ? startedByCaller(activeTurn, request) : {}),
+          ...(request.body.draftRevision === undefined ? {} : { draftRevision: request.body.draftRevision }),
+        });
       }
       // Register the write before yielding so a response finishing concurrently waits for admitted steering.
       const write = activeTurn.steeringWrites.then(async () => {
