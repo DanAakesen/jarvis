@@ -69,7 +69,13 @@ private struct HTMLAppSessionView: View {
     @State private var failedArtifactID: String?
     @State private var attempt = 0
     @State private var renderedHeight: CGFloat = 0
-    @State private var reportedLive = false
+    @State private var reported: LiveReport?
+
+    private struct LiveReport: Equatable {
+        let viewId: String
+        let artifactId: String
+        let version: Int
+    }
 
     private var themeCSS: String {
         HTMLAppTheme.css(JarvisPalette.shared.selection, scheme: colorScheme)
@@ -165,17 +171,24 @@ private struct HTMLAppSessionView: View {
     /// Tells the runtime this page is the rendered, on-screen, version-verified live window of its Voice view, so Chat may
     /// leave out the replay of that exact page. An unverified or failed page never does.
     private func reportLive() {
-        guard let liveViewId, let artifactVersion, !reportedLive,
+        guard let liveViewId, let artifactVersion,
               session.hasArtifact, !session.loadFailed, session.isReady,
-              session.verifiedVersion == artifactVersion else { return }
-        reportedLive = true
-        runtime.reportHTMLDeliveryShown(viewId: liveViewId, artifactId: artifactId, version: artifactVersion)
+              session.verifiedVersion == artifactVersion else {
+            reportGone()
+            return
+        }
+        let report = LiveReport(viewId: liveViewId, artifactId: artifactId.lowercased(), version: artifactVersion)
+        guard reported != report else { return }
+        // The same window can move to another artifact or version while this view stays mounted.
+        reportGone()
+        reported = report
+        runtime.reportHTMLDeliveryShown(viewId: report.viewId, artifactId: report.artifactId, version: report.version)
     }
 
     private func reportGone() {
-        guard let liveViewId, let artifactVersion, reportedLive else { return }
-        reportedLive = false
-        runtime.reportHTMLDeliveryGone(viewId: liveViewId, version: artifactVersion)
+        guard let previous = reported else { return }
+        reported = nil
+        runtime.reportHTMLDeliveryGone(viewId: previous.viewId, version: previous.version)
     }
 
     @ViewBuilder private var app: some View {

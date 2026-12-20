@@ -171,6 +171,28 @@ final class HTMLDeliveryTests: XCTestCase {
         XCTAssertTrue(tracker.hidden(presentedViewId: "view-1").isEmpty)
     }
 
+    func testALaterTurnAtTheSameVersionMovesTheReplayWithoutANewReportAndAReusedWindowWaitsForItsOwn() throws {
+        let other = "c92e7d14-5a38-4b6f-8d01-7e3a9c5b2f48"
+        var tracker = try liveTracker(version: 2)
+        let turn1 = try block(id: "d_1", version: 2)
+        let turn2 = try block(id: "d_2", version: 2)
+        let archive = [turn1, turn2]
+
+        tracker.record(viewId: "view-1", view: try view(of: turn2), delivery: try identity("d_2", 2), sessionId: session)
+        XCTAssertEqual(
+            archive.excluding(tracker.hidden(presentedViewId: "view-1")).map(\.id), ["d_1"],
+            "The page on screen is the same verified page, so only the replay it stands in for changes"
+        )
+
+        tracker.record(
+            viewId: "view-1", view: try view(of: block(id: "d_3", artifact: other, version: 1)),
+            delivery: try identity("d_3", 1), sessionId: session
+        )
+        XCTAssertTrue(tracker.hidden(presentedViewId: "view-1").isEmpty, "Another artifact in the window waits for its own report")
+        tracker.shown(viewId: "view-1", artifactId: other, version: 1)
+        XCTAssertEqual(tracker.hidden(presentedViewId: "view-1").map(\.artifactId), [other])
+    }
+
     func testAMessageThatHeldOnlyTheLiveVisualIsEmptyWhileTheTextAroundItStays() throws {
         let tracker = try liveTracker()
         let hidden = tracker.hidden(presentedViewId: "view-1")
