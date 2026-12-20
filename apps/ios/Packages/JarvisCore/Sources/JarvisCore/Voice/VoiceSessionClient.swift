@@ -262,12 +262,16 @@ public actor VoiceSessionClient {
             if !isConnected {
                 microphoneReady = false
                 typedInputReady = false
+                typedAcceptsMicrophoneSuspended = false
             }
         }
     }
     private var microphoneReady = false
     /// Set only by this connection's `input_text.ready`; a dropped socket clears it, so an old server never allows typing.
     private var typedInputReady = false
+    /// What this connection's latest `input_text.ready` said about `microphoneSuspended`; cleared on every drop and
+    /// replaced by each new `ready`, so a reconnect to an older relay never keeps it.
+    private var typedAcceptsMicrophoneSuspended = false
     private var isMuted = false
     private var cameraState: Bool?
     private var endTask: Task<Void, Error>?
@@ -365,9 +369,13 @@ public actor VoiceSessionClient {
 
     /// Sends one typed message once. It throws `invalidState` without writing when this connection has not
     /// announced typed input. A thrown transport error leaves the outcome unknown: the caller must not resend.
-    public func sendInputText(clientMessageID: String, text: String) async throws {
+    /// `captureSuspended` is the caller's live reading at Send time that capture is temporarily held (a system audio
+    /// interruption or Apple Maps speaking). It reaches the wire only when this connection's relay advertised it and
+    /// Dan's own mute is off; it never changes mute and is never inferred from silence.
+    public func sendInputText(clientMessageID: String, text: String, captureSuspended: Bool = false) async throws {
         guard typedInputReady, isLive, !isReconnecting else { throw VoiceProtocolError.invalidState }
-        try await send(.inputText(clientMessageID: clientMessageID, text: text))
+        let suspended = captureSuspended && typedAcceptsMicrophoneSuspended && !isMuted
+        try await send(.inputText(clientMessageID: clientMessageID, text: text, microphoneSuspended: suspended))
     }
 
     public func end() async throws {
@@ -463,7 +471,10 @@ public actor VoiceSessionClient {
         if let eventID = message.eventID, !remember(eventID) { return }
         if isReconnecting, isResponseEvent(message) { return }
         if case .audioDelta(_, _, let id, _) = message, !machine.acceptsAudio(for: id) { return }
-        if case .inputTextReady = message, isConnected, !isReconnecting { typedInputReady = true }
+        if case .inputTextReady(_, _, let accepts) = message, isConnected, !isReconnecting {
+            typedInputReady = true
+            typedAcceptsMicrophoneSuspended = accepts
+        }
         if case .sessionEnded = message {
             apply(.sessionEnded)
             guard machine.state == .ended else { return }

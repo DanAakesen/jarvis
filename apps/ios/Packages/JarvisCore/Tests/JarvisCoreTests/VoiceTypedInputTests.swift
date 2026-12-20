@@ -45,6 +45,29 @@ final class VoiceTypedInputTests: XCTestCase {
         XCTAssertEqual(object, ["type": "jarvis.voice.input_text", "clientMessageId": "id-1", "text": "Hello"])
     }
 
+    func testTheSuspensionFieldIsOnTheWireOnlyWhenTrueAndTheCapabilityOnlyWhenExactlyTrue() throws {
+        XCTAssertEqual(
+            try VoiceClientMessage.inputText(clientMessageID: "id-1", text: "Hello", microphoneSuspended: true).jsonString(),
+            #"{"clientMessageId":"id-1","microphoneSuspended":true,"text":"Hello","type":"jarvis.voice.input_text"}"#
+        )
+        XCTAssertFalse(
+            try VoiceClientMessage.inputText(clientMessageID: "id-1", text: "Hello", microphoneSuspended: false)
+                .jsonString().contains("microphoneSuspended")
+        )
+
+        func ready(_ field: String) -> VoiceServerMessage {
+            VoiceServerMessage.decode(#"{"type":"jarvis.voice.input_text.ready","maxChars":4000"# + field + "}")
+        }
+        XCTAssertEqual(
+            ready(#","acceptsMicrophoneSuspended":true"#),
+            .inputTextReady(maxChars: 4_000, interruptResponse: false, acceptsMicrophoneSuspended: true)
+        )
+        // Absent, false or malformed never grants the capability and never turns typing off.
+        for field in ["", #","acceptsMicrophoneSuspended":false"#, #","acceptsMicrophoneSuspended":"true""#,
+                      #","acceptsMicrophoneSuspended":1"#, #","acceptsMicrophoneSuspended":null"#] {
+            XCTAssertEqual(ready(field), .inputTextReady(maxChars: 4_000, interruptResponse: false), field)
+        }
+    }
     func testServerMessagesDecodeAndMalformedOnesAreIgnored() {
         XCTAssertEqual(
             VoiceServerMessage.decode(#"{"type":"jarvis.voice.input_text.ready","maxChars":4000,"interruptResponse":true}"#),
@@ -152,6 +175,177 @@ final class VoiceTypedInputTests: XCTestCase {
         await socket.emit(#"{"type":"jarvis.session.ended"}"#)
     }
 
+    // MARK: Suspension on the wire
+
+    private func connect(
+        _ socket: TypedInputSocket, capability: Bool, policy: VoiceReconnectPolicy = VoiceReconnectPolicy()
+    ) async throws -> VoiceSessionClient {
+        let client = VoiceSessionClient(
+            baseURL: try XCTUnwrap(URL(string: "https://example.invalid/api")),
+            transport: socket,
+            reconnectPolicy: policy
+        )
+        try await client.start(accessToken: "a.b.c")
+        await socket.emit(#"{"type":"jarvis.session.ready","sessionId":"42"}"#)
+        await socket.emit(readyFrame(capability: capability))
+        return client
+    }
+
+    private func readyFrame(capability: Bool?) -> String {
+        let field = capability.map { #","acceptsMicrophoneSuspended":\#($0)"# } ?? ""
+        return #"{"type":"jarvis.voice.input_text.ready","maxChars":4000"# + field + "}"
+    }
+
+    /// Sends once the connection announced typing; the announcement follows `session.ready` on the socket.
+    private func sendWhenReady(
+        _ client: VoiceSessionClient, id: String = "id-1", suspended: Bool
+    ) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while true {
+            do {
+                try await client.sendInputText(clientMessageID: id, text: "Hello", captureSuspended: suspended)
+                return
+            } catch {
+                guard ContinuousClock.now < deadline else { throw error }
+                try await Task.sleep(for: .milliseconds(1))
+            }
+        }
+    }
+
+    private func typedFrames(_ socket: TypedInputSocket) async -> [String] {
+        await socket.sentTexts().filter { $0.contains("jarvis.voice.input_text\"") }
+    }
+
+    private func frame(id: String = "id-1", suspended: Bool) throws -> String {
+        try VoiceClientMessage.inputText(clientMessageID: id, text: "Hello", microphoneSuspended: suspended).jsonString()
+    }
+
+    func testSendRightAfterCaptureStopsCarriesTheFlagOnlyWithTheCapabilityAndNotMuted() async throws {
+        // t < 3 s: the frame stream just stopped and the relay has not yet timed it out.
+        let socket = TypedInputSocket()
+        let client = try await connect(socket, capability: true)
+        try await sendWhenReady(client, id: "a", suspended: false)
+        try await client.sendAudio(Data(repeating: 1, count: 640))
+        try await client.sendInputText(clientMessageID: "b", text: "Hello", captureSuspended: true)
+        // Silence alone is not a suspension: the caller's live reading decides, and it says no.
+        try await client.sendInputText(clientMessageID: "c", text: "Hello", captureSuspended: false)
+        // Manual mute wins over a suspension and the mute itself is left exactly as Dan set it.
+        try await client.setMuted(true)
+        try await client.sendInputText(clientMessageID: "d", text: "Hello", captureSuspended: true)
+        try await client.setMuted(false)
+        try await client.sendInputText(clientMessageID: "e", text: "Hello", captureSuspended: true)
+
+        let sent = await socket.sentTexts()
+        let typed = await typedFrames(socket)
+        XCTAssertEqual(typed, [
+            try frame(id: "a", suspended: false), try frame(id: "b", suspended: true),
+            try frame(id: "c", suspended: false), try frame(id: "d", suspended: false),
+            try frame(id: "e", suspended: true),
+        ])
+        XCTAssertEqual(sent.filter { $0.contains("jarvis.microphone.muted") }.count, 1, "Suspension never sends a mute")
+        XCTAssertEqual(
+            sent.filter { $0.contains("jarvis.microphone.active") }.count, 2,
+            "The ready handshake and Dan's own unmute; a suspension never sends active"
+        )
+        await socket.emit(#"{"type":"jarvis.session.ended"}"#)
+    }
+
+    func testWithoutTheCapabilityASuspendedSendKeepsTheOldFrame() async throws {
+        for capability in [false, nil] as [Bool?] {
+            let socket = TypedInputSocket()
+            let client = VoiceSessionClient(
+                baseURL: try XCTUnwrap(URL(string: "https://example.invalid/api")), transport: socket
+            )
+            try await client.start(accessToken: "a.b.c")
+            await socket.emit(#"{"type":"jarvis.session.ready","sessionId":"42"}"#)
+            await socket.emit(readyFrame(capability: capability))
+            try await sendWhenReady(client, suspended: true)
+            let frames = await typedFrames(socket)
+            XCTAssertEqual(frames, [try frame(suspended: false)])
+            XCTAssertFalse(frames.joined().contains("microphoneSuspended"))
+            await socket.emit(#"{"type":"jarvis.session.ended"}"#)
+        }
+    }
+
+    func testTheFlagFollowsEachSendsLiveReadingAcrossOverlappingPausesAndResume() async throws {
+        let socket = TypedInputSocket()
+        let client = try await connect(socket, capability: true)
+        // Interruption and Maps overlap, then one ends, then both: each press reads the state as it is.
+        let readings: [(interrupted: Bool, maps: Bool)] = [(true, true), (true, false), (false, true), (false, false)]
+        for (index, reading) in readings.enumerated() {
+            let suspended = VoiceCaptureGate.isCaptureSuspended(
+                isInterrupted: reading.interrupted, appleMapsIsSpeaking: reading.maps
+            )
+            if index == 0 {
+                try await sendWhenReady(client, id: "same", suspended: suspended)
+            } else {
+                try await client.sendInputText(clientMessageID: "same", text: "Hello", captureSuspended: suspended)
+            }
+        }
+        let typed = await typedFrames(socket)
+        XCTAssertEqual(typed, [
+            try frame(id: "same", suspended: true), try frame(id: "same", suspended: true),
+            try frame(id: "same", suspended: true), try frame(id: "same", suspended: false),
+        ], "A press after resume carries no flag, and a same-id retry changes only that field")
+        await socket.emit(#"{"type":"jarvis.session.ended"}"#)
+    }
+
+    func testAReconnectToAnOlderRelayClearsTheCapabilityAndASuspendedSendOmitsTheFlag() async throws {
+        let socket = TypedInputSocket()
+        let client = try await connect(
+            socket, capability: true,
+            policy: VoiceReconnectPolicy(maximumAttempts: 1, initialDelay: .zero, maximumDelay: .zero)
+        )
+        try await sendWhenReady(client, id: "first", suspended: true)
+
+        await socket.drop()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while ContinuousClock.now < deadline {
+            if case .reconnecting = await client.state() { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        do {
+            try await client.sendInputText(clientMessageID: "gap", text: "Hello", captureSuspended: true)
+            XCTFail("Typing is off from the drop until the new connection announces it")
+        } catch {
+            XCTAssertEqual(error as? VoiceProtocolError, .invalidState)
+        }
+
+        await socket.emit(#"{"type":"jarvis.session.ready","sessionId":"43"}"#)
+        await socket.emit(readyFrame(capability: nil))
+        try await sendWhenReady(client, id: "second", suspended: true)
+        let typed = await typedFrames(socket)
+        XCTAssertEqual(typed, [
+            try frame(id: "first", suspended: true), try frame(id: "second", suspended: false),
+        ])
+        await socket.emit(#"{"type":"jarvis.session.ended"}"#)
+    }
+
+    func testARefusalWhilePausedKeepsTheDraftSendsNothingMoreAndTheNextPressIsTheOnlyRetry() async throws {
+        let socket = TypedInputSocket()
+        let client = try await connect(socket, capability: true)
+        var input = typing()
+        let draft = ComposerDraft(text: "Hello")
+
+        let first = try XCTUnwrap(input.submit(draft: draft.text))
+        try await sendWhenReady(client, id: first.clientMessageID, suspended: true)
+        XCTAssertEqual(input.receive(receipt(first.clientMessageID, .rejected(.busy))), .rejected)
+        XCTAssertEqual(draft.text, "Hello", "A refusal never touches the draft")
+        XCTAssertFalse(input.isSending)
+        XCTAssertNil(input.pendingMessageID, "A refusal leaves nothing to resend by itself")
+        let afterRefusal = await typedFrames(socket)
+        XCTAssertEqual(afterRefusal.count, 1)
+
+        // Dan presses Send again: a new message with its own id, read live (capture has resumed by now).
+        let second = try XCTUnwrap(input.submit(draft: draft.text))
+        XCTAssertNotEqual(second.clientMessageID, first.clientMessageID)
+        try await client.sendInputText(clientMessageID: second.clientMessageID, text: "Hello", captureSuspended: false)
+        XCTAssertEqual(input.receive(receipt(second.clientMessageID, .accepted(messageID: "m1"))), .accepted(text: "Hello"))
+        XCTAssertEqual(input.receive(receipt(second.clientMessageID, .accepted(messageID: "m1"))), .ignored, "One receipt, one message")
+        let finalFrames = await typedFrames(socket)
+        XCTAssertEqual(finalFrames.count, 2)
+        await socket.emit(#"{"type":"jarvis.session.ended"}"#)
+    }
     // MARK: Capture gate
 
     func testCaptureFramesLeaveOnlyWhenNothingHoldsThem() {
@@ -685,6 +879,12 @@ private actor TypedInputSocket: WebSocketTransport {
     }
 
     func close(code: UInt16) async {}
+
+    /// Ends the current stream with an error, as a lost connection does; later frames wait for the next `receive()`.
+    func drop() {
+        continuation?.finish(throwing: URLError(.networkConnectionLost))
+        continuation = nil
+    }
 
     func emit(_ text: String) {
         if let continuation {

@@ -988,6 +988,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         let id = submission.clientMessageID
         typedSendSerial += 1
         let serial = typedSendSerial
+        let captureSuspended = VoiceCaptureGate.isCaptureSuspended(
+            isInterrupted: isAudioInterrupted, appleMapsIsSpeaking: mapSpeech.suppressMicrophone
+        )
         typedReceiptTask?.cancel()
         typedReceiptTask = Task { [weak self] in
             try? await Task.sleep(for: Self.typedReceiptWait)
@@ -997,7 +1000,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         }
         Task { [weak self] in
             do {
-                try await client.sendInputText(clientMessageID: id, text: submission.text)
+                try await client.sendInputText(
+                    clientMessageID: id, text: submission.text, captureSuspended: captureSuspended
+                )
             } catch {
                 guard let self, self.sessionGeneration == generation, self.typedSendSerial == serial else { return }
                 self.typedReceiptTask?.cancel()

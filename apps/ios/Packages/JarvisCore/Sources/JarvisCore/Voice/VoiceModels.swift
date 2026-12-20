@@ -48,8 +48,10 @@ public enum VoiceClientMessage: Equatable, Sendable {
     case playbackCompleted(responseID: String, audible: Bool)
     case screenContext(VoiceScreenContext)
     case screenContextUnavailable(itemID: String?, reason: VoiceScreenUnavailableReason?)
-    /// One typed message in the live call. Only the id and text are sent; the server owns every other field.
-    case inputText(clientMessageID: String, text: String)
+    /// One typed message in the live call. The id and text are sent, plus `microphoneSuspended: true` only when the
+    /// relay announced it accepts it on this connection and capture is temporarily suspended at Send time; the server
+    /// owns every other field.
+    case inputText(clientMessageID: String, text: String, microphoneSuspended: Bool = false)
 
     public func jsonString() throws -> String {
         let encoder = JSONEncoder()
@@ -80,6 +82,7 @@ extension VoiceClientMessage: Encodable {
         case reason
         case clientMessageId
         case text
+        case microphoneSuspended
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -115,10 +118,11 @@ extension VoiceClientMessage: Encodable {
             try container.encode("jarvis.screen.context.unavailable", forKey: .type)
             try container.encodeIfPresent(itemID, forKey: .itemId)
             try container.encodeIfPresent(reason, forKey: .reason)
-        case .inputText(let clientMessageID, let text):
+        case .inputText(let clientMessageID, let text, let microphoneSuspended):
             try container.encode("jarvis.voice.input_text", forKey: .type)
             try container.encode(clientMessageID, forKey: .clientMessageId)
             try container.encode(text, forKey: .text)
+            if microphoneSuspended { try container.encode(true, forKey: .microphoneSuspended) }
         }
     }
 }
@@ -161,7 +165,8 @@ public enum VoiceServerMessage: Equatable, Sendable {
     case toolStarted(toolCallID: String, running: Int)
     case toolFinished(toolCallID: String, running: Int)
     /// The call can take typed messages (#2498). Old servers never send it, so typing stays off for them.
-    case inputTextReady(maxChars: Int, interruptResponse: Bool)
+    /// `acceptsMicrophoneSuspended` is true only when the relay sent exactly `true`; absent or anything else is false.
+    case inputTextReady(maxChars: Int, interruptResponse: Bool, acceptsMicrophoneSuspended: Bool = false)
     case inputTextReceipt(clientMessageID: String, status: VoiceTypedInputReceiptStatus)
     case replyUnavailable(messageID: String, reason: VoiceReplyUnavailableReason)
     case unknown(type: String?, raw: String)
@@ -260,7 +265,11 @@ public enum VoiceServerMessage: Equatable, Sendable {
                   payload.maxChars > 0 else {
                 return .unknown(type: type, raw: raw)
             }
-            return .inputTextReady(maxChars: payload.maxChars, interruptResponse: payload.interruptResponse == true)
+            return .inputTextReady(
+                maxChars: payload.maxChars,
+                interruptResponse: payload.interruptResponse == true,
+                acceptsMicrophoneSuspended: payload.acceptsMicrophoneSuspended
+            )
         case "jarvis.voice.input_text.receipt":
             guard let payload = try? JSONDecoder().decode(InputTextReceiptPayload.self, from: data),
                   !payload.clientMessageId.isEmpty else {
@@ -435,6 +444,19 @@ private struct ToolActivityPayload: Decodable {
 private struct InputTextReadyPayload: Decodable {
     let maxChars: Int
     let interruptResponse: Bool?
+    let acceptsMicrophoneSuspended: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case maxChars, interruptResponse, acceptsMicrophoneSuspended
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        maxChars = try container.decode(Int.self, forKey: .maxChars)
+        interruptResponse = try container.decodeIfPresent(Bool.self, forKey: .interruptResponse)
+        // A malformed capability is ignored and never turns typing off.
+        acceptsMicrophoneSuspended = ((try? container.decodeIfPresent(Bool.self, forKey: .acceptsMicrophoneSuspended)) ?? nil) == true
+    }
 }
 
 private struct InputTextReceiptPayload: Decodable {
