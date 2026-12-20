@@ -342,6 +342,8 @@ const browserSurfaces = new Set(['internal_browser', 'shared_internal_browser', 
 const piAzureCatalogueStates = new Set([
   'idle', 'ready', 'stale', 'starting', 'unreachable', 'empty', 'not_configured', 'not_searched',
 ]);
+/** The events whose text a reply was built from, as the gateway names them in `finalTextFrom` on `pi.turn`. */
+const piFinalTextSources = new Set(['stream', 'text_done', 'part_done', 'item_done', 'final_output']);
 
 export function isBackendRequestId(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/iu.test(value);
@@ -1385,6 +1387,20 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       // Which of the fixed failure sentences ended the turn and the gateway's own short reason; the words themselves never reach the log.
       if (typeof input.failureKind === 'string' && Object.hasOwn(failureCopy, input.failureKind)) fields.failureKind = input.failureKind;
       if (typeof input.failureDetail === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/u.test(input.failureDetail)) fields.failureDetail = input.failureDetail;
+      // What the last response held, never its words: the provider's status and stop reason, how many items, messages, text parts and refusals the completed output had, the message phases and event types seen, and which events gave the reply its text.
+      const finalToken = (value: unknown): value is string => typeof value === 'string' && /^[a-z0-9_.-]{1,64}$/u.test(value);
+      if (finalToken(input.finalStatus)) fields.finalStatus = input.finalStatus;
+      if (finalToken(input.finalReason)) fields.finalReason = input.finalReason;
+      for (const key of ['finalOutputItems', 'finalMessages', 'finalTextParts', 'finalRefusals']) {
+        const value = input[key];
+        if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 10_000) fields[key] = value;
+      }
+      for (const key of ['finalMessagePhases', 'finalEvents']) {
+        if (Array.isArray(input[key])) fields[key] = input[key].filter(finalToken).slice(0, 25);
+      }
+      if (Array.isArray(input.finalTextFrom)) {
+        fields.finalTextFrom = input.finalTextFrom.filter((source): source is string => typeof source === 'string' && piFinalTextSources.has(source));
+      }
       if (typeof input.configuredModel === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(input.configuredModel)) {
         fields.configuredModel = input.configuredModel;
       }

@@ -1653,6 +1653,71 @@ describe('PI gateway', () => {
           expect(JSON.stringify(failure, Object.getOwnPropertyNames(failure))).not.toContain('Sunday');
         });
       });
+
+      describe('whose final text only the closed message item carries', () => {
+        const unseen = 'synthetic_unseen_tool';
+        const reply = 'You have nothing booked today, so you are free.';
+        const closed = frame({
+          type: 'response.output_item.done', output_index: 2,
+          item: { type: 'message', id: 'msg_2', role: 'assistant', status: 'completed', phase: 'final_answer', content: [{ type: 'output_text', text: reply, annotations: [] }] },
+        });
+        // A read through the door, its progress note, and then whatever final events the response has.
+        const readThen = (registry: ReturnType<typeof setup>['registry'], final: string[] = [], terminal = completed(100, 0, 5)) => (call: Call) => {
+          const grant = registry.resolve(turnOf(call))!;
+          grant.results.push({ tool: unseen, outcome: 'ok' });
+          grant.receipts.push(lookup);
+          const item = { type: 'mcp_call', id: 'mcp_1', name: 'call_tool', server_label: 'jarvis' };
+          const note = frame({ type: 'response.output_text.delta', item_id: 'msg_1', output_index: 0, content_index: 0, delta: 'Checking.' });
+          return sse(note, frame({ type: 'response.output_item.added', item }),
+            frame({ type: 'response.output_item.done', item: { ...item, status: 'completed' } }), ...final, terminal);
+        };
+        const logged = () => {
+          const logs: Array<[string, Record<string, unknown>]> = [];
+          return { logs, log: (event: string, fields: Record<string, unknown>) => { logs.push([event, fields]); }, turn: () => logs.find(([event]) => event === 'pi.turn')![1] };
+        };
+
+        it.each(['chat', 'voice'] as const)('answers %s with that text, with no failure, no second request and no text in the log', async channel => {
+          const seen = logged();
+          const { gateway, registry, calls, store } = setup([call => readThen(registry, [closed])(call)], { log: seen.log });
+          expect(await ask(gateway, channel)).toEqual(['Checking.', { type: 'acknowledgment', text: 'Checking.' }, reply]);
+          expect(responsesOf(calls)).toHaveLength(1);
+          expect(store.turns[0]).toMatchObject({ outcome: 'ok', outputTokens: 5 });
+          expect(seen.turn()).toMatchObject({ outcome: 'ok', finalStatus: 'completed', finalMessagePhases: ['final_answer'], finalTextFrom: ['stream', 'item_done'] });
+          expect(seen.turn()).not.toHaveProperty('failureKind');
+          expect(JSON.stringify(seen.logs)).not.toContain('nothing booked');
+        });
+
+        it('still ends the turn without text when no event carries the answer, and logs which events the response had', async () => {
+          const seen = logged();
+          const { gateway, registry, calls } = setup([call => readThen(registry)(call)], { log: seen.log });
+          await expect(ask(gateway, 'chat')).rejects.toMatchObject({ detail: 'no_final_reply' });
+          expect(responsesOf(calls)).toHaveLength(1);
+          expect(seen.turn()).toMatchObject({
+            outcome: 'failed', failureDetail: 'no_final_reply', finalStatus: 'completed', finalTextFrom: ['stream'],
+            finalEvents: ['response.output_text.delta', 'response.output_item.added', 'response.output_item.done', 'response.completed'],
+          });
+          expect(seen.turn()).not.toHaveProperty('finalOutputItems');
+        });
+
+        it('counts what the completed output held, never its words, when it has a message without any reply text', async () => {
+          const seen = logged();
+          const output = [
+            { type: 'reasoning', id: 'rs_1', summary: [] },
+            { type: 'message', id: 'msg_2', phase: 'commentary', content: [{ type: 'refusal', refusal: 'private refusal' }, { type: 'output_text', text: '' }] },
+          ];
+          const terminal = frame({ type: 'response.completed', response: {
+            status: 'completed', output, incomplete_details: { reason: 'content_filter' },
+            usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens: 5 },
+          } });
+          const { gateway, registry } = setup([call => readThen(registry, [], terminal)(call)], { log: seen.log });
+          await expect(ask(gateway, 'voice')).rejects.toMatchObject({ detail: 'no_final_reply' });
+          expect(seen.turn()).toMatchObject({
+            finalStatus: 'completed', finalReason: 'content_filter', finalOutputItems: 2, finalMessages: 1, finalTextParts: 0, finalRefusals: 1,
+            finalMessagePhases: ['commentary'], finalTextFrom: ['stream'],
+          });
+          expect(JSON.stringify(seen.logs)).not.toContain('private refusal');
+        });
+      });
     });
 
     describe('an error no stage expected', () => {
@@ -2919,8 +2984,82 @@ describe('PI gateway', () => {
         ], ok(first, [9, 3, 4])],
       ];
 
-      it.each([...gaps, ...texts, ...unnamed, ...unnamedAfterCalls, ...naming, ...kept])('%s', async (_name, rounds, expected) => {
+      // The reply text may be in the closed message item alone: the items the harness sends are what it keeps, so the text must not be lost with them.
+      const named = (by: 'id' | 'index' | 'both' | 'neither') => ({
+        ...(by === 'index' || by === 'neither' ? {} : { item_id: 'msg_1' }),
+        ...(by === 'id' || by === 'neither' ? {} : { output_index: 0 }),
+      });
+      const streamedBy = (by: 'id' | 'index' | 'both' | 'neither', text: string) => frame({ type: 'response.output_text.delta', ...named(by), content_index: 0, delta: text });
+      const doneBy = (by: 'id' | 'index' | 'both' | 'neither', text: string) => frame({ type: 'response.output_text.done', ...named(by), content_index: 0, text });
+      const partBy = (by: 'id' | 'index' | 'both' | 'neither', text: string) => frame({ type: 'response.content_part.done', ...named(by), content_index: 0, part: { type: 'output_text', text, annotations: [] } });
+      const closedBy = (by: 'id' | 'index' | 'both' | 'neither', text = first) => finishedItem(
+        by === 'neither' ? anonymousMessage(text) : by === 'index' ? { ...finalMessage(text), id: undefined } : finalMessage(text),
+        by === 'id' || by === 'neither' ? undefined : 0,
+      );
+      const closedItem: Shape[] = (['id', 'index', 'both', 'neither'] as const).flatMap((by): Shape[] => [
+        [`the text is only in the closed message item, named by ${by}`, [
+          [created('resp_1'), closedBy(by), completed(9, 3, 4)],
+        ], ok(first, [9, 3, 4])],
+        [`the text is only in the closed message item and the completed output is empty, named by ${by}`, [
+          [created('resp_1'), closedBy(by), finished([], 9, 3, 4)],
+        ], ok(first, [9, 3, 4])],
+        [`the closed message item and the completed output give the same text once, named by ${by}`, [
+          [created('resp_1'), closedBy(by), finished([finalMessage(first)], 9, 3, 4)],
+        ], ok(first, [9, 3, 4])],
+        [`only the missing end of the closed message item text is added to the streamed start, named by ${by}`, [
+          [created('resp_1'), streamedBy(by, first.slice(0, cut)), closedBy(by), completed(9, 3, 4)],
+        ], ok(first, [9, 3, 4])],
+        [`the closed message item repeats the streamed text, named by ${by}`, [
+          [created('resp_1'), streamedBy(by, first), closedBy(by), completed(9, 3, 4)],
+        ], ok(first, [9, 3, 4])],
+        [`the done events of the text and its part and the closed message item bring it once, named by ${by}`, [
+          [created('resp_1'), doneBy(by, first), partBy(by, first), closedBy(by), completed(9, 3, 4)],
+        ], ok(first, [9, 3, 4])],
+        [`every event of a message, in the order the harness sends them, brings the text once, named by ${by}`, [
+          [created('resp_1'), added({ type: 'message', id: 'msg_1' }, 0), streamedBy(by, first), doneBy(by, first), partBy(by, first), closedBy(by), finished([finalMessage(first)], 9, 3, 4)],
+        ], ok(first, [9, 3, 4])],
+        [`the closed content part alone brings the text, named by ${by}`, [
+          [created('resp_1'), partBy(by, first), completed(9, 3, 4)],
+        ], ok(first, [9, 3, 4])],
+      ]);
+
+      const closedItemKept: Shape[] = [
+        ['a tool read, then a closed message item with the answer and an empty completed output: the answer arrives', [
+          [created('resp_1'), added(mcpCall, 0), finishedItem({ ...mcpCall, status: 'completed' }, 0), finishedItem(finalMessage(first, 'msg_2'), 1), finished([], 9, 3, 4)],
+        ], ok(first, [9, 3, 4])],
+        ['a progress note and an answer, each only in its closed message item around a tool: both arrive', [
+          [created('resp_1'), finishedItem(finalMessage(first, 'msg_1'), 0), added(mcpCall, 1), finishedItem({ ...mcpCall, status: 'completed' }, 1),
+            finishedItem(finalMessage(second, 'msg_2'), 2), finished([], 9, 3, 4)],
+        ], ok(first + second, [9, 3, 4])],
+        ['a closed message item, then a client-owned call: the call is still answered and the text arrives once', [
+          [created('resp_1'), finishedItem(finalMessage(first), 0), ...functionCall('lookup', 'call_1', '{}'), completed(10, 2, 5)],
+          [created('resp_2'), delta(second), completed(12, 4, 6)],
+        ], ok(first + second, [22, 6, 11], [answer('call_1')], ['client_owned:last_item_unanswered'])],
+        ['the text parts of one closed message item arrive in order', [
+          [created('resp_1'), finishedItem(finalMessage(first, 'msg_1', second), 0), completed(9, 3, 4)],
+        ], ok(first + second, [9, 3, 4])],
+        ['a closed message item that disagrees with the streamed text adds nothing', [
+          [created('resp_1'), textDelta(first), finishedItem(finalMessage('Another text'), 0), completed(9, 3, 4)],
+        ], ok(first, [9, 3, 4])],
+        ['only the output_text parts of a closed message item are reply text: other items and other parts are not', [
+          [created('resp_1'),
+            finishedItem({ type: 'reasoning', id: 'rs_1', content: [{ type: 'output_text', text: 'private thoughts' }] }, 0),
+            finishedItem({ type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'refusal', refusal: 'No.' }, { type: 'summary_text', text: 'ignored' }, { type: 'output_text', text: first }] }, 1),
+            completed(9, 3, 4)],
+        ], ok(first, [9, 3, 4])],
+        ['a closed message item first seen after a call is output after the call, so the call is native', [
+          [created('resp_1'), ...functionCall('lookup', 'call_1', '{}'), finishedItem(finalMessage(second, 'msg_9'), 3), completed(11, 2, 7)],
+        ], ok(second, [11, 2, 7], [], ['native:later_output'])],
+      ];
+
+      it.each([...gaps, ...texts, ...unnamed, ...unnamedAfterCalls, ...naming, ...closedItem, ...closedItemKept, ...kept])('%s', async (_name, rounds, expected) => {
         for (const seed of seeds) expect(await play(rounds, seed), `seed ${seed}`).toEqual(expected);
+      });
+
+      it('keeps a progress note a note and the answer after it the answer, when each is only in its closed message item', async () => {
+        const { run } = setup([() => sse(created('resp_1'), finishedItem(finalMessage(first, 'msg_1'), 0), added(mcpCall, 1),
+          finishedItem({ ...mcpCall, status: 'completed' }, 1), finishedItem(finalMessage(second, 'msg_2'), 2), finished([], 9, 3, 4))]);
+        expect(await run('hi')).toEqual([first, { type: 'acknowledgment', text: first }, second]);
       });
 
       it('reconciles the first 2048 items of a response and no more: past that the reply is what streamed, so no text repeats', async () => {

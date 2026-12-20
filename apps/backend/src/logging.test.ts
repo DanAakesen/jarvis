@@ -629,6 +629,29 @@ describe('structured log export', () => {
     });
   });
 
+  it('exports only counts and fixed words about the last response on pi.turn, and drops anything else', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, { ...sdk, trackTrace: vi.fn() }, output);
+    const shape = {
+      finalStatus: 'completed', finalReason: 'max_output_tokens', finalOutputItems: 2, finalMessages: 1, finalTextParts: 0, finalRefusals: 1,
+      finalMessagePhases: ['commentary', 'final_answer'], finalTextFrom: ['stream', 'item_done'], finalEvents: ['response.output_text.delta', 'response.completed'],
+    };
+    logger.info({ channel: 'chat', outcome: 'failed', ...shape }, 'pi.turn');
+    expect(JSON.parse(records[0]!)).toMatchObject(shape);
+    logger.info({
+      channel: 'chat', outcome: 'failed', finalStatus: 'Some private sentence', finalReason: 'a private reason', finalOutputItems: -1, finalMessages: 1.5, finalTextParts: 1e9, finalRefusals: '1',
+      finalMessagePhases: ['private text', 7, 'final_answer'], finalTextFrom: ['item_done', 'a reply', 'prompt'], finalEvents: ['Private Event', 'response.completed'],
+    }, 'pi.turn');
+    const kept = JSON.parse(records[1]!) as Record<string, unknown>;
+    expect(kept).toMatchObject({ finalMessagePhases: ['final_answer'], finalTextFrom: ['item_done'], finalEvents: ['response.completed'] });
+    for (const key of ['finalStatus', 'finalReason', 'finalOutputItems', 'finalMessages', 'finalTextParts', 'finalRefusals']) expect(kept).not.toHaveProperty(key);
+    // The same fields on another event are not exported.
+    logger.info({ channel: 'voice', outcome: 'ok', ...shape }, 'voice.pi_turn');
+    expect(JSON.parse(records[2]!)).not.toHaveProperty('finalStatus');
+    expect(JSON.parse(records[2]!)).not.toHaveProperty('finalTextFrom');
+  });
+
   it('exports only the bounded fields of a weather.phase and drops places, queries and anything else', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
