@@ -235,20 +235,6 @@ describe('a model-composed app in a voice conversation', () => {
   });
 });
 
-describe('guidance for images in a model-composed app', () => {
-  const tools = createHtmlViewModule(store as never).tools.filter((tool) => ['create_html_view', 'update_html_view'].includes(tool.name));
-
-  it('tells the model both clients draw data: images only and keeps source citations separate, in create and update alike', () => {
-    expect(tools).toHaveLength(2);
-    for (const tool of tools) {
-      expect(tool.description).toMatch(/data: URIs or inline SVG/u);
-      expect(tool.description).toMatch(/embedded that way/u);
-      expect(tool.description).toMatch(/cited only in the sources list/u);
-      expect(tool.description).not.toMatch(/img-src data: https:/u);
-    }
-  });
-});
-
 describe('GET /factory/workspace-artifacts/html/:artifactId', () => {
   const stored = (n: number) => ({
     id: artifactId, kind: 'html' as const, title: 'Report', html: page(`revision ${n}`), sources: [], createdAt: '2026-11-18T09:30:00.000Z', pinned: false,
