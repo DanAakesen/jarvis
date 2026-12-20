@@ -2,6 +2,9 @@ import Foundation
 import XCTest
 @testable import JarvisCore
 
+/// The relay validates `clientMessageId` as a UUID and closes the call with 1008 for anything else.
+private let wireID = "71fd9b5b-bcd2-4507-8cb9-55515eb30d5c"
+
 /// Typing into a live call (#2498): what goes on the wire, and what the phone owes the owner after each answer.
 final class VoiceTypedInputTests: XCTestCase {
     private let ready = VoiceServerMessage.inputTextReady(maxChars: 4_000, interruptResponse: true)
@@ -40,19 +43,19 @@ final class VoiceTypedInputTests: XCTestCase {
     // MARK: Wire
 
     func testSendCarriesOnlyTheIdAndTheText() throws {
-        let json = try VoiceClientMessage.inputText(clientMessageID: "id-1", text: "Hello").jsonString()
+        let json = try VoiceClientMessage.inputText(clientMessageID: wireID, text: "Hello").jsonString()
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: String])
-        XCTAssertEqual(object, ["type": "jarvis.voice.input_text", "clientMessageId": "id-1", "text": "Hello"])
+        XCTAssertEqual(object, ["type": "jarvis.voice.input_text", "clientMessageId": wireID, "text": "Hello"])
     }
 
     func testTheSuspensionFieldIsOnTheWireOnlyWhenTrueAndTheCapabilityOnlyWhenExactlyTrue() throws {
         XCTAssertEqual(
-            try VoiceClientMessage.inputText(clientMessageID: "id-1", text: "Hello", microphoneSuspended: true).jsonString(),
-            #"{"clientMessageId":"id-1","microphoneSuspended":true,"text":"Hello","type":"jarvis.voice.input_text"}"#
+            try VoiceClientMessage.inputText(clientMessageID: wireID, text: "Hello", microphoneSuspended: true).jsonString(),
+            #"{"clientMessageId":"71fd9b5b-bcd2-4507-8cb9-55515eb30d5c","microphoneSuspended":true,"text":"Hello","type":"jarvis.voice.input_text"}"#
         )
-        XCTAssertFalse(
-            try VoiceClientMessage.inputText(clientMessageID: "id-1", text: "Hello", microphoneSuspended: false)
-                .jsonString().contains("microphoneSuspended")
+        XCTAssertEqual(
+            try VoiceClientMessage.inputText(clientMessageID: wireID, text: "Hello", microphoneSuspended: false).jsonString(),
+            #"{"clientMessageId":"71fd9b5b-bcd2-4507-8cb9-55515eb30d5c","text":"Hello","type":"jarvis.voice.input_text"}"#
         )
 
         func ready(_ field: String) -> VoiceServerMessage {
@@ -110,7 +113,7 @@ final class VoiceTypedInputTests: XCTestCase {
 
         // An older server never announces typing: nothing is written.
         do {
-            try await client.sendInputText(clientMessageID: "id-1", text: "Hello")
+            try await client.sendInputText(clientMessageID: wireID, text: "Hello")
             XCTFail("A call that did not announce typing must refuse the send")
         } catch {
             XCTAssertEqual(error as? VoiceProtocolError, .invalidState)
@@ -122,7 +125,7 @@ final class VoiceTypedInputTests: XCTestCase {
         var sent = false
         while !sent, ContinuousClock.now < deadline {
             do {
-                try await client.sendInputText(clientMessageID: "id-1", text: "Hello")
+                try await client.sendInputText(clientMessageID: wireID, text: "Hello")
                 sent = true
             } catch {
                 try await Task.sleep(for: .milliseconds(1))
@@ -130,7 +133,7 @@ final class VoiceTypedInputTests: XCTestCase {
         }
         XCTAssertTrue(sent)
         let frames = await socket.sentTexts().filter { $0.contains("input_text") }
-        XCTAssertEqual(frames, [try VoiceClientMessage.inputText(clientMessageID: "id-1", text: "Hello").jsonString()])
+        XCTAssertEqual(frames, [try VoiceClientMessage.inputText(clientMessageID: wireID, text: "Hello").jsonString()])
         await socket.emit(#"{"type":"jarvis.session.ended"}"#)
     }
 
@@ -157,7 +160,7 @@ final class VoiceTypedInputTests: XCTestCase {
         var sent = false
         while !sent, ContinuousClock.now < deadline {
             do {
-                try await client.sendInputText(clientMessageID: "id-1", text: "Hello")
+                try await client.sendInputText(clientMessageID: wireID, text: "Hello")
                 sent = true
             } catch {
                 try await Task.sleep(for: .milliseconds(1))
@@ -198,7 +201,7 @@ final class VoiceTypedInputTests: XCTestCase {
 
     /// Sends once the connection announced typing; the announcement follows `session.ready` on the socket.
     private func sendWhenReady(
-        _ client: VoiceSessionClient, id: String = "id-1", suspended: Bool
+        _ client: VoiceSessionClient, id: String = wireID, suspended: Bool
     ) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while true {
@@ -216,7 +219,7 @@ final class VoiceTypedInputTests: XCTestCase {
         await socket.sentTexts().filter { $0.contains("jarvis.voice.input_text\"") }
     }
 
-    private func frame(id: String = "id-1", suspended: Bool) throws -> String {
+    private func frame(id: String = wireID, suspended: Bool) throws -> String {
         try VoiceClientMessage.inputText(clientMessageID: id, text: "Hello", microphoneSuspended: suspended).jsonString()
     }
 
@@ -345,6 +348,40 @@ final class VoiceTypedInputTests: XCTestCase {
         let finalFrames = await typedFrames(socket)
         XCTAssertEqual(finalFrames.count, 2)
         await socket.emit(#"{"type":"jarvis.session.ended"}"#)
+    }
+
+    /// The exact frames of the relay contract (`voice-typed-input`), through the real encoder, decoder and client.
+    func testTheLatestRelayAndAnOlderOneGetTheirExactFramesAndOnlyTheMatchingReceiptSettlesTheDraft() async throws {
+        let latest = #"{"type":"jarvis.voice.input_text.ready","maxChars":4000,"interruptResponse":true,"acceptsMicrophoneSuspended":true}"#
+        let older = #"{"type":"jarvis.voice.input_text.ready","maxChars":4000,"interruptResponse":true}"#
+        let withFlag = #"{"clientMessageId":"71fd9b5b-bcd2-4507-8cb9-55515eb30d5c","microphoneSuspended":true,"text":"Hello","type":"jarvis.voice.input_text"}"#
+        let plain = #"{"clientMessageId":"71fd9b5b-bcd2-4507-8cb9-55515eb30d5c","text":"Hello","type":"jarvis.voice.input_text"}"#
+        let matching = #"{"type":"jarvis.voice.input_text.receipt","clientMessageId":"71fd9b5b-bcd2-4507-8cb9-55515eb30d5c","status":"accepted","messageId":"m1"}"#
+        let another = matching.replacingOccurrences(of: wireID, with: "0b9d7b3e-5c1a-4f0e-9d3a-6a1f2c4e8b70")
+
+        for (announcement, expected) in [(latest, withFlag), (older, plain)] {
+            let socket = TypedInputSocket()
+            let client = VoiceSessionClient(
+                baseURL: try XCTUnwrap(URL(string: "https://example.invalid/api")), transport: socket
+            )
+            try await client.start(accessToken: "a.b.c")
+            await socket.emit(#"{"type":"jarvis.session.ready","sessionId":"42"}"#)
+            await socket.emit(announcement)
+
+            var input = VoiceTypedInput()
+            input.receive(VoiceServerMessage.decode(announcement))
+            let submission = try XCTUnwrap(input.submit(draft: "Hello", makeID: { wireID }))
+            XCTAssertEqual(submission.clientMessageID, wireID)
+            try await sendWhenReady(client, id: submission.clientMessageID, suspended: true)
+            let typed = await typedFrames(socket)
+            XCTAssertEqual(typed, [expected])
+
+            XCTAssertEqual(input.receive(VoiceServerMessage.decode(another)), .ignored, "Another message's receipt is not this one's")
+            XCTAssertTrue(input.isSending)
+            XCTAssertEqual(input.receive(VoiceServerMessage.decode(matching)), .accepted(text: "Hello"))
+            XCTAssertFalse(input.isSending)
+            await socket.emit(#"{"type":"jarvis.session.ended"}"#)
+        }
     }
     // MARK: Capture gate
 
