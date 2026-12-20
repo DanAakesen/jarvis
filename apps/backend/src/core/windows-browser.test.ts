@@ -3016,6 +3016,8 @@ describe('the real Windows Chat turn for a web destination', () => {
       toolCallStore: { record: async (row: unknown) => { rows.push(row); } } as unknown as ToolCallStore,
     });
     apps.push(app);
+    // Boot the app before any turn starts, so a turn's first frame is not timed against plugin startup.
+    await app.ready();
     const broker = app.workspaceCommands;
     const lease = randomUUID();
     const tabId = 'web-' + randomUUID();
@@ -3066,6 +3068,8 @@ describe('the real Windows Chat turn for a web destination', () => {
           ...turnOptions.extra,
         },
       });
+      // A non-stream answer (rate limit, auth, server error) must fail with its status instead of a parser TypeError.
+      if (response.statusCode !== 200) throw new Error(`Chat turn answered ${response.statusCode}: ${response.body.slice(0, 200)}`);
       return response.body.split('\n\n').filter(Boolean).map((frame) => ({
         name: /^event: (.*)$/mu.exec(frame)![1]!, data: JSON.parse(/^data: (.*)$/mu.exec(frame)![1]!) as Record<string, unknown>,
       }));
@@ -3260,10 +3264,16 @@ describe('the real Windows Chat turn for a web destination', () => {
       callControlWindows: (input) => input.text === 'Open YouTube',
     });
     const pending = chat.turn('Open YouTube');
-    await vi.waitFor(() => expect(chat.frames).toHaveLength(1));
-    expect((await chat.steer('and search for jazz')).statusCode).toBe(202);
-    chat.releaseOpen();
-    await pending;
+    try {
+      await vi.waitFor(() => expect(chat.frames).toHaveLength(1));
+      expect((await chat.steer('and search for jazz')).statusCode).toBe(202);
+      chat.releaseOpen();
+      await pending;
+    } finally {
+      // A failed step must not leave the held open or the turn running past the test.
+      chat.releaseOpen();
+      await pending.then(() => undefined, () => undefined);
+    }
     // The open ran once inside PI's explicit control_windows call; steering delivers the follow-up to PI with zero duplicate open.
     expect(chat.order).toEqual(['pi', 'decision', 'open', 'inspect', 'pi']);
     expect(chat.frames.filter(({ kind }) => kind === 'open')).toHaveLength(1);
