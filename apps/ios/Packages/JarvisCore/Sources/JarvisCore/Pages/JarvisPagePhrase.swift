@@ -293,7 +293,10 @@ public enum JarvisUsagePagePhrase {
 
 /// Proactive header phrase, written from the open suggestions and the next check.
 public enum JarvisProactivePagePhrase {
-    public static func make(status: JarvisProactiveStatus, openItems: Int, language: JarvisAppLanguage, firstTitle: String? = nil) -> JarvisPagePhrase {
+    public static func make(
+        status: JarvisProactiveStatus, openItems: Int, language: JarvisAppLanguage, firstTitle: String? = nil,
+        calendar: Calendar = .current, now: Date = Date()
+    ) -> JarvisPagePhrase {
         switch JarvisProactiveLogic.statusLine(status) {
         case .off:
             return JarvisPagePhrase(markup: "Dan, proactive suggestions are {off}.")
@@ -304,7 +307,7 @@ public enum JarvisProactivePagePhrase {
         if let firstTitle, openItems > 0 {
             let safeTitle = firstTitle.replacingOccurrences(of: "{", with: "(").replacingOccurrences(of: "}", with: ")")
             let next = status.nextSlotAt.flatMap(JarvisInsightsDates.parse).map {
-                JarvisInsightsDates.format($0, language: language, dateStyle: .none, timeStyle: .short)
+                JarvisProactiveLogic.nextCheckText($0, language: language, calendar: calendar, now: now)
             }
             let tail = next.map { " The next check is at {\($0)}." } ?? ""
             return JarvisPagePhrase(markup: "Dan, {\(openItems) \(openItems == 1 ? "finding is" : "findings are")} open, and {\(safeTitle)} is first.\(tail)")

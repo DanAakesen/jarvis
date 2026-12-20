@@ -25,7 +25,18 @@ public final class JarvisOwnerControlsModel {
         case invalid
         case conflict
         case unavailable
+        /// The rating and note are saved, but the backend could not mirror them onto the linked finding yet.
+        /// `retryUnconfirmedRating` sends the same request again once the list is read.
+        case partiallySaved
+        /// A retry was not sent because another device has changed the message since.
+        case superseded
         case failed(JarvisInsightsFailure)
+    }
+
+    /// A thumb the backend saved but could not mirror onto the finding it came from.
+    public struct UnconfirmedRating: Equatable, Sendable {
+        public let up: Bool
+        public let note: String?
     }
 
     public private(set) var watches = JarvisOwnerSlot<JarvisWatchesSnapshot>()
@@ -43,19 +54,46 @@ public final class JarvisOwnerControlsModel {
     public let voiceField = JarvisGuardedAutosave<JarvisVoiceValues, String>(
         merge: { JarvisVoiceValues.merged(draft: $0, from: $1, onto: $2) }
     )
+    /// The Home briefing status and its separate monthly ceiling (shown on Proactive → Checks). Its briefing is the
+    /// store it was made with, which the app shares with Home and the Lock Screen widget.
+    public let homeBriefing: JarvisHomeBriefingModel
 
     public private(set) var writing = false
     public private(set) var reminderMessage: [String: String] = [:]
     public private(set) var ratingFailure: String?
+    /// Messages whose thumb is saved but not yet mirrored onto their finding, with the thumb and note that were sent.
+    public private(set) var unconfirmedRatings: [String: UnconfirmedRating] = [:]
+    /// Notes the owner has typed for a message and not yet saved, by message id. Held here, not in a row, so a note
+    /// survives the message moving between To review and Reviewed. A message with no entry has not been edited.
+    public private(set) var outreachDrafts: [String: String] = [:]
+    /// Outreach messages with a rating save on the way: a second save for the same message waits until it is done.
+    public private(set) var ratingInFlight: Set<String> = []
+    /// Raised each time a rating the server confirmed also moved a Proactive finding's rating (the message came from
+    /// one), so the findings list reads again instead of showing the older rating.
+    public private(set) var linkedItemRatingVersion = 0
 
     @ObservationIgnored private var client: JarvisOwnerControlsClient?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private var onFailure: (@MainActor (Error) -> Void)?
+    /// Ratings the server confirmed, with when: a list read that began before one is older than it and gets it laid over.
+    /// A partial save is laid over the same way, as the message the backend holds for its own side, with no rated time.
+    @ObservationIgnored private var outreachConfirmed: [String: (record: JarvisOutreachRecord, version: Int)] = [:]
+    @ObservationIgnored private var outreachVersion = 0
+    @ObservationIgnored private var outreachReloadQueued = false
+    /// The version at which the newest successful list read began. A partial save is judged only by a read that began
+    /// after it; until one succeeds, the retry stays on offer wherever the message is listed.
+    @ObservationIgnored private var lastGoodReadBegan = -1
+    @ObservationIgnored private var unconfirmedVersion: [String: Int] = [:]
 
-    public init(client: JarvisOwnerControlsClient? = nil, now: @escaping @Sendable () -> Date = { Date() }) {
+    public init(
+        client: JarvisOwnerControlsClient? = nil,
+        briefing: JarvisHomeBriefingStore? = nil,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
         self.client = client
         self.now = now
+        self.homeBriefing = JarvisHomeBriefingModel(briefing: briefing)
         budgetField.bind { [weak self] cap, revision in
             guard let self else { throw CancellationError() }
             return try await self.writeBudget(cap, revision)
@@ -69,6 +107,7 @@ public final class JarvisOwnerControlsModel {
     public func bind(client: JarvisOwnerControlsClient?, onFailure: (@MainActor (Error) -> Void)? = nil) {
         self.client = client
         self.onFailure = onFailure ?? self.onFailure
+        homeBriefing.bind(client: client?.homeBriefing, onFailure: onFailure)
     }
 
     /// Sign-out or a new session: nothing from the last owner is kept.
@@ -76,8 +115,10 @@ public final class JarvisOwnerControlsModel {
         generation += 1
         watches = .init(); spending = .init(); summary = .init(); inbox = .init(); limits = .init()
         reminders = .init(); outreach = .init(); piBudget = .init(); voice = .init()
-        budgetField.reset(); voiceField.reset()
-        writing = false; reminderMessage = [:]; ratingFailure = nil
+        budgetField.reset(); voiceField.reset(); homeBriefing.reset()
+        writing = false; reminderMessage = [:]; ratingFailure = nil; unconfirmedRatings = [:]
+        ratingInFlight = []; outreachConfirmed = [:]; outreachVersion = 0; linkedItemRatingVersion = 0
+        outreachReloadQueued = false; outreachDrafts = [:]; lastGoodReadBegan = -1; unconfirmedVersion = [:]
     }
 
     // MARK: Reads (never write)
@@ -85,6 +126,7 @@ public final class JarvisOwnerControlsModel {
     private func run<Value: Equatable & Sendable>(
         _ slot: ReferenceWritableKeyPath<JarvisOwnerControlsModel, JarvisOwnerSlot<Value>>,
         accepting: (@MainActor (Value) -> Bool)? = nil,
+        transform: (@MainActor (Value) -> Value)? = nil,
         _ fetch: @Sendable (JarvisOwnerControlsClient) async throws -> Value?
     ) async {
         guard let client else {
@@ -100,7 +142,7 @@ public final class JarvisOwnerControlsModel {
             guard started == generation else { return }
             // A read that began before a save finished is older than that save and is dropped.
             if let value, let accepting, !accepting(value) { return }
-            if let value { self[keyPath: slot].value = value }
+            if let value { self[keyPath: slot].value = transform?(value) ?? value }
             self[keyPath: slot].failure = value == nil ? .unavailable : nil
             if value != nil { self[keyPath: slot].loadedAt = now() }
         } catch {
@@ -116,7 +158,42 @@ public final class JarvisOwnerControlsModel {
     public func loadInbox() async { await run(\.inbox) { try await $0.inboxStatus() } }
     public func loadLimits() async { await run(\.limits) { try await $0.dailyLimits() } }
     public func loadReminders() async { await run(\.reminders) { try await $0.reminders() } }
-    public func loadOutreach() async { await run(\.outreach) { try await $0.outreach() } }
+    /// A read that began before a confirmed rating is older than it, so that rating is laid over what it returned. A call
+    /// made while a read is running is not dropped: the read runs once more when the first one is done, so a change made
+    /// meanwhile (on this phone or by the server) is not missed. What a read shows then settles the notes still waiting
+    /// and the thumbs still unconfirmed (`reconcileOutreach`).
+    public func loadOutreach() async {
+        if outreach.isLoading { outreachReloadQueued = true; return }
+        repeat {
+            outreachReloadQueued = false
+            let began = outreachVersion
+            await run(\.outreach, transform: { [self] records in
+                lastGoodReadBegan = max(lastGoodReadBegan, began)
+                let shown = records.map { record in
+                    guard let confirmed = outreachConfirmed[record.id], confirmed.version > began else { return record }
+                    return confirmed.record
+                }
+                reconcileOutreach(with: shown, began: began)
+                return shown
+            }) { try await $0.outreach() }
+        } while outreachReloadQueued
+    }
+
+    /// Settles local state against a list the server returned. A typed note the server already holds is dropped. A thumb
+    /// that was saved but not mirrored is forgotten once a read that began after the save shows the message with a
+    /// different thumb or note, or no longer lists it, so it never comes back if the message later changes again.
+    private func reconcileOutreach(with records: [JarvisOutreachRecord], began: Int) {
+        for (id, pending) in unconfirmedRatings where began >= (unconfirmedVersion[id] ?? 0) {
+            if let record = records.first(where: { $0.id == id }), Self.matches(record, pending) { continue }
+            unconfirmedRatings[id] = nil
+            unconfirmedVersion[id] = nil
+        }
+        for (id, draft) in outreachDrafts {
+            guard let record = records.first(where: { $0.id == id }) else { continue }
+            let held = record.ratingNote?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !held.isEmpty, draft.trimmingCharacters(in: .whitespacesAndNewlines) == held { outreachDrafts[id] = nil }
+        }
+    }
 
     public func loadPiBudget() async {
         let field = budgetField
@@ -271,27 +348,143 @@ public final class JarvisOwnerControlsModel {
 
     // MARK: Outreach feedback
 
+    /// What the note box shows for a message: the owner's unsaved edit when there is one, else the saved note.
+    public func outreachNote(for record: JarvisOutreachRecord) -> String {
+        outreachDrafts[record.id] ?? record.ratingNote ?? ""
+    }
+
+    /// Whether the owner has typed in this message's note box since it was last saved.
+    public func hasOutreachDraft(_ id: String) -> Bool { outreachDrafts[id] != nil }
+
+    public func setOutreachNote(_ text: String, for id: String) { outreachDrafts[id] = text }
+
+    public func discardOutreachNote(for id: String) { outreachDrafts[id] = nil }
+
+    /// One tap on Useful or Not useful. The note sent is the one the owner typed for this message, if any; otherwise
+    /// none is sent, so a note written for the opposite rating is never carried over a switch. The draft is dropped once
+    /// the server holds that note (a confirmed save, or a save whose linked mirror failed: the message's own note is
+    /// saved then). A note typed or changed while the save ran is never dropped, and every other outcome keeps it.
+    @discardableResult
+    public func rateOutreachWithDraft(_ record: JarvisOutreachRecord, up: Bool) async -> WriteOutcome {
+        let typed = outreachDrafts[record.id]
+        let sent = typed?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let outcome = await rateOutreach(record, up: up, note: (sent?.isEmpty ?? true) ? nil : sent)
+        if outcome == .saved || outcome == .partiallySaved { dropDraft(record.id, ifUnchangedFrom: typed) }
+        return outcome
+    }
+
+    /// Drops the draft only while it is still exactly what was typed when it was sent.
+    private func dropDraft(_ id: String, ifUnchangedFrom typed: String?) {
+        guard let typed, outreachDrafts[id] == typed else { return }
+        outreachDrafts[id] = nil
+    }
+
+    /// Drops a draft that says what a thumb already holds, however it is spelled around the edges.
+    private func dropDraft(_ id: String, matching note: String?) {
+        guard let draft = outreachDrafts[id]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              draft == (note ?? "") else { return }
+        outreachDrafts[id] = nil
+    }
+
+    /// Saves the rating with its note. `.saved` means the server returned the same message with the rating sent; then
+    /// the list shows that message at once and reads again. Any other answer is `.failed` and changes nothing on screen.
+    /// A thumb saved earlier but not yet mirrored stays on offer when this save fails, because the failure says nothing
+    /// about it.
     @discardableResult
     public func rateOutreach(_ record: JarvisOutreachRecord, up: Bool, note: String?) async -> WriteOutcome {
         guard let client else { return .unavailable }
-        if let note, note.trimmingCharacters(in: .whitespacesAndNewlines).count > JarvisOutreachRecord.noteLimit {
+        if let note, JarvisOutreachRecord.noteProblem(note.trimmingCharacters(in: .whitespacesAndNewlines)) != nil {
             return .invalid
         }
+        guard !ratingInFlight.contains(record.id) else { return .conflict }
         let started = generation
         ratingFailure = nil
+        let earlier = unconfirmedRatings[record.id]
+        unconfirmedRatings[record.id] = nil
+        ratingInFlight.insert(record.id)
+        defer { if started == generation { ratingInFlight.remove(record.id) } }
         do {
             let updated = try await client.rateOutreach(id: record.id, up: up, note: note)
             guard started == generation else { return .unavailable }
+            outreachVersion += 1
+            outreachConfirmed[updated.id] = (updated, outreachVersion)
             if var items = outreach.value, let index = items.firstIndex(where: { $0.id == updated.id }) {
                 items[index] = updated
                 outreach.value = items
             }
+            if updated.itemId != nil { linkedItemRatingVersion += 1 }
+            await loadOutreach()
             return .saved
+        } catch JarvisInsightsError.linkedFeedbackUnavailable {
+            guard started == generation else { return .unavailable }
+            // The message's own rating and note are saved. Show it as reviewed at once, with no rated time because the
+            // server has not told us one, and remember exactly what was sent. Then read the saved state: if that read
+            // fails, the retry stays on offer, because nothing yet says the saved state has changed.
+            let sent = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+            unconfirmedRatings[record.id] = UnconfirmedRating(up: up, note: (sent?.isEmpty ?? true) ? nil : sent)
+            outreachVersion += 1
+            unconfirmedVersion[record.id] = outreachVersion
+            let base = outreach.value?.first { $0.id == record.id } ?? record
+            let shown = base.rated(up: up, note: (sent?.isEmpty ?? true) ? nil : sent)
+            outreachConfirmed[record.id] = (shown, outreachVersion)
+            if var items = outreach.value, let index = items.firstIndex(where: { $0.id == record.id }) {
+                items[index] = shown
+                outreach.value = items
+            }
+            if record.itemId != nil { linkedItemRatingVersion += 1 }
+            await loadOutreach()
+            return .partiallySaved
         } catch {
             guard started == generation else { return .unavailable }
+            if unconfirmedRatings[record.id] == nil { unconfirmedRatings[record.id] = earlier }
             ratingFailure = record.id
             onFailure?(error)
             return .failed(JarvisInsightsFailure(error))
         }
+    }
+
+    /// Whether the retry applies to this message: it shows the thumb and note whose linked rating is unconfirmed, or no
+    /// read has finished since the partial save, so nothing says another device changed it. Once a later read shows a
+    /// different thumb or note, the hint and the retry no longer apply.
+    public func hasUnconfirmedRating(_ record: JarvisOutreachRecord) -> Bool {
+        guard let pending = unconfirmedRatings[record.id] else { return false }
+        if Self.matches(record, pending) { return true }
+        return lastGoodReadBegan < (unconfirmedVersion[record.id] ?? 0)
+    }
+
+    /// Sends the unconfirmed thumb and note again, unchanged, but only after reading the list and finding the message
+    /// still holding exactly that thumb and note. Otherwise the newer state wins and nothing is sent.
+    @discardableResult
+    public func retryUnconfirmedRating(id: String) async -> WriteOutcome {
+        guard let client else { return .unavailable }
+        guard let pending = unconfirmedRatings[id] else { return .unchanged }
+        guard !ratingInFlight.contains(id) else { return .conflict }
+        let started = generation
+        // A fresh read of its own: the shared list read may already be in flight and older than a change elsewhere.
+        let fresh: [JarvisOutreachRecord]
+        do {
+            fresh = try await client.outreach()
+        } catch {
+            guard started == generation else { return .unavailable }
+            onFailure?(error)
+            return .failed(JarvisInsightsFailure(error))
+        }
+        guard started == generation else { return .unavailable }
+        guard let current = fresh.first(where: { $0.id == id }), Self.matches(current, pending) else {
+            unconfirmedRatings[id] = nil
+            unconfirmedVersion[id] = nil
+            dropDraft(id, matching: pending.note)
+            await loadOutreach()
+            return .superseded
+        }
+        let outcome = await rateOutreach(current, up: pending.up, note: pending.note)
+        if case .failed = outcome, started == generation, unconfirmedRatings[id] == nil { unconfirmedRatings[id] = pending }
+        if outcome == .saved || outcome == .partiallySaved { dropDraft(id, matching: pending.note) }
+        return outcome
+    }
+
+    private static func matches(_ record: JarvisOutreachRecord, _ pending: UnconfirmedRating) -> Bool {
+        let note = record.ratingNote?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return record.rating == (pending.up ? "up" : "down") && (note?.isEmpty == true ? nil : note) == pending.note
     }
 }

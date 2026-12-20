@@ -8,6 +8,7 @@ struct JarvisXWatchView: View {
     let language: JarvisAppLanguage
 
     @State private var watches: [JarvisXWatch]?
+    @State private var ranked = false
     @State private var usage: JarvisXWatchUsage?
     @State private var usageFailed = false
     @State private var loadError: String?
@@ -26,7 +27,7 @@ struct JarvisXWatchView: View {
             actions: {
                 JarvisIconButton(title: "Add person or topic", systemImage: "plus",
                     identifier: "proactive.xWatch.add", isDisabled: watches.map { $0.count >= 50 } ?? true) {
-                    selection = JarvisXWatch()
+                    selection = JarvisXWatch(priority: ranked ? .normal : nil)
                 }
             }
         ) {
@@ -39,7 +40,8 @@ struct JarvisXWatchView: View {
         .task(id: refreshID) { await load() }
         .sheet(item: $selection) { selected in
             if let client, let watches {
-                JarvisXWatchEditor(client: client, original: selected, watches: watches) { updated in
+                JarvisXWatchEditor(client: client, original: selected, watches: watches, ranked: ranked,
+                                   onRanked: { ranked = $0 }) { updated in
                     self.watches = updated
                 }
             }
@@ -50,6 +52,10 @@ struct JarvisXWatchView: View {
         if let watches {
             if watches.count >= 50 {
                 Text("Remove an entry to add another. The limit is 50.").font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
+            }
+            if !ranked {
+                Text("This Jarvis server does not support watch priorities yet, so they cannot be shown or changed here. Your other edits still save.")
+                    .font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
             }
             if watches.isEmpty {
                 JarvisInsightsCard {
@@ -92,7 +98,7 @@ struct JarvisXWatchView: View {
                     if watch.handle != nil {
                         Text(interestPreview(watch)).font(JarvisFont.font(.bodySmall)).lineLimit(2)
                     }
-                    Label(watch.enabled ? (watch.delivery == .push ? "Inbox + phone notification" : "Inbox only") : "Paused",
+                    Label(watchStatus(watch),
                         systemImage: watch.enabled ? (watch.delivery == .push ? "bell" : "tray") : "pause.circle")
                         .font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
                 }
@@ -105,6 +111,12 @@ struct JarvisXWatchView: View {
             .jarvisPadding(.horizontal, .large)
             .jarvisPadding(.vertical, .listRowVertical)
         }
+    }
+
+    private func watchStatus(_ watch: JarvisXWatch) -> String {
+        let delivery = watch.enabled ? (watch.delivery == .push ? "Inbox + phone notification" : "Inbox only") : "Paused"
+        guard ranked, let priority = watch.priority else { return delivery }
+        return "\(priority.title) priority · \(delivery)"
     }
 
     private func interestPreview(_ watch: JarvisXWatch) -> String {
@@ -141,9 +153,11 @@ struct JarvisXWatchView: View {
     private func load() async {
         guard let client else { loadError = "Connect to Jarvis to load your people and topics."; return }
         do {
-            let fresh = try await client.loadSettings().xWatchlist().watches
+            let response = try await client.loadRankedXWatchSettings()
+            let fresh = try response.xWatchlist().watches
             guard !Task.isCancelled else { return }
             watches = fresh
+            ranked = response.ranksXWatches
             loadError = nil
             #if DEBUG && targetEnvironment(simulator)
             let arguments = ProcessInfo.processInfo.arguments
@@ -178,8 +192,10 @@ private struct JarvisXWatchEditor: View {
     let original: JarvisXWatch
     @State private var isNew: Bool
     let onUpdate: ([JarvisXWatch]) -> Void
+    let onRanked: (Bool) -> Void
 
     @State private var watches: [JarvisXWatch]
+    @State private var ranked: Bool
     @State private var person: Bool
     @State private var handle: String
     @State private var draft: JarvisXWatch
@@ -190,12 +206,14 @@ private struct JarvisXWatchEditor: View {
     @State private var readOnly = false
     @State private var errorMessage: String?
 
-    init(client: JarvisSettingsClient, original: JarvisXWatch, watches: [JarvisXWatch],
-         onUpdate: @escaping ([JarvisXWatch]) -> Void) {
+    init(client: JarvisSettingsClient, original: JarvisXWatch, watches: [JarvisXWatch], ranked: Bool,
+         onRanked: @escaping (Bool) -> Void, onUpdate: @escaping ([JarvisXWatch]) -> Void) {
         self.client = client
         self.original = original
         _isNew = State(initialValue: !watches.contains { $0.id == original.id })
         self.onUpdate = onUpdate
+        self.onRanked = onRanked
+        _ranked = State(initialValue: ranked)
         _watches = State(initialValue: watches)
         _person = State(initialValue: original.handle != nil)
         _handle = State(initialValue: original.handle.map { "@" + $0 } ?? "")
@@ -231,6 +249,7 @@ private struct JarvisXWatchEditor: View {
                         }
                     }
                     matchCard
+                    if ranked { priorityCard }
                     deliveryCard
                     if !isNew {
                         JarvisLabelledButton(title: "Remove entry", systemImage: "trash", isDisabled: mustRefresh,
@@ -311,6 +330,16 @@ private struct JarvisXWatchEditor: View {
         }
     }
 
+    private var priorityCard: some View {
+        JarvisInsightsCard(title: "Priority") {
+            JarvisSegmentedBar(title: "Priority", identifierPrefix: "proactive.xWatch.priority",
+                items: JarvisSourcePriority.allCases.map { JarvisTabItem(tag: $0, title: $0.title) },
+                selection: Binding(get: { draft.priority ?? .normal }, set: { draft.priority = $0 }))
+            Text("Priority guides how much attention Jarvis gives a source. It does not change how updates are delivered.")
+                .font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
+        }
+    }
+
     private var deliveryCard: some View {
         JarvisInsightsCard(title: "Delivery") {
             deliveryRow("Inbox only", symbol: "tray", choice: .inbox)
@@ -350,7 +379,7 @@ private struct JarvisXWatchEditor: View {
         working = true
         defer { working = false }
         do {
-            let response = try await client.saveXWatches(next, expected: watches)
+            let response = try await client.saveXWatches(next, expected: watches, ranked: ranked)
             onUpdate(try response.xWatchlist().watches)
             await JarvisAppCache.invalidate(.settings)
             dismiss()
@@ -365,8 +394,10 @@ private struct JarvisXWatchEditor: View {
 
     private func reloadAfterConflict() async {
         do {
-            let fresh = try await client.loadSettings()
+            let fresh = try await client.loadRankedXWatchSettings()
             watches = try fresh.xWatchlist().watches
+            ranked = fresh.ranksXWatches
+            onRanked(ranked)
             onUpdate(watches)
             await JarvisAppCache.invalidate(.settings)
             mustRefresh = false

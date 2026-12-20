@@ -251,6 +251,7 @@
 "insights.proactiveMarkSeen" = "Seen";
 "insights.proactiveSnoozedUntil" = "Snoozed until %@";
 "insights.proactiveActionFailed" = "The action failed";
+"insights.proactiveLinkedFeedbackPending" = "Saved on the finding, but the message it came from is not updated yet. Tap the same thumb again to finish.";
 "insights.proactiveEmpty" = "No open suggestions";
 "insights.proactiveEmptyEarlier" = "No earlier suggestions";
 "insights.proactiveUnavailable" = "Proactive is not available";
@@ -258,6 +259,7 @@
 "insights.proactiveQuietBanner" = "Quiet hours";
 "insights.proactiveCheckStarted" = "Check started";
 "insights.proactiveCheckFailed" = "The check could not start";
+"insights.proactiveCheckLimited" = "Check limit reached. Try again later.";
 "insights.editorTitle" = "Proactive settings";
 "insights.editorSources" = "Sources";
 "insights.editorCategories" = "Categories";
@@ -270,6 +272,8 @@
 "insights.editorFeedsPlaceholder" = "One https link per line";
 "insights.editorAddFeed" = "Add feed";
 "insights.editorRemoveFeed" = "Remove feed";
+"insights.editorFeedPriority" = "Priority";
+"insights.editorFeedPriorityHelp" = "Priority guides how much attention Jarvis gives a source. It does not change how updates are delivered.";
 "insights.editorBrainInstructions" = "Advanced: review routine";
 "insights.editorIssueBrainInstructions" = "Enter instructions of up to 16,000 characters.";
 "insights.editorIssueDailyLimit" = "Daily limits must be 0–24";

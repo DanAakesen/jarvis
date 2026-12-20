@@ -288,6 +288,26 @@ public final class JarvisHomeBriefingStore {
         await task.value
     }
 
+    /// The one read after Proactive saw that Jarvis looked again. A read already in flight may predate the look, so it
+    /// is awaited and one more is sent; with none in flight this is a single read, shared with every surface. It never
+    /// asks for a new briefing, and a wait the server named holds it like any other read.
+    public func reloadAfterLook() async {
+        guard isConnected, !isHeld else { return }
+        let current = session
+        if let inflight {
+            await inflight.value
+            guard isConnected, session == current else { return }
+        }
+        await reload()
+    }
+
+    /// Takes the briefing the server returned with a request to look again, under the rules of a read: an older answer
+    /// never replaces a newer one, and while a vote or dismissal is on its way that answer decides.
+    public func accept(_ briefing: JarvisHomeBriefing) {
+        guard isConnected, pending.isEmpty else { return }
+        adopt(briefing)
+    }
+
     private func finishRead(_ result: Result<JarvisHomeBriefingClient.Reading, Error>, session read: UUID, epoch started: Int) {
         guard read == session else { return }
         inflight = nil

@@ -31,6 +31,159 @@ final class JarvisProactiveWakesTests: XCTestCase {
         XCTAssertEqual(wakes[1].triggerTitle, "Morning")
     }
 
+    func testAQuietWakeSaysWhyOnlyWhenNothingElseDoesAndNothingWasDelivered() throws {
+        let quiet = #"[{"code":"quiet","line":"Nothing worth telling you","count":1}]"#
+        func wake(_ outcomes: String, _ extra: String) throws -> JarvisProactiveWake {
+            let json = """
+            {"id":"w","at":"2026-12-13T08:00:00Z","trigger":"morning","eventCount":1,"outcomes":\(outcomes)\(extra)}
+            """
+            return try JSONDecoder().decode(JarvisProactiveWake.self, from: Data(json.utf8))
+        }
+        XCTAssertEqual(try wake(quiet, #","quietReason":"budget""#).quietReasonText, "Held back by the budget")
+        XCTAssertEqual(try wake("[]", #","quietReason":"no_new_evidence""#).quietReasonText, "No new evidence")
+        XCTAssertNil(try wake(quiet, #","quietReason":"budget","deliveryConfirmed":true"#).quietReasonText)
+        XCTAssertNil(try wake(quiet, #","quietReason":"intentional_silence""#).quietReasonText)
+        XCTAssertNil(try wake(quiet, #","quietReason":"a_code_from_the_future""#).quietReasonText)
+        XCTAssertNil(try wake(quiet, "").quietReasonText)
+        XCTAssertNil(
+            try wake(#"[{"code":"quiet","line":"x","count":1,"reason":"duplicate"}]"#, #","quietReason":"budget""#).quietReasonText,
+            "an outcome line that already gives a reason is not repeated"
+        )
+        XCTAssertNil(try wake(#"[{"code":"acted","line":"x","count":1}]"#, #","quietReason":"budget""#).quietReasonText)
+    }
+
+    @MainActor
+    func testInboxClosedListIsReadOnlyScopedAndDroppedWhenTheScopeChanges() async throws {
+        let open = JarvisInboxItem(id: "11111111", path: "Inbox/Open.md", title: "Open", excerpt: "", closed: false)
+        let closed = JarvisInboxItem(
+            id: "22222222", path: "Inbox/Closed/Done.md", title: "Done", excerpt: "", closed: true, lastFeedback: .up
+        )
+        let older = JarvisInboxItem(
+            id: "55555555", path: "Inbox/Closed/Older.md", title: "Older", excerpt: "", closed: true, createdAt: "2026-12-01T09:00:00Z"
+        )
+        let newer = JarvisInboxItem(
+            id: "66666666", path: "Inbox/Closed/Newer.md", title: "Newer", excerpt: "", closed: true, createdAt: "2026-12-10T09:00:00Z"
+        )
+        let gate = AsyncGate()
+        await gate.hold()
+        let model = JarvisProactiveInboxModel(
+            undoDuration: .milliseconds(10),
+            loadItems: { _ in [open] },
+            loadClosedItems: { scope in
+                if scope == nil { return [open, older, closed, newer] }
+                await gate.enter()
+                return [closed]
+            },
+            loadDetail: { _ in throw JarvisClientError.networkFailure },
+            closeItem: { _, _ in throw JarvisClientError.networkFailure },
+            sendFeedback: { _, _, _ in throw JarvisClientError.networkFailure },
+            sleep: { _ in }
+        )
+        await model.loadClosedItems()
+        XCTAssertEqual(
+            model.closedItems.map(\.id), ["66666666", "55555555", "22222222"],
+            "only closed rows, newest first, undated last"
+        )
+        XCTAssertTrue(model.closedLoaded)
+
+        model.scope = .work
+        XCTAssertTrue(model.closedItems.isEmpty)
+        XCTAssertFalse(model.closedLoaded)
+        let slow = Task { @MainActor in await model.loadClosedItems() }
+        await gate.waitForEntry(1)
+        model.scope = .personal
+        await gate.release()
+        await slow.value
+        XCTAssertFalse(model.closedLoaded, "a read for the old scope must not fill the new scope's list")
+        XCTAssertTrue(model.closedItems.isEmpty)
+    }
+
+    @MainActor
+    func testInboxSearchFiltersLoadedNotesAndFlagsAFullPage() async throws {
+        let bills = JarvisInboxItem(id: "77777777", path: "Inbox/Bills.md", title: "Electric Bill", excerpt: "Due Friday")
+        let trip = JarvisInboxItem(id: "88888888", path: "Inbox/Trips/Oslo.md", title: "Weekend", excerpt: "Train tickets")
+        let model = JarvisProactiveInboxModel(
+            undoDuration: .milliseconds(10),
+            loadItems: { _ in [bills, trip] },
+            loadClosedItems: { _ in [] },
+            loadDetail: { _ in throw JarvisClientError.networkFailure },
+            closeItem: { _, _ in throw JarvisClientError.networkFailure },
+            sendFeedback: { _, _, _ in throw JarvisClientError.networkFailure },
+            sleep: { _ in }
+        )
+        await model.loadItems()
+        XCTAssertFalse(model.isSearching)
+        XCTAssertEqual(model.searchedOpenItems.count, 2)
+        model.searchText = "  ELECTRIC "
+        XCTAssertEqual(model.searchedOpenItems.map(\.id), ["77777777"], "title, case-insensitive and trimmed")
+        model.searchText = "tickets"
+        XCTAssertEqual(model.searchedOpenItems.map(\.id), ["88888888"], "excerpt")
+        model.searchText = "oslo"
+        XCTAssertEqual(model.searchedOpenItems.map(\.id), ["88888888"], "path")
+        model.searchText = "nothing"
+        XCTAssertTrue(model.searchedOpenItems.isEmpty)
+        XCTAssertFalse(model.openListMayBeTruncated)
+    }
+
+    @MainActor
+    func testInboxCombinedReadCutShortIsSaidEvenWithNoClosedNote() async throws {
+        let open = JarvisInboxItem(id: "99999999", path: "Inbox/Open.md", title: "Open", excerpt: "")
+        let model = JarvisProactiveInboxModel(
+            undoDuration: .milliseconds(10),
+            loadItems: { _ in [open] },
+            loadItemsPage: { _ in JarvisInboxPage(items: [open], truncated: false) },
+            loadClosedPage: { _ in JarvisInboxPage(items: [open], truncated: true) },
+            loadDetail: { _ in throw JarvisClientError.networkFailure },
+            closeItem: { _, _ in throw JarvisClientError.networkFailure },
+            sendFeedback: { _, _, _ in throw JarvisClientError.networkFailure },
+            sleep: { _ in }
+        )
+        await model.loadItems()
+        await model.loadClosedItems()
+        XCTAssertTrue(model.closedItems.isEmpty, "the open notes filled the page, so no closed note is loaded")
+        XCTAssertTrue(model.showsTruncationNote(closed: true), "the server's flag is said without a search")
+        XCTAssertFalse(model.showsTruncationNote(closed: false))
+        model.scope = .work
+        XCTAssertFalse(model.showsTruncationNote(closed: true), "a new scope forgets the old flag")
+    }
+
+    @MainActor
+    func testInboxNotesThatShareAnIDAreNeverRatedOrClosed() async throws {
+        let sha = String(repeating: "a", count: 40)
+        let first = JarvisInboxItem(id: "33333333", path: "Inbox/One.md", title: "One", excerpt: "")
+        let twin = JarvisInboxItem(id: "33333333", path: "Inbox/Two.md", title: "Two", excerpt: "")
+        let single = JarvisInboxItem(id: "44444444", path: "Inbox/Solo.md", title: "Solo", excerpt: "")
+        let writes = InboxWriteCounter()
+        let model = JarvisProactiveInboxModel(
+            undoDuration: .milliseconds(10),
+            loadItems: { _ in [first, twin, single] },
+            loadDetail: { id in
+                JarvisInboxItemDetail(summary: id == single.id ? single : first, sha: sha, content: "Body")
+            },
+            closeItem: { _, _ in
+                await writes.record()
+                throw JarvisClientError.networkFailure
+            },
+            sendFeedback: { _, _, _ in
+                await writes.record()
+                throw JarvisClientError.networkFailure
+            },
+            sleep: { _ in }
+        )
+        await model.loadItems()
+        XCTAssertTrue(model.isAmbiguous(first.id))
+        XCTAssertFalse(model.isAmbiguous(single.id))
+        model.openDetail(for: first)
+        model.openDetail(for: single)
+        await model.settle()
+        XCTAssertFalse(model.canClose(first))
+        let rated = await model.sendFeedback(.up, for: first)
+        XCTAssertFalse(rated)
+        XCTAssertTrue(model.canClose(single), "a note with its own ID is unaffected")
+        let count = await writes.count
+        XCTAssertEqual(count, 0, "nothing was sent for the shared ID")
+    }
+
     func testOpeningProactiveSettingsProducesNoAutomaticSaveWhenOffOrPaused() {
         let sources = JarvisProactiveSourceID.allCases.map {
             JarvisProactiveToggle(id: $0, enabled: $0 != .x && $0 != .location)
@@ -60,6 +213,151 @@ final class JarvisProactiveWakesTests: XCTestCase {
         editor.rebase(onto: reloaded)
         XCTAssertFalse(editor.isDirty)
         XCTAssertNil(editor.beginSave())
+    }
+
+    func testRankedNewsFeedPrioritiesSaveAsNewsFeedItemsAndSurviveRebase() throws {
+        let rev1 = String(repeating: "1", count: 64)
+        let rev2 = String(repeating: "2", count: 64)
+        let a = "https://a.example.com/feed"
+        let b = "https://b.example.com/feed"
+        func ranked(_ revision: String, _ items: [JarvisNewsFeedItem]) -> JarvisProactiveConfig {
+            JarvisProactiveConfig(
+                paused: false, monthlyBudgetDkk: 50, backgroundTurnsPerDay: 12,
+                sources: [], newsFeeds: items.map(\.url), newsFeedItems: items,
+                brainInstructions: nil, revision: revision
+            )
+        }
+        var editor = JarvisProactiveSettingsEditor(settings: ranked(rev1, [.init(url: a, priority: .normal), .init(url: b, priority: .high)]))
+        XCTAssertTrue(editor.draft.ranksFeeds)
+        XCTAssertEqual(editor.draft.feedPriority(for: b), .high)
+        XCTAssertFalse(editor.isDirty)
+
+        editor.draft.setFeedPriority(.critical, for: a)
+        XCTAssertTrue(editor.isDirty)
+        let patch = try XCTUnwrap(editor.beginSave())
+        XCTAssertNil(patch.newsFeeds, "the server rejects newsFeeds together with newsFeedItems")
+        XCTAssertEqual(patch.newsFeedItems, [.init(url: a, priority: .critical), .init(url: b, priority: .high)])
+
+        editor.draft.setFeedPriority(.normal, for: b)
+        editor.saveSucceeded(ranked(rev2, [.init(url: a, priority: .critical), .init(url: b, priority: .high)]))
+        XCTAssertEqual(editor.draft.feedPriority(for: a), .critical)
+        XCTAssertEqual(editor.draft.feedPriority(for: b), .normal, "an edit made while saving is kept")
+
+        editor.draft.removeFeed(at: 1)
+        XCTAssertEqual(editor.draft.feedPriorities[b], nil)
+        XCTAssertEqual(editor.draft.feeds, [a])
+    }
+
+    func testNewsFeedPrioritiesAreIgnoredWhenTheServerListDoesNotMatch() throws {
+        let json = #"{"paused":false,"monthlyBudgetDkk":50,"backgroundTurnsPerDay":10,"sources":[],"categories":[],"suggestionScope":"personal","newsFeeds":["https://a.example.com/feed"],"newsFeedItems":[{"url":"https://other.example.com/feed","priority":"high"}],"preferences":[],"revision":"\#(String(repeating: "1", count: 64))"}"#
+        let config = try JSONDecoder().decode(JarvisProactiveConfig.self, from: Data(json.utf8))
+        XCTAssertNil(config.newsFeedItems)
+        var draft = JarvisProactiveSettingsDraft(config)
+        XCTAssertFalse(draft.ranksFeeds)
+        draft.setFeedPriority(.high, for: "https://a.example.com/feed")
+        XCTAssertEqual(draft.feedPriority(for: "https://a.example.com/feed"), .normal)
+        draft.addFeed("https://c.example.com/feed")
+        let patch = draft.patch(from: config)
+        XCTAssertEqual(patch?.newsFeeds, ["https://a.example.com/feed", "https://c.example.com/feed"])
+        XCTAssertNil(patch?.newsFeedItems)
+    }
+
+    func testFeedSpellingsOfOneAddressShareAPriorityAndRepeatsCollapseInTheRankedPatch() throws {
+        let plain = "https://a.example.com/feed"
+        let spelled = "HTTPS://A.Example.com/feed#top"
+        let root = "https://b.example.com"
+        let rootSlash = "https://b.example.com/"
+        func ranked(_ feeds: [JarvisNewsFeedItem]) -> JarvisProactiveConfig {
+            JarvisProactiveConfig(
+                paused: false, monthlyBudgetDkk: 50, backgroundTurnsPerDay: 12,
+                sources: [], newsFeeds: feeds.map(\.url), newsFeedItems: feeds,
+                brainInstructions: nil, revision: String(repeating: "1", count: 64)
+            )
+        }
+        XCTAssertEqual(JarvisProactiveSettingsDraft.feedKey(spelled), JarvisProactiveSettingsDraft.feedKey(plain))
+        XCTAssertEqual(JarvisProactiveSettingsDraft.feedKey(root), JarvisProactiveSettingsDraft.feedKey(rootSlash))
+
+        let server = ranked([.init(url: plain, priority: .high), .init(url: root, priority: .critical)])
+        var draft = JarvisProactiveSettingsDraft(server)
+        XCTAssertEqual(draft.feedPriority(for: spelled), .high, "another spelling reads the same priority")
+        XCTAssertEqual(draft.feedPriority(for: rootSlash), .critical)
+        XCTAssertEqual(draft.patch(from: server)?.isEmpty, true, "nothing was edited")
+
+        draft.addFeed(spelled)
+        draft.setFeedPriority(.critical, for: spelled)
+        let patch = try XCTUnwrap(draft.patch(from: server))
+        XCTAssertEqual(
+            patch.newsFeedItems?.map(\.url), [plain, root],
+            "the repeat is left out, the first spelling is kept, and the others keep their rank"
+        )
+        XCTAssertEqual(patch.newsFeedItems?.map(\.priority), [.critical, .critical])
+
+        draft.removeFeed(at: 2)
+        XCTAssertEqual(draft.feedPriority(for: plain), .critical, "the address is still listed, so its priority stays")
+        draft.removeFeed(at: 0)
+        XCTAssertEqual(draft.feedPriority(for: plain), .normal, "the last spelling went, so the priority went with it")
+    }
+
+    func testAServerListThatRepeatsAnAddressIsNotReadAsAnEdit() throws {
+        let a = "https://a.example.com/feed"
+        let server = JarvisProactiveConfig(
+            paused: false, monthlyBudgetDkk: 50, backgroundTurnsPerDay: 12,
+            sources: [], newsFeeds: [a, a], newsFeedItems: [.init(url: a, priority: .high), .init(url: a, priority: .high)],
+            brainInstructions: nil, revision: String(repeating: "1", count: 64)
+        )
+        let draft = JarvisProactiveSettingsDraft(server)
+        XCTAssertEqual(draft.patch(from: server)?.isEmpty, true)
+    }
+
+    @MainActor
+    func testRateLimitedManualCheckIsReportedAsLimitNotAsFailure() async {
+        let model = JarvisProactiveSettingsModel(checkNow: { throw JarvisClientError.rateLimited(retryAfter: nil) })
+        model.checkNow()
+        for _ in 0..<200 where model.checking { await Task.yield() }
+        XCTAssertFalse(model.checking)
+        XCTAssertTrue(model.checkLimited)
+        XCTAssertFalse(model.checkFailed)
+    }
+
+    @MainActor
+    func testManualCheckHoldsOnlyForAWaitTheServerNamedAndNeverReplays() async {
+        final class Box: @unchecked Sendable {
+            private let lock = NSLock()
+            private var calls = 0
+            private var time = Date(timeIntervalSince1970: 1_000)
+            var count: Int { lock.lock(); defer { lock.unlock() }; return calls }
+            var now: Date { lock.lock(); defer { lock.unlock() }; return time }
+            func call() { lock.lock(); calls += 1; lock.unlock() }
+            func advance(_ seconds: TimeInterval) { lock.lock(); time = time.addingTimeInterval(seconds); lock.unlock() }
+        }
+        func settle(_ model: JarvisProactiveSettingsModel) async {
+            for _ in 0..<200 where model.checking { await Task.yield() }
+        }
+
+        // A 429 without Retry-After: no wait is invented, the owner may tap again at once.
+        let plain = Box()
+        let open = JarvisProactiveSettingsModel(checkNow: { plain.call(); throw JarvisClientError.rateLimited(retryAfter: nil) })
+        open.checkNow()
+        await settle(open)
+        open.checkNow()
+        await settle(open)
+        XCTAssertEqual(plain.count, 2)
+        XCTAssertTrue(open.checkLimited)
+
+        // A 429 that names a wait: nothing is sent until it has passed.
+        let named = Box()
+        let held = JarvisProactiveSettingsModel(checkNow: { named.call(); throw JarvisClientError.rateLimited(retryAfter: .seconds(90)) })
+        held.clock = { named.now }
+        held.checkNow()
+        await settle(held)
+        held.checkNow()
+        await settle(held)
+        XCTAssertEqual(named.count, 1, "the second tap inside the named wait sends nothing")
+        XCTAssertTrue(held.checkLimited)
+        named.advance(91)
+        held.checkNow()
+        await settle(held)
+        XCTAssertEqual(named.count, 2)
     }
 
     func testEditorSaveSucceededRebasesOnlyEditsAfterSentSnapshot() throws {
@@ -725,7 +1023,7 @@ final class JarvisProactiveWakesTests: XCTestCase {
         )
 
         await model.loadItems()
-        XCTAssertEqual(model.visibleOpenItems.map(\.id), [item1.id, item2.id])
+        XCTAssertEqual(model.visibleOpenItems.map(\.id), [item2.id, item1.id], "newest first, as on Windows")
 
         // Closing before opening detail is rejected; no refetch happens.
         XCTAssertFalse(model.canClose(item1))
@@ -756,7 +1054,7 @@ final class JarvisProactiveWakesTests: XCTestCase {
         model.undoPendingClose()
         await sleepGate.release()
         await model.settle()
-        XCTAssertEqual(model.visibleOpenItems.map(\.id), [item1.id, item2.id])
+        XCTAssertEqual(model.visibleOpenItems.map(\.id), [item2.id, item1.id])
         let closesAfterUndo = await recorder.closeCalls
         XCTAssertTrue(closesAfterUndo.isEmpty)
 
@@ -1371,6 +1669,11 @@ private actor SleepCounter {
         count += 1
         if count > limit { throw CancellationError() }
     }
+}
+
+private actor InboxWriteCounter {
+    private(set) var count = 0
+    func record() { count += 1 }
 }
 
 private actor AsyncGate {

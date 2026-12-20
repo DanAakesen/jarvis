@@ -214,7 +214,10 @@ struct JarvisProactiveSettingsTabView: View {
                         .jarvisPadding(.large)
                 }
                 if let status = model.status {
-                    JarvisSettingsRow(title: "Check now", note: model.checkFailed ? text(.editorSaveFailed) : nil) {
+                    JarvisSettingsRow(
+                        title: "Check now",
+                        note: model.checkLimited ? text(.proactiveCheckLimited) : (model.checkFailed ? text(.editorSaveFailed) : nil)
+                    ) {
                         Button(text(.proactiveCheckNow)) { model.checkNow() }
                             .buttonStyle(JarvisDesignButtonStyle(.standard, isSmall: true))
                             .disabled(model.readOnly || model.checking || !JarvisProactiveLogic.canCheckNow(status))
@@ -238,7 +241,7 @@ struct JarvisProactiveSettingsTabView: View {
         case .checking: return "Checking now."
         case .off: return "Off."
         case .unavailable: return nil
-        case .nextCheck(let date): return "Next check \(date.formatted(date: .omitted, time: .shortened))."
+        case .nextCheck(let date): return "Next check \(JarvisProactiveLogic.nextCheckText(date, language: language))."
         case .none: return nil
         }
     }
@@ -396,12 +399,28 @@ struct JarvisProactiveSettingsTabView: View {
     }
 
     private var feedsPanel: some View {
-        JarvisSettingsGroupPanel(title: text(.editorFeeds)) {
+        JarvisSettingsGroupPanel(
+            title: text(.editorFeeds),
+            note: draft?.ranksFeeds == true ? text(.editorFeedPriorityHelp) : nil
+        ) {
             ForEach(Array((draft?.feeds ?? []).enumerated()), id: \.offset) { index, feed in
                 JarvisSettingsRow(title: feed, isUnsaved: isUnsaved(\.feedsText), showsDivider: index > 0) {
                     JarvisIconButton(title: text(.editorRemoveFeed), systemImage: "minus.circle",
                                      identifier: "settings.proactive.removeFeed.\(index)", isDisabled: !canEdit) {
                         removeFeed(at: index)
+                    }
+                }
+                if draft?.ranksFeeds == true {
+                    JarvisSettingsDropdownRow(
+                        title: text(.editorFeedPriority),
+                        options: JarvisSourcePriority.allCases.map { .init(id: $0.rawValue, title: $0.title) },
+                        selection: (draft?.feedPriority(for: feed) ?? .normal).rawValue,
+                        isUnsaved: isUnsaved(\.feedPriorities), isDisabled: !canEdit, showsDivider: false,
+                        identifier: "settings.proactive.feedPriority.\(index)"
+                    ) { value in
+                        if let priority = JarvisSourcePriority(rawValue: value) {
+                            model.edit { $0.setFeedPriority(priority, for: feed) }
+                        }
                     }
                 }
             }
@@ -486,19 +505,12 @@ struct JarvisProactiveSettingsTabView: View {
     private func addFeed() {
         let value = newFeed.trimmingCharacters(in: .whitespaces)
         guard !value.isEmpty else { return }
-        model.edit { draft in
-            draft.feedsText = (draft.feeds + [value]).joined(separator: "\n")
-        }
+        model.edit { draft in draft.addFeed(value) }
         newFeed = ""
     }
 
     private func removeFeed(at index: Int) {
-        model.edit { draft in
-            var feeds = draft.feeds
-            guard feeds.indices.contains(index) else { return }
-            feeds.remove(at: index)
-            draft.feedsText = feeds.joined(separator: "\n")
-        }
+        model.edit { draft in draft.removeFeed(at: index) }
     }
 }
 

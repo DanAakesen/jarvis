@@ -433,6 +433,19 @@ public enum JarvisReminderCancelResult: Equatable, Sendable {
 // MARK: - Outreach history
 
 public struct JarvisOutreachRecord: Decodable, Equatable, Sendable, Identifiable {
+    /// How one channel handled the message: `sent`, `failed` or `skipped`, with the server's reason.
+    public struct Delivery: Decodable, Equatable, Sendable {
+        public let channel: String
+        public let status: String
+        public let reason: String?
+
+        public init(channel: String, status: String, reason: String? = nil) {
+            self.channel = channel
+            self.status = status
+            self.reason = reason
+        }
+    }
+
     public let id: String
     public let title: String
     public let body: String?
@@ -443,10 +456,224 @@ public struct JarvisOutreachRecord: Decodable, Equatable, Sendable, Identifiable
     public let createdAt: String
     public let rating: String?
     public let ratingNote: String?
+    public let ratedAt: String?
+    /// The Proactive finding this message came from; the server keeps its rating and the finding's in step.
+    public let itemId: String?
+    public let delivery: [Delivery]
 
     public static let noteLimit = 400
+    /// The server returns at most this many messages, from the last 90 days.
+    public static let listLimit = 50
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, body, why, category, tier, pushedAt, createdAt, rating, ratingNote, ratedAt, itemId, delivery
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        body = (try? c.decodeIfPresent(String.self, forKey: .body)) ?? nil
+        why = (try? c.decodeIfPresent(String.self, forKey: .why)) ?? nil
+        category = (try? c.decodeIfPresent(String.self, forKey: .category)) ?? nil
+        tier = (try? c.decodeIfPresent(String.self, forKey: .tier)) ?? nil
+        pushedAt = (try? c.decodeIfPresent(String.self, forKey: .pushedAt)) ?? nil
+        createdAt = try c.decode(String.self, forKey: .createdAt)
+        rating = (try? c.decodeIfPresent(String.self, forKey: .rating)) ?? nil
+        ratingNote = (try? c.decodeIfPresent(String.self, forKey: .ratingNote)) ?? nil
+        ratedAt = (try? c.decodeIfPresent(String.self, forKey: .ratedAt)) ?? nil
+        itemId = (try? c.decodeIfPresent(String.self, forKey: .itemId)) ?? nil
+        delivery = (try? c.decodeIfPresent(JarvisLossyArray<Delivery>.self, forKey: .delivery))?.elements ?? []
+    }
+
+    public init(
+        id: String, title: String, body: String? = nil, why: String? = nil, category: String? = nil, tier: String? = nil,
+        pushedAt: String? = nil, createdAt: String, rating: String? = nil, ratingNote: String? = nil,
+        ratedAt: String? = nil, itemId: String? = nil, delivery: [Delivery] = []
+    ) {
+        self.id = id; self.title = title; self.body = body; self.why = why; self.category = category; self.tier = tier
+        self.pushedAt = pushedAt; self.createdAt = createdAt; self.rating = rating; self.ratingNote = ratingNote
+        self.ratedAt = ratedAt; self.itemId = itemId; self.delivery = delivery
+    }
 
     public var isRated: Bool { rating == "up" || rating == "down" }
+
+    /// This message as the backend holds it after a save whose linked mirror failed. The rated time is not known, so it
+    /// is left empty instead of invented.
+    public func rated(up: Bool, note: String?) -> JarvisOutreachRecord {
+        JarvisOutreachRecord(
+            id: id, title: title, body: body, why: why, category: category, tier: tier, pushedAt: pushedAt,
+            createdAt: createdAt, rating: up ? "up" : "down", ratingNote: note, ratedAt: nil, itemId: itemId,
+            delivery: delivery
+        )
+    }
+
+    /// A note the server accepts: at most 400 characters (counted as code points, as the server does) and no control or
+    /// format characters, which are invisible. Pass the note as it will be sent.
+    public static func noteProblem(_ note: String) -> NoteProblem? {
+        if note.unicodeScalars.count > noteLimit { return .tooLong }
+        let hidden = note.unicodeScalars.contains { [.control, .format].contains($0.properties.generalCategory) }
+        return hidden ? .hiddenCharacter : nil
+    }
+
+    public enum NoteProblem: Equatable, Sendable { case tooLong, hiddenCharacter }
+
+    /// Whether `other` is this message as the server stored it after a rating: same id, same rating.
+    public func confirms(rating up: Bool, from other: JarvisOutreachRecord) -> Bool {
+        other.id == id && other.rating == (up ? "up" : "down")
+    }
+
+    /// The reason to show: nothing when the server sent the stock sentence, repeated the title or repeated the body.
+    public var reasonToShow: String? {
+        guard let reason = why?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty else { return nil }
+        let lowered = reason.lowercased()
+        let stock = "sent by pi after its own review of what matters now."
+        if lowered == stock || lowered == title.lowercased() { return nil }
+        if let body, body.lowercased().contains(lowered) { return nil }
+        return reason
+    }
+
+    /// A server word as a label, as on Windows: `_`, `.` and `-` runs become one space and the first letter is capital.
+    public static func label(_ value: String?) -> String {
+        guard let value else { return "" }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var text = ""
+        var inSeparator = false
+        for character in trimmed {
+            if "_.-".contains(character) {
+                if !inSeparator { text.append(" ") }
+                inSeparator = true
+            } else {
+                text.append(character)
+                inSeparator = false
+            }
+        }
+        return text.prefix(1).uppercased() + text.dropFirst()
+    }
+
+    public enum DeliveryState: Equatable, Sendable { case sent, failed, none }
+
+    public struct DeliverySummary: Equatable, Sendable {
+        public let state: DeliveryState
+        public let text: String
+    }
+
+    /// What happened to the message, said once and the same as on Windows: each channel and its outcome joined by " · ",
+    /// the push time on a push channel that sent, the reason for a failure or a skip, and the push time again when the
+    /// server recorded it but no push channel reports it. `pushedTime` is the push time as the owner reads it, or nil.
+    public func deliverySummary(pushedTime: String?) -> DeliverySummary {
+        let pushed = pushedTime.flatMap { $0.isEmpty ? nil : $0 }
+        guard !delivery.isEmpty else {
+            return pushed.map { DeliverySummary(state: .sent, text: "Sent at \($0)") }
+                ?? DeliverySummary(state: .none, text: "No delivery was recorded.")
+        }
+        func isPush(_ channel: String) -> Bool { channel.lowercased().hasPrefix("push") }
+        let parts = delivery.map { entry -> String in
+            let channel = Self.label(entry.channel).isEmpty ? "Delivery" : Self.label(entry.channel)
+            let reason = Self.label(entry.reason).lowercased()
+            switch entry.status {
+            case "sent": return channel + " sent" + (pushed != nil && isPush(channel) ? " at \(pushed!)" : "")
+            case "failed": return channel + " failed" + (reason.isEmpty ? "" : ": \(reason)")
+            case "skipped": return channel + " skipped" + (reason.isEmpty ? "" : ": \(reason)")
+            default: return entry.status.isEmpty ? channel : "\(channel) \(entry.status)"
+            }
+        }
+        let failed = delivery.contains { $0.status == "failed" }
+        let sent = delivery.contains { $0.status == "sent" }
+        let unplaced = pushed != nil && !delivery.contains { isPush($0.channel) && $0.status == "sent" }
+        let text = parts.joined(separator: " · ") + (unplaced && sent ? " · Pushed at \(pushed!)" : "")
+        return DeliverySummary(state: failed ? .failed : (sent ? .sent : .none), text: text)
+    }
+
+    /// The push time as it reads next to the message: a clock time on the day the message was created, else the day and
+    /// time. Nil when the server sent none or it cannot be read; never a guess.
+    public func pushedMoment(language: JarvisAppLanguage, calendar: Calendar = .current) -> String? {
+        moment(pushedAt, language: language, calendar: calendar)
+    }
+
+    /// The time the row shows on its right: the push time, else the creation time, in the device's zone.
+    public func rowMoment(language: JarvisAppLanguage, calendar: Calendar = .current) -> String? {
+        moment(pushedAt ?? createdAt, language: language, calendar: calendar)
+    }
+
+    /// When the owner rated it, read like the push time.
+    public func ratedMoment(language: JarvisAppLanguage, calendar: Calendar = .current) -> String? {
+        moment(ratedAt, language: language, calendar: calendar)
+    }
+
+    private func moment(_ value: String?, language: JarvisAppLanguage, calendar: Calendar) -> String? {
+        guard let value, let at = JarvisInsightsDates.parse(value) else { return nil }
+        if let created = JarvisInsightsDates.parse(createdAt),
+           JarvisInsightsDates.dayKey(created, in: calendar) == JarvisInsightsDates.dayKey(at, in: calendar) {
+            return JarvisInsightsDates.template(at, "jmm", language: language, in: calendar)
+        }
+        return JarvisInsightsDates.template(at, "d MMM jmm", language: language, in: calendar)
+    }
+}
+
+/// Which messages the Log lists: ones still waiting for a rating, or ones already rated. The same two lists as on
+/// Windows, from the same server rows.
+public enum JarvisOutreachFilter: String, CaseIterable, Sendable, Identifiable {
+    case toReview
+    case reviewed
+
+    public var id: String { rawValue }
+
+    public func matches(_ record: JarvisOutreachRecord) -> Bool {
+        switch self {
+        case .toReview: !record.isRated
+        case .reviewed: record.isRated
+        }
+    }
+
+    public static func counts(_ records: [JarvisOutreachRecord]) -> (toReview: Int, reviewed: Int) {
+        let reviewed = records.filter(\.isRated).count
+        return (records.count - reviewed, reviewed)
+    }
+
+    /// Newest first, grouped by the day on this phone each message was created (Today, Yesterday, then the date), as on
+    /// Windows. A message with no readable time sorts last under "Undated".
+    public static func dayGroups(
+        _ records: [JarvisOutreachRecord], now: Date, language: JarvisAppLanguage, calendar: Calendar = .current
+    ) -> [JarvisOutreachDayGroup] {
+        let todayKey = JarvisInsightsDates.dayKey(now, in: calendar)
+        let yesterdayKey = JarvisInsightsDates.dayKey(
+            calendar.date(byAdding: .day, value: -1, to: now) ?? now.addingTimeInterval(-86_400), in: calendar
+        )
+        let dated = records.enumerated().map { ($0.offset, $0.element, JarvisInsightsDates.parse($0.element.createdAt)) }
+        let ordered = dated.sorted { left, right in
+            let l = left.2?.timeIntervalSince1970 ?? 0
+            let r = right.2?.timeIntervalSince1970 ?? 0
+            return l == r ? left.0 < right.0 : l > r
+        }
+        var groups: [JarvisOutreachDayGroup] = []
+        for (_, record, date) in ordered {
+            let key = date.map { JarvisInsightsDates.dayKey($0, in: calendar) } ?? "undated"
+            if let last = groups.last, last.id == key {
+                groups[groups.count - 1].records.append(record)
+                continue
+            }
+            let title: String
+            if key == todayKey {
+                title = JarvisInsightsLocalization.string(.today, language: language)
+            } else if key == yesterdayKey {
+                title = JarvisInsightsLocalization.string(.yesterday, language: language)
+            } else if let date {
+                title = JarvisInsightsDates.template(date, "EEE d MMM", language: language, in: calendar)
+            } else {
+                title = "Undated"
+            }
+            groups.append(JarvisOutreachDayGroup(id: key, title: title, records: [record]))
+        }
+        return groups
+    }
+}
+
+public struct JarvisOutreachDayGroup: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let title: String
+    public internal(set) var records: [JarvisOutreachRecord]
 }
 
 // MARK: - PI monthly budget
@@ -780,28 +1007,36 @@ public final class JarvisOwnerControlsClient: Sendable {
         return .cancelled(reply?.reminder)
     }
 
-    public func outreach(limit: Int = 20) async throws -> [JarvisOutreachRecord] {
-        guard (1...50).contains(limit) else { throw JarvisInsightsError.invalidRequest }
+    public func outreach(limit: Int = JarvisOutreachRecord.listLimit) async throws -> [JarvisOutreachRecord] {
+        guard (1...JarvisOutreachRecord.listLimit).contains(limit) else { throw JarvisInsightsError.invalidRequest }
         struct Envelope: Decodable { let outreach: JarvisLossyArray<JarvisOutreachRecord> }
         let envelope: Envelope = try await get(["proactive", "outreach"], query: [URLQueryItem(name: "limit", value: String(limit))])
         return envelope.outreach.elements
     }
 
-    /// Rates one outreach message. Sending the same rating again is harmless on the backend.
+    /// Rates one outreach message and saves the note with it. Sending the same rating and note again is harmless on
+    /// the backend. The answer counts only when the server returns the same message with the rating that was sent;
+    /// anything else is `invalidResponse`, so a rating is never shown as saved on a guess.
     public func rateOutreach(id: String, up: Bool, note: String?) async throws -> JarvisOutreachRecord {
         guard let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed), !id.contains("/") else {
             throw JarvisInsightsError.invalidRequest
         }
         let trimmed = note?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let trimmed, trimmed.count > JarvisOutreachRecord.noteLimit { throw JarvisInsightsError.invalidRequest }
+        if let trimmed, JarvisOutreachRecord.noteProblem(trimmed) != nil { throw JarvisInsightsError.invalidRequest }
         struct Body: Encodable { let rating: String; let note: String? }
         let response = try await client.performAuthenticatedRequest(
             method: .post,
             path: ["proactive", "outreach", encoded, "feedback"],
             body: try JSONEncoder().encode(Body(rating: up ? "up" : "down", note: (trimmed?.isEmpty ?? true) ? nil : trimmed)),
-            idempotent: true
+            idempotent: true,
+            additionalSuccessStatuses: [503]
         )
-        return try decode(response)
+        try JarvisLinkedFeedback.check(response)
+        let record: JarvisOutreachRecord = try decode(response)
+        guard record.id.lowercased() == id.lowercased(), record.rating == (up ? "up" : "down") else {
+            throw JarvisInsightsError.invalidResponse
+        }
+        return record
     }
 
     public func piBudget() async throws -> JarvisPiBudget {
@@ -833,6 +1068,12 @@ public final class JarvisOwnerControlsClient: Sendable {
         }
         return .saved(try decode(response))
     }
+
+    // MARK: Home briefing
+
+    /// The status, ceiling and "ask again" requests live on `JarvisHomeBriefingClient` (Insights/JarvisHomeBriefingStatus.swift),
+    /// which shares the transport of this client.
+    var homeBriefing: JarvisHomeBriefingClient { JarvisHomeBriefingClient(client: client) }
 
     public func voiceSettings() async throws -> JarvisVoiceSettings {
         try await get(["settings", "voice"], query: [URLQueryItem(name: "scope", value: "iphone")])

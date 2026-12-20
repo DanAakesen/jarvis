@@ -38,6 +38,69 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
 
     // MARK: Reading
 
+    func testTheReadAfterAFinishedLookIsOneSharedReadAndWaitsForAReadInFlight() async {
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a")], generated: -60))),
+            .success(.briefing(briefing([item("a"), item("b")], generated: -10))),
+        ])
+        let store = makeStore(reader)
+        await store.reloadAfterLook()
+        let first = await reader.readCount
+        XCTAssertEqual(first, 1, "with no read in flight the look costs one read, which every surface shares")
+        XCTAssertEqual(store.items.map(\.id), ["a"])
+
+        let held = FakeBriefingReader(
+            reads: [
+                .success(.briefing(briefing([item("a")], generated: -60))),
+                .success(.briefing(briefing([item("a"), item("b")], generated: -10))),
+            ],
+            holdsReads: true
+        )
+        let other = makeStore(held)
+        let earlier = Task { await other.reload() }
+        await settle { other.isLoading }
+        let after = Task { await other.reloadAfterLook() }
+        for _ in 0..<50 { await Task.yield() }
+        await held.openReads()
+        await earlier.value
+        await after.value
+        let reads = await held.readCount
+        XCTAssertEqual(reads, 2, "a read that may predate the look is awaited, then read again")
+        XCTAssertEqual(other.items.map(\.id), ["a", "b"])
+
+        other.disconnect()
+        await other.reloadAfterLook()
+        let idle = await held.readCount
+        XCTAssertEqual(idle, 2, "no account, no read")
+    }
+
+    func testAnAcceptedBriefingFollowsTheReadRulesAndWaitsForAVote() async {
+        let reader = FakeBriefingReader(
+            reads: [.success(.briefing(briefing([item("a")], generated: -60)))],
+            writes: [.success(.briefing(briefing([item("a", revision: "r2", feedback: .up)], generated: -5)))],
+            holdsWrites: true
+        )
+        let store = makeStore(reader)
+        await store.reload()
+        store.accept(briefing([item("a"), item("b")], generated: -20))
+        XCTAssertEqual(store.items.map(\.id), ["a", "b"], "a newer returned briefing is adopted")
+        store.accept(briefing([item("old")], generated: -3_600))
+        XCTAssertEqual(store.items.map(\.id), ["a", "b"], "an older one never replaces a newer one")
+
+        let vote = Task { await store.act(.up, on: "a") }
+        await settle { !store.pending.isEmpty }
+        store.accept(briefing([item("late")], generated: -10))
+        XCTAssertEqual(store.items.map(\.id), ["a", "b"], "while a vote is on its way its answer decides")
+        await reader.openWrites()
+        await vote.value
+        XCTAssertEqual(store.items.map(\.id), ["a"])
+        XCTAssertEqual(store.items[0].feedback, .up)
+
+        store.disconnect()
+        store.accept(briefing([item("other")], generated: 0))
+        XCTAssertTrue(store.items.isEmpty, "another account is never fed from a late answer")
+    }
+
     func testReadKeepsServerOrderAndDropsExpiredMessages() async {
         let reader = FakeBriefingReader(reads: [.success(.briefing(briefing([item("b"), item("gone", expires: -5), item("a")])))])
         let store = makeStore(reader)
@@ -361,10 +424,16 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(store.phase, .ready, "the old message is still true and is shown with the issue line")
         XCTAssertEqual(store.failure, .error)
         await settle { sleeper.waits.count == 3 }
-        XCTAssertEqual(sleeper.waits[2], 20, accuracy: 0.001, "the expiry timer was re-armed for the message")
+        // The expiry and Retry timers run in separate tasks and can register in either order.
+        let waits = sleeper.waits
+        XCTAssertEqual(waits.count, 3)
+        guard let expiry = waits.indices.dropFirst().first(where: { abs(waits[$0] - 20) <= 0.001 }) else {
+            return XCTFail("Expected the message expiry timer after 20 seconds, got \(waits)")
+        }
+        XCTAssertTrue(waits.contains { abs($0 - 120.005) <= 0.001 }, "Retry stays held for the full wait")
 
         clock.advance(21)
-        sleeper.fire(2)
+        sleeper.fire(expiry)
         await settle { store.items.isEmpty }
         XCTAssertEqual(store.phase, .unconfirmed, "nothing is left that the earlier failure could be about")
         XCTAssertEqual(store.failure, .error, "the failure itself is kept")

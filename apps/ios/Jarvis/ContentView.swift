@@ -48,6 +48,7 @@ struct ContentView: View {
     @State private var proactiveSelectedTab: JarvisProactiveTab = .log
     /// A quick action from Home waiting for its page; the page clears it.
     @State private var quickAction: JarvisQuickAction?
+    @State private var pendingNotePath: String?
     @State private var pendingSettingsPage: JarvisSettingsPageID?
     @State private var healthClient: JarvisHealthClient?
     @State private var usageClient: JarvisUsageClient?
@@ -177,8 +178,10 @@ struct ContentView: View {
         _statusClient = State(initialValue: insightsClient.map { JarvisStatusClient(client: $0) })
         _proactiveClient = State(initialValue: initialProactiveClient)
         _proactiveSettingsModel = State(initialValue: Self.makeProactiveSettingsModel(client: initialProactiveClient))
+        // Home, the Lock Screen widget and Proactive read the one shared briefing store; fixtures keep a private one.
         _ownerControls = State(initialValue: JarvisOwnerControlsModel(
-            client: insightsClient.map { JarvisOwnerControlsClient(client: $0) }
+            client: insightsClient.map { JarvisOwnerControlsClient(client: $0) },
+            briefing: fixtureMode || navigationFixtureMode ? nil : JarvisWidgetSnapshotPublisher.shared.briefing
         ))
         let opensProactiveSettings = arguments.contains("--screenshot-settings-state=proactive")
             || arguments.contains("--screenshot-settings-state=location")
@@ -363,6 +366,7 @@ struct ContentView: View {
                         workspaceRuntime.resetSession()
                         proactiveSettingsModel.resetSession()
                         ownerControls.resetSession()
+                        pendingNotePath = nil
                         await voiceModel.end(returnToChat: false)
                         guard !Task.isCancelled else { return }
                         appliedSessionEpoch = sessionEpoch
@@ -620,7 +624,8 @@ struct ContentView: View {
                 language: language,
                 onRetryConfiguration: { notesClient = Self.makeNotesClient(fixtureMode: fixtureMode) },
                 selectedTab: $notesSelectedTab,
-                quickAction: $quickAction
+                quickAction: $quickAction,
+                openNotePath: $pendingNotePath
             )
         } else if destination == .health {
             JarvisHealthArea(
@@ -665,6 +670,11 @@ struct ContentView: View {
                 onRetryConfiguration: { remakeInsightsClients() },
                 addTask: { item in try await addProactiveTask(item) },
                 onOpenChat: { navigate(to: .chat) },
+                onOpenNote: { path in
+                    notesSelectedTab = .notes
+                    pendingNotePath = path
+                    navigate(to: .notes)
+                },
                 selectedTab: $proactiveSelectedTab,
                 liveUpdates: !navigationFixtureMode,
                 fixedNow: navigationFixtureMode ? JarvisInsightsFixtureTransport.now : nil
@@ -849,7 +859,10 @@ struct ContentView: View {
     }
 
     private func prepareNavigation(to destination: JarvisDestination, from previous: JarvisDestination) {
-        if previous == .notes && destination != .notes { notesSelectedTab = .notes }
+        if previous == .notes && destination != .notes {
+            notesSelectedTab = .notes
+            pendingNotePath = nil
+        }
         if previous == .proactive && destination != .proactive { proactiveSelectedTab = .log }
         if destination == .voice {
             // Content Jarvis presented while a session was minimised carries over into the panel; a new session

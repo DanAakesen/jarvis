@@ -160,11 +160,15 @@ public struct JarvisSettingsResponse: Codable, Equatable, Sendable {
     public let settings: JarvisSettingsValue
     public let options: JarvisSettingsValue
     public let credentials: [JarvisCredential]
+    /// Marker the server adds only when ranked X watches were requested and returned.
+    public let watchPriorities: Int?
 
-    public init(settings: JarvisSettingsValue, options: JarvisSettingsValue, credentials: [JarvisCredential]) {
+    public init(settings: JarvisSettingsValue, options: JarvisSettingsValue, credentials: [JarvisCredential],
+                watchPriorities: Int? = nil) {
         self.settings = settings
         self.options = options
         self.credentials = credentials
+        self.watchPriorities = watchPriorities
     }
 
     public func value(area: String, key: String) -> JarvisSettingsValue? {
@@ -453,6 +457,11 @@ public struct JarvisSettingsClient: Sendable {
         try await send(.get, path: ["settings"], idempotent: true)
     }
 
+    /// Settings with X watch priorities (`GET /settings?watchPriorities=1`); an older server answers without them.
+    public func loadRankedXWatchSettings() async throws -> JarvisSettingsResponse {
+        try await send(.get, path: ["settings"], queryItems: [URLQueryItem(name: "watchPriorities", value: "1")], idempotent: true)
+    }
+
     /// Dedicated owner PI model & reasoning configuration (`GET /settings/pi`).
     public func loadPiSettings() async throws -> JarvisPiSettingsResponse {
         let response: JarvisPiSettingsResponse = try await sendWithStructuredErrors(
@@ -580,13 +589,18 @@ public struct JarvisSettingsClient: Sendable {
         try await send(.get, path: ["settings", "x-usage"], idempotent: true)
     }
 
-    public func saveXWatches(_ watches: [JarvisXWatch], expected: [JarvisXWatch]) async throws -> JarvisSettingsResponse {
+    /// `ranked` saves with priorities (`?watchPriorities=1`); every watch and the expected snapshot then carry one.
+    public func saveXWatches(_ watches: [JarvisXWatch], expected: [JarvisXWatch], ranked: Bool = false) async throws -> JarvisSettingsResponse {
         struct WatchPatch: Encodable {
             let settings: [String: JarvisXWatchlist]
             let expectedXWatches: [JarvisXWatch]
         }
+        if ranked, (watches + expected).contains(where: { $0.priority == nil }) { throw JarvisSettingsClientError.invalidRequest }
         let patch = WatchPatch(settings: ["xWatchlist": .init(watches: watches)], expectedXWatches: expected)
-        let fresh: JarvisSettingsResponse = try await send(.patch, path: ["settings"], body: JSONEncoder().encode(patch))
+        let fresh: JarvisSettingsResponse = try await send(
+            .patch, path: ["settings"],
+            queryItems: ranked ? [URLQueryItem(name: "watchPriorities", value: "1")] : [],
+            body: JSONEncoder().encode(patch))
         _ = try fresh.xWatchlist()
         return fresh
     }

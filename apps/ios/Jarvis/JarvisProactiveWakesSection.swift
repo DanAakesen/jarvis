@@ -96,7 +96,7 @@ struct JarvisProactiveWakesSection: View {
 
     private func load() async {
         do {
-            let value = try await client.wakes(limit: 20)
+            let value = try await client.wakes()
             guard !Task.isCancelled else { return }
             wakes = value
             loaded = true
@@ -131,6 +131,9 @@ struct JarvisProactiveWakeRow: View {
                 }
                 ForEach(Array(wake.outcomes.enumerated()), id: \.offset) { _, outcome in
                     outcomeLine(JarvisProactiveWake.text(for: outcome), tone: tone(outcome.kind))
+                }
+                if let quiet = wake.quietReasonText {
+                    outcomeLine(quiet, tone: .neutral)
                 }
                 if let message = wake.messages.first {
                     Text("“\(message.text)”")

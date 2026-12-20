@@ -243,6 +243,7 @@ enum JarvisViewTypeCatalog {
         ("JarvisPinnedNoteTile", { JarvisPinnedNoteTile.Body.self }),
         ("JarvisPlusMenuRow", { JarvisPlusMenuRow.Body.self }),
         ("JarvisProactiveArea", { JarvisProactiveArea.Body.self }),
+        ("JarvisProactiveHomeBriefingSection", { JarvisProactiveHomeBriefingSection.Body.self }),
         ("JarvisProactiveInboxFollowupsSection", { JarvisProactiveInboxFollowupsSection.Body.self }),
         ("JarvisProactiveOutreachSection", { JarvisProactiveOutreachSection.Body.self }),
         ("JarvisProactiveOwnerSettingsPanels", { JarvisProactiveOwnerSettingsPanels.Body.self }),

@@ -180,15 +180,21 @@ enum JarvisOwnerCopy {
         jarvisInsightsText(failure.localizationKey, language)
     }
 
-    static func timestamp(_ date: Date?, language: JarvisAppLanguage) -> String? {
+    /// An event that already happened, in the phone's own zone so the day and time agree with every other device.
+    static func timestamp(_ date: Date?, language: JarvisAppLanguage, calendar: Calendar = .current) -> String? {
         guard let date else { return nil }
-        let isToday = Calendar.current.isDateInToday(date)
-        return JarvisInsightsDates.format(date, language: language, dateStyle: isToday ? .none : .short, timeStyle: .short)
+        return JarvisInsightsDates.moment(date, language: language, calendar: calendar)
     }
 
     /// An ISO timestamp from the server as the owner reads it, or nil when it cannot be read: never a guessed value.
     static func iso(_ value: String?, language: JarvisAppLanguage) -> String? {
         guard let value, let date = JarvisInsightsDates.parse(value) else { return nil }
         return timestamp(date, language: language)
+    }
+
+    /// A time the server schedules in Copenhagen (next check, next look, a reminder), kept in Copenhagen.
+    static func scheduledIso(_ value: String?, language: JarvisAppLanguage) -> String? {
+        guard let value, let date = JarvisInsightsDates.parse(value) else { return nil }
+        return timestamp(date, language: language, calendar: JarvisInsightsDates.calendar)
     }
 }

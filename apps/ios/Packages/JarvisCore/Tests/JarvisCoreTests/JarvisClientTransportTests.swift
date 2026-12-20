@@ -48,6 +48,38 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(sent.last?["delivery"], .string("inbox"))
     }
 
+    func testXWatchPrioritiesAreOptedInAndNeverSentUnranked() async throws {
+        var watch = JarvisXWatch(id: "fixture", interest: "Release dates")
+        watch.priority = .critical
+        let watchJSON = try JSONSerialization.jsonObject(with: JSONEncoder().encode(watch))
+        let ranked = jsonResponse(status: 200, body: [
+            "settings": ["xWatchlist": ["watches": [watchJSON]]], "options": [:], "credentials": [], "watchPriorities": 1
+        ] as [String: Any])
+        let legacy = jsonResponse(status: 200, body: [
+            "settings": ["xWatchlist": ["watches": [["id": "fixture", "interest": "Release dates", "delivery": "inbox", "enabled": true]]]],
+            "options": [:], "credentials": []
+        ] as [String: Any])
+        let transport = FakeHTTPTransport([.response(ranked), .response(legacy), .response(ranked)])
+        let api = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let rankedRead = try await api.loadRankedXWatchSettings()
+        XCTAssertTrue(rankedRead.ranksXWatches)
+        XCTAssertEqual(try rankedRead.xWatchlist().watches.first?.priority, .critical)
+        let legacyRead = try await api.loadSettings()
+        XCTAssertFalse(legacyRead.ranksXWatches)
+        var unranked = watch
+        unranked.priority = nil
+        do {
+            _ = try await api.saveXWatches([unranked], expected: [watch], ranked: true)
+            XCTFail("A ranked save without a priority must be refused")
+        } catch JarvisSettingsClientError.invalidRequest {}
+        _ = try await api.saveXWatches([watch], expected: [watch], ranked: true)
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertTrue(requests[0].url.absoluteString.contains("watchPriorities=1"))
+        XCTAssertFalse(requests[1].url.absoluteString.contains("watchPriorities"))
+        XCTAssertTrue(requests[2].url.absoluteString.contains("watchPriorities=1"))
+    }
+
     func testXWatchValidationAndRebasePreserveChangesFromOtherDevices() {
         XCTAssertEqual(JarvisXWatch.normalizedHandle(" @Demo_ACCOUNT "), "demo_account")
         XCTAssertNil(JarvisXWatch.normalizedHandle("user name"))
@@ -136,6 +168,42 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(requests.map(\.url.path), ["/api/inbox/items", "/api/inbox/items"])
         XCTAssertEqual(requests[0].url.query, "limit=200")
         XCTAssertEqual(requests[1].url.query, "limit=200&scope=personal")
+        XCTAssertFalse(requests.contains { $0.url.query?.contains("includeClosed") == true }, "closed notes are asked for only when wanted")
+    }
+
+    func testInboxPageKeepsTheServersCutFlagAndSaysItsOwnCut() async throws {
+        let valid: [String: Any] = ["id": "11111111", "path": "Inbox/Ok.md", "title": "Ok", "excerpt": "", "closed": false]
+        let bad: [String: Any] = ["id": "not-hex", "path": "Inbox/Bad.md", "title": "Bad", "excerpt": "", "closed": false]
+        let many: [[String: Any]] = (0..<201).map { (index: Int) -> [String: Any] in
+            ["id": String(format: "%08x", index), "path": "Inbox/N\(index).md", "title": "N\(index)", "excerpt": "", "closed": false]
+        }
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 200, body: ["items": [valid, bad], "truncated": true])),
+            .response(jsonResponse(status: 200, body: ["items": many, "truncated": false])),
+        ])
+        let notes = JarvisNotesClient(client: try makeClient(transport: transport))
+        let cut = try await notes.inboxPage()
+        XCTAssertEqual(cut.items.map(\.id), ["11111111"], "the malformed note is left out")
+        XCTAssertTrue(cut.truncated, "a malformed note does not hide the server's cut")
+        let over = try await notes.inboxPage()
+        XCTAssertEqual(over.items.count, 200)
+        XCTAssertTrue(over.truncated, "notes dropped by the app's own limit are said as a cut")
+    }
+
+    func testInboxClosedReadAsksForClosedNotesAndKeepsTheirClosedFlag() async throws {
+        let body: [String: Any] = [
+            "items": [
+                ["id": "11111111", "path": "Inbox/Open.md", "title": "Open", "excerpt": "", "closed": false],
+                ["id": "22222222", "path": "Inbox/Closed/Done.md", "title": "Done", "excerpt": "", "closed": true],
+            ],
+            "truncated": false,
+        ]
+        let transport = FakeHTTPTransport([.response(jsonResponse(status: 200, body: body))])
+        let notes = JarvisNotesClient(client: try makeClient(transport: transport))
+        let items = try await notes.inboxItems(scope: .work, includeClosed: true)
+        XCTAssertEqual(items.map(\.closed), [false, true])
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.first?.url.query, "limit=200&scope=work&includeClosed=true")
     }
 
     func testInboxItemsKeepTheListWhenOneItemIsMalformedOrHasDotsInItsName() async throws {

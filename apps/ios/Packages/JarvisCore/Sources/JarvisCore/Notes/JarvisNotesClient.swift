@@ -189,6 +189,17 @@ public struct JarvisInboxItemUpdate: Equatable, Sendable {
     }
 }
 
+/// One Inbox list read: the notes that fit the app's checks and whether the server held back older ones.
+public struct JarvisInboxPage: Equatable, Sendable {
+    public let items: [JarvisInboxItem]
+    public let truncated: Bool
+
+    public init(items: [JarvisInboxItem], truncated: Bool) {
+        self.items = items
+        self.truncated = truncated
+    }
+}
+
 private struct InboxItemsEnvelope: Decodable {
     let items: JarvisLossyArray<JarvisInboxItem>
     let truncated: Bool
@@ -568,13 +579,21 @@ public final class JarvisNotesClient: Sendable {
         }
     }
 
-    public func inboxItems(scope: JarvisInboxScope? = nil) async throws -> [JarvisInboxItem] {
+    /// `includeClosed` adds the closed notes (under `Inbox/Closed/`) to the open ones; each carries `closed: true`.
+    public func inboxItems(scope: JarvisInboxScope? = nil, includeClosed: Bool = false) async throws -> [JarvisInboxItem] {
+        try await inboxPage(scope: scope, includeClosed: includeClosed).items
+    }
+
+    /// The same read with the server's `truncated` flag. With `includeClosed` the open notes come first and share
+    /// the page limit, so a truncated page can hold no closed note at all.
+    public func inboxPage(scope: JarvisInboxScope? = nil, includeClosed: Bool = false) async throws -> JarvisInboxPage {
         let response = try await request(
             method: .get,
             path: ["inbox", "items"],
             query: [
                 URLQueryItem(name: "limit", value: "200"),
                 URLQueryItem(name: "scope", value: scope?.rawValue),
+                URLQueryItem(name: "includeClosed", value: includeClosed ? "true" : nil),
             ].filter { $0.value != nil },
             idempotent: true
         )
@@ -583,7 +602,9 @@ public final class JarvisNotesClient: Sendable {
             throw JarvisNotesClientError.invalidResponse
         }
         // One note that does not fit the app's checks is left out; it does not hide the rest of the Inbox.
-        return Array(envelope.items.elements.filter(\.isValid).prefix(200))
+        let valid = envelope.items.elements.filter(\.isValid)
+        // Items beyond the limit are cut here, and that is said the same way as a cut the server made.
+        return JarvisInboxPage(items: Array(valid.prefix(200)), truncated: envelope.truncated || valid.count > 200)
     }
 
     public func inboxItem(id: String) async throws -> JarvisInboxItemDetail {
@@ -1524,6 +1545,9 @@ public final class JarvisProactiveInboxModel {
     }
 
     public typealias ItemsLoader = @Sendable (JarvisInboxScope?) async throws -> [JarvisInboxItem]
+    public typealias ClosedItemsLoader = @Sendable (JarvisInboxScope?) async throws -> [JarvisInboxItem]
+    /// A loader that also reports the server's `truncated` flag. When given, it replaces the plain loader of its list.
+    public typealias PageLoader = @Sendable (JarvisInboxScope?) async throws -> JarvisInboxPage
     public typealias DetailLoader = @Sendable (String) async throws -> JarvisInboxItemDetail
     public typealias ItemCloser = @Sendable (String, String) async throws -> JarvisInboxItemUpdate
     public typealias FeedbackSender = @Sendable (String, JarvisInboxFeedback, String) async throws -> JarvisInboxItemUpdate
@@ -1533,6 +1557,13 @@ public final class JarvisProactiveInboxModel {
         didSet {
             guard scope != oldValue else { return }
             listGeneration += 1
+            closedGeneration += 1
+            closedItems = []
+            closedLoaded = false
+            closedError = nil
+            closedServerTruncated = nil
+            openServerTruncated = nil
+            isLoadingClosed = false
             expandedID = nil
             items = []
             loaded = false
@@ -1547,6 +1578,14 @@ public final class JarvisProactiveInboxModel {
     public private(set) var isLoadingItems = false
     public private(set) var loadUnavailable = false
     public private(set) var loadError: String?
+    /// Closed notes, read only; the server's `closed` rows for the current scope.
+    public private(set) var closedItems: [JarvisInboxItem] = []
+    public private(set) var closedLoaded = false
+    public private(set) var isLoadingClosed = false
+    public private(set) var closedError: String?
+    /// The server's `truncated` flag for the last open and the last closed read; `nil` until a read that reports it.
+    public private(set) var openServerTruncated: Bool?
+    public private(set) var closedServerTruncated: Bool?
 
     public private(set) var expandedID: String?
     public private(set) var details: [String: JarvisInboxItemDetail] = [:]
@@ -1557,7 +1596,11 @@ public final class JarvisProactiveInboxModel {
     public private(set) var feedbackInFlightIDs: Set<String> = []
     public private(set) var actionError: String?
 
-    @ObservationIgnored private let itemsLoader: ItemsLoader
+    private typealias Read = (items: [JarvisInboxItem], truncated: Bool?)
+
+    @ObservationIgnored private let itemsLoader: @Sendable (JarvisInboxScope?) async throws -> Read
+    @ObservationIgnored private let closedItemsLoader: (@Sendable (JarvisInboxScope?) async throws -> Read)?
+    @ObservationIgnored private var closedGeneration = 0
     @ObservationIgnored private let detailLoader: DetailLoader
     @ObservationIgnored private let itemCloser: ItemCloser
     @ObservationIgnored private let feedbackSender: FeedbackSender
@@ -1586,13 +1629,33 @@ public final class JarvisProactiveInboxModel {
     public init(
         undoDuration: Duration = .seconds(5),
         loadItems: @escaping ItemsLoader,
+        loadClosedItems: ClosedItemsLoader? = nil,
+        loadItemsPage: PageLoader? = nil,
+        loadClosedPage: PageLoader? = nil,
         loadDetail: @escaping DetailLoader,
         closeItem: @escaping ItemCloser,
         sendFeedback: @escaping FeedbackSender,
         sleep: @escaping Sleeper = { try await Task.sleep(for: $0) }
     ) {
         self.undoDuration = undoDuration
-        itemsLoader = loadItems
+        if let loadItemsPage {
+            itemsLoader = { scope in
+                let page = try await loadItemsPage(scope)
+                return (page.items, page.truncated)
+            }
+        } else {
+            itemsLoader = { scope in (try await loadItems(scope), nil) }
+        }
+        if let loadClosedPage {
+            closedItemsLoader = { scope in
+                let page = try await loadClosedPage(scope)
+                return (page.items, page.truncated)
+            }
+        } else if let loadClosedItems {
+            closedItemsLoader = { scope in (try await loadClosedItems(scope), nil) }
+        } else {
+            closedItemsLoader = nil
+        }
         detailLoader = loadDetail
         itemCloser = closeItem
         feedbackSender = sendFeedback
@@ -1606,6 +1669,9 @@ public final class JarvisProactiveInboxModel {
         self.init(
             undoDuration: undoDuration,
             loadItems: { scope in try await notesClient.inboxItems(scope: scope) },
+            loadClosedItems: { scope in try await notesClient.inboxItems(scope: scope, includeClosed: true) },
+            loadItemsPage: { scope in try await notesClient.inboxPage(scope: scope) },
+            loadClosedPage: { scope in try await notesClient.inboxPage(scope: scope, includeClosed: true) },
             loadDetail: { id in try await notesClient.inboxItem(id: id) },
             closeItem: { id, expectedSha in try await notesClient.closeInboxItem(id: id, expectedSha: expectedSha) },
             sendFeedback: { id, rating, expectedSha in
@@ -1622,15 +1688,61 @@ public final class JarvisProactiveInboxModel {
         }
     }
 
+    /// What Windows searches: title, excerpt and path, any case, within the loaded notes of the chosen status.
+    public var searchText = ""
+
+    public var isSearching: Bool { !Self.normalizedQuery(searchText).isEmpty }
+
+    public var searchedOpenItems: [JarvisInboxItem] { search(visibleOpenItems) }
+
+    public var searchedClosedItems: [JarvisInboxItem] { search(closedItems) }
+
+    /// A full page came back, so older notes may exist that a search cannot reach.
+    public static let loadedNotesLimit = 200
+
+    /// More open notes exist than were loaded. The server's flag wins; without it a full page is the only sign.
+    public var openListMayBeTruncated: Bool { openServerTruncated ?? (items.count >= Self.loadedNotesLimit) }
+
+    /// More notes exist than the combined open-and-closed page held. Open notes come first, so this can be true with
+    /// no closed note loaded at all.
+    public var closedListMayBeTruncated: Bool { closedServerTruncated ?? (closedItems.count >= Self.loadedNotesLimit) }
+
+    /// Whether to tell the owner the list is cut short. A server-reported cut is always said; a guess from a full
+    /// page is said only while searching, where it matters.
+    public func showsTruncationNote(closed: Bool) -> Bool {
+        let reported = closed ? closedServerTruncated : openServerTruncated
+        if let reported { return reported }
+        return isSearching && (closed ? closedListMayBeTruncated : openListMayBeTruncated)
+    }
+
+    private static func normalizedQuery(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private func search(_ list: [JarvisInboxItem]) -> [JarvisInboxItem] {
+        let query = Self.normalizedQuery(searchText)
+        guard !query.isEmpty else { return list }
+        return list.filter { item in
+            [item.title, item.excerpt, item.path].contains { $0.lowercased().contains(query) }
+        }
+    }
+
     public func isBusy(_ id: String) -> Bool {
         pendingClose?.id == id
             || inFlightCloseIDs.contains(id)
             || feedbackInFlightIDs.contains(id)
     }
 
+    /// More than one note in the list has this ID, so a write could change the wrong one. Reading stays possible;
+    /// rating and closing are refused until the list has one note per ID.
+    public func isAmbiguous(_ id: String) -> Bool {
+        items.lazy.filter { $0.id == id }.prefix(2).count > 1
+    }
+
     public func canClose(_ item: JarvisInboxItem) -> Bool {
         guard let detail = details[item.id],
               let liveItem = items.first(where: { $0.id == item.id }),
+              !isAmbiguous(item.id),
               !loadingDetailIDs.contains(item.id),
               !item.closed,
               !liveItem.closed,
@@ -1657,6 +1769,42 @@ public final class JarvisProactiveInboxModel {
 
     public func loadItems() async {
         _ = await loadItemsCore()
+    }
+
+    /// Reads the closed notes for the current scope. Read only: closed notes can be seen, not changed, so a note closed
+    /// on Windows or here can be checked from either device. A scope change while the read runs drops its result.
+    public func loadClosedItems() async {
+        guard let closedItemsLoader else { return }
+        closedGeneration += 1
+        let generation = closedGeneration
+        let requestedScope = scope
+        closedError = nil
+        isLoadingClosed = true
+        defer { if generation == closedGeneration { isLoadingClosed = false } }
+        do {
+            let fetched = try await closedItemsLoader(requestedScope)
+            guard !Task.isCancelled, generation == closedGeneration, scope == requestedScope else { return }
+            closedItems = Self.newestFirst(fetched.items.filter(\.closed))
+            closedServerTruncated = fetched.truncated
+            closedLoaded = true
+        } catch {
+            guard !Task.isCancelled, generation == closedGeneration, scope == requestedScope else { return }
+            closedError = "Unable to load closed Inbox items right now."
+        }
+    }
+
+    /// Newest first by creation time, else by the note's date, as on Windows; notes with neither keep the server's order at the end.
+    private static func newestFirst(_ items: [JarvisInboxItem]) -> [JarvisInboxItem] {
+        func stamp(_ item: JarvisInboxItem) -> TimeInterval {
+            if let created = item.createdAt, let date = JarvisInsightsDates.parse(created) { return date.timeIntervalSince1970 }
+            guard let day = item.date else { return 0 }
+            if let date = JarvisInsightsDates.parse(day) { return date.timeIntervalSince1970 }
+            return JarvisInsightsDates.date(fromDayKey: String(day.prefix(10)))?.timeIntervalSince1970 ?? 0
+        }
+        return items.enumerated().sorted { left, right in
+            let l = stamp(left.element), r = stamp(right.element)
+            return l == r ? left.offset < right.offset : l > r
+        }.map(\.element)
     }
 
     private func loadItemsCore() async -> ListLoadOutcome {
@@ -1695,7 +1843,8 @@ public final class JarvisProactiveInboxModel {
                     return .superseded
                 }
                 invalidateDetails()
-                items = fetched
+                items = Self.newestFirst(fetched.items)
+                openServerTruncated = fetched.truncated
                 loaded = true
                 loadUnavailable = false
                 if generation == listGeneration {
@@ -1856,6 +2005,7 @@ public final class JarvisProactiveInboxModel {
     public func sendFeedback(_ rating: JarvisInboxFeedback, for item: JarvisInboxItem) async -> Bool {
         guard let detail = details[item.id],
               let liveItem = items.first(where: { $0.id == item.id }),
+              !isAmbiguous(item.id),
               !item.closed,
               !liveItem.closed,
               !detail.closed,
