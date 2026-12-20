@@ -102,6 +102,20 @@ function passageOf(result: unknown, stopId: string, authoritativeSource?: boolea
 const stopCase = (name: string) => fixture.receipts.stopM1.find(entry => entry.name === name)!;
 const withPassage = stopCase('with_passage_and_source');
 
+/** The part of the Windows app's own handler these tests drive; the app's page and share are stood in for. */
+interface WindowsFeed {
+  stoppedPassageWire?: unknown;
+  workspaceFeed(
+    request: (method: string, path: string, payload: unknown, headers: unknown, allow: unknown, raw: unknown, signal: AbortSignal) => Promise<Response>,
+    emit: (event: unknown) => void,
+    runBrowser: (frame: { id: string; input: { mode: string } }, signal: AbortSignal, end: () => void, place: (record: Record<string, unknown>) => void) => Promise<unknown>,
+    sharedTab: (tabId: string, grant?: string) => { windowsTab: { id: string; grant: string } } | undefined,
+  ): { start(lease: string): void; stop(): void };
+}
+// The app's real handler, when this checkout has the build that puts `result.stoppedPassage` on the stop receipt; until then those tests are skipped.
+const windowsFeed = await import(/* @vite-ignore */ new URL('../../../windows/electron/workspace-feed.mjs', import.meta.url).href)
+  .then((module: WindowsFeed) => (typeof module.stoppedPassageWire === 'function' ? module : undefined));
+
 describe('the Windows device receipt for a stop while another motion and a lookup continue', () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -750,6 +764,230 @@ describe('carrying a stopped passage into the shared Chat draft because the owne
       expect(w.channel.latestStoppedPassage(owner, session, M1.tabId, G1)?.stopId).toBe(ids.at(-1));
       expect(await handOffStopped(w)).toEqual({ status: 'unavailable', offerReshare: true });
       w.untouched();
+    });
+
+    // The app's own handler runs for real. Only its page, share and clock are stood in for; its frames come from the real channel and its receipts go to the real route.
+    describe.skipIf(!windowsFeed)('with the Windows app\'s own receipt handler in the loop', () => {
+      type Receipt = { sessionId: string; tabId: string; success: boolean; result: Record<string, unknown> };
+      type Place = Record<string, unknown>;
+      const encoder = new TextEncoder();
+      const lease = '11111111-1111-4111-8111-111111111111';
+      const another = '3f1c2a9e-5b7d-4e8a-9c41-2d6b8e0f7a13';
+
+      async function windowsApp(w: World) {
+        const posts: Array<{ id: string; body: Receipt; status: number }> = [];
+        const shares = new Map([[M1.tabId, G1]]);
+        const hooks: {
+          place?: (found: Place) => Place | undefined;
+          gate?: Promise<void>;
+          refuse?: boolean;
+          beforeReceipt?: () => void;
+          onReceipt?: (id: string) => void;
+        } = {};
+        let events!: ReadableStreamDefaultController<Uint8Array>;
+        let started = '';
+        const turns = async (count = 6) => { for (let turn = 0; turn < count; turn += 1) await new Promise(resolve => setImmediate(resolve)); };
+        const until = async (done: () => boolean) => {
+          for (let turn = 0; turn < 400 && !done(); turn += 1) await new Promise(resolve => setImmediate(resolve));
+          expect(done()).toBe(true);
+        };
+        const push = (name: string, data: unknown) => events.enqueue(encoder.encode(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`));
+        const request: Parameters<WindowsFeed['workspaceFeed']>[0] = async (_method, path, body, _headers, _allow, _raw, abort) => {
+          if (path === '/now/events') {
+            abort.addEventListener('abort', () => { try { events.close(); } catch { /* already closed */ } }, { once: true });
+            return new Response(new ReadableStream<Uint8Array>({ start: controller => { events = controller; } }));
+          }
+          const receipt = /^\/now\/windows\/browser\/([0-9a-f-]{36})\/receipt$/.exec(path);
+          if (!receipt) return new Response(null, { status: 204 });
+          hooks.onReceipt?.(receipt[1]!);
+          const { statusCode } = await w.answer(receipt[1]!, body);
+          posts.push({ id: receipt[1]!, body: body as Receipt, status: statusCode });
+          return new Response(null, { status: statusCode });
+        };
+        const runBrowser: Parameters<WindowsFeed['workspaceFeed']>[2] = async (frame, _abort, _end, place) => {
+          if (frame.input.mode === 'continuous') { started = frame.id; return running; }
+          await hooks.gate;
+          const found: Place = {
+            tabId: M1.tabId, motionId: started, stopId: frame.id, grant: G1, url: device.local.D.url, load: named.load,
+            passage: { anchor: named.anchor, digest: named.digest },
+          };
+          const recorded = hooks.place ? hooks.place(found) : found;
+          if (recorded) place(recorded);
+          hooks.beforeReceipt?.();
+          if (hooks.refuse) throw new Error('The page refused.');
+          return { acted: true, action: 'scroll', scrollState: 'stopped' };
+        };
+        const sharedTab: Parameters<WindowsFeed['workspaceFeed']>[3] = (tabId, held) =>
+          shares.get(tabId) && (!held || held === shares.get(tabId)) ? { windowsTab: { id: tabId, grant: shares.get(tabId)! } } : undefined;
+        const api = windowsFeed!.workspaceFeed(request, () => undefined, runBrowser, sharedTab);
+        teardown.push(async () => api.stop());
+        api.start(lease);
+        await turns();
+        push('workspace-ready', { sessionId: session, windowsTurnOrigin: true });
+        await turns();
+
+        const deliver = (frame: WindowsBrowserFrame | { id: string; kind: 'cancel' }) =>
+          push(frame.kind === 'cancel' ? 'windows-browser-cancel' : 'windows-browser', frame);
+        const posted = async (id: string) => {
+          await until(() => posts.some(post => post.id === id));
+          return posts.find(post => post.id === id)!.body;
+        };
+        /** Dan scrolls the shared page, and the stop he asked for is sent to the app; its receipt is for the caller to await. */
+        async function scrollThenStop(motionId = motion, stopId = stop) {
+          w.channel.recordSnapshot(owner, session, M1.tabId, G1, { supportsContinuousScroll: true, snapshotId: 'snap-M1', url: device.local.D.url });
+          issued.push(motionId);
+          const motionStarted = w.channel.request(owner, session, { kind: 'act', tabId: M1.tabId, input: scrollInput('continuous') } as never, signal(), G1);
+          deliver(w.sent.at(-1)!);
+          await posted(motionId);
+          await motionStarted;
+          issued.push(stopId);
+          const outcome = w.channel.request(owner, session, { kind: 'act', tabId: M1.tabId, input: scrollInput('stop') } as never, signal(), G1)
+            .then(value => ({ value }), (error: unknown) => ({ error }));
+          deliver(w.sent.at(-1)!);
+          return { outcome, receipt: () => posted(stopId) };
+        }
+        return { posts, shares, hooks, turns, deliver, scrollThenStop };
+      }
+      const revoke = (w: World, app: Awaited<ReturnType<typeof windowsApp>>) => () => { app.shares.delete(M1.tabId); w.channel.revokeGrant(G1); };
+      const nothingRecorded = async (w: World, name: string) => {
+        expect(w.channel.stoppedPassage(owner, stop), name).toBeUndefined();
+        const sent = w.sent.length;
+        expect(await handOffStopped(w), name).toEqual({ status: 'unavailable', offerReshare: true });
+        expect(w.sent, name).toHaveLength(sent);
+        w.untouched();
+      };
+
+      it('sends the passage the server records for exactly that stop, keeps the address and the share to itself, and does not say it twice', async () => {
+        const w = await world();
+        const app = await windowsApp(w);
+        const { outcome, receipt } = await app.scrollThenStop();
+        const body = await receipt();
+        expect(windowsScrollStopReceiptSchema.safeParse(body).success).toBe(true);
+        expect(body.result.stoppedPassage).toEqual(named);
+        for (const secret of [device.local.D.url, G1]) expect(JSON.stringify(app.posts)).not.toContain(secret);
+        expect(await outcome).toMatchObject({ value: { scrollState: 'stopped' } });
+        expect(w.channel.stoppedPassage(owner, stop)).toEqual(stopped);
+        expect(passagesAsked(w)).toEqual([]);
+        w.untouched();
+        const transfer = handOffStopped(w);
+        expect(passagesAsked(w)).toEqual([passageFrame]);
+        await w.answer(frameId, passageReceipt);
+        expect(await transfer).toEqual({ status: 'delivered', from: 'windows' });
+        expect(w.drafts.draft).toEqual({ text: draftAfter, revision: 4 });
+        // The same stop sent to the app again is not answered again, and a copy of its receipt changes nothing on the server.
+        const answered = app.posts.length;
+        app.deliver(w.sent.find(frame => frame.id === stop)!);
+        await app.turns();
+        expect(app.posts).toHaveLength(answered);
+        expect((await w.answer(stop, body)).statusCode).toBe(409);
+        expect(w.channel.stoppedPassage(owner, stop)).toEqual(stopped);
+        expect(w.drafts.writes).toBe(1);
+      });
+
+      const dropped: Array<[string, (found: Place) => Place | undefined]> = [
+        ['no evidence', () => undefined],
+        ['no anchor', found => ({ ...found, passage: { digest: named.digest } })],
+        ['an anchor without a digest', found => ({ ...found, passage: { anchor: named.anchor } })],
+        ['an anchor with a space', found => ({ ...found, passage: { anchor: { id: 'P 120' }, digest: named.digest } })],
+        ['an anchor over 128 characters', found => ({ ...found, passage: { anchor: { id: 'a'.repeat(129) }, digest: named.digest } })],
+        ['an uppercase digest', found => ({ ...found, passage: { anchor: named.anchor, digest: String(named.digest).toUpperCase() } })],
+        ['a short digest', found => ({ ...found, passage: { anchor: named.anchor, digest: 'ad77' } })],
+        ['an empty load', found => ({ ...found, load: '' })],
+        ['a load over 64 characters', found => ({ ...found, load: '1'.repeat(65) })],
+        ['a load with a space', found => ({ ...found, load: '1735689600000 5' })],
+        ['no motion', found => ({ ...found, motionId: undefined })],
+        ['a motion that is not an id', found => ({ ...found, motionId: 'first-scroll' })],
+        ['the stop as its own motion', found => ({ ...found, motionId: stop })],
+        ['another stop', found => ({ ...found, stopId: another })],
+        ['another tab', found => ({ ...found, tabId: device.motions.M2.tabId })],
+        ['another session', found => ({ ...found, sessionId: another })],
+        ['a share given again', found => ({ ...found, grant: G2 })],
+      ];
+      it('confirms a plain stop and records nothing for every evidence the app will not send or the server cannot match to the stop and its motion', async () => {
+        const cases: Array<[string, (found: Place) => Place | undefined, boolean]> = [
+          ...dropped.map(([name, change]) => [name, change, false] as [string, (found: Place) => Place | undefined, boolean]),
+          // The app takes any other scroll for a real motion; only the server knows which motion this stop ended.
+          ['a motion that is another scroll', found => ({ ...found, motionId: another }), true],
+        ];
+        for (const [name, change, sent] of cases) {
+          const w = await world();
+          const app = await windowsApp(w);
+          app.hooks.place = change;
+          const { outcome, receipt } = await app.scrollThenStop();
+          const body = await receipt();
+          expect(windowsScrollStopReceiptSchema.safeParse(body).success, name).toBe(true);
+          expect('stoppedPassage' in body.result, name).toBe(sent);
+          expect(await outcome, name).toMatchObject({ value: { scrollState: 'stopped' } });
+          expect(w.channel.scrollState(owner, session, M1.tabId, G1)?.continuousScrollActive, name).toBe(false);
+          await nothingRecorded(w, name);
+        }
+      });
+
+      it('sends no passage with a refusal, even for a place the app had recorded, and the stop stays unconfirmed', async () => {
+        const w = await world();
+        const app = await windowsApp(w);
+        app.hooks.refuse = true;
+        const { outcome, receipt } = await app.scrollThenStop();
+        const body = await receipt();
+        expect(body.success).toBe(false);
+        expect(JSON.stringify(body)).not.toContain('stoppedPassage');
+        expect(await outcome).toMatchObject({ error: expect.anything() });
+        expect(w.channel.scrollState(owner, session, M1.tabId, G1)?.continuousScrollActive).toBe(true);
+        await nothingRecorded(w, 'refusal');
+      });
+
+      it('keeps nothing from a share revoked before the receipt leaves or while it is on its way, and keeps the stop and no old read once the server took it', async () => {
+        const before = await world();
+        const early = await windowsApp(before);
+        early.hooks.beforeReceipt = revoke(before, early);
+        const first = await early.scrollThenStop();
+        expect(await first.receipt()).not.toHaveProperty('result.stoppedPassage');
+        expect(await first.outcome).toMatchObject({ error: { outcomeUnknown: true } });
+        await nothingRecorded(before, 'revoked before the receipt left');
+
+        const during = await world();
+        const onItsWay = await windowsApp(during);
+        onItsWay.hooks.onReceipt = id => { if (id === stop) revoke(during, onItsWay)(); };
+        const second = await onItsWay.scrollThenStop();
+        // The reference does leave, and resolves nothing: the stop was already given up, so the server answers 409.
+        expect(await second.receipt()).toHaveProperty('result.stoppedPassage', named);
+        expect(onItsWay.posts.find(post => post.id === stop)?.status).toBe(409);
+        expect(await second.outcome).toMatchObject({ error: { outcomeUnknown: true } });
+        await nothingRecorded(during, 'revoked while the receipt was on its way');
+
+        const after = await world();
+        const settled = await windowsApp(after);
+        const third = await settled.scrollThenStop();
+        await third.receipt();
+        expect(await third.outcome).toMatchObject({ value: { scrollState: 'stopped' } });
+        revoke(after, settled)();
+        const asked = after.sent.length;
+        expect(after.channel.stoppedPassage(owner, stop)).toEqual(stopped);
+        expect(await handOffStopped(after)).toEqual({ status: 'unavailable', offerReshare: true });
+        expect(await handOffStopped(after, { conversationText: () => `${passage} ` })).toEqual({ status: 'delivered', from: 'conversation' });
+        expect([after.sent.length, after.drafts.draft.text]).toEqual([asked, draftAfter]);
+      });
+
+      it('records nothing for a stop whose app answered after the server gave up, even when a copy of a real receipt arrives late', async () => {
+        const first = await world();
+        const genuine = await windowsApp(first);
+        const real = await (await genuine.scrollThenStop()).receipt();
+        expect(real.result.stoppedPassage).toEqual(named);
+
+        const w = await world();
+        const app = await windowsApp(w);
+        let release!: () => void;
+        app.hooks.gate = new Promise<void>(resolve => { release = resolve; });
+        const { outcome, receipt } = await app.scrollThenStop();
+        await vi.advanceTimersByTimeAsync(10_001);
+        expect(await outcome).toMatchObject({ error: { outcomeUnknown: true } });
+        release();
+        expect(await receipt()).not.toHaveProperty('result.stoppedPassage');
+        expect(app.posts.find(post => post.id === stop)?.status).toBe(409);
+        expect((await w.answer(stop, real)).statusCode).toBe(409);
+        await nothingRecorded(w, 'late');
+        expect(w.channel.scrollState(owner, session, M1.tabId, G1)?.continuousScrollActive).toBe(true);
+      });
     });
   });
 });
