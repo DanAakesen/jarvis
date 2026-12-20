@@ -297,6 +297,50 @@ describe('PI is the default engine on the chat turn', () => {
     ]);
   });
 
+  it('names the busy turn on a refused new turn, stores nothing for it and never steers it', async () => {
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const inputs: { text: string; steering: boolean | undefined }[] = [];
+    const { app, turn, messages } = setup({
+      piAgent: { stream: async function* (input) {
+        inputs.push({ text: input.text, steering: input.steering });
+        entered.resolve();
+        await finish.promise;
+        yield 'Running answer.';
+      } },
+    });
+    const post = (payload: Record<string, unknown>, headers: Record<string, string> = {}) => app.inject({
+      method: 'POST', url: '/conversation/sessions/7/turns', payload,
+      headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json', ...headers },
+    });
+    const running = turn({ text: 'First request' });
+    await entered.promise;
+    const refused = await post({ text: 'Independent request', draftRevision: 3 });
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json()).toEqual({
+      error: failureCopy.still_answering.chat, code: 'chat_turn_active', sessionId: '7', turnId: '1', draftRevision: 3,
+    });
+    expect((await app.inject({ method: 'GET', url: '/conversation/turns/active', headers: { authorization: 'Bearer a.b.c' } }))
+      .json().turns).toEqual([{ sessionId: '7', messageId: '1', language: 'en' }]);
+    // The refused request has no id of its own: a client's explicit steer must name the running turn, never the refused text.
+    expect((await app.inject({
+      method: 'POST', url: '/conversation/sessions/7/steer', headers: { authorization: 'Bearer a.b.c', 'x-jarvis-turn-id': '2' },
+      payload: { text: 'Independent request' },
+    })).statusCode).toBe(409);
+    expect((await post({ text: 'No draft here' })).json()).not.toHaveProperty('draftRevision');
+    // A bare 409 never proves busy: other refusals stay untyped.
+    const otherConflict = await post({ text: 'Mail', mailSelection: { accountId: 'a', threadId: 't', messageId: 'm', revision: 'r' } });
+    expect(otherConflict.statusCode).toBe(409);
+    expect(otherConflict.json()).not.toHaveProperty('code');
+    finish.resolve();
+    await running;
+    expect(messages.filter(message => message.role === 'dan').map(message => message.text)).toEqual(['First request']);
+    expect(inputs).toEqual([{ text: 'First request', steering: undefined }]);
+    // Once the turn has ended the same request is accepted as its own turn.
+    expect((await post({ text: 'Independent request' })).statusCode).toBe(200);
+    expect(inputs.at(-1)).toEqual({ text: 'Independent request', steering: undefined });
+  });
+
   it.each(['completes', 'fails'])('waits for an admitted follow-up write when the original activation %s', async outcome => {
     const entered = Promise.withResolvers<void>();
     const finish = Promise.withResolvers<void>();

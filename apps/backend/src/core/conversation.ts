@@ -681,7 +681,19 @@ return {
         if (oldestCompleted) recoverableTurns.delete(oldestCompleted[0]);
       }
       if (recoverableTurns.size >= 20) return reply.code(429).send({ error: 'Too many recent replies. Try again shortly.' });
-      if (activeTurns.has(sessionId)) return reply.code(409).send({ error: failureCopy.still_answering.chat });
+      const busyTurn = activeTurns.get(sessionId);
+      if (busyTurn) {
+        // Nothing is stored for the refused request, so it has no turn id. The typed body lets a client queue it as its own next
+        // turn instead of steering a turn it does not own; turnId is the running turn, only when it can be attached to.
+        const running = busyTurn.runtimeTest === undefined && recoverableTurns.has(busyTurn.rootMessageId) ? busyTurn.rootMessageId : undefined;
+        return reply.code(409).send({
+          error: failureCopy.still_answering.chat,
+          code: 'chat_turn_active',
+          sessionId,
+          ...(running === undefined ? {} : { turnId: running }),
+          ...(request.body.draftRevision === undefined ? {} : { draftRevision: request.body.draftRevision }),
+        });
+      }
       const agentSessionId = createFoundryAgentSessionId(request.principal!.objectId, sessionId);
       const visualTurnKey = visualContext?.turnId ?? visualContext?.frameId;
       const sourceItemId = visualTurnKey === undefined ? undefined
