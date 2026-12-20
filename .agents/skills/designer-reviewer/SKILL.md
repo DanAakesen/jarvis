@@ -32,6 +32,8 @@ Look especially for:
 
 ## Report and hand off
 
+For shared changes, include the [cross-platform assessment](../../../.github/copilot-instructions.md#shared-features-across-sessions) in the verdict. Identify any missing client, stale shared state or unverified handoff before reporting completion.
+
 Lead with the most important consequence for Dan. For each material finding give evidence at a specific revision and file or observed behaviour, the smallest useful change, its trade-off and a realistic acceptance check. Separate confirmed defects from hypotheses and design preferences. If nothing actionable surfaced, say so and name the limits. Keep the report concise.
 
 When Dan authorizes a handoff, send it to the designated Orchestrator session and confirm delivery. If unavailable, give Dan a copyable brief. Start with two sentences explaining the wider experience and how the requested change supports it. Include Dan's original request, approved choices, evidence, remaining questions, affected surfaces, state that must survive, who verifies each handoff and what proves success. Keep unapproved suggestions separate. The Orchestrator owns integration and cross-platform acceptance. On return, compare the actual result with Dan's intent and report remaining gaps.

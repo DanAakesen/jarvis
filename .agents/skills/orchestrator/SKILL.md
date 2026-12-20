@@ -15,6 +15,8 @@ Use this workflow when explicitly invoked as **Orchestrator** from the repositor
 
 ## 1. Triage current state
 
+Check incoming platform handoffs at triage and after compaction. Apply [Shared features across sessions](../../../.github/copilot-instructions.md#shared-features-across-sessions) from assignment through cross-device acceptance.
+
 1. Read `p0.md` first, then the repository entrypoint (`AGENTS.md` / `.github/copilot-instructions.md`), `PLAN.md` and `docs/agent-context.md`.
 2. Inspect open GitHub issues, open pull requests, and recent CI status on `main`.
 3. Prioritize fixing broken required checks or failed deployments on `main` before starting new feature tracks, as `docs/agent-context.md` (Start a task) describes. A queued Deploy is not a failure.
