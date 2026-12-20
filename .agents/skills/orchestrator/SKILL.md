@@ -10,7 +10,7 @@ Use this workflow when explicitly invoked as **Orchestrator** from the repositor
 ## Role guard and compaction survival
 
 - **Role comes from explicit invocation, never from location.** Orchestrate only from the root checkout on `main`; check `git branch --show-current` and `git worktree list` before delegating. Any other session, including a delegated Developer or Reviewer, never orchestrates. If asked to orchestrate from a feature branch or task worktree, stop and tell the user.
-- **After context compaction:** Re-read this file and the repository's `PLAN.md` and `docs/agent-context.md` before issuing the next delegation or status update.
+- **After context compaction:** Re-read this file, `p0.md`, the [Product Constitution](../../../docs/product-constitution.md), `PLAN.md` and `docs/agent-context.md` before issuing the next delegation or status update. Then compare the current scope with Dan's stated problem, keep every open parallel priority, and confirm that a failure seen in one tool is checked across tools and surfaces. Refresh `p0.md` and the constitution at least hourly during active work, on the first action after an hour; no idle timer or wake. See "Keep the whole goal" in `.github/copilot-instructions.md`.
 - **Do not code delegated tasks directly.** Keep the Orchestrator focused on decomposition, issue tracking, delegation, conflict avoidance, review coordination, and status synthesis.
 
 ## 1. Triage current state
