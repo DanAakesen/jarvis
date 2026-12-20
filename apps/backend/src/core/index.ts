@@ -443,7 +443,8 @@ export const coreModule: BackendModule = {
               deletedCalendarEvents: nativeTurnContext.deletedCalendarEvents,
             });
             committedCalendarResult = committed?.calendarResult;
-            if (archiveVoiceResult && (tool.name === 'calendar_list_events' || tool.name === 'calendar_today_agenda' || tool.name === 'calendar_next_event')) {
+            // Only a staged calendar visual can be repeated by a model-authored list; a plain read leaves no view.
+            if (archiveVoiceResult && committedCalendarResult?.payload.kind === 'calendar-schedule') {
               const titles = extractCalendarResultTitles(result, committedCalendarResult?.fallbackView);
               if (titles) {
                 app.nativeResults?.recordVoiceCalendarView(
