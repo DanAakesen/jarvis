@@ -4620,6 +4620,738 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
     });
   });
 
+  describe.each([
+    { scope: 'windows', interruptResponse: true },
+    { scope: 'windows', interruptResponse: false },
+    { scope: 'iphone', interruptResponse: true },
+    { scope: 'iphone', interruptResponse: false },
+  ] as const)('typed Send after abandoned spoken input (build 254): $scope scope, interruptResponse $interruptResponse', ({ scope, interruptResponse }) => {
+    type Relay = Awaited<ReturnType<typeof startRelay>>;
+    const quiet: Parameters<typeof startRelay>[1] = { async *stream() { yield 'unused'; } };
+    const start = (id: string, options: {
+      pi?: Parameters<typeof startRelay>[1];
+      logs?: string[];
+      writes?: Array<{ id: string; role: string; text: string; model: string | null }>;
+      metadataEchoVerified?: boolean;
+    } = {}) => startRelay(storeFor(`${scope}-${id}`, options.writes), options.pi ?? quiet, options.logs, {
+      headers: scope === 'windows' ? windowsHeaders : iphoneHeaders,
+      interruptResponse,
+      ...(options.metadataEchoVerified ? { metadataEchoVerified: true } : {}),
+    });
+    const send = async (relay: Relay, text: string) => {
+      const before = receipts(relay).length;
+      sendTyped(relay, inputTextId(), text);
+      await until(() => receipts(relay).length > before, 'typed receipt');
+      return receipts(relay).at(-1);
+    };
+    const idleFor = async (ms: number) => {
+      clock.runTo(clock.now() + ms);
+      await settle(liveSockets);
+    };
+    // A live microphone: a frame every two seconds is well inside the gap that would show the client stopped sending.
+    const streamFor = async (relay: Relay, ms: number) => {
+      for (let elapsed = 0; elapsed < ms; elapsed += 2_000) {
+        audioFrame(relay);
+        await settle(liveSockets);
+        await idleFor(Math.min(2_000, ms - elapsed));
+      }
+    };
+    const busyReasons = (logs: string[]) => logs
+      .flatMap(chunk => chunk.split('\n').filter(Boolean))
+      .map(line => JSON.parse(line) as Record<string, unknown>)
+      .filter(record => record.msg === 'voice.typed_input' && record.outcome === 'busy')
+      .map(record => record.busyReason);
+    const micOn = (relay: Relay) => relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+
+    const audioFrame = (relay: Relay) => relay.browser.send(JSON.stringify({
+      type: 'jarvis.voice.input_audio.append', audio: Buffer.alloc(320, 7).toString('base64'),
+    }));
+    const asked = (relay: Relay, id: string) => {
+      relay.sendUpstream({ type: 'response.created', response: { id: `resp_${id}` } });
+      relay.sendUpstream(completedToolResponse(`call_${id}`, VOICE_TOOL_ASK_JARVIS, { request: 'x' }, `resp_${id}`));
+      return until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === `call_${id}`), `tool output ${id}`);
+    };
+
+    it('refuses typed text for as long as speech is open and audio keeps arriving, and takes it when the provider closes that speech', async () => {
+      const logs: string[] = [];
+      const relay = await start('open', { logs });
+      micOn(relay);
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_long' });
+      await settle(liveSockets);
+      for (let minute = 0; minute < 3; minute += 1) {
+        // A live mic keeps streaming, so no amount of time makes the open speech Dan's to interrupt.
+        await streamFor(relay, 60_000);
+        expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+      }
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_stopped', item_id: 'item_other' });
+      await settle(liveSockets);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+      expect(typedItems(relay)).toEqual([]);
+
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_stopped', item_id: 'item_long' });
+      await settle(liveSockets);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'accepted' });
+      expect(typedItems(relay)).toHaveLength(1);
+      expect(responseCreates(relay)).toHaveLength(1);
+      expect(busyReasons(logs)).toEqual(['mic_input', 'mic_input', 'mic_input', 'mic_input']);
+      expect(logs.join('')).not.toContain('Count to 10');
+      expect(logs.join('')).not.toContain('releasedStalledSpeech');
+    });
+
+    it('never lets the late provider reply of a released spoken turn answer, run PI for or cancel the typed turn that took its place', async () => {
+      const piInputs: ConversationAgentInput[] = [];
+      const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+      const relay = await start('late', {
+        writes, metadataEchoVerified: true,
+        pi: { async *stream(input) { piInputs.push(input); yield 'Done.'; } },
+      });
+      const cancelsById = () => relay.upstreamEvents.filter(e => e.type === 'response.cancel' && typeof e.response_id === 'string')
+        .map(e => e.response_id);
+      micOn(relay);
+      await speakTurn(relay, 'item_s', 'Spoken words');
+      await idleFor(10_100);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'accepted' });
+      await until(() => responseCreates(relay).length === 1, 'typed create sent');
+      const tag = (responseCreates(relay)[0]!.response as { metadata: { jarvis_create: string } }).metadata.jarvis_create;
+
+      // The provider's delayed answer to the spoken turn arrives while the typed create still waits for its own response.
+      // With the tag echo verified it carries no tag, so it is the provider's own and can never be taken for the typed reply.
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_s' } });
+      relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_s', delta: Buffer.alloc(64, 3).toString('base64') });
+      relay.sendUpstream(completedToolResponse('call_s', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_s'));
+      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_s'), 'late tool call answered');
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_s')?.payload).toMatchObject({ ok: false, status: 'uncorrelated_turn' });
+      expect(piInputs).toEqual([]);
+      expect(cancelsById()).toEqual([]);
+
+      // The typed turn's own tagged reply is still saved once and the typed words never reach PI.
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_b', metadata: { jarvis_create: tag } } });
+      relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_b', delta: Buffer.alloc(64, 3).toString('base64') });
+      relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_b', transcript: 'One, two, three.' });
+      relay.sendUpstream({ type: 'response.done', response: { id: 'resp_b', status: 'completed' } });
+      await until(() => writes.some(w => w.role === 'jarvis' && w.text === 'One, two, three.'), 'typed reply saved');
+      await settle(liveSockets);
+      expect(writes.filter(w => w.role === 'jarvis').map(w => w.text)).toEqual(['One, two, three.']);
+      expect(cancelsById()).toEqual([]);
+      expect(piInputs).toEqual([]);
+      expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+    });
+
+    it('takes typed text when the provider never saw speech end because the client stopped streaming, and holds again if that speech resumes', async () => {
+      const logs: string[] = [];
+      const piInputs: ConversationAgentInput[] = [];
+      const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+      const relay = await start('stalled', { logs, writes, pi: { async *stream(input) { piInputs.push(input); yield 'Done.'; } } });
+      micOn(relay);
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_stuck' });
+      await settle(liveSockets);
+      await streamFor(relay, 4_000);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+
+      // The client stops sending without muting: nothing tells the provider the speech ended, and nothing ever will.
+      await idleFor(900);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+      // The same speech resuming is live again with no new speech_started, so the wait starts over.
+      audioFrame(relay);
+      await settle(liveSockets);
+      await idleFor(2_900);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+      expect(typedItems(relay)).toEqual([]);
+
+      await idleFor(200);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'accepted' });
+      expect(typedItems(relay)).toHaveLength(1);
+      expect(busyReasons(logs)).toEqual(['mic_input', 'mic_input', 'mic_input']);
+      expect(logs.join('')).toContain('"releasedStalledSpeech":true');
+      expect(logs.join('')).not.toContain('Count to 10');
+      speakReply(relay, 'resp_typed', 'One, two, three.');
+      await until(() => writes.some(w => w.role === 'jarvis' && w.text === 'One, two, three.'), 'typed reply saved');
+      expect(piInputs).toEqual([]);
+
+      // Speech that finally commits is still heard and answered, after the typed turn.
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_stopped', item_id: 'item_stuck' });
+      await relay.commitTurn('item_stuck');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Real words' });
+      await asked(relay, 'stuck');
+      expect(piInputs.map(input => input.text)).toEqual(['Real words']);
+    });
+
+    it('does not lose a long utterance: typed text waits for it, and its late commit and final are answered as usual', async () => {
+      const piInputs: ConversationAgentInput[] = [];
+      const relay = await start('long', { pi: { async *stream(input) { piInputs.push(input); yield 'Done.'; } } });
+      micOn(relay);
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_long' });
+      await settle(liveSockets);
+      await streamFor(relay, 25_000);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_stopped', item_id: 'item_long' });
+      await relay.commitTurn('item_long');
+      await idleFor(12_000);
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'A long request' });
+      await asked(relay, 'long');
+      expect(piInputs.map(input => input.text)).toEqual(['A long request']);
+      expect(typedItems(relay)).toEqual([]);
+    });
+
+    it('takes typed text at once when a start that was never real is stopped or muted, and still answers speech that commits after it', async () => {
+      const logs: string[] = [];
+      const stopped = await start('phantom_stop', { logs });
+      micOn(stopped);
+      stopped.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_noise' });
+      await settle(liveSockets);
+      expect(await send(stopped, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+      stopped.sendUpstream({ type: 'input_audio_buffer.speech_stopped', item_id: 'item_noise' });
+      await settle(liveSockets);
+      expect(await send(stopped, 'Count to 10')).toMatchObject({ status: 'accepted' });
+
+      const muted = await start('phantom_mute', { logs });
+      micOn(muted);
+      muted.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_noise' });
+      await settle(liveSockets);
+      expect(await send(muted, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+      muted.browser.send(JSON.stringify({ type: 'jarvis.microphone.muted' }));
+      await settle(liveSockets);
+      expect(await send(muted, 'Count to 10')).toMatchObject({ status: 'accepted' });
+      expect(busyReasons(logs)).toEqual(['mic_input', 'mic_input']);
+    });
+
+    it('takes typed text after transcription alone left an uncommitted turn behind, without waiting for a timer', async () => {
+      const logs: string[] = [];
+      const relay = await start('mai', { logs });
+      micOn(relay);
+      audioFrame(relay);
+      await until(() => relay.maiEvents.some(e => e.type === 'input_audio_buffer.append'), 'MAI audio append');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.delta', delta: 'background chatter' });
+      await settle(liveSockets);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'accepted' });
+      expect(typedItems(relay)).toHaveLength(1);
+      expect(busyReasons(logs)).toEqual([]);
+    });
+
+    it('takes typed text at once after a committed turn the transcriber heard no words in, and keeps one for a turn with words', async () => {
+      const relay = await start('noise');
+      micOn(relay);
+      await speakTurn(relay, 'item_noise', '');
+      await settle(liveSockets);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'accepted' });
+
+      const heard = await start('heard');
+      micOn(heard);
+      await speakTurn(heard, 'item_heard', 'Something real');
+      await settle(liveSockets);
+      expect(await send(heard, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+      expect(typedItems(heard)).toEqual([]);
+    });
+
+    it('releases a spoken turn only after the provider itself has been quiet for a whole reply wait, and any provider event restarts it', async () => {
+      const logs: string[] = [];
+      const relay = await start('quiet', { logs });
+      micOn(relay);
+      await speakTurn(relay, 'item_wait', 'Waiting for an answer');
+      await idleFor(9_900);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+      relay.sendUpstream({ type: 'rate_limits.updated', rate_limits: [] });
+      await settle(liveSockets);
+      await idleFor(9_900);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+      expect(typedItems(relay)).toEqual([]);
+      await idleFor(200);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'accepted' });
+      expect(busyReasons(logs)).toEqual(['unanswered_turn', 'unanswered_turn']);
+    });
+
+    it('never ages out a turn a response, a tool or a long PI run is still working on', async () => {
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const piInputs: ConversationAgentInput[] = [];
+      const logs: string[] = [];
+      const relay = await start('slow_pi', {
+        logs,
+        pi: { async *stream(input) { piInputs.push(input); await gate; yield 'Done.'; } },
+      });
+      micOn(relay);
+      await speakTurn(relay, 'item_slow', 'Do something slow');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_slow' } });
+      relay.sendUpstream(completedToolResponse('call_slow', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_slow'));
+      await until(() => piInputs.length === 1, 'PI run started');
+      await idleFor(45_000);
+      if (interruptResponse) {
+        // Interruption is allowed: typed text takes over the slow run at once, and no spoken turn is left behind.
+        expect(await send(relay, 'Never mind')).toMatchObject({ status: 'accepted' });
+        release();
+      } else {
+        expect(await send(relay, 'Never mind')).toMatchObject({ status: 'rejected', reason: 'busy' });
+        expect(busyReasons(logs)).toEqual(['assistant_work']);
+        expect(typedItems(relay)).toEqual([]);
+        release();
+      }
+      await settle(liveSockets);
+      expect(piInputs.map(input => input.text)).toEqual(['Do something slow']);
+    });
+
+    it('tells a status announcement nothing about stale spoken state, and the same state never blocks one', async () => {
+      const relay = await start('status');
+      micOn(relay);
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_noise' });
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_stopped', item_id: 'item_noise' });
+      await settle(liveSockets);
+      await relay.commitTurn('item_noise');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: '' });
+      await settle(liveSockets);
+      relay.app.nowEventHub.publish({ type: 'status', kind: 'deployment_failed' });
+      await new Promise(resolve => setTimeout(resolve, 600));
+      await until(() => responseCreates(relay).length === 1, 'status announcement create sent');
+      // An announcement in flight is assistant work like any other: typed text takes it over only when interruption is on.
+      if (interruptResponse) {
+        expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'accepted' });
+        expect(typedItems(relay)).toHaveLength(1);
+      } else {
+        expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+        expect(typedItems(relay)).toEqual([]);
+      }
+    });
+
+    it('drops a spoken turn nobody answered, so the typed turn and the next spoken turn each get their own answer', async () => {
+      const piInputs: ConversationAgentInput[] = [];
+      const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+      const relay = await start('unanswered', {
+        writes,
+        pi: { async *stream(input) { piInputs.push(input); yield 'Done.'; } },
+      });
+      micOn(relay);
+      await speakTurn(relay, 'item_old', 'Old unanswered words');
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+      expect(typedItems(relay)).toEqual([]);
+
+      await idleFor(10_100);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'accepted' });
+      expect(typedItems(relay)).toHaveLength(1);
+      speakReply(relay, 'resp_typed', 'One, two, three.');
+      await until(() => writes.some(w => w.role === 'jarvis' && w.text === 'One, two, three.'), 'typed reply saved');
+      expect(piInputs).toEqual([]);
+
+      await speakTurn(relay, 'item_new', 'Fresh spoken words');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_new' } });
+      relay.sendUpstream(completedToolResponse('call_new', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_new'));
+      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_new'), 'tool output');
+      expect(piInputs.map(input => input.text)).toEqual(['Fresh spoken words']);
+    });
+
+    it.skipIf(!interruptResponse)('still answers speech that commits after typed text took over a reply, when its start had not become a turn yet', async () => {
+      const piInputs: ConversationAgentInput[] = [];
+      const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+      const relay = await start('restamp', {
+        writes,
+        pi: { async *stream(input) { piInputs.push(input); yield 'Done.'; } },
+      });
+      micOn(relay);
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_late' });
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_stopped', item_id: 'item_late' });
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_busy' } });
+      relay.sendUpstream({
+        type: 'response.output_audio.delta', response_id: 'resp_busy', delta: Buffer.alloc(64, 3).toString('base64'),
+      });
+      await settle(liveSockets);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'accepted' });
+      relay.sendUpstream({ type: 'response.done', response: { id: 'resp_busy', status: 'cancelled' } });
+      speakReply(relay, 'resp_typed', 'One, two, three.');
+      await until(() => writes.some(w => w.role === 'jarvis' && w.text === 'One, two, three.'), 'typed reply saved');
+
+      await relay.commitTurn('item_late');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Real words' });
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_late' } });
+      relay.sendUpstream(completedToolResponse('call_late', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_late'));
+      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_late'), 'tool output');
+      expect(piInputs.map(input => input.text)).toEqual(['Real words']);
+    });
+
+    it('takes typed text right after a spoken turn was answered through a tool and a spoken reply', async () => {
+      const piInputs: ConversationAgentInput[] = [];
+      const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+      const relay = await start('answered', {
+        writes,
+        pi: { async *stream(input) { piInputs.push(input); yield 'One, two, three.'; } },
+      });
+      micOn(relay);
+      await speakTurn(relay, 'item_count', 'Count to 10');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_count' } });
+      relay.sendUpstream(completedToolResponse('call_count', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_count'));
+      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_count'), 'tool output');
+      speakReply(relay, 'resp_resume', 'One, two, three.');
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_stopped' });
+      await until(() => writes.some(w => w.role === 'jarvis' && w.text === 'One, two, three.'), 'spoken reply saved');
+      expect(piInputs.map(input => input.text)).toEqual(['Count to 10']);
+
+      const createsBefore = responseCreates(relay).length;
+      expect(await send(relay, 'Now count to 20')).toMatchObject({ status: 'accepted' });
+      expect(typedItems(relay)).toHaveLength(1);
+      expect(responseCreates(relay)).toHaveLength(createsBefore + 1);
+    });
+  });
+
+  describe.each([
+    { scope: 'windows', interruptResponse: true },
+    { scope: 'windows', interruptResponse: false },
+    { scope: 'iphone', interruptResponse: true },
+    { scope: 'iphone', interruptResponse: false },
+  ] as const)('a reply the provider finished while its audio is still playing (build 254, 18:16): $scope scope, interruptResponse $interruptResponse', ({ scope, interruptResponse }) => {
+    type Relay = Awaited<ReturnType<typeof startRelay>>;
+    type Writes = Array<{ id: string; role: string; text: string; model: string | null }>;
+    const pcm = (seconds: number) => Buffer.alloc(seconds * 48_000, 3).toString('base64');
+    const start = (id: string, options: { pi?: Parameters<typeof startRelay>[1]; logs?: string[]; writes?: Writes } = {}) =>
+      startRelay(storeFor(`${scope}-tail-${id}`, options.writes), options.pi ?? { async *stream() { yield 'unused'; } }, options.logs, {
+        headers: scope === 'windows' ? windowsHeaders : iphoneHeaders,
+        interruptResponse,
+      });
+    const micOn = (relay: Relay) => relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    const idleFor = async (ms: number) => {
+      clock.runTo(clock.now() + ms);
+      await settle(liveSockets);
+    };
+    const records = (logs: string[], msg: string) => logs
+      .flatMap(chunk => chunk.split('\n').filter(Boolean))
+      .map(line => JSON.parse(line) as Record<string, unknown>)
+      .filter(record => record.msg === msg);
+    const cancelledIds = (relay: Relay) =>
+      relay.received.filter(e => e.type === 'jarvis.voice.response.cancelled').map(e => e.responseId);
+    const completedIds = (relay: Relay) =>
+      relay.received.filter(e => e.type === 'jarvis.voice.response.completed').map(e => e.responseId);
+    const speechStarted = async (relay: Relay, itemId: string) => {
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: itemId });
+      await settle(liveSockets);
+    };
+    // The provider generates audio faster than real time: the whole reply is sent and finished while the device plays it.
+    const finishReply = async (relay: Relay, id: string, seconds: number, transcript = 'One, two, three, four, five.') => {
+      const before = completedIds(relay).length;
+      relay.sendUpstream({ type: 'response.created', response: { id } });
+      relay.sendUpstream({ type: 'response.output_audio.delta', response_id: id, delta: pcm(seconds) });
+      relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: id, transcript });
+      relay.sendUpstream({ type: 'response.done', response: { id, status: 'completed' } });
+      await until(() => completedIds(relay).length > before, `${id} completed`);
+      return completedIds(relay).at(-1);
+    };
+    const countedTurn = async (relay: Relay, seconds = 5) => {
+      micOn(relay);
+      await speakTurn(relay, 'item_count', 'Count to 10');
+      return finishReply(relay, 'resp_count', seconds);
+    };
+
+    it('cuts the playing audio when Dan speaks over it, once, and still answers what he said', async () => {
+      const logs: string[] = [];
+      const piInputs: ConversationAgentInput[] = [];
+      const writes: Writes = [];
+      const relay = await start('count', {
+        logs, writes,
+        pi: { async *stream(input) { piInputs.push(input); yield 'Okay.'; } },
+      });
+      micOn(relay);
+      await speakTurn(relay, 'item_count', 'Count to 10');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_count' } });
+      relay.sendUpstream(completedToolResponse('call_count', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_count'));
+      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_count'), 'tool output');
+      const replyId = await finishReply(relay, 'resp_resume', 5);
+      expect(relay.upstreamEvents.some(e => e.type === 'response.cancel')).toBe(false);
+
+      await idleFor(1_000);
+      await speechStarted(relay, 'item_stop');
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [replyId] : []);
+      const interrupted = records(logs, 'voice.playback_interrupted');
+      expect(interrupted).toHaveLength(interruptResponse ? 1 : 0);
+      if (interruptResponse) {
+        expect(interrupted[0]).toMatchObject({ reason: 'speech_started', queuedMs: 5_000 });
+        expect(Number(interrupted[0]!.playedMs) + Number(interrupted[0]!.remainingMs)).toBe(5_000);
+        expect(Number(interrupted[0]!.playedMs)).toBeGreaterThanOrEqual(1_000);
+      }
+      expect(records(logs, 'voice.activity_published')
+        .some(record => record.state === 'interrupted' && record.reason === 'speech_started')).toBe(interruptResponse);
+
+      // What he said while the reply was playing is a real turn and is answered once.
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_stopped' });
+      await relay.commitTurn('item_stop');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Okay, now stop' });
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_stop' } });
+      relay.sendUpstream(completedToolResponse('call_stop', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_stop'));
+      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_stop'), 'second tool output');
+      expect(piInputs.map(input => input.text)).toEqual(['Count to 10', 'Okay, now stop']);
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [replyId] : []);
+    });
+
+    it('does not cut the same reply twice or accept its late audio afterwards', async () => {
+      const logs: string[] = [];
+      const relay = await start('late', { logs });
+      await countedTurn(relay);
+      await idleFor(500);
+      await speechStarted(relay, 'item_b');
+      const after = relay.received.length;
+      relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_count', delta: pcm(1) });
+      relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_count', transcript: 'Stale words' });
+      await speechStarted(relay, 'item_c');
+      expect(relay.received.slice(after)).toEqual([]);
+      expect(cancelledIds(relay)).toHaveLength(interruptResponse ? 1 : 0);
+      expect(records(logs, 'voice.playback_interrupted')).toHaveLength(interruptResponse ? 1 : 0);
+    });
+
+    it('leaves a reply alone once its audio has had time to finish playing', async () => {
+      const logs: string[] = [];
+      const relay = await start('over', { logs });
+      await countedTurn(relay);
+      await idleFor(5_000 + 1_500 + 100);
+      await speechStarted(relay, 'item_late');
+      expect(cancelledIds(relay)).toEqual([]);
+      expect(records(logs, 'voice.playback_interrupted')).toEqual([]);
+    });
+
+    it('leaves a reply alone once the device reported that it finished playing', async () => {
+      const logs: string[] = [];
+      const relay = await start('receipt', { logs });
+      const replyId = await countedTurn(relay);
+      await idleFor(500);
+      relay.browser.send(JSON.stringify({ type: 'jarvis.voice.playback.completed', responseId: replyId, audible: true }));
+      await settle(liveSockets);
+      await speechStarted(relay, 'item_after');
+      expect(cancelledIds(relay)).toEqual([]);
+      expect(records(logs, 'voice.playback_receipt')).toHaveLength(1);
+      expect(records(logs, 'voice.playback_receipt')[0]).toMatchObject({ audible: true, queuedMs: 5_000 });
+    });
+
+    it('still cuts the playing audio when the device reports a different reply as finished', async () => {
+      const relay = await start('other');
+      const replyId = await countedTurn(relay);
+      await idleFor(500);
+      relay.browser.send(JSON.stringify({ type: 'jarvis.voice.playback.completed', responseId: 'voice_other', audible: false }));
+      await settle(liveSockets);
+      await speechStarted(relay, 'item_after');
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [replyId] : []);
+    });
+
+    it('cuts the playing reply but never a newer one with nothing playing, even though Windows matches only its newest reply', async () => {
+      const logs: string[] = [];
+      const relay = await start('newest', { logs });
+      const replyId = await countedTurn(relay);
+      // A later reply with no audio of its own (a short status line) is the newest one on the client.
+      const noteId = await (async () => {
+        const before = completedIds(relay).length;
+        relay.sendUpstream({ type: 'response.created', response: { id: 'resp_note' } });
+        relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_note', transcript: 'Noted.' });
+        relay.sendUpstream({ type: 'response.done', response: { id: 'resp_note', status: 'completed' } });
+        await until(() => completedIds(relay).length > before, 'note completed');
+        return completedIds(relay).at(-1);
+      })();
+      expect(noteId).not.toBe(replyId);
+      await idleFor(500);
+      await speechStarted(relay, 'item_stop');
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [replyId] : []);
+      if (interruptResponse) expect(records(logs, 'voice.playback_interrupted')[0]).toMatchObject({ queuedMs: 5_000, replies: 1 });
+      await speechStarted(relay, 'item_again');
+      expect(cancelledIds(relay)).not.toContain(noteId);
+    });
+
+    it('cancels every reply that still has audio queued, not only the newest, and counts them in one aggregate', async () => {
+      const logs: string[] = [];
+      const relay = await start('queue', { logs });
+      const firstId = await countedTurn(relay, 5);
+      const secondId = await finishReply(relay, 'resp_second', 3, 'Six, seven, eight.');
+      expect(secondId).not.toBe(firstId);
+      await idleFor(500);
+      await speechStarted(relay, 'item_stop');
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [firstId, secondId] : []);
+      const interrupted = records(logs, 'voice.playback_interrupted');
+      expect(interrupted).toHaveLength(interruptResponse ? 1 : 0);
+      if (interruptResponse) {
+        expect(interrupted[0]).toMatchObject({ reason: 'speech_started', queuedMs: 8_000, replies: 2 });
+        expect(Number(interrupted[0]!.playedMs) + Number(interrupted[0]!.remainingMs)).toBe(8_000);
+        expect(Number(interrupted[0]!.playedMs)).toBe(500);
+      }
+      await speechStarted(relay, 'item_again');
+      expect(cancelledIds(relay)).toHaveLength(interruptResponse ? 2 : 0);
+    });
+
+    it('cancels the reply being generated and the finished one still queued before it, each once', async () => {
+      const logs: string[] = [];
+      const relay = await start('active', { logs });
+      const queuedId = await countedTurn(relay, 5);
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_long' } });
+      relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_long', delta: pcm(2) });
+      await until(() => relay.received.some(e => e.type === 'jarvis.voice.response.started' && e.responseId !== queuedId), 'second reply started');
+      const activeId = relay.received.filter(e => e.type === 'jarvis.voice.response.started').at(-1)!.responseId;
+      await idleFor(500);
+      await speechStarted(relay, 'item_stop');
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [activeId, queuedId] : []);
+      expect(relay.upstreamEvents.filter(e => e.type === 'response.cancel')).toHaveLength(interruptResponse ? 1 : 0);
+      if (interruptResponse) expect(records(logs, 'voice.playback_interrupted')[0]).toMatchObject({ queuedMs: 5_000, replies: 1 });
+    });
+
+    it('cuts a finished reply and one that already started after it, once each, when Dan speaks over both', async () => {
+      const relay = await start('both');
+      const queuedId = await countedTurn(relay, 5);
+      const startedId = await finishReply(relay, 'resp_b', 3, 'Six, seven, eight.');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_c' } });
+      relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_c', delta: pcm(2) });
+      await until(() => relay.received.filter(e => e.type === 'jarvis.voice.response.started').length === 3, 'third reply started');
+      const activeId = relay.received.filter(e => e.type === 'jarvis.voice.response.started').at(-1)!.responseId;
+      await idleFor(500);
+      await speechStarted(relay, 'item_stop');
+      expect(new Set(cancelledIds(relay))).toEqual(new Set(interruptResponse ? [queuedId, startedId, activeId] : []));
+      expect(cancelledIds(relay)).toHaveLength(interruptResponse ? 3 : 0);
+      await speechStarted(relay, 'item_again');
+      expect(cancelledIds(relay)).toHaveLength(interruptResponse ? 3 : 0);
+    });
+
+    it('does not cancel a reply that already started because an earlier reply ended on its own', async () => {
+      const relay = await start('stale-a');
+      const firstId = await countedTurn(relay, 5);
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_b' } });
+      relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_b', delta: pcm(2) });
+      await until(() => relay.received.some(e => e.type === 'jarvis.voice.response.started' && e.responseId !== firstId), 'second reply started');
+      const secondId = relay.received.filter(e => e.type === 'jarvis.voice.response.started').at(-1)!.responseId;
+
+      // The provider reports the first reply as cancelled after the second one began. Nobody spoke, so nothing is cut.
+      const after = relay.received.length;
+      relay.sendUpstream({ type: 'response.cancelled', response: { id: 'resp_count' } });
+      relay.sendUpstream({ type: 'response.done', response: { id: 'resp_count', status: 'cancelled' } });
+      relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_b', delta: pcm(1) });
+      await until(() => relay.received.slice(after).some(e => e.type === 'jarvis.voice.audio.delta' && e.responseId === secondId), 'second reply audio');
+      expect(relay.received.slice(after).filter(e => e.type === 'jarvis.voice.response.cancelled')).toEqual([]);
+      expect(relay.upstreamEvents.some(e => e.type === 'response.cancel')).toBe(false);
+
+      // Dan speaking afterwards is the real interruption, and it still reaches both replies.
+      await idleFor(500);
+      await speechStarted(relay, 'item_stop');
+      expect(new Set(cancelledIds(relay))).toEqual(new Set(interruptResponse ? [firstId, secondId] : []));
+      expect(cancelledIds(relay)).toHaveLength(interruptResponse ? 2 : 0);
+    });
+
+    it('keeps an earlier reply owed a cut when only the newer one is cancelled by the provider', async () => {
+      const relay = await start('stale-b');
+      const firstId = await countedTurn(relay, 5);
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_b' } });
+      relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_b', delta: pcm(2) });
+      await until(() => relay.received.some(e => e.type === 'jarvis.voice.response.started' && e.responseId !== firstId), 'second reply started');
+      const secondId = relay.received.filter(e => e.type === 'jarvis.voice.response.started').at(-1)!.responseId;
+      relay.sendUpstream({ type: 'response.cancelled', response: { id: 'resp_b' } });
+      await until(() => cancelledIds(relay).includes(secondId), 'second reply cancelled');
+      expect(cancelledIds(relay)).toEqual([secondId]);
+
+      // A cancel names one reply: the first reply's audio is still queued, so Dan's interruption still reaches it.
+      await idleFor(500);
+      await speechStarted(relay, 'item_stop');
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [secondId, firstId] : [secondId]);
+      await speechStarted(relay, 'item_again');
+      expect(cancelledIds(relay)).toHaveLength(interruptResponse ? 2 : 1);
+    });
+
+    it('never cancels a newer reply for an earlier cut, even when a delayed receipt for the cut reply arrives', async () => {
+      const relay = await start('delayed');
+      const firstId = await countedTurn(relay, 5);
+      await idleFor(500);
+      await speechStarted(relay, 'item_stop');
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [firstId] : []);
+
+      // What he said is answered with a new reply that queues its own audio.
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_stopped' });
+      await relay.commitTurn('item_stop');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Okay, now stop' });
+      const secondId = await finishReply(relay, 'resp_second', 3, 'Stopped.');
+      expect(secondId).not.toBe(firstId);
+
+      // The device only now reports the reply it had flushed. That is not a receipt for the new reply.
+      relay.browser.send(JSON.stringify({ type: 'jarvis.voice.playback.completed', responseId: firstId, audible: false }));
+      await settle(liveSockets);
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [firstId] : []);
+
+      await idleFor(500);
+      await speechStarted(relay, 'item_again');
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [firstId, secondId] : []);
+    });
+
+    it('lets a receipt clear that reply and the ones queued before it, but never one queued after it', async () => {
+      const logs: string[] = [];
+      const relay = await start('receipts', { logs });
+      const firstId = await countedTurn(relay, 5);
+      const secondId = await finishReply(relay, 'resp_second', 3, 'Six, seven, eight.');
+      await idleFor(500);
+      relay.browser.send(JSON.stringify({ type: 'jarvis.voice.playback.completed', responseId: firstId, audible: true }));
+      await settle(liveSockets);
+      expect(records(logs, 'voice.playback_receipt')).toHaveLength(1);
+      expect(records(logs, 'voice.playback_receipt')[0]).toMatchObject({ audible: true, queuedMs: 5_000 });
+      await speechStarted(relay, 'item_stop');
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [secondId] : []);
+
+      const logsBoth: string[] = [];
+      const both = await start('receipts-both', { logs: logsBoth });
+      await countedTurn(both, 5);
+      const newestId = await finishReply(both, 'resp_second', 3, 'Six, seven, eight.');
+      await idleFor(500);
+      both.browser.send(JSON.stringify({ type: 'jarvis.voice.playback.completed', responseId: newestId, audible: true }));
+      await settle(liveSockets);
+      await speechStarted(both, 'item_stop');
+      expect(cancelledIds(both)).toEqual([]);
+      expect(records(logsBoth, 'voice.playback_receipt')[0]).toMatchObject({ queuedMs: 3_000 });
+    });
+
+    it('does not cancel a reply whose audio has certainly played out when a newer one is queued', async () => {
+      const relay = await start('expired');
+      await countedTurn(relay, 5);
+      await idleFor(5_000 + 1_500 + 500);
+      const secondId = await finishReply(relay, 'resp_second', 3, 'Six, seven, eight.');
+      await idleFor(500);
+      await speechStarted(relay, 'item_stop');
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [secondId] : []);
+    });
+
+    it('lets typed Send cancel every queued reply too', async () => {
+      const relay = await start('typed-queue');
+      const firstId = await countedTurn(relay, 5);
+      const secondId = await finishReply(relay, 'resp_second', 3, 'Six, seven, eight.');
+      await idleFor(500);
+      const before = receipts(relay).length;
+      sendTyped(relay, inputTextId(), 'Stop counting');
+      await until(() => receipts(relay).length > before, 'typed receipt');
+      expect(receipts(relay).at(-1)).toMatchObject({ status: 'accepted' });
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [firstId, secondId] : []);
+    });
+
+    it('keeps the single upstream cancel for a reply that is still being generated', async () => {
+      const logs: string[] = [];
+      const relay = await start('live', { logs });
+      micOn(relay);
+      await speakTurn(relay, 'item_count', 'Count to 20');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_long' } });
+      relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_long', delta: pcm(2) });
+      await until(() => relay.received.some(e => e.type === 'jarvis.voice.response.started'), 'reply started');
+      const replyId = relay.received.find(e => e.type === 'jarvis.voice.response.started')!.responseId;
+      await speechStarted(relay, 'item_stop');
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [replyId] : []);
+      expect(relay.upstreamEvents.filter(e => e.type === 'response.cancel')).toHaveLength(interruptResponse ? 1 : 0);
+      expect(records(logs, 'voice.playback_interrupted')).toEqual([]);
+    });
+
+    it('lets typed Send cut the playing reply like speech does, then refuses a second send until it is answered', async () => {
+      const logs: string[] = [];
+      const relay = await start('typed', { logs });
+      const replyId = await countedTurn(relay);
+      await idleFor(1_000);
+      const send = async (text: string) => {
+        const before = receipts(relay).length;
+        sendTyped(relay, inputTextId(), text);
+        await until(() => receipts(relay).length > before, 'typed receipt');
+        return receipts(relay).at(-1);
+      };
+      expect(await send('Now count to 20')).toMatchObject({ status: 'accepted' });
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [replyId] : []);
+      expect(typedItems(relay)).toHaveLength(1);
+      expect(responseCreates(relay)).toHaveLength(1);
+      const interrupted = records(logs, 'voice.playback_interrupted');
+      expect(interrupted.map(record => record.reason)).toEqual(interruptResponse ? ['typed_input'] : []);
+
+      expect(await send('Now count to 20')).toMatchObject({ status: 'rejected', reason: 'busy' });
+      expect(typedItems(relay)).toHaveLength(1);
+      expect(responseCreates(relay)).toHaveLength(1);
+      expect(cancelledIds(relay)).toHaveLength(interruptResponse ? 1 : 0);
+    });
+  });
+
   describe('first-frame binding and mail selection', () => {
     const connectDesktop = (relay: Awaited<ReturnType<typeof startRelay>>) => {
       const lease = crypto.randomUUID();

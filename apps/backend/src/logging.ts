@@ -159,7 +159,7 @@ const events = new Set([
   'voice.delegation_received', 'voice.owner_group_persisted', 'voice.did_not_catch', 'voice.pi_turn_started',
   'voice.typed_input', 'voice.response_create_unanswered', 'voice.response_terminal_missing', 'voice.response_create_released', 'voice.response_ownership_ambiguous', 'voice.response_ownership_uncertain', 'voice.response_metadata_not_echoed',
   'windows.control_refused', 'voice.owner_input_waiting_on_announcement_binding', 'voice.owner_turn_answered_without_tool',
-  'voice.activity_published',
+  'voice.activity_published', 'voice.playback_interrupted', 'voice.playback_receipt',
   'voice.mai_transcription_failed', 'phone.mai_transcription_failed', 'voice.mai_credential_refresh_failed',
   'voice.mai_wait_outcome', 'voice.mai_session_summary',
   'credentials.codex_renewal', 'dispatcher.start_failed',
@@ -1426,6 +1426,29 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     }
     if (input.language === 'da' || input.language === 'en') fields.language = input.language;
     if (input.scope === 'windows' || input.scope === 'iphone') fields.scope = input.scope;
+    // What held a refused draft back, by kind only.
+    if (['mic_input', 'unanswered_turn', 'assistant_work'].includes(String(input.busyReason))) {
+      fields.busyReason = input.busyReason;
+    }
+    // Spoken turns an accepted draft released, by the evidence that released them: counts only.
+    for (const key of ['releasedNoSpeech', 'releasedProviderQuiet']) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= 100) fields[key] = value;
+    }
+    // Speech left open that no audio was arriving for when the draft was accepted.
+    if (input.releasedStalledSpeech === true) fields.releasedStalledSpeech = true;
+  }
+  if (input.msg === 'voice.playback_interrupted' || input.msg === 'voice.playback_receipt') {
+    // Estimated audio durations and whether the device played anything: never audio, ids or words.
+    for (const key of ['queuedMs', 'playedMs', 'remainingMs', 'overrunMs', 'replies']) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 100_000_000) {
+        fields[key] = value;
+      }
+    }
+    if (typeof input.audible === 'boolean') fields.audible = input.audible;
+    if (input.reason === 'speech_started' || input.reason === 'typed_input') fields.reason = input.reason;
+    if (input.language === 'da' || input.language === 'en') fields.language = input.language;
   }
   if (input.msg === 'voice.activity_published') {
     // The state a client sees, what published it and what was still busy: no content.
@@ -1434,7 +1457,8 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if ([
       'response_started', 'response_completed', 'pi_started', 'pi_finished', 'delegation_received',
       'delegation_settled', 'commentary_sent', 'commentary_audio_timeout',
-      'input_transcript', 'input_audio', 'output_audio', 'microphone_active', 'microphone_muted', 'typed_input',
+      'input_transcript', 'input_audio', 'output_audio', 'microphone_active', 'microphone_muted', 'speech_started',
+      'typed_input',
       'playback_completed', 'session_ended', 'session_failed', 'session_reconnecting',
     ].includes(String(input.reason))) fields.reason = input.reason;
     if (typeof input.sinceLastMs === 'number' && Number.isSafeInteger(input.sinceLastMs) &&
