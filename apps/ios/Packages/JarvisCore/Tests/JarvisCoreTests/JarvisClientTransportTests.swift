@@ -1294,6 +1294,43 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(requests.map(\.url.path), Array(repeating: "/api/factory/workspace-artifacts/images/\(id)", count: 3))
     }
 
+    func testHTMLArtifactReadOptsInToTheVersionNeverTakesAnotherForAPinnedOneAndKeepsLegacyServersWorking() async throws {
+        let id = "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+        func body(version: Int?) -> [String: Any] {
+            var artifact: [String: Any] = [
+                "id": id, "kind": "html", "title": "Planner", "html": "<p>x</p>", "sources": [],
+                "createdAt": "2026-11-16T16:02:00.000Z", "pinned": false,
+            ]
+            if let version { artifact["version"] = version }
+            return artifact
+        }
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 200, body: body(version: 5))),
+            .response(jsonResponse(status: 200, body: body(version: 2))),
+            .response(jsonResponse(status: 200, body: body(version: 5))),
+            .response(jsonResponse(status: 400, body: ["error": "Bad request"])),
+            .response(jsonResponse(status: 200, body: body(version: nil))),
+        ])
+        let client = JarvisWorkspaceClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "session.fixture.token")))
+
+        let latest = try await client.htmlArtifact(id: id)
+        XCTAssertEqual(latest.version, 5)
+        let pinned = try await client.htmlArtifact(id: id, version: 2)
+        XCTAssertEqual(pinned.version, 2)
+        do {
+            _ = try await client.htmlArtifact(id: id, version: 2)
+            XCTFail("Showed the latest version for a pinned one")
+        } catch JarvisWorkspaceClientError.invalidResponse {}
+        let legacy = try await client.htmlArtifact(id: id, version: 2)
+        XCTAssertNil(legacy.version)
+
+        let queries = await transport.recordedRequests().map { $0.url.query }
+        XCTAssertEqual(queries, [
+            "includeVersion=1", "version=2&includeVersion=1", "version=2&includeVersion=1",
+            "version=2&includeVersion=1", "version=2",
+        ])
+    }
+
     func testWorkspaceClientStaleStreamTeardownAndStaleAckDoNotClearReconnectedSession() async throws {
         let s1 = "11111111-1111-1111-1111-111111111111"
         let s2 = "22222222-2222-2222-2222-222222222222"

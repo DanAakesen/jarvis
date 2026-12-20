@@ -107,14 +107,32 @@ public final class JarvisWorkspaceClient: Sendable {
         }
     }
 
+    /// Reads one saved HTML app. The request opts in to the server reporting its version (`includeVersion=1`), because
+    /// a legacy reader's body must not change; a pinned read (`version=N`) is never answered with another version. A
+    /// server that predates the opt-in and rejects it is asked again the legacy way.
     public func htmlArtifact(id: String, version: Int? = nil) async throws -> HtmlArtifact {
         guard Self.validArtifactID(id) else {
             throw JarvisWorkspaceClientError.invalidResponse
         }
+        let artifact: HtmlArtifact
+        do {
+            artifact = try await fetchHTMLArtifact(id: id, version: version, includeVersion: true)
+        } catch JarvisClientError.httpStatus(400) {
+            artifact = try await fetchHTMLArtifact(id: id, version: version, includeVersion: false)
+        }
+        guard GeneratedHTMLAppRevision.servesRequestedVersion(version, answered: artifact.version) else {
+            throw JarvisWorkspaceClientError.invalidResponse
+        }
+        return artifact
+    }
+
+    private func fetchHTMLArtifact(id: String, version: Int?, includeVersion: Bool) async throws -> HtmlArtifact {
+        var queryItems = version.map { [URLQueryItem(name: "version", value: String($0))] } ?? []
+        if includeVersion { queryItems.append(URLQueryItem(name: "includeVersion", value: "1")) }
         let response = try await client.performAuthenticatedRequest(
             method: .get,
             path: ["factory", "workspace-artifacts", "html", id],
-            queryItems: version.map { [URLQueryItem(name: "version", value: String($0))] } ?? [],
+            queryItems: queryItems,
             idempotent: true
         )
         guard response.statusCode == 200,
