@@ -36,6 +36,8 @@ import { createProactiveEventStore } from './proactive-event-store.js';
 import { createProactiveStore } from './proactive-store.js';
 import { createPiBackgroundSlotService, MIN_WAKE_GAP_MS } from '../pi/activation-slots.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
+import { createHomeGenerationStore, homeLeaseMs, nilRevision } from '../home/generation.js';
+import { createSqlHomeBackend } from './home-generation-store.js';
 
 const configuration = loadDatabaseConfig();
 if (!configuration || process.env.NODE_ENV !== 'test' || configuration.server !== '127.0.0.1') {
@@ -54,6 +56,237 @@ async function cleanupSoulStyleMigrationFixture() {
 }
 const first = migration('0001_fixture.sql', `CREATE TABLE dbo.migration_fixture (id int NOT NULL PRIMARY KEY, value nvarchar(32) NOT NULL);
   INSERT dbo.migration_fixture VALUES (1, N'original');`);
+
+/** Migration 0151 and the Home generation store against the PI ledger schema built by the caller. Synthetic owners only. */
+async function homeGenerationScenario() {
+  const signal = new AbortController().signal;
+  const at = new Date('2026-11-15T10:00:00.000Z');
+  const dayStart = new Date('2026-11-14T23:00:00.000Z');
+  const schema = async (table: string) => {
+    const { recordset } = await pool.request().input('table', sql.NVarChar(128), table).query<{
+      name: string; type: string; length: number | null; precision: number | null; scale: number | null; nullable: boolean;
+    }>(`SELECT c.name, t.name AS type, c.max_length AS length, c.precision, c.scale, c.is_nullable AS nullable
+      FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id
+      WHERE c.object_id = OBJECT_ID(N'dbo.' + @table)`);
+    return Object.fromEntries(recordset.map(({ name, type, length, precision, scale, nullable }) => [name,
+      `${type === 'decimal' ? `decimal(${precision},${scale})` : type === 'datetime2' ? `datetime2(${scale})`
+        : type === 'varchar' || type === 'char' ? `${type}(${length})` : type}${nullable ? ' null' : ''}`]));
+  };
+  expect(await schema('home_briefing_settings')).toEqual({
+    owner_object_id: 'uniqueidentifier', revision: 'uniqueidentifier', monthly_ceiling_dkk: 'decimal(9,4) null', updated_at: 'datetime2(7)',
+  });
+  expect(await schema('home_briefing_generation')).toEqual({
+    owner_object_id: 'uniqueidentifier', run_id: 'uniqueidentifier null', run_trigger: 'varchar(16) null',
+    lease_until: 'datetime2(7) null', reserved_dkk: 'decimal(9,4)', month_key: 'char(7) null', attempted_at: 'datetime2(7) null',
+    outcome: 'varchar(16) null', outcome_at: 'datetime2(7) null', failures: 'int', retry_at: 'datetime2(7) null',
+    failed_basis: 'char(64) null', day_key: 'char(10) null', runs_today: 'int',
+  });
+  expect((await schema('proactive_spend')).kind).toBe('varchar(16)');
+  const kindConstraint = await pool.request().query<{ definition: string }>(
+    "SELECT definition FROM sys.check_constraints WHERE name = 'CK_proactive_spend_kind' AND parent_object_id = OBJECT_ID(N'dbo.proactive_spend')");
+  expect(kindConstraint.recordset).toHaveLength(1);
+  expect(kindConstraint.recordset[0]!.definition).toContain("'home'");
+
+  const fresh = async (monthlyBudgetDkk: number) => {
+    const owner = randomUUID();
+    const proactive = createProactiveStore(pool, owner);
+    await proactive.settings.patch({ monthlyBudgetDkk, backgroundTurnsPerDay: 12 });
+    const queue = createProactiveEventStore(pool, owner);
+    const policy = proactiveSettingsRevision(await proactive.settings.read());
+    const home = createHomeGenerationStore(createSqlHomeBackend(pool, owner));
+    return {
+      owner, home, proactive,
+      pi: (worstCaseDkk: number, when = at) => queue.reserveBatch({
+        batchId: randomUUID(), sampleTime: () => ({ at: when, dayStart, quiet: false }), eventCount: 1, activationType: 'event',
+        allowQuiet: true, minimumGapMs: 0, fallbackAllowed: 12, expectedPolicyRevision: policy, worstCaseDkk,
+      }),
+      claim: (runId: string, worstCaseDkk: number, trigger: 'manual' | 'scheduled' | 'material' = 'material', now = at) =>
+        home.claim({ runId, trigger, basis: 'a'.repeat(64), now, worstCaseDkk }, signal),
+      held: async () => Number((await pool.request().input('owner', sql.UniqueIdentifier, owner).query<{ held: number }>(`
+        SELECT (SELECT ISNULL(SUM(reserved_dkk), 0) FROM dbo.proactive_event_batches WHERE owner_object_id = @owner AND actual_dkk IS NULL)
+          + (SELECT ISNULL(SUM(reserved_dkk), 0) FROM dbo.home_briefing_generation WHERE owner_object_id = @owner) AS held`)).recordset[0]!.held),
+      homeSpend: async () => (await pool.request().input('owner', sql.UniqueIdentifier, owner).query<{ run_id: string; estimated_dkk: number }>(`
+        SELECT LOWER(CONVERT(char(36), run_id)) AS run_id, estimated_dkk FROM dbo.proactive_spend
+        WHERE owner_object_id = @owner AND kind = 'home' ORDER BY estimated_dkk`)).recordset,
+    };
+  };
+
+  // Home holds the cap, then PI is refused; once Home settles below the cap PI is admitted and then holds the cap against Home.
+  const sequential = await fresh(1);
+  const firstRun = randomUUID();
+  expect(await sequential.claim(firstRun, 0.6)).toEqual({ ok: true });
+  expect(await sequential.pi(0.6)).toMatchObject({ allowed: false, reason: 'budget_exhausted' });
+  expect(await sequential.held()).toBe(0.6);
+  expect(await sequential.claim(randomUUID(), 0.1)).toEqual({ ok: false, reason: 'running' });
+  expect(await sequential.home.settle({
+    runId: firstRun, now: at, outcome: 'published', basis: 'a'.repeat(64), spend: { inputTokens: 10, outputTokens: 5, costDkk: 0.1 },
+  }, signal)).toBe('settled');
+  expect(await sequential.pi(0.6)).toMatchObject({ allowed: true });
+  expect(await sequential.claim(randomUUID(), 0.6)).toEqual({ ok: false, reason: 'budget' });
+  expect(await sequential.homeSpend()).toEqual([{ run_id: firstRun, estimated_dkk: 0.1 }]);
+  const afterSettle = await sequential.home.peek('2026-11', signal);
+  expect(afterSettle.run).toMatchObject({ runId: null, reservedDkk: 0, outcome: 'published', failures: 0 });
+  expect(afterSettle.ledger).toMatchObject({ budgetLimitDkk: 1, paused: false, homeSpentDkk: 0.1, homeHeldDkk: 0, sharedSpentDkk: 0.1, otherReservedDkk: 0.6 });
+
+  // Concurrent claimants on one cap: exactly one fits whichever side wins the lock, and never more than the cap is held.
+  const outcomes = await Promise.all(Array.from({ length: 6 }, async () => {
+    const racer = await fresh(1);
+    const [homeResult, piResult] = await Promise.all([racer.claim(randomUUID(), 0.6), racer.pi(0.6)]);
+    expect(Number(homeResult.ok) + Number(piResult.allowed)).toBe(1);
+    if (!homeResult.ok) expect(homeResult).toMatchObject({ reason: 'budget' });
+    if (!piResult.allowed) expect(piResult).toMatchObject({ reason: 'budget_exhausted' });
+    expect(await racer.held()).toBe(0.6);
+    return homeResult.ok;
+  }));
+  expect(outcomes).toHaveLength(6);
+  const twoHome = await fresh(1);
+  const homeRace = await Promise.all([twoHome.claim(randomUUID(), 0.4), twoHome.claim(randomUUID(), 0.4)]);
+  expect(homeRace.filter(({ ok }) => ok)).toHaveLength(1);
+  expect(homeRace.find(({ ok }) => !ok)).toMatchObject({ reason: 'running' });
+
+  // Settling a PI wake's spend takes the same owner slot lock as admission and Home runs, so it waits for one in flight.
+  const slotted = await fresh(100);
+  expect(await slotted.pi(0.1)).toMatchObject({ allowed: true });
+  const slottedBatch = (await pool.request().input('owner', sql.UniqueIdentifier, slotted.owner)
+    .query<{ id: string }>('SELECT id FROM dbo.proactive_event_batches WHERE owner_object_id = @owner')).recordset[0]!.id;
+  const settleWake = (owner: Awaited<ReturnType<typeof fresh>>, runId: string) => owner.proactive.spend.record({
+    runId, month: '2026-11', inputTokens: 10, outputTokens: 5, estimatedDkk: 0.05, createdAt: at,
+  });
+  const slot = new sql.Transaction(pool);
+  await slot.begin();
+  await new sql.Request(slot).input('owner', sql.UniqueIdentifier, slotted.owner).query(`DECLARE @r int;
+    DECLARE @resource nvarchar(255) = CONCAT(N'jarvis.pi.background:', LOWER(CONVERT(nvarchar(36), @owner)));
+    EXEC @r = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000;`);
+  let settled = false;
+  const waiting = settleWake(slotted, slottedBatch).then(() => { settled = true; });
+  await new Promise(resolve => setTimeout(resolve, 400));
+  expect(settled).toBe(false);
+  await slot.rollback();
+  await waiting;
+  expect(settled).toBe(true);
+
+  // Wake settlement, replayed settlement and a Home run racing for one owner never deadlock. Owners run one after another:
+  // across owners, the near-empty test tables are scanned whole, which range-locks neighbouring owners' rows.
+  for (let round = 0; round < 8; round++) {
+    const racer = await fresh(100);
+    expect(await racer.pi(0.1)).toMatchObject({ allowed: true });
+    const batch = (await pool.request().input('owner', sql.UniqueIdentifier, racer.owner)
+      .query<{ id: string }>('SELECT id FROM dbo.proactive_event_batches WHERE owner_object_id = @owner')).recordset[0]!.id;
+    const runId = randomUUID();
+    await Promise.all([
+      settleWake(racer, batch), settleWake(racer, batch),
+      (async () => {
+        expect(await racer.claim(runId, 0.2)).toEqual({ ok: true });
+        expect(await racer.home.settle({ runId, now: at, outcome: 'published', basis: 'a'.repeat(64),
+          spend: { inputTokens: 1, outputTokens: 1, costDkk: 0.05 } }, signal)).toBe('settled');
+      })(),
+    ]);
+    const stored = await pool.request().input('owner', sql.UniqueIdentifier, racer.owner).query<{ run_id: string; kind: string }>(
+      'SELECT LOWER(CONVERT(char(36), run_id)) AS run_id, kind FROM dbo.proactive_spend WHERE owner_object_id = @owner');
+    expect(stored.recordset.map(row => `${row.kind}:${row.run_id}`).sort())
+      .toEqual([`turn:${batch.toLowerCase()}`, `home:${runId}`].sort());
+    expect(await racer.held()).toBe(0);
+  }
+
+  // A run that died holding its reservation keeps it against PI until a later claim turns it into a hold.
+  const crashed = await fresh(1);
+  const lost = randomUUID();
+  expect(await crashed.claim(lost, 0.6)).toEqual({ ok: true });
+  const afterLease = new Date(at.getTime() + homeLeaseMs + 1_000);
+  expect(await crashed.pi(0.6, afterLease)).toMatchObject({ allowed: false, reason: 'budget_exhausted' });
+  expect(await crashed.held()).toBe(0.6);
+  expect((await crashed.home.peek('2026-11', signal)).run).toMatchObject({ runId: lost, reservedDkk: 0.6 });
+  expect(await crashed.claim(randomUUID(), 0.1, 'manual', afterLease)).toEqual({ ok: true });
+  expect(await crashed.pi(0.6, afterLease)).toMatchObject({ allowed: false, reason: 'budget_exhausted' });
+  expect((await crashed.home.peek('2026-11', signal)).ledger).toMatchObject({ homeSpentDkk: 0.6, homeHeldDkk: 0.6 });
+  expect(await crashed.proactive.spend.monthTotal('2026-11', 'reported')).toBe(0);
+
+  // A reclaimed lease charges its reservation once, a late settle is refused, and a replayed spend never doubles.
+  const settling = await fresh(10);
+  const stale = randomUUID();
+  const next = randomUUID();
+  expect(await settling.claim(stale, 0.3)).toEqual({ ok: true });
+  const later = new Date(at.getTime() + homeLeaseMs + 1_000);
+  expect(await settling.claim(next, 0.2, 'manual', later)).toEqual({ ok: true });
+  expect(await settling.home.settle({ runId: stale, now: later, outcome: 'published', basis: 'a'.repeat(64),
+    spend: { inputTokens: 1, outputTokens: 1, costDkk: 0.3 } }, signal)).toBe('lost');
+  const settleNext = () => settling.home.settle({ runId: next, now: later, outcome: 'failed', basis: 'b'.repeat(64),
+    spend: { inputTokens: 5, outputTokens: 5, costDkk: 0.15 } }, signal);
+  expect(await settleNext()).toBe('settled');
+  expect(await settleNext()).toBe('lost');
+  const backend = createSqlHomeBackend(pool, settling.owner);
+  const replay = { runId: randomUUID(), month: '2026-11', inputTokens: 1, outputTokens: 1, estimatedDkk: 0.05, createdAt: later };
+  await Promise.all([1, 2, 3].map(() => backend.transact(tx => tx.recordSpend(replay), signal)));
+  expect(await settling.homeSpend()).toEqual([
+    { run_id: replay.runId, estimated_dkk: 0.05 }, { run_id: next, estimated_dkk: 0.15 }, { run_id: stale, estimated_dkk: 0.3 },
+  ]);
+  const failed = await settling.home.peek('2026-11', signal);
+  expect(failed.run).toMatchObject({ runId: null, reservedDkk: 0, outcome: 'failed', failures: 2, failedBasis: 'b'.repeat(64) });
+  expect(failed.run.retryAt).toBe(later.getTime() + 60 * 60_000);
+  expect(failed.run.attemptedAt).toBe(later.getTime());
+  expect(failed.ledger).toMatchObject({ homeSpentDkk: 0.5, homeHeldDkk: 0.3, sharedSpentDkk: 0.5, otherReservedDkk: 0 });
+  // A hold counts toward the cap and is not reported spend, so Home's status and the usage view show the same figure.
+  const reported = await settling.proactive.spend.monthTotal('2026-11', 'reported');
+  expect(reported).toBeCloseTo(0.2, 4);
+  expect(await settling.proactive.spend.monthTotal('2026-11')).toBeCloseTo(0.5, 4);
+  expect(failed.ledger.homeSpentDkk - failed.ledger.homeHeldDkk).toBeCloseTo(reported, 4);
+  expect(await settling.proactive.spend.monthTotalOfKind('2026-11', 'home')).toBeCloseTo(0.5, 4);
+  expect(await settling.claim(randomUUID(), 0.1, 'scheduled', new Date(later.getTime() + 60_000))).toMatchObject({ ok: false, reason: 'backoff' });
+  expect(await settling.claim(randomUUID(), 0.1, 'manual', new Date(later.getTime() + 60_000))).toEqual({ ok: true });
+
+  // The settings revision is a compare-and-set, including the first write, and zero disables Home without touching PI.
+  const settings = await fresh(10);
+  expect((await settings.home.peek('2026-11', signal)).settings).toEqual({ revision: nilRevision, monthlyCeilingDkk: null });
+  expect(await settings.home.patchSettings('not-a-guid', 1, signal)).toBe('conflict');
+  const created = await Promise.all(Array.from({ length: 6 }, (_, index) => settings.home.patchSettings(nilRevision, index, signal)));
+  const winner = created.filter(result => result !== 'conflict');
+  expect(winner).toHaveLength(1);
+  const stored = winner[0]!;
+  expect(stored.revision).not.toBe(nilRevision);
+  expect((await settings.home.peek('2026-11', signal)).settings).toEqual(stored);
+  expect(await settings.home.patchSettings(nilRevision, 7, signal)).toBe('conflict');
+  const contenders = await Promise.all([3, 4].map(ceiling => settings.home.patchSettings(stored.revision, ceiling, signal)));
+  expect(contenders.filter(result => result !== 'conflict')).toHaveLength(1);
+  const current = (await settings.home.peek('2026-11', signal)).settings;
+  expect(current.revision).not.toBe(stored.revision);
+  expect(await settings.home.patchSettings(stored.revision, 1, signal)).toBe('conflict');
+  await expect(settings.home.patchSettings(current.revision, -0.01, signal)).rejects.toThrow();
+  await expect(settings.home.patchSettings(current.revision, 1000.0001, signal)).rejects.toThrow();
+  expect((await settings.home.peek('2026-11', signal)).settings).toEqual(current);
+  const disabled = await settings.home.patchSettings(current.revision, 0, signal);
+  expect(disabled).toMatchObject({ monthlyCeilingDkk: 0 });
+  expect(await settings.claim(randomUUID(), 0.1, 'manual')).toEqual({ ok: false, reason: 'disabled' });
+  expect(await settings.held()).toBe(0);
+  expect(await settings.pi(0.6)).toMatchObject({ allowed: true });
+  const limited = await settings.home.patchSettings((disabled as { revision: string }).revision, 0.5, signal);
+  expect(await settings.claim(randomUUID(), 0.6, 'manual')).toEqual({ ok: false, reason: 'ceiling' });
+  const small = randomUUID();
+  expect(await settings.claim(small, 0.4, 'manual')).toEqual({ ok: true });
+  expect(await settings.home.settle({ runId: small, now: at, outcome: 'empty', basis: 'a'.repeat(64),
+    spend: { inputTokens: 1, outputTokens: 1, costDkk: 0.4 } }, signal)).toBe('settled');
+  expect(await settings.claim(randomUUID(), 0.2, 'manual')).toEqual({ ok: false, reason: 'ceiling' });
+  expect(await settings.home.patchSettings((limited as { revision: string }).revision, 1000, signal)).toMatchObject({ monthlyCeilingDkk: 1000 });
+
+  // Constraints: the spend kind accepts home only from this migration, and the run row refuses impossible values.
+  const rawSpend = (kind: string) => pool.request().input('owner', sql.UniqueIdentifier, settings.owner)
+    .input('kind', sql.VarChar(16), kind).query(`INSERT dbo.proactive_spend
+      (id, owner_object_id, run_id, month_key, input_tokens, output_tokens, estimated_dkk, kind)
+      VALUES (NEWID(), @owner, NEWID(), '2026-11', 0, 0, 0, @kind)`);
+  await rawSpend('home');
+  await expect(rawSpend('unknown')).rejects.toThrow(/CK_proactive_spend_kind/);
+  const rawRun = (assignment: string) => pool.request().input('owner', sql.UniqueIdentifier, settings.owner)
+    .query(`UPDATE dbo.home_briefing_generation SET ${assignment} WHERE owner_object_id = @owner`);
+  await expect(rawRun('reserved_dkk = -0.0001')).rejects.toThrow(/CK_home_briefing_generation_reserved/);
+  await expect(rawRun("outcome = 'bogus'")).rejects.toThrow(/CK_home_briefing_generation_outcome/);
+  await expect(pool.request().input('owner', sql.UniqueIdentifier, settings.owner).query(
+    'UPDATE dbo.home_briefing_settings SET monthly_ceiling_dkk = 1000.0001 WHERE owner_object_id = @owner')).rejects.toThrow(/CK_home_briefing_settings_ceiling/);
+
+  // The rollback refuses to drop what counts toward the cap or holds the owner's ceiling.
+  const down = await readFile(new URL('../../../../db/migrations/down/0151_home_briefing_generation.sql', import.meta.url), 'utf8');
+  await expect(pool.request().batch(down)).rejects.toThrow(/Home briefing spend rows exist/);
+  await pool.request().batch("DELETE FROM dbo.proactive_spend WHERE kind = 'home';");
+  await expect(pool.request().batch(down)).rejects.toThrow(/Preserve the Home briefing monthly ceiling/);
+}
 
 beforeAll(async () => {
   await administrator.connect();
@@ -838,6 +1071,7 @@ describe('real SQL Server migration contract', () => {
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0145_proactive_schedule.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0146_proactive_daily_limits.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0149_home_briefing.sql', import.meta.url), 'utf8'));
+      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0151_home_briefing_generation.sql', import.meta.url), 'utf8'));
       const signal = new AbortController().signal;
       const store = createPiStore(pool);
       const owner = randomUUID();
@@ -2245,19 +2479,26 @@ describe('real SQL Server migration contract', () => {
         await situations.recordLookupAuthority(limitedOwner, limitedLookup, limitedPolicy, signal);
         expect((await situations.read(limitedOwner, signal))?.authoritativeRefs)
           .toEqual([expect.objectContaining({ id: limitedLookup.id })]);
+
+        await homeGenerationScenario();
       } finally {
         await pool.request().batch('DELETE FROM dbo.pi_situation_outbox;');
         await pool.request().batch('DELETE FROM dbo.pi_situational_state;');
         await pool.request().batch(
           'DELETE FROM dbo.proactive_events; DELETE FROM dbo.proactive_event_batches; ' +
           'DELETE FROM dbo.pi_message; DELETE FROM dbo.pi_turn; DELETE FROM dbo.proactive_spend; ' +
-          'DELETE FROM dbo.proactive_runs; DELETE FROM dbo.proactive_source_status; DELETE FROM dbo.proactive_settings;',
+          'DELETE FROM dbo.proactive_runs; DELETE FROM dbo.proactive_source_status; DELETE FROM dbo.proactive_settings; ' +
+          'DELETE FROM dbo.home_briefing_settings;',
         );
         const rollback = async (name: string, script: string) => {
           try { await pool.request().batch(script); }
           catch (error) { throw new Error(`Database rollback ${name} failed`, { cause: error }); }
         };
+        // Home spend and settings must be gone before 0151 rolls back: its down script refuses to drop them.
+        await pool.request().batch(
+          "DELETE FROM dbo.proactive_spend WHERE kind = 'home'; DELETE FROM dbo.home_briefing_settings;");
         await pool.request().batch('DELETE FROM dbo.pi_situation_ref_authority;');
+        await rollback('0151', await readFile(new URL('../../../../db/migrations/down/0151_home_briefing_generation.sql', import.meta.url), 'utf8'));
         await rollback('0149', await readFile(new URL('../../../../db/migrations/down/0149_home_briefing.sql', import.meta.url), 'utf8'));
         await rollback('0146', await readFile(new URL('../../../../db/migrations/down/0146_proactive_daily_limits.sql', import.meta.url), 'utf8'));
         await rollback('0145', await readFile(new URL('../../../../db/migrations/down/0145_proactive_schedule.sql', import.meta.url), 'utf8'));
