@@ -20,6 +20,18 @@ extension EnvironmentValues {
     }
 }
 
+private struct JarvisHiddenHTMLDeliveriesKey: EnvironmentKey {
+    static let defaultValue: [HTMLDeliveryHide] = []
+}
+
+extension EnvironmentValues {
+    /// The saved Voice visuals whose live window is on screen right now; Chat leaves exactly these out of its replay.
+    var jarvisHiddenHTMLDeliveries: [HTMLDeliveryHide] {
+        get { self[JarvisHiddenHTMLDeliveriesKey.self] }
+        set { self[JarvisHiddenHTMLDeliveriesKey.self] = newValue }
+    }
+}
+
 /// One generated block inside an assistant message. It scrolls with the thread, has no handle, close button or
 /// dimming, and draws only from the stored block, so it never changes after the reply was written.
 struct JarvisChatBlockView<Lead: View>: View {

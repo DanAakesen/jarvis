@@ -31,6 +31,8 @@ struct HTMLAppRenderer: View {
     var isInlineChat = false
     var fullScreen = false
     var revision: String? = nil
+    /// The Voice view this page is the live window of; set only where the page stands in for its Chat replay.
+    var liveViewId: String? = nil
 
     var body: some View {
         HTMLAppSessionView(
@@ -43,7 +45,8 @@ struct HTMLAppRenderer: View {
             voiceHeight: voiceHeight,
             isInlineChat: isInlineChat,
             fullScreen: fullScreen,
-            revision: revision
+            revision: revision,
+            liveViewId: liveViewId
         )
     }
 }
@@ -59,12 +62,14 @@ private struct HTMLAppSessionView: View {
     let isInlineChat: Bool
     let fullScreen: Bool
     let revision: String?
+    let liveViewId: String?
 
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var failedArtifactID: String?
     @State private var attempt = 0
     @State private var renderedHeight: CGFloat = 0
+    @State private var reportedLive = false
 
     private var themeCSS: String {
         HTMLAppTheme.css(JarvisPalette.shared.selection, scheme: colorScheme)
@@ -116,13 +121,21 @@ private struct HTMLAppSessionView: View {
                     .frame(maxWidth: .infinity, minHeight: GeneratedHTMLMetrics.failureMinimumHeight)
             }
         }
-        .onAppear { session.updateAppearance(themeCSS, style: interfaceStyle) }
+        .onAppear {
+            session.updateAppearance(themeCSS, style: interfaceStyle)
+            reportLive()
+        }
+        .onDisappear { reportGone() }
+        .onChange(of: session.hasArtifact && !session.loadFailed && session.isReady) { _, showing in
+            if showing { reportLive() } else { reportGone() }
+        }
         .onChange(of: themeCSS) { _, css in session.updateAppearance(css, style: interfaceStyle) }
         .task(id: taskIdentity) {
             failedArtifactID = nil
             // A version never changes, so a page already showing it is kept as it is, with its state; a live page
             // is kept for the revision it was shown for.
             if session.hasArtifact, artifactVersion != nil || (revision != nil && session.presentedRevision == revision) {
+                reportLive()
                 return
             }
             do {
@@ -131,15 +144,38 @@ private struct HTMLAppSessionView: View {
                 guard loadedArtifact.id.caseInsensitiveCompare(artifactId) == .orderedSame,
                       GeneratedHTMLAppRevision.servesRequestedVersion(artifactVersion, answered: loadedArtifact.version) else {
                     failedArtifactID = artifactId
+                    reportGone()
                     return
                 }
                 session.present(loadedArtifact, revision: revision, themeCSS: themeCSS, style: interfaceStyle)
+                if let artifactVersion,
+                   GeneratedHTMLAppRevision.confirm(requested: artifactVersion, answered: loadedArtifact.version) == .exact {
+                    session.markVerified(version: artifactVersion)
+                }
+                reportLive()
             } catch is CancellationError {
             } catch {
                 guard !Task.isCancelled else { return }
                 failedArtifactID = artifactId
+                reportGone()
             }
         }
+    }
+
+    /// Tells the runtime this page is the rendered, on-screen, version-verified live window of its Voice view, so Chat may
+    /// leave out the replay of that exact page. An unverified or failed page never does.
+    private func reportLive() {
+        guard let liveViewId, let artifactVersion, !reportedLive,
+              session.hasArtifact, !session.loadFailed, session.isReady,
+              session.verifiedVersion == artifactVersion else { return }
+        reportedLive = true
+        runtime.reportHTMLDeliveryShown(viewId: liveViewId, artifactId: artifactId, version: artifactVersion)
+    }
+
+    private func reportGone() {
+        guard let liveViewId, let artifactVersion, reportedLive else { return }
+        reportedLive = false
+        runtime.reportHTMLDeliveryGone(viewId: liveViewId, version: artifactVersion)
     }
 
     @ViewBuilder private var app: some View {
@@ -265,6 +301,8 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
     @Published private(set) var isReady = false
 
     private(set) var presentedRevision: String?
+    /// The saved version the server confirmed for the page on screen; nil while it is unconfirmed or was not pinned.
+    private(set) var verifiedVersion: Int?
     /// A stopped page belongs to an account or session that has ended; nothing may be shown in it again.
     private var isStopped = false
     private var artifact: HtmlArtifact?
@@ -328,6 +366,11 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         load()
     }
 
+    func markVerified(version: Int) {
+        guard !isStopped, artifact?.version == version else { return }
+        verifiedVersion = version
+    }
+
     func updateAppearance(_ css: String, style: UIUserInterfaceStyle) {
         if webView.overrideUserInterfaceStyle != style { webView.overrideUserInterfaceStyle = style }
         guard css != themeCSS else { return }
@@ -359,6 +402,7 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         isStopped = true
         hasArtifact = false
         artifact = nil
+        verifiedVersion = nil
         stop()
         webView.configuration.userContentController.removeAllUserScripts()
     }

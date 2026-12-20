@@ -498,6 +498,7 @@ struct ContentView: View {
             .clipped()
             .environment(\.locale, language.locale)
             .environment(\.jarvisWorkspaceRuntime, workspaceRuntime)
+            .environment(\.jarvisHiddenHTMLDeliveries, workspaceRuntime.hiddenHTMLDeliveries)
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
                     workspaceRuntime.resumeFromBackground()

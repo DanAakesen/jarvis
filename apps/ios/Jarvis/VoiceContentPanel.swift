@@ -435,6 +435,8 @@ private struct VoiceVisualPage: View {
                 runtime: runtime,
                 language: language,
                 previewImage: nil,
+                artifactVersion: runtime.htmlDeliveryPin(viewId: presented.viewId),
+                liveViewId: presented.viewId,
                 voiceHTMLHeight: htmlHeight,
                 chartValuesExpanded: chartValuesExpanded,
                 onAction: { notice = performGeneratedViewAction($0, runtime: runtime, language: language, openURL: openURL) }

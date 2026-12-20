@@ -1,0 +1,181 @@
+import XCTest
+@testable import JarvisCore
+
+final class HTMLDeliveryTests: XCTestCase {
+    private let artifact = "6f1c1c0e-52a5-4e0a-8f2b-7d1d3c9a0b11"
+    private let session = "11111111-1111-1111-1111-111111111111"
+
+    private func block(
+        id: String, artifact: String? = nil, version: Int?, type: String = "voice-window", renderer: String = "html-app"
+    ) throws -> ChatBlock {
+        let versionKey = version.map { ",\"artifactVersion\":\($0)" } ?? ""
+        let data = renderer == "html-app"
+            ? "{\"artifactId\":\"\(artifact ?? self.artifact)\"}"
+            : "{\"format\":\"plain\",\"content\":\"Hello\"}"
+        let json = """
+        {"version":1,"id":"\(id)","type":"\(type)"\(versionKey),"title":"Planner",
+         "source":{"label":"Jarvis","issuedAt":"2026-11-16T16:02:00Z"},"summary":"Planner",
+         "data":{"view":{"version":1,"title":"Planner","renderer":"\(renderer)",
+                         "source":{"id":"html_generation","status":"complete"},"data":\(data)}}}
+        """
+        return try JSONDecoder().decode(ChatBlock.self, from: Data(json.utf8))
+    }
+
+    private func view(of block: ChatBlock) throws -> GeneratedView {
+        guard case .view(let view) = block.content else { throw XCTSkip("Not a view block") }
+        return view
+    }
+
+    private func identity(_ id: String, _ version: Int) throws -> HTMLDeliveryIdentity {
+        try XCTUnwrap(HTMLDeliveryIdentity(id: id, artifactVersion: version))
+    }
+
+    /// A tracker the way the runtime drives it: connected, delivered in this session, page verified and on screen.
+    private func liveTracker(version: Int = 3) throws -> HTMLDeliveryTracker {
+        var tracker = HTMLDeliveryTracker()
+        tracker.setActiveSession(session)
+        tracker.record(
+            viewId: "view-1", view: try view(of: block(id: "w_1", version: version)),
+            delivery: try identity("w_1", version), sessionId: session
+        )
+        tracker.shown(viewId: "view-1", artifactId: artifact, version: version)
+        return tracker
+    }
+
+    func testChatLeavesOutOnlyTheExactLiveVisualAndKeepsEverythingAround() throws {
+        let tracker = try liveTracker()
+        let exact = try block(id: "w_1", version: 3)
+        let others = [
+            try block(id: "w_0", version: 3),
+            try block(id: "w_1", version: 2),
+            try block(id: "w_1", version: 4),
+            try block(id: "w_1", artifact: UUID().uuidString, version: 3),
+            try block(id: "w_1", version: nil),
+            try block(id: "w_9", version: 3, type: "view"),
+            try block(id: "t_1", version: nil, renderer: "text"),
+        ]
+
+        let hidden = tracker.hidden(presentedViewId: "view-1")
+        XCTAssertEqual(([exact] + others).excluding(hidden).map(\.id), others.map(\.id))
+        XCTAssertEqual(([exact] + others).excluding(hidden).count, others.count)
+        XCTAssertEqual(
+            others.excluding(hidden).map { $0.artifactVersion }, others.map { $0.artifactVersion },
+            "Older and newer versions of the same visual stay in Chat"
+        )
+    }
+
+    func testALegacyOrIncompleteDeliveryNeverHidesHistory() throws {
+        let archived = [try block(id: "w_1", version: 3), try block(id: "w_1", version: nil)]
+        XCTAssertNil(HTMLDeliveryIdentity(id: "w_1", artifactVersion: nil))
+        XCTAssertNil(HTMLDeliveryIdentity(id: nil, artifactVersion: 3))
+        XCTAssertNil(HTMLDeliveryIdentity(id: "w_1", artifactVersion: 0))
+        XCTAssertNil(HTMLDeliveryIdentity(id: "", artifactVersion: 3))
+        XCTAssertNil(HTMLDeliveryIdentity(id: "w 1", artifactVersion: 3))
+
+        var tracker = HTMLDeliveryTracker()
+        tracker.setActiveSession(session)
+        tracker.record(viewId: "view-1", view: try view(of: archived[0]), delivery: nil, sessionId: session)
+        tracker.shown(viewId: "view-1", artifactId: artifact, version: 3)
+        XCTAssertNil(tracker.pinnedVersion(viewId: "view-1"))
+        XCTAssertEqual(archived.excluding(tracker.hidden(presentedViewId: "view-1")).count, 2)
+    }
+
+    func testNothingIsHiddenUntilTheExactVersionIsVerifiedOnScreenInTheDeliveringSession() throws {
+        var tracker = HTMLDeliveryTracker()
+        tracker.setActiveSession(session)
+        tracker.record(
+            viewId: "view-1", view: try view(of: block(id: "w_1", version: 3)),
+            delivery: try identity("w_1", 3), sessionId: session
+        )
+        XCTAssertEqual(tracker.pinnedVersion(viewId: "view-1"), 3)
+        XCTAssertTrue(tracker.hidden(presentedViewId: "view-1").isEmpty, "Delivered but not yet shown")
+
+        tracker.shown(viewId: "view-1", artifactId: artifact, version: 2)
+        tracker.shown(viewId: "view-1", artifactId: UUID().uuidString, version: 3)
+        tracker.shown(viewId: "other-view", artifactId: artifact, version: 3)
+        XCTAssertTrue(tracker.hidden(presentedViewId: "view-1").isEmpty, "A page of another version or artifact is not it")
+
+        tracker.shown(viewId: "view-1", artifactId: artifact.uppercased(), version: 3)
+        XCTAssertEqual(tracker.hidden(presentedViewId: "view-1").map(\.id), ["w_1"])
+        XCTAssertTrue(tracker.hidden(presentedViewId: "view-2").isEmpty, "Only the view Voice presents counts")
+        XCTAssertTrue(tracker.hidden(presentedViewId: nil).isEmpty, "Minimised or dismissed Voice shows no page")
+    }
+
+    func testChatReturnsWhenTheLiveVisualClosesIsReplacedFailsOrLeavesTheScreen() throws {
+        var closed = try liveTracker()
+        closed.close(viewId: "view-1")
+        XCTAssertTrue(closed.hidden(presentedViewId: "view-1").isEmpty)
+
+        var failed = try liveTracker()
+        failed.gone(viewId: "view-1", version: 3)
+        XCTAssertTrue(failed.hidden(presentedViewId: "view-1").isEmpty)
+
+        var dismissed = try liveTracker()
+        dismissed.unshowAll()
+        XCTAssertTrue(dismissed.hidden(presentedViewId: "view-1").isEmpty)
+        XCTAssertEqual(dismissed.pinnedVersion(viewId: "view-1"), 3, "A restored view keeps its pin")
+
+        var updated = try liveTracker()
+        updated.record(
+            viewId: "view-1", view: try view(of: block(id: "w_1", version: 4)),
+            delivery: try identity("w_1", 4), sessionId: session
+        )
+        XCTAssertTrue(updated.hidden(presentedViewId: "view-1").isEmpty, "The replacement is unverified until it shows")
+        updated.shown(viewId: "view-1", artifactId: artifact, version: 4)
+        XCTAssertEqual(updated.hidden(presentedViewId: "view-1").map(\.artifactVersion), [4])
+
+        var replacedByOtherKind = try liveTracker()
+        replacedByOtherKind.record(
+            viewId: "view-1", view: try view(of: block(id: "t_1", version: nil, renderer: "text")),
+            delivery: nil, sessionId: session
+        )
+        XCTAssertNil(replacedByOtherKind.pinnedVersion(viewId: "view-1"))
+        XCTAssertTrue(replacedByOtherKind.hidden(presentedViewId: "view-1").isEmpty)
+    }
+
+    func testChatReturnsOnReconnectNewSessionAndAccountReset() throws {
+        var reconnecting = try liveTracker()
+        reconnecting.setActiveSession(nil)
+        XCTAssertTrue(reconnecting.hidden(presentedViewId: "view-1").isEmpty)
+
+        var newSession = try liveTracker()
+        newSession.setActiveSession("22222222-2222-2222-2222-222222222222")
+        XCTAssertTrue(
+            newSession.hidden(presentedViewId: "view-1").isEmpty,
+            "A visual delivered in an earlier session is not live in this one"
+        )
+
+        var reset = try liveTracker()
+        reset.closeAll()
+        XCTAssertTrue(reset.hidden(presentedViewId: "view-1").isEmpty)
+        XCTAssertNil(reset.pinnedVersion(viewId: "view-1"))
+    }
+
+    func testLateOrDuplicateReportsFromAReplacedPageChangeNothing() throws {
+        var tracker = try liveTracker(version: 3)
+        tracker.record(
+            viewId: "view-1", view: try view(of: block(id: "w_1", version: 4)),
+            delivery: try identity("w_1", 4), sessionId: session
+        )
+        tracker.shown(viewId: "view-1", artifactId: artifact, version: 4)
+
+        tracker.gone(viewId: "view-1", version: 3)
+        tracker.shown(viewId: "view-1", artifactId: artifact, version: 3)
+        XCTAssertEqual(tracker.hidden(presentedViewId: "view-1").map(\.artifactVersion), [4])
+
+        // The same page mounted twice while the screen changes: the copy that leaves does not unshow the one that stays.
+        tracker.shown(viewId: "view-1", artifactId: artifact, version: 4)
+        tracker.gone(viewId: "view-1", version: 4)
+        XCTAssertEqual(tracker.hidden(presentedViewId: "view-1").map(\.artifactVersion), [4])
+        tracker.gone(viewId: "view-1", version: 4)
+        XCTAssertTrue(tracker.hidden(presentedViewId: "view-1").isEmpty)
+    }
+
+    func testAMessageThatHeldOnlyTheLiveVisualIsEmptyWhileTheTextAroundItStays() throws {
+        let tracker = try liveTracker()
+        let hidden = tracker.hidden(presentedViewId: "view-1")
+        let text = try block(id: "t_1", version: nil, renderer: "text")
+        XCTAssertTrue([try block(id: "w_1", version: 3)].excluding(hidden).isEmpty)
+        XCTAssertEqual([try block(id: "w_1", version: 3), text].excluding(hidden).map(\.id), ["t_1"])
+    }
+}

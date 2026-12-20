@@ -1331,6 +1331,67 @@ final class JarvisClientTransportTests: XCTestCase {
         ])
     }
 
+    func testWorkspaceEventsAskForHTMLDeliveryAndSurfaceItOnlyForAnAnnouncedVoiceVisual() async throws {
+        let session = "11111111-1111-1111-1111-111111111111"
+        func command(_ id: String, _ operation: String, delivery: String?) -> String {
+            let envelope = delivery.map { ",\"delivery\":\($0)" } ?? ""
+            return "event: workspace-command\ndata: {\"command\":{\"commandId\":\"\(id)\",\"operation\":\"\(operation)\",\"viewId\":\"v1\"},\"expiresAt\":1060000\(envelope)}\n\n"
+        }
+        let transport = HTMLDeliveryStreamTransport(frames: [
+            "event: workspace-ready\ndata: {\"sessionId\":\"\(session)\",\"htmlDelivery\":true}\n\n",
+            command("c1", "create", delivery: #"{"id":"w_1","artifactVersion":3}"#),
+            command("c2", "update", delivery: #"{"id":"w_1","artifactVersion":4}"#),
+            command("c3", "dismiss", delivery: #"{"id":"w_1","artifactVersion":4}"#),
+            command("c4", "create", delivery: #"{"id":"w_1"}"#),
+            command("c5", "create", delivery: #"{"id":"w_1","artifactVersion":0}"#),
+            command("c6", "create", delivery: #"{"id":"w_1","artifactVersion":"4"}"#),
+            command("c7", "create", delivery: nil),
+        ])
+        var iterator = try workspaceClient(transport).events().makeAsyncIterator()
+
+        guard case .workspaceReady? = try await iterator.next() else { return XCTFail("Expected workspaceReady") }
+        var deliveries: [HTMLDeliveryIdentity?] = []
+        for _ in 0..<7 {
+            guard case .workspaceCommand(_, _, _, _, let delivery)? = try await iterator.next() else {
+                return XCTFail("A command with a missing or malformed delivery stays a valid command")
+            }
+            deliveries.append(delivery)
+        }
+
+        XCTAssertEqual(deliveries, [
+            HTMLDeliveryIdentity(id: "w_1", artifactVersion: 3), HTMLDeliveryIdentity(id: "w_1", artifactVersion: 4),
+            nil, nil, nil, nil, nil,
+        ])
+        let headers = await transport.requestHeaders()
+        XCTAssertEqual(headers.count, 1)
+        XCTAssertEqual(headers.first?["x-jarvis-html-delivery"], "1")
+    }
+
+    func testWorkspaceEventsIgnoreADeliveryUntilTheBackendAnnouncesIt() async throws {
+        let transport = HTMLDeliveryStreamTransport(frames: [
+            "event: workspace-ready\ndata: {\"sessionId\":\"11111111-1111-1111-1111-111111111111\"}\n\n",
+            "event: workspace-command\ndata: {\"command\":{\"commandId\":\"c1\",\"operation\":\"create\"},\"expiresAt\":1060000,\"delivery\":{\"id\":\"w_1\",\"artifactVersion\":3}}\n\n",
+        ])
+        var iterator = try workspaceClient(transport).events().makeAsyncIterator()
+
+        guard case .workspaceReady? = try await iterator.next() else { return XCTFail("Expected workspaceReady") }
+        guard case .workspaceCommand(_, _, _, _, let delivery)? = try await iterator.next() else {
+            return XCTFail("Expected workspaceCommand")
+        }
+        XCTAssertNil(delivery, "An older backend never announced delivery, so its commands carry no identity")
+    }
+
+    private func workspaceClient(_ transport: any HTTPTransport) throws -> JarvisWorkspaceClient {
+        JarvisWorkspaceClient(
+            client: try JarvisClient(
+                configuration: JarvisClientConfiguration(baseURL: URL(string: "https://api.example.invalid/api")!),
+                transport: transport,
+                tokenStore: FakeTokenStore(token: "session.fixture.token"),
+                accessTokenProvider: FakeAccessTokenProvider(token: "entra.fixture.token")
+            ),
+            clock: FixedWorkspaceClock(now: Date(timeIntervalSince1970: 1_000))
+        )
+    }
     func testWorkspaceClientStaleStreamTeardownAndStaleAckDoNotClearReconnectedSession() async throws {
         let s1 = "11111111-1111-1111-1111-111111111111"
         let s2 = "22222222-2222-2222-2222-222222222222"
@@ -1352,7 +1413,7 @@ final class JarvisClientTransportTests: XCTestCase {
             return XCTFail("Expected workspaceReady on stream 1")
         }
         XCTAssertEqual(ready1, s1)
-        guard case .workspaceCommand(let cmd1, _, _, let cmd1Session) = try await stream1Iterator.next() else {
+        guard case .workspaceCommand(let cmd1, _, _, let cmd1Session, _) = try await stream1Iterator.next() else {
             return XCTFail("Expected workspaceCommand on stream 1")
         }
         XCTAssertEqual(cmd1Session, s1)
@@ -1388,7 +1449,7 @@ final class JarvisClientTransportTests: XCTestCase {
         } catch JarvisWorkspaceClientError.staleConnection {}
 
         // Stream 2 remains usable and receives its own ack with sessionId = s2.
-        guard case .workspaceCommand(let cmd2, _, _, let cmd2Session) = try await stream2Iterator.next() else {
+        guard case .workspaceCommand(let cmd2, _, _, let cmd2Session, _) = try await stream2Iterator.next() else {
             return XCTFail("Expected workspaceCommand on stream 2")
         }
         XCTAssertEqual(cmd2Session, s2)
@@ -1422,7 +1483,7 @@ final class JarvisClientTransportTests: XCTestCase {
 
         var stream1 = client.events().makeAsyncIterator()
         _ = try await stream1.next()
-        guard case .workspaceCommand(let cmd1, _, _, let cmd1Session) = try await stream1.next() else {
+        guard case .workspaceCommand(let cmd1, _, _, let cmd1Session, _) = try await stream1.next() else {
             return XCTFail("Expected command on stream 1")
         }
 
@@ -1445,7 +1506,7 @@ final class JarvisClientTransportTests: XCTestCase {
             return XCTFail("Expected workspaceReady on stream 2")
         }
         XCTAssertEqual(ready2, s2)
-        guard case .workspaceCommand(let cmd2, _, _, let cmd2Session) = try await stream2.next() else {
+        guard case .workspaceCommand(let cmd2, _, _, let cmd2Session, _) = try await stream2.next() else {
             return XCTFail("Expected command on stream 2")
         }
         XCTAssertEqual(cmd2Session, s2)
@@ -1499,7 +1560,7 @@ final class JarvisClientTransportTests: XCTestCase {
             return XCTFail("Expected workspaceReady on stream 1")
         }
         XCTAssertEqual(ready1, s1)
-        guard case .workspaceCommand(let cmd1, _, _, let cmd1Session) = try await stream1.next() else {
+        guard case .workspaceCommand(let cmd1, _, _, let cmd1Session, _) = try await stream1.next() else {
             return XCTFail("Expected command on stream 1")
         }
 
@@ -1516,7 +1577,7 @@ final class JarvisClientTransportTests: XCTestCase {
             return XCTFail("Expected workspaceReady on stream 2")
         }
         XCTAssertEqual(ready2, s2)
-        guard case .workspaceCommand(let cmd2, _, _, let cmd2Session) = try await stream2.next() else {
+        guard case .workspaceCommand(let cmd2, _, _, let cmd2Session, _) = try await stream2.next() else {
             return XCTFail("Expected command on stream 2")
         }
 
@@ -1740,6 +1801,27 @@ private actor GatedWorkspaceClock: WorkspaceClock {
     }
 }
 
+private actor HTMLDeliveryStreamTransport: HTTPTransport {
+    private let frames: [String]
+    private var headers: [[String: String]] = []
+    private var continuation: AsyncThrowingStream<Data, any Error>.Continuation?
+
+    init(frames: [String]) { self.frames = frames }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        HTTPResponse(statusCode: 404, body: Data())
+    }
+
+    func stream(_ request: HTTPRequest) async throws -> HTTPStreamResponse {
+        headers.append(request.headers)
+        let (body, continuation) = AsyncThrowingStream.makeStream(of: Data.self, throwing: (any Error).self)
+        frames.forEach { continuation.yield(Data($0.utf8)) }
+        self.continuation = continuation
+        return HTTPStreamResponse(statusCode: 200, headers: ["content-type": "text/event-stream"], body: body)
+    }
+
+    func requestHeaders() -> [[String: String]] { headers }
+}
 private actor WorkspaceReconnectTransport: HTTPTransport {
     private let streamSessions: [String]
     private let holdFirstAckFor409: Bool
