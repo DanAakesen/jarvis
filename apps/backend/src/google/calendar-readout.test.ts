@@ -36,13 +36,27 @@ describe('calendar readout', () => {
     ].join(' '));
   });
 
-  it('shows six events and counts the rest', () => {
+  it('shows six events and marks the rest as not listed', () => {
     const events = Array.from({ length: 8 }, (_, index) => timed(`Item ${index}`, '2026-12-20T09:00:00Z', '2026-12-20T09:30:00Z'));
     const text = calendarReadout(read(events), sunday)!;
     expect(text).toContain('You have 8 events');
     expect(text).toContain('Item 5.');
     expect(text).not.toContain('Item 6');
-    expect(text).toContain('And 2 more.');
+    expect(text).not.toContain('Item 7');
+    expect(text).toContain('That is only the first 6; 2 more are not listed.');
+    expect(calendarReadout(read(events.slice(0, 7)), sunday)).toContain('That is only the first 6; 1 more is not listed.');
+    expect(calendarReadout(read(events.slice(0, 6)), sunday)).not.toContain('not listed');
+  });
+
+  it('keeps the not-listed notice and the cut-off notice apart, and invents nothing about the unlisted events', () => {
+    const events = Array.from({ length: 7 }, (_, index) => ({
+      ...timed(`Item ${index}`, '2026-12-20T09:00:00Z', '2026-12-20T09:30:00Z'), location: `Room ${index}`, attendees: ['someone@example.test'],
+    }));
+    const text = calendarReadout(read(events, { truncated: true }), sunday)!;
+    expect(text).toContain('You have 7 events today');
+    expect(text).toContain('That is only the first 6; 1 more is not listed.');
+    expect(text).toContain('The list was cut off at 7 events, so there may be more.');
+    expect(text).not.toMatch(/Room|example\.test|Item 6/u);
   });
 
   it('labels a range and each event with its day', () => {
@@ -88,5 +102,57 @@ describe('calendar readout', () => {
   it('gives nothing for an invalid scope', () => {
     expect(calendarReadout(read([]), { ...sunday, end: sunday.start })).toBeUndefined();
     expect(calendarReadout(read([]), { ...sunday, start: new Date(Number.NaN) })).toBeUndefined();
+  });
+
+  describe('in Danish', () => {
+    const danish = (result: unknown, scope: CalendarReadScope = sunday) => calendarReadout(result, scope, 'da');
+
+    it('says empty, filtered and unreadable days in Danish and never calls an unreadable calendar clear', () => {
+      expect(danish(read([]))).toBe('Der er ikke noget i din kalender i dag, søndag den 20. december.');
+      expect(danish(read([]), { ...sunday, today: false })).toBe('Der er ikke noget i din kalender på søndag den 20. december.');
+      expect(danish(read([]), { ...sunday, today: false, filtered: true }))
+        .toBe('Der er ikke noget i din kalender på søndag den 20. december, som matcher den søgning.');
+      const unreadable = danish(read([], { partial: true }))!;
+      expect(unreadable).toContain('Jeg kunne ikke læse alle dine kalendere');
+      expect(unreadable).not.toMatch(/Der er ikke noget i din kalender|fri/u);
+    });
+
+    it('reads events, all-day entries and untitled ones in Danish and flags what may be missing', () => {
+      expect(danish(read([
+        timed('Standup', '2026-12-20T08:30:00Z', '2026-12-20T09:00:00Z'),
+        { subject: 'Ferie', start: '2026-12-20', end: '2026-12-21', allDay: true },
+        timed(undefined, '2026-12-20T11:00:00Z', '2026-12-20T12:00:00Z'),
+      ], { truncated: true, partial: true }))).toBe([
+        'Du har 3 aftaler i dag, søndag den 20. december.',
+        '09:30 til 10:00, Standup.',
+        'Hele dagen, Ferie.',
+        '12:00 til 13:00, uden titel.',
+        'Listen blev afkortet ved 3 aftaler, så der kan være flere.',
+        'Nogle kalendere kunne ikke læses, så det kan være ufuldstændigt.',
+      ].join(' '));
+      expect(danish(read([timed('Tandlæge', '2026-12-20T13:00:00Z', '2026-12-20T14:00:00Z')]), { ...sunday, today: false, filtered: true }))
+        .toBe('Din kalender på søndag den 20. december har én aftale, som matcher den søgning. 14:00 til 15:00, Tandlæge.');
+    });
+
+    it('labels a range in Danish', () => {
+      expect(danish(read([{ subject: 'Rejse', start: '2026-12-21', end: '2026-12-24', allDay: true }]),
+        { start: new Date('2026-12-20T23:00:00Z'), end: new Date('2026-12-23T23:00:00Z'), timeZone }))
+        .toBe('Du har én aftale fra mandag den 21. december til onsdag den 23. december. Mandag den 21. december, hele dagen til onsdag den 23. december, Rejse.');
+    });
+
+    it('marks more than six appointments as incomplete in Danish without naming the rest', () => {
+      const events = Array.from({ length: 9 }, (_, index) => timed(`Punkt ${index}`, '2026-12-20T09:00:00Z', '2026-12-20T09:30:00Z'));
+      const text = danish(read(events))!;
+      expect(text).toContain('Du har 9 aftaler');
+      expect(text).toContain('Det er kun de første 6; der er 3 flere, som ikke er nævnt.');
+      expect(text).toContain('Punkt 5.');
+      expect(text).not.toContain('Punkt 6');
+      expect(danish(read(events.slice(0, 7)))).toContain('der er én mere, som ikke er nævnt');
+    });
+
+    it('falls back to English for a language it has no words for', () => {
+      expect(calendarReadout(read([]), sunday, 'fr' as never)).toBe(calendarReadout(read([]), sunday, 'en'));
+      expect(calendarReadout(read([]), sunday)).toBe('There is nothing in your calendar today, Sunday 20 December.');
+    });
   });
 });

@@ -948,7 +948,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       },
       { title: 'S18b a response that fails', script: [{ steps: [{ say: 'Let me' }], failWith: 'content_filter' }] as Script },
       {
-        title: 'S18c an unexpected error inside PI', script: [] as Script,
+        title: 'S18c an unexpected error inside PI', script: [] as Script, expected: failureCopy.cut_off_clean.chat,
         setup: (world: ParityWorld) => { world.piStore.getConversation = async () => { throw new Error('SQL unavailable'); }; },
         rules: {
           ...noTurnLedger,
@@ -957,7 +957,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         } as Rules,
       },
       { title: 'S18d PI sends no answer', script: [{ steps: [] }] as Script },
-    ])('$title is told the same way in both channels', async ({ title, script, setup, rules }) => {
+    ])('$title is told the same way in both channels', async ({ title, script, setup, rules, expected }) => {
       const { rows, chat, voice } = await runBoth({
         title: `${title}: what Dan reads and what Dan hears`,
         ...sequence(['What is on my calendar tomorrow?']),
@@ -968,6 +968,8 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expect(chat.turns[0]!.kind).toBe('failure');
       expect(voice.turns[0]!.kind).toBe('failure');
       expect(voice.turns[0]!.failure).toBe(chat.turns[0]!.failure);
+      // Nothing had run when the store failed, so neither channel warns that part of it may be done.
+      if (expected) expect(chat.turns[0]!.failure).toBe(expected);
       expectParity(rows);
     }, 60_000);
 
@@ -1104,6 +1106,43 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       for (const observation of [chat, voice]) expect(observation.turns[0]).toMatchObject({
         kind: 'receipt', reply: `I got the work status. ${failureCopy.reply_not_written.chat}`,
       });
+      expectParity(rows);
+    }, 60_000);
+
+    const emptyCalendar = async (_api: string, path: string) => (path.includes('calendarList') ? { items: [{ id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' }] } : { items: [] });
+    const calendarRead = (world: ParityWorld) => [{ steps: [find('calendar list events'), call('calendar_list_events', { start: world.tomorrow, end: world.tomorrow })] }];
+
+    it.each([
+      ['English', 'What is on my calendar tomorrow?', /^There is nothing in your calendar on /u],
+      ['Danish', 'Hvad er der i min kalender i morgen, og hvad har jeg på programmet?', /^Der er ikke noget i din kalender på /u],
+    ])('S18i tells the verified empty day in %s in both channels when the model wrote no answer', async (language, question, words) => {
+      const { rows, chat, voice, chatWorld, voiceWorld } = await runBoth({
+        title: `S18i: a calendar read ends with no text (${language})`,
+        world: { google: emptyCalendar },
+        ...sequence([question]),
+        script: calendarRead,
+      });
+      for (const observation of [chat, voice]) expect(observation.turns[0]).toMatchObject({ kind: 'receipt', reply: expect.stringMatching(words) });
+      expect(voice.turns[0]!.reply).toBe(chat.turns[0]!.reply);
+      for (const world of [chatWorld, voiceWorld]) {
+        expect(world.foundry.requests.filter(request => request.kind !== 'warmup').map(request => request.kind)).toEqual(['turn']);
+        // The words come from the saved receipt and stay out of the log.
+        expect(JSON.stringify(world.logs)).not.toMatch(/nothing in your calendar|ikke noget i din kalender/u);
+      }
+      expectParity(rows);
+    }, 60_000);
+
+    it('S18j never calls a day clear when the calendars could not all be read, in either channel', async () => {
+      const { rows, chat, voice } = await runBoth({
+        title: 'S18j: a calendar read that failed ends with no text',
+        ...sequence(['What is on my calendar tomorrow?']),
+        script: calendarRead,
+      });
+      for (const observation of [chat, voice]) {
+        expect(observation.turns[0]).toMatchObject({ kind: 'receipt', reply: expect.stringContaining('Personal calendar coverage is incomplete') });
+        expect(observation.turns[0]!.reply).not.toContain('nothing in your calendar');
+      }
+      expect(voice.turns[0]!.reply).toBe(chat.turns[0]!.reply);
       expectParity(rows);
     }, 60_000);
   });

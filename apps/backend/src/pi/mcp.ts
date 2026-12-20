@@ -137,9 +137,9 @@ function toolReportsNotDone(result: unknown): boolean {
 }
 
 /** The owner-facing readout of a read, which never fails the call it describes. */
-function readoutOf(tool: Pick<RegisteredTool, 'readout'>, result: unknown, args: unknown): string | undefined {
+function readoutOf(tool: Pick<RegisteredTool, 'readout'>, result: unknown, args: unknown, language: 'da' | 'en' | undefined): string | undefined {
   try {
-    const text = tool.readout?.(result, args)?.trim();
+    const text = tool.readout?.(result, args, language)?.trim();
     return text ? text : undefined;
   } catch { return undefined; }
 }
@@ -1060,7 +1060,7 @@ export function createPiMcpRoutes(options: {
           if ((outcome === 'ok' || outcome === 'refused' || (outcome === 'error' && !outcomeUnknown)) &&
               !grant.brain && !grant.smoke && typeof parsed.confirmation === 'string') {
             const answer = outcome === 'ok' && readOnly && !toolReportsNotDone(parsed.result)
-              ? readoutOf(tool, parsed.result, input.arguments) : undefined;
+              ? readoutOf(tool, parsed.result, input.arguments, grant.language) : undefined;
             grant.receipts.push({
               confirmation: parsed.confirmation,
               action: effect === 'action',

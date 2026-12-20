@@ -2297,4 +2297,19 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(answered.text).not.toContain(words);
     expect(logged()).not.toContain(words);
   });
+
+  it('hands the language of the turn to the readout, and English when the turn has none', async () => {
+    const seen: Array<string | undefined> = [];
+    const read = counting('probe_readable', { defaultEffect: 'read' }, () => ({ events: [] }));
+    const readable: JarvisTool = { ...read.tool, readout: (_result, _input, language) => { seen.push(language); return 'Words.'; } };
+    const { registry, tool } = setup([], { tools: [readable] });
+    const danish = open(registry);
+    danish.language = 'da';
+    danish.discovered.add('probe_readable');
+    await tool('call_tool', call(danish.turn, 'probe_readable', {}), as('l-1'));
+    const unknown = open(registry);
+    unknown.discovered.add('probe_readable');
+    await tool('call_tool', call(unknown.turn, 'probe_readable', {}), as('l-2'));
+    expect(seen).toEqual(['da', undefined]);
+  });
 });

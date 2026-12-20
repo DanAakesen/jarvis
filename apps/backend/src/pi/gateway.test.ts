@@ -1584,7 +1584,7 @@ describe('PI gateway', () => {
           const logs: Array<[string, Record<string, unknown>]> = [];
           const { gateway, registry, calls, store } = setup([call => readThen(registry)(call)], { log: (event, fields) => { logs.push([event, fields]); } });
           const failure = await ask(gateway, channel).catch((error: unknown) => error);
-          expect(failure).toMatchObject({ kind: 'reply_not_written', detail: 'no_final_reply', receipt: answer, spokenMessage: answer });
+          expect(failure).toMatchObject({ kind: 'reply_not_written', detail: 'no_final_reply', receipt: answer, spokenMessage: answer, answered: true });
           expect(responsesOf(calls)).toHaveLength(1);
           // Dan gets the words as the reply. They stay out of the log and the turn record.
           expect(JSON.stringify(logs)).not.toContain('Sunday');
@@ -1595,7 +1595,7 @@ describe('PI gateway', () => {
         it('keeps what could not be verified, beside the result', async () => {
           const { gateway, registry } = setup([call => readThen(registry, grant => { grant.remote.unverified += 1; })(call)]);
           await expect(ask(gateway, 'voice')).rejects.toMatchObject({
-            kind: 'cut_off', receipt: `${answer} I could not verify any other actions. Check before repeating them.`,
+            kind: 'cut_off', receipt: `${answer} I could not verify any other actions. Check before repeating them.`, answered: false,
           });
         });
 
@@ -1604,7 +1604,7 @@ describe('PI gateway', () => {
             grant.receipts.push({ confirmation: 'Could not look that up.', action: false, failed: true }, answered);
           })(call)]);
           await expect(ask(gateway, 'chat')).rejects.toMatchObject({
-            kind: 'reply_not_written', receipt: `${answer} Could not look that up. ${failureCopy.reply_not_written.chat}`,
+            kind: 'reply_not_written', receipt: `${answer} Could not look that up. ${failureCopy.reply_not_written.chat}`, answered: false,
           });
         });
 
@@ -1642,6 +1642,85 @@ describe('PI gateway', () => {
           expect(failure).not.toMatchObject({ receipt: expect.anything() });
           expect(JSON.stringify(failure, Object.getOwnPropertyNames(failure))).not.toContain('Sunday');
         });
+      });
+    });
+
+    describe('an error no stage expected', () => {
+      const answeredText = 'Hvad er der i min kalender i dag, og er det noget, jeg skal huske?';
+      const effects = () => {
+        const seen: boolean[] = [];
+        return { seen, onEffects: (possible: boolean) => { seen.push(possible); } };
+      };
+      const broken = () => {
+        const greetingContinuity = createOwnerGreetingContinuity({
+          timeZone: 'Europe/Copenhagen', now: () => new Date('2026-11-15T16:00:00Z'), conversationStore: { getHistory: async () => ({ nextCursor: null, messages: [] }) },
+        });
+        vi.spyOn(greetingContinuity, 'recordPiReply').mockImplementation(() => { throw new Error('secret internal detail'); });
+        return greetingContinuity;
+      };
+      const ranThenBroke = (registry: ReturnType<typeof setup>['registry'], also: (grant: PiTurnGrant) => void) => (call: Call) => {
+        also(registry.resolve(turnOf(call))!);
+        return sse(delta('Done.'), completed(10, 0, 2));
+      };
+      const ask = async (gateway: ReturnType<typeof setup>['gateway'], onEffects: (possible: boolean) => void) => {
+        try {
+          for await (const chunk of gateway.stream({ messageId: '42', sessionId: '7', text: 'what is on my calendar today', channel: 'chat', onEffects }, 'Bearer x', new AbortController().signal)) void chunk;
+        } catch (error) { return error as PiGatewayError; }
+        throw new Error('the turn should have failed');
+      };
+
+      it('says nothing was done and keeps the cause out of the words, when nothing could have run', async () => {
+        const logs: Array<[string, Record<string, unknown>]> = [];
+        const { gateway, store } = setup([], { log: (event, fields) => { logs.push([event, fields]); } });
+        store.getConversation = async () => { throw new Error('SQL unavailable'); };
+        const { seen, onEffects } = effects();
+        const failure = await ask(gateway, onEffects);
+        expect(failure).toMatchObject({ kind: 'cut_off_clean', detail: 'unexpected_error', userMessage: failureCopy.cut_off_clean.chat });
+        expect(failure.receipt).toBeUndefined();
+        expect(JSON.stringify([failure.userMessage, failure.spokenMessage])).not.toContain('SQL');
+        expect(seen).toEqual([false]);
+        expect(logs.find(([event]) => event === 'pi.turn')?.[1]).toMatchObject({ outcome: 'failed', failureKind: 'cut_off_clean', failureDetail: 'unexpected_error' });
+      });
+
+      it.each([
+        ['a verified read', (grant: PiTurnGrant) => { grant.results.push({ tool: 'calendar_today_agenda', outcome: 'ok' }); }, 'cut_off_clean', false],
+        ['an action whose outcome is unknown', (grant: PiTurnGrant) => {
+          grant.actionRuns.push({ asked: 'first', identity: undefined, state: 'unknown', answer: Promise.resolve(undefined) });
+        }, 'cut_off', true],
+        ['a call that never came back', (grant: PiTurnGrant) => { grant.requests.count += 1; }, 'cut_off', true],
+        ['an unverified remote call', (grant: PiTurnGrant) => { grant.remote.unverified += 1; }, 'cut_off', true],
+      ] as const)('warns about a half-done request only when %s says so', async (_name, also, kind, possible) => {
+        const { gateway, registry } = setup([call => ranThenBroke(registry, also)(call)], { greetingContinuity: broken() });
+        const { seen, onEffects } = effects();
+        const failure = await ask(gateway, onEffects);
+        expect(failure).toMatchObject({ kind, detail: 'unexpected_error' });
+        expect(seen).toEqual([possible]);
+        expect(failure.userMessage).toBe(failureCopy[kind].chat);
+        expect(failure.userMessage).not.toContain('secret');
+      });
+
+      it.each([
+        ['reads only', (grant: PiTurnGrant) => { grant.results.push({ tool: 'calendar_today_agenda', outcome: 'ok' }); }, false],
+        ['an action', (grant: PiTurnGrant) => { grant.actions.count += 1; grant.receipts.push({ confirmation: 'Added event.', action: true }); }, true],
+      ] as const)('reports to the caller after a turn that finished with %s', async (_name, also, possible) => {
+        const { gateway, registry } = setup([call => ranThenBroke(registry, also)(call)]);
+        const { seen, onEffects } = effects();
+        for await (const chunk of gateway.stream({ messageId: '42', sessionId: '7', text: 'hi', channel: 'chat', onEffects }, 'Bearer x', new AbortController().signal)) void chunk;
+        expect(seen).toEqual([possible]);
+      });
+
+      it.each([
+        [answeredText, 'da'],
+        ['What is on my calendar today and is there anything I should remember?', 'en'],
+        ['kalender', 'en'],
+      ] as const)('hands the language of "%s" to the read, defaulting to English: %s', async (text, expected) => {
+        let language: string | undefined;
+        const { gateway, registry } = setup([call => {
+          language = registry.resolve(turnOf(call))!.language;
+          return sse(delta('Done.'), completed(10, 0, 2));
+        }]);
+        for await (const chunk of gateway.stream({ messageId: '42', sessionId: '7', text, channel: 'chat' }, 'Bearer x', new AbortController().signal)) void chunk;
+        expect(language).toBe(expected);
       });
     });
 

@@ -1094,10 +1094,10 @@ export function createGoogleModule(
           };
         } catch (error) { googleFailure(error); }
       },
-      readout: (result) => safeReadout(() => {
+      readout: (result, _input, language) => safeReadout(() => {
         const date = isRecord(result) ? result.date : undefined;
         const covered = calendarRange(date, date, timeZone);
-        return calendarReadout(result, { ...covered, timeZone, today: date === localDayRange(now(), timeZone).date });
+        return calendarReadout(result, { ...covered, timeZone, today: date === localDayRange(now(), timeZone).date }, language);
       }),
     },
     {
@@ -1176,11 +1176,11 @@ export function createGoogleModule(
           };
         } catch (error) { googleFailure(error); }
       },
-      readout: (result, raw) => safeReadout(() => {
+      readout: (result, raw, language) => safeReadout(() => {
         const input = object(raw);
         if (input?.eventId !== undefined) return undefined;
         const covered = calendarRange(input?.start, input?.end, timeZone);
-        return calendarReadout(result, { ...covered, timeZone, filtered: typeof input?.query === 'string' && input.query.length > 0 });
+        return calendarReadout(result, { ...covered, timeZone, filtered: typeof input?.query === 'string' && input.query.length > 0 }, language);
       }),
     },
     {

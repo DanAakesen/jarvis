@@ -113,7 +113,7 @@ function tools(options: Parameters<typeof scriptedGoogle>[0] = {}, settingsStore
       throw error;
     }
   };
-  const readout = (name: string, result: unknown, input: Json) => module.tools.find((tool) => tool.name === name)!.readout?.(result, input);
+  const readout = (name: string, result: unknown, input: Json, language?: 'da' | 'en') => module.tools.find((tool) => tool.name === name)!.readout?.(result, input, language);
   return { call, calls, events, readout };
 }
 
@@ -190,6 +190,17 @@ describe('personal calendar coverage', () => {
       const { result } = await call('calendar_today_agenda', {});
       expect(readout('calendar_today_agenda', result, {})).toBe('You have one event today, Monday 23 November. 10:00 to 12:00, Visit.');
       expect(JSON.stringify(result)).not.toContain('You have one event');
+    });
+
+    it('answers in the language of the turn, from the same verified result', async () => {
+      const { call, readout } = tools({ events: [event('visit', 'Visit', '10:00', '12:00')] });
+      const empty = tools();
+      const { result } = await call('calendar_today_agenda', {});
+      expect(readout('calendar_today_agenda', result, {}, 'da')).toBe('Du har én aftale i dag, mandag den 23. november. 10:00 til 12:00, Visit.');
+      expect(readout('calendar_today_agenda', (await empty.call('calendar_today_agenda', {})).result, {}, 'da')).toBe('Der er ikke noget i din kalender i dag, mandag den 23. november.');
+      const input = { start: '2026-11-23', end: '2026-11-23' };
+      const ranged = await call('calendar_list_events', input);
+      expect(readout('calendar_list_events', ranged.result, input, 'da')).toContain('mandag den 23. november');
     });
 
     it('answers a ranged search from its own range, and not an event lookup or a result of another shape', async () => {

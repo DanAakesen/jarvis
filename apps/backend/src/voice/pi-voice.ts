@@ -78,6 +78,8 @@ export interface PiVoiceTurnLog {
   readonly transcriptToFirstTextMs: number | null;
   readonly transcriptToDoneMs: number;
   readonly acknowledged: boolean;
+  /** Set when the reply was a verified read told from its own result (see `PiVoiceTurnResult.answeredFromResult`). */
+  readonly answeredFromResult?: boolean;
   /** Whether this turn's Windows origin carried the authenticated Voice owner request `control_windows` needs. */
   readonly windowsBinding?: 'authenticated' | 'origin_only';
 }
@@ -108,6 +110,12 @@ export interface PiVoiceTurnResult {
   readonly hadToolActivity?: boolean;
   /** True when the turn ended with no words because a visual on Dan's screen is the whole answer; nothing is spoken. */
   readonly visualShown?: boolean;
+  /**
+   * True when the reply is a verified read told from its own result because the model wrote no text: the words are the answer, nothing
+   * changed and no step was unverified. `outcome` stays `failed` (the model did fail to write), so a caller that wants to treat the
+   * turn as answered reads this field.
+   */
+  readonly answeredFromResult?: boolean;
   /** Server-observed write tool receipts recorded by PI during this turn (never inferred from reply text or read tools). */
   readonly writeReceipts?: readonly PiTurnWriteOutcome[];
 }
@@ -167,8 +175,11 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       openTools.delete(activity.id);
       options.tool?.({ state: 'finished', toolCallId });
     };
-    // "Part of it may already be done" needs a tool that could have run. That can only be ruled out when tool starts are reported.
-    const nothingRan = () => Boolean(options.tool || turn.uiNavigationContext) && !hadToolActivity && writeReceipts.length === 0;
+    // "Part of it may already be done" needs something that could have run. The engine's own tool ledger says so when it reports it;
+    // otherwise it can only be ruled out when tool starts are reported.
+    let effectsPossible: boolean | undefined;
+    const nothingRan = () => writeReceipts.length === 0 &&
+      (effectsPossible === undefined ? Boolean(options.tool || turn.uiNavigationContext) && !hadToolActivity : !effectsPossible);
     // An interruption, the deadline or the call ending stops the wait at once, not when the stream has unwound.
     signal.addEventListener('abort', finishTools, { once: true });
     let outcome: PiVoiceTurnLog['outcome'];
@@ -177,6 +188,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     let timeoutSpoken = false;
     let reply: string | undefined;
     let visualShown = false;
+    let answeredFromResult = false;
     const engine = turn.fastPath?.reply ? 'fast_path' : 'pi';
     try {
       signal.throwIfAborted();
@@ -209,6 +221,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
               }
             : {}),
           onVisualAnswer() { visualShown = true; },
+          onEffects(possible) { effectsPossible = possible; },
           onTurnDeadline(text) {
             if (timeoutSpoken || options.signal.aborted || controller.signal.aborted) return;
             timeoutSpoken = true;
@@ -241,7 +254,10 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       else {
         const gatewayFailure = error instanceof PiGatewayError ? error : undefined;
         outcome = deadline.aborted || gatewayFailure?.code === 'pi_timeout' ? 'timeout' : 'failed';
-        reply = gatewayFailure?.spokenMessage ?? (outcome === 'timeout' ? failureCopy.took_too_long.voice : failureCopy.cut_off.voice);
+        answeredFromResult = gatewayFailure?.answered === true;
+        // An error nobody expected says nothing about what ran: the engine's own ledger decides whether to warn.
+        reply = gatewayFailure?.spokenMessage ?? (outcome === 'timeout' ? failureCopy.took_too_long
+          : effectsPossible === false && writeReceipts.length === 0 ? failureCopy.cut_off_clean : failureCopy.cut_off).voice;
       }
     } finally {
       signal.removeEventListener('abort', finishTools);
@@ -265,6 +281,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       transcriptToFirstTextMs: firstTextMs,
       transcriptToDoneMs: Math.round(now() - turn.startedAt),
       acknowledged,
+      ...(answeredFromResult ? { answeredFromResult: true } : {}),
       ...(turn.windowsOrigin ? { windowsBinding: turn.windowsOwnerRequest ? 'authenticated' as const : 'origin_only' as const } : {}),
     });
     return {
@@ -273,6 +290,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       acknowledged,
       hadToolActivity,
       ...(visualOnly ? { visualShown: true } : {}),
+      ...(answeredFromResult ? { answeredFromResult: true } : {}),
       writeReceipts,
     };
   }

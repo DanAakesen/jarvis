@@ -470,6 +470,8 @@ describe('structured log export', () => {
     logger.info({ channel: 'voice', language: 'secret', toolCalls: 7, greetingNoteApplied: 'secret' }, 'voice.owner_turn_answered_without_tool');
     logger.info({ channel: 'voice', outcome: 'ok', windowsBinding: 'authenticated', ...sensitive }, 'voice.pi_turn');
     logger.info({ channel: 'voice', outcome: 'ok', windowsBinding: 'secret words' }, 'voice.pi_turn');
+    logger.info({ channel: 'voice', outcome: 'failed', answeredFromResult: true, ...sensitive }, 'voice.pi_turn');
+    logger.info({ channel: 'voice', outcome: 'failed', answeredFromResult: 'secret words' }, 'voice.pi_turn');
     const base = { time: expect.any(Number), service: 'jarvis-backend' };
     expect(records.map((r) => JSON.parse(r))).toEqual([
       { ...base, level: 40, msg: 'windows.control_refused', piTurn: true, originBound: true, messageIdValid: true, ownerRequestBound: false, ownerMatches: true },
@@ -483,6 +485,8 @@ describe('structured log export', () => {
       { ...base, level: 30, msg: 'voice.owner_turn_answered_without_tool', channel: 'voice' },
       { ...base, level: 30, msg: 'voice.pi_turn', channel: 'voice', outcome: 'ok', windowsBinding: 'authenticated' },
       { ...base, level: 30, msg: 'voice.pi_turn', channel: 'voice', outcome: 'ok' },
+      { ...base, level: 30, msg: 'voice.pi_turn', channel: 'voice', outcome: 'failed', answeredFromResult: true },
+      { ...base, level: 30, msg: 'voice.pi_turn', channel: 'voice', outcome: 'failed' },
     ]);
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toMatch(/secret/iu);
     expect(sink.trackTrace).toHaveBeenCalledWith(expect.objectContaining({ message: 'windows.control_refused' }));
