@@ -19,7 +19,10 @@ import type {
   ConversationRole,
   ConversationSteeringMessage,
 } from './conversation-store.js';
-import { ConversationDraftAlreadySentError, InvalidConversationAttachmentsError } from './conversation-store.js';
+import { ConversationDraftAlreadySentError, ConversationSubmissionConflictError, ConversationSubmissionReceivedError,
+  InvalidConversationAttachmentsError } from './conversation-store.js';
+import { decideSubmission, submissionIdSchema, submissionKey, submissionPayloadHash,
+  type SubmissionDecision, type SubmissionKind } from './conversation-submissions.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
 import {
   ChatAgentError,
@@ -247,10 +250,14 @@ const steerConflictResponse = {
   type: 'object',
   properties: {
     error: { type: 'string' },
-    code: { type: 'string', enum: ['no_active_turn', 'turn_stopping', 'turn_finishing', 'turn_mismatch', 'draft_already_sent'] },
+    code: { type: 'string', enum: ['no_active_turn', 'turn_stopping', 'turn_finishing', 'turn_mismatch', 'draft_already_sent',
+      'submission_received', 'submission_conflict'] },
     sessionId: idSchema,
     turnId: idSchema,
     messageId: idSchema,
+    sourceTurnId: idSchema,
+    submissionId: { type: 'string' },
+    kind: { type: 'string', enum: ['turn', 'steer'] },
     draftRevision: draftRevisionSchema,
     sentRevision: draftRevisionSchema,
     own: { type: 'boolean' },
@@ -400,6 +407,47 @@ return {
       ...(error.sessionId === undefined ? {} : { sessionId: error.sessionId }),
       ...(error.messageId !== undefined && recoverableTurns.has(error.messageId) ? { turnId: error.messageId } : {}),
     });
+    // A client's ID for one Send or Steer counts only for the owner, on a store that keeps receipts. It is echoed so a client can tell
+    // an upgraded backend from an older one that ignores the field.
+    const submissionScope = (request: FastifyRequest, submissionId: string | undefined) => {
+      const owner = submissionId !== undefined && app.conversationStore?.readSubmission ? draftOwner(request) : undefined;
+      return owner && submissionId !== undefined ? { owner: owner.toLowerCase(), id: submissionId } : undefined;
+    };
+    type SubmissionScope = NonNullable<ReturnType<typeof submissionScope>>;
+    // `sourceTurnId` is the turn the message belongs to (its own id for a turn). `turnId` is named only while that turn can be attached to.
+    const submissionAnswer = (id: string, outcome: Exclude<SubmissionDecision, { accept: true }>) => 'replay' in outcome ? {
+      error: 'This message was already received. Nothing new was sent.',
+      code: 'submission_received' as const,
+      submissionId: id,
+      kind: outcome.replay.kind,
+      sessionId: outcome.replay.sessionId,
+      messageId: outcome.replay.messageId,
+      sourceTurnId: outcome.replay.turnId,
+      ...(recoverableTurns.has(outcome.replay.turnId) ? { turnId: outcome.replay.turnId } : {}),
+    } : {
+      error: 'This submission ID was already used for different words. Nothing new was sent.',
+      code: 'submission_conflict' as const,
+      submissionId: id,
+    };
+    // Answered before every other refusal, so a retry after a lost response, a stale target or a finished turn still learns what was
+    // accepted. Nothing here compares text with earlier messages: only the client's own ID names an earlier press.
+    const priorSubmission = async (scope: SubmissionScope | undefined, text: string, attachmentIds: readonly string[]) => {
+      if (!scope || !text) return undefined;
+      const receipt = await app.conversationStore!.readSubmission!(scope.owner, submissionKey(scope.id));
+      const decision = decideSubmission(receipt ?? undefined, submissionPayloadHash(text, attachmentIds));
+      return 'accept' in decision ? undefined : submissionAnswer(scope.id, decision);
+    };
+    // The same answer when the store's own transaction found the ID already used, which only a concurrent request can cause.
+    const thrownSubmission = (error: unknown, scope: SubmissionScope | undefined) => {
+      if (!scope) return undefined;
+      if (error instanceof ConversationSubmissionReceivedError) return submissionAnswer(scope.id, { replay: error.receipt });
+      return error instanceof ConversationSubmissionConflictError ? submissionAnswer(scope.id, { conflict: true }) : undefined;
+    };
+    const submissionInput = (scope: SubmissionScope | undefined, kind: SubmissionKind, text: string,
+      attachmentIds: readonly string[], turnId?: string) => scope ? { submission: {
+      owner: scope.owner, id: submissionKey(scope.id), kind, payloadHash: submissionPayloadHash(text, attachmentIds),
+      ...(turnId === undefined ? {} : { turnId }),
+    } } : {};
     const ownerStopped = new DOMException('Chat reply was stopped', 'AbortError');
     // A stop is acknowledged at once, but the session is reusable only when the turn has unwound and left `activeTurns`: work that
     // ignores the abort finishes first and its answer is never stored. Until then the turn is stopping, and neither a new turn nor
@@ -580,6 +628,7 @@ return {
         mailSelection?: MailSelection;
         homeBriefingRef?: HomeBriefingRef;
         draftRevision?: number;
+        submissionId?: string;
         attachmentIds?: string[];
         screenContext?: string;
         visualContext?: VisualContext;
@@ -611,6 +660,7 @@ return {
             mailSelection: { type:'object',required:['accountId','threadId','messageId','revision'],additionalProperties:false,
               properties:Object.fromEntries(['accountId','threadId','messageId','revision'].map(key => [key,{type:'string',maxLength:1024}])) },
             draftRevision: draftRevisionSchema,
+            submissionId: submissionIdSchema,
             attachmentIds: {
               type: 'array',
               minItems: 0,
@@ -641,6 +691,9 @@ return {
     }, async (request, reply) => {
       const turnStartedAt = performance.now();
       const store = app.conversationStore;
+      const submission = submissionScope(request, request.body.submissionId);
+      const priorTurn = await priorSubmission(submission, request.body.text.trim(), request.body.attachmentIds ?? []);
+      if (priorTurn) return reply.code(409).send(priorTurn);
       const explicitEngine = request.body.engine;
       const origin = request.body.windowsOrigin && request.principal
         ? app.workspaceCommands.resolveWindowsOrigin(request.principal.objectId, request.body.windowsOrigin) : undefined;
@@ -767,6 +820,7 @@ return {
       }
 
       let userMessage;
+      const turnSubmission = session.runtimeTest ? undefined : submission;
       try {
         if (sourceItemId && await store.getDanMessageIdBySourceItemId(sourceItemId)) {
           activeTurns.delete(sessionId);
@@ -779,6 +833,7 @@ return {
           model: null,
           ...(owner && request.body.draftRevision !== undefined && !session.runtimeTest
             ? { draft: { owner, revision: request.body.draftRevision } } : {}),
+          ...submissionInput(turnSubmission, 'turn', text, attachmentIds),
           ...(sourceItemId === undefined ? {} : { sourceItemId }),
           ...(visualContext ? { visualContext: persistedVisualContext(visualContext) } : {}),
           ...(attachmentIds.length > 0 ? {
@@ -799,6 +854,8 @@ return {
         if (error instanceof ConversationDraftAlreadySentError) {
           return reply.code(409).send(draftAlreadySent(error));
         }
+        const submissionRefusal = thrownSubmission(error, turnSubmission);
+        if (submissionRefusal) return reply.code(409).send(submissionRefusal);
         throw error;
       }
       activeTurn.rootMessageId = userMessage.id;
@@ -845,7 +902,7 @@ return {
         ? { code: 'stopped', error: failureCopy.stopped.chat }
         : { error: failureCopy.cut_off.chat });
       const source = (async function* () {
-        yield streamEvent('user', userMessage);
+        yield streamEvent('user', turnSubmission ? { ...userMessage, submissionId: turnSubmission.id } : userMessage);
         publishActivity('thinking');
         app.chatBlocks.discard(sessionId);
         const sharedScreenMessages = new Set<string>();
@@ -1371,7 +1428,7 @@ return {
 
     app.post<{
       Params: { sessionId: string };
-      Body: { text: string; draftRevision?: number };
+      Body: { text: string; draftRevision?: number; submissionId?: string };
     }>('/conversation/sessions/:sessionId/steer', {
       preValidation: async (request, reply) => rejectCoercedDraftRevision(request, reply),
       schema: {
@@ -1381,6 +1438,7 @@ return {
           properties: {
             text: { type: 'string', minLength: 1, maxLength: 20_000 },
             draftRevision: draftRevisionSchema,
+            submissionId: submissionIdSchema,
           },
           required: ['text'],
           additionalProperties: false,
@@ -1397,6 +1455,10 @@ return {
       const activeTurn = activeTurns.get(sessionId);
       const owner = draftOwner(request);
       if (request.body.draftRevision !== undefined && !owner) return reply.code(403).send({ error: 'Only the owner can send a draft.' });
+      const submission = submissionScope(request, request.body.submissionId);
+      const priorSteer = await priorSubmission(submission, text, []);
+      if (priorSteer) return reply.code(409).send(priorSteer);
+      const steerSubmission = activeTurn?.runtimeTest ? undefined : submission;
       const target = request.headers['x-jarvis-turn-id'];
       const refusal = !activeTurn?.rootMessageId ? 'no_active_turn' as const
         : isStopping(activeTurn) ? 'turn_stopping' as const
@@ -1420,6 +1482,7 @@ return {
         const saved = await store.addMessage({ sessionId, role: 'dan', text, model: null,
           ...(owner && request.body.draftRevision !== undefined && !activeTurn.runtimeTest
             ? { draft: { owner, revision: request.body.draftRevision } } : {}),
+          ...submissionInput(steerSubmission, 'steer', text, [], activeTurn.rootMessageId),
         });
         if (!saved) return null;
         const handled = await app.ownerInteractions?.resolveFoodEstimateReply?.(
@@ -1467,10 +1530,13 @@ return {
         message = await write;
       } catch (error) {
         if (error instanceof ConversationDraftAlreadySentError) return reply.code(409).send(draftAlreadySent(error));
+        const submissionRefusal = thrownSubmission(error, steerSubmission);
+        if (submissionRefusal) return reply.code(409).send(submissionRefusal);
         throw error;
       }
       if (!message) return reply.code(404).send({ error: 'Active chat session not found' });
-      return reply.code(202).send(message);
+      return reply.code(202).send({ ...message, sourceTurnId: activeTurn.rootMessageId,
+        ...(steerSubmission ? { submissionId: steerSubmission.id } : {}) });
     });
 
     app.post<{

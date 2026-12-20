@@ -1,6 +1,7 @@
 import type { RuntimeTest } from './runtime-session.js';
 import type { ChatBlock, NativeResult } from '@jarvis/contracts';
 import type { VisualContext } from './visual-context.js';
+import type { SubmissionKind, SubmissionReceipt } from './conversation-submissions.js';
 
 export type ConversationChannel = 'chat' | 'voice' | 'phone';
 export type ConversationLanguage = 'da' | 'en';
@@ -111,6 +112,8 @@ export interface ConversationDraft {
 export interface ConversationStore {
   readDraft?(owner: string): Promise<ConversationDraft>;
   writeDraft?(owner: string, text: string, expectedRevision: number): Promise<{ applied: boolean; draft: ConversationDraft }>;
+  /** What was accepted for a client submission ID, read without a lock; `addMessage` decides under the key's lock. */
+  readSubmission?(owner: string, submissionId: string): Promise<SubmissionReceipt | null>;
   initialize?(): Promise<void>;
   createSession(input: {
     readonly channel: ConversationChannel;
@@ -147,6 +150,19 @@ export interface ConversationStore {
      * revision as sent, and refuses with `ConversationDraftAlreadySentError` when it, or a later one, already was.
      */
     readonly draft?: { readonly owner: string; readonly revision: number };
+    /**
+     * The client's ID for this one Send or Steer. The same transaction that stores the message records the receipt, so exactly one
+     * message exists for the ID. Checked before anything is stored: an ID already accepted with the same payload throws
+     * `ConversationSubmissionReceivedError`, with different words or attachments `ConversationSubmissionConflictError`. `turnId`
+     * is the running turn a steer joins; a turn is its own.
+     */
+    readonly submission?: {
+      readonly owner: string;
+      readonly id: string;
+      readonly kind: SubmissionKind;
+      readonly payloadHash: string;
+      readonly turnId?: string;
+    };
     /** Cancels an uncommitted plain-text write; already committed messages remain history. */
     readonly signal?: AbortSignal;
     readonly sessionId: string;
@@ -261,6 +277,24 @@ export class InvalidConversationAttachmentsError extends Error {
   constructor() {
     super('One or more attachments are unavailable.');
     this.name = 'InvalidConversationAttachmentsError';
+  }
+}
+
+/**
+ * `addMessage` stored nothing: the submission ID was already accepted with this payload, and `receipt` is what was stored.
+ */
+export class ConversationSubmissionReceivedError extends Error {
+  constructor(readonly receipt: SubmissionReceipt) {
+    super('This message was already received. Nothing new was sent.');
+    this.name = 'ConversationSubmissionReceivedError';
+  }
+}
+
+/** `addMessage` stored nothing: the submission ID was already accepted with different words or attachments. */
+export class ConversationSubmissionConflictError extends Error {
+  constructor() {
+    super('This submission ID was already used for different words. Nothing new was sent.');
+    this.name = 'ConversationSubmissionConflictError';
   }
 }
 
