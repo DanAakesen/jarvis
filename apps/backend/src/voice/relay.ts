@@ -2414,6 +2414,9 @@ function registerVoiceRoute(
           const earlierAnswer = takeFastPathAnswer(owner, 'voice', message.sessionId);
           const screenNote = dispatchOrigin ? app.workspaceCommands.windowsScreen(dispatchOrigin) : undefined;
           const voiceConversationContext = formatVoiceConversationContext(ownerGroup.id);
+          // The owner session of this connection is the same one its iPhone's workspace stream uses, so it names the phone that asked.
+          const phoneOrigin = !dispatchOrigin && voiceScope !== 'windows' && !ownerGroup.carPlay
+            ? app.workspaceCommands.phoneVoiceOrigin(owner, ownerSessionId) : undefined;
           slot.dispatched = true;
           slot.effectSent = true;
           maiCounters.dispatches += 1;
@@ -2429,6 +2432,7 @@ function registerVoiceRoute(
             ...(homeBriefing ? { homeBriefing } : {}),
             ...(ownerGroup.mail ? {mail:ownerGroup.mail} : {}),
             ...(!dispatchOrigin && voiceScope === 'windows' ? { windowsScopeUnbound: { ownerId: owner } } : {}),
+            ...(phoneOrigin ? { phoneOrigin } : {}),
             ...(screenNote ? { windowsScreen: screenNote } : {}),
             ...(uiNavigationContext ? { uiNavigationContext } : {}),
             ...(earlierAnswer ? { fastPath: { note: earlierAnswer } } : {}),

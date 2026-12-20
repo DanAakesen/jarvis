@@ -1,5 +1,6 @@
 import { mailNote, type MailSnapshot } from '../google/mail-selection.js';
 import { bindWindowsTurn, blockWindowsActionsForTurn, markWindowsScopeUnbound, releaseWindowsTurn, windowsTurnRequest, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import { bindPhoneTurn, releasePhoneTurn, type PhoneTurnOrigin } from '../core/phone-origin.js';
 import type { FastifyRequest } from 'fastify';
 import { randomUUID } from 'node:crypto';
 import { failureCopy } from '@jarvis/contracts';
@@ -43,6 +44,8 @@ export interface PiVoiceTurn {
    * so implicit workspace commands are refused for this message; explicit devices still work.
    */
   readonly windowsScopeUnbound?: { readonly ownerId: string };
+  /** The iPhone this Voice turn came from; its tools answer on that phone only, bound for this message and released when the turn ends. */
+  readonly phoneOrigin?: PhoneTurnOrigin;
   /** The originating Windows screen and its visible controls when the turn started (see WorkspaceCommandBroker.windowsScreen). */
   readonly windowsScreen?: string;
   /** Foreground Jarvis UI screen context or a verified reviewed local draft save request for PI. */
@@ -286,9 +289,12 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       );
     } else if (turn.windowsScopeUnbound) {
       markWindowsScopeUnbound(turn.messageId, turn.windowsScopeUnbound.ownerId);
+    } else if (turn.phoneOrigin) {
+      bindPhoneTurn(turn.messageId, turn.phoneOrigin);
     }
     return execute(turn, controller, speakResult).finally(() => {
       if (turn.windowsActionsBlocked || turn.windowsOrigin || turn.windowsScopeUnbound) releaseWindowsTurn(turn.messageId);
+      if (turn.phoneOrigin) releasePhoneTurn(turn.messageId);
       running -= 1;
       if (current === controller) current = undefined;
       if (running === 0) options.busy(false);

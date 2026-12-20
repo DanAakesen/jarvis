@@ -37,6 +37,7 @@ import {
 } from './native-results.js';
 import { startWorkPresentation } from './work-presentation.js';
 import { bindWindowsTurn, releaseWindowsTurn } from './windows-origin.js';
+import { bindPhoneTurn, phoneTurn, releasePhoneTurn } from './phone-origin.js';
 import { createConversationStore } from '../database/conversation-store.js';
 import type sql from 'mssql';
 import { ToolFailure } from './tool-registry.js';
@@ -602,7 +603,7 @@ describe('server-derived nativeResults (#2588)', () => {
       workspaceCommands: {
         isConnected: () => true,
         snapshot: () => undefined,
-        soleVoicePhone: () => undefined,
+        originatingPhone: () => undefined,
         execute: async (_owner: string, command: WorkspaceCommand) => {
           commands.push(command);
           if (command.operation === 'create') throw new Error('phone disconnected mid-delivery');
@@ -1848,7 +1849,7 @@ describe('server-derived nativeResults (#2588)', () => {
       ...app.workspaceCommands,
       isConnected: () => workspaceConnected,
       snapshot: () => undefined,
-      soleVoicePhone: () => (phoneConnected ? { snapshot: undefined } : undefined),
+      originatingPhone: () => (phoneConnected ? { snapshot: undefined } : undefined),
       execute: async (_owner, command) => {
         workspaceDelivered.push(command);
         return { commandId: command.commandId, status: 'applied' as const };
@@ -1954,15 +1955,28 @@ describe('server-derived nativeResults (#2588)', () => {
     expect(saved[savedBeforePhone]!.nativeResult).toMatchObject({ kind: 'calendar-schedule', viewId: 'google-404' });
     saved.pop(); // keeps the later absolute counts in this test unchanged
 
-    // 1c3. Phone Voice with exactly one phone connected: the list version opens on that phone only, the archive is written once,
+    // 1c3. Phone Voice from a bound iPhone: the list version opens on that phone only, the archive is written once,
     // and the tool result tells the model the phone shows it (a confirmed window, so the turn counts as visual).
+    // The same read with a phone connected but no bound origin (another phone is the one connected) opens nothing anywhere.
     phoneConnected = true;
+    const unboundPhoneTurn = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_list_events',
+      payload: listPayload,
+      headers: piVoiceHeaders('410'),
+    });
+    expect(unboundPhoneTurn.statusCode).toBe(200);
+    await vi.waitFor(() => expect(saved.filter((entry) => entry.turnId === '410')).toHaveLength(1));
+    saved.pop();
+    expect(workspaceDelivered).toHaveLength(deliveredBeforePhone);
+    bindPhoneTurn('409', { ownerId: app.ownerObjectId, ownerSessionId: 'session-a' });
     const voiceSolePhone = await app.inject({
       method: 'POST',
       url: '/tools/calendar_list_events',
       payload: listPayload,
       headers: piVoiceHeaders('409'),
     });
+    releasePhoneTurn('409');
     phoneConnected = false;
     expect(voiceSolePhone.statusCode).toBe(200);
     expect(voiceSolePhone.json()).toMatchObject({ visual: true, confirmation: expect.stringContaining(calendarPhoneShownNote) });
@@ -2101,7 +2115,7 @@ describe('server-derived nativeResults (#2588)', () => {
         });
       }
       return true;
-    });
+    }, false, undefined, undefined, 'session-phone');
     sessionId = tab.sessionId;
     broker.updateSnapshot(ownerId, sessionId, { windows: [], contextPanelOpen: false, device: { kind: 'phone' } });
 
@@ -2165,9 +2179,9 @@ describe('server-derived nativeResults (#2588)', () => {
     };
 
     await voiceWindowTurn.run({ app: appStub as never, turnId }, async () => {
-      // 1. Server-owned Voice calendar presentation: the only connected phone gets the text list version live, and the
+      // 1. Server-owned Voice calendar presentation: the asking phone gets the text list version live, and the
       //    archive is still written exactly once, so its native event links are never clobbered.
-      const pres = startWorkPresentation(
+      const pres = phoneTurn.run({ ownerId, ownerSessionId: 'session-phone' }, () => startWorkPresentation(
         'calendar_list_events',
         { from: '2026-04-20T00:00:00Z', to: '2026-04-20T23:59:59Z' },
         reqStub,
@@ -2175,7 +2189,7 @@ describe('server-derived nativeResults (#2588)', () => {
         turnId,
         new AbortController().signal,
         'voice',
-      );
+      ));
       await expect(pres.finish(calendarResult, true, nativeCalendar)).resolves.toMatchObject({ shown: true });
       await vi.waitFor(() => expect(saved).toHaveLength(1));
       // Allow any microtasks to settle and verify no second/clobbered archive happened.

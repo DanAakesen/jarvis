@@ -42,6 +42,7 @@ import {
   windowsTurn,
   windowsUnboundTurn,
 } from './windows-origin.js';
+import { phoneOriginForMessage, phoneTurn } from './phone-origin.js';
 import { sharedScreenForMessage } from './shared-screen.js';
 import { executePhoneTool } from '../phone/approval.js';
 import { systemSmokeHttpResponse, systemSmokeResponseSchema, systemStatusResponseSchema } from '../system-status.js';
@@ -299,6 +300,9 @@ export const coreModule: BackendModule = {
         const windowsOrigin = windowsActionsBlocked === undefined && request.jarvisPi === 'turn' && validMessageId
           ? windowsOriginForMessage(app.ownerObjectId, messageId!)
           : undefined;
+        const phoneOrigin = !windowsOrigin && windowsActionsBlocked === undefined && request.jarvisPi === 'turn' && validMessageId
+          ? phoneOriginForMessage(app.ownerObjectId, messageId!)
+          : undefined;
         const sharedScreen = windowsActionsBlocked === undefined
           ? (sharedVoiceTab(windowsOrigin) ??
             (request.jarvisPi === 'turn' && validMessageId ? sharedScreenForMessage(messageId!) : undefined))
@@ -356,9 +360,9 @@ export const coreModule: BackendModule = {
             : 'chat';
         const presentation = smoke || brain || windowsActionsBlocked !== undefined
           ? undefined
-          : windowsTurn.run(windowsOrigin, () => startWorkPresentation(tool.name, request.body, request, activityId,
+          : windowsTurn.run(windowsOrigin, () => phoneTurn.run(phoneOrigin, () => startWorkPresentation(tool.name, request.body, request, activityId,
             messageId ?? (typeof voiceItemHeader === 'string' ? voiceItemHeader : activityId), controller.signal,
-            presentationSurface));
+            presentationSurface)));
         const archiveVoiceResult = (isVoiceTurn || (voiceItemHeader !== undefined && validMessageId)) && phoneSessionId === undefined;
         const nativeTurnContext: NativeResultTurnContext | undefined = validMessageId && !smoke && !brain
           ? { ownerId: app.ownerObjectId, turnId: messageId!, staged: [], deletedCalendarEvents: [] }
@@ -402,7 +406,7 @@ export const coreModule: BackendModule = {
             : undefined;
           const run = () => windowsActionsBlockedTurn.run(blockedContext, () => windowsUnboundTurn.run(unboundContext, withVoiceTurn));
           result = validMessageId
-            ? await windowsTurn.run(windowsOrigin, () => withConfirmationTurn(messageId!, run))
+            ? await windowsTurn.run(windowsOrigin, () => phoneTurn.run(phoneOrigin, () => withConfirmationTurn(messageId!, run)))
             : await run();
           if (smoke && tool.name === 'github_read') {
             const issue = isObject(result) ? result : {};

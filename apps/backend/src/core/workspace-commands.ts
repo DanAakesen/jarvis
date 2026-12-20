@@ -1,6 +1,7 @@
 import { DesktopPcChannel, registerDesktopPcRoutes } from './desktop-pc.js';
 import { WindowsBrowserChannel, registerWindowsBrowserReceipt, type SharedTabScrollState, type WindowsBrowserRequest } from './windows-browser.js';
 import { assertImplicitWindowsTargetAllowed, assertWindowsActionsAllowed, isWindowsClientId, isWindowsOriginInput, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { phoneTurn, type PhoneTurnOrigin } from './phone-origin.js';
 import { ambiguousViewIds, quotedTitle, windowFactsText, workspaceWindowFacts } from './workspace-context.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifySchemaValidationError } from 'fastify';
@@ -160,6 +161,8 @@ interface WorkspaceConnection {
   readonly send: WorkspaceEventSender;
   readonly browser: boolean;
   readonly windowsClientId?: string;
+  /** The owner session this stream authenticated with; the same session carries that device's Voice connection. */
+  readonly ownerSessionId?: string;
   readonly onStaleReconnect?: () => void;
   reconnectRequested?: boolean;
   snapshot?: WorkspaceSnapshot;
@@ -478,13 +481,29 @@ export class WorkspaceCommandBroker {
   }
 
   /**
-   * The one iPhone a Voice turn without a Windows origin can be answered on, with its last snapshot. Phone Voice carries no
-   * binding to a workspace connection, so with no phone or with several there is no device to address safely: nothing is guessed.
+   * The phone origin of a Voice turn that came from an iPhone: the owner session its Voice connection authenticated with. Absent
+   * when that session is known to be a Windows or browser client, which never takes a phone origin. A session whose stream has
+   * not reported yet still gets one, so the turn is refused rather than answered on another device.
    */
-  soleVoicePhone(ownerId: string): { readonly snapshot: WorkspaceSnapshot | undefined } | undefined {
-    const phones = [...(this.connections.get(ownerId)?.values() ?? [])]
-      .filter((connection) => !connection.browser && connection.snapshot?.device?.kind === 'phone');
-    return phones.length === 1 ? { snapshot: phones[0]!.snapshot } : undefined;
+  phoneVoiceOrigin(ownerId: string, ownerSessionId: string | undefined): PhoneTurnOrigin | undefined {
+    if (!ownerSessionId) return undefined;
+    const own = [...(this.connections.get(ownerId)?.values() ?? [])].filter((connection) => connection.ownerSessionId === ownerSessionId);
+    const elsewhere = own.some((connection) => connection.browser || connection.windowsClientId !== undefined ||
+      (connection.snapshot?.device?.kind !== undefined && connection.snapshot.device.kind !== 'phone'));
+    return elsewhere ? undefined : { ownerId, ownerSessionId };
+  }
+
+  /** The live iPhone stream of the owner session a Voice turn came from; the newest one when a reconnect left two. */
+  private originatingPhoneConnection(origin: PhoneTurnOrigin): WorkspaceConnection | undefined {
+    return this.latestConnection([...(this.connections.get(origin.ownerId)?.values() ?? [])]
+      .filter((connection) => !connection.browser && connection.ownerSessionId === origin.ownerSessionId &&
+        connection.snapshot?.device?.kind === 'phone'));
+  }
+
+  /** The iPhone that asked, with its last snapshot; with it gone there is no device to answer on and nothing else is tried. */
+  originatingPhone(origin: PhoneTurnOrigin): { readonly snapshot: WorkspaceSnapshot | undefined } | undefined {
+    const connection = this.originatingPhoneConnection(origin);
+    return connection ? { snapshot: connection.snapshot } : undefined;
   }
 
   deviceContext(ownerId: string): string | undefined {
@@ -543,6 +562,7 @@ export class WorkspaceCommandBroker {
     browser = false,
     windowsClientId?: string,
     onStaleReconnect?: () => void,
+    ownerSessionId?: string,
   ): { sessionId: string; close: () => void } {
     const sessionId = randomUUID();
     let ownerConnections = this.connections.get(ownerId);
@@ -555,6 +575,7 @@ export class WorkspaceCommandBroker {
       send,
       browser,
       ...(windowsClientId ? { windowsClientId } : {}),
+      ...(ownerSessionId ? { ownerSessionId } : {}),
       ...(onStaleReconnect && !browser && windowsClientId ? { onStaleReconnect } : {}),
     });
     return { sessionId, close: () => this.disconnect(ownerId, sessionId) };
@@ -796,7 +817,14 @@ export class WorkspaceCommandBroker {
       this.records.set(ownerId, ownerRecords);
     }
     const origin = windowsTurn.getStore();
-    const digest = fingerprint(origin?.ownerId === ownerId ? { command, origin } : command);
+    // A Windows origin wins. Otherwise a Voice turn that came from an iPhone answers only on that iPhone, never on whichever
+    // phone or desktop reported last. Explicit desktop, browser and all-device targets and phone lookups are not narrowed.
+    const phoneOrigin = origin?.ownerId === ownerId ? undefined : phoneTurn.getStore();
+    const operation: string = command.operation;
+    const phoneBound = phoneOrigin?.ownerId === ownerId && (operation === 'voice-window' || command.target === 'phone' ||
+      ((command.target ?? 'active') === 'active' && operation !== 'current-location' && operation !== 'apple-maps'))
+      ? phoneOrigin : undefined;
+    const digest = fingerprint(origin?.ownerId === ownerId ? { command, origin } : phoneBound ? { command, phoneOrigin: phoneBound } : command);
     const existing = ownerRecords.get(command.commandId);
     if (existing) {
       if (existing.noReplay || existing.fingerprint !== digest) {
@@ -819,11 +847,16 @@ export class WorkspaceCommandBroker {
       command.operation !== 'current-location' && command.operation !== 'apple-maps' ? origin : undefined;
     const originating = bound ? this.originatingConnection(bound) : undefined;
     if (bound && !originating) throw new ToolRefusal('The originating Windows app is disconnected.');
+    const phoneConnection = phoneBound ? this.originatingPhoneConnection(phoneBound) : undefined;
+    if (phoneBound && !phoneConnection) {
+      throw new ToolRefusal('The iPhone that asked is not connected, so nothing was shown on any device.');
+    }
     // With no authenticated origin, "active" would be whichever device reported last, which can be another device than the one
     // Dan is using. An operation on one existing window goes only to a device that actually holds that window.
-    const viewScoped = !originating && target === 'active' ? existingWindowOperand(command) : undefined;
+    const viewScoped = !originating && !phoneConnection && target === 'active' ? existingWindowOperand(command) : undefined;
     const candidates = [...ownerConnections.values()].filter((connection) => {
       if (originating && connection !== originating) return false;
+      if (phoneConnection && connection !== phoneConnection) return false;
       if (command.operation === 'current-location') {
         return !connection.browser && connection.snapshot?.device?.kind === 'phone' && connection.snapshot.device.preciseLocation === true;
       }

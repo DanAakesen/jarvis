@@ -12,6 +12,7 @@ import {
 import { readSettings } from './settings.js';
 import { dispatchFieldsOf, ToolFailure } from './tool-registry.js';
 import { isWindowsScopeUnboundForMessage, windowsTurn } from './windows-origin.js';
+import { phoneTurn } from './phone-origin.js';
 import type { WorkspaceCommandBroker } from './workspace-commands.js';
 
 const turns = new WeakMap<WorkspaceCommandBroker, Map<string, { at: number; views: Map<string, WorkspaceSnapshot | undefined> }>>();
@@ -358,11 +359,14 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
   // Captured now: the tool route runs this inside the turn's authenticated Windows origin, and the result arrives later outside it.
   const requester = windowsTurn.getStore();
   const windowsRequester = requester?.ownerId === app.ownerObjectId ? requester : undefined;
+  // The same for the iPhone a Voice turn came from; it is re-entered for every delivery because those run later, outside the turn.
+  const phoneStore = phoneTurn.getStore();
+  const phoneOrigin = !requester && phoneStore?.ownerId === app.ownerObjectId ? phoneStore : undefined;
   // A Windows-scoped turn whose app was never identified stays off every device: the scope names a surface, not authority.
   const unboundScope = isWindowsScopeUnboundForMessage(app.ownerObjectId, turnId);
-  // Phone Voice has no origin binding to a workspace connection, so the asking phone is the only connected one, never a guess.
-  const askingPhone = () => surface === 'voice' && !requester && !unboundScope
-    ? app.workspaceCommands.soleVoicePhone(app.ownerObjectId) : undefined;
+  // The asking phone is the iPhone whose owner session carries this Voice turn; with it gone there is no device to answer on.
+  const askingPhone = () => surface === 'voice' && !requester && !unboundScope && phoneOrigin
+    ? app.workspaceCommands.originatingPhone(phoneOrigin) : undefined;
   const input = object(rawInput);
   const google = tool.startsWith('calendar_') || tool.startsWith('mail_');
   const calendar = tool.startsWith('calendar_');
@@ -447,7 +451,7 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
   };
   const deliver = (command: WorkspaceCommand, options?: { readonly archiveInVoiceHistory?: boolean }) => {
     if (signal.aborted) return Promise.resolve(false);
-    return app.workspaceCommands.execute(app.ownerObjectId, command, AbortSignal.timeout(10_000), options)
+    return phoneTurn.run(phoneOrigin, () => app.workspaceCommands.execute(app.ownerObjectId, command, AbortSignal.timeout(10_000), options))
       .then(() => true, () => false);
   };
   const turnState = () => {
@@ -526,10 +530,10 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
       const viewId = `google-${turnId}`;
       const { state } = turnState();
       try {
-        await app.workspaceCommands.execute(app.ownerObjectId, {
+        await phoneTurn.run(phoneOrigin, () => app.workspaceCommands.execute(app.ownerObjectId, {
           commandId: randomUUID(), operation: state.views.has(viewId) ? 'update' : 'create', viewId,
           view: nativeCalendar.fallbackView, target: 'phone',
-        }, AbortSignal.timeout(10_000), { archiveInVoiceHistory: false });
+        }, AbortSignal.timeout(10_000), { archiveInVoiceHistory: false }));
         state.views.set(viewId, phone.snapshot);
         return { shown: true, note: calendarPhoneShownNote };
       } catch (error) {
