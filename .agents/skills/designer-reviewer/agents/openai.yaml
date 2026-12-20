@@ -1,0 +1,6 @@
+interface:
+  display_name: "Designer & Reviewer"
+  short_description: "Design Jarvis experiences and audit recent changes"
+  default_prompt: "Use $designer-reviewer to review what changed in Jarvis and recommend what to simplify."
+policy:
+  allow_implicit_invocation: false

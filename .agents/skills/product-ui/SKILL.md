@@ -9,7 +9,7 @@ Use this as the single frontend workflow. The project entrypoint contains the ma
 
 ## Understand the affected workflow
 
-- For Jarvis, read `docs/ui/style-guide.md` first: it holds the look (colour, glass, type, orb, neural background, motion) and the hard rules in one page.
+- For Jarvis, follow the [Product Constitution](../../../docs/product-constitution.md) and the project map for platform design guidance. Walk through entry, action, interruption and return. Check what remains visible, selected and editable when the user changes surface or input method. Verify focus, drafts, history and recovery where relevant. Flag any step that forces Dan to repeat himself.
 - Follow the key-files map in `.github/copilot-instructions.md` to the relevant sections of `PRODUCT.md`, `DESIGN.md`, and feature documentation. Search large documents by heading or topic. Read architecture context only when the change affects data flow, state ownership, or integration boundaries.
 - Inspect existing routes, components, styles, dependencies, and assets before replacing them. Follow the selected stack and conventions; add packages only for a concrete need.
 - Identify the user, their main task, and the successful outcome. Clarify only unresolved choices that materially change the design; make routine, reversible choices and continue.

@@ -2,6 +2,8 @@
 
 ## Purpose and users
 
+The [Product Constitution](docs/product-constitution.md) defines the principles that connect these requirements across platforms and interactions.
+
 Jarvis is Dan's personal assistant and a way to run the Jarvis project. It is single-user, works in Danish and English, and uses the same conversation and tools across Chat and Voice. iPhone, Watch, CarPlay, web and Windows are clients, not separate assistants. Documentation and default UI copy are English.
 
 ## North star

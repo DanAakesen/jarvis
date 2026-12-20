@@ -13,6 +13,7 @@ These files describe the project **as it is now**, not its history (Git and `doc
 | `.github/copilot-instructions.md` | This file: the working rules, the product rules every design follows and the map of every important document. |
 | `AGENTS.md` | Pointer to this working agreement for tools that start at the root. |
 | `p0.md` | Dan's current priorities. Read it first when working on Jarvis; it is not a plan or a history. |
+| [Product Constitution](../docs/product-constitution.md) | Shared experience principles for all platforms and roles. Read after `p0.md`, including when orchestrating, delegating or reviewing. |
 | `PRODUCT.md` | What Jarvis is for, who uses it, the daily core, requirements per area, success criteria, what is out of scope and Dan's standing rules. |
 | `PLAN.md` | Current state and what is in flight, next steps, blockers, open decisions A to F, the active issue backlog and the task tables the plan-status bot reads. Ideas are proposals, not authorization. |
 | `DESIGN.md` | How each surface should compose and behave: Chat, Voice, Notes, Watch, Home and the rest. |
@@ -83,6 +84,12 @@ Start with `README.md` (what the repo is and how to run it) and `docs/README.md`
 
 ## Product rules
 
+Apply the [Product Constitution](../docs/product-constitution.md) across roles. For a meaningful change, identify Dan's intended outcome, the context that must survive, the affected surfaces and the next action that proves continuity. If a local fix would break the wider journey, explain why and recommend a better path before proceeding. Keep this brief for small changes.
+
+Open each implementation or review brief with two sentences of product context. Explain the wider experience Dan wants and why it matters, then how this change supports it and what choice that should guide. Share the same goal across parallel assignments and tailor the second sentence to each contribution.
+
+Carry the journey into every relevant handoff, including delegated prompts and reviews in other checkouts. Include enough context to work independently. Reviewers must check the boundary most likely to fail even when each component passes. Report any missing evidence and who owns the remaining check. Distinguish an offline result from a live result and an installed build from a running one.
+
 Dan's rules for what Jarvis is. They apply to every design, proposal and brief, not only to code.
 
 - **The Orchestrator owns product understanding.** Before recommending a change or assigning implementation, personally read the relevant product requirements, architecture, prior decisions and current implementation. Start with how Dan uses Jarvis today. Check the user-facing entry point and the code that actually determines the outcome, including shared behaviour across clients and PI where relevant. After a handoff, context loss or branch change, refresh the evidence that matters. Dan should never have to request this investigation.
@@ -135,7 +142,7 @@ All iPhone buttons, menus, sheet actions, orbs, page headers and navigation must
 
 Apply these requirements when a session is explicitly invoked as Orchestrator, and to every Developer or Reviewer it delegates to. They apply across sessions and context compactions.
 
-1. Default role is Developer. Only act as Orchestrator when the user explicitly asks the session to orchestrate. Never act as Orchestrator from a feature branch or an isolated task worktree.
+1. Default role is Developer. When Dan explicitly assigns Designer & Reviewer, follow the [Designer & Reviewer skill](../.agents/skills/designer-reviewer/SKILL.md) for design exploration, proactive audits and handoff. Only act as Orchestrator when the user explicitly asks the session to orchestrate. Never act as Orchestrator from a feature branch or an isolated task worktree.
 2. When acting as Orchestrator, read `.agents/skills/orchestrator/SKILL.md` before coordinating work, and re-read it after context compaction.
 3. The Orchestrator plans in area rounds (one round issue and one round branch named `round/<area>-<round issue number>` per area — iPhone and Watch; Windows; backend when items touch the same files), gives each round to one Developer on its own branch with one pull request for the round, scopes non-overlapping tasks, delegates implementation to parallel local Developers in isolated Git worktrees, applies the `CopilotLocal` worker label to each issue it delegates, and coordinates review. Do not implement delegated feature changes directly in the Orchestrator session.
 4. Each Developer delegated by an Orchestrator works locally in its assigned Git worktree on one scoped task, never orchestrates, delegates further or merges, runs the repository's relevant offline checks, updates affected project documents in the same change (except `PLAN.md` and `docs/decisions.md`: the decision text goes in the pull request description under "Decision"), and reports verified results back. In an area round, the Developer works on its own branch with one pull request for the round, adds new feedback to that round rather than opening a new pull request, leaves the round branch to the Orchestrator, and never changes `.github/workflows/ios-testflight.yml` or its scripts on a round branch (such changes go through a normal PR to `main`); standalone work opens one ready PR referencing the issue. The `CopilotLocal` label the Orchestrator applied on delegation is the Developer's own claim, not a sign that another worker has the issue; the Developer changes no labels or assignees. A solo session follows Engineering requirement 2 and `docs/agent-context.md`.
@@ -158,3 +165,4 @@ Apply these requirements when a session is explicitly invoked as Orchestrator, a
 - .agents/skills/product-ui/SKILL.md (load only when its workflow fits the task)
 - .agents/skills/jarvis-design/SKILL.md (load before building, changing or reviewing any screen in apps/windows, apps/ios or the Watch targets; it replaces docs/ui/style-guide.md and the look in the product-ui skill where they differ)
 - .agents/skills/orchestrator/SKILL.md (load only when explicitly acting as orchestrator)
+- .agents/skills/designer-reviewer/SKILL.md (load when explicitly assigned Designer & Reviewer, including without a design brief)
