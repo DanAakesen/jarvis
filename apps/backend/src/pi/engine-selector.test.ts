@@ -425,6 +425,21 @@ describe('PI is the default engine on the chat turn', () => {
       return { entered: entered.promise, finish: () => finish.resolve(), agent };
     };
     const headers = { authorization: 'Bearer a.b.c', 'content-type': 'application/json' };
+    // Activation n waits until release(n); later ones answer at once. reached(n) is when activation n starts.
+    const sequence = (held: number) => {
+      const holds = Array.from({ length: held }, () => Promise.withResolvers<void>());
+      const starts = Array.from({ length: held }, () => Promise.withResolvers<void>());
+      let calls = 0;
+      const agent: ConversationAgent = {
+        stream: async function* () {
+          const index = calls++;
+          starts[index]?.resolve();
+          await holds[index]?.promise;
+          yield 'Answer.';
+        },
+      };
+      return { agent, reached: (index: number) => starts[index]!.promise, release: (index: number) => holds[index]!.resolve() };
+    };
     const post = (app: ReturnType<typeof setup>['app'], payload: Record<string, unknown>, session = '7') => app.inject({
       method: 'POST', url: `/conversation/sessions/${session}/turns`, payload, headers,
     });
@@ -456,6 +471,65 @@ describe('PI is the default engine on the chat turn', () => {
       expect(sent(messages)).toEqual(['First request', 'Independent request']);
       // The refusal left nothing running: the next draft is its own turn.
       expect((await post(app, { text: 'Next request', draftRevision: saveDraft('Next request') })).statusCode).toBe(200);
+    });
+
+    it.each(['phone first', 'Windows first'])('keeps one copy when an explicit Windows steer races an unseen phone submission (%s)', async order => {
+      const running = gate();
+      const writing = Promise.withResolvers<void>();
+      const { app, turn, messages, saveDraft, draft } = setup({
+        piAgent: running.agent, drafts: true,
+        beforeSave: async text => { if (text === 'Shared draft') await writing.promise; },
+      });
+      const first = turn({ text: 'First request' });
+      await running.entered;
+      const revision = saveDraft('Shared draft');
+      const phone = () => post(app, { text: 'Shared draft', draftRevision: revision });
+      const windows = () => steer(app, { text: 'Shared draft', draftRevision: revision });
+      const calls: Record<string, () => ReturnType<typeof phone>> = { phone, windows };
+      const launchOrder = order === 'phone first' ? ['phone', 'windows'] : ['windows', 'phone'];
+      const started = Object.fromEntries(launchOrder.map(name => [name, calls[name]!()]));
+      const phoneResponse = started.phone!, windowsResponse = started.windows!;
+      // The phone is refused as busy while the steer is still being stored, and that refusal claims nothing.
+      const busy = await phoneResponse;
+      expect([busy.statusCode, busy.json().code]).toEqual([409, 'chat_turn_active']);
+      expect(draft()).toMatchObject({ text: 'Shared draft', revision: 1, sentRevision: null });
+      writing.resolve();
+      expect((await windowsResponse).statusCode).toBe(202);
+      running.finish();
+      await first;
+      const retry = await phone();
+      expect([retry.statusCode, retry.json()]).toEqual([409, expect.objectContaining({ code: 'draft_already_sent', messageId: '2', sessionId: '7' })]);
+      expect(sent(messages)).toEqual(['First request', 'Shared draft']);
+    });
+
+    it('refuses an explicit Windows steer that still shows an older turn or an unseen phone submission, and a stale Send after it', async () => {
+      const turns = sequence(2);
+      const { app, turn, messages, saveDraft, draft } = setup({ piAgent: turns.agent, drafts: true });
+      const first = turn({ text: 'First request' });
+      await turns.reached(0);
+      const revision = saveDraft('Shared draft');
+      turns.release(0);
+      await first;
+      // The phone has not told Windows: it submits the draft as its own turn while Windows still shows the first reply.
+      const phone = post(app, { text: 'Shared draft', draftRevision: revision });
+      await turns.reached(1);
+      const olderTurn = await steer(app, { text: 'Shared draft', draftRevision: revision }, '1');
+      // Ids: 1 is the first request, 2 its answer, 3 the phone's submission, which is the turn now running.
+      expect([olderTurn.statusCode, olderTurn.json().code, olderTurn.json().turnId]).toEqual([409, 'turn_mismatch', '3']);
+      // After a refresh Windows names the phone's turn, but its draft revision is the one that turn already took.
+      const named = await steer(app, { text: 'Shared draft', draftRevision: revision }, '3');
+      expect([named.statusCode, named.json()]).toEqual([409, {
+        error: 'This draft was already sent. Nothing new was sent.', code: 'draft_already_sent',
+        draftRevision: 1, sentRevision: 1, messageId: '3', sessionId: '7', turnId: '3',
+      }]);
+      turns.release(1);
+      expect((await phone).statusCode).toBe(200);
+      const staleSend = await post(app, { text: 'Shared draft', draftRevision: revision });
+      expect([staleSend.statusCode, staleSend.json()]).toEqual([409, expect.objectContaining({
+        code: 'draft_already_sent', messageId: '3', sessionId: '7', turnId: '3',
+      })]);
+      expect(sent(messages)).toEqual(['First request', 'Shared draft']);
+      expect(draft()).toEqual({ text: '', revision: 2, sentRevision: 1, sentMessageId: '3' });
     });
 
     it('refuses a stale Send from a device that missed the other device finishing the same draft', async () => {
