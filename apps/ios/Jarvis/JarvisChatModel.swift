@@ -1927,8 +1927,6 @@ final class JarvisChatModel: ObservableObject {
                             draftRevision: draftRevision,
                             priorServerMessageIDs: []
                         ),
-                        submission: submission,
-                        acceptedRevision: revision,
                         intent: intent
                     )
                     return
@@ -2031,44 +2029,35 @@ final class JarvisChatModel: ObservableObject {
     }
 
     /// A Steer whose answer never arrived may still have been stored: the server stores the message first. Only the
-    /// stored history can say. A message that is exactly this text, newer than the reply it steered, and not there
-    /// before the post means it got through, so nothing is sent again. History that reaches back past the reply and
-    /// holds none means nothing was stored. Anything else is unconfirmed. In every case the text goes back to the owner
-    /// whole and apart from any newer draft, and is never sent again by itself.
+    /// stored history can say, and it carries no identity of the Steer that was posted. A message with exactly this text,
+    /// newer than the reply it steered and not there before the post is therefore never taken as proof that this Steer
+    /// got through: the same words may come from another device or a deliberate repeat, and treating them as ours
+    /// would discard Dan's text. History that reaches back past the reply and holds none means nothing was stored.
+    /// In every case the text goes back to the owner whole and apart from any newer draft, with a notice that says what
+    /// is known, and is never sent again by itself: only the owner's explicit Send or Retry does that.
     private func settleUnconfirmedSteer(
         _ posted: PostedSteer,
         error: any Error,
         request: PendingDispatchedSubmission,
-        submission: JarvisSharedChatDraft.Submission?,
-        acceptedRevision: Int?,
         intent: ChatSteeringContinuationPolicy.FollowUpIntent
     ) async {
         let page = await historyPageForDraftRefusal()
         guard isSessionValid, !Task.isCancelled else { return }
-        switch ChatSteerEvidencePolicy.outcome(
+        let outcome = ChatSteerEvidencePolicy.outcome(
             history: page,
             sessionID: posted.sessionID,
             text: posted.text,
             runningTurnMessageID: posted.turnMessageID,
             priorMessageIDs: posted.priorMessageIDs
-        ) {
-        case .stored(let messageID):
-            sharedDraft?.finish(submission, acceptedRevision: acceptedRevision)
-            turnMessageIDs.insert(messageID)
-            actionError = nil
-            turnNotice = chatCopy(.steerAlreadySent)
-        case .notStored:
-            let placement = restoreUnsentFollowUp(
-                text: request.text, attachments: request.attachments, visualFrame: request.visualFrame,
-                draftRevision: request.draftRevision, sessionID: request.sessionID, intent: intent
-            )
+        )
+        let placement = restoreUnsentFollowUp(
+            text: request.text, attachments: request.attachments, visualFrame: request.visualFrame,
+            draftRevision: request.draftRevision, sessionID: request.sessionID, intent: intent
+        )
+        if let key = outcome.copyKey(placement: placement) {
+            actionError = chatCopy(key)
+        } else {
             actionError = failureNotice(error, placement: placement)
-        case .unconfirmed:
-            let placement = restoreUnsentFollowUp(
-                text: request.text, attachments: request.attachments, visualFrame: request.visualFrame,
-                draftRevision: request.draftRevision, sessionID: request.sessionID, intent: intent
-            )
-            actionError = chatCopy(placement == .backInComposer ? .steerUnconfirmed : .steerUnconfirmedApart)
         }
     }
 

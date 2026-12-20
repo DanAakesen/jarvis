@@ -312,9 +312,21 @@ final class ChatDraftAlreadySentTests: XCTestCase {
                 XCTAssertEqual(text.range(of: "back in the", options: .caseInsensitive) != nil, placement == .backInComposer, text)
             }
         }
-        let others: [JarvisChatLocalizationKey] = [
-            .followUpUnavailableApart, .steerAlreadySent, .steerUnconfirmed, .steerUnconfirmedApart,
+        // The lost-Steer notices follow the same rule: where the text went, and never that it was sent.
+        let lostSteer: [(JarvisChatLocalizationKey, ChatFailedRequestPlacement)] = [
+            (.steerSameWords, .backInComposer), (.steerSameWordsApart, .keptApart),
+            (.steerUnconfirmed, .backInComposer), (.steerUnconfirmedApart, .keptApart),
         ]
+        for (key, placement) in lostSteer {
+            let text = JarvisChatLocalization.string(key, language: .en)
+            XCTAssertNotEqual(text, key.rawValue)
+            XCTAssertNil(text.range(of: plain, options: [.regularExpression, .caseInsensitive]), text)
+            XCTAssertEqual(text.range(of: "apart", options: .caseInsensitive) != nil, placement == .keptApart, text)
+            XCTAssertEqual(text.range(of: "unchanged", options: .caseInsensitive) != nil, placement == .keptApart, text)
+            XCTAssertEqual(text.range(of: "back in the", options: .caseInsensitive) != nil, placement == .backInComposer, text)
+            XCTAssertNil(text.range(of: "already sent", options: .caseInsensitive), text)
+        }
+        let others: [JarvisChatLocalizationKey] = [.followUpUnavailableApart]
         for key in others {
             let text = JarvisChatLocalization.string(key, language: .en)
             XCTAssertNotEqual(text, key.rawValue)

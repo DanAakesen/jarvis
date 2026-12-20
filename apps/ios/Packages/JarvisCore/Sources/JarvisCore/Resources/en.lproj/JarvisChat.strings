@@ -70,7 +70,8 @@
 "chat.composer.sendingDictation" = "Sending after transcription";
 "chat.followUpUnavailable" = "The follow-up could not be sent. Your message is back in the field.";
 "chat.followUpUnavailableApart" = "The follow-up could not be sent. Your draft was not changed.";
-"chat.steerAlreadySent" = "Your follow-up was already sent. Nothing was sent twice.";
+"chat.steerSameWords" = "Chat already has a message with the same words. It may be yours or one from another device, so yours was not sent again. Your text is back in the box. Send it only if you mean to repeat it.";
+"chat.steerSameWordsApart" = "Chat already has a message with the same words. It may be yours or one from another device, so yours was not sent again. It waits apart from your draft, which is unchanged. Retry it only if you mean to repeat it.";
 "chat.steerUnconfirmed" = "Chat could not confirm that your follow-up was sent. Your text is back in the box. Check Chat before sending it again.";
 "chat.steerUnconfirmedApart" = "Chat could not confirm that your follow-up was sent. It waits apart from your draft, which is unchanged. Check Chat before sending it again.";
 "chat.foreignTurnRunning" = "Another device is answering. Your message is kept. Send it when the reply ends, or steer this reply.";
