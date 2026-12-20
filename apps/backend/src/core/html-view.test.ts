@@ -30,11 +30,13 @@ const store = {
 /** Dan's signed-in tab. `applies` says which commands the page can apply; it refuses an update for a window that is not open. */
 let applies: (operation: string) => boolean = () => true;
 const sent: { operation: string; viewId?: string }[] = [];
+const liveViews: unknown[] = [];
 const broker = new WorkspaceCommandBroker();
 const tab = broker.connect(owner, (...[event, data]) => {
   if (event === 'workspace-command') {
     const { command } = data;
     sent.push({ operation: command.operation, ...('viewId' in command ? { viewId: command.viewId } : {}) });
+    if ('view' in command) liveViews.push(command.view);
     const applied = applies(command.operation);
     queueMicrotask(() => {
       broker.acknowledge(owner, tab.sessionId, command.commandId, applied, applied ? undefined : 'No window with that viewId is open.');
@@ -59,6 +61,7 @@ beforeEach(() => {
   version = 1;
   applies = () => true;
   sent.length = 0;
+  liveViews.length = 0;
   saveVoiceWindow.mockClear();
 });
 
@@ -182,6 +185,17 @@ describe('a model-composed app in a voice conversation', () => {
     expect(saveVoiceWindow.mock.calls.map((call) => (call[3] as { artifactVersion?: number }).artifactVersion)).toEqual([1, 2]);
   });
 
+  it('sends the live window the artifact id only and keeps the saved version on the archive, so a client re-reads by id', async () => {
+    showOn('phone');
+    await voiceWindowTurn.run({ app, turnId: '101', carPlay: false }, async () => {
+      await callTool('create_html_view', { title: 'Layouts', html: toggle, sources: [] });
+      await callTool('update_html_view', { artifactId, html: toggle.replace('Swap', 'Swap again') });
+    });
+    expect(liveViews).toMatchObject([{ renderer: 'html-app', data: { artifactId } }, { renderer: 'html-app', data: { artifactId } }]);
+    expect(liveViews.map((view) => (view as { data: unknown }).data)).toEqual([{ artifactId }, { artifactId }]);
+    expect(saveVoiceWindow.mock.calls.map((call) => (call[3] as { artifactVersion?: number }).artifactVersion)).toEqual([1, 2]);
+  });
+
   it('pins every rapid revision to the version it saved, even when its archive lands after a newer one', async () => {
     showOn('phone');
     saveVoiceWindow.mockImplementation(async (_owner, _turn, _source, block) => {
@@ -218,6 +232,20 @@ describe('a model-composed app in a voice conversation', () => {
       expect(created.outcome).toBe('ok');
       expect(created.visual).toBeUndefined();
     });
+  });
+});
+
+describe('guidance for images in a model-composed app', () => {
+  const tools = createHtmlViewModule(store as never).tools.filter((tool) => ['create_html_view', 'update_html_view'].includes(tool.name));
+
+  it('tells the model both clients draw data: images only and keeps source citations separate, in create and update alike', () => {
+    expect(tools).toHaveLength(2);
+    for (const tool of tools) {
+      expect(tool.description).toMatch(/data: URIs or inline SVG/u);
+      expect(tool.description).toMatch(/never point to an image by URL/u);
+      expect(tool.description).toMatch(/HTTPS pages you used only in the sources list/u);
+      expect(tool.description).not.toMatch(/img-src data: https:/u);
+    }
   });
 });
 
