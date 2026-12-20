@@ -487,7 +487,7 @@ describe.skipIf(!windowsFeed)(
       const session = randomUUID();
       const tab = { tabId: `web-${randomUUID()}`, grant: randomUUID() };
       const shares = new Map([[tab.tabId, tab.grant]]);
-      const hooks = { reads: 0, afterRead: undefined as undefined | (() => void) };
+      const hooks = { reads: 0, afterRead: undefined as undefined | (() => void), holdRead: undefined as undefined | Promise<void>, holdInspect: undefined as undefined | Promise<void> };
       const texts = new Map<string, string>();
       const encoder = new TextEncoder();
       let events!: ReadableStreamDefaultController<Uint8Array>;
@@ -507,6 +507,7 @@ describe.skipIf(!windowsFeed)(
         },
         () => undefined,
         async (frame, _abort, _end, place) => {
+          if (frame.kind === 'inspect') { await hooks.holdInspect; return {}; }
           if (frame.input.mode === 'continuous') { started = frame.id; return h.running; }
           texts.set(frame.id, next);
           place({ tabId: tab.tabId, motionId: started, stopId: frame.id, grant: tab.grant, url, load, passage: { anchor: { id: 'p7' }, digest: digestOf(next) } });
@@ -516,6 +517,7 @@ describe.skipIf(!windowsFeed)(
         undefined,
         async (_tabId, record) => {
           hooks.reads += 1;
+          await hooks.holdRead;
           hooks.afterRead?.();
           return texts.get(record.stopId as string);
         },
@@ -545,7 +547,14 @@ describe.skipIf(!windowsFeed)(
         await act('continuous', tab.grant);
         return act('stop', tab.grant);
       };
-      return { ...h, session, tab, hooks, shares, share, stopOn, passageFrames: () => frames.filter((frame) => frame.kind === 'passage') };
+      /** Holds a read of the app (or a command on the tab) until `release()`, so a second ask can arrive while it is under way. */
+      const hold = (what: 'holdRead' | 'holdInspect') => {
+        let release!: () => void;
+        hooks[what] = new Promise<void>((resolve) => { release = resolve; });
+        return release;
+      };
+      const inspect = () => h.channel.request(owner, session, { kind: 'inspect', tabId: tab.tabId } as WindowsBrowserRequest, new AbortController().signal, tab.grant);
+      return { ...h, session, tab, hooks, shares, share, stopOn, hold, inspect, turns, passageFrames: () => frames.filter((frame) => frame.kind === 'passage') };
     }
 
     it('adds exactly the passage the app read for the newest stop, once, and keeps the recipient and the edits in the draft', async () => {
@@ -582,6 +591,48 @@ describe.skipIf(!windowsFeed)(
       expect(w.hooks.reads).toBe(1);
       expect(w.passageFrames()).toHaveLength(1);
       expect(w.draft).toEqual({ text: 'To: Anna\n\nSee you at 6', revision: 3 });
+    });
+
+    it('lets a second ask join the app\'s read already under way: one read, one write, and nobody is asked to share again', async () => {
+      const w = await withWindowsApp({ text: 'To: Anna', revision: 2 });
+      await w.stopOn(passageText);
+      const release = w.hold('holdRead');
+      const asks = [w.call(), w.call()];
+      await w.turns();
+      expect(w.hooks.reads).toBe(1);
+      release();
+      const answers = await Promise.all(asks);
+      for (const answer of answers) {
+        expect(answer.body.result).toMatchObject({ delivered: true });
+        expect(answer.body.result).not.toHaveProperty('offerReshare');
+        expect(answer.body.result).not.toHaveProperty('inProgress');
+      }
+      expect(answers.filter((answer) => answer.body.result?.added === true)).toHaveLength(1);
+      expect(w.hooks.reads).toBe(1);
+      expect(w.passageFrames()).toHaveLength(1);
+      expect(w.draft).toEqual({ text: `To: Anna\n\n${passageText}`, revision: 3 });
+      expect(w.sent).toEqual([]);
+    });
+
+    it('answers a busy tab as in progress, not as an ended share: nothing is read or written, and the same ask works once the app is free', async () => {
+      const w = await withWindowsApp({ text: 'To: Anna', revision: 2 });
+      await w.stopOn(passageText);
+      const release = w.hold('holdInspect');
+      const open = w.inspect();
+      await w.turns();
+      const busy = await w.call();
+      expect(busy.body.result).toMatchObject({ delivered: false, inProgress: true });
+      expect(busy.body.result).not.toHaveProperty('offerReshare');
+      expect(busy.body.result).not.toHaveProperty('unavailable');
+      expect(w.hooks.reads).toBe(0);
+      expect(w.passageFrames()).toEqual([]);
+      expect(w.draft).toEqual({ text: 'To: Anna', revision: 2 });
+
+      release();
+      await open;
+      expect((await w.call()).body.result).toMatchObject({ delivered: true, added: true });
+      expect(w.hooks.reads).toBe(1);
+      expect(w.draft).toEqual({ text: `To: Anna\n\n${passageText}`, revision: 3 });
     });
   },
 );
