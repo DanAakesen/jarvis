@@ -127,6 +127,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private(set) var typedInput = VoiceTypedInput()
     private(set) var typedOffered = false
     private var typedReceiptTask: Task<Void, Never>?
+    /// Names the latest Send, so a timer or a failure from an earlier one cannot cancel or settle a newer one.
+    private var typedSendSerial = 0
+    /// The words and the uncertainty a call that ended or failed leaves for Chat. Held in memory only, taken once,
+    /// and dropped when the signed-in account's session is replaced.
+    private(set) var typedHandoff: VoiceTypedHandoff?
     /// How long a sent message waits for the relay's receipt before the outcome is called unknown.
     private static let typedReceiptWait: Duration = .seconds(12)
 
@@ -652,7 +657,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         return true
     }
 
-    func end(returnToChat: Bool = true) async {
+    /// `discardsTypedHandoff` is for replacing the session (sign-out, account change): the typed words and notice of
+    /// the old account must not reach the next one.
+    func end(returnToChat: Bool = true, discardsTypedHandoff: Bool = false) async {
         guard !isEnding else { return }
         isEnding = true
         defer { isEnding = false }
@@ -673,7 +680,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         isStarting = false
         let endingClient = sessionClient
         isMinimized = false
-        resetTypedInput()
+        resetTypedInput(keepsHandoff: !discardsTypedHandoff)
         stoppedWhileMinimized = false
         sessionStartedAt = nil
         screenShareBridge.requestStop()
@@ -977,17 +984,20 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
               let submission = typedInput.submit(draft: typedDraft.text) else { return }
         let generation = sessionGeneration
         let id = submission.clientMessageID
+        typedSendSerial += 1
+        let serial = typedSendSerial
         typedReceiptTask?.cancel()
         typedReceiptTask = Task { [weak self] in
             try? await Task.sleep(for: Self.typedReceiptWait)
-            guard !Task.isCancelled, let self, self.sessionGeneration == generation else { return }
+            guard !Task.isCancelled, let self, self.sessionGeneration == generation,
+                  self.typedSendSerial == serial else { return }
             self.typedInput.outcomeUnknown(id)
         }
         Task { [weak self] in
             do {
                 try await client.sendInputText(clientMessageID: id, text: submission.text)
             } catch {
-                guard let self, self.sessionGeneration == generation else { return }
+                guard let self, self.sessionGeneration == generation, self.typedSendSerial == serial else { return }
                 self.typedReceiptTask?.cancel()
                 if let failure = error as? VoiceProtocolError, failure == .invalidState {
                     self.typedInput.sendRefused(id)
@@ -1007,12 +1017,14 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         if typedDraft.text.trimmingCharacters(in: .whitespacesAndNewlines) == text {
             _ = typedDraft.consume()
         }
-        // Earlier speech falls silent only when interruption is on. A reply that already started after the
-        // send keeps playing, so the owner hears the answer to what they typed.
+        // Earlier speech falls silent only when interruption is on, and only the replies that existed when Send
+        // was pressed. The receipt can come after the new reply started or finished, so playback removes exactly
+        // those responses and never the answer to what the owner typed.
         guard typedInput.interruptsResponse else { return }
-        if let activeResponseID, !typedInput.isSilenced(responseID: activeResponseID) { return }
-        activeResponseID = nil
-        audio.stopPlayback()
+        if let activeResponseID, typedInput.isSilenced(responseID: activeResponseID) {
+            self.activeResponseID = nil
+        }
+        audio.retirePlayback(responseIDs: typedInput.silencedResponses)
     }
 
     private func typedConnectionLost() {
@@ -1020,12 +1032,29 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         typedInput.connectionLost()
     }
 
-    private func resetTypedInput() {
+    /// True while typing was offered on this call but the connection is gone, so Send is off and the screen says why.
+    var typedReconnecting: Bool {
+        offersTyping && !typedInput.isAvailable
+    }
+
+    /// Ends the call's typed input. The draft and any uncertainty move to `typedHandoff` for Chat when the call
+    /// ends or fails; `keepsHandoff` is false when the session is being replaced (sign-out, account change).
+    private func resetTypedInput(keepsHandoff: Bool = true) {
         typedReceiptTask?.cancel()
         typedReceiptTask = nil
+        typedSendSerial += 1
+        typedHandoff = keepsHandoff
+            ? VoiceTypedHandoff(draft: typedDraft.text, notice: typedInput.uncertaintyNotice) ?? typedHandoff
+            : nil
         typedInput.reset()
         typedDraft = ComposerDraft()
         typedOffered = false
+    }
+
+    /// Chat adopts the handoff once; nothing is left behind to appear in another account or a later call.
+    func takeTypedHandoff() -> VoiceTypedHandoff? {
+        defer { typedHandoff = nil }
+        return typedHandoff
     }
 
     private func receive(_ message: VoiceServerMessage) {

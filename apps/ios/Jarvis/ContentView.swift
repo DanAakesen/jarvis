@@ -358,7 +358,7 @@ struct ContentView: View {
                         workspaceRuntime.resetSession()
                         proactiveSettingsModel.resetSession()
                         ownerControls.resetSession()
-                        await voiceModel.end(returnToChat: false)
+                        await voiceModel.end(returnToChat: false, discardsTypedHandoff: true)
                         guard !Task.isCancelled else { return }
                         appliedSessionEpoch = sessionEpoch
                         if navigation.currentDestination == .voice {

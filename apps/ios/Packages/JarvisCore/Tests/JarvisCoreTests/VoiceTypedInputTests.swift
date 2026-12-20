@@ -180,6 +180,26 @@ final class VoiceTypedInputTests: XCTestCase {
         XCTAssertFalse(input.isSilenced(responseID: "new"))
     }
 
+    /// What the screen does on a receipt: take exactly the silenced responses out of playback, wherever the new
+    /// reply is by then (not started, started, or received in full).
+    func testTheReceiptRemovesOnlyTheEarlierRepliesWhateverStateTheNewReplyIsIn() throws {
+        for newReplyFinished in [false, true] {
+            var input = typing()
+            var ledger = VoicePlaybackLedger()
+            input.receive(created("old"))
+            ledger.bufferScheduled(responseID: "old")
+            let submission = try XCTUnwrap(input.submit(draft: "Stop"))
+            input.receive(created("answer"))
+            let answer = ledger.bufferScheduled(responseID: "answer")
+            if newReplyFinished { _ = ledger.responseFinished(responseID: "answer") }
+
+            input.receive(receipt(submission.clientMessageID, .accepted(messageID: "m1")))
+            let retirement = ledger.retire(responseIDs: input.silencedResponses)
+            XCTAssertEqual(retirement.keptSequences, [answer])
+            XCTAssertEqual(retirement.receipts.map(\.responseID), ["old"])
+        }
+    }
+
     func testARejectionSilencesNothing() throws {
         var input = typing()
         input.receive(created("old"))
@@ -259,10 +279,115 @@ final class VoiceTypedInputTests: XCTestCase {
         XCTAssertNil(input.submit(draft: "Hello"), "Nothing goes out until the new connection announces typing")
 
         input.receive(ready)
-        let second = try XCTUnwrap(input.submit(draft: "Hello"))
+        XCTAssertNil(input.submit(draft: "Hello"), "The first press after a drop only warns; the relay may already have it")
+        XCTAssertEqual(input.notice, .mayBeSent)
+        let second = try XCTUnwrap(input.submit(draft: "Hello"), "The second, deliberate press sends it")
         XCTAssertNotEqual(second.clientMessageID, first.clientMessageID, "An id is never resent on another connection")
         // Audio of the old connection is not carried over.
         XCTAssertFalse(input.isSilenced(responseID: "old"))
+    }
+
+    func testADifferentTextAfterADropSendsAtOnceAndEditingBackStillWarns() throws {
+        var input = typing()
+        _ = try XCTUnwrap(input.submit(draft: "Hello"))
+        input.connectionLost()
+        input.receive(ready)
+        XCTAssertNil(input.submit(draft: "Hello"))
+        let other = try XCTUnwrap(input.submit(draft: "Something else"))
+        input.receive(receipt(other.clientMessageID, .rejected(.busy)))
+        XCTAssertNil(input.submit(draft: "Hello"), "Returning to the dropped text warns again")
+        XCTAssertEqual(input.notice, .mayBeSent)
+    }
+
+    func testDismissingTheWarningDoesNotLetTheNextPressThrough() throws {
+        var input = typing()
+        _ = try XCTUnwrap(input.submit(draft: "Hello"))
+        input.connectionLost()
+        input.receive(ready)
+        XCTAssertNil(input.submit(draft: "Hello"))
+        input.dismissNotice()
+        XCTAssertNil(input.submit(draft: "Hello"))
+        XCTAssertNotNil(input.submit(draft: "Hello"))
+    }
+
+    func testARetryOfAnUnconfirmedMessageKeepsTheRepliesFromTheFirstPress() throws {
+        var input = typing()
+        input.receive(created("old"))
+        let first = try XCTUnwrap(input.submit(draft: "Stop"))
+        input.outcomeUnknown(first.clientMessageID)
+        // A reply that started after the first press, then the retry of the same text under the same id.
+        input.receive(created("answer"))
+        let retry = try XCTUnwrap(input.submit(draft: "Stop"))
+        XCTAssertEqual(retry.clientMessageID, first.clientMessageID)
+        input.receive(receipt(retry.clientMessageID, .accepted(messageID: "m1")))
+        XCTAssertTrue(input.isSilenced(responseID: "old"))
+        XCTAssertFalse(input.isSilenced(responseID: "answer"), "The retry must not silence the answer to the message")
+    }
+
+    func testStoredResponseIDsAreBounded() throws {
+        var input = typing()
+        for index in 0..<500 { input.receive(created("r\(index)")) }
+        let submission = try XCTUnwrap(input.submit(draft: "Stop"))
+        input.receive(receipt(submission.clientMessageID, .accepted(messageID: "m1")))
+        XCTAssertLessThanOrEqual(input.silencedResponses.count, 64)
+        XCTAssertTrue(input.isSilenced(responseID: "r499"), "The newest replies are the ones still playing")
+        XCTAssertFalse(input.isSilenced(responseID: "r0"))
+        for round in 0..<40 {
+            for index in 0..<10 { input.receive(created("x\(round)-\(index)")) }
+            let next = try XCTUnwrap(input.submit(draft: "Again \(round)"))
+            input.receive(receipt(next.clientMessageID, .accepted(messageID: "m\(round)")))
+        }
+        XCTAssertLessThanOrEqual(input.silencedResponses.count, 64)
+    }
+
+    func testUnconfirmedMessagesAndDroppedTextsAreBounded() throws {
+        var input = typing()
+        for index in 0..<40 {
+            let submission = try XCTUnwrap(input.submit(draft: "Message \(index)"))
+            input.outcomeUnknown(submission.clientMessageID)
+        }
+        input.connectionLost()
+        input.receive(ready)
+        // The oldest were forgotten and send at once; the newest still warn.
+        XCTAssertNotNil(input.submit(draft: "Message 0"))
+        input.connectionLost()
+        input.receive(ready)
+        XCTAssertNil(input.submit(draft: "Message 39"))
+        XCTAssertNotNil(input.submit(draft: "Message 24"), "Message 24 was forgotten with the oldest")
+    }
+
+    func testTheNoticeAtTheEndOfACallNamesOnlyWhatIsUncertain() throws {
+        var input = typing()
+        XCTAssertNil(input.uncertaintyNotice)
+        let sent = try XCTUnwrap(input.submit(draft: "Hello"))
+        XCTAssertEqual(input.uncertaintyNotice, .unconfirmed, "A message still waiting for its receipt is uncertain")
+        input.receive(receipt(sent.clientMessageID, .accepted(messageID: "m1")))
+        XCTAssertNil(input.uncertaintyNotice)
+    }
+
+    // MARK: Handoff to Chat
+
+    func testTheHandoffCarriesTheWordsAndOnlyAnUncertaintyNotice() {
+        XCTAssertNil(VoiceTypedHandoff(draft: "  ", notice: .tooLong))
+        XCTAssertEqual(VoiceTypedHandoff(draft: " Hello ", notice: .rejected(.busy))?.notice, nil)
+        XCTAssertEqual(VoiceTypedHandoff(draft: "Hello", notice: .unconfirmed)?.notice, .unconfirmed)
+        XCTAssertEqual(VoiceTypedHandoff(draft: "", notice: .mayBeSent)?.text, "")
+    }
+
+    func testChatKeepsItsOwnDraftAndTheHandoffJoinsAfterIt() throws {
+        let handoff = try XCTUnwrap(VoiceTypedHandoff(draft: "From voice", notice: nil))
+        XCTAssertEqual(handoff.merged(into: ComposerDraft()).text, "From voice")
+
+        var existing = ComposerDraft()
+        existing.replace(with: "Already writing")
+        XCTAssertEqual(handoff.merged(into: existing).text, "Already writing\nFrom voice")
+
+        existing.replace(with: "From voice")
+        XCTAssertEqual(handoff.merged(into: existing).text, "From voice", "The same words are not added twice")
+
+        let noticeOnly = try XCTUnwrap(VoiceTypedHandoff(draft: "", notice: .unconfirmed))
+        existing.replace(with: "Mine")
+        XCTAssertEqual(noticeOnly.merged(into: existing).text, "Mine")
     }
 
     func testANewCallStartsClean() throws {

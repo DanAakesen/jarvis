@@ -111,4 +111,69 @@ final class VoicePlaybackLedgerTests: XCTestCase {
         }
         XCTAssertEqual(machine.state, .listening)
     }
+
+    // MARK: Retiring one response (#2498)
+
+    func testRetiringAnOldResponseLeavesTheNewAnswerPlayingEvenWhenItAlreadyFinished() {
+        var ledger = VoicePlaybackLedger()
+        let oldFirst = ledger.bufferScheduled(responseID: "old")
+        let oldLast = ledger.bufferScheduled(responseID: "old")
+        // The typed message's receipt arrives after the answer was received in full.
+        let answer = ledger.bufferScheduled(responseID: "answer")
+        XCTAssertNil(ledger.responseFinished(responseID: "answer"))
+        XCTAssertNil(ledger.responseFinished(responseID: "old"))
+
+        let retirement = ledger.retire(responseIDs: ["old"])
+        XCTAssertTrue(retirement.removedAudio)
+        XCTAssertEqual(retirement.keptSequences, [answer])
+        XCTAssertEqual(retirement.receipts, [.init(responseID: "old", audible: true)])
+        XCTAssertTrue(ledger.isPlayingSpeech, "The answer is next at the speaker though the sequence has a gap")
+
+        // The old buffers' late callbacks do not report the answer as played.
+        XCTAssertEqual(ledger.bufferPlayed(oldFirst), [])
+        XCTAssertEqual(ledger.bufferPlayed(oldLast), [])
+        XCTAssertEqual(ledger.bufferPlayed(answer), [.init(responseID: "answer", audible: true)])
+        XCTAssertFalse(ledger.isPlayingSpeech)
+    }
+
+    func testRetiringKeepsTheKeptResponsesOrderAndReportsEachRetiredOneOnce() {
+        var ledger = VoicePlaybackLedger()
+        ledger.bufferScheduled(responseID: "old")
+        let kept = ledger.bufferScheduled(responseID: "answer")
+        ledger.bufferScheduled(responseID: "older")
+        let keptLater = ledger.bufferScheduled(responseID: "answer")
+
+        let retirement = ledger.retire(responseIDs: ["old", "older", "never-heard"])
+        XCTAssertEqual(retirement.keptSequences, [kept, keptLater])
+        XCTAssertEqual(retirement.receipts.map(\.responseID), ["old", "older"])
+        XCTAssertEqual(ledger.retire(responseIDs: ["old", "older"]).receipts, [])
+        XCTAssertFalse(ledger.retire(responseIDs: ["old"]).removedAudio)
+
+        // A later finish event for a retired response reports it once more, as silent; the screen ignores it.
+        XCTAssertEqual(ledger.responseFinished(responseID: "old"), .init(responseID: "old", audible: false))
+    }
+
+    func testRetiringTheOnlyQueuedResponseStopsLikeAStoppedPlayer() {
+        var ledger = VoicePlaybackLedger()
+        let first = ledger.bufferScheduled(responseID: "old")
+        let retirement = ledger.retire(responseIDs: ["old"])
+        XCTAssertEqual(retirement.keptSequences, [])
+        XCTAssertFalse(ledger.isPlayingSpeech)
+        XCTAssertEqual(ledger.bufferPlayed(first), [], "A stale callback after the stop changes nothing")
+        let next = ledger.bufferScheduled(responseID: "next")
+        XCTAssertTrue(ledger.isPlayingSpeech)
+        XCTAssertEqual(ledger.bufferPlayed(next), [])
+    }
+
+    func testRetiringAResponseThatAlreadyPlayedOutTouchesNothing() {
+        var ledger = VoicePlaybackLedger()
+        let played = ledger.bufferScheduled(responseID: "old")
+        XCTAssertEqual(ledger.bufferPlayed(played), [])
+        XCTAssertEqual(ledger.responseFinished(responseID: "old"), .init(responseID: "old", audible: true))
+        let answer = ledger.bufferScheduled(responseID: "answer")
+        let retirement = ledger.retire(responseIDs: ["old"])
+        XCTAssertFalse(retirement.removedAudio)
+        XCTAssertEqual(retirement.receipts, [])
+        XCTAssertEqual(retirement.keptSequences, [answer])
+    }
 }

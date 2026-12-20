@@ -19,6 +19,9 @@ public struct VoiceTypedInput: Equatable, Sendable {
         case confirming
         /// The outcome of the last message is unknown. It is in the conversation or it is not.
         case unconfirmed
+        /// The call dropped before this exact message was confirmed and has reconnected. Sending it again needs a
+        /// second, deliberate press, because the relay forgot the first attempt and would save a duplicate.
+        case mayBeSent
         /// The message is saved but Jarvis will not answer it.
         case unanswered
 
@@ -32,6 +35,7 @@ public struct VoiceTypedInput: Equatable, Sendable {
             case .tooLong: .typedTooLong
             case .confirming: .typedConfirming
             case .unconfirmed: .typedUnconfirmed
+            case .mayBeSent: .typedMayBeSent
             case .unanswered: .typedUnanswered
             }
         }
@@ -50,6 +54,26 @@ public struct VoiceTypedInput: Equatable, Sendable {
         let earlierResponseIDs: Set<String>
     }
 
+    /// A bounded, ordered set: the oldest id leaves first, so a long call cannot grow it without end.
+    private struct RecentIDs: Equatable, Sendable {
+        static let limit = 64
+        private(set) var order: [String] = []
+        private var members = Set<String>()
+
+        var all: Set<String> { members }
+        func contains(_ id: String) -> Bool { members.contains(id) }
+
+        mutating func insert(_ id: String) {
+            guard members.insert(id).inserted else { return }
+            order.append(id)
+            if order.count > Self.limit { members.remove(order.removeFirst()) }
+        }
+
+        mutating func formUnion(_ ids: Set<String>) {
+            for id in ids.sorted() { insert(id) }
+        }
+    }
+
     private static let unconfirmedLimit = 16
 
     public private(set) var maxChars: Int?
@@ -59,8 +83,11 @@ public struct VoiceTypedInput: Equatable, Sendable {
     /// Messages sent on this connection whose receipt never came. A late receipt still settles them.
     private var unconfirmed: [Sent] = []
     private var acceptedMessageID: String?
-    private var seenResponseIDs = Set<String>()
-    private var silencedResponseIDs = Set<String>()
+    private var seenResponseIDs = RecentIDs()
+    private var silencedResponseIDs = RecentIDs()
+    /// Texts whose outcome was unknown when the connection dropped, oldest first. The relay forgot their ids.
+    private var droppedTexts: [String] = []
+    private var warnedText: String?
 
     public init() {}
 
@@ -69,8 +96,10 @@ public struct VoiceTypedInput: Equatable, Sendable {
     public var isSending: Bool { pending != nil }
 
     /// Starts one Send. Returns nil, keeping the draft, when nothing may go out; the notice says why.
-    /// The same text as an unconfirmed message on this connection reuses its id, so the relay answers from its own
-    /// record instead of saving it twice. Any other text, and any other connection, gets a new id.
+    /// The same text as an unconfirmed message on this connection reuses its id, and with it the replies that
+    /// existed at the first press, so the relay answers from its own record instead of saving it twice. After a
+    /// drop the relay has no record: the first press of that text only warns, and the second press sends it
+    /// under a new id. Any other text gets a new id.
     public mutating func submit(
         draft: String,
         makeID: () -> String = { UUID().uuidString.lowercased() }
@@ -90,10 +119,23 @@ public struct VoiceTypedInput: Equatable, Sendable {
             notice = .tooLong
             return nil
         }
-        let id = unconfirmed.first { $0.submission.text == text }?.submission.clientMessageID ?? makeID()
+        if droppedTexts.contains(text) {
+            guard warnedText == text else {
+                warnedText = text
+                notice = .mayBeSent
+                return nil
+            }
+            droppedTexts.removeAll { $0 == text }
+        }
+        warnedText = nil
+        let earlier = unconfirmed.first { $0.submission.text == text }
+        let id = earlier?.submission.clientMessageID ?? makeID()
         unconfirmed.removeAll { $0.submission.clientMessageID == id }
         let submission = Submission(clientMessageID: id, text: text)
-        pending = Sent(submission: submission, earlierResponseIDs: seenResponseIDs)
+        pending = Sent(
+            submission: submission,
+            earlierResponseIDs: earlier?.earlierResponseIDs ?? seenResponseIDs.all
+        )
         notice = nil
         return submission
     }
@@ -145,7 +187,7 @@ public struct VoiceTypedInput: Equatable, Sendable {
         switch status {
         case .accepted(let messageID):
             acceptedMessageID = messageID
-            if notice == .unconfirmed || notice == .confirming { notice = nil }
+            if notice == .unconfirmed || notice == .confirming || notice == .mayBeSent { notice = nil }
             if interruptsResponse { silencedResponseIDs.formUnion(sent.earlierResponseIDs) }
             return .accepted(text: sent.submission.text)
         case .rejected(let reason):
@@ -154,26 +196,44 @@ public struct VoiceTypedInput: Equatable, Sendable {
         }
     }
 
+    /// The replies accepted messages interrupted, for taking exactly their audio out of playback.
+    public var silencedResponses: Set<String> { silencedResponseIDs.all }
+
     /// Audio of a reply an accepted message interrupted. Replies that start after the send are never silenced.
     public func isSilenced(responseID: String) -> Bool {
         silencedResponseIDs.contains(responseID)
     }
 
+    /// What the owner must still be told when the call ends: a message sent without a confirmed outcome, or a
+    /// notice already showing that says so.
+    public var uncertaintyNotice: Notice? {
+        if notice == .mayBeSent { return .mayBeSent }
+        if pending != nil || !unconfirmed.isEmpty || notice == .unconfirmed { return .unconfirmed }
+        return nil
+    }
+
     public mutating func dismissNotice() {
+        if notice == .mayBeSent { warnedText = nil }
         notice = nil
     }
 
     /// A dropped socket ends the connection's typed input. A message still waiting for its receipt becomes
     /// unconfirmed; the new connection must announce typing again and the owner must press Send again.
     public mutating func connectionLost() {
-        if pending != nil || !unconfirmed.isEmpty { notice = .unconfirmed }
+        let unknown = ([pending].compactMap { $0 } + unconfirmed).map(\.submission.text)
+        if !unknown.isEmpty {
+            notice = .unconfirmed
+            for text in unknown where !droppedTexts.contains(text) { droppedTexts.append(text) }
+            if droppedTexts.count > Self.unconfirmedLimit { droppedTexts.removeFirst(droppedTexts.count - Self.unconfirmedLimit) }
+        }
+        warnedText = nil
         pending = nil
         unconfirmed.removeAll()
         maxChars = nil
         interruptsResponse = false
         acceptedMessageID = nil
-        seenResponseIDs.removeAll()
-        silencedResponseIDs.removeAll()
+        seenResponseIDs = RecentIDs()
+        silencedResponseIDs = RecentIDs()
         if notice == .confirming || notice == .unanswered { notice = nil }
     }
 

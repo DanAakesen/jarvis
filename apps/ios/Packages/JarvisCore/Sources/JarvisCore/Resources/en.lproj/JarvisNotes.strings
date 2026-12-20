@@ -221,6 +221,8 @@
 "voice.typedInvalid" = "Jarvis could not use that message. Your message is still here.";
 "voice.typedConfirming" = "Jarvis is still confirming your last message.";
 "voice.typedUnconfirmed" = "Jarvis did not confirm your message. Check the conversation before you send it again; it will not be sent twice by itself.";
+"voice.typedMayBeSent" = "Jarvis may already have this message: the call dropped before it confirmed. Check the conversation. To send it again anyway, press Send once more.";
+"voice.typedReconnecting" = "Reconnecting. Send is off until the call is back. Your message is kept.";
 "voice.typedUnanswered" = "Message saved. No reply received.";
 "voice.typedTooLong" = "That message is too long. Shorten it and send it again.";
 "notes.priority" = "Priority";

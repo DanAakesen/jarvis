@@ -538,6 +538,11 @@ struct VoiceScreenView: View {
             .accessibilityIdentifier("voice.typedNotice")
             .accessibilityAddTraits(.updatesFrequently)
         }
+        if model.typedReconnecting {
+            // Send is off while the call reconnects; say so instead of leaving a dead button.
+            JarvisNote(title: voice(.typedReconnecting))
+                .accessibilityIdentifier("voice.typedReconnecting")
+        }
     }
 
     private func controlsLayer(insets: EdgeInsets) -> some View {

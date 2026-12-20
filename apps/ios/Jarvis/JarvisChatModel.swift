@@ -1316,6 +1316,13 @@ final class JarvisChatModel: ObservableObject {
         }
     }
 
+    /// Takes what a Voice call left behind: the typed words join the composer after any draft already there, and
+    /// the notice says to check the conversation. Nothing the owner already wrote is replaced.
+    func adoptVoiceTypedHandoff(_ handoff: VoiceTypedHandoff, notice: String?) {
+        composerDraft.value = handoff.merged(into: composerDraft.value)
+        if let notice { turnNotice = notice }
+    }
+
     func dismissActionError() {
         actionError = nil
         failedTurn = nil

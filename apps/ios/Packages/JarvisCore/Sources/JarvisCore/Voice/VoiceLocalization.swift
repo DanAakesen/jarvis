@@ -21,7 +21,7 @@ public enum JarvisVoiceLocalizationKey: String, CaseIterable, Sendable {
     case photoSending, photoSent, photoQuestion
     case showEarlierCaptions, hideEarlierCaptions
     case typedPlaceholder, typedSend, typedBusy, typedNotReady, typedUnavailable, typedConflict, typedInvalid
-    case typedConfirming, typedUnconfirmed, typedUnanswered, typedTooLong
+    case typedConfirming, typedUnconfirmed, typedMayBeSent, typedUnanswered, typedTooLong, typedReconnecting
 }
 
 public enum JarvisVoiceLocalization {

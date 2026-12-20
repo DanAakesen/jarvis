@@ -204,6 +204,15 @@ struct JarvisChatScreen: View {
         JarvisChatLocalization.string(key, language: appLanguage)
     }
 
+    /// A call that ended or failed leaves the typed words and any "check the conversation" notice here, once.
+    private func adoptVoiceTypedHandoff() {
+        guard isActiveSession, let handoff = voiceModel?.takeTypedHandoff() else { return }
+        model.adoptVoiceTypedHandoff(
+            handoff,
+            notice: handoff.notice.map { JarvisVoiceLocalization.string($0.localizationKey, language: appLanguage) }
+        )
+    }
+
     /// The conversation, the composer and the page chrome are separate types (#2454): one type for all of Chat came
     /// close to the size that overflowed the phone's main-thread stack on other pages.
     private var layout: some View {
@@ -417,9 +426,11 @@ struct JarvisChatScreen: View {
         .jarvisComposerCovered(presentedSheet != nil || expandedChatBlock != nil || showsCameraScreen
             || fileImporterPresented || photosPickerPresented)
         .onAppear {
+            adoptVoiceTypedHandoff()
             guard isActiveSession else { return }
             model.warmPiIfNeeded()
         }
+        .onChange(of: isActiveSession) { _, _ in adoptVoiceTypedHandoff() }
         .onChange(of: liveSource) { _, _ in updateLiveStream() }
         .task(id: isActiveSession) {
             if isActiveSession { await model.sharedDraft?.follow() }
