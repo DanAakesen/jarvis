@@ -531,8 +531,6 @@ function registerVoiceRoute(
     const voiceHistory: VoiceHistoryEntry[] = [];
     let activeOutput: OutputGroup | undefined;
     const playbackSpans: PlaybackSpan[] = [];
-    // The newest response the client was told about: the Windows client honours a cancel only for that one.
-    let latestClientResponseId: string | undefined;
     let activeResponseId: string | undefined;
     let responseCancelSentForId: string | undefined;
     let pendingToolResponseCallId: string | null = null;
@@ -1093,8 +1091,12 @@ function registerVoiceRoute(
         completedOutputResponseIds.add(group.providerResponseId);
       }
       if (activeOutput === group) activeOutput = undefined;
-      // A cancelled reply is the signal that makes both clients flush their player, so nothing is left to cancel.
-      if (terminal === 'cancelled') playbackSpans.length = 0;
+      // Only this reply leaves the ledger: a cancel names one reply, and another reply's queued audio is still owed a cut.
+      if (terminal === 'cancelled') {
+        for (let index = playbackSpans.length - 1; index >= 0; index -= 1) {
+          if (playbackSpans[index]!.responseId === group.id) playbackSpans.splice(index, 1);
+        }
+      }
       if (terminal === 'completed' && group.answers) group.answers.answered = true;
       if (terminal === 'completed' && group.text.trim()) {
         recordVoiceHistory('jarvis', group.id, group.text, group.answers?.id);
@@ -1223,7 +1225,6 @@ function registerVoiceRoute(
         nextEventSequence: 0,
       };
       activeOutput = group;
-      latestClientResponseId = group.id;
       sendClient({
         type: 'jarvis.voice.response.started',
         responseId: group.id,
@@ -1880,9 +1881,9 @@ function registerVoiceRoute(
     };
 
     // The provider can finish a reply while its audio is still playing on the device, so there is no response left to
-    // cancel upstream. Both clients stop playing only for a cancelled reply, and the iPhone retires only the audio of the
-    // reply it names, so every reply that still has audio queued is cancelled, plus the newest one, which is the only one
-    // the Windows client matches. A reply sent after this call is never in the list.
+    // cancel upstream. Both clients stop playing only for a cancelled reply, so every reply that still has audio queued
+    // at this moment is cancelled: Dan spoke over all of it. A reply with nothing playing is never named, not even to
+    // reach a client that matches only its newest reply, and a reply that starts after this call is never in the list.
     const interruptQueuedPlayback = (
       reason: 'speech_started' | 'typed_input', queued: readonly PlaybackSpan[], alreadyCancelledId: string | undefined,
     ): boolean => {
@@ -1890,9 +1891,7 @@ function registerVoiceRoute(
       if (cut.length === 0 || !termination.isActive || controller.signal.aborted) return false;
       const now = clock.now();
       const replies = new Set(cut.map(span => span.responseId));
-      const toCancel = new Set(replies);
-      if (latestClientResponseId && latestClientResponseId !== alreadyCancelledId) toCancel.add(latestClientResponseId);
-      for (const responseId of toCancel) sendClient({ type: 'jarvis.voice.response.cancelled', responseId });
+      for (const responseId of replies) sendClient({ type: 'jarvis.voice.response.cancelled', responseId });
       const queuedMs = cut.reduce((total, span) => total + span.queuedMs, 0);
       const remainingMs = Math.max(0, cut[cut.length - 1]!.until - now);
       log.info({

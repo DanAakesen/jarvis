@@ -5037,8 +5037,9 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       expect(cancelledIds(relay)).toEqual(interruptResponse ? [replyId] : []);
     });
 
-    it('cancels both the playing reply and the newest one, which is the only one the Windows client matches', async () => {
-      const relay = await start('newest');
+    it('cuts the playing reply but never a newer one with nothing playing, even though Windows matches only its newest reply', async () => {
+      const logs: string[] = [];
+      const relay = await start('newest', { logs });
       const replyId = await countedTurn(relay);
       // A later reply with no audio of its own (a short status line) is the newest one on the client.
       const noteId = await (async () => {
@@ -5052,8 +5053,10 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       expect(noteId).not.toBe(replyId);
       await idleFor(500);
       await speechStarted(relay, 'item_stop');
-      expect(new Set(cancelledIds(relay))).toEqual(new Set(interruptResponse ? [replyId, noteId] : []));
-      expect(cancelledIds(relay)).toHaveLength(interruptResponse ? 2 : 0);
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [replyId] : []);
+      if (interruptResponse) expect(records(logs, 'voice.playback_interrupted')[0]).toMatchObject({ queuedMs: 5_000, replies: 1 });
+      await speechStarted(relay, 'item_again');
+      expect(cancelledIds(relay)).not.toContain(noteId);
     });
 
     it('cancels every reply that still has audio queued, not only the newest, and counts them in one aggregate', async () => {
@@ -5089,6 +5092,65 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       expect(cancelledIds(relay)).toEqual(interruptResponse ? [activeId, queuedId] : []);
       expect(relay.upstreamEvents.filter(e => e.type === 'response.cancel')).toHaveLength(interruptResponse ? 1 : 0);
       if (interruptResponse) expect(records(logs, 'voice.playback_interrupted')[0]).toMatchObject({ queuedMs: 5_000, replies: 1 });
+    });
+
+    it('cuts a finished reply and one that already started after it, once each, when Dan speaks over both', async () => {
+      const relay = await start('both');
+      const queuedId = await countedTurn(relay, 5);
+      const startedId = await finishReply(relay, 'resp_b', 3, 'Six, seven, eight.');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_c' } });
+      relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_c', delta: pcm(2) });
+      await until(() => relay.received.filter(e => e.type === 'jarvis.voice.response.started').length === 3, 'third reply started');
+      const activeId = relay.received.filter(e => e.type === 'jarvis.voice.response.started').at(-1)!.responseId;
+      await idleFor(500);
+      await speechStarted(relay, 'item_stop');
+      expect(new Set(cancelledIds(relay))).toEqual(new Set(interruptResponse ? [queuedId, startedId, activeId] : []));
+      expect(cancelledIds(relay)).toHaveLength(interruptResponse ? 3 : 0);
+      await speechStarted(relay, 'item_again');
+      expect(cancelledIds(relay)).toHaveLength(interruptResponse ? 3 : 0);
+    });
+
+    it('does not cancel a reply that already started because an earlier reply ended on its own', async () => {
+      const relay = await start('stale-a');
+      const firstId = await countedTurn(relay, 5);
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_b' } });
+      relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_b', delta: pcm(2) });
+      await until(() => relay.received.some(e => e.type === 'jarvis.voice.response.started' && e.responseId !== firstId), 'second reply started');
+      const secondId = relay.received.filter(e => e.type === 'jarvis.voice.response.started').at(-1)!.responseId;
+
+      // The provider reports the first reply as cancelled after the second one began. Nobody spoke, so nothing is cut.
+      const after = relay.received.length;
+      relay.sendUpstream({ type: 'response.cancelled', response: { id: 'resp_count' } });
+      relay.sendUpstream({ type: 'response.done', response: { id: 'resp_count', status: 'cancelled' } });
+      relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_b', delta: pcm(1) });
+      await until(() => relay.received.slice(after).some(e => e.type === 'jarvis.voice.audio.delta' && e.responseId === secondId), 'second reply audio');
+      expect(relay.received.slice(after).filter(e => e.type === 'jarvis.voice.response.cancelled')).toEqual([]);
+      expect(relay.upstreamEvents.some(e => e.type === 'response.cancel')).toBe(false);
+
+      // Dan speaking afterwards is the real interruption, and it still reaches both replies.
+      await idleFor(500);
+      await speechStarted(relay, 'item_stop');
+      expect(new Set(cancelledIds(relay))).toEqual(new Set(interruptResponse ? [firstId, secondId] : []));
+      expect(cancelledIds(relay)).toHaveLength(interruptResponse ? 2 : 0);
+    });
+
+    it('keeps an earlier reply owed a cut when only the newer one is cancelled by the provider', async () => {
+      const relay = await start('stale-b');
+      const firstId = await countedTurn(relay, 5);
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_b' } });
+      relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_b', delta: pcm(2) });
+      await until(() => relay.received.some(e => e.type === 'jarvis.voice.response.started' && e.responseId !== firstId), 'second reply started');
+      const secondId = relay.received.filter(e => e.type === 'jarvis.voice.response.started').at(-1)!.responseId;
+      relay.sendUpstream({ type: 'response.cancelled', response: { id: 'resp_b' } });
+      await until(() => cancelledIds(relay).includes(secondId), 'second reply cancelled');
+      expect(cancelledIds(relay)).toEqual([secondId]);
+
+      // A cancel names one reply: the first reply's audio is still queued, so Dan's interruption still reaches it.
+      await idleFor(500);
+      await speechStarted(relay, 'item_stop');
+      expect(cancelledIds(relay)).toEqual(interruptResponse ? [secondId, firstId] : [secondId]);
+      await speechStarted(relay, 'item_again');
+      expect(cancelledIds(relay)).toHaveLength(interruptResponse ? 2 : 1);
     });
 
     it('never cancels a newer reply for an earlier cut, even when a delayed receipt for the cut reply arrives', async () => {
