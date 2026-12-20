@@ -99,6 +99,71 @@ final class JarvisRecordedBackendTests: XCTestCase {
     }
 
     @MainActor
+    func testARealGuardedMessageVoteIsSavedWithTheShownRevision() async throws {
+        let replay = try RecordedBackend(session: "messageSaved")
+        let (model, _) = try makeModel(replay)
+        await model.loadOutreach()
+        let record = try XCTUnwrap(model.outreach.value?.first)
+        XCTAssertNotNil(record.revision)
+        let outcome = await model.rateOutreachWithDraft(record, up: true)
+        XCTAssertEqual(outcome, .saved)
+        XCTAssertEqual(model.outreach.value?.first?.rating, "up")
+        let posts = await replay.posts
+        XCTAssertEqual(posts, 1)
+        await replay.assertFinished()
+    }
+
+    @MainActor
+    func testAMessageVotedOnAnotherDeviceBeforeTheTapSendsNothingAndKeepsTheDraft() async throws {
+        let replay = try RecordedBackend(session: "messageMovedBeforeTap")
+        let (model, _) = try makeModel(replay)
+        await model.loadOutreach()
+        let record = try XCTUnwrap(model.outreach.value?.first)
+        model.setOutreachNote("typed on the phone", for: record)
+        let outcome = await model.rateOutreachWithDraft(record, up: true)
+        XCTAssertEqual(outcome, .noteChanged)
+        XCTAssertEqual(model.outreach.value?.first?.rating, "down", "the list shows the other device's vote")
+        XCTAssertTrue(model.hasOutreachDraft(record.id))
+        let posts = await replay.posts
+        XCTAssertEqual(posts, 0)
+        await replay.assertFinished()
+    }
+
+    @MainActor
+    func testARealMessageConflictShowsTheNewerVoteAndIsNeverReplayed() async throws {
+        let replay = try RecordedBackend(session: "messageRaced")
+        let (model, _) = try makeModel(replay)
+        await model.loadOutreach()
+        let record = try XCTUnwrap(model.outreach.value?.first)
+        let outcome = await model.rateOutreachWithDraft(record, up: true)
+        XCTAssertEqual(outcome, .noteChanged)
+        XCTAssertEqual(model.outreach.value?.first?.rating, "down")
+        let posts = await replay.posts
+        XCTAssertEqual(posts, 1, "the refused write is not sent again")
+        await replay.assertFinished()
+    }
+
+    /// The captured list comes from the real backend at the parent of `47f316036`, which has no revisions.
+    @MainActor
+    func testARealOlderServerWithNoRevisionIsNeverWrittenAndEveryTapReReadsTheList() async throws {
+        let replay = try RecordedBackend(session: "messageOlderServer")
+        let (model, _) = try makeModel(replay)
+        await model.loadOutreach()
+        let record = try XCTUnwrap(model.outreach.value?.first)
+        XCTAssertNil(record.revision)
+        model.setOutreachNote("typed on the phone", for: record)
+        let first = await model.rateOutreachWithDraft(record, up: true)
+        XCTAssertEqual(first, .unverified)
+        XCTAssertTrue(model.hasOutreachDraft(record.id), "kept as Not sent")
+        let retry = await model.rateOutreachWithDraft(record, up: true)
+        XCTAssertEqual(retry, .unverified, "the explicit retry reads the list again and still has nothing to confirm")
+        XCTAssertEqual(model.outreach.value?.first?.rating, "down")
+        let posts = await replay.posts
+        XCTAssertEqual(posts, 0)
+        await replay.assertFinished()
+    }
+
+    @MainActor
     private func makeModel(_ transport: RecordedBackend) throws -> (JarvisOwnerControlsModel, JarvisProactiveClient) {
         let client = try JarvisClient(
             configuration: JarvisClientConfiguration(

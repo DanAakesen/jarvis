@@ -498,5 +498,501 @@
     }
    }
   ]
+ },
+ "messageSaved": {
+  "itemId": "a4541fc2-8da9-47d8-8c74-0e477ea04314",
+  "steps": [
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "699fa13f-abf8-4dd0-8ccd-a2bc7a8d1105",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "a4541fc2-8da9-47d8-8c74-0e477ea04314",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": null,
+       "ratingNote": null,
+       "ratedAt": null,
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+      }
+     ]
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "699fa13f-abf8-4dd0-8ccd-a2bc7a8d1105",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "a4541fc2-8da9-47d8-8c74-0e477ea04314",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": null,
+       "ratingNote": null,
+       "ratedAt": null,
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+      }
+     ]
+    }
+   },
+   {
+    "method": "POST",
+    "path": "/proactive/outreach/699fa13f-abf8-4dd0-8ccd-a2bc7a8d1105/feedback",
+    "request": {
+     "rating": "up",
+     "expectedRevision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+    },
+    "status": 200,
+    "body": {
+     "id": "699fa13f-abf8-4dd0-8ccd-a2bc7a8d1105",
+     "eventIds": [
+      "e"
+     ],
+     "tier": "medium",
+     "title": "Deploy failed",
+     "body": "Main is red",
+     "why": "w",
+     "category": "status",
+     "batchId": "b",
+     "itemId": "a4541fc2-8da9-47d8-8c74-0e477ea04314",
+     "delivery": [],
+     "pushedAt": null,
+     "rating": "up",
+     "ratingNote": null,
+     "ratedAt": "2026-12-20T18:48:33.074Z",
+     "createdAt": "2026-11-15T02:00:00.000Z",
+     "revision": "9e61e77dba8fe44b1d7ce16fa681a2879d8692d5223d6f46d83d202984828d0f"
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "699fa13f-abf8-4dd0-8ccd-a2bc7a8d1105",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "a4541fc2-8da9-47d8-8c74-0e477ea04314",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": "up",
+       "ratingNote": null,
+       "ratedAt": "2026-12-20T18:48:33.074Z",
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "9e61e77dba8fe44b1d7ce16fa681a2879d8692d5223d6f46d83d202984828d0f"
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "messageMovedBeforeTap": {
+  "itemId": "1e68dd7d-de9f-420b-88a9-00f1de3ed09b",
+  "steps": [
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "2f44b6e0-c4ee-4abb-b26a-69149b6467d7",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "1e68dd7d-de9f-420b-88a9-00f1de3ed09b",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": null,
+       "ratingNote": null,
+       "ratedAt": null,
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+      }
+     ]
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "2f44b6e0-c4ee-4abb-b26a-69149b6467d7",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "1e68dd7d-de9f-420b-88a9-00f1de3ed09b",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": "down",
+       "ratingNote": "other device",
+       "ratedAt": "2026-12-20T18:48:33.083Z",
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "72f9484a8f28f0701fc591f48de09316d04ab7ae20cc7c3d122fd8efdf85fc39"
+      }
+     ]
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "2f44b6e0-c4ee-4abb-b26a-69149b6467d7",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "1e68dd7d-de9f-420b-88a9-00f1de3ed09b",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": "down",
+       "ratingNote": "other device",
+       "ratedAt": "2026-12-20T18:48:33.083Z",
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "72f9484a8f28f0701fc591f48de09316d04ab7ae20cc7c3d122fd8efdf85fc39"
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "messageRaced": {
+  "itemId": "39b656a8-5c5c-42fd-9cad-46b65de029a1",
+  "steps": [
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "91ecbce7-5ca3-47c7-a363-68d96e002c8f",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "39b656a8-5c5c-42fd-9cad-46b65de029a1",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": null,
+       "ratingNote": null,
+       "ratedAt": null,
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+      }
+     ]
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "91ecbce7-5ca3-47c7-a363-68d96e002c8f",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "39b656a8-5c5c-42fd-9cad-46b65de029a1",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": null,
+       "ratingNote": null,
+       "ratedAt": null,
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+      }
+     ]
+    }
+   },
+   {
+    "method": "POST",
+    "path": "/proactive/outreach/91ecbce7-5ca3-47c7-a363-68d96e002c8f/feedback",
+    "request": {
+     "rating": "up",
+     "expectedRevision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+    },
+    "status": 409,
+    "body": {
+     "error": "outreach_rating_changed",
+     "current": {
+      "id": "91ecbce7-5ca3-47c7-a363-68d96e002c8f",
+      "eventIds": [
+       "e"
+      ],
+      "tier": "medium",
+      "title": "Deploy failed",
+      "body": "Main is red",
+      "why": "w",
+      "category": "status",
+      "batchId": "b",
+      "itemId": "39b656a8-5c5c-42fd-9cad-46b65de029a1",
+      "delivery": [],
+      "pushedAt": null,
+      "rating": "down",
+      "ratingNote": "other device",
+      "ratedAt": "2026-12-20T18:48:33.089Z",
+      "createdAt": "2026-11-15T02:00:00.000Z",
+      "revision": "72f9484a8f28f0701fc591f48de09316d04ab7ae20cc7c3d122fd8efdf85fc39"
+     }
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "91ecbce7-5ca3-47c7-a363-68d96e002c8f",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "39b656a8-5c5c-42fd-9cad-46b65de029a1",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": "down",
+       "ratingNote": "other device",
+       "ratedAt": "2026-12-20T18:48:33.089Z",
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "72f9484a8f28f0701fc591f48de09316d04ab7ae20cc7c3d122fd8efdf85fc39"
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "messageOlderServer": {
+  "itemId": "3f7cdb79-ae4b-4178-9117-f83991d3fd63",
+  "steps": [
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "dbc900c8-326f-4cca-a9d7-e7acfc8aff22",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "3f7cdb79-ae4b-4178-9117-f83991d3fd63",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": "down",
+       "ratingNote": "older note",
+       "ratedAt": "2026-12-20T18:47:50.124Z",
+       "createdAt": "2026-11-15T02:00:00.000Z"
+      }
+     ]
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "dbc900c8-326f-4cca-a9d7-e7acfc8aff22",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "3f7cdb79-ae4b-4178-9117-f83991d3fd63",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": "down",
+       "ratingNote": "older note",
+       "ratedAt": "2026-12-20T18:47:50.124Z",
+       "createdAt": "2026-11-15T02:00:00.000Z"
+      }
+     ]
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "dbc900c8-326f-4cca-a9d7-e7acfc8aff22",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "3f7cdb79-ae4b-4178-9117-f83991d3fd63",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": "down",
+       "ratingNote": "older note",
+       "ratedAt": "2026-12-20T18:47:50.124Z",
+       "createdAt": "2026-11-15T02:00:00.000Z"
+      }
+     ]
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "dbc900c8-326f-4cca-a9d7-e7acfc8aff22",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "3f7cdb79-ae4b-4178-9117-f83991d3fd63",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": "down",
+       "ratingNote": "older note",
+       "ratedAt": "2026-12-20T18:47:50.124Z",
+       "createdAt": "2026-11-15T02:00:00.000Z"
+      }
+     ]
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "dbc900c8-326f-4cca-a9d7-e7acfc8aff22",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "3f7cdb79-ae4b-4178-9117-f83991d3fd63",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": "down",
+       "ratingNote": "older note",
+       "ratedAt": "2026-12-20T18:47:50.124Z",
+       "createdAt": "2026-11-15T02:00:00.000Z"
+      }
+     ]
+    }
+   }
+  ]
  }
 }
