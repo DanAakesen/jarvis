@@ -925,6 +925,38 @@ final class JarvisOwnerControlsTests: XCTestCase {
     // MARK: Revision contract (optional: an older server sends none and stays last-writer-wins)
 
     @MainActor
+    func testATapAppliesToTheVoteThatWasShownSoANewerVoteWithNoNoteIsNeverOverwritten() async throws {
+        let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
+        await server.setEmitsRevisions(true)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
+        await model.loadOutreach()
+        let shown = try XCTUnwrap(model.outreach.value?.first { $0.id == "m2" })
+        let displayed = shown.revision
+        XCTAssertNotNil(displayed)
+        model.setOutreachNote("typed here", for: shown)
+        // Windows votes down with no note: the revision now read differs from the one the phone displayed.
+        await server.rateElsewhere("m2", rating: "down", note: nil)
+
+        var result = await model.rateOutreachWithDraft(shown, up: true)
+        XCTAssertEqual(result, .noteChanged)
+        var posts = await server.expectedRevisions(containing: "/proactive/outreach/")
+        XCTAssertEqual(posts, [], "nothing was sent")
+        XCTAssertTrue(model.hasOutreachDraft("m2"), "the draft is kept")
+        let refreshed = try XCTUnwrap(model.outreach.value?.first { $0.id == "m2" })
+        XCTAssertEqual(refreshed.rating, "down", "the list shows the newer vote")
+        XCTAssertNotEqual(refreshed.revision, displayed)
+
+        // Seen now: the next tap is a deliberate choice, authorized by the revision the list displays.
+        result = await model.rateOutreachWithDraft(refreshed, up: true)
+        XCTAssertEqual(result, .saved)
+        posts = await server.expectedRevisions(containing: "/proactive/outreach/")
+        XCTAssertEqual(posts, [refreshed.revision])
+        let row = await server.outreachRow("m2")
+        XCTAssertEqual(row?.rating, "up")
+        XCTAssertEqual(row?.ratingNote, "typed here")
+    }
+
+    @MainActor
     func testAnOlderServerGetsNoExpectedRevisionAndTheRevisionIsSentBackWhenTheServerSuppliesOne() async throws {
         let older = OutreachServerDouble(rowsJSON: outreachRowsJSON)
         let olderModel = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(older)))

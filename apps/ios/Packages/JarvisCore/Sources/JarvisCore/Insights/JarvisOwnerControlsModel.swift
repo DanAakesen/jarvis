@@ -456,6 +456,11 @@ public final class JarvisOwnerControlsModel {
     /// the server, and that would drop a note the server holds (the opposite rating over a rated message, or a rating over
     /// a note another device wrote), sends nothing and reloads the list (`.noteChanged`): the owner then sees the newer
     /// rating and note and decides with the next tap. The same rating again sends the server's note back unchanged.
+    /// A tap applies to the vote the list displayed: when the message's revision read now differs from the displayed one
+    /// (another device voted, with or without a note), nothing is sent and the list reloads, `.noteChanged`, whatever was
+    /// typed. A later revision never authorizes a different vote, and the write carries the displayed revision so one that
+    /// lands between the read and the write is refused by the server (409). A list with no revision (older server) is
+    /// judged by its rating and note.
     @discardableResult
     public func rateOutreachWithDraft(
         _ record: JarvisOutreachRecord, up: Bool, replacingChangedNote: Bool = false
@@ -482,6 +487,14 @@ public final class JarvisOwnerControlsModel {
             return .missing
         }
         let changedSinceShown = latest.rating != shown.rating || Self.trimmed(latest.ratingNote) != Self.trimmed(shown.ratingNote)
+        // The tap applies to the vote the owner saw. A vote that moved since, even one with no note, is shown instead of
+        // overwritten, and the revision read now never authorizes a different vote than the one the list displayed.
+        let movedSinceShown = shown.revision != nil ? shown.revision != latest.revision : (latest.revision != nil && changedSinceShown)
+        if movedSinceShown {
+            await loadOutreach()
+            if latest.itemId != nil { linkedItemRatingVersion += 1 }
+            return .noteChanged
+        }
         let held = Self.trimmed(latest.ratingNote)
         let typed = outreachDrafts[record.id]?.text
         let sent: String
@@ -514,7 +527,8 @@ public final class JarvisOwnerControlsModel {
             }
         }
         let outcome = await sendOutreachRating(
-            latest, up: up, note: sent.isEmpty ? nil : sent, carryingBase: carriedBase, expectedRevision: latest.revision
+            latest, up: up, note: sent.isEmpty ? nil : sent, carryingBase: carriedBase,
+            expectedRevision: shown.revision ?? latest.revision
         )
         if outcome == .saved || outcome == .partiallySaved { settleDraft(record.id, sentText: typed, rating: verdict, note: sent) }
         return outcome
