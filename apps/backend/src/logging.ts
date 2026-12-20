@@ -3,6 +3,7 @@ import pino from 'pino';
 import type { Contracts } from 'applicationinsights';
 import type { BackendConfig } from './config.js';
 import {
+  failureCopy,
   reasoningEfforts,
   systemSmokeCheckIds,
   uiNavigationCommands,
@@ -1370,6 +1371,8 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (input.msg === 'voice.pi_turn' && (input.windowsBinding === 'authenticated' || input.windowsBinding === 'origin_only')) {
       fields.windowsBinding = input.windowsBinding;
     }
+    // A failed outcome that still told a verified read from its own result; only the flag is kept, never the words.
+    if (input.msg === 'voice.pi_turn' && input.answeredFromResult === true) fields.answeredFromResult = true;
     if (input.budgetRead === 'unavailable') fields.budgetRead = input.budgetRead;
     if (Number.isSafeInteger(input.toolCount) && Number(input.toolCount) >= 0 && Number(input.toolCount) <= 10_000) fields.toolCount = input.toolCount;
     if (input.msg === 'pi.turn') {
@@ -1379,6 +1382,9 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       if (typeof input.contextAttached === 'boolean') fields.contextAttached = input.contextAttached;
       if (typeof input.contextResent === 'boolean') fields.contextResent = input.contextResent;
       if (typeof input.sessionPrefix === 'string' && /^[a-f0-9]{8}$/u.test(input.sessionPrefix)) fields.sessionPrefix = input.sessionPrefix;
+      // Which of the fixed failure sentences ended the turn and the gateway's own short reason; the words themselves never reach the log.
+      if (typeof input.failureKind === 'string' && Object.hasOwn(failureCopy, input.failureKind)) fields.failureKind = input.failureKind;
+      if (typeof input.failureDetail === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/u.test(input.failureDetail)) fields.failureDetail = input.failureDetail;
       if (typeof input.configuredModel === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(input.configuredModel)) {
         fields.configuredModel = input.configuredModel;
       }

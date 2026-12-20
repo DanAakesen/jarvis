@@ -180,7 +180,9 @@ export interface PiTurnGrant {
   /** Structured server-observed tool call outcomes for verified write-receipt reconciliation. */
   readonly writeOutcomes: PiTurnWriteOutcome[];
   /** Owner-facing confirmations from the dispatcher, once per actual call, for a reply the model could not finish. */
-  readonly receipts: { readonly confirmation: string; readonly action: boolean; readonly failed?: boolean; readonly visual?: boolean; readonly presentationOnly?: boolean }[];
+  readonly receipts: { readonly confirmation: string; readonly action: boolean; readonly failed?: boolean; readonly visual?: boolean; readonly presentationOnly?: boolean;
+    /** The tool's own readout of a successful read (see `JarvisTool.readout`); the owner sees it only when the model wrote no answer. */
+    readonly answer?: string }[];
   /** Bridge calls still in flight or with an unknown outcome (not cleanly answered by the remote service). */
   readonly remote: { unverified: number };
   /** Content-free diagnostics from the latest completed discovery and from authenticated Azure call attempts. */
@@ -226,6 +228,8 @@ export interface PiTurnGrant {
   onToolRun?: (state: 'started' | 'finished', id: string) => void;
   /** Told whenever the MCP server records a structured tool outcome on this turn. Must not throw or wait. */
   onWriteOutcome?: (outcome: PiTurnWriteOutcome) => void;
+  /** The language of the owner's words this turn, for the fixed words of a read's readout. Unset means English. Set by the gateway. */
+  language?: 'da' | 'en';
 }
 
 export interface PiTurnRegistry {

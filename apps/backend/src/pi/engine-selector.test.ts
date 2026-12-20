@@ -401,10 +401,46 @@ describe('PI is the default engine on the chat turn', () => {
   });
 
   it('says plainly that no answer came back instead of a technical message', async () => {
-    const { turn, messages } = setup({ piAgent: { stream: async function* () { yield '   '; } } });
+    const { turn, messages } = setup({ piAgent: { stream: async function* (input) { input.onToolActivity?.({ state: 'started', id: 'run:1' }); yield '   '; } } });
     const result = await turn({ text: 'hi' });
     expect(result.events.at(-1)).toEqual({ name: 'error', data: { error: failureCopy.no_reply.chat } });
     expect(messages.filter((message) => message.role === 'jarvis')).toEqual([]);
+  });
+
+  it('does not warn that part of the request may be done when no tool started', async () => {
+    const { turn } = setup({ piAgent: { stream: async function* () { yield '   '; } } });
+    const result = await turn({ text: 'hi' });
+    expect(result.events.at(-1)).toEqual({ name: 'error', data: { error: failureCopy.no_reply_stream.chat } });
+  });
+
+  it.each([
+    ['only reads ran', false, failureCopy.no_reply_stream, failureCopy.cut_off_clean],
+    ['an action could have run', true, failureCopy.no_reply, failureCopy.cut_off],
+  ] as const)('warns about a half-done request only when the engine says %s, for an empty reply and for an unexpected error', async (_name, possible, empty, raw) => {
+    const emptyReply = setup({ piAgent: { stream: async function* (input) {
+      input.onToolActivity?.({ state: 'started', id: 'run:1' });
+      input.onEffects?.(possible);
+      yield '   ';
+    } } });
+    expect((await emptyReply.turn({ text: 'hi' })).events.at(-1)).toEqual({ name: 'error', data: { error: empty.chat } });
+    const failing = setup({ piAgent: { stream: async function* (input) {
+      input.onToolActivity?.({ state: 'started', id: 'run:1' });
+      input.onEffects?.(possible);
+      yield '';
+      throw new Error('select * from secrets where token = abc');
+    } } });
+    const failed = await failing.turn({ text: 'hi' });
+    expect(failed.events.at(-1)).toEqual({ name: 'error', data: { error: raw.chat } });
+    expect(JSON.stringify(failed.events)).not.toContain('secrets');
+  });
+
+  it('keeps the uncertain warning when the engine never reported what could have run', async () => {
+    const { turn } = setup({ piAgent: { stream: async function* (input) {
+      input.onToolActivity?.({ state: 'started', id: 'run:1' });
+      yield '';
+      throw new Error('boom');
+    } } });
+    expect((await turn({ text: 'hi' })).events.at(-1)).toEqual({ name: 'error', data: { error: failureCopy.cut_off.chat } });
   });
 
   it('sends the plain sentence of every kind of PI failure with its stable code and nothing technical', async () => {

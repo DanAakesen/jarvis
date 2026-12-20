@@ -14,12 +14,14 @@ export class PiGatewayError extends Error {
   readonly detail: string | undefined;
   /** A final message backed by actual tool results, not an error string or model reply. Keep it out of diagnostics. */
   readonly receipt: string | undefined;
+  /** The receipt is the answer: a verified read told from its own result, with nothing changed and no step of the turn unverified. */
+  readonly answered: boolean;
   /**
    * `detail` names the technical cause for the log and is never shown: the provider's own short error code, an HTTP answer as
    * `http_<status>`, or one of the gateway's own stream reasons (letters, digits and `_.:-` only).
    */
   constructor(readonly code: PiErrorCode, readonly kind: FailureKind, options?: ErrorOptions & {
-    readonly detail?: string | undefined; readonly receipt?: string;
+    readonly detail?: string | undefined; readonly receipt?: string; readonly answered?: boolean;
   }) {
     super(`PI gateway failed (${code}${options?.detail ? `: ${options.detail}` : ''})`, options);
     this.name = 'PiGatewayError';
@@ -27,5 +29,6 @@ export class PiGatewayError extends Error {
     this.spokenMessage = options?.receipt ?? failureCopy[kind].voice;
     this.detail = options?.detail;
     this.receipt = options?.receipt;
+    this.answered = options?.answered === true && options.receipt !== undefined;
   }
 }

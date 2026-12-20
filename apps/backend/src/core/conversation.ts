@@ -322,9 +322,9 @@ function streamEvent(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
-/** The model finished without saying anything. Dan gets one plain sentence for it, not the generic one. */
+/** The model finished without saying anything. Dan gets one plain sentence for it, not the generic one. `nothingRan` is set only when tool starts were reported and none came. */
 class EmptyReplyError extends Error {
-  constructor() {
+  constructor(readonly nothingRan = false) {
     super('Chat response was empty');
     this.name = 'EmptyReplyError';
   }
@@ -790,6 +790,12 @@ return {
         const uiNavigationBindingHeader = readHeader(uiNavigationHeaders.binding);
         const uiDraftRevisionHeader = readHeader(uiNavigationHeaders.draftRevision);
         const uiDraftTargetRefHeader = readHeader(uiNavigationHeaders.targetRef);
+        let toolStarted = false;
+        // From the server's own tool ledger when the engine reports it (the PI gateway always does): whether the round could have changed anything.
+        let effectsPossible: boolean | undefined;
+        const nothingRan = () => (effectsPossible === undefined ? !toolStarted : !effectsPossible);
+        // A failure that gave no words. Without the ledger the engine may have done part of it; with it, a retry can be known to be safe.
+        const cutOffCopy = () => (effectsPossible === false ? failureCopy.cut_off_clean : failureCopy.cut_off);
         try {
           // Chat goes straight to PI with zero blanket Decision pre-classification; PI explicitly calls control_windows on
           // authenticated Windows turns when a Windows app or shared-browser control action is needed.
@@ -817,6 +823,8 @@ return {
             let interrupted = false;
             let receiptFailure: PiGatewayError | undefined;
             let activationFailure: Error | undefined;
+            toolStarted = false;
+            effectsPossible = undefined;
             let invitationId: string | undefined;
             let foodResult: string | undefined;
             const invitations: string[] = [];
@@ -972,7 +980,11 @@ return {
                   ...(homeBriefing && !isSteering ? { homeBriefing } : {}),
                   ...(proactiveContext ? { proactiveContext } : {}),
                   turnId: activeTurn.rootMessageId,
-                  ...(piRequested ? { sessionId } : {}),
+                  ...(piRequested ? {
+                    sessionId,
+                    onToolActivity: (activity: { readonly state: 'started' | 'finished' }) => { if (activity.state === 'started') toolStarted = true; },
+                    onEffects: (possible: boolean) => { effectsPossible = possible; },
+                  } : {}),
                   ...(uiDraftCommitToken
                     ? {
                         onWriteReceipts: (receipts: readonly PiTurnWriteOutcome[]) => {
@@ -1098,7 +1110,7 @@ return {
               if (!nextFollowUp) throw activationFailure;
               // Keep the failure in the transcript. Each admitted follow-up can still run independently.
               request.log.warn({ code: activationFailure instanceof PiGatewayError ? activationFailure.code : 'pi_failed' }, 'conversation.reply_failed');
-              partial = activationFailure instanceof PiGatewayError ? activationFailure.userMessage : failureCopy.cut_off.chat;
+              partial = activationFailure instanceof PiGatewayError ? activationFailure.userMessage : cutOffCopy().chat;
               interrupted = true;
             }
             if (foodResult && !receiptFailure && !activationFailure) {
@@ -1163,7 +1175,7 @@ return {
             });
             const replyBlocks = finalizedReply?.blocks ?? rawReplyBlocks;
             const replyNativeResults = finalizedReply?.nativeResults;
-            if (!partial.trim() && !replyBlocks.length) throw new EmptyReplyError();
+            if (!partial.trim() && !replyBlocks.length) throw new EmptyReplyError(piRequested && nothingRan());
             if (app.replyNotificationsEnabled) {
               await app.awaitReplyNotificationApproval(turnMessageId);
             }
@@ -1238,7 +1250,8 @@ return {
               ? error.code : error instanceof ChatAgentInvocationError && chatAgentInvocationReasons.has(error.reason)
                 ? error.reason : undefined;
             yield streamEvent('error', {
-              error: error instanceof EmptyReplyError ? failureCopy.no_reply.chat : failureCopy.cut_off.chat,
+              error: error instanceof EmptyReplyError
+                ? (error.nothingRan ? failureCopy.no_reply_stream : failureCopy.no_reply).chat : (piRequested ? cutOffCopy() : failureCopy.cut_off).chat,
               ...(code === undefined ? {} : { code }),
               ...(error instanceof ChatAgentError && error.providerCause
                 ? { providerCause: error.providerCause } : {}),

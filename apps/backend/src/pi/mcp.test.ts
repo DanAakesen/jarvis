@@ -2273,4 +2273,43 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     // A refusal is no completed action: the activation is not classified as having acted, so Insights stays honest.
     expect(grant.actions.count).toBe(0);
   });
+
+  it('records the owner-facing words of a successful read on the receipt only, never in what the model or the log sees', async () => {
+    const words = 'Words only the owner is told, never the model.';
+    const read = counting('probe_readable', { defaultEffect: 'read' }, () => ({ events: [] }));
+    const readable: JarvisTool = { ...read.tool, readout: result => ((result as { events?: unknown[] }).events?.length === 0 ? words : undefined) };
+    const throwing: JarvisTool = { ...counting('probe_throwing', { defaultEffect: 'read' }).tool, readout: () => { throw new Error('boom'); } };
+    const refusedRead: JarvisTool = {
+      ...counting('probe_refused_read', { defaultEffect: 'read' }).tool, readout: () => words,
+      execute: async () => { throw new ToolRefusal('Not allowed.'); },
+    };
+    const { registry, tool, logged } = setup([], { tools: [readable, throwing, refusedRead] });
+    const grant = open(registry);
+    for (const name of ['probe_readable', 'probe_throwing', 'probe_refused_read']) grant.discovered.add(name);
+    const answered = await tool('call_tool', call(grant.turn, 'probe_readable', {}), as('r-1'));
+    await tool('call_tool', call(grant.turn, 'probe_throwing', {}), as('r-2'));
+    await tool('call_tool', call(grant.turn, 'probe_refused_read', {}), as('r-3'));
+    expect(grant.receipts).toEqual([
+      { confirmation: 'Looked it up.', action: false, answer: words },
+      { confirmation: 'Looked it up.', action: false },
+      { confirmation: 'Not done. Not allowed.', action: false, failed: true },
+    ]);
+    expect(answered.text).not.toContain(words);
+    expect(logged()).not.toContain(words);
+  });
+
+  it('hands the language of the turn to the readout, and English when the turn has none', async () => {
+    const seen: Array<string | undefined> = [];
+    const read = counting('probe_readable', { defaultEffect: 'read' }, () => ({ events: [] }));
+    const readable: JarvisTool = { ...read.tool, readout: (_result, _input, language) => { seen.push(language); return 'Words.'; } };
+    const { registry, tool } = setup([], { tools: [readable] });
+    const danish = open(registry);
+    danish.language = 'da';
+    danish.discovered.add('probe_readable');
+    await tool('call_tool', call(danish.turn, 'probe_readable', {}), as('l-1'));
+    const unknown = open(registry);
+    unknown.discovered.add('probe_readable');
+    await tool('call_tool', call(unknown.turn, 'probe_readable', {}), as('l-2'));
+    expect(seen).toEqual(['da', undefined]);
+  });
 });

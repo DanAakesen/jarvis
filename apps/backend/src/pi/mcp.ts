@@ -136,6 +136,14 @@ function toolReportsNotDone(result: unknown): boolean {
   return isRecord(result) && classifyResultStatus(result.status) === 'not_done';
 }
 
+/** The owner-facing readout of a read, which never fails the call it describes. */
+function readoutOf(tool: Pick<RegisteredTool, 'readout'>, result: unknown, args: unknown, language: 'da' | 'en' | undefined): string | undefined {
+  try {
+    const text = tool.readout?.(result, args, language)?.trim();
+    return text ? text : undefined;
+  } catch { return undefined; }
+}
+
 function classifyWriteOutcome(
   tool: Pick<RegisteredTool, 'name' | 'receipt'>,
   effect: 'read' | 'action' | 'unclassified',
@@ -1051,6 +1059,8 @@ export function createPiMcpRoutes(options: {
           const readOnly = effect === 'read' || (tool.execution === undefined && readOnlyTools.has(tool.name));
           if ((outcome === 'ok' || outcome === 'refused' || (outcome === 'error' && !outcomeUnknown)) &&
               !grant.brain && !grant.smoke && typeof parsed.confirmation === 'string') {
+            const answer = outcome === 'ok' && readOnly && !toolReportsNotDone(parsed.result)
+              ? readoutOf(tool, parsed.result, input.arguments, grant.language) : undefined;
             grant.receipts.push({
               confirmation: parsed.confirmation,
               action: effect === 'action',
@@ -1058,6 +1068,7 @@ export function createPiMcpRoutes(options: {
               // Set by the route only for a visual the owner can see; see core/index.ts.
               ...(outcome === 'ok' && parsed.visual === true ? { visual: true } : {}),
               ...(tool.presentationOnly ? { presentationOnly: true } : {}),
+              ...(answer !== undefined ? { answer } : {}),
             });
           }
           // The capability catalogue has no page or range selector, so keep every tool and feature visible.

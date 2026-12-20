@@ -466,6 +466,8 @@ describe('structured log export', () => {
     logger.info({ channel: 'voice', language: 'secret', toolCalls: 7, greetingNoteApplied: 'secret' }, 'voice.owner_turn_answered_without_tool');
     logger.info({ channel: 'voice', outcome: 'ok', windowsBinding: 'authenticated', ...sensitive }, 'voice.pi_turn');
     logger.info({ channel: 'voice', outcome: 'ok', windowsBinding: 'secret words' }, 'voice.pi_turn');
+    logger.info({ channel: 'voice', outcome: 'failed', answeredFromResult: true, ...sensitive }, 'voice.pi_turn');
+    logger.info({ channel: 'voice', outcome: 'failed', answeredFromResult: 'secret words' }, 'voice.pi_turn');
     const base = { time: expect.any(Number), service: 'jarvis-backend' };
     expect(records.map((r) => JSON.parse(r))).toEqual([
       { ...base, level: 40, msg: 'windows.control_refused', piTurn: true, originBound: true, messageIdValid: true, ownerRequestBound: false, ownerMatches: true },
@@ -479,6 +481,8 @@ describe('structured log export', () => {
       { ...base, level: 30, msg: 'voice.owner_turn_answered_without_tool', channel: 'voice' },
       { ...base, level: 30, msg: 'voice.pi_turn', channel: 'voice', outcome: 'ok', windowsBinding: 'authenticated' },
       { ...base, level: 30, msg: 'voice.pi_turn', channel: 'voice', outcome: 'ok' },
+      { ...base, level: 30, msg: 'voice.pi_turn', channel: 'voice', outcome: 'failed', answeredFromResult: true },
+      { ...base, level: 30, msg: 'voice.pi_turn', channel: 'voice', outcome: 'failed' },
     ]);
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toMatch(/secret/iu);
     expect(sink.trackTrace).toHaveBeenCalledWith(expect.objectContaining({ message: 'windows.control_refused' }));
@@ -604,6 +608,21 @@ describe('structured log export', () => {
       level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.turn', channel: 'chat', outcome: 'ok',
     });
     expect(records.join('')).not.toContain('private');
+  });
+
+  it('exports only a fixed failure kind and a short failure detail on pi.turn', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, { ...sdk, trackTrace: vi.fn() }, output);
+    logger.info({ channel: 'voice', outcome: 'failed', failureKind: 'reply_not_written', failureDetail: 'no_final_reply' }, 'pi.turn');
+    expect(JSON.parse(records[0]!)).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.turn',
+      channel: 'voice', outcome: 'failed', failureKind: 'reply_not_written', failureDetail: 'no_final_reply',
+    });
+    logger.info({ channel: 'voice', outcome: 'failed', failureKind: 'a private sentence', failureDetail: 'private text with spaces' }, 'pi.turn');
+    expect(JSON.parse(records[1]!)).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.turn', channel: 'voice', outcome: 'failed',
+    });
   });
 
   it('exports only the bounded fields of a weather.phase and drops places, queries and anything else', () => {

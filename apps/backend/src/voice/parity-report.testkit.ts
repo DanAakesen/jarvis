@@ -219,6 +219,7 @@ export function observeVoice(world: ParityWorld, calls: readonly VoiceCall[], op
   const delegations = calls.flatMap(call => call.delegations());
   const voiceTaps = world.taps.filter(tap => tap.channel === 'voice');
   const outcomes = world.logs.filter(record => record.msg === 'voice.pi_turn').map(record => String(record.outcome));
+  const answeredFromResult = world.logs.filter(record => record.msg === 'voice.pi_turn').map(record => record.answeredFromResult === true);
   const experience = delegations.map((delegation, index): TurnExperience => {
     const parts = commentary.filter(part => part.delegationId === delegation).map(part => part.content);
     const spoken = collapse(parts.join(' '));
@@ -227,6 +228,8 @@ export function observeVoice(world: ParityWorld, calls: readonly VoiceCall[], op
     const rest = progress.length > 0 ? spoken.slice(progress[0]!.length).trim() : spoken;
     const outcome = outcomes[index] ?? 'none';
     if (outcome === 'ok') return { kind: 'reply', reply: rest, failure: null, failureCode: null, progress };
+    // The words are the verified result of a read the model never wrote up, the same as Chat's incomplete reply.
+    if (outcome === 'failed' && answeredFromResult[index]) return { kind: 'receipt', reply: rest, failure: null, failureCode: null, progress };
     if (rest.endsWith(failureCopy.reply_not_written.voice) && (outcome === 'failed' || outcome === 'timeout')) {
       return { kind: 'receipt', reply: rest, failure: null, failureCode: null, progress };
     }
