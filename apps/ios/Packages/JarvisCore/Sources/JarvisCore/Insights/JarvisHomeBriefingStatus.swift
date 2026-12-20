@@ -91,14 +91,6 @@ public enum JarvisHomeCeilingWrite: Equatable, Sendable {
 extension JarvisHomeBriefingClient {
     private static let statusLimit = 100_000
 
-    /// Free read of the briefing already made, as `read()` returns it; an older server is a 404 here.
-    func currentBriefing() async throws -> JarvisHomeBriefing {
-        switch try await read() {
-        case .briefing(let briefing): return briefing
-        case .olderServer: throw JarvisClientError.httpStatus(404)
-        }
-    }
-
     /// Free, owner-only read of the status. Never starts a look and never calls a model.
     func status() async throws -> JarvisHomeBriefingStatus {
         let response = try await client.performAuthenticatedRequest(method: .get, path: ["home", "briefing", "status"], idempotent: true)
@@ -275,23 +267,26 @@ public final class JarvisHomeBriefingModel {
 
     public private(set) var status: JarvisHomeBriefingStatus?
     public private(set) var statusFailure: JarvisHomeReadFailure?
-    public private(set) var serverState: String?
-    public private(set) var messageCount: Int?
-    public private(set) var briefingGeneratedAt: Date?
-    public private(set) var failure: JarvisHomeReadFailure?
     public private(set) var loading = false
     public private(set) var refreshing = false
     public private(set) var watching = false
     public private(set) var watchEnd: JarvisHomeWatchEnd?
     public private(set) var lastRefresh: (kind: JarvisHomeRequestKind, at: Date)?
     public private(set) var coolUntil = Date.distantPast
-    public private(set) var holdUntil = Date.distantPast
     public private(set) var ceilingNotice = ""
     public private(set) var requestCount = 0
+    /// A refusal of "ask again" by an older server; the next successful briefing answer clears it.
+    private var askFailure: JarvisHomeReadFailure?
+    private var ownHold = Date.distantPast
 
     /// The ceiling saves in place like the other settings on the phone; a typed amount waits until the field is left.
     public let ceilingField = JarvisGuardedAutosave<JarvisHomeCeiling, String>()
 
+    /// The one Home briefing this phone holds. The page reads, counts and dates the briefing only through it, so Home,
+    /// the Lock Screen widget and this page cannot disagree. The app injects the shared store; a model made without
+    /// one (tests, previews) keeps a private store of its own, which it alone connects and disconnects.
+    @ObservationIgnored private let store: JarvisHomeBriefingStore
+    @ObservationIgnored private let ownsStore: Bool
     @ObservationIgnored private var client: JarvisHomeBriefingClient?
     @ObservationIgnored private var onFailure: (@MainActor (Error) -> Void)?
     @ObservationIgnored private let now: @Sendable () -> Date
@@ -303,10 +298,13 @@ public final class JarvisHomeBriefingModel {
 
     public init(
         client: JarvisHomeBriefingClient? = nil,
+        briefing: JarvisHomeBriefingStore? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
         sleeper: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
         self.client = client
+        self.store = briefing ?? JarvisHomeBriefingStore(now: now)
+        self.ownsStore = briefing == nil
         self.now = now
         self.sleeper = sleeper
         ceilingField.bind { [weak self] ceiling, revision in
@@ -318,16 +316,53 @@ public final class JarvisHomeBriefingModel {
     public func bind(client: JarvisHomeBriefingClient?, onFailure: (@MainActor (Error) -> Void)? = nil) {
         self.client = client
         self.onFailure = onFailure ?? self.onFailure
+        // The shared store belongs to the app, which connects and disconnects it with the account.
+        if ownsStore { store.disconnect() }
     }
 
     public func reset() {
         generation += 1
         statusEpoch += 1
         watchTask?.cancel(); watchTask = nil
-        status = nil; statusFailure = nil; serverState = nil; messageCount = nil; briefingGeneratedAt = nil
-        failure = nil; loading = false; refreshing = false; watching = false; watchEnd = nil
-        lastRefresh = nil; coolUntil = .distantPast; holdUntil = .distantPast; ceilingNotice = ""
+        status = nil; statusFailure = nil; askFailure = nil
+        loading = false; refreshing = false; watching = false; watchEnd = nil
+        lastRefresh = nil; coolUntil = .distantPast; ownHold = .distantPast; ceilingNotice = ""
         ceilingField.reset()
+        if ownsStore { store.disconnect() }
+    }
+
+    private func connectStore() {
+        guard let client, !store.isConnected else { return }
+        store.connect(client)
+    }
+
+    // MARK: What the shared store holds
+
+    /// The server's word on the briefing (`ready`, `empty`, `unavailable`); nil before any answer.
+    public var serverState: String? { store.server?.rawValue }
+
+    /// Messages that are still true now; nil before any answer. Expired and dismissed messages are never counted.
+    public var messageCount: Int? {
+        store.server == nil ? nil : liveCount(at: now())
+    }
+
+    public var briefingGeneratedAt: Date? { store.generatedAt }
+
+    public var failure: JarvisHomeReadFailure? {
+        if let askFailure { return askFailure }
+        switch store.failure {
+        case .olderServer?: return .old
+        case .offline?: return .offline
+        case .error?: return .error
+        case nil: return nil
+        }
+    }
+
+    /// The later of the page's own wait and the one the store holds for the briefing; `.distantPast` when neither is set.
+    public var holdUntil: Date { max(ownHold, store.holdUntil ?? .distantPast) }
+
+    private func liveCount(at date: Date) -> Int {
+        store.items.filter { $0.expiresAt > date }.count
     }
 
     /// A page that shows the status went away: a watch in progress ends, so nothing keeps reading in the background.
@@ -343,7 +378,7 @@ public final class JarvisHomeBriefingModel {
     private func hold(retryAfter: Duration?) {
         guard let retryAfter, retryAfter > .zero else { return }
         let seconds = min(3600, Double(retryAfter.components.seconds))
-        holdUntil = max(holdUntil, now().addingTimeInterval(seconds))
+        ownHold = max(ownHold, now().addingTimeInterval(seconds))
     }
 
     private func readFailure(_ error: Error) -> (JarvisHomeReadFailure, transient: Bool, retryAfter: Duration?) {
@@ -358,33 +393,22 @@ public final class JarvisHomeBriefingModel {
 
     // MARK: Free reads
 
-    /// Reload: a read of the briefing and the status. It sends no request that could start a paid look.
-    public func reload() async {
+    /// Reload: the briefing, through the shared store, and the status. It sends no request that could start a paid
+    /// look. The owner's Reload reads the briefing now; opening the page (`force: false`) reads it only when the
+    /// store's copy is old, so a page opened after Home sends no second read. Reads in flight are shared.
+    public func reload(force: Bool = true) async {
         guard let client, canReload else { return }
+        connectStore()
         let started = generation
         let epoch = statusEpoch
         loading = true
         defer { if started == generation { loading = false } }
-        async let briefing = capture { try await client.currentBriefing() }
         async let statusRead = capture { try await client.status() }
-        let (briefingResult, statusResult) = await (briefing, statusRead)
+        if force { await store.reload() } else { await store.ensure() }
+        let statusResult = await statusRead
         guard started == generation else { return }
-        switch briefingResult {
-        case .success(let current): adopt(current)
-        case .failure(let error):
-            let (kind, transient, wait) = readFailure(error)
-            failure = kind
-            if transient { hold(retryAfter: wait) }
-            onFailure?(error)
-        }
+        if store.failure == nil { askFailure = nil }
         if epoch == statusEpoch { _ = apply(statusResult) }
-    }
-
-    private func adopt(_ briefing: JarvisHomeBriefing) {
-        serverState = briefing.state.rawValue
-        messageCount = briefing.items.count
-        briefingGeneratedAt = briefing.generatedAt
-        failure = nil
     }
 
     private enum StatusRead {
@@ -400,7 +424,6 @@ public final class JarvisHomeBriefingModel {
             if let at = next.generatedDate, let known, at < known { return .status(next, stale: true) }
             status = next
             statusFailure = nil
-            if briefingGeneratedAt == nil, let generated = next.generatedDate { briefingGeneratedAt = generated }
             adoptCeiling(next)
             return .status(next, stale: false)
         case .failure(let error):
@@ -429,6 +452,7 @@ public final class JarvisHomeBriefingModel {
     /// not before the pause below.
     public func askAgain() async {
         guard let client, canAsk(at: now()), !refreshing else { return }
+        connectStore()
         let started = generation
         refreshing = true
         requestCount += 1
@@ -438,7 +462,10 @@ public final class JarvisHomeBriefingModel {
         do {
             let result = try await client.askAgain()
             guard started == generation else { return }
-            if let current = result.current { adopt(current) }
+            if let current = result.current {
+                store.accept(current)
+                if store.failure == nil { askFailure = nil }
+            }
             kind = JarvisHomeRequestKind(result.outcome)
             if kind == .queued || kind == .coalesced {
                 base = [result.current?.generatedAt, briefingGeneratedAt, status?.generatedDate].compactMap { $0 }.max()
@@ -452,7 +479,7 @@ public final class JarvisHomeBriefingModel {
                 kind = .limited
                 wait = max(Self.afterFailure, named.map { min(Self.longest, $0) } ?? .zero)
             case .httpStatus(let code)? where code == 404 || code == 405:
-                failure = .old
+                askFailure = .old
                 kind = .old
             case .serviceUnavailable?:
                 kind = .refused
@@ -539,10 +566,12 @@ public final class JarvisHomeBriefingModel {
         finishWatch(.unconfirmed)
     }
 
+    /// One read through the shared store, which every surface sees at once; never a request for a new briefing.
     private func readBriefingAfterLook() async {
-        guard let client else { return }
         let started = generation
-        if let current = try? await client.currentBriefing(), started == generation { adopt(current) }
+        connectStore()
+        await store.reloadAfterLook()
+        if started == generation, store.failure == nil { askFailure = nil }
     }
 
     /// Resolves once an in-progress watch has finished (used by tests).
@@ -606,7 +635,7 @@ public final class JarvisHomeBriefingModel {
 
     public func presentation(now date: Date, when: (Date) -> String) -> JarvisHomeBriefingPresentation {
         let generatedDate = briefingGeneratedAt ?? status?.generatedDate
-        let count = messageCount ?? 0
+        let count = liveCount(at: date)
         var lines: [String] = []
         let headline: String
         func stamp() -> String { generatedDate.map(when) ?? "" }

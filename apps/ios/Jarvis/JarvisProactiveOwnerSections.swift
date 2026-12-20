@@ -291,7 +291,7 @@ struct JarvisProactiveHomeBriefingSection: View {
             TimelineView(.periodic(from: .now, by: 5)) { context in
                 section(model, now: context.date)
             }
-            .task(id: reloadToken) { await model.reload() }
+            .task(id: reloadToken) { await model.reload(force: false) }
             .onDisappear { model.stopWatching() }
         }
     }

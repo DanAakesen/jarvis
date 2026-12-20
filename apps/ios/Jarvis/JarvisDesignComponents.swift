@@ -742,6 +742,7 @@ struct JarvisEmptyState: View {
     var actionTitle: String?
     var actionImage: String?
     var action: (() -> Void)?
+    var isActionDisabled = false
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
@@ -761,6 +762,7 @@ struct JarvisEmptyState: View {
                     }
                 }
                 .buttonStyle(JarvisDesignButtonStyle(.standard, isSmall: true))
+                .disabled(isActionDisabled)
                 .padding(.top, 3)
             }
         }
@@ -779,6 +781,7 @@ struct JarvisFailureNotice: View {
     var message: String?
     var actionTitle: String?
     var action: (() -> Void)?
+    var isActionDisabled = false
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
@@ -796,6 +799,7 @@ struct JarvisFailureNotice: View {
             if let actionTitle, let action {
                 Button(actionTitle, action: action)
                     .buttonStyle(JarvisDesignButtonStyle(.standard, isSmall: true))
+                    .disabled(isActionDisabled)
                     .padding(.top, 3)
             }
         }

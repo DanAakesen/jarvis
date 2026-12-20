@@ -54,6 +54,25 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertEqual(app.state, .runningForeground, "The app stopped after opening Settings")
     }
 
+    /// The Home briefing card (the Today card's replacement) steps between the fixture's messages, takes a vote and
+    /// drops a dismissed message, with no way to ask for a new briefing.
+    func testHomeBriefingCardStepsVotesAndDismisses() {
+        launch(["--ui-test-navigation", "--ui-test-today"])
+        let item = element("today.briefing.item")
+        XCTAssertTrue(item.waitForExistence(timeout: 10), "The Home briefing card shows a message")
+        let first = item.label
+        let position = element("today.briefing.position")
+        XCTAssertTrue(position.waitForExistence(timeout: 5), "More than one message shows its position")
+        element("today.briefing.next").tap()
+        XCTAssertTrue(waitUntil(timeout: 5) { self.element("today.briefing.item").label != first }, "Next shows another message")
+        element("today.briefing.up").tap()
+        XCTAssertTrue(waitUntil(timeout: 5) { self.element("today.briefing.up").isSelected }, "A vote is shown as chosen")
+        let before = position.label
+        element("today.briefing.dismiss").tap()
+        XCTAssertTrue(waitUntil(timeout: 5) { self.element("today.briefing.position").label != before }, "A dismissed message goes")
+        XCTAssertFalse(app.buttons["Look again"].exists, "The card cannot ask for a new briefing")
+    }
+
     /// Every catalogued view's body type stays well below the size that overflowed the iPhone main thread's 1 MB stack
     /// (#2454: Notes, Proactive, Usage and an opened calendar event on iOS 27.3; the Simulator's 8 MB main thread never
     /// shows it). The app's probe resolves each body type on a thread of its own, measures the stack it touched and

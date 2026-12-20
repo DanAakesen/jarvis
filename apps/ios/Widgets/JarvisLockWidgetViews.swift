@@ -3,18 +3,14 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
-/// The Lock Screen widgets: the next entry, the tasks left today, the Factory, Talk and Dictate. They draw in the system's
+/// The Lock Screen widgets: the Home briefing, the tasks left today, the Factory, Talk and Dictate. They draw in the system's
 /// vibrant style, so colour carries no meaning here; every line reads on its own.
-private enum JarvisLockCopy {
-    /// "Planning · 13:00".
-    static func headline(_ event: JarvisAgendaWidgetData.Event, language: JarvisAppLanguage) -> String {
-        "\(event.title) \u{00b7} \(JarvisWidgetPhrase.time(event.start, language: language))"
-    }
-}
 
-/// Up next, rectangular or as the line above the clock.
+/// The Home briefing's current message, rectangular or as the line above the clock. Same item as the Home briefing page on
+/// Windows, in the room of three lines. A tap opens the full message.
 struct JarvisLockUpNextWidgetView: View {
     @Environment(\.widgetFamily) private var environmentFamily
+    @Environment(\.dynamicTypeSize) private var typeSize
     let entry: JarvisWidgetEntry
     /// The debug previews draw outside a widget, where the environment has no family.
     var familyOverride: WidgetFamily?
@@ -23,48 +19,46 @@ struct JarvisLockUpNextWidgetView: View {
     var body: some View {
         let language = entry.language
         Group {
-            if case .content(let data, _) = entry.agenda {
-                content(data, language: language)
-            } else {
-                message(JarvisWidgetCopy.nothingPlanned.text(language: language))
+            switch entry.briefingGlance {
+            case .current(let current): content(current, language: language)
+            case .empty: message(JarvisWidgetCopy.noBriefing.text(language: language))
+            case .notCurrent: message(JarvisWidgetCopy.openApp.text(language: language))
             }
         }
-        // Event titles, times and places are redacted while the device is locked.
+        // The message is redacted while the device is locked.
         .privacySensitive()
         .containerBackground(for: .widget) { Color.clear }
     }
 
     @ViewBuilder
-    private func content(_ data: JarvisAgendaWidgetData, language: JarvisAppLanguage) -> some View {
-        let upcoming = data.upcoming(at: entry.date)
-        if let next = upcoming.first {
+    private func content(_ current: JarvisHomeBriefingWidgetData.Entry, language: JarvisAppLanguage) -> some View {
+        Group {
             if family == .accessoryInline {
                 Label {
-                    Text(JarvisWidgetPhrase.inlineUpNext(next, language: language))
+                    Text(JarvisHomeBriefingGlance.inline(current))
                 } icon: {
-                    JarvisIcon(.calendar)
+                    JarvisIcon(.docText)
                 }
             } else {
+                // Three lines at most: a headline of two lines and one line of highlights. At the largest text sizes the
+                // highlights give way to a longer headline.
+                let roomy = typeSize < .xxxLarge
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(JarvisLockCopy.headline(next, language: language))
+                    Text(current.headline)
                         .font(JarvisWidgetType.text(13.5, .semibold))
-                        .lineLimit(1)
-                    Text(JarvisWidgetAgenda.detail(next, language: language))
-                        .font(JarvisWidgetType.text(12))
-                        .lineLimit(1)
-                    if let following = upcoming.dropFirst().first {
-                        Text(JarvisWidgetCopy.then.formatted(
-                            following.title, JarvisWidgetPhrase.time(following.start, language: language), language: language
-                        ))
-                        .font(JarvisWidgetType.text(12))
-                        .lineLimit(1)
+                        .lineLimit(roomy ? 2 : 3)
+                        .minimumScaleFactor(0.85)
+                    if roomy {
+                        Text(JarvisHomeBriefingGlance.highlightsLine(current))
+                            .font(JarvisWidgetType.text(12))
+                            .lineLimit(1)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-        } else {
-            message(JarvisWidgetCopy.nothingMoreToday.text(language: language))
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(JarvisHomeBriefingGlance.accessibilityLabel(current, language: language))
     }
 
     @ViewBuilder

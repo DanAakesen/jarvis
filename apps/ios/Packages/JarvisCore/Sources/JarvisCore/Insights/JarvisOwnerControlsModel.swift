@@ -54,8 +54,9 @@ public final class JarvisOwnerControlsModel {
     public let voiceField = JarvisGuardedAutosave<JarvisVoiceValues, String>(
         merge: { JarvisVoiceValues.merged(draft: $0, from: $1, onto: $2) }
     )
-    /// The Home briefing status and its separate monthly ceiling (shown on Proactive → Checks).
-    public let homeBriefing = JarvisHomeBriefingModel()
+    /// The Home briefing status and its separate monthly ceiling (shown on Proactive → Checks). Its briefing is the
+    /// store it was made with, which the app shares with Home and the Lock Screen widget.
+    public let homeBriefing: JarvisHomeBriefingModel
 
     public private(set) var writing = false
     public private(set) var reminderMessage: [String: String] = [:]
@@ -84,9 +85,14 @@ public final class JarvisOwnerControlsModel {
     @ObservationIgnored private var lastGoodReadBegan = -1
     @ObservationIgnored private var unconfirmedVersion: [String: Int] = [:]
 
-    public init(client: JarvisOwnerControlsClient? = nil, now: @escaping @Sendable () -> Date = { Date() }) {
+    public init(
+        client: JarvisOwnerControlsClient? = nil,
+        briefing: JarvisHomeBriefingStore? = nil,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
         self.client = client
         self.now = now
+        self.homeBriefing = JarvisHomeBriefingModel(briefing: briefing)
         budgetField.bind { [weak self] cap, revision in
             guard let self else { throw CancellationError() }
             return try await self.writeBudget(cap, revision)

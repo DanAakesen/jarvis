@@ -1,0 +1,993 @@
+import Foundation
+import XCTest
+@testable import JarvisCore
+
+@MainActor
+final class JarvisHomeBriefingStoreTests: XCTestCase {
+    private let start = Date(timeIntervalSince1970: 1_800_000_000)
+    private let clock = TestClock(Date(timeIntervalSince1970: 1_800_000_000))
+
+    private func item(
+        _ id: String, revision: String = "r1", expires: TimeInterval = 600, feedback: JarvisHomeBriefingItem.Feedback? = nil
+    ) -> JarvisHomeBriefingItem {
+        JarvisHomeBriefingItem(
+            id: id, revision: revision, headline: "Leave at 14:10 for \(id)", body: "Traffic is heavy, so leave at 14:10 to arrive.",
+            highlights: ["14:10"], expiresAt: start.addingTimeInterval(expires), feedback: feedback
+        )
+    }
+
+    private func briefing(
+        _ items: [JarvisHomeBriefingItem], state: JarvisHomeBriefing.State = .ready, generated: TimeInterval = -60
+    ) -> JarvisHomeBriefing {
+        JarvisHomeBriefing(state: state, generatedAt: start.addingTimeInterval(generated), items: items)
+    }
+
+    private func makeStore(_ reader: FakeBriefingReader, sleeper: ManualSleeper? = nil) -> JarvisHomeBriefingStore {
+        let clock = clock
+        let store = sleeper.map { sleeper in
+            JarvisHomeBriefingStore(now: { clock.value }, sleep: { try await sleeper.sleep($0) })
+        } ?? JarvisHomeBriefingStore(now: { clock.value })
+        store.connect(reader)
+        return store
+    }
+
+    /// Lets the tasks the store started run, without waiting for real time.
+    private func settle(until condition: () -> Bool) async {
+        for _ in 0..<2_000 where !condition() { await Task.yield() }
+    }
+
+    // MARK: Reading
+
+    func testTheReadAfterAFinishedLookIsOneSharedReadAndWaitsForAReadInFlight() async {
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a")], generated: -60))),
+            .success(.briefing(briefing([item("a"), item("b")], generated: -10))),
+        ])
+        let store = makeStore(reader)
+        await store.reloadAfterLook()
+        let first = await reader.readCount
+        XCTAssertEqual(first, 1, "with no read in flight the look costs one read, which every surface shares")
+        XCTAssertEqual(store.items.map(\.id), ["a"])
+
+        let held = FakeBriefingReader(
+            reads: [
+                .success(.briefing(briefing([item("a")], generated: -60))),
+                .success(.briefing(briefing([item("a"), item("b")], generated: -10))),
+            ],
+            holdsReads: true
+        )
+        let other = makeStore(held)
+        let earlier = Task { await other.reload() }
+        await settle { other.isLoading }
+        let after = Task { await other.reloadAfterLook() }
+        for _ in 0..<50 { await Task.yield() }
+        await held.openReads()
+        await earlier.value
+        await after.value
+        let reads = await held.readCount
+        XCTAssertEqual(reads, 2, "a read that may predate the look is awaited, then read again")
+        XCTAssertEqual(other.items.map(\.id), ["a", "b"])
+
+        other.disconnect()
+        await other.reloadAfterLook()
+        let idle = await held.readCount
+        XCTAssertEqual(idle, 2, "no account, no read")
+    }
+
+    func testAnAcceptedBriefingFollowsTheReadRulesAndWaitsForAVote() async {
+        let reader = FakeBriefingReader(
+            reads: [.success(.briefing(briefing([item("a")], generated: -60)))],
+            writes: [.success(.briefing(briefing([item("a", revision: "r2", feedback: .up)], generated: -5)))],
+            holdsWrites: true
+        )
+        let store = makeStore(reader)
+        await store.reload()
+        store.accept(briefing([item("a"), item("b")], generated: -20))
+        XCTAssertEqual(store.items.map(\.id), ["a", "b"], "a newer returned briefing is adopted")
+        store.accept(briefing([item("old")], generated: -3_600))
+        XCTAssertEqual(store.items.map(\.id), ["a", "b"], "an older one never replaces a newer one")
+
+        let vote = Task { await store.act(.up, on: "a") }
+        await settle { !store.pending.isEmpty }
+        store.accept(briefing([item("late")], generated: -10))
+        XCTAssertEqual(store.items.map(\.id), ["a", "b"], "while a vote is on its way its answer decides")
+        await reader.openWrites()
+        await vote.value
+        XCTAssertEqual(store.items.map(\.id), ["a"])
+        XCTAssertEqual(store.items[0].feedback, .up)
+
+        store.disconnect()
+        store.accept(briefing([item("other")], generated: 0))
+        XCTAssertTrue(store.items.isEmpty, "another account is never fed from a late answer")
+    }
+
+    func testReadKeepsServerOrderAndDropsExpiredMessages() async {
+        let reader = FakeBriefingReader(reads: [.success(.briefing(briefing([item("b"), item("gone", expires: -5), item("a")])))])
+        let store = makeStore(reader)
+        await store.reload()
+        XCTAssertEqual(store.items.map(\.id), ["b", "a"])
+        XCTAssertEqual(store.phase, .ready)
+        XCTAssertEqual(store.selected?.id, "b")
+    }
+
+    func testAnOlderAnswerNeverReplacesANewerOne() async {
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("new")], generated: -60))),
+            .success(.briefing(briefing([item("old")], generated: -3_600))),
+        ])
+        let store = makeStore(reader)
+        await store.reload()
+        await store.reload()
+        XCTAssertEqual(store.items.map(\.id), ["new"])
+    }
+
+    func testEnsureReadsOnlyWhenTheCopyIsOld() async {
+        let reader = FakeBriefingReader(reads: Array(repeating: .success(.briefing(briefing([item("a", expires: 7_200)]))), count: 3))
+        let store = makeStore(reader)
+        await store.ensure()
+        await store.ensure()
+        clock.advance(JarvisHomeBriefingStore.freshWithItems - 1)
+        await store.ensure()
+        let fresh = await reader.readCount
+        XCTAssertEqual(fresh, 1)
+        clock.advance(2)
+        await store.ensure()
+        let old = await reader.readCount
+        XCTAssertEqual(old, 2)
+    }
+
+    func testUnavailableKeepsWhatIsStillTrueAndSaysSo() async {
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a", expires: 3_000)]))),
+            .success(.briefing(briefing([], state: .unavailable, generated: 0))),
+        ])
+        let store = makeStore(reader)
+        await store.reload()
+        await store.reload()
+        XCTAssertEqual(store.items.map(\.id), ["a"])
+        XCTAssertEqual(store.failure, .error)
+        XCTAssertTrue(store.isShowingOldItems)
+    }
+
+    func testEmptyUnavailableAndOlderServerStayDistinct() async {
+        let empty = makeStore(FakeBriefingReader(reads: [.success(.briefing(briefing([], state: .empty)))]))
+        await empty.reload()
+        XCTAssertEqual(empty.phase, .empty)
+        XCTAssertTrue(empty.isConfirmedEmpty)
+        XCTAssertEqual(empty.widgetSection().value?.state, .empty)
+        let unavailable = makeStore(FakeBriefingReader(reads: [.success(.briefing(briefing([], state: .unavailable)))]))
+        await unavailable.reload()
+        XCTAssertEqual(unavailable.phase, .unavailable)
+        let older = makeStore(FakeBriefingReader(reads: [.success(.olderServer)]))
+        await older.reload()
+        XCTAssertEqual(older.phase, .failed(.olderServer))
+        XCTAssertEqual(older.widgetSection().value?.state, .olderServer)
+        XCTAssertEqual(makeStore(FakeBriefingReader()).phase, .loading)
+    }
+
+    func testAFailedReadKeepsOldMessagesAndNeverFakesAnEmptyBriefing() async {
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a", expires: 3_000)]))),
+            .failure(JarvisClientError.networkFailure),
+        ])
+        let store = makeStore(reader)
+        await store.reload()
+        await store.reload()
+        XCTAssertEqual(store.items.map(\.id), ["a"])
+        XCTAssertEqual(store.failure, .offline)
+
+        let cold = makeStore(FakeBriefingReader(reads: [.failure(JarvisClientError.responseDecodingFailure)]))
+        await cold.reload()
+        XCTAssertEqual(cold.phase, .failed(.error))
+        XCTAssertEqual(cold.widgetSection().status, .error)
+        XCTAssertNil(cold.widgetSection().value)
+    }
+
+    // MARK: Expiry and selection
+
+    func testExpiryDropsMessagesInOrderAndPublishes() async {
+        let reader = FakeBriefingReader(reads: [.success(.briefing(briefing([item("a", expires: 300), item("b", expires: 900)])))])
+        let store = makeStore(reader)
+        var publishes = 0
+        store.onChange = { publishes += 1 }
+        await store.reload()
+        let afterRead = publishes
+        clock.advance(301)
+        store.expire()
+        XCTAssertEqual(store.items.map(\.id), ["b"])
+        XCTAssertEqual(store.selected?.id, "b")
+        XCTAssertGreaterThan(publishes, afterRead)
+        clock.advance(700)
+        store.expire()
+        XCTAssertEqual(store.items, [])
+        XCTAssertFalse(store.isConfirmedEmpty, "messages that ran out are not an empty answer of the server")
+        XCTAssertEqual(store.phase, .unconfirmed, "the card never says \"nothing for Home\" before the server has")
+        XCTAssertEqual(store.widgetSection().value?.state, .ready)
+        XCTAssertEqual(store.widgetSection().value?.entries, [])
+        XCTAssertTrue(store.isReadAfterLastExpiryScheduled)
+        store.disconnect()
+        XCTAssertFalse(store.isReadAfterLastExpiryScheduled)
+    }
+
+    func testTheLastExpiryAllowsOneSharedReadThatConfirmsTheBriefing() async {
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a", expires: 300)]))), .success(.briefing(briefing([], state: .empty, generated: 0))),
+        ])
+        let store = makeStore(reader)
+        await store.reload()
+        clock.advance(301)
+        store.expire()
+        XCTAssertEqual(store.readAfterLastExpiryDelay(), 0.005, accuracy: 0.001, "the freshness window is already over")
+        async let first: Void = store.ensure()
+        async let second: Void = store.ensure()
+        _ = await (first, second)
+        let reads = await reader.readCount
+        XCTAssertEqual(reads, 2, "one more read, shared")
+        XCTAssertTrue(store.isConfirmedEmpty)
+        XCTAssertEqual(store.widgetSection().value?.state, .empty)
+        let sent = await reader.sent
+        XCTAssertTrue(sent.isEmpty, "nothing is generated or sent")
+    }
+
+    func testTheReadAfterTheLastExpiryWaitsForTheServersRetryAfter() async {
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a", expires: 30)]))),
+            .failure(JarvisClientError.rateLimited(retryAfter: .seconds(120))),
+            .success(.briefing(briefing([], state: .empty, generated: 0))),
+        ])
+        let store = makeStore(reader)
+        await store.reload()
+        clock.advance(10)
+        await store.reload()
+        XCTAssertTrue(store.isHeld)
+        clock.advance(21)
+        store.expire()
+        XCTAssertEqual(store.readAfterLastExpiryDelay(), 99.005, accuracy: 0.001, "waits until the named wait is over")
+        await store.ensure()
+        await store.reload()
+        var reads = await reader.readCount
+        XCTAssertEqual(reads, 2, "no read while the server asks the app to wait, the owner's retry included")
+        XCTAssertFalse(store.isConfirmedEmpty)
+        XCTAssertEqual(store.phase, .unconfirmed)
+        clock.advance(100)
+        await store.ensure()
+        reads = await reader.readCount
+        XCTAssertEqual(reads, 3)
+        XCTAssertTrue(store.isConfirmedEmpty)
+        XCTAssertEqual(store.phase, .empty)
+    }
+
+    func testTheScheduledReadAfterTheLastExpiryRunsOnceAndOnlyAfterItsDelay() async {
+        let sleeper = ManualSleeper()
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a", expires: 30)]))), .success(.briefing(briefing([], state: .empty, generated: 0))),
+        ])
+        let store = makeStore(reader, sleeper: sleeper)
+        await store.reload()
+        await settle { sleeper.waits.count == 1 }
+        XCTAssertEqual(sleeper.waits, [30], "the expiry timer of the one message")
+        clock.advance(31)
+        store.expire()
+        await settle { sleeper.waits.count == 2 }
+        XCTAssertEqual(sleeper.waits.last ?? 0, 29.005, accuracy: 0.001, "the read after the last expiry waits out the quiet minute")
+        XCTAssertEqual(store.phase, .unconfirmed)
+
+        // Woken before the quiet minute is over, the read waits for what is left instead of going out.
+        sleeper.fire(1)
+        await settle { sleeper.waits.count == 3 }
+        XCTAssertEqual(sleeper.waits.last ?? 0, 29.005, accuracy: 0.001)
+        var reads = await reader.readCount
+        XCTAssertEqual(reads, 1)
+
+        clock.advance(30)
+        sleeper.fire(2)
+        await settle { store.phase == .empty }
+        reads = await reader.readCount
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(store.phase, .empty)
+        XCTAssertFalse(store.isReadAfterLastExpiryScheduled)
+        XCTAssertEqual(sleeper.waits.count, 4, "no polling: the only new timer is the one that ends the empty answer")
+        XCTAssertEqual(sleeper.waits.last ?? 0, JarvisWidgetPolicy.staleAfter(.briefing) + 0.005, accuracy: 0.001)
+    }
+
+    func testARetryAfterThatArrivesWhileWaitingMovesTheScheduledRead() async {
+        let sleeper = ManualSleeper()
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a", expires: 30)]))),
+            .failure(JarvisClientError.rateLimited(retryAfter: .seconds(300))),
+            .success(.briefing(briefing([], state: .empty, generated: 0))),
+        ])
+        let store = makeStore(reader, sleeper: sleeper)
+        await store.reload()
+        await settle { sleeper.waits.count == 1 }
+        clock.advance(31)
+        store.expire()
+        await settle { sleeper.waits.count == 2 }
+        let first = 1
+        clock.advance(40)
+        await store.reload()
+        XCTAssertTrue(store.isHeld)
+        XCTAssertEqual(store.phase, .failed(.error))
+        await settle { sleeper.waits.count == 4 }
+        sleeper.fire(first)
+        await Task.yield()
+        var reads = await reader.readCount
+        XCTAssertEqual(reads, 2, "the earlier timer was replaced and sends nothing")
+        clock.advance(301)
+        sleeper.fireAll()
+        await settle { store.phase == .empty && store.holdUntil == nil }
+        reads = await reader.readCount
+        XCTAssertEqual(reads, 3)
+        XCTAssertFalse(store.isHeld)
+        XCTAssertNil(store.holdUntil)
+    }
+
+    func testRetryStaysOffUnderARetryAfterAndTheCardRecoversOnceWhenItEnds() async {
+        let sleeper = ManualSleeper()
+        let reader = FakeBriefingReader(reads: [
+            .failure(JarvisClientError.rateLimited(retryAfter: .seconds(120))),
+            .success(.briefing(briefing([], state: .empty, generated: 0))),
+        ])
+        let store = makeStore(reader, sleeper: sleeper)
+        await store.reload()
+        XCTAssertEqual(store.phase, .failed(.error))
+        XCTAssertTrue(store.isHeld, "the card disables Retry and says why")
+        XCTAssertEqual(store.holdUntil, start.addingTimeInterval(120))
+        XCTAssertTrue(store.isHoldReleaseScheduled)
+        XCTAssertTrue(store.isReadAfterLastExpiryScheduled)
+        await store.reload()
+        await store.ensure()
+        var reads = await reader.readCount
+        XCTAssertEqual(reads, 1, "nothing is sent during the wait")
+        await settle { sleeper.waits.count == 2 }
+
+        clock.advance(121)
+        sleeper.fireAll()
+        await settle { store.phase == .empty && store.holdUntil == nil }
+        reads = await reader.readCount
+        XCTAssertEqual(reads, 2, "one read when the wait is over")
+        XCTAssertFalse(store.isHeld)
+        XCTAssertNil(store.holdUntil)
+        XCTAssertFalse(store.isHoldReleaseScheduled)
+    }
+
+    func testSigningOutCancelsTheWaitAndTheScheduledRead() async {
+        let sleeper = ManualSleeper()
+        let reader = FakeBriefingReader(reads: [.failure(JarvisClientError.rateLimited(retryAfter: .seconds(120)))])
+        let store = makeStore(reader, sleeper: sleeper)
+        await store.reload()
+        await settle { sleeper.waits.count == 2 }
+        store.disconnect()
+        XCTAssertFalse(store.isHoldReleaseScheduled)
+        XCTAssertFalse(store.isReadAfterLastExpiryScheduled)
+        XCTAssertNil(store.holdUntil)
+        clock.advance(200)
+        sleeper.fireAll()
+        await Task.yield()
+        let reads = await reader.readCount
+        XCTAssertEqual(reads, 1, "a timer of the old account never reads for the next one")
+    }
+
+    func testARateLimitOnTheAutomaticReadExtendsTheWaitButNeverArmsAnotherRead() async {
+        let sleeper = ManualSleeper()
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a", expires: 30)]))),
+            .failure(JarvisClientError.rateLimited(retryAfter: .seconds(90))),
+            .success(.briefing(briefing([], state: .empty, generated: 0))),
+        ])
+        let store = makeStore(reader, sleeper: sleeper)
+        await store.reload()
+        await settle { sleeper.waits.count == 1 }
+        clock.advance(31)
+        store.expire()
+        await settle { sleeper.waits.count == 2 }
+        XCTAssertTrue(store.isReadAfterLastExpiryScheduled)
+
+        clock.advance(30)
+        sleeper.fire(1)
+        await settle { store.isHeld }
+        var reads = await reader.readCount
+        XCTAssertEqual(reads, 2, "the one automatic read went out")
+        XCTAssertEqual(store.holdUntil, start.addingTimeInterval(61 + 90), "the named wait is kept")
+        XCTAssertEqual(store.phase, .failed(.error))
+        XCTAssertFalse(store.isReadAfterLastExpiryScheduled, "a 429 on the automatic read arms no other read")
+        await settle { sleeper.waits.count == 3 }
+        XCTAssertEqual(sleeper.waits.last ?? 0, 90.005, accuracy: 0.001, "only the release of Retry is timed")
+
+        clock.advance(91)
+        sleeper.fire(2)
+        await settle { !store.isHeld && store.holdUntil == nil }
+        reads = await reader.readCount
+        XCTAssertEqual(reads, 2, "nothing is read when the wait ends")
+        XCTAssertEqual(sleeper.waits.count, 3, "no loop: nothing else was scheduled")
+        XCTAssertFalse(store.isHoldReleaseScheduled)
+        XCTAssertFalse(store.isReadAfterLastExpiryScheduled)
+
+        await store.reload()
+        reads = await reader.readCount
+        XCTAssertEqual(reads, 3, "Retry works again once the wait is over")
+        XCTAssertEqual(store.phase, .empty)
+    }
+
+    func testTheLastMessageRunningOutDuringAWaitIsUnconfirmedOnTheTimerPathAndAFailedRecoveryIsAFailure() async {
+        let sleeper = ManualSleeper()
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a", expires: 30)]))),
+            .failure(JarvisClientError.rateLimited(retryAfter: .seconds(120))),
+            .failure(JarvisClientError.rateLimited(retryAfter: .seconds(60))),
+        ])
+        let store = makeStore(reader, sleeper: sleeper)
+        await store.reload()
+        await settle { sleeper.waits.count == 1 }
+        clock.advance(10)
+        await store.reload()
+        XCTAssertEqual(store.phase, .ready, "the old message is still true and is shown with the issue line")
+        XCTAssertEqual(store.failure, .error)
+        await settle { sleeper.waits.count == 3 }
+        XCTAssertEqual(sleeper.waits[2], 20, accuracy: 0.001, "the expiry timer was re-armed for the message")
+
+        clock.advance(21)
+        sleeper.fire(2)
+        await settle { store.items.isEmpty }
+        XCTAssertEqual(store.phase, .unconfirmed, "nothing is left that the earlier failure could be about")
+        XCTAssertEqual(store.failure, .error, "the failure itself is kept")
+        XCTAssertTrue(store.isHeld, "Retry stays off and the card says why")
+        XCTAssertEqual(store.holdUntil, start.addingTimeInterval(130))
+        await settle { sleeper.waits.count == 4 }
+        var reads = await reader.readCount
+        XCTAssertEqual(reads, 2)
+
+        // The one automatic read is itself refused: that is a failure again, and it arms nothing.
+        clock.advance(120)
+        sleeper.fire(3)
+        await settle { store.phase == .failed(.error) }
+        reads = await reader.readCount
+        XCTAssertEqual(reads, 3)
+        XCTAssertFalse(store.isReadAfterLastExpiryScheduled)
+        XCTAssertTrue(store.isHeld)
+    }
+
+    func testAnOfflineFailureKeepsItsOwnReportWhenTheLastMessageRunsOut() async {
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a", expires: 30)]))), .failure(JarvisClientError.networkFailure),
+        ])
+        let store = makeStore(reader)
+        await store.reload()
+        clock.advance(10)
+        await store.reload()
+        XCTAssertFalse(store.isHeld)
+        clock.advance(21)
+        store.expire()
+        XCTAssertEqual(store.phase, .failed(.offline), "no wait was asked for, so the offline report stays")
+    }
+
+    func testAConfirmedEmptyAnswerLapsesOnceWithoutReadingAndANewAnswerStartsItAgain() async {
+        let sleeper = ManualSleeper()
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([], state: .empty))), .success(.briefing(briefing([], state: .empty, generated: 0))),
+        ])
+        let store = makeStore(reader, sleeper: sleeper)
+        var changes = 0
+        store.onChange = { changes += 1 }
+        let limit = JarvisWidgetPolicy.staleAfter(.briefing)
+        await store.reload()
+        await settle { sleeper.waits.count == 1 }
+        XCTAssertEqual(store.phase, .empty)
+        XCTAssertEqual(sleeper.waits.first ?? 0, limit + 0.005, accuracy: 0.001)
+        XCTAssertTrue(store.isConfirmationLapseScheduled)
+        let published = changes
+
+        // Woken early, the timer waits for what is left; the card is not invalidated before the limit.
+        clock.advance(1_000)
+        sleeper.fire(0)
+        await settle { sleeper.waits.count == 2 }
+        XCTAssertEqual(sleeper.waits.last ?? 0, limit - 1_000 + 0.005, accuracy: 0.001)
+        XCTAssertEqual(store.phase, .empty)
+        XCTAssertEqual(changes, published)
+
+        clock.advance(801)
+        sleeper.fire(1)
+        await settle { store.confirmationLapsed }
+        XCTAssertEqual(store.phase, .unconfirmed, "the old empty answer is no longer drawn as empty")
+        XCTAssertEqual(changes, published + 1, "the invalidation is published once")
+        XCTAssertFalse(store.isConfirmationLapseScheduled)
+        var reads = await reader.readCount
+        XCTAssertEqual(reads, 1, "ending the empty answer reads nothing")
+        XCTAssertEqual(sleeper.waits.count, 2, "no polling")
+
+        await store.reload()
+        reads = await reader.readCount
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(store.phase, .empty, "a new answer of the server confirms it again")
+        XCTAssertTrue(store.isConfirmationLapseScheduled)
+    }
+
+    func testANewAnswerOrSigningOutCancelsTheTimerOfTheOldEmptyAnswer() async {
+        let sleeper = ManualSleeper()
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([], state: .empty))), .success(.briefing(briefing([], state: .empty, generated: 0))),
+        ])
+        let store = makeStore(reader, sleeper: sleeper)
+        await store.reload()
+        await settle { sleeper.waits.count == 1 }
+        clock.advance(100)
+        await store.reload()
+        await settle { sleeper.waits.count == 2 }
+
+        clock.advance(1_750)
+        sleeper.fire(0)
+        await Task.yield()
+        XCTAssertFalse(store.confirmationLapsed, "the replaced timer does not end the newer answer")
+        XCTAssertEqual(store.phase, .empty)
+        sleeper.fire(1)
+        await settle { sleeper.waits.count == 3 }
+        XCTAssertFalse(store.confirmationLapsed, "woken early, the live timer waits for what is left")
+
+        store.disconnect()
+        XCTAssertFalse(store.isConfirmationLapseScheduled)
+        clock.advance(500)
+        sleeper.fireAll()
+        await Task.yield()
+        XCTAssertFalse(store.confirmationLapsed)
+        let reads = await reader.readCount
+        XCTAssertEqual(reads, 2)
+    }
+
+    func testEmptyIsOnlyAFreshConfirmedAnswerAndAnEmptiedBriefingIsConfirmedByTheServer() async {
+        let reader = FakeBriefingReader(
+            reads: [
+                .success(.briefing(briefing([], state: .empty))), .success(.briefing(briefing([item("a", expires: 4_000)], generated: -10))),
+            ],
+            writes: [.success(.briefing(briefing([], state: .ready, generated: -5)))]
+        )
+        let store = makeStore(reader)
+        await store.reload()
+        XCTAssertEqual(store.phase, .empty)
+        clock.advance(JarvisWidgetPolicy.staleAfter(.briefing) + 1)
+        XCTAssertEqual(store.phase, .unconfirmed, "an old confirmation is not drawn as empty, like the widget")
+
+        await store.reload()
+        XCTAssertEqual(store.phase, .ready)
+        await store.act(.dismiss, on: "a")
+        XCTAssertEqual(store.phase, .empty, "the server's own answer to the dismissal left nothing to show")
+        XCTAssertEqual(store.widgetSection().value?.state, .empty)
+    }
+
+    func testTheReadAfterTheLastExpiryCountsTheQuietMinuteFromTheLastRead() async {
+        let store = makeStore(FakeBriefingReader(reads: [.success(.briefing(briefing([item("a", expires: 30)])))]))
+        await store.reload()
+        clock.advance(31)
+        store.expire()
+        XCTAssertEqual(store.readAfterLastExpiryDelay(), 29.005, accuracy: 0.001)
+    }
+
+    func testStepWrapsAndSelectionSurvivesAReplacement() async {
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a"), item("b"), item("c")], generated: -60))),
+            .success(.briefing(briefing([item("x"), item("c"), item("b")], generated: -30))),
+        ])
+        let store = makeStore(reader)
+        await store.reload()
+        store.step(-1)
+        XCTAssertEqual(store.selected?.id, "c")
+        store.step(1)
+        XCTAssertEqual(store.selected?.id, "a")
+        store.select(id: "b")
+        await store.reload()
+        XCTAssertEqual(store.selected?.id, "b")
+        XCTAssertEqual(JarvisHomeBriefingSelection.step(from: 0, by: -1, count: 3), 2)
+        XCTAssertEqual(JarvisHomeBriefingSelection.reselect([item("a")], id: "zzz", index: 5), "a")
+        XCTAssertNil(JarvisHomeBriefingSelection.reselect([], id: nil, index: 0))
+    }
+
+    func testAccentsAreTwoAtMostHeadlineFirst() {
+        let value = JarvisHomeBriefingItem(
+            id: "a", revision: "r", headline: "Leave at 14:10", body: "Then 15:00 and 16:00 follow, 14:10 again.",
+            highlights: ["14:10", "15:00", "16:00"], expiresAt: start
+        )
+        let runs = JarvisHomeBriefingSelection.accents(for: value)
+        XCTAssertEqual(runs.headline.filter(\.isAccent).map(\.text), ["14:10"])
+        XCTAssertEqual(runs.body.filter(\.isAccent).map(\.text), ["15:00"])
+        XCTAssertEqual((runs.headline + runs.body).map(\.text).joined(), value.headline + value.body)
+    }
+
+    // MARK: Feedback
+
+    func testAVoteSendsTheRevisionAndAdoptsTheServersAnswer() async {
+        let reader = FakeBriefingReader(
+            reads: [.success(.briefing(briefing([item("a"), item("b")])))],
+            writes: [.success(.briefing(briefing([item("a", revision: "r2", feedback: .up), item("b")], generated: -30)))]
+        )
+        let store = makeStore(reader)
+        await store.reload()
+        await store.act(.up, on: "a")
+        let sent = await reader.sent
+        XCTAssertEqual(sent, [.init(action: .up, id: "a", revision: "r1")])
+        XCTAssertEqual(store.items[0].revision, "r2")
+        XCTAssertEqual(store.items[0].feedback, .up)
+        XCTAssertTrue(store.pending.isEmpty)
+        await store.act(.up, on: "a")
+        let again = await reader.sent.count
+        XCTAssertEqual(again, 1, "repeating the same vote sends nothing")
+    }
+
+    func testADismissedMessageStaysGoneEvenIfALaterReadStillHasIt() async {
+        let reader = FakeBriefingReader(
+            reads: [
+                .success(.briefing(briefing([item("a"), item("b")]))),
+                .success(.briefing(briefing([item("a"), item("b")], generated: -10))),
+            ],
+            writes: [.success(.briefing(briefing([item("b")], generated: -30)))]
+        )
+        let store = makeStore(reader)
+        await store.reload()
+        await store.act(.dismiss, on: "a")
+        XCTAssertEqual(store.items.map(\.id), ["b"])
+        await store.reload()
+        XCTAssertEqual(store.items.map(\.id), ["b"])
+    }
+
+    func testAStaleRefusalShowsTheLatestAndSaysSo() async {
+        let reader = FakeBriefingReader(
+            reads: [.success(.briefing(briefing([item("a")])))],
+            writes: [.success(.stale(current: briefing([item("a", revision: "r9")], generated: -20)))]
+        )
+        let store = makeStore(reader)
+        await store.reload()
+        await store.act(.down, on: "a")
+        XCTAssertEqual(store.notice, .changed)
+        XCTAssertEqual(store.items[0].revision, "r9")
+
+        let bare = FakeBriefingReader(
+            reads: [.success(.briefing(briefing([item("a")]))), .success(.briefing(briefing([item("a", revision: "r3")], generated: -5)))],
+            writes: [.success(.stale(current: nil))]
+        )
+        let other = makeStore(bare)
+        await other.reload()
+        await other.act(.dismiss, on: "a")
+        XCTAssertEqual(other.notice, .changed)
+        XCTAssertEqual(other.items[0].revision, "r3", "without a usable answer the briefing is read again")
+    }
+
+    func testFailedWritesSayWhyAndChangeNothing() async {
+        let reader = FakeBriefingReader(
+            reads: [.success(.briefing(briefing([item("a")])))],
+            writes: [.failure(JarvisClientError.rateLimited(retryAfter: nil)), .failure(JarvisClientError.networkFailure)]
+        )
+        let store = makeStore(reader)
+        await store.reload()
+        await store.act(.up, on: "a")
+        XCTAssertEqual(store.notice, .busy)
+        await store.act(.up, on: "a")
+        XCTAssertEqual(store.notice, .saveFailed)
+        XCTAssertEqual(store.items.map(\.revision), ["r1"])
+        XCTAssertNil(store.items[0].feedback)
+    }
+
+    // MARK: Lock Screen tap
+
+    func testFocusSelectsExactlyTheMessageTheWidgetDrew() async {
+        let reader = FakeBriefingReader(reads: Array(repeating: .success(.briefing(briefing([item("a"), item("b", revision: "r2")]))), count: 4))
+        let store = makeStore(reader)
+        await store.focus(.init(id: "b", revision: "r2"))
+        XCTAssertEqual(store.selected?.id, "b")
+        XCTAssertNil(store.notice)
+        await store.focus(.init(id: "b", revision: "r1"))
+        XCTAssertEqual(store.selected?.id, "b")
+        XCTAssertEqual(store.notice, .latest)
+        store.clearNotice()
+        await store.focus(.init(id: "dismissed", revision: "r1"))
+        XCTAssertEqual(store.selected?.id, "a")
+        XCTAssertEqual(store.notice, .gone)
+    }
+
+    func testFocusAfterAFailedReadClaimsNothingIsNew() async {
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a"), item("b")]))), .failure(JarvisClientError.networkFailure),
+        ])
+        let store = makeStore(reader)
+        await store.reload()
+        await store.focus(.init(id: "b", revision: "r1"))
+        XCTAssertEqual(store.selected?.id, "b")
+        XCTAssertNil(store.notice)
+        XCTAssertTrue(store.isShowingOldItems)
+        XCTAssertFalse(store.isCurrent(store.items[1]))
+    }
+
+    func testATapDuringAVoteWaitsForTheServersAnswerAndSaysOnlyThatTheLatestIsShown() async {
+        let reader = FakeBriefingReader(
+            reads: [
+                .success(.briefing(briefing([item("a"), item("b")]))),
+                .success(.briefing(briefing([item("a", revision: "r2", feedback: .up), item("b")], generated: -10))),
+            ],
+            writes: [.success(.briefing(briefing([item("a", revision: "r2", feedback: .up), item("b")], generated: -30)))],
+            holdsWrites: true
+        )
+        let store = makeStore(reader)
+        await store.reload()
+        let vote = Task { await store.act(.up, on: "a") }
+        await settle { store.pending.contains("a") }
+        XCTAssertTrue(store.pending.contains("a"))
+        let tap = Task { await store.focus(.init(id: "a", revision: "r1")) }
+        for _ in 0..<50 { await Task.yield() }
+        var reads = await reader.readCount
+        XCTAssertEqual(reads, 1, "the tap reads nothing while the vote has no answer")
+        XCTAssertNil(store.notice)
+
+        await reader.openWrites()
+        await vote.value
+        await tap.value
+        reads = await reader.readCount
+        XCTAssertEqual(reads, 2, "then one read that arrived after the tap decides")
+        XCTAssertTrue(store.pending.isEmpty)
+        XCTAssertEqual(store.selected?.id, "a")
+        XCTAssertEqual(store.items[0].revision, "r2")
+        XCTAssertEqual(store.notice, .latest, "a vote changes the revision, so this must not claim new content")
+        let sent = await reader.sent
+        XCTAssertEqual(sent.count, 1)
+    }
+
+    func testATapNeverResolvesAgainstAnotherAccount() async {
+        let reader = FakeBriefingReader(reads: [.success(.briefing(briefing([item("a")])))], holdsReads: true)
+        let store = makeStore(reader)
+        let tap = Task { await store.focus(.init(id: "a", revision: "r1")) }
+        await settle { store.isLoading }
+        store.disconnect()
+        store.connect(FakeBriefingReader(reads: [.success(.briefing(briefing([item("other")])))]))
+        await reader.openReads()
+        await tap.value
+        XCTAssertNil(store.notice)
+        XCTAssertNil(store.selectedID)
+        XCTAssertTrue(store.items.isEmpty)
+    }
+
+    func testATapBeforeAnAccountIsConnectedWaitsForItsFirstRead() async {
+        let clock = clock
+        let store = JarvisHomeBriefingStore(now: { clock.value })
+        await store.focus(.init(id: "b", revision: "r1"))
+        XCTAssertTrue(store.items.isEmpty)
+        let reader = FakeBriefingReader(reads: [.success(.briefing(briefing([item("a"), item("b")])))])
+        store.connect(reader)
+        await settle { store.selectedID == "b" }
+        XCTAssertEqual(store.selected?.id, "b")
+        XCTAssertNil(store.notice)
+
+        let late = JarvisHomeBriefingStore(now: { clock.value })
+        await late.focus(.init(id: "b", revision: "r1"))
+        clock.advance(JarvisHomeBriefingStore.deferredFocusWindow + 1)
+        let lateReader = FakeBriefingReader(reads: [.success(.briefing(briefing([item("b")])))])
+        late.connect(lateReader)
+        for _ in 0..<50 { await Task.yield() }
+        let reads = await lateReader.readCount
+        XCTAssertEqual(reads, 0, "an old tap is not applied to a later account")
+    }
+
+    // MARK: Widget copy, account and logout
+
+    func testTheWidgetCopyFollowsTheStoreAndIsClearedOnDisconnect() async {
+        let reader = FakeBriefingReader(reads: [.success(.briefing(briefing([item("a")])))])
+        let store = makeStore(reader)
+        XCTAssertNil(store.widgetSection().value, "nothing is published before the first read")
+        await store.reload()
+        let section = store.widgetSection()
+        XCTAssertEqual(section.status, .ok)
+        XCTAssertEqual(section.value?.entries.map(\.id), ["a"])
+        XCTAssertEqual(section.value?.generatedAt, start)
+
+        var publishes = 0
+        store.onChange = { publishes += 1 }
+        store.disconnect()
+        XCTAssertEqual(publishes, 1)
+        XCTAssertTrue(store.items.isEmpty)
+        XCTAssertFalse(store.isConnected)
+        XCTAssertNil(store.widgetSection().value)
+        XCTAssertEqual(store.widgetSection().status, .loading)
+    }
+
+    func testAReadThatFinishesAfterDisconnectIsDropped() async {
+        let reader = FakeBriefingReader(reads: [.success(.briefing(briefing([item("a")])))], holdsReads: true)
+        let store = makeStore(reader)
+        let pending = Task { await store.reload() }
+        await settle { store.isLoading }
+        store.disconnect()
+        await reader.openReads()
+        await pending.value
+        XCTAssertTrue(store.items.isEmpty)
+        XCTAssertNil(store.widgetSection().value)
+    }
+
+    func testOnlyTheReadAndTheFeedbackPathsAreEverRequested() async throws {
+        let transport = RecordingTransport()
+        let client = JarvisHomeBriefingClient(client: try JarvisClient(
+            configuration: JarvisClientConfiguration(baseURL: URL(string: "https://api.example.invalid/api")!),
+            transport: transport, tokenStore: StoreTokenStore(), accessTokenProvider: StoreTokenProvider()
+        ))
+        _ = try await client.read()
+        _ = try await client.send(.down, id: "a.b_c~1-2", expectedRevision: "r1")
+        _ = try await client.send(.dismiss, id: "a", expectedRevision: "r1")
+        for bad in ["", "../x", "a/b", "a?b", "a b", "é", String(repeating: "x", count: 129)] {
+            do {
+                _ = try await client.send(.up, id: bad, expectedRevision: "r1")
+                XCTFail("\(bad) must not become a path")
+            } catch {
+                XCTAssertEqual(error as? JarvisClientError, .invalidRequest)
+            }
+        }
+        let sent = await transport.sent
+        XCTAssertEqual(sent.map(\.url.path), ["/api/home/briefing", "/api/home/briefing/a.b_c~1-2/feedback", "/api/home/briefing/a/feedback"])
+        XCTAssertEqual(sent.map(\.method), [.get, .post, .post])
+        XCTAssertFalse(sent.contains { $0.url.path.contains("refresh") })
+        let body = try XCTUnwrap(sent[1].body)
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: body) as? [String: String], ["expectedRevision": "r1", "action": "down"])
+    }
+
+    func testAFeedbackConflictCarriesTheServersCurrentBriefing() async throws {
+        let current = #"{"state":"ready","generatedAt":"2026-05-01T10:00:00Z","items":[{"id":"a","revision":"r2","headline":"Leave at 14:10","body":"Leave at 14:10 now.","highlights":["14:10"],"expiresAt":"2026-05-01T12:00:00Z","feedback":null}]}"#
+        let transport = RecordingTransport(status: 409, body: #"{"error":"stale_briefing","current":\#(current)}"#)
+        let client = JarvisHomeBriefingClient(client: try JarvisClient(
+            configuration: JarvisClientConfiguration(baseURL: URL(string: "https://api.example.invalid/api")!),
+            transport: transport, tokenStore: StoreTokenStore(), accessTokenProvider: StoreTokenProvider()
+        ))
+        guard case .stale(let latest) = try await client.send(.up, id: "a", expectedRevision: "r1") else { return XCTFail("Expected a conflict") }
+        XCTAssertEqual(latest?.items.first?.revision, "r2")
+    }
+
+    // MARK: Fixtures
+
+    func testTheFixtureReaderAnswersLikeTheBackend() async throws {
+        let reader = JarvisHomeBriefingFixtureReader(now: start)
+        guard case .briefing(let first) = try await reader.read() else { return XCTFail("Expected a briefing") }
+        XCTAssertEqual(first.items.count, 3)
+        guard case .briefing(let voted) = try await reader.send(.up, id: "fixture-leave", expectedRevision: first.items[0].revision) else {
+            return XCTFail("Expected a briefing")
+        }
+        XCTAssertEqual(voted.items[0].feedback, .up)
+        XCTAssertNotEqual(voted.items[0].revision, first.items[0].revision)
+        guard case .stale = try await reader.send(.up, id: "fixture-leave", expectedRevision: first.items[0].revision) else {
+            return XCTFail("Expected a conflict for the old revision")
+        }
+        guard case .briefing(let rest) = try await reader.send(.dismiss, id: "fixture-leave", expectedRevision: voted.items[0].revision) else {
+            return XCTFail("Expected a briefing")
+        }
+        XCTAssertEqual(rest.items.map(\.id), ["fixture-invoice", "fixture-sleep"])
+    }
+}
+
+private final class TestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+
+    init(_ date: Date) { current = date }
+
+    var value: Date { lock.withLock { current } }
+
+    func advance(_ seconds: TimeInterval) { lock.withLock { current = current.addingTimeInterval(seconds) } }
+}
+
+/// Stands in for `Task.sleep`: every wait is recorded and ends only when the test fires it, or when its task is cancelled.
+private final class ManualSleeper: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [(seconds: TimeInterval, continuation: CheckedContinuation<Void, Never>?, done: Bool)] = []
+
+    var waits: [TimeInterval] { lock.withLock { entries.map(\.seconds) } }
+
+    func sleep(_ seconds: TimeInterval) async throws {
+        let index = lock.withLock { () -> Int in
+            entries.append((seconds, nil, false))
+            return entries.count - 1
+        }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let resume = lock.withLock { () -> Bool in
+                    if entries[index].done { return true }
+                    entries[index].continuation = continuation
+                    return false
+                }
+                if resume { continuation.resume() }
+            }
+        } onCancel: {
+            finish(index)
+        }
+        try Task.checkCancellation()
+    }
+
+    func fire(_ index: Int) { finish(index) }
+
+    func fireAll() { for index in 0..<waits.count { finish(index) } }
+
+    private func finish(_ index: Int) {
+        let continuation = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            guard index < entries.count, !entries[index].done else { return nil }
+            entries[index].done = true
+            defer { entries[index].continuation = nil }
+            return entries[index].continuation
+        }
+        continuation?.resume()
+    }
+}
+
+private actor FakeBriefingReader: JarvisHomeBriefingReading {
+    struct Sent: Equatable, Sendable {
+        let action: JarvisHomeBriefingAction
+        let id: String
+        let revision: String
+    }
+
+    private var reads: [Result<JarvisHomeBriefingClient.Reading, Error>]
+    private var writes: [Result<JarvisHomeBriefingClient.Writing, Error>]
+    private var readsOpen: Bool
+    private var writesOpen: Bool
+    private var readGate: [CheckedContinuation<Void, Never>] = []
+    private var writeGate: [CheckedContinuation<Void, Never>] = []
+    private(set) var readCount = 0
+    private(set) var sent: [Sent] = []
+
+    /// `holdsReads` and `holdsWrites` keep an answer back until the test opens the gate, so the order of events is
+    /// the test's and no real time is involved.
+    init(
+        reads: [Result<JarvisHomeBriefingClient.Reading, Error>] = [],
+        writes: [Result<JarvisHomeBriefingClient.Writing, Error>] = [],
+        holdsReads: Bool = false,
+        holdsWrites: Bool = false
+    ) {
+        self.reads = reads
+        self.writes = writes
+        readsOpen = !holdsReads
+        writesOpen = !holdsWrites
+    }
+
+    func openReads() {
+        readsOpen = true
+        readGate.forEach { $0.resume() }
+        readGate = []
+    }
+
+    func openWrites() {
+        writesOpen = true
+        writeGate.forEach { $0.resume() }
+        writeGate = []
+    }
+
+    func read() async throws -> JarvisHomeBriefingClient.Reading {
+        readCount += 1
+        if !readsOpen { await withCheckedContinuation { readGate.append($0) } }
+        guard !reads.isEmpty else { throw JarvisClientError.networkFailure }
+        return try reads.removeFirst().get()
+    }
+
+    func send(
+        _ action: JarvisHomeBriefingAction, id: String, expectedRevision: String
+    ) async throws -> JarvisHomeBriefingClient.Writing {
+        sent.append(Sent(action: action, id: id, revision: expectedRevision))
+        if !writesOpen { await withCheckedContinuation { writeGate.append($0) } }
+        guard !writes.isEmpty else { throw JarvisClientError.networkFailure }
+        return try writes.removeFirst().get()
+    }
+}
+
+private actor RecordingTransport: HTTPTransport {
+    private let status: Int
+    private let body: String
+    private(set) var sent: [HTTPRequest] = []
+
+    init(status: Int = 200, body: String? = nil) {
+        self.status = status
+        self.body = body ?? #"{"state":"empty","generatedAt":null,"items":[]}"#
+    }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        sent.append(request)
+        return HTTPResponse(statusCode: status, body: Data(body.utf8))
+    }
+}
+
+private struct StoreTokenStore: TokenStore {
+    func read() async throws -> String? { "session.fixture.token" }
+    func write(_ token: String) async throws {}
+    func delete() async throws {}
+}
+
+private struct StoreTokenProvider: AccessTokenProvider {
+    func currentToken(for request: HTTPRequest) async throws -> String { "entra.fixture.token" }
+    func requestSignIn() async {}
+}

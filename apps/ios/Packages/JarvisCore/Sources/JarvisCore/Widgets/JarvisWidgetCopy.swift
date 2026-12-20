@@ -17,6 +17,8 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
     case upNext, today, nothingPlanned, nothingMoreToday, now, talk, voice, chat, dictate, dictateHint
     case inMinutes, inHoursMinutes, inHours, tomorrow, moreThisWeek, needsYou, openApp
     case minutesShort, hoursShort, hoursMinutesShort, factoryCounts, tasksCaption, late, needsYouCount, then, healthPeriod, healthAt
+    case displayNameHomeBriefing, noBriefing
+
     public func text(language: JarvisAppLanguage) -> String {
         Self.table[self] ?? ""
     }
@@ -109,6 +111,8 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
         .then: "Then %@ %@",
         .healthPeriod: "Health \u{00b7} 30 days",
         .healthAt: "Apple Health %@",
+        .displayNameHomeBriefing: "Home briefing",
+        .noBriefing: "No briefing right now",
     ]
 
     public func formatted(_ argument: String, language: JarvisAppLanguage) -> String {
@@ -237,12 +241,6 @@ public enum JarvisWidgetPhrase {
             format: JarvisWidgetCopy.factoryCounts.text(language: language),
             data.count(.running), data.count(.review), data.count(.failed)
         )
-    }
-
-    /// The inline Lock Screen line: "Planning 13:00".
-    public static func inlineUpNext(_ event: JarvisAgendaWidgetData.Event, language: JarvisAppLanguage,
-                                    calendar: Calendar = .current) -> String {
-        "\(event.title) \(time(event.start, language: language, calendar: calendar))"
     }
 
     /// A task's time of day, or its date when it has none.

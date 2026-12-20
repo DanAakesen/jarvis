@@ -987,26 +987,120 @@ final class JarvisOwnerControlsTests: XCTestCase {
         """.utf8)
     }
 
-    private func homeBriefingJSON(count: Int, generatedAt: String? = "2027-01-15T08:00:00Z") -> Data {
-        let items = (0..<count).map { #"{"id":"i\#($0)","revision":"r","headline":"Today","body":"Nothing else","highlights":["Today"],"expiresAt":"2027-01-16T08:00:00Z","feedback":null}"# }
+    private func homeBriefingJSON(count: Int, generatedAt: String? = "2027-01-15T08:00:00Z", expired: Int = 0) -> Data {
+        let live = (0..<count).map { #"{"id":"i\#($0)","revision":"r","headline":"Today","body":"Nothing else","highlights":["Today"],"expiresAt":"2027-01-16T08:00:00Z","feedback":null}"# }
+        let past = (0..<expired).map { #"{"id":"x\#($0)","revision":"r","headline":"Earlier","body":"Over","highlights":["Earlier"],"expiresAt":"2027-01-15T07:00:00Z","feedback":null}"# }
+        let items = live + past
         let at = generatedAt.map { "\"\($0)\"" } ?? "null"
         return Data(#"{"state":"\#(count == 0 ? "empty" : "ready")","generatedAt":\#(at),"items":[\#(items.joined(separator: ","))]}"#.utf8)
     }
 
-    private func homeRefreshJSON(outcome: String, count: Int = 1) -> Data {
+    private func homeRefreshJSON(outcome: String, count: Int = 1, generatedAt: String? = "2027-01-15T08:00:00Z") -> Data {
         var body = Data(#"{"outcome":"\#(outcome)","retryAfterSeconds":null,"current":"#.utf8)
-        body.append(homeBriefingJSON(count: count))
+        body.append(homeBriefingJSON(count: count, generatedAt: generatedAt))
         body.append(Data("}".utf8))
         return body
     }
 
     @MainActor
-    private func homeModel(_ transport: OwnerFakeTransport, polls: ActorCounter = ActorCounter()) throws -> JarvisHomeBriefingModel {
+    private func homeModel(
+        _ transport: OwnerFakeTransport,
+        polls: ActorCounter = ActorCounter(),
+        store: JarvisHomeBriefingStore? = nil
+    ) throws -> JarvisHomeBriefingModel {
         JarvisHomeBriefingModel(
             client: JarvisHomeBriefingClient(client: try makeClient(transport)),
+            briefing: store,
             now: { Date(timeIntervalSince1970: 1_800_000_000) },
             sleeper: { _ in await polls.add() }
         )
+    }
+
+    @MainActor
+    private func sharedBriefingStore() -> JarvisHomeBriefingStore {
+        JarvisHomeBriefingStore(now: { Date(timeIntervalSince1970: 1_800_000_000) }, sleep: { _ in try await Task.sleep(for: .seconds(3600)) })
+    }
+
+    private func briefingReads(_ transport: OwnerFakeTransport) async -> Int {
+        await transport.requests.filter { $0.url.path == "/api/home/briefing" }.count
+    }
+
+    @MainActor
+    func testHomeProactiveReadsTheBriefingThroughTheSharedStoreSoEverySurfaceAgrees() async throws {
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/home/briefing", 200, homeBriefingJSON(count: 3, expired: 2)),
+            ("GET", "/api/home/briefing/status", 200, homeStatusJSON()),
+            ("POST", "/api/home/briefing/i0/feedback", 200, homeBriefingJSON(count: 3, generatedAt: "2027-01-15T08:30:00Z")),
+            ("GET", "/api/home/briefing/status", 200, homeStatusJSON()),
+        ])
+        let store = sharedBriefingStore()
+        let model = try homeModel(transport, store: store)
+        await model.reload()
+        XCTAssertEqual(model.messageCount, 3, "only messages that are still true are counted")
+        XCTAssertEqual(store.items.count, 3, "Proactive and Home hold the same messages")
+
+        await model.reload(force: false)
+        let reads = await briefingReads(transport)
+        XCTAssertEqual(reads, 1, "opening the page after a fresh read sends no second briefing read")
+
+        await store.act(.dismiss, on: "i0")
+        XCTAssertEqual(model.messageCount, 2, "a dismissal made on Home is seen here at once")
+        XCTAssertEqual(model.briefingGeneratedAt, store.generatedAt)
+        let after = await briefingReads(transport)
+        XCTAssertEqual(after, 1, "no read is sent to learn what the store already knows")
+
+        model.reset()
+        XCTAssertTrue(store.isConnected, "the shared store belongs to the app, not to this page")
+        XCTAssertEqual(model.messageCount, 2)
+        store.disconnect()
+        XCTAssertNil(model.messageCount, "another account never sees the last account's messages")
+        XCTAssertNil(model.serverState)
+        XCTAssertNil(model.briefingGeneratedAt)
+    }
+
+    @MainActor
+    func testHomeAskAgainAnswerNeverReplacesANewerBriefingAndCompletionReadsOnceWithoutAPaidRequest() async throws {
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/home/briefing", 200, homeBriefingJSON(count: 2, generatedAt: "2027-01-15T08:30:00Z")),
+            ("GET", "/api/home/briefing/status", 200, homeStatusJSON(generatedAt: "2027-01-15T08:30:00Z")),
+            ("POST", "/api/home/briefing/refresh", 200, homeRefreshJSON(outcome: "queued", count: 3, generatedAt: "2027-01-15T08:00:00Z")),
+            ("GET", "/api/home/briefing/status", 200, homeStatusJSON(generatedAt: "2027-01-15T09:00:00Z")),
+            ("GET", "/api/home/briefing", 200, homeBriefingJSON(count: 1, generatedAt: "2027-01-15T09:00:00Z")),
+        ])
+        let store = sharedBriefingStore()
+        var changes = 0
+        store.onChange = { changes += 1 }
+        let model = try homeModel(transport, store: store)
+        await model.reload()
+        XCTAssertEqual(model.messageCount, 2)
+
+        await model.askAgain()
+        XCTAssertEqual(model.messageCount, 2, "an older answer never replaces the newer briefing")
+        await model.settleWatch()
+        XCTAssertEqual(model.watchEnd, .completed)
+        XCTAssertEqual(model.messageCount, 1)
+        XCTAssertEqual(store.items.count, 1, "Home and the Lock Screen widget hold the new briefing too")
+        XCTAssertGreaterThan(changes, 0, "the widget copy is refreshed through the store")
+        let requests = await transport.requests
+        XCTAssertEqual(requests.filter { $0.url.path == "/api/home/briefing" }.count, 2, "the opening read and one read after the look")
+        XCTAssertEqual(requests.filter { $0.method.rawValue.uppercased() == "POST" }.count, 1, "completion never asks for a new briefing")
+    }
+
+    @MainActor
+    func testHomeAcceptedBriefingIsAdoptedOnlyWhileAnAccountIsConnected() async throws {
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/home/briefing", 200, homeBriefingJSON(count: 2)),
+            ("GET", "/api/home/briefing/status", 200, homeStatusJSON()),
+        ])
+        let store = sharedBriefingStore()
+        let model = try homeModel(transport, store: store)
+        await model.reload()
+        XCTAssertEqual(model.messageCount, 2)
+        store.accept(try XCTUnwrap(JarvisHomeBriefing.decode(homeBriefingJSON(count: 1, generatedAt: "2027-01-15T09:00:00Z"))))
+        XCTAssertEqual(model.messageCount, 1, "a newer answer is adopted")
+        store.disconnect()
+        store.accept(try XCTUnwrap(JarvisHomeBriefing.decode(homeBriefingJSON(count: 3, generatedAt: "2027-01-15T10:00:00Z"))))
+        XCTAssertNil(model.messageCount, "a store that serves no account adopts nothing")
     }
 
     @MainActor
