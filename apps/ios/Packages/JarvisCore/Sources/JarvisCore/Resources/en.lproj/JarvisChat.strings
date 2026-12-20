@@ -83,7 +83,9 @@
 "chat.retryWhenReplyEnds" = "Your message is kept. You can retry it when the reply ends.";
 "chat.keptRequestApart" = "Another message waits apart from your draft. Retry sends only that message.";
 "chat.keptRequestWaits" = "Another message waits apart from your draft. You can retry it when the reply ends.";
-"chat.handoffPlusNotAdded" = "Your draft in Chat has its own text or files, so the + choice from Home was not added to it. Use + here to add to that draft.";
+"chat.keptRequestNeedsWords" = "A photo or file waits apart from your draft. Chat needs a message to send it. Add it to a new message once your draft is sent or cleared.";
+"chat.keptRequestAddToMessage" = "Add to message";
+"chat.handoffPlusApart" = "Your draft in Chat has its own text or files, so what you pick from Home waits apart from it. Your draft is unchanged and nothing was sent. Use + here to add to that draft instead.";
 "chat.draftAlreadySent" = "This draft was already sent. Nothing was sent twice.";
 "chat.draftEditedAfterSent" = "The draft was already sent, so this edit was not. It is back in the box. Check Chat before sending it again.";
 "chat.draftEditedAfterSentApart" = "The draft was already sent, so this edit was not. It waits apart from your newer draft, which is unchanged. Check Chat before sending it again.";

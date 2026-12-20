@@ -6,26 +6,32 @@ import Observation
 public struct ComposerDraft: Equatable, Sendable {
     public private(set) var text: String
     public private(set) var revision = UUID()
+    /// Counts every change to the text inside this input session, whoever made it, so a later reader can tell that the
+    /// draft is exactly as it was left without comparing words. A write that changes nothing does not count.
+    public private(set) var editCount = 0
 
     public init(text: String = "") { self.text = text }
 
-    public mutating func replace(with text: String) { self.text = text }
+    public mutating func replace(with text: String) { set(text) }
 
     public mutating func appendDictation(_ transcript: String) {
         guard !transcript.isEmpty else { return }
-        if let last = text.last, !last.isWhitespace { text.append(" ") }
-        text.append(transcript)
+        var appended = text
+        if let last = appended.last, !last.isWhitespace { appended.append(" ") }
+        appended.append(transcript)
+        set(appended)
     }
 
     public mutating func edit(_ text: String, revision: UUID) {
         guard revision == self.revision else { return }
-        self.text = text
+        set(text)
     }
 
     public mutating func consume() -> String {
         let submitted = text
         revision = UUID()
         text = ""
+        editCount = 0
         return submitted
     }
 
@@ -33,8 +39,14 @@ public struct ComposerDraft: Equatable, Sendable {
     @discardableResult
     public mutating func restore(_ submitted: String, revision: UUID) -> Bool {
         guard revision == self.revision, text.isEmpty else { return false }
-        text = submitted
+        set(submitted)
         return true
+    }
+
+    private mutating func set(_ newText: String) {
+        guard newText != text else { return }
+        text = newText
+        editCount += 1
     }
 }
 
