@@ -3866,31 +3866,29 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
             await until(() => responseCreates(relay).length === 1, 'typed create sent');
             relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
             await speakTurn(relay, 'item_cut', 'No, add eggs');
-            // Nothing says whether this untagged response is the typed create's or the provider's.
+            // Nothing says whether this untagged response is the typed create's or the provider's, but Dan's spoken turn
+            // is waiting and the typed turn belongs to the create in flight: the response answers the spoken turn.
             relay.sendUpstream({ type: 'response.created', response: { id: 'resp_unknown' } });
             relay.sendUpstream(completedToolResponse('call_u', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_unknown'));
-            await settle(liveSockets);
-            expect(piInputs).toEqual([]);
-            expect(functionOutputs(relay.upstreamEvents)).toEqual([]);
-            expect(targetedCancels(relay).map(c => c.response_id)).toContain('resp_unknown');
-            relay.sendUpstream({ type: 'response.done', response: { id: 'resp_unknown', status: 'cancelled' } });
-            await settle(liveSockets);
+            await until(() => piInputs.length === 1, 'speech tool call reached PI');
+            expect(piInputs).toEqual(['No, add eggs']);
+            expect(targetedCancels(relay).map(c => c.response_id)).not.toContain('resp_unknown');
+            await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_u'), 'speech tool output');
             expect(relay.browser.readyState).toBe(WebSocket.OPEN);
-
-            // The unanswered typed create is given up after 10 s, then Dan's speech is created for explicitly.
-            clock.runTo(clock.now() + 10_100);
-            await until(() => responseCreates(relay).length >= 2, 'create for the spoken turn');
-            const spokenIndex = responseCreates(relay).length - 1;
-            audioReply(relay, 'resp_spoken', 'Eggs added.', spokenIndex);
-            await until(() => writes.some(w => w.text === 'Eggs added.'), 'spoken reply saved');
-            expect(piInputs).toEqual([]);
-            expect(writes.filter(w => w.role === 'dan').map(w => w.text)).toContain('No, add eggs');
-            expect(writes.filter(w => w.role === 'jarvis').map(w => w.text)).toEqual(['Eggs added.']);
             expect(logs.join('\n')).toContain('voice.response_ownership_ambiguous');
+
+            // Finishing the reply and letting the typed create time out changes nothing about who got PI's work.
+            relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_unknown', transcript: 'Eggs added.' });
+            relay.sendUpstream({ type: 'response.done', response: { id: 'resp_unknown', status: 'completed' } });
+            await settle(liveSockets);
+            clock.runTo(clock.now() + 10_100);
+            await settle(liveSockets);
+            expect(piInputs).toEqual(['No, add eggs']);
+            expect(writes.filter(w => w.role === 'dan').map(w => w.text)).toContain('No, add eggs');
             expect(relay.browser.readyState).toBe(WebSocket.OPEN);
           });
 
-          it('retries a typed create that is never answered once, then releases it so the next Send is accepted and PI never gets the typed words', async () => {
+          it('releases a typed create that is never answered after 10 seconds, so the next Send is accepted and PI never gets the typed words', async () => {
             const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
             const piInputs: string[] = [];
             const logs: string[] = [];
@@ -3901,11 +3899,8 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
             await until(() => responseCreates(relay).length === 1, 'typed create sent');
 
             clock.runTo(clock.now() + 10_100);
-            await until(() => responseCreates(relay).length === 2, 'typed create sent again once');
-            expect(tagOf(relay, 1)).not.toBe(tagOf(relay, 0));
-            clock.runTo(clock.now() + 10_100);
             await settle(liveSockets);
-            expect(responseCreates(relay)).toHaveLength(2);
+            expect(responseCreates(relay)).toHaveLength(1);
             expect(logs.join('\n')).toContain('voice.response_create_released');
 
             // Send is no longer busy, and nothing replays the earlier text.
@@ -3913,9 +3908,9 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
             sendTyped(relay, id, 'Add eggs');
             await until(() => receipts(relay).length === 2, 'second receipt');
             expect(receipts(relay)[1]).toMatchObject({ clientMessageId: id, status: 'accepted' });
-            await until(() => responseCreates(relay).length === 3, 'next typed create sent');
+            await until(() => responseCreates(relay).length === 2, 'next typed create sent');
             expect(sentTexts(relay)).toEqual(['Add milk to my list', 'Add eggs']);
-            audioReply(relay, 'resp_eggs', 'Eggs added.', 2);
+            audioReply(relay, 'resp_eggs', 'Eggs added.', 1);
             await until(() => writes.some(w => w.text === 'Eggs added.'), 'reply saved');
 
             // A later spoken tool call runs PI with the spoken words only.
@@ -3938,7 +3933,7 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
             await until(() => responseCreates(relay).length === 1, 'typed create sent');
             const abandoned = tagOf(relay, 0);
             clock.runTo(clock.now() + 10_100);
-            await until(() => responseCreates(relay).length === 2, 'typed create sent again');
+            await settle(liveSockets);
 
             relay.upstreamSockets[0]!.send(JSON.stringify({
               type: 'error',
@@ -3949,50 +3944,22 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
             }));
             await settle(liveSockets);
             expect(relay.browser.readyState).toBe(WebSocket.OPEN);
-            audioReply(relay, 'resp_milk', 'Milk added.', 1);
-            await until(() => writes.some(w => w.text === 'Milk added.'), 'reply saved');
+            sendTyped(relay, inputTextId(), 'Add eggs');
+            await until(() => responseCreates(relay).length === 2, 'next typed create sent');
+            audioReply(relay, 'resp_eggs', 'Eggs added.', 1);
+            await until(() => writes.some(w => w.text === 'Eggs added.'), 'reply saved');
             expect(relay.browser.readyState).toBe(WebSocket.OPEN);
             expect(piInputs).toEqual([]);
           });
 
-          it('accepts a fresh Send right after the first timeout instead of waiting for the resend, and a late answer to the resend is cancelled by ID', async () => {
-            const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+          it('ignores a late conversation_already_has_active_response that names no create, without closing the call', async () => {
             const piInputs: string[] = [];
-            const relay = await startRelay(storeFor('813', writes), {
+            const relay = await startRelay(storeFor('813', []), {
               async *stream(input) { piInputs.push(input.text); yield 'Done.'; },
             }, undefined, { headers: windowsHeaders, interruptResponse: false });
             sendTyped(relay, inputTextId(), 'Add milk to my list');
             await until(() => responseCreates(relay).length === 1, 'typed create sent');
             clock.runTo(clock.now() + 10_100);
-            await until(() => responseCreates(relay).length === 2, 'typed create sent again');
-            const resendTag = tagOf(relay, 1);
-
-            const id = inputTextId();
-            sendTyped(relay, id, 'Add eggs');
-            await until(() => receipts(relay).length === 2, 'second receipt');
-            expect(receipts(relay)[1]).toMatchObject({ clientMessageId: id, status: 'accepted' });
-            await until(() => responseCreates(relay).length === 3, 'create of the fresh Send');
-            expect(tagOf(relay, 2)).not.toBe(resendTag);
-
-            // The provider answers the resend late: nobody is waiting for it.
-            audioReply(relay, 'resp_resend', 'Milk added.', 1);
-            await settle(liveSockets);
-            expect(targetedCancels(relay).map(c => c.response_id)).toContain('resp_resend');
-            audioReply(relay, 'resp_eggs', 'Eggs added.', 2);
-            await until(() => writes.some(w => w.text === 'Eggs added.'), 'reply saved');
-            expect(writes.map(w => w.text)).not.toContain('Milk added.');
-            expect(piInputs).toEqual([]);
-            expect(relay.browser.readyState).toBe(WebSocket.OPEN);
-          });
-
-          it('ignores a late conversation_already_has_active_response that names no create, without closing the call', async () => {
-            const piInputs: string[] = [];
-            const relay = await startRelay(storeFor('814', []), {
-              async *stream(input) { piInputs.push(input.text); yield 'Done.'; },
-            }, undefined, { headers: windowsHeaders, interruptResponse: false });
-            sendTyped(relay, inputTextId(), 'Add milk to my list');
-            await until(() => responseCreates(relay).length === 1, 'typed create sent');
-            clock.runTo(clock.now() + 20_100);
             await settle(liveSockets);
 
             relay.upstreamSockets[0]!.send(JSON.stringify({
@@ -4001,7 +3968,38 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
             }));
             await settle(liveSockets);
             expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+            expect(responseCreates(relay)).toHaveLength(1);
             expect(piInputs).toEqual([]);
+          });
+
+          it('with no tag echo, runs PI for the spoken request with the typed constraint as context, and runs nothing from the abandoned typed create', async () => {
+            const inputs: ConversationAgentInput[] = [];
+            const relay = await startRelay(storeFor('814', []), {
+              async *stream(input) { inputs.push(input); yield 'Done.'; },
+            }, undefined, { headers: windowsHeaders, interruptResponse: false });
+            const typedText = 'Keep it under two hours and not on Friday.';
+            sendTyped(relay, inputTextId(), typedText);
+            await until(() => responseCreates(relay).length === 1, 'typed create sent');
+            relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+            await speakTurn(relay, 'item_book', 'Book the offsite');
+
+            // Whichever request the provider's untagged response answered, the relay runs PI from its own record of the owner's turn, never from the call arguments.
+            relay.sendUpstream({ type: 'response.created', response: { id: 'resp_unknown' } });
+            relay.sendUpstream(completedToolResponse('call_u', VOICE_TOOL_ASK_JARVIS, { request: typedText }, 'resp_unknown'));
+            await until(() => inputs.length === 1, 'spoken tool call reached PI');
+            expect(inputs[0]!.text).toBe('Book the offsite');
+            expect(inputs[0]!.voiceConversationContext).toBe(`Dan: ${typedText}`);
+
+            // The typed create is given up on; its own answer arrives late with its own tag and runs no tool, and a replayed call does not run twice.
+            clock.runTo(clock.now() + 10_100);
+            await settle(liveSockets);
+            createdFor(relay, 0, 'resp_typed_late');
+            relay.sendUpstream(completedToolResponse('call_late', VOICE_TOOL_ASK_JARVIS, { request: typedText }, 'resp_typed_late'));
+            relay.sendUpstream(completedToolResponse('call_u', VOICE_TOOL_ASK_JARVIS, { request: typedText }, 'resp_unknown'));
+            await settle(liveSockets);
+            expect(targetedCancels(relay).map(c => c.response_id)).toContain('resp_typed_late');
+            expect(inputs).toHaveLength(1);
+            expect(relay.browser.readyState).toBe(WebSocket.OPEN);
           });
         });
 
