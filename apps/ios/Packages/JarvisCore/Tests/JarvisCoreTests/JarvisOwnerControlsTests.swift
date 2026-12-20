@@ -1021,6 +1021,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         JarvisHomeBriefingStore(now: { Date(timeIntervalSince1970: 1_800_000_000) }, sleep: { _ in try await Task.sleep(for: .seconds(3600)) })
     }
 
+    @MainActor
     private func briefingReads(_ transport: OwnerFakeTransport) async -> Int {
         await transport.requests.filter { $0.url.path == "/api/home/briefing" }.count
     }
