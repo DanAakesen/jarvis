@@ -3951,6 +3951,26 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
             expect(relay.browser.readyState).toBe(WebSocket.OPEN);
             expect(piInputs).toEqual([]);
           });
+
+          it('ignores a late conversation_already_has_active_response that names no create, without closing the call', async () => {
+            const piInputs: string[] = [];
+            const relay = await startRelay(storeFor('813', []), {
+              async *stream(input) { piInputs.push(input.text); yield 'Done.'; },
+            }, undefined, { headers: windowsHeaders, interruptResponse: false });
+            sendTyped(relay, inputTextId(), 'Add milk to my list');
+            await until(() => responseCreates(relay).length === 1, 'typed create sent');
+            clock.runTo(clock.now() + 10_100);
+            await settle(liveSockets);
+
+            relay.upstreamSockets[0]!.send(JSON.stringify({
+              type: 'error',
+              error: { type: 'invalid_request_error', code: 'conversation_already_has_active_response', message: 'Active response in progress' },
+            }));
+            await settle(liveSockets);
+            expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+            expect(responseCreates(relay)).toHaveLength(1);
+            expect(piInputs).toEqual([]);
+          });
         });
 
         it('cancels a response created after the 10 second watchdog by ID, without binding it or holding back what follows', async () => {

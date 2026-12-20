@@ -259,7 +259,9 @@ function createdTag(event: Record<string, unknown>): string | undefined {
 function upstreamErrorEventId(event: Record<string, unknown>): string | undefined {
   const body = typeof event.error === 'object' && event.error !== null && !Array.isArray(event.error)
     ? event.error as Record<string, unknown> : event;
-  return typeof body.event_id === 'string' && body.event_id.length <= 128 ? body.event_id : undefined;
+  // The client event an error answers is named inside the error body; a client that only sees it on the frame still matches.
+  const id = typeof body.event_id === 'string' ? body.event_id : event.event_id;
+  return typeof id === 'string' && id.length <= 128 ? id : undefined;
 }
 
 /** The upstream error's type, code and param as short tokens; its message can echo Dan's words and is never logged. */
@@ -2959,6 +2961,12 @@ function registerVoiceRoute(
             }
           }
           // The response that made the provider refuse is ending or ending soon; its terminal event flushes the queue.
+          return;
+        }
+        if (fields.errorCode === 'conversation_already_has_active_response') {
+          // A refusal that names no create in flight (a late one, or one the relay already gave up on) means only that a
+          // response was active: nothing to resend or release, and no reason to end the call.
+          log.warn({ failure: 'provider_error', ...fields, language }, 'voice.upstream_event_error');
           return;
         }
         log.warn({ failure: 'provider_error', ...fields, language }, 'voice.upstream_event_error');
