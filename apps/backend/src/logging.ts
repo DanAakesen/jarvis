@@ -1425,6 +1425,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       fields.textLength = length;
     }
     if (input.language === 'da' || input.language === 'en') fields.language = input.language;
+    if (input.scope === 'windows' || input.scope === 'iphone') fields.scope = input.scope;
   }
   if (input.msg === 'voice.activity_published') {
     // The state a client sees, what published it and what was still busy: no content.

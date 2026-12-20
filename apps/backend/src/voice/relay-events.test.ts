@@ -199,7 +199,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
             ? JSON.stringify({
               shared: { interruptResponse: extra.interruptResponse },
               windows: { interruptResponse: extra.interruptResponse },
-              iphone: {},
+              iphone: { interruptResponse: extra.interruptResponse },
               updatedAt: '2026-04-15T06:00:00.000Z',
             })
             : undefined,
@@ -2982,6 +2982,7 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
   afterEach(() => { holdCreates = false; });
   const inputTextId = () => crypto.randomUUID();
   const windowsHeaders = { 'x-jarvis-voice-scope': 'windows' };
+  const iphoneHeaders = { 'x-jarvis-voice-scope': 'iphone' };
   const receipts = (relay: Awaited<ReturnType<typeof startRelay>>) =>
     relay.received.filter(e => e.type === 'jarvis.voice.input_text.receipt');
   const typedItems = (relay: Awaited<ReturnType<typeof startRelay>>) =>
@@ -3007,17 +3008,21 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
     relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript });
   };
 
-  it('only Windows Voice advertises and accepts typed input; other scopes keep the unsupported-event close', async () => {
+  it('Windows and iPhone Voice advertise and accept typed input; other scopes keep the unsupported-event close', async () => {
     const windows = await startRelay(storeFor('740'), { async *stream() { yield 'unused'; } }, undefined, { headers: windowsHeaders });
     expect(windows.received.filter(e => e.type === 'jarvis.voice.input_text.ready')).toEqual([
       { type: 'jarvis.voice.input_text.ready', maxChars: 4000, interruptResponse: true },
     ]);
-    const iphone = await startRelay(storeFor('741'), { async *stream() { yield 'unused'; } });
-    expect(iphone.received.some(e => e.type === 'jarvis.voice.input_text.ready')).toBe(false);
-    const closed = new Promise<number>(resolve => iphone.browser.once('close', code => resolve(code)));
-    sendTyped(iphone, inputTextId(), 'Hello');
+    const iphone = await startRelay(storeFor('741'), { async *stream() { yield 'unused'; } }, undefined, { headers: iphoneHeaders });
+    expect(iphone.received.filter(e => e.type === 'jarvis.voice.input_text.ready')).toEqual([
+      { type: 'jarvis.voice.input_text.ready', maxChars: 4000, interruptResponse: true },
+    ]);
+    const shared = await startRelay(storeFor('741'), { async *stream() { yield 'unused'; } });
+    expect(shared.received.some(e => e.type === 'jarvis.voice.input_text.ready')).toBe(false);
+    const closed = new Promise<number>(resolve => shared.browser.once('close', code => resolve(code)));
+    sendTyped(shared, inputTextId(), 'Hello');
     expect(await closed).toBe(1008);
-    expect(typedItems(iphone)).toEqual([]);
+    expect(typedItems(shared)).toEqual([]);
 
     const home = await startRelay(storeFor('742'), { async *stream() { yield 'unused'; } }, undefined, {
       headers: { ...windowsHeaders, 'x-jarvis-home-briefing': '1' },
@@ -3030,6 +3035,85 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       type: 'jarvis.voice.input_text.receipt', clientMessageId: id, status: 'rejected', reason: 'unavailable',
     });
     expect(typedItems(home)).toEqual([]);
+  });
+
+  describe('iPhone scope', () => {
+    const iphoneRelay = (id: string, extra: Parameters<typeof startRelay>[3] = {}, writes?: Array<{ id: string; role: string; text: string; model: string | null }>, logs?: string[]) =>
+      startRelay(storeFor(id, writes), { async *stream() { yield 'unused'; } }, logs, { headers: iphoneHeaders, ...extra });
+
+    it('takes typed text with the mic muted as one item, one reply and one saved turn, then logs the scope without the text', async () => {
+      const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+      const logs: string[] = [];
+      const relay = await iphoneRelay('760', {}, writes, logs);
+      const id = inputTextId();
+      sendTyped(relay, id, 'Typed on the phone');
+      await until(() => receipts(relay).length === 1, 'typed receipt');
+      expect(receipts(relay)[0]).toMatchObject({ clientMessageId: id, status: 'accepted' });
+      expect(typedItems(relay)).toHaveLength(1);
+      expect(responseCreates(relay)).toHaveLength(1);
+      sendTyped(relay, id, 'Typed on the phone');
+      await until(() => receipts(relay).length === 2, 'duplicate receipt');
+      expect(receipts(relay)[1]).toEqual(receipts(relay)[0]);
+      expect(typedItems(relay)).toHaveLength(1);
+      speakReply(relay, 'resp_phone', 'Noted.');
+      await until(() => writes.length === 2, 'turn and reply saved');
+      expect(writes.map(w => `${w.role}:${w.text}`)).toEqual(['dan:Typed on the phone', 'jarvis:Noted.']);
+      const typedLog = logs.join('').split('\n').filter(line => line.includes('voice.typed_input'));
+      expect(typedLog.some(line => line.includes('"scope":"iphone"'))).toBe(true);
+      expect(logs.join('')).not.toContain('Typed on the phone');
+    });
+
+    it('stops an active spoken reply when interruptResponse is on and answers busy when it is off', async () => {
+      const on = await iphoneRelay('761', { interruptResponse: true });
+      on.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      await speakTurn(on, 'item_talk', 'Tell me the news');
+      on.sendUpstream({ type: 'response.created', response: { id: 'resp_news' } });
+      on.sendUpstream({
+        type: 'response.output_audio.delta', response_id: 'resp_news', delta: Buffer.alloc(64, 2).toString('base64'),
+      });
+      await until(() => on.received.some(e => e.type === 'jarvis.voice.response.started'), 'reply playing');
+      sendTyped(on, inputTextId(), 'Actually, the weather?');
+      await until(() => receipts(on).length === 1, 'typed receipt');
+      expect(receipts(on)[0]).toMatchObject({ status: 'accepted' });
+      expect(on.upstreamEvents.some(e => e.type === 'response.cancel')).toBe(true);
+      expect(on.received.some(e => e.type === 'jarvis.voice.response.cancelled')).toBe(true);
+
+      const off = await iphoneRelay('762', { interruptResponse: false });
+      off.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      await speakTurn(off, 'item_talk2', 'Tell me the news');
+      off.sendUpstream({ type: 'response.created', response: { id: 'resp_news2' } });
+      sendTyped(off, inputTextId(), 'Actually, the weather?');
+      await until(() => receipts(off).length === 1, 'busy receipt');
+      expect(receipts(off)[0]).toMatchObject({ status: 'rejected', reason: 'busy' });
+      expect(off.upstreamEvents.some(e => e.type === 'response.cancel')).toBe(false);
+      expect(typedItems(off)).toEqual([]);
+    });
+
+    it('refuses Windows-only fields, and CarPlay or Windows-bound calls, without a turn or any Windows authority', async () => {
+      const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+      const relay = await iphoneRelay('763', {}, writes);
+      const id = inputTextId();
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_text', clientMessageId: id, text: 'Hello', windowsTabGrant: 'grant',
+      }));
+      await until(() => receipts(relay).length === 1, 'invalid receipt');
+      expect(receipts(relay)[0]).toEqual({
+        type: 'jarvis.voice.input_text.receipt', clientMessageId: id, status: 'rejected', reason: 'invalid',
+      });
+      expect(typedItems(relay)).toEqual([]);
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.browser.send(JSON.stringify({ type: 'jarvis.voice.input_audio.append', audio: 'AAE=', surface: 'carplay' }));
+      await settle(liveSockets);
+      const carId = inputTextId();
+      sendTyped(relay, carId, 'Hello');
+      await until(() => receipts(relay).length === 2, 'carplay receipt');
+      expect(receipts(relay)[1]).toEqual({
+        type: 'jarvis.voice.input_text.receipt', clientMessageId: carId, status: 'rejected', reason: 'unavailable',
+      });
+      expect(typedItems(relay)).toEqual([]);
+      expect(writes).toEqual([]);
+    });
   });
 
   it('speech, then typed with the mic muted, then speech share one conversation, one reply each and one saved turn each', async () => {

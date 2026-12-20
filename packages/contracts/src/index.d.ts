@@ -2143,6 +2143,7 @@ export type VoiceInputTextReceipt =
   };
 export declare const voiceInputTextReadySchema: ZodType<VoiceInputTextReady>;
 export declare const voiceInputTextSchema: ZodType<VoiceInputText>;
+export declare const voiceInputTextIphoneSchema: ZodType<Pick<VoiceInputText, 'type' | 'clientMessageId' | 'text'>>;
 export declare const voiceInputTextReceiptSchema: ZodType<VoiceInputTextReceipt>;
 export type VoiceReplyUnavailableReason = 'timeout' | 'ambiguous';
 export declare const voiceReplyUnavailableReasons: readonly VoiceReplyUnavailableReason[];

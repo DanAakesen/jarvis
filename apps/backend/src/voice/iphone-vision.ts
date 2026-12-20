@@ -235,7 +235,12 @@ export class IphoneVoiceVision {
     );
   }
 
-  async capture(turnId: string, turnText: string, signal: AbortSignal): Promise<IphoneVisualCapture | undefined> {
+  async capture(
+    turnId: string,
+    turnText: string,
+    signal: AbortSignal,
+    options: { readonly typed?: boolean } = {},
+  ): Promise<IphoneVisualCapture | undefined> {
     if (this.closed || signal.aborted) return undefined;
 
     const photo = this.getActivePendingPhoto();
@@ -256,6 +261,8 @@ export class IphoneVoiceVision {
     }
 
     if (!this.cameraOn) return undefined;
+    // A typed turn has no spoken item id for a live frame to carry, so waiting would only hold the reply back.
+    if (options.typed) return undefined;
 
     const outcome = await this.waitForTurnFrame(turnId, signal);
     if (outcome.kind === 'aborted' || outcome.kind === 'camera_off') return undefined;
