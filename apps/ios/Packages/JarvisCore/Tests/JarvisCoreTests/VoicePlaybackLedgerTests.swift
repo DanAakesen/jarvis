@@ -150,6 +150,35 @@ final class VoicePlaybackLedgerTests: XCTestCase {
         XCTAssertEqual(ledger.bufferPlayed(last), [])
     }
 
+    /// The relay cancels the finished "count" when Dan speaks, after a new answer has already started. Only the
+    /// cancelled reply goes silent; the new one keeps its audio and its session state, and a cancel that arrives
+    /// again or after the audio played out changes nothing.
+    func testCancellingAFinishedResponseLeavesANewerAnswerPlaying() {
+        var machine = VoiceSessionStateMachine()
+        var ledger = VoicePlaybackLedger()
+        for event in [VoiceSessionEvent.start, .connected, .sessionReady] { machine.apply(event) }
+
+        machine.apply(.responseCreated(id: "count"))
+        machine.apply(.audioDelta(responseID: "count"))
+        ledger.bufferScheduled(responseID: "count")
+        machine.apply(.responseFinished(responseID: "count"))
+        XCTAssertNil(ledger.responseFinished(responseID: "count"))
+        machine.apply(.responseCreated(id: "answer"))
+        machine.apply(.audioDelta(responseID: "answer"))
+        let answer = ledger.bufferScheduled(responseID: "answer")
+
+        XCTAssertEqual(VoiceCancelledPlayback.action(cancelled: "count", active: "answer"), .retire(["count"]))
+        machine.apply(.responseCancelled(responseID: "count"))
+        let retirement = ledger.retire(responseIDs: ["count"])
+        XCTAssertEqual(retirement.keptSequences, [answer])
+        for receipt in retirement.receipts { machine.apply(.playbackFinished(responseID: receipt.responseID)) }
+        XCTAssertEqual(machine.state, .speaking)
+
+        // The same cancel again, or one for audio that already played out, retires nothing.
+        XCTAssertFalse(ledger.retire(responseIDs: ["count"]).removedAudio)
+        XCTAssertEqual(ledger.bufferPlayed(answer), [.init(responseID: "answer", audible: true)])
+    }
+
     func testCancellingTheActiveResponseStopsEverythingAndAnEarlierOneOnlyItself() {
         XCTAssertEqual(VoiceCancelledPlayback.action(cancelled: "b", active: "b"), .stopAll)
         XCTAssertEqual(VoiceCancelledPlayback.action(cancelled: "a", active: "b"), .retire(["a"]))
