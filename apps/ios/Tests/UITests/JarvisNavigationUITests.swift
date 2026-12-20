@@ -54,6 +54,39 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertEqual(app.state, .runningForeground, "The app stopped after opening Settings")
     }
 
+    /// Voice opens from both of its entry points, Home's and Chat's Voice buttons, and shows its real controls (CC,
+    /// mute, add and End) before any of them is used. The app must keep running, and End must answer: the call stays
+    /// interruptible. The fixture call is synthetic, with no microphone and no network.
+    func testVoiceOpensFromHomeAndChat() {
+        for entry in [("Home", "today.voice", Page.today), ("Chat", "chat.mode", .chat)] {
+            launch(["--ui-test-navigation", "--ui-test-today"])
+            if entry.2 == .chat { tapNavigation("chat", opens: .chat) }
+            let open = element(entry.1)
+            XCTAssertTrue(open.waitForExistence(timeout: 10), "[\(entry.0)] the Voice button is missing")
+            open.tap()
+            let opened = screen(.voice).waitForExistence(timeout: 30)
+            let running = app.state == .runningForeground
+            XCTAssertTrue(running, "[\(entry.0)] the app stopped running when Voice opened (state \(app.state.rawValue))")
+            guard opened, running else {
+                attachTree("voice-from-\(entry.0)-not-open")
+                XCTFail("[\(entry.0)] Voice did not open")
+                app.terminate()
+                continue
+            }
+            for control in ["voice.captions", "voice.mic", "voice.add", "voice.end"] {
+                XCTAssertTrue(element(control).waitForExistence(timeout: 10), "[\(entry.0)] \(control) is missing")
+            }
+            let end = element("voice.end")
+            XCTAssertTrue(waitUntil(timeout: 10) { end.isHittable }, "[\(entry.0)] End cannot be tapped")
+            snapshot("voice-from-\(entry.0)")
+            end.tap()
+            // The call ends; where the app goes next depends on where Voice was opened, so only liveness is checked.
+            _ = waitUntil(timeout: 3) { self.app.state != .runningForeground }
+            XCTAssertEqual(app.state, .runningForeground, "[\(entry.0)] the app stopped after End")
+            app.terminate()
+        }
+    }
+
     /// The Home briefing card (the Today card's replacement) steps between the fixture's messages, takes a vote and
     /// drops a dismissed message, with no way to ask for a new briefing.
     func testHomeBriefingCardStepsVotesAndDismisses() {
@@ -2304,7 +2337,7 @@ final class JarvisNavigationUITests: XCTestCase {
     // MARK: Checks
 
     private enum Page: String {
-        case today, chat, settings, notes, status, proactive, calendar, health, softwareFactory, usage
+        case today, chat, voice, settings, notes, status, proactive, calendar, health, softwareFactory, usage
     }
 
     /// Attaches a picture of the screen without judging the navigation.

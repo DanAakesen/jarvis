@@ -3,12 +3,10 @@ import SwiftUI
 
 /// The Voice screen's floating footer: the typed composer (once the relay offers typing) above the control row.
 ///
-/// The footer, the composer and each control are views of their own, not builders inside `VoiceScreenView.body`. As
-/// builders they were built inside the screen's body call (the GeometryReader closure, the footer modifier, the
-/// VStack and the HStack closure of the row), so that one call stack held the whole screen's values and the
-/// composer's while the row's closure, a frame of several KB, was still to run. Opening Voice from Chat or Home
-/// overflowed the phone's 1 MB main thread there (`___chkstk_darwin` in the row's HStack closure, TestFlight 252).
-/// As views, SwiftUI evaluates each body on its own, shallow call stack.
+/// The footer, the composer and each control are views of their own, not builders inside `VoiceScreenView.body`, so
+/// each is evaluated on its own call stack instead of nested in the screen's body. This is a structural change to
+/// reduce stack pressure on the main thread: a crash opening Voice (TestFlight 252) was in the control row's closure
+/// as it was built inside that body. The cause is inferred from the crash trace and not proven on a device.
 struct VoiceFooter: View {
     let model: VoiceScreenModel
     let language: JarvisAppLanguage
