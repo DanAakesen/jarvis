@@ -714,6 +714,97 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(Policy.failedRequestFate(restoredIntoComposer: true), .replaceWithNewTurn)
     }
 
+    func testAFailedFollowUpGoesBackInTheComposerOnlyWhileItIsFreeAndNeverJoinsAnything() {
+        typealias Policy = ChatSteeringContinuationPolicy
+        XCTAssertEqual(Policy.failedFollowUpPlacement(composerText: "", hasPendingAttachments: false), .backInComposer)
+        XCTAssertEqual(Policy.failedFollowUpPlacement(composerText: " \n ", hasPendingAttachments: false), .backInComposer)
+        // A newer draft is not touched, and neither are its files, even when it has no words.
+        XCTAssertEqual(Policy.failedFollowUpPlacement(composerText: "Newer draft", hasPendingAttachments: false), .keptApart)
+        XCTAssertEqual(Policy.failedFollowUpPlacement(composerText: "", hasPendingAttachments: true), .keptApart)
+        XCTAssertEqual(Policy.failedFollowUpPlacement(composerText: "Newer draft", hasPendingAttachments: true), .keptApart)
+    }
+
+    func testOnlyASteerThatMayHaveReachedTheHandlerIsCheckedAgainstTheConversation() {
+        typealias Policy = ChatSteeringContinuationPolicy
+        // Never posted: nothing left the phone.
+        XCTAssertEqual(Policy.steerPostFate(after: JarvisClientError.networkFailure, posted: false), .notStored)
+        // The handler stores the message first, so these can all follow a stored message.
+        let ambiguous: [any Error] = [
+            JarvisClientError.networkFailure, JarvisClientError.timedOut, JarvisClientError.serviceUnavailable,
+            JarvisClientError.responseDecodingFailure, JarvisClientError.httpStatus(500), JarvisClientError.httpStatus(502),
+            JarvisClientError.httpStatus(408), JarvisChatClientError.invalidResponse, JarvisChatClientError.streamEnded,
+            CancellationError(),
+        ]
+        for error in ambiguous {
+            XCTAssertEqual(Policy.steerPostFate(after: error, posted: true), .mayHaveBeenStored, "\(error)")
+        }
+        // Refused before anything was stored.
+        let refused: [any Error] = [
+            JarvisClientError.httpStatus(404), JarvisClientError.httpStatus(400), JarvisClientError.httpStatus(409),
+            JarvisClientError.rateLimited(retryAfter: nil), JarvisClientError.notOwner, JarvisClientError.invalidRequest,
+            JarvisChatClientError.invalidTextLength,
+        ]
+        for error in refused {
+            XCTAssertEqual(Policy.steerPostFate(after: error, posted: true), .notStored, "\(error)")
+        }
+    }
+
+    func testALostSteerAnswerIsSettledOnlyByExactEvidenceInTheStoredConversation() throws {
+        let text = "Make it Friday"
+        func row(_ id: String, role: String, sessionID: String = "7", text: String, attachmentCount: Int = 0) -> [String: Any] {
+            [
+                "id": id, "sessionId": sessionID, "channel": "chat", "language": "en", "role": role, "text": text,
+                "at": "2026-11-22T12:00:00Z", "interrupted": false, "toolCalls": [],
+                "attachments": (0..<attachmentCount).map {
+                    ["id": "file-\($0)", "name": "f.png", "contentType": "image/png", "size": 4] as [String: Any]
+                },
+            ]
+        }
+        func outcome(
+            _ rows: [[String: Any]], text: String = "Make it Friday", session: String = "7", prior: Set<String> = ["10"],
+            truncated: Bool = false
+        ) throws -> ChatSteerEvidencePolicy.Outcome {
+            var body: [String: Any] = ["messages": rows]
+            if truncated { body["nextCursor"] = "older" }
+            let page = try JSONDecoder().decode(ChatHistoryPage.self, from: JSONSerialization.data(withJSONObject: body))
+            return ChatSteerEvidencePolicy.outcome(
+                history: page, sessionID: session, text: text, runningTurnMessageID: "10", priorMessageIDs: prior
+            )
+        }
+        let running = row("10", role: "dan", text: "Book the table")
+
+        // It got through: only the answer was lost. Nothing is sent again.
+        XCTAssertEqual(try outcome([running, row("12", role: "dan", text: text)]), .stored(messageID: "12"))
+        XCTAssertEqual(try outcome([running, row("12", role: "dan", text: " Make it Friday \n")]), .stored(messageID: "12"))
+        // Nothing newer than the reply, in a history that reaches it: it was never stored.
+        XCTAssertEqual(try outcome([running]), .notStored)
+        // The same words from before are not evidence, whether this phone had loaded them or not.
+        XCTAssertEqual(try outcome([row("8", role: "dan", text: text), running], prior: []), .notStored)
+        XCTAssertEqual(try outcome([running, row("11", role: "dan", text: text)], prior: ["10", "11"]), .notStored)
+        // An intentional repeat is its own message: only the one that is new counts.
+        XCTAssertEqual(
+            try outcome([running, row("11", role: "dan", text: text), row("13", role: "dan", text: text)], prior: ["10", "11"]),
+            .stored(messageID: "13")
+        )
+        // Other words, another conversation, Jarvis's own words or the same words with a file are someone else's.
+        XCTAssertEqual(try outcome([running, row("12", role: "dan", text: "Make it Saturday")]), .notStored)
+        XCTAssertEqual(try outcome([running, row("12", role: "dan", sessionID: "9", text: text)]), .notStored)
+        XCTAssertEqual(try outcome([running, row("12", role: "jarvis", text: text)]), .notStored)
+        XCTAssertEqual(try outcome([running, row("12", role: "dan", text: text, attachmentCount: 1)]), .notStored)
+        // A page that does not reach back to the reply cannot prove absence, and nothing is sent from a guess.
+        XCTAssertEqual(try outcome([row("30", role: "dan", text: "Later")], prior: [], truncated: true), .unconfirmed)
+        XCTAssertEqual(
+            try outcome([row("30", role: "dan", text: "Later"), row("12", role: "dan", text: text)], prior: [], truncated: true),
+            .stored(messageID: "12")
+        )
+        XCTAssertEqual(
+            ChatSteerEvidencePolicy.outcome(
+                history: nil, sessionID: "7", text: text, runningTurnMessageID: "10", priorMessageIDs: ["10"]
+            ),
+            .unconfirmed
+        )
+    }
+
     func testBothDelayedReplaysNeedTheSameTypedBusyConfirmationAndRetryOtherwiseWaitsForTheReplyToEnd() {
         let refusingTurn = ActiveChatTurn(sessionId: "12", messageId: "windows-turn")
         let otherSessionTurn = ActiveChatTurn(sessionId: "99", messageId: "windows-turn")

@@ -1532,11 +1532,11 @@ final class JarvisChatModel: ObservableObject {
         let followUpID = "local-\(UUID().uuidString)"
         guard let client else {
             sharedDraft?.finish(submission, acceptedRevision: nil)
-            actionError = JarvisChatLocalization.string(.followUpUnavailable, language: appLanguage)
-            restoreUnsentFollowUp(
+            let placement = restoreUnsentFollowUp(
                 text: text, attachments: attachments, visualFrame: visualFrame,
                 draftRevision: draftRevision, sessionID: sessionID, intent: intent
             )
+            actionError = followUpUnavailableCopy(placement)
             return
         }
         addOrReplace(JarvisChatRow(
@@ -1562,6 +1562,7 @@ final class JarvisChatModel: ObservableObject {
                 return
             }
             var revision: Int?
+            var postedSteer: PostedSteer?
             do {
                 let rootID: String?
                 if let knownRoot { rootID = knownRoot } else { rootID = await accepted?.value }
@@ -1590,34 +1591,48 @@ final class JarvisChatModel: ObservableObject {
                     intent: intent,
                     visibleTurnMessageID: rootID,
                     activeTurnMessageID: self.activeMessageID
-                ), let saved = try await client.steerTurn(
-                    sessionId: expectedSessionID,
-                    text: text,
-                    turnId: rootID,
-                    draftRevision: revision
                 ) {
-                    guard ChatSteeringContinuationPolicy.canContinue(
-                        taskCancelled: Task.isCancelled,
-                        isSessionValid: self.isSessionValid
-                    ), !self.steeringQueue.originalTurnFailedWithAuthInvalidation else {
+                    // From here the server may store the message without the phone ever hearing back.
+                    postedSteer = PostedSteer(
+                        sessionID: expectedSessionID,
+                        turnMessageID: rootID,
+                        text: text,
+                        priorMessageIDs: Set(self.messages.filter {
+                            $0.sessionID != "local" && $0.sessionID == expectedSessionID
+                        }.map(\.id))
+                    )
+                    let saved = try await client.steerTurn(
+                        sessionId: expectedSessionID,
+                        text: text,
+                        turnId: rootID,
+                        draftRevision: revision
+                    )
+                    postedSteer = nil
+                    if let saved {
+                        guard ChatSteeringContinuationPolicy.canContinue(
+                            taskCancelled: Task.isCancelled,
+                            isSessionValid: self.isSessionValid
+                        ), !self.steeringQueue.originalTurnFailedWithAuthInvalidation else {
+                            self.removeMessages(ids: [followUpID])
+                            return
+                        }
+                        self.sharedDraft?.finish(submission, acceptedRevision: revision)
+                        self.turnMessageIDs.insert(saved.id)
                         self.removeMessages(ids: [followUpID])
+                        self.addOrReplace(JarvisChatRow(saved))
                         return
                     }
-                    self.sharedDraft?.finish(submission, acceptedRevision: revision)
-                    self.turnMessageIDs.insert(saved.id)
-                    self.removeMessages(ids: [followUpID])
-                    self.addOrReplace(JarvisChatRow(saved))
-                    return
                 }
                 if !intent.mayStartAsNewRequest {
                     // The reply the owner chose to steer is gone or changed. Steering it was the owner's explicit act,
-                    // so it is never sent again as a request of its own: the text goes back to the composer.
+                    // so it is never sent again as a request of its own: the text goes back to the composer, or waits
+                    // apart when the composer holds something newer.
                     self.removeMessages(ids: [followUpID])
-                    self.actionError = JarvisChatLocalization.string(.followUpUnavailable, language: self.appLanguage)
-                    self.restoreUnsentFollowUp(
+                    let placement = self.restoreUnsentFollowUp(
                         text: text, attachments: attachments, visualFrame: visualFrame,
                         draftRevision: draftRevision, sessionID: pinnedSessionID, intent: intent
                     )
+                    self.actionError = self.followUpUnavailableCopy(placement)
                     return
                 }
                 // A definite refusal at the end of the stream means the server never saved this text.
@@ -1672,7 +1687,6 @@ final class JarvisChatModel: ObservableObject {
                     }
                     return
                 }
-                self.actionError = JarvisChatLocalization.string(.followUpUnavailable, language: self.appLanguage)
             } catch {
                 self.removeMessages(ids: [followUpID])
                 if ChatSteeringContinuationPolicy.isAuthInvalidationError(error) {
@@ -1707,11 +1721,32 @@ final class JarvisChatModel: ObservableObject {
                     )
                     return
                 }
-                self.actionError = self.message(for: error)
-                self.restoreUnsentFollowUp(
+                if let posted = postedSteer,
+                   ChatSteeringContinuationPolicy.steerPostFate(after: error, posted: true) == .mayHaveBeenStored {
+                    // The server stores a steer before it does anything else, so a lost or unreadable answer proves
+                    // nothing. The conversation decides; nothing is sent again from a guess.
+                    await self.settleUnconfirmedSteer(
+                        posted,
+                        error: error,
+                        request: PendingDispatchedSubmission(
+                            sessionID: pinnedSessionID,
+                            text: text,
+                            attachments: attachments,
+                            visualFrame: visualFrame,
+                            draftRevision: draftRevision,
+                            priorServerMessageIDs: []
+                        ),
+                        submission: submission,
+                        acceptedRevision: revision,
+                        intent: intent
+                    )
+                    return
+                }
+                let placement = self.restoreUnsentFollowUp(
                     text: text, attachments: attachments, visualFrame: visualFrame,
                     draftRevision: draftRevision, sessionID: pinnedSessionID, intent: intent
                 )
+                self.actionError = self.failureNotice(error, placement: placement)
                 return
             }
             self.removeMessages(ids: [followUpID])
@@ -1722,10 +1757,11 @@ final class JarvisChatModel: ObservableObject {
             ) else {
                 return
             }
-            self.restoreUnsentFollowUp(
+            let placement = self.restoreUnsentFollowUp(
                 text: text, attachments: attachments, visualFrame: visualFrame,
                 draftRevision: draftRevision, sessionID: pinnedSessionID, intent: intent
             )
+            self.actionError = self.followUpUnavailableCopy(placement)
         }
         if enqueued == nil {
             sharedDraft?.finish(submission, acceptedRevision: nil)
@@ -1733,9 +1769,13 @@ final class JarvisChatModel: ObservableObject {
         }
     }
 
-    /// A follow-up that never reached the server goes back to the owner whole. A correction returns to the composer. A
-    /// whole request returns as the failed request, so Retry sends its text, attachments and frame together once, and
-    /// its text returns to the composer only while the composer is still the one it was taken from.
+    /// A follow-up the server did not take goes back to the owner whole, and never joins anything the owner holds now.
+    /// It returns to the composer only while that is free (no text, no attachments). Otherwise the newer draft and its
+    /// files stay exactly as they are and the follow-up is kept apart as a request of its own, which only the owner's
+    /// Retry sends, once, as its own message. A whole request that nothing else holds returns as the failed request, so
+    /// Retry sends its text, attachments and frame together once, and its text returns to the composer only while the
+    /// composer is still the one it was taken from. The result says where it ended up, for the notice.
+    @discardableResult
     private func restoreUnsentFollowUp(
         text: String,
         attachments: [PendingChatAttachment],
@@ -1743,30 +1783,102 @@ final class JarvisChatModel: ObservableObject {
         draftRevision: UUID?,
         sessionID: String?,
         intent: ChatSteeringContinuationPolicy.FollowUpIntent
-    ) {
-        guard intent == .newTurnAfterRunningTurn else {
-            let draft = composerDraft.value.text
-            composerDraft.value.replace(with: draft.isEmpty ? text : text + "\n" + draft)
-            return
+    ) -> ChatFailedRequestPlacement {
+        if intent == .newTurnAfterRunningTurn, failedTurn == nil {
+            var failed = FailedTurn(text: text, attachments: attachments, visualFrame: visualFrame)
+            failed.restoredDraftRevision = restoreDraftIfUntouched(PendingDispatchedSubmission(
+                sessionID: sessionID,
+                text: text,
+                attachments: attachments,
+                visualFrame: visualFrame,
+                draftRevision: draftRevision,
+                priorServerMessageIDs: []
+            ))
+            failedTurn = failed
+            return failed.restoredDraftRevision == nil ? .keptApart : .backInComposer
         }
-        guard failedTurn == nil else {
-            // Another failed request already owns Retry: keep both, so nothing typed or attached is lost.
-            let draft = composerDraft.value.text
-            composerDraft.value.replace(with: draft.isEmpty ? text : text + "\n" + draft)
-            let present = Set(pendingAttachments.map(\.id))
-            pendingAttachments.append(contentsOf: attachments.filter { !present.contains($0.id) })
-            return
+        // A request that carried a live frame stays a whole request of its own, so its frame is never dropped.
+        let placement: ChatFailedRequestPlacement
+        if visualFrame != nil {
+            placement = .keptApart
+        } else {
+            placement = ChatSteeringContinuationPolicy.failedFollowUpPlacement(
+                composerText: composerDraft.value.text, hasPendingAttachments: !pendingAttachments.isEmpty
+            )
         }
-        var failed = FailedTurn(text: text, attachments: attachments, visualFrame: visualFrame)
-        failed.restoredDraftRevision = restoreDraftIfUntouched(PendingDispatchedSubmission(
-            sessionID: sessionID,
-            text: text,
-            attachments: attachments,
-            visualFrame: visualFrame,
-            draftRevision: draftRevision,
-            priorServerMessageIDs: []
-        ))
-        failedTurn = failed
+        switch placement {
+        case .backInComposer:
+            composerDraft.value.replace(with: text)
+            pendingAttachments = attachments
+        case .keptApart:
+            keepRequest(PendingDispatchedSubmission(
+                sessionID: sessionID, text: text, attachments: attachments, visualFrame: visualFrame,
+                draftRevision: nil, priorServerMessageIDs: []
+            ))
+        }
+        return placement
+    }
+
+    /// A follow-up the server could not take, said in words that match where it went.
+    private func followUpUnavailableCopy(_ placement: ChatFailedRequestPlacement) -> String {
+        chatCopy(placement == .backInComposer ? .followUpUnavailable : .followUpUnavailableApart)
+    }
+
+    /// The reason a follow-up failed. A follow-up that waits apart also says the owner's draft was not touched.
+    private func failureNotice(_ error: any Error, placement: ChatFailedRequestPlacement) -> String {
+        placement == .backInComposer
+            ? message(for: error) : followUpUnavailableCopy(placement) + " " + message(for: error)
+    }
+
+    /// What a Steer needs to be checked against the stored history if its answer never arrives: the text, the reply it
+    /// went into, and the messages that were already there before it was posted.
+    private struct PostedSteer {
+        let sessionID: String
+        let turnMessageID: String
+        let text: String
+        let priorMessageIDs: Set<String>
+    }
+
+    /// A Steer whose answer never arrived may still have been stored: the server stores the message first. Only the
+    /// stored history can say. A message that is exactly this text, newer than the reply it steered, and not there
+    /// before the post means it got through, so nothing is sent again. History that reaches back past the reply and
+    /// holds none means nothing was stored. Anything else is unconfirmed. In every case the text goes back to the owner
+    /// whole and apart from any newer draft, and is never sent again by itself.
+    private func settleUnconfirmedSteer(
+        _ posted: PostedSteer,
+        error: any Error,
+        request: PendingDispatchedSubmission,
+        submission: JarvisSharedChatDraft.Submission?,
+        acceptedRevision: Int?,
+        intent: ChatSteeringContinuationPolicy.FollowUpIntent
+    ) async {
+        let page = await historyPageForDraftRefusal()
+        guard isSessionValid, !Task.isCancelled else { return }
+        switch ChatSteerEvidencePolicy.outcome(
+            history: page,
+            sessionID: posted.sessionID,
+            text: posted.text,
+            runningTurnMessageID: posted.turnMessageID,
+            priorMessageIDs: posted.priorMessageIDs
+        ) {
+        case .stored(let messageID):
+            sharedDraft?.finish(submission, acceptedRevision: acceptedRevision)
+            turnMessageIDs.insert(messageID)
+            actionError = nil
+            turnNotice = chatCopy(.steerAlreadySent)
+        case .notStored:
+            let placement = restoreUnsentFollowUp(
+                text: request.text, attachments: request.attachments, visualFrame: request.visualFrame,
+                draftRevision: request.draftRevision, sessionID: request.sessionID, intent: intent
+            )
+            actionError = failureNotice(error, placement: placement)
+        case .unconfirmed:
+            let placement = restoreUnsentFollowUp(
+                text: request.text, attachments: request.attachments, visualFrame: request.visualFrame,
+                draftRevision: request.draftRevision, sessionID: request.sessionID, intent: intent
+            )
+            actionError = chatCopy(placement == .backInComposer ? .steerUnconfirmed : .steerUnconfirmedApart)
+        }
     }
 
     func cancel() async {
@@ -2874,17 +2986,19 @@ final class JarvisChatModel: ObservableObject {
             turnNotice = chatCopy(.draftAlreadySent)
         case .keepForOwner(let reason):
             dismissTurnNotice()
-            actionError = chatCopy(reason.copyKey)
+            let placement: ChatFailedRequestPlacement
             if let steering {
-                restoreUnsentFollowUp(
+                placement = restoreUnsentFollowUp(
                     text: request.text, attachments: request.attachments, visualFrame: request.visualFrame,
                     draftRevision: request.draftRevision, sessionID: request.sessionID, intent: steering
                 )
             } else {
                 var failed = FailedTurn(text: request.text, attachments: request.attachments, visualFrame: request.visualFrame)
                 failed.restoredDraftRevision = restoreDraftIfUntouched(request)
+                placement = failed.restoredDraftRevision != nil ? .backInComposer : .keptApart
                 failedTurn = failed
             }
+            actionError = chatCopy(reason.copyKey(placement: placement))
             // After the text is back in the composer, so the shared draft sees it as the owner's newer edit.
             sharedDraft?.finish(submission, acceptedRevision: acceptedRevision)
         }

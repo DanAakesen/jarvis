@@ -1282,6 +1282,50 @@ public enum ChatSteeringContinuationPolicy {
         restoredIntoComposer ? .replaceWithNewTurn : .keepApart
     }
 
+    /// Where a follow-up the server did not take goes back to. The composer is the owner's own place, and it may hold
+    /// something newer by now, typed here or arriving from another device, with files. A follow-up that is not the
+    /// owner's current draft is never pasted into it, never joined with its words and never given its files: that
+    /// would turn two separate messages into one that Send could then send. It goes back into the composer only when
+    /// that is free, and is otherwise kept apart as a request of its own that only an explicit Retry sends.
+    public static func failedFollowUpPlacement(composerText: String, hasPendingAttachments: Bool) -> ChatFailedRequestPlacement {
+        composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !hasPendingAttachments
+            ? .backInComposer : .keptApart
+    }
+
+    /// Whether a failed `POST /steer` may have stored the message. The backend stores the message first and only then
+    /// runs its follow-up work, so an error, a lost response or an unreadable 202 can all follow a stored message.
+    /// Only a failure that provably never reached the handler, or that the handler refused before storing, is definite.
+    public enum SteerPostFate: Equatable, Sendable {
+        /// The request was refused or never left the phone, so nothing was stored.
+        case notStored
+        /// The request may have reached the handler, so only the stored history can say whether it did.
+        case mayHaveBeenStored
+    }
+
+    public static func steerPostFate(after error: any Error, posted: Bool) -> SteerPostFate {
+        guard posted else { return .notStored }
+        if let clientError = error as? JarvisClientError {
+            switch clientError {
+            case .networkFailure, .timedOut, .serviceUnavailable, .responseDecodingFailure:
+                return .mayHaveBeenStored
+            case .httpStatus(let status):
+                return status >= 500 || status == 408 ? .mayHaveBeenStored : .notStored
+            case .signInRequired, .notOwner, .rateLimited, .invalidRequest, .invalidBaseURL, .tokenStoreFailure,
+                 .responseEncodingFailure:
+                return .notStored
+            }
+        }
+        if let chatError = error as? JarvisChatClientError {
+            switch chatError {
+            case .invalidResponse, .responseTooLarge, .streamEnded, .reattachTimedOut:
+                return .mayHaveBeenStored
+            default:
+                return .notStored
+            }
+        }
+        return .mayHaveBeenStored
+    }
+
     /// Only an explicit follow-up posts to the steering endpoint, and only into the turn the owner was looking at.
     public static func shouldPostSteer(
         intent: FollowUpIntent,
