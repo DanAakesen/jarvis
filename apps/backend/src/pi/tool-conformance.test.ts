@@ -16,6 +16,7 @@ import { goldenIntents, phraseTable } from './conformance/phrases.testkit.js';
 import { descriptionViolations, harnessManagedNames, nameViolations, schemaViolations, tokensOf } from './conformance/schema.testkit.js';
 import type { ConformanceTurn } from './conformance/mcp-client.testkit.js';
 import { executeCase, exerciseTool, openTurn, testTimeoutMs, turnKindFor, type CallableStatus } from './conformance/callable.testkit.js';
+import { recoveryWords } from './tool-telling.js';
 import type { ConformanceGroup } from './conformance/types.testkit.js';
 import { largestSchemas, renderReport, renderTextTable, summarize, type ToolRow } from './conformance/report.testkit.js';
 
@@ -235,6 +236,23 @@ describe('daily reads and writes through the existing MCP door', () => {
     } finally {
       turn.close();
     }
+  });
+
+  it('tells a read from its own readout when the model wrote nothing, for a real non-calendar tool and without a line written for it', async () => {
+    const turn = world.client.openTurn();
+    try {
+      world.context.ownerMessage.id = '9301';
+      world.context.ownerMessage.text = 'Find the nearest station';
+      await world.client.find(turn, 'apple_maps');
+      const call = await world.client.call(turn, 'apple_maps', { query: 'station', nearby: 'category', mode: 'walking' });
+      expect(call.outcome, call.raw).toBe('ok');
+      const apple = world.app.jarvisTools.get('apple_maps')!;
+      const said = apple.readout!(call.result, { query: 'station', nearby: 'category', mode: 'walking' }, 'en');
+      expect(said).toBeTruthy();
+      expect(turn.grant.receipts).toEqual([expect.objectContaining({ action: false, answer: said })]);
+      expect(recoveryWords({ receipts: turn.grant.receipts, language: 'en', unverified: false, effects: false })).toEqual({ words: said, told: true, answered: true });
+      expect(turn.grant.actions.count).toBe(0);
+    } finally { turn.close(); }
   });
 
   it('discovers reminders, validates the schema, and replays a write without another dispatch', async () => {

@@ -109,6 +109,22 @@ export function recoveryProblems(
 }
 
 /**
+ * A read that declares a `readout` is told from the receipt the door recorded when it ran, for any tool and without a line of the test's
+ * own: this is what lets a turn whose model wrote no words still answer from the result. A readout that has nothing to say is not required.
+ */
+export function readoutProblems(
+  tool: Pick<RegisteredTool, 'name' | 'readout'>, outcome: ExecutedCase['outcome'], readOnly: boolean, receipts: ConformanceTurn['grant']['receipts'],
+  result: unknown, args: unknown, language: 'da' | 'en' | undefined,
+): string[] {
+  if (outcome !== 'ok' || !readOnly || !tool.readout) return [];
+  let said: string | undefined;
+  try { said = tool.readout(result, args, language)?.trim(); } catch { return []; }
+  if (!said) return [];
+  const { words, answered } = recoveryWords({ receipts, language: language ?? 'en', unverified: false, effects: false });
+  return answered && words.includes(said) ? [] : [`the readout "${said}" is not what Dan would be told ("${words}")`];
+}
+
+/**
  * One call through the real `call_tool`, preceded by the `find_tools` that made the tool callable (the exact name ranks first).
  * Everything that must never happen is asserted here: an unhandled throw, a non-200, a hang, a truncated result, a generic
  * failure text, a call the model could not make because the search did not return the tool.
@@ -143,6 +159,10 @@ export async function executeCase(
     expect(
       recoveryProblems(tool.name, call.outcome as ExecutedCase['outcome'], tool.execution?.defaultEffect === 'read', turn.grant.receipts),
       `${label}: what Dan would be told if the model wrote nothing after this call`,
+    ).toEqual([]);
+    expect(
+      readoutProblems(tool, call.outcome as ExecutedCase['outcome'], tool.execution?.defaultEffect === 'read', turn.grant.receipts, call.result, testCase.arguments, turn.grant.language),
+      `${label}: a read that declares a readout is not told from it`,
     ).toEqual([]);
     return { outcome: call.outcome as 'ok' | 'refused' | 'error', result: call.result, message };
   } finally {

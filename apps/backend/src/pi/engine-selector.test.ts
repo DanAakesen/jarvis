@@ -232,10 +232,18 @@ describe('PI is the default engine on the chat turn', () => {
     expect(saved.mock.calls.map(([input]) => input.draft)).toEqual([2, 5].map(revision => ({ owner: config.auth.ownerObjectId, revision })));
   });
 
-  it('does not report a service shutdown as a user stop', async () => {
+  it.each([
+    ['nothing ran', undefined, recoveryCopy.generic.en],
+    ['only reads ran', false, recoveryCopy.generic.en],
+    ['an action could have run', true, recoveryCopy.unsure.en],
+  ] as const)('does not report a service shutdown as a user stop, and warns about a half-done request only when %s', async (_name, possible, wording) => {
     const entered = Promise.withResolvers<void>();
     const { app, turn, messages } = setup({
-      piAgent: { stream: async function* (_input, _authorization, signal) {
+      piAgent: { stream: async function* (input, _authorization, signal) {
+        if (possible !== undefined) {
+          input.onToolActivity?.({ state: 'started', id: 'run:1' });
+          input.onEffects?.(possible);
+        }
         entered.resolve();
         await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
         if (!signal.aborted) yield 'Uncancelled fixture reply';
@@ -255,7 +263,7 @@ describe('PI is the default engine on the chat turn', () => {
     expect(active.json()).toEqual({ turns: [{ sessionId: '7', messageId: '1', language: 'en' }] });
     expect(ended.events.at(-1)).toEqual({ name: 'reconnect', data: {} });
     expect(reattached.statusCode).toBe(200);
-    expect(reattached.body).toContain(`event: error\ndata: ${JSON.stringify({ error: failureCopy.cut_off.chat })}\n\n`);
+    expect(reattached.body).toContain(`event: error\ndata: ${JSON.stringify({ error: wording })}\n\n`);
     expect(reattached.body).not.toContain(failureCopy.stopped.chat);
     expect(messages.map(message => message.role)).toEqual(['dan']);
   });

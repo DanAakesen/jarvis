@@ -772,9 +772,6 @@ return {
       reply.header('Content-Type', 'text/event-stream; charset=utf-8')
         .header('Cache-Control', 'no-cache, no-transform')
         .header('X-Accel-Buffering', 'no');
-      const abortedReply = () => streamEvent('error', controller.signal.reason === ownerStopped
-        ? { code: 'stopped', error: failureCopy.stopped.chat }
-        : { error: failureCopy.cut_off.chat });
       const source = (async function* () {
         yield streamEvent('user', userMessage);
         publishActivity('thinking');
@@ -799,6 +796,10 @@ return {
         // A failure that gave no words. Without the ledger the engine may have done part of it; with it, a retry can be known to be safe.
         // The message is one plain sentence in the owner's language, and it warns only when something may have changed.
         const cutOffCopy = () => failureWords(detectLanguage([text]), !nothingRan());
+        // Only the owner's stop is named as a stop. Any other abort (a service shutdown) is a cut-off and is worded from the ledger like one.
+        const abortedReply = () => streamEvent('error', controller.signal.reason === ownerStopped
+          ? { code: 'stopped', error: failureCopy.stopped.chat }
+          : { error: piRequested ? cutOffCopy() : failureCopy.cut_off.chat });
         try {
           // Chat goes straight to PI with zero blanket Decision pre-classification; PI explicitly calls control_windows on
           // authenticated Windows turns when a Windows app or shared-browser control action is needed.
