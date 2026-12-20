@@ -517,7 +517,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(ledger.undispatchedRetry, "refused text")
     }
 
-    func testBusySendKeepsTheRefusedRequestWholeAndNeverStealsADeliberateSteer() {
+    func testSteeringIsExplicitForTheShownReplyAndNeverTurnsIntoANewSend() {
         // The refused request was restored to the composer after the 409 kept it recoverable.
         var composer = ComposerDraft(text: "Book the dentist for Monday")
         let refusedText = composer.consume()
@@ -530,49 +530,73 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
                 requestText: refusedText, restoredRevision: restored
             )
         }
-        func plan(own: Bool, attachments: Bool, restored: UUID? = restoredRevision) -> ChatSteeringContinuationPolicy.BusySendPlan {
-            ChatSteeringContinuationPolicy.busySendPlan(
-                runningTurnIsOwn: own,
-                composerCarriesRefusedRequest: carriesRefused(restored: restored),
-                hasPendingAttachments: attachments
+        func availability(
+            shown: String = "turn-1", active: String? = "turn-1", text: Bool = true,
+            refused: Bool = false, attachments: Bool = false
+        ) -> ChatSteeringContinuationPolicy.SteerAvailability {
+            ChatSteeringContinuationPolicy.steerAvailability(
+                shownTurnMessageID: shown, activeTurnMessageID: active, hasText: text,
+                composerCarriesRefusedRequest: refused, hasPendingAttachments: attachments
             )
         }
-        // Another device's reply is never steered by Send, whatever the composer holds: nothing is posted and the whole
-        // draft, attachments included, stays where it is.
-        XCTAssertEqual(plan(own: false, attachments: false), .holdForeignTurn)
-        XCTAssertEqual(plan(own: false, attachments: true), .holdForeignTurn)
-        composer.replace(with: "Make it Tuesday")
-        XCTAssertEqual(plan(own: false, attachments: false), .holdForeignTurn)
 
-        // The reply this device started is the only one plain Send steers, and only with text alone.
-        XCTAssertEqual(plan(own: true, attachments: false), .steerRunningTurn)
-        // Attachments never travel in a steer, so Send holds the whole request instead of splitting it.
-        XCTAssertEqual(plan(own: true, attachments: true), .holdWholeRequest)
-        // The untouched restored request is held too: steering it would leave a failed copy for Retry to send again.
+        // The exact reply that was shown is steered, whether this device or another started it: the policy takes no
+        // owner, so the two cases cannot differ.
+        XCTAssertEqual(availability(), .steer(turnMessageID: "turn-1"))
+        // A reply that replaced the shown one, or one that already ended, is a race the button was drawn before: nothing
+        // is posted and the draft stays, so a stale tap is never a Send.
+        XCTAssertEqual(availability(active: "turn-2"), .replyChanged)
+        XCTAssertEqual(availability(active: nil), .replyChanged)
+        XCTAssertEqual(availability(active: "turn-2", text: false, refused: true, attachments: true), .replyChanged)
+        // Steering needs text of its own, never the refused request still in the composer (Retry would then send the
+        // same words a second time), and never attachments, which a steer cannot carry.
+        XCTAssertEqual(availability(text: false), .needsOwnText)
+        XCTAssertEqual(availability(refused: true), .needsOwnText)
+        XCTAssertEqual(availability(attachments: true), .needsTextOnly)
+        // The restored request is the refused text only while it is untouched; the same words typed later are new.
+        composer.replace(with: "Make it Tuesday")
+        XCTAssertFalse(carriesRefused())
+        XCTAssertEqual(availability(refused: carriesRefused()), .steer(turnMessageID: "turn-1"))
         _ = composer.consume()
         composer.replace(with: refusedText)
         XCTAssertTrue(carriesRefused(restored: composer.revision))
-        XCTAssertEqual(plan(own: true, attachments: false, restored: composer.revision), .holdWholeRequest)
-        // The same words typed into a later composer are not the restored request.
-        XCTAssertEqual(plan(own: true, attachments: false, restored: nil), .steerRunningTurn)
+        XCTAssertEqual(availability(refused: carriesRefused(restored: composer.revision)), .needsOwnText)
+        XCTAssertFalse(carriesRefused(restored: nil))
 
-        // Explicit steering of another device's reply needs text of its own, never the refused request or pending
-        // attachments, and never a turn this device started.
-        func canSteer(own: Bool = false, text: Bool = true, refused: Bool = false, attachments: Bool = false) -> Bool {
-            ChatSteeringContinuationPolicy.canSteerForeignTurn(
-                runningTurnIsOwn: own, hasText: text, composerCarriesRefusedRequest: refused,
-                hasPendingAttachments: attachments
-            )
-        }
-        XCTAssertTrue(canSteer())
-        XCTAssertFalse(canSteer(own: true))
-        XCTAssertFalse(canSteer(text: false))
-        XCTAssertFalse(canSteer(refused: true))
-        XCTAssertFalse(canSteer(attachments: true))
+        // Only the steer the owner chose is bound to its reply: when it posts nothing it goes back to the composer, and
+        // only a whole request may start a turn of its own.
+        XCTAssertFalse(ChatSteeringContinuationPolicy.FollowUpIntent.steerRunningTurn.mayStartAsNewRequest)
+        XCTAssertTrue(ChatSteeringContinuationPolicy.FollowUpIntent.newTurnAfterRunningTurn.mayStartAsNewRequest)
 
         // A queued whole request lets go at acceptance. A correction keeps its place until its own turn ends.
         XCTAssertEqual(ChatSteeringContinuationPolicy.FollowUpIntent.newTurnAfterRunningTurn.queueKind, .queuedRequest)
         XCTAssertEqual(ChatSteeringContinuationPolicy.FollowUpIntent.steerRunningTurn.queueKind, .steer)
+    }
+
+    func testAHeldDraftKeepsItsPlaceForHandoffsAndDictationAndIsSentOnceAfterTheReply() {
+        func handoff(_ existing: String, _ incoming: String, running: Bool) -> String {
+            ChatSteeringContinuationPolicy.handoffDraftText(existing: existing, incoming: incoming, replyRunning: running)
+        }
+        // Home and Search hand their text to Chat through this one function. While a reply runs the send is held, so a
+        // draft already waiting stays first and untouched and the handed text follows it, once.
+        XCTAssertEqual(handoff("Call Mette", "What is on tomorrow?", running: true), "Call Mette\nWhat is on tomorrow?")
+        XCTAssertEqual(handoff("Call Mette\nWhat is on tomorrow?", "What is on tomorrow?", running: true), "Call Mette\nWhat is on tomorrow?")
+        XCTAssertEqual(handoff("Call Mette", "  ", running: true), "Call Mette")
+        XCTAssertEqual(handoff("", "What is on tomorrow?", running: true), "What is on tomorrow?")
+        // With nothing running the hand-off is sent at once and replaces the draft, as it always did.
+        XCTAssertEqual(handoff("Call Mette", "What is on tomorrow?", running: false), "What is on tomorrow?")
+
+        // Dictation that was still listening when Send was held keeps appending to the same draft, and the next send
+        // after the reply takes the text and the transcript together, exactly once.
+        var composer = ComposerDraft()
+        composer.replace(with: handoff("Call Mette", "What is on tomorrow?", running: true))
+        composer.appendDictation("and move the lunch")
+        XCTAssertEqual(composer.text, "Call Mette\nWhat is on tomorrow? and move the lunch")
+        let firstSend = composer.consume()
+        XCTAssertEqual(firstSend, "Call Mette\nWhat is on tomorrow? and move the lunch")
+        XCTAssertEqual(composer.consume(), "", "the next send has nothing left to send twice")
+        composer.appendDictation("Thanks")
+        XCTAssertEqual(composer.consume(), "Thanks")
     }
 
     func testRetryWaitsBehindTheRefusingReplyOnlyOnceAndNeverAfterAnUncertainFailure() {

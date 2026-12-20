@@ -245,7 +245,7 @@ struct JarvisChatScreen: View {
                 handoff = nil
                 return
             }
-            model.composerDraft.value.replace(with: pending.text)
+            model.receiveHandoffText(pending.text)
             if let action = pending.action {
                 composerFocused = true
                 performPlusAction(action)
@@ -834,7 +834,7 @@ struct JarvisChatScreen: View {
                 .font(JarvisFont.font(.bodySmall))
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if let feedback = model.actionError ?? model.turnNotice ?? model.foreignTurnNotice {
+            if let feedback = model.actionError ?? model.turnNotice ?? model.busyDraftNotice {
                 JarvisThemeHStack(spacing: .small) {
                     Text(feedback)
                         .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
@@ -850,12 +850,12 @@ struct JarvisChatScreen: View {
                                 : "Retry the message that failed"
                         ) { model.retryFailedTurn() }
                     }
-                    if model.foreignRunningTurnMessageID != nil {
+                    if let shownReply = model.shownReplyMessageID, model.composerDraft.hasMessage {
                         JarvisLabelledButton(
-                            title: copy(.steerForeignTurn),
-                            isDisabled: !model.composerDraft.hasMessage,
-                            accessibilityTitle: "Steer the reply another device is writing with this message"
-                        ) { model.steerForeignTurn() }
+                            title: copy(.steerReply),
+                            isDisabled: model.isCancelling,
+                            accessibilityTitle: "Steer the reply that is running with this message"
+                        ) { model.steerReply(shownTurnMessageID: shownReply) }
                     }
                     if model.actionError != nil || model.turnNotice != nil {
                         JarvisLabelledButton(
@@ -978,9 +978,10 @@ struct JarvisChatScreen: View {
     }
 
     /// One ring, one slot: Voice while the field is empty, Send once there is text, Stop while Jarvis answers. It is
-    /// one button whose slot changes, so the icons swap inside the ring instead of a new button replacing it.
+    /// one button whose slot changes, so the icons swap inside the ring instead of a new button replacing it. Stop stays
+    /// while a reply runs even with a draft in the field, so Send is never what interrupts or steers it.
     private var trailingButton: some View {
-        let stops = isTurnBusy && !model.canSend
+        let stops = isTurnBusy
         let slot: JarvisComposerTrailingButton.Slot = stops ? .stop : (model.canSend ? .send : .voice)
         let stopDisabledByFixture = model.fixtureMode && !JarvisChatFeedbackFixtureTransport.isEnabled
         let stopTitle = model.isCancelling
@@ -990,14 +991,13 @@ struct JarvisChatScreen: View {
             slot: slot,
             title: stops ? stopTitle : copy(model.canSend ? .sendMessage : .voiceMode),
             identifier: stops ? "chat.stop" : (model.canSend ? "chat.send" : "chat.mode"),
-            hint: stops ? (stopDisabledByFixture ? "Cancellation is disabled with fixture data." : "")
+            hint: stops ? (stopDisabledByFixture ? "Cancellation is disabled with fixture data." : (model.busyDraftNotice ?? ""))
                 : (model.canSend ? sendHint : ""),
-            isDisabled: (stops && (stopDisabledByFixture || model.isCancelling || !model.canCancel || model.isAwaitingSharedSubmission))
-                || (model.canSend && model.foreignRunningTurnMessageID != nil),
+            isDisabled: stops && (stopDisabledByFixture || model.isCancelling || !model.canCancel || model.isAwaitingSharedSubmission),
             isBusy: stops && (model.isCancelling || model.isAwaitingSharedSubmission),
             action: {
                 // Read the state at the tap, as the two buttons did before.
-                if isTurnBusy && !model.canSend {
+                if isTurnBusy {
                     Task { await model.cancel() }
                 } else {
                     dictation.stop()
@@ -1106,8 +1106,13 @@ struct JarvisChatScreen: View {
 
     private func sendMessage() {
         guard model.canSend else { return }
+        // While a reply runs nothing is sent, so dictation keeps listening and its words still join the held draft.
+        if model.isSending {
+            model.send()
+            return
+        }
         dictation.stop()
-        if !model.isSending, let source = liveSource {
+        if let source = liveSource {
             guard let frame = screenShareBridge.latestFrame() else {
                 model.actionError = copy(.screenFrameUnavailable)
                 return
@@ -1145,7 +1150,6 @@ struct JarvisChatScreen: View {
 
     private var sendHint: String {
         if model.fixtureTurnUnavailable { return "The fixture supports one sample turn." }
-        if let held = model.foreignTurnNotice { return held }
         if !model.composerDraft.hasMessage, !model.pendingAttachments.isEmpty {
             return "Enter a message to send these attachments."
         }

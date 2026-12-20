@@ -67,11 +67,12 @@
 "chat.composer.dictateUnavailable" = "Dictation is not available. Check microphone and speech recognition permissions.";
 "chat.composer.send" = "Send message";
 "chat.followUpUnavailable" = "The follow-up could not be sent. Your message is back in the field.";
-"chat.foreignTurnRunning" = "Another device is answering. Your message is kept. Send it when the reply ends, or steer that reply.";
-"chat.sendHeldUntilReplyEnds" = "Jarvis is still answering. Your message is kept. Send it when the reply ends.";
-"chat.steerNeedsOwnText" = "This is the message that was not sent. Edit it to steer that reply, or Retry when the reply ends.";
+"chat.foreignTurnRunning" = "Another device is answering. Your message is kept. Send it when the reply ends, or steer this reply.";
+"chat.sendHeldUntilReplyEnds" = "Jarvis is still answering. Your message is kept. Send it when the reply ends, or steer this reply.";
+"chat.steerNeedsOwnText" = "This is the message that was not sent. Edit it to steer this reply, or Retry when the reply ends.";
 "chat.steerNeedsTextOnly" = "Steering sends text only. Remove the attachments, or Send them when the reply ends.";
-"chat.steerForeignTurn" = "Steer that reply";
+"chat.steerReply" = "Steer this reply";
+"chat.steerReplyChanged" = "That reply has changed, so nothing was steered. Your message is kept.";
 "chat.retryAfterReply" = "Retry after reply";
 "chat.retryFrameUnavailable" = "Your shared screen is no longer shared, so this message was not sent. Share your screen again and retry.";
 "chat.thinking.generic" = "Thinking it over…";
