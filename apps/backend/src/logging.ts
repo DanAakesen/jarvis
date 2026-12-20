@@ -1435,6 +1435,8 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       const value = input[key];
       if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= 100) fields[key] = value;
     }
+    // Speech left open that no audio was arriving for when the draft was accepted.
+    if (input.releasedStalledSpeech === true) fields.releasedStalledSpeech = true;
   }
   if (input.msg === 'voice.playback_interrupted' || input.msg === 'voice.playback_receipt') {
     // Estimated audio durations and whether the device played anything: never audio, ids or words.

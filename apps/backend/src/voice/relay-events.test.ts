@@ -4632,9 +4632,11 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       pi?: Parameters<typeof startRelay>[1];
       logs?: string[];
       writes?: Array<{ id: string; role: string; text: string; model: string | null }>;
+      metadataEchoVerified?: boolean;
     } = {}) => startRelay(storeFor(`${scope}-${id}`, options.writes), options.pi ?? quiet, options.logs, {
       headers: scope === 'windows' ? windowsHeaders : iphoneHeaders,
       interruptResponse,
+      ...(options.metadataEchoVerified ? { metadataEchoVerified: true } : {}),
     });
     const send = async (relay: Relay, text: string) => {
       const before = receipts(relay).length;
@@ -4645,6 +4647,14 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
     const idleFor = async (ms: number) => {
       clock.runTo(clock.now() + ms);
       await settle(liveSockets);
+    };
+    // A live microphone: a frame every two seconds is well inside the gap that would show the client stopped sending.
+    const streamFor = async (relay: Relay, ms: number) => {
+      for (let elapsed = 0; elapsed < ms; elapsed += 2_000) {
+        audioFrame(relay);
+        await settle(liveSockets);
+        await idleFor(Math.min(2_000, ms - elapsed));
+      }
     };
     const busyReasons = (logs: string[]) => logs
       .flatMap(chunk => chunk.split('\n').filter(Boolean))
@@ -4662,16 +4672,15 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       return until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === `call_${id}`), `tool output ${id}`);
     };
 
-    it('refuses typed text for as long as speech is open, with or without audio or transcript, and takes it when the provider closes that speech', async () => {
+    it('refuses typed text for as long as speech is open and audio keeps arriving, and takes it when the provider closes that speech', async () => {
       const logs: string[] = [];
       const relay = await start('open', { logs });
       micOn(relay);
       relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_long' });
       await settle(liveSockets);
       for (let minute = 0; minute < 3; minute += 1) {
-        // Continuous audio on some minutes, silence on others: neither changes what the provider reports.
-        if (minute % 2 === 0) audioFrame(relay);
-        await idleFor(60_000);
+        // A live mic keeps streaming, so no amount of time makes the open speech Dan's to interrupt.
+        await streamFor(relay, 60_000);
         expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
       }
       relay.sendUpstream({ type: 'input_audio_buffer.speech_stopped', item_id: 'item_other' });
@@ -4686,6 +4695,85 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       expect(responseCreates(relay)).toHaveLength(1);
       expect(busyReasons(logs)).toEqual(['mic_input', 'mic_input', 'mic_input', 'mic_input']);
       expect(logs.join('')).not.toContain('Count to 10');
+      expect(logs.join('')).not.toContain('releasedStalledSpeech');
+    });
+
+    it('never lets the late provider reply of a released spoken turn answer, run PI for or cancel the typed turn that took its place', async () => {
+      const piInputs: ConversationAgentInput[] = [];
+      const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+      const relay = await start('late', {
+        writes, metadataEchoVerified: true,
+        pi: { async *stream(input) { piInputs.push(input); yield 'Done.'; } },
+      });
+      const cancelsById = () => relay.upstreamEvents.filter(e => e.type === 'response.cancel' && typeof e.response_id === 'string')
+        .map(e => e.response_id);
+      micOn(relay);
+      await speakTurn(relay, 'item_s', 'Spoken words');
+      await idleFor(10_100);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'accepted' });
+      await until(() => responseCreates(relay).length === 1, 'typed create sent');
+      const tag = (responseCreates(relay)[0]!.response as { metadata: { jarvis_create: string } }).metadata.jarvis_create;
+
+      // The provider's delayed answer to the spoken turn arrives while the typed create still waits for its own response.
+      // With the tag echo verified it carries no tag, so it is the provider's own and can never be taken for the typed reply.
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_s' } });
+      relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_s', delta: Buffer.alloc(64, 3).toString('base64') });
+      relay.sendUpstream(completedToolResponse('call_s', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_s'));
+      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_s'), 'late tool call answered');
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_s')?.payload).toMatchObject({ ok: false, status: 'uncorrelated_turn' });
+      expect(piInputs).toEqual([]);
+      expect(cancelsById()).toEqual([]);
+
+      // The typed turn's own tagged reply is still saved once and the typed words never reach PI.
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_b', metadata: { jarvis_create: tag } } });
+      relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_b', delta: Buffer.alloc(64, 3).toString('base64') });
+      relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_b', transcript: 'One, two, three.' });
+      relay.sendUpstream({ type: 'response.done', response: { id: 'resp_b', status: 'completed' } });
+      await until(() => writes.some(w => w.role === 'jarvis' && w.text === 'One, two, three.'), 'typed reply saved');
+      await settle(liveSockets);
+      expect(writes.filter(w => w.role === 'jarvis').map(w => w.text)).toEqual(['One, two, three.']);
+      expect(cancelsById()).toEqual([]);
+      expect(piInputs).toEqual([]);
+      expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+    });
+
+    it('takes typed text when the provider never saw speech end because the client stopped streaming, and holds again if that speech resumes', async () => {
+      const logs: string[] = [];
+      const piInputs: ConversationAgentInput[] = [];
+      const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+      const relay = await start('stalled', { logs, writes, pi: { async *stream(input) { piInputs.push(input); yield 'Done.'; } } });
+      micOn(relay);
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_stuck' });
+      await settle(liveSockets);
+      await streamFor(relay, 4_000);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+
+      // The client stops sending without muting: nothing tells the provider the speech ended, and nothing ever will.
+      await idleFor(900);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+      // The same speech resuming is live again with no new speech_started, so the wait starts over.
+      audioFrame(relay);
+      await settle(liveSockets);
+      await idleFor(2_900);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
+      expect(typedItems(relay)).toEqual([]);
+
+      await idleFor(200);
+      expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'accepted' });
+      expect(typedItems(relay)).toHaveLength(1);
+      expect(busyReasons(logs)).toEqual(['mic_input', 'mic_input', 'mic_input']);
+      expect(logs.join('')).toContain('"releasedStalledSpeech":true');
+      expect(logs.join('')).not.toContain('Count to 10');
+      speakReply(relay, 'resp_typed', 'One, two, three.');
+      await until(() => writes.some(w => w.role === 'jarvis' && w.text === 'One, two, three.'), 'typed reply saved');
+      expect(piInputs).toEqual([]);
+
+      // Speech that finally commits is still heard and answered, after the typed turn.
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_stopped', item_id: 'item_stuck' });
+      await relay.commitTurn('item_stuck');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Real words' });
+      await asked(relay, 'stuck');
+      expect(piInputs.map(input => input.text)).toEqual(['Real words']);
     });
 
     it('does not lose a long utterance: typed text waits for it, and its late commit and final are answered as usual', async () => {
@@ -4694,7 +4782,7 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       micOn(relay);
       relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_long' });
       await settle(liveSockets);
-      await idleFor(25_000);
+      await streamFor(relay, 25_000);
       expect(await send(relay, 'Count to 10')).toMatchObject({ status: 'rejected', reason: 'busy' });
 
       relay.sendUpstream({ type: 'input_audio_buffer.speech_stopped', item_id: 'item_long' });

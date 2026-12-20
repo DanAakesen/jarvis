@@ -85,6 +85,9 @@ const MAX_VOICE_HISTORY_ENTRIES = 8;
 const MAX_VOICE_HISTORY_CHARS = 2_000;
 const TOKEN_TIMEOUT_MS = 10_000;
 const VOICE_REPLY_WAIT_MS = 10_000;
+// A live microphone streams a frame every few hundred ms, silence included. A gap this long with the mic not muted means the
+// client stopped sending (an iPhone audio interruption, Apple Maps speaking), so the provider will not hear speech end.
+const MIC_STREAM_GAP_MS = 3_000;
 // Slack on the estimated end of queued playback, for the device's own buffering. Cancelling an already silent player is harmless.
 const PLAYBACK_TAIL_GRACE_MS = 1_500;
 const MAX_PLAYBACK_SPANS = 16;
@@ -501,6 +504,8 @@ function registerVoiceRoute(
     let latestInput: InputGroup | undefined;
     // Last event the provider sent; with nothing running on our side it shows whether a reply can still be coming.
     let lastProviderEventAt = clock.now();
+    // Last sign the client's microphone was delivering audio: an audio frame, or the provider hearing speech begin.
+    let micStreamAt = clock.now();
     const inputByProviderItemId = new Map<string, InputGroup>();
     const unansweredInputQueue: InputGroup[] = [];
     const responseBindings = new Map<string, ResponseBinding>();
@@ -1432,10 +1437,15 @@ function registerVoiceRoute(
       const since = Math.max(group.committedAt ?? group.lastDeltaAt, lastProviderEventAt);
       return !hasAssistantWorkAhead() && clock.now() - since >= VOICE_REPLY_WAIT_MS ? 'provider_quiet' : undefined;
     };
-    // Why Dan's typed text must wait for his own speech, from lifecycle state alone: the provider's speech is open (it
-    // ends at speech_stopped, a commit or a muted mic), or a committed turn is still owed its reply.
+    // Speech the provider holds open ends when it hears silence (speech_stopped), when it commits, or when the mic is muted.
+    // A client that stops streaming without muting never lets it end, so speech counts as live only while audio still
+    // arrives; if frames resume, the same speech is live again. Age alone never ends it.
+    const speechIsLive = (): boolean =>
+      currentInput?.speechOpen === true && clock.now() - micStreamAt < MIC_STREAM_GAP_MS;
+    // Why Dan's typed text must wait for his own speech, from lifecycle state alone: his speech is live, or a committed
+    // turn is still owed its reply.
     const ownerInputBusyReason = (): 'mic_input' | 'unanswered_turn' | undefined =>
-      currentInput?.speechOpen === true ? 'mic_input' :
+      speechIsLive() ? 'mic_input' :
       unansweredInputQueue.some(group =>
         !group.boundToResponse && (group.typed === true || spokenTurnRelease(group) === undefined)) ? 'unanswered_turn' :
       undefined;
@@ -2036,6 +2046,8 @@ function registerVoiceRoute(
       const busyReason = ownerInputBusyReason() ??
         (assistantWork && !canInterruptActiveResponse() ? 'assistant_work' : undefined);
       if (busyReason) return receipt('busy', busyReason);
+      // Speech still open past the busy gate is speech no audio is arriving for: the provider cannot hear it end.
+      const stalledSpeech = currentInput?.speechOpen === true;
       if (typedTurns.size >= MAX_TRANSCRIPTS_PER_SESSION) return receipt('unavailable');
       if (event.windowsTabGrant !== undefined && (
         receivedAudio || event.windowsOrigin === undefined || windowsOrigin !== undefined
@@ -2117,6 +2129,7 @@ function registerVoiceRoute(
         outcome: 'accepted', textLength: text.length, channel: 'voice', scope: voiceScope, language,
         ...(released.no_speech > 0 ? { releasedNoSpeech: released.no_speech } : {}),
         ...(released.provider_quiet > 0 ? { releasedProviderQuiet: released.provider_quiet } : {}),
+        ...(stalledSpeech ? { releasedStalledSpeech: true } : {}),
       }, 'voice.typed_input');
       persistOwnerGroup(group, 'typed_input').then((message) => {
         typedTurns.get(clientMessageId)!.messageId = message.id;
@@ -2811,6 +2824,7 @@ function registerVoiceRoute(
         }
         const itemId = typeof event.item_id === 'string' && VALID_ITEM_PATTERN.test(event.item_id)
           ? event.item_id : undefined;
+        micStreamAt = clock.now();
         if (currentInput && !currentInput.committed && !currentInput.providerItemId &&
             !currentInput.transcriptionFinalized && !currentInput.boundToResponse) {
           currentInput.createdEpoch = bargeInEpoch;
@@ -3428,6 +3442,7 @@ function registerVoiceRoute(
         if (event.windowsTabGrant !== undefined && (receivedAudio || event.windowsOrigin === undefined)) {
           closeSession(1008, 'Invalid Windows tab context'); return;
         }
+        micStreamAt = clock.now();
         const firstAudio = !receivedAudio;
         if (firstAudio && typedBound && (event.windowsTabGrant !== undefined || event.mailSelection !== undefined)) {
           closeSession(1008, 'Invalid Windows tab context'); return;
