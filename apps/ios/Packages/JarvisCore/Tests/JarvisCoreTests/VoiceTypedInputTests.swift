@@ -111,6 +111,106 @@ final class VoiceTypedInputTests: XCTestCase {
         await socket.emit(#"{"type":"jarvis.session.ended"}"#)
     }
 
+    func testMutingNeverBlocksTypedSendAndMutedSpeechNeverReachesTheRelay() async throws {
+        let socket = TypedInputSocket()
+        let client = VoiceSessionClient(
+            baseURL: try XCTUnwrap(URL(string: "https://example.invalid/api")),
+            transport: socket
+        )
+        try await client.start(accessToken: "a.b.c")
+        await socket.emit(#"{"type":"jarvis.session.ready","sessionId":"42"}"#)
+        await socket.emit(#"{"type":"jarvis.voice.input_text.ready","maxChars":4000}"#)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while await client.state() == .connecting, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        while ContinuousClock.now < deadline {
+            if await socket.sentTexts().contains(where: { $0.contains("jarvis.microphone.") }) { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+
+        try await client.setMuted(true)
+        try await client.sendAudio(Data(repeating: 1, count: 640))
+        var sent = false
+        while !sent, ContinuousClock.now < deadline {
+            do {
+                try await client.sendInputText(clientMessageID: "id-1", text: "Hello")
+                sent = true
+            } catch {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+        }
+        XCTAssertTrue(sent, "Dan's mute is about his microphone and never holds a typed message")
+
+        var frames = await socket.sentTexts()
+        XCTAssertFalse(frames.contains { $0.contains("input_audio") }, "A muted microphone sends no speech")
+
+        try await client.setMuted(false)
+        try await client.sendAudio(Data(repeating: 1, count: 640))
+        frames = await socket.sentTexts()
+        XCTAssertEqual(frames.filter { $0.contains("input_audio") }.count, 1)
+        await socket.emit(#"{"type":"jarvis.session.ended"}"#)
+    }
+
+    // MARK: Capture gate
+
+    func testCaptureFramesLeaveOnlyWhenNothingHoldsThem() {
+        func allowed(
+            _ state: VoiceSessionState, muted: Bool = false, interrupted: Bool = false, maps: Bool = false
+        ) -> Bool {
+            VoiceCaptureGate.allowsRelayFrame(state, isMuted: muted, isInterrupted: interrupted, appleMapsIsSpeaking: maps)
+        }
+        for state in [VoiceSessionState.thinking, .listening, .speaking] {
+            XCTAssertTrue(allowed(state))
+            XCTAssertFalse(allowed(state, muted: true), "A muted microphone must never put a frame on the wire")
+            XCTAssertFalse(allowed(state, interrupted: true))
+            XCTAssertFalse(allowed(state, maps: true))
+        }
+        for state in [VoiceSessionState.idle, .connecting, .reconnecting(attempt: 0), .ended, .failed] {
+            XCTAssertFalse(allowed(state))
+        }
+    }
+
+    func testOverlappingSuspensionsResumeOnlyWhenBothHaveEndedAndMuteStaysDans() {
+        func allowed(muted: Bool, interrupted: Bool, maps: Bool) -> Bool {
+            VoiceCaptureGate.allowsRelayFrame(
+                .listening, isMuted: muted, isInterrupted: interrupted, appleMapsIsSpeaking: maps
+            )
+        }
+        // Maps starts, a call interrupts, Maps ends first, then the interruption ends.
+        XCTAssertFalse(allowed(muted: false, interrupted: false, maps: true))
+        XCTAssertFalse(allowed(muted: false, interrupted: true, maps: true))
+        XCTAssertFalse(allowed(muted: false, interrupted: true, maps: false), "Maps ending must not reopen capture")
+        XCTAssertTrue(allowed(muted: false, interrupted: false, maps: false))
+
+        // Dan's mute is a separate input: no suspension beginning or ending reopens a muted microphone.
+        for (interrupted, maps) in [(false, false), (true, false), (true, true), (false, true)] {
+            XCTAssertFalse(allowed(muted: true, interrupted: interrupted, maps: maps))
+        }
+        XCTAssertFalse(allowed(muted: false, interrupted: true, maps: false), "Unmuting during an interruption stays held")
+    }
+
+    func testAnInterruptionThatOutlivesAReconnectKeepsCaptureHeldAndNeverRestartsItAlone() {
+        var machine = VoiceAudioInterruptionStateMachine()
+        machine.apply(.sessionStarted)
+        XCTAssertEqual(machine.apply(.interruptionBegan), .pauseAndStartTimeout)
+        XCTAssertFalse(
+            VoiceCaptureGate.allowsRelayFrame(
+                .listening, isMuted: false, isInterrupted: machine.isInterrupted, appleMapsIsSpeaking: false
+            ),
+            "The call came back while the interruption was still open"
+        )
+        // A second begin or a Maps change never counts as a resume; only the interruption ending does.
+        XCTAssertEqual(machine.apply(.interruptionBegan), .none)
+        XCTAssertTrue(machine.isInterrupted)
+        XCTAssertEqual(machine.apply(.interruptionEnded(shouldResume: true)), .resume(reactivateSession: true))
+        XCTAssertEqual(machine.apply(.interruptionEnded(shouldResume: true)), .none, "One end resumes capture once")
+        XCTAssertTrue(
+            VoiceCaptureGate.allowsRelayFrame(
+                .listening, isMuted: false, isInterrupted: machine.isInterrupted, appleMapsIsSpeaking: false
+            )
+        )
+    }
     // MARK: Accepted, rejected, changed
 
     func testAcceptedReportsTheSavedTextOnceSoACallerCanKeepAChangedDraft() throws {
