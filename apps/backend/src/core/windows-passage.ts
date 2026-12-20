@@ -7,6 +7,8 @@ import {
 } from '@jarvis/contracts';
 
 export type StoppedPassageText = { status: 'resolved'; text: string } | { status: 'unavailable' };
+/** A read that gave no answer because the tab is busy with something else: nothing was asked of the app and nothing changed. */
+export type PassageRead = StoppedPassageText | { status: 'in_progress' };
 
 const unavailable: StoppedPassageText = { status: 'unavailable' };
 
@@ -45,7 +47,7 @@ export function acceptSourcePassage(reference: Pick<WindowsPassageReference, 'an
 /** What `handOffWindowsPassage` needs from the Windows channel: whether a share ended, and one read through the original session. */
 export interface PassageChannel {
   isRevoked(grant: string): boolean;
-  readPassage(owner: string, grant: string, reference: WindowsPassageReference, signal: AbortSignal): Promise<StoppedPassageText>;
+  readPassage(owner: string, grant: string, reference: WindowsPassageReference, signal: AbortSignal): Promise<PassageRead>;
 }
 
 export interface PassageHandoff {
@@ -71,6 +73,11 @@ export type PassageHandoffResult =
   | { status: 'delivered'; from: 'windows' | 'conversation' | 'source' }
   /** No verified text: keep the draft and its recipient, mark the passage unavailable and offer to share the tab again. */
   | { status: 'unavailable'; offerReshare: true }
+  /**
+   * The tab is busy with another operation, so the passage was not asked for and no other source had it. The share still
+   * stands and nothing changed: ask again shortly, and do not offer a new share.
+   */
+  | { status: 'in_progress' }
   /** The text was verified but the draft or conversation could not take it. The passage is not lost and nothing was changed. */
   | { status: 'not_delivered' };
 
@@ -86,7 +93,7 @@ export async function handOffWindowsPassage(handoff: PassageHandoff): Promise<Pa
   const { owner, grant, reference, signal, channel, deliver } = handoff;
   const live = () => !channel.isRevoked(grant);
   const always = () => true;
-  const attempts: Array<{ from: 'windows' | 'conversation' | 'source'; permitted: () => boolean; read: () => Promise<StoppedPassageText> }> = [
+  const attempts: Array<{ from: 'windows' | 'conversation' | 'source'; permitted: () => boolean; read: () => Promise<PassageRead> }> = [
     { from: 'windows', permitted: live, read: async () => (live() ? channel.readPassage(owner, grant, reference, signal) : unavailable) },
     {
       from: 'conversation',
@@ -102,14 +109,17 @@ export async function handOffWindowsPassage(handoff: PassageHandoff): Promise<Pa
       read: async () => (reference.source && handoff.sourcePassage ? acceptSourcePassage(reference, await handoff.sourcePassage(reference, signal)) : unavailable),
     },
   ];
+  let inProgress = false;
   for (const { from, permitted, read } of attempts) {
     const found = await read();
     signal.throwIfAborted();
+    if (found.status === 'in_progress') inProgress = true;
     if (found.status !== 'resolved' || !permitted()) continue;
     if (await deliver(found.text, permitted)) return { status: 'delivered', from };
     if (permitted()) return { status: 'not_delivered' };
   }
-  return { status: 'unavailable', offerReshare: true };
+  // A share that has ended since is not "in progress": it is gone, and a new one is what the owner needs.
+  return inProgress && live() ? { status: 'in_progress' } : { status: 'unavailable', offerReshare: true };
 }
 
 /** What a transfer by stop id needs from the Windows channel: the stop the owner named, as the receipt consumer recorded it. */

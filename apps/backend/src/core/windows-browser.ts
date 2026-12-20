@@ -5,7 +5,7 @@ import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import type { BrowserActionInput } from './browser-agent.js';
 import { assertWindowsActionsAllowed } from './windows-origin.js';
 import { readStoppedPassage, type StopEvidence, type StopMotion } from './work-context.js';
-import { acceptResolvedPassage, type StoppedPassageText } from './windows-passage.js';
+import { acceptResolvedPassage, type PassageRead, type StoppedPassageText } from './windows-passage.js';
 
 export type WindowsBrowserRequest =
   | { kind: 'open'; tabId: string; url: string; create: boolean }
@@ -25,6 +25,8 @@ type Pending = {
   settle: (success: boolean, value?: unknown, ended?: Ended) => void;
   cancel: () => void;
 };
+/** One shared read of a stopped passage: how many callers wait for it, the signal that ends the app's work, and its one answer. */
+type PassageReadInFlight = { waiters: number; controller: AbortController; answer: Promise<StoppedPassageText> };
 export interface SharedTabScrollState {
   readonly supportsContinuousScroll: boolean;
   readonly snapshotId: string;
@@ -174,6 +176,8 @@ export class WindowsBrowserChannel {
    * stays ended after `revoked` has forgotten the grant.
    */
   private readonly stoppedPassages = new Map<string, Map<string, StoppedPassage & { ended: boolean }>>();
+  /** Passage reads the app is answering right now, by owner, session, grant and stop; gone the moment the app has answered. */
+  private readonly passageReads = new Map<string, PassageReadInFlight>();
   private readonly endedScrollOps = new Set<string>();
   private readonly now: () => number;
   private readonly continuousScrollMaxMs: number;
@@ -763,18 +767,71 @@ export class WindowsBrowserChannel {
    * comes back is the text only when it hashes to the digest the stop receipt named; every other outcome (a refusal, a timeout, a
    * receipt that says anything else, an app that does not know the request) is `unavailable`, never an error with a reason. An
    * abort of the caller's own signal is the one thing that is thrown.
+   *
+   * Identical requests that are in flight at the same moment, for the same owner, session, grant and stop (and so the same
+   * tab, load, anchor and digest), share one frame to the app, so an ask the owner repeats does not find the tab busy and
+   * does not come back as a share to renew. Each caller still decides for itself: its own signal, its own revocation check
+   * (whatever the shared read returns, a share that has ended since gets nothing) and, as the caller, its own delivery. The
+   * read lives only while the app is answering it and keeps nothing, so a later ask is a new read. A tab busy with anything
+   * else, or a browser at its limit, answers `in_progress` and sends nothing: the share stands, ask again shortly.
    */
-  async readPassage(owner: string, grant: string, reference: WindowsPassageReference, signal: AbortSignal): Promise<StoppedPassageText> {
+  async readPassage(owner: string, grant: string, reference: WindowsPassageReference, signal: AbortSignal): Promise<PassageRead> {
+    signal.throwIfAborted();
+    try { assertWindowsActionsAllowed(owner); } catch { return { status: 'unavailable' }; }
+    if (this.isRevoked(grant)) return { status: 'unavailable' };
     const { sessionId, stopId, motionId, tabId, load, anchor, digest } = reference;
-    try {
-      const answer = await this.request(owner, sessionId, {
-        kind: 'passage', tabId, reference: { sessionId, stopId, motionId, tabId, load, anchor: { id: anchor.id }, digest },
-      }, signal, grant);
-      return acceptResolvedPassage(reference, answer);
-    } catch (error) {
-      if (signal.aborted) throw error;
-      return { status: 'unavailable' };
+    const key = JSON.stringify([owner, sessionId, grant, stopId, motionId, tabId, load, anchor.id, digest]);
+    let read = this.passageReads.get(key);
+    if (!read) {
+      const reachable = this.connections.get(sessionId)?.owner === owner;
+      if (reachable && (this.pending.size >= 16 || this.tabBusy(sessionId, tabId))) return { status: 'in_progress' };
+      read = this.startPassageRead(key, owner, grant, reference);
     }
+    return this.joinPassageRead(read, key, grant, signal);
+  }
+
+  private tabBusy(session: string, tabId: string): boolean {
+    for (const call of this.pending.values()) if (call.session === session && call.tabId === tabId) return true;
+    return false;
+  }
+
+  private startPassageRead(key: string, owner: string, grant: string, reference: WindowsPassageReference): PassageReadInFlight {
+    const { sessionId, stopId, motionId, tabId, load, anchor, digest } = reference;
+    const controller = new AbortController();
+    const answer = this.request(owner, sessionId, {
+      kind: 'passage', tabId, reference: { sessionId, stopId, motionId, tabId, load, anchor: { id: anchor.id }, digest },
+    }, controller.signal, grant)
+      .then((received): StoppedPassageText => acceptResolvedPassage(reference, received), (): StoppedPassageText => ({ status: 'unavailable' }))
+      // Forgotten before anyone waiting hears the answer, so nothing is ever served from it afterwards.
+      .finally(() => { if (this.passageReads.get(key)?.controller === controller) this.passageReads.delete(key); });
+    const read = { waiters: 0, controller, answer };
+    this.passageReads.set(key, read);
+    return read;
+  }
+
+  private joinPassageRead(read: PassageReadInFlight, key: string, grant: string, signal: AbortSignal): Promise<StoppedPassageText> {
+    read.waiters += 1;
+    return new Promise((resolve, reject) => {
+      const leave = () => {
+        signal.removeEventListener('abort', onAbort);
+        read.waiters -= 1;
+      };
+      const onAbort = () => {
+        leave();
+        // The read goes on for whoever still waits for it; the last one to leave ends it and the app is told.
+        if (read.waiters === 0) {
+          if (this.passageReads.get(key) === read) this.passageReads.delete(key);
+          read.controller.abort(signal.reason);
+        }
+        reject(signal.reason);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      void read.answer.then(found => {
+        if (signal.aborted) return;
+        leave();
+        resolve(this.isRevoked(grant) ? { status: 'unavailable' } : found);
+      });
+    });
   }
 }
 

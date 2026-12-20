@@ -577,6 +577,202 @@ describe('carrying a stopped passage into the shared Chat draft because the owne
     w.untouched();
   });
 
+  describe('when the owner asks again while the app is still reading the same passage', () => {
+    const delivered = { status: 'delivered', from: 'windows' } as const;
+    const refused = { status: 'unavailable', offerReshare: true } as const;
+    const cancel = { id: frameId, kind: 'cancel' };
+    const anotherStop = '8b1c5d36-2f6a-4c0e-9a57-3e4f1d7b2c90';
+    const fresh = () => new AbortController();
+    const passages = (w: World) => w.sent.filter(({ kind }) => kind === 'passage');
+    /** One ask. A request that joins an open read takes no id, so the unused one must not name the next command. */
+    const ask = (w: World, signal: AbortSignal = fresh().signal, extra: Partial<PassageHandoff> = {}) => {
+      const transfer = w.handOff({ signal, ...extra });
+      issued.length = 0;
+      return transfer;
+    };
+    /** Another operation holding the tab, which the owner's ask must wait for. */
+    const inspecting = (w: World, tabId = M1.tabId) => {
+      const controller = fresh();
+      const done = w.channel.request(owner, session, { kind: 'inspect', tabId }, controller.signal, G1).catch(() => undefined);
+      return { end: async () => { controller.abort(); await done; } };
+    };
+
+    it('shares one read between identical asks: one frame, each ask delivered for itself, one write, nothing kept afterwards', async () => {
+      const w = await world();
+      const asks = [ask(w), ask(w), ask(w)];
+      expect(w.sent).toEqual([passageFrame]);
+      w.untouched();
+      expect((await w.answer(frameId, passageReceipt)).statusCode).toBe(204);
+      expect(await Promise.all(asks)).toEqual([delivered, delivered, delivered]);
+      expect(w.sent).toEqual([passageFrame]);
+      expect(w.drafts).toMatchObject({ draft: { text: draftAfter, revision: 4 }, writes: 1 });
+      // Nothing is kept from it: an ask after the answer is a new read, also after an answer that gave no text.
+      const missing = await world();
+      const first = ask(missing);
+      await missing.answer(frameId, missing.bodyOf(unavailable));
+      expect(await first).toEqual(refused);
+      const second = ask(missing);
+      expect(passages(missing)).toEqual([passageFrame, passageFrame]);
+      await missing.answer(frameId, passageReceipt);
+      expect(await second).toEqual(delivered);
+    });
+
+    it('never joins the read of another owner, session, share or stop, and the app answers each for itself', async () => {
+      const w = await world();
+      const signal = fresh().signal;
+      issued.push(frameId);
+      const mine = w.channel.readPassage(owner, G1, reference, signal);
+      issued.length = 0;
+      expect(w.sent).toEqual([passageFrame]);
+      expect(await w.channel.readPassage('someone-else', G1, reference, signal)).toEqual(unavailable);
+      expect(await w.channel.readPassage(owner, G2, reference, signal)).toEqual({ status: 'in_progress' });
+      expect(await w.channel.readPassage(owner, G1, { ...reference, stopId: anotherStop }, signal)).toEqual({ status: 'in_progress' });
+      expect(w.sent).toEqual([passageFrame]);
+      const elsewhere = w.channel.readPassage(owner, G1, { ...reference, sessionId: device.staleWorkspaceSessionId }, signal);
+      expect(w.other).toMatchObject([{ kind: 'passage', reference: { sessionId: device.staleWorkspaceSessionId, stopId: reference.stopId } }]);
+      expect(w.sent).toEqual([passageFrame]);
+      await w.answer(frameId, passageReceipt);
+      expect(await mine).toEqual(resolved);
+      await w.answer(w.other[0]!.id, w.bodyOf(resolved, M1.tabId, device.staleWorkspaceSessionId));
+      expect(await elsewhere).toEqual(resolved);
+    });
+
+    it('ends every waiting ask when the share ends, with one cancel to the app, and refuses what the app answers afterwards', async () => {
+      const w = await world();
+      const asks = [ask(w), ask(w)];
+      w.channel.revokeGrant(G1);
+      expect(w.sent).toEqual([passageFrame, cancel]);
+      expect(await Promise.all(asks)).toEqual([refused, refused]);
+      expect((await w.answer(frameId, passageReceipt)).statusCode).toBe(409);
+      // Asked after it ended, nothing is sent and nothing is joined.
+      expect(await ask(w)).toEqual(refused);
+      expect(w.sent).toEqual([passageFrame, cancel]);
+      w.untouched();
+      expect(holds(w.channel, passage)).toBe(false);
+    });
+
+    it('hands no text to any waiting caller when the share ends the moment the app has answered', async () => {
+      const w = await world();
+      const signal = fresh().signal;
+      issued.push(frameId);
+      const reads = [w.channel.readPassage(owner, G1, reference, signal), w.channel.readPassage(owner, G1, reference, signal)];
+      expect(w.sent).toEqual([passageFrame]);
+      // The app's answer is taken, and the share ends before either caller has resumed.
+      expect(w.channel.receipt(owner, session, frameId, M1.tabId, true, resolved)).toBe(true);
+      w.channel.revokeGrant(G1);
+      expect(await Promise.all(reads)).toEqual([unavailable, unavailable]);
+      expect(holds(w.channel, passage)).toBe(false);
+    });
+
+    it('decides each delivery for itself when the share ends after the app answered: no write at all, or the text of the first only', async () => {
+      const before = await world();
+      before.drafts.beforeRead = () => before.channel.revokeGrant(G1);
+      const both = [ask(before), ask(before)];
+      await before.answer(frameId, passageReceipt);
+      expect(await Promise.all(both)).toEqual([refused, refused]);
+      before.untouched();
+
+      const between = await world();
+      between.drafts.afterWrite = () => between.channel.revokeGrant(G1);
+      const two = [ask(between), ask(between)];
+      await between.answer(frameId, passageReceipt);
+      expect(await Promise.all(two)).toEqual([delivered, refused]);
+      expect(between.drafts).toMatchObject({ draft: { text: draftAfter, revision: 4 }, writes: 1 });
+      expect(passages(between)).toEqual([passageFrame]);
+    });
+
+    it('lets each ask stop for itself: leaving never stops the read the others wait for, and the last to leave tells the app once', async () => {
+      const w = await world();
+      const [a, b, c] = [fresh(), fresh(), fresh()];
+      const asks = [ask(w, a.signal), ask(w, b.signal), ask(w, c.signal)];
+      const left = [expect(asks[0]).rejects.toThrow(), expect(asks[1]).rejects.toThrow()];
+      a.abort();
+      b.abort();
+      await Promise.all(left);
+      expect(w.sent).toEqual([passageFrame]);
+      await w.answer(frameId, passageReceipt);
+      expect(await asks[2]).toEqual(delivered);
+      expect(w.drafts).toMatchObject({ draft: { text: draftAfter, revision: 4 }, writes: 1 });
+
+      const abandoned = await world();
+      const [d, e] = [fresh(), fresh()];
+      const gone = [ask(abandoned, d.signal), ask(abandoned, e.signal)].map(pending => expect(pending).rejects.toThrow());
+      d.abort();
+      expect(abandoned.sent).toEqual([passageFrame]);
+      e.abort();
+      await Promise.all(gone);
+      expect(abandoned.sent).toEqual([passageFrame, cancel]);
+      expect((await abandoned.answer(frameId, passageReceipt)).statusCode).toBe(409);
+      abandoned.untouched();
+      // The abandoned read is gone, so the next ask is a new read rather than a wait for it.
+      const next = ask(abandoned);
+      expect(abandoned.sent).toEqual([passageFrame, cancel, passageFrame]);
+      await abandoned.answer(frameId, passageReceipt);
+      expect(await next).toEqual(delivered);
+      expect(abandoned.drafts.writes).toBe(1);
+    });
+
+    it('throws an abort whether it comes before or after the share ends, and still refuses the ask that did not abort', async () => {
+      for (const revokeFirst of [false, true]) {
+        const w = await world();
+        const mine = fresh();
+        const aborted = ask(w, mine.signal);
+        const other = ask(w);
+        const thrown = expect(aborted).rejects.toThrow();
+        if (revokeFirst) w.channel.revokeGrant(G1);
+        mine.abort();
+        if (!revokeFirst) w.channel.revokeGrant(G1);
+        await thrown;
+        expect(await other).toEqual(refused);
+        expect(w.sent).toEqual([passageFrame, cancel]);
+        w.untouched();
+      }
+    });
+
+    describe('and the tab is busy with something else', () => {
+      const inProgress = { status: 'in_progress' } as const;
+
+      it('answers in progress, not a share to renew: nothing is sent, nothing is written, and the same ask reads once the tab is free', async () => {
+        const w = await world();
+        const busy = inspecting(w);
+        expect(await ask(w)).toEqual(inProgress);
+        expect(passages(w)).toEqual([]);
+        w.untouched();
+        await busy.end();
+        // A browser at its limit of open operations answers the same way.
+        const crowd = Array.from({ length: 16 }, (_, index) => inspecting(w, `other-tab-${index}`));
+        expect(await ask(w)).toEqual(inProgress);
+        expect(passages(w)).toEqual([]);
+        for (const one of crowd) await one.end();
+        w.untouched();
+
+        const next = ask(w);
+        expect(passages(w)).toEqual([passageFrame]);
+        // Another passage on the same tab is not the one being read, so it waits too.
+        expect(await ask(w, undefined, { reference: { ...reference, stopId: anotherStop } })).toEqual(inProgress);
+        expect(passages(w)).toEqual([passageFrame]);
+        await w.answer(frameId, passageReceipt);
+        expect(await next).toEqual(delivered);
+        expect(w.drafts).toMatchObject({ draft: { text: draftAfter, revision: 4 }, writes: 1 });
+      });
+
+      it('still uses the text the authorized conversation holds, and calls a share that ended meanwhile unavailable, not in progress', async () => {
+        const w = await world();
+        const busy = inspecting(w);
+        expect(await ask(w, undefined, { conversationText: () => passage })).toEqual({ status: 'delivered', from: 'conversation' });
+        expect(passages(w)).toEqual([]);
+        expect(w.drafts).toMatchObject({ draft: { text: draftAfter, revision: 4 }, writes: 1 });
+        await busy.end();
+
+        const ended = await world();
+        const waiting = inspecting(ended);
+        expect(await ask(ended, undefined, { conversationText: () => { ended.channel.revokeGrant(G1); return undefined; } })).toEqual(refused);
+        ended.untouched();
+        await waiting.end();
+      });
+    });
+  });
+
   describe('after the share ended', () => {
     const conversationText = `${passage.replace(/ /g, ' \n  ')} `;
 
@@ -934,17 +1130,18 @@ describe('carrying a stopped passage into the shared Chat draft because the owne
     it('writes the passage into the one draft once however often the owner asks, and keeps what he typed on another device meanwhile', async () => {
       const w = await world();
       await (await scrollAndStop(w, receiptFor)).pending;
-      // Asked again while the app is still reading: the tab is busy, so no second read is sent and nothing is written for it.
+      // Asked again while the app is still reading: the second ask shares the one read, so no second frame is sent and he is not asked to share again.
       const first = handOffStopped(w);
-      expect(await handOffStopped(w)).toEqual({ status: 'unavailable', offerReshare: true });
+      const second = handOffStopped(w);
       expect(passagesAsked(w)).toEqual([passageFrame]);
       w.untouched();
       await w.answer(frameId, passageReceipt);
-      expect(await first).toEqual({ status: 'delivered', from: 'windows' });
+      expect(await Promise.all([first, second])).toEqual([{ status: 'delivered', from: 'windows' }, { status: 'delivered', from: 'windows' }]);
       expect(w.drafts.draft).toEqual({ text: draftAfter, revision: 4 });
       expect(w.drafts.writes).toBe(1);
-      // Asked again later it is still in the draft and is not added again.
+      // Asked again later it is a new read, nothing was kept from the first, and the passage already in the draft is not added again.
       const again = handOffStopped(w);
+      expect(passagesAsked(w)).toHaveLength(2);
       await w.answer(frameId, passageReceipt);
       expect(await again).toEqual({ status: 'delivered', from: 'windows' });
       expect(w.drafts.writes).toBe(1);
@@ -1307,6 +1504,32 @@ describe('carrying a stopped passage into the shared Chat draft because the owne
           expect(await again).toEqual({ status: 'delivered', from: 'windows' });
           expect(app.hooks.reads).toBe(2);
           expect(w.drafts).toMatchObject({ draft: { text: draftAfter, revision: 4 }, writes: 1 });
+        });
+
+        it('has the app read the passage once when the owner asks again meanwhile, and refuses both asks when the share ends during that read', async () => {
+          const w = await world();
+          const app = await appThatStopped(w);
+          const first = ask(w, app);
+          const second = ask(w, app);
+          expect(passagesAsked(w)).toEqual([passageFrame]);
+          first.arrive();
+          expect(await Promise.all([first.transfer, second.transfer])).toEqual([{ status: 'delivered', from: 'windows' }, { status: 'delivered', from: 'windows' }]);
+          expect(app.hooks.reads).toBe(1);
+          expect(app.posts.filter(post => post.id === frameId)).toHaveLength(1);
+          expect(w.drafts).toMatchObject({ draft: { text: draftAfter, revision: 4 }, writes: 1 });
+
+          const ended = await world();
+          const endedApp = await appThatStopped(ended);
+          endedApp.hooks.afterRead = revoke(ended, endedApp);
+          const a = ask(ended, endedApp);
+          const b = ask(ended, endedApp);
+          a.arrive();
+          expect(await Promise.all([a.transfer, b.transfer])).toEqual([notThere, notThere]);
+          expect(endedApp.hooks.reads).toBe(1);
+          ended.untouched();
+          expect(JSON.stringify([ended.sent, ended.other])).not.toContain(passage);
+          expect(holds(ended.channel, passage)).toBe(false);
+          await nothingMoreFor(ended, endedApp, { text: draftBefore, revision: 3, writes: 0 });
         });
 
         const inFlight: Array<{ when: string; early?: true; arrange?: (w: World, app: App) => void; reads: number; textLeftTheApp: boolean }> = [
