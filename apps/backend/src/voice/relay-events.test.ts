@@ -4271,6 +4271,168 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
               expect(piInputs).toEqual([]);
               expect(relay.browser.readyState).toBe(WebSocket.OPEN);
             });
+
+            describe('a typed create that speech raced, with the provider\'s answer early, late or missing', () => {
+              const refusal = (relay: Relay, token: string) => relay.upstreamSockets[0]!.send(JSON.stringify({
+                type: 'error',
+                error: {
+                  type: 'invalid_request_error', code: 'conversation_already_has_active_response',
+                  message: 'Active response in progress', event_id: token,
+                },
+              }));
+              const speechAudio = (relay: Relay, id: string, transcript: string) => {
+                relay.sendUpstream({ type: 'response.output_audio.delta', response_id: id, delta: Buffer.alloc(64, 3).toString('base64') });
+                relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: id, transcript });
+              };
+              const raceTypedCreate = async (sessionId: string, logs: string[], piInputs: string[]) => {
+                const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+                const relay = await startRelay(storeFor(sessionId, writes), {
+                  async *stream(input) { piInputs.push(input.text); yield 'Done.'; },
+                }, logs, verified);
+                sendTyped(relay, inputTextId(), 'Add milk to my list');
+                await until(() => responseCreates(relay).length === 1, 'typed create sent');
+                relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+                await speakTurn(relay, 'item_cut', 'No, add eggs');
+                relay.sendUpstream({ type: 'response.created', response: { id: 'resp_vad' } });
+                return { relay, writes };
+              };
+
+              it('releases the claim on the provider\'s refusal at once, sends the create once after the speech response and binds its reply to the typed turn only', async () => {
+                const logs: string[] = [];
+                const piInputs: string[] = [];
+                const { relay, writes } = await raceTypedCreate('827', logs, piInputs);
+                refusal(relay, tagOf(relay, 0));
+                await settle(liveSockets);
+
+                // The refusal cleared the 10 second wait: nothing is abandoned, released or sent while the speech plays.
+                clock.runTo(clock.now() + 10_100);
+                await settle(liveSockets);
+                expect(logs.join('\n')).not.toContain('voice.response_create_unanswered');
+                expect(logs.join('\n')).not.toContain('voice.response_create_released');
+                expect(responseCreates(relay)).toHaveLength(1);
+
+                speechAudio(relay, 'resp_vad', 'Eggs added.');
+                relay.sendUpstream({ type: 'response.done', response: { id: 'resp_vad', status: 'completed' } });
+                await until(() => responseCreates(relay).length === 2, 'typed create sent again after the speech response');
+                expect(tagOf(relay, 1)).not.toBe(tagOf(relay, 0));
+                audioReply(relay, 'resp_typed', 'Milk added.', 1);
+                await until(() => writes.some(w => w.text === 'Milk added.'), 'typed reply saved');
+
+                // A delayed second refusal of the first create is ignored, and nothing was dispatched twice.
+                refusal(relay, tagOf(relay, 0));
+                await settle(liveSockets);
+                expect(responseCreates(relay)).toHaveLength(2);
+                expect(writes.filter(w => w.role === 'jarvis').map(w => w.text)).toEqual(['Eggs added.', 'Milk added.']);
+                expect(targetedCancels(relay)).toEqual([]);
+                expect(unavailables(relay)).toEqual([]);
+                expect(piInputs).toEqual([]);
+                expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+              });
+
+              it('sends a refused create at once when the refusal arrives after the speech response already ended', async () => {
+                const logs: string[] = [];
+                const piInputs: string[] = [];
+                const { relay, writes } = await raceTypedCreate('828', logs, piInputs);
+                speechAudio(relay, 'resp_vad', 'Eggs added.');
+                relay.sendUpstream({ type: 'response.done', response: { id: 'resp_vad', status: 'completed' } });
+                await settle(liveSockets);
+                expect(responseCreates(relay)).toHaveLength(1);
+
+                refusal(relay, tagOf(relay, 0));
+                await until(() => responseCreates(relay).length === 2, 'typed create sent again without waiting for another event');
+                audioReply(relay, 'resp_typed', 'Milk added.', 1);
+                await until(() => writes.some(w => w.text === 'Milk added.'), 'typed reply saved');
+                expect(writes.filter(w => w.role === 'jarvis').map(w => w.text)).toEqual(['Eggs added.', 'Milk added.']);
+                expect(responseCreates(relay)).toHaveLength(2);
+                expect(logs.join('\n')).not.toContain('voice.response_create_unanswered');
+                expect(unavailables(relay)).toEqual([]);
+                expect(piInputs).toEqual([]);
+              });
+
+              it('waits for the refusing response\'s terminal when the refusal comes before that response is created', async () => {
+                const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+                const relay = await startRelay(storeFor('831', writes), {
+                  async *stream() { yield 'Done.'; },
+                }, undefined, verified);
+                sendTyped(relay, inputTextId(), 'Add milk to my list');
+                await until(() => responseCreates(relay).length === 1, 'typed create sent');
+                relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+                await speakTurn(relay, 'item_cut', 'No, add eggs');
+                refusal(relay, tagOf(relay, 0));
+                await settle(liveSockets);
+                // The response that caused the refusal is not known yet: sending now would be refused again.
+                expect(responseCreates(relay)).toHaveLength(1);
+
+                relay.sendUpstream({ type: 'response.created', response: { id: 'resp_vad' } });
+                speechAudio(relay, 'resp_vad', 'Eggs added.');
+                await settle(liveSockets);
+                expect(responseCreates(relay)).toHaveLength(1);
+                relay.sendUpstream({ type: 'response.done', response: { id: 'resp_vad', status: 'completed' } });
+                await until(() => responseCreates(relay).length === 2, 'typed create sent after the speech response');
+                audioReply(relay, 'resp_typed', 'Milk added.', 1);
+                await until(() => writes.some(w => w.text === 'Milk added.'), 'typed reply saved');
+                expect(writes.filter(w => w.role === 'jarvis').map(w => w.text)).toEqual(['Eggs added.', 'Milk added.']);
+                expect(responseCreates(relay)).toHaveLength(2);
+                expect(unavailables(relay)).toEqual([]);
+              });
+
+              it('does not release the create on the speech response\'s terminal alone: a late tagged echo still answers the typed turn, with no second create', async () => {
+                const logs: string[] = [];
+                const piInputs: string[] = [];
+                const { relay, writes } = await raceTypedCreate('829', logs, piInputs);
+                speechAudio(relay, 'resp_vad', 'Eggs added.');
+                relay.sendUpstream({ type: 'response.done', response: { id: 'resp_vad', status: 'completed' } });
+                await until(() => writes.some(w => w.text === 'Eggs added.'), 'speech reply saved');
+                clock.runTo(clock.now() + 4_000);
+                await settle(liveSockets);
+                expect(responseCreates(relay)).toHaveLength(1);
+                expect(unavailables(relay)).toEqual([]);
+                expect(logs.join('\n')).not.toContain('voice.response_create_released');
+
+                // The echo arrives well after the terminal. It belongs to the typed turn, whose claim was kept.
+                audioReply(relay, 'resp_typed', 'Milk added.', 0);
+                await until(() => writes.some(w => w.text === 'Milk added.'), 'typed reply saved');
+                clock.runTo(clock.now() + 20_000);
+                await settle(liveSockets);
+                expect(responseCreates(relay)).toHaveLength(1);
+                expect(writes.filter(w => w.role === 'jarvis').map(w => w.text)).toEqual(['Eggs added.', 'Milk added.']);
+                expect(targetedCancels(relay)).toEqual([]);
+                expect(unavailables(relay)).toEqual([]);
+                expect(piInputs).toEqual([]);
+
+                sendTyped(relay, inputTextId(), 'Add bread');
+                await until(() => responseCreates(relay).length === 2, 'the next Send is dispatched once');
+              });
+
+              it('keeps the 10 second wait for silence: with neither echo nor refusal the create is released once, and a later echo binds nothing', async () => {
+                const logs: string[] = [];
+                const piInputs: string[] = [];
+                const { relay, writes } = await raceTypedCreate('830', logs, piInputs);
+                speechAudio(relay, 'resp_vad', 'Eggs added.');
+                relay.sendUpstream({ type: 'response.done', response: { id: 'resp_vad', status: 'completed' } });
+                await until(() => writes.some(w => w.text === 'Eggs added.'), 'speech reply saved');
+                clock.runTo(clock.now() + 9_900);
+                await settle(liveSockets);
+                expect(unavailables(relay)).toEqual([]);
+
+                clock.runTo(clock.now() + 200);
+                await settle(liveSockets);
+                const messageId = (receipts(relay)[0] as { messageId: string }).messageId;
+                expect(unavailables(relay)).toEqual([{ type: 'jarvis.voice.reply.unavailable', messageId, reason: 'timeout' }]);
+                expect(responseCreates(relay)).toHaveLength(1);
+
+                createdFor(relay, 0, 'resp_late');
+                await settle(liveSockets);
+                expect(targetedCancels(relay).map(c => c.response_id)).toEqual(['resp_late']);
+                expect(unavailables(relay)).toHaveLength(1);
+                expect(writes.filter(w => w.role === 'jarvis').map(w => w.text)).toEqual(['Eggs added.']);
+                expect(piInputs).toEqual([]);
+                relay.sendUpstream({ type: 'response.cancelled', response: { id: 'resp_late' } });
+                sendTyped(relay, inputTextId(), 'Add bread');
+                await until(() => responseCreates(relay).length === 2, 'the next Send is accepted once');
+                expect(responseCreates(relay)).toHaveLength(2);
+              });
+            });
           });
 
           const unavailables = (relay: Relay) =>
