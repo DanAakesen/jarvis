@@ -13,24 +13,32 @@ const draftAppendAttempts = 3;
  * the text is now in the draft; the draft is untouched when it is not (no storage, a draft that would pass the limit that
  * clients can save, a revision that keeps moving, or `permitted()` turning false). `permitted` is checked as the last step
  * before the write is issued, so an authority that ends while the draft is being read is still honoured.
+ *
+ * With `expectedRevision` the text goes only into that exact version of the draft and a draft that moved on is never merged
+ * into: a draft sent or edited since is left as it is and the text is not delivered, so nothing lands in the empty draft that
+ * follows a send.
  */
 export async function appendToChatDraft(
   store: Pick<ConversationStore, 'readDraft' | 'writeDraft'> | undefined,
   owner: string,
   text: string,
   permitted: () => boolean = () => true,
+  expectedRevision?: number,
 ): Promise<boolean> {
   if (!store?.readDraft || !store.writeDraft || !text) return false;
   let draft = await store.readDraft(owner);
-  for (let attempt = 0; attempt < draftAppendAttempts; attempt += 1) {
+  const attempts = expectedRevision === undefined ? draftAppendAttempts : 1;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
     if (draft.text.includes(text)) return true;
+    if (expectedRevision !== undefined && draft.revision !== expectedRevision) return false;
     const next = draft.text.trim() ? `${draft.text}\n\n${text}` : text;
     if (next.length > chatDraftTextLimit || !permitted()) return false;
     const written = await store.writeDraft(owner, next, draft.revision);
     if (written.applied) return true;
     draft = written.draft;
   }
-  return false;
+  // A concurrent identical append that won the write already put the text there.
+  return draft.text.includes(text);
 }
 
 /** One owner's shared Chat draft as stored. The sent pair names the newest revision a message was accepted for. */

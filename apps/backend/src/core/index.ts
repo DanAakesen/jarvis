@@ -27,6 +27,7 @@ import { generatedViewValidationOptions } from './generated-view-validation.js';
 import { appleMapsTool } from './apple-maps.js';
 import { workspaceCommandTool, registerWorkspaceCommandRoutes } from './workspace-commands.js';
 import { controlWindowsTool } from './windows-control-tool.js';
+import { addWindowsPassageToDraftTool } from './windows-passage-tool.js';
 import { navigateJarvisUiTool } from '../ui-navigation/tool.js';
 import { registerUiNavigationRoutes } from '../ui-navigation/routes.js';
 import { readWindowTool } from './read-window.js';
@@ -122,7 +123,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 export const coreModule: BackendModule = {
   id: 'core',
-  tools: [setThemeTool, getCurrentLocationTool, getSettingsTool, updateSettingsTool, updateProfileTool, proactiveXWatchTool, renewCredentialTool, setJarvisModelTool, manageModelDeploymentTool, manageFoundryAgentTool, getStatusSummaryTool, getSystemHealthTool, workspaceCommandTool, controlWindowsTool, navigateJarvisUiTool, appleMapsTool, readWindowTool, listJobsTool, getJobTool, cancelJobTool, getUsageTool],
+  tools: [setThemeTool, getCurrentLocationTool, getSettingsTool, updateSettingsTool, updateProfileTool, proactiveXWatchTool, renewCredentialTool, setJarvisModelTool, manageModelDeploymentTool, manageFoundryAgentTool, getStatusSummaryTool, getSystemHealthTool, workspaceCommandTool, controlWindowsTool, addWindowsPassageToDraftTool, navigateJarvisUiTool, appleMapsTool, readWindowTool, listJobsTool, getJobTool, cancelJobTool, getUsageTool],
   registerRoutes: async (app) => {
     await registerSettingsRoutes(app);
     registerSettingsLocationRoutes(app);

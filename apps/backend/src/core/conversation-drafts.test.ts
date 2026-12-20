@@ -50,6 +50,41 @@ it('leaves the shared draft alone when the passage is not permitted, does not fi
   expect(moving.writeDraft).toHaveBeenCalledTimes(3);
 });
 
+it('delivers into the exact draft revision it was asked for and never merges into a draft that moved on', async () => {
+  const draft = { text: 'To: Bo Bruun\n\nCould you confirm?', revision: 3 };
+  const writeDraft = vi.fn(async (_owner: string, text: string, expectedRevision: number) => {
+    if (expectedRevision !== draft.revision) return { applied: false, draft: { ...draft } };
+    Object.assign(draft, { text, revision: expectedRevision + 1 });
+    return { applied: true, draft: { ...draft } };
+  });
+  const store = { readDraft: vi.fn(async () => ({ ...draft })), writeDraft };
+  // Typed or sent on another device since the expected revision: the draft is left as it is.
+  expect(await appendToChatDraft(store, 'owner', 'Item 120.', () => true, 2)).toBe(false);
+  Object.assign(draft, { text: '', revision: 4 });
+  expect(await appendToChatDraft(store, 'owner', 'Item 120.', () => true, 3)).toBe(false);
+  expect(writeDraft).not.toHaveBeenCalled();
+  expect(draft).toEqual({ text: '', revision: 4 });
+  // The race between the read and the write is not retried either.
+  store.readDraft.mockImplementationOnce(async () => {
+    const seen = { ...draft };
+    Object.assign(draft, { text: 'Typed meanwhile', revision: 5 });
+    return seen;
+  });
+  expect(await appendToChatDraft(store, 'owner', 'Item 120.', () => true, 4)).toBe(false);
+  expect(writeDraft).toHaveBeenCalledTimes(1);
+  expect(draft).toEqual({ text: 'Typed meanwhile', revision: 5 });
+  // The exact revision takes it once, and a repeat finds it already there.
+  expect(await appendToChatDraft(store, 'owner', 'Item 120.', () => true, 5)).toBe(true);
+  expect(await appendToChatDraft(store, 'owner', 'Item 120.', () => true, 6)).toBe(true);
+  expect(draft).toEqual({ text: 'Typed meanwhile\n\nItem 120.', revision: 6 });
+  expect(writeDraft).toHaveBeenCalledTimes(2);
+  // An identical append that lost the write to this one finds the text already there and adds nothing.
+  store.readDraft.mockImplementationOnce(async () => ({ text: 'Typed meanwhile', revision: 5 }));
+  expect(await appendToChatDraft(store, 'owner', 'Item 120.', () => true, 5)).toBe(true);
+  expect(writeDraft).toHaveBeenCalledTimes(3);
+  expect(draft).toEqual({ text: 'Typed meanwhile\n\nItem 120.', revision: 6 });
+});
+
 it('serves private draft text only to its owner and returns the winning revision on conflict', async () => {
   const app = Fastify();
   const owner = '680ff741-4f3c-4a0f-84f4-d77304ff5fbe';
