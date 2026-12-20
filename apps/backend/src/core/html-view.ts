@@ -115,7 +115,7 @@ function createHtmlViewTool(
 ): BackendModule['tools'][number] {
   return {
     name: 'create_html_view',
-    description: 'Create a bespoke, self-contained interactive HTML/CSS/JavaScript visual, shown inline in Chat and on the screen in Voice. Use it whenever a view you design shows or lets Dan explore the answer better than a native list, table or chart. ' + htmlContentGuidance + ' Keep its content readable at the available window width: wrap long text and make wide tables or charts scroll within a labelled, keyboard-focusable region. Fit images to their container without changing aspect ratio. When Dan refers to an existing report or app or asks to change one, read it with read_html_view and edit it with update_html_view instead of creating another. Keep it within 512 KB and include up to 50 HTTPS sources used. The sandbox allows inline scripts and styles, img-src data: https:, and connect-src \'none\': no network, storage, forms, external libraries, scripts or stylesheets, and nothing in the page can act for Dan. Only your authenticated tools perform actions, so put no credentials or secrets in it. Draw charts, maps and diagrams with hand-written inline SVG or canvas.',
+    description: 'Create a bespoke, self-contained interactive HTML/CSS/JavaScript visual, shown inline in Chat and on the screen in Voice. Use it whenever a view you design shows or lets Dan explore the answer better than a native list, table or chart. ' + htmlContentGuidance + ' Keep its content readable at the available window width: wrap long text and make wide tables or charts scroll within a labelled, keyboard-focusable region. Fit images to their container without changing aspect ratio. When Dan refers to an existing report or app or asks to change one, read it with read_html_view and edit it with update_html_view instead of creating another. Keep it within 512 KB and include up to 50 HTTPS sources used. The sandbox allows inline scripts and styles, img-src data:, and connect-src \'none\': no network, storage, forms, external libraries, scripts, stylesheets or images by URL (embed an image as a data: URI), and nothing in the page can act for Dan. Only your authenticated tools perform actions, so put no credentials or secrets in it. Draw charts, maps and diagrams with hand-written inline SVG or canvas.',
     inputSchema: createHtmlViewSchema,
     bodyLimit: maxToolBodyBytes,
     sensitive: true,
@@ -285,11 +285,14 @@ export function createHtmlViewModule(artifacts: WorkspaceHtmlArtifactStore, work
         }
         const lifecycle = requestController(request, reply);
         try {
-          const artifact = await artifacts.read(request.params.artifactId, request.principal.objectId, lifecycle.signal, request.query.version);
+          const artifact = await artifacts.readVersion(request.params.artifactId, request.principal.objectId, lifecycle.signal, request.query.version);
           reply.header('Cache-Control', 'private, no-store')
             .header('Referrer-Policy', 'no-referrer')
             .header('X-Content-Type-Options', 'nosniff');
-          return artifact;
+          return {
+            id: artifact.id, kind: artifact.kind, title: artifact.title, html: artifact.html,
+            sources: artifact.sources, createdAt: artifact.createdAt, pinned: artifact.pinned, version: artifact.version,
+          };
         } catch (error) {
           if (error instanceof WorkspaceHtmlArtifactNotFound) {
             return reply.code(404).send({ error: 'Workspace HTML artifact was not found' });

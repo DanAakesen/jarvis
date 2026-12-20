@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { isHtmlArtifact } from '@jarvis/contracts';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { WorkspaceHtmlArtifactNotFound } from '../database/workspace-html-artifact-store.js';
@@ -217,5 +218,65 @@ describe('a model-composed app in a voice conversation', () => {
       expect(created.outcome).toBe('ok');
       expect(created.visual).toBeUndefined();
     });
+  });
+});
+
+describe('GET /factory/workspace-artifacts/html/:artifactId', () => {
+  const stored = (n: number) => ({
+    id: artifactId, kind: 'html' as const, title: 'Report', html: page(`revision ${n}`), sources: [], createdAt: '2026-11-18T09:30:00.000Z', pinned: false,
+    version: n, ownerObjectId: owner, sizeBytes: 123,
+  });
+  const readVersion = vi.fn(async (id: string, _owner: string, _signal: AbortSignal, requested?: number) => {
+    if (id !== artifactId) throw new WorkspaceHtmlArtifactNotFound();
+    if (requested !== undefined && (requested < 1 || requested > 3)) throw new WorkspaceHtmlArtifactNotFound();
+    return stored(requested ?? 3);
+  });
+  const read = vi.fn();
+  const routes = buildApp(config, undefined, {
+    modules: [createHtmlViewModule({ readVersion, read } as never)],
+    auth: async () => ({ objectId: owner, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+  });
+  const get = (query = '') => routes.inject({
+    method: 'GET', url: `/factory/workspace-artifacts/html/${artifactId}${query}`, headers: { authorization: 'Bearer a.b.c' },
+  });
+
+  beforeAll(async () => { await routes.ready(); });
+  afterAll(async () => { await routes.close(); });
+
+  it.each([['', 3], ['?version=1', 1], ['?version=2', 2]])('returns the revision it read as a positive integer version (%s)', async (query, expected) => {
+    const response = await get(query);
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as Record<string, unknown>;
+    expect(body.version).toBe(expected);
+    expect(body.html).toBe(page(`revision ${expected}`));
+    // Only the documented fields leave the backend, and the shared strict validator accepts them.
+    expect(Object.keys(body).sort()).toEqual(['createdAt', 'html', 'id', 'kind', 'pinned', 'sources', 'title', 'version']);
+    expect(isHtmlArtifact(body)).toBe(true);
+    expect(response.headers['cache-control']).toBe('private, no-store');
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('keeps an older revision from standing in for the latest, so a delayed v1 never replaces v2', async () => {
+    const latest = (await get()).json() as { version: number };
+    const archived = (await get('?version=1')).json() as { version: number };
+    expect([latest.version, archived.version]).toEqual([3, 1]);
+    expect(readVersion).toHaveBeenLastCalledWith(artifactId, owner, expect.any(AbortSignal), 1);
+  });
+
+  it.each(['?version=0', '?version=-1', '?version=1.5', '?version=abc', '?version=2147483648'])('rejects %s without reading', async (query) => {
+    readVersion.mockClear();
+    expect((await get(query)).statusCode).toBe(400);
+    expect(readVersion).not.toHaveBeenCalled();
+  });
+
+  it('answers 404 for an unknown revision', async () => {
+    expect((await get('?version=9')).statusCode).toBe(404);
+  });
+
+  it('keeps the shared strict validator tolerant of a missing version but not a bad one', () => {
+    const { id, kind, title, html, sources, createdAt, pinned, version } = stored(1);
+    const fields = { id, kind, title, html, sources, createdAt, pinned };
+    expect([isHtmlArtifact(fields), isHtmlArtifact({ ...fields, version: 0 }), isHtmlArtifact({ ...fields, version: 1.5 }), isHtmlArtifact({ ...fields, version })])
+      .toEqual([true, false, false, true]);
   });
 });

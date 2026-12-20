@@ -660,6 +660,8 @@ export interface HtmlArtifact {
   sources: HtmlArtifactSource[];
   createdAt: string;
   pinned: boolean;
+  /** Revision this read returned (a positive integer); absent from servers that predate versioned reads. */
+  version?: number;
 }
 
 export type WorkspaceItemKind = 'research' | 'html_app' | 'image' | 'knowledge_graph';
