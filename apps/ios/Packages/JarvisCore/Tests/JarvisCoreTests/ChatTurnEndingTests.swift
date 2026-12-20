@@ -476,7 +476,9 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
             current: String? = "12", turn: ActiveChatTurn? = windowsTurn, valid: Bool = true, refused: String? = "12",
             attachments: Bool = false, frame: Bool = false, alreadyQueued: Bool = false,
             refusedSubmission: UUID? = submissionID,
-            confirmed: ChatSteeringContinuationPolicy.ConfirmedBusyCollision? = .init(sessionID: "12", submissionID: submissionID)
+            confirmed: ChatSteeringContinuationPolicy.ConfirmedBusyCollision? = .init(
+                sessionID: "12", submissionID: submissionID, idempotencyKey: submissionID
+            )
         ) -> ChatSteeringContinuationPolicy.RefusedTurnOutcome {
             ChatSteeringContinuationPolicy.refusedTurnOutcome(
                 refusedSessionID: refused, refusedSubmissionID: refusedSubmission, confirmedBusy: confirmed,
@@ -492,8 +494,10 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(outcome(confirmed: nil), .keepRecoverable)
         XCTAssertEqual(outcome(turn: nil, confirmed: nil), .keepRecoverable)
         // Confirmation for another session or another submission is not evidence about this request.
-        XCTAssertEqual(outcome(confirmed: .init(sessionID: "99", submissionID: submissionID)), .keepRecoverable)
-        XCTAssertEqual(outcome(confirmed: .init(sessionID: "12", submissionID: UUID())), .keepRecoverable)
+        XCTAssertEqual(outcome(confirmed: .init(sessionID: "99", submissionID: submissionID, idempotencyKey: submissionID)), .keepRecoverable)
+        XCTAssertEqual(outcome(confirmed: .init(sessionID: "12", submissionID: UUID(), idempotencyKey: submissionID)), .keepRecoverable)
+        // A busy rejection without the shared key of this submission could still be replayed into a duplicate.
+        XCTAssertEqual(outcome(confirmed: .init(sessionID: "12", submissionID: submissionID, idempotencyKey: UUID())), .keepRecoverable)
         // Without a shared submission identity the request cannot be matched, so it is never replayed.
         XCTAssertEqual(outcome(refusedSubmission: nil), .keepRecoverable)
         // The conversation moved to another session while the lookup was awaiting the network.
@@ -599,52 +603,81 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(composer.consume(), "Thanks")
     }
 
-    func testRetryWaitsBehindTheRefusingReplyOnlyOnceAndNeverAfterAnUncertainFailure() {
+    func testBothDelayedReplaysNeedTheSameTypedBusyConfirmationAndRetryOtherwiseWaitsForTheReplyToEnd() {
         let refusingTurn = ActiveChatTurn(sessionId: "12", messageId: "windows-turn")
         let otherSessionTurn = ActiveChatTurn(sessionId: "99", messageId: "windows-turn")
-        let refused = JarvisClientError.httpStatus(409)
+        let submissionID = UUID()
+        let confirmed = ChatSteeringContinuationPolicy.ConfirmedBusyCollision(
+            sessionID: "12", submissionID: submissionID, idempotencyKey: submissionID
+        )
 
+        // The same evidence feeds both delayed replays: the automatic queue and the owner's explicit Retry.
+        func autoQueue(_ evidence: ChatSteeringContinuationPolicy.ConfirmedBusyCollision?) -> ChatSteeringContinuationPolicy.RefusedTurnOutcome {
+            ChatSteeringContinuationPolicy.refusedTurnOutcome(
+                refusedSessionID: "12", refusedSubmissionID: submissionID, confirmedBusy: evidence,
+                currentSessionID: "12", runningTurn: refusingTurn, isSessionValid: true,
+                hasAttachments: false, hasVisualFrame: false, alreadyQueuedAfterRefusal: false
+            )
+        }
         func refusal(
-            _ error: any Error = refused, session: String? = "12", turn: ActiveChatTurn? = refusingTurn, queued: Bool = false
+            _ evidence: ChatSteeringContinuationPolicy.ConfirmedBusyCollision? = confirmed, session: String? = "12",
+            submission: UUID? = submissionID, turn: ActiveChatTurn? = refusingTurn, queued: Bool = false
         ) -> ChatSteeringContinuationPolicy.BusyRefusal? {
             ChatSteeringContinuationPolicy.busyRefusal(
-                after: error, refusedSessionID: session, runningTurn: turn, alreadyQueuedAfterRefusal: queued
+                confirmedBusy: evidence, refusedSessionID: session, refusedSubmissionID: submission,
+                runningTurn: turn, alreadyQueuedAfterRefusal: queued
             )
         }
-        func canQueue(
-            _ refusal: ChatSteeringContinuationPolicy.BusyRefusal?, current: String? = "12",
+        func availability(
+            _ refusal: ChatSteeringContinuationPolicy.BusyRefusal?, running: Bool = true, current: String? = "12",
             turn: ActiveChatTurn? = refusingTurn, valid: Bool = true
-        ) -> Bool {
-            ChatSteeringContinuationPolicy.canQueueRetry(
-                refusal: refusal, currentSessionID: current, runningTurn: turn, isSessionValid: valid
+        ) -> ChatSteeringContinuationPolicy.RetryAvailability {
+            ChatSteeringContinuationPolicy.retryAvailability(
+                replyRunning: running, refusal: refusal, currentSessionID: current, runningTurn: turn, isSessionValid: valid
             )
         }
 
-        // A 409 with this conversation's reply found running is a busy refusal of this exact request.
+        // Typed busy for this exact session and submission, under the shared key, opens both replays, and the busy
+        // refusal remembers the key the delayed replay has to send.
+        XCTAssertEqual(autoQueue(confirmed), .queueAsNextTurn)
         let busy = refusal()
-        XCTAssertEqual(busy, .init(sessionID: "12", runningTurnMessageID: "windows-turn", alreadyQueued: false))
-        XCTAssertTrue(canQueue(busy))
+        XCTAssertEqual(busy, .init(sessionID: "12", runningTurnMessageID: "windows-turn", idempotencyKey: submissionID, alreadyQueued: false))
+        XCTAssertEqual(availability(busy), .behindRunningReply)
 
-        // A bare 409, with no reply found or only another conversation's, says nothing about why it was refused.
+        // A lookup that found the reply proves no rejection. Without typed confirmation, and for confirmation about
+        // another session, another submission or without this submission's shared key, neither replay opens and
+        // Retry waits until the reply has ended, with the request kept whole.
+        let unconfirmed: [ChatSteeringContinuationPolicy.ConfirmedBusyCollision?] = [
+            nil,
+            .init(sessionID: "99", submissionID: submissionID, idempotencyKey: submissionID),
+            .init(sessionID: "12", submissionID: UUID(), idempotencyKey: submissionID),
+            .init(sessionID: "12", submissionID: submissionID, idempotencyKey: UUID())
+        ]
+        for evidence in unconfirmed {
+            XCTAssertEqual(autoQueue(evidence), .keepRecoverable)
+            XCTAssertNil(refusal(evidence))
+            XCTAssertEqual(availability(refusal(evidence)), .afterReplyEnds)
+        }
+        // Without the submission identity or the refused session the confirmation cannot be matched.
+        XCTAssertNil(refusal(submission: nil))
+        XCTAssertNil(refusal(session: nil))
+        // A running reply of no conversation, or of another one, is not the reply this request waits behind.
         XCTAssertNil(refusal(turn: nil))
         XCTAssertNil(refusal(turn: otherSessionTurn))
-        XCTAssertNil(refusal(session: nil))
-        // Anything that is not a 409 leaves the request's acceptance unknown, so Retry never waits for it.
-        XCTAssertNil(refusal(JarvisClientError.httpStatus(400)))
-        XCTAssertNil(refusal(JarvisClientError.httpStatus(500)))
-        XCTAssertNil(refusal(JarvisClientError.networkFailure))
-        XCTAssertNil(refusal(CancellationError()))
-        XCTAssertFalse(canQueue(nil))
+
+        // Manual Retry once the reply has completed, whatever the refusal remembered: sent at once, never waiting.
+        XCTAssertEqual(availability(nil, running: false), .now)
+        XCTAssertEqual(availability(busy, running: false), .now)
 
         // Once only: a request that waited and was refused again goes back to the owner.
-        XCTAssertFalse(canQueue(refusal(queued: true)))
+        XCTAssertEqual(availability(refusal(queued: true)), .afterReplyEnds)
         // Only the very reply the refusal was shown with, in the same conversation, for a valid account.
-        XCTAssertFalse(canQueue(busy, turn: ActiveChatTurn(sessionId: "12", messageId: "later-turn")))
-        XCTAssertFalse(canQueue(busy, turn: otherSessionTurn))
-        XCTAssertFalse(canQueue(busy, turn: nil))
-        XCTAssertFalse(canQueue(busy, current: "99"))
-        XCTAssertFalse(canQueue(busy, current: nil))
-        XCTAssertFalse(canQueue(busy, valid: false))
+        XCTAssertEqual(availability(busy, turn: ActiveChatTurn(sessionId: "12", messageId: "later-turn")), .afterReplyEnds)
+        XCTAssertEqual(availability(busy, turn: otherSessionTurn), .afterReplyEnds)
+        XCTAssertEqual(availability(busy, turn: nil), .afterReplyEnds)
+        XCTAssertEqual(availability(busy, current: "99"), .afterReplyEnds)
+        XCTAssertEqual(availability(busy, current: nil), .afterReplyEnds)
+        XCTAssertEqual(availability(busy, valid: false), .afterReplyEnds)
     }
 
     func testALiveFrameIsTakenAgainFromTheSameShareOrTheRequestStaysWhole() {

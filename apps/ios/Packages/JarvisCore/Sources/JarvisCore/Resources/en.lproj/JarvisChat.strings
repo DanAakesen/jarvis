@@ -74,6 +74,7 @@
 "chat.steerReply" = "Steer this reply";
 "chat.steerReplyChanged" = "That reply has changed, so nothing was steered. Your message is kept.";
 "chat.retryAfterReply" = "Retry after reply";
+"chat.retryWhenReplyEnds" = "Your message is kept. You can retry it when the reply ends.";
 "chat.retryFrameUnavailable" = "Your shared screen is no longer shared, so this message was not sent. Share your screen again and retry.";
 "chat.thinking.generic" = "Thinking it over…";
 "chat.thinking.weather" = "Checking the weather…";

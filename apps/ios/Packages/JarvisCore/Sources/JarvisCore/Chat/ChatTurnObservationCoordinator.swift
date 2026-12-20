@@ -912,25 +912,37 @@ public enum ChatSteeringContinuationPolicy {
     }
 
     /// The server's own statement that it refused exactly this submission because the conversation was busy, and
-    /// saved nothing, so replaying it once cannot duplicate it. The wire carries no such marker or submission
-    /// identity yet, so the app has no way to build one: nothing may be inferred from the HTTP status.
+    /// saved nothing, and that it deduplicates a replay of the same submission on one key shared by every device, so
+    /// replaying it once cannot duplicate it. Both parts are needed: a lookup that finds a running reply proves no
+    /// rejection, and a replay without a shared key could still be accepted twice. The wire carries no such marker,
+    /// submission identity or key yet, so the app has no way to build one: nothing may be inferred from the HTTP
+    /// status or from a lookup. It gates every delayed replay, the automatic queue and the owner's explicit Retry alike.
     public struct ConfirmedBusyCollision: Equatable, Sendable {
         public let sessionID: String
         public let submissionID: UUID
+        /// The key the server deduplicates this submission on. A replay is safe only under this very key.
+        public let idempotencyKey: UUID
 
-        public init(sessionID: String, submissionID: UUID) {
+        public init(sessionID: String, submissionID: UUID, idempotencyKey: UUID) {
             self.sessionID = sessionID
             self.submissionID = submissionID
+            self.idempotencyKey = idempotencyKey
+        }
+
+        /// True only for this exact session and submission, with the replay key being that submission's own.
+        public func confirms(sessionID: String, submissionID: UUID) -> Bool {
+            self.sessionID == sessionID && self.submissionID == submissionID && idempotencyKey == submissionID
         }
     }
 
     /// Decided synchronously after the active-turn lookup, which awaits the network: the account may have changed
     /// or the conversation may follow another session by now. A request queues behind the running turn only when the
-    /// server confirmed a busy collision for this exact session and submission, the running turn belongs to that
-    /// session, and it was not queued before. Every other refusal, including a bare 409, leaves the whole request with
-    /// the owner, who may still queue it with Retry (`canQueueRetry`). A queued request is never steered into the
-    /// running turn. Only plain text queues by itself: a request with attachments or a live frame always waits for
-    /// the owner's own Retry.
+    /// server confirmed a busy collision for this exact session and submission under the shared idempotency key, the
+    /// running turn belongs to that session, and it was not queued before. Every other refusal, including a bare 409,
+    /// leaves the whole request with the owner, who may queue it with Retry only on the same confirmation
+    /// (`busyRefusal`, `canQueueRetry`) and otherwise once the reply has ended. A queued request is never steered into
+    /// the running turn. Only plain text queues by itself: a request with attachments or a live frame always waits
+    /// for the owner's own Retry.
     public static func refusedTurnOutcome(
         refusedSessionID: String?,
         refusedSubmissionID: UUID?,
@@ -944,8 +956,7 @@ public enum ChatSteeringContinuationPolicy {
     ) -> RefusedTurnOutcome {
         guard isSessionValid, let refusedSessionID, let refusedSubmissionID,
               let confirmedBusy,
-              confirmedBusy.sessionID == refusedSessionID,
-              confirmedBusy.submissionID == refusedSubmissionID,
+              confirmedBusy.confirms(sessionID: refusedSessionID, submissionID: refusedSubmissionID),
               currentSessionID == refusedSessionID,
               runningTurn?.sessionId == refusedSessionID,
               !hasAttachments, !hasVisualFrame,
@@ -953,43 +964,53 @@ public enum ChatSteeringContinuationPolicy {
         return .queueAsNextTurn
     }
 
-    /// What a refused request remembers about its refusal: the server answered 409 for it, so it saved nothing, and
+    /// What a refused request remembers about its refusal: the server confirmed it refused exactly this submission
+    /// because the conversation was busy, saved nothing, and deduplicates a replay on a key shared across devices, and
     /// the same conversation has this turn running. It is the only thing that lets an explicit Retry wait behind that
-    /// turn. It is never built for a transport failure, a stream that ended, or any submission whose acceptance is
-    /// unknown, because replaying those could duplicate the request.
+    /// turn. It is never built from a bare 409 or a lookup, a transport failure, a stream that ended, or any
+    /// submission whose acceptance is unknown, because replaying those could duplicate the request.
     public struct BusyRefusal: Equatable, Sendable {
         public let sessionID: String
         public let runningTurnMessageID: String
+        /// The key the server deduplicates this submission on. The delayed replay must send exactly this key.
+        public let idempotencyKey: UUID
         /// The request already waited behind a running turn once and was refused again.
         public let alreadyQueued: Bool
 
-        public init(sessionID: String, runningTurnMessageID: String, alreadyQueued: Bool) {
+        public init(sessionID: String, runningTurnMessageID: String, idempotencyKey: UUID, alreadyQueued: Bool) {
             self.sessionID = sessionID
             self.runningTurnMessageID = runningTurnMessageID
+            self.idempotencyKey = idempotencyKey
             self.alreadyQueued = alreadyQueued
         }
     }
 
-    /// Built after a 409 and the active-turn lookup of the refused session. A 409 without a running turn of that
-    /// session found by the lookup stays an ordinary failure: the status alone never says why the server refused.
+    /// Built from the same typed confirmation as `refusedTurnOutcome`, after the active-turn lookup of the refused
+    /// session. The lookup only says which reply is running: it cannot prove the server rejected this submission, so
+    /// without the confirmation for this exact session and submission the refusal stays an ordinary failure, even
+    /// for an explicit Retry.
     public static func busyRefusal(
-        after error: any Error,
+        confirmedBusy: ConfirmedBusyCollision?,
         refusedSessionID: String?,
+        refusedSubmissionID: UUID?,
         runningTurn: ActiveChatTurn?,
         alreadyQueuedAfterRefusal: Bool
     ) -> BusyRefusal? {
-        guard shouldAttachRunningTurn(after: error, refusedSessionID: refusedSessionID),
-              let refusedSessionID, let runningTurn, runningTurn.sessionId == refusedSessionID else { return nil }
+        guard let confirmedBusy, let refusedSessionID, let refusedSubmissionID,
+              confirmedBusy.confirms(sessionID: refusedSessionID, submissionID: refusedSubmissionID),
+              let runningTurn, runningTurn.sessionId == refusedSessionID else { return nil }
         return BusyRefusal(
             sessionID: refusedSessionID,
             runningTurnMessageID: runningTurn.messageId,
+            idempotencyKey: confirmedBusy.idempotencyKey,
             alreadyQueued: alreadyQueuedAfterRefusal
         )
     }
 
-    /// Retry while a reply is running waits behind that same reply, once. It needs the busy refusal of this request,
-    /// the same conversation, and the very turn the refusal was shown with still running. A refusal after one wait,
-    /// a different running turn, an account change or a missing refusal leaves Retry for when the reply has ended.
+    /// Retry while a reply is running waits behind that same reply, once. It needs the confirmed busy refusal of this
+    /// request, the same conversation, and the very turn the refusal was shown with still running. Without that
+    /// confirmation, and after a refusal following one wait, a different running turn or an account change, Retry
+    /// stays with the owner and becomes available when the reply has ended.
     public static func canQueueRetry(
         refusal: BusyRefusal?,
         currentSessionID: String?,
@@ -1001,6 +1022,30 @@ public enum ChatSteeringContinuationPolicy {
               let runningTurn, runningTurn.sessionId == refusal.sessionID,
               runningTurn.messageId == refusal.runningTurnMessageID else { return false }
         return true
+    }
+
+    /// When the owner's Retry of a refused request can run.
+    public enum RetryAvailability: Equatable, Sendable {
+        /// No reply runs: Retry sends the whole request now.
+        case now
+        /// A reply runs and the server confirmed this exact request was refused as busy: Retry waits behind it, once.
+        case behindRunningReply
+        /// A reply runs and nothing proves a delayed replay is safe. The request stays whole and Retry opens when the
+        /// reply has ended; nothing is replayed by itself.
+        case afterReplyEnds
+    }
+
+    public static func retryAvailability(
+        replyRunning: Bool,
+        refusal: BusyRefusal?,
+        currentSessionID: String?,
+        runningTurn: ActiveChatTurn?,
+        isSessionValid: Bool
+    ) -> RetryAvailability {
+        guard replyRunning else { return .now }
+        return canQueueRetry(
+            refusal: refusal, currentSessionID: currentSessionID, runningTurn: runningTurn, isSessionValid: isSessionValid
+        ) ? .behindRunningReply : .afterReplyEnds
     }
 
     /// What happens to the live frame a request carried when it starts again, after a Retry or a wait in line. The

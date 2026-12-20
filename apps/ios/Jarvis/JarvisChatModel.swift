@@ -234,8 +234,9 @@ final class JarvisChatModel: ObservableObject {
         let attachments: [PendingChatAttachment]
         let visualFrame: PendingVisualFrame?
         var restoredDraftRevision: UUID?
-        /// Set only when the server answered 409 and the same conversation was found with a reply running. It is what
-        /// lets an explicit Retry wait behind that reply. Any other failure leaves Retry for when no reply runs.
+        /// Set only from the server's typed busy confirmation for this exact request (session, submission and the shared
+        /// idempotency key) with the same conversation found answering. It is what lets an explicit Retry wait behind
+        /// that reply. Without it, a bare 409 included, Retry stays with the owner and opens when the reply has ended.
         var busyRefusal: ChatSteeringContinuationPolicy.BusyRefusal?
     }
     /// A new frame of the screen being shared right now, or nil when nothing is shared. The screen sets it while a
@@ -1153,12 +1154,13 @@ final class JarvisChatModel: ObservableObject {
         ))
     }
 
-    /// Retry is available once no reply runs. While one runs, it waits behind that same reply, once, and only when the
-    /// server's 409 for this request found it running in this conversation. Any other failure waits for the reply to
-    /// end, so a request whose acceptance is unknown is never replayed beside another reply.
+    /// Retry is available once no reply runs, and the refused request stays whole until then. While a reply runs it
+    /// waits behind that same reply, once, only when the server confirmed this exact request was refused as busy under
+    /// the shared idempotency key. Any other failure, a bare 409 and a lookup that merely found a reply included, waits
+    /// for the reply to end, so a request whose acceptance is unknown is never replayed beside another reply.
     var canRetryFailedTurn: Bool {
         guard isSessionValid, let turn = failedTurn, !hasActiveSharedPreAckSubmission else { return false }
-        return !isSending || canQueueRetryBehindRunningTurn(turn)
+        return retryAvailability(for: turn) != .afterReplyEnds
     }
 
     /// True when Retry would wait behind the running reply instead of sending now.
@@ -1166,9 +1168,16 @@ final class JarvisChatModel: ObservableObject {
         isSending && canRetryFailedTurn
     }
 
-    private func canQueueRetryBehindRunningTurn(_ turn: FailedTurn) -> Bool {
-        client != nil && ChatSteeringContinuationPolicy.canQueueRetry(
-            refusal: turn.busyRefusal,
+    /// Why Retry is not available yet. It follows the reply, so it is gone the moment the reply ends and Retry opens.
+    var retryHoldNotice: String? {
+        guard isSessionValid, let turn = failedTurn, retryAvailability(for: turn) == .afterReplyEnds else { return nil }
+        return chatCopy(.retryWhenReplyEnds)
+    }
+
+    private func retryAvailability(for turn: FailedTurn) -> ChatSteeringContinuationPolicy.RetryAvailability {
+        ChatSteeringContinuationPolicy.retryAvailability(
+            replyRunning: isSending,
+            refusal: client == nil ? nil : turn.busyRefusal,
             currentSessionID: sessionID,
             runningTurn: lifecycle.activeTurn,
             isSessionValid: isSessionValid
@@ -2524,12 +2533,15 @@ final class JarvisChatModel: ObservableObject {
             let ownsFailure = turnRecovery?.finishPreAckSubmission(id: submissionRegistrationID, epoch: sessionEpoch) ?? true
             guard ownsFailure else { return }
             // Restoring is only allowed while the composer is untouched, so a newer draft is never consumed or replaced.
-            // A 409 alone never queues anything: only the server's typed busy confirmation for this exact session and
-            // submission does, and the wire carries none yet, so today every refusal keeps the whole request.
+            // A 409 alone never queues anything, and neither does the lookup that shows the running reply: only the
+            // server's typed busy confirmation for this exact session and submission, under the shared idempotency key,
+            // does. The wire carries none yet, so today every refusal keeps the whole request. The one confirmation
+            // feeds both delayed replays, the automatic queue below and the owner's Retry, so they cannot disagree.
+            let confirmedBusy = confirmedBusyCollision(after: error, sessionID: undispatched.sessionID, submissionID: submissionID)
             let outcome = ChatSteeringContinuationPolicy.refusedTurnOutcome(
                 refusedSessionID: undispatched.sessionID,
                 refusedSubmissionID: submissionID,
-                confirmedBusy: confirmedBusyCollision(after: error, sessionID: undispatched.sessionID, submissionID: submissionID),
+                confirmedBusy: confirmedBusy,
                 currentSessionID: sessionID,
                 runningTurn: runningTurnAttached ? lifecycle.activeTurn : nil,
                 isSessionValid: isSessionValid,
@@ -2544,11 +2556,13 @@ final class JarvisChatModel: ObservableObject {
             }
             var failed = retry
             failed.restoredDraftRevision = restoreDraftIfUntouched(undispatched)
-            // Remembered only for this exact refusal, so Retry may wait behind this very reply, once.
+            // Remembered only for this exact confirmed refusal, so Retry may wait behind this very reply, once. Without
+            // the confirmation Retry is the owner's, and it opens when the reply has ended.
             failed.busyRefusal = runningTurnAttached
                 ? ChatSteeringContinuationPolicy.busyRefusal(
-                    after: error,
+                    confirmedBusy: confirmedBusy,
                     refusedSessionID: undispatched.sessionID,
+                    refusedSubmissionID: submissionID,
                     runningTurn: lifecycle.activeTurn,
                     alreadyQueuedAfterRefusal: queuedAfterRefusal
                 )

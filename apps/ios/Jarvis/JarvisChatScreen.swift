@@ -836,7 +836,7 @@ struct JarvisChatScreen: View {
             }
             if let feedback = model.actionError ?? model.turnNotice ?? model.busyDraftNotice {
                 JarvisThemeHStack(spacing: .small) {
-                    Text(feedback)
+                    Text([feedback, model.retryHoldNotice].compactMap { $0 }.joined(separator: " "))
                         .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
                         .foregroundStyle(model.actionError == nil ? design.palette.inkMuted : design.palette.critical)
                         .accessibilityAddTraits(.isStaticText)
@@ -847,7 +847,9 @@ struct JarvisChatScreen: View {
                             isDisabled: !model.canRetryFailedTurn,
                             accessibilityTitle: model.retryWaitsForRunningTurn
                                 ? "Send the message that was refused after the reply that is running"
-                                : "Retry the message that failed"
+                                : model.retryHoldNotice == nil
+                                    ? "Retry the message that failed"
+                                    : "Retry the message that failed, available when the reply ends"
                         ) { model.retryFailedTurn() }
                     }
                     if let shownReply = model.shownReplyMessageID, model.composerDraft.hasMessage {
