@@ -1,5 +1,5 @@
 import { briefingTurn, type BriefingTurn } from '../home/briefing.js';
-import { homeBriefingRefSchema, type HomeBriefingRef, mailSelectionSchema } from '@jarvis/contracts';
+import { homeBriefingRefSchema, type HomeBriefingRef, mailSelectionSchema, voiceInputTextMaxChars } from '@jarvis/contracts';
 import type { MailSnapshot } from '../google/mail-selection.js';
 import { WindowsVoiceVision } from './windows-vision.js';
 import {
@@ -39,6 +39,7 @@ import {
   buildRealtimeSessionMutableUpdate,
   buildRealtimeSessionUpdate,
   buildSpokenAnnouncementEvent,
+  buildTypedOwnerTextEvents,
   dataSize,
   decodePcm24Base64,
   endLateVoiceSession,
@@ -92,7 +93,7 @@ const MAX_RESPONSE_BINDINGS = 1_024;
 type ActivityReason =
   | 'response_started' | 'response_completed' | 'pi_started' | 'pi_finished'
   | 'tool_started' | 'tool_settled' | 'announcement_sent' | 'output_audio'
-  | 'microphone_active' | 'speech_started' | 'speech_stopped'
+  | 'microphone_active' | 'speech_started' | 'speech_stopped' | 'typed_input'
   | 'session_ended' | 'session_failed' | 'session_reconnecting';
 
 interface InputGroup {
@@ -112,9 +113,17 @@ interface InputGroup {
   transcriptionWaiters: Array<() => void>;
   boundToResponse: boolean;
   locked: boolean;
+  /** Typed in a Windows Voice session: finalized and persisted at acceptance, never sent to transcription. */
+  readonly typed?: boolean;
+  /** Canonical stored id once the accepted receipt has gone out; the unavailable signal needs it. */
+  receiptMessageId?: string;
+  /** Final abandonment of this typed turn: set once, sent once, and only after the accepted receipt. */
+  replyUnavailable?: { reason: 'timeout' | 'ambiguous'; sent: boolean };
   persisted?: ConversationMessage;
   persistence?: Promise<ConversationMessage>;
   answered?: boolean;
+  /** Waiting for the response.create that answers this group: a provider-started response must not take it. */
+  claimed?: boolean;
   nextEventSequence: number;
 }
 
@@ -186,6 +195,12 @@ export interface VoiceRelayOptions {
   readonly windowsControlTimingEnabled?: boolean;
   /** Optional MAI-Transcribe-2-Streaming deployment override. */
   readonly transcriptionModel?: string;
+  /**
+   * The provider is known to echo `response.metadata.jarvis_create` on `response.created` and `response.done`, so a
+   * matching tag is authoritative from the first turn. Verified live on the configured Azure `gpt-realtime-2.1`
+   * `/openai/v1/realtime` endpoint; any other upstream leaves it off and learns the echo from its first response.
+   */
+  readonly metadataEchoVerified?: boolean;
 }
 
 /** Time source for waits and timers in the voice relay. Tests supply one they advance by hand. */
@@ -214,6 +229,50 @@ function safeFailure(error: unknown): string {
 
 const ERROR_TOKEN_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/u;
 const ERROR_PARAM_PATTERN = /^[A-Za-z0-9_.[\]-]{1,120}$/u;
+
+/** Metadata key on every response.create the relay sends; the provider echoes it on that response's response.created. */
+const CREATE_TAG_KEY = 'jarvis_create';
+const MAX_REMEMBERED_TOKENS = 32;
+
+interface CreateFlight {
+  token: string;
+  send: SendResponseCreate;
+  stale: boolean;
+  /** The owner turn this create answers; its response binds to it and to no other turn. */
+  owner?: InputGroup;
+  timer?: ReturnType<typeof setTimeout>;
+  /** Clears the state armed for this create when it is abandoned without a response. */
+  onAbandon?: () => void;
+}
+
+type SendResponseCreate = (flight: CreateFlight) => boolean;
+
+function rememberToken(tokens: Set<string>, token: string): void {
+  if (tokens.size >= MAX_REMEMBERED_TOKENS) {
+    const oldest = tokens.values().next().value;
+    if (oldest) tokens.delete(oldest);
+  }
+  tokens.add(token);
+}
+
+/** The relay's create tag echoed on a response.created, if the provider returned one. */
+function createdTag(event: Record<string, unknown>): string | undefined {
+  const response = event.response;
+  if (typeof response !== 'object' || response === null || Array.isArray(response)) return undefined;
+  const metadata = (response as Record<string, unknown>).metadata;
+  if (typeof metadata !== 'object' || metadata === null || Array.isArray(metadata)) return undefined;
+  const tag = (metadata as Record<string, unknown>)[CREATE_TAG_KEY];
+  return typeof tag === 'string' && tag.length > 0 && tag.length <= 128 ? tag : undefined;
+}
+
+/** The ID of the client event an upstream error answers, if the provider returned one. */
+function upstreamErrorEventId(event: Record<string, unknown>): string | undefined {
+  const body = typeof event.error === 'object' && event.error !== null && !Array.isArray(event.error)
+    ? event.error as Record<string, unknown> : event;
+  // The client event an error answers is named inside the error body; a client that only sees it on the frame still matches.
+  const id = typeof body.event_id === 'string' ? body.event_id : event.event_id;
+  return typeof id === 'string' && id.length <= 128 ? id : undefined;
+}
 
 /** The upstream error's type, code and param as short tokens; its message can echo Dan's words and is never logged. */
 function upstreamErrorFields(event: Record<string, unknown>): Record<string, string> {
@@ -279,6 +338,7 @@ function registerVoiceRoute(
   startupGreetingEnabled = false,
   windowsControlTimingEnabled = false,
   transcriptionModel?: string,
+  metadataEchoVerified = false,
 ): void {
   app.get('/voice', { websocket: true }, (browser, request) => {
     const controller = new AbortController();
@@ -452,7 +512,25 @@ function registerVoiceRoute(
     let pendingToolResponseCallId: string | null = null;
     let pendingToolResumeOwner: InputGroup | undefined;
     let pendingToolResumeEpoch: number | undefined;
-    const pendingResponseCreates: Array<() => void> = [];
+    // A send returns false when it decided not to (or could not) put a response.create on the wire.
+    const pendingResponseCreates: SendResponseCreate[] = [];
+    // The one response.create sent whose response.created has not arrived yet; `stale` once Dan interrupted meanwhile.
+    let createInFlight: CreateFlight | undefined;
+    // Tags of creates given up on (watchdog expiry): a response created for one later is an orphan to cancel.
+    const abandonedCreateTokens = new Set<string>();
+    // True once the provider has echoed a create's metadata tag; an untagged response.created is then provider-initiated.
+    // A provider whose echo was verified in advance starts out true; evidence in this call can still withdraw that.
+    let createTagEchoed = metadataEchoVerified;
+    let createTagObserved = false;
+    let createTagMissingLogged = false;
+    // Expiry times of typed creates the watchdog abandoned before any tag was echoed: each may still be answered late by
+    // an untagged response. Only used while no tag has been echoed; after an echo every response names its own create.
+    let strayResponseExpiries: number[] = [];
+    // Leftover candidates of an ambiguous response that was set aside: their untagged replies are set aside too.
+    let quarantinedResponseExpiries: number[] = [];
+    // Targeted cancels sent for orphan responses, so their not-active errors never clear the active response.
+    const orphanCancelEventIds = new Set<string>();
+    const retriedResponseCreates = new WeakSet<SendResponseCreate>();
     let pendingAnnouncementSource: 'greeting' | 'status' | null = null;
     let pendingAnnouncementTimer: ReturnType<typeof setTimeout> | undefined;
     let openedOutputGroups = 0;
@@ -829,19 +907,117 @@ function registerVoiceRoute(
       return false;
     };
 
-    const enqueueResponseCreate = (send: () => void): void => {
+    /** Sends an abandoned or refused create again, once. */
+    const retryFlight = (flight: CreateFlight): boolean => {
+      if (flight.stale || retriedResponseCreates.has(flight.send)) return false;
+      retriedResponseCreates.add(flight.send);
+      pendingResponseCreates.unshift(flight.send);
+      return true;
+    };
+
+    /** Tells the client, once and after the accepted receipt, that a saved typed turn will get no reply. */
+    const flushReplyUnavailable = (group: InputGroup): void => {
+      const pending = group.replyUnavailable;
+      if (!pending || pending.sent || group.receiptMessageId === undefined) return;
+      pending.sent = true;
+      sendClient({
+        type: 'jarvis.voice.reply.unavailable',
+        messageId: group.receiptMessageId,
+        reason: pending.reason,
+      });
+    };
+
+    /** The create that answers this turn is gone for good: the turn stops blocking Send and no reply is invented for it. */
+    const releaseFlightOwner = (flight: CreateFlight, reason: 'timeout' | 'ambiguous' = 'timeout'): void => {
+      const owner = flight.owner;
+      if (!owner) return;
+      owner.claimed = false;
+      owner.boundToResponse = true;
+      const index = unansweredInputQueue.indexOf(owner);
+      if (index >= 0) unansweredInputQueue.splice(index, 1);
+      log.warn({ channel: 'voice', language }, 'voice.response_create_released');
+      // A create Dan's own input superseded is not an abandonment, and a turn already answered never is.
+      if (owner.typed && !flight.stale && !owner.answered && !owner.replyUnavailable) {
+        owner.replyUnavailable = { reason, sent: false };
+        flushReplyUnavailable(owner);
+      }
+    };
+
+    // At most one response.create is outstanding: the provider rejects a second one, and a response created for an
+    // earlier create must never be bound to a later one.
+    const dispatchResponseCreate = (send: SendResponseCreate): void => {
+      const flight: CreateFlight = { token: `jv_${randomUUID().replaceAll('-', '')}`, send, stale: false };
+      createInFlight = flight;
+      if (!send(flight)) {
+        if (createInFlight === flight) createInFlight = undefined;
+        return;
+      }
+      // A create the provider never answers must not hold every later reply back for the rest of the call.
+      flight.timer = clock.setTimeout(() => {
+        if (createInFlight !== flight) return;
+        createInFlight = undefined;
+        rememberToken(abandonedCreateTokens, flight.token);
+        // A create nobody answered in a call that never saw the tag echoed: the verified capability does not hold here,
+        // so later untagged responses are attributed as unknown again instead of as provider speech.
+        if (flight.owner && !createTagObserved) createTagEchoed = false;
+        if (flight.owner && !createTagEchoed) strayResponseExpiries.push(clock.now() + VOICE_REPLY_WAIT_MS);
+        flight.onAbandon?.();
+        log.warn({ channel: 'voice', language }, 'voice.response_create_unanswered');
+        if (flight.owner) releaseFlightOwner(flight);
+        flushNextResponseCreate();
+      }, VOICE_REPLY_WAIT_MS);
+      flight.timer.unref();
+    };
+
+    /** Tags the create so its response.created can be told apart from a response the provider started itself. */
+    const tagResponseCreate = (event: Record<string, unknown>, flight: CreateFlight): Record<string, unknown> => {
+      const response = typeof event.response === 'object' && event.response !== null && !Array.isArray(event.response)
+        ? event.response as Record<string, unknown> : {};
+      return {
+        ...event,
+        event_id: flight.token,
+        response: { ...response, metadata: { [CREATE_TAG_KEY]: flight.token } },
+      };
+    };
+
+    /** Cancels one named response, so an orphan never takes down the response Dan is hearing. */
+    const cancelResponseById = (responseId: string): void => {
+      const eventId = `jv_${randomUUID().replaceAll('-', '')}`;
+      rememberToken(orphanCancelEventIds, eventId);
+      sendUpstream({ type: 'response.cancel', response_id: responseId, event_id: eventId });
+    };
+
+    /** A cancelled response whose terminal event never comes must not hold every later reply back for the rest of the call. */
+    const armCancelledTerminalWatchdog = (responseId: string): void => {
+      const timer = clock.setTimeout(() => {
+        if (activeResponseId !== responseId) return;
+        markResponseCancelled(responseId);
+        activeResponseId = undefined;
+        responseCancelSentForId = undefined;
+        if (activeOutput && (!activeOutput.providerResponseId || activeOutput.providerResponseId === responseId)) {
+          finishOutputGroup(activeOutput, 'cancelled');
+        }
+        log.warn({ channel: 'voice', language }, 'voice.response_terminal_missing');
+        flushNextResponseCreate();
+      }, VOICE_REPLY_WAIT_MS);
+      timer.unref();
+    };
+
+    const enqueueResponseCreate = (send: SendResponseCreate): void => {
       if (controller.signal.aborted || !termination.isActive || !providerReady) return;
-      if (!activeResponseId) {
-        send();
+      if (!activeResponseId && !createInFlight) {
+        dispatchResponseCreate(send);
       } else {
         pendingResponseCreates.push(send);
       }
     };
 
     const flushNextResponseCreate = (): void => {
-      if (activeResponseId || controller.signal.aborted || !termination.isActive || !providerReady) return;
-      const next = pendingResponseCreates.shift();
-      if (next) next();
+      while (!activeResponseId && !createInFlight && !controller.signal.aborted && termination.isActive && providerReady) {
+        const next = pendingResponseCreates.shift();
+        if (!next) return;
+        dispatchResponseCreate(next);
+      }
     };
 
     const serializePersistence = <T>(operation: () => Promise<T>): Promise<T> => {
@@ -1058,9 +1234,10 @@ function registerVoiceRoute(
     const sendAnnouncement = (text: string, source: 'greeting' | 'status', brief?: SpokenGreetingBrief): boolean => {
       if (!providerReady || controller.signal.aborted || !termination.isActive || !text.trim()) return false;
       armPendingAnnouncementWait(source);
-      enqueueResponseCreate(() => {
-        if (!sendUpstream(buildSpokenAnnouncementEvent(text, brief))) return;
+      enqueueResponseCreate((flight) => {
+        if (!sendUpstream(tagResponseCreate(buildSpokenAnnouncementEvent(text, brief), flight))) return false;
         refreshActivity('announcement_sent');
+        return true;
       });
       return true;
     };
@@ -1074,7 +1251,8 @@ function registerVoiceRoute(
         signal: controller.signal,
         canSpeak: () => providerReady && !piBusy && activeToolBatch === undefined &&
           !activeOutput && !activeResponseId && pendingAnnouncementSource === null &&
-          !(statusAnnouncer?.hasPending() ?? false) && !currentInput && !latestInput && termination.isActive,
+          !(statusAnnouncer?.hasPending() ?? false) && !currentInput && !latestInput && termination.isActive &&
+          !unansweredInputQueue.some(group => group.typed),
         speak: (text, brief) => sendAnnouncement(text, 'greeting', brief),
         log: (event, fields) => log.info({ ...fields, channel: 'voice' }, event),
         onDelivered: ({ sources, terminal }) => {
@@ -1162,24 +1340,44 @@ function registerVoiceRoute(
       unansweredInputQueue.push(group);
     };
 
-    const shiftNextUnansweredInput = (requiredEpoch?: number): InputGroup | undefined => {
-      while (unansweredInputQueue.length > 0) {
-        const candidate = unansweredInputQueue.shift()!;
-        if (!candidate.boundToResponse && (requiredEpoch === undefined || candidate.createdEpoch === requiredEpoch)) {
+    /** Binds the group named by `owner` (a create's own turn), or else the oldest group no create is waiting to answer. */
+    const shiftNextUnansweredInput = (requiredEpoch?: number, owner?: InputGroup): InputGroup | undefined => {
+      const usable = (group: InputGroup): boolean =>
+        !group.boundToResponse && (requiredEpoch === undefined || group.createdEpoch === requiredEpoch);
+      if (owner) {
+        if (!usable(owner)) return undefined;
+        const index = unansweredInputQueue.indexOf(owner);
+        if (index >= 0) unansweredInputQueue.splice(index, 1);
+        owner.boundToResponse = true;
+        owner.claimed = false;
+        return owner;
+      }
+      for (let index = 0; index < unansweredInputQueue.length;) {
+        const candidate = unansweredInputQueue[index]!;
+        if (candidate.claimed && !candidate.boundToResponse) {
+          index += 1;
+          continue;
+        }
+        unansweredInputQueue.splice(index, 1);
+        if (usable(candidate)) {
           candidate.boundToResponse = true;
           return candidate;
         }
       }
-      if (
-        currentInput &&
-        currentInput.committed &&
-        !currentInput.boundToResponse &&
-        (requiredEpoch === undefined || currentInput.createdEpoch === requiredEpoch)
-      ) {
+      if (currentInput && currentInput.committed && !currentInput.claimed && usable(currentInput)) {
         currentInput.boundToResponse = true;
         return currentInput;
       }
       return undefined;
+    };
+
+    /** A spoken or typed turn waiting for a reply that no create has been given to answer. */
+    const peekUnclaimedInput = (): InputGroup | undefined => {
+      const waiting = unansweredInputQueue.find(group =>
+        !group.boundToResponse && !group.claimed && group.createdEpoch === bargeInEpoch);
+      if (waiting) return waiting;
+      return currentInput && currentInput.committed && !currentInput.claimed && !currentInput.boundToResponse &&
+        currentInput.createdEpoch === bargeInEpoch ? currentInput : undefined;
     };
 
     const canInterruptActiveResponse = (): boolean => resolvedVoiceSettings.effective.interruptResponse;
@@ -1189,6 +1387,7 @@ function registerVoiceRoute(
       activeToolBatch !== undefined ||
       piBusy ||
       pendingAnnouncementSource !== null ||
+      createInFlight !== undefined ||
       pendingResponseCreates.length > 0;
 
     const newInputGroup = (providerItemId?: string): InputGroup => {
@@ -1239,7 +1438,7 @@ function registerVoiceRoute(
 
     const persistOwnerGroup = (
       group: InputGroup,
-      reason: 'transcription_completed' | 'tool_call' | 'before_output' | 'session_end',
+      reason: 'transcription_completed' | 'tool_call' | 'before_output' | 'session_end' | 'typed_input',
     ): Promise<ConversationMessage> => {
       if (group.persisted) return Promise.resolve(group.persisted);
       if (group.persistence) return group.persistence;
@@ -1608,6 +1807,211 @@ function registerVoiceRoute(
       limits.touch();
     };
 
+    // Owner input (speech or typed text) cancels the assistant's response, announcements and tool work.
+    const interruptActiveWork = (reason: 'speech_started' | 'typed_input'): void => {
+      for (const binding of responseBindings.values()) {
+        binding.cancelled = true;
+      }
+      if (activeResponseId) markResponseCancelled(activeResponseId);
+      bargeInEpoch += 1;
+      // Discard pre-barge-in unanswered turns so a late or next response cannot bind an interrupted turn.
+      while (unansweredInputQueue.length > 0 && unansweredInputQueue[0]!.createdEpoch < bargeInEpoch) {
+        const stale = unansweredInputQueue.shift()!;
+        stale.boundToResponse = true;
+      }
+      startupGreeting.cancelPendingSend();
+      clearPendingAnnouncementWait();
+      pendingAnnouncementSource = null;
+      pendingResponseCreates.length = 0;
+      // A create already on the wire cannot be recalled: its response is cancelled the moment it is created.
+      if (createInFlight) createInFlight.stale = true;
+      pendingToolResponseCallId = null;
+      pendingToolResumeOwner = undefined;
+      pendingToolResumeEpoch = undefined;
+      const interruptedTool = activeToolBatch !== undefined || piBusy;
+      if (activeToolBatch) {
+        const batch = activeToolBatch;
+        activeToolBatch = undefined;
+        windowsControlTiming.supersedeActive();
+        piTurns.cancel();
+        settleSupersededToolBatch(batch);
+      } else if (piBusy) {
+        piTurns.cancel();
+      }
+      const interruptedOutput = activeOutput !== undefined;
+      if (activeOutput) finishOutputGroup(activeOutput, 'cancelled');
+      if (activeResponseId && responseCancelSentForId !== activeResponseId) {
+        responseCancelSentForId = activeResponseId;
+        sendUpstream({ type: 'response.cancel' });
+        armCancelledTerminalWatchdog(activeResponseId);
+      }
+      if (interruptedOutput || activeResponseId || createInFlight || interruptedTool) {
+        publishActivity('interrupted', reason);
+      }
+    };
+
+    // Typed owner text (Windows and iPhone scopes): one accepted turn per client message ID for this connection.
+    const typedTurns = new Map<string, { hash: string; messageId?: string }>();
+    const TYPED_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+    const TYPED_EVENT_KEYS = new Set(['type', 'clientMessageId', 'text', 'windowsOrigin', 'windowsTabGrant', 'mailSelection']);
+    // The iPhone has no Windows origin, tab grant or Mail selection to bind, so any of them is an invalid frame.
+    const IPHONE_TYPED_EVENT_KEYS = new Set(['type', 'clientMessageId', 'text']);
+    const typedInputAllowed = (voiceScope === 'windows' || voiceScope === 'iphone') && !optedIn;
+    // True once an accepted typed turn carried the binding; the first audio then must not bind again.
+    let typedBound = false;
+
+    const receiveTypedInput = (event: Record<string, unknown>): void => {
+      if (voiceScope !== 'windows' && voiceScope !== 'iphone') {
+        closeSession(1008, 'Unsupported voice event');
+        return;
+      }
+      const rawId = event.clientMessageId;
+      if (typeof rawId !== 'string' || !TYPED_UUID_PATTERN.test(rawId.toLowerCase())) {
+        closeSession(1008, 'Invalid voice event');
+        return;
+      }
+      const clientMessageId = rawId.toLowerCase();
+      const receipt = (reason: 'invalid' | 'not_ready' | 'busy' | 'unavailable' | 'conflict'): void => {
+        log.info({ outcome: reason, channel: 'voice', scope: voiceScope, language }, 'voice.typed_input');
+        sendClient({
+          type: 'jarvis.voice.input_text.receipt',
+          clientMessageId: rawId,
+          status: 'rejected',
+          reason,
+        });
+      };
+      if (optedIn) return receipt('unavailable');
+      const rawText = event.text;
+      const awaitingReceipt = typedTurns.get(clientMessageId)?.messageId === undefined && typedTurns.has(clientMessageId);
+      const allowedKeys = voiceScope === 'iphone' ? IPHONE_TYPED_EVENT_KEYS : TYPED_EVENT_KEYS;
+      if (
+        typeof rawText !== 'string' || rawText.length > voiceInputTextMaxChars || /\p{Surrogate}/u.test(rawText) ||
+        !rawText.trim() || !Object.keys(event).every(key => allowedKeys.has(key))
+      ) {
+        if (awaitingReceipt) {
+          closeSession(1008, 'Invalid voice event');
+          return;
+        }
+        return receipt('invalid');
+      }
+      const text = rawText.trim();
+      const hash = createHash('sha256').update(text).digest('hex');
+      const known = typedTurns.get(clientMessageId);
+      if (known) {
+        if (known.hash !== hash) {
+          // While the first turn is still being saved its receipt is pending for this id; a rejection under the
+          // same id could be taken for that receipt, so the outcome is left unknown by closing the call.
+          if (known.messageId === undefined) {
+            closeSession(1008, 'Invalid voice event');
+            return;
+          }
+          return receipt('conflict');
+        }
+        // A duplicate of a turn still being saved is dropped: the original receipt follows.
+        if (known.messageId !== undefined) {
+          sendClient({
+            type: 'jarvis.voice.input_text.receipt',
+            clientMessageId: rawId,
+            status: 'accepted',
+            messageId: known.messageId,
+          });
+        }
+        return;
+      }
+      // CarPlay is a hands-free surface, and a Windows origin bound to an iPhone-scoped call is not a phone: neither
+      // takes typed text, and the refusal consumes nothing.
+      if (voiceScope === 'iphone' && (carPlay || windowsOrigin !== undefined)) return receipt('unavailable');
+      if (!providerReady || !sessionId) return receipt('not_ready');
+      // Active mic speech and turns still waiting for their reply are never discarded by typed text. In-flight
+      // assistant work is cancelled first only when the owner allows interrupting; otherwise the draft is refused.
+      const assistantWork = hasInFlightAssistantWork() || pendingToolResumeOwner !== undefined;
+      if (
+        currentInput !== undefined || unansweredInputQueue.length > 0 ||
+        (assistantWork && !canInterruptActiveResponse())
+      ) return receipt('busy');
+      if (typedTurns.size >= MAX_TRANSCRIPTS_PER_SESSION) return receipt('unavailable');
+      if (event.windowsTabGrant !== undefined && (
+        receivedAudio || event.windowsOrigin === undefined || windowsOrigin !== undefined
+      )) {
+        closeSession(1008, 'Invalid Windows tab context');
+        return;
+      }
+      // The first typed frame is the binding frame only while nothing is bound and no audio has arrived.
+      const bindingFrame = !receivedAudio && !windowsOrigin;
+      if (event.mailSelection !== undefined && (!bindingFrame || event.windowsOrigin === undefined)) {
+        closeSession(1008, 'Invalid Mail context');
+        return;
+      }
+      if (event.windowsOrigin !== undefined && !windowsOrigin) {
+        const bound = withVoiceTab(
+          app.workspaceCommands.resolveWindowsOrigin(request.principal!.objectId, event.windowsOrigin),
+          event.windowsTabGrant,
+        );
+        if (!bound || (bound.grant && app.workspaceCommands.windowsBrowser.isRevoked(bound.grant))) {
+          closeSession(1008, 'Windows workspace connection changed');
+          return;
+        }
+        windowsOrigin = bound;
+        if (windowsOrigin.grant) windowsGrants.add(windowsOrigin.grant);
+        typedBound = true;
+        if (event.mailSelection !== undefined && !updateMail(event.mailSelection, event.windowsOrigin, false)) {
+          closeSession(1008, 'Invalid Mail context');
+          return;
+        }
+        syncRealtimeSessionConfig();
+      }
+
+      typedTurns.set(clientMessageId, { hash });
+      if (assistantWork) interruptActiveWork('typed_input');
+      startupGreeting.cancelPendingSend();
+      startupGreeting.onOwnerInput();
+      const group: InputGroup = {
+        carPlay,
+        createdEpoch: bargeInEpoch,
+        ...(windowsOrigin ? { windowsOrigin } : {}),
+        ...(mail ? { mail } : {}),
+        id: `input_${randomUUID().replaceAll('-', '')}`,
+        text,
+        lastDeltaAt: clock.now(),
+        completedSent: true,
+        committed: true,
+        transcriptionFinalized: true,
+        transcriptionFailed: false,
+        transcriptionWaiters: [],
+        boundToResponse: false,
+        locked: false,
+        typed: true,
+        nextEventSequence: 0,
+      };
+      latestInput = group;
+      enqueueUnansweredInput(group);
+      recordVoiceHistory('dan', group.id, text);
+      limits.touch();
+      const [itemCreate, responseCreate] = buildTypedOwnerTextEvents(text);
+      // The item joins the conversation now so a later spoken turn is aware of it even if the reply is superseded;
+      // the response waits for any cancelled response to finish.
+      if (!sendUpstream(itemCreate!)) return;
+      group.claimed = true;
+      enqueueResponseCreate((flight) => {
+        flight.owner = group;
+        return sendUpstream(tagResponseCreate(responseCreate!, flight));
+      });
+      log.info({ outcome: 'accepted', textLength: text.length, channel: 'voice', scope: voiceScope, language }, 'voice.typed_input');
+      persistOwnerGroup(group, 'typed_input').then((message) => {
+        typedTurns.get(clientMessageId)!.messageId = message.id;
+        sendClient({
+          type: 'jarvis.voice.input_text.receipt',
+          clientMessageId: rawId,
+          status: 'accepted',
+          messageId: message.id,
+        });
+        group.receiptMessageId = message.id;
+        flushReplyUnavailable(group);
+      }, () => {
+        closeSession(1011, 'Voice turn could not be saved');
+      });
+    };
+
     const sendFunctionCallOutputOnce = (
       slot: PendingToolCallSlot,
       payload: Record<string, unknown>,
@@ -1653,15 +2057,25 @@ function registerVoiceRoute(
       if (controller.signal.aborted || !termination.isActive || !providerReady || batch.epoch !== bargeInEpoch) {
         return;
       }
-      pendingToolResponseCallId = primaryCallId;
-      pendingToolResumeOwner = batch.owner;
-      pendingToolResumeEpoch = batch.epoch;
-      enqueueResponseCreate(() => {
-        if (batch.epoch !== bargeInEpoch) return;
-        sendUpstream({
+      enqueueResponseCreate((flight) => {
+        if (batch.epoch !== bargeInEpoch) return false;
+        // Armed when the create goes out, so an earlier in-flight create cannot claim this resume's owner.
+        const clearResume = () => {
+          if (pendingToolResponseCallId !== primaryCallId) return;
+          pendingToolResponseCallId = null;
+          pendingToolResumeOwner = undefined;
+          pendingToolResumeEpoch = undefined;
+        };
+        pendingToolResponseCallId = primaryCallId;
+        pendingToolResumeOwner = batch.owner;
+        pendingToolResumeEpoch = batch.epoch;
+        flight.onAbandon = clearResume;
+        const sent = sendUpstream(tagResponseCreate({
           type: 'response.create',
           response: { output_modalities: ['audio'] },
-        });
+        }, flight));
+        if (!sent) clearResume();
+        return sent;
       });
     };
 
@@ -1971,7 +2385,7 @@ function registerVoiceRoute(
           void proactivePromise.catch(() => {});
           const captureSignal = AbortSignal.any([signal, controller.signal]);
           const iphoneCapture = !dispatchOrigin && iphoneVision
-            ? await iphoneVision.capture(ownerGroup.id, actualSpeech, captureSignal)
+            ? await iphoneVision.capture(ownerGroup.id, actualSpeech, captureSignal, { typed: ownerGroup.typed === true })
             : undefined;
           const windowsCapture = dispatchOrigin
             ? await windowsVision.capture(sendClient, captureSignal, actualSpeech)
@@ -2220,6 +2634,13 @@ function registerVoiceRoute(
             voiceSettings: resolvedVoiceSettings.effective,
           });
           refreshActivity('microphone_active');
+          if (typedInputAllowed) {
+            sendClient({
+              type: 'jarvis.voice.input_text.ready',
+              maxChars: voiceInputTextMaxChars,
+              interruptResponse: canInterruptActiveResponse(),
+            });
+          }
           if (sessionId && statusAnnouncer) {
             unregisterVisionVoice = visionWatch?.registerVoice(
               sessionId,
@@ -2254,42 +2675,7 @@ function registerVoiceRoute(
       if (type === 'input_audio_buffer.speech_started') {
         const allowInterrupt = canInterruptActiveResponse();
         if (allowInterrupt) {
-          for (const binding of responseBindings.values()) {
-            binding.cancelled = true;
-          }
-          if (activeResponseId) markResponseCancelled(activeResponseId);
-          bargeInEpoch += 1;
-          // Discard pre-barge-in unanswered turns so a late or next response cannot bind an interrupted turn.
-          while (unansweredInputQueue.length > 0 && unansweredInputQueue[0]!.createdEpoch < bargeInEpoch) {
-            const stale = unansweredInputQueue.shift()!;
-            stale.boundToResponse = true;
-          }
-          startupGreeting.cancelPendingSend();
-          clearPendingAnnouncementWait();
-          pendingAnnouncementSource = null;
-          pendingResponseCreates.length = 0;
-          pendingToolResponseCallId = null;
-          pendingToolResumeOwner = undefined;
-          pendingToolResumeEpoch = undefined;
-          const interruptedTool = activeToolBatch !== undefined || piBusy;
-          if (activeToolBatch) {
-            const batch = activeToolBatch;
-            activeToolBatch = undefined;
-            windowsControlTiming.supersedeActive();
-            piTurns.cancel();
-            settleSupersededToolBatch(batch);
-          } else if (piBusy) {
-            piTurns.cancel();
-          }
-          const interruptedOutput = activeOutput !== undefined;
-          if (activeOutput) finishOutputGroup(activeOutput, 'cancelled');
-          if (activeResponseId && responseCancelSentForId !== activeResponseId) {
-            responseCancelSentForId = activeResponseId;
-            sendUpstream({ type: 'response.cancel' });
-          }
-          if (interruptedOutput || activeResponseId || interruptedTool) {
-            publishActivity('interrupted', 'speech_started');
-          }
+          interruptActiveWork('speech_started');
         } else {
           startupGreeting.cancelPendingSend();
           if (!hasInFlightAssistantWork()) {
@@ -2331,10 +2717,115 @@ function registerVoiceRoute(
 
       if (type === 'response.created') {
         const responseId = extractResponseId(event) ?? `resp_${randomUUID().replaceAll('-', '')}`;
+        const tag = createdTag(event);
+        const flight = createInFlight;
+        const ownFlight = tag !== undefined && flight !== undefined && tag === flight.token;
+        if (tag !== undefined) {
+          createTagEchoed = true;
+          createTagObserved = true;
+        } else if (flight && !createTagEchoed && !createTagMissingLogged) {
+          // Until a tag has been echoed once, an untagged response.created cannot be told from the create's own.
+          createTagMissingLogged = true;
+          log.warn({ channel: 'voice', language }, 'voice.response_metadata_not_echoed');
+        }
+        if (tag === undefined && !createTagEchoed && !responseBindings.has(responseId)) {
+          // No tag has ever been echoed, so an untagged response is not provably anyone's. When more than one turn could
+          // own it (a typed create in flight, one abandoned by the watchdog, a spoken turn waiting) the reply could be
+          // either turn's: hearing it or running PI for it would answer one turn with the other's words.
+          const now = clock.now();
+          strayResponseExpiries = strayResponseExpiries.filter(expiry => expiry > now);
+          quarantinedResponseExpiries = quarantinedResponseExpiries.filter(expiry => expiry > now);
+          const typedFlight = flight?.owner ? flight : undefined;
+          const spoken = peekUnclaimedInput();
+          const candidates = strayResponseExpiries.length + quarantinedResponseExpiries.length +
+            (typedFlight ? 1 : 0) + (spoken ? 1 : 0);
+          // An abandoned create alone may be answering late with nobody else waiting: that reply is heard as before.
+          // A leftover of an ambiguous response is known to be unattributable.
+          const onlyLeftover = quarantinedResponseExpiries.length > 0 && candidates === quarantinedResponseExpiries.length;
+          if (candidates > 1 || onlyLeftover) {
+            if (candidates > 1) {
+              if (typedFlight) {
+                createInFlight = undefined;
+                if (typedFlight.timer) clock.clearTimeout(typedFlight.timer);
+                rememberToken(abandonedCreateTokens, typedFlight.token);
+                typedFlight.onAbandon?.();
+                if (!typedFlight.stale) releaseFlightOwner(typedFlight, 'ambiguous');
+              }
+              if (spoken) {
+                spoken.boundToResponse = true;
+                const queued = unansweredInputQueue.indexOf(spoken);
+                if (queued >= 0) unansweredInputQueue.splice(queued, 1);
+              }
+              // The other candidates may still answer; each is set aside the same way when it does.
+              strayResponseExpiries = [];
+              quarantinedResponseExpiries = Array.from({ length: candidates - 1 }, () => now + VOICE_REPLY_WAIT_MS);
+            } else {
+              quarantinedResponseExpiries.shift();
+            }
+            log.warn({ channel: 'voice', language, candidates }, 'voice.response_ownership_uncertain');
+            markResponseCancelled(responseId);
+            if (!activeResponseId) {
+              activeResponseId = responseId;
+              responseCancelSentForId = responseId;
+              armCancelledTerminalWatchdog(responseId);
+            }
+            cancelResponseById(responseId);
+            if (!createInFlight) flushNextResponseCreate();
+            return;
+          }
+        }
+        // Before any echo an untagged response cannot be told from the create's own. When a spoken turn is waiting
+        // and unclaimed it is that turn's provider-started reply: the create in flight keeps its claim on its own turn,
+        // so neither turn can borrow the other's words.
+        const waitingSpeech = tag === undefined && !createTagEchoed && flight && !responseBindings.has(responseId)
+          ? peekUnclaimedInput() : undefined;
+        if (waitingSpeech) log.warn({ channel: 'voice', language }, 'voice.response_ownership_ambiguous');
+        if (tag !== undefined && !ownFlight) {
+          // A create the relay gave up on (or no longer knows) answered late: it answers nobody and must not touch
+          // the response now active or the creates still to come.
+          markResponseCancelled(responseId);
+          if (!activeResponseId) {
+            activeResponseId = responseId;
+            responseCancelSentForId = responseId;
+            armCancelledTerminalWatchdog(responseId);
+          }
+          cancelResponseById(responseId);
+          return;
+        }
+        // With echo proven, a response without our tag was started by the provider (speech) and owns no create.
+        const providerInitiated = tag === undefined && (createTagEchoed || waitingSpeech !== undefined);
+        if (!providerInitiated) {
+          createInFlight = undefined;
+          if (flight?.timer) clock.clearTimeout(flight.timer);
+        }
+        const speechActive = activeResponseId !== undefined && activeResponseId !== responseId &&
+          responseCancelSentForId !== activeResponseId;
+        if (ownFlight && speechActive && !flight.stale && !responseBindings.has(responseId)) {
+          // The provider started a response of its own before ours: ours is cancelled by ID so it cannot take down
+          // the speech, and goes again once that response is over.
+          markResponseCancelled(responseId);
+          cancelResponseById(responseId);
+          flight.onAbandon?.();
+          if (!retryFlight(flight)) releaseFlightOwner(flight);
+          return;
+        }
+        if (flight?.stale && !providerInitiated && !responseBindings.has(responseId)) {
+          // Dan interrupted after this response.create was sent: it answers nobody, so it binds to no owner or tool resume.
+          markResponseCancelled(responseId);
+          if (speechActive) {
+            cancelResponseById(responseId);
+          } else {
+            activeResponseId = responseId;
+            responseCancelSentForId = responseId;
+            sendUpstream({ type: 'response.cancel' });
+            armCancelledTerminalWatchdog(responseId);
+          }
+          return;
+        }
         activeResponseId = responseId;
         responseCancelSentForId = undefined;
         if (!responseBindings.has(responseId)) {
-          if (pendingToolResumeOwner) {
+          if (!providerInitiated && pendingToolResumeOwner) {
             const resumeOwner = pendingToolResumeOwner;
             const resumeEpoch = pendingToolResumeEpoch ?? bargeInEpoch;
             pendingToolResumeOwner = undefined;
@@ -2346,7 +2837,7 @@ function registerVoiceRoute(
               kind: 'tool_resume',
               cancelled: resumeEpoch !== bargeInEpoch,
             });
-          } else if (pendingAnnouncementSource !== null) {
+          } else if (!providerInitiated && pendingAnnouncementSource !== null) {
             if (unansweredInputQueue.length > 0) {
               // An owner turn is waiting while this response binds as a spoken announcement: its tool calls would be dropped.
               log.warn({
@@ -2362,7 +2853,7 @@ function registerVoiceRoute(
               cancelled: false,
             });
           } else {
-            const owner = shiftNextUnansweredInput(bargeInEpoch);
+            const owner = shiftNextUnansweredInput(bargeInEpoch, providerInitiated ? undefined : flight?.owner);
             recordResponseBinding({
               responseId,
               ...(owner ? { owner } : {}),
@@ -2530,10 +3021,50 @@ function registerVoiceRoute(
 
       if (type === 'error') {
         const fields = upstreamErrorFields(event);
+        const errorEventId = upstreamErrorEventId(event);
         if (fields.errorCode === 'response_cancel_not_active') {
+          // An orphan's cancel can find nothing to cancel: that says nothing about the response now active.
+          const orphanCancel = errorEventId !== undefined
+            ? orphanCancelEventIds.delete(errorEventId)
+            : orphanCancelEventIds.size > 0 && orphanCancelEventIds.delete(orphanCancelEventIds.values().next().value!);
+          if (orphanCancel) return;
           activeResponseId = undefined;
           responseCancelSentForId = undefined;
           flushNextResponseCreate();
+          return;
+        }
+        const rejectedFlight = createInFlight;
+        if (
+          fields.errorCode === 'conversation_already_has_active_response' &&
+          errorEventId !== undefined && abandonedCreateTokens.delete(errorEventId)
+        ) {
+          // The refusal of a create the relay already gave up on (and, for a typed turn, sent again) says nothing
+          // about the create in flight now.
+          return;
+        }
+        if (
+          fields.errorCode === 'conversation_already_has_active_response' &&
+          rejectedFlight &&
+          (errorEventId === undefined || errorEventId === rejectedFlight.token)
+        ) {
+          // The provider started a response of its own before this create arrived and refused it: drop the create's
+          // claim and send it again once that response is over, once.
+          createInFlight = undefined;
+          if (rejectedFlight.timer) clock.clearTimeout(rejectedFlight.timer);
+          rejectedFlight.onAbandon?.();
+          if (!retryFlight(rejectedFlight)) {
+            releaseFlightOwner(rejectedFlight);
+            if (!rejectedFlight.stale) {
+              log.warn({ failure: 'provider_error', ...fields, language }, 'voice.upstream_event_error');
+            }
+          }
+          // The response that made the provider refuse is ending or ending soon; its terminal event flushes the queue.
+          return;
+        }
+        if (fields.errorCode === 'conversation_already_has_active_response') {
+          // A refusal that names no create in flight (a late one, or one the relay already gave up on) means only that a
+          // response was active: nothing to resend or release, and no reason to end the call.
+          log.warn({ failure: 'provider_error', ...fields, language }, 'voice.upstream_event_error');
           return;
         }
         log.warn({ failure: 'provider_error', ...fields, language }, 'voice.upstream_event_error');
@@ -2685,6 +3216,7 @@ function registerVoiceRoute(
       nowEvents: app.nowEventHub,
       canSpeak: () => providerReady && termination.isActive && !piBusy && activeToolBatch === undefined &&
         !activeOutput && !activeResponseId && pendingAnnouncementSource === null &&
+        !unansweredInputQueue.some(group => group.typed) &&
         browser.readyState === WebSocket.OPEN && upstream?.readyState === WebSocket.OPEN,
       speak: (text) => {
         startupGreeting.cancel();
@@ -2733,7 +3265,8 @@ function registerVoiceRoute(
         closeSession(1008, 'Invalid Home briefing context');
         return;
       }
-      if (optedIn && (event.mailSelection !== undefined || event.type === 'jarvis.voice.windows.context')) {
+      if (optedIn && event.type !== 'jarvis.voice.input_text' &&
+        (event.mailSelection !== undefined || event.type === 'jarvis.voice.windows.context')) {
         return rejectBriefing('unavailable');
       }
       if (event.type === 'jarvis.microphone.active') {
@@ -2757,6 +3290,9 @@ function registerVoiceRoute(
           closeSession(1008, 'Invalid Windows tab context'); return;
         }
         const firstAudio = !receivedAudio;
+        if (firstAudio && typedBound && (event.windowsTabGrant !== undefined || event.mailSelection !== undefined)) {
+          closeSession(1008, 'Invalid Windows tab context'); return;
+        }
         receivedAudio = true;
         if (event.windowsOrigin !== undefined && !windowsOrigin) {
           const bound = withVoiceTab(
@@ -2809,6 +3345,10 @@ function registerVoiceRoute(
       }
       if (event.type === 'jarvis.voice.windows.context') {
         receiveWindowsContext(event);
+        return;
+      }
+      if (event.type === 'jarvis.voice.input_text') {
+        receiveTypedInput(event);
         return;
       }
       if (receiveUiNavigationClientEvent(event)) return;
@@ -2978,6 +3518,7 @@ export function createVoiceRelayModule(options: VoiceRelayOptions): BackendModul
         options.startupGreetingEnabled === true,
         options.windowsControlTimingEnabled,
         options.transcriptionModel,
+        options.metadataEchoVerified === true,
       );
     },
   };

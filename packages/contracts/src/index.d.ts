@@ -2122,3 +2122,36 @@ export declare const homeBriefingFeedbackSchema: ZodType<HomeBriefingFeedback>;
 export declare const homeBriefingRefreshSchema: ZodType<HomeBriefingRefresh>;
 export declare const homeBriefingConflictSchema: ZodType<HomeBriefingConflict>;
 export declare const homeBriefingVoiceStatusSchema: ZodType<HomeBriefingVoiceStatus>;
+
+export declare const voiceInputTextMaxChars: 4000;
+export type VoiceInputTextRejectionReason = 'invalid' | 'not_ready' | 'busy' | 'unavailable' | 'conflict';
+export declare const voiceInputTextRejectionReasons: readonly VoiceInputTextRejectionReason[];
+export interface VoiceInputTextReady { type: 'jarvis.voice.input_text.ready'; maxChars: 4000; interruptResponse?: boolean }
+export interface VoiceInputText {
+  type: 'jarvis.voice.input_text';
+  clientMessageId: string;
+  text: string;
+  windowsOrigin?: Record<string, unknown>;
+  windowsTabGrant?: string;
+  mailSelection?: MailSelection;
+}
+export type VoiceInputTextReceipt =
+  | { type: 'jarvis.voice.input_text.receipt'; clientMessageId: string; status: 'accepted'; messageId: string }
+  | {
+    type: 'jarvis.voice.input_text.receipt';
+    clientMessageId: string;
+    status: 'rejected';
+    reason: VoiceInputTextRejectionReason;
+  };
+export declare const voiceInputTextReadySchema: ZodType<VoiceInputTextReady>;
+export declare const voiceInputTextSchema: ZodType<VoiceInputText>;
+export declare const voiceInputTextIphoneSchema: ZodType<Pick<VoiceInputText, 'type' | 'clientMessageId' | 'text'>>;
+export declare const voiceInputTextReceiptSchema: ZodType<VoiceInputTextReceipt>;
+export type VoiceReplyUnavailableReason = 'timeout' | 'ambiguous';
+export declare const voiceReplyUnavailableReasons: readonly VoiceReplyUnavailableReason[];
+export interface VoiceReplyUnavailable {
+  type: 'jarvis.voice.reply.unavailable';
+  messageId: string;
+  reason: VoiceReplyUnavailableReason;
+}
+export declare const voiceReplyUnavailableSchema: ZodType<VoiceReplyUnavailable>;

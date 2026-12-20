@@ -9,6 +9,9 @@ Use this as the single detailed software workflow. Follow the mandatory engineer
 
 ## Trace and bound the change
 
+- Apply the [Product Constitution](../../../docs/product-constitution.md) to the affected path. Follow one real operation across callers, transports and persistence to the next user action. Identify the authoritative state and preserve identity, permissions and ordering across the handoff.
+- Test the boundary that could give a false success. For example, prove a constraint entered in one mode affects the next turn in another. Where relevant, cover delayed responses, duplicate delivery, interrupted work and changes of account or selection. Flag a dependency that prevents the complete journey from working.
+
 - Follow the key-files map in `.github/copilot-instructions.md`. Read relevant requirements, system boundaries, prior choices, and execution constraints; inspect nearby code, callers, and existing checks before editing.
 - Reproduce the reported behavior or identify the precise missing behavior. Trace the flow from entrypoint through services, storage, integrations, and user-visible result.
 - Identify who owns state, retries, side effects, and recovery. Explain affected service, data, identity, or deployment boundaries before implementing a structural change.

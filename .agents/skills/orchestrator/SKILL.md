@@ -21,6 +21,8 @@ Use this workflow when explicitly invoked as **Orchestrator** from the repositor
 
 ## 2. Partition work into GitHub issues
 
+Before splitting work, apply the [Product Constitution](../../../docs/product-constitution.md). Define one realistic journey across the affected surfaces. Challenge fragmented solutions before assignment. Agree on shared identities, state and failure behaviour where work crosses teams. Name an integration owner and carry the journey and unresolved dependencies through handoffs and compaction.
+
 1. Break the goal into the fewest coherent, non-overlapping tasks with a **single owner per file or subsystem** so parallel workers do not collide.
 2. Check existing open issues first; do not duplicate an existing issue.
 3. Create or update GitHub issues (`gh issue create` / `gh issue edit`) with clear scope, file boundaries, dependencies, and verifiable acceptance criteria. Follow any repository board/label conventions documented in `docs/agent-context.md`.
@@ -35,6 +37,11 @@ Use this workflow when explicitly invoked as **Orchestrator** from the repositor
 ```text
 Role: Developer (single-issue worker). Do NOT act as Orchestrator, create new issues, delegate further, or merge. The Orchestrator merges your PR.
 Issue: #<N> (<short title>)
+Product context: <In two sentences, describe the wider experience Dan should have and why it matters. Explain how this feature contributes and which design choice that should guide.>
+Journey: <what Dan was doing, the requested outcome, and his next action>
+Shared capabilities: <Windows and iPhone behaviour, who verifies each, and where any intentional difference is documented>
+Continuity: <what crosses components, what must never happen, and who verifies the handoff>
+Acceptance: <realistic sequence, observable result, and what this worker can prove>
 Scope & files: <exact scope and boundaries>
 Worktree: isolated local Git worktree off origin/main, under the dedicated worktree root.
 Labels: the issue already carries the `CopilotLocal` worker label. That label is YOUR claim, not another worker's, so do not stop on it. Do not change labels or assignees.
@@ -47,6 +54,8 @@ Requirements:
 ```
 
 ## 4. Coordinate, review, and report
+
+The Orchestrator remains accountable for the joined experience. Give the reviewer the same journey and ask what could fail between passing components. Verify the integrated versions together, including the next user action. If only separate checks ran, identify the untested handoff and keep the end-to-end claim open.
 
 1. Keep one owner per area and act on completion events. Batch related findings for the same Developer. Save time and tokens by reviewing the combined change once when required and limiting follow-up to the fixes. Avoid polling, duplicate workers and per-commit review loops.
    - Follow [the TestFlight procedure](../../../docs/agent-context.md#testflight-build). While Dan is waiting, send the new app revision to TestFlight immediately. Tell him he can test as soon as Apple confirms availability. Never wait for CI, review, screenshots or a Simulator run. Do not start or schedule full Simulator checks unless Dan explicitly asks.

@@ -157,6 +157,7 @@ const events = new Set([
   'voice.tool_budget_attempt', 'voice.tool_budget_selected', 'voice.tool_budget_exhausted',
   'voice.tool_budget_probe',
   'voice.delegation_received', 'voice.owner_group_persisted', 'voice.did_not_catch', 'voice.pi_turn_started',
+  'voice.typed_input', 'voice.response_create_unanswered', 'voice.response_terminal_missing', 'voice.response_create_released', 'voice.response_ownership_ambiguous', 'voice.response_ownership_uncertain', 'voice.response_metadata_not_echoed',
   'windows.control_refused', 'voice.owner_input_waiting_on_announcement_binding', 'voice.owner_turn_answered_without_tool',
   'voice.activity_published',
   'voice.mai_transcription_failed', 'phone.mai_transcription_failed', 'voice.mai_credential_refresh_failed',
@@ -1410,9 +1411,21 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (input.msg === 'voice.delegation_received' &&
         ['attached', 'adopted_stored_turn', 'ignored_newer_owner_turn'].includes(String(input.outcome))) fields.outcome = input.outcome;
     if (input.msg === 'voice.owner_group_persisted' &&
-        ['delegated', 'direct_quiet', 'before_output', 'session_end'].includes(String(input.reason))) {
+        ['delegated', 'direct_quiet', 'before_output', 'session_end', 'typed_input'].includes(String(input.reason))) {
       fields.reason = input.reason;
     }
+  }
+  if (input.msg === 'voice.typed_input') {
+    // Outcome and length only; the typed words never reach this event.
+    if (['accepted', 'invalid', 'not_ready', 'busy', 'unavailable', 'conflict'].includes(String(input.outcome))) {
+      fields.outcome = input.outcome;
+    }
+    const length = input.textLength;
+    if (typeof length === 'number' && Number.isSafeInteger(length) && length >= 0 && length <= 4000) {
+      fields.textLength = length;
+    }
+    if (input.language === 'da' || input.language === 'en') fields.language = input.language;
+    if (input.scope === 'windows' || input.scope === 'iphone') fields.scope = input.scope;
   }
   if (input.msg === 'voice.activity_published') {
     // The state a client sees, what published it and what was still busy: no content.
@@ -1421,7 +1434,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if ([
       'response_started', 'response_completed', 'pi_started', 'pi_finished', 'delegation_received',
       'delegation_settled', 'commentary_sent', 'commentary_audio_timeout',
-      'input_transcript', 'input_audio', 'output_audio', 'microphone_active', 'microphone_muted',
+      'input_transcript', 'input_audio', 'output_audio', 'microphone_active', 'microphone_muted', 'typed_input',
       'playback_completed', 'session_ended', 'session_failed', 'session_reconnecting',
     ].includes(String(input.reason))) fields.reason = input.reason;
     if (typeof input.sinceLastMs === 'number' && Number.isSafeInteger(input.sinceLastMs) &&

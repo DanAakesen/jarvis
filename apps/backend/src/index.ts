@@ -1399,6 +1399,8 @@ try {
         return token.token;
       },
       connect: createFoundryRealtimeConnector(config.foundryProjectEndpoint, config.foundryVoiceDeploymentName),
+      // Config only accepts gpt-realtime-2.1, whose tag echo was verified live on this endpoint.
+      metadataEchoVerified: true,
     })
     : undefined;
   let scheduleOwnerReminderWake: (fireAt: Date) => void = () => {};
