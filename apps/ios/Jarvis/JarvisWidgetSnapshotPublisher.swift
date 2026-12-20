@@ -15,11 +15,16 @@ final class JarvisWidgetSnapshotPublisher {
     private var healthClient: JarvisHealthClient?
     private var notesClient: JarvisNotesClient?
     private var calendarSource: JarvisBackendCalendarSource?
-    private var briefingClient: JarvisHomeBriefingClient?
     private var generation = UUID()
     private var refreshingGeneration: UUID?
 
-    private init() {}
+    /// The one Home briefing the Home card, the Lock Screen widget and the widget tap share. It writes the widget copy
+    /// itself whenever it changes, so a dismissal, a replacement, an expiry or a sign-out reaches the Lock Screen at once.
+    let briefing = JarvisHomeBriefingStore()
+
+    private init() {
+        briefing.onChange = { [weak self] in self?.publishBriefing() }
+    }
 
     func invalidate() {
         generation = UUID()
@@ -28,7 +33,7 @@ final class JarvisWidgetSnapshotPublisher {
         healthClient = nil
         notesClient = nil
         calendarSource = nil
-        briefingClient = nil
+        briefing.disconnect()
         JarvisFactoryWidgetActions.handler = nil
         _ = JarvisFactoryWidgetActions.queue?.drain()
         JarvisFactoryWidgetActions.queue = nil
@@ -43,7 +48,7 @@ final class JarvisWidgetSnapshotPublisher {
         healthClient = JarvisHealthClient(client: client)
         notesClient = JarvisNotesClient(client: client)
         calendarSource = JarvisBackendCalendarSource(client: client)
-        briefingClient = JarvisHomeBriefingClient(client: client)
+        briefing.connect(JarvisHomeBriefingClient(client: client))
         JarvisFactoryWidgetActions.queue = store.map { JarvisFactoryWidgetActionQueue(directory: $0.directory) }
         JarvisFactoryWidgetActions.handler = { [weak self] action, id in
             guard let self else { throw JarvisFactoryWidgetActions.Failure.unavailable }
@@ -75,20 +80,30 @@ final class JarvisWidgetSnapshotPublisher {
         async let factory = loadFactory(now: now, language: .default)
         async let notes = loadNotes(now: now)
         async let agenda = loadAgenda(now: now)
-        let previousBriefing = snapshot.homeBriefing.value
-        async let briefing = loadHomeBriefing(now: now, previous: previousBriefing)
         let (gymResult, factoryResult, notesResult) = await (gym, factory, notes)
+        await briefing.ensure()
         apply(await composition, to: &snapshot.composition)
         apply(await agenda, to: &snapshot.agenda)
-        apply(await briefing, to: &snapshot.homeBriefing)
         apply(gymResult, to: &snapshot.gym)
         apply(factoryResult, to: &snapshot.factory)
         apply(notesResult, to: &snapshot.notes)
         apply(factoryResult.map { JarvisWidgetBuilder.home(now: now, factory: $0) }, to: &snapshot.home)
         guard generation == current else { return }
+        snapshot.homeBriefing = briefing.widgetSection()
         try? store.save(snapshot)
         WidgetCenter.shared.reloadAllTimelines()
         await JarvisWatchBridge.shared.publishSnapshotIfReachable()
+    }
+
+    /// Writes the Home briefing section on its own after the store changed, then reloads the widgets.
+    private func publishBriefing() {
+        guard let store, briefing.isConnected, !JarvisComposition.accountAccessSuspended else { return }
+        var snapshot: JarvisWidgetSnapshot
+        if case .snapshot(let previous) = store.load() { snapshot = previous } else { snapshot = JarvisWidgetSnapshot() }
+        snapshot.version = JarvisWidgetSnapshot.currentVersion
+        snapshot.homeBriefing = briefing.widgetSection()
+        try? store.save(snapshot)
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     private func run(_ action: JarvisFactoryWidgetData.Action, id: String) async throws {
@@ -205,18 +220,6 @@ final class JarvisWidgetSnapshotPublisher {
             // The calendars only give the entries their colour; a failure leaves them uncoloured.
             let calendars = (try? await calendarSource.calendars())?.calendars ?? []
             return .success(JarvisWidgetBuilder.agenda(now: now, calendar: calendar, entries: entries, calendars: calendars))
-        } catch {
-            return .failure(error)
-        }
-    }
-
-    /// The one authoritative `GET /home/briefing` read, kept as the Lock Screen glance. It never asks for a new briefing.
-    private func loadHomeBriefing(
-        now: Date, previous: JarvisHomeBriefingWidgetData?
-    ) async -> Result<JarvisHomeBriefingWidgetData, Error> {
-        guard let briefingClient else { return .failure(JarvisTodayDataError.unavailable) }
-        do {
-            return .success(JarvisHomeBriefingWidgetData.adopting(try await briefingClient.read(), previous: previous, now: now))
         } catch {
             return .failure(error)
         }

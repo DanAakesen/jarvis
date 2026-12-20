@@ -30,7 +30,6 @@ struct ContentView: View {
     @State private var handledOpenedNotificationID: UUID?
     @State private var handledOpenedURLID: UUID?
     @State private var calendarOpenRequest: JarvisCalendarOpenRequest?
-    @State private var briefingRequest: JarvisHomeBriefingRequest?
     @State private var shell = JarvisShellModel()
     /// The window's safe area, reported by UIKit after layout (`JarvisWindowInsetsReader`). Never read from the
     /// window while a body is evaluated: that re-enters SwiftUI's update and freezes the shell (#2395).
@@ -283,13 +282,11 @@ struct ContentView: View {
             // The Dictate widget and control open Home already listening.
             if JarvisWidgetLink.startsDictate(opened.url) { dictateRequested = true }
             navigate(to: destination)
-            // The Home briefing widget opens the full message it showed, over Home.
+            // The Home briefing widget opens the message it showed in the Home card, which says so when it changed.
             if JarvisWidgetLink.isBriefingLink(opened.url) {
-                briefingRequest = JarvisHomeBriefingRequest(ref: JarvisWidgetLink.briefingRef(for: opened.url))
+                let ref = JarvisWidgetLink.briefingRef(for: opened.url)
+                Task { await todayModel.briefing.focus(ref) }
             }
-        }
-        .sheet(item: $briefingRequest) { request in
-            JarvisHomeBriefingSheet(request: request, client: chatClient) { briefingRequest = nil }
         }
 #if DEBUG && targetEnvironment(simulator)
         .onReceive(NotificationCenter.default.publisher(for: JarvisChatFeedbackFixtureTransport.simulatorNotificationOpen)) { note in
@@ -584,15 +581,6 @@ struct ContentView: View {
                 onRestoreVoice: {
                     voiceModel.restore()
                     navigate(to: .voice)
-                },
-                onOpenEvent: { entry in
-                    calendarOpenRequest = JarvisCalendarEventTarget(eventID: entry.id, calendarID: entry.calendarId)
-                        .map { JarvisCalendarOpenRequest(target: $0) }
-                    navigate(to: .calendar)
-                },
-                onOpenTasks: {
-                    notesSelectedTab = .tasks
-                    navigate(to: .notes)
                 },
                 onSyncAppleHealth: refreshAppleHealth,
                 capture: dictateCapture,
@@ -1001,14 +989,15 @@ struct ContentView: View {
 
     private static func makeTodayDependencies(
         notes: JarvisNotesClient?,
-        briefClient: JarvisHomeBriefClient?,
+        briefingReader: (any JarvisHomeBriefingReading)?,
         health: JarvisHealthClient?,
         fixtureMode: Bool,
         fixtureData: Bool
     ) -> JarvisTodayDependencies {
         var dependencies = JarvisTodayDependencies()
         dependencies.notes = notes
-        dependencies.briefClient = briefClient
+        dependencies.briefingReader = briefingReader
+        dependencies.usesFixtureBriefing = fixtureMode || fixtureData
         dependencies.healthClient = health
         if fixtureData {
             let fixture = JarvisTodayFixture.make()
@@ -1142,7 +1131,7 @@ struct ContentView: View {
             let todayModel = JarvisTodayModel(
                 dependencies: ContentView.makeTodayDependencies(
                     notes: notesClient,
-                    briefClient: resolvedClient.map { JarvisHomeBriefClient(client: $0) },
+                    briefingReader: injectedClient.map { JarvisHomeBriefingClient(client: $0) },
                     health: resolvedClient.map { JarvisHealthClient(client: $0) },
                     fixtureMode: fixtureMode,
                     fixtureData: todayFixtureData

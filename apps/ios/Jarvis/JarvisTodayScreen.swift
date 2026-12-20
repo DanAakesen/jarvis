@@ -16,7 +16,7 @@ struct JarvisHomeHeader: View {
     }
 }
 
-/// Home: the numbers of the day, the Today card (next up and a short dated list), what is due, and the composer that carries a draft into
+/// Home: the numbers of the day, the Home briefing card (the same message the Windows Home and the Lock Screen show), what is due, and the composer that carries a draft into
 /// Chat and Voice.
 struct JarvisTodayScreen: View {
     private enum Sheet: Identifiable {
@@ -43,8 +43,6 @@ struct JarvisTodayScreen: View {
     /// The voice call: while it is minimised its bar stands in the composer's place.
     var voiceModel: VoiceScreenModel? = nil
     var onRestoreVoice: () -> Void = {}
-    var onOpenEvent: (JarvisTodayCalendarEntry) -> Void = { _ in }
-    var onOpenTasks: () -> Void = {}
     var onSyncAppleHealth: (() async -> JarvisHealthSyncState?)? = nil
     /// Dictate (#2301): one thing said, filed as a task, a note or an order. Owned by the root view.
     let capture: JarvisDictateCapture
@@ -209,66 +207,17 @@ struct JarvisTodayScreen: View {
 
     // MARK: Today panel
 
-    private var calendarSection: JarvisTodaySection<[JarvisTodayCalendarEntry]> { model.calendar }
-
     private var taskLists: JarvisTodayTaskLists? { model.taskData.value?.lists }
 
     private var todayKey: String { JarvisTodayTaskLists.dayKey(model.now, calendar: calendar) }
 
-    private var todaysEntries: [JarvisTodayCalendarEntry] {
-        (calendarSection.value ?? []).filter { calendar.isDate($0.start, inSameDayAs: model.now) }
-    }
-
-    private var briefIsToday: Bool {
-        guard let value = model.brief.value, value.state == "generated" else { return false }
-        return JarvisHealthLogic.day(value.generatedAt) == JarvisHealthPeriod.make(.today, now: model.now).startDate
-    }
-
-    private var briefTime: String? {
-        guard briefIsToday, let value = model.brief.value else { return nil }
-        let plain = ISO8601DateFormatter()
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        guard let date = plain.date(from: value.generatedAt) ?? fractional.date(from: value.generatedAt) else { return nil }
-        return JarvisTodayGreeting.timeText(date, language: language, calendar: calendar)
-    }
-
-    private var eventsSubtitle: String? {
-        let count = todaysEntries.count
-        guard calendarSection.value != nil, count > 0 else { return nil }
-        return count == 1 ? copy(.eventsOne) : String(format: copy(.eventsMany), count)
-    }
-
+    /// The Home briefing card: the shared store's message, the one the Windows Home and the Lock Screen show.
     private var todayPanel: some View {
-        JarvisHomeTodayPanel(
-            calendarSection: calendarSection,
-            taskSection: model.taskData,
-            subtitle: eventsSubtitle,
+        JarvisHomeBriefingPanel(
+            store: model.briefing,
             language: language,
-            calendar: calendar,
-            fixedNow: fixtureMode ? model.now : nil,
-            accessory: { panelFreshness },
-            onOpenEvent: onOpenEvent,
-            onOpenTask: { present(.taskDetail($0)) },
-            onOpenTasks: onOpenTasks,
-            onRetry: { Task { await model.refresh(force: true) } },
-            onRetryTasks: { Task { await model.refreshTasks() } }
+            onRetry: { Task { await model.briefing.reload() } }
         )
-    }
-
-    /// Why the card shows older calendar or task data than the last attempt, so stale rows never read as fresh.
-    private var staleFailure: JarvisTodayFailure? {
-        let calendarFailure = calendarSection.value != nil ? calendarSection.failure : nil
-        let taskFailure = model.taskData.value != nil ? model.taskData.failure : nil
-        return [calendarFailure, taskFailure].compactMap { $0 }.first { $0 != .unavailable }
-    }
-
-    @ViewBuilder private var panelFreshness: some View {
-        if let failure = staleFailure {
-            JarvisFreshness(state: .stale, text: failure == .offline ? copy(.offline) : copy(.loadFailed))
-        } else if let briefTime {
-            JarvisFreshness(state: .partial, text: String(format: copy(.briefAt), briefTime))
-        }
     }
 
     // MARK: Due panel

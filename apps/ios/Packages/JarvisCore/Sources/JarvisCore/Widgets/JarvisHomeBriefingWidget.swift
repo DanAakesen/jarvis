@@ -2,8 +2,8 @@ import Foundation
 
 /// What the Lock Screen "Home briefing" widget keeps of the briefing in the App Group snapshot: the headline and the
 /// highlights of each message, in the order the server sent them, and when each one expires. The long text stays in the
-/// backend; a tap re-reads the full message. Nothing here is a second store of the briefing: it is the widget's
-/// glance of the one `GET /home/briefing` read the app made.
+/// backend; a tap opens the full message in the Home card. Nothing here is a second store of the briefing: it is the
+/// widget's glance of what `JarvisHomeBriefingStore` holds, written whenever that store changes.
 public struct JarvisHomeBriefingWidgetData: Codable, Equatable, Sendable {
     public enum State: String, Codable, Sendable {
         case ready, empty, unavailable
@@ -60,33 +60,6 @@ public struct JarvisHomeBriefingWidgetData: Codable, Equatable, Sendable {
 
     public func isStale(at date: Date) -> Bool {
         date.timeIntervalSince(generatedAt) >= JarvisWidgetPolicy.staleAfter(.briefing)
-    }
-
-    /// The widget's data after one read. Mirrors the Windows rules: server order is kept; messages that have already
-    /// expired are never revived; an older server answer is not adopted; and `unavailable` keeps only what is still
-    /// live from the last good read, never an empty list that would hide a message that is still true.
-    public static func adopting(
-        _ reading: JarvisHomeBriefingClient.Reading,
-        previous: JarvisHomeBriefingWidgetData?,
-        now: Date
-    ) -> JarvisHomeBriefingWidgetData {
-        guard case .briefing(let briefing) = reading else {
-            return JarvisHomeBriefingWidgetData(generatedAt: now, state: .olderServer)
-        }
-        if let current = briefing.generatedAt, let held = previous?.serverGeneratedAt, current < held, let previous {
-            return previous
-        }
-        if briefing.state == .unavailable {
-            if let previous, !previous.live(at: now).isEmpty { return previous }
-            return JarvisHomeBriefingWidgetData(generatedAt: now, state: .unavailable)
-        }
-        let entries = briefing.live(at: now).map {
-            Entry(id: $0.id, revision: $0.revision, headline: $0.headline, highlights: $0.highlights, expiresAt: $0.expiresAt)
-        }
-        return JarvisHomeBriefingWidgetData(
-            generatedAt: now, state: entries.isEmpty ? .empty : .ready,
-            serverGeneratedAt: briefing.generatedAt, entries: entries
-        )
     }
 
     /// The view state for one moment: nothing to say is `.empty`, an overdue read is stale and is not drawn as current.

@@ -115,29 +115,11 @@ final class JarvisHomeBriefingTests: XCTestCase {
     // MARK: Widget data
 
     private func widgetData(_ items: [String], at date: Date? = nil) throws -> JarvisHomeBriefingWidgetData {
-        JarvisHomeBriefingWidgetData.adopting(.briefing(try briefing(items)), previous: nil, now: date ?? now)
-    }
-
-    func testAdoptKeepsServerOrderAndDropsExpiredMessages() throws {
-        let data = try widgetData([itemJSON(id: "gone", expires: -5), itemJSON(id: "b", expires: 900), itemJSON(id: "a", expires: 300)])
-        XCTAssertEqual(data.entries.map(\.id), ["b", "a"])
-        XCTAssertEqual(data.state, .ready)
-        XCTAssertEqual(try widgetData([itemJSON(expires: -5)]).state, .empty)
-    }
-
-    func testAdoptRulesForOlderServerOlderAnswerAndUnavailable() throws {
-        let held = try widgetData([itemJSON()])
-        XCTAssertEqual(JarvisHomeBriefingWidgetData.adopting(.olderServer, previous: held, now: now).state, .olderServer)
-        XCTAssertTrue(JarvisHomeBriefingWidgetData.adopting(.olderServer, previous: held, now: now).entries.isEmpty)
-
-        let older = try XCTUnwrap(JarvisHomeBriefing.decode(answer(generated: #""\#(iso(-3600))""#, items: [itemJSON(id: "old")])))
-        XCTAssertEqual(JarvisHomeBriefingWidgetData.adopting(.briefing(older), previous: held, now: now), held)
-
-        let unavailable = try XCTUnwrap(JarvisHomeBriefing.decode(answer(state: "unavailable", items: [])))
-        XCTAssertEqual(JarvisHomeBriefingWidgetData.adopting(.briefing(unavailable), previous: held, now: now), held)
-        let afterExpiry = JarvisHomeBriefingWidgetData.adopting(.briefing(unavailable), previous: held, now: now.addingTimeInterval(700))
-        XCTAssertEqual(afterExpiry.state, .unavailable)
-        XCTAssertTrue(afterExpiry.entries.isEmpty)
+        let live = try briefing(items).live(at: date ?? now)
+        return JarvisHomeBriefingWidgetData(
+            generatedAt: date ?? now, state: live.isEmpty ? .empty : .ready, serverGeneratedAt: nil,
+            entries: live.map { .init(id: $0.id, revision: $0.revision, headline: $0.headline, highlights: $0.highlights, expiresAt: $0.expiresAt) }
+        )
     }
 
     func testTimelineAdvancesInServerOrderAtEachExpiryAndEndsEmpty() throws {
