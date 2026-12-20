@@ -1232,7 +1232,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                     if self.voiceState != .speaking {
                         self.liveActivity.update(state: self.voiceState, isMuted: self.isMuted, pcm16: pcm16)
                     }
-                    guard !self.isMuted, !self.mapSpeech.suppressMicrophone, self.canSendAudio else { continue }
+                    guard VoiceCaptureGate.allowsRelayFrame(
+                        self.voiceState, isMuted: self.isMuted, isInterrupted: self.isAudioInterrupted,
+                        appleMapsIsSpeaking: self.mapSpeech.suppressMicrophone
+                    ) else { continue }
                     guard let client = self.sessionClient else { continue }
                     do {
                         try await client.sendAudio(pcm16, carPlay: self.startedFromCarPlay)
@@ -1334,13 +1337,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 
     private var canSendAudio: Bool {
-        guard !isAudioInterrupted else { return false }
-        switch voiceState {
-        case .thinking, .listening, .speaking:
-            return true
-        case .idle, .connecting, .reconnecting, .ended, .failed:
-            return false
-        }
+        VoiceCaptureGate.callAcceptsAudio(voiceState, isInterrupted: isAudioInterrupted)
     }
 
     private func stopAudio() {
