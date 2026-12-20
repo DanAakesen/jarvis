@@ -21,9 +21,11 @@ const owner = config.auth.ownerObjectId;
 const piAuth = createPiAuth(config.auth.tenantId, 'C'.repeat(43));
 const messageId = '7001';
 const passageText = 'Budget risk: the Q3 forecast is 4% below plan.';
-const digest = createHash('sha256').update(passageText).digest('hex').slice(0, 32);
+const digestOf = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 32);
+const digest = digestOf(passageText);
 const load = '1735689600000.5';
 const url = 'https://example.org/article';
+type Tab = { readonly tabId: string; readonly grant: string };
 
 const apps: Array<ReturnType<typeof buildApp>> = [];
 afterEach(async () => {
@@ -63,9 +65,9 @@ async function setup(options: { readonly draft?: { readonly text: string; readon
 
   const channel = app.workspaceCommands.windowsBrowser;
   const workspaceSession = randomUUID();
-  const tabId = `web-${randomUUID()}`;
-  const grant = randomUUID();
   const frames: WindowsBrowserFrame[] = [];
+  /** What the Windows app answers when asked for the passage of a stop, by stop id. */
+  const passages = new Map<string, string>();
   /** Runs once, when the app is asked for the passage: Dan acts on a device while the tool waits for Windows. */
   const whileReading: Array<() => void> = [];
   const disconnect = channel.connect(owner, workspaceSession, (frame) => {
@@ -74,27 +76,41 @@ async function setup(options: { readonly draft?: { readonly text: string; readon
     if (frame.kind === 'passage') {
       setImmediate(() => {
         whileReading.splice(0).forEach((action) => action());
-        channel.receipt(owner, workspaceSession, frame.id, tabId, true, { status: 'resolved', text: passageText });
+        channel.receipt(owner, workspaceSession, frame.id, frame.tabId, true, { status: 'resolved', text: passages.get(frame.reference.stopId) ?? passageText });
       });
     }
     return true;
   });
-  channel.recordSnapshot(owner, workspaceSession, tabId, grant, { supportsContinuousScroll: true, snapshotId: 's1', url });
-  const act = async (mode: 'continuous' | 'stop', receipt: (id: string) => Record<string, unknown>) => {
-    const pending = channel.request(owner, workspaceSession, {
-      kind: 'act', tabId, input: { action: 'scroll', snapshotId: 's1', mode, ...(mode === 'continuous' ? { direction: 'down' } : {}) },
-    } as WindowsBrowserRequest, new AbortController().signal, grant);
-    const frame = frames.at(-1)!;
-    channel.receipt(owner, workspaceSession, frame.id, tabId, true, receipt(frame.id));
-    await pending;
-    return frame.id;
+  /** A shared tab of the Windows app, able to scroll. */
+  const shareTab = () => {
+    const tab = { tabId: `web-${randomUUID()}`, grant: randomUUID() };
+    channel.recordSnapshot(owner, workspaceSession, tab.tabId, tab.grant, { supportsContinuousScroll: true, snapshotId: 's1', url });
+    return tab;
   };
-  /** Dan scrolls and stops on the passage, the way the Windows app reports it on the wire. */
-  const stopOnPassage = async (naming = true) => {
-    const motionId = await act('continuous', () => ({ acted: true, action: 'scroll', scrollState: 'running' }));
-    const stopId = await act('stop', () => ({
-      acted: true, action: 'scroll', scrollState: 'stopped', ...(naming ? { stoppedPassage: { tabId, motionId, load, anchor: { id: 'p7' }, digest } } : {}),
-    }));
+  const main = shareTab();
+  const { tabId, grant } = main;
+  const send = (tab: Tab, mode: 'continuous' | 'stop') => {
+    const pending = channel.request(owner, workspaceSession, {
+      kind: 'act', tabId: tab.tabId, input: { action: 'scroll', snapshotId: 's1', mode, ...(mode === 'continuous' ? { direction: 'down' } : {}) },
+    } as WindowsBrowserRequest, new AbortController().signal, tab.grant);
+    return { pending, id: frames.at(-1)!.id };
+  };
+  const settle = async (tab: Tab, sent: ReturnType<typeof send>, receipt: Record<string, unknown>) => {
+    channel.receipt(owner, workspaceSession, sent.id, tab.tabId, true, receipt);
+    await sent.pending;
+    return sent.id;
+  };
+  const running = { acted: true, action: 'scroll', scrollState: 'running' };
+  /** The accepted stop receipt, naming the passage of `text` the way the Windows app reports it on the wire, or no passage. */
+  const stopped = (tab: Tab, motionId: string, text?: string) => ({
+    acted: true, action: 'scroll', scrollState: 'stopped',
+    ...(text === undefined ? {} : { stoppedPassage: { tabId: tab.tabId, motionId, load, anchor: { id: 'p7' }, digest: digestOf(text) } }),
+  });
+  /** Dan scrolls and stops, on the passage `text` or on a page that names none. */
+  const stopOnPassage = async ({ naming = true, text = passageText, tab = main }: { naming?: boolean; text?: string; tab?: Tab } = {}) => {
+    const motionId = await settle(tab, send(tab, 'continuous'), running);
+    const stopId = await settle(tab, send(tab, 'stop'), stopped(tab, motionId, naming ? text : undefined));
+    if (naming) passages.set(stopId, text);
     return { motionId, stopId };
   };
   const stop = options.stopped === false ? undefined : await stopOnPassage();
@@ -113,7 +129,10 @@ async function setup(options: { readonly draft?: { readonly text: string; readon
     return { status: response.statusCode, body: response.json() as { outcome?: string; result?: Record<string, unknown> } };
   };
   const passageFrames = () => frames.filter((frame) => frame.kind === 'passage');
-  return { app, channel, draft, sent, audit, phone, whileReading, call, passageFrames, grant, tabId, workspaceSession, stop: stop!, stopOnPassage, disconnect };
+  return {
+    app, channel, draft, sent, audit, phone, whileReading, call, passageFrames, grant, tabId, workspaceSession, stop: stop!,
+    stopOnPassage, disconnect, shareTab, send, settle, running, stopped, passages,
+  };
 }
 
 describe('add_windows_passage_to_draft through the tool route', () => {
@@ -204,30 +223,84 @@ describe('add_windows_passage_to_draft through the tool route', () => {
       unchanged(h);
     });
 
-    it('refuses when no stop on a readable passage was confirmed', async () => {
+    it('refuses when there is no recent stop at all', async () => {
       const h = await setup({ draft: { text: 'To: Anna', revision: 2 }, stopped: false });
       const answer = await h.call();
       expect(answer.body.outcome).toBe('refused');
       unchanged(h);
     });
+  });
 
-    it('refuses when the share was revoked before Dan asked, and when Windows has closed', async () => {
-      const revoked = await setup({ draft: { text: 'To: Anna', revision: 2 } });
-      revoked.channel.revokeGrant(revoked.grant);
-      expect((await revoked.call()).body.outcome).toBe('refused');
-      unchanged(revoked);
+  describe('which stop Dan means', () => {
+    const second = 'Headcount: hiring is paused until the Q4 review.';
+    const nothingAsked = (h: Awaited<ReturnType<typeof setup>>, text: string) => {
+      expect(h.draft).toEqual({ text: 'To: Anna', revision: 2 });
+      expect(h.passageFrames()).toEqual([]);
+      expect(h.sent).toEqual([]);
+      expect(JSON.stringify(h.draft)).not.toContain(text);
+    };
 
-      const closed = await setup({ draft: { text: 'To: Anna', revision: 2 } });
-      closed.disconnect();
-      expect((await closed.call()).body.outcome).toBe('refused');
-      unchanged(closed);
+    it('carries a passage Dan stopped on twice in quick succession only for the newest stop', async () => {
+      const h = await setup({ draft: { text: 'To: Anna', revision: 2 } });
+      const newest = await h.stopOnPassage({ text: second });
+      const answer = await h.call();
+      expect(answer.body.result).toMatchObject({ delivered: true, added: true, from: 'windows' });
+      expect(h.draft.text).toBe(`To: Anna\n\n${second}`);
+      expect(h.draft.text).not.toContain(passageText);
+      expect(h.passageFrames()).toHaveLength(1);
+      expect(h.passageFrames()[0]).toMatchObject({ reference: { stopId: newest.stopId, motionId: newest.motionId, digest: digestOf(second) } });
     });
 
-    it('refuses once a newer stop that names no passage has replaced the one Dan could mean', async () => {
+    it('follows the stop whose receipt settled last when two tabs stop together, and asks only for that tab\'s passage', async () => {
+      const h = await setup({ draft: { text: 'To: Anna', revision: 2 }, stopped: false });
+      const other = h.shareTab();
+      const mine = { tabId: h.tabId, grant: h.grant };
+      const motionMine = await h.settle(mine, h.send(mine, 'continuous'), h.running);
+      const motionOther = await h.settle(other, h.send(other, 'continuous'), h.running);
+      const stopMine = h.send(mine, 'stop');
+      const stopOther = h.send(other, 'stop');
+      // Windows answers the second stop first: the receipts cross, and each stop is still its own.
+      const otherId = await h.settle(other, stopOther, h.stopped(other, motionOther, second));
+      const mineId = await h.settle(mine, stopMine, h.stopped(mine, motionMine, passageText));
+      h.passages.set(otherId, second);
+      h.passages.set(mineId, passageText);
+
+      const answer = await h.call();
+      expect(answer.body.result).toMatchObject({ delivered: true, added: true });
+      expect(h.draft.text).toBe(`To: Anna\n\n${passageText}`);
+      expect(h.passageFrames()).toHaveLength(1);
+      expect(h.passageFrames()[0]).toMatchObject({ tabId: h.tabId, reference: { stopId: mineId } });
+    });
+
+    it('adds nothing when the stop Dan means named no passage, and does not fall back to the valid stop before it', async () => {
       const h = await setup({ draft: { text: 'To: Anna', revision: 2 } });
-      await h.stopOnPassage(false);
-      expect((await h.call()).body.outcome).toBe('refused');
-      unchanged(h);
+      await h.stopOnPassage({ naming: false });
+      const answer = await h.call();
+      expect(answer.body).toMatchObject({ outcome: 'ok', result: { delivered: false, noPassage: true } });
+      expect(answer.body.result).not.toHaveProperty('offerReshare');
+      nothingAsked(h, passageText);
+    });
+
+    it('serves a valid stop again after a plain one, and the plain one never hides it for good', async () => {
+      const h = await setup({ draft: { text: 'To: Anna', revision: 2 } });
+      await h.stopOnPassage({ naming: false });
+      expect((await h.call()).body.result).toMatchObject({ noPassage: true });
+      await h.stopOnPassage({ text: second });
+      expect((await h.call()).body.result).toMatchObject({ delivered: true, added: true });
+      expect(h.draft.text).toBe(`To: Anna\n\n${second}`);
+    });
+
+    it('refuses to let an older stop stand in when Windows holds a newer passage the conversation never recorded', async () => {
+      const h = await setup({ draft: { text: 'To: Anna', revision: 2 } });
+      const tab = { tabId: h.tabId, grant: h.grant };
+      // The scroll ended on its own before Dan's stop: the stop is confirmed and names a passage, yet no observer saw it end.
+      const motionId = await h.settle(tab, h.send(tab, 'continuous'), h.running);
+      expect(h.channel.scrollEnded(owner, h.workspaceSession, motionId, h.tabId)).toBe(true);
+      await h.settle(tab, h.send(tab, 'stop'), h.stopped(tab, motionId, second));
+
+      const answer = await h.call();
+      expect(answer.body.result).toMatchObject({ delivered: false, stopMoved: true });
+      nothingAsked(h, passageText);
     });
   });
 
@@ -240,11 +313,25 @@ describe('add_windows_passage_to_draft through the tool route', () => {
       expect(h.draft).toEqual({ text: 'To: Anna', revision: 2 });
     });
 
-    it('keeps what was added, and refuses the next ask, once the share is revoked after delivery', async () => {
+    it('keeps the stop after the share ends or Windows closes, asks Windows for nothing and offers to share the tab again', async () => {
+      const revoked = await setup({ draft: { text: 'To: Anna', revision: 2 } });
+      revoked.channel.revokeGrant(revoked.grant);
+      expect((await revoked.call()).body.result).toMatchObject({ delivered: false, unavailable: true, offerReshare: true });
+      expect(revoked.draft).toEqual({ text: 'To: Anna', revision: 2 });
+      expect(revoked.passageFrames()).toEqual([]);
+
+      const closed = await setup({ draft: { text: 'To: Anna', revision: 2 } });
+      closed.disconnect();
+      expect((await closed.call()).body.result).toMatchObject({ delivered: false, unavailable: true, offerReshare: true });
+      expect(closed.draft).toEqual({ text: 'To: Anna', revision: 2 });
+      expect(closed.passageFrames()).toEqual([]);
+    });
+
+    it('keeps what was added, and reports the next ask unavailable, once the share is revoked after delivery', async () => {
       const h = await setup({ draft: { text: 'To: Anna', revision: 2 } });
       expect((await h.call()).body.result).toMatchObject({ delivered: true, added: true });
       h.channel.revokeGrant(h.grant);
-      expect((await h.call()).body.outcome).toBe('refused');
+      expect((await h.call()).body.result).toMatchObject({ delivered: false, unavailable: true });
       expect(h.draft).toEqual({ text: `To: Anna\n\n${passageText}`, revision: 3 });
     });
   });

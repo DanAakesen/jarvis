@@ -10,7 +10,10 @@ import {
   type WindowsPassageReference,
 } from '@jarvis/contracts';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
-import { acceptResolvedPassage, acceptSourcePassage, handOffWindowsPassage, type PassageChannel, type PassageHandoff } from './windows-passage.js';
+import {
+  acceptResolvedPassage, acceptSourcePassage, handOffStoppedWindowsPassage, handOffWindowsPassage,
+  type PassageChannel, type PassageHandoff, type StoppedPassageHandoff,
+} from './windows-passage.js';
 import { WindowsBrowserChannel, registerWindowsBrowserReceipt, type WindowsBrowserFrame } from './windows-browser.js';
 import { appendToChatDraft } from './conversation-drafts.js';
 
@@ -281,12 +284,13 @@ describe('carrying a stopped passage into the shared Chat draft because the owne
 
   /** Dan's Windows app, a second Windows session, the real receipt route and one shared Chat draft that can be changed meanwhile. */
   async function world(initialDraft = draftBefore) {
+    issued.length = 0;
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     vi.setSystemTime(fixture.handoff.frame.now);
     const channel = new WindowsBrowserChannel();
     const sent: Sent[] = [];
     const other: Sent[] = [];
-    channel.connect(owner, session, frame => { sent.push(frame); return true; });
+    const disconnect = channel.connect(owner, session, frame => { sent.push(frame); return true; });
     channel.connect(owner, device.staleWorkspaceSessionId, frame => { other.push(frame); return true; });
     const app = Fastify();
     app.decorate('ownerObjectId', owner);
@@ -328,7 +332,7 @@ describe('carrying a stopped passage into the shared Chat draft because the owne
       expect(drafts.draft).toEqual({ text: initialDraft, revision: 3 });
       expect(drafts.writes).toBe(0);
     };
-    return { channel, sent, other, drafts, store, answer, bodyOf, handOff, untouched };
+    return { channel, sent, other, drafts, store, answer, bodyOf, handOff, untouched, disconnect };
   }
   type World = Awaited<ReturnType<typeof world>>;
 
@@ -563,5 +567,189 @@ describe('carrying a stopped passage into the shared Chat draft because the owne
     expect(await pending).toEqual({ status: 'not_delivered' });
     expect(w.drafts.draft).toEqual({ text: full, revision: 3 });
     expect(w.drafts.writes).toBe(0);
+  });
+
+  describe('for the stop the owner chose, from its accepted receipt to the requested transfer', () => {
+    const { motionId: motion, stopId: stop } = M1;
+    const named = stopCase('with_passage').result.stoppedPassage as Record<string, unknown>;
+    const stopped = { stopId: stop, grant: G1, reference: expected.references.page };
+    /** The receipt the Windows app posts for a stop: the passage it stopped on, against the motion it was stopping. */
+    const receiptFor = (motionId: string, passageClaim: unknown = { ...named, motionId }) =>
+      ({ acted: true, action: 'scroll', scrollState: 'stopped', stoppedPassage: passageClaim });
+    const scrollInput = (mode: 'stop' | 'continuous') => ({
+      tabId: M1.tabId, snapshotId: 'snap-M1', action: 'scroll', ...(mode === 'stop' ? { mode } : { mode, direction: 'down' }),
+    });
+    const signal = () => new AbortController().signal;
+
+    /** Dan starts scrolling the shared page under the first share; the app's start receipt comes through the real route. */
+    async function scrolling(w: World, motionId = motion) {
+      w.channel.recordSnapshot(owner, session, M1.tabId, G1, { supportsContinuousScroll: true, snapshotId: 'snap-M1', url: device.local.D.url });
+      issued.push(motionId);
+      const started = w.channel.request(owner, session, { kind: 'act', tabId: M1.tabId, input: scrollInput('continuous') } as never, signal(), G1);
+      expect((await w.answer(motionId, w.bodyOf(running))).statusCode).toBe(204);
+      await started;
+      return motionId;
+    }
+    /** Dan stops it: the command is issued, and its receipt is up to the app. */
+    const stopping = (w: World, stopId = stop) => {
+      issued.push(stopId);
+      return w.channel.request(owner, session, { kind: 'act', tabId: M1.tabId, input: scrollInput('stop') } as never, signal(), G1);
+    };
+    async function scrollAndStop(w: World, result: (motionId: string) => unknown, ids = { motionId: motion, stopId: stop }) {
+      await scrolling(w, ids.motionId);
+      const pending = stopping(w, ids.stopId);
+      const posted = await w.answer(ids.stopId, w.bodyOf(result(ids.motionId)));
+      return { pending, posted };
+    }
+    const handOffStopped = (w: World, extra: Partial<StoppedPassageHandoff> = {}) => {
+      issued.push(frameId);
+      const transfer = handOffStoppedWindowsPassage({
+        owner, stopId: stop, signal: signal(), channel: w.channel,
+        deliver: (text, permitted) => appendToChatDraft(w.store, owner, text, permitted),
+        ...extra,
+      });
+      // A request takes its id at once; when none was sent, the unused id must not name the next command.
+      issued.length = 0;
+      return transfer;
+    };
+    const passagesAsked = (w: World) => w.sent.filter(({ kind }) => kind === 'passage');
+
+    it('names the exact stop from its receipt, asks the app for it only when the owner asks, and puts the passage in the draft once', async () => {
+      const w = await world();
+      const { pending, posted } = await scrollAndStop(w, receiptFor);
+      expect(posted.statusCode).toBe(204);
+      expect(await pending).toMatchObject({ scrollState: 'stopped' });
+      expect(w.channel.stoppedPassage(owner, stop)).toEqual(stopped);
+      expect(w.channel.latestStoppedPassage(owner, session, M1.tabId, G1)).toEqual(stopped);
+      // The record holds what the receipt named and nothing the page said: no address, no text. A stop reads and sends nothing.
+      for (const secret of [device.local.D.url, passage]) expect(JSON.stringify(w.channel.stoppedPassage(owner, stop))).not.toContain(secret);
+      expect(passagesAsked(w)).toEqual([]);
+      w.untouched();
+      const transfer = handOffStopped(w);
+      expect(passagesAsked(w)).toEqual([passageFrame]);
+      expect(w.other).toEqual([]);
+      expect((await w.answer(frameId, passageReceipt)).statusCode).toBe(204);
+      expect(await transfer).toEqual({ status: 'delivered', from: 'windows' });
+      expect(w.drafts.draft).toEqual({ text: draftAfter, revision: 4 });
+      // A replay of the stop receipt, even one that names another passage, neither rewrites nor adds a stop.
+      const other = receiptFor(motion, { ...named, digest: 'f'.repeat(32) });
+      expect((await w.answer(stop, w.bodyOf(other))).statusCode).toBe(409);
+      expect(w.channel.stoppedPassage(owner, stop)).toEqual(stopped);
+    });
+
+    it('keeps the stop confirmed and records a passage only for the receipts whose passage it can match to the stop and its motion', async () => {
+      for (const { name, result, reads } of fixture.receipts.stopM1) {
+        const w = await world();
+        const { pending, posted } = await scrollAndStop(w, () => result);
+        expect(posted.statusCode, name).toBe(204);
+        expect(await pending, name).toMatchObject({ scrollState: 'stopped' });
+        expect(w.channel.scrollState(owner, session, M1.tabId, G1)?.continuousScrollActive, name).toBe(false);
+        // The server holds no document source, so a source the app claims is never kept, even one that matches the fixture's.
+        const record = w.channel.stoppedPassage(owner, stop);
+        expect(record?.reference, name).toEqual(reads === null ? undefined : expected.references.page);
+        expect(w.channel.latestStoppedPassage(owner, session, M1.tabId, G1), name).toEqual(record);
+        if (!record) {
+          expect(await handOffStopped(w), name).toEqual({ status: 'unavailable', offerReshare: true });
+          expect(passagesAsked(w), name).toEqual([]);
+          w.untouched();
+        }
+      }
+    });
+
+    it('records nothing for a stop whose receipt came late, or whose share ended first, and a late copy restores nothing', async () => {
+      const late = await world();
+      await scrolling(late);
+      const timedOut = stopping(late);
+      const failed = expect(timedOut).rejects.toMatchObject({ outcomeUnknown: true });
+      await vi.advanceTimersByTimeAsync(10_001);
+      await failed;
+      expect((await late.answer(stop, late.bodyOf(receiptFor(motion)))).statusCode).toBe(409);
+      expect(late.channel.stoppedPassage(owner, stop)).toBeUndefined();
+      expect(late.channel.latestStoppedPassage(owner, session, M1.tabId, G1)).toBeUndefined();
+      const revoked = await world();
+      await scrolling(revoked);
+      const unconfirmed = stopping(revoked);
+      const refused = expect(unconfirmed).rejects.toMatchObject({ outcomeUnknown: true });
+      revoked.channel.revokeGrant(G1);
+      await refused;
+      expect((await revoked.answer(stop, revoked.bodyOf(receiptFor(motion)))).statusCode).toBe(409);
+      expect(revoked.channel.stoppedPassage(owner, stop)).toBeUndefined();
+      expect(await handOffStopped(revoked)).toEqual({ status: 'unavailable', offerReshare: true });
+      expect(passagesAsked(revoked)).toEqual([]);
+    });
+
+    it('carries the stop the owner named when there are several on the tab, and never one for another motion', async () => {
+      const w = await world();
+      await (await scrollAndStop(w, receiptFor)).pending;
+      const second = { motionId: randomUUID(), stopId: randomUUID() };
+      const anotherPassage = (motionId: string) => ({ ...named, motionId, anchor: { id: 'P200' }, digest: 'b'.repeat(32) });
+      await (await scrollAndStop(w, motionId => receiptFor(motionId, anotherPassage(motionId)), second)).pending;
+      expect(w.channel.latestStoppedPassage(owner, session, M1.tabId, G1)?.stopId).toBe(second.stopId);
+      expect(w.channel.stoppedPassage(owner, stop)).toEqual(stopped);
+      // A stop that names the motion of the stop before it is not that stop's passage.
+      const third = { motionId: randomUUID(), stopId: randomUUID() };
+      await (await scrollAndStop(w, () => receiptFor(motion, { ...named, motionId: motion }), third)).pending;
+      expect(w.channel.stoppedPassage(owner, third.stopId)).toBeUndefined();
+      expect(w.channel.latestStoppedPassage(owner, session, M1.tabId, G1)?.stopId).toBe(second.stopId);
+      // Asked for the first, the app is asked about the first: its stop, motion and passage, not the newest.
+      const transfer = handOffStopped(w);
+      expect(passagesAsked(w)).toEqual([passageFrame]);
+      await w.answer(frameId, passageReceipt);
+      expect(await transfer).toEqual({ status: 'delivered', from: 'windows' });
+      expect(w.drafts.draft.text).toBe(draftAfter);
+    });
+
+    it('still reaches the stop after the share ended, the page reloaded or the app closed, reads the old share for none of them and keeps the draft when nothing vouches for the passage', async () => {
+      const held = () => `${passage} `;
+      const revoked = await world();
+      await (await scrollAndStop(revoked, receiptFor)).pending;
+      revoked.channel.revokeGrant(G1);
+      expect(revoked.channel.stoppedPassage(owner, stop)).toEqual(stopped);
+      const asked = revoked.sent.length;
+      expect(await handOffStopped(revoked, { conversationText: held })).toEqual({ status: 'delivered', from: 'conversation' });
+      expect([revoked.sent.length, revoked.drafts.draft.text]).toEqual([asked, draftAfter]);
+      const closed = await world();
+      await (await scrollAndStop(closed, receiptFor)).pending;
+      closed.disconnect();
+      expect(await handOffStopped(closed, { conversationText: held })).toEqual({ status: 'delivered', from: 'conversation' });
+      expect(closed.drafts.draft.text).toBe(draftAfter);
+      const reloaded = await world();
+      await (await scrollAndStop(reloaded, receiptFor)).pending;
+      const transfer = handOffStopped(reloaded, { conversationText: held });
+      await reloaded.answer(frameId, reloaded.bodyOf(unavailable));
+      expect(await transfer).toEqual({ status: 'delivered', from: 'conversation' });
+      const nothing = await world();
+      await (await scrollAndStop(nothing, receiptFor)).pending;
+      nothing.channel.revokeGrant(G1);
+      expect(await handOffStopped(nothing)).toEqual({ status: 'unavailable', offerReshare: true });
+      expect(await handOffStopped(nothing, { conversationText: () => 'Agenda item 120: approve the Q3 budget.' })).toEqual({ status: 'unavailable', offerReshare: true });
+      nothing.untouched();
+    });
+
+    it('has nothing to carry for a stop it was not told about, another owner\'s stop, or a stop it has since forgotten', async () => {
+      const w = await world();
+      await (await scrollAndStop(w, receiptFor)).pending;
+      for (const [name, extra] of [
+        ['an unknown stop', { stopId: randomUUID() }],
+        ['another owner', { owner: 'someone-else' }],
+      ] as const) {
+        const sent = w.sent.length;
+        expect(await handOffStopped(w, extra), name).toEqual({ status: 'unavailable', offerReshare: true });
+        expect(w.sent, name).toHaveLength(sent);
+        w.untouched();
+      }
+      // Past its memory ceiling the oldest stop is forgotten first, never exchanged for another.
+      const ids: string[] = [stop];
+      for (let count = 0; count < 64; count += 1) {
+        const next = { motionId: randomUUID(), stopId: randomUUID() };
+        await (await scrollAndStop(w, receiptFor, next)).pending;
+        ids.push(next.stopId);
+      }
+      expect(w.channel.stoppedPassage(owner, ids[0]!)).toBeUndefined();
+      expect(w.channel.stoppedPassage(owner, ids[1]!)?.stopId).toBe(ids[1]);
+      expect(w.channel.latestStoppedPassage(owner, session, M1.tabId, G1)?.stopId).toBe(ids.at(-1));
+      expect(await handOffStopped(w)).toEqual({ status: 'unavailable', offerReshare: true });
+      w.untouched();
+    });
   });
 });

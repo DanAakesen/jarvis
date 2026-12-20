@@ -56,8 +56,8 @@ export interface ObservedScrollStop {
   readonly evidence?: StopEvidence;
 }
 
-/** What the broker keeps of the latest confirmed stop on a tab: its ids, the evidence and the share it was accepted under. */
-interface StoppedPassageRecord {
+/** What the broker keeps of the latest confirmed stop on a tab while that page stands: its ids, the evidence and the share it was accepted under. */
+interface ConfirmedStop {
   readonly owner: string;
   readonly session: string;
   readonly tabId: string;
@@ -65,12 +65,11 @@ interface StoppedPassageRecord {
   readonly motionId: string;
   readonly stopId: string;
   readonly evidence?: StopEvidence;
-  /** The full reference the stop receipt named, as the contract reads it. Absent when the app reported no readable passage. */
-  readonly reference?: WindowsPassageReference;
 }
 
-/** The latest readable stop an owner holds, with the share it was accepted under, so a caller can hand its passage over. */
-export interface HeldStoppedPassage {
+/** One confirmed stop the owner can later ask to carry out of Windows: the share it was made under and what its receipt named. */
+export interface StoppedPassage {
+  readonly stopId: string;
   readonly grant: string;
   readonly reference: WindowsPassageReference;
 }
@@ -106,6 +105,11 @@ const receiptReasons = new Map<string, string>([
 const maxRevokedGrants = 256;
 /** Bounded per-(owner, session, tabId, grant) shared-tab scroll capability and snapshot cache. */
 const maxScrollStates = 64;
+/**
+ * Confirmed stops that named a passage. Only a memory ceiling, far above what one person stops in a session: the oldest
+ * is forgotten first, and a forgotten stop reads as unavailable with a new share offered, never as another passage.
+ */
+const maxStoppedPassages = 64;
 /** Bounded set of continuous-scroll operation IDs already ended by client notification (handles start-receipt race). */
 const maxEndedScrollOps = 64;
 /** Upper bound on assumed active continuous scroll matching the desktop's bounded 24-hour continuous watcher for lost notifications. */
@@ -156,11 +160,17 @@ export class WindowsBrowserChannel {
   private readonly revoked = new Set<string>();
   private readonly scrollStates = new Map<string, StoredScrollState>();
   /**
-   * The latest confirmed stop per (owner, session, tab), as ids and a digest only (never page text). Kept only while nothing has
-   * moved or changed that page since. A valid reference is never evicted to make room: a newer stop, a page act, a reopened or
-   * changed page, a revoked share and a closed session each remove it, and a tab holds one record.
+   * The latest confirmed stop per (owner, session, tab), as ids and the page evidence only (never page text), kept only while
+   * nothing has moved or changed that page since: a newer stop, a page act, a reopened or changed page, a revoked share and a
+   * closed session each remove it, and a tab holds one record. It answers "is Dan still where he stopped", never a handoff.
    */
-  private readonly stoppedPassages = new Map<string, StoppedPassageRecord>();
+  private readonly confirmedStops = new Map<string, ConfirmedStop>();
+  /**
+   * By stop id, oldest first. A record outlives the share, the page and the session it was made in on purpose: it holds no
+   * address and no text, only what the receipt named, and the fallbacks after a revocation or a reload need exactly that.
+   * Whether the old share or session may still be read is decided per request, never by keeping or dropping the record.
+   */
+  private readonly stoppedPassages = new Map<string, StoppedPassage & { readonly owner: string }>();
   private readonly endedScrollOps = new Set<string>();
   private readonly now: () => number;
   private readonly continuousScrollMaxMs: number;
@@ -226,49 +236,35 @@ export class WindowsBrowserChannel {
     return this.endedScrollOps.has(this.endedScrollOpKey(owner, session, tabId, grant, opId));
   }
 
-  private stoppedPassageKey(owner: string, session: string, tabId: string): string {
+  private confirmedStopKey(owner: string, session: string, tabId: string): string {
     return `${owner.toLowerCase()}\u0000${session}\u0000${tabId}`;
   }
 
-  private forgetStoppedPassage(owner: string, session: string, tabId: string): void {
-    this.stoppedPassages.delete(this.stoppedPassageKey(owner, session, tabId));
+  private forgetConfirmedStop(owner: string, session: string, tabId: string): void {
+    this.confirmedStops.delete(this.confirmedStopKey(owner, session, tabId));
   }
 
-  private rememberStoppedPassage(record: StoppedPassageRecord): void {
-    const key = this.stoppedPassageKey(record.owner, record.session, record.tabId);
-    this.stoppedPassages.delete(key);
-    this.stoppedPassages.set(key, record);
+  private rememberConfirmedStop(record: ConfirmedStop): void {
+    const key = this.confirmedStopKey(record.owner, record.session, record.tabId);
+    this.confirmedStops.delete(key);
+    this.confirmedStops.set(key, record);
   }
 
   /**
    * The ids and page evidence of the stop that ended `motionId` on this tab under this share, when the broker still holds them.
    * Never the share itself, and `undefined` for another motion, another share or a stop that was since superseded.
    */
-  stoppedPassage(
+  confirmedStop(
     owner: string, session: string, tabId: string, grant: string | undefined, motionId: string,
   ): { readonly stopId: string; readonly evidence?: StopEvidence } | undefined {
     if (!grant || this.revoked.has(grant)) return undefined;
-    const record = this.stoppedPassages.get(this.stoppedPassageKey(owner, session, tabId));
+    const record = this.confirmedStops.get(this.confirmedStopKey(owner, session, tabId));
     if (!record || record.grant !== grant || record.motionId !== motionId) return undefined;
     return { stopId: record.stopId, ...(record.evidence ? { evidence: record.evidence } : {}) };
   }
 
-  /**
-   * The owner's latest confirmed stop, with the share it was accepted under, when the app named a readable passage for it and the
-   * share still stands. A newer stop that named no passage hides an older one, so a handoff never carries a passage Dan has
-   * since scrolled away from. Records end with their share and with the Windows session that confirmed them.
-   */
-  latestStoppedPassage(owner: string): HeldStoppedPassage | undefined {
-    let latest: StoppedPassageRecord | undefined;
-    for (const record of this.stoppedPassages.values()) {
-      if (record.owner.toLowerCase() === owner.toLowerCase()) latest = record;
-    }
-    if (!latest?.reference || this.revoked.has(latest.grant) || this.connections.get(latest.session)?.owner !== owner) return undefined;
-    return { grant: latest.grant, reference: latest.reference };
-  }
-
   private clearScrollState(owner: string, session: string, tabId: string, grant?: string): void {
-    this.forgetStoppedPassage(owner, session, tabId);
+    this.forgetConfirmedStop(owner, session, tabId);
     if (grant) {
       this.scrollStates.delete(this.scrollStateKey(owner, session, tabId, grant));
       return;
@@ -356,6 +352,45 @@ export class WindowsBrowserChannel {
     }
   }
 
+  /**
+   * Keeps what a confirmed stop's receipt said about the passage it stopped on, so the owner can later ask for that exact
+   * stop. It is read, never trusted: the passage must name this session, tab and the motion this server started, and
+   * anything else (no passage, an old app, another tab or motion, a malformed one) records nothing and leaves the stop
+   * confirmed. Runs once per stop, when the receipt settles it, so a replayed or late receipt can neither add nor rewrite one.
+   * The server holds no document source yet, so a source the app claims is dropped.
+   */
+  private recordStoppedPassage(owner: string, session: string, tabId: string, grant: string, stopId: string, claimed: unknown): void {
+    if (claimed === undefined) return;
+    const motionId = this.scrollStates.get(this.scrollStateKey(owner, session, tabId, grant))?.lastContinuousStartOpId;
+    if (!motionId) return;
+    const reference = readWindowsStoppedPassage(claimed, { sessionId: session, stopId, tabId, motionId });
+    if (!reference) return;
+    this.stoppedPassages.set(stopId, { owner, stopId, grant, reference });
+    while (this.stoppedPassages.size > maxStoppedPassages) this.stoppedPassages.delete(this.stoppedPassages.keys().next().value!);
+  }
+
+  /** The stop the owner named, or nothing: another owner's, an unconfirmed one and a forgotten one are all unknown. */
+  stoppedPassage(owner: string, stopId: string): StoppedPassage | undefined {
+    const record = this.stoppedPassages.get(stopId);
+    if (!record || record.owner.toLowerCase() !== owner.toLowerCase()) return undefined;
+    const { grant, reference } = record;
+    return { stopId, grant, reference };
+  }
+
+  /**
+   * The newest confirmed stop that named a passage on this tab under this share. The stop's own caller never sees the stop
+   * id the app answered, so this is how it learns which stop to name later; a stop the owner chose earlier stays reachable by its id.
+   */
+  latestStoppedPassage(owner: string, session: string, tabId: string, grant: string): StoppedPassage | undefined {
+    let latest: StoppedPassage | undefined;
+    for (const record of this.stoppedPassages.values()) {
+      if (record.owner.toLowerCase() === owner.toLowerCase() && record.grant === grant && record.reference.sessionId === session && record.reference.tabId === tabId) {
+        latest = record;
+      }
+    }
+    return latest && { stopId: latest.stopId, grant: latest.grant, reference: latest.reference };
+  }
+
   private recordContinuousStartReceipt(
     owner: string,
     session: string,
@@ -368,7 +403,7 @@ export class WindowsBrowserChannel {
     const connection = this.connections.get(session);
     if (connection?.owner !== owner) return;
     // A new motion leaves the page the last stop came to rest on.
-    this.forgetStoppedPassage(owner, session, tabId);
+    this.forgetConfirmedStop(owner, session, tabId);
     const key = this.scrollStateKey(owner, session, tabId, grant);
     const existing = this.scrollStates.get(key);
     if (!existing) return;
@@ -395,7 +430,7 @@ export class WindowsBrowserChannel {
     if (!grant || this.revoked.has(grant)) return;
     const connection = this.connections.get(session);
     if (connection?.owner !== owner) return;
-    if (update.mode !== 'stop') this.forgetStoppedPassage(owner, session, tabId);
+    if (update.mode !== 'stop') this.forgetConfirmedStop(owner, session, tabId);
     const key = this.scrollStateKey(owner, session, tabId, grant);
     const existing = this.scrollStates.get(key);
     if (!existing) return;
@@ -449,7 +484,7 @@ export class WindowsBrowserChannel {
 
   recordNonScrollAct(owner: string, session: string, tabId: string, grant: string | undefined): void {
     if (!grant || this.revoked.has(grant)) return;
-    this.forgetStoppedPassage(owner, session, tabId);
+    this.forgetConfirmedStop(owner, session, tabId);
     const key = this.scrollStateKey(owner, session, tabId, grant);
     const existing = this.scrollStates.get(key);
     if (!existing) return;
@@ -520,8 +555,8 @@ export class WindowsBrowserChannel {
     for (const [key, entry] of this.scrollStates) {
       if (entry.grant === grant) this.scrollStates.delete(key);
     }
-    for (const [key, record] of this.stoppedPassages) {
-      if (record.grant === grant) this.stoppedPassages.delete(key);
+    for (const [key, record] of this.confirmedStops) {
+      if (record.grant === grant) this.confirmedStops.delete(key);
     }
     for (const key of this.endedScrollOps) {
       if (key.includes(`\u0000${grant}\u0000`)) this.endedScrollOps.delete(key);
@@ -552,8 +587,8 @@ export class WindowsBrowserChannel {
       for (const [key, entry] of this.scrollStates) {
         if (entry.session === session) this.scrollStates.delete(key);
       }
-      for (const [key, record] of this.stoppedPassages) {
-        if (record.session === session) this.stoppedPassages.delete(key);
+      for (const [key, record] of this.confirmedStops) {
+        if (record.session === session) this.confirmedStops.delete(key);
       }
       for (const key of this.endedScrollOps) {
         if (key.includes(`\u0000${session}\u0000`)) this.endedScrollOps.delete(key);
@@ -638,16 +673,17 @@ export class WindowsBrowserChannel {
           valueRecord.scrollState === 'stopped'
         ) {
           const running = this.scrollState(owner, session, request.tabId, grant);
+          // The stop clears the motion it ends, so the passage is read against it first.
+          this.recordStoppedPassage(owner, session, request.tabId, grant, id, valueRecord.stoppedPassage);
           this.recordScrollAct(owner, session, request.tabId, grant, { mode: 'stop', scrollState: 'stopped' });
           if (running?.motion) {
             // The stop is accepted whatever the app reported: its evidence is checked against the ids the broker named, and a
             // stop whose evidence is missing or wrong is still recorded, claiming no passage.
             const { motionId } = running.motion;
             const evidence = readStoppedPassage(valueRecord.stoppedPassage, { tabId: request.tabId, motionId, stopId: id });
-            const reference = readWindowsStoppedPassage(valueRecord.stoppedPassage, { sessionId: session, stopId: id, tabId: request.tabId, motionId });
-            this.rememberStoppedPassage({
+            this.rememberConfirmedStop({
               owner, session, tabId: request.tabId, grant, motionId, stopId: id,
-              ...(evidence ? { evidence } : {}), ...(reference ? { reference } : {}),
+              ...(evidence ? { evidence } : {}),
             });
             try {
               this.onScrollStopped?.({ owner, motion: running.motion, stopId: id, ...(evidence ? { evidence } : {}) });

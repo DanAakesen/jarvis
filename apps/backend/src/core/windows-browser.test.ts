@@ -3728,64 +3728,51 @@ describe('the real Windows Chat turn for a web destination', () => {
       expect(seen).toEqual([]);
     });
 
-    describe('holding the latest readable stop', () => {
-      it('keeps the contract reference and the share of a stop that named a passage, and nothing of the page', async () => {
+    describe('holding a stop the owner can name later', () => {
+      it('keeps the contract reference and the share of a stop that named a passage, by its stop id, and nothing of the page', async () => {
         const { channel, stopAtPassage } = brokerWithScroll();
-        expect(channel.latestStoppedPassage(owner)).toBeUndefined();
-        const { reference } = await stopAtPassage();
-        expect(channel.latestStoppedPassage(owner)).toEqual({ grant, reference });
-        expect(JSON.stringify(channel.latestStoppedPassage(owner))).not.toContain(url);
-        expect(channel.latestStoppedPassage('owner-2')).toBeUndefined();
+        const { reference, stopId } = await stopAtPassage();
+        expect(channel.stoppedPassage(owner, stopId)).toEqual({ stopId, grant, reference });
+        expect(channel.latestStoppedPassage(owner, workspaceSession, tabId, grant)?.stopId).toBe(stopId);
+        expect(JSON.stringify(channel.stoppedPassage(owner, stopId))).not.toContain(url);
+        expect(channel.stoppedPassage('owner-2', stopId)).toBeUndefined();
       });
 
       it('names no passage for evidence the broker cannot tie to its own tab and motion, or that the app left incomplete', async () => {
         const { channel, start, stop } = brokerWithScroll();
         await start();
         await stop({ stoppedPassage: { tabId: `web-${randomUUID()}`, motionId: randomUUID(), load, anchor: { id: 'p7' }, digest } });
-        expect(channel.latestStoppedPassage(owner)).toBeUndefined();
         await start();
         await stop({ stoppedPassage: { tabId, motionId: randomUUID(), load, anchor: { id: 'p7' }, digest } });
-        expect(channel.latestStoppedPassage(owner)).toBeUndefined();
         const motionId = await start();
-        await stop({ stoppedPassage: { tabId, motionId, load } });
-        expect(channel.latestStoppedPassage(owner)).toBeUndefined();
+        const stopId = await stop({ stoppedPassage: { tabId, motionId, load } });
+        expect(channel.stoppedPassage(owner, stopId)).toBeUndefined();
+        expect(channel.latestStoppedPassage(owner, workspaceSession, tabId, grant)).toBeUndefined();
       });
 
-      it('lets a newer stop, a page acted on, reopened or reported changed, ended sharing or a closed session end the hold', async () => {
-        const newer = brokerWithScroll();
-        await newer.stopAtPassage();
-        await newer.start();
-        await newer.stop();
-        expect(newer.channel.latestStoppedPassage(owner)).toBeUndefined();
-
-        const moved = brokerWithScroll();
-        await moved.stopAtPassage();
-        await moved.start();
-        expect(moved.channel.latestStoppedPassage(owner)).toBeUndefined();
-
-        const acted = brokerWithScroll();
-        await acted.stopAtPassage();
-        acted.channel.recordNonScrollAct(owner, workspaceSession, tabId, grant);
-        expect(acted.channel.latestStoppedPassage(owner)).toBeUndefined();
-
-        const reported = brokerWithScroll();
-        await reported.stopAtPassage();
-        const pending = reported.channel.request(owner, workspaceSession, {
-          kind: 'inspect', tabId,
-        } as WindowsBrowserRequest, new AbortController().signal, grant);
-        reported.channel.receipt(owner, workspaceSession, reported.frames.at(-1)!.id, tabId, false, { reason: 'page_changed' });
-        await pending.catch(() => undefined);
-        expect(reported.channel.latestStoppedPassage(owner)).toBeUndefined();
-
-        const revoked = brokerWithScroll();
-        await revoked.stopAtPassage();
-        revoked.channel.revokeGrant(grant);
-        expect(revoked.channel.latestStoppedPassage(owner)).toBeUndefined();
-
-        const closed = brokerWithScroll();
-        await closed.stopAtPassage();
-        closed.disconnect();
-        expect(closed.channel.latestStoppedPassage(owner)).toBeUndefined();
+      it('ends the evidence of where the page stands with a newer motion, an act, a changed page, ended sharing or a closed session, never the record of the stop', async () => {
+        const standing = (held: ReturnType<typeof brokerWithScroll>, motionId: string) =>
+          held.channel.confirmedStop(owner, workspaceSession, tabId, grant, motionId) !== undefined;
+        const cases: Array<[string, (held: ReturnType<typeof brokerWithScroll>) => Promise<void> | void]> = [
+          ['a newer stop', async (held) => { await held.start(); await held.stop(); }],
+          ['a new motion', async (held) => { await held.start(); }],
+          ['an act on the page', (held) => held.channel.recordNonScrollAct(owner, workspaceSession, tabId, grant)],
+          ['ended sharing', (held) => held.channel.revokeGrant(grant)],
+          ['a closed session', (held) => held.disconnect()],
+          ['a page reported changed', async (held) => {
+            const pending = held.channel.request(owner, workspaceSession, { kind: 'inspect', tabId } as WindowsBrowserRequest, new AbortController().signal, grant);
+            held.channel.receipt(owner, workspaceSession, held.frames.at(-1)!.id, tabId, false, { reason: 'page_changed' });
+            await pending.catch(() => undefined);
+          }],
+        ];
+        for (const [name, change] of cases) {
+          const held = brokerWithScroll();
+          const { motionId, stopId, reference } = await held.stopAtPassage();
+          expect(standing(held, motionId), name).toBe(true);
+          await change(held);
+          expect(standing(held, motionId), name).toBe(false);
+          expect(held.channel.stoppedPassage(owner, stopId), name).toEqual({ stopId, grant, reference });
+        }
       });
     });
 
@@ -3879,7 +3866,7 @@ describe('the real Windows Chat turn for a web destination', () => {
         }));
         stops.push({ tab, shareGrant, motionId });
       }
-      const stands = () => stops.map((stop) => channel.stoppedPassage(owner, workspaceSession, stop.tab, stop.shareGrant, stop.motionId) !== undefined);
+      const stands = () => stops.map((stop) => channel.confirmedStop(owner, workspaceSession, stop.tab, stop.shareGrant, stop.motionId) !== undefined);
       expect(stands().every(Boolean)).toBe(true);
 
       channel.revokeGrant(stops[1]!.shareGrant);

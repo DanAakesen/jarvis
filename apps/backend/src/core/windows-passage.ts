@@ -111,3 +111,26 @@ export async function handOffWindowsPassage(handoff: PassageHandoff): Promise<Pa
   }
   return { status: 'unavailable', offerReshare: true };
 }
+
+/** What a transfer by stop id needs from the Windows channel: the stop the owner named, as the receipt consumer recorded it. */
+export interface StoppedPassageChannel extends PassageChannel {
+  stoppedPassage(owner: string, stopId: string): { grant: string; reference: WindowsPassageReference } | undefined;
+}
+
+export type StoppedPassageHandoff = Omit<PassageHandoff, 'grant' | 'reference' | 'channel'> & {
+  /** The stop the owner chose, as `latestStoppedPassage` named it when the stop was made. */
+  stopId: string;
+  channel: StoppedPassageChannel;
+};
+
+/**
+ * `handOffWindowsPassage` for the stop the owner named: the grant and the reference are the ones the stop's own receipt
+ * recorded, never ones the caller supplies, so a transfer cannot be pointed at another share, tab, session or passage. A stop
+ * the server holds no record of (never confirmed, another owner's, a stop that named no passage, or forgotten) has no digest to
+ * check text against, so it keeps the draft and offers a new share without asking anyone.
+ */
+export async function handOffStoppedWindowsPassage({ stopId, channel, ...handoff }: StoppedPassageHandoff): Promise<PassageHandoffResult> {
+  const stop = channel.stoppedPassage(handoff.owner, stopId);
+  if (!stop) return { status: 'unavailable', offerReshare: true };
+  return handOffWindowsPassage({ ...handoff, channel, grant: stop.grant, reference: stop.reference });
+}

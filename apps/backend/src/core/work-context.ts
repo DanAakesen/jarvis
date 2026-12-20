@@ -203,6 +203,20 @@ export class WorkContext {
     return late ? 'late' : 'current';
   }
 
+  /**
+   * The stop the broker confirmed last, in the order it settled them. It is returned even when it names no stop id or motion, so
+   * a caller that needs a passage can tell "the stop Dan means named none" from "no stop", and never reaches back to an older
+   * one. Evidence of a stop expires with the rest of the context; a stop that is gone is not replaced by another.
+   */
+  latestScrollStop(owner: string): ScrollStopEntry | undefined {
+    const entries = this.fresh(owner);
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      const entry = entries[index]!;
+      if (entry.kind === 'scroll_stop') return entry;
+    }
+    return undefined;
+  }
+
   /** What the owner's recent work established, newest revision first, late replies last. */
   entries(owner: string): readonly WorkContextEntry[] {
     return [...this.fresh(owner)].sort((left, right) => {

@@ -363,7 +363,7 @@ export class WorkspaceCommandBroker {
     if (!origin?.grant || !origin.tabId || origin.tabId !== tabId) return undefined;
     const connection = this.originatingConnection(origin);
     if (!connection) return undefined;
-    return this.windowsBrowser.stoppedPassage(origin.ownerId, connection.sessionId, tabId, origin.grant, motionId);
+    return this.windowsBrowser.confirmedStop(origin.ownerId, connection.sessionId, tabId, origin.grant, motionId);
   }
 
   recordWindowsBrowserSnapshot(

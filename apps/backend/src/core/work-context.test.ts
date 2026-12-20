@@ -85,6 +85,23 @@ describe('work context', () => {
     expect(context.entries(owner)).toHaveLength(5);
   });
 
+  it('names the stop settled last and never reaches back to an older one, for that owner only', () => {
+    let now = 0;
+    const context = new WorkContext({ now: () => now, ttlMs: 1000 });
+    expect(context.latestScrollStop(owner)).toBeUndefined();
+    context.recordScrollStop(owner, { motion, stopId: 's1' });
+    context.recordReply(owner, { ...base, sessionId: 'a', revision: '12', text: 'The organizer is Maja.' });
+    context.recordScrollStop(owner, { motion: { ...motion, motionId: 'm2' }, stopId: 's2' });
+    expect(context.latestScrollStop(owner)?.stopId).toBe('s2');
+    // A stop that names nothing is still the latest stop: the one before it is not substituted.
+    context.recordScrollStop(owner, { ...base, sessionId: 'a', revision: '13' });
+    expect(context.latestScrollStop(owner)).toMatchObject({ kind: 'scroll_stop', revision: '13' });
+    expect(context.latestScrollStop(owner)).not.toHaveProperty('stopId');
+    expect(context.latestScrollStop('someone-else')).toBeUndefined();
+    now = 2000;
+    expect(context.latestScrollStop(owner)).toBeUndefined();
+  });
+
   it('tells every session about a stop no turn claimed, then stops telling the session whose turn claims it, keeping what was already told', () => {
     const context = new WorkContext();
     const evidence = { tabId: 'web-1', load: '1', passage: { anchorId: 'p120', digest } };

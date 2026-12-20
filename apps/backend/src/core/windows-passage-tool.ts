@@ -1,23 +1,30 @@
 import { appendToChatDraft } from './conversation-drafts.js';
 import { readAttachedOwnerMessage } from './owner-message.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
-import { handOffWindowsPassage } from './windows-passage.js';
+import { handOffStoppedWindowsPassage } from './windows-passage.js';
 
-const noPassage = 'There is no Windows stop to continue from: it was never confirmed with a readable passage, the tab is no longer shared, or Windows has closed. Nothing changed.';
+const noStop = 'There is no recent Windows stop to continue from. Nothing changed.';
+const namedNoPassage = 'The Windows stop Dan means did not name a readable passage, so there is nothing to add, and no earlier stop stands in for it. Nothing changed. He can stop again where he wants to continue.';
+const stopMoved = 'Windows has a newer stop on that tab than the one this conversation recorded, so it is not clear which passage Dan means. Nothing changed. He can stop again where he wants to continue.';
 
 /**
- * The one entry from Chat or Voice to `handOffWindowsPassage`. It runs only when Dan's own message in this turn asks to continue
- * from where he stopped on Windows, so a stop alone never moves anything, and it only adds the passage to the end of his shared
- * Chat draft: never sends it, and the recipient and edits already in the draft stay as they are. The draft's revision is read
- * when the call starts and the text is accepted only into exactly that version, so a draft edited or sent on either device in
- * the meantime is left untouched and nothing lands in the empty draft that follows a send. The answer never carries the page text.
+ * The one entry from Chat or Voice to the stopped-passage handoff. It runs only when Dan's own message in this turn asks to
+ * continue from where he stopped on Windows, so a stop alone never moves anything, and it only adds the passage to the end of his
+ * shared Chat draft: never sends it, and the recipient and edits already in the draft stay as they are.
+ *
+ * The stop is the one the broker confirmed last (recorded from its own receipt, never from the model or the client), named by its
+ * stop id. A stop that named no passage is not replaced by an older or a concurrent one, and the broker's newest passage on that
+ * tab must be that same stop, so a stop the context missed cannot make an older passage stand in. The grant and the reference come
+ * from that stop's own receipt. The draft's revision is read when the call starts and the text is accepted only into exactly that
+ * version, so a draft edited or sent on either device in the meantime is left untouched and nothing lands in the empty draft that
+ * follows a send. The answer never carries the page text.
  */
 export const addWindowsPassageToDraftTool: JarvisTool = {
   name: 'add_windows_passage_to_draft',
   description:
     'Add the passage Dan stopped scrolling at on his Windows app to the end of his shared Chat draft (the unsent draft on his iPhone and Windows) so he can continue from it there. ' +
     'Call only when Dan himself asks in this message to bring, continue from or take the passage he stopped at into his draft or iPhone; never because a scroll stopped or on a guess. ' +
-    'It never sends anything and keeps the recipient and edits already in the draft. If it says the passage is unavailable, tell Dan and offer to share the tab again; if it says the draft changed, nothing was added and he can ask again. ' +
+    'It never sends anything and keeps the recipient and edits already in the draft. If it says the passage is unavailable, tell Dan and offer to share the tab again; if it says the stop named no passage or moved, or the draft changed, nothing was added and he can stop or ask again. ' +
     'Never paste or quote the page text yourself. Tag passagen fra Windows over i mit udkast.',
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   execution: { defaultEffect: 'action' },
@@ -35,17 +42,23 @@ export const addWindowsPassageToDraftTool: JarvisTool = {
     const store = server.conversationStore ?? undefined;
     if (!store?.readDraft || !store.writeDraft) throw new ToolRefusal('Chat draft storage is unavailable. Nothing changed.');
     const channel = server.workspaceCommands?.windowsBrowser;
-    const held = channel?.latestStoppedPassage(owner);
-    if (!channel || !held) throw new ToolRefusal(noPassage);
+    const stop = server.workContext?.latestScrollStop(owner);
+    if (!channel || !stop) throw new ToolRefusal(noStop);
+
+    const { stopId, motion } = stop;
+    const held = stopId ? channel.stoppedPassage(owner, stopId) : undefined;
+    if (!stopId || !motion || !held) return { delivered: false, noPassage: true, message: namedNoPassage };
+    if (channel.latestStoppedPassage(owner, motion.workspaceSessionId, motion.tabId, held.grant)?.stopId !== stopId) {
+      return { delivered: false, stopMoved: true, message: stopMoved };
+    }
 
     const expectedRevision = (await store.readDraft(owner)).revision;
     signal.throwIfAborted();
     let added = false;
     let characters = 0;
-    const result = await handOffWindowsPassage({
+    const result = await handOffStoppedWindowsPassage({
       owner,
-      grant: held.grant,
-      reference: held.reference,
+      stopId,
       signal,
       channel,
       deliver: (text, permitted) => {
@@ -79,10 +92,18 @@ export const addWindowsPassageToDraftTool: JarvisTool = {
         message: 'The passage is no longer readable. Dan’s draft is unchanged. Offer to share the Windows tab again.',
       };
     }
+    if (result.status === 'not_delivered') {
+      return {
+        delivered: false,
+        draftChanged: true,
+        message: 'Dan’s draft changed or could not take the passage, so nothing was added. His draft is unchanged and he can ask again.',
+      };
+    }
+    // Any other answer (a read still under way, say) changed nothing, and is never reported as a success.
     return {
       delivered: false,
-      draftChanged: true,
-      message: 'Dan’s draft changed or could not take the passage, so nothing was added. His draft is unchanged and he can ask again.',
+      tryAgain: true,
+      message: 'The passage could not be read just now, so nothing was added. Dan’s draft is unchanged and he can ask again shortly.',
     };
   },
 };
