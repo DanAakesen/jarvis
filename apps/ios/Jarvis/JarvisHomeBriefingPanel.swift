@@ -18,7 +18,7 @@ struct JarvisHomeBriefingPanel: View {
     }
 
     var body: some View {
-        JarvisPanel(title: copy(.panelBriefing), accessory: { issue }) {
+        JarvisPanel(title: copy(.panelBriefing), accessory: { headerActions }) {
             if let notice = store.notice {
                 JarvisStatusBanner(
                     systemImage: "info.circle", title: noticeText(notice), isBad: notice == .saveFailed || notice == .busy,
@@ -71,14 +71,24 @@ struct JarvisHomeBriefingPanel: View {
         }
     }
 
-    /// Messages that are older than the last attempt say so, so they never read as fresh.
+    /// Messages that are older than the last attempt say so, so they never read as fresh. The line sits above the
+    /// message at full width, where it wraps instead of competing with the header buttons.
     @ViewBuilder private var issue: some View {
         if store.isShowingOldItems {
             JarvisFreshness(
                 state: .stale,
                 text: copy(store.failure == .offline ? .briefingStaleOffline : .briefingStaleError)
             )
+            .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityIdentifier("today.briefing.issue")
+        }
+    }
+
+    /// Helpful, Not helpful and Dismiss sit in the card header, so a single message has no footer. At accessibility
+    /// text sizes the title would not fit beside them, so they stack under the message instead.
+    @ViewBuilder private var headerActions: some View {
+        if !typeSize.isAccessibilitySize, case .ready = store.phase, let item = store.selected {
+            answering(item)
         }
     }
 
@@ -86,25 +96,27 @@ struct JarvisHomeBriefingPanel: View {
 
     private func message(_ item: JarvisHomeBriefingItem) -> some View {
         let runs = JarvisHomeBriefingSelection.accents(for: item)
-        let busy = store.pending.contains(item.id)
         return VStack(alignment: .leading, spacing: theme.spacing.small) {
-            VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-                Text(attributed(runs.headline))
-                    .jarvisType(.heading)
-                    .foregroundStyle(design.palette.ink)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityAddTraits(.isHeader)
-                Text(attributed(runs.body))
-                    .jarvisType(.body)
-                    .foregroundStyle(design.palette.inkMuted)
-                    .fixedSize(horizontal: false, vertical: true)
+            issue
+            VStack(alignment: .leading, spacing: theme.spacing.small) {
+                VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+                    Text(attributed(runs.headline))
+                        .jarvisType(.heading)
+                        .foregroundStyle(design.palette.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(attributed(runs.body))
+                        .jarvisType(.body)
+                        .foregroundStyle(design.palette.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("today.briefing.item")
+                footer(item)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("today.briefing.item")
-            controls(item, busy: busy)
+            .jarvisStale(store.isShowingOldItems)
         }
-        .jarvisStale(store.isShowingOldItems)
     }
 
     private func attributed(_ runs: [JarvisHomeBriefingSelection.Run]) -> AttributedString {
@@ -120,29 +132,43 @@ struct JarvisHomeBriefingPanel: View {
         return result
     }
 
+    /// Paging is shown only for more than one message, in its own compact row under the text. At accessibility text
+    /// sizes the answer buttons join it there.
     @ViewBuilder
-    private func controls(_ item: JarvisHomeBriefingItem, busy: Bool) -> some View {
-        let canAnswer = store.isCurrent(item)
-        let stepping = HStack(spacing: theme.spacing.xSmall) {
-            if store.items.count > 1 {
-                JarvisIconButton(
-                    title: copy(.briefingPrevious), systemImage: "chevron.left", identifier: "today.briefing.previous",
-                    showsBackground: false
-                ) { store.step(-1) }
-                Text(JarvisTodayLocalization.string(
-                    .briefingPosition, String(store.selectedIndex + 1), String(store.items.count), language: language
-                ))
-                .jarvisType(.bodySmall)
-                .foregroundStyle(design.palette.inkMuted)
-                .monospacedDigit()
-                .accessibilityIdentifier("today.briefing.position")
-                JarvisIconButton(
-                    title: copy(.briefingNext), systemImage: "chevron.right", identifier: "today.briefing.next",
-                    showsBackground: false
-                ) { store.step(1) }
+    private func footer(_ item: JarvisHomeBriefingItem) -> some View {
+        let stacked = typeSize.isAccessibilitySize
+        if store.items.count > 1 || stacked {
+            VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+                if store.items.count > 1 { stepping }
+                if stacked { answering(item) }
             }
         }
-        let answering = HStack(spacing: theme.spacing.xSmall) {
+    }
+
+    private var stepping: some View {
+        HStack(spacing: theme.spacing.xSmall) {
+            JarvisIconButton(
+                title: copy(.briefingPrevious), systemImage: "chevron.left", identifier: "today.briefing.previous",
+                showsBackground: false
+            ) { store.step(-1) }
+            Text(JarvisTodayLocalization.string(
+                .briefingPosition, String(store.selectedIndex + 1), String(store.items.count), language: language
+            ))
+            .jarvisType(.bodySmall)
+            .foregroundStyle(design.palette.inkMuted)
+            .monospacedDigit()
+            .accessibilityIdentifier("today.briefing.position")
+            JarvisIconButton(
+                title: copy(.briefingNext), systemImage: "chevron.right", identifier: "today.briefing.next",
+                showsBackground: false
+            ) { store.step(1) }
+        }
+    }
+
+    private func answering(_ item: JarvisHomeBriefingItem) -> some View {
+        let canAnswer = store.isCurrent(item)
+        let busy = store.pending.contains(item.id)
+        return HStack(spacing: theme.spacing.xSmall) {
             JarvisIconButton(
                 title: copy(.briefingHelpful), systemImage: item.feedback == .up ? "hand.thumbsup.fill" : "hand.thumbsup",
                 identifier: "today.briefing.up", isDisabled: !canAnswer || busy, isSelected: item.feedback == .up,
@@ -158,18 +184,6 @@ struct JarvisHomeBriefingPanel: View {
                 title: copy(.briefingDismiss), systemImage: "xmark", identifier: "today.briefing.dismiss",
                 isDisabled: !canAnswer || busy, showsBackground: false
             ) { Task { await store.act(.dismiss, on: item.id) } }
-        }
-        if typeSize.isAccessibilitySize {
-            VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-                stepping
-                answering
-            }
-        } else {
-            HStack(spacing: theme.spacing.small) {
-                stepping
-                Spacer(minLength: 0)
-                answering
-            }
         }
     }
 
