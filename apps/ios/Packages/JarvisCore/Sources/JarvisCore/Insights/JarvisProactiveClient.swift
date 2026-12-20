@@ -1004,6 +1004,51 @@ public enum JarvisProactiveStatusLine: Equatable, Sendable {
     case none
 }
 
+/// A finding thumb the backend saved on the finding but could not mirror onto the message it was sent as, with what the
+/// finding and that message held when the thumb was given. A retry is judged against this, never replayed blind.
+public struct JarvisUnconfirmedFindingThumb: Equatable, Sendable {
+    /// A linked message as the phone showed it when the thumb was given.
+    public struct LinkedState: Equatable, Sendable {
+        public let rating: String?
+        public let note: String
+        public let ratedAt: String?
+
+        init(_ record: JarvisOutreachRecord) {
+            rating = record.rating
+            note = record.ratingNote?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            ratedAt = record.ratedAt
+        }
+
+        /// Whether `record` is this state still. A rated time the phone never knew (a partial save it laid over) cannot
+        /// prove a change, so only a known one is compared.
+        func isStill(_ record: JarvisOutreachRecord) -> Bool {
+            let now = LinkedState(record)
+            return now.rating == rating && now.note == note && (ratedAt == nil || now.ratedAt == ratedAt)
+        }
+    }
+
+    public let up: Bool
+    /// The finding's thumb before this one (`useful`, `wrong` or nil).
+    public let findingBefore: String?
+    public let linkedBefore: [String: LinkedState]
+
+    public init(up: Bool, findingBefore: String?, linked: [JarvisOutreachRecord]) {
+        self.up = up
+        self.findingBefore = findingBefore
+        linkedBefore = Dictionary(linked.map { ($0.id, LinkedState($0)) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    var feedback: String { up ? "useful" : "wrong" }
+    var rating: String { up ? "up" : "down" }
+    var ratingBefore: String? {
+        switch findingBefore {
+        case "useful": "up"
+        case "wrong": "down"
+        default: nil
+        }
+    }
+}
+
 public enum JarvisProactiveLogic {
     /// Status and open items refresh this often while the page is visible.
     public static let refreshInterval = Duration.seconds(10)
@@ -1033,14 +1078,42 @@ public enum JarvisProactiveLogic {
             && status.budget.state != .exhausted && status.lastRun?.status != .running
     }
 
-    /// A thumb whose linked rating was not confirmed (503 `linked_feedback_unavailable`) is sent again only while the
-    /// freshly read finding still carries that same thumb. If another device changed or removed it, nothing is replayed.
-    public static func shouldRepeatLinkedThumb(_ action: JarvisProactiveItemAction, current: JarvisProactiveItem?) -> Bool {
-        switch action {
-        case .useful: current?.feedback == "useful"
-        case .wrong: current?.feedback == "wrong"
-        default: false
+    /// What a finding thumb whose linked message was not confirmed (503 `linked_feedback_unavailable`) may do on an
+    /// explicit retry, judged from a fresh read of the finding and of the message(s) it was sent as. Only `.replay` sends
+    /// anything; every other answer leaves the newer state alone.
+    public enum LinkedThumbDecision: Equatable, Sendable {
+        /// Both records still hold what they held when the thumb was given: send the same request again.
+        case replay
+        /// Every linked message already carries the thumb: the mirror happened, so there is nothing to send.
+        case alreadySynced
+        /// The finding or a linked message was changed by another device since: the newer state wins.
+        case superseded
+        /// The finding, or the message it was sent as, is no longer there.
+        case missing
+    }
+
+    /// Decides a retry of a finding thumb whose linked message was not confirmed. The finding must still carry the thumb
+    /// that was given. Each linked message that does not carry it yet must still be exactly as it was when the thumb was
+    /// given (rating, note and rated time, which tells a vote flipped and flipped back); a message not seen then must
+    /// at least not hold a rating other than the finding's earlier one. A newer state anywhere means no replay, so a
+    /// remote vote or note on the message is never overwritten by a stale retry.
+    public static func linkedThumbDecision(
+        pending: JarvisUnconfirmedFindingThumb, finding: JarvisProactiveItem?, linked: [JarvisOutreachRecord]
+    ) -> LinkedThumbDecision {
+        guard let finding else { return .missing }
+        guard finding.feedback == pending.feedback else { return .superseded }
+        if linked.isEmpty { return pending.linkedBefore.isEmpty ? .replay : .missing }
+        if pending.linkedBefore.keys.contains(where: { id in !linked.contains { $0.id == id } }) { return .missing }
+        let behind = linked.filter { $0.rating != pending.rating }
+        if behind.isEmpty { return .alreadySynced }
+        for record in behind {
+            if let base = pending.linkedBefore[record.id] {
+                guard base.isStill(record) else { return .superseded }
+            } else if record.rating != nil, record.rating != pending.ratingBefore {
+                return .superseded
+            }
         }
+        return .replay
     }
 
     /// A tap on the thumb a finding already holds changes nothing, except right after a save of that same thumb failed

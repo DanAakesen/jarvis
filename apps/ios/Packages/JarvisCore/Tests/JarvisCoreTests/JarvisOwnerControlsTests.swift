@@ -575,14 +575,144 @@ final class JarvisOwnerControlsTests: XCTestCase {
         } catch let error as JarvisClientError {
             XCTAssertEqual(error, .serviceUnavailable)
         }
+    }
 
-        func item(_ feedback: String) throws -> JarvisProactiveItem {
-            let json = #"{"id":"i1","kind":"finding","title":"T","body":"B","category":"todo","urgency":"normal","evidence":[],"state":"new","feedback":"\#(feedback)","createdAt":"2026-11-16T09:15:00Z"}"#
-            return try JSONDecoder().decode(JarvisProactiveItem.self, from: Data(json.utf8))
+    // MARK: Finding thumb retry: never replayed over a newer change on another device
+
+    private static let findingID = "3f2a9c1e-5b7d-4e8a-9c4f-1a2b3c4d5e6f"
+
+    private var linkedRowsJSON: String {
+        """
+        [{"id":"m1","title":"Dell XPS price dropped","body":"Now 9,999 kr.","tier":"push","createdAt":"2026-12-12T08:00:00Z",
+          "itemId":"\(Self.findingID)","delivery":[]},
+         {"id":"m2","title":"Flight moved","tier":"push","createdAt":"2026-12-13T07:00:00Z","delivery":[]}]
+        """
+    }
+
+    /// A finding thumb whose mirror onto the message failed (503), held for its retry. Returns what the test needs.
+    @MainActor
+    private func pendingFindingThumb(
+        rowsJSON: String? = nil, retries: Int = 0
+    ) async throws -> (OutreachServerDouble, JarvisOwnerControlsModel, JarvisProactiveClient) {
+        let server = OutreachServerDouble(rowsJSON: rowsJSON ?? linkedRowsJSON)
+        await server.seedFinding(Self.findingID, feedback: nil)
+        let owner = try makeClient(server, retries: retries)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: owner))
+        let proactive = JarvisProactiveClient(client: owner)
+        await model.loadOutreach()
+        model.beginFindingThumb(itemID: Self.findingID, up: true, findingBefore: nil)
+        await server.setFindingMirrorFailure(true)
+        do {
+            _ = try await proactive.apply(.useful, to: Self.findingID)
+            XCTFail("a 503 is not a save")
+        } catch JarvisInsightsError.linkedFeedbackUnavailable {
+            model.holdUnconfirmedFindingThumb(itemID: Self.findingID)
         }
-        XCTAssertTrue(JarvisProactiveLogic.shouldRepeatLinkedThumb(.useful, current: try item("useful")))
-        XCTAssertFalse(JarvisProactiveLogic.shouldRepeatLinkedThumb(.useful, current: try item("wrong")), "changed on another device")
-        XCTAssertFalse(JarvisProactiveLogic.shouldRepeatLinkedThumb(.wrong, current: nil), "the finding is gone")
+        XCTAssertTrue(model.hasUnconfirmedFindingThumb(itemID: Self.findingID, up: true))
+        XCTAssertFalse(model.hasUnconfirmedFindingThumb(itemID: Self.findingID, up: false))
+        return (server, model, proactive)
+    }
+
+    @MainActor
+    func testAFindingThumbRetryAfterARemoteOppositeVoteWithAFailedMirrorSendsNothing() async throws {
+        let (server, model, proactive) = try await pendingFindingThumb()
+        // Windows then rates the message the opposite way with a note; its own mirror onto the finding failed.
+        await server.rateElsewhere("m1", rating: "down", note: "wrong on Windows")
+        await server.setFindingMirrorFailure(false)
+
+        let result = await model.retryFindingThumb(itemID: Self.findingID, using: proactive)
+        XCTAssertEqual(result, .superseded)
+        let finding = await server.postCount(containing: "/proactive/items/")
+        let message = await server.postCount(containing: "/proactive/outreach/")
+        XCTAssertEqual(finding, 1, "only the first thumb was ever sent")
+        XCTAssertEqual(message, 0)
+        let row = await server.outreachRow("m1")
+        XCTAssertEqual(row?["rating"] as? String, "down")
+        XCTAssertEqual(row?["ratingNote"] as? String, "wrong on Windows")
+        XCTAssertFalse(model.hasUnconfirmedFindingThumb(itemID: Self.findingID, up: true), "the retry is gone, not offered again")
+        XCTAssertEqual(model.outreach.value?.first { $0.id == "m1" }?.ratingNote, "wrong on Windows", "the list shows the newer vote")
+    }
+
+    @MainActor
+    func testALegitimateFindingThumbRetryReadsFirstThenReplaysOnceAndSyncsTheMessage() async throws {
+        let (server, model, proactive) = try await pendingFindingThumb()
+        let version = model.linkedItemRatingVersion
+        await server.setFindingMirrorFailure(false)
+
+        let result = await model.retryFindingThumb(itemID: Self.findingID, using: proactive)
+        guard case .saved(let item) = result else { return XCTFail("expected a saved retry, got \(result)") }
+        XCTAssertEqual(item.feedback, "useful")
+        let row = await server.outreachRow("m1")
+        XCTAssertEqual(row?["rating"] as? String, "up")
+        let finding = await server.postCount(containing: "/proactive/items/")
+        XCTAssertEqual(finding, 2, "one retry, no more")
+        XCTAssertFalse(model.hasUnconfirmedFindingThumb(itemID: Self.findingID, up: true))
+        XCTAssertGreaterThan(model.linkedItemRatingVersion, version)
+        let again = await model.retryFindingThumb(itemID: Self.findingID, using: proactive)
+        XCTAssertEqual(again, .notPending)
+    }
+
+    @MainActor
+    func testAFindingThumbRetryStaysPendingOnASecondFailureAndOnAFailedReadAndSendsNothingUnread() async throws {
+        let (server, model, proactive) = try await pendingFindingThumb()
+        await server.setFailList(true)
+        let unread = await model.retryFindingThumb(itemID: Self.findingID, using: proactive)
+        guard case .failed = unread else { return XCTFail("expected a failed read, got \(unread)") }
+        var finding = await server.postCount(containing: "/proactive/items/")
+        XCTAssertEqual(finding, 1, "a read that failed sends nothing")
+        XCTAssertTrue(model.hasUnconfirmedFindingThumb(itemID: Self.findingID, up: true))
+
+        await server.setFailList(false)
+        let second = await model.retryFindingThumb(itemID: Self.findingID, using: proactive)
+        XCTAssertEqual(second, .partiallySaved, "the mirror failed again: still waiting for one more tap")
+        finding = await server.postCount(containing: "/proactive/items/")
+        XCTAssertEqual(finding, 2)
+        XCTAssertTrue(model.hasUnconfirmedFindingThumb(itemID: Self.findingID, up: true))
+    }
+
+    @MainActor
+    func testAFindingThumbRetryForAnAlreadySyncedMissingOrSupersededFindingSendsNothing() async throws {
+        // The message already carries the thumb (Windows rated it the same way).
+        var (server, model, proactive) = try await pendingFindingThumb()
+        await server.rateElsewhere("m1", rating: "up", note: "same on Windows")
+        var result = await model.retryFindingThumb(itemID: Self.findingID, using: proactive)
+        XCTAssertEqual(result, .alreadySynced)
+        var sent = await server.postCount(containing: "/proactive/")
+        XCTAssertEqual(sent, 1)
+
+        // The finding is gone.
+        (server, model, proactive) = try await pendingFindingThumb()
+        await server.removeFinding(Self.findingID)
+        result = await model.retryFindingThumb(itemID: Self.findingID, using: proactive)
+        XCTAssertEqual(result, .missing)
+        sent = await server.postCount(containing: "/proactive/")
+        XCTAssertEqual(sent, 1)
+
+        // Its message is gone.
+        (server, model, proactive) = try await pendingFindingThumb()
+        await server.removeOutreach("m1")
+        result = await model.retryFindingThumb(itemID: Self.findingID, using: proactive)
+        XCTAssertEqual(result, .missing)
+        sent = await server.postCount(containing: "/proactive/")
+        XCTAssertEqual(sent, 1)
+    }
+
+    @MainActor
+    func testAFindingThumbRetryIsDroppedWhenTheFindingChangedOnAnotherDeviceAndOnAnAccountChange() async throws {
+        var (server, model, proactive) = try await pendingFindingThumb()
+        await server.seedFinding(Self.findingID, feedback: "wrong")
+        let result = await model.retryFindingThumb(itemID: Self.findingID, using: proactive)
+        XCTAssertEqual(result, .superseded)
+        let sent = await server.postCount(containing: "/proactive/")
+        XCTAssertEqual(sent, 1)
+
+        (server, model, proactive) = try await pendingFindingThumb()
+        model.setOutreachNote("typed", for: unrated("m2"))
+        model.resetSession()
+        XCTAssertFalse(model.hasUnconfirmedFindingThumb(itemID: Self.findingID, up: true))
+        let after = await model.retryFindingThumb(itemID: Self.findingID, using: proactive)
+        XCTAssertEqual(after, .notPending)
+        XCTAssertFalse(model.hasOutreachDraft("m2"), "drafts go with the account too")
     }
 
     @MainActor
@@ -771,7 +901,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertNil(model.outreach.value?.first { $0.id == "m1" }?.ratingNote)
 
         // A note the owner typed is sent and the draft goes once the server confirms it.
-        model.setOutreachNote("  slow  ", for: "m2")
+        model.setOutreachNote("  slow  ", for: unrated("m2"))
         XCTAssertTrue(model.hasOutreachDraft("m2"))
         XCTAssertEqual(model.outreachNote(for: unrated("m2")), "  slow  ")
         let rated2 = await model.rateOutreachWithDraft(unrated("m2"), up: true)
@@ -782,11 +912,12 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertFalse(model.hasOutreachDraft("m2"))
 
         // A failed save keeps the draft.
-        model.setOutreachNote("later", for: "m2")
+        let afterSave = try XCTUnwrap(model.outreach.value?.first { $0.id == "m2" })
+        model.setOutreachNote("later", for: afterSave)
         await server.setFailRatings(true)
-        let failed = await model.rateOutreachWithDraft(unrated("m2"), up: false)
+        let failed = await model.rateOutreachWithDraft(afterSave, up: false)
         guard case .failed = failed else { return XCTFail("expected a failure, got \(failed)") }
-        XCTAssertEqual(model.outreachNote(for: unrated("m2")), "later")
+        XCTAssertEqual(model.outreachNote(for: afterSave), "later")
     }
 
     @MainActor
@@ -795,7 +926,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
         await model.loadOutreach()
         let original = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
-        model.setOutreachNote("too late", for: "m1")
+        model.setOutreachNote("too late", for: original)
 
         await server.setLinkedFailure(true)
         await server.setFailList(true)
@@ -824,20 +955,106 @@ final class JarvisOwnerControlsTests: XCTestCase {
         let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
         await model.loadOutreach()
-        model.setOutreachNote("first", for: "m2")
+        model.setOutreachNote("first", for: unrated("m2"))
         await server.holdNextRate()
         let saving = Task { @MainActor in await model.rateOutreachWithDraft(self.unrated("m2"), up: true) }
         await waitUntil { await server.rateIsHeld }
-        model.setOutreachNote("first, and more", for: "m2")
+        model.setOutreachNote("first, and more", for: unrated("m2"))
         await server.releaseRate()
         let outcome = await saving.value
         XCTAssertEqual(outcome, .saved)
         XCTAssertEqual(model.outreachNote(for: unrated("m2")), "first, and more", "an edit made during the save is kept")
 
-        model.setOutreachNote("from windows", for: "m1")
+        model.setOutreachNote("from windows", for: try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" }))
         XCTAssertTrue(model.hasOutreachDraft("m1"))
         await model.loadOutreach()
         XCTAssertFalse(model.hasOutreachDraft("m1"), "the draft matches the server's note, so it is dropped")
+    }
+
+    @MainActor
+    func testAStaleNoteDraftNeverReplacesANoteChangedOnWindowsAndKeepsEveryChoiceOpen() async throws {
+        let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
+        await model.loadOutreach()
+        let started = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
+        model.setOutreachNote("mine", for: started)
+        XCTAssertFalse(model.outreachNoteChangedElsewhere(started))
+
+        // Windows edits the note after the phone's draft began.
+        await server.rateElsewhere("m1", rating: "up", note: "edited on Windows")
+        await model.loadOutreach()
+        let latest = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
+        XCTAssertTrue(model.outreachNoteChangedElsewhere(latest))
+
+        // The same thumb, the opposite thumb and a plain note save all wait; nothing is sent and nothing is lost.
+        for up in [true, false] {
+            let outcome = await model.rateOutreachWithDraft(started, up: up)
+            XCTAssertEqual(outcome, .noteChanged)
+        }
+        var sent = await server.postCount(containing: "/proactive/outreach/")
+        XCTAssertEqual(sent, 0)
+        XCTAssertEqual(model.outreachNote(for: latest), "mine", "the typed note is kept")
+        var row = await server.outreachRow("m1")
+        XCTAssertEqual(row?["ratingNote"] as? String, "edited on Windows")
+
+        // "Replace with mine" sends the typed note on purpose and the draft goes.
+        let replaced = await model.rateOutreachWithDraft(latest, up: true, replacingChangedNote: true)
+        XCTAssertEqual(replaced, .saved)
+        sent = await server.postCount(containing: "/proactive/outreach/")
+        XCTAssertEqual(sent, 1)
+        row = await server.outreachRow("m1")
+        XCTAssertEqual(row?["ratingNote"] as? String, "mine")
+        XCTAssertFalse(model.hasOutreachDraft("m1"))
+    }
+
+    @MainActor
+    func testANoteClearedOnWindowsIsNotBroughtBackByAStaleDraftAndTheLatestNoteCanBeChosen() async throws {
+        let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
+        await model.loadOutreach()
+        let started = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
+        model.setOutreachNote("from windows, plus more", for: started)
+        await server.rateElsewhere("m1", rating: "up", note: nil)
+        await model.loadOutreach()
+        let latest = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
+
+        let blocked = await model.rateOutreachWithDraft(latest, up: true)
+        XCTAssertEqual(blocked, .noteChanged)
+        var sent = await server.postCount(containing: "/proactive/outreach/")
+        XCTAssertEqual(sent, 0)
+
+        // "Use latest note": the draft goes, and the same thumb then sends the server's own (empty) note, once.
+        model.discardOutreachNote(for: "m1")
+        XCTAssertFalse(model.outreachNoteChangedElsewhere(latest))
+        let saved = await model.rateOutreachWithDraft(latest, up: true)
+        XCTAssertEqual(saved, .saved)
+        sent = await server.postCount(containing: "/proactive/outreach/")
+        XCTAssertEqual(sent, 1)
+        let row = await server.outreachRow("m1")
+        XCTAssertTrue(row?["ratingNote"] is NSNull, "the cleared note stays cleared")
+    }
+
+    @MainActor
+    func testATapWithNoTypedNoteSendsTheServersCurrentNoteForTheSameThumbAndNoneForTheOpposite() async throws {
+        let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
+        await model.loadOutreach()
+        let stale = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
+        await server.rateElsewhere("m1", rating: "up", note: "edited on Windows")
+
+        // The row on screen still shows the old note, but the model's list does not need to: no draft, so nothing
+        // typed on the phone can override what the server holds.
+        await model.loadOutreach()
+        let same = await model.rateOutreachWithDraft(stale, up: true)
+        XCTAssertEqual(same, .saved)
+        var row = await server.outreachRow("m1")
+        XCTAssertEqual(row?["ratingNote"] as? String, "edited on Windows", "the newer note survives a same-thumb tap")
+
+        let opposite = await model.rateOutreachWithDraft(stale, up: false)
+        XCTAssertEqual(opposite, .saved)
+        row = await server.outreachRow("m1")
+        XCTAssertEqual(row?["rating"] as? String, "down")
+        XCTAssertTrue(row?["ratingNote"] is NSNull, "a note is never carried over a switch")
     }
 
     @MainActor
@@ -857,7 +1074,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         guard case .failed = second else { return XCTFail("expected a failure, got \(second)") }
         XCTAssertEqual(model.unconfirmedRatings["m1"], .init(up: false, note: "mine"), "the first save is still waiting for its retry")
 
-        model.setOutreachNote("never rated", for: "m2")
+        model.setOutreachNote("never rated", for: unrated("m2"))
         XCTAssertTrue(model.hasOutreachDraft("m2"))
         model.discardOutreachNote(for: "m2")
         XCTAssertFalse(model.hasOutreachDraft("m2"), "a discard works on a message that was never rated")
@@ -1409,6 +1626,9 @@ private actor OutreachServerDouble: HTTPTransport {
     private var failRatings = false
     private var failList = false
     private var linkedFailure = false
+    /// The finding's thumb is saved, then the mirror onto its messages fails (503).
+    private var findingMirrorFailure = false
+    private var knownFindings: Set<String> = []
     private var echoRating: String?
     private var holdsList = false
     private var heldList: CheckedContinuation<Void, Never>?
@@ -1425,6 +1645,14 @@ private actor OutreachServerDouble: HTTPTransport {
     func setFailList(_ value: Bool) { failList = value }
     /// The backend saves the message's own rating, then fails to mirror it onto the finding.
     func setLinkedFailure(_ value: Bool) { linkedFailure = value }
+    func setFindingMirrorFailure(_ value: Bool) { findingMirrorFailure = value }
+    /// A finding the items routes know, with the thumb it holds.
+    func seedFinding(_ id: String, feedback: String?) {
+        knownFindings.insert(id)
+        findingRatings[id] = feedback
+    }
+    func removeFinding(_ id: String) { knownFindings.remove(id) }
+    func removeOutreach(_ id: String) { rows.removeAll { ($0["id"] as? String) == id } }
     /// Another device rated the message in the meantime.
     func rateElsewhere(_ id: String, rating: String, note: String?) {
         guard let index = rows.firstIndex(where: { ($0["id"] as? String) == id }) else { return }
@@ -1495,11 +1723,65 @@ private actor OutreachServerDouble: HTTPTransport {
             if let echoRating { echoed["rating"] = echoRating }
             return Self.json(echoed)
         }
+        let itemBase = "/api/proactive/items/"
+        if path.hasPrefix(itemBase) {
+            let rest = String(path.dropFirst(itemBase.count))
+            if method == "GET", knownFindings.contains(rest) { return Self.json(itemJSON(rest)) }
+            if method == "POST", rest.hasSuffix("/feedback") {
+                let id = String(rest.dropLast("/feedback".count))
+                guard knownFindings.contains(id), let body = request.body,
+                      let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                      let action = object["action"] as? String, action == "useful" || action == "wrong" else {
+                    return HTTPResponse(statusCode: 404, body: Data())
+                }
+                findingRatings[id] = action
+                if findingMirrorFailure {
+                    return HTTPResponse(statusCode: 503, body: Data(#"{"error":"linked_feedback_unavailable"}"#.utf8))
+                }
+                let rating = action == "useful" ? "up" : "down"
+                for index in rows.indices where (rows[index]["itemId"] as? String) == id {
+                    if (rows[index]["rating"] as? String) != rating { rows[index]["ratingNote"] = NSNull() }
+                    rows[index]["rating"] = rating
+                    rows[index]["ratedAt"] = "2026-12-13T10:00:00Z"
+                }
+                return Self.json(itemJSON(id))
+            }
+        }
         return HTTPResponse(statusCode: 404, body: Data())
+    }
+
+    private func itemJSON(_ id: String) -> [String: Any] {
+        var item: [String: Any] = [
+            "id": id, "kind": "finding", "title": "T", "body": "B", "category": "todo", "urgency": "normal",
+            "evidence": [Any](), "state": "new", "createdAt": "2026-11-16T09:15:00Z",
+        ]
+        if let feedback = findingRatings[id] { item["feedback"] = feedback }
+        return item
+    }
+
+    func outreachRow(_ id: String) -> OutreachRowSnapshot? {
+        guard let row = rows.first(where: { ($0["id"] as? String) == id }) else { return nil }
+        return OutreachRowSnapshot(rating: row["rating"] as? String, ratingNote: row["ratingNote"] as? String)
+    }
+
+    func postCount(containing fragment: String) -> Int {
+        requests.filter { $0.method.rawValue.uppercased() == "POST" && $0.url.path.contains(fragment) }.count
     }
 
     private static func json(_ object: Any) -> HTTPResponse {
         HTTPResponse(statusCode: 200, body: (try? JSONSerialization.data(withJSONObject: object)) ?? Data())
+    }
+}
+
+private struct OutreachRowSnapshot: Sendable {
+    let rating: String?
+    let ratingNote: String?
+    subscript(key: String) -> Any? {
+        switch key {
+        case "rating": return rating
+        case "ratingNote": return ratingNote.map { $0 as Any } ?? NSNull()
+        default: return nil
+        }
     }
 }
 
