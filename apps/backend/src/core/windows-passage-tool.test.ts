@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
+import { createConversationModule } from './conversation.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
 import { coreModule } from './index.js';
 import type { ToolCallRecord, ToolCallStore } from './tool-calls.js';
@@ -83,7 +84,7 @@ async function setup(options: { readonly draft?: { readonly text: string; readon
   };
 
   const app = buildApp(config, undefined, {
-    modules: [coreModule],
+    modules: [coreModule, createConversationModule()],
     auth: async () => ({ objectId: owner, tenantId: config.auth.tenantId, displayName: 'Dan' }),
     piAuth,
     conversationStore: store,
@@ -470,6 +471,130 @@ describe('add_windows_passage_to_draft through the tool route', () => {
       expect(h.draft).toEqual({ text: 'To: Anna', revision: 2 });
     });
   });
+
+  describe('which passage in the shared draft the backend itself added', () => {
+    type Harness = Awaited<ReturnType<typeof setup>>;
+    type Marker = { id: string; baseRevision: number; digest: string };
+    type DraftBody = { text: string; revision: number; handoff?: Marker };
+    const base = { text: 'To: Anna\n\nSee you at 5, and', revision: 4 };
+    const fullDigest = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
+    const headers = { authorization: 'Bearer a.b.c', 'content-type': 'application/json' };
+    const readDraft = async (h: Harness) => (await h.app.inject({ method: 'GET', url: '/conversation/draft', headers })).json() as DraftBody;
+    const putDraft = (h: Harness, text: string, expectedRevision: number, extra: Record<string, unknown> = {}) =>
+      h.app.inject({ method: 'PUT', url: '/conversation/draft', headers, payload: { text, expectedRevision, ...extra } });
+    /** The rule a client follows, written out: the passage the draft added to the text and revision the client last saw, or nothing to trust. */
+    const passageAfter = (seen: { text: string; revision: number }, draft: DraftBody): string | undefined => {
+      const marker = draft.handoff;
+      if (!marker || marker.baseRevision !== seen.revision || draft.revision !== seen.revision + 1) return undefined;
+      const prefix = seen.text.trim() ? `${seen.text}\n\n` : '';
+      if (!draft.text.startsWith(prefix)) return undefined;
+      const passage = draft.text.slice(prefix.length);
+      return fullDigest(passage) === marker.digest ? passage : undefined;
+    };
+
+    it('marks the one revision the passage made, with the revision it was added to and a digest of the passage, and nothing else', async () => {
+      const h = await setup({ draft: base });
+      await h.call();
+      const read = await readDraft(h);
+      expect(read).toEqual({
+        text: `${base.text}\n\n${passageText}`, revision: 5, handoff: { id: h.stop.stopId, baseRevision: 4, digest: fullDigest(passageText) },
+      });
+      expect(passageAfter(base, read)).toBe(passageText);
+      for (const held of [passageText, h.grant, h.tabId, url, h.workspaceSession]) expect(JSON.stringify(read.handoff)).not.toContain(held);
+
+      const empty = await setup();
+      await empty.call();
+      const first = await readDraft(empty);
+      expect(first.handoff).toEqual({ id: empty.stop.stopId, baseRevision: 0, digest: fullDigest(passageText) });
+      expect(passageAfter({ text: '', revision: 0 }, first)).toBe(passageText);
+    });
+
+    it('gives a pasted paragraph no marker, however it is shaped, and a client cannot send one', async () => {
+      const h = await setup({ draft: base });
+      const pasted = await putDraft(h, `${base.text}\n\n${passageText}`, 4);
+      expect(pasted.statusCode).toBe(200);
+      expect(pasted.json()).toEqual({ text: `${base.text}\n\n${passageText}`, revision: 5 });
+      expect(await readDraft(h)).not.toHaveProperty('handoff');
+      expect(passageAfter(base, await readDraft(h))).toBeUndefined();
+      // Asked for after Dan pasted the same words, the passage is already there: nothing is added and nothing is vouched for.
+      expect((await h.call()).body.result).toMatchObject({ delivered: true, added: false });
+      expect(await readDraft(h)).toEqual({ text: `${base.text}\n\n${passageText}`, revision: 5 });
+
+      // A marker in the body of a save is not read: only the tool's own write after the share check makes one.
+      const forged = await putDraft(h, `${base.text}\n\nSomething else`, 5, { handoff: { id: h.stop.stopId, baseRevision: 5, digest: fullDigest('Something else') } });
+      expect(forged.json()).toEqual({ text: `${base.text}\n\nSomething else`, revision: 6 });
+      expect(await readDraft(h)).not.toHaveProperty('handoff');
+    });
+
+    it('ends when either device changes or sends the draft, and a client that saved against the old revision still gets it with the conflict', async () => {
+      const h = await setup({ draft: base });
+      await h.call();
+      const conflict = await putDraft(h, 'To: Anna\n\nSee you at 5, and a note', 4);
+      expect(conflict.statusCode).toBe(409);
+      const held = conflict.json() as DraftBody;
+      expect(passageAfter(base, held)).toBe(passageText);
+      // A client that last saw another revision, other text, or a changed digest has nothing to trust.
+      expect(passageAfter({ ...base, revision: 3 }, held)).toBeUndefined();
+      expect(passageAfter({ ...base, text: 'To: Anna\n\nSee you at 6' }, held)).toBeUndefined();
+      expect(passageAfter(base, { ...held, handoff: { ...held.handoff!, digest: fullDigest('another') } })).toBeUndefined();
+
+      h.phone.types(`${held.text} Thanks.`);
+      expect(await readDraft(h)).toEqual({ text: `${held.text} Thanks.`, revision: 6 });
+      h.phone.sends();
+      expect(await readDraft(h)).toEqual({ text: '', revision: 7 });
+      expect(h.sent).toEqual([`${held.text} Thanks.`]);
+    });
+
+    it.each<[string, (h: Harness) => void]>([
+      ['edits on the iPhone while Windows is read', (h) => h.whileReading.push(() => h.phone.types('To: Anna\n\nSee you at 6'))],
+      ['sends from the iPhone while Windows is read', (h) => h.whileReading.push(() => h.phone.sends())],
+      ['edits on the iPhone between reading the draft and writing it', (h) => h.whileReading.push(() => h.afterDraftRead.push(() => h.phone.types('To: Anna\n\nSee you at 6')))],
+    ])('adds nothing and marks nothing when Dan %s', async (_label, arrange) => {
+      const h = await setup({ draft: { text: 'To: Anna\n\nSee you at 5', revision: 4 } });
+      arrange(h);
+      expect((await h.call()).body.result).toMatchObject({ delivered: false, draftChanged: true });
+      const read = await readDraft(h);
+      expect(read).not.toHaveProperty('handoff');
+      expect(read.text).not.toContain(passageText);
+    });
+
+    it('marks nothing when the share ends before the passage is added, and what was added stays vouched for after it ends and nothing new is', async () => {
+      const reading = await setup({ draft: base });
+      reading.whileReading.push(() => reading.channel.revokeGrant(reading.grant));
+      expect((await reading.call()).body.result).toMatchObject({ delivered: false, unavailable: true });
+      expect(await readDraft(reading)).toEqual(base);
+
+      const writing = await setup({ draft: base });
+      writing.whileReading.push(() => writing.afterDraftRead.push(() => writing.channel.revokeGrant(writing.grant)));
+      expect((await writing.call()).body.result).toMatchObject({ delivered: false, unavailable: true });
+      expect(await readDraft(writing)).toEqual(base);
+
+      const ended = await setup({ draft: base });
+      await ended.call();
+      const added = await readDraft(ended);
+      ended.channel.revokeGrant(ended.grant);
+      expect((await ended.call()).body.result).toMatchObject({ delivered: false, unavailable: true });
+      expect(await readDraft(ended)).toEqual(added);
+      expect(passageAfter(base, added)).toBe(passageText);
+    });
+
+    it('names one handoff for a repeated ask, and a newer stop makes its own for the revision it adds', async () => {
+      const h = await setup({ draft: base });
+      await h.call();
+      const first = await readDraft(h);
+      expect((await h.call()).body.result).toMatchObject({ delivered: true, added: false });
+      expect(await readDraft(h)).toEqual(first);
+
+      const later = 'Headcount: hiring is paused until the Q4 review.';
+      const newest = await h.stopOnPassage({ text: later });
+      expect((await h.call()).body.result).toMatchObject({ delivered: true, added: true });
+      const next = await readDraft(h);
+      expect(next.handoff).toEqual({ id: newest.stopId, baseRevision: 5, digest: fullDigest(later) });
+      expect(passageAfter({ text: first.text, revision: 5 }, next)).toBe(later);
+      // A client still on the revision before cannot take the second passage for the first.
+      expect(passageAfter(base, next)).toBeUndefined();
+    });
+  });
 });
 
 describe.skipIf(!windowsFeed)(
@@ -567,6 +692,9 @@ describe.skipIf(!windowsFeed)(
       const answer = await w.call();
       expect(answer.body).toMatchObject({ outcome: 'ok', result: { delivered: true, added: true, from: 'windows', characters: second.length } });
       expect(w.draft).toEqual({ text: `To: Anna\n\nSee you at 5, and\n\n${second}`, revision: 5 });
+      // The marker the draft routes serve is the digest of what the app really read, against the revision it was added to.
+      const served = (await w.app.inject({ method: 'GET', url: '/conversation/draft', headers: { authorization: 'Bearer a.b.c' } })).json();
+      expect(served).toMatchObject({ revision: 5, handoff: { baseRevision: 4, digest: createHash('sha256').update(second, 'utf8').digest('hex') } });
       expect(w.hooks.reads).toBe(1);
       expect(w.sent).toEqual([]);
       expect(JSON.stringify([answer.body, w.audit])).not.toContain(second);

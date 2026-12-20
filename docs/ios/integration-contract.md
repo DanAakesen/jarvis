@@ -342,6 +342,13 @@ The owner's everyday Chat has one text draft across iPhone and Windows, includin
 
 On explicit Send or steering, include the integer `draftRevision` with the normal message request. Acceptance consumes that revision in the message transaction. A concurrent edit survives. An unrelated Voice or Watch message omits the field. Read the current draft again after acceptance before saving text typed while sending.
 
+`GET` and `PUT /conversation/draft` (also the `409` body) may add `handoff: { id, baseRevision, digest }` to `{ text, revision }`. It appears only when the backend itself added one stopped Windows passage (the tool `add_windows_passage_to_draft`), and only for the one revision that write made, so the draft's `revision` is `baseRevision + 1`. `id` is the Windows stop (the same stop is the same handoff), and `digest` is the SHA-256 in hex of the passage as UTF-8. It holds no page text, address or share. A paragraph typed or pasted on any device never has one, and a save cannot send one. A client that last saw server text `B` at revision `r` trusts a passage only when all of these hold; it then joins its own unsent edit and the passage and saves against the new revision, and otherwise keeps asking Dan as it does for any divergent draft:
+- `handoff.baseRevision` equals `r` and the draft's `revision` equals `r + 1`.
+- The draft's `text` starts with `B` followed by a blank line (or is only the passage when `B` is blank).
+- The SHA-256 of the rest equals `handoff.digest`.
+
+A later edit, send or write on either device, a missing marker and a backend restart (the marker is kept in memory with the stop, in the one backend replica) all end it, so the client asks. `id` also lets a client skip a handoff it already joined.
+
 ### Shared Notes and Tasks preferences
 
 The owner's `GET /notes/preferences` returns ordered `pinnedNotePaths` and `pinnedTaskIds`, `recentVisits` (up to 50 distinct paths, most recently opened first), `noteSort` and `taskSort`. Record a visit when a note opens. Task pin IDs use the source path and task version joined by `#`. The manual folder order remains at `/notes/folder-order`.

@@ -1,4 +1,5 @@
 import { appendToChatDraft } from './conversation-drafts.js';
+import { draftHandoffDigest } from './draft-handoff.js';
 import { readAttachedOwnerMessage } from './owner-message.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { handOffStoppedWindowsPassage } from './windows-passage.js';
@@ -68,6 +69,10 @@ export const addWindowsPassageToDraftTool: JarvisTool = {
           writeDraft: async (...args) => {
             const written = await store.writeDraft!(...args);
             added ||= written.applied;
+            // Only this write, into the exact revision read at the start, is a verified passage; the marker rides on the revision it made.
+            if (written.applied && args[2] === expectedRevision && (args[1] === text || args[1].endsWith(`\n\n${text}`))) {
+              server.draftHandoffs?.record(owner, { id: stopId, baseRevision: expectedRevision, digest: draftHandoffDigest(text) }, written.draft.revision);
+            }
             return written;
           },
         }, owner, text, permitted, expectedRevision);

@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import type { ConversationStore } from './conversation-store.js';
+import type { ConversationDraft, ConversationStore } from './conversation-store.js';
 
 export const draftRevisionSchema = { type: 'integer', minimum: 0, maximum: 2_147_483_646 } as const;
 /** The longest draft a client can save again with `PUT /conversation/draft`. The store itself has no limit. */
@@ -105,7 +105,7 @@ export function registerConversationDraftRoutes(app: FastifyInstance): void {
     const owner = draftOwner(request);
     if (!owner) return reply.code(403).send({ error: 'Only the owner can read a chat draft.' });
     if (!app.conversationStore?.readDraft) return reply.code(503).send({ error: 'Chat draft storage unavailable.' });
-    return app.conversationStore.readDraft(owner);
+    return withHandoff(app, owner, await app.conversationStore.readDraft(owner));
   });
   app.put<{ Body: { expectedRevision: number; text: string } }>('/conversation/draft', {
     preValidation: async (request, reply) => {
@@ -123,6 +123,11 @@ export function registerConversationDraftRoutes(app: FastifyInstance): void {
     if (!owner) return reply.code(403).send({ error: 'Only the owner can change a chat draft.' });
     if (!app.conversationStore?.writeDraft) return reply.code(503).send({ error: 'Chat draft storage unavailable.' });
     const result = await app.conversationStore.writeDraft(owner, request.body.text, request.body.expectedRevision);
-    return reply.code(result.applied ? 200 : 409).send(result.draft);
+    return reply.code(result.applied ? 200 : 409).send(withHandoff(app, owner, result.draft));
   });
+}
+
+/** The draft as a client reads it, with the handoff that made exactly this revision when the backend added a verified Windows passage to it. */
+function withHandoff(app: FastifyInstance, owner: string, draft: ConversationDraft) {
+  return app.draftHandoffs ? app.draftHandoffs.describe(owner, draft) : draft;
 }
