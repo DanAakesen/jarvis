@@ -4977,6 +4977,7 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       expect(upstreamCancels(relay)).toEqual([]);
       expect(busyReasons(logs)).toEqual(['mic_input', 'mic_input']);
       expect(logs.join('')).toContain('"releasedSuspendedSpeech":true');
+      expect(logs.join('')).not.toContain('releasedStalledSpeech');
       expect(logs.join('')).not.toContain('Count to 10');
       speakReply(relay, 'resp_typed', 'One, two, three.');
       await until(() => writes.some(w => w.role === 'jarvis' && w.text === 'One, two, three.'), 'typed reply saved');
