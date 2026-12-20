@@ -7,6 +7,7 @@ import {
   isChatBlock,
   isNativeResult,
   isNativeResultCalendarEvent,
+  isNativeResultScheduleEvent,
   isNativeResults,
   nativeResultCostUsagePeriods,
   nativeResultLimits,
@@ -17,6 +18,7 @@ import {
   type NativeResultCalendarEvent,
   type NativeResultCostUsagePeriod,
   type NativeResultPayload,
+  type NativeResultScheduleEvent,
 } from '@jarvis/contracts';
 import { generatedViewValidationOptions } from './generated-view-validation.js';
 
@@ -53,10 +55,42 @@ export interface CalendarFallbackOptions {
   readonly totalDisplayed?: number;
 }
 
+export interface ScheduleEventFields {
+  readonly title: string;
+  readonly allDay: boolean;
+  /** Timed: UTC instant. All-day: `YYYY-MM-DD`. */
+  readonly start: string;
+  /** Timed: UTC instant. All-day: exclusive `YYYY-MM-DD` end. */
+  readonly end: string;
+  readonly location?: string;
+}
+
+export interface VerifiedScheduleEntry extends VerifiedCalendarEntry {
+  readonly schedule: ScheduleEventFields;
+}
+
+export interface CalendarScheduleOptions {
+  readonly title: string;
+  readonly timeZone: string;
+  readonly rangeStart: Date;
+  /** Exclusive end of the range the tool read. */
+  readonly rangeEnd: Date;
+  /** False when the tool reported a truncated or partial read. */
+  readonly complete: boolean;
+  /** At least one calendar could not be read, so any event may be missing. */
+  readonly unreadable?: boolean;
+  /** The read stopped at its row limit although more events exist. */
+  readonly cutOff?: boolean;
+  /** Events the tool read but could not stage because they have no verified identity. */
+  readonly omitted?: number;
+}
+
 export interface VoiceCalendarArchiveInput {
-  readonly payload: Extract<NativeResultPayload, { kind: 'calendar' }>;
+  readonly payload: Extract<NativeResultPayload, { kind: 'calendar' | 'calendar-schedule' }>;
   readonly exactIndexAlignment: boolean;
   readonly fallbackView: GeneratedView;
+  /** Why a `calendar-schedule` is partial, in words Dan can read. */
+  readonly incompleteReason?: string;
 }
 
 interface FallbackBlockSpec {
@@ -64,6 +98,7 @@ interface FallbackBlockSpec {
   readonly summary: string;
   readonly sourceLabel: string;
   readonly view: GeneratedView;
+  readonly incompleteReason?: string;
 }
 
 interface StoredCandidate {
@@ -73,6 +108,8 @@ interface StoredCandidate {
   calendarTitle?: string;
   calendarSourceLabel?: string;
   calendarEntries?: VerifiedCalendarEntry[];
+  scheduleEntries?: VerifiedScheduleEntry[];
+  scheduleOptions?: CalendarScheduleOptions;
   exactIndexAlignment?: boolean;
 }
 
@@ -194,6 +231,7 @@ export function readVerifiedCalendarIdentity(event: unknown): NativeResultCalend
 function calendarFallbackSpec(
   summary: { readonly title: string; readonly sourceLabel?: string; readonly items: readonly CalendarFallbackItem[] } | undefined,
   eventCount: number,
+  incompleteReason?: string,
 ): FallbackBlockSpec {
   const title = cleanText(summary?.title, 200) || 'Calendar';
   const sourceLabel = cleanText(summary?.sourceLabel, 120) || 'Calendar';
@@ -209,24 +247,21 @@ function calendarFallbackSpec(
   const listItems = items.length > 0
     ? items
     : [{ title: eventCount === 1 ? '1 calendar event' : `${eventCount} calendar events` }];
-  const summaryText = cleanText(
-    listItems.slice(0, 3).map((item) => item.description ? `${item.title} (${item.description})` : item.title).join('; '),
-    1_000,
-  ) || title;
+  const shownText = listItems.slice(0, 3).map((item) => item.description ? `${item.title} (${item.description})` : item.title).join('; ');
+  const summaryText = cleanText(incompleteReason ? `${incompleteReason} ${shownText}` : shownText, 1_000) || title;
   return {
     title,
     summary: summaryText,
     sourceLabel,
+    ...(incompleteReason ? { incompleteReason } : {}),
     view: {
       version: 1,
       title,
       renderer: 'list',
       data: { items: listItems },
-      source: {
-        id: 'now',
-        status: 'complete',
-        updatedAt: now,
-      },
+      source: incompleteReason
+        ? { id: 'now', status: 'partial', updatedAt: now, reason: incompleteReason }
+        : { id: 'now', status: 'complete', updatedAt: now },
     },
   };
 }
@@ -264,6 +299,161 @@ export function stageVerifiedCalendarEvents(
       normalized.entries.length,
     ),
   });
+}
+
+/**
+ * Typed intent a read tool accepts so the model can say Dan asked to see a result rather than be told one.
+ * Omitted means a plain answer: the reply carries no block and no native result.
+ */
+export const presentInputSchema = {
+  type: 'string',
+  enum: ['visual'],
+  description: 'Set to "visual" only when Dan asks to see or show his calendar as a view (for example a week at a glance). ' +
+    'Omit it when a sentence answers the question, such as when his next meeting is or whether he is free.',
+} as const;
+
+export function wantsVisualPresentation(input: unknown): boolean {
+  return isObject(input) && input.present === 'visual';
+}
+
+/** Tool-result note that steers the model so the attached visual is not repeated in the reply or a second block. */
+export const calendarVisualAttachedNote =
+  'A calendar view of exactly these events is attached below your reply and Dan can act on each event there. ' +
+  'Do not list, tabulate or restate the events, times or locations, and do not call show_in_chat or workspace_command for them. ' +
+  'Write at most one short sentence of commentary on what stands out, such as a conflict, a free day or a busy stretch.';
+
+/** Plain words for why a schedule is partial. The wire carries only `complete` and this reason, never a second flag. */
+export function scheduleGapReason(gaps: { readonly unreadable?: boolean; readonly cutOff?: boolean; readonly omitted?: number }): string {
+  const omitted = gaps.omitted ?? 0;
+  const parts = [
+    ...(gaps.unreadable ? ['Some calendars could not be read, so events may be missing.'] : []),
+    ...(gaps.cutOff ? ['More events exist than are shown.'] : []),
+    ...(omitted > 0
+      ? [`${omitted === 1 ? '1 event is' : `${omitted} events are`} not shown because ${omitted === 1 ? 'it' : 'they'} cannot be opened reliably.`]
+      : []),
+  ];
+  return (parts.length > 0 ? parts.join(' ') : 'Some events may be missing.').slice(0, 200);
+}
+
+/** Tool-result note for a view that does not hold every event of the read, so the model never calls it the whole schedule. */
+export function calendarPartialVisualNote(reason: string, hasUnlistedEvents: boolean): string {
+  return `A calendar view is attached below your reply, but it is partial: ${reason} ` +
+    'Never say a day, slot or the week is free or clear because of this view. Do not list, tabulate or restate the events it shows, ' +
+    'and do not call show_in_chat or workspace_command for them. ' +
+    (hasUnlistedEvents ? 'The events in notInView are not in the view and cannot be opened from it, so name them in text. ' : '') +
+    'Say in one short sentence that the view is partial and why.';
+}
+
+/** Tool-result note when a view was asked for but nothing in the read could be attached to it. */
+export const calendarNoVisualNote =
+  'No calendar view was attached: none of these events can be opened reliably. Answer in text from the events in this result, ' +
+  'say that no view is available, and do not call show_in_chat or workspace_command for them.';
+
+function scheduleEventFrom(entry: VerifiedScheduleEntry): NativeResultScheduleEvent {
+  const location = cleanText(entry.schedule.location, nativeResultLimits.maxScheduleLocationLength);
+  return {
+    eventId: entry.identity.eventId,
+    calendarId: entry.identity.calendarId,
+    readOnly: entry.identity.readOnly,
+    title: cleanText(entry.schedule.title, nativeResultLimits.maxScheduleTitleLength) || '(No title)',
+    allDay: entry.schedule.allDay,
+    start: entry.schedule.start,
+    end: entry.schedule.end,
+    ...(location ? { location } : {}),
+  };
+}
+
+/**
+ * Builds the `calendar-schedule` payload and its static fallback list from verified entries. Duplicate identities
+ * merge with `readOnly` failing closed, events beyond the wire limit or failing validation are dropped, and any loss
+ * marks the result `complete: false`. Returns `null` when nothing valid remains.
+ */
+function buildSchedule(
+  entries: readonly VerifiedScheduleEntry[],
+  options: CalendarScheduleOptions,
+): {
+  readonly payload: Extract<NativeResultPayload, { kind: 'calendar-schedule' }>;
+  readonly entries: VerifiedScheduleEntry[];
+  readonly fallback: FallbackBlockSpec;
+  /** The options with every cause of a gap folded in, so a rebuild after a deletion keeps the same truth. */
+  readonly options: CalendarScheduleOptions;
+} | null {
+  if (!(options.rangeEnd.getTime() > options.rangeStart.getTime())) return null;
+  const byKey = new Map<string, VerifiedScheduleEntry>();
+  let dropped = 0;
+  for (const entry of entries) {
+    if (!isNativeResultCalendarEvent(entry.identity)) {
+      dropped += 1;
+      continue;
+    }
+    const key = calendarEventKey(entry.identity.calendarId, entry.identity.eventId);
+    const existing = byKey.get(key);
+    byKey.set(key, existing
+      ? { ...existing, identity: { ...existing.identity, readOnly: existing.identity.readOnly || entry.identity.readOnly } }
+      : entry);
+  }
+  const valid = [...byKey.values()].filter((entry) => {
+    const ok = isNativeResultScheduleEvent(scheduleEventFrom(entry));
+    if (!ok) dropped += 1;
+    return ok;
+  });
+  const cutOff = options.cutOff === true || valid.length > nativeResultLimits.calendarEventsPerResult;
+  const kept = valid.slice(0, nativeResultLimits.calendarEventsPerResult);
+  if (kept.length === 0) return null;
+  const omitted = (options.omitted ?? 0) + dropped;
+  const complete = options.complete && options.unreadable !== true && !cutOff && omitted === 0;
+  const resolved: CalendarScheduleOptions = {
+    ...options,
+    complete,
+    cutOff,
+    omitted,
+  };
+  const incompleteReason = complete ? undefined : scheduleGapReason(resolved);
+  const payload: Extract<NativeResultPayload, { kind: 'calendar-schedule' }> = {
+    kind: 'calendar-schedule',
+    timeZone: options.timeZone,
+    range: { start: options.rangeStart.toISOString(), end: options.rangeEnd.toISOString() },
+    complete,
+    events: kept.map(scheduleEventFrom),
+  };
+  if (!validPayload(payload)) return null;
+  return {
+    payload,
+    entries: kept,
+    options: resolved,
+    fallback: calendarFallbackSpec(
+      { title: cleanText(options.title, 200) || 'Calendar', items: kept.map((entry) => entry.item) },
+      kept.length,
+      incompleteReason,
+    ),
+  };
+}
+
+/**
+ * Stages one `calendar-schedule` visual for the active authenticated tool call (committed only on `outcome === 'ok'`).
+ * Returns whether the staged view is complete and, if not, why, so the tool only tells the model a view is attached
+ * when it really is and says truthfully what it lacks. `undefined` means nothing was staged.
+ */
+export function stageVerifiedCalendarSchedule(
+  entries: readonly VerifiedScheduleEntry[],
+  options: CalendarScheduleOptions,
+): { readonly complete: boolean; readonly incompleteReason?: string } | undefined {
+  const turn = nativeResultTurn.getStore();
+  if (!turn || entries.length === 0) return undefined;
+  const built = buildSchedule(entries, options);
+  if (!built) return undefined;
+  turn.staged.push({
+    dedupeKey: `calendar-schedule:${options.timeZone}:${built.payload.range.start}:${built.payload.range.end}`,
+    payload: built.payload,
+    fallback: built.fallback,
+    scheduleEntries: built.entries,
+    scheduleOptions: built.options,
+    exactIndexAlignment: true,
+  });
+  return {
+    complete: built.payload.complete,
+    ...(built.fallback.incompleteReason ? { incompleteReason: built.fallback.incompleteReason } : {}),
+  };
 }
 
 /** Records a confirmed deleted calendar event so it is removed from any earlier link in the same turn. */
@@ -406,7 +596,11 @@ function buildFallbackBlock(spec: FallbackBlockSpec, now: Date): ChatBlock {
     type: 'view',
     title: spec.title,
     summary: spec.summary,
-    source: { label: spec.sourceLabel, issuedAt: now.toISOString() },
+    source: {
+      label: spec.sourceLabel,
+      issuedAt: now.toISOString(),
+      ...(spec.incompleteReason ? { status: 'partial' as const, reason: spec.incompleteReason } : {}),
+    },
     data: { view: spec.view },
   };
 }
@@ -425,6 +619,34 @@ function matchesArchivedAgendaTitle(candidate: string, archivedTitles: readonly 
     if (archived.length >= 3 && normalized.includes(archived)) {
       return true;
     }
+  }
+  return false;
+}
+
+/** True when a model-authored list or table mostly repeats the given normalized event titles. */
+function viewRepeatsAgendaTitles(view: GeneratedView, titles: readonly string[]): boolean {
+  if (titles.length === 0) return false;
+  if (view.renderer === 'list') {
+    const items = view.data.items;
+    if (items.length === 0 || items.length > titles.length + 2) return false;
+    let matched = 0;
+    for (const item of items) {
+      const titleMatched = matchesArchivedAgendaTitle(item.title, titles);
+      const detailMatched = !titleMatched &&
+        typeof item.description === 'string' &&
+        matchesArchivedAgendaTitle(item.description, titles);
+      if (titleMatched || detailMatched) matched += 1;
+    }
+    return matched > 0 && matched * 2 >= items.length;
+  }
+  if (view.renderer === 'table') {
+    const rows = view.data.rows;
+    if (rows.length === 0 || rows.length > titles.length + 2) return false;
+    let matched = 0;
+    for (const row of rows) {
+      if (row.some((cell) => typeof cell === 'string' && matchesArchivedAgendaTitle(cell, titles))) matched += 1;
+    }
+    return matched > 0 && matched * 2 >= rows.length;
   }
   return false;
 }
@@ -498,7 +720,7 @@ export class NativeResultBuffer {
   }
 
   private enforceReadOnlyCalendarKeys(entry: TurnEntry, incoming: StoredCandidate): void {
-    if (incoming.payload.kind !== 'calendar') return;
+    if (incoming.payload.kind !== 'calendar' && incoming.payload.kind !== 'calendar-schedule') return;
     const newlyReadOnly: string[] = [];
     for (const event of incoming.payload.events) {
       const key = calendarEventKey(event.calendarId, event.eventId);
@@ -508,6 +730,25 @@ export class NativeResultBuffer {
       }
     }
     const upgrade = (candidate: StoredCandidate) => {
+      if (candidate.payload.kind === 'calendar-schedule') {
+        let scheduleChanged = false;
+        const events = candidate.payload.events.map((event) => {
+          if (!event.readOnly && entry.readOnlyCalendarKeys.has(calendarEventKey(event.calendarId, event.eventId))) {
+            scheduleChanged = true;
+            return { ...event, readOnly: true };
+          }
+          return event;
+        });
+        if (!scheduleChanged) return;
+        candidate.payload = { ...candidate.payload, events };
+        if (candidate.scheduleEntries) {
+          candidate.scheduleEntries = candidate.scheduleEntries.map((item, index) => ({
+            ...item,
+            identity: { eventId: events[index]!.eventId, calendarId: events[index]!.calendarId, readOnly: events[index]!.readOnly },
+          }));
+        }
+        return;
+      }
       if (candidate.payload.kind !== 'calendar') return;
       let changed = false;
       const events = candidate.payload.events.map((event) => {
@@ -534,8 +775,12 @@ export class NativeResultBuffer {
 
   private upsertCandidate(entry: TurnEntry, incoming: StoredCandidate): void {
     if (!validPayload(incoming.payload)) return;
-    if (incoming.payload.kind === 'calendar') {
+    if (incoming.payload.kind === 'calendar' || incoming.payload.kind === 'calendar-schedule') {
       this.enforceReadOnlyCalendarKeys(entry, incoming);
+      if (incoming.payload.kind === 'calendar-schedule') {
+        const index = entry.candidates.findIndex((candidate) => candidate.dedupeKey === incoming.dedupeKey);
+        if (index >= 0) entry.candidates.splice(index, 1);
+      }
       entry.candidates.push(incoming);
       return;
     }
@@ -557,6 +802,22 @@ export class NativeResultBuffer {
     let pruned = false;
     for (let index = entry.candidates.length - 1; index >= 0; index--) {
       const candidate = entry.candidates[index]!;
+      if (candidate.payload.kind === 'calendar-schedule' && candidate.scheduleEntries && candidate.scheduleOptions) {
+        const remainingSchedule = candidate.scheduleEntries.filter(
+          (item) => !removed.has(calendarEventKey(item.identity.calendarId, item.identity.eventId)),
+        );
+        if (remainingSchedule.length === candidate.scheduleEntries.length) continue;
+        pruned = true;
+        const rebuilt = remainingSchedule.length > 0 ? buildSchedule(remainingSchedule, candidate.scheduleOptions) : null;
+        if (!rebuilt) {
+          entry.candidates.splice(index, 1);
+        } else {
+          candidate.payload = rebuilt.payload;
+          candidate.fallback = rebuilt.fallback;
+          candidate.scheduleEntries = rebuilt.entries;
+        }
+        continue;
+      }
       if (candidate.payload.kind !== 'calendar') continue;
       if (candidate.calendarEntries) {
         const remainingEntries = candidate.calendarEntries.filter(
@@ -671,14 +932,16 @@ export class NativeResultBuffer {
 
     let calendarResult: VoiceCalendarArchiveInput | undefined;
     const lastStagedCalendar = [...staged].reverse().find(
-      (candidate): candidate is StoredCandidate & { payload: Extract<NativeResultPayload, { kind: 'calendar' }> } =>
-        candidate.payload.kind === 'calendar' && validPayload(candidate.payload) && candidate.fallback !== undefined,
+      (candidate): candidate is StoredCandidate & { payload: VoiceCalendarArchiveInput['payload'] } =>
+        (candidate.payload.kind === 'calendar' || candidate.payload.kind === 'calendar-schedule') &&
+        validPayload(candidate.payload) && candidate.fallback !== undefined,
     );
     if (lastStagedCalendar?.fallback) {
       calendarResult = {
         payload: lastStagedCalendar.payload,
         exactIndexAlignment: lastStagedCalendar.exactIndexAlignment === true,
         fallbackView: lastStagedCalendar.fallback.view,
+        ...(lastStagedCalendar.fallback.incompleteReason ? { incompleteReason: lastStagedCalendar.fallback.incompleteReason } : {}),
       };
     }
 
@@ -761,39 +1024,14 @@ export class NativeResultBuffer {
     if (!archived) return undefined;
     // Never let a model-authored workspace_command overwrite the server-owned native Calendar window in the same turn.
     if (archived.viewId === viewId) return archived.viewId;
-    if (archived.titles.length === 0) return undefined;
-    if (view.renderer === 'list') {
-      const items = view.data.items;
-      if (items.length === 0 || items.length > archived.titles.length + 2) return undefined;
-      let matched = 0;
-      for (const item of items) {
-        const titleMatched = matchesArchivedAgendaTitle(item.title, archived.titles);
-        const detailMatched = !titleMatched &&
-          typeof item.description === 'string' &&
-          matchesArchivedAgendaTitle(item.description, archived.titles);
-        if (titleMatched || detailMatched) matched += 1;
-      }
-      return matched > 0 && matched * 2 >= items.length ? archived.viewId : undefined;
-    }
-    if (view.renderer === 'table') {
-      const rows = view.data.rows;
-      if (rows.length === 0 || rows.length > archived.titles.length + 2) return undefined;
-      let matched = 0;
-      for (const row of rows) {
-        const rowMatched = row.some(
-          (cell) => typeof cell === 'string' && matchesArchivedAgendaTitle(cell, archived.titles),
-        );
-        if (rowMatched) matched += 1;
-      }
-      return matched > 0 && matched * 2 >= rows.length ? archived.viewId : undefined;
-    }
-    return undefined;
+    return viewRepeatsAgendaTitles(view, archived.titles) ? archived.viewId : undefined;
   }
 
   /**
    * Takes and clears all verified candidates for `(ownerId, turnId)` and links them ONLY to proven
    * server-owned blocks (explicit bound windows or server-generated trusted fallback views).
-   * Model-authored blocks are never matched heuristically and remain untouched.
+   * Model-authored blocks are never linked heuristically; the only change to them is dropping a text list or table
+   * that repeats the events of a staged calendar visual.
    */
   finalizeChatReply(input: {
     readonly app?: FastifyInstance;
@@ -812,14 +1050,31 @@ export class NativeResultBuffer {
     }
 
     const finalBlocks: ChatBlock[] = [...input.blocks];
+    const scheduleTitles = entry.candidates.flatMap((candidate) =>
+      candidate.payload.kind === 'calendar-schedule'
+        ? (candidate.scheduleEntries ?? []).map((item) => normalizeAgendaLabel(item.schedule.title)).filter(Boolean)
+        : []);
+    if (scheduleTitles.length > 0) {
+      // The calendar visual is the one presentation of these events; a model-authored text list or table of the
+      // same events would repeat it. Blocks Jarvis itself bound to a window are never touched.
+      for (let index = finalBlocks.length - 1; index >= 0; index--) {
+        const block = finalBlocks[index]!;
+        if (block.type !== 'view' || (block.windowId && entry.windowBindings.has(block.windowId))) continue;
+        if (!('view' in block.data)) continue;
+        if (viewRepeatsAgendaTitles(block.data.view, scheduleTitles)) finalBlocks.splice(index, 1);
+      }
+    }
     const results: NativeResult[] = [];
     const usedBlockIds = new Set<string>();
     const validationOptions = input.app ? generatedViewValidationOptions(input.app) : {};
+    const isSchedule = (candidate: (typeof entry.candidates)[number]) => candidate.payload.kind === 'calendar-schedule';
+    // The visual Dan asked to see is never the one to give way to the caps below.
+    const reservedForSchedules = entry.candidates.filter((candidate) => isSchedule(candidate) && candidate.fallback).length;
 
     // 1. Bind explicit server-owned windows (e.g. `health_show` workouts) only when the exact delivered
     //    block data is still present and eligible (never after replacement by another view/HTML/image).
     for (const block of finalBlocks) {
-      if (results.length >= nativeResultLimits.resultsPerMessage) break;
+      if (results.length >= nativeResultLimits.resultsPerMessage - reservedForSchedules) break;
       if (block.type !== 'view' || !block.windowId || usedBlockIds.has(block.id)) continue;
       const binding = entry.windowBindings.get(block.windowId);
       if (!binding || binding.boundBlockData !== block.data || !validPayload(binding.payload)) continue;
@@ -829,17 +1084,41 @@ export class NativeResultBuffer {
     }
 
     // 2. Append trusted server-owned fallback views for remaining verified tool candidates without
-    //    heuristically attaching them to model-authored blocks.
-    for (const candidate of entry.candidates) {
+    //    heuristically attaching them to model-authored blocks. A schedule goes first, and when the reply already
+    //    holds the most blocks it replaces the newest model-authored view block rather than vanishing silently.
+    const ordered = [...entry.candidates.filter(isSchedule), ...entry.candidates.filter((candidate) => !isSchedule(candidate))];
+    for (const candidate of ordered) {
       if (results.length >= nativeResultLimits.resultsPerMessage) break;
-      if (!validPayload(candidate.payload)) continue;
-      if (candidate.fallback && finalBlocks.length < chatBlockLimits.blocksPerMessage) {
-        const fallbackBlock = buildFallbackBlock(candidate.fallback, now);
-        if (isChatBlock(fallbackBlock, validationOptions)) {
-          finalBlocks.push(fallbackBlock);
-          usedBlockIds.add(fallbackBlock.id);
-          results.push({ version: nativeResultVersion, blockId: fallbackBlock.id, ...candidate.payload });
+      if (!validPayload(candidate.payload) || !candidate.fallback) continue;
+      if (finalBlocks.length >= chatBlockLimits.blocksPerMessage && isSchedule(candidate)) {
+        // The newest model-authored view goes first, then the newest forecast or chart. A bound window, a map and
+        // a block already linked to a native result are Jarvis's own and never give way.
+        for (const tier of [(block: ChatBlock) => block.type === 'view', (block: ChatBlock) => block.type !== 'view']) {
+          let evictable = finalBlocks.length - 1;
+          while (evictable >= 0) {
+            const block = finalBlocks[evictable]!;
+            const modelOwned = (block.type === 'forecast' || block.type === 'chart' ||
+              (block.type === 'view' && !block.windowId && 'view' in block.data && block.data.view.renderer !== 'map')) &&
+              !usedBlockIds.has(block.id);
+            if (modelOwned && tier(block)) break;
+            evictable--;
+          }
+          if (evictable >= 0) {
+            finalBlocks.splice(evictable, 1);
+            break;
+          }
         }
+      }
+      if (finalBlocks.length >= chatBlockLimits.blocksPerMessage) {
+        // Every block is one of Jarvis's own, which never give way. Say so in the log, since the reply text is already sent.
+        if (isSchedule(candidate)) input.app?.log?.warn({ blocks: finalBlocks.length }, 'native_results.schedule_not_attached_block_cap');
+        continue;
+      }
+      const fallbackBlock = buildFallbackBlock(candidate.fallback, now);
+      if (isChatBlock(fallbackBlock, validationOptions)) {
+        finalBlocks.push(fallbackBlock);
+        usedBlockIds.add(fallbackBlock.id);
+        results.push({ version: nativeResultVersion, blockId: fallbackBlock.id, ...candidate.payload });
       }
     }
 
