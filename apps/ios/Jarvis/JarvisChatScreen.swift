@@ -242,21 +242,23 @@ struct JarvisChatScreen: View {
             guard !Task.isCancelled, isActiveSession, let pending = handoff,
                   pending.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission) else { return }
             if let photo = pending.mealPhoto {
-                model.addAttachment(name: "Meal.jpg", contentType: "image/jpeg", data: photo)
-                composerFocused = true
+                // Joins the composer only when it is free; beside any other draft it is a request of its own.
+                if model.placeMealPhoto(photo) { composerFocused = true }
                 handoff = nil
                 return
             }
             let placement = model.placeHandoff(
-                pending.text, sendsAtOnce: pending.action == nil, choiceUsesComposer: pending.action != .video
+                pending.text, handoffID: pending.id, sendsAtOnce: pending.action == nil,
+                choiceUsesComposer: pending.action != .video, keptFrame: carriedFrame
             )
             if let action = pending.action {
                 switch placement {
-                case .keepApartWithoutAction:
-                    keepHandoffApart(pending.text)
                 case .keepApart:
                     // Live video opens Voice and never joins the draft; its words wait apart from it.
                     keepHandoffApart(pending.text)
+                    performPlusAction(action)
+                case .keepApartWithChoice:
+                    // The model kept the words, and its files will join them, never the draft.
                     performPlusAction(action)
                 default:
                     composerFocused = true
@@ -271,7 +273,7 @@ struct JarvisChatScreen: View {
                     sendHandoffApart(pending.text)
                 case .keepApart:
                     keepHandoffApart(pending.text)
-                case .nothingToPlace, .holdInComposer, .keepApartWithoutAction:
+                case .nothingToPlace, .holdInComposer, .keepApartWithChoice:
                     break
                 }
             }
@@ -385,7 +387,7 @@ struct JarvisChatScreen: View {
         .photosPicker(
             isPresented: $photosPickerPresented,
             selection: $photoSelection,
-            maxSelectionCount: max(1, ChatAttachmentLimits.maximumCount - model.pendingAttachments.count),
+            maxSelectionCount: max(1, model.attachmentCapacity),
             matching: .images
         )
         .onChange(of: photoSelection) { _, selection in
@@ -884,7 +886,12 @@ struct JarvisChatScreen: View {
                         .foregroundStyle(model.actionError == nil ? design.palette.inkMuted : design.palette.critical)
                         .accessibilityAddTraits(.isStaticText)
                     Spacer(minLength: 0)
-                    if model.hasRetryCandidate {
+                    if model.canAddKeptRequestToMessage {
+                        JarvisLabelledButton(
+                            title: copy(.keptRequestAddToMessage),
+                            accessibilityTitle: "Add the photo kept apart to a new message"
+                        ) { model.addKeptRequestToMessage() }
+                    } else if model.hasRetryCandidate {
                         JarvisLabelledButton(
                             title: model.retryWaitsForRunningTurn ? copy(.retryAfterReply) : "Retry",
                             isDisabled: !model.canRetryFailedTurn,
@@ -922,6 +929,7 @@ struct JarvisChatScreen: View {
                         .jarvisPadding(.horizontal, .large)
                         .accessibilityLabel("Message Retry sends: \(preview)")
                 }
+                attachmentStrip(model.keptRequestAttachments, identifierPrefix: "chat.keptPhoto", removable: false)
             }
             if model.shouldShowNowBar {
                 nowBar
@@ -958,10 +966,19 @@ struct JarvisChatScreen: View {
 
     @ViewBuilder
     private var composerAttachments: some View {
-        if !model.pendingAttachments.isEmpty {
+        attachmentStrip(model.pendingAttachments, identifierPrefix: "chat.pendingPhoto", removable: true)
+    }
+
+    /// The unsent files of the draft (removable) or of a request kept apart (not removable here: Dismiss drops the whole
+    /// request), as previews of their own so the two are never taken for each other.
+    @ViewBuilder
+    private func attachmentStrip(
+        _ attachments: [PendingChatAttachment], identifierPrefix: String, removable: Bool
+    ) -> some View {
+        if !attachments.isEmpty {
             ScrollView(.horizontal) {
                 JarvisThemeHStack(spacing: .small) {
-                    ForEach(model.pendingAttachments) { attachment in
+                    ForEach(attachments) { attachment in
                         if attachment.contentType.hasPrefix("image/") {
                             JarvisChatPhotoPreview(
                                 name: attachment.name,
@@ -970,16 +987,16 @@ struct JarvisChatScreen: View {
                                 localData: attachment.data
                             )
                             .overlay(alignment: .topTrailing) {
-                                attachmentRemoveButton(attachment)
+                                if removable { attachmentRemoveButton(attachment) }
                             }
-                            .accessibilityIdentifier("chat.pendingPhoto.\(attachment.id)")
+                            .accessibilityIdentifier("\(identifierPrefix).\(attachment.id)")
                         } else {
                             JarvisThemeHStack(spacing: .small) {
                                 JarvisIcon(.doc)
                                     .accessibilityHidden(true)
                                 Text(attachment.name)
                                     .lineLimit(1)
-                                attachmentRemoveButton(attachment)
+                                if removable { attachmentRemoveButton(attachment) }
                             }
                             .font(JarvisFont.font(.caption))
                             .jarvisPadding(.small)
@@ -1080,7 +1097,10 @@ struct JarvisChatScreen: View {
             videoDisabled: model.fixtureMode,
             attachDisabled: model.fixtureMode || attachmentsFull,
             cameraDisabled: (model.fixtureMode && !usesCameraStub) || attachmentsFull,
-            onAction: performPlusAction
+            onAction: { action in
+                model.endPlusChoice()
+                performPlusAction(action)
+            }
         )
     }
 
@@ -1146,7 +1166,7 @@ struct JarvisChatScreen: View {
 
     private func completeCameraPhoto(_ data: Data) {
         model.addAttachment(
-            name: "Photo \(model.pendingAttachments.count + 1).jpg",
+            name: "Photo \(model.nextAttachmentNumber).jpg",
             contentType: "image/jpeg",
             data: data
         )
@@ -1205,8 +1225,12 @@ struct JarvisChatScreen: View {
     /// their own for Retry. Nothing is sent and the draft is untouched. A share that is live is carried by its source
     /// only: Retry takes a new frame from it, or says the share is gone, and never sends this stored one.
     private func keepHandoffApart(_ text: String) {
-        let carried = liveSource.map { PendingVisualFrame(source: $0, jpeg: screenShareBridge.latestFrame() ?? Data()) }
-        model.keepHandoffApart(text, visualFrame: carried)
+        model.keepHandoffApart(text, visualFrame: carriedFrame)
+    }
+
+    /// A share that is live, by its source: the frame is replaced by a new one when a request that carried it starts.
+    private var carriedFrame: PendingVisualFrame? {
+        liveSource.map { PendingVisualFrame(source: $0, jpeg: screenShareBridge.latestFrame() ?? Data()) }
     }
 
     private var retryAccessibilityTitle: String {
@@ -1290,7 +1314,7 @@ struct JarvisChatScreen: View {
     private func importFiles(_ result: Result<[URL], Error>) {
         do {
             let files = try result.get()
-            let availableCount = max(0, ChatAttachmentLimits.maximumCount - model.pendingAttachments.count)
+            let availableCount = model.attachmentCapacity
             guard files.count <= availableCount else {
                 model.actionError = "You can attach up to five files."
                 return
@@ -1322,7 +1346,7 @@ struct JarvisChatScreen: View {
 
     private func importPhotos(_ selection: [PhotosPickerItem]) async {
         defer { photoSelection = [] }
-        let availableCount = max(0, ChatAttachmentLimits.maximumCount - model.pendingAttachments.count)
+        let availableCount = model.attachmentCapacity
         guard selection.count <= availableCount else {
             model.actionError = "You can attach up to five files."
             return
@@ -1336,7 +1360,7 @@ struct JarvisChatScreen: View {
                     return
                 }
                 model.addAttachment(
-                    name: "Photo \(model.pendingAttachments.count + 1).jpg",
+                    name: "Photo \(model.nextAttachmentNumber).jpg",
                     contentType: "image/jpeg",
                     data: jpeg
                 )

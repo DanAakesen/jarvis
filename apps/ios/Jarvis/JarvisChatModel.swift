@@ -158,6 +158,16 @@ struct PendingDispatchedSubmission {
         self.priorServerMessageIDs = priorServerMessageIDs
         self.failureMessage = failureMessage
     }
+
+    /// The same request with one more file, for a file picked for a kept request.
+    func adding(_ attachment: PendingChatAttachment) -> PendingDispatchedSubmission {
+        PendingDispatchedSubmission(
+            sessionID: sessionID, text: text, attachments: attachments + [attachment],
+            uploadedAttachmentIDs: uploadedAttachmentIDs, visualFrame: visualFrame,
+            draftRevision: draftRevision, priorServerMessageIDs: priorServerMessageIDs,
+            failureMessage: failureMessage
+        )
+    }
 }
 
 typealias JarvisBackgroundTaskLease = ChatBackgroundTaskLease
@@ -245,6 +255,11 @@ final class JarvisChatModel: ObservableObject {
     /// what the screen reads. Nothing sends them except an explicit Retry.
     @Published private(set) var keptRequests: [ChatKeptRequest<PendingDispatchedSubmission>] = []
     private var localKeptRequests = ChatKeptRequestList<PendingDispatchedSubmission>()
+    /// What the last hand-off from Home put in the composer, known by identity and never by its words.
+    private var handoffClaim: ChatHandoffClaim?
+    /// Where the file a Home plus choice is still waiting for goes. Nil for the owner's own plus menu, whose files
+    /// always join the draft in front of them.
+    private var plusChoice: ChatPlusChoice?
     /// A new frame of the screen being shared right now, or nil when nothing is shared. The screen sets it while a
     /// share is live. A request that carried a frame takes its frame from here when it starts again, never from storage.
     var liveFrame: (() -> PendingVisualFrame?)?
@@ -999,25 +1014,116 @@ final class JarvisChatModel: ObservableObject {
         }
     }
 
+    /// Adds a picked or captured file. It joins the draft in front of the owner, as it always did, unless a Home plus
+    /// choice is waiting for it and the composer is no longer exactly as that choice left it: then it is kept as a
+    /// request of its own, decided here when the file arrives and never at the moment the picker opened, so a draft
+    /// edited while a picker was open is never given a file it was not meant to have.
     func addAttachment(name: String, contentType: String, data: Data) {
-        guard pendingAttachments.count < ChatAttachmentLimits.maximumCount else {
-            actionError = chatCopy(.errTooMany)
+        let attachment = PendingChatAttachment(name: name, contentType: contentType, data: data)
+        if attachmentDestination == .apart {
+            addAttachmentApart(attachment)
             return
         }
-        guard !data.isEmpty, data.count <= ChatAttachmentLimits.maximumFileBytes else {
-            actionError = "Each attachment must be 20 MB or smaller."
+        if let refusal = attachmentRefusal(attachment, alreadyThere: pendingAttachments.count) {
+            actionError = refusal
             return
         }
-        if contentType.hasPrefix("image/"), data.count > ChatAttachmentLimits.maximumImageBytes {
-            actionError = "Images must be 10 MB or smaller."
+        pendingAttachments.append(attachment)
+        plusChoice?.didJoinComposer(composer: composerDraft.value, attachmentIDs: pendingAttachments.map(\.id))
+        actionError = nil
+    }
+
+    private func attachmentRefusal(_ attachment: PendingChatAttachment, alreadyThere: Int) -> String? {
+        guard alreadyThere < ChatAttachmentLimits.maximumCount else { return chatCopy(.errTooMany) }
+        guard !attachment.data.isEmpty, attachment.data.count <= ChatAttachmentLimits.maximumFileBytes else {
+            return "Each attachment must be 20 MB or smaller."
+        }
+        if attachment.contentType.hasPrefix("image/"), attachment.data.count > ChatAttachmentLimits.maximumImageBytes {
+            return "Images must be 10 MB or smaller."
+        }
+        return nil
+    }
+
+    private var attachmentDestination: ChatPlusChoice.Destination {
+        plusChoice?.destination(composer: composerDraft.value, attachmentIDs: pendingAttachments.map(\.id)) ?? .composer
+    }
+
+    private var currentKeptRequests: [ChatKeptRequest<PendingDispatchedSubmission>] {
+        turnRecovery?.keptRequests(epoch: sessionEpoch) ?? localKeptRequests.requests
+    }
+
+    /// The files a pick would be added next to: the composer's own, or the request kept apart for a Home plus choice.
+    private var filesBesideNextPick: Int {
+        switch attachmentDestination {
+        case .composer:
+            return pendingAttachments.count
+        case .apart:
+            guard let id = plusChoice?.apartRequestID else { return 0 }
+            return currentKeptRequests.first { $0.id == id }?.payload.attachments.count ?? 0
+        }
+    }
+
+    /// How many more files the next pick may add, with the same limit as ever, counted where the files will go.
+    var attachmentCapacity: Int {
+        max(0, ChatAttachmentLimits.maximumCount - filesBesideNextPick)
+    }
+
+    /// The number the next picked photo is named with.
+    var nextAttachmentNumber: Int { filesBesideNextPick + 1 }
+
+    /// A file for a Home plus choice that the composer cannot take. It joins the request kept for that choice, so the
+    /// words and the files picked for them stay one message, or becomes a request of its own once that one is gone.
+    /// Nothing is sent and the draft is not touched.
+    private func addAttachmentApart(_ attachment: PendingChatAttachment) {
+        guard isSessionValid, var choice = plusChoice else { return }
+        let live = choice.apartRequestID.flatMap { id in currentKeptRequests.first { $0.id == id } }
+        if let refusal = attachmentRefusal(attachment, alreadyThere: live?.payload.attachments.count ?? 0) {
+            actionError = refusal
             return
         }
-        pendingAttachments.append(PendingChatAttachment(
-            name: name,
-            contentType: contentType,
-            data: data
+        if let live, updateKeptRequest(id: live.id, { $0 = $0.adding(attachment) }) {
+            actionError = nil
+            return
+        }
+        guard let id = keepRequest(PendingDispatchedSubmission(
+            sessionID: sessionID, text: "", attachments: [attachment], visualFrame: nil,
+            draftRevision: nil, priorServerMessageIDs: []
+        )) else { return }
+        choice.didKeepApart(requestID: id)
+        plusChoice = choice
+        actionError = nil
+    }
+
+    /// The owner opened the plus menu themselves, which has no choice waiting: its files join the draft in front of them.
+    func endPlusChoice() {
+        plusChoice = nil
+    }
+
+    /// A meal photo from Health or Home Scan. It joins the composer, as an unsent preview, only when the composer is
+    /// free (no words and no files). Beside any other draft it is kept as a request of its own with a preview of its
+    /// own, so it is never attached to an unrelated message. Nothing is sent either way. True when the composer took it.
+    @discardableResult
+    func placeMealPhoto(_ data: Data) -> Bool {
+        plusChoice = nil
+        let photo = PendingChatAttachment(name: "Meal.jpg", contentType: "image/jpeg", data: data)
+        if ChatSteeringContinuationPolicy.composerIsFree(
+            composerText: composerDraft.value.text, hasPendingAttachments: !pendingAttachments.isEmpty
+        ) {
+            let before = pendingAttachments.count
+            addAttachment(name: photo.name, contentType: photo.contentType, data: data)
+            return pendingAttachments.count > before
+        }
+        guard isSessionValid else { return false }
+        if let refusal = attachmentRefusal(photo, alreadyThere: 0) {
+            actionError = refusal
+            return false
+        }
+        keepRequest(PendingDispatchedSubmission(
+            sessionID: sessionID, text: "", attachments: [photo], visualFrame: nil,
+            draftRevision: nil, priorServerMessageIDs: []
         ))
         actionError = nil
+        return false
     }
 
     func removeAttachment(_ attachment: PendingChatAttachment) {
@@ -1156,35 +1262,70 @@ final class JarvisChatModel: ObservableObject {
     /// Words handed over from Home or Search. A draft the owner has not sent is never overwritten and never sent along
     /// with them, and neither is a reply that is running: the policy either frees the composer for an at-once send,
     /// sends the words apart beside an unsent draft, or, while a reply runs, keeps them as a request of their own for
-    /// Retry. A plus action that opened Chat to compose adds its words to the composer, visibly and unsent, only when
-    /// the composer is empty or already holds those words; beside any other draft or attachments it adds nothing,
-    /// keeps the words apart and does not perform the choice, so the new message and the draft never share a Send.
+    /// Retry. A plus action that opened Chat to compose takes the composer only when it is free (no words, no files) or
+    /// still exactly as this hand-off left it (see `ChatHandoffClaim`): never because the words read the same. Beside
+    /// any other draft the choice still runs, but it adds nothing to that draft: its words, if any, are kept as a
+    /// request of their own and its files join that request, so the new message and the draft never share a Send.
     /// `sendsAtOnce` is false for a plus action, and `choiceUsesComposer` false for live video, which never touches the
-    /// composer. Returns the placement so the screen can send or keep when it says to.
+    /// composer. `keptFrame` is carried with the words when they are kept. Returns the placement so the screen can send
+    /// or run the choice when it says to.
     @discardableResult
     func placeHandoff(
-        _ text: String, sendsAtOnce: Bool, choiceUsesComposer: Bool = true
+        _ text: String, handoffID: UUID, sendsAtOnce: Bool, choiceUsesComposer: Bool = true,
+        keptFrame: PendingVisualFrame? = nil
     ) -> ChatSteeringContinuationPolicy.HandoffPlacement {
+        let attachmentIDs = pendingAttachments.map(\.id)
+        let earlier = handoffClaim?.standing(
+            handoffID: handoffID, composer: composerDraft.value, attachmentIDs: attachmentIDs
+        ) ?? .none
         let placement = ChatSteeringContinuationPolicy.handoffPlacement(
             incoming: text,
             composerText: composerDraft.value.text,
             hasPendingAttachments: !pendingAttachments.isEmpty,
             replyRunning: isSending,
             sendsAtOnce: sendsAtOnce,
-            choiceUsesComposer: choiceUsesComposer
+            choiceUsesComposer: choiceUsesComposer,
+            earlier: earlier
         )
+        plusChoice = nil
         switch placement {
-        case .nothingToPlace, .sendApart, .keepApart:
+        case .nothingToPlace:
+            // A plus action with no words still opens its picker for a composer that is free; the files then join it.
+            if !sendsAtOnce, choiceUsesComposer, earlier != .changed,
+               ChatSteeringContinuationPolicy.composerIsFree(
+                   composerText: composerDraft.value.text, hasPendingAttachments: !pendingAttachments.isEmpty
+               ) {
+                bindComposer(toHandoff: handoffID, plusChoice: true)
+            }
+        case .sendApart, .keepApart:
             break
         case .sendAtOnce:
             composerDraft.value.replace(with: text)
+            bindComposer(toHandoff: handoffID, plusChoice: false)
         case .holdInComposer(let held):
             composerDraft.value.replace(with: held)
-        case .keepApartWithoutAction:
+            bindComposer(toHandoff: handoffID, plusChoice: !sendsAtOnce && choiceUsesComposer)
+        case .keepApartWithChoice:
             actionError = nil
-            turnNotice = chatCopy(.handoffPlusNotAdded)
+            turnNotice = chatCopy(.handoffPlusApart)
+            var requestID: UUID?
+            if isSessionValid, ChatSteeringContinuationPolicy.keptRequestIsSendable(text: text) {
+                requestID = keepRequest(PendingDispatchedSubmission(
+                    sessionID: sessionID, text: text, attachments: [], visualFrame: keptFrame,
+                    draftRevision: nil, priorServerMessageIDs: []
+                ))
+            }
+            plusChoice = .apart(handoffID: handoffID, requestID: requestID)
         }
         return placement
+    }
+
+    private func bindComposer(toHandoff handoffID: UUID, plusChoice withChoice: Bool) {
+        let claim = ChatHandoffClaim(
+            handoffID: handoffID, composer: composerDraft.value, attachmentIDs: pendingAttachments.map(\.id)
+        )
+        handoffClaim = claim
+        if withChoice { plusChoice = .composerBound(claim: claim) }
     }
 
     /// Sends handed-over words as a request of their own beside an unsent draft. The composer text, its attachments
@@ -1203,20 +1344,36 @@ final class JarvisChatModel: ObservableObject {
     /// shared draft and any other kept request are not touched. A frame is carried only for its source: Retry takes a
     /// new frame from that share, never the stored picture.
     func keepHandoffApart(_ text: String, visualFrame: PendingVisualFrame? = nil) {
-        guard isSessionValid, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard isSessionValid, ChatSteeringContinuationPolicy.keptRequestIsSendable(text: text) else { return }
         keepRequest(PendingDispatchedSubmission(
             sessionID: sessionID, text: text, attachments: [], visualFrame: visualFrame,
             draftRevision: nil, priorServerMessageIDs: []
         ))
     }
 
-    private func keepRequest(_ payload: PendingDispatchedSubmission) {
+    @discardableResult
+    private func keepRequest(_ payload: PendingDispatchedSubmission) -> UUID? {
+        let id: UUID?
         if let turnRecovery {
-            _ = turnRecovery.keepRequest(payload, epoch: sessionEpoch)
+            id = turnRecovery.keepRequest(payload, epoch: sessionEpoch)
         } else {
-            localKeptRequests.keep(payload)
+            id = localKeptRequests.keep(payload)
         }
         refreshKeptRequests()
+        return id
+    }
+
+    /// Changes a kept request where it stands, so it keeps its turn in line. False once it is gone.
+    @discardableResult
+    private func updateKeptRequest(id: UUID, _ change: (inout PendingDispatchedSubmission) -> Void) -> Bool {
+        let changed: Bool
+        if let turnRecovery {
+            changed = turnRecovery.updateKeptRequest(id: id, epoch: sessionEpoch, change)
+        } else {
+            changed = localKeptRequests.update(id: id, change)
+        }
+        refreshKeptRequests(force: true)
+        return changed
     }
 
     private func releaseKeptRequest(id: UUID) {
@@ -1228,9 +1385,9 @@ final class JarvisChatModel: ObservableObject {
         refreshKeptRequests()
     }
 
-    private func refreshKeptRequests() {
-        let current = turnRecovery?.keptRequests(epoch: sessionEpoch) ?? localKeptRequests.requests
-        guard current.map(\.id) != keptRequests.map(\.id) else { return }
+    private func refreshKeptRequests(force: Bool = false) {
+        let current = currentKeptRequests
+        guard force || current.map(\.id) != keptRequests.map(\.id) else { return }
         keptRequests = current
     }
 
@@ -1256,10 +1413,43 @@ final class JarvisChatModel: ObservableObject {
     }
 
     /// Why a kept request is there, for as long as it is the one Retry would send. It sits beside the notice for the
-    /// reply or the draft and never replaces it.
+    /// reply or the draft and never replaces it. A request without words says what it needs, because Chat sends no
+    /// message without them.
     var keptRequestNotice: String? {
-        guard isSessionValid, retryCandidateIsKept else { return nil }
+        guard isSessionValid, retryCandidateIsKept, let kept = keptRequests.first?.payload else { return nil }
+        guard ChatSteeringContinuationPolicy.keptRequestIsSendable(text: kept.text) else {
+            return chatCopy(.keptRequestNeedsWords)
+        }
         return chatCopy(isSending ? .keptRequestWaits : .keptRequestApart)
+    }
+
+    /// The files of the request kept apart that Retry would send, so they show as an unsent preview of their own beside
+    /// the composer's and are never taken for the draft's.
+    var keptRequestAttachments: [PendingChatAttachment] {
+        guard isSessionValid, retryCandidateIsKept else { return [] }
+        return keptRequests.first?.payload.attachments ?? []
+    }
+
+    /// True for the request kept apart that has files but no words and could join a message of its own: the composer
+    /// is free, so nothing of the owner's is there to meet it. Never offered beside a draft, and never done for them.
+    var canAddKeptRequestToMessage: Bool {
+        guard isSessionValid, retryCandidateIsKept, let kept = keptRequests.first?.payload else { return false }
+        return !kept.attachments.isEmpty
+            && !ChatSteeringContinuationPolicy.keptRequestIsSendable(text: kept.text)
+            && ChatSteeringContinuationPolicy.composerIsFree(
+                composerText: composerDraft.value.text, hasPendingAttachments: !pendingAttachments.isEmpty
+            )
+    }
+
+    /// The owner's explicit move of a files-only kept request into the free composer, where it becomes the start of a
+    /// message they write. It is released from the kept list in the same step, so it can exist in only one place, and
+    /// nothing is sent.
+    func addKeptRequestToMessage() {
+        guard canAddKeptRequestToMessage, let kept = keptRequests.first else { return }
+        releaseKeptRequest(id: kept.id)
+        plusChoice = nil
+        pendingAttachments = kept.payload.attachments
+        actionError = nil
     }
 
     /// Everything the banner above the composer says: the reason that matters most (an error, a notice, or why the draft
@@ -1284,6 +1474,7 @@ final class JarvisChatModel: ObservableObject {
     /// request is never refused, so it always waits for the reply to end.
     var canRetryFailedTurn: Bool {
         guard isSessionValid, let turn = retryCandidate, !hasActiveSharedPreAckSubmission else { return false }
+        if retryCandidateIsKept, !ChatSteeringContinuationPolicy.keptRequestIsSendable(text: turn.text) { return false }
         return retryAvailability(for: turn) != .afterReplyEnds
     }
 
@@ -2143,6 +2334,8 @@ final class JarvisChatModel: ObservableObject {
         failedTurn = nil
         localKeptRequests.removeAll()
         keptRequests = []
+        handoffClaim = nil
+        plusChoice = nil
         actionError = nil
         turnNotice = nil
         unconfirmedTurnID = nil

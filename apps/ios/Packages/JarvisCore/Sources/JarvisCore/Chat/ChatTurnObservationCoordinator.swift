@@ -401,6 +401,17 @@ public struct ChatKeptRequestList<Payload> {
         return id
     }
 
+    /// Changes a request in place, keeping its turn in line. False when it is no longer kept (already retried or
+    /// dismissed), so a late writer can never revive or duplicate it.
+    @discardableResult
+    public mutating func update(id: UUID, _ change: (inout Payload) -> Void) -> Bool {
+        guard let index = requests.firstIndex(where: { $0.id == id }) else { return false }
+        var payload = requests[index].payload
+        change(&payload)
+        requests[index] = ChatKeptRequest(id: id, payload: payload)
+        return true
+    }
+
     /// Takes one request out, exactly once: a second release of the same id returns nil, so Retry cannot send it twice.
     @discardableResult
     public mutating func release(id: UUID) -> Payload? {
@@ -633,6 +644,12 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
     }
 
     @discardableResult
+    public mutating func updateKeptRequest(id: UUID, epoch: Int, _ change: (inout PendingPayload) -> Void) -> Bool {
+        guard isCurrent(epoch: epoch) else { return false }
+        return keptRequests.update(id: id, change)
+    }
+
+    @discardableResult
     public mutating func releaseKeptRequest(id: UUID, epoch: Int) -> PendingPayload? {
         guard isCurrent(epoch: epoch) else { return nil }
         return keptRequests.release(id: id)
@@ -797,6 +814,14 @@ public final class ChatTurnRecoveryStore<PendingPayload> {
         guard let kept = ledger.keepRequest(payload, id: id, epoch: epoch) else { return nil }
         notifyObservers()
         return kept
+    }
+
+    /// Changes a kept request where it stands, so it keeps its turn in line. False when it is gone or the epoch moved on.
+    @discardableResult
+    public func updateKeptRequest(id: UUID, epoch: Int, _ change: (inout PendingPayload) -> Void) -> Bool {
+        guard ledger.updateKeptRequest(id: id, epoch: epoch, change) else { return false }
+        notifyObservers()
+        return true
     }
 
     /// Takes one kept request out, exactly once, for Retry or Dismiss.
@@ -1217,12 +1242,14 @@ public enum ChatSteeringContinuationPolicy {
 
     /// Where text that Home or Search hands to Chat goes. An unsent draft and its attachments belong to the owner
     /// and are never overwritten, and a draft is never sent along with words it did not contain, nor are two hand-offs
-    /// ever joined into one message.
+    /// ever joined into one message. Whether the composer is the hand-off's own is decided by structure (empty with no
+    /// attachments) or by the hand-off's own claim, never by comparing the words with the draft.
     public enum HandoffPlacement: Equatable, Sendable {
-        /// The hand-off carried no words. Nothing changes and nothing is sent, least of all the draft already there.
+        /// The hand-off carried no words, or it already placed them once and the composer has been the owner's since.
+        /// Nothing changes and nothing is sent, least of all the draft already there.
         case nothingToPlace
-        /// The composer is free (empty, or holding these very words, with no attachments): the words take its place
-        /// and are sent at once, the way a typed message is.
+        /// The composer is free (empty with no attachments, or already placed by this very hand-off): the words take
+        /// its place and are sent at once, the way a typed message is.
         case sendAtOnce
         /// The composer holds an unrelated draft or attachments and no reply runs: the words are sent as a message of
         /// their own and the draft and its attachments stay exactly as they were.
@@ -1232,40 +1259,58 @@ public enum ChatSteeringContinuationPolicy {
         /// once the reply has ended. Send and Steer of the owner's own draft never include it.
         case keepApart
         /// Nothing is sent. A plus action opened Chat to compose and the composer is its own to use: empty with no
-        /// attachments, or already holding exactly these words (with or without the files that went with them). The
-        /// words are the start of the message being composed, visible, and only an explicit Send sends them.
+        /// attachments, or already placed by this hand-off. The words are the start of the message being composed,
+        /// visible, and only an explicit Send sends them, and the choice's files join them.
         case holdInComposer(String)
         /// A plus action reached a composer that holds a different draft or attachments, whether a reply runs or not.
         /// Nothing is added to them and nothing is sent: the words, if any, are kept as a request of their own for an
-        /// explicit Retry, the choice is not performed, and a notice says so. Send or Steer of that draft can never
-        /// carry the words, and the new files can never join that draft, so the two stay separate messages.
-        case keepApartWithoutAction
+        /// explicit Retry, and the choice still runs, but its files join that request and never the draft. Send or
+        /// Steer of that draft can never carry the words or the files, so the two stay separate messages.
+        case keepApartWithChoice
+    }
+
+    /// True when nothing in the composer belongs to the owner yet: no words and no attachments. Whitespace is not a
+    /// draft. This is the one test for taking the composer, so no caller compares words.
+    public static func composerIsFree(composerText: String, hasPendingAttachments: Bool) -> Bool {
+        !hasPendingAttachments && composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     /// `choiceUsesComposer` is false for the one plus choice that never touches the composer (live video opens Voice):
     /// it may still run beside another draft, and its words are then kept as a request of their own (`keepApart`).
+    /// `earlier` is where this same hand-off stands against the composer it already filled (see `ChatHandoffClaim`):
+    /// `.holds` means the composer is still exactly as it left it, so running the hand-off again places and sends its
+    /// words once; `.changed` means what is there now is the owner's, so its words are never placed a second time.
     public static func handoffPlacement(
         incoming: String,
         composerText: String,
         hasPendingAttachments: Bool,
         replyRunning: Bool,
         sendsAtOnce: Bool,
-        choiceUsesComposer: Bool = true
+        choiceUsesComposer: Bool = true,
+        earlier: ChatHandoffClaim.Standing = .none
     ) -> HandoffPlacement {
         let words = incoming.trimmingCharacters(in: .whitespacesAndNewlines)
-        let draft = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if earlier == .changed { return .nothingToPlace }
+        let ownsComposer = earlier == .holds
+            || composerIsFree(composerText: composerText, hasPendingAttachments: hasPendingAttachments)
         guard sendsAtOnce else {
-            let composerIsFree = (draft.isEmpty && !hasPendingAttachments) || (!words.isEmpty && draft == words)
-            if composerIsFree {
+            if earlier == .holds { return .holdInComposer(composerText) }
+            if ownsComposer {
                 return words.isEmpty ? .nothingToPlace : .holdInComposer(VoiceTypedHandoff.merge(incoming, into: composerText))
             }
             guard choiceUsesComposer else { return words.isEmpty ? .nothingToPlace : .keepApart }
-            return .keepApartWithoutAction
+            return .keepApartWithChoice
         }
         guard !words.isEmpty else { return .nothingToPlace }
+        if earlier == .holds { return replyRunning ? .holdInComposer(composerText) : .sendAtOnce }
         guard !replyRunning else { return .keepApart }
-        guard !hasPendingAttachments else { return .sendApart }
-        return draft.isEmpty || draft == words ? .sendAtOnce : .sendApart
+        return ownsComposer ? .sendAtOnce : .sendApart
+    }
+
+    /// What Retry may send. The server refuses a message without words, so a request kept apart with files and no words
+    /// is not sendable: it waits for the owner to add its files to a message of their own. Nothing is sent meanwhile.
+    public static func keptRequestIsSendable(text: String) -> Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     /// What starting a new turn does with a failed request that only Retry still carries.

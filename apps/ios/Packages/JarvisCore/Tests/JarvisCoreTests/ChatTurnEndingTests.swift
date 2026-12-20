@@ -580,24 +580,33 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
     func testAHandoffNeverOverwritesOrSendsAnUnsentDraftAndIsKeptApartWhileAReplyRuns() {
         typealias Placement = ChatSteeringContinuationPolicy.HandoffPlacement
         func place(
-            _ composer: String, _ incoming: String, attachments: Bool = false, running: Bool = false, sends: Bool = true
+            _ composer: String, _ incoming: String, attachments: Bool = false, running: Bool = false, sends: Bool = true,
+            earlier: ChatHandoffClaim.Standing = .none
         ) -> Placement {
             ChatSteeringContinuationPolicy.handoffPlacement(
                 incoming: incoming, composerText: composer, hasPendingAttachments: attachments,
-                replyRunning: running, sendsAtOnce: sends
+                replyRunning: running, sendsAtOnce: sends, earlier: earlier
             )
         }
-        // Idle with a free composer: the words are sent at once, as they always were. The same words already in the
-        // composer are sent once, not twice.
+        // Idle with a free composer: the words are sent at once, as they always were.
         XCTAssertEqual(place("", "What is on tomorrow?"), .sendAtOnce)
         XCTAssertEqual(place(" \n", "What is on tomorrow?"), .sendAtOnce)
-        XCTAssertEqual(place("What is on tomorrow?", "What is on tomorrow?"), .sendAtOnce)
 
         // Idle with an unsent draft or attachments: the draft is not replaced and not sent with them. The words go out
-        // as a message of their own.
+        // as a message of their own. Reading the same as the draft does not make the draft theirs: ownership is the
+        // hand-off's own claim, never a comparison of words.
         XCTAssertEqual(place("Call Mette", "What is on tomorrow?"), .sendApart)
         XCTAssertEqual(place("", "What is on tomorrow?", attachments: true), .sendApart)
+        XCTAssertEqual(place("What is on tomorrow?", "What is on tomorrow?"), .sendApart)
         XCTAssertEqual(place("What is on tomorrow?", "What is on tomorrow?", attachments: true), .sendApart)
+
+        // The same hand-off run again (its first run could not send yet) sends its own words once, while the composer is
+        // still exactly as it left it. Once anything changed it, those words were already placed and are not placed or
+        // sent a second time.
+        XCTAssertEqual(place("What is on tomorrow?", "What is on tomorrow?", earlier: .holds), .sendAtOnce)
+        XCTAssertEqual(place("What is on tomorrow?", "What is on tomorrow?", running: true, earlier: .holds), .holdInComposer("What is on tomorrow?"))
+        XCTAssertEqual(place("What is on tomorrow? And Friday?", "What is on tomorrow?", earlier: .changed), .nothingToPlace)
+        XCTAssertEqual(place("", "What is on tomorrow?", earlier: .changed), .nothingToPlace, "sent or cleared since: never twice")
 
         // While a reply runs the words are kept as a request of their own, whatever the composer holds, so the owner's
         // Send and Steer can never carry them and a second hand-off is never joined to the first.
@@ -607,22 +616,25 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(place("Call Mette", "What is on tomorrow?", attachments: true, running: true), .keepApart)
 
         // A plus action opens Chat to compose, so it never sends. Its words and its choice (files, photos, camera) go
-        // into the composer only when that composer is the message's own: empty with no attachments, or already
-        // holding exactly these words, files included.
+        // into the composer only when that composer is the message's own: empty with no attachments, or already placed
+        // by this very hand-off.
         XCTAssertEqual(place("", "Photo of lunch", sends: false), .holdInComposer("Photo of lunch"))
         XCTAssertEqual(place("", "Photo of lunch", running: true, sends: false), .holdInComposer("Photo of lunch"))
-        XCTAssertEqual(place("Photo of lunch", "Photo of lunch", sends: false), .holdInComposer("Photo of lunch"))
-        XCTAssertEqual(place("Photo of lunch", "Photo of lunch", attachments: true, sends: false), .holdInComposer("Photo of lunch"))
+        XCTAssertEqual(place("Photo of lunch", "Photo of lunch", sends: false, earlier: .holds), .holdInComposer("Photo of lunch"))
+        XCTAssertEqual(place("Photo of lunch", "Photo of lunch", attachments: true, sends: false, earlier: .holds), .holdInComposer("Photo of lunch"))
         XCTAssertEqual(place("", "", sends: false), .nothingToPlace, "nothing to add and nothing in the way: the choice runs")
 
-        // Beside any other draft or attachments, running or not, a plus action adds nothing to them and does not run:
-        // the words stay a request of their own, so the draft, its recipient and its files are never joined to them and
-        // one Send can never carry both.
-        XCTAssertEqual(place("Call Mette", "Photo of lunch", sends: false), .keepApartWithoutAction)
-        XCTAssertEqual(place("Call Mette", "Photo of lunch", running: true, sends: false), .keepApartWithoutAction)
-        XCTAssertEqual(place("", "Photo of lunch", attachments: true, sends: false), .keepApartWithoutAction)
-        XCTAssertEqual(place("Call Mette", "", sends: false), .keepApartWithoutAction, "no words, but the new files would join the draft")
-        XCTAssertEqual(place("", "", attachments: true, sends: false), .keepApartWithoutAction)
+        // Beside any other draft or attachments, running or not, a plus action adds nothing to them: the choice still
+        // runs, but its words and files are a request of their own, so the draft, its recipient and its files are never
+        // joined to them and one Send can never carry both. That holds whatever the words are, the same as the draft's
+        // included, and with no words at all.
+        XCTAssertEqual(place("Call Mette", "Photo of lunch", sends: false), .keepApartWithChoice)
+        XCTAssertEqual(place("Call Mette", "Photo of lunch", running: true, sends: false), .keepApartWithChoice)
+        XCTAssertEqual(place("", "Photo of lunch", attachments: true, sends: false), .keepApartWithChoice)
+        XCTAssertEqual(place("Photo of lunch", "Photo of lunch", sends: false), .keepApartWithChoice, "same words, not the hand-off's own")
+        XCTAssertEqual(place("Photo of lunch", "Photo of lunch", attachments: true, sends: false), .keepApartWithChoice, "same words, unrelated files")
+        XCTAssertEqual(place("Call Mette", "", sends: false), .keepApartWithChoice, "no words: the new files still never join the draft")
+        XCTAssertEqual(place("", "", attachments: true, sends: false), .keepApartWithChoice)
 
         // Live video opens Voice and never touches the composer, so it may run beside any draft; its words, if any, wait
         // apart from that draft instead of joining it.
@@ -640,6 +652,12 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(place("Call Mette", "  "), .nothingToPlace)
         XCTAssertEqual(place("Call Mette", "", running: true), .nothingToPlace)
 
+        // Whitespace is not a draft, and a draft or an attachment is: that is the one test for taking the composer.
+        typealias Policy = ChatSteeringContinuationPolicy
+        XCTAssertTrue(Policy.composerIsFree(composerText: " \n", hasPendingAttachments: false))
+        XCTAssertFalse(Policy.composerIsFree(composerText: "", hasPendingAttachments: true))
+        XCTAssertFalse(Policy.composerIsFree(composerText: "Call Mette", hasPendingAttachments: false))
+
         // Dictation that was still listening when Send was held keeps appending to the owner's draft only, and the next
         // send after the reply takes just that text, exactly once. The kept hand-off is not in it.
         var composer = ComposerDraft(text: "Call Mette")
@@ -656,6 +674,92 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         var kept = ComposerDraft(text: "Call Mette")
         XCTAssertFalse(kept.restore("What is on tomorrow?", revision: kept.revision))
         XCTAssertEqual(kept.text, "Call Mette")
+    }
+
+    func testAHandoffClaimHoldsOnlyWhileTheComposerIsExactlyAsTheHandoffLeftIt() throws {
+        let handoff = UUID()
+        let photo = UUID()
+        var composer = ComposerDraft(text: "")
+        composer.replace(with: "Photo of lunch")
+        let claim = ChatHandoffClaim(handoffID: handoff, composer: composer, attachmentIDs: [])
+        func standing(_ draft: ComposerDraft, id: UUID? = nil, _ files: [UUID] = []) -> ChatHandoffClaim.Standing {
+            claim.standing(handoffID: id ?? handoff, composer: draft, attachmentIDs: files)
+        }
+        XCTAssertEqual(standing(composer), .holds)
+        XCTAssertEqual(standing(composer, id: UUID()), .none, "another hand-off never inherits it")
+        XCTAssertEqual(standing(composer, [photo]), .changed, "a file the hand-off did not bring")
+
+        // An edit, dictation or a replacement from another device changes it, even back to the very same words, and the
+        // same words arriving again change nothing.
+        var edited = composer
+        edited.replace(with: "Photo of lunch")
+        XCTAssertEqual(standing(edited), .holds, "writing the same words is not an edit")
+        edited.edit("Photo of lunch today", revision: edited.revision)
+        XCTAssertEqual(standing(edited), .changed)
+        edited.edit("Photo of lunch", revision: edited.revision)
+        XCTAssertEqual(standing(edited), .changed, "typed back to the same words is still the owner's")
+        var dictated = composer
+        dictated.appendDictation("and dinner")
+        XCTAssertEqual(standing(dictated), .changed)
+        var replaced = composer
+        replaced.replace(with: "Call Mette")
+        XCTAssertEqual(standing(replaced), .changed)
+
+        // A send consumes the composer, so a later draft with the same words is not the hand-off's.
+        var sent = composer
+        XCTAssertEqual(sent.consume(), "Photo of lunch")
+        sent.replace(with: "Photo of lunch")
+        XCTAssertEqual(standing(sent), .changed)
+    }
+
+    func testAPlusChoiceJoinsTheComposerOnlyWhileItIsTheHandoffsOwnAndOtherwiseFollowsItsRequestApart() throws {
+        let handoff = UUID()
+        let requestID = UUID()
+        let first = UUID()
+        let second = UUID()
+        var composer = ComposerDraft(text: "")
+        composer.replace(with: "Photo of lunch")
+        var choice = ChatPlusChoice.composerBound(claim: ChatHandoffClaim(handoffID: handoff, composer: composer, attachmentIDs: []))
+
+        // A free composer takes the pick, and several results of one pick keep joining it.
+        XCTAssertEqual(choice.destination(composer: composer, attachmentIDs: []), .composer)
+        choice.didJoinComposer(composer: composer, attachmentIDs: [first])
+        XCTAssertEqual(choice.destination(composer: composer, attachmentIDs: [first]), .composer)
+        choice.didJoinComposer(composer: composer, attachmentIDs: [first, second])
+        XCTAssertEqual(choice.destination(composer: composer, attachmentIDs: [first, second]), .composer)
+
+        // The owner removing one of the picked files, or typing while the picker is open, ends the claim: nothing is
+        // attached to what is now their own draft.
+        XCTAssertEqual(choice.destination(composer: composer, attachmentIDs: [second]), .apart)
+        var typed = composer
+        typed.edit("Photo of lunch for Mette", revision: typed.revision)
+        XCTAssertEqual(choice.destination(composer: typed, attachmentIDs: [first, second]), .apart)
+        var sent = composer
+        _ = sent.consume()
+        XCTAssertEqual(choice.destination(composer: sent, attachmentIDs: []), .apart, "sent while the picker was open")
+
+        // Once a result went apart the rest of the same pick follows it, even if the composer would have taken it.
+        var apart = ChatPlusChoice.composerBound(claim: ChatHandoffClaim(handoffID: handoff, composer: composer, attachmentIDs: []))
+        apart.didKeepApart(requestID: requestID)
+        XCTAssertEqual(apart.destination(composer: composer, attachmentIDs: []), .apart)
+        XCTAssertEqual(apart.apartRequestID, requestID)
+        apart.didJoinComposer(composer: composer, attachmentIDs: [first])
+        XCTAssertEqual(apart.destination(composer: composer, attachmentIDs: [first]), .apart, "never switches back")
+
+        // A choice made beside another draft is apart from the start, with or without words of its own.
+        let withWords = ChatPlusChoice.apart(handoffID: handoff, requestID: requestID)
+        XCTAssertEqual(withWords.destination(composer: ComposerDraft(text: ""), attachmentIDs: []), .apart)
+        XCTAssertEqual(withWords.apartRequestID, requestID)
+        let withoutWords = ChatPlusChoice.apart(handoffID: handoff, requestID: nil)
+        XCTAssertEqual(withoutWords.destination(composer: ComposerDraft(text: ""), attachmentIDs: []), .apart)
+        XCTAssertNil(withoutWords.apartRequestID)
+    }
+
+    func testOnlyAKeptRequestWithWordsCanBeSentByRetry() {
+        typealias Policy = ChatSteeringContinuationPolicy
+        XCTAssertTrue(Policy.keptRequestIsSendable(text: "Photo of lunch"))
+        XCTAssertFalse(Policy.keptRequestIsSendable(text: ""), "a photo alone is refused by the server: it waits for words")
+        XCTAssertFalse(Policy.keptRequestIsSendable(text: " \n"))
     }
 
     @MainActor
@@ -691,9 +795,19 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         store.activate(epoch: 1)
         XCTAssertEqual(store.keptRequests(epoch: 1).map(\.payload), [first, second])
 
-        // Retry or Dismiss takes one out exactly once, in order, so it is never sent twice and the other stays.
-        XCTAssertEqual(store.releaseKeptRequest(id: firstID, epoch: 1), first)
+        // A pick that reaches a request that is still kept joins it where it stands, in its turn in line.
+        XCTAssertTrue(store.updateKeptRequest(id: firstID, epoch: 1) { $0 = Request(text: $0.text, attachmentNames: ["Meal.jpg"]) })
+        XCTAssertEqual(
+            store.keptRequests(epoch: 1).map(\.payload),
+            [Request(text: "What is on tomorrow?", attachmentNames: ["Meal.jpg"]), second]
+        )
+        XCTAssertFalse(store.updateKeptRequest(id: firstID, epoch: 2) { _ in }, "a stale epoch changes nothing")
+
+        // Retry or Dismiss takes one out exactly once, in order, so it is never sent twice and the other stays. A late
+        // pick for a request that already left revives nothing.
+        XCTAssertEqual(store.releaseKeptRequest(id: firstID, epoch: 1)?.text, first.text)
         XCTAssertNil(store.releaseKeptRequest(id: firstID, epoch: 1))
+        XCTAssertFalse(store.updateKeptRequest(id: firstID, epoch: 1) { $0 = first })
         XCTAssertEqual(store.keptRequests(epoch: 1).map(\.payload), [second])
 
         // A new account session or sign-out drops them, and a stale model cannot keep or read any.
