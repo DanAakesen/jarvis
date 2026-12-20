@@ -10,6 +10,7 @@ import {
 import { PI_MCP_SERVER_LABEL, PI_MODEL, PI_PREVIEW_HEADER, PI_REASONING_EFFORT } from './definition.js';
 import { answerClientTool, argumentKeyNames, type ClientToolOutcome } from './client-tools.js';
 import { PiGatewayError } from './errors.js';
+import { detectLanguage } from '../proactive/language.js';
 import { isBrainFailureDetail, type BrainGatewayStage } from './brain/outcomes.js';
 import {
   conservativeUnverifiedPiCapDkk,
@@ -589,11 +590,11 @@ interface ResponseTurn {
 const responseTurn = (grant: PiTurnGrant, deadlineAt: number, requestId?: string, trace?: BrainTrace): ResponseTurn =>
   ({ grant, deadlineAt, requestId, trace, retriesLeft: maxResponseRetries, unverifiedWork: false });
 
-function actionUnverified(turn: ResponseTurn): boolean {
+function actionUnverified(turn: ResponseTurn, closed = false): boolean {
   const { grant, phase } = turn;
   return turn.unverifiedWork || grant.remote.unverified > 0 ||
     grant.actionRuns.some(run => run.state === 'running' || run.state === 'unknown') ||
-    (phase !== undefined && (phase.unverifiedWork || phase.sawHarnessCall || phase.pendingDoorCalls.size > 0 ||
+    (phase !== undefined && (phase.unverifiedWork || phase.sawHarnessCall || (phase.pendingDoorCalls.size > 0 && !closed) ||
       (phase.sendsApproval && phase.requestSent && !phase.rejected)));
 }
 
@@ -604,6 +605,20 @@ function actionUnverified(turn: ResponseTurn): boolean {
 function ledgerShowsReadsOnly(grant: PiTurnGrant): boolean {
   return grant.actions.count === 0 && grant.actionRuns.length === 0 && grant.pushes.count === 0 && grant.remote.unverified === 0 &&
     grant.requests.count === grant.requests.completed && grant.receipts.every(receipt => !receipt.action);
+}
+
+/**
+ * Whether anything this turn did could have changed something, from the server's own evidence and never from a tool having started.
+ * Nothing can have run before the turn exists. Once the turn's door is closed, a Jarvis call item that never closed cannot have run
+ * (`ledgerShowsReadsOnly`), so it only counts while the door is still open.
+ */
+function effectsPossible(turn: ResponseTurn | undefined, closed: boolean): boolean {
+  return turn !== undefined && (actionUnverified(turn, closed) || !ledgerShowsReadsOnly(turn.grant));
+}
+
+/** An error no stage expected says nothing about what ran, so its wording follows the evidence of effects, not the error. */
+function unexpectedFailure(error: unknown, turn: ResponseTurn | undefined): PiGatewayError {
+  return new PiGatewayError('pi_failed', effectsPossible(turn, false) ? 'cut_off' : 'cut_off_clean', { cause: error, detail: 'unexpected_error' });
 }
 
 /** A visual Dan can see is the whole answer. An action is told in words, even when its receipt carries a visual, unless the tool only presents it. */
@@ -643,6 +658,7 @@ function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefin
   const confirmations = receipts.filter(receipt => !receipt.visual).slice(0, 5)
     .map(receipt => (readoutOf(receipt) ?? receipt.confirmation).trim()).filter(Boolean);
   if (receipts.length > 5) confirmations.push(`${receipts.length - 5} more tool results were recorded.`);
+  let answered = false;
   if (confirmations.length > 0) {
     const last = turn.grant.results.at(-1);
     // Every recorded read is in words, so the reply is complete and only an unverified part needs saying.
@@ -650,13 +666,14 @@ function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefin
     if (told || (actions.length === 0 && last?.tool === 'apple_maps' && last.outcome === 'ok')) {
       // The Maps receipt already answers the lookup even if the model never wrote its closing text.
       if (uncertain) confirmations.push('I could not verify any other actions. Check before repeating them.');
+      else answered = true;
     } else {
       if (uncertain) confirmations.push(failureCopy[kind].chat);
       confirmations.push(failureCopy.reply_not_written.chat);
     }
   }
   return new PiGatewayError(error.code, kind, {
-    cause: error, detail: error.detail, ...(confirmations.length ? { receipt: confirmations.join(' ') } : {}),
+    cause: error, detail: error.detail, ...(confirmations.length ? { receipt: confirmations.join(' ') } : {}), ...(answered ? { answered } : {}),
   });
 }
 
@@ -1609,6 +1626,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     } catch (error) {
       stopWatchingDeadline();
       releaseTurn?.();
+      // Nothing of this turn has run yet.
+      try { input.onEffects?.(false); } catch { /* Observing the turn never changes it. */ }
       if (error instanceof BriefingTurnError) throw error;
       if (deadline.aborted) {
         if (!timedOut()) throw error;
@@ -1622,7 +1641,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         error instanceof PiGatewayError && error.code === 'pi_budget_exhausted'
           ? 'budget_exhausted' : 'preflight_failed',
       );
-      throw error;
+      throw error instanceof PiGatewayError ? error : unexpectedFailure(error, undefined);
     }
     let usage: PiUsage | undefined;
     let firstTextMs: number | null = null;
@@ -1714,6 +1733,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         notes.push(...continuity.notes);
       }
       grant = activation.grant;
+      // The owner's own words decide the language of a result told from its receipt; the model's text, when there is any, always wins.
+      grant.language = detectLanguage([input.text]);
       if (input.onToolActivity) grant.onToolRun = toolRun;
       if (input.onWriteReceipts) {
         const notifyWriteReceipts = input.onWriteReceipts;
@@ -1820,7 +1841,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         await options.store.dropConversation(options.owner, AbortSignal.timeout(5_000)).catch(() => {});
       }
       if (outcome === 'timeout') throw failure = deadlineFailure();
-      if (outcome === 'failed' && error instanceof PiGatewayError) throw failure = withRecordedOutcome(error, turn);
+      if (outcome === 'failed' && !rejectedSelection) {
+        throw failure = withRecordedOutcome(error instanceof PiGatewayError ? error : unexpectedFailure(error, turn), turn);
+      }
       throw error;
     } finally {
       stopWatchingDeadline();
@@ -1834,6 +1857,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         }
         options.registry.close(grant.turn);
       }
+      // Told once the door is closed, so the ledger is final.
+      try { input.onEffects?.(effectsPossible(turn, true)); } catch { /* Observing the turn never changes it. */ }
       let cleanup: Promise<void> | undefined;
       const totalMs = Math.round(performance.now() - started);
       // A turn that ended before the provider reported usage still spent money once the model had started. Charge a

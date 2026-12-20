@@ -1371,6 +1371,8 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (input.msg === 'voice.pi_turn' && (input.windowsBinding === 'authenticated' || input.windowsBinding === 'origin_only')) {
       fields.windowsBinding = input.windowsBinding;
     }
+    // A failed outcome that still told a verified read from its own result; only the flag is kept, never the words.
+    if (input.msg === 'voice.pi_turn' && input.answeredFromResult === true) fields.answeredFromResult = true;
     if (input.budgetRead === 'unavailable') fields.budgetRead = input.budgetRead;
     if (Number.isSafeInteger(input.toolCount) && Number(input.toolCount) >= 0 && Number(input.toolCount) <= 10_000) fields.toolCount = input.toolCount;
     if (input.msg === 'pi.turn') {
