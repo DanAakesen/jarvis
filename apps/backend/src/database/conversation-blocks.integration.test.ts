@@ -21,6 +21,7 @@ import { proactiveSettingsRevision } from '../proactive/preferences.js';
 import { sourceIds } from '../proactive/types.js';
 import { parsePiSituationState } from '../pi/situation.js';
 import { finalizeChatBlock } from '../core/chat-blocks.js';
+import { htmlDeliveryId, voiceWindowSourceItemId } from '../core/html-delivery.js';
 import { createBrainComms } from '../pi/brain/comms.js';
 
 const configuration = loadDatabaseConfig();
@@ -361,6 +362,60 @@ describe('conversation blocks in the message store', () => {
     const block = history.messages.flatMap(message => message.blocks ?? []).find(item => item.type === 'voice-window');
     expect(block?.artifactVersion).toBe(1);
     expect((await artifacts.read(saved.id, owner, signal, block?.artifactVersion)).html).toBe('<p>Original</p>');
+  });
+
+  it('keeps one history row per Voice turn, version and artifact, replays idempotently and keeps the first block id and turn', async () => {
+    const owner = randomUUID(), signal = new AbortController().signal;
+    const artifacts = new WorkspaceHtmlArtifactStore(pool);
+    const first = await artifacts.create(owner, 'First', '<p>One</p>', [], signal);
+    const other = await artifacts.create(owner, 'Other', '<p>Other</p>', [], signal);
+    await artifacts.update(first.id, owner, '<p>Two</p>', signal);
+    const store = createConversationStore(pool);
+    const session = await store.createSession({ channel: 'voice', language: 'en' });
+    const turnOne = await store.addMessage({ sessionId: session.id, role: 'dan', text: 'Show it', model: null });
+    const turnTwo = await store.addMessage({ sessionId: session.id, role: 'dan', text: 'Show it again', model: null });
+    const viewId = 'window-reused';
+    const view = (artifactId: string) => ({ version: 1, renderer: 'html-app', title: 'Report', source: { id: 'html_generation', status: 'complete' },
+      data: { artifactId } }) as const;
+    const deliver = (turnId: string, artifactId: string, artifactVersion: number, issuedAt = new Date().toISOString()) => {
+      const shown = view(artifactId);
+      const block = { version: 1, type: 'voice-window', id: htmlDeliveryId(owner, turnId, viewId, artifactId, artifactVersion),
+        title: 'Report', summary: 'Report', source: { label: 'Voice', issuedAt }, data: { view: shown }, artifactVersion } as const;
+      return store.saveVoiceWindow!(owner, turnId, voiceWindowSourceItemId(turnId, viewId, shown, artifactVersion), block);
+    };
+    const saved = async () => (await store.getHistory({ sessionId: session.id, limit: 20 })).messages
+      .filter(message => message.role === 'jarvis').map(message => ({ turn: message.replyToTurnId, block: message.blocks?.[0] }));
+
+    expect(await deliver(turnOne!.id, first.id, 1, '2030-01-01T10:00:00.000Z')).toBe(true);
+    expect(await deliver(turnTwo!.id, first.id, 1, '2030-01-01T11:00:00.000Z')).toBe(true);
+    expect(await deliver(turnOne!.id, first.id, 2, '2030-01-01T10:05:00.000Z')).toBe(true);
+    expect(await deliver(turnTwo!.id, other.id, 1, '2030-01-01T11:05:00.000Z')).toBe(true);
+    const rows = await saved();
+    expect(rows.map(row => [row.turn, row.block?.artifactVersion])).toEqual([
+      [turnOne!.id, 1], [turnTwo!.id, 1], [turnOne!.id, 2], [turnTwo!.id, 1]]);
+    expect(new Set(rows.map(row => row.block?.id)).size).toBe(4);
+    expect(rows.map(row => row.block?.id)).toEqual([
+      htmlDeliveryId(owner, turnOne!.id, viewId, first.id, 1), htmlDeliveryId(owner, turnTwo!.id, viewId, first.id, 1),
+      htmlDeliveryId(owner, turnOne!.id, viewId, first.id, 2), htmlDeliveryId(owner, turnTwo!.id, viewId, other.id, 1)]);
+
+    const concurrent = await Promise.all([1, 2, 3].map(() => deliver(turnOne!.id, first.id, 1, '2031-06-01T00:00:00.000Z')));
+    expect(concurrent).toEqual([true, true, true]);
+    expect(await deliver(turnTwo!.id, first.id, 1, '2031-06-01T00:00:00.000Z')).toBe(true);
+    const replayed = await saved();
+    expect(replayed).toHaveLength(4);
+    expect(replayed.map(row => row.block?.id)).toEqual(rows.map(row => row.block?.id));
+    expect(replayed.map(row => [row.turn, row.block?.artifactVersion])).toEqual(rows.map(row => [row.turn, row.block?.artifactVersion]));
+    expect(replayed[2]).toEqual(rows[2]);
+    expect(replayed[3]).toEqual(rows[3]);
+
+    const legacyShown = view(first.id);
+    const legacy = { version: 1, type: 'voice-window', id: randomUUID(), title: 'Report', summary: 'Report',
+      source: { label: 'Voice', issuedAt: new Date().toISOString() }, data: { view: legacyShown } } as const;
+    expect(await store.saveVoiceWindow!(owner, turnOne!.id, voiceWindowSourceItemId(turnOne!.id, viewId, legacyShown), legacy)).toBe(true);
+    const withLegacy = await saved();
+    expect(withLegacy).toHaveLength(5);
+    expect(withLegacy.slice(0, 4)).toEqual(replayed);
+    expect(withLegacy[4]?.block?.id).toBe(legacy.id);
   });
 
   it.each([false, true])('keeps the saved reply linked to its turn in history (reply push enabled: %s)', async (notify) => {

@@ -21,8 +21,9 @@ function digest(tuple: readonly (string | number)[]): Buffer {
  * The identity of one Voice turn showing one exact version of one artifact in one window. It is derived on the server from the
  * owner, the turn (a message id, unique across sessions), the window, the artifact the view shows and the version, so a replay
  * of the same delivery gets the same id and any other turn, version, or artifact in a reused window gets a different one. The
- * owner never appears in it and nothing a model supplies feeds it. It is shaped as a version 4 UUID so it is a valid Chat
- * block id: the live frame and the saved block carry the same value.
+ * owner never appears in it. The window id may be chosen by the model, so it is only one input beside server-held values and
+ * is never trusted alone. It is shaped as a version 4 UUID so it is a valid Chat block id: the live frame and the saved block
+ * carry the same value.
  */
 export function htmlDeliveryId(ownerId: string, turnId: string, viewId: string, artifactId: string, artifactVersion: number): string {
   const bytes = digest(['jarvis-html-delivery:v2', ownerId, turnId, viewId, artifactId.toLowerCase(), artifactVersion]).subarray(0, 16);
@@ -42,4 +43,3 @@ export function voiceWindowSourceItemId(turnId: string, viewId: string, view: Ge
   }
   return 'voice-window:' + createHash('sha256').update(viewId).digest('hex');
 }
-
