@@ -170,8 +170,7 @@ export function createProactiveOutreachStore(
         .input('owner', sql.UniqueIdentifier, owner)
         .input('item', sql.UniqueIdentifier, itemId)
         .input('rating', sql.NVarChar(8), rating)
-        .input('guarded', sql.Bit, expected !== undefined && expected !== null)
-        .input('expectAbsent', sql.Bit, expected === null)
+        .input('guarded', sql.Bit, expected !== undefined)
         .input('expectedRating', sql.NVarChar(8), expected?.rating ?? null)
         .input('expectedNote', sql.NVarChar(400), expected?.note ?? null);
       const policy = itemPolicySql(request, settings);
@@ -182,7 +181,7 @@ export function createProactiveOutreachStore(
           SELECT TOP (1) @latest = id, @currentRating = rating, @currentNote = rating_note
             FROM dbo.proactive_outreach WITH (UPDLOCK, HOLDLOCK)
             WHERE owner_object_id = @owner AND item_id = @item ORDER BY created_at DESC;
-          IF @latest IS NOT NULL AND (@expectAbsent = 1 OR ${staleVoteSql})
+          IF @latest IS NOT NULL AND (${staleVoteSql})
             THROW ${ratingConflictNumber}, N'outreach_rating_changed', 1;
           UPDATE dbo.proactive_outreach
           SET
@@ -195,6 +194,34 @@ export function createProactiveOutreachStore(
           COMMIT TRANSACTION;
           SELECT @linked AS linked;`);
         return (recordset[0]?.linked ?? 0) > 0;
+      } catch (error) {
+        if ((error as { number?: number }).number === ratingConflictNumber) throw new OutreachRatingConflictError();
+        throw error;
+      }
+    },
+
+    async rateUnlinked(itemId, rating) {
+      // The range lock on this finding's outreach rows (empty or not) is held until the commit, so a link cannot be created
+      // between the absence check and the finding write.
+      const settings = await readSettings();
+      const request = pool.request()
+        .input('owner', sql.UniqueIdentifier, owner)
+        .input('item', sql.UniqueIdentifier, itemId)
+        .input('messageRating', sql.NVarChar(8), rating === 'up' ? 'useful' : 'wrong');
+      const policy = itemPolicySql(request, settings);
+      try {
+        const { recordset } = await request.query<{ found: number }>(`SET XACT_ABORT ON;
+          BEGIN TRANSACTION;
+          DECLARE @latest uniqueidentifier;
+          SELECT TOP (1) @latest = id FROM dbo.proactive_outreach WITH (UPDLOCK, HOLDLOCK)
+            WHERE owner_object_id = @owner AND item_id = @item ORDER BY created_at DESC;
+          IF @latest IS NOT NULL THROW ${ratingConflictNumber}, N'outreach_rating_changed', 1;
+          ${writeFindingVoteSql(policy)}
+          DECLARE @found int = CASE WHEN EXISTS (SELECT 1 FROM dbo.proactive_items
+            WHERE owner_object_id = @owner AND id = @item ${policy}) THEN 1 ELSE 0 END;
+          COMMIT TRANSACTION;
+          SELECT @found AS found;`);
+        return (recordset[0]?.found ?? 0) > 0;
       } catch (error) {
         if ((error as { number?: number }).number === ratingConflictNumber) throw new OutreachRatingConflictError();
         throw error;

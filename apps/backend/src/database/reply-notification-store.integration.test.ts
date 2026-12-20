@@ -1112,26 +1112,36 @@ describe('linked proactive feedback on SQL Server', () => {
     expect(await feedbackOf(finding.id)).toBe('useful');
   });
 
-  it('treats expected null as a confirmed absence: a linked outreach is refused inside the transaction, and a link racing the check never gets overwritten', async () => {
+  it('rates a confirmed-unlinked finding under the absence lock: a linked outreach is refused, and a link racing the vote never leaves a half write', async () => {
     const lone = await newFinding();
-    expect(await outreach.rateByItem(lone.id, 'down', null)).toBe(false);
-    expect(await feedbackOf(lone.id)).toBeNull();
+    expect(await outreach.rateUnlinked(lone.id, 'down')).toBe(true);
+    expect(await feedbackOf(lone.id)).toBe('wrong');
+    expect(await outreach.rateUnlinked(randomUUID(), 'down')).toBe(false);
     const finding = await newFinding();
     const created = await linkedOutreach(finding.id);
     await outreach.rate(created.id, 'up', 'phone note');
-    await expect(outreach.rateByItem(finding.id, 'down', null)).rejects.toBeInstanceOf(OutreachRatingConflictError);
+    await expect(outreach.rateUnlinked(finding.id, 'down')).rejects.toBeInstanceOf(OutreachRatingConflictError);
     expect(await outreach.get(created.id)).toMatchObject({ rating: 'up', ratingNote: 'phone note' });
     expect(await feedbackOf(finding.id)).toBe('useful');
-    // A link created at the same moment as a vote that confirmed absence: either the vote finds it and is refused, or the link
-    // waits for the vote's range lock and lands unrated. Any other failure, a deadlock (1205) included, is a bug.
+    // A finding the owner's settings hide is not written, and the caller is told so.
+    const original = await store.settings.read();
+    const hidden = await newFinding();
+    try {
+      await store.settings.patch({ categories: { status: false } });
+      expect(await outreach.rateUnlinked(hidden.id, 'down')).toBe(false);
+    } finally {
+      await store.settings.patch({ categories: original.categories, suggestionScope: original.suggestionScope });
+    }
+    expect(await feedbackOf(hidden.id)).toBeNull();
+    // A link created at the same moment as the vote waits for its range lock or makes it conflict; the finding carries the
+    // vote exactly when the vote was saved. Any other failure, a deadlock (1205) included, is a bug.
     for (let round = 0; round < 8; round += 1) {
       const racing = await newFinding();
-      const settled = await Promise.allSettled([outreach.rateByItem(racing.id, 'down', null), linkedOutreach(racing.id)]);
-      const unexpected = settled.flatMap((entry) =>
-        entry.status === 'rejected' && !(entry.reason instanceof OutreachRatingConflictError) ? [entry.reason] : []);
-      expect(unexpected).toEqual([]);
-      const linked = await outreach.getByItem(racing.id);
-      expect(linked).toMatchObject({ rating: null });
+      const [vote, link] = await Promise.allSettled([outreach.rateUnlinked(racing.id, 'down'), linkedOutreach(racing.id)]);
+      expect(link.status).toBe('fulfilled');
+      if (vote.status === 'rejected') expect(vote.reason).toBeInstanceOf(OutreachRatingConflictError);
+      expect(await feedbackOf(racing.id)).toBe(vote.status === 'fulfilled' ? 'wrong' : null);
+      expect(await outreach.getByItem(racing.id)).toMatchObject({ rating: null });
     }
   });
 

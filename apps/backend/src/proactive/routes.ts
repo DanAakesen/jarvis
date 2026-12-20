@@ -707,20 +707,21 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
 
     if (options.registerItemDetail) {
       app.get<{ Params: { id: string } }>('/proactive/items/:id', async (request, reply) => {
+        reply.header('Cache-Control', 'private, no-store');
         if (!owner(request, reply)) return;
         if (!uuidPattern.test(request.params.id)) return reply.code(404).send({ error: 'not_found' });
         const item = await options.store.items.get(request.params.id, true);
         if (!item) return reply.code(404).send({ error: 'not_found' });
         if (!options.outreach) return item;
         // The linked-vote token of the newest outreach for this visible finding: a string, or null once the lookup confirmed
-        // that none is linked. A failed lookup omits it, so a client never reads a read failure as "unlinked".
-        reply.header('Cache-Control', 'private, no-store');
+        // that none is linked. A failed lookup says so with `outreachRevisionUnavailable` and carries no token, so a client
+        // never reads a read failure as "unlinked"; a server without an outreach store sends neither (legacy).
         try {
           const linked = await options.outreach.getByItem(item.id);
           return { ...item, outreachRevision: linked ? outreachRevision(linked) : null };
         } catch {
           app.log.warn({ reason: 'outreach_lookup_failed' }, 'proactive.failed');
-          return item;
+          return { ...item, outreachRevisionUnavailable: true };
         }
       });
     }
@@ -740,19 +741,23 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         const rating = feedback.action === 'useful' ? 'up' : 'down';
         const outreach = options.outreach;
         try {
-          // `expected` null is a confirmed absence: the store then refuses the write inside its transaction if a link has appeared.
-          let expected: OutreachVoteState | null | undefined;
+          // A token is only honoured against a row that still exists: a link that vanished since the client read it is a
+          // change, never a licence to overwrite. `expectedRevision: null` is a confirmed absence, written under the store's lock.
+          let expected: OutreachVoteState | undefined;
           if (feedback.expectedRevision !== undefined) {
             const current = await outreach.getByItem(visible.id);
-            if (!current) expected = null;
-            else {
-              const sameRating = current.rating === rating;
-              if (feedback.expectedRevision === null ? !sameRating
-                : outreachRevision(current) !== feedback.expectedRevision && !sameRating) {
-                return reply.code(409).send({ error: 'outreach_rating_changed', current: outreachView(current) });
-              }
-              expected = { rating: current.rating, note: current.ratingNote };
+            if (!current) {
+              if (feedback.expectedRevision !== null) return reply.code(409).send({ error: 'outreach_rating_changed' });
+              if (!await outreach.rateUnlinked(visible.id, rating)) return reply.code(404).send({ error: 'not_found' });
+              const rated = await options.store.items.get(visible.id).catch(() => undefined) ?? visible;
+              return { ...rated, outreachRevision: null };
             }
+            const sameRating = current.rating === rating;
+            if (feedback.expectedRevision === null ? !sameRating
+              : outreachRevision(current) !== feedback.expectedRevision && !sameRating) {
+              return reply.code(409).send({ error: 'outreach_rating_changed', current: outreachView(current) });
+            }
+            expected = { rating: current.rating, note: current.ratingNote };
           }
           if (await outreach.rateByItem(visible.id, rating, expected)) {
             // The vote is saved; a failed read-back must not turn it into a 503.
@@ -760,10 +765,15 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
             const linked = await outreach.getByItem(visible.id).catch(() => undefined);
             return linked ? { ...rated, outreachRevision: outreachRevision(linked) } : rated;
           }
+          // A token was sent for a link that no longer exists: that is a change, not a finding-only write.
+          if (feedback.expectedRevision !== undefined) return reply.code(409).send({ error: 'outreach_rating_changed' });
         } catch (error) {
           if (error instanceof OutreachRatingConflictError) {
-            const current = await outreach.getByItem(visible.id).catch(() => undefined);
-            if (current) return reply.code(409).send({ error: 'outreach_rating_changed', current: outreachView(current) });
+            // Without a readable current vote nothing is saved either: 409 when the link is gone, 503 when it cannot be read.
+            const current = await outreach.getByItem(visible.id).catch(() => null);
+            if (current !== null) {
+              return reply.code(409).send({ error: 'outreach_rating_changed', ...(current ? { current: outreachView(current) } : {}) });
+            }
           }
           app.log.warn({ reason: 'outreach_rating_failed' }, 'proactive.failed');
           return reply.code(503).send({ error: feedbackWriteUnavailable });

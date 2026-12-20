@@ -524,10 +524,13 @@ describe('outreach thumbs', () => {
         const unlinked = (await read(loose.id)).json();
         expect(unlinked.outreachRevision).toBeNull();
         expect(Object.hasOwn(unlinked, 'outreachRevision')).toBe(true);
-        expect((await read(randomUUID())).statusCode).toBe(404);
+        const missing = await read(randomUUID());
+        expect(missing.statusCode).toBe(404);
+        expect(missing.headers['cache-control']).toBe('private, no-store');
         getByItem.mockRejectedValueOnce(new Error('database unavailable'));
         const unknown = await read(item.id);
         expect(unknown.statusCode).toBe(200);
+        expect(unknown.json()).toMatchObject({ id: item.id, outreachRevisionUnavailable: true });
         expect(Object.hasOwn(unknown.json(), 'outreachRevision')).toBe(false);
         await app.close();
       });
@@ -540,6 +543,7 @@ describe('outreach thumbs', () => {
         });
         const unlinkedVote = await rateItem(app, loose.id, 'wrong', { expectedRevision: null });
         expect(unlinkedVote.statusCode).toBe(200);
+        expect(unlinkedVote.json()).toMatchObject({ id: loose.id, feedback: 'wrong', outreachRevision: null });
         expect((await store.items.get(loose.id))?.feedback).toBe('wrong');
         for (const bad of [{ action: 'seen', expectedRevision: null }, { action: 'wrong', expectedRevision: 'nope' }, { action: 'wrong', expectedRevision: 7 }]) {
           expect((await app.inject({ method: 'POST', url: `/proactive/items/${loose.id}/feedback`, payload: bad })).statusCode).toBe(400);
@@ -553,11 +557,18 @@ describe('outreach thumbs', () => {
         expect((await store.items.get(item.id))?.feedback).toBe('useful');
         // The route saw no link, then one appeared before the write: the store refuses it and nothing is overwritten.
         const real = outreach.getByItem.bind(outreach);
-        vi.spyOn(outreach, 'getByItem').mockResolvedValueOnce(undefined).mockImplementation(real);
+        const lookup = vi.spyOn(outreach, 'getByItem').mockResolvedValueOnce(undefined).mockImplementation(real);
         const raced = await rateItem(app, item.id, 'wrong', { expectedRevision: null });
         expect(raced.statusCode).toBe(409);
         expect(raced.json().current).toMatchObject({ rating: 'up', ratingNote: 'phone note' });
         expect(await outreach.get(record.id)).toMatchObject({ rating: 'up', ratingNote: 'phone note' });
+        expect((await store.items.get(item.id))?.feedback).toBe('useful');
+        // A string revision for a link that is no longer there never becomes a finding-only write: 409 without `current`.
+        const token = outreachRevision({ rating: 'up', ratingNote: 'phone note' });
+        lookup.mockResolvedValueOnce(undefined);
+        const vanished = await rateItem(app, item.id, 'wrong', { expectedRevision: token });
+        expect(vanished.statusCode).toBe(409);
+        expect(vanished.json()).toEqual({ error: 'outreach_rating_changed' });
         expect((await store.items.get(item.id))?.feedback).toBe('useful');
         await app.close();
       });
@@ -620,7 +631,7 @@ describe('outreach thumbs', () => {
         await app.close();
       });
 
-      it('rejects a revision on any action but a thumb, and ignores it for a finding without an outreach', async () => {
+      it('rejects a revision on any action but a thumb, and never lets a revision for a missing link become a finding-only write', async () => {
         const { app, store, item } = await build();
         expect((await rateItem(app, item.id, 'dismiss', { expectedRevision: 'a'.repeat(64) })).statusCode).toBe(400);
         expect((await rateItem(app, item.id, 'useful', { expectedRevision: 'nope' })).statusCode).toBe(400);
@@ -628,9 +639,10 @@ describe('outreach thumbs', () => {
           dedupeKey: 'alone', title: 'Alone', body: 'b', category: 'status', suggestionScope: 'unknown',
           urgency: 'normal', dueAt: null, evidence: [], runId: null,
         });
-        const rated = await rateItem(app, alone.id, 'useful', { expectedRevision: 'a'.repeat(64) });
-        expect(rated.statusCode).toBe(200);
-        expect(rated.json().outreachRevision).toBeUndefined();
+        const refused = await rateItem(app, alone.id, 'useful', { expectedRevision: 'a'.repeat(64) });
+        expect(refused.statusCode).toBe(409);
+        expect(refused.json()).toEqual({ error: 'outreach_rating_changed' });
+        expect((await store.items.get(alone.id))?.feedback).toBeNull();
         await app.close();
       });
 

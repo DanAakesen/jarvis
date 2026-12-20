@@ -30,10 +30,17 @@ export interface OutreachStore {
    * the note and `ratedAt`; a different one drops the note, which belonged to the opposite rating. False, with nothing
    * written, when no outreach is linked: the caller then rates the finding alone. With `expected`, the vote on the
    * latest linked outreach (the one `getByItem` returns) is checked as `rate` does, and a change throws
-   * `OutreachRatingConflictError`. `expected: null` is a confirmed absence: any linked outreach throws it, checked in the
-   * same transaction as the write.
+   * `OutreachRatingConflictError`.
    */
-  rateByItem(itemId: string, rating: OutreachRating, expected?: OutreachVoteState | null): Promise<boolean>;
+  rateByItem(itemId: string, rating: OutreachRating, expected?: OutreachVoteState): Promise<boolean>;
+  /**
+   * Rates a finding the caller confirmed has no outreach, under the same lock that `rateByItem` takes on the newest linked
+   * row (a range lock, so it also holds while nothing is linked). A link that exists, or that was created before the lock,
+   * throws `OutreachRatingConflictError` and nothing is written; otherwise the finding's `feedback` is written in that
+   * transaction, so no outreach can appear between the check and the write. True when the finding is visible and now
+   * carries the vote, false when it is hidden or gone.
+   */
+  rateUnlinked(itemId: string, rating: OutreachRating): Promise<boolean>;
   getByItem(itemId: string): Promise<OutreachRecord | undefined>;
   pushesSince(since: Date): Promise<number>;
 }
@@ -116,11 +123,14 @@ export function createMemoryOutreachStore(
     rateByItem: (itemId, rating, expected) => serialized(async () => {
       const linked = [...rows.values()].filter((candidate) => candidate.itemId === itemId);
       if (linked.length === 0) return false;
-      if (expected === null) throw new OutreachRatingConflictError();
       const latest = latestOf(linked);
       if (expected && (latest.rating !== expected.rating || latest.ratingNote !== expected.note)) throw new OutreachRatingConflictError();
       await writeBoth(linked, rating, undefined);
       return true;
+    }),
+    rateUnlinked: (itemId, rating) => serialized(async () => {
+      if ([...rows.values()].some((candidate) => candidate.itemId === itemId)) throw new OutreachRatingConflictError();
+      return Boolean(await findings?.applyFeedback(itemId, rating === 'up' ? 'useful' : 'wrong'));
     }),
     async getByItem(itemId) {
       const linked = [...rows.values()].filter((candidate) => candidate.itemId === itemId);
