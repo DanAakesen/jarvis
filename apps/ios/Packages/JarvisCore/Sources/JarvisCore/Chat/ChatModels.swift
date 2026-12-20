@@ -326,7 +326,28 @@ public struct ChatAttachmentUpload: Sendable {
     }
 }
 
+/// The server's refusal of a draft revision it has already sent (HTTP 409, code `draft_already_sent`). Nothing was
+/// stored for the refused request. `messageId` is present only when the refused revision is the one that was sent, so it
+/// names the stored message; a revision older than `sentRevision` has no message of its own. `turnId` is present only
+/// when that message started a turn that can still be followed (a steer has none).
+public struct DraftAlreadySent: Equatable, Sendable {
+    public let draftRevision: Int
+    public let sentRevision: Int
+    public let messageId: String?
+    public let sessionId: String?
+    public let turnId: String?
+
+    public init(draftRevision: Int, sentRevision: Int, messageId: String? = nil, sessionId: String? = nil, turnId: String? = nil) {
+        self.draftRevision = draftRevision
+        self.sentRevision = sentRevision
+        self.messageId = messageId
+        self.sessionId = sessionId
+        self.turnId = turnId
+    }
+}
+
 public enum JarvisChatClientError: Error, Equatable, Sendable {
+    case draftAlreadySent(DraftAlreadySent)
     case invalidTextLength
     case tooManyAttachments
     case invalidAttachmentIDs
@@ -342,6 +363,11 @@ public enum JarvisChatClientError: Error, Equatable, Sendable {
     public var serverFailure: ChatTurnFailure? {
         guard case let .serverEvent(code, message) = self else { return nil }
         return ChatTurnFailure(code: code, message: message?.isEmpty == false ? message : nil)
+    }
+
+    public var draftRefusal: DraftAlreadySent? {
+        guard case let .draftAlreadySent(refusal) = self else { return nil }
+        return refusal
     }
 }
 

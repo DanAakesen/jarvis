@@ -119,8 +119,17 @@ public final class JarvisChatClient: Sendable {
         let response = try await client.performChatStream(
             method: .post,
             path: ["conversation", "sessions", sessionId, "turns"],
-            body: body
+            body: body,
+            additionalSuccessStatuses: [409]
         )
+        if response.statusCode == 409 {
+            let refused = try await Self.readBoundedBody(response)
+            if let refusal = Self.draftRefusal(from: refused, sessionId: sessionId, requestedRevision: draftRevision) {
+                throw JarvisChatClientError.draftAlreadySent(refusal)
+            }
+            // A busy conversation, a changed tab or any 409 this client does not recognise keeps its old meaning.
+            throw JarvisClientError.httpStatus(409)
+        }
         return eventStream(from: response, sessionId: sessionId)
     }
 
@@ -182,24 +191,27 @@ public final class JarvisChatClient: Sendable {
 
     /// Adds a follow-up message to the turn that is still running, so the user can steer it mid-answer.
     /// Returns the persisted message so the optimistic row can be replaced by identity.
-    /// A nil result means no turn is active any more; it does not resubmit the text.
+    /// A nil result means no turn is active any more; it does not resubmit the text. A draft revision the server has
+    /// already sent throws `draftAlreadySent`: nothing was stored, and it is never read as "no turn is active".
     public func steerTurn(sessionId: String, text: String, turnId: String? = nil, draftRevision: Int? = nil) async throws -> ChatMessage? {
         guard Self.validID(sessionId) else { throw JarvisChatClientError.invalidResponse }
         try validateTurn(text: text, attachmentIds: [], screenContext: nil)
-        do {
-            let response = try await client.performAuthenticatedRequest(
-                method: .post,
-                path: ["conversation", "sessions", sessionId, "steer"],
-                headers: turnId.map { ["X-Jarvis-Turn-Id": $0] } ?? [:],
-                body: try encode(SteerTurnRequest(draftRevision: draftRevision, text: text)),
-                idempotent: false
-            )
-            guard response.statusCode == 202 else { throw JarvisChatClientError.invalidResponse }
-            return try Self.decodeMessage(response.body, expectedRole: .dan, sessionId: sessionId)
-        } catch let error as JarvisClientError {
-            if case .httpStatus(409) = error { return nil }
-            throw error
+        let response = try await client.performAuthenticatedRequest(
+            method: .post,
+            path: ["conversation", "sessions", sessionId, "steer"],
+            headers: turnId.map { ["X-Jarvis-Turn-Id": $0] } ?? [:],
+            body: try encode(SteerTurnRequest(draftRevision: draftRevision, text: text)),
+            idempotent: false,
+            additionalSuccessStatuses: [409]
+        )
+        if response.statusCode == 409 {
+            if let refusal = Self.draftRefusal(from: response.body, sessionId: sessionId, requestedRevision: draftRevision) {
+                throw JarvisChatClientError.draftAlreadySent(refusal)
+            }
+            return nil
         }
+        guard response.statusCode == 202 else { throw JarvisChatClientError.invalidResponse }
+        return try Self.decodeMessage(response.body, expectedRole: .dan, sessionId: sessionId)
     }
 
     public func cancelTurn(sessionId: String, messageId: String) async throws -> Bool {
@@ -583,6 +595,49 @@ public final class JarvisChatClient: Sendable {
             Int64(value) != nil
     }
 
+    /// Reads a refusal body, at most 16 KiB. An unreadable or oversized body yields empty data, so the caller treats the
+    /// 409 as one it does not recognise.
+    private static func readBoundedBody(_ response: HTTPStreamResponse) async throws -> Data {
+        var data = Data()
+        do {
+            for try await chunk in response.body {
+                data.append(chunk)
+                if data.count > 16 * 1024 { return Data() }
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return Data()
+        }
+        return data
+    }
+
+    /// Decodes a `draft_already_sent` refusal for the exact revision this request carried. Anything else, including a
+    /// refusal for another revision or session or one sent without a revision, is not recognised and returns nil.
+    static func draftRefusal(from data: Data, sessionId: String, requestedRevision: Int?) -> DraftAlreadySent? {
+        guard let requestedRevision, data.count <= 16 * 1024,
+              let body = try? JSONDecoder().decode(DraftAlreadySentBody.self, from: data),
+              body.code == "draft_already_sent",
+              let revision = body.draftRevision, revision == requestedRevision,
+              let sent = body.sentRevision, (1...2_147_483_646).contains(sent), revision >= 1, revision <= sent
+        else { return nil }
+        if let echoed = body.sessionId, echoed != sessionId { return nil }
+        var messageId: String?
+        if let value = body.messageId {
+            // The server names the stored message only for the revision it sent.
+            guard validID(value), revision == sent else { return nil }
+            messageId = value
+        }
+        var turnId: String?
+        if let value = body.turnId {
+            guard let messageId, value == messageId else { return nil }
+            turnId = value
+        }
+        return DraftAlreadySent(
+            draftRevision: revision, sentRevision: sent, messageId: messageId, sessionId: sessionId, turnId: turnId
+        )
+    }
+
     private static func validUUID(_ value: String) -> Bool {
         value.range(
             of: #"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"#,
@@ -612,6 +667,15 @@ private struct SendTurnRequest: Encodable {
 private struct PiFailureBody: Decodable {
     let error: String?
     let code: String?
+}
+
+private struct DraftAlreadySentBody: Decodable {
+    let code: String?
+    let draftRevision: Int?
+    let sentRevision: Int?
+    let messageId: String?
+    let sessionId: String?
+    let turnId: String?
 }
 
 private struct SteerTurnRequest: Encodable {

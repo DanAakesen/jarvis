@@ -1552,6 +1552,7 @@ final class JarvisChatModel: ObservableObject {
                 self.removeMessages(ids: [followUpID])
                 return
             }
+            var revision: Int?
             do {
                 let rootID: String?
                 if let knownRoot { rootID = knownRoot } else { rootID = await accepted?.value }
@@ -1567,7 +1568,7 @@ final class JarvisChatModel: ObservableObject {
                 // An explicit steer stays pinned to the session of the reply the owner chose.
                 let expectedSessionID = intent == .steerRunningTurn && explicitTurnMessageID == nil
                     ? currentSessionID : (pinnedSessionID ?? currentSessionID)
-                let revision = await self.sharedDraft?.revision(for: submission)
+                revision = await self.sharedDraft?.revision(for: submission)
                 guard ChatSteeringContinuationPolicy.canContinue(
                     taskCancelled: Task.isCancelled,
                     isSessionValid: self.isSessionValid
@@ -1675,6 +1676,26 @@ final class JarvisChatModel: ObservableObject {
                     error: error,
                     originalTurnFailedWithAuthInvalidation: self.steeringQueue.originalTurnFailedWithAuthInvalidation
                 ) else {
+                    return
+                }
+                if let refusal = (error as? JarvisChatClientError)?.draftRefusal {
+                    // Nothing was stored. The stored message decides whether this correction was already sent; it is
+                    // never sent again or queued.
+                    await self.settleDraftAlreadySent(
+                        refusal,
+                        request: PendingDispatchedSubmission(
+                            sessionID: pinnedSessionID,
+                            text: text,
+                            attachments: attachments,
+                            visualFrame: visualFrame,
+                            draftRevision: draftRevision,
+                            priorServerMessageIDs: []
+                        ),
+                        submission: submission,
+                        acceptedRevision: revision,
+                        registrationID: nil,
+                        steering: intent
+                    )
                     return
                 }
                 self.actionError = self.message(for: error)
@@ -2441,6 +2462,7 @@ final class JarvisChatModel: ObservableObject {
             messages.filter { $0.sessionID != "local" && (sessionID == nil || $0.sessionID == sessionID) }.map(\.id)
         )
         var attachmentIDs: [String] = []
+        var revision: Int?
         do {
             if !attachments.isEmpty { statusLine = JarvisChatLocalization.string(.thinkingAttachments, language: appLanguage) }
             for attachment in attachments {
@@ -2470,7 +2492,8 @@ final class JarvisChatModel: ObservableObject {
                     sessionId: sessionID, source: visualFrame.source, jpeg: visualFrame.jpeg, question: text
                 )
             }
-            let revision = await sharedDraft?.revision(for: submission)
+            let sentRevision = await sharedDraft?.revision(for: submission)
+            revision = sentRevision
             try Task.checkCancellation()
             guard isSessionValid else { throw CancellationError() }
             priorServerMessageIDs = Set(messages.filter { $0.sessionID == sessionID && $0.sessionID != "local" }.map(\.id))
@@ -2490,7 +2513,7 @@ final class JarvisChatModel: ObservableObject {
                 text: text,
                 attachmentIds: attachmentIDs,
                 visualContext: visualContext,
-                draftRevision: revision
+                draftRevision: sentRevision
             )
             try await consume(
                 events,
@@ -2498,7 +2521,7 @@ final class JarvisChatModel: ObservableObject {
                 submissionRegistrationID: submissionRegistrationID,
                 submittedAttachments: attachments
             ) {
-                self.sharedDraft?.finish(submission, acceptedRevision: revision)
+                self.sharedDraft?.finish(submission, acceptedRevision: sentRevision)
             }
             discardOptimisticMessage()
             finishObservingTurn(token: token)
@@ -2516,7 +2539,9 @@ final class JarvisChatModel: ObservableObject {
                 uploadedAttachmentIDs: attachmentIDs,
                 priorServerMessageIDs: priorServerMessageIDs,
                 queuedAfterRefusal: queuedAfterRefusal,
-                submissionID: submission?.id
+                submissionID: submission?.id,
+                submission: submission,
+                sentRevision: revision
             )
         }
     }
@@ -2561,7 +2586,9 @@ final class JarvisChatModel: ObservableObject {
         uploadedAttachmentIDs: [String] = [],
         priorServerMessageIDs: Set<String> = [],
         queuedAfterRefusal: Bool = false,
-        submissionID: UUID? = nil
+        submissionID: UUID? = nil,
+        submission: JarvisSharedChatDraft.Submission? = nil,
+        sentRevision: Int? = nil
     ) async {
         if ChatSteeringContinuationPolicy.isAuthInvalidationError(error) {
             finishActivePreAckSubmission(id: submissionRegistrationID)
@@ -2725,6 +2752,26 @@ final class JarvisChatModel: ObservableObject {
             dismissTurnNotice()
             actionError = failureMessage
             failedTurn = failed
+        case .draftAlreadySent(let refusal):
+            if activePreAckSubmissionID == submissionRegistrationID {
+                activePreAckSubmissionID = nil
+            }
+            await settleDraftAlreadySent(
+                refusal,
+                request: PendingDispatchedSubmission(
+                    sessionID: sessionID,
+                    text: retry.text,
+                    attachments: retry.attachments,
+                    uploadedAttachmentIDs: uploadedAttachmentIDs,
+                    visualFrame: retry.visualFrame,
+                    draftRevision: draftRevision,
+                    priorServerMessageIDs: []
+                ),
+                submission: submission,
+                acceptedRevision: sentRevision,
+                registrationID: submissionRegistrationID,
+                steering: nil
+            )
         case .cancelledBeforeDispatch:
             if activePreAckSubmissionID == submissionRegistrationID {
                 activePreAckSubmissionID = nil
@@ -2766,6 +2813,83 @@ final class JarvisChatModel: ObservableObject {
             finishActivePreAckSubmission(id: submissionRegistrationID)
             await resolveUnconfirmedTurn(turn, shouldDiscoverActive: false)
         }
+    }
+
+    /// The server refused this request because that revision of the shared draft was already sent (`draft_already_sent`),
+    /// and stored nothing for it. This is not a busy turn: it is never queued, replayed or retried. The stored message
+    /// decides what it means. The same text and attachments mean the first request got through and only its answer was
+    /// lost, so nothing more is sent and the owner is told so. Anything else is not provably this text, so it goes back to
+    /// the owner whole (the failed request for a send, the composer for a steer) with a plain notice, and only the owner's
+    /// own Send or Retry can send it, under a fresh revision. The shared draft is released at the refused revision, so
+    /// that next send reads the server's current one instead of repeating this one.
+    private func settleDraftAlreadySent(
+        _ refusal: DraftAlreadySent,
+        request: PendingDispatchedSubmission,
+        submission: JarvisSharedChatDraft.Submission?,
+        acceptedRevision: Int?,
+        registrationID: UUID?,
+        steering: ChatSteeringContinuationPolicy.FollowUpIntent?
+    ) async {
+        func releaseRegistration() -> Bool {
+            guard let registrationID else { return true }
+            return turnRecovery?.finishPreAckSubmission(id: registrationID, epoch: sessionEpoch) ?? true
+        }
+        guard isSessionValid else {
+            _ = releaseRegistration()
+            return
+        }
+        let page = await historyPageForDraftRefusal()
+        guard isSessionValid else {
+            _ = releaseRegistration()
+            return
+        }
+        let outcome = ChatDraftAlreadySentPolicy.outcome(
+            for: refusal,
+            submittedText: request.text,
+            submittedAttachmentIDs: request.uploadedAttachmentIDs,
+            history: page
+        )
+        guard releaseRegistration() else { return }
+        switch outcome {
+        case .alreadySent(let messageID):
+            for attachment in request.attachments { uploadedAttachmentIDs[attachment.id] = nil }
+            sharedDraft?.finish(submission, acceptedRevision: acceptedRevision)
+            actionError = nil
+            if steering != nil {
+                turnMessageIDs.insert(messageID)
+            } else if refusal.turnId != nil {
+                // The first request started a turn that may still be answering: show it, never start another.
+                _ = await reattachActiveTurnIfNeeded(preferredSessionID: refusal.sessionId ?? request.sessionID)
+                guard isSessionValid else { return }
+            }
+            turnNotice = chatCopy(.draftAlreadySent)
+        case .keepForOwner(let reason):
+            dismissTurnNotice()
+            actionError = chatCopy(reason.copyKey)
+            if let steering {
+                restoreUnsentFollowUp(
+                    text: request.text, attachments: request.attachments, visualFrame: request.visualFrame,
+                    draftRevision: request.draftRevision, sessionID: request.sessionID, intent: steering
+                )
+            } else {
+                var failed = FailedTurn(text: request.text, attachments: request.attachments, visualFrame: request.visualFrame)
+                failed.restoredDraftRevision = restoreDraftIfUntouched(request)
+                failedTurn = failed
+            }
+            // After the text is back in the composer, so the shared draft sees it as the owner's newer edit.
+            sharedDraft?.finish(submission, acceptedRevision: acceptedRevision)
+        }
+    }
+
+    /// The conversation's newest page, which shows the message the refusal names. Applied to the transcript so the
+    /// owner sees it too; nil when it could not be read, which keeps the text with the owner.
+    private func historyPageForDraftRefusal() async -> ChatHistoryPage? {
+        if let page = await refreshHistory(.afterTurn) { return page }
+        guard let client, !Task.isCancelled, isSessionValid else { return nil }
+        guard let page = try? await client.history() else { return nil }
+        guard !Task.isCancelled, isSessionValid else { return nil }
+        apply(page, replacing: false, voiceOnly: false)
+        return page
     }
 
     /// The typed evidence that a refusal was this conversation still answering, for this exact session and submission.
@@ -3313,6 +3437,9 @@ final class JarvisChatModel: ObservableObject {
             case .invalidTextLength: chatCopy(.errTextLength)
             case .turnNotFound: chatCopy(.errTurnNotFound)
             case .reattachTimedOut: chatCopy(.errReattach)
+            // Only reached when the refusal could not be settled against the conversation (the app was away): the text
+            // is kept and nothing proves it was sent.
+            case .draftAlreadySent: chatCopy(.draftSentUnconfirmed)
             default: chatCopy(.errTurn)
             }
         } else if let error = error as? JarvisNowFeedClientError,

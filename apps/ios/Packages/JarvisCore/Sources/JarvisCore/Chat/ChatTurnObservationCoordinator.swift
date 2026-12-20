@@ -54,6 +54,10 @@ public struct ChatTurnObservationCoordinator: Equatable, Sendable {
         case verifyDispatchedSubmission(sessionID: String?)
         /// Definite pre-acceptance failure; restore the draft and allow the owner to retry.
         case failedBeforeAcceptance
+        /// The server refused this exact draft revision because it was already sent (`draft_already_sent`). Nothing was
+        /// stored for this request. It is not a busy turn and is never replayed or queued: the stored message decides
+        /// whether this text was sent (`ChatDraftAlreadySentPolicy`), and otherwise the text stays with the owner.
+        case draftAlreadySent(DraftAlreadySent)
         /// The submission was cancelled before `POST /turns` was ever dispatched (for example when the background
         /// handoff lease expired during attachment upload, initial session creation, or visual frame upload).
         /// Definitely not dispatched: restore untouched draft/attachments and keep explicit retry state without
@@ -245,6 +249,12 @@ public struct ChatTurnObservationCoordinator: Equatable, Sendable {
                 return .deferRecoveryUntilActive(sessionID: submissionSessionID)
             }
             return .verifyDispatchedSubmission(sessionID: submissionSessionID)
+        }
+
+        // A definite answer in the foreground. While suspended the refusal keeps the ordinary pre-acceptance path, which
+        // publishes the retry for the model that is active again instead of settling here.
+        if !taskCancelled, !isObservationSuspended, let refusal = (error as? JarvisChatClientError)?.draftRefusal {
+            return .draftAlreadySent(refusal)
         }
 
         switch ending {

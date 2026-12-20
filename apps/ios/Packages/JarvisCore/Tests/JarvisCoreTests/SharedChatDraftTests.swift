@@ -56,6 +56,20 @@ final class SharedChatDraftTests: XCTestCase {
 
     // MARK: Words handed over from a Voice call
 
+    func testARefusedRevisionIsAcceptedOnceAndTheRestoredTextStaysTheOwnersNextEdit() {
+        var state = SharedChatDraftState()
+        state.observe(.init(text: "ready", revision: 3))
+        state.beginSubmission()
+        // The server answered "already sent" for revision 3: the app settles the ticket as accepted, then hands the text back.
+        state.acceptedSubmission(revision: 3)
+        state.edit("ready, and call Anna")
+        state.observe(.init(text: "", revision: 4))
+        XCTAssertEqual(state.base.revision, 4, "The next send carries revision 4, never the refused 3 again")
+        XCTAssertEqual(state.pending, "ready, and call Anna")
+        XCTAssertNil(state.conflict)
+        XCTAssertFalse(state.awaitingClear)
+    }
+
     private func storedDraft(_ text: String, revision: Int) throws -> SharedChatDraftState {
         var state = SharedChatDraftState()
         state.observe(.init(text: text, revision: revision))
