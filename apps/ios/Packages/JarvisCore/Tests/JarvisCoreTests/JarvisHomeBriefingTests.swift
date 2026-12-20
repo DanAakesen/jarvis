@@ -214,7 +214,8 @@ final class JarvisHomeBriefingTests: XCTestCase {
         ))
         guard case .briefing(let value) = try await client.read() else { return XCTFail("Expected a briefing") }
         XCTAssertEqual(value.items.count, 1)
-        XCTAssertEqual(try await client.read(), .olderServer)
+        let olderServerResponse = try await client.read()
+        XCTAssertEqual(olderServerResponse, .olderServer)
         do {
             _ = try await client.read()
             XCTFail("A malformed answer must not read as a briefing")
