@@ -217,15 +217,15 @@ private struct HTMLAppSessionView: View {
             }
         }
         if isInlineChat {
+            // The page's own height, so a long answer reads with ordinary Chat scrolling; until it has reported, the
+            // probe viewport. Expand stays as an optional full-screen view.
             host.containerRelativeFrame(.vertical) { height, _ in
-                CGFloat(GeneratedHTMLAppDocument.inlineHeight(
-                    containerHeight: Double(height),
-                    contentHeight: session.contentHeight.map(Double.init)
-                ))
+                session.inlineHeight ?? CGFloat(GeneratedHTMLAppDocument.inlineProbeHeight(containerHeight: Double(height)))
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { renderedHeight = $0 }
             .mask {
-                // Only a page taller than its preview fades out; a page that fits stays whole and fully touchable.
+                // Only a page held shorter than it reports (one sized by its own viewport) fades out; a page that
+                // fits stays whole and fully touchable.
                 VStack(spacing: 0) {
                     Color.black
                     if clipsContent {
@@ -320,6 +320,8 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
     var onHidden: ((HTMLAppSession) -> Void)?
 
     @Published private(set) var contentHeight: CGFloat?
+    /// The height of the page's row in Chat; nil until the page has reported, then see `GeneratedHTMLInlineSizer`.
+    @Published private(set) var inlineHeight: CGFloat?
     @Published private(set) var hasArtifact = false
     @Published private(set) var loadFailed = false
     @Published private(set) var isReady = false
@@ -334,6 +336,8 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
     private var artifact: HtmlArtifact?
     private var themeCSS: String?
     private var terminations = 0
+    private var inlineSizer = GeneratedHTMLInlineSizer()
+    private var settleTask: Task<Void, Never>?
     private var hosts: [WeakHost] = []
     private var appliedMode: HTMLAppHostMode?
     private let layoutHandler: LayoutMessageHandler
@@ -389,6 +393,7 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         hasArtifact = true
         loadFailed = false
         terminations = 0
+        resetInlineSizing()
         load()
     }
 
@@ -409,6 +414,7 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         loadFailed = false
         isReady = false
         webView.alpha = 0
+        resetInlineSizing()
         load()
     }
 
@@ -416,9 +422,38 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         guard let reported = GeneratedHTMLAppDocument.reportedHeight(height) else { return }
         let value = CGFloat(reported)
         if contentHeight != value { contentHeight = value }
+        followInline(reported)
+    }
+
+    /// Chat's row follows the page's height; the full-screen window has its own size and must not move the row.
+    private func followInline(_ reported: Double) {
+        guard (webView.superview as? HTMLAppHostView)?.mode.compactPreview == true else { return }
+        if inlineSizer.receive(reported, at: ProcessInfo.processInfo.systemUptime) { publishInlineHeight() }
+        settleTask?.cancel()
+        settleTask = nil
+        guard inlineSizer.hasPending else { return }
+        settleTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(GeneratedHTMLInlineSizer.settleInterval))
+            guard !Task.isCancelled, let self else { return }
+            self.settleTask = nil
+            if self.inlineSizer.settle(at: ProcessInfo.processInfo.systemUptime) { self.publishInlineHeight() }
+        }
+    }
+
+    private func publishInlineHeight() {
+        let value = inlineSizer.height.map { CGFloat($0) }
+        if inlineHeight != value { inlineHeight = value }
+    }
+
+    private func resetInlineSizing() {
+        settleTask?.cancel()
+        settleTask = nil
+        inlineSizer.newPage()
     }
 
     func stop() {
+        settleTask?.cancel()
+        settleTask = nil
         webView.stopLoading()
         webView.removeFromSuperview()
     }
@@ -450,7 +485,8 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
     }
 
     func hostModeChanged(_ host: HTMLAppHostView) {
-        if webView.superview === host { configureScrolling(for: host.mode) }
+        guard webView.superview === host else { return }
+        configureScrolling(for: host.mode)
     }
 
     private func adopt(_ host: HTMLAppHostView) {
@@ -458,6 +494,8 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         webView.frame = host.bounds
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         configureScrolling(for: host.mode)
+        // A page that reported while no Chat row held it still sizes its first row from that report.
+        if host.mode.compactPreview, inlineHeight == nil, let contentHeight { followInline(Double(contentHeight)) }
     }
 
     private func configureScrolling(for mode: HTMLAppHostMode) {
@@ -509,6 +547,7 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         terminations += 1
         isReady = false
         webView.alpha = 0
+        resetInlineSizing()
         if terminations > GeneratedHTMLMetrics.processRecoveryLimit {
             loadFailed = true
         } else {

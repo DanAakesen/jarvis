@@ -49,14 +49,73 @@ final class GeneratedHTMLAppDocumentTests: XCTestCase {
         XCTAssertNil(GeneratedHTMLAppDocument.reportedHeight(.infinity))
     }
 
-    func testChatShowsExactlyWhatThePageNeedsUpToPartOfTheScreen() {
-        // Before the page reports, it gets the most it may take so a viewport-height layout is measured fairly.
-        XCTAssertEqual(GeneratedHTMLAppDocument.inlineHeight(containerHeight: 800, contentHeight: nil), 480)
-        XCTAssertEqual(GeneratedHTMLAppDocument.inlineHeight(containerHeight: 500, contentHeight: nil), 300)
-        XCTAssertEqual(GeneratedHTMLAppDocument.inlineHeight(containerHeight: 800, contentHeight: 150), 150)
-        XCTAssertEqual(GeneratedHTMLAppDocument.inlineHeight(containerHeight: 800, contentHeight: 2_000), 480)
-        XCTAssertEqual(GeneratedHTMLAppDocument.inlineHeight(containerHeight: 800, contentHeight: 0), 48)
-        XCTAssertEqual(GeneratedHTMLAppDocument.inlineHeight(containerHeight: 40, contentHeight: 300), 48)
+    func testChatStartsFromTheProbeAndThenShowsTheWholePage() {
+        // Before the page reports it is laid out in the same viewport it always was.
+        XCTAssertEqual(GeneratedHTMLAppDocument.inlineProbeHeight(containerHeight: 800), 480)
+        XCTAssertEqual(GeneratedHTMLAppDocument.inlineProbeHeight(containerHeight: 500), 300)
+        XCTAssertEqual(GeneratedHTMLAppDocument.inlineProbeHeight(containerHeight: 40), 48)
+
+        var sizer = GeneratedHTMLInlineSizer()
+        XCTAssertEqual(sizer.frameHeight(containerHeight: 800), 480)
+        // A short reply keeps its own size, a tall page is never cut to part of the screen, and a page that
+        // changes later (a tab, a section, a chart loading) follows in both directions.
+        XCTAssertTrue(sizer.receive(150, at: 0))
+        XCTAssertEqual(sizer.frameHeight(containerHeight: 800), 150)
+        XCTAssertTrue(sizer.receive(0, at: 1))
+        XCTAssertEqual(sizer.frameHeight(containerHeight: 800), 48)
+        XCTAssertTrue(sizer.receive(2_400, at: 2))
+        XCTAssertEqual(sizer.frameHeight(containerHeight: 40), 2_400)
+        XCTAssertTrue(sizer.receive(GeneratedHTMLAppDocument.maximumReportedHeight, at: 3))
+        XCTAssertFalse(sizer.receive(GeneratedHTMLAppDocument.maximumReportedHeight, at: 4))
+        XCTAssertTrue(sizer.receive(900, at: 5))
+        XCTAssertEqual(sizer.height, 900)
+        XCTAssertFalse(sizer.isViewportDependent)
+    }
+
+    func testAnAnimatingPageEndsAtItsTrueHeight() {
+        var sizer = GeneratedHTMLInlineSizer()
+        sizer.receive(300, at: 0)
+        // A transition reports every frame; the first steps are followed and the rest wait for the page to be quiet.
+        for frame in 1...20 { sizer.receive(300 + Double(frame) * 40, at: 1 + Double(frame) * 0.016) }
+        XCTAssertTrue(sizer.hasPending)
+        XCTAssertLessThan(sizer.height ?? 0, 1_100)
+
+        XCTAssertTrue(sizer.settle(at: 1.7))
+        XCTAssertEqual(sizer.height, 1_100)
+        XCTAssertFalse(sizer.hasPending)
+        // Nothing answers that resize, so the page is not tied to its viewport and keeps following.
+        XCTAssertTrue(sizer.receive(1_500, at: 3))
+        XCTAssertFalse(sizer.isViewportDependent)
+    }
+
+    func testAPageSizedByTheViewportStopsGrowingInsteadOfLoopingForEver() {
+        var sizer = GeneratedHTMLInlineSizer()
+        // Laid out at the probe, a page of `100vh` plus padding reports 40 more than the frame it was given, and
+        // every resize it is given is answered with 40 more.
+        var frame = GeneratedHTMLAppDocument.inlineProbeHeight(containerHeight: 800)
+        var time = 0.0
+        for _ in 0..<40 {
+            guard sizer.receive(frame + 40, at: time) else { break }
+            frame = sizer.frameHeight(containerHeight: 800)
+            time += 0.02
+        }
+        XCTAssertTrue(sizer.hasPending)
+        XCTAssertEqual(frame, 480 + 40 * Double(1 + GeneratedHTMLInlineSizer.maximumChainedSteps))
+
+        // The page goes quiet, the held height is applied, and the page answers that too: it follows its viewport.
+        XCTAssertTrue(sizer.settle(at: time + GeneratedHTMLInlineSizer.settleInterval))
+        let settled = sizer.frameHeight(containerHeight: 800)
+        XCTAssertFalse(sizer.receive(settled + 40, at: time + GeneratedHTMLInlineSizer.settleInterval + 0.02))
+        XCTAssertTrue(sizer.isViewportDependent)
+        XCTAssertEqual(sizer.height, settled)
+
+        // It stays where it is, whatever the page reports, until a different page is loaded.
+        XCTAssertFalse(sizer.receive(5_000, at: 60))
+        XCTAssertEqual(sizer.height, settled)
+        sizer.newPage()
+        XCTAssertFalse(sizer.isViewportDependent)
+        XCTAssertTrue(sizer.receive(700, at: 120))
+        XCTAssertEqual(sizer.height, 700)
     }
 
     func testARevisionNeverGivesWayToAnOlderOneAndAReopenedVersionIsExact() {

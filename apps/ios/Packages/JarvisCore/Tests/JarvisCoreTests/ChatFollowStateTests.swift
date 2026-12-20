@@ -416,6 +416,49 @@ final class ChatFollowStateTests: XCTestCase {
         XCTAssertEqual(carPlayState.scenePhaseChanged(isActive: true, followsCarPlayVoice: false), .followLatest)
     }
 
+    func testManualNavigationBetweenFocusPassesIsNeverScrolledAwayAndTheTargetIsNotReArmed() {
+        var state = ChatFollowState()
+        let target = ChatFollowState.FocusTarget(revision: 1, messageID: "10")
+
+        XCTAssertEqual(
+            state.requestFocus(target, latestMessageID: "120", isSceneActive: true, followsCarPlayVoice: false),
+            .scrollToOlder(target)
+        )
+        // Pass 0 lands on the start of the (tall) target, then Dan scrolls on before the settling pass.
+        XCTAssertTrue(state.beginOlderFocusPass(for: target))
+        state.scrollPhaseChanged(.tracking)
+        state.scrollPhaseChanged(.dragging)
+        XCTAssertFalse(state.beginOlderFocusPass(for: target))
+        state.scrollPhaseChanged(.idle)
+        XCTAssertFalse(state.beginOlderFocusPass(for: target))
+        XCTAssertNil(state.pendingOlderFocus)
+
+        // Row heights changing afterwards (a page growing) and a background cycle never replay it.
+        XCTAssertEqual(state.scenePhaseChanged(isActive: false, followsCarPlayVoice: false), .none)
+        XCTAssertEqual(state.scenePhaseChanged(isActive: true, followsCarPlayVoice: false), .none)
+        XCTAssertFalse(state.beginOlderFocusPass(for: target))
+    }
+
+    func testAJumpAcrossPagesKeepsItsTargetUntilThePageIsInPlaceAndStopsWhenHistoryIsPrependedLater() {
+        var state = ChatFollowState()
+        let target = ChatFollowState.FocusTarget(revision: 1, messageID: "10")
+
+        // The reply is on an older page that has just been loaded: focus is requested for the new transcript.
+        XCTAssertEqual(
+            state.requestFocus(target, latestMessageID: "120", isSceneActive: true, followsCarPlayVoice: false),
+            .scrollToOlder(target)
+        )
+        XCTAssertTrue(state.beginOlderFocusPass(for: target))
+        XCTAssertTrue(state.beginOlderFocusPass(for: target))
+        state.finishOlderFocus(for: target)
+        XCTAssertNil(state.pendingOlderFocus)
+
+        // Paging in even older history afterwards keeps the reader's row; it never starts another focus scroll.
+        state.olderMessagesPrepended()
+        XCTAssertFalse(state.beginOlderFocusPass(for: target))
+        XCTAssertFalse(state.isFollowing)
+    }
+
     func testManualReturnViaTrailingPostIdleSettleResumesFollowWithoutTriggeringOnLayoutShrink() {
         var state = ChatFollowState()
         state.scrollPhaseChanged(.dragging)
