@@ -2,7 +2,7 @@ import { inputCache, type InputCache } from '../core/usage-pricing.js';
 import { OWNER_CONTEXT_ALOUD } from '../core/owner-context-aloud.js';
 import { changeBasis, isWatchChange } from './watch/picture.js';
 import { createHash } from 'node:crypto';
-import { failureCopy } from '@jarvis/contracts';
+import type { FailureKind } from '@jarvis/contracts';
 import {
   FOUNDRY_AGENT_SCOPE, parseEvents,
   type ConversationAgent, type ConversationAgentChunk, type ConversationAgentInput,
@@ -10,6 +10,7 @@ import {
 import { PI_MCP_SERVER_LABEL, PI_MODEL, PI_PREVIEW_HEADER, PI_REASONING_EFFORT } from './definition.js';
 import { answerClientTool, argumentKeyNames, type ClientToolOutcome } from './client-tools.js';
 import { PiGatewayError } from './errors.js';
+import { failureWords, recoveryWords } from './tool-telling.js';
 import { detectLanguage } from '../proactive/language.js';
 import { isBrainFailureDetail, type BrainGatewayStage } from './brain/outcomes.js';
 import {
@@ -587,6 +588,8 @@ interface ResponseTurn {
   phase?: StreamPhase | undefined;
 }
 
+type Language = NonNullable<PiTurnGrant['language']>;
+
 const responseTurn = (grant: PiTurnGrant, deadlineAt: number, requestId?: string, trace?: BrainTrace): ResponseTurn =>
   ({ grant, deadlineAt, requestId, trace, retriesLeft: maxResponseRetries, unverifiedWork: false });
 
@@ -617,8 +620,11 @@ function effectsPossible(turn: ResponseTurn | undefined, closed: boolean): boole
 }
 
 /** An error no stage expected says nothing about what ran, so its wording follows the evidence of effects, not the error. */
-function unexpectedFailure(error: unknown, turn: ResponseTurn | undefined): PiGatewayError {
-  return new PiGatewayError('pi_failed', effectsPossible(turn, false) ? 'cut_off' : 'cut_off_clean', { cause: error, detail: 'unexpected_error' });
+function unexpectedFailure(error: unknown, turn: ResponseTurn | undefined, language: Language): PiGatewayError {
+  const effects = effectsPossible(turn, false);
+  return new PiGatewayError('pi_failed', effects ? 'cut_off' : 'cut_off_clean', {
+    cause: error, detail: 'unexpected_error', words: failureWords(language, effects),
+  });
 }
 
 /** A visual Dan can see is the whole answer. An action is told in words, even when its receipt carries a visual, unless the tool only presents it. */
@@ -627,53 +633,36 @@ function visualIsTheAnswer(grant: PiTurnGrant): boolean {
     !grant.receipts.some(receipt => receipt.failed || (receipt.action && !(receipt.visual && receipt.presentationOnly)));
 }
 
-/** What a successful read says, when its tool can put the result into words and the owner can still hear or read it. */
-function readoutOf(receipt: PiTurnGrant['receipts'][number]): string | undefined {
-  return receipt.answer !== undefined && !receipt.failed && !receipt.action && !receipt.visual ? receipt.answer : undefined;
-}
+/** The kinds that stand for a turn which ended without the model's own answer; a cause such as a busy service keeps its own sentence. */
+const recoveryKinds: ReadonlySet<FailureKind> = new Set<FailureKind>([
+  'cut_off', 'cut_off_clean', 'no_reply', 'reply_too_long', 'took_too_long', 'took_too_long_clean', 'reply_not_written',
+]);
 
-/** The reads that say something on their own, and the reads that failed, once each in order. */
-function spokenReads(grant: PiTurnGrant): PiTurnGrant['receipts'] {
-  const wording = (receipt: PiTurnGrant['receipts'][number]) => readoutOf(receipt) ?? receipt.confirmation;
-  return grant.receipts.filter((receipt, at, all) => (readoutOf(receipt) !== undefined || receipt.failed) &&
-    all.findIndex(other => wording(other) === wording(receipt)) === at);
-}
-
-/** Keep the dispatcher's confirmations, not a partial model answer or a guess at what ran. */
-function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefined): PiGatewayError {
+/**
+ * What Dan reads or hears when the turn ends without the model's answer, from the receipts the door recorded for every call: the one
+ * default for every tool (`tool-telling.ts`). The kind keeps naming what happened for the log. A pure read whose stream item never
+ * closed cannot have changed anything, so it counts as unconfirmed only while the ledger shows a write.
+ */
+function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefined, language: Language): PiGatewayError {
   if (!turn) return error;
-  const hasSuccessfulReceipt = turn.grant.receipts.some(receipt => !receipt.failed);
-  const uncertain = actionUnverified(turn) || (error.kind === 'took_too_long' && !hasSuccessfulReceipt);
-  const actions = turn.grant.receipts.filter(receipt => receipt.action);
-  // A read-only turn whose reads can speak for themselves delivers those results, with any failed read beside them.
-  const readouts = actions.length === 0 && turn.grant.receipts.some(receipt => readoutOf(receipt) !== undefined);
-  // For a read-only turn, the final read is the useful receipt, not the searches that led to it.
-  const receipts = actions.length > 0 ? actions : readouts ? spokenReads(turn.grant) : turn.grant.receipts.slice(-1);
+  const { grant } = turn;
+  const readsOnly = ledgerShowsReadsOnly(grant);
+  const unverified = actionUnverified(turn, readsOnly);
+  const recovery = recoveryWords({
+    receipts: grant.receipts, language, unverified, effects: effectsPossible(turn, readsOnly),
+  });
+  const hasSuccessfulReceipt = grant.receipts.some(receipt => !receipt.failed);
+  const uncertain = unverified || grant.receipts.some(receipt => receipt.unresolved) ||
+    (error.kind === 'took_too_long' && !hasSuccessfulReceipt);
   const kind = uncertain
     ? error.code === 'pi_timeout' ? 'took_too_long' : 'cut_off'
-    : receipts.length > 0 ? 'reply_not_written'
-    : error.kind === 'cut_off' && turn.grant.results.length > 0 ? 'cut_off_clean'
+    : recovery.told ? 'reply_not_written'
+    : error.kind === 'cut_off' && grant.results.length > 0 ? 'cut_off_clean'
     : error.kind;
-  if (receipts.length === 0 && kind === error.kind) return error;
-  const confirmations = receipts.filter(receipt => !receipt.visual).slice(0, 5)
-    .map(receipt => (readoutOf(receipt) ?? receipt.confirmation).trim()).filter(Boolean);
-  if (receipts.length > 5) confirmations.push(`${receipts.length - 5} more tool results were recorded.`);
-  let answered = false;
-  if (confirmations.length > 0) {
-    const last = turn.grant.results.at(-1);
-    // Every recorded read is in words, so the reply is complete and only an unverified part needs saying.
-    const told = readouts && turn.grant.receipts.every(receipt => receipt.visual || readoutOf(receipt) !== undefined);
-    if (told || (actions.length === 0 && last?.tool === 'apple_maps' && last.outcome === 'ok')) {
-      // The Maps receipt already answers the lookup even if the model never wrote its closing text.
-      if (uncertain) confirmations.push('I could not verify any other actions. Check before repeating them.');
-      else answered = true;
-    } else {
-      if (uncertain) confirmations.push(failureCopy[kind].chat);
-      confirmations.push(failureCopy.reply_not_written.chat);
-    }
-  }
+  if (!recovery.told && !recoveryKinds.has(kind)) return kind === error.kind ? error : new PiGatewayError(error.code, kind, { cause: error, detail: error.detail });
   return new PiGatewayError(error.code, kind, {
-    cause: error, detail: error.detail, ...(confirmations.length ? { receipt: confirmations.join(' ') } : {}), ...(answered ? { answered } : {}),
+    cause: error, detail: error.detail, words: recovery.words,
+    ...(recovery.told ? { receipt: recovery.words } : {}), ...(recovery.answered ? { answered: true } : {}),
   });
 }
 
@@ -1593,13 +1582,15 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let failure: PiGatewayError | undefined;
     let rounds = 1;
     let timeoutFailure: PiGatewayError | undefined;
+    // The owner's own words decide the language of everything said for him when the model does not answer.
+    const ownerLanguage = detectLanguage([input.text]);
     const deadlineFailure = () => {
       const hasSuccessfulReceipt = turn !== undefined && turn.grant.receipts.some(receipt => !receipt.failed);
       const actionPossible = turn !== undefined && (actionUnverified(turn) ||
         (!hasSuccessfulReceipt && (sawTool || rounds > 1 || toolProgress(turn.grant) > 0)));
       return timeoutFailure ??= withRecordedOutcome(new PiGatewayError('pi_timeout', actionPossible ? 'took_too_long' : 'took_too_long_clean', {
-        cause: deadline.reason, detail: 'turn_deadline',
-      }), turn);
+        cause: deadline.reason, detail: 'turn_deadline', words: failureWords(ownerLanguage, effectsPossible(turn, false)),
+      }), turn, ownerLanguage);
     };
     const notifyDeadline = () => {
       if (!timedOut()) return;
@@ -1641,7 +1632,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         error instanceof PiGatewayError && error.code === 'pi_budget_exhausted'
           ? 'budget_exhausted' : 'preflight_failed',
       );
-      throw error instanceof PiGatewayError ? error : unexpectedFailure(error, undefined);
+      throw error instanceof PiGatewayError ? error : unexpectedFailure(error, undefined, ownerLanguage);
     }
     let usage: PiUsage | undefined;
     let firstTextMs: number | null = null;
@@ -1734,7 +1725,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       }
       grant = activation.grant;
       // The owner's own words decide the language of a result told from its receipt; the model's text, when there is any, always wins.
-      grant.language = detectLanguage([input.text]);
+      grant.language = ownerLanguage;
       if (input.onToolActivity) grant.onToolRun = toolRun;
       if (input.onWriteReceipts) {
         const notifyWriteReceipts = input.onWriteReceipts;
@@ -1842,7 +1833,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       }
       if (outcome === 'timeout') throw failure = deadlineFailure();
       if (outcome === 'failed' && !rejectedSelection) {
-        throw failure = withRecordedOutcome(error instanceof PiGatewayError ? error : unexpectedFailure(error, turn), turn);
+        throw failure = withRecordedOutcome(error instanceof PiGatewayError ? error : unexpectedFailure(error, turn, ownerLanguage), turn, ownerLanguage);
       }
       throw error;
     } finally {

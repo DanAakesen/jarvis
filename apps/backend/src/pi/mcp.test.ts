@@ -1514,7 +1514,10 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
 
     await tool('call_tool', call(grant.turn, 'gh_issue_write', { step: 1 }));
     expect(grant.remote.unverified).toBe(0);
-    expect(grant.receipts).toEqual([{ confirmation: 'GitHub reported success for the "issue write" request.', action: true }]);
+    expect(grant.receipts).toEqual([{
+      confirmation: 'GitHub reported success for the "issue write" request.', action: true,
+      answer: 'GitHub reported success for the "issue write" request.',
+    }]);
 
     await tool('call_tool', call(grant.turn, 'gh_issue_write', { step: 2 }));
     expect(grant.remote.unverified).toBe(0);
@@ -1524,6 +1527,8 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
 
     await tool('call_tool', call(grant.turn, 'gh_issue_write', { step: 4 }));
     expect(grant.remote.unverified).toBe(2);
+    // A definite error is plainly "not done"; a call that may have reached GitHub is unresolved, so Dan hears the uncertainty only for it.
+    expect(grant.receipts.slice(1).map(receipt => [receipt.failed, receipt.unresolved !== undefined])).toEqual([[true, false], [true, true], [true, true]]);
   });
 
   it('runs identical actions under different call ids every time, and says on the ledger that they repeat', async () => {
@@ -2250,9 +2255,10 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     await tool('call_tool', call(grant.turn, 'probe_uncertain_write', {}), as('c-4'));
 
     expect(grant.receipts).toEqual([
-      { confirmation: 'Saved the item.', action: true },
+      { confirmation: 'Saved the item.', action: true, answer: 'Saved the item.' },
       { confirmation: 'Not done. The target does not exist.', action: true, failed: true },
       { confirmation: 'Not done. The downstream service is unavailable.', action: true, failed: true },
+      { confirmation: 'The save may have gone through.', action: true, failed: true, unresolved: {} },
     ]);
   });
 

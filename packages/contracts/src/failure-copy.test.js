@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { clientFailureCopy, failureCopy } from './index.js';
+import { clientFailureCopy, failureCopy, recoveryCopy } from './index.js';
 
 /** Words Dan never needs: the parts of the system, a status code, or a count. */
 const internalNames = /\b(?:PI|Foundry|gateway|harness|MCP|approvals?|HTTP|agent definition|Deploy|workflow|engine|provider|token|stream|backend|server|API)\b|\d/iu;
@@ -37,6 +37,22 @@ test('only the sentences where an action may have happened tell Dan to check fir
 test('the server and the web client never share a sentence under different kinds', () => {
   const sentences = [...Object.values(failureCopy), ...Object.values(clientFailureCopy)].map((copy) => copy.chat);
   assert.equal(new Set(sentences).size, sentences.length);
+});
+
+test('the recovery words exist in English and Danish, are plain and short, and never tell Dan to retry', () => {
+  for (const [kind, copy] of Object.entries(recoveryCopy)) {
+    for (const language of ['en', 'da']) {
+      const text = copy[language];
+      assert.ok(text, `${kind} has ${language} words`);
+      assert.doesNotMatch(text, internalNames, `${kind}.${language}: ${text}`);
+      assert.match(text, /[.]$/u);
+      assert.ok(text.length <= 60, `${kind}.${language} is short enough to say`);
+      assert.equal(text.match(/[.!?](?=\s|$)/gu)?.length, 1, `${kind}.${language} is one sentence`);
+      assert.doesNotMatch(text, /try again|prøv igen|check|tjek/iu, `${kind}.${language} gives no advice`);
+    }
+    assert.notEqual(copy.da, copy.en, `${kind} is translated`);
+  }
+  assert.equal(recoveryCopy.generic.en, "That didn't work.");
 });
 
 test('the iPhone says the same words as the contract where it shows the same situation', () => {

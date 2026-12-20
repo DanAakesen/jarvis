@@ -1738,6 +1738,9 @@ export type FailureKind =
   | 'took_too_long' | 'took_too_long_clean' | 'still_answering' | 'cannot_see_frame' | 'no_reply' | 'stopped'
   | 'reply_too_long' | 'did_not_catch';
 export const failureCopy: Readonly<Record<FailureKind, Readonly<{ chat: string; voice: string }>>>;
+/** What Dan reads and hears when a tool ran and no answer was written, or an ordinary turn failure, in his language. See `failure-copy.js`. */
+export type RecoveryKind = 'generic' | 'unsure' | 'done' | 'replyNotWritten' | 'more';
+export const recoveryCopy: Readonly<Record<RecoveryKind, Readonly<{ en: string; da: string }>>>;
 /** The words the web client itself uses when it cannot finish a turn; the server never sends these. */
 export type ClientFailureKind = 'lost_connection' | 'lost_track' | 'unreadable_reply' | 'not_sent' | 'not_saved';
 export const clientFailureCopy: Readonly<Record<ClientFailureKind, Readonly<{ chat: string }>>>;

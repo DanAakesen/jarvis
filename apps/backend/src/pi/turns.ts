@@ -179,10 +179,19 @@ export interface PiTurnGrant {
   readonly results: { readonly tool: string; readonly outcome: 'ok' | 'refused' | 'error' }[];
   /** Structured server-observed tool call outcomes for verified write-receipt reconciliation. */
   readonly writeOutcomes: PiTurnWriteOutcome[];
-  /** Owner-facing confirmations from the dispatcher, once per actual call, for a reply the model could not finish. */
+  /**
+   * What each call this turn made left behind, recorded by the MCP server itself from the dispatcher's own outcome and never from model
+   * text, for a reply the model could not finish. `confirmation` is the dispatcher's sentence (diagnostics and fallbacks; it can be a
+   * stock phrase). The three fields after `presentationOnly` are the owner-facing facts, set by `pi/tool-telling.ts`.
+   */
   readonly receipts: { readonly confirmation: string; readonly action: boolean; readonly failed?: boolean; readonly visual?: boolean; readonly presentationOnly?: boolean;
-    /** The tool's own readout of a successful read (see `JarvisTool.readout`); the owner sees it only when the model wrote no answer. */
-    readonly answer?: string }[];
+    /** Verified words that complete this call for the owner: a read's own readout (`JarvisTool.readout`) or the receipt of an action that changed something. */
+    readonly answer?: string;
+    /** Verified words that are true but not the answer, such as "Found 5 notes." A reply that only has these still needs its closing text. */
+    readonly partial?: string;
+    /** An action that may have changed something the server could not confirm. `intent` completes "I tried to …" when the tool declares one. */
+    readonly unresolved?: { readonly intent?: string };
+  }[];
   /** Bridge calls still in flight or with an unknown outcome (not cleanly answered by the remote service). */
   readonly remote: { unverified: number };
   /** Content-free diagnostics from the latest completed discovery and from authenticated Azure call attempts. */

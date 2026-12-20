@@ -5,7 +5,7 @@ import { defaultSettings } from '../core/settings.js';
 import { confirmToolCall } from '../core/tool-calls.js';
 import { createPiVoiceTurns, PI_VOICE_TURN_DEADLINE_MS } from '../voice/pi-voice.js';
 import { buildPiContext, buildPiEnvironment } from './context.js';
-import { failureCopy } from '@jarvis/contracts';
+import { failureCopy, recoveryCopy } from '@jarvis/contracts';
 import { PiGatewayError } from './errors.js';
 import { briefingTurn, type HomeBriefingService } from '../home/briefing.js';
 import { personalContextNote } from './prompt.js';
@@ -964,7 +964,7 @@ describe('PI gateway', () => {
     // An approval request without an id cannot be answered, so once it is complete it still fails the turn, in plain words.
     const approval = setup([() => sse(frame({ type: 'response.output_item.added', item: { type: 'mcp_approval_request', status: 'completed' } }), completed(1, 0, 1))]);
     await expect(approval.run('hi')).rejects.toMatchObject({
-      code: 'pi_failed', detail: 'client_call_without_id', userMessage: failureCopy.cut_off.chat,
+      code: 'pi_failed', detail: 'client_call_without_id', userMessage: recoveryCopy.generic.en,
     });
   });
 
@@ -991,21 +991,28 @@ describe('PI gateway', () => {
     expect(next).toEqual(['ok']);
   });
 
-  it('times out with its own message when the model takes too long, and says nothing was done when no tool was reached', async () => {
+  it('times out with one plain sentence, and warns only when the server saw something that may have changed', async () => {
     const stalled = () => new Response(new ReadableStream({ start() {} }), { headers: { 'content-type': 'text/event-stream' } });
     const { run } = setup([stalled], { turnTimeoutMs: 30 });
     await expect(run('slow')).rejects.toMatchObject({
-      code: 'pi_timeout', kind: 'took_too_long_clean', detail: 'turn_deadline', userMessage: failureCopy.took_too_long_clean.chat,
+      code: 'pi_timeout', kind: 'took_too_long_clean', detail: 'turn_deadline', userMessage: recoveryCopy.generic.en,
     });
-    // A tool call in flight, or one the server already saw, means something may have happened.
+    // A Jarvis call item the stream opened and the door never saw cannot have run, because the door runs every Jarvis call.
+    const jarvisCall = frame({ type: 'response.output_item.added', item: { type: 'mcp_call', id: 'mcp_1', server_label: 'jarvis' } });
     const afterTool = setup([() => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode(jarvisCall)); },
+    }), { headers: { 'content-type': 'text/event-stream' } })], { turnTimeoutMs: 30 });
+    await expect(afterTool.run('slow')).rejects.toMatchObject({ code: 'pi_timeout', userMessage: recoveryCopy.generic.en });
+    // A call to a server this one does not run may have changed something.
+    const afterForeignTool = setup([() => new Response(new ReadableStream({
       start(controller) { controller.enqueue(new TextEncoder().encode(tool)); },
     }), { headers: { 'content-type': 'text/event-stream' } })], { turnTimeoutMs: 30 });
-    await expect(afterTool.run('slow')).rejects.toMatchObject({ code: 'pi_timeout', kind: 'took_too_long', userMessage: failureCopy.took_too_long.chat });
-    // A refused receipt from an earlier call must not hide that a later in-flight call may have happened.
+    await expect(afterForeignTool.run('slow')).rejects.toMatchObject({ code: 'pi_timeout', userMessage: recoveryCopy.unsure.en });
+    // A call that entered the door and never came back may have happened, even beside a refused one.
     const afterRefusalAndTool = setup([call => {
       const grant = afterRefusalAndTool.registry.resolve(turnOf(call))!;
       grant.receipts.push({ confirmation: 'Not done. Need confirmation.', action: true, failed: true });
+      grant.requests.count += 1;
       return new Response(new ReadableStream({
         start(controller) { controller.enqueue(new TextEncoder().encode(tool)); },
       }), { headers: { 'content-type': 'text/event-stream' } });
@@ -1013,7 +1020,7 @@ describe('PI gateway', () => {
     await expect(afterRefusalAndTool.run('slow')).rejects.toMatchObject({
       code: 'pi_timeout',
       kind: 'took_too_long',
-      receipt: `Not done. Need confirmation. ${failureCopy.took_too_long.chat} ${failureCopy.reply_not_written.chat}`,
+      userMessage: `${recoveryCopy.generic.en} ${recoveryCopy.unsure.en}`,
     });
   });
 
@@ -1198,7 +1205,7 @@ describe('PI gateway', () => {
     const second = run('second', queued.signal);
     const third = run('third');
     queued.abort(new DOMException('test deadline', 'TimeoutError'));
-    await expect(second).rejects.toMatchObject({ code: 'pi_timeout', userMessage: failureCopy.took_too_long_clean.chat });
+    await expect(second).rejects.toMatchObject({ code: 'pi_timeout', userMessage: recoveryCopy.generic.en });
     expect(calls.filter(call => call.url.includes('/responses'))).toHaveLength(1);
     expect(evidence).toContainEqual(expect.objectContaining({
       channel: 'chat', outcome: 'timeout', source: 'turn', reason: 'conversation_wait_timeout',
@@ -1262,8 +1269,8 @@ describe('PI gateway', () => {
   });
 
   it.each([
-    [false, failureCopy.took_too_long_clean.voice],
-    [true, failureCopy.took_too_long.voice],
+    [false, recoveryCopy.generic.en],
+    [true, recoveryCopy.unsure.en],
   ] as const)('speaks once at the voice deadline before cancelling and handing off (tool seen: %s)', async (toolSeen, copy) => {
     const started = Promise.withResolvers<void>();
     const logs: Array<[string, Record<string, unknown>]> = [];
@@ -1481,12 +1488,12 @@ describe('PI gateway', () => {
       const { run, calls, registry } = setup([call => {
         const grant = registry.resolve(turnOf(call))!;
         grant.results.push({ tool: 'apple_maps', outcome: 'ok' });
-        grant.receipts.push({ confirmation, action: false });
+        grant.receipts.push({ confirmation, action: false, answer: confirmation });
         if (uncertain) grant.remote.unverified += 1;
         return sse(failedFrame());
       }]);
       await expect(run('find a shop near me')).rejects.toMatchObject({
-        receipt: uncertain ? `${confirmation} I could not verify any other actions. Check before repeating them.` : confirmation,
+        receipt: uncertain ? `${confirmation} ${recoveryCopy.unsure.en}` : confirmation, answered: !uncertain,
       });
       expect(responsesOf(calls)).toHaveLength(1);
     });
@@ -1498,13 +1505,14 @@ describe('PI gateway', () => {
           grant.requests.count += 1;
           grant.results.push({ tool: 'vault_task_complete', outcome: 'error' });
           grant.actionRuns.push({ asked: 'first', identity: undefined, state: 'unknown', answer: Promise.resolve(undefined) });
-          if (confirmed) grant.receipts.push({ confirmation: 'Completed task: Pay rent.', action: true });
+          if (confirmed) grant.receipts.push({ confirmation: 'Completed task: Pay rent.', action: true, answer: 'Completed task: Pay rent.' });
           return sse(created, failedFrame('rate_limit_exceeded'));
         },
       ]);
-      const receipt = confirmed ? `Completed task: Pay rent. ${failureCopy.cut_off.chat} ${failureCopy.reply_not_written.chat}` : undefined;
+      const words = confirmed
+        ? `Completed task: Pay rent. ${recoveryCopy.replyNotWritten.en} ${recoveryCopy.unsure.en}` : recoveryCopy.unsure.en;
       await expect(run('hi')).rejects.toMatchObject({
-        userMessage: failureCopy.cut_off.chat, spokenMessage: receipt ?? failureCopy.cut_off.voice, receipt,
+        userMessage: words, spokenMessage: words, receipt: confirmed ? words : undefined,
       });
       expect(responsesOf(calls)).toHaveLength(1);
     });
@@ -1513,13 +1521,13 @@ describe('PI gateway', () => {
       const { run, calls, registry, store } = setup([call => {
         const grant = registry.resolve(turnOf(call))!;
         grant.results.push({ tool: 'vault_task_complete', outcome: 'ok' });
-        grant.receipts.push({ confirmation: 'Completed task: Pay rent.', action: true });
+        grant.receipts.push({ confirmation: 'Completed task: Pay rent.', action: true, answer: 'Completed task: Pay rent.' });
         const item = { type: 'mcp_call', id: 'mcp_1', name: 'call_tool', server_label: 'jarvis' };
         return sse(delta('Marking it done.'), frame({ type: 'response.output_item.added', item }),
           frame({ type: 'response.output_item.done', item: { ...item, status: 'completed' } }), completed(100, 0, 5));
       }]);
       await expect(run('complete the task')).rejects.toMatchObject({
-        receipt: `Completed task: Pay rent. ${failureCopy.reply_not_written.chat}`,
+        receipt: `Completed task: Pay rent. ${recoveryCopy.replyNotWritten.en}`,
       });
       expect(responsesOf(calls)).toHaveLength(1);
       expect(store.turns[0]).toMatchObject({ outcome: 'failed', outputTokens: 5 });
@@ -1544,32 +1552,32 @@ describe('PI gateway', () => {
         return seen;
       };
 
-      it.each(['chat', 'voice'] as const)('ends %s with the read receipt, no warning about other actions and one request', async channel => {
+      it.each(['chat', 'voice'] as const)('ends %s with one plain sentence, no warning about other actions and one request, when the read has no words of its own', async channel => {
         const logs: Array<[string, Record<string, unknown>]> = [];
         const { gateway, registry, calls, store } = setup([
           call => progressAfterRead(registry)(call),
         ], { log: (event, fields) => { logs.push([event, fields]); } });
         const failure = await ask(gateway, channel).catch((error: unknown) => error);
         expect(failure).toMatchObject({
-          kind: 'reply_not_written', detail: 'no_final_reply', receipt: `${lookup.confirmation} ${failureCopy.reply_not_written.chat}`,
+          kind: 'no_reply', detail: 'no_final_reply', userMessage: recoveryCopy.generic.en, spokenMessage: recoveryCopy.generic.en, receipt: undefined,
         });
-        expect(String((failure as { receipt: string }).receipt)).not.toContain('may already be done');
+        // A placeholder such as "Looked it up." is never told, and neither is a warning the ledger does not support.
+        expect(`${(failure as PiGatewayError).userMessage} ${(failure as PiGatewayError).spokenMessage}`).not.toMatch(/may already be done|Looked it up/u);
         expect(responsesOf(calls)).toHaveLength(1);
         expect(store.turns[0]).toMatchObject({ outcome: 'failed', outputTokens: 5 });
         expect(logs.find(([event]) => event === 'pi.turn')![1]).toMatchObject({
-          outcome: 'failed', failureKind: 'reply_not_written', failureDetail: 'no_final_reply',
+          outcome: 'failed', failureKind: 'no_reply', failureDetail: 'no_final_reply',
         });
       });
 
       it.each<[string, Parameters<typeof progressAfterRead>[1]]>([
-        ['an action beside the read', { also: grant => { grant.actions.count += 1; grant.receipts.push({ confirmation: 'Added event.', action: true }); } }],
         ['an action whose outcome is unknown', { also: grant => { grant.actionRuns.push({ asked: 'first', identity: undefined, state: 'unknown', answer: Promise.resolve(undefined) }); } }],
         ['a call that never came back', { also: grant => { grant.requests.count += 1; } }],
         ['an unverified remote call', { also: grant => { grant.remote.unverified += 1; } }],
         ['a call to another server', { label: 'github' }],
-      ])('still says part of it may be done after %s', async (_name, options) => {
+      ])('still says it could not confirm the outcome after %s', async (_name, options) => {
         const { gateway, registry, calls, store } = setup([call => progressAfterRead(registry, options)(call)]);
-        await expect(ask(gateway, 'chat')).rejects.toMatchObject({ kind: 'cut_off' });
+        await expect(ask(gateway, 'chat')).rejects.toMatchObject({ kind: 'cut_off', userMessage: recoveryCopy.unsure.en });
         expect(responsesOf(calls)).toHaveLength(1);
         expect(store.turns[0]).toMatchObject({ outcome: 'failed' });
       });
@@ -1595,7 +1603,7 @@ describe('PI gateway', () => {
         it('keeps what could not be verified, beside the result', async () => {
           const { gateway, registry } = setup([call => readThen(registry, grant => { grant.remote.unverified += 1; })(call)]);
           await expect(ask(gateway, 'voice')).rejects.toMatchObject({
-            kind: 'cut_off', receipt: `${answer} I could not verify any other actions. Check before repeating them.`, answered: false,
+            kind: 'cut_off', receipt: `${answer} ${recoveryCopy.unsure.en}`, answered: false,
           });
         });
 
@@ -1604,18 +1612,20 @@ describe('PI gateway', () => {
             grant.receipts.push({ confirmation: 'Could not look that up.', action: false, failed: true }, answered);
           })(call)]);
           await expect(ask(gateway, 'chat')).rejects.toMatchObject({
-            kind: 'reply_not_written', receipt: `${answer} Could not look that up. ${failureCopy.reply_not_written.chat}`, answered: false,
+            kind: 'reply_not_written', receipt: `${answer} ${recoveryCopy.generic.en}`, answered: false,
           });
         });
 
-        it('keeps to the actions when one ran beside the read', async () => {
+        it('tells the action beside the read, and says it could not confirm while a call stays open', async () => {
           const { gateway, registry } = setup([call => readThen(registry, grant => {
             grant.actions.count += 1;
-            grant.receipts.push({ confirmation: 'Added event.', action: true });
+            grant.receipts.push({ confirmation: 'Added event.', action: true, answer: 'Added event.' });
           })(call)]);
-          const failure = await ask(gateway, 'chat').catch((error: unknown) => error as { receipt: string });
-          expect(failure).toMatchObject({ receipt: expect.stringContaining('Added event.') });
-          expect((failure as { receipt: string }).receipt).not.toContain('nothing in your calendar');
+          await expect(ask(gateway, 'chat')).rejects.toMatchObject({
+            kind: 'cut_off',
+            receipt: `${answer} Added event. ${recoveryCopy.replyNotWritten.en} ${recoveryCopy.unsure.en}`,
+            answered: false,
+          });
         });
 
         it('delivers the result when the turn runs out of time after the read', async () => {
@@ -1675,11 +1685,23 @@ describe('PI gateway', () => {
         store.getConversation = async () => { throw new Error('SQL unavailable'); };
         const { seen, onEffects } = effects();
         const failure = await ask(gateway, onEffects);
-        expect(failure).toMatchObject({ kind: 'cut_off_clean', detail: 'unexpected_error', userMessage: failureCopy.cut_off_clean.chat });
+        expect(failure).toMatchObject({ kind: 'cut_off_clean', detail: 'unexpected_error', userMessage: recoveryCopy.generic.en });
         expect(failure.receipt).toBeUndefined();
         expect(JSON.stringify([failure.userMessage, failure.spokenMessage])).not.toContain('SQL');
         expect(seen).toEqual([false]);
         expect(logs.find(([event]) => event === 'pi.turn')?.[1]).toMatchObject({ outcome: 'failed', failureKind: 'cut_off_clean', failureDetail: 'unexpected_error' });
+      });
+
+      it('says it in the language Dan wrote in', async () => {
+        const { gateway, store } = setup([]);
+        store.getConversation = async () => { throw new Error('SQL unavailable'); };
+        const failure = await (async () => {
+          try {
+            for await (const chunk of gateway.stream({ messageId: '42', sessionId: '7', text: answeredText, channel: 'voice' }, 'Bearer x', new AbortController().signal)) void chunk;
+          } catch (error) { return error as PiGatewayError; }
+          throw new Error('the turn should have failed');
+        })();
+        expect(failure).toMatchObject({ userMessage: recoveryCopy.generic.da, spokenMessage: recoveryCopy.generic.da });
       });
 
       it.each([
@@ -1695,7 +1717,7 @@ describe('PI gateway', () => {
         const failure = await ask(gateway, onEffects);
         expect(failure).toMatchObject({ kind, detail: 'unexpected_error' });
         expect(seen).toEqual([possible]);
-        expect(failure.userMessage).toBe(failureCopy[kind].chat);
+        expect(failure.userMessage).toBe(possible ? recoveryCopy.unsure.en : recoveryCopy.generic.en);
         expect(failure.userMessage).not.toContain('secret');
       });
 
@@ -1987,7 +2009,7 @@ describe('PI gateway', () => {
       const { logs, log } = capture();
       const { run, calls } = setup([() => sse(created, frame({ type: 'response.output_item.added', item }), completed(1, 0, 1))], { log });
       await expect(run('hi')).rejects.toMatchObject({
-        code: 'pi_failed', detail: 'client_call_without_id', userMessage: failureCopy.cut_off.chat,
+        code: 'pi_failed', detail: 'client_call_without_id', userMessage: recoveryCopy.generic.en,
       });
       expect(responsesOf(calls)).toHaveLength(1);
       expect(logs.filter(([event]) => event === 'pi.harness_item')).toEqual([['pi.harness_item', expect.objectContaining(expected)]]);
@@ -2008,7 +2030,7 @@ describe('PI gateway', () => {
       const { logs, log } = capture();
       const call = setup([() => sse(created, frame({ type: 'response.output_item.added', item: { type: 'function_call', status: 'completed' } }), completed(1, 0, 1)), () => sse(delta('x'), completed(1, 0, 1))], { log });
       await expect(call.run('hi')).rejects.toMatchObject({
-        code: 'pi_failed', detail: 'client_call_without_id', userMessage: failureCopy.cut_off.chat,
+        code: 'pi_failed', detail: 'client_call_without_id', userMessage: recoveryCopy.generic.en,
       });
       expect(responsesOf(call.calls)).toHaveLength(1);
       expect(logs.find(([event]) => event === 'pi.stream_failed')![1]).toMatchObject({ reason: 'approval_or_function_call_item', sawTool: true, sawOutput: true });
@@ -2039,15 +2061,15 @@ describe('PI gateway', () => {
     it('says nothing was done only when Foundry itself ended the turn before any output or tool, and never after something may have run', async () => {
       const clean = setup([() => sse(created, failedFrame('content_filter'))]);
       await expect(clean.run('hi')).rejects.toMatchObject({
-        code: 'pi_failed', kind: 'cut_off_clean', detail: 'content_filter', userMessage: failureCopy.cut_off_clean.chat,
+        code: 'pi_failed', kind: 'cut_off_clean', detail: 'content_filter', userMessage: recoveryCopy.generic.en,
       });
       const retriedAndFailedAgain = setup([() => sse(created, failedFrame('server_error')), () => sse(created, failedFrame('server_error'))]);
       await expect(retriedAndFailedAgain.run('hi')).rejects.toMatchObject({ kind: 'cut_off_clean', detail: 'server_error' });
       expect(responsesOf(retriedAndFailedAgain.calls)).toHaveLength(2);
       const afterOutput = setup([() => sse(created, tool, failedFrame('content_filter'))]);
-      await expect(afterOutput.run('hi')).rejects.toMatchObject({ kind: 'cut_off', userMessage: failureCopy.cut_off.chat });
+      await expect(afterOutput.run('hi')).rejects.toMatchObject({ kind: 'cut_off', userMessage: recoveryCopy.unsure.en });
       const reached = setup([(call) => { reached.registry.resolve(turnOf(call))!.requests.count += 1; return sse(created, failedFrame('content_filter')); }]);
-      await expect(reached.run('hi')).rejects.toMatchObject({ kind: 'cut_off', userMessage: failureCopy.cut_off.chat });
+      await expect(reached.run('hi')).rejects.toMatchObject({ kind: 'cut_off', userMessage: recoveryCopy.unsure.en });
       // A stream that merely stopped may still be running on Foundry's side, so it never claims nothing happened.
       const stopped = setup([() => sse(created), () => sse(created)]);
       await expect(stopped.run('hi')).rejects.toMatchObject({ kind: 'cut_off', detail: 'stream_ended_without_completed' });
@@ -2317,13 +2339,13 @@ describe('PI gateway', () => {
     it('does not treat a server error after submitting an approval as a rejected request', async () => {
       const { run, registry, calls } = setup([
         call => {
-          registry.resolve(turnOf(call))!.receipts.push({ confirmation: 'Completed task: Pay rent.', action: true });
+          registry.resolve(turnOf(call))!.receipts.push({ confirmation: 'Completed task: Pay rent.', action: true, answer: 'Completed task: Pay rent.' });
           return sse(created('resp_1'), ...approval('mcpr_1'), completed(1, 0, 1));
         },
         () => new Response(null, { status: 502 }),
       ]);
       await expect(run('hi')).rejects.toMatchObject({
-        receipt: `Completed task: Pay rent. ${failureCopy.cut_off.chat} ${failureCopy.reply_not_written.chat}`,
+        receipt: `Completed task: Pay rent. ${recoveryCopy.replyNotWritten.en} ${recoveryCopy.unsure.en}`,
       });
       expect(responsesOf(calls)).toHaveLength(2);
     });
@@ -2412,7 +2434,7 @@ describe('PI gateway', () => {
       const { run, calls, store, registry } = setup(
         Array.from({ length: 9 }, (_, index) => () => sse(created(`resp_${index}`), ...functionCall('lookup', `call_${index}`, '{}'), completed(100, 0, 10))), { log },
       );
-      await expect(run('hi')).rejects.toMatchObject({ code: 'pi_failed', detail: 'client_tool_round_limit', userMessage: failureCopy.cut_off.chat });
+      await expect(run('hi')).rejects.toMatchObject({ code: 'pi_failed', detail: 'client_tool_round_limit', userMessage: recoveryCopy.generic.en });
       expect(responsesOf(calls)).toHaveLength(8);
       expect(logs.find(([event]) => event === 'pi.stream_failed')![1]).toMatchObject({ reason: 'client_tool_round_limit', attempt: 1 });
       expect(store.turns).toHaveLength(1);
@@ -2480,14 +2502,15 @@ describe('PI gateway', () => {
       expect(store.turns[0]).toMatchObject({ outcome: 'timeout' });
     });
 
-    it('says part of it may be done when the follow-up times out after a call that only the completed output listed', async () => {
-      // The call never streamed as an item, so no tool event was seen; the second response exists only because of it.
+    it('times out with one plain sentence when the follow-up stalls after a client-owned call that only the completed output listed', async () => {
+      // The call never streamed as an item, so no tool event was seen; the second response exists only because of it. The gateway
+      // answers a client-owned call itself with "unavailable", so nothing can have run.
       const listedOnlyAtTheEnd = frame({
         type: 'response.completed',
         response: { status: 'completed', output: [callItem('lookup', 'call_1', '{}', 'completed')], usage: { input_tokens: 1, output_tokens: 1 } },
       });
       const { run, calls } = setup([() => sse(created('resp_1'), listedOnlyAtTheEnd), stalled(created('resp_2'))], { turnTimeoutMs: 80 });
-      await expect(run('hi')).rejects.toMatchObject({ code: 'pi_timeout', kind: 'took_too_long', userMessage: failureCopy.took_too_long.chat });
+      await expect(run('hi')).rejects.toMatchObject({ code: 'pi_timeout', kind: 'took_too_long', userMessage: recoveryCopy.generic.en });
       expect(responsesOf(calls)).toHaveLength(2);
     });
 
@@ -2513,25 +2536,26 @@ describe('PI gateway', () => {
     describe('a failure in a later response', () => {
       const failed = frame({ type: 'response.failed', response: { error: { code: 'content_filter' } } });
       /** A first response that ends on a client-owned call, which is the only reason a turn has a second response. */
-      const firstResponses: Array<[string, () => Response]> = [
-        ['it had already streamed text', () => sse(created('resp_1'), ...message('Let me check. '), ...functionCall('lookup', 'call_owned', '{}'), completed(1, 0, 1))],
+      const firstResponses: Array<[string, () => Response, string]> = [
+        ['it had already streamed text', () => sse(created('resp_1'), ...message('Let me check. '), ...functionCall('lookup', 'call_owned', '{}'), completed(1, 0, 1)), recoveryCopy.generic.en],
         ['a native call had already run in it', () => sse(
           created('resp_1'), ...functionCall('task', 'call_native', '{}'), ...result('call_native'), ...message('Child is done. '),
           ...functionCall('lookup', 'call_owned', '{}'), completed(1, 0, 1),
-        )],
-        ['its client-owned call had been answered', () => sse(created('resp_1'), ...functionCall('lookup', 'call_owned', '{}'), completed(1, 0, 1))],
-        ['its approval request had been approved', () => sse(created('resp_1'), ...approval('mcpr_1'), completed(1, 0, 1))],
+        ), recoveryCopy.unsure.en],
+        ['its client-owned call had been answered', () => sse(created('resp_1'), ...functionCall('lookup', 'call_owned', '{}'), completed(1, 0, 1)), recoveryCopy.generic.en],
+        ['its approval request had been approved', () => sse(created('resp_1'), ...approval('mcpr_1'), completed(1, 0, 1)), recoveryCopy.unsure.en],
       ];
 
-      it.each(firstResponses)('says part of it may already be done, never that nothing was done, when it fails quietly after %s', async (_name, first) => {
+      // Streamed text and a client-owned call the gateway answered itself changed nothing; a native call or an approval may have.
+      it.each(firstResponses)('fails quietly after %s, and says it could not confirm only when something may have run', async (_name, first, words) => {
         const { run, calls } = setup([first, () => sse(created('resp_2'), failed)]);
-        await expect(run('hi')).rejects.toMatchObject({ code: 'pi_failed', kind: 'cut_off', userMessage: failureCopy.cut_off.chat });
+        await expect(run('hi')).rejects.toMatchObject({ code: 'pi_failed', kind: 'cut_off', userMessage: words });
         expect(responsesOf(calls)).toHaveLength(2);
       });
 
       it('still says nothing was done when the first response fails quietly before anything happened', async () => {
         const { run, calls } = setup([() => sse(created('resp_1'), failed)]);
-        await expect(run('hi')).rejects.toMatchObject({ code: 'pi_failed', kind: 'cut_off_clean', userMessage: failureCopy.cut_off_clean.chat });
+        await expect(run('hi')).rejects.toMatchObject({ code: 'pi_failed', kind: 'cut_off_clean', userMessage: recoveryCopy.generic.en });
         expect(responsesOf(calls)).toHaveLength(1);
       });
     });
@@ -2546,7 +2570,7 @@ describe('PI gateway', () => {
       expect(responsesOf(within.calls)[1]!.body!.input).toHaveLength(16);
       const { logs, log } = capture();
       const flood = setup([() => sse(created('resp_1'), ...calls(17), completed(7_000, 0, 70))], { log });
-      await expect(flood.run('hi')).rejects.toMatchObject({ code: 'pi_failed', detail: 'too_many_client_calls', userMessage: failureCopy.cut_off.chat });
+      await expect(flood.run('hi')).rejects.toMatchObject({ code: 'pi_failed', detail: 'too_many_client_calls', userMessage: recoveryCopy.generic.en });
       expect(responsesOf(flood.calls)).toHaveLength(1);
       expect(logs.find(([event]) => event === 'pi.stream_failed')![1]).toMatchObject({ reason: 'approval_or_function_call_item' });
       expect(flood.store.turns[0]).toMatchObject({ outcome: 'failed', inputTokens: 7_000, outputTokens: 70 });
@@ -2568,7 +2592,7 @@ describe('PI gateway', () => {
     it('fails only when calls beyond the tracking limit were never followed by any output', async () => {
       const bare = Array.from({ length: 600 }, (_, index) => functionCall('lookup', `call_${index}`, '{}')).flat();
       const { run, calls, store } = setup([() => sse(created('resp_1'), ...bare, completed(100, 0, 10))]);
-      await expect(run('hi')).rejects.toMatchObject({ code: 'pi_failed', detail: 'too_many_client_calls', userMessage: failureCopy.cut_off.chat });
+      await expect(run('hi')).rejects.toMatchObject({ code: 'pi_failed', detail: 'too_many_client_calls', userMessage: recoveryCopy.unsure.en });
       expect(responsesOf(calls)).toHaveLength(1);
       expect(store.turns[0]).toMatchObject({ outcome: 'failed', inputTokens: 100 });
     });
@@ -2612,7 +2636,7 @@ describe('PI gateway', () => {
       const { logs, log } = capture();
       const first = frame({ type: 'response.output_item.added', item: { type: 'function_call', id: 'fc_1', name: 'lookup', arguments: '{}', status: 'completed' } });
       const { run, calls, store } = setup([() => sse(created('resp_1'), first, completed(7_000, 0, 70))], { log });
-      await expect(run('hi')).rejects.toMatchObject({ code: 'pi_failed', detail: 'client_call_without_id', userMessage: failureCopy.cut_off.chat });
+      await expect(run('hi')).rejects.toMatchObject({ code: 'pi_failed', detail: 'client_call_without_id', userMessage: recoveryCopy.generic.en });
       expect(responsesOf(calls)).toHaveLength(1);
       expect(logs.find(([event]) => event === 'pi.stream_failed')![1]).toMatchObject({ reason: 'approval_or_function_call_item' });
       expect(store.turns[0]).toMatchObject({ outcome: 'failed', inputTokens: 7_000, outputTokens: 70 });

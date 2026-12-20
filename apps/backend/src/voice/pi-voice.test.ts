@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { isWindowsActionsBlockedForMessage, sharedVoiceTab, windowsOriginForMessage, windowsOwnerRequestForMessage, withVoiceTab } from '../core/windows-origin.js';
-import { failureCopy } from '@jarvis/contracts';
+import { failureCopy, recoveryCopy } from '@jarvis/contracts';
 import { phoneOriginForMessage } from '../core/phone-origin.js';
 import { describe, expect, it } from 'vitest';
 import type { ConversationAgentChunk, ConversationAgentInput } from '../core/chat-agent.js';
@@ -208,14 +208,14 @@ describe('PI voice turns', () => {
     const { turns, spoken, settled } = setup(agent);
     turns.start(turn);
     await settled();
-    expect(spoken).toEqual([failureCopy.cut_off.voice]);
+    expect(spoken).toEqual([recoveryCopy.unsure.en]);
   });
 
   it('treats an empty answer as a failure instead of speaking silence', async () => {
     const { turns, spoken, logs, settled } = setup(replying('  '));
     turns.start(turn);
     await settled();
-    expect(spoken).toEqual([failureCopy.no_reply.voice]);
+    expect(spoken).toEqual([recoveryCopy.unsure.en]);
     expect(logs[0]).toMatchObject({ outcome: 'failed' });
   });
 
@@ -227,7 +227,7 @@ describe('PI voice turns', () => {
     } });
     it.each([
       [false, failureCopy.no_reply_stream.voice],
-      [true, failureCopy.no_reply.voice],
+      [true, recoveryCopy.unsure.en],
     ])('with a tool run: %s', async (toolRan, expected) => {
       const { turns, spoken, settled } = setup(agent(toolRan), { tool: () => undefined });
       turns.start(turn);
@@ -238,7 +238,7 @@ describe('PI voice turns', () => {
     // The gateway's own tool ledger outranks "a read started": a verified read cannot have changed anything.
     it.each([
       [false, failureCopy.no_reply_stream.voice],
-      [true, failureCopy.no_reply.voice],
+      [true, recoveryCopy.unsure.en],
     ])('follows the engine when it reports whether anything could have run: %s', async (possible, expected) => {
       const { turns, spoken, settled } = setup({ async *stream(input) {
         input.onToolActivity?.({ state: 'started', id: 'call_1' });
@@ -262,9 +262,9 @@ describe('PI voice turns', () => {
     });
 
     it.each([
-      ['a verified read only', false, failureCopy.cut_off_clean.voice],
-      ['something that may have changed', true, failureCopy.cut_off.voice],
-      ['no report from the engine', undefined, failureCopy.cut_off.voice],
+      ['a verified read only', false, recoveryCopy.generic.en],
+      ['something that may have changed', true, recoveryCopy.unsure.en],
+      ['no report from the engine', undefined, recoveryCopy.unsure.en],
     ])('warns about a half-done request only after %s', async (_name, possible, expected) => {
       const { turns, spoken, logs, settled } = setup(failing(possible), { tool: () => undefined });
       turns.start(turn);
@@ -285,7 +285,14 @@ describe('PI voice turns', () => {
       }, { tool: () => undefined });
       turns.start({ ...turn, uiNavigationContext: 'Dan is on the tasks page.' });
       await settled();
-      expect(spoken).toEqual([failureCopy.cut_off.voice]);
+      expect(spoken).toEqual([recoveryCopy.unsure.en]);
+    });
+
+    it('says it in Danish when Dan spoke Danish', async () => {
+      const { turns, spoken, settled } = setup(failing(false), { tool: () => undefined });
+      turns.start({ ...turn, text: 'Hvad har jeg på programmet i dag, og hvad skal jeg huske?' });
+      await settled();
+      expect(spoken).toEqual([recoveryCopy.generic.da]);
     });
   });
 
@@ -340,7 +347,7 @@ describe('PI voice turns', () => {
     const { turns, spoken, logs, settled } = setup(agent, { deadlineMs: 5 });
     turns.start(turn);
     await settled();
-    expect(spoken).toEqual([failureCopy.took_too_long.voice]);
+    expect(spoken).toEqual([recoveryCopy.unsure.en]);
     expect(logs[0]).toMatchObject({ outcome: 'timeout' });
   });
 

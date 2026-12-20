@@ -1,5 +1,7 @@
 import { expect } from 'vitest';
+import { recoveryCopy } from '@jarvis/contracts';
 import { ToolFailure, ToolRefusal, type RegisteredTool } from '../../core/tool-registry.js';
+import { recoveryWords } from '../tool-telling.js';
 import { UnstubbedDependencyError } from './stub.testkit.js';
 import { sampleArgumentSets } from './schema.testkit.js';
 import type { ConformanceTurn } from './mcp-client.testkit.js';
@@ -81,6 +83,31 @@ export interface ExecutedCase {
   readonly message: string | undefined;
 }
 
+const stockPlaceholders = /answered\.|Looked it up|^Shown\.|I got the work status|[{}[\]]/u;
+
+/**
+ * What Dan reads or hears if the model wrote nothing after this one call, told from the receipts the door recorded: one rule for every
+ * tool, so a tool registered tomorrow is held to it without a line of its own. The words must be a plain sentence, never a tool name, a
+ * placeholder or raw data; a failed call must never sound done; and a call that changed nothing must never warn about a change.
+ */
+export function recoveryProblems(
+  tool: string, outcome: ExecutedCase['outcome'], readOnly: boolean, receipts: ConformanceTurn['grant']['receipts'],
+): string[] {
+  const found: string[] = [];
+  for (const language of ['en', 'da'] as const) {
+    const { words, answered } = recoveryWords({ receipts, language, unverified: false, effects: !readOnly });
+    const where = `recovery words (${language}) "${words}"`;
+    if (words.trim().length === 0) found.push(`${where}: empty`);
+    if (words.includes(tool) || stockPlaceholders.test(words)) found.push(`${where}: names the tool, a placeholder or raw data`);
+    if (outcome !== 'ok' && answered) found.push(`${where}: a ${outcome} call is told as an answer`);
+    if (outcome !== 'ok' && language === 'en' && ![recoveryCopy.generic.en, recoveryCopy.unsure.en].some((sentence) => words.includes(sentence))) {
+      found.push(`${where}: a ${outcome} call has no failure sentence`);
+    }
+    if (outcome === 'ok' && readOnly && words.includes(recoveryCopy.unsure[language])) found.push(`${where}: a successful read warns about a change`);
+  }
+  return found;
+}
+
 /**
  * One call through the real `call_tool`, preceded by the `find_tools` that made the tool callable (the exact name ranks first).
  * Everything that must never happen is asserted here: an unhandled throw, a non-200, a hang, a truncated result, a generic
@@ -113,6 +140,10 @@ export async function executeCase(
     if (call.outcome !== 'ok') {
       expect(plainEnglishProblems(message), `${label}: the ${call.outcome === 'refused' ? 'refusal' : 'failure'} text is not plain English ("${String(message).slice(0, 160)}")`).toEqual([]);
     }
+    expect(
+      recoveryProblems(tool.name, call.outcome as ExecutedCase['outcome'], tool.execution?.defaultEffect === 'read', turn.grant.receipts),
+      `${label}: what Dan would be told if the model wrote nothing after this call`,
+    ).toEqual([]);
     return { outcome: call.outcome as 'ok' | 'refused' | 'error', result: call.result, message };
   } finally {
     turn.close();
