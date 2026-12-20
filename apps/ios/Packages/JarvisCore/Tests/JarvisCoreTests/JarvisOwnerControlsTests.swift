@@ -1015,6 +1015,56 @@ final class JarvisOwnerControlsTests: XCTestCase {
     }
 
     @MainActor
+    func testALinkThatVanishesMidSaveGets409WithoutCurrentKeepsTheDraftAndOnlyTheNextTapLooksItUpAgain() async throws {
+        let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
+        await server.setEmitsRevisions(true)
+        await server.seedFinding(Self.findingID, feedback: nil)
+        await server.setConflictOmitsCurrent(true)
+        let owner = try makeClient(server)
+        let proactive = JarvisProactiveClient(client: owner)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: owner))
+        await model.loadOutreach()
+        let record = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
+        model.setOutreachNote("typed on the phone", for: record)
+        let lookupPath = "/proactive/items/\(Self.findingID)"
+        func lookups() async -> Int {
+            await server.requests.filter { $0.method.rawValue.uppercased() == "GET" && $0.url.path.lowercased().hasSuffix(lookupPath.lowercased()) }.count
+        }
+
+        var prepared = await model.beginFindingThumb(itemID: Self.findingID, up: true, using: proactive)
+        guard case .ready(.revision(let revision)) = prepared else { return XCTFail("expected a revision, got \(prepared)") }
+        let lookupsBefore = await lookups()
+        await server.removeOutreach("m1")
+        do {
+            _ = try await proactive.apply(.useful, to: Self.findingID, linkedVote: .revision(revision))
+            XCTFail("a vanished link must refuse the protected write")
+        } catch JarvisInsightsError.outreachRatingChanged(let current) {
+            XCTAssertNil(current)
+            await model.findingThumbRefused(itemID: Self.findingID)
+        }
+        XCTAssertTrue(model.hasOutreachDraft("m1"), "the typed note stays")
+        XCTAssertNil(model.outreach.value?.first { $0.id == "m1" }, "the list is read again")
+        var sent = await server.postCount(containing: "/proactive/items/")
+        XCTAssertEqual(sent, 1, "nothing replays by itself")
+        let saved = await server.findingRatings[Self.findingID]
+        XCTAssertNil(saved)
+        let lookupsAfterRefusal = await lookups()
+        XCTAssertEqual(lookupsAfterRefusal, lookupsBefore, "the lookup is repeated by the next tap, not assumed")
+
+        // The next tap is a new decision: the lookup says unlinked, and only now is the finding written, with a literal null.
+        prepared = await model.beginFindingThumb(itemID: Self.findingID, up: true, using: proactive)
+        XCTAssertEqual(prepared, .ready(.absent))
+        let lookupsAfterTap = await lookups()
+        XCTAssertEqual(lookupsAfterTap, lookupsAfterRefusal + 1)
+        _ = try await proactive.apply(.useful, to: Self.findingID, linkedVote: .absent)
+        let guardSent = await server.lastExpectedRevision(containing: "/proactive/items/")
+        XCTAssertTrue(guardSent.isNull)
+        sent = await server.postCount(containing: "/proactive/items/")
+        XCTAssertEqual(sent, 2)
+        XCTAssertTrue(model.hasOutreachDraft("m1"), "still the owner's to keep or discard")
+    }
+
+    @MainActor
     func testTheSameFindingThumbAfterANotSavedWriteKeepsItsNullGuardSoALinkAppearingMeanwhileStillRefuses() async throws {
         let server = OutreachServerDouble(rowsJSON: "[]")
         await server.setEmitsRevisions(true)
