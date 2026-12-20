@@ -41,6 +41,14 @@ type StoredScrollState = Omit<SharedTabScrollState, 'motion'> & {
   continuousScrollStartedAtMs?: number | undefined;
 };
 
+/** A continuous scroll the broker saw end, whoever asked for it: its motion, the page address it last read, and the app's untrusted `stopped` witness. */
+export interface ObservedScrollStop {
+  readonly owner: string;
+  readonly motion: StopMotion;
+  readonly url: string;
+  readonly stopped: unknown;
+}
+
 /** How an operation ended without its receipt, for the bounded diagnostic line. */
 type Ended = 'receipt' | 'timeout' | 'cancelled' | 'revoked' | 'disconnected';
 /**
@@ -131,6 +139,12 @@ export class WindowsBrowserChannel {
    * and how long it took; never an address, tab, grant, page content or free text (#2553, #2563).
    */
   log?: Pick<FastifyBaseLogger, 'info'>;
+  /**
+   * Called once for each confirmed continuous-scroll stop of a motion this broker named, however the stop was asked for (Chat, Voice or
+   * a PI tool call), before the motion is cleared. A scroll that already ended, a stop for a session that closed, and a repeated stop
+   * name no motion and are never reported. It cannot change how the stop settles.
+   */
+  onScrollStopped?: (stop: ObservedScrollStop) => void;
 
   constructor(options?: {
     readonly now?: () => number;
@@ -535,7 +549,13 @@ export class WindowsBrowserChannel {
           valueRecord.action === 'scroll' &&
           valueRecord.scrollState === 'stopped'
         ) {
+          const running = this.scrollState(owner, session, request.tabId, grant);
           this.recordScrollAct(owner, session, request.tabId, grant, { mode: 'stop', scrollState: 'stopped' });
+          if (running?.motion) {
+            try {
+              this.onScrollStopped?.({ owner, motion: running.motion, url: running.url, stopped: valueRecord.stopped });
+            } catch { /* An observer never changes how the stop settled. */ }
+          }
         }
         this.log?.info({
           kind: request.kind,

@@ -34,6 +34,7 @@ import {
   DEFAULT_CONTINUOUS_SCROLL_MAX_MS,
   DEFAULT_LAST_SCROLL_DIRECTION_MAX_MS,
   WindowsBrowserChannel,
+  type ObservedScrollStop,
   type WindowsBrowserFrame,
   type WindowsBrowserRequest,
 } from './windows-browser.js';
@@ -3527,6 +3528,150 @@ describe('the real Windows Chat turn for a web destination', () => {
       }
       expect(chat.frames.filter((frame) => frame.kind === 'act' && frame.input.mode === 'stop')).toHaveLength(1);
       expect(chat.app.workContext.entries(chat.owner).filter(({ kind }) => kind === 'scroll_stop')).toHaveLength(1);
+    });
+
+    it('attributes the stop to the Chat session that asked for it, so that session is not told about its own stop', async () => {
+      const chat = await scrollingLookupChat({ stopReceipt: { stopped }, conversation: { crossSessionWorkContext: true } });
+      await stopWhileLookupRuns(chat);
+      const stops = chat.app.workContext.entries(chat.owner).filter(({ kind }) => kind === 'scroll_stop');
+      expect(stops).toMatchObject([{ sessionId: chat.session, channel: 'chat', motion: { motionId: chat.motionId } }]);
+      await chat.turn('Make it shorter');
+      expect(chat.piInputs[1]?.fastPathNote ?? '').not.toContain('other conversations');
+    });
+
+    /** Dan's spoken "stop" on Windows, through the real Voice fast path with the app, owner and Windows origin the relay hands it. */
+    function voiceStop(chat: Awaited<ReturnType<typeof scrollingLookupChat>>) {
+      const request = {
+        principal: { objectId: chat.owner }, routeOptions: { url: '/voice/relay' }, compileValidationSchema: () => () => true,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }, server: chat.app,
+        requireSharedScreenContext: true,
+        sharedScreenContext: { screenDescription: 'The owner shared the tab.', windowsTab: { id: chat.tabId, grant: chat.grant } },
+      } as unknown as FastifyRequest;
+      const classifier: ReflexClassifier = {
+        classify: async (_text, targets) => ({
+          addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+          target: targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null,
+        }),
+      };
+      const origin: WindowsTurnOrigin = { ownerId: chat.owner, clientId: chat.lease, surface: 'browser', tabId: chat.tabId, grant: chat.grant };
+      return startWindowsVoiceFastPath(request, classifier, 'Stop scrolling', '9500', origin, new AbortController().signal);
+    }
+
+    it('carries a Voice stop and its anchor to an iPhone Chat draft with the corrected organizer, not the older lookup, and drives no Windows action', async () => {
+      const chat = await scrollingLookupChat({ stopReceipt: { stopped }, conversation: { crossSessionWorkContext: true } });
+      chat.releaseRound();
+      const stop = await voiceStop(chat);
+      expect(stop).toMatchObject({ reply: 'Stopped scrolling.' });
+      // The Voice fast path never reaches a Chat turn; the broker is what saw the stop, so no session, message or task claims it.
+      const [recorded] = chat.app.workContext.entries(chat.owner);
+      expect(recorded).toMatchObject({
+        kind: 'scroll_stop', motion: { workspaceSessionId: chat.connection.sessionId, tabId: chat.tabId, motionId: chat.motionId },
+        evidence: { url: pageUrl, load: stopped.load, passage: { anchorId: 'p120', digest } },
+      });
+      expect(recorded).not.toHaveProperty('sessionId');
+      // The delegated Voice lookups, recorded the way a Chat reply is: the corrected one (revision 902) before the obsolete one (901).
+      const lookup = { sessionId: 'voice-1', channel: 'voice' as const, chainId: '900' };
+      expect(chat.app.workContext.recordReply(chat.owner, { ...lookup, revision: '902', text: 'The corrected meeting was organized by Anders Berg.' })).toBe('current');
+      expect(chat.app.workContext.recordReply(chat.owner, { ...lookup, revision: '901', text: lookupAnswer })).toBe('late');
+      const framesBefore = chat.frames.length;
+
+      // The iPhone Chat session has no Windows origin: it is a new session, and it adopts nothing from the Windows or Voice session.
+      await chat.turn('Draft a note to the organizer about that passage', { sessionId: '4242', extra: { windowsOrigin: undefined } });
+      const note = chat.piInputs[0]?.fastPathNote ?? '';
+      expect(chat.piInputs[0]?.windowsOrigin).toBeUndefined();
+      expect(note).toContain('at the page\'s own anchor "p120"');
+      expect(note).toContain('Anders Berg');
+      expect(note).not.toContain('Maja Hansen');
+      expect(note.indexOf('Anders Berg')).toBeLessThan(note.indexOf('an older answer settled'));
+      // The note states facts and never names mail, a draft or a reply to send: Dan reviews and sends whatever PI writes.
+      expect(note).not.toMatch(/gmail|\bsend\b|\bdraft\b|\breply to\b/iu);
+      expect(chat.frames).toHaveLength(framesBefore);
+    });
+
+    it('stops by Voice without claiming a passage when the page named none or the app reports no witness', async () => {
+      const noAnchor = await scrollingLookupChat({ stopReceipt: { stopped: { url: pageUrl, load: stopped.load, passage: null } } });
+      expect(await voiceStop(noAnchor)).toMatchObject({ reply: 'Stopped scrolling.' });
+      const [bare] = noAnchor.app.workContext.entries(noAnchor.owner);
+      expect(bare).toMatchObject({ kind: 'scroll_stop', motion: { motionId: noAnchor.motionId }, evidence: { url: pageUrl, load: stopped.load } });
+      expect(bare).not.toHaveProperty('evidence.passage');
+
+      const noWitness = await scrollingLookupChat({ stopReceipt: {}, conversation: { crossSessionWorkContext: true } });
+      expect(await voiceStop(noWitness)).toMatchObject({ reply: 'Stopped scrolling.' });
+      const [unwitnessed] = noWitness.app.workContext.entries(noWitness.owner);
+      expect(unwitnessed).toMatchObject({ kind: 'scroll_stop', motion: { motionId: noWitness.motionId } });
+      expect(unwitnessed).not.toHaveProperty('evidence');
+      noWitness.releaseRound();
+      await noWitness.turn('Draft a note about that passage', { sessionId: '4243', extra: { windowsOrigin: undefined } });
+      expect(noWitness.piInputs[0]?.fastPathNote ?? '').not.toContain('anchor');
+    });
+
+    it('does not record a Voice stop for a Windows session that closed or a scroll that already ended', async () => {
+      const closed = await scrollingLookupChat({ stopReceipt: { stopped } });
+      closed.disconnectBrowser();
+      expect(await voiceStop(closed)).not.toMatchObject({ reply: 'Stopped scrolling.' });
+      expect(closed.app.workContext.entries(closed.owner)).toEqual([]);
+
+      const ended = await scrollingLookupChat({ stopReceipt: { stopped } });
+      expect(ended.broker.windowsBrowser.scrollEnded(ended.owner, ended.connection.sessionId, ended.motionId, ended.tabId)).toBe(true);
+      await voiceStop(ended);
+      expect(ended.app.workContext.entries(ended.owner)).toEqual([]);
+    });
+  });
+
+  describe('the broker reporting a stopped scroll', () => {
+    const owner = 'owner-1';
+    const workspaceSession = 'ws-1';
+    const tabId = 'tab-1';
+    const grant = 'grant-1';
+    const url = 'https://example.org/article';
+
+    function brokerWithScroll() {
+      const channel = new WindowsBrowserChannel();
+      const frames: WindowsBrowserFrame[] = [];
+      const disconnect = channel.connect(owner, workspaceSession, (frame) => { frames.push(frame); return true; });
+      const seen: ObservedScrollStop[] = [];
+      channel.onScrollStopped = (stop) => { seen.push(stop); };
+      channel.recordSnapshot(owner, workspaceSession, tabId, grant, { supportsContinuousScroll: true, snapshotId: 's1', url });
+      const act = async (mode: 'continuous' | 'stop', receipt: Record<string, unknown>) => {
+        const pending = channel.request(owner, workspaceSession, {
+          kind: 'act', tabId, input: { action: 'scroll', snapshotId: 's1', mode, ...(mode === 'continuous' ? { direction: 'down' } : {}) },
+        } as WindowsBrowserRequest, new AbortController().signal, grant);
+        const frame = frames.at(-1)!;
+        channel.receipt(owner, workspaceSession, frame.id, tabId, true, receipt);
+        await pending;
+        return frame.id;
+      };
+      const start = () => act('continuous', { acted: true, action: 'scroll', scrollState: 'running' });
+      const stop = (extra: Record<string, unknown> = {}) => act('stop', { acted: true, action: 'scroll', scrollState: 'stopped', ...extra });
+      return { channel, seen, start, stop, disconnect };
+    }
+
+    it('reports each confirmed stop once with the motion it ended, and nothing for a stop with no running scroll', async () => {
+      const { seen, start, stop } = brokerWithScroll();
+      await stop();
+      expect(seen).toEqual([]);
+      const motionId = await start();
+      const witness = { url, load: '1', passage: null };
+      await stop({ stopped: witness });
+      await stop({ stopped: witness });
+      expect(seen).toEqual([{ owner, motion: { workspaceSessionId: workspaceSession, tabId, motionId }, url, stopped: witness }]);
+    });
+
+    it('settles the stop when the observer fails, and reports nothing for a scroll that ended or a session that closed', async () => {
+      const { channel, seen, start, stop, disconnect } = brokerWithScroll();
+      channel.onScrollStopped = () => { throw new Error('observer failed'); };
+      await start();
+      await expect(stop()).resolves.toEqual(expect.any(String));
+      expect(channel.scrollState(owner, workspaceSession, tabId, grant)?.continuousScrollActive).toBe(false);
+
+      channel.onScrollStopped = (observed) => { seen.push(observed); };
+      const motionId = await start();
+      expect(channel.scrollEnded(owner, workspaceSession, motionId, tabId)).toBe(true);
+      await stop();
+      await start();
+      disconnect();
+      await expect(stop()).rejects.toThrow();
+      expect(seen).toEqual([]);
     });
   });
 

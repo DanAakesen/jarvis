@@ -67,6 +67,22 @@ describe('work context', () => {
     expect(context.entries(owner)).toHaveLength(5);
   });
 
+  it('tells every session about a stop no turn claimed, then stops telling the session whose turn claims it, keeping what was already told', () => {
+    const context = new WorkContext();
+    const evidence = { url: page, load: '1', passage: { anchorId: 'p120', digest } };
+    expect(context.recordScrollStop(owner, { motion, evidence })).toBe('recorded');
+    expect(context.entries(owner)[0]).not.toHaveProperty('sessionId');
+    expect(context.noteFor(owner, 'ipad', () => true)).toContain('Reported by the Windows app: scrolling stopped on the page "https://example.com/report", at the page\'s own anchor "p120"');
+    // The turn that asked for the stop records the same motion: no second entry, and now it has a session, a message and a task.
+    expect(context.recordScrollStop(owner, { ...base, sessionId: 'windows', revision: '11', motion, evidence })).toBe('duplicate');
+    expect(context.recordScrollStop(owner, { ...base, sessionId: 'other', revision: '12', chainId: '12', motion, evidence })).toBe('duplicate');
+    expect(context.entries(owner)).toHaveLength(1);
+    expect(context.entries(owner)[0]).toMatchObject({ sessionId: 'windows', channel: 'chat', revision: '11', chainId: '10' });
+    expect(context.noteFor(owner, 'windows')).toBeUndefined();
+    expect(context.noteFor(owner, 'ipad')).toBeUndefined();
+    expect(context.noteFor(owner, 'iphone', () => true)).toContain('Message 11 (chat, follow-up to message 10): scrolling stopped');
+  });
+
   it('keeps the older reply of an unrelated correction in revision order, not late', () => {
     const context = new WorkContext();
     context.recordReply(owner, { ...base, sessionId: 'a', revision: '10', text: 'The organizer is Maja.' });

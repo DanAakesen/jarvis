@@ -9,6 +9,7 @@
  * - source, revision and anchor: the page address, how that page was loaded, and the page's own anchor id with a digest of its
  *   text. The client reports them and the server only keeps them when they describe the page it believes was stopped.
  * - task and revision: the owner message that began the work (`chainId`) and the owner message a result answered (`revision`).
+ *   A stop the broker reports without any turn (a Voice command, or PI's own tool call) has none; only a Chat steer claims one.
  *
  * An older reply that settles after a newer reply of the same chain is kept, marked `late`, and never becomes the current one:
  * the note carries that it settled, not what it said.
@@ -47,7 +48,8 @@ export interface StopMotion {
   readonly motionId: string;
 }
 
-interface EntryBase {
+/** The conversation turn a piece of work belongs to. */
+interface TurnAttribution {
   readonly sessionId: string;
   readonly channel: 'chat' | 'voice';
   /**
@@ -57,12 +59,20 @@ interface EntryBase {
   readonly revision: string;
   /** The first owner message of the steered turn. Replies of one chain are ordered against each other. */
   readonly chainId: string;
+}
+
+interface EntryBase {
   readonly at: number;
   /** The sessions already told about this work, so a later turn of the same session does not hear it again. */
   readonly heardBy: Set<string>;
 }
 
-export interface ScrollStopEntry extends EntryBase {
+/**
+ * A stop is known to the broker before it is known to any conversation, and a Voice fast-path stop never reaches one. So the turn
+ * is optional: a stop that no turn has claimed names no session, channel or message, and every session may be told about it.
+ * When the turn that asked for it records the same motion, it is attributed and that session is no longer told about its own stop.
+ */
+export interface ScrollStopEntry extends EntryBase, Partial<TurnAttribution> {
   readonly kind: 'scroll_stop';
   /** Absent when the broker could not name the motion; such a stop cannot be recognised as a repeat. */
   readonly motion?: StopMotion;
@@ -70,7 +80,7 @@ export interface ScrollStopEntry extends EntryBase {
   readonly evidence?: StopEvidence;
 }
 
-export interface ReplyEntry extends EntryBase {
+export interface ReplyEntry extends EntryBase, TurnAttribution {
   readonly kind: 'reply';
   /** Empty for a late reply: its text is never kept, so it cannot stand in for the newer answer. */
   readonly text: string;
@@ -122,8 +132,9 @@ export function describeStopEvidence(evidence: StopEvidence | undefined): string
 }
 
 /** Owner message ids are increasing integers; anything else has no order. */
-export function isNewerMessage(left: string, right: string): boolean {
-  return /^[1-9]\d{0,18}$/u.test(left) && /^[1-9]\d{0,18}$/u.test(right) && BigInt(left) > BigInt(right);
+export function isNewerMessage(left: string | undefined, right: string | undefined): boolean {
+  return left !== undefined && right !== undefined &&
+    /^[1-9]\d{0,18}$/u.test(left) && /^[1-9]\d{0,18}$/u.test(right) && BigInt(left) > BigInt(right);
 }
 
 export class WorkContext {
@@ -154,11 +165,22 @@ export class WorkContext {
     while (this.owners.size > 64) this.owners.delete(this.owners.keys().next().value!);
   }
 
-  /** A stop is recorded once per motion: a replay of the same stop adds no second entry and returns `duplicate`. */
+  /**
+   * A stop is recorded once per motion: a replay of the same stop adds no second entry and returns `duplicate`. A stop that
+   * arrives first without a turn (as the broker reports it) is attributed when the turn that asked for it records the same motion.
+   */
   recordScrollStop(owner: string, input: Omit<ScrollStopEntry, 'kind' | 'at' | 'heardBy'>): 'recorded' | 'duplicate' {
     const { motion } = input;
-    if (motion && this.fresh(owner).some(entry => entry.kind === 'scroll_stop' && entry.motion?.motionId === motion.motionId &&
-      entry.motion.workspaceSessionId === motion.workspaceSessionId && entry.motion.tabId === motion.tabId)) {
+    const existing = motion ? this.fresh(owner).find((entry): entry is ScrollStopEntry => entry.kind === 'scroll_stop' &&
+      entry.motion?.motionId === motion.motionId && entry.motion.workspaceSessionId === motion.workspaceSessionId &&
+      entry.motion.tabId === motion.tabId) : undefined;
+    if (existing) {
+      if (existing.sessionId === undefined && input.sessionId !== undefined) {
+        const { sessionId, channel, revision, chainId } = input;
+        const claimed: ScrollStopEntry = { ...existing, sessionId, ...(channel ? { channel } : {}),
+          ...(revision ? { revision } : {}), ...(chainId ? { chainId } : {}) };
+        this.owners.set(owner.toLowerCase(), this.fresh(owner).map(entry => entry === existing ? claimed : entry));
+      }
       return 'duplicate';
     }
     this.add(owner, { ...input, kind: 'scroll_stop', at: this.now(), heardBy: new Set() });
@@ -205,8 +227,11 @@ export class WorkContext {
     if (others.length === 0) return undefined;
     for (const entry of others) entry.heardBy.add(sessionId);
     const lines = others.map(entry => {
-      // A later message of the same steered request is shown as such, so the order of the answers is clear.
-      const label = `Message ${entry.revision} (${entry.channel}${entry.chainId === entry.revision ? '' : `, follow-up to message ${entry.chainId}`})`;
+      // A later message of the same steered request is shown as such, so the order of the answers is clear. A stop no turn claimed
+      // (the broker saw it, for example as a Voice command) names only the Windows app that reported it.
+      const label = entry.revision === undefined || entry.channel === undefined || entry.chainId === undefined
+        ? 'Reported by the Windows app'
+        : `Message ${entry.revision} (${entry.channel}${entry.chainId === entry.revision ? '' : `, follow-up to message ${entry.chainId}`})`;
       if (entry.kind === 'scroll_stop') {
         if (entry.motion && isWorkspaceSessionLive && !isWorkspaceSessionLive(entry.motion.workspaceSessionId)) {
           return `- ${label}: scrolling stopped; the Windows session that stopped it has since closed, so no page or passage is carried.`;
