@@ -577,23 +577,49 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(ChatSteeringContinuationPolicy.FollowUpIntent.steerRunningTurn.queueKind, .steer)
     }
 
-    func testAHeldDraftKeepsItsPlaceForHandoffsAndDictationAndIsSentOnceAfterTheReply() {
-        func handoff(_ existing: String, _ incoming: String, running: Bool) -> String {
-            ChatSteeringContinuationPolicy.handoffDraftText(existing: existing, incoming: incoming, replyRunning: running)
+    func testAHandoffNeverOverwritesOrSendsAnUnsentDraftAndAHeldDraftIsSentOnceAfterTheReply() {
+        typealias Placement = ChatSteeringContinuationPolicy.HandoffPlacement
+        func place(
+            _ composer: String, _ incoming: String, attachments: Bool = false, running: Bool = false, sends: Bool = true
+        ) -> Placement {
+            ChatSteeringContinuationPolicy.handoffPlacement(
+                incoming: incoming, composerText: composer, hasPendingAttachments: attachments,
+                replyRunning: running, sendsAtOnce: sends
+            )
         }
-        // Home and Search hand their text to Chat through this one function. While a reply runs the send is held, so a
-        // draft already waiting stays first and untouched and the handed text follows it, once.
-        XCTAssertEqual(handoff("Call Mette", "What is on tomorrow?", running: true), "Call Mette\nWhat is on tomorrow?")
-        XCTAssertEqual(handoff("Call Mette\nWhat is on tomorrow?", "What is on tomorrow?", running: true), "Call Mette\nWhat is on tomorrow?")
-        XCTAssertEqual(handoff("Call Mette", "  ", running: true), "Call Mette")
-        XCTAssertEqual(handoff("", "What is on tomorrow?", running: true), "What is on tomorrow?")
-        // With nothing running the hand-off is sent at once and replaces the draft, as it always did.
-        XCTAssertEqual(handoff("Call Mette", "What is on tomorrow?", running: false), "What is on tomorrow?")
+        // Idle with a free composer: the words are sent at once, as they always were. The same words already in the
+        // composer are sent once, not twice.
+        XCTAssertEqual(place("", "What is on tomorrow?"), .sendAtOnce)
+        XCTAssertEqual(place(" \n", "What is on tomorrow?"), .sendAtOnce)
+        XCTAssertEqual(place("What is on tomorrow?", "What is on tomorrow?"), .sendAtOnce)
+
+        // Idle with an unsent draft or attachments: the draft is not replaced and not sent with them. The words go out
+        // as a message of their own.
+        XCTAssertEqual(place("Call Mette", "What is on tomorrow?"), .sendApart)
+        XCTAssertEqual(place("", "What is on tomorrow?", attachments: true), .sendApart)
+        XCTAssertEqual(place("What is on tomorrow?", "What is on tomorrow?", attachments: true), .sendApart)
+
+        // While a reply runs nothing is sent: the draft stays first and the words follow it, once, and visible.
+        XCTAssertEqual(place("Call Mette", "What is on tomorrow?", running: true), .holdInComposer("Call Mette\nWhat is on tomorrow?"))
+        XCTAssertEqual(place("Call Mette\nWhat is on tomorrow?", "What is on tomorrow?", running: true), .holdInComposer("Call Mette\nWhat is on tomorrow?"))
+        XCTAssertEqual(place("", "What is on tomorrow?", running: true), .holdInComposer("What is on tomorrow?"))
+
+        // A plus action opens Chat to compose, so it never sends and never overwrites, idle or not.
+        XCTAssertEqual(place("Call Mette", "Photo of lunch", sends: false), .holdInComposer("Call Mette\nPhoto of lunch"))
+        XCTAssertEqual(place("", "Photo of lunch", sends: false), .holdInComposer("Photo of lunch"))
+
+        // A hand-off without words changes and sends nothing: it must not erase the draft or send it.
+        XCTAssertEqual(place("Call Mette", "  "), .nothingToPlace)
+        XCTAssertEqual(place("Call Mette", "", running: true), .nothingToPlace)
+        XCTAssertEqual(place("Call Mette", "", sends: false), .nothingToPlace)
 
         // Dictation that was still listening when Send was held keeps appending to the same draft, and the next send
         // after the reply takes the text and the transcript together, exactly once.
-        var composer = ComposerDraft()
-        composer.replace(with: handoff("Call Mette", "What is on tomorrow?", running: true))
+        var composer = ComposerDraft(text: "Call Mette")
+        guard case .holdInComposer(let held) = place(composer.text, "What is on tomorrow?", running: true) else {
+            return XCTFail("a hand-off during a reply is held in the composer")
+        }
+        composer.replace(with: held)
         composer.appendDictation("and move the lunch")
         XCTAssertEqual(composer.text, "Call Mette\nWhat is on tomorrow? and move the lunch")
         let firstSend = composer.consume()
@@ -601,6 +627,12 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(composer.consume(), "", "the next send has nothing left to send twice")
         composer.appendDictation("Thanks")
         XCTAssertEqual(composer.consume(), "Thanks")
+
+        // Words sent apart never consume the composer, so if they fail the draft is neither overwritten nor restored
+        // over: the failed words come back through Retry, not through the composer.
+        var kept = ComposerDraft(text: "Call Mette")
+        XCTAssertFalse(kept.restore("What is on tomorrow?", revision: kept.revision))
+        XCTAssertEqual(kept.text, "Call Mette")
     }
 
     func testBothDelayedReplaysNeedTheSameTypedBusyConfirmationAndRetryOtherwiseWaitsForTheReplyToEnd() {

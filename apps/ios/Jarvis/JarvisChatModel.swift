@@ -1146,12 +1146,44 @@ final class JarvisChatModel: ObservableObject {
         }
     }
 
-    /// Text handed over from Home or Search. It replaces the draft only when Chat sends it at once; while a reply runs
-    /// the send is held, so a draft already waiting keeps its place and the handed text follows it.
-    func receiveHandoffText(_ text: String) {
-        composerDraft.value.replace(with: ChatSteeringContinuationPolicy.handoffDraftText(
-            existing: composerDraft.value.text, incoming: text, replyRunning: isSending
-        ))
+    /// Words handed over from Home or Search. A draft the owner has not sent is never overwritten and never sent along
+    /// with them: the policy either frees the composer for an at-once send, keeps the draft and sends the words apart,
+    /// or adds the words after the draft without sending. `sendsAtOnce` is false when a plus action opened Chat to
+    /// compose. Returns the placement so the screen can send when it says to.
+    @discardableResult
+    func placeHandoff(_ text: String, sendsAtOnce: Bool) -> ChatSteeringContinuationPolicy.HandoffPlacement {
+        let placement = ChatSteeringContinuationPolicy.handoffPlacement(
+            incoming: text,
+            composerText: composerDraft.value.text,
+            hasPendingAttachments: !pendingAttachments.isEmpty,
+            replyRunning: isSending,
+            sendsAtOnce: sendsAtOnce
+        )
+        switch placement {
+        case .nothingToPlace, .sendApart:
+            break
+        case .sendAtOnce:
+            composerDraft.value.replace(with: text)
+        case .holdInComposer(let held):
+            composerDraft.value.replace(with: held)
+        }
+        return placement
+    }
+
+    /// Sends handed-over words as a request of their own beside an unsent draft. The composer text, its attachments
+    /// and the shared draft are not touched, so the draft is still there afterwards, and a failed send comes back
+    /// through Retry. When a turn cannot start right now the words are added after the draft instead, never dropped.
+    func sendHandoffApart(_ text: String, visualFrame: PendingVisualFrame? = nil) {
+        guard isSessionValid, !fixtureTurnUnavailable, !hasActiveSharedPreAckSubmission, !isSending else {
+            holdHandoff(text)
+            return
+        }
+        startTurn(text: text, attachments: [], visualFrame: visualFrame, draftRevision: nil)
+    }
+
+    /// Keeps handed-over words visible after the draft already in the composer. Nothing is sent.
+    func holdHandoff(_ text: String) {
+        composerDraft.value.replace(with: VoiceTypedHandoff.merge(text, into: composerDraft.value.text))
     }
 
     /// Retry is available once no reply runs, and the refused request stays whole until then. While a reply runs it

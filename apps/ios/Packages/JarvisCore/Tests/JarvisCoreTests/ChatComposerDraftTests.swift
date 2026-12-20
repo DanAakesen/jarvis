@@ -48,6 +48,38 @@ final class ChatComposerDraftTests: XCTestCase {
         XCTAssertEqual(draft.text, "Hej\nHello")
     }
 
+    func testDictationSendWaitsForTheTranscriptAndSendsOnce() {
+        var request = DictationSendRequest()
+        XCTAssertFalse(request.request(isDictating: false), "Nothing is being dictated, so Send is a plain send")
+        XCTAssertTrue(request.request(isDictating: true))
+        XCTAssertFalse(request.request(isDictating: true), "A second tap must not queue a second send")
+
+        var draft = ComposerDraft(text: "Remind me")
+        let revision = draft.revision
+        XCTAssertTrue(draft.applyDictation("to call Maria", sends: request.take()))
+        XCTAssertEqual(draft.text, "Remind me to call Maria")
+        XCTAssertEqual(draft.revision, revision)
+        XCTAssertFalse(request.take(), "The request is spent once the transcript has arrived")
+    }
+
+    func testStoppingForReviewKeepsTheTranscriptEditableAndUnsent() {
+        var request = DictationSendRequest()
+        var draft = ComposerDraft(text: "Hej")
+        XCTAssertFalse(draft.applyDictation("verden", sends: request.take()))
+        XCTAssertEqual(draft.text, "Hej verden")
+    }
+
+    func testCancelledOrEmptyDictationNeverSends() {
+        var request = DictationSendRequest()
+        XCTAssertTrue(request.request(isDictating: true))
+        request.cancel()
+        XCTAssertFalse(request.take(), "Navigation, an account change or a failure drops the request")
+
+        var draft = ComposerDraft(text: "Already typed")
+        XCTAssertFalse(draft.applyDictation(" \n", sends: true), "An empty transcript sends nothing, even over typed text")
+        XCTAssertEqual(draft.text, "Already typed")
+    }
+
     func testUnacknowledgedSendRestoresExactTextWithoutReplacingANewerDraft() {
         var draft = ComposerDraft(text: "Keep my text\n")
         let sent = draft.consume()

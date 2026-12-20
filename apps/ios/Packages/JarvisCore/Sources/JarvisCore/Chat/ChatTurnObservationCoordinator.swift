@@ -1116,11 +1116,38 @@ public enum ChatSteeringContinuationPolicy {
         return .steer(turnMessageID: shownTurnMessageID)
     }
 
-    /// The composer text after Home or Search hands a message to Chat. Chat sends it at once and it replaces the
-    /// draft, unless a reply is running: that send is held, so a draft already waiting stays first and untouched, the
-    /// handed text follows it, and the same words are never added twice.
-    public static func handoffDraftText(existing: String, incoming: String, replyRunning: Bool) -> String {
-        replyRunning ? VoiceTypedHandoff.merge(incoming, into: existing) : incoming
+    /// Where text that Home or Search hands to Chat goes. An unsent draft and its attachments belong to the owner
+    /// and are never overwritten, and a draft is never sent along with words it did not contain.
+    public enum HandoffPlacement: Equatable, Sendable {
+        /// The hand-off carried no words. Nothing changes and nothing is sent, least of all the draft already there.
+        case nothingToPlace
+        /// The composer is free (empty, or holding these very words, with no attachments): the words take its place
+        /// and are sent at once, the way a typed message is.
+        case sendAtOnce
+        /// The composer holds an unrelated draft or attachments and no reply runs: the words are sent as a message of
+        /// their own and the draft and its attachments stay exactly as they were.
+        case sendApart
+        /// Nothing is sent. The composer becomes this text, the draft first and the handed words after it, so both
+        /// are visible and only an explicit Send or Steer sends them. Used while a reply runs and for a plus action
+        /// that opens Chat to compose.
+        case holdInComposer(String)
+    }
+
+    public static func handoffPlacement(
+        incoming: String,
+        composerText: String,
+        hasPendingAttachments: Bool,
+        replyRunning: Bool,
+        sendsAtOnce: Bool
+    ) -> HandoffPlacement {
+        let words = incoming.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty else { return .nothingToPlace }
+        guard sendsAtOnce, !replyRunning else {
+            return .holdInComposer(VoiceTypedHandoff.merge(incoming, into: composerText))
+        }
+        guard !hasPendingAttachments else { return .sendApart }
+        let draft = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return draft.isEmpty || draft == words ? .sendAtOnce : .sendApart
     }
 
     /// Only an explicit follow-up posts to the steering endpoint, and only into the turn the owner was looking at.

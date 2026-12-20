@@ -474,6 +474,18 @@ struct JarvisTodayScreen: View {
         JarvisChatLocalization.string(key, language: language)
     }
 
+    /// The standalone capture cannot start: a fixture, the composer's own dictation, or a capture already running.
+    private var dictateUnavailable: Bool {
+        fixtureMode || dictation.isListening || dictation.isTranscribing || capture.isBusy
+    }
+
+    /// Dictate in the quick actions: the menu is already closed. The state is checked again because it may have
+    /// changed while the menu was open.
+    private func startCaptureFromMenu() {
+        guard !dictateUnavailable, voiceModel?.isMinimized != true else { return }
+        startCaptureNow()
+    }
+
     private func startCaptureNow() {
         dictation.stop()
         dictationFailed = false
@@ -490,8 +502,8 @@ struct JarvisTodayScreen: View {
 
     private func toggleDictation() {
         dictationFailed = false
-        dictation.toggle(client: dictationClient) {
-            composerDraft.appendDictation($0)
+        dictation.dictate(client: dictationClient) { transcript, sends in
+            if composerDraft.applyDictation(transcript, sends: sends) { sendDraft() }
         } failed: {
             dictationFailed = true
         }
@@ -508,6 +520,7 @@ struct JarvisTodayScreen: View {
     /// Its answer line and the dictation error sit above it as the bar's notices, clear of the + (#2498).
     private var composer: some View {
         let listening = dictation.isListening || captureListening
+        let sendsAfterDictation = dictation.isSendRequested
         return JarvisComposerBar(
             placeholder: chatCopy(.messagePlaceholder),
             draft: $composerDraft,
@@ -555,10 +568,18 @@ struct JarvisTodayScreen: View {
                     )
                 }
                 JarvisComposerTrailingButton(
-                    slot: canSend ? .send : .voice,
-                    title: chatCopy(canSend ? .sendMessage : .voiceMode),
-                    identifier: canSend ? "today.send" : "today.voice",
+                    slot: sendsAfterDictation || canSend || dictation.isListening ? .send : .voice,
+                    title: sendsAfterDictation ? chatCopy(.sendingDictation)
+                        : chatCopy(canSend || dictation.isListening ? .sendMessage : .voiceMode),
+                    identifier: canSend || dictation.isListening ? "today.send" : "today.voice",
+                    hint: dictation.isListening ? chatCopy(.sendDictationHint) : "",
+                    isDisabled: sendsAfterDictation,
+                    isBusy: sendsAfterDictation,
                     action: {
+                        if dictation.isListening || (dictation.isTranscribing && canSend) {
+                            dictation.finishAndSend()
+                            return
+                        }
                         dictation.stop()
                         // As in Chat, Voice ends dictation; a capture not yet filed is dropped.
                         capture.cancel(dictation: captureDictation)
@@ -567,17 +588,15 @@ struct JarvisTodayScreen: View {
                 )
             },
             compactAccessory: {
-                JarvisDictateButton(
-                    capture: capture,
-                    dictation: captureDictation,
-                    isDisabled: fixtureMode || dictation.isListening || dictation.isTranscribing,
-                    onStart: startCaptureNow
+                // The one + beside the folded composer; Dictate is its first row (#2523). While listening the
+                // composer opens and Stop and file stays in its actions row.
+                JarvisQuickActionsButton(
+                    isDisabled: capture.isBusy,
+                    isBusy: (capture.phase == .dictating && captureDictation.isTranscribing) || capture.phase == .sending,
+                    isDictateDisabled: dictateUnavailable,
+                    onDictate: startCaptureFromMenu,
+                    onAction: onQuickAction
                 )
-                // The + stands above Dictate without moving the composer row (#2523).
-                .overlay(alignment: .top) {
-                    JarvisQuickActionsButton(isDisabled: capture.isBusy, onAction: onQuickAction)
-                        .alignmentGuide(.top) { $0[.bottom] + JarvisChatScreenMetrics.chatComposerSpacing }
-                }
             },
             notices: {
                 JarvisDictateStatus(capture: capture, client: dictationClient, onOpenChat: onOpenChat)
