@@ -218,7 +218,7 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
 
         clock.advance(30)
         sleeper.fire(2)
-        await settle { store.phase == .empty }
+        await settle { store.phase == .empty && sleeper.waits.count >= 4 }
         reads = await reader.readCount
         XCTAssertEqual(reads, 2)
         XCTAssertEqual(store.phase, .empty)

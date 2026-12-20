@@ -31,14 +31,14 @@ final class HTMLDeliveryTests: XCTestCase {
     }
 
     /// A tracker the way the runtime drives it: connected, delivered in this session, page verified and on screen.
-    private func liveTracker(version: Int = 3) throws -> HTMLDeliveryTracker {
+    private func liveTracker(version: Int = 3, host: UUID = HTMLDeliveryTracker.soleHost) throws -> HTMLDeliveryTracker {
         var tracker = HTMLDeliveryTracker()
         tracker.setActiveSession(session)
         tracker.record(
             viewId: "view-1", view: try view(of: block(id: "w_1", version: version)),
             delivery: try identity("w_1", version), sessionId: session
         )
-        tracker.shown(viewId: "view-1", artifactId: artifact, version: version)
+        tracker.shown(viewId: "view-1", artifactId: artifact, version: version, host: host)
         return tracker
     }
 
@@ -180,8 +180,7 @@ final class HTMLDeliveryTests: XCTestCase {
     func testTheCopyThatLeavesNeverUnshowsAnotherMountedCopyOfTheLivePage() throws {
         // Voice's panel and the window over Chat can be mounted together while the screen changes.
         let panel = UUID(), window = UUID()
-        var tracker = try liveTracker(version: 4)
-        tracker.shown(viewId: "view-1", artifactId: artifact, version: 4, host: panel)
+        var tracker = try liveTracker(version: 4, host: panel)
         tracker.shown(viewId: "view-1", artifactId: artifact, version: 4, host: window)
         tracker.gone(viewId: "view-1", artifactId: artifact, version: 4, host: panel)
         XCTAssertEqual(tracker.hidden(presentedViewId: "view-1").map(\.artifactVersion), [4])
