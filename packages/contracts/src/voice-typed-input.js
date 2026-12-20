@@ -17,6 +17,12 @@ export const voiceInputTextSchema = z.strictObject({
   windowsTabGrant: z.string().optional(),
   mailSelection: mailSelectionSchema.optional(),
 });
+// The iPhone has no Windows origin, tab grant or Mail selection: a frame carrying one is invalid there.
+export const voiceInputTextIphoneSchema = voiceInputTextSchema.omit({
+  windowsOrigin: true,
+  windowsTabGrant: true,
+  mailSelection: true,
+});
 export const voiceInputTextReceiptSchema = z.discriminatedUnion('status', [
   z.strictObject({
     type: z.literal('jarvis.voice.input_text.receipt'),

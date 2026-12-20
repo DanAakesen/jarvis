@@ -383,6 +383,25 @@ describe('IphoneVoiceVision', () => {
     vision.close();
     expect(discarded).toEqual(['direct-frame-1']);
   });
+
+  it('does not wait for a turn-tagged frame on a typed turn with the camera on', async () => {
+    const clock = createVirtualClock();
+    const nowMs = Date.parse('2026-12-10T10:00:00.000Z');
+    const vision = new IphoneVoiceVision({
+      captioner: {
+        captionFrame: async () => ({ description: 'A whiteboard.', capturedAt: new Date(nowMs).toISOString(), captionMs: 40 }),
+        discardFrame: () => {},
+      },
+      ownerObjectId: config.auth.ownerObjectId,
+      getSessionId: () => '42',
+      sendClient: () => {},
+      clock,
+      wallNow: () => nowMs,
+    });
+    vision.receive({ type: 'jarvis.camera.state', on: true });
+    // Camera on and no frame for this turn: a spoken turn would wait, a typed turn answers at once.
+    expect(await vision.capture('typed_1', 'What is this?', new AbortController().signal, { typed: true })).toBeUndefined();
+  });
 });
 
 describe('/voice relay iPhone vision integration', () => {

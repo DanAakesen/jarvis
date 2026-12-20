@@ -1850,15 +1850,18 @@ function registerVoiceRoute(
       }
     };
 
-    // Typed owner text (Windows only): one accepted turn per client message ID for this connection.
+    // Typed owner text (Windows and iPhone scopes): one accepted turn per client message ID for this connection.
     const typedTurns = new Map<string, { hash: string; messageId?: string }>();
     const TYPED_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
     const TYPED_EVENT_KEYS = new Set(['type', 'clientMessageId', 'text', 'windowsOrigin', 'windowsTabGrant', 'mailSelection']);
+    // The iPhone has no Windows origin, tab grant or Mail selection to bind, so any of them is an invalid frame.
+    const IPHONE_TYPED_EVENT_KEYS = new Set(['type', 'clientMessageId', 'text']);
+    const typedInputAllowed = (voiceScope === 'windows' || voiceScope === 'iphone') && !optedIn;
     // True once an accepted typed turn carried the binding; the first audio then must not bind again.
     let typedBound = false;
 
     const receiveTypedInput = (event: Record<string, unknown>): void => {
-      if (voiceScope !== 'windows') {
+      if (voiceScope !== 'windows' && voiceScope !== 'iphone') {
         closeSession(1008, 'Unsupported voice event');
         return;
       }
@@ -1869,7 +1872,7 @@ function registerVoiceRoute(
       }
       const clientMessageId = rawId.toLowerCase();
       const receipt = (reason: 'invalid' | 'not_ready' | 'busy' | 'unavailable' | 'conflict'): void => {
-        log.info({ outcome: reason, channel: 'voice', language }, 'voice.typed_input');
+        log.info({ outcome: reason, channel: 'voice', scope: voiceScope, language }, 'voice.typed_input');
         sendClient({
           type: 'jarvis.voice.input_text.receipt',
           clientMessageId: rawId,
@@ -1880,9 +1883,10 @@ function registerVoiceRoute(
       if (optedIn) return receipt('unavailable');
       const rawText = event.text;
       const awaitingReceipt = typedTurns.get(clientMessageId)?.messageId === undefined && typedTurns.has(clientMessageId);
+      const allowedKeys = voiceScope === 'iphone' ? IPHONE_TYPED_EVENT_KEYS : TYPED_EVENT_KEYS;
       if (
         typeof rawText !== 'string' || rawText.length > voiceInputTextMaxChars || /\p{Surrogate}/u.test(rawText) ||
-        !rawText.trim() || !Object.keys(event).every(key => TYPED_EVENT_KEYS.has(key))
+        !rawText.trim() || !Object.keys(event).every(key => allowedKeys.has(key))
       ) {
         if (awaitingReceipt) {
           closeSession(1008, 'Invalid voice event');
@@ -1914,6 +1918,9 @@ function registerVoiceRoute(
         }
         return;
       }
+      // CarPlay is a hands-free surface, and a Windows origin bound to an iPhone-scoped call is not a phone: neither
+      // takes typed text, and the refusal consumes nothing.
+      if (voiceScope === 'iphone' && (carPlay || windowsOrigin !== undefined)) return receipt('unavailable');
       if (!providerReady || !sessionId) return receipt('not_ready');
       // Active mic speech and turns still waiting for their reply are never discarded by typed text. In-flight
       // assistant work is cancelled first only when the owner allows interrupting; otherwise the draft is refused.
@@ -1989,7 +1996,7 @@ function registerVoiceRoute(
         flight.owner = group;
         return sendUpstream(tagResponseCreate(responseCreate!, flight));
       });
-      log.info({ outcome: 'accepted', textLength: text.length, channel: 'voice', language }, 'voice.typed_input');
+      log.info({ outcome: 'accepted', textLength: text.length, channel: 'voice', scope: voiceScope, language }, 'voice.typed_input');
       persistOwnerGroup(group, 'typed_input').then((message) => {
         typedTurns.get(clientMessageId)!.messageId = message.id;
         sendClient({
@@ -2377,7 +2384,7 @@ function registerVoiceRoute(
           void proactivePromise.catch(() => {});
           const captureSignal = AbortSignal.any([signal, controller.signal]);
           const iphoneCapture = !dispatchOrigin && iphoneVision
-            ? await iphoneVision.capture(ownerGroup.id, actualSpeech, captureSignal)
+            ? await iphoneVision.capture(ownerGroup.id, actualSpeech, captureSignal, { typed: ownerGroup.typed === true })
             : undefined;
           const windowsCapture = dispatchOrigin
             ? await windowsVision.capture(sendClient, captureSignal, actualSpeech)
@@ -2624,7 +2631,7 @@ function registerVoiceRoute(
             voiceSettings: resolvedVoiceSettings.effective,
           });
           refreshActivity('microphone_active');
-          if (voiceScope === 'windows' && !optedIn) {
+          if (typedInputAllowed) {
             sendClient({
               type: 'jarvis.voice.input_text.ready',
               maxChars: voiceInputTextMaxChars,

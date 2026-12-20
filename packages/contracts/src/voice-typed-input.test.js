@@ -17,6 +17,12 @@ test('Voice typed input wire examples', () => {
   contracts.voiceInputTextSchema.parse({
     type: 'jarvis.voice.input_text', clientMessageId, text: 'x'.repeat(4000),
   });
+  contracts.voiceInputTextIphoneSchema.parse({ type: 'jarvis.voice.input_text', clientMessageId, text: 'Hej' });
+  for (const extra of [{ windowsOrigin: {} }, { windowsTabGrant: 'g' }, { mailSelection: { accountId: 'a', threadId: 't', messageId: 'm', revision: 'r' } }]) {
+    assert.equal(contracts.voiceInputTextIphoneSchema.safeParse({
+      type: 'jarvis.voice.input_text', clientMessageId, text: 'Hej', ...extra,
+    }).success, false);
+  }
   contracts.voiceInputTextReceiptSchema.parse({
     type: 'jarvis.voice.input_text.receipt', clientMessageId, status: 'accepted', messageId: '12',
   });
