@@ -806,7 +806,9 @@ return {
           const earlierAnswer = piRequested ? takeFastPathAnswer(request.principal!.objectId, 'chat', sessionId) : undefined;
           // Offline trial: facts other conversation sessions established, for the first round only.
           const otherSessionWork = piRequested && moduleOptions.crossSessionWorkContext === true
-            ? app.workContext?.noteFor(request.principal!.objectId, sessionId) : undefined;
+            ? app.workContext?.noteFor(request.principal!.objectId, sessionId,
+              workspaceSessionId => app.workspaceCommands?.windowsBrowserSessionLive(request.principal!.objectId, workspaceSessionId) === true)
+            : undefined;
           let turnMessageId = userMessage.id;
           let turnText = text;
           let turnFastPathNote: string | undefined = [earlierAnswer, otherSessionWork].filter(Boolean).join('\n') || undefined;
@@ -1359,11 +1361,11 @@ return {
               : null;
             if (stopOutcome) {
               if (stopOutcome.stopped && request.principal) {
-                // Evidence for later turns: where scrolling stopped and which message stopped it.
+                // Evidence for later turns: which motion stopped, where the page said it rested, and which message stopped it.
                 app.workContext?.recordScrollStop(request.principal.objectId, {
                   sessionId, channel: 'chat', revision: saved.id, chainId: activeTurn.rootMessageId,
-                  ...(stopOutcome.tabId ? { tabId: stopOutcome.tabId } : {}),
-                  ...(stopOutcome.position ? { position: stopOutcome.position } : {}),
+                  ...(stopOutcome.motion ? { motion: stopOutcome.motion } : {}),
+                  ...(stopOutcome.evidence ? { evidence: stopOutcome.evidence } : {}),
                 });
               }
               activeTurn.pendingFollowUps.push({

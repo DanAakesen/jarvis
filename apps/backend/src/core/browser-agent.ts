@@ -13,7 +13,7 @@ import type { RoleModelSettings } from './settings.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import { internalBrowserActionUnavailableMessage } from './windows-browser.js';
 import { isFastPathToolCall } from './tool-origin.js';
-import { readScrollPosition, type ScrollPosition } from './work-context.js';
+import { readStopEvidence, type StopEvidence, type StopMotion } from './work-context.js';
 import {
   isJevFailure,
   jevChoiceConfidenceThreshold,
@@ -291,8 +291,9 @@ export interface BrowserClauseResult {
   readonly actionOutcome?: BrowserActionOutcome;
   readonly interstitial?: BrowserInterstitialKind;
   readonly verification?: 'verified' | 'not_complete' | 'unavailable';
-  /** Where a stopped scroll came to rest, when the client reported it. */
-  readonly position?: ScrollPosition;
+  /** For a confirmed scroll stop: the motion it ended (named by the broker) and where the page said it came to rest. */
+  readonly stopMotion?: StopMotion;
+  readonly stopEvidence?: StopEvidence;
   readonly observed?: BrowserObservedPage;
   readonly detail: string;
 }
@@ -1756,8 +1757,9 @@ export async function stopSharedBrowserContinuousScroll(
     );
   }
   broker.recordWindowsBrowserScrollAct?.(origin, origin.tabId, { mode: 'stop', scrollState: 'stopped' });
-  // Where it came to rest, when the client reported it against the snapshot the stop was sent for. Never guessed or defaulted.
-  const position = readScrollPosition(result.position, known.snapshotId);
+  // Which page the app says it stopped on, when it said. Checked against the page the server believes was stopped, never guessed or
+  // defaulted; a missing or mismatched witness leaves a confirmed stop that claims no passage.
+  const stopEvidence = readStopEvidence(result.stopped, known.url);
   return {
     tabId: origin.tabId,
     step: 1,
@@ -1766,7 +1768,8 @@ export async function stopSharedBrowserContinuousScroll(
     outcome: 'completed',
     actionOutcome: 'continuous_scroll_stopped',
     verification: 'verified',
-    ...(position ? { position } : {}),
+    ...(known.motion ? { stopMotion: known.motion } : {}),
+    ...(stopEvidence ? { stopEvidence } : {}),
     detail: 'Stopped continuous scrolling in the shared internal browser tab.',
   };
 }

@@ -3,6 +3,7 @@ import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import type { BrowserActionInput } from './browser-agent.js';
 import { assertWindowsActionsAllowed } from './windows-origin.js';
+import type { StopMotion } from './work-context.js';
 
 export type WindowsBrowserRequest =
   | { kind: 'open'; tabId: string; url: string; create: boolean }
@@ -26,8 +27,10 @@ export interface SharedTabScrollState {
   readonly url: string;
   readonly lastScrollDirection?: 'up' | 'down';
   readonly continuousScrollActive: boolean;
+  /** The running continuous scroll a stop would end, named by the broker: its session, tab and start operation. Absent until the start receipt is recorded. */
+  readonly motion?: StopMotion;
 }
-type StoredScrollState = SharedTabScrollState & {
+type StoredScrollState = Omit<SharedTabScrollState, 'motion'> & {
   owner: string;
   session: string;
   tabId: string;
@@ -218,6 +221,8 @@ export class WindowsBrowserChannel {
       url: entry.url,
       ...(directionFresh && entry.lastScrollDirection ? { lastScrollDirection: entry.lastScrollDirection } : {}),
       continuousScrollActive,
+      ...(continuousScrollActive && entry.activeScrollOpId
+        ? { motion: { workspaceSessionId: entry.session, tabId: entry.tabId, motionId: entry.activeScrollOpId } } : {}),
     };
   }
 
@@ -438,6 +443,11 @@ export class WindowsBrowserChannel {
       if (call.session === session) return true;
     }
     return false;
+  }
+
+  /** Whether this owner's Windows app is still connected on this workspace session. */
+  hasSession(owner: string, session: string): boolean {
+    return this.connections.get(session)?.owner === owner;
   }
 
   connect(owner: string, session: string, send: Sender): () => void {

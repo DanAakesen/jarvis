@@ -13,7 +13,7 @@ import {
   type BrowserActionOutcome,
 } from './browser-agent.js';
 import type { SharedTabScrollState } from './windows-browser.js';
-import { describeScrollPosition, type ScrollPosition } from './work-context.js';
+import { describeStopEvidence, type StopEvidence, type StopMotion } from './work-context.js';
 import {
   buildSpokenDomainTokenPlan,
   listWindowsWebDestinations,
@@ -4292,9 +4292,10 @@ export interface ActiveScrollStopOutcome {
   readonly wholeRequest: boolean;
   readonly reply: string;
   readonly note: string;
-  /** The shared tab and the position the client reported when it stopped; absent when the client reported none. */
+  /** The shared tab, the motion the stop ended and where the page said it came to rest; each absent when not known. */
   readonly tabId?: string;
-  readonly position?: ScrollPosition;
+  readonly motion?: StopMotion;
+  readonly evidence?: StopEvidence;
 }
 
 /**
@@ -4361,7 +4362,7 @@ export async function tryStopActiveWindowsContinuousScroll(
     const stopped = await stopSharedBrowserContinuousScroll(request, effectiveOrigin, signal);
     if (!stopped) return null;
     if (!signal.aborted) options?.timingHooks?.onReceipt?.(options.timingHooks.now());
-    const where = describeScrollPosition(stopped.position);
+    const where = describeStopEvidence(stopped.stopEvidence);
     return {
       stopped: true,
       wholeRequest,
@@ -4369,7 +4370,8 @@ export async function tryStopActiveWindowsContinuousScroll(
       note: 'Fast path already stopped continuous scrolling on the shared internal browser tab (confirmed)' +
         `${where ? `, ${where}` : ''}. Do not repeat browser_do to stop scrolling.`,
       tabId: stopped.tabId,
-      ...(stopped.position ? { position: stopped.position } : {}),
+      ...(stopped.stopMotion ? { motion: stopped.stopMotion } : {}),
+      ...(stopped.stopEvidence ? { evidence: stopped.stopEvidence } : {}),
     };
   } catch (error) {
     if (error instanceof ToolFailure) {

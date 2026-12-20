@@ -353,6 +353,11 @@ export class WorkspaceCommandBroker {
     return this.windowsBrowser.scrollState(origin.ownerId, connection.sessionId, tabId, origin.grant);
   }
 
+  /** Whether the owner's Windows app is still connected on this workspace session; a stop recorded on a closed one cannot be confirmed again. */
+  windowsBrowserSessionLive(ownerId: string, workspaceSessionId: string): boolean {
+    return this.windowsBrowser.hasSession(ownerId, workspaceSessionId);
+  }
+
   recordWindowsBrowserSnapshot(
     origin: WindowsTurnOrigin,
     tabId: string,
