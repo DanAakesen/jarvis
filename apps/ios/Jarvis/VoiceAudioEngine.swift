@@ -26,6 +26,13 @@ final class VoiceAudioEngine: @unchecked Sendable {
         return playbackLedger.isPlayingSpeech
     }
 
+    /// True while audio of this response is still queued, even after the relay has finished sending it.
+    func isPlaying(responseID: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return playbackLedger.holds(responseID: responseID)
+    }
+
     /// How loud the microphone and Jarvis's own playback are right now (0 to 1), for the orb. Never audio or text.
     var captureLevel: Double {
         lock.lock()

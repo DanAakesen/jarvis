@@ -901,9 +901,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             if activeResponseID == responseID { activeResponseID = nil }
         case .responseCancelled(let responseID):
             captions.receive(message)
-            if activeResponseID == responseID {
+            // The relay can cancel a reply it had already finished when Dan speaks while its audio is still playing out.
+            if activeResponseID == responseID || audio.isPlaying(responseID: responseID) {
                 audio.stopPlayback()
-                activeResponseID = nil
+                if activeResponseID == responseID { activeResponseID = nil }
             }
         case .visualContext:
             // The caption path is a working fallback, not a failure.

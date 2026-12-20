@@ -243,6 +243,34 @@ describe('structured log export', () => {
     expect(records.join('')).not.toContain('private');
   });
 
+  it('exports only the estimated playback durations, the reason and whether the device played anything', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, undefined, output);
+    logger.info({
+      reason: 'speech_started', queuedMs: 5_000, playedMs: 1_000, remainingMs: 4_000, language: 'en',
+      responseId: 'voice_private', transcript: 'private words',
+    }, 'voice.playback_interrupted');
+    logger.info({
+      audible: true, queuedMs: 5_000, remainingMs: 0, overrunMs: 120, language: 'da', delta: 'private audio',
+    }, 'voice.playback_receipt');
+    logger.info({ reason: 'private words', queuedMs: -1, playedMs: 1.5, remainingMs: '4000' }, 'voice.playback_interrupted');
+    logger.info({ reason: 'speech_started', state: 'interrupted' }, 'voice.activity_published');
+    const [interrupted, receipt, invalid, activity] = records.map((record) => JSON.parse(record));
+    expect(interrupted).toMatchObject({
+      msg: 'voice.playback_interrupted', reason: 'speech_started', queuedMs: 5_000, playedMs: 1_000, remainingMs: 4_000, language: 'en',
+    });
+    expect(receipt).toMatchObject({
+      msg: 'voice.playback_receipt', audible: true, queuedMs: 5_000, remainingMs: 0, overrunMs: 120, language: 'da',
+    });
+    expect(invalid).not.toHaveProperty('reason');
+    expect(invalid).not.toHaveProperty('queuedMs');
+    expect(invalid).not.toHaveProperty('playedMs');
+    expect(invalid).not.toHaveProperty('remainingMs');
+    expect(activity).toMatchObject({ msg: 'voice.activity_published', state: 'interrupted', reason: 'speech_started' });
+    expect(records.join('')).not.toContain('private');
+  });
+
   it('exports only fixed probe names, counts, sizes and timings', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });

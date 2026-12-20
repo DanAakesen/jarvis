@@ -87,6 +87,8 @@ const TOKEN_TIMEOUT_MS = 10_000;
 const VOICE_REPLY_WAIT_MS = 10_000;
 // Spoken input with no new audio, transcript or commit for this long is abandoned: it no longer blocks typed text.
 const OWNER_INPUT_IDLE_MS = 10_000;
+// Slack on the estimated end of queued playback, for the device's own buffering. Cancelling an already silent player is harmless.
+const PLAYBACK_TAIL_GRACE_MS = 1_500;
 const CLEAN_END_TIMEOUT_MS = 5_000;
 const VALID_ITEM_PATTERN = /^[A-Za-z0-9_-]{1,128}$/u;
 const MAX_PROVIDER_EVENT_IDS = 4_096;
@@ -181,6 +183,19 @@ interface OutputGroup {
   completed: boolean;
   hasAudio: boolean;
   nextEventSequence: number;
+}
+
+/**
+ * The audio the client has been sent and is estimated to still be playing. The provider generates speech faster than it
+ * is spoken, so a reply is usually fully generated (response.done) while seconds of it are still queued on the device.
+ */
+interface PlaybackTail {
+  /** The newest response that contributed audio. */
+  responseId: string;
+  startedAt: number;
+  /** When the queued audio runs out, counting each chunk as playing right after the one before it. */
+  until: number;
+  queuedMs: number;
 }
 
 export interface VoiceRelayOptions {
@@ -509,6 +524,9 @@ function registerVoiceRoute(
     const completedOutputResponseIds = new Set<string>();
     const voiceHistory: VoiceHistoryEntry[] = [];
     let activeOutput: OutputGroup | undefined;
+    let playbackTail: PlaybackTail | undefined;
+    // The newest response the client was told about: the Windows client honours a cancel only for that one.
+    let latestClientResponseId: string | undefined;
     let activeResponseId: string | undefined;
     let responseCancelSentForId: string | undefined;
     let pendingToolResponseCallId: string | null = null;
@@ -1069,6 +1087,8 @@ function registerVoiceRoute(
         completedOutputResponseIds.add(group.providerResponseId);
       }
       if (activeOutput === group) activeOutput = undefined;
+      // A cancelled reply is the signal that makes both clients flush their player, so nothing is left to cancel.
+      if (terminal === 'cancelled') playbackTail = undefined;
       if (terminal === 'completed' && group.answers) group.answers.answered = true;
       if (terminal === 'completed' && group.text.trim()) {
         recordVoiceHistory('jarvis', group.id, group.text, group.answers?.id);
@@ -1197,6 +1217,7 @@ function registerVoiceRoute(
         nextEventSequence: 0,
       };
       activeOutput = group;
+      latestClientResponseId = group.id;
       sendClient({
         type: 'jarvis.voice.response.started',
         responseId: group.id,
@@ -1813,6 +1834,31 @@ function registerVoiceRoute(
       limits.touch();
     };
 
+    const playbackTailLive = (): boolean =>
+      playbackTail !== undefined && playbackTail.until + PLAYBACK_TAIL_GRACE_MS > clock.now();
+
+    // The provider can finish a reply while its audio is still playing on the device, so there is no response left to
+    // cancel upstream. Both clients stop their player only on a cancelled reply, so the relay sends one for the reply
+    // the audio came from (and for the newest one, which is the only one the Windows client matches).
+    const interruptPlaybackTail = (reason: 'speech_started' | 'typed_input'): boolean => {
+      const tail = playbackTail;
+      playbackTail = undefined;
+      if (!tail || !termination.isActive || controller.signal.aborted) return false;
+      const now = clock.now();
+      if (tail.until + PLAYBACK_TAIL_GRACE_MS <= now) return false;
+      for (const responseId of new Set([tail.responseId, latestClientResponseId])) {
+        if (responseId) sendClient({ type: 'jarvis.voice.response.cancelled', responseId });
+      }
+      log.info({
+        reason,
+        queuedMs: Math.round(tail.queuedMs),
+        playedMs: Math.round(Math.min(tail.queuedMs, now - tail.startedAt)),
+        remainingMs: Math.round(Math.max(0, tail.until - now)),
+        language,
+      }, 'voice.playback_interrupted');
+      return true;
+    };
+
     // Owner input (speech or typed text) cancels the assistant's response, announcements and tool work.
     const interruptActiveWork = (reason: 'speech_started' | 'typed_input'): void => {
       for (const binding of responseBindings.values()) {
@@ -1846,12 +1892,14 @@ function registerVoiceRoute(
       }
       const interruptedOutput = activeOutput !== undefined;
       if (activeOutput) finishOutputGroup(activeOutput, 'cancelled');
+      // A cancelled active reply already made the clients flush; otherwise a finished reply may still be playing.
+      const interruptedPlayback = !interruptedOutput && interruptPlaybackTail(reason);
       if (activeResponseId && responseCancelSentForId !== activeResponseId) {
         responseCancelSentForId = activeResponseId;
         sendUpstream({ type: 'response.cancel' });
         armCancelledTerminalWatchdog(activeResponseId);
       }
-      if (interruptedOutput || activeResponseId || createInFlight || interruptedTool) {
+      if (interruptedOutput || interruptedPlayback || activeResponseId || createInFlight || interruptedTool) {
         publishActivity('interrupted', reason);
       }
     };
@@ -1978,7 +2026,7 @@ function registerVoiceRoute(
       // Whatever spoken turn is still queued here was abandoned (the gate refused live ones): drop it so no later
       // provider reply is taken for an answer to it.
       for (const abandoned of unansweredInputQueue.splice(0)) abandoned.boundToResponse = true;
-      if (assistantWork) interruptActiveWork('typed_input');
+      if (assistantWork || (canInterruptActiveResponse() && playbackTailLive())) interruptActiveWork('typed_input');
       startupGreeting.cancelPendingSend();
       startupGreeting.onOwnerInput();
       const group: InputGroup = {
@@ -2964,6 +3012,16 @@ function registerVoiceRoute(
           delta: event.delta,
           eventId: eventId ?? `${group.id}:${group.nextEventSequence++}`,
         });
+        const sentAt = clock.now();
+        const durationMs = samples.length / 2 / VOICE_SAMPLE_RATE * 1000;
+        if (playbackTail && playbackTail.until > sentAt) {
+          // The client plays each chunk right after the one before it.
+          playbackTail.responseId = group.id;
+          playbackTail.until += durationMs;
+          playbackTail.queuedMs += durationMs;
+        } else {
+          playbackTail = { responseId: group.id, startedAt: sentAt, until: sentAt + durationMs, queuedMs: durationMs };
+        }
         if (!audible) return;
         if (!group.hasAudio) {
           group.hasAudio = true;
@@ -3361,6 +3419,17 @@ function registerVoiceRoute(
             typeof event.audible !== 'boolean') {
           closeSession(1008, 'Invalid voice playback receipt');
           return;
+        }
+        // The device says the newest audio is over, so a later speech start has nothing to flush.
+        if (playbackTail && event.responseId === playbackTail.responseId) {
+          log.info({
+            audible: event.audible,
+            queuedMs: Math.round(playbackTail.queuedMs),
+            remainingMs: Math.round(Math.max(0, playbackTail.until - clock.now())),
+            overrunMs: Math.round(Math.max(0, clock.now() - playbackTail.until)),
+            language,
+          }, 'voice.playback_receipt');
+          playbackTail = undefined;
         }
         return;
       }
