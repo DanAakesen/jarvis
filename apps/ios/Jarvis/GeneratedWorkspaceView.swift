@@ -180,6 +180,7 @@ struct GeneratedViewContent: View {
                 artifactId: envelope.data.artifactId,
                 runtime: runtime,
                 language: language,
+                title: envelope.title,
                 artifactVersion: artifactVersion,
                 voiceHeight: voiceHTMLHeight,
                 isInlineChat: isInlineChat,

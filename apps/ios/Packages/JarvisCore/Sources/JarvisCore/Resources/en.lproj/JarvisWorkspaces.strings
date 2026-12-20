@@ -62,6 +62,8 @@
 "workspace.htmlApp" = "HTML app";
 "workspace.htmlAppLoading" = "Loading HTML app";
 "workspace.htmlAppLoadFailed" = "The HTML app could not be loaded.";
+"workspace.htmlAppStale" = "Could not refresh. This may be out of date.";
+"workspace.htmlAppAccessibility" = "Interactive answer: %@";
 "workspace.generatedView" = "Generated view";
 "workspace.unsupportedVersion" = "Unsupported version";
 "workspace.unsupportedView" = "Unsupported view";

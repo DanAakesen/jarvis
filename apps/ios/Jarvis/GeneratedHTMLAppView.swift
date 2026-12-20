@@ -25,6 +25,7 @@ struct HTMLAppRenderer: View {
     let artifactId: String
     let runtime: WorkspaceRuntime
     let language: JarvisAppLanguage
+    var title: String? = nil
     var artifactVersion: Int? = nil
     var voiceHeight: CGFloat? = nil
     var isInlineChat = false
@@ -33,14 +34,11 @@ struct HTMLAppRenderer: View {
 
     var body: some View {
         HTMLAppSessionView(
-            session: HTMLAppSessionStore.shared.session(
-                artifactId: artifactId,
-                version: artifactVersion,
-                discardWhenHidden: artifactVersion == nil && revision == nil
-            ),
+            session: HTMLAppSessionStore.shared.session(artifactId: artifactId, version: artifactVersion),
             artifactId: artifactId,
             runtime: runtime,
             language: language,
+            title: title,
             artifactVersion: artifactVersion,
             voiceHeight: voiceHeight,
             isInlineChat: isInlineChat,
@@ -55,6 +53,7 @@ private struct HTMLAppSessionView: View {
     let artifactId: String
     let runtime: WorkspaceRuntime
     let language: JarvisAppLanguage
+    let title: String?
     let artifactVersion: Int?
     let voiceHeight: CGFloat?
     let isInlineChat: Bool
@@ -73,14 +72,35 @@ private struct HTMLAppSessionView: View {
 
     private var interfaceStyle: UIUserInterfaceStyle { colorScheme == .dark ? .dark : .light }
 
+    private var refreshFailed: Bool { failedArtifactID == artifactId }
+
     private var showsFailure: Bool {
-        session.loadFailed || (failedArtifactID == artifactId && !session.hasArtifact)
+        session.loadFailed || (refreshFailed && !session.hasArtifact)
+    }
+
+    /// A refresh failed while an earlier copy is still on screen: that copy stays, marked as possibly out of date.
+    private var showsStale: Bool {
+        refreshFailed && session.hasArtifact && !session.loadFailed
+    }
+
+    /// A pinned version never changes, so only a live page follows the revision it was shown for. A replaced page
+    /// (dropped for memory or by a reset) is loaded afresh.
+    private var taskIdentity: String {
+        "\(ObjectIdentifier(session).hashValue)-\(artifactId)-\(artifactVersion.map { "v\($0)" } ?? "r\(revision ?? "")")-\(attempt)"
     }
 
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if session.hasArtifact && !session.loadFailed {
                 app
+                if showsStale {
+                    JarvisStatusBanner(
+                        systemImage: "exclamationmark.triangle",
+                        title: text(.htmlAppStale),
+                        isBad: true,
+                        actionTitle: text(.retry)
+                    ) { attempt += 1 }
+                }
             }
             if showsFailure {
                 JarvisThemeVStack(alignment: .leading, spacing: .medium) {
@@ -98,11 +118,13 @@ private struct HTMLAppSessionView: View {
         }
         .onAppear { session.updateAppearance(themeCSS, style: interfaceStyle) }
         .onChange(of: themeCSS) { _, css in session.updateAppearance(css, style: interfaceStyle) }
-        .task(id: "\(artifactId)-\(revision ?? "")-\(artifactVersion ?? 0)-\(attempt)") {
+        .task(id: taskIdentity) {
             failedArtifactID = nil
-            // A version never changes, so a page already showing it is kept as it is, with its state.
-            if session.hasArtifact, session.presentedRevision == revision,
-               artifactVersion != nil || revision != nil { return }
+            // A version never changes, so a page already showing it is kept as it is, with its state; a live page
+            // is kept for the revision it was shown for.
+            if session.hasArtifact, artifactVersion != nil || (revision != nil && session.presentedRevision == revision) {
+                return
+            }
             do {
                 let loadedArtifact = try await runtime.loadHTMLArtifact(id: artifactId, version: artifactVersion)
                 guard !Task.isCancelled else { return }
@@ -126,6 +148,8 @@ private struct HTMLAppSessionView: View {
             mode: HTMLAppHostMode(isVoicePanel: voiceHeight != nil, compactPreview: isInlineChat)
         )
         .id(session.key)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(accessibilitySummary)
         .overlay {
             if !session.isReady {
                 JarvisLoadingPlaceholder(shape: .block, label: text(.htmlAppLoading))
@@ -161,6 +185,12 @@ private struct HTMLAppSessionView: View {
     private var clipsContent: Bool {
         guard let contentHeight = session.contentHeight, renderedHeight > 0 else { return false }
         return contentHeight > renderedHeight + 1
+    }
+
+    /// VoiceOver names the page before it enters it; the page's own content is read as the app wrote it.
+    private var accessibilitySummary: String {
+        let name = title.flatMap { $0.isEmpty ? nil : $0 } ?? text(.htmlApp)
+        return JarvisWorkspaceLocalization.formatted(.htmlAppAccessibility, language: language, arguments: [name])
     }
 
     private func text(_ key: JarvisWorkspaceLocalizationKey) -> String {
@@ -224,9 +254,8 @@ private final class LayoutMessageHandler: NSObject, WKScriptMessageHandler {
 }
 
 @MainActor
-final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
+final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
     let key: String
-    let discardWhenHidden: Bool
     let webView: WKWebView
     var onHidden: ((HTMLAppSession) -> Void)?
 
@@ -236,6 +265,8 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
     @Published private(set) var isReady = false
 
     private(set) var presentedRevision: String?
+    /// A stopped page belongs to an account or session that has ended; nothing may be shown in it again.
+    private var isStopped = false
     private var artifact: HtmlArtifact?
     private var themeCSS: String?
     private var terminations = 0
@@ -248,9 +279,8 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         return !hosts.isEmpty
     }
 
-    init(key: String, discardWhenHidden: Bool) {
+    init(key: String) {
         self.key = key
-        self.discardWhenHidden = discardWhenHidden
         let layoutHandler = LayoutMessageHandler()
         self.layoutHandler = layoutHandler
 
@@ -268,11 +298,17 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
             source: GeneratedHTMLAppDocument.layoutScript,
             injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: world
         ))
+        // WebRTC is outside the page's content policy, so it is removed from the page, and from any frame it makes.
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: GeneratedHTMLAppDocument.isolationScript,
+            injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page
+        ))
 
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init()
         layoutHandler.session = self
         webView.navigationDelegate = self
+        webView.uiDelegate = self
         webView.isOpaque = false
         webView.backgroundColor = .clear
         webView.scrollView.backgroundColor = .clear
@@ -281,12 +317,17 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
     }
 
     func present(_ newArtifact: HtmlArtifact, revision: String?, themeCSS: String, style: UIUserInterfaceStyle) {
+        guard !isStopped else { return }
         // A late answer for an older version never replaces a newer one already on the page.
         guard GeneratedHTMLAppRevision.accepts(current: artifact?.version, incoming: newArtifact.version) else { return }
         presentedRevision = revision
         self.themeCSS = themeCSS
         webView.overrideUserInterfaceStyle = style
-        guard newArtifact != artifact else { return }
+        // The same page is never loaded again, whatever else about the saved item (such as being pinned) changed.
+        if let artifact, newArtifact.showsSamePage(as: artifact) {
+            self.artifact = newArtifact
+            return
+        }
         artifact = newArtifact
         hasArtifact = true
         loadFailed = false
@@ -318,6 +359,14 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
     func stop() {
         webView.stopLoading()
         webView.removeFromSuperview()
+    }
+
+    /// The account or session this page belonged to has ended: its content is dropped and it never shows again.
+    func end() {
+        isStopped = true
+        hasArtifact = false
+        artifact = nil
+        stop()
         webView.configuration.userContentController.removeAllUserScripts()
     }
 
@@ -414,17 +463,37 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         }
         decisionHandler(.allow)
     }
+
+    /// A generated page never gets the camera or microphone, whatever it asks for.
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        decisionHandler(.deny)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        requestDeviceOrientationAndMotionPermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        decisionHandler(.deny)
+    }
 }
 
 /// Keeps the pages Dan has just seen alive, so scrolling Chat back, opening a window or returning to Voice does not
 /// reload them or reset what he changed in them. Pages nobody is showing are dropped beyond a small number, and all
-/// of them when iOS warns about memory.
+/// of them when iOS warns about memory, and when the account or session ends: nothing from one account is ever shown
+/// to the next.
 @MainActor
 final class HTMLAppSessionStore {
     static let shared = HTMLAppSessionStore()
 
-    private var sessions: [String: HTMLAppSession] = [:]
-    private var order: [String] = []
+    private var registry = HTMLAppSessionRegistry<HTMLAppSession>()
 
     private init() {
         NotificationCenter.default.addObserver(
@@ -434,35 +503,22 @@ final class HTMLAppSessionStore {
         }
     }
 
-    func session(artifactId: String, version: Int?, discardWhenHidden: Bool) -> HTMLAppSession {
-        let key = "\(artifactId.lowercased())|\(version.map(String.init) ?? "latest")"
-        order.removeAll { $0 == key }
-        order.append(key)
-        if let existing = sessions[key] { return existing }
-        let session = HTMLAppSession(key: key, discardWhenHidden: discardWhenHidden)
-        session.onHidden = { [weak self] hidden in self?.didHide(hidden) }
-        sessions[key] = session
-        return session
+    func session(artifactId: String, version: Int?) -> HTMLAppSession {
+        let key = HTMLAppSessionRegistry<HTMLAppSession>.key(artifactId: artifactId, version: version)
+        return registry.value(for: key) {
+            let session = HTMLAppSession(key: key)
+            session.onHidden = { [weak self] _ in self?.evictHidden(keeping: GeneratedHTMLMetrics.hiddenSessionLimit) }
+            return session
+        }
     }
 
-    private func didHide(_ session: HTMLAppSession) {
-        if session.discardWhenHidden {
-            remove(session.key)
-        } else {
-            evictHidden(keeping: GeneratedHTMLMetrics.hiddenSessionLimit)
-        }
+    /// Ends every page, shown or not. Called when the session or account changes.
+    func reset() {
+        registry.removeAll().forEach { $0.end() }
     }
 
     private func evictHidden(keeping limit: Int) {
-        var hiddenKeys = order.filter { sessions[$0].map { !$0.isVisible } ?? false }
-        while hiddenKeys.count > limit {
-            remove(hiddenKeys.removeFirst())
-        }
-    }
-
-    private func remove(_ key: String) {
-        order.removeAll { $0 == key }
-        sessions.removeValue(forKey: key)?.stop()
+        registry.evictHidden(keeping: limit, isVisible: { $0.isVisible }).forEach { $0.stop() }
     }
 }
 

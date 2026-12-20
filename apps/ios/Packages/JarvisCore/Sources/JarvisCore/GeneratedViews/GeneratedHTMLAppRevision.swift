@@ -10,11 +10,27 @@ public enum GeneratedHTMLAppRevision {
         return incoming >= current
     }
 
+    /// What a pinned answer says about the version that was asked for.
+    public enum VersionConfirmation: Equatable, Sendable {
+        /// Nothing was pinned, or the answer names the version asked for.
+        case exact
+        /// A version was asked for and the server's answer does not name one (a backend that does not report it yet).
+        case unreported
+        /// The answer names a different version than the one asked for.
+        case mismatched
+    }
+
+    public static func confirm(requested: Int?, answered: Int?) -> VersionConfirmation {
+        guard let requested else { return .exact }
+        guard let answered else { return .unreported }
+        return requested == answered ? .exact : .mismatched
+    }
+
     /// A page asked for one saved version shows exactly that one: a different version in the answer is refused, so a
-    /// reopened history entry never shows another revision. An answer that names no version is taken as asked.
+    /// reopened history entry never shows another revision. An answer that names no version is taken as asked, which
+    /// keeps a backend that does not report the version working; it is never taken as a match for a different one.
     public static func servesRequestedVersion(_ requested: Int?, answered: Int?) -> Bool {
-        guard let requested, let answered else { return true }
-        return requested == answered
+        confirm(requested: requested, answered: answered) != .mismatched
     }
 
     /// Parses a server timestamp with or without fractional seconds; nil when it is not one.
@@ -49,19 +65,21 @@ public struct WorkspaceViewCommandLedger: Equatable, Sendable {
     public init() {}
 
     /// Records `commandId` and says what to do with it. A command is applied at most once: a repeat is a duplicate.
-    /// An update stamped before the newest one already applied to the same view is superseded.
-    public mutating func admit(commandId: String, viewId: String, updatedAt: String?) -> Decision {
+    /// Only an update is ordered: one stamped before the newest already applied to the same view is superseded. A
+    /// create is an explicit open (also of a saved item, which carries the time it was created), so it always applies
+    /// and never lowers what the ledger knows is newest.
+    public mutating func admit(commandId: String, viewId: String, updatedAt: String?, isUpdate: Bool) -> Decision {
         if commandDecisions[commandId] != nil { return .duplicate }
         var decision = Decision.apply
         if let instant = GeneratedHTMLAppRevision.instant(updatedAt) {
-            if let newest = newestByView[viewId], instant < newest {
+            if isUpdate, let newest = newestByView[viewId], instant < newest {
                 decision = .superseded
             } else {
                 if newestByView[viewId] == nil {
                     viewOrder.append(viewId)
                     if viewOrder.count > Self.viewLimit { newestByView.removeValue(forKey: viewOrder.removeFirst()) }
                 }
-                newestByView[viewId] = instant
+                newestByView[viewId] = max(newestByView[viewId] ?? instant, instant)
             }
         }
         commandOrder.append(commandId)
@@ -69,6 +87,78 @@ public struct WorkspaceViewCommandLedger: Equatable, Sendable {
         if commandOrder.count > Self.commandLimit { commandDecisions.removeValue(forKey: commandOrder.removeFirst()) }
         return decision
     }
+
+    /// A closed or dismissed view starts over: whatever opens it next is judged on its own. Redelivery of commands
+    /// already seen is still refused.
+    public mutating func forget(viewId: String) {
+        newestByView.removeValue(forKey: viewId)
+        viewOrder.removeAll { $0 == viewId }
+    }
+
+    public mutating func forgetViews() {
+        newestByView.removeAll()
+        viewOrder.removeAll()
+    }
+
+    /// A new session or account starts with nothing remembered.
+    public mutating func reset() {
+        self = WorkspaceViewCommandLedger()
+    }
+}
+
+extension HtmlArtifact {
+    /// True when both show the same page. Whether Dan has pinned the item changes nothing the page shows, so it never
+    /// justifies loading the page again and losing what he changed in it.
+    public func showsSamePage(as other: HtmlArtifact) -> Bool {
+        id == other.id && kind == other.kind && title == other.title && html == other.html
+            && sources == other.sources && createdAt == other.createdAt && version == other.version
+    }
+}
+
+/// Which live pages exist, in the order they were last asked for. Kept apart from the web views so the rules for
+/// keeping, dropping and clearing them can be tested: a page keeps its state while it is shown or recently seen, and
+/// nothing survives a new account.
+public struct HTMLAppSessionRegistry<Value> {
+    public static func key(artifactId: String, version: Int?) -> String {
+        "\(artifactId.lowercased())|\(version.map(String.init) ?? "latest")"
+    }
+
+    private var values: [String: Value] = [:]
+    private var order: [String] = []
+
+    public init() {}
+
+    public mutating func value(for key: String, make: () -> Value) -> Value {
+        order.removeAll { $0 == key }
+        order.append(key)
+        if let existing = values[key] { return existing }
+        let created = make()
+        values[key] = created
+        return created
+    }
+
+    /// Drops hidden pages beyond `limit`, oldest first, and returns them.
+    @discardableResult
+    public mutating func evictHidden(keeping limit: Int, isVisible: (Value) -> Bool) -> [Value] {
+        var hidden = order.filter { key in values[key].map { !isVisible($0) } ?? false }
+        var dropped: [Value] = []
+        while hidden.count > limit {
+            let key = hidden.removeFirst()
+            order.removeAll { $0 == key }
+            if let value = values.removeValue(forKey: key) { dropped.append(value) }
+        }
+        return dropped
+    }
+
+    @discardableResult
+    public mutating func removeAll() -> [Value] {
+        let dropped = order.compactMap { values[$0] }
+        values.removeAll()
+        order.removeAll()
+        return dropped
+    }
+
+    public var count: Int { values.count }
 }
 
 extension ChatBlock {

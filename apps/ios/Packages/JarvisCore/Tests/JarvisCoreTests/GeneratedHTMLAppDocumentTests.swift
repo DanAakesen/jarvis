@@ -75,14 +75,100 @@ final class GeneratedHTMLAppDocumentTests: XCTestCase {
         var ledger = WorkspaceViewCommandLedger()
         let first = "2026-11-16T16:02:00.100Z", second = "2026-11-16T16:02:05.000Z"
 
-        XCTAssertEqual(ledger.admit(commandId: "c1", viewId: "html-a", updatedAt: first), .apply)
-        XCTAssertEqual(ledger.admit(commandId: "c2", viewId: "html-a", updatedAt: second), .apply)
-        XCTAssertEqual(ledger.admit(commandId: "c2", viewId: "html-a", updatedAt: second), .duplicate)
-        XCTAssertEqual(ledger.admit(commandId: "c1", viewId: "html-a", updatedAt: first), .duplicate)
-        XCTAssertEqual(ledger.admit(commandId: "c0", viewId: "html-a", updatedAt: "2026-11-16T16:01:00Z"), .superseded)
+        XCTAssertEqual(ledger.admit(commandId: "c1", viewId: "html-a", updatedAt: first, isUpdate: true), .apply)
+        XCTAssertEqual(ledger.admit(commandId: "c2", viewId: "html-a", updatedAt: second, isUpdate: true), .apply)
+        XCTAssertEqual(ledger.admit(commandId: "c2", viewId: "html-a", updatedAt: second, isUpdate: true), .duplicate)
+        XCTAssertEqual(ledger.admit(commandId: "c1", viewId: "html-a", updatedAt: first, isUpdate: true), .duplicate)
+        XCTAssertEqual(
+            ledger.admit(commandId: "c0", viewId: "html-a", updatedAt: "2026-11-16T16:01:00Z", isUpdate: true), .superseded
+        )
         // Another view has its own order, and a command without a stamp cannot be ordered.
-        XCTAssertEqual(ledger.admit(commandId: "c3", viewId: "html-b", updatedAt: first), .apply)
-        XCTAssertEqual(ledger.admit(commandId: "c4", viewId: "html-a", updatedAt: nil), .apply)
+        XCTAssertEqual(ledger.admit(commandId: "c3", viewId: "html-b", updatedAt: first, isUpdate: true), .apply)
+        XCTAssertEqual(ledger.admit(commandId: "c4", viewId: "html-a", updatedAt: nil, isUpdate: true), .apply)
+    }
+
+    func testReopeningASavedItemAfterAnUpdateAppliesEvenThoughItCarriesItsCreationTime() {
+        var ledger = WorkspaceViewCommandLedger()
+        let created = "2026-11-16T16:00:00Z", updated = "2026-11-16T16:05:00Z"
+
+        XCTAssertEqual(ledger.admit(commandId: "open-1", viewId: "html-a", updatedAt: created, isUpdate: false), .apply)
+        XCTAssertEqual(ledger.admit(commandId: "up-1", viewId: "html-a", updatedAt: updated, isUpdate: true), .apply)
+        // Dan opens the saved item again: an explicit open, stamped with when the item was created.
+        XCTAssertEqual(ledger.admit(commandId: "open-2", viewId: "html-a", updatedAt: created, isUpdate: false), .apply)
+        // The reopen did not lower what is newest, so an update older than the one shown is still refused.
+        XCTAssertEqual(
+            ledger.admit(commandId: "up-0", viewId: "html-a", updatedAt: "2026-11-16T16:03:00Z", isUpdate: true), .superseded
+        )
+        XCTAssertEqual(ledger.admit(commandId: "up-2", viewId: "html-a", updatedAt: "2026-11-16T16:06:00Z", isUpdate: true), .apply)
+    }
+
+    func testAClosedViewStartsOverAndAResetForgetsEverything() {
+        var ledger = WorkspaceViewCommandLedger()
+        let early = "2026-11-16T16:00:00Z", late = "2026-11-16T16:05:00Z"
+        _ = ledger.admit(commandId: "c1", viewId: "html-a", updatedAt: late, isUpdate: true)
+        _ = ledger.admit(commandId: "c2", viewId: "html-b", updatedAt: late, isUpdate: true)
+
+        ledger.forget(viewId: "html-a")
+        XCTAssertEqual(ledger.admit(commandId: "c3", viewId: "html-a", updatedAt: early, isUpdate: true), .apply)
+        XCTAssertEqual(ledger.admit(commandId: "c4", viewId: "html-b", updatedAt: early, isUpdate: true), .superseded)
+
+        ledger.forgetViews()
+        XCTAssertEqual(ledger.admit(commandId: "c5", viewId: "html-b", updatedAt: early, isUpdate: true), .apply)
+        // A redelivered command is still refused after the views are forgotten, but not after a reset.
+        XCTAssertEqual(ledger.admit(commandId: "c5", viewId: "html-b", updatedAt: early, isUpdate: true), .duplicate)
+        ledger.reset()
+        XCTAssertEqual(ledger.admit(commandId: "c5", viewId: "html-b", updatedAt: early, isUpdate: true), .apply)
+    }
+
+    func testAPinnedVersionDistinguishesAnOmittedVersionFromAMismatchedOne() {
+        XCTAssertEqual(GeneratedHTMLAppRevision.confirm(requested: nil, answered: 3), .exact)
+        XCTAssertEqual(GeneratedHTMLAppRevision.confirm(requested: 2, answered: 2), .exact)
+        XCTAssertEqual(GeneratedHTMLAppRevision.confirm(requested: 2, answered: nil), .unreported)
+        XCTAssertEqual(GeneratedHTMLAppRevision.confirm(requested: 2, answered: 3), .mismatched)
+    }
+
+    func testAPinChangeIsNotANewPageButAChangedVersionIs() throws {
+        func artifact(pinned: Bool, version: Int?, html: String = "<p>x</p>") throws -> HtmlArtifact {
+            let versionKey = version.map { ",\"version\":\($0)" } ?? ""
+            let json = """
+            {"id":"3F2504E0-4F89-41D3-9A0C-0305E82C3301","kind":"html","title":"Planner","html":"\(html)","sources":[],
+             "createdAt":"2026-11-16T16:02:00.000Z","pinned":\(pinned)\(versionKey)}
+            """
+            return try JSONDecoder().decode(HtmlArtifact.self, from: Data(json.utf8))
+        }
+        let base = try artifact(pinned: false, version: 2)
+        XCTAssertTrue(base.showsSamePage(as: try artifact(pinned: true, version: 2)))
+        XCTAssertFalse(base.showsSamePage(as: try artifact(pinned: false, version: 3)))
+        XCTAssertFalse(base.showsSamePage(as: try artifact(pinned: false, version: 2, html: "<p>y</p>")))
+    }
+
+    func testTheSessionRegistryKeepsShownPagesDropsOldHiddenOnesAndClearsEverything() {
+        final class Page { var visible = false }
+        var registry = HTMLAppSessionRegistry<Page>()
+        let latest = HTMLAppSessionRegistry<Page>.key(artifactId: "ABC", version: nil)
+        XCTAssertEqual(latest, HTMLAppSessionRegistry<Page>.key(artifactId: "abc", version: nil))
+        XCTAssertFalse(latest == HTMLAppSessionRegistry<Page>.key(artifactId: "abc", version: 1))
+
+        let shown = registry.value(for: "shown") { Page() }
+        shown.visible = true
+        let oldest = registry.value(for: "oldest") { Page() }
+        let newer = registry.value(for: "newer") { Page() }
+        XCTAssertTrue(registry.value(for: "oldest") { Page() } === oldest)
+
+        let dropped = registry.evictHidden(keeping: 1, isVisible: { $0.visible })
+        XCTAssertEqual(dropped.count, 1)
+        XCTAssertTrue(dropped[0] === newer)
+        XCTAssertEqual(registry.count, 2)
+
+        XCTAssertEqual(registry.removeAll().count, 2)
+        XCTAssertEqual(registry.count, 0)
+    }
+
+    func testTheIsolationScriptLocksPeerConnectionsAndMediaCapture() {
+        let script = GeneratedHTMLAppDocument.isolationScript
+        for name in ["RTCPeerConnection", "webkitRTCPeerConnection", "MediaRecorder", "getUserMedia", "mediaDevices"] {
+            XCTAssertTrue(script.contains(name), name)
+        }
     }
 
     func testAnArtifactAnswerReportsItsVersionOnlyWhenItHasOne() throws {

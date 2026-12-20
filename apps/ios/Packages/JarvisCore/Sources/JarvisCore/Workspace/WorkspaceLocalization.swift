@@ -66,6 +66,8 @@ public enum JarvisWorkspaceLocalizationKey: String, CaseIterable, Sendable {
     case htmlApp = "workspace.htmlApp"
     case htmlAppLoading = "workspace.htmlAppLoading"
     case htmlAppLoadFailed = "workspace.htmlAppLoadFailed"
+    case htmlAppStale = "workspace.htmlAppStale"
+    case htmlAppAccessibility = "workspace.htmlAppAccessibility"
     case generatedView = "workspace.generatedView"
     case voiceWindows = "workspace.voicePanel.windows"
     case voiceWindowsEmpty = "workspace.voicePanel.windowsEmpty"
