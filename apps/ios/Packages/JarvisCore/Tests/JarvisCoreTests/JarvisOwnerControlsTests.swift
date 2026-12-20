@@ -1077,6 +1077,56 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertFalse(stoppedModel.hasUnconfirmedFindingThumb(itemID: Self.findingID, up: true))
         XCTAssertEqual(stoppedModel.outreach.value?.first { $0.id == "m1" }?.ratingNote, "from Windows")
     }
+
+    @MainActor
+    func testARetryThatBeganUnderARevisionIsNeverSentWithoutOneWhenTheServerLosesIt() async throws {
+        let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
+        await server.setEmitsRevisions(true)
+        await server.seedFinding(Self.findingID, feedback: nil)
+        await server.setLinkedFailure(true)
+        let owner = try makeClient(server)
+        let model = JarvisOwnerControlsModel(
+            client: JarvisOwnerControlsClient(client: owner), proactive: JarvisProactiveClient(client: owner)
+        )
+        await model.loadOutreach()
+        let record = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
+        model.setOutreachNote("typed", for: record)
+        let first = await model.rateOutreachWithDraft(record, up: true)
+        XCTAssertEqual(first, .partiallySaved)
+        let shown = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
+        XCTAssertTrue(model.hasUnconfirmedRating(shown))
+
+        // The server now answers without revisions (an older build, or the field is lost): the retry must not go out bare.
+        await server.setLinkedFailure(false)
+        await server.setEmitsRevisions(false)
+        let posts = await server.postCount(containing: "/proactive/outreach/")
+        let retry = await model.retryUnconfirmedRating(id: "m1")
+        XCTAssertEqual(retry, .noteChanged)
+        let after = await server.postCount(containing: "/proactive/outreach/")
+        XCTAssertEqual(after, posts, "nothing is written without the revision it began with")
+        XCTAssertFalse(model.hasUnconfirmedRating(shown))
+        XCTAssertEqual(model.outreachNote(for: shown), "typed", "the draft stays")
+
+        // A thumb that began on a server with no revision at all is a legacy flow and retries as before.
+        let (legacy, legacyModel, legacyProactive) = try await pendingFindingThumb(revisions: false)
+        await legacy.setFindingMirrorFailure(false)
+        let legacyResult = await legacyModel.retryFindingThumb(itemID: Self.findingID, using: legacyProactive)
+        guard case .saved = legacyResult else { return XCTFail("a legacy flow still retries, got \(legacyResult)") }
+    }
+
+    @MainActor
+    func testAFindingThumbRetryThatBeganUnderARevisionSendsNothingWhenTheRevisionIsLost() async throws {
+        let (server, model, proactive) = try await pendingFindingThumb(revisions: true)
+        await server.setFindingMirrorFailure(false)
+        await server.setEmitsRevisions(false)
+        let posts = await server.postCount(containing: "/proactive/items/")
+        let result = await model.retryFindingThumb(itemID: Self.findingID, using: proactive)
+        XCTAssertEqual(result, .superseded)
+        let after = await server.postCount(containing: "/proactive/items/")
+        XCTAssertEqual(after, posts, "no unconditional write")
+        XCTAssertFalse(model.hasUnconfirmedFindingThumb(itemID: Self.findingID, up: true))
+    }
+
     @MainActor
     func testAFailedFreshReadOnAnInitialSendSaysNotSentKeepsTheDraftAndHonoursAnAccountChange() async throws {
         let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)

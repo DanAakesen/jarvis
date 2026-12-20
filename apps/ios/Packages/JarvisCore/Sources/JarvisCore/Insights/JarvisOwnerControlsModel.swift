@@ -64,11 +64,14 @@ public final class JarvisOwnerControlsModel {
         public let up: Bool
         public let note: String?
         public let findingBase: JarvisProactiveLogic.FindingBase
+        /// The first write carried the server's revision, so a retry must carry one too: it is never sent without.
+        public let guarded: Bool
 
-        public init(up: Bool, note: String?, findingBase: JarvisProactiveLogic.FindingBase = .unread) {
+        public init(up: Bool, note: String?, findingBase: JarvisProactiveLogic.FindingBase = .unread, guarded: Bool = false) {
             self.up = up
             self.note = note
             self.findingBase = findingBase
+            self.guarded = guarded
         }
     }
 
@@ -499,6 +502,7 @@ public final class JarvisOwnerControlsModel {
         var carriedBase: JarvisProactiveLogic.FindingBase?
         if let pending = unconfirmedRatings[record.id], pending.up == up, latest.itemId != nil,
            Self.matches(latest, pending) {
+            if pending.guarded, latest.revision == nil { return await revisionLost(record.id, item: latest) }
             switch await checkLinkedFinding(for: latest, pending: pending) {
             case .failed(let outcome): return outcome
             case .settled(.superseded): return await settleUnsent(record.id, pending: pending, outcome: .superseded)
@@ -601,7 +605,9 @@ public final class JarvisOwnerControlsModel {
             // server has not told us one, and remember exactly what was sent. Then read the saved state: if that read
             // fails, the retry stays on offer, because nothing yet says the saved state has changed.
             let sent = note?.trimmingCharacters(in: .whitespacesAndNewlines)
-            unconfirmedRatings[record.id] = UnconfirmedRating(up: up, note: (sent?.isEmpty ?? true) ? nil : sent)
+            unconfirmedRatings[record.id] = UnconfirmedRating(
+                up: up, note: (sent?.isEmpty ?? true) ? nil : sent, guarded: expectedRevision != nil
+            )
             outreachVersion += 1
             unconfirmedVersion[record.id] = outreachVersion
             let current = outreach.value?.first { $0.id == record.id } ?? record
@@ -616,7 +622,7 @@ public final class JarvisOwnerControlsModel {
             let base = findingBeforeWrite ?? .unread
             if started == generation, unconfirmedRatings[record.id] != nil {
                 unconfirmedRatings[record.id] = UnconfirmedRating(
-                    up: up, note: (sent?.isEmpty ?? true) ? nil : sent, findingBase: base
+                    up: up, note: (sent?.isEmpty ?? true) ? nil : sent, findingBase: base, guarded: expectedRevision != nil
                 )
             }
             await loadOutreach()
@@ -679,6 +685,7 @@ public final class JarvisOwnerControlsModel {
             await loadOutreach()
             return .superseded
         }
+        if pending.guarded, current.revision == nil { return await revisionLost(id, item: current) }
         let base: JarvisProactiveLogic.FindingBase
         switch await checkLinkedFinding(for: current, pending: pending) {
         case .failed(let outcome): return outcome
@@ -691,6 +698,17 @@ public final class JarvisOwnerControlsModel {
         if case .failed = outcome, started == generation, unconfirmedRatings[id] == nil { unconfirmedRatings[id] = pending }
         if outcome == .saved || outcome == .partiallySaved { settleDraft(id, matching: pending) }
         return outcome
+    }
+
+    /// A retry that began under a revision meets a server that no longer gives one (an older server, or a lost field).
+    /// It is never downgraded to an unconditional write: nothing is sent, the draft stays, the retry goes and both lists
+    /// are read again, so the owner sees what the server holds and chooses with the next tap.
+    private func revisionLost(_ id: String, item: JarvisOutreachRecord) async -> WriteOutcome {
+        unconfirmedRatings[id] = nil
+        unconfirmedVersion[id] = nil
+        if item.itemId != nil { linkedItemRatingVersion += 1 }
+        await loadOutreach()
+        return .noteChanged
     }
 
     private enum LinkedFindingCheck {
@@ -836,6 +854,11 @@ public final class JarvisOwnerControlsModel {
             // The retry was judged against the baseline from before the first write and has just been checked against a
             // fresh read, so that read is what the next retry is judged against: a change made in between is not absorbed.
             let attempt = pending.settingLinked(linked)
+            if pending.guarded, attempt.expectedRevision == nil {
+                // Began under a revision, so it is never sent without one: nothing is written, both lists are read again.
+                await findingThumbRefused(itemID: itemID)
+                return .superseded
+            }
             findingThumbAttempts[itemID] = attempt
             do {
                 let updated = try await proactive.apply(

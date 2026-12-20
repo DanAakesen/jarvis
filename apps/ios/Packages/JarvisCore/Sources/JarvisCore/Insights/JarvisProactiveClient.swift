@@ -1035,13 +1035,17 @@ public struct JarvisUnconfirmedFindingThumb: Equatable, Sendable {
     /// list); nil when that read failed, so the baseline is unknown and a retry may only touch messages that carry no rating.
     public let linkedBefore: [String: LinkedState]?
 
-    public init(up: Bool, linked: [JarvisOutreachRecord]?) {
+    /// The first send carried a revision, so a retry must carry one too and is never sent without.
+    public let guarded: Bool
+
+    public init(up: Bool, linked: [JarvisOutreachRecord]?, guarded: Bool = false) {
         self.up = up
         linkedBefore = linked.map { Dictionary($0.map { ($0.id, LinkedState($0)) }, uniquingKeysWith: { first, _ in first }) }
+        self.guarded = guarded || (linkedBefore?.count == 1 && linkedBefore?.values.first?.revision != nil)
     }
 
     func settingLinked(_ linked: [JarvisOutreachRecord]?) -> JarvisUnconfirmedFindingThumb {
-        JarvisUnconfirmedFindingThumb(up: up, linked: linked)
+        JarvisUnconfirmedFindingThumb(up: up, linked: linked, guarded: guarded)
     }
 
     /// The revision to send with the finding's thumb: that of the one message it was sent as, when the server supplied one.
