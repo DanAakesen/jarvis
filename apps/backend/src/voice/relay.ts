@@ -922,7 +922,7 @@ function registerVoiceRoute(
         rememberToken(abandonedCreateTokens, flight.token);
         flight.onAbandon?.();
         log.warn({ channel: 'voice', language }, 'voice.response_create_unanswered');
-        if (flight.owner && !retryFlight(flight)) releaseFlightOwner(flight);
+        if (flight.owner) releaseFlightOwner(flight);
         flushNextResponseCreate();
       }, VOICE_REPLY_WAIT_MS);
       flight.timer.unref();
@@ -2674,28 +2674,12 @@ function registerVoiceRoute(
           createTagMissingLogged = true;
           log.warn({ channel: 'voice', language }, 'voice.response_metadata_not_echoed');
         }
-        const unclaimedInput = tag === undefined && !createTagEchoed && flight && !responseBindings.has(responseId)
+        // Before any echo an untagged response cannot be told from the create's own. When a spoken turn is waiting
+        // and unclaimed it is that turn's provider-started reply: the create in flight keeps its claim on its own turn,
+        // so neither turn can borrow the other's words.
+        const waitingSpeech = tag === undefined && !createTagEchoed && flight && !responseBindings.has(responseId)
           ? peekUnclaimedInput() : undefined;
-        if (unclaimedInput) {
-          // Nothing proves yet whether this untagged response answers the create in flight or the turn that is
-          // waiting: binding either way could run PI with the wrong words. It is cancelled by ID and the waiting turn
-          // gets a create of its own, so every reply has one named owner. The create in flight keeps its claim and is
-          // answered, or released and sent again once, by the rules below.
-          markResponseCancelled(responseId);
-          cancelResponseById(responseId);
-          log.warn({ channel: 'voice', language }, 'voice.response_ownership_ambiguous');
-          const waiting = unclaimedInput;
-          waiting.claimed = true;
-          enqueueResponseCreate((own) => {
-            if (waiting.boundToResponse || waiting.createdEpoch !== bargeInEpoch) return false;
-            own.owner = waiting;
-            return sendUpstream(tagResponseCreate({
-              type: 'response.create',
-              response: { output_modalities: ['audio'] },
-            }, own));
-          });
-          return;
-        }
+        if (waitingSpeech) log.warn({ channel: 'voice', language }, 'voice.response_ownership_ambiguous');
         if (tag !== undefined && !ownFlight) {
           // A create the relay gave up on (or no longer knows) answered late: it answers nobody and must not touch
           // the response now active or the creates still to come.
@@ -2709,7 +2693,7 @@ function registerVoiceRoute(
           return;
         }
         // With echo proven, a response without our tag was started by the provider (speech) and owns no create.
-        const providerInitiated = tag === undefined && createTagEchoed;
+        const providerInitiated = tag === undefined && (createTagEchoed || waitingSpeech !== undefined);
         if (!providerInitiated) {
           createInFlight = undefined;
           if (flight?.timer) clock.clearTimeout(flight.timer);
