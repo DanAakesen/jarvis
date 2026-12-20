@@ -510,6 +510,11 @@ function registerVoiceRoute(
     // True once the provider has echoed a create's metadata tag; an untagged response.created is then provider-initiated.
     let createTagEchoed = false;
     let createTagMissingLogged = false;
+    // Expiry times of typed creates the watchdog abandoned before any tag was echoed: each may still be answered late by
+    // an untagged response. Only used while no tag has been echoed; after an echo every response names its own create.
+    let strayResponseExpiries: number[] = [];
+    // Leftover candidates of an ambiguous response that was set aside: their untagged replies are set aside too.
+    let quarantinedResponseExpiries: number[] = [];
     // Targeted cancels sent for orphan responses, so their not-active errors never clear the active response.
     const orphanCancelEventIds = new Set<string>();
     const retriedResponseCreates = new WeakSet<SendResponseCreate>();
@@ -922,6 +927,7 @@ function registerVoiceRoute(
         if (createInFlight !== flight) return;
         createInFlight = undefined;
         rememberToken(abandonedCreateTokens, flight.token);
+        if (flight.owner && !createTagEchoed) strayResponseExpiries.push(clock.now() + VOICE_REPLY_WAIT_MS);
         flight.onAbandon?.();
         log.warn({ channel: 'voice', language }, 'voice.response_create_unanswered');
         if (flight.owner) releaseFlightOwner(flight);
@@ -2675,6 +2681,52 @@ function registerVoiceRoute(
           // Until a tag has been echoed once, an untagged response.created cannot be told from the create's own.
           createTagMissingLogged = true;
           log.warn({ channel: 'voice', language }, 'voice.response_metadata_not_echoed');
+        }
+        if (tag === undefined && !createTagEchoed && !responseBindings.has(responseId)) {
+          // No tag has ever been echoed, so an untagged response is not provably anyone's. When more than one turn could
+          // own it (a typed create in flight, one abandoned by the watchdog, a spoken turn waiting) the reply could be
+          // either turn's: hearing it or running PI for it would answer one turn with the other's words.
+          const now = clock.now();
+          strayResponseExpiries = strayResponseExpiries.filter(expiry => expiry > now);
+          quarantinedResponseExpiries = quarantinedResponseExpiries.filter(expiry => expiry > now);
+          const typedFlight = flight?.owner ? flight : undefined;
+          const spoken = peekUnclaimedInput();
+          const candidates = strayResponseExpiries.length + quarantinedResponseExpiries.length +
+            (typedFlight ? 1 : 0) + (spoken ? 1 : 0);
+          // An abandoned create alone may be answering late with nobody else waiting: that reply is heard as before.
+          // A leftover of an ambiguous response is known to be unattributable.
+          const onlyLeftover = quarantinedResponseExpiries.length > 0 && candidates === quarantinedResponseExpiries.length;
+          if (candidates > 1 || onlyLeftover) {
+            if (candidates > 1) {
+              if (typedFlight) {
+                createInFlight = undefined;
+                if (typedFlight.timer) clock.clearTimeout(typedFlight.timer);
+                rememberToken(abandonedCreateTokens, typedFlight.token);
+                typedFlight.onAbandon?.();
+                if (!typedFlight.stale) releaseFlightOwner(typedFlight);
+              }
+              if (spoken) {
+                spoken.boundToResponse = true;
+                const queued = unansweredInputQueue.indexOf(spoken);
+                if (queued >= 0) unansweredInputQueue.splice(queued, 1);
+              }
+              // The other candidates may still answer; each is set aside the same way when it does.
+              strayResponseExpiries = [];
+              quarantinedResponseExpiries = Array.from({ length: candidates - 1 }, () => now + VOICE_REPLY_WAIT_MS);
+            } else {
+              quarantinedResponseExpiries.shift();
+            }
+            log.warn({ channel: 'voice', language, candidates }, 'voice.response_ownership_uncertain');
+            markResponseCancelled(responseId);
+            if (!activeResponseId) {
+              activeResponseId = responseId;
+              responseCancelSentForId = responseId;
+              armCancelledTerminalWatchdog(responseId);
+            }
+            cancelResponseById(responseId);
+            if (!createInFlight) flushNextResponseCreate();
+            return;
+          }
         }
         // Before any echo an untagged response cannot be told from the create's own. When a spoken turn is waiting
         // and unclaimed it is that turn's provider-started reply: the create in flight keeps its claim on its own turn,

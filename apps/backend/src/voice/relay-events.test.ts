@@ -3855,7 +3855,7 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
           it.each([
             ['with speech interruption on', true],
             ['with speech interruption off', false],
-          ])('%s and no echo seen, never lets an ambiguous response answer Dan\'s speech with the typed words', async (_name, interruptResponse) => {
+          ])('%s and no echo seen, sets an ambiguous response aside instead of answering either turn with it', async (_name, interruptResponse) => {
             const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
             const piInputs: string[] = [];
             const logs: string[] = [];
@@ -3866,26 +3866,127 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
             await until(() => responseCreates(relay).length === 1, 'typed create sent');
             relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
             await speakTurn(relay, 'item_cut', 'No, add eggs');
-            // Nothing says whether this untagged response is the typed create's or the provider's, but Dan's spoken turn
-            // is waiting and the typed turn belongs to the create in flight: the response answers the spoken turn.
-            relay.sendUpstream({ type: 'response.created', response: { id: 'resp_unknown' } });
+            // Nothing says whether this untagged response is the typed create's or the provider's reply to the speech.
+            audioReply(relay, 'resp_unknown', 'Eggs added.');
             relay.sendUpstream(completedToolResponse('call_u', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_unknown'));
-            await until(() => piInputs.length === 1, 'speech tool call reached PI');
-            expect(piInputs).toEqual(['No, add eggs']);
-            expect(targetedCancels(relay).map(c => c.response_id)).not.toContain('resp_unknown');
-            await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_u'), 'speech tool output');
-            expect(relay.browser.readyState).toBe(WebSocket.OPEN);
-            expect(logs.join('\n')).toContain('voice.response_ownership_ambiguous');
-
-            // Finishing the reply and letting the typed create time out changes nothing about who got PI's work.
-            relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_unknown', transcript: 'Eggs added.' });
-            relay.sendUpstream({ type: 'response.done', response: { id: 'resp_unknown', status: 'completed' } });
             await settle(liveSockets);
+            expect(targetedCancels(relay).map(c => c.response_id)).toContain('resp_unknown');
+            expect(piInputs).toEqual([]);
+            expect(writes.filter(w => w.role === 'jarvis')).toEqual([]);
+            expect(logs.join('\n')).toContain('voice.response_ownership_uncertain');
+            expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+
+            // The other turn's reply may still come: it is set aside too, and neither turn reaches PI.
+            audioReply(relay, 'resp_unknown_2', 'Milk added.');
+            relay.sendUpstream(completedToolResponse('call_u2', VOICE_TOOL_ASK_JARVIS, { request: 'y' }, 'resp_unknown_2'));
+            await settle(liveSockets);
+            expect(targetedCancels(relay).map(c => c.response_id)).toContain('resp_unknown_2');
+            expect(piInputs).toEqual([]);
+            expect(writes.filter(w => w.role === 'jarvis')).toEqual([]);
+
+            // Both turns stay in the conversation; once the window has passed Dan's next spoken turn is answered normally.
             clock.runTo(clock.now() + 10_100);
             await settle(liveSockets);
-            expect(piInputs).toEqual(['No, add eggs']);
             expect(writes.filter(w => w.role === 'dan').map(w => w.text)).toContain('No, add eggs');
+            await speakTurn(relay, 'item_again', 'Add eggs');
+            audioReply(relay, 'resp_vad', '');
+            relay.sendUpstream(completedToolResponse('call_v', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_vad'));
+            await until(() => piInputs.length === 1, 'repeated speech reached PI');
+            expect(piInputs).toEqual(['Add eggs']);
             expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+          });
+
+          it('with no echo seen, a typed reply that arrives before any speech is heard, and the speech after it is answered on its own', async () => {
+            const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+            const piInputs: string[] = [];
+            const relay = await startRelay(storeFor('815', writes), {
+              async *stream(input) { piInputs.push(input.text); yield 'Done.'; },
+            }, undefined, { headers: windowsHeaders, interruptResponse: false });
+            sendTyped(relay, inputTextId(), 'Add milk to my list');
+            await until(() => responseCreates(relay).length === 1, 'typed create sent');
+            audioReply(relay, 'resp_typed', 'Milk added.');
+            await until(() => writes.some(w => w.text === 'Milk added.'), 'typed reply saved');
+            expect(targetedCancels(relay)).toEqual([]);
+
+            relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+            await speakTurn(relay, 'item_eggs', 'Add eggs');
+            audioReply(relay, 'resp_vad', '');
+            relay.sendUpstream(completedToolResponse('call_v', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_vad'));
+            await until(() => piInputs.length === 1, 'speech reached PI');
+            expect(piInputs).toEqual(['Add eggs']);
+            expect(targetedCancels(relay)).toEqual([]);
+          });
+
+          it('with no echo seen, sets aside the late untagged reply of a create given up on, so it neither answers nor runs a tool for the next Send', async () => {
+            const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+            const piInputs: string[] = [];
+            const logs: string[] = [];
+            const relay = await startRelay(storeFor('816', writes), {
+              async *stream(input) { piInputs.push(input.text); yield 'Done.'; },
+            }, logs, { headers: windowsHeaders, interruptResponse: false });
+            sendTyped(relay, inputTextId(), 'Add milk to my list');
+            await until(() => responseCreates(relay).length === 1, 'typed create sent');
+            clock.runTo(clock.now() + 10_100);
+            await settle(liveSockets);
+            const id = inputTextId();
+            sendTyped(relay, id, 'Add eggs');
+            await until(() => responseCreates(relay).length === 2, 'next typed create sent');
+
+            // Either create may have produced this untagged reply.
+            audioReply(relay, 'resp_late', 'Milk added.');
+            relay.sendUpstream(completedToolResponse('call_late', VOICE_TOOL_ASK_JARVIS, { request: 'Add milk' }, 'resp_late'));
+            await settle(liveSockets);
+            expect(targetedCancels(relay).map(c => c.response_id)).toContain('resp_late');
+            expect(piInputs).toEqual([]);
+            expect(writes.filter(w => w.role === 'jarvis')).toEqual([]);
+            expect(logs.join('\n')).toContain('voice.response_ownership_uncertain');
+            expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+
+            // Once the window has passed, a Send is answered normally and Send was never blocked.
+            clock.runTo(clock.now() + 10_100);
+            await settle(liveSockets);
+            sendTyped(relay, inputTextId(), 'Add bread');
+            await until(() => responseCreates(relay).length === 3, 'clean typed create sent');
+            audioReply(relay, 'resp_bread', 'Bread added.');
+            await until(() => writes.some(w => w.text === 'Bread added.'), 'clean reply saved');
+            expect(piInputs).toEqual([]);
+          });
+
+          it('with no echo seen, an abandoned create answering late with nothing else waiting is heard as before', async () => {
+            const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+            const relay = await startRelay(storeFor('818', writes), {
+              async *stream() { yield 'Done.'; },
+            }, undefined, { headers: windowsHeaders, interruptResponse: false });
+            sendTyped(relay, inputTextId(), 'Add milk to my list');
+            await until(() => responseCreates(relay).length === 1, 'typed create sent');
+            clock.runTo(clock.now() + 10_100);
+            await settle(liveSockets);
+            audioReply(relay, 'resp_late', 'Milk added.');
+            await settle(liveSockets);
+            expect(targetedCancels(relay)).toEqual([]);
+          });
+
+          it('with the echo proven, a late tagged reply of an abandoned create is cancelled and the next Send is answered at once', async () => {
+            const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+            const relay = await startRelay(storeFor('817', writes), {
+              async *stream() { yield 'Done.'; },
+            }, undefined, { headers: windowsHeaders, interruptResponse: false });
+            sendTyped(relay, inputTextId(), 'Hello');
+            await until(() => responseCreates(relay).length === 1, 'hello create sent');
+            audioReply(relay, 'resp_hello', 'Hi.', 0);
+            await until(() => writes.some(w => w.text === 'Hi.'), 'hello reply saved');
+            sendTyped(relay, inputTextId(), 'Add milk to my list');
+            await until(() => responseCreates(relay).length === 2, 'typed create sent');
+            clock.runTo(clock.now() + 10_100);
+            await settle(liveSockets);
+            sendTyped(relay, inputTextId(), 'Add eggs');
+            await until(() => responseCreates(relay).length === 3, 'next typed create sent');
+
+            createdFor(relay, 1, 'resp_late');
+            await settle(liveSockets);
+            expect(targetedCancels(relay).map(c => c.response_id)).toContain('resp_late');
+            audioReply(relay, 'resp_eggs', 'Eggs added.', 2);
+            await until(() => writes.some(w => w.text === 'Eggs added.'), 'next reply saved');
           });
 
           it('releases a typed create that is never answered after 10 seconds, so the next Send is accepted and PI never gets the typed words', async () => {
@@ -3972,7 +4073,7 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
             expect(piInputs).toEqual([]);
           });
 
-          it('with no tag echo, runs PI for the spoken request with the typed constraint as context, and runs nothing from the abandoned typed create', async () => {
+          it('with no tag echo, keeps the typed constraint for the repeated spoken request and runs no tool from the set-aside reply', async () => {
             const inputs: ConversationAgentInput[] = [];
             const relay = await startRelay(storeFor('814', []), {
               async *stream(input) { inputs.push(input); yield 'Done.'; },
@@ -3983,21 +4084,26 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
             relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
             await speakTurn(relay, 'item_book', 'Book the offsite');
 
-            // Whichever request the provider's untagged response answered, the relay runs PI from its own record of the owner's turn, never from the call arguments.
+            // The untagged response may answer either turn, so its tool call, even one carrying the typed words, runs nothing.
             relay.sendUpstream({ type: 'response.created', response: { id: 'resp_unknown' } });
             relay.sendUpstream(completedToolResponse('call_u', VOICE_TOOL_ASK_JARVIS, { request: typedText }, 'resp_unknown'));
-            await until(() => inputs.length === 1, 'spoken tool call reached PI');
-            expect(inputs[0]!.text).toBe('Book the offsite');
-            expect(inputs[0]!.voiceConversationContext).toBe(`Dan: ${typedText}`);
+            await settle(liveSockets);
+            expect(inputs).toHaveLength(0);
+            expect(targetedCancels(relay).map(c => c.response_id)).toContain('resp_unknown');
 
-            // The typed create is given up on; its own answer arrives late with its own tag and runs no tool, and a replayed call does not run twice.
+            // Dan repeats once the window has passed: PI runs from the relay's own record of that turn, with the typed words as context.
             clock.runTo(clock.now() + 10_100);
             await settle(liveSockets);
-            createdFor(relay, 0, 'resp_typed_late');
-            relay.sendUpstream(completedToolResponse('call_late', VOICE_TOOL_ASK_JARVIS, { request: typedText }, 'resp_typed_late'));
+            await speakTurn(relay, 'item_book_2', 'Book the offsite');
+            relay.sendUpstream({ type: 'response.created', response: { id: 'resp_vad' } });
+            relay.sendUpstream(completedToolResponse('call_v', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_vad'));
+            await until(() => inputs.length === 1, 'repeated speech reached PI');
+            expect(inputs[0]!.text).toBe('Book the offsite');
+            expect(inputs[0]!.voiceConversationContext).toContain(`Dan: ${typedText}`);
+
+            // A replayed call from the set-aside response still runs nothing.
             relay.sendUpstream(completedToolResponse('call_u', VOICE_TOOL_ASK_JARVIS, { request: typedText }, 'resp_unknown'));
             await settle(liveSockets);
-            expect(targetedCancels(relay).map(c => c.response_id)).toContain('resp_typed_late');
             expect(inputs).toHaveLength(1);
             expect(relay.browser.readyState).toBe(WebSocket.OPEN);
           });
