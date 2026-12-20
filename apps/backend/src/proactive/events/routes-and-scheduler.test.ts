@@ -1,4 +1,5 @@
 import { proactiveSettingsFromRow } from '../../database/proactive-store.js';
+import { randomUUID } from 'node:crypto';
 import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { createProactiveScheduler } from '../scheduler.js';
@@ -330,6 +331,29 @@ describe('outreach thumbs', () => {
       expect((await rateOutreach(app, record.id, { rating: 'up' })).json()).toMatchObject({ rating: 'up', ratingNote: null });
       expect((await outreach.get(record.id))?.ratingNote).toBeNull();
       await app.close();
+    });
+
+    it('keeps the vote time through a note added, edited or cleared, and restamps only a real switch', async () => {
+      let clock = new Date('2026-11-15T03:00:00.000Z');
+      const store = createMemoryOutreachStore(() => clock);
+      const decision = { eventIds: ['e1'], tier: 'medium' as const, title: 'Deploy failed', body: 'Main is red.', why: 'blocks', category: 'status' as const };
+      const created = await store.create({ decision, batchId: randomUUID(), itemId: randomUUID() }, clock);
+      const at = (hour: number) => { clock = new Date(`2026-11-15T0${hour}:00:00.000Z`); };
+      expect(await store.rate(created.id, 'up', null)).toMatchObject({ rating: 'up', ratingNote: null, ratedAt: '2026-11-15T03:00:00.000Z' });
+      at(4);
+      expect(await store.rate(created.id, 'up', 'first')).toMatchObject({ ratingNote: 'first', ratedAt: '2026-11-15T03:00:00.000Z' });
+      at(5);
+      expect(await store.rate(created.id, 'up', 'second')).toMatchObject({ ratingNote: 'second', ratedAt: '2026-11-15T03:00:00.000Z' });
+      at(6);
+      expect(await store.rate(created.id, 'up', null)).toMatchObject({ ratingNote: null, ratedAt: '2026-11-15T03:00:00.000Z' });
+      at(7);
+      expect(await store.rate(created.id, 'down', 'noisy')).toMatchObject({ rating: 'down', ratingNote: 'noisy', ratedAt: '2026-11-15T07:00:00.000Z' });
+      at(8);
+      expect(await store.rate(created.id, 'down', 'noisier')).toMatchObject({ ratingNote: 'noisier', ratedAt: '2026-11-15T07:00:00.000Z' });
+      expect(await store.rateByItem(created.itemId!, 'down')).toBe(true);
+      expect(await store.get(created.id)).toMatchObject({ ratingNote: 'noisier', ratedAt: '2026-11-15T07:00:00.000Z' });
+      at(9);
+      expect(await store.rate(created.id, 'up', 'noisier')).toMatchObject({ rating: 'up', ratedAt: '2026-11-15T09:00:00.000Z' });
     });
 
     it('follows the rating that wins when the two clients vote at once', async () => {

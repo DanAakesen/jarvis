@@ -110,11 +110,7 @@ export function createProactiveOutreachStore(pool: sql.ConnectionPool, ownerObje
           BEGIN TRANSACTION;
           UPDATE dbo.proactive_outreach
           SET
-            rated_at = CASE
-              WHEN rating = @rating AND ((rating_note IS NULL AND @note IS NULL) OR rating_note = @note)
-              THEN COALESCE(rated_at, SYSUTCDATETIME())
-              ELSE SYSUTCDATETIME()
-            END,
+            rated_at = CASE WHEN rating = @rating THEN COALESCE(rated_at, SYSUTCDATETIME()) ELSE SYSUTCDATETIME() END,
             rating = @rating,
             rating_note = @note
           OUTPUT ${outputColumns}

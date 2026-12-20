@@ -49,10 +49,10 @@ export function createMemoryOutreachStore(nowClock: () => Date = () => new Date(
     async rate(id, rating, note) {
       const row = rows.get(id);
       if (!row) return undefined;
-      if (row.rating === rating && row.ratingNote === note) return view(row);
+      // The time belongs to the vote: a note added, edited or cleared on the same rating keeps it.
+      row.ratedAt = row.rating === rating ? row.ratedAt ?? nowClock().toISOString() : nowClock().toISOString();
       row.rating = rating;
       row.ratingNote = note;
-      row.ratedAt = nowClock().toISOString();
       return view(row);
     },
     async rateByItem(itemId, rating) {
