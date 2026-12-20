@@ -20,7 +20,8 @@ export interface OutreachStore {
   /**
    * The outreach row orders the vote. The linked finding's `feedback` (and, for a PI message, the vote on its chat
    * message) is written in the same atomic step, so a failure saves nothing and two clients voting at once end on the
-   * same value in every store. With `expected`, a vote that changed since the client read it throws
+   * same value in every store. The finding follows only the newest outreach linked to it: a vote on an older row stays
+   * on that row. With `expected`, a vote that changed since the client read it throws
    * `OutreachRatingConflictError` instead of being overwritten.
    */
   rate(id: string, rating: OutreachRating, note: string | null, expected?: OutreachVoteState): Promise<OutreachRecord | undefined>;
@@ -56,11 +57,13 @@ export function createMemoryOutreachStore(
     row.rating = rating;
   };
   const writeBoth = async (targets: (OutreachRecord & { pushedAtDate: Date | null })[], rating: OutreachRating,
-    note: string | null | undefined) => {
+    note: string | null | undefined, mirrorToFinding: (row: OutreachRecord) => boolean = () => true) => {
     const before = targets.map(({ rating: was, ratingNote, ratedAt }) => ({ was, ratingNote, ratedAt }));
     for (const row of targets) vote(row, rating, note);
     try {
-      for (const row of targets) if (row.itemId) await findings?.applyFeedback(row.itemId, rating === 'up' ? 'useful' : 'wrong');
+      for (const row of targets) {
+        if (row.itemId && mirrorToFinding(row)) await findings?.applyFeedback(row.itemId, rating === 'up' ? 'useful' : 'wrong');
+      }
     } catch (error) {
       targets.forEach((row, index) => {
         row.rating = before[index]!.was;
@@ -105,7 +108,8 @@ export function createMemoryOutreachStore(
       const row = rows.get(id);
       if (!row) return undefined;
       if (expected && (row.rating !== expected.rating || row.ratingNote !== expected.note)) throw new OutreachRatingConflictError();
-      await writeBoth([row], rating, note);
+      await writeBoth([row], rating, note, (target) => target.itemId === null ||
+        latestOf([...rows.values()].filter((candidate) => candidate.itemId === target.itemId)).id === target.id);
       return view(row);
     }),
     rateByItem: (itemId, rating, expected) => serialized(async () => {

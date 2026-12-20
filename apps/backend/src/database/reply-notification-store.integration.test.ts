@@ -1112,6 +1112,31 @@ describe('linked proactive feedback on SQL Server', () => {
     expect(await feedbackOf(finding.id)).toBe('useful');
   });
 
+  it('keeps a vote on an older outreach row on that row and leaves the finding with the newest row', async () => {
+    const finding = await newFinding();
+    const older = await linkedOutreach(finding.id, new Date(Date.now() - 60_000));
+    const newest = await linkedOutreach(finding.id);
+    await outreach.rate(newest.id, 'down', 'newer note');
+    expect(await outreach.rate(older.id, 'up', 'older note')).toMatchObject({ rating: 'up', ratingNote: 'older note' });
+    expect(await outreach.get(newest.id)).toMatchObject({ rating: 'down', ratingNote: 'newer note' });
+    expect(await feedbackOf(finding.id)).toBe('wrong');
+    // The newest row still speaks for the finding, and a conditional older vote is checked against its own row only.
+    await outreach.rate(newest.id, 'up', null);
+    expect(await feedbackOf(finding.id)).toBe('useful');
+    expect(await outreach.rate(older.id, 'down', null, { rating: 'up', note: 'older note' })).toMatchObject({ rating: 'down' });
+    expect(await feedbackOf(finding.id)).toBe('useful');
+    // Older and newest rows voted at once: no deadlock, no unexpected error, and the finding follows the newest row.
+    for (let round = 0; round < 6; round += 1) {
+      await fulfilled([
+        outreach.rate(older.id, round % 2 ? 'up' : 'down', null),
+        outreach.rate(newest.id, round % 2 ? 'down' : 'up', null),
+        outreach.rateByItem(finding.id, round % 2 ? 'up' : 'down'),
+      ], false);
+      const settled = (await outreach.get(newest.id))!;
+      expect(await feedbackOf(finding.id)).toBe(settled.rating === 'up' ? 'useful' : 'wrong');
+    }
+  });
+
   it('rolls back the outreach vote when the finding write fails after it, from either side', async () => {
     const finding = await newFinding();
     const created = await linkedOutreach(finding.id);

@@ -372,6 +372,22 @@ describe('outreach thumbs', () => {
       expect(await store.rate(created.id, 'up', 'noisier')).toMatchObject({ rating: 'up', ratedAt: '2026-11-15T09:00:00.000Z' });
     });
 
+    it('lets a vote on an older outreach row stay on that row and leave the finding with the newest one', async () => {
+      const applyFeedback = vi.fn(async () => undefined);
+      const store = createMemoryOutreachStore(undefined, { applyFeedback } as never);
+      const decision = { eventIds: ['e1'], tier: 'medium' as const, title: 'Deploy failed', body: 'Main is red.', why: 'blocks', category: 'status' as const };
+      const itemId = randomUUID();
+      const older = await store.create({ decision, batchId: randomUUID(), itemId }, new Date('2026-11-15T03:00:00.000Z'));
+      const newest = await store.create({ decision, batchId: randomUUID(), itemId }, new Date('2026-11-15T04:00:00.000Z'));
+      await store.rate(newest.id, 'down', 'newer note');
+      applyFeedback.mockClear();
+      expect(await store.rate(older.id, 'up', 'older note')).toMatchObject({ rating: 'up', ratingNote: 'older note' });
+      expect(applyFeedback).not.toHaveBeenCalled();
+      expect(await store.get(newest.id)).toMatchObject({ rating: 'down', ratingNote: 'newer note' });
+      await store.rate(newest.id, 'up', null);
+      expect(applyFeedback).toHaveBeenCalledExactlyOnceWith(itemId, 'useful');
+    });
+
     const heldApply = (store: Awaited<ReturnType<typeof build>>['store'], action: string) => {
       const real = store.items.applyFeedback.bind(store.items);
       let release!: () => void;

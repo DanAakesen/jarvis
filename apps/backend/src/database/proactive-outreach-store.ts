@@ -133,6 +133,12 @@ export function createProactiveOutreachStore(
       try {
         const { recordset } = await request.query<OutreachRow>(`SET XACT_ABORT ON;
           BEGIN TRANSACTION;
+          DECLARE @message bigint, @item uniqueidentifier, @latest uniqueidentifier, @voteAt datetime2(7), @messageRating nvarchar(8) = CASE @rating WHEN N'up' THEN N'useful' ELSE N'wrong' END;
+          SELECT @item = item_id FROM dbo.proactive_outreach WHERE owner_object_id = @owner AND id = @id;
+          -- The newest linked row is locked first, as rateByItem does, so the two never take the same rows in opposite orders.
+          IF @item IS NOT NULL
+            SELECT TOP (1) @latest = id FROM dbo.proactive_outreach WITH (UPDLOCK, HOLDLOCK)
+              WHERE owner_object_id = @owner AND item_id = @item ORDER BY created_at DESC;
           UPDATE dbo.proactive_outreach
           SET
             rated_at = CASE WHEN rating = @rating THEN COALESCE(rated_at, SYSUTCDATETIME()) ELSE SYSUTCDATETIME() END,
@@ -144,9 +150,9 @@ export function createProactiveOutreachStore(
             AND (rating_note COLLATE Latin1_General_100_BIN2 = @expectedNote OR (rating_note IS NULL AND @expectedNote IS NULL))));
           IF @@ROWCOUNT = 0 AND EXISTS (SELECT 1 FROM dbo.proactive_outreach WHERE owner_object_id = @owner AND id = @id)
             THROW ${ratingConflictNumber}, N'outreach_rating_changed', 1;
-          DECLARE @message bigint, @item uniqueidentifier, @voteAt datetime2(7), @messageRating nvarchar(8) = CASE @rating WHEN N'up' THEN N'useful' ELSE N'wrong' END;
-          SELECT @message = message_id, @item = item_id, @voteAt = rated_at FROM dbo.proactive_outreach WHERE owner_object_id = @owner AND id = @id;
-          IF @item IS NOT NULL ${writeFindingVoteSql(policy)}
+          SELECT @message = message_id, @voteAt = rated_at FROM dbo.proactive_outreach WHERE owner_object_id = @owner AND id = @id;
+          -- Only the newest linked row speaks for the finding: a vote on an older row stays on that row.
+          IF @item IS NOT NULL AND @latest = @id ${writeFindingVoteSql(policy)}
           IF @message IS NOT NULL ${writeMessageVoteSql}
           COMMIT TRANSACTION;`);
         return recordset[0] ? mapRow(recordset[0]) : undefined;
