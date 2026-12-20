@@ -181,6 +181,7 @@ struct ContentView: View {
         // Home, the Lock Screen widget and Proactive read the one shared briefing store; fixtures keep a private one.
         _ownerControls = State(initialValue: JarvisOwnerControlsModel(
             client: insightsClient.map { JarvisOwnerControlsClient(client: $0) },
+            proactive: initialProactiveClient,
             briefing: fixtureMode || navigationFixtureMode ? nil : JarvisWidgetSnapshotPublisher.shared.briefing
         ))
         let opensProactiveSettings = arguments.contains("--screenshot-settings-state=proactive")
@@ -975,7 +976,9 @@ struct ContentView: View {
         statusClient = client.map { JarvisStatusClient(client: $0) }
         proactiveClient = nextProactive
         proactiveSettingsModel.bind(client: nextProactive)
-        ownerControls.bind(client: client.map { JarvisOwnerControlsClient(client: $0) })
+        ownerControls.bind(
+            client: client.map { JarvisOwnerControlsClient(client: $0) }, proactive: nextProactive
+        )
     }
 
     /// "Add to tasks" on a suggestion creates a personal task through the Notes client; the fixtures accept it as is.

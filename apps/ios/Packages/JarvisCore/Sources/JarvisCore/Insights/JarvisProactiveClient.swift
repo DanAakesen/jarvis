@@ -1116,6 +1116,27 @@ public enum JarvisProactiveLogic {
         return .replay
     }
 
+    /// What the finding held when an Outreach thumb was saved on the message but not mirrored onto the finding.
+    public enum FindingBase: Equatable, Sendable {
+        /// The finding could not be read then, so only a finding with no thumb of its own is known to be safe to write to.
+        case unread
+        /// The finding's thumb (`useful`, `wrong` or nil) read right after the mirror failed.
+        case held(String?)
+    }
+
+    /// The other direction of `linkedThumbDecision`: the message holds the thumb and its mirror onto the finding failed.
+    /// The mirror writes the finding without looking at it, so a retry is replayed only while the finding still holds what
+    /// it held when the mirror failed. A finding that already carries the thumb needs nothing; any other thumb on it was
+    /// given elsewhere and stays.
+    public static func linkedFindingDecision(up: Bool, base: FindingBase, finding: JarvisProactiveItem?) -> LinkedThumbDecision {
+        guard let finding else { return .missing }
+        if finding.feedback == (up ? "useful" : "wrong") { return .alreadySynced }
+        switch base {
+        case .held(let held): return finding.feedback == held ? .replay : .superseded
+        case .unread: return finding.feedback == nil ? .replay : .superseded
+        }
+    }
+
     /// A tap on the thumb a finding already holds changes nothing, except right after a save of that same thumb failed
     /// without a confirmed answer: the finding may hold the thumb while the message it came from does not, and sending
     /// the same request again repairs that mirror.

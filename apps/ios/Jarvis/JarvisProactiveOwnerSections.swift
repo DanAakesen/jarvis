@@ -602,6 +602,7 @@ struct JarvisOutreachRow: View {
 
     @State private var showsNote = false
     @State private var saving = false
+    @State private var retryNotice: String?
     @FocusState private var focus: Bool
 
     var body: some View {
@@ -636,6 +637,13 @@ struct JarvisOutreachRow: View {
                             .accessibilityIdentifier("proactive.outreach.\(record.id).retryLink")
                     }
                     .accessibilityIdentifier("proactive.outreach.\(record.id).linkPending")
+                }
+                if let retryNotice {
+                    Text(retryNotice)
+                        .font(JarvisFont.font(size: 12))
+                        .foregroundStyle(design.palette.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("proactive.outreach.\(record.id).retryNotice")
                 }
                 if owner?.ratingFailure == record.id {
                     Text("Could not confirm the rating. Your note is kept and the message stays where it is.")
@@ -751,15 +759,28 @@ struct JarvisOutreachRow: View {
     private func send(up: Bool, replacing: Bool = false) async {
         guard let owner else { return }
         saving = true
+        retryNotice = nil
         defer { saving = false }
-        await owner.rateOutreachWithDraft(record, up: up, replacingChangedNote: replacing)
+        retryNotice = Self.notice(for: await owner.rateOutreachWithDraft(record, up: up, replacingChangedNote: replacing))
     }
 
     private func retry() async {
         guard let owner else { return }
         saving = true
+        retryNotice = nil
         defer { saving = false }
-        await owner.retryUnconfirmedRating(id: record.id)
+        retryNotice = Self.notice(for: await owner.retryUnconfirmedRating(id: record.id), failureShown: owner.ratingFailure == record.id)
+    }
+
+    /// Says why nothing was sent when a save or retry left the newer state on the finding or message alone.
+    private static func notice(for outcome: JarvisOwnerControlsModel.WriteOutcome, failureShown: Bool = true) -> String? {
+        switch outcome {
+        case .alreadySynced: "Already up to date. The linked finding has this rating."
+        case .superseded: "Not sent. The message or its finding was changed on another device, so the newer rating was kept."
+        case .missing: "Not sent. The linked finding is no longer there."
+        case .failed where !failureShown: "Not sent. The latest rating could not be read, so nothing was changed. Try again."
+        default: nil
+        }
     }
 }
 
