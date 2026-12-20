@@ -74,12 +74,11 @@ public struct HTMLDeliveryTracker: Equatable, Sendable {
             return
         }
         let entry = Entry(artifactId: envelope.data.artifactId.lowercased(), identity: delivery, sessionId: sessionId)
-        // A later turn can deliver the same artifact at the same version to the same window: the page on screen is then
+        // A later turn or reconnect can deliver the same artifact at the same version to the same window: the page on screen is then
         // the same verified page, so only the replay it stands in for changes and no new report would ever follow.
         if let previous = entries[viewId] {
             if previous.artifactId != entry.artifactId
-                || previous.identity.artifactVersion != entry.identity.artifactVersion
-                || previous.sessionId != entry.sessionId {
+                || previous.identity.artifactVersion != entry.identity.artifactVersion {
                 unshow(viewId: viewId)
             }
         } else {

@@ -139,16 +139,29 @@ final class HTMLDeliveryTests: XCTestCase {
         XCTAssertTrue(reconnecting.hidden(presentedViewId: "view-1").isEmpty)
 
         var newSession = try liveTracker()
-        newSession.setActiveSession("22222222-2222-2222-2222-222222222222")
+        let nextSession = "22222222-2222-2222-2222-222222222222"
+        newSession.setActiveSession(nil)
+        newSession.setActiveSession(nextSession)
         XCTAssertTrue(
             newSession.hidden(presentedViewId: "view-1").isEmpty,
             "A visual delivered in an earlier session is not live in this one"
         )
 
+        let replay = try block(id: "w_2", version: 3)
+        let page = try view(of: replay)
+        let delivery = try identity("w_2", 3)
+        newSession.record(viewId: "view-1", view: page, delivery: delivery, sessionId: nextSession)
+        let hidden = newSession.hidden(presentedViewId: "view-1")
+        let older = try block(id: "w_1", version: 3)
+        XCTAssertEqual([older, replay].excluding(hidden).map(\.id), ["w_1"])
+
         var reset = try liveTracker()
         reset.closeAll()
         XCTAssertTrue(reset.hidden(presentedViewId: "view-1").isEmpty)
         XCTAssertNil(reset.pinnedVersion(viewId: "view-1"))
+        reset.setActiveSession(nextSession)
+        reset.record(viewId: "view-1", view: page, delivery: delivery, sessionId: nextSession)
+        XCTAssertTrue(reset.hidden(presentedViewId: "view-1").isEmpty)
     }
 
     func testLateOrDuplicateReportsFromAReplacedPageChangeNothing() throws {
